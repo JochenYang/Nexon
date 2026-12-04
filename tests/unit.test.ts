@@ -1,0 +1,170 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { Agent } from "../src/agent.js";
+import { Transcript } from "../src/transcript.js";
+import { truncateMiddle, filterEnv, runBash } from "../src/bash.js";
+import { costOf, statusLine, loadConfig, newMeta } from "../src/config.js";
+import { RUNTIME_PROMPT, BASH_TOOL } from "../src/prompt.js";
+import type { Provider } from "../src/provider.js";
+import type { ChatMessage, Config, ModelReply } from "../src/types.js";
+
+const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "nexon-test-"));
+
+function reply(text: string | null, toolCalls: ModelReply["toolCalls"] = [], usage: ModelReply["usage"] = {
+  promptTokens: 100, completionTokens: 20, cachedPromptTokens: 0,
+}): ModelReply {
+  return { content: text, toolCalls, usage };
+}
+
+/** A scripted provider: returns canned replies in order, records what it saw. */
+class ScriptProvider implements Provider {
+  replies: ModelReply[];
+  seen: ChatMessage[][] = [];
+  constructor(replies: ModelReply[]) { this.replies = replies; }
+  async chat(messages: ChatMessage[]): Promise<ModelReply> {
+    this.seen.push(structuredClone(messages));
+    return this.replies.shift() ?? reply("done");
+  }
+}
+
+test("runtime prompt is ~200 words and names the one tool", () => {
+  const p = RUNTIME_PROMPT("/x/transcript.json");
+  const words = p.split(/\s+/).length;
+  assert.ok(words >= 150 && words <= 230, `prompt words=${words}`);
+  assert.match(p, /Tool: bash/);
+  assert.match(p, /transcript\.json/);
+  assert.equal(BASH_TOOL.function.name, "bash");
+});
+
+test("filterEnv drops secrets by default and honors inherit=core", () => {
+  const env = { PATH: "/bin", HOME: "/root", OPENAI_API_KEY: "sk-secret", MY_TOKEN: "t", OTHER: "v" } as NodeJS.ProcessEnv;
+  const filtered = filterEnv(env, { ignoreDefaultExcludes: false });
+  assert.ok(!("OPENAI_API_KEY" in filtered));
+  assert.ok(!("MY_TOKEN" in filtered));
+  assert.equal(filtered.OTHER, "v");
+  const core = filterEnv(env, { inherit: "core" });
+  assert.equal(core.PATH, "/bin");
+  assert.ok(!("OTHER" in core));
+});
+
+test("truncateMiddle keeps head, tail and a truncation marker", () => {
+  const r = truncateMiddle("0123456789".repeat(10), 20, "/tmp/full.txt");
+  assert.equal(r.truncated, true);
+  assert.ok(r.text.length <= 20, "hard length limit respected");
+  assert.ok(r.text.startsWith("0"), "head kept");
+  assert.ok(r.text.includes("…") || r.text.includes("trunc"), "a truncation marker is present");
+  assert.ok(r.text.endsWith("9"), "tail kept");
+});
+
+test("costOf computes input/output/cached correctly", () => {
+  const cost = costOf(2_000_000, 500_000, 1_000_000, { input: 2, output: 8, cachedInput: 0.5 });
+  // 1M fresh * $2 + 1M cached * $0.5 + 0.5M out * $8 = 2 + 0.5 + 4 = 6.5
+  assert.equal(Number(cost.toFixed(4)), 6.5);
+});
+
+test("statusLine carries turn, tokens, cost, elapsed", () => {
+  const meta = newMeta();
+  meta.turn = 3; meta.inputTokens = 1000; meta.outputTokens = 200;
+  const cfg = loadConfig();
+  const line = statusLine(meta, 1200, cfg);
+  assert.match(line, /turn 3/);
+  assert.match(line, /1000/);
+  assert.match(line, /\$0/);
+});
+
+test("runBash executes a command and reports exit code", async () => {
+  const r = await runBash("printf hello; exit 0", process.cwd(), 5, {});
+  assert.equal(r.output, "hello");
+  assert.equal(r.exitCode, 0);
+  const r2 = await runBash("exit 7", process.cwd(), 5, {});
+  assert.equal(r2.exitCode, 7);
+});
+
+test("Transcript adopts model edits but ignores invalid JSON", () => {
+  const dir = tmp();
+  const file = path.join(dir, "t.json");
+  const t = new Transcript(file, [{ role: "system", content: "s" }, { role: "user", content: "u" }]);
+  t.save();
+  assert.equal(t.adoptEdit(), false, "no edit yet");
+  // A valid edit keeps the system message first.
+  fs.writeFileSync(file, JSON.stringify([{ role: "system", content: "s" }, { role: "user", content: "edited" }]));
+  assert.equal(t.adoptEdit(), true);
+  assert.equal(t.get()[1].content, "edited");
+  // Invalid edits are ignored: dropping the system prompt, bad role, and bad JSON.
+  fs.writeFileSync(file, JSON.stringify([{ role: "user", content: "no system" }]));
+  assert.equal(t.adoptEdit(), false, "edit that drops system message is rejected");
+  fs.writeFileSync(file, "not json");
+  assert.equal(t.adoptEdit(), false, "invalid edit ignored");
+  assert.equal(t.get()[1].content, "edited", "state preserved");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("agent loop: calls bash tool, appends result and status, then finishes", async () => {
+  const dir = tmp();
+  const work = tmp();
+  const tc = { id: "call_1", name: "bash", arguments: { command: "printf OK", description: "Print OK" } };
+  const provider = new ScriptProvider([
+    reply(null, [tc]), // turn 1: call tool
+    reply("Created and verified the file."), // turn 2: finish
+  ]);
+  const agent = new Agent({
+    sessionDir: path.join(dir, "session"),
+    task: "print OK",
+    provider,
+    configOverride: { workdir: work, maxTurns: 10 },
+  });
+  const result = await agent.run();
+  assert.equal(result.status, "done");
+  assert.match(result.reply, /Created and verified/);
+  assert.equal(result.meta.bashCalls, 1);
+  assert.equal(provider.seen.length, 2);
+  // second call must include the tool result and the status line
+  const second = provider.seen[1];
+  assert.ok(second.some((m) => m.role === "tool" && String(m.content).includes("OK")));
+  assert.ok(second.some((m) => m.role === "user" && String(m.content).includes("[nexon]")));
+  // transcript.json on disk has the full conversation
+  const saved = JSON.parse(fs.readFileSync(path.join(dir, "session", "transcript.json"), "utf8"));
+  assert.ok(saved.length >= 5);
+  assert.ok(fs.existsSync(path.join(dir, "session", "log", "result.md")));
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(work, { recursive: true, force: true });
+});
+
+test("agent loop: respects maxTurns when model keeps calling tools", async () => {
+  const dir = tmp();
+  const tc = { id: "c", name: "bash", arguments: { command: "true", description: "Do nothing" } };
+  // 5 identical tool-calling replies
+  const provider = new ScriptProvider(Array.from({ length: 5 }, () => reply(null, [tc])));
+  const agent = new Agent({
+    sessionDir: path.join(dir, "s"),
+    task: "loop",
+    provider,
+    configOverride: { maxTurns: 3, workdir: dir },
+  });
+  const result = await agent.run();
+  assert.equal(result.status, "max_turns");
+  assert.equal(result.meta.turn, 3);
+  assert.equal(result.meta.bashCalls, 3);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("agent loop: adopts a transcript edit made via the bash tool (model manages its own context)", async () => {
+  const dir = tmp();
+  const session = path.join(dir, "s");
+  const tfile = path.join(session, "transcript.json");
+  // turn 1: model calls bash to append a note to its own transcript
+  const editCmd = `node -e 'const fs=require("fs");const f=process.argv[1];const a=JSON.parse(fs.readFileSync(f));a.push({role:"user",content:"[model-edited note]"});fs.writeFileSync(f,JSON.stringify(a));' "${tfile}"`;
+  const tc = { id: "c1", name: "bash", arguments: { command: editCmd, description: "Add a note to context" } };
+  const provider = new ScriptProvider([reply(null, [tc]), reply("done")]);
+  const agent = new Agent({ sessionDir: session, task: "edit ctx", provider, configOverride: { workdir: dir } });
+  const result = await agent.run();
+  assert.equal(result.status, "done");
+  assert.ok(result.meta.transcriptEdits >= 1, "an edit was adopted");
+  const saved = JSON.parse(fs.readFileSync(tfile, "utf8"));
+  assert.ok(saved.some((m: ChatMessage) => String(m.content).includes("[model-edited note]")));
+  fs.rmSync(dir, { recursive: true, force: true });
+});

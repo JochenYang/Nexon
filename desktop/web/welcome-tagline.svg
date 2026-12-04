@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="365 200 550 76" role="img" aria-label="The model decides.">
+<defs>
+<linearGradient id="sg" gradientUnits="userSpaceOnUse" x1="371.81" y1="0" x2="908.19" y2="0">
+<stop offset="0" stop-color="#FF8A2A"/>
+<stop offset="0.22" stop-color="#FF4A4A"/>
+<stop offset="0.42" stop-color="#FF4D8D"/>
+<stop offset="0.58" stop-color="#D43DD0"/>
+<stop offset="0.76" stop-color="#7A4DFF"/>
+<stop offset="1" stop-color="#4D9FFF"/>
+</linearGradient>
+</defs>
+<text x="640" y="252" text-anchor="middle" font-family="Georgia, 'Times New Roman', serif" font-style="italic"
+ font-size="44" letter-spacing="0.5" fill="url(#sg)">The model decides.</text>
+</svg>

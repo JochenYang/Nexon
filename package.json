@@ -1,0 +1,25 @@
+{
+  "name": "nexon",
+  "version": "0.1.0",
+  "description": "A minimal agent harness that leaves the decisions to the model — TypeScript reimplementation of the Freehand core.",
+  "type": "module",
+  "license": "MIT",
+  "bin": { "nexon": "dist/cli.js" },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "tsx --test tests/*.test.ts",
+    "test:unit": "tsx --test tests/unit.test.ts",
+    "test:server": "tsx --test tests/server.test.ts",
+    "test:integration": "tsx --test tests/integration.test.ts",
+    "start": "tsx src/cli.ts",
+    "web": "tsx src/cli.ts web --no-open",
+    "desktop": "npm --prefix desktop run start",
+    "desktop:smoke": "node desktop/scripts/smoke.js"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.0",
+    "tsx": "^4.19.0",
+    "@types/node": "^22.10.0"
+  },
+  "engines": { "node": ">=20" }
+}

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Nexon">
+<defs>
+<linearGradient id="g" gradientUnits="userSpaceOnUse" x1="8" y1="58" x2="56" y2="6">
+<stop offset="0" stop-color="#FFC42E"/>
+<stop offset="0.3" stop-color="#FF8A2A"/>
+<stop offset="0.56" stop-color="#FF4A4A"/>
+<stop offset="0.78" stop-color="#D43DD0"/>
+<stop offset="1" stop-color="#7A4DFF"/>
+</linearGradient>
+</defs>
+<path d="M 12 54 C 10.5 41 10.5 23 12 10 C 22 23 42 41 52 54 C 53.5 41 53.5 23 52 10"
+ fill="none" stroke="url(#g)" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

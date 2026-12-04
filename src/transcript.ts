@@ -1,0 +1,163 @@
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import type { ChatMessage } from "./types.js";
+
+const VALID_ROLES = new Set(["system", "user", "assistant", "tool"]);
+
+function validContent(c: unknown): boolean {
+  if (c === null || typeof c === "string") return true;
+  if (!Array.isArray(c)) return false;
+  return c.every((p) => p && typeof p === "object" && (
+    (p.type === "text" && typeof p.text === "string") ||
+    (p.type === "image_url" && p.image_url && typeof p.image_url.url === "string")
+  ));
+}
+
+/** Validate a model-edited transcript: reject anything that would 400 the API. */
+function validTranscript(v: unknown): v is ChatMessage[] {
+  if (!Array.isArray(v) || v.length === 0) return false;
+  if (v[0]?.role !== "system") return false; // system prompt must stay first
+  for (const m of v) {
+    if (!m || typeof m !== "object") return false;
+    if (!VALID_ROLES.has(m.role)) return false;
+    if (!validContent(m.content)) return false;
+    if (m.role === "tool" && typeof m.tool_call_id !== "string") return false;
+    if (m.tool_calls !== undefined) {
+      if (!Array.isArray(m.tool_calls)) return false;
+      for (const tc of m.tool_calls) {
+        if (!tc || typeof tc.id !== "string" || typeof tc.name !== "string") return false;
+        if (!tc.arguments || typeof tc.arguments !== "object") return false;
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * The model's editable context. The framework writes items to transcript.json
+ * after every turn; if the model edits that file, its version replaces the
+ * in-memory transcript before the next call. This is Freehand's central idea:
+ * the model manages its own context rather than the harness auto-compacting it.
+ */
+export class Transcript {
+  readonly file: string;
+  private items: ChatMessage[];
+  private lastWrittenHash = "";
+
+  constructor(file: string, initial: ChatMessage[] = []) {
+    this.file = file;
+    this.items = [...initial];
+  }
+
+  get(): ChatMessage[] {
+    return this.items;
+  }
+
+  private hash(s: string): string {
+    return crypto.createHash("sha1").update(s).digest("hex");
+  }
+
+  /** Load an existing transcript from disk (for --resume). */
+  static load(file: string): Transcript {
+    const raw = fs.readFileSync(file, "utf8");
+    const parsed = JSON.parse(raw);
+    if (!validTranscript(parsed)) throw new Error(`[nexon] invalid transcript at ${file}`);
+    // Tool-pair repair: a crash between an assistant tool_call and its tool
+    // result leaves an orphan that every OpenAI-compatible relay rejects 400.
+    // Synthesize a result for each orphan so a resumed session stays valid.
+    const items: ChatMessage[] = parsed;
+    const answered = new Set(
+      items.filter((m) => m.role === "tool" && m.tool_call_id).map((m) => m.tool_call_id),
+    );
+    let fixed = 0;
+    for (const m of items) {
+      if (m.role !== "assistant" || !m.tool_calls) continue;
+      for (const tc of m.tool_calls) {
+        if (!answered.has(tc.id)) {
+          items.push({ role: "tool", tool_call_id: tc.id, content: "[nexon] no result: agent stopped before returning" });
+          answered.add(tc.id);
+          fixed++;
+        }
+      }
+    }
+    const t = new Transcript(file, items);
+    if (fixed > 0) t.save();
+    else t.lastWrittenHash = t.hash(raw);
+    return t;
+  }
+
+  /** Write current items to disk atomically. */
+  save(): void {
+    fs.mkdirSync(path.dirname(this.file), { recursive: true });
+    const raw = JSON.stringify(this.items, null, 1) + "\n";
+    const tmp = this.file + ".tmp";
+    fs.writeFileSync(tmp, raw, "utf8");
+    fs.renameSync(tmp, this.file);
+    this.lastWrittenHash = this.hash(raw);
+  }
+
+  /**
+   * Adopt an on-disk edit made by the model. Returns true if a new edit was adopted.
+   * Invalid JSON / non-array is ignored (the harness's own write stays authoritative).
+   */
+  adoptEdit(): boolean {
+    let raw = "";
+    try {
+      raw = fs.readFileSync(this.file, "utf8");
+    } catch {
+      return false;
+    }
+    const h = this.hash(raw);
+    if (h === this.lastWrittenHash) return false; // unchanged since our write
+    // The model may be mid-write (non-atomic). Retry a few times so a
+    // transiently incomplete JSON does not get silently overwritten by save().
+    let parsed: unknown;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        parsed = JSON.parse(raw);
+        break;
+      } catch {
+        if (attempt === 3) return false;
+        // short synchronous busy-wait (a few ms) for the writer to finish
+        const until = Date.now() + 3;
+        while (Date.now() < until) { /* spin */ }
+        try {
+          raw = fs.readFileSync(this.file, "utf8");
+        } catch {
+          return false;
+        }
+      }
+    }
+    if (!validTranscript(parsed)) return false;
+    this.items = parsed;
+    this.lastWrittenHash = this.hash(raw);
+    return true;
+  }
+
+  append(msg: ChatMessage): void {
+    this.items.push(msg);
+  }
+
+  /** Replace all items (used by compaction). */
+  replaceAll(items: ChatMessage[]): void {
+    this.items = [...items];
+  }
+
+  /** Approximate context size in tokens (chars/4), excluding image payloads. */
+  estimateTokens(): number {
+    let chars = 0;
+    const walk = (v: unknown): void => {
+      if (typeof v === "string") chars += v.length;
+      else if (Array.isArray(v)) v.forEach(walk);
+      else if (v && typeof v === "object") {
+        for (const [k, val] of Object.entries(v)) {
+          if (k === "image_url" || k === "image") continue;
+          walk(val);
+        }
+      }
+    };
+    walk(this.items);
+    return Math.round(chars / 4);
+  }
+}

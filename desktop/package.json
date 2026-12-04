@@ -1,0 +1,16 @@
+{
+  "name": "nexon-desktop",
+  "productName": "Nexon",
+  "version": "0.2.0",
+  "description": "A local-first AI workbench with the Nexon harness.",
+  "license": "MIT",
+  "private": true,
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "smoke": "node scripts/smoke.js"
+  },
+  "devDependencies": {
+    "electron": "39.8.10"
+  }
+}

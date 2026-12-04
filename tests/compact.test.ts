@@ -1,0 +1,107 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { compactTranscript } from "../src/compact.js";
+import { isOverflow } from "../src/provider.js";
+import { Agent } from "../src/agent.js";
+import type { ChatMessage } from "../src/types.js";
+import type { Provider } from "../src/provider.js";
+import type { ModelReply } from "../src/types.js";
+
+const sys: ChatMessage = { role: "system", content: "system" };
+
+test("compactTranscript: keeps system + recent, summarizes the middle", async () => {
+  const items: ChatMessage[] = [sys];
+  for (let i = 0; i < 30; i++) items.push({ role: i % 2 ? "assistant" : "user", content: `message ${i}` });
+  const r = await compactTranscript(items, 6);
+  assert.ok(r, "compaction happened");
+  assert.equal(r!.items[0].role, "system");
+  assert.equal(r!.items[1].role, "user");
+  assert.ok(String(r!.items[1].content).includes("compacted"));
+  assert.ok(String(r!.items[1].content).includes("message 0"));
+  assert.equal(r!.items.length, 8); // system + summary + 6 recent
+  assert.ok(r!.removed > 0);
+});
+
+test("compactTranscript: never splits an assistant tool_call from its tool result", async () => {
+  const items: ChatMessage[] = [sys];
+  for (let i = 0; i < 10; i++) items.push({ role: "user", content: `u${i}` });
+  items.push({ role: "assistant", content: null, tool_calls: [{ id: "tc1", name: "bash", arguments: { command: "x", description: "x" } }] });
+  items.push({ role: "tool", tool_call_id: "tc1", content: "result" });
+  items.push({ role: "assistant", content: "final" });
+  const r = await compactTranscript(items, 3);
+  assert.ok(r);
+  const s = JSON.stringify(r!.items);
+  if (s.includes('"id":"tc1"')) assert.ok(s.includes("result"), "tool call and result stay together");
+});
+
+test("compactTranscript: returns null when nothing to compact", async () => {
+  const items: ChatMessage[] = [sys, { role: "user", content: "hi" }];
+  assert.equal(await compactTranscript(items, 12), null);
+});
+
+test("compactTranscript: a summarizer hook can replace the mechanical summary", async () => {
+  const items: ChatMessage[] = [sys];
+  for (let i = 0; i < 20; i++) items.push({ role: "user", content: `m${i}` });
+  const r = await compactTranscript(items, 4, async () => "LLM-written summary");
+  assert.ok(String(r!.items[1].content).includes("LLM-written summary"));
+});
+
+test("isOverflow: recognizes context-limit errors only", () => {
+  assert.equal(isOverflow(new Error("400 prompt is too long")), true);
+  assert.equal(isOverflow(new Error("context length exceeded")), true);
+  assert.equal(isOverflow({ body: "input token count exceeds limit" }), true);
+  assert.equal(isOverflow(new Error("HTTP 500 internal error")), false);
+  assert.equal(isOverflow(new Error("rate limit")), false);
+});
+
+function rep(content: string | null): ModelReply {
+  return { content, toolCalls: [], usage: { promptTokens: 10, completionTokens: 10, cachedPromptTokens: 0 } };
+}
+class OverflowOnceProvider implements Provider {
+  calls = 0;
+  seenLengths: number[] = [];
+  async chat(messages: unknown[]): Promise<ModelReply> {
+    this.seenLengths.push((messages as ChatMessage[]).length);
+    if (this.calls++ === 0) throw new Error("400 context length exceeded");
+    return rep("Recovered after compaction.");
+  }
+}
+const baseCfg = {
+  workdir: "/tmp", stallThreshold: 0, stallHardStop: 1, compactionEnabled: true,
+  compactionKeepRecent: 4, compactionMaxAttempts: 2,
+};
+
+test("agent: a context-overflow error compacts the transcript and retries successfully", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-compact-"));
+  const p = new OverflowOnceProvider();
+  const agent = new Agent({
+    sessionDir: path.join(dir, "s"), task: "t", provider: p,
+    configOverride: { ...baseCfg, compactionKeepRecent: 4 },
+  });
+  const many: ChatMessage[] = [sys];
+  for (let i = 0; i < 20; i++) many.push({ role: "user", content: `u${i}` });
+  agent.transcript.replaceAll(many);
+  const result = await agent.run();
+  assert.equal(result.status, "done");
+  assert.equal(result.reply, "Recovered after compaction.");
+  assert.equal(result.meta.compactions, 1, "one compaction happened");
+  assert.equal(p.calls, 2, "model was called twice (overflow, then success)");
+  assert.ok(p.seenLengths[1] < p.seenLengths[0], "second call had a smaller transcript");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("agent: compaction disabled surfaces the overflow error", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-compact-"));
+  const p = new OverflowOnceProvider();
+  const agent = new Agent({
+    sessionDir: path.join(dir, "s"), task: "t", provider: p,
+    configOverride: { ...baseCfg, compactionEnabled: false },
+  });
+  const result = await agent.run();
+  assert.equal(result.status, "error");
+  assert.equal(result.meta.compactions, 0);
+  fs.rmSync(dir, { recursive: true, force: true });
+});

@@ -1,0 +1,148 @@
+import { spawn } from "node:child_process";
+
+export interface BashResult {
+  output: string;
+  exitCode: number;
+  truncated: boolean;
+  fullPath?: string;
+  timedOut: boolean;
+  /** The command was killed because its AbortSignal fired (the person stopped the turn). */
+  aborted: boolean;
+  durationMs: number;
+}
+
+const CORE_ENV = new Set([
+  "HOME", "LANG", "LC_ALL", "LC_CTYPE", "LOGNAME", "PATH", "SHELL", "TERM",
+  "TMPDIR", "USER", "TZ", "NEXON_HOME", "NEXON_SESSION",
+]);
+const DEFAULT_EXCLUDES = ["*KEY*", "*SECRET*", "*TOKEN*", "*PASS*", "*CRED*", "*AUTH*", "*COOKIE*", "*PRIVATE*", "*PEM*"];
+
+function globMatch(name: string, pattern: string): boolean {
+  const re = new RegExp("^" + pattern.split("*").map((s) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*") + "$", "i");
+  return re.test(name);
+}
+
+/** Like Freehand's shellenv: keep secrets out of command output by default. */
+export function filterEnv(base: NodeJS.ProcessEnv = process.env, policy?: {
+  inherit?: string; ignoreDefaultExcludes?: boolean; exclude?: string[]; includeOnly?: string[]; set?: Record<string, string>;
+}): Record<string, string> {
+  let out: Record<string, string> = {};
+  const inherit = policy?.inherit ?? "all";
+  if (inherit === "none") out = {};
+  else if (inherit === "core") {
+    for (const k of CORE_ENV) if (base[k] !== undefined) out[k] = base[k] as string;
+  } else {
+    for (const [k, v] of Object.entries(base)) if (v !== undefined) out[k] = v;
+  }
+  if (policy?.ignoreDefaultExcludes === false) {
+    const pats = DEFAULT_EXCLUDES.concat(policy.exclude ?? []);
+    out = Object.fromEntries(Object.entries(out).filter(([k]) => !pats.some((p) => globMatch(k, p))));
+  } else if (policy?.exclude?.length) {
+    out = Object.fromEntries(Object.entries(out).filter(([k]) => !policy.exclude!.some((p) => globMatch(k, p))));
+  }
+  if (policy?.includeOnly?.length) {
+    out = Object.fromEntries(Object.entries(out).filter(([k]) => policy.includeOnly!.some((p) => globMatch(k, p))));
+  }
+  for (const [k, v] of Object.entries(policy?.set ?? {})) out[k] = v;
+  return out;
+}
+
+/** Truncate the middle of long tool output; keep head and tail within `limit`. */
+export function truncateMiddle(text: string, limit: number, fullPath?: string): { text: string; truncated: boolean } {
+  if (limit <= 0 || text.length <= limit) return { text, truncated: false };
+  const digits = String(text.length).length;
+  // Choose the most informative marker that still leaves room for head+tail.
+  // Candidates from most to least verbose; pick the first that fits.
+  const candidates = [
+    `\n…[${"N".repeat(digits)} chars truncated${fullPath ? "; full output: " + fullPath : ""}]…\n`,
+    `\n…[${"N".repeat(digits)} chars truncated]…\n`,
+    `…[${"N".repeat(digits)}]…`,
+    "…",
+  ];
+  let marker = candidates[candidates.length - 1];
+  for (const c of candidates) {
+    if (c.length + 2 <= limit) { marker = c; break; }
+  }
+  const budget = Math.max(0, limit - marker.length);
+  const head = Math.floor(budget / 2);
+  const tail = budget - head;
+  const removed = text.length - head - tail;
+  const realMarker = marker.includes("N".repeat(digits))
+    ? marker.replace("N".repeat(digits), String(removed))
+    : marker;
+  return { text: `${text.slice(0, head)}${realMarker}${text.slice(-tail)}`, truncated: true };
+}
+
+/** Run one bash command detached in its own process group, with a hard timeout. */
+export function runBash(
+  command: string,
+  workdir: string,
+  timeoutS: number,
+  env: Record<string, string>,
+  signal?: AbortSignal,
+): Promise<BashResult> {
+  const t0 = Date.now();
+  return new Promise((resolve) => {
+    const child = spawn("bash", ["-lc", command], {
+      cwd: workdir,
+      env,
+      detached: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let out = "";
+    let timedOut = false;
+    let aborted = false;
+    child.stdout?.on("data", (d) => (out += d.toString()));
+    child.stderr?.on("data", (d) => (out += d.toString()));
+
+    const killGroup = () => {
+      try { process.kill(-child.pid!, "SIGKILL"); } catch { child.kill("SIGKILL"); }
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killGroup();
+    }, Math.max(1, timeoutS) * 1000);
+    // The person stopped the turn: only this command's process group dies.
+    const onAbort = () => { aborted = true; killGroup(); };
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    let settled = false;
+    const finish = (code: number | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      // Do NOT kill the process group on a normal exit: a background job
+      // started with `nohup CMD > LOG 2>&1 &` must survive (the tool's own
+      // description advertises it). Only the timeout path kills the group.
+      resolve({
+        output: out,
+        exitCode: code ?? -1,
+        truncated: false,
+        timedOut,
+        aborted,
+        durationMs: Date.now() - t0,
+      });
+    };
+
+    // `exit` fires when the main bash process ends; `close` waits for all piped
+    // stdio to close, which a surviving background child would keep open.
+    child.on("exit", (code) => {
+      setTimeout(() => finish(code), 150); // brief drain for late stdout/stderr
+    });
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      resolve({
+        output: `bash spawn error: ${err.message}`,
+        exitCode: -1,
+        truncated: false,
+        timedOut: false,
+        aborted,
+        durationMs: Date.now() - t0,
+      });
+    });
+  });
+}
