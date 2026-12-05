@@ -11,6 +11,8 @@ export function nexonHome(): string {
 export interface SessionRecord {
   id: string;
   title: string;
+  /** True once the person named the session themselves; an automatic title then stops following the task. */
+  titleLocked?: boolean;
   cwd: string;
   /** The project this session is listed under, or null for "No project". */
   project: string | null;
@@ -24,9 +26,458 @@ export interface SessionRecord {
   pinned: boolean;
   archived: boolean;
   model?: string;
+  /** plan | confirm | autonomous | full */
+  mode?: string;
+  /** Historical field: nothing reads it any more, authorization reads `trusted.json`. */
+  trusted?: boolean;
 }
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+
+/** Windows compares paths case-insensitively; folding elsewhere would merge distinct folders. */
+function fold(value: string): string {
+  return process.platform === "win32" ? value.toLowerCase() : value;
+}
+
+/** Windows long-path prefixes name the same folder as the plain path; strip them before comparing. */
+function stripWinPrefix(value: string): string {
+  if (process.platform !== "win32") return value;
+  if (value.startsWith("\\\\?\\UNC\\")) return "\\\\" + value.slice(8);
+  if (value.startsWith("\\\\?\\")) return value.slice(4);
+  return value;
+}
+
+/**
+ * Resolve a path to what it really names, following junctions and symbolic links. A folder that was
+ * trusted and is later replaced by a link to somewhere else must stop being trusted, so trust is
+ * stored and compared by this value rather than by the path string the person typed.
+ *
+ * `realpathSync.native` is used because it asks the OS for the final long name: on Windows that
+ * expands an 8.3 short name (`PROGRA~1`) and a `\\?\` prefix to the same identity as the path the
+ * person typed. A path that does not exist yet is resolved through its nearest existing ancestor,
+ * so a folder can be trusted before it is created (the first session in a new project). Every other
+ * failure is propagated: a path this function cannot resolve is never treated as trusted.
+ */
+export function canonicalPath(value: string): string {
+  const absolute = stripWinPrefix(path.resolve(value));
+  let current = absolute;
+  const tail: string[] = [];
+  while (true) {
+    try {
+      const real = fs.realpathSync.native
+        ? fs.realpathSync.native(current)
+        : fs.realpathSync(current);
+      return stripWinPrefix(path.join(real, ...tail));
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") throw err;
+      const parent = path.dirname(current);
+      if (parent === current) return absolute;
+      tail.unshift(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+/** A unique temp name per writer: two processes writing the same file must not share a path. */
+function tempPathFor(file: string): string {
+  return `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+}
+
+/** Atomic JSON write: a unique temp file created with `wx`, fsynced, then renamed over the target. */
+export function atomicWriteJson(file: string, value: unknown): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = tempPathFor(file);
+  try {
+    const fd = fs.openSync(tmp, "wx");
+    try {
+      fs.writeFileSync(fd, JSON.stringify(value, null, 1) + "\n", "utf8");
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // The temp file was never created or already renamed.
+    }
+    throw err;
+  }
+}
+
+const LOCK_RETRY_MS = 15;
+const LOCK_TIMEOUT_MS = 5_000;
+/** A lock older than this cannot belong to a live writer: its owner crashed before unlinking it. */
+const LOCK_STALE_MS = 15_000;
+const sleepCell = new Int32Array(new SharedArrayBuffer(4));
+
+/**
+ * Run `fn` while holding a cross-process lock next to `file`. The read-modify-write cycles on
+ * `trusted.json`, `quarantine.json` and `settings.json` must not interleave: without the lock two
+ * processes each read the old list and the later write silently drops the other's entry. A lock
+ * that cannot be taken throws, so a caller on the tamper path fails closed instead of writing an
+ * incomplete record.
+ */
+export function withFileLock<T>(file: string, fn: () => T): T {
+  const lock = file + ".lock";
+  fs.mkdirSync(path.dirname(lock), { recursive: true });
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  let fd: number | null = null;
+  while (fd === null) {
+    try {
+      fd = fs.openSync(lock, "wx");
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    }
+    // The lock exists. A stale one is removed; one that cannot be removed (a directory, or a file
+    // this account may not delete) is waited out until the timeout, never spun on forever.
+    let age: number | null = null;
+    try {
+      age = Date.now() - fs.statSync(lock).mtimeMs;
+    } catch {
+      // It may have disappeared between the failed open and the stat; retry below.
+    }
+    if (age !== null && age > LOCK_STALE_MS) {
+      try {
+        fs.rmSync(lock, { force: true });
+      } catch {
+        // Keep waiting: the deadline below turns this into a fail-closed error.
+      }
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(`timed out waiting for the lock on ${file}; another Nexon process is writing it`);
+    }
+    Atomics.wait(sleepCell, 0, 0, LOCK_RETRY_MS);
+  }
+  try {
+    fs.writeSync(fd, String(process.pid));
+  } finally {
+    fs.closeSync(fd);
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      fs.rmSync(lock, { force: true });
+    } catch {
+      // The lock is advisory; a leftover one is removed once it is stale.
+    }
+  }
+}
+
+/** Folders the person has trusted. A session anywhere else starts untrusted and runs no commands. */
+export function trustedFile(home = nexonHome()): string {
+  return path.join(home, "trusted.json");
+}
+
+export function trustedFolders(home = nexonHome()): string[] {
+  try {
+    const raw = JSON.parse(fs.readFileSync(trustedFile(home), "utf8"));
+    // An entry that is not an absolute path would resolve against whatever the process happens to be
+    // started in, which would trust a folder the person never named.
+    return Array.isArray(raw)
+      ? raw.filter((row): row is string => typeof row === "string" && path.isAbsolute(row))
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * A folder quarantined after an unattended run found its `.nexon/` changed. It stays refused until
+ * the person trusts it again, so the tampered tree cannot become the next run's baseline.
+ */
+export interface QuarantineEntry {
+  path: string;
+  reason: string;
+  at: number;
+}
+
+export function quarantineFile(home = nexonHome()): string {
+  return path.join(home, "quarantine.json");
+}
+
+interface QuarantineTable {
+  rows: QuarantineEntry[];
+  /** The file exists but could not be read or parsed: it cannot be treated as an empty table. */
+  broken: boolean;
+}
+
+function readQuarantine(home: string): QuarantineTable {
+  let text: string;
+  try {
+    text = fs.readFileSync(quarantineFile(home), "utf8");
+  } catch (err) {
+    // A missing file is an empty table; any other failure (permissions, a directory) is not.
+    return (err as NodeJS.ErrnoException).code === "ENOENT"
+      ? { rows: [], broken: false }
+      : { rows: [], broken: true };
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    return { rows: [], broken: true };
+  }
+  if (!Array.isArray(raw)) return { rows: [], broken: true };
+  return {
+    rows: raw.filter((row): row is QuarantineEntry => (
+      Boolean(row) && typeof row === "object"
+      && typeof (row as QuarantineEntry).path === "string"
+      && path.isAbsolute((row as QuarantineEntry).path)
+      && typeof (row as QuarantineEntry).reason === "string"
+      && typeof (row as QuarantineEntry).at === "number"
+    )),
+    broken: false,
+  };
+}
+
+export function quarantinedFolders(home = nexonHome()): QuarantineEntry[] {
+  return readQuarantine(home).rows;
+}
+
+/**
+ * A quarantine table that exists but cannot be read is treated as "this folder is quarantined":
+ * treating it as empty would let a tampered folder run again after its record was corrupted.
+ */
+export function isQuarantined(cwd: string, home = nexonHome()): boolean {
+  const table = readQuarantine(home);
+  if (table.broken) return true;
+  let target: string;
+  let literal: string;
+  try {
+    target = fold(canonicalPath(cwd));
+    literal = fold(path.resolve(cwd));
+  } catch {
+    return false;
+  }
+  // The same two spellings `clearQuarantine` removes, so what marks the folder is what trusting lifts:
+  // the resolved path `quarantineFolder` stores, and the path as typed (another writer, or an older
+  // build; a folder opened by an 8.3 short name resolves to a different string).
+  return table.rows.some((row) => fold(row.path) === target || fold(path.resolve(row.path)) === literal);
+}
+
+/** Refuse this folder on every future unattended run until the person trusts it again. */
+export function quarantineFolder(cwd: string, home = nexonHome(), reason: string): void {
+  const target = canonicalPath(cwd);
+  withFileLock(quarantineFile(home), () => {
+    const rows = quarantinedFolders(home).filter((row) => fold(row.path) !== fold(target));
+    rows.push({ path: target, reason: String(reason ?? "").slice(0, 500), at: Date.now() });
+    atomicWriteJson(quarantineFile(home), rows);
+  });
+}
+
+export function clearQuarantine(cwd: string, home = nexonHome()): void {
+  const file = quarantineFile(home);
+  withFileLock(file, () => {
+    const table = readQuarantine(home);
+    if (table.broken) {
+      // The person is trusting this folder again: move the unreadable table aside instead of locking
+      // every folder out forever. The file is kept for inspection; if it cannot be moved (for
+      // example it is a directory), deleting it is the only way out.
+      const backup = `${file}.broken-${Date.now().toString(36)}-${crypto.randomBytes(2).toString("hex")}`;
+      try {
+        fs.renameSync(file, backup);
+      } catch {
+        fs.rmSync(file, { force: true });
+      }
+      return;
+    }
+    const rows = table.rows;
+    let target: string;
+    let literal: string;
+    try {
+      target = fold(canonicalPath(cwd));
+      literal = fold(path.resolve(cwd));
+    } catch {
+      return;
+    }
+    // A row is dropped when it names this folder, whether it stored the resolved path or (from an
+    // older build) the path as typed.
+    const kept = rows.filter((row) => fold(row.path) !== target && fold(path.resolve(row.path)) !== literal);
+    if (kept.length !== rows.length) atomicWriteJson(file, kept);
+  });
+}
+
+/**
+ * Nexon's own scratch folders: a conversation that belongs to no project runs in one of these.
+ * There is nothing of the person's in there, so commands may run without a trust prompt — which is
+ * why a new conversation never asks for one. What is in the folder is still not the person's
+ * configuration: project-level hooks, MCP servers and memory there stay untrusted, or the model
+ * could install its own and have them run.
+ */
+export function isScratch(cwd: string, home = nexonHome()): boolean {
+  // Paths compare case-insensitively on Windows only; folding them on a case-sensitive system
+  // would trust a folder that merely differs in case.
+  const fold = (value: string) => (process.platform === "win32" ? value.toLowerCase() : value);
+  const root = fold(path.resolve(home, "workspaces"));
+  const rel = path.relative(root, fold(path.resolve(cwd)));
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+/** Whether the person has trusted this folder: its project-level configuration counts as theirs. */
+export function isTrusted(cwd: string, home = nexonHome()): boolean {
+  // An unreadable quarantine table cannot prove the folder clean, so it is not trusted.
+  if (readQuarantine(home).broken) return false;
+  let target: string;
+  try {
+    target = fold(canonicalPath(cwd));
+  } catch {
+    // A path whose links cannot be resolved is never trusted.
+    return false;
+  }
+  if (isQuarantined(cwd, home)) return false;
+  // Compare the stored resolved path with the current resolved path. Re-resolving the stored row
+  // would follow a junction that now sits at the trusted path, which is exactly what must not count.
+  return trustedFolders(home).some((row) => fold(row) === target);
+}
+
+/** Trust a folder; also lifts a quarantine left by a tampered unattended run. */
+export function trustFolder(cwd: string, home = nexonHome()): string[] {
+  const target = canonicalPath(cwd);
+  // Trust is written first and the quarantine lifted only once it is on disk. The other order
+  // removes the folder's quarantine row and, should the trust write then fail, leaves a folder that
+  // is no longer isolated while the person who clicked has gained nothing — or that is still
+  // listed from an earlier revocation that could not be written. When the lift fails instead, the
+  // folder stays isolated and `isTrusted` keeps refusing it: safe, and the click can be repeated.
+  const rows = withFileLock(trustedFile(home), () => {
+    const kept: string[] = [];
+    for (const row of trustedFolders(home)) {
+      if (fold(row) === fold(target)) continue;
+      if (!kept.some((existing) => fold(existing) === fold(row))) kept.push(row);
+    }
+    kept.push(target);
+    atomicWriteJson(trustedFile(home), kept);
+    return kept;
+  });
+  // An unreadable table isolates every folder; it is replaced here too, after the trust entry exists.
+  clearQuarantine(cwd, home);
+  return rows;
+}
+
+/**
+ * Withdraw trust, for example after an unattended run found the folder's `.nexon/` changed.
+ *
+ * A path whose links cannot be resolved still has to be dropped: the person trusted the string
+ * they named, so the literal comparison below must run even when `canonicalPath` fails.
+ */
+export function untrustFolder(cwd: string, home = nexonHome()): string[] {
+  let target: string | null = null;
+  try {
+    target = fold(canonicalPath(cwd));
+  } catch {
+    // Fall through to the literal comparison; the write below must still happen.
+  }
+  const literal = fold(path.resolve(cwd));
+  return withFileLock(trustedFile(home), () => {
+    // Also drop a row that names the path as typed: a folder replaced by a junction resolves
+    // elsewhere, but the trust entry for the path itself must still go.
+    const rows = trustedFolders(home).filter((row) => {
+      if (target !== null && fold(row) === target) return false;
+      let resolvedRow: string;
+      try {
+        resolvedRow = fold(path.resolve(row));
+      } catch {
+        resolvedRow = fold(row);
+      }
+      return resolvedRow !== literal;
+    });
+    atomicWriteJson(trustedFile(home), rows);
+    return rows;
+  });
+}
+
+export interface TamperRecord {
+  /** The quarantine row was written, so `isTrusted` refuses the folder on the next run. */
+  quarantined: boolean;
+  /** The trust entry is gone (or the whole trust list was cleared as a fallback). */
+  trustCleared: boolean;
+  /** Set when neither record could be persisted; the caller must tell the person what to remove. */
+  failure: string | null;
+}
+
+/**
+ * Record a tamper. The two writes are independent on purpose: a read-only or full disk that makes
+ * one fail must not skip the other, and the quarantine goes first because `isTrusted` consults it
+ * before `trusted.json`. When a write fails, the whole trust list is removed (an unlink usually
+ * still works when a rewrite cannot), so a tampered folder never stays trusted.
+ */
+export function recordTamper(cwd: string, home = nexonHome(), reason: string): TamperRecord {
+  const errors: string[] = [];
+  let quarantined = false;
+  let trustCleared = false;
+
+  try {
+    quarantineFolder(cwd, home, reason);
+    quarantined = true;
+  } catch (err) {
+    errors.push(`quarantine: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  try {
+    untrustFolder(cwd, home);
+    trustCleared = true;
+  } catch (err) {
+    errors.push(`trust: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  let fallbackLockFailed = false;
+  if (!trustCleared) {
+    // A rewrite can fail where a delete succeeds (ENOSPC, a read-only attribute); clearing every
+    // trust entry is the fail-closed fallback. It runs under the SAME lock `untrustFolder` uses:
+    // deleting outside it would let a writer that already read the old list rename the list back
+    // after the delete, silently restoring trust. Worst case this waits for two locks of 5 s each
+    // (the failed untrust and this fallback) before reporting failure. It runs only when the trust
+    // write failed: a folder whose trust was withdrawn is already refused, and the other folders'
+    // trust entries must not be lost because the quarantine row alone could not be written. The
+    // opposite case keeps clearing the whole list on purpose: when the quarantine row was written
+    // but the trust write failed, that row must not be the only thing left standing between the
+    // tampered folder and a later run.
+    try {
+      let removeError: unknown = null;
+      withFileLock(trustedFile(home), () => {
+        try {
+          fs.rmSync(trustedFile(home), { force: true });
+        } catch (err) {
+          // Kept separate so a failed delete is not mistaken for a lock failure.
+          removeError = err;
+        }
+      });
+      if (removeError === null) trustCleared = true;
+      else errors.push(`remove: ${removeError instanceof Error ? removeError.message : String(removeError)}`);
+    } catch (err) {
+      fallbackLockFailed = true;
+      errors.push(`remove lock: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  // If the fallback could not even take the lock, the trust list may still be restored by the
+  // writer holding it; that must be reported even when the quarantine row was written.
+  if (!fallbackLockFailed && (quarantined || trustCleared)) {
+    return { quarantined, trustCleared, failure: null };
+  }
+  return {
+    quarantined,
+    trustCleared,
+    failure: `the tamper record could not be written (${errors.join("; ")})`,
+  };
+}
+
+/**
+ * Whether two spellings name the same folder: both resolved and case-folded, or both resolved the
+ * same way when the links cannot be followed. The desktop uses this to find the session a scheduled
+ * tamper belongs to, so a `\\?\` prefix, an 8.3 short name or a different case still matches.
+ */
+export function sameFolder(a: string, b: string): boolean {
+  try {
+    return fold(canonicalPath(a)) === fold(canonicalPath(b));
+  } catch {
+    return fold(path.resolve(a)) === fold(path.resolve(b));
+  }
+}
 
 /**
  * Sessions on disk: one folder each under `<home>/sessions/<id>/`, with an
@@ -56,7 +507,7 @@ export class SessionStore {
     const now = Date.now();
     const record: SessionRecord = {
       id, title: "", cwd, project, created: now, updated: now, asked: 0, turns: 0,
-      pinned: false, archived: false,
+      pinned: false, archived: false, trusted: isTrusted(cwd, this.home),
     };
     const dir = this.dir(id);
     fs.mkdirSync(path.join(dir, "log", "outputs"), { recursive: true });
@@ -91,13 +542,20 @@ export class SessionStore {
   }
 
   patch(id: string, changes: Partial<SessionRecord>): SessionRecord | null {
-    const current = this.get(id);
-    if (!current) return null;
-    const next: SessionRecord = { ...current, ...changes, id: current.id, updated: Date.now() };
-    const tmp = this.infoPath(id) + ".tmp";
-    fs.writeFileSync(tmp, JSON.stringify(next, null, 1) + "\n", "utf8");
-    fs.renameSync(tmp, this.infoPath(id));
-    return next;
+    if (!ID.test(id)) return null;
+    const file = this.infoPath(id);
+    // Do not create a session folder for an unknown id: taking the lock creates its parent. The
+    // authoritative read still happens inside the lock below.
+    if (!fs.existsSync(file)) return null;
+    // The read belongs inside the lock: two processes patching one session would otherwise both
+    // read the old record and the later write would drop the other's change.
+    return withFileLock(file, () => {
+      const current = this.get(id);
+      if (!current) return null;
+      const next: SessionRecord = { ...current, ...changes, id: current.id, updated: Date.now() };
+      atomicWriteJson(file, next);
+      return next;
+    });
   }
 
   /** Move a session to `<home>/trash/`; its files are kept, nothing is erased. */
@@ -119,13 +577,26 @@ export interface Settings {
   progress_updates?: boolean | null;
   next_question?: boolean | null;
   model?: string | null;
+  /** Default provider profile id, as listed by `GET /api/providers`. */
+  provider?: string | null;
   api_base?: string | null;
   api_key_env?: string | null;
+  /** `system` or a BCP 47 tag the page knows. */
+  language?: string | null;
+  /** minimal | low | medium | high; absent means the request carries no reasoning parameter. */
+  reasoning_effort?: string | null;
+  /** plan | confirm | autonomous | full: the permission mode a scheduled run gets. Absent means autonomous. */
+  scheduled_mode?: string | null;
+  /** Id of the shell a new terminal tab starts (one of `listShells()`); absent means the first one found. */
+  terminal_shell?: string | null;
+  /** Whether Nexon's own coloured prompt is shown; absent or true means shown. */
+  terminal_prompt?: boolean | null;
 }
 
 const SETTINGS_KEYS = new Set([
   "notify", "web_theme", "show_thinking", "progress_updates", "next_question",
-  "model", "api_base", "api_key_env",
+  "model", "provider", "language", "reasoning_effort", "scheduled_mode",
+  "terminal_shell", "terminal_prompt",
 ]);
 
 export function settingsPath(home = nexonHome()): string {
@@ -146,17 +617,17 @@ export function loadSettings(home = nexonHome()): Settings {
 }
 
 export function saveSettings(changes: Record<string, unknown>, home = nexonHome()): Settings {
-  const current = loadSettings(home);
-  const next: Record<string, unknown> = { ...current };
-  for (const [k, v] of Object.entries(changes)) {
-    if (!SETTINGS_KEYS.has(k)) continue;
-    if (v === null || v === undefined) delete next[k];
-    else next[k] = v;
-  }
-  fs.mkdirSync(home, { recursive: true });
   const file = settingsPath(home);
-  const tmp = file + ".tmp";
-  fs.writeFileSync(tmp, JSON.stringify(next, null, 1) + "\n", "utf8");
-  fs.renameSync(tmp, file);
-  return next as Settings;
+  fs.mkdirSync(home, { recursive: true });
+  return withFileLock(file, () => {
+    const current = loadSettings(home);
+    const next: Record<string, unknown> = { ...current };
+    for (const [k, v] of Object.entries(changes)) {
+      if (!SETTINGS_KEYS.has(k)) continue;
+      if (v === null || v === undefined) delete next[k];
+      else next[k] = v;
+    }
+    atomicWriteJson(file, next);
+    return next as Settings;
+  });
 }

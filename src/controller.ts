@@ -1,12 +1,24 @@
 import fs from "node:fs";
 import path from "node:path";
+import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { Agent } from "./agent.js";
-import { SessionStore, type SessionRecord } from "./session.js";
+import { Agent, type GateVerdict } from "./agent.js";
+import { SessionStore, isQuarantined, isScratch, isTrusted, trustFolder, type SessionRecord } from "./session.js";
 import { runBash, filterEnv } from "./bash.js";
+import { decide, type PermissionMode } from "./policy.js";
 import { loadConfig } from "./config.js";
-import type { Provider } from "./provider.js";
-import type { Config, ChatMessage } from "./types.js";
+import { listSkills, skillPrompt, expandSkill, type Skill } from "./skills.js";
+import { listHooks, runHooks, type HookSpec } from "./hooks.js";
+import { listCommands, expandCommand, type UserCommand } from "./commands.js";
+import { SnapshotStore, type Snapshot } from "./snapshots.js";
+import type { McpRegistry, McpServerStatus, McpTool } from "./mcp.js";
+import { mcpToolDefinitions } from "./mcp.js";
+import { AttachmentStore, type Attachment } from "./attachments.js";
+import { suggestNext, type Suggestion } from "./suggestions.js";
+import { TraceCollector, withTrace, sanitizeUrl, type TraceEntry } from "./trace.js";
+import { oneLine } from "./text.js";
+import type { Provider, ReasoningEffort } from "./provider.js";
+import type { Config, ChatMessage, ContentPart } from "./types.js";
 
 /** One event of the page's protocol. `seq` is set when it is emitted. */
 export interface UiEvent {
@@ -23,10 +35,13 @@ export interface ControllerOptions {
   configPath?: string;
   configOverride?: Partial<Config>;
   provider?: Provider;
+  /** MCP servers shared by the process, and the tools they currently offer. */
+  mcp?: { registry: McpRegistry; tools: McpTool[] };
 }
 
 const HISTORY_TYPES = new Set([
   "user", "assistant", "tool", "finish", "compaction", "interrupt", "turn_end", "changes", "context_edit", "shared",
+  "approval_request", "approval_result",
 ]);
 
 /** Run git in a folder; "" when it is not a repository or git is missing. */
@@ -84,6 +99,24 @@ function itemSummary(item: ChatMessage): { kind: string; chars: number; tokens: 
   return { kind, chars: raw.length, tokens: Math.round(raw.length / 4), text: texts.join("\n").slice(0, 400) };
 }
 
+/** A message waiting for the running turn to end. */
+interface QueuedMessage {
+  id: string;
+  text: string;
+  mode: string;
+  /** Attachment parts captured when the message was queued. */
+  parts?: ContentPart[];
+  /** The attachment names shown next to the echoed message. */
+  names?: string[];
+}
+
+/** The effort levels the providers understand; anything else is ignored. */
+const REASONING_EFFORTS: readonly ReasoningEffort[] = ["minimal", "low", "medium", "high"];
+
+function isReasoningEffort(value: string): value is ReasoningEffort {
+  return (REASONING_EFFORTS as readonly string[]).includes(value);
+}
+
 /**
  * One interactive session: the page's messages go in, the model's work comes
  * back as the events the page draws. The transcript on disk is the same one the
@@ -102,31 +135,181 @@ export class SessionController {
   busy = false;
   stopping = false;
   since: number | null = null;
-  private queue: { id: string; text: string; mode: string }[] = [];
+  private queue: QueuedMessage[] = [];
   private pending: Record<string, unknown> = {};
+  /** Skills a mid-session trust brought in, waiting for the turn that owns the transcript to end. */
+  private pendingSkillBlock = "";
+  /** Commands waiting for the person's answer, by approval id. */
+  private approvals = new Map<string, { command: string; resolve: (allow: boolean) => void }>();
+  private provider: Provider | undefined;
+  private mcp: { registry: McpRegistry; tools: McpTool[] } | undefined;
+  /** SessionStart fires once, before this session's first turn. */
+  private started = false;
+  private skills: Skill[] = [];
+  private userCommands: UserCommand[] = [];
+  private snapshots: SnapshotStore | null = null;
+  /** Uploads kept under this session's folder, and the subset the next message carries. */
+  private attachmentStore: AttachmentStore;
+  private pendingAttachments = new Set<string>();
+  /** Provider calls for this session, sanitized for the trace endpoint. */
+  private trace = new TraceCollector();
 
   constructor(opts: ControllerOptions) {
     this.id = opts.id;
     this.cwd = opts.cwd;
     this.store = opts.store;
+    this.provider = opts.provider;
+    this.mcp = opts.mcp;
     const dir = opts.store.dir(opts.id);
+    const home = opts.store.home;
     this.journal = path.join(dir, "log", "journal.jsonl");
     const record = opts.store.get(opts.id);
     this.asked = record?.asked ?? 0;
     const hasTranscript = fs.existsSync(path.join(dir, "transcript.json"));
+    // Uploads live beside the transcript, so a session folder stays portable.
+    this.attachmentStore = new AttachmentStore(dir);
+    // Read once per session: `~/.nexon/skills`, then `~/.agents/skills`, then the project's own —
+    // the last only when the folder's configuration is the person's.
+    this.skills = listSkills({ cwd: opts.cwd, home, trusted: this.trusted() });
+    this.userCommands = listCommands({ cwd: opts.cwd, home });
+    try {
+      this.snapshots = new SnapshotStore(dir, opts.cwd);
+    } catch {
+      // No snapshots in this session (the workdir is the session folder, for instance).
+      this.snapshots = null;
+    }
     this.agent = new Agent({
       sessionDir: dir,
       configPath: opts.configPath,
       configOverride: { workdir: opts.cwd, ...(opts.configOverride ?? {}) },
-      provider: opts.provider,
+      // Every model call this session makes is recorded (sanitized) for the trace view.
+      provider: this.tracedProvider(opts.provider),
       resume: hasTranscript,
       onEvent: (kind, data) => this.onAgentEvent(kind, data),
+      promptSuffix: skillPrompt(this.skills),
+      extraTools: opts.mcp ? mcpToolDefinitions(opts.mcp.tools) : [],
+      callTool: opts.mcp
+        ? (name, args, signal) => opts.mcp!.registry.callTool(name, args, { signal })
+        : undefined,
+      hooks: {
+        preTool: async (command, tool) => {
+          const results = await runHooks("PreToolUse", { tool, input: { command } },
+            { cwd: this.cwd, home, matcher: tool, trusted: this.trusted() });
+          const blocked = results.find((row) => row.blocked);
+          return { blocked: Boolean(blocked), reason: blocked?.reason };
+        },
+        postTool: async (command, tool, output, ok) => {
+          await runHooks("PostToolUse", { tool, input: { command }, output, ok },
+            { cwd: this.cwd, home, matcher: tool, trusted: this.trusted() });
+        },
+      },
+      summarizer: (older, previous) => this.writeSummary(older, previous),
     });
+    this.agent.setGate((command) => this.gate(command));
     this.agent.meta.turn = record?.turns ?? 0;
+  }
+
+  /**
+   * Record each provider call in this session's trace ring buffer. The wrapper
+   * never changes the result or the error; `withTrace` sanitizes the URL and the
+   * error text before storing them.
+   */
+  private tracedProvider(raw: Provider | undefined): Provider | undefined {
+    if (!raw) return undefined;
+    const name = raw.constructor?.name;
+    const label = name && name !== "Object" ? name : "provider";
+    return {
+      chat: (messages, tools, cfg, onEvent, opts) => withTrace(
+        this.trace,
+        {
+          provider: label,
+          model: cfg.model,
+          url: `${cfg.apiBase.replace(/\/$/, "")}/chat/completions`,
+          stream: Boolean(onEvent),
+        },
+        () => raw.chat(messages, tools, cfg, onEvent, opts),
+        (reply) => ({
+          promptTokens: reply.usage?.promptTokens ?? 0,
+          completionTokens: reply.usage?.completionTokens ?? 0,
+          cachedPromptTokens: reply.usage?.cachedPromptTokens ?? 0,
+        }),
+      ),
+    };
+  }
+
+  /** The model writes the compaction summary; the agent keeps its mechanical one as the fallback. */
+  private async writeSummary(older: ChatMessage[], previous: string): Promise<string> {
+    const provider = this.provider;
+    if (!provider) return "";
+    const lines = older.map((m) => {
+      const text = typeof m.content === "string" ? m.content
+        : Array.isArray(m.content) ? m.content.map((p) => (p.type === "text" ? p.text : "[image]")).join("") : "";
+      const calls = m.role === "assistant" && m.tool_calls?.length
+        ? ` (called ${m.tool_calls.map((c) => c.name).join(", ")})` : "";
+      return `[${m.role}${calls}] ${text.replace(/\s+/g, " ").slice(0, 1500)}`;
+    });
+    const prompt = [
+      "Summarize the conversation below so it can replace those messages in the context.",
+      "Keep the task, the decisions, the files and commands that matter, the state of the work, and anything that must not be forgotten.",
+      "Answer with the summary only, in plain prose, under 600 words.",
+      previous ? `Fold in this earlier summary:\n${previous}` : "",
+      "Messages:",
+      ...lines,
+    ].filter(Boolean).join("\n");
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 60_000);
+    try {
+      const reply = await provider.chat([{ role: "user", content: prompt }], [], this.agent.cfg, undefined,
+        { signal: controller.signal });
+      return String(reply.content ?? "");
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * A leading `/name` becomes that command's template; otherwise a leading
+   * `$name` becomes that skill's prompt block; anything else is sent as written.
+   */
+  private expand(text: string): string {
+    const match = /^\/([A-Za-z0-9._-]+)(?:\s+([\s\S]*))?$/.exec(text.trim());
+    if (match) {
+      const command = this.userCommands.find((row) => row.name === match[1]);
+      if (command) {
+        try {
+          return expandCommand(command, match[2] ?? "");
+        } catch {
+          return text;
+        }
+      }
+    }
+    const skill = /^\$([A-Za-z0-9._-]+)(?:\s+([\s\S]*))?$/.exec(text.trim());
+    if (!skill) return text;
+    try {
+      return expandSkill(skill[1], skill[2] ?? "", {
+        cwd: this.cwd, home: this.store.home, trusted: this.trusted(),
+      }) ?? text;
+    } catch {
+      // A skill lookup that fails must not swallow the message.
+      return text;
+    }
   }
 
   private info(): SessionRecord | null {
     return this.store.get(this.id);
+  }
+
+  /**
+   * A title from the message. A leading `$skill` is the picker's syntax, not part of what the person
+   * is working on; a skill chosen with no text falls back to its name.
+   */
+  private titleFrom(text: string): string {
+    let body = text;
+    const skill = /^\$([A-Za-z0-9._-]+)(?:\s+([\s\S]*))?$/.exec(text.trim());
+    if (skill && this.skills.some((row) => row.name === skill[1])) {
+      body = (skill[2] ?? "").trim() || skill[1];
+    }
+    return oneLine(body).slice(0, 60);
   }
 
   private patch(changes: Partial<SessionRecord>): void {
@@ -167,8 +350,9 @@ export class SessionController {
         this.emit({ type: "text", delta: String(d.delta ?? "") });
         break;
       case "model_call": {
+        // The page streams the text as it arrives; the journal keeps the whole reply for a reload.
         if (this.liveText.trim()) {
-          this.emit({ type: "assistant", text: this.liveText, at: Date.now() / 1000 });
+          this.write({ type: "assistant", text: this.liveText, at: Date.now() / 1000 });
         }
         this.liveText = "";
         this.emit({ type: "model_call", turn: this.agent.meta.turn });
@@ -196,6 +380,11 @@ export class SessionController {
       case "compaction":
         this.emit({ type: "compaction", note: "Context compacted.", state: this.state() });
         break;
+      case "todo":
+        // The plan the model keeps in its replies; the page draws it from here
+        // and from `state().todos`, so it needs no journal entry of its own.
+        this.emit({ type: "todo", todos: Array.isArray(d.todos) ? d.todos : [] });
+        break;
       default:
         break;
     }
@@ -221,14 +410,15 @@ export class SessionController {
       pinned: Boolean(info?.pinned),
       archived: Boolean(info?.archived),
       model: cfg.model,
-      reasoning_effort: "",
+      mode: info?.mode ?? "confirm",
+      reasoning_effort: cfg.reasoningEffort ?? "",
       compaction: "auto",
       progress_updates: true,
       next_question: false,
       suggestion_turn: null,
       provider: "openai-chat",
       models_scope: "config",
-      account: cfg.apiBase,
+      account: sanitizeUrl(cfg.apiBase),
       context_tokens: tokens,
       context_window: window,
       context_share: window ? Math.min(1, tokens / window) : null,
@@ -238,10 +428,18 @@ export class SessionController {
       steer: true,
       commands: m.bashCalls,
       items: this.agent.transcript.get().length,
-      undo_off: "Nexon keeps no file checkpoints yet",
+      trusted: this.mayRun(),
+      config_trusted: this.trusted(),
+      quarantined: isQuarantined(this.cwd, this.store.home),
+      snapshots: this.snapshotList().length,
+      mcp_tools: this.mcp?.tools.length ?? 0,
+      skills: this.skills.length,
+      undo_off: this.snapshots ? "" : "Nexon keeps no file checkpoints in this session",
       queued: this.queue.map((q) => q.text),
       queued_messages: this.queue.map((q) => ({ id: q.id, text: q.text, mode: q.mode })),
+      todos: this.agent.todos,
       pending: this.pending,
+      trace: this.trace.list().length,
     };
   }
 
@@ -284,25 +482,237 @@ export class SessionController {
    * Send one message. While the model works, "steer" is read on its next call
    * and "queue" waits for the turn to end; the page shows both where they are.
    */
-  send(text: string, mode = "steer"): { result: string } {
+  send(text: string, mode = "steer", parts?: ContentPart[]): { result: string } {
     const clean = String(text ?? "");
     if (!clean.trim()) return { result: "empty" };
     if (this.busy) {
       if (mode === "steer") {
-        this.agent.steer(clean);
+        // Steering carries text only: attachments stay pending for the next message.
+        this.agent.steer(this.expand(clean));
         this.asked += 1;
         this.patch({ asked: this.asked });
         const ev: UiEvent = { type: "user", text: clean, n: this.asked, at: Date.now() / 1000 };
         this.emit(ev);
         return { result: "steered" };
       }
-      const entry = { id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`, text: clean, mode };
+      const attached = this.takePendingAttachments();
+      const entry: QueuedMessage = {
+        id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+        text: clean, mode,
+        ...(attached.parts.length ? { parts: attached.parts, names: attached.names } : {}),
+      };
       this.queue.push(entry);
       this.emit({ type: "queue_changed", state: this.state() });
       return { result: "queued" };
     }
-    void this.runTurn(clean);
+    const attached = this.takePendingAttachments();
+    void this.runTurn(clean, [...(parts ?? []), ...attached.parts], attached.names);
     return { result: "sent" };
+  }
+
+  /** The attachments saved for this session, and which ones the next message carries. */
+  attachments(): { items: Attachment[]; pending: string[] } {
+    return { items: this.attachmentStore.list(), pending: [...this.pendingAttachments] };
+  }
+
+  /** Save one upload and mark it for the next message. */
+  addAttachment(name: string, data: string | Buffer, mime?: string): Attachment {
+    const item = this.attachmentStore.add(name, data, mime);
+    this.pendingAttachments.add(item.id);
+    this.emitAttachmentsChanged();
+    return item;
+  }
+
+  /** Remove one upload (its file too). False when the id is unknown. */
+  removeAttachment(id: string): boolean {
+    const removed = this.attachmentStore.remove(id);
+    this.pendingAttachments.delete(id);
+    if (removed) this.emitAttachmentsChanged();
+    return removed;
+  }
+
+  /**
+   * The parts the next message carries: the store builds them for every stored
+   * attachment (its API has no per-id filter), so the pending ones are picked by
+   * insertion order, which `list()` and `contentParts()` share.
+   */
+  private takePendingAttachments(): { parts: ContentPart[]; names: string[] } {
+    const items = this.attachmentStore.list();
+    if (!items.length || !this.pendingAttachments.size) return { parts: [], names: [] };
+    // shortcut: this reads every stored attachment, history included. Revisit if
+    // sessions accumulate large images; the store's part builder needs a filter.
+    const all = this.attachmentStore.contentParts("");
+    const parts: ContentPart[] = [];
+    const names: string[] = [];
+    items.forEach((item, index) => {
+      if (!this.pendingAttachments.has(item.id)) return;
+      const part = all[index];
+      if (part) parts.push(part);
+      names.push(item.name);
+    });
+    this.pendingAttachments.clear();
+    // The page draws its badge from `pending`; clearing it here must tell the page, or the badge
+    // stays after the message that carried the attachments.
+    this.emitAttachmentsChanged();
+    return { parts, names };
+  }
+
+  private emitAttachmentsChanged(): void {
+    this.emit({
+      type: "attachments_changed",
+      state: this.state(),
+      items: this.attachmentStore.list(),
+      pending: [...this.pendingAttachments],
+    });
+  }
+
+  /** A few follow-up questions from the model; an empty list on any failure. */
+  async suggest(count = 3): Promise<Suggestion[]> {
+    if (!this.provider) return [];
+    try {
+      return await suggestNext(this.provider, this.agent.cfg, this.agent.transcript.get(), {
+        count, timeoutMs: 8000,
+      });
+    } catch {
+      return [];
+    }
+  }
+
+  /** The sanitized provider calls this session made, newest first. */
+  traceEntries(): TraceEntry[] {
+    return this.trace.list();
+  }
+
+  /** The skills this session offers the model. */
+  skillList(): Skill[] {
+    return this.skills;
+  }
+
+  /** The `/name` commands the composer can complete. */
+  commandList(): UserCommand[] {
+    return this.userCommands;
+  }
+
+  /** The hooks configured for this folder; a broken config file is reported, not thrown. */
+  hookList(): { specs: HookSpec[]; error?: string } {
+    try {
+      return { specs: listHooks({ cwd: this.cwd, home: this.store.home, trusted: this.trusted() }) };
+    } catch (failure) {
+      return { specs: [], error: failure instanceof Error ? failure.message : String(failure) };
+    }
+  }
+
+  /**
+   * Whether project-level configuration in this folder — hooks, MCP servers, memory, skills —
+   * counts as the person's. `trusted.json` is the authority: a record that merely says so is not
+   * enough, because a record can be old, hand-edited or missing the field altogether, and a hook the
+   * model installed in a scratch workspace must never run.
+   */
+  private trusted(): boolean {
+    return isTrusted(this.cwd, this.store.home);
+  }
+
+  /**
+   * Whether commands may run here at all. A scratch workspace is Nexon's own folder, so it needs no
+   * trust and a conversation that belongs to no project never asks for one; every other folder
+   * waits for the person.
+   */
+  private mayRun(): boolean {
+    return this.trusted() || isScratch(this.cwd, this.store.home);
+  }
+
+  /**
+   * The hub restarted its MCP servers (a folder was trusted, so its project
+   * servers may now start): adopt the new set from the next model call on.
+   */
+  setMcp(mcp: { registry: McpRegistry; tools: McpTool[] } | undefined): void {
+    this.mcp = mcp;
+    this.agent.setForeignTools(
+      mcp ? mcpToolDefinitions(mcp.tools) : [],
+      mcp ? (name, args, signal) => mcp.registry.callTool(name, args, { signal }) : null,
+    );
+    this.emit({ type: "mcp", tools: mcp?.tools.length ?? 0, state: this.state() });
+  }
+
+  /** The file checkpoints a rewind can go back to, oldest first. */
+  snapshotList(): Snapshot[] {
+    try {
+      return this.snapshots?.list() ?? [];
+    } catch {
+      return [];
+    }
+  }
+
+  /** Put the working folder back to a checkpoint. Nothing runs while a turn is working. */
+  rewind(id: string): { ok: boolean; restored: string[]; removed: string[]; error?: string } {
+    if (!this.snapshots) {
+      return { ok: false, restored: [], removed: [], error: "This session keeps no file checkpoints." };
+    }
+    if (this.busy) {
+      return { ok: false, restored: [], removed: [], error: "Stop the turn first." };
+    }
+    let result: { ok: boolean; restored: string[]; removed: string[]; error?: string };
+    try {
+      result = this.snapshots.restore(id);
+    } catch (failure) {
+      result = { ok: false, restored: [], removed: [], error: failure instanceof Error ? failure.message : String(failure) };
+    }
+    this.emit({ type: "rewind", id, ok: result.ok, restored: result.restored, removed: result.removed,
+      error: result.error, state: this.state() });
+    return result;
+  }
+
+  /** The person trusts this folder: commands may run in it from now on, here and in later sessions. */
+  trust(): { state: Record<string, unknown> } {
+    trustFolder(this.cwd, this.store.home);
+    this.patch({ trusted: true });
+    // A folder's own skills are its configuration, so trusting it can bring new ones in. They were
+    // left out while it was untrusted; read them again and add what is new or changed to the system
+    // prompt. A running turn owns the transcript, so the block waits for the turn to end.
+    const known = new Set(this.skills.map((skill) => `${skill.name}\u0000${skill.description}\u0000${skill.path}`));
+    this.skills = listSkills({ cwd: this.cwd, home: this.store.home, trusted: true });
+    const block = skillPrompt(this.skills.filter(
+      (skill) => !known.has(`${skill.name}\u0000${skill.description}\u0000${skill.path}`),
+    ));
+    if (block) this.pendingSkillBlock = block;
+    this.flushSkillBlock();
+    this.emit({ type: "trust", cwd: this.cwd, state: this.state() });
+    return { state: this.state() };
+  }
+
+  /**
+   * Push the current state to the page. The service uses this when another process quarantined
+   * the folder (a scheduled run found its `.nexon/` changed), so the trust banner switches to the
+   * quarantine wording without the person reloading.
+   */
+  notifyState(reason?: string): void {
+    this.emit({ type: "state", ...(reason ? { reason: oneLine(reason) } : {}), state: this.state() });
+  }
+
+  /** Add the skills a mid-session trust brought in, once no turn is writing the transcript. */
+  private flushSkillBlock(): void {
+    const block = this.pendingSkillBlock;
+    if (!block || this.busy) return;
+    const first = this.agent.transcript.get()[0];
+    if (first?.role !== "system" || typeof first.content !== "string" || first.content.includes(block)) {
+      this.pendingSkillBlock = "";
+      return;
+    }
+    this.agent.transcript.replaceAll([
+      { ...first, content: `${first.content}\n\n${block}` },
+      ...this.agent.transcript.get().slice(1),
+    ]);
+    this.agent.transcript.save();
+    this.pendingSkillBlock = "";
+  }
+
+  /** The MCP servers behind this session's extra tools. */
+  mcpStatus(): McpServerStatus[] {
+    try {
+      return this.mcp?.registry.status() ?? [];
+    } catch {
+      return [];
+    }
   }
 
   /** Take a queued message back, before the turn reaches it. */
@@ -313,17 +723,63 @@ export class SessionController {
     return { state: this.state() };
   }
 
+  /** The permission mode decides; an unanswered change waits here for the page. */
+  private async gate(command: string): Promise<GateVerdict> {
+    const info = this.info();
+    if (!this.mayRun()) {
+      this.emit({ type: "trust_required", cwd: this.cwd, state: this.state() });
+      return { deny: "this folder is not trusted yet" };
+    }
+    const mode = (info?.mode ?? "confirm") as PermissionMode;
+    const verdict = decide(command, mode, this.cwd);
+    if (verdict.action === "allow") return "allow";
+    if (verdict.action === "deny") {
+      // Plan mode's refusal is the mode's own business; a credential read is refused by policy.
+      return verdict.reason === "credential"
+        ? { deny: "it reads a credential file, which no permission mode allows" }
+        : "deny";
+    }
+    const id = crypto.randomUUID();
+    const answer = new Promise<boolean>((resolve) => {
+      this.approvals.set(id, { command, resolve });
+    });
+    this.emit({ type: "approval_request", id, command, reason: verdict.reason, mode });
+    const allowed = await answer;
+    this.emit({ type: "approval_result", id, allow: allowed });
+    return allowed ? "allow" : "deny";
+  }
+
+  /** Answer a pending approval. False when there is none. */
+  approve(id: string, allow: boolean): boolean {
+    const pending = this.approvals.get(id);
+    if (!pending) return false;
+    this.approvals.delete(id);
+    pending.resolve(allow);
+    return true;
+  }
+
   /** Stop the turn that is running. */
   interrupt(): void {
     if (!this.busy) return;
     this.stopping = true;
     this.emit({ type: "stopping", state: this.state() });
+    // The gate emits the result once its promise settles; interrupt only ends the wait.
+    for (const pending of this.approvals.values()) pending.resolve(false);
+    this.approvals.clear();
     this.agent.interrupt();
   }
 
-  /** A command the person ran with `!`, in this session's folder. */
+  /** A command the person ran with `!`, in this session's folder. It answers to the same mode. */
   async shell(command: string, share = true): Promise<{ ok: true }> {
     this.emit({ type: "shell_start", command });
+    const verdict = await this.gate(command);
+    if (verdict === "deny") {
+      this.emit({
+        type: "shell", command, rc: 1, shared: share,
+        output: "Not run: the session's permission mode stopped this command.",
+      });
+      return { ok: true };
+    }
     const env = filterEnv(process.env, {
       inherit: "all",
       ignoreDefaultExcludes: false,
@@ -337,19 +793,43 @@ export class SessionController {
     return { ok: true };
   }
 
-  private async runTurn(text: string): Promise<void> {
+  private async runTurn(text: string, parts?: ContentPart[], attachmentNames: string[] = []): Promise<void> {
     this.busy = true;
     this.stopping = false;
     this.since = Date.now() / 1000;
     this.asked += 1;
     this.patch({ asked: this.asked });
+    if (!this.started) {
+      // SessionStart runs once, before this session's first turn. Hooks never
+      // throw, and project hooks only run in a trusted folder.
+      this.started = true;
+      await runHooks("SessionStart", { session: this.id, cwd: this.cwd },
+        { cwd: this.cwd, home: this.store.home, trusted: this.trusted() });
+    }
     const info = this.info();
-    if (info && !info.title) this.patch({ title: text.replace(/\s+/g, " ").slice(0, 60) });
-    this.emit({ type: "user", text, n: this.asked, at: this.since });
+    // The title follows the task: every message re-titles an automatically named session, so the
+    // header and the list show what the person is working on now. A name they typed themselves is
+    // kept (`titleLocked`), and clearing it hands the title back to the task.
+    if (info && !info.titleLocked) this.patch({ title: this.titleFrom(text) });
+    this.emit({
+      type: "user", text, n: this.asked, at: this.since,
+      ...(attachmentNames.length ? { attachments: attachmentNames } : {}),
+    });
     this.emit({ type: "title", title: this.info()?.title ?? "" });
+    // A checkpoint before the model may write anything, so this message can be undone.
     try {
-      const result = await this.agent.send(text);
-      const status = result.status === "done" ? "done"
+      const snapshot = this.snapshots?.create(`before message ${this.asked}`, { messageId: String(this.asked) });
+      if (snapshot) {
+        this.emit({ type: "snapshot", id: snapshot.id, label: snapshot.label, at: snapshot.at, files: snapshot.files });
+        this.snapshots?.prune(40);
+      }
+    } catch {
+      // Checkpoints are best effort: a folder too large to snapshot must not stop the turn.
+    }
+    let status = "error";
+    try {
+      const result = await this.agent.send(this.expand(text), { parts });
+      status = result.status === "done" ? "done"
         : result.status === "interrupted" ? "interrupted"
           : result.status === "max_turns" ? "stopped_max_turns"
             : result.status === "max_cost" ? "stopped_max_cost" : "error";
@@ -363,25 +843,42 @@ export class SessionController {
       this.since = null;
       this.liveText = "";
       this.patch({ turns: this.agent.meta.turn });
+      // A trust granted during the turn could not touch the transcript; it can now.
+      this.flushSkillBlock();
       this.emit({ type: "idle", state: this.state() });
+      // TurnEnd runs once the page knows the turn is over, before the next queued turn.
+      await runHooks("TurnEnd", { session: this.id, status },
+        { cwd: this.cwd, home: this.store.home, trusted: this.trusted() });
       const next = this.queue.shift();
       if (next) {
         this.emit({ type: "queue_changed", state: this.state() });
-        void this.runTurn(next.text);
+        void this.runTurn(next.text, next.parts, next.names ?? []);
       }
     }
   }
 
-  /** The model or the effort, chosen while the model works: set when the turn is over. */
+  /** The model, the effort or the permission mode, chosen while the model works: set when the turn is over. */
   configure(key: string, value: unknown): { state: Record<string, unknown> } {
     if (key === "model" && typeof value === "string" && value) {
       this.agent.cfg.model = value;
       this.patch({ model: value });
     }
+    if (key === "mode" && typeof value === "string" && ["plan", "confirm", "autonomous", "full"].includes(value)) {
+      this.patch({ mode: value });
+    }
+    if (key === "reasoning_effort" && typeof value === "string" && isReasoningEffort(value)) {
+      // Session-scoped: `session.ts` owns the persisted settings keys, so this
+      // stays on the live config rather than in settings.json.
+      this.agent.cfg.reasoningEffort = value;
+    }
     return { state: this.state() };
   }
 
   close(): void {
+    for (const [id, pending] of this.approvals) {
+      this.approvals.delete(id);
+      pending.resolve(false);
+    }
     this.agent.interrupt();
     this.listeners.clear();
   }

@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { startServer, VERSION } from "./server.js";
 import { nexonHome } from "./session.js";
+import { assertFileRestricted, atomicWriteJson, fileRestrictedWithin } from "./providers/store.js";
 
 const webFile = (home: string) => path.join(home, "web.json");
 
@@ -13,13 +14,48 @@ interface WebRecord {
   started: number;
 }
 
-function readWeb(home: string): WebRecord | null {
+export interface WebRead {
+  record: WebRecord | null;
+  /** Why an existing record was not reused (its permissions could not be verified). */
+  warning: string | null;
+}
+
+/** The record as stored. Its permissions are checked separately, once it is worth using. */
+function storedRecord(home: string): WebRecord | null {
+  let text: string;
   try {
-    const raw = JSON.parse(fs.readFileSync(webFile(home), "utf8"));
-    return raw && typeof raw.url === "string" ? (raw as WebRecord) : null;
+    text = fs.readFileSync(webFile(home), "utf8");
   } catch {
     return null;
   }
+  try {
+    const raw: unknown = JSON.parse(text);
+    if (!raw || typeof raw !== "object" || typeof (raw as WebRecord).url !== "string") return null;
+    return raw as WebRecord;
+  } catch {
+    return null;
+  }
+}
+
+/** The record once its permissions are proven, or the reason it must not be used. */
+function verifiedRecord(home: string, record: WebRecord | null): WebRead {
+  if (!record) return { record: null, warning: null };
+  const file = webFile(home);
+  // The address carries the token, so a record whose permissions cannot be proven is not reused.
+  try {
+    assertFileRestricted(file);
+  } catch (err) {
+    return {
+      record: null,
+      warning: `nexon web: not reusing ${file}: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  return { record, warning: null };
+}
+
+/** Read `web.json`, refusing a record whose permissions cannot be proven. Exported for tests. */
+export function readWebRecord(home: string): WebRead {
+  return verifiedRecord(home, storedRecord(home));
 }
 
 /** Whether a server recorded in web.json still answers, and whether it is busy. */
@@ -47,38 +83,159 @@ function entry(): { command: string; args: string[] } {
   return { command: process.execPath, args: ["--import", "tsx", path.join(here, "cli.ts"), "web", "--daemon"] };
 }
 
-async function ensureBackground(): Promise<{ url: string; stale: boolean }> {
+interface Background {
+  url: string;
+  stale: boolean;
+  /** Whether this call spawned the daemon, so the caller may stop it later. */
+  started: boolean;
+  /** The daemon process this call started, or the one recorded in web.json: the only process the caller may stop. */
+  pid: number;
+}
+
+/**
+ * How long the handshake waits for the permission inspection of a record left by an earlier run.
+ * Past it the record is not reused and a fresh daemon is started instead: slower, but it always
+ * starts.
+ */
+const INSPECT_BUDGET_MS = 3_000;
+
+/**
+ * Whether a service of this kind answers at the record's origin. The probe carries no token: the
+ * token is only sent once the record's permissions are proven, so a record somebody rewrote cannot
+ * use this handshake to collect it.
+ */
+async function listening(record: WebRecord): Promise<boolean> {
+  try {
+    const url = new URL(record.url);
+    const reply = await fetch(`${url.origin}/api/ping`, { signal: AbortSignal.timeout(3000) });
+    // Without a sign-in the service refuses (its one answer to a request that carries no token);
+    // anything else is not this service.
+    return reply.status === 403;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A record left by an earlier run, once it is known to be served and its permissions are proven, or
+ * the reason it must not be used. The inspection starts PowerShell, which takes about a second on
+ * an idle machine and far longer on a loaded one; it runs only for a service that already answered,
+ * and the wait for it is bounded. An earlier version ran it synchronously on every 200 ms poll, and
+ * a loaded machine turned every desktop start into a 45-second timeout.
+ */
+async function reusable(home: string, record: WebRecord | null): Promise<WebRead> {
+  if (!record || !(await listening(record))) return { record: null, warning: null };
+  const file = webFile(home);
+  // The address carries the token, so a record left behind is reused only once its permissions are proven.
+  if (!(await fileRestrictedWithin(file, INSPECT_BUDGET_MS))) {
+    return {
+      record: null,
+      warning: `nexon web: not reusing ${file}: its permissions could not be verified within `
+        + `${INSPECT_BUDGET_MS / 1000} seconds; starting a new service instead.`,
+    };
+  }
+  return (await alive(record)).ok ? { record, warning: null } : { record: null, warning: null };
+}
+
+async function ensureBackground(): Promise<Background> {
   const home = nexonHome();
-  const existing = readWeb(home);
-  if (existing) {
-    const state = await alive(existing);
-    if (state.ok) return { url: existing.url, stale: false };
+  const existing = storedRecord(home);
+  const running = await reusable(home, existing);
+  if (running.warning) process.stderr.write(running.warning + "\n");
+  if (running.record) {
+    return { url: running.record.url, stale: false, started: false, pid: Number(running.record.pid) || 0 };
   }
   const run = entry();
+  // The daemon's stdout carries its address to this process alone, over a pipe no other account can
+  // write to: the address is taken from there, never from `web.json`, which anyone who can write the
+  // home folder could replace during this handshake. Its stderr is piped through as well: an ACL
+  // failure on `web.json` is printed there, and swallowing it would turn a clear error into a
+  // 45-second timeout.
   const child = spawn(run.command, run.args, {
-    detached: true, stdio: "ignore", windowsHide: true, cwd: process.cwd(),
+    detached: true, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, cwd: process.cwd(),
     env: { ...process.env, NEXON_HOME: home },
+  });
+  const daemonPid = child.pid ?? 0;
+  let announced = "";
+  let out = "";
+  const readAnnouncement = (chunk: Buffer) => {
+    out = (out + chunk.toString()).slice(0, 4_096);
+    // The address is the first JSON line; anything the runtime printed before it is skipped.
+    const line = out.split("\n").find((candidate) => candidate.trim().startsWith("{"));
+    if (line === undefined) return;
+    try {
+      const url: unknown = (JSON.parse(line) as { url?: unknown }).url;
+      if (typeof url === "string") announced = url;
+    } catch {
+      // Not the address yet.
+    }
+  };
+  child.stdout?.on("data", readAnnouncement);
+  // The daemon goes on living after this process; the pipe is let go once it has served its purpose.
+  const release = () => {
+    child.stdout?.removeListener("data", readAnnouncement);
+    child.stdout?.destroy();
+  };
+  let tail = "";
+  let exitCode: number | null = null;
+  child.stderr?.on("data", (chunk: Buffer) => {
+    const text = chunk.toString();
+    tail = (tail + text).slice(-4_000);
+    process.stderr.write(text);
+  });
+  child.on("exit", (code) => { exitCode = code ?? -1; });
+  // A spawn failure must not crash the caller; the timeout below reports it.
+  child.on("error", (err) => {
+    tail = `${tail}\n${err.message}`.slice(-4_000);
+    exitCode = exitCode ?? -1;
   });
   child.unref();
   const deadline = Date.now() + 45_000;
   while (Date.now() < deadline) {
-    const record = readWeb(home);
-    if (record && (!existing || record.started > existing.started)) {
-      const state = await alive(record);
-      if (state.ok) return { url: record.url, stale: false };
+    if (announced !== "" && (await alive({ url: announced, pid: daemonPid, started: 0 })).ok) {
+      release();
+      return { url: announced, stale: false, started: true, pid: daemonPid };
     }
+    // A daemon that has exited cannot announce anything any more; waiting out the deadline would only
+    // bury the reason it printed behind a timeout.
+    if (exitCode !== null) break;
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
-  throw new Error("The local service did not start in 45 seconds.");
+  release();
+  // Nothing will use a daemon that never answered, and it is this call's own child.
+  if (exitCode === null) child.kill();
+  const detail = tail.trim() === "" ? "" : `\n${tail.trim()}`;
+  throw new Error(
+    `The local service did not start in 45 seconds.`
+    + (exitCode === null ? " The daemon is still running but did not answer." : ` The daemon exited with code ${exitCode}.`)
+    + detail,
+  );
 }
 
-function writeWeb(home: string, url: string): void {
-  fs.mkdirSync(home, { recursive: true });
+/** Write `web.json` with its ACL applied before the token is written. Exported for tests. */
+export function writeWebRecord(home: string, url: string): void {
   const record: WebRecord = { url, pid: process.pid, started: Date.now() };
   const file = webFile(home);
-  const tmp = file + ".tmp";
-  fs.writeFileSync(tmp, JSON.stringify(record) + "\n", "utf8");
-  fs.renameSync(tmp, file);
+  // The address carries the token: the temp file is created EMPTY, its ACL is tightened, and only
+  // then is the token written, so plaintext never exists under an inherited ACL. On POSIX the mode
+  // is applied by `open`. A file that cannot be protected is never renamed into place.
+  try {
+    atomicWriteJson(file, record, 0o600, { secureWindows: true });
+  } catch (err) {
+    throw new Error(
+      `cannot protect ${file}, which carries the local service token: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
+/**
+ * The desktop reads the daemon's one line and goes away, which closes its end of the pipes. A
+ * later write to them must not take this process down; any other write error is still fatal.
+ */
+function surviveClosedPipe(stream: NodeJS.WriteStream): void {
+  stream.on("error", (err) => {
+    if ((err as NodeJS.ErrnoException).code !== "EPIPE") throw err;
+  });
 }
 
 /** `nexon web`: the page in a browser, or the background service the desktop app asks for. */
@@ -89,16 +246,46 @@ export async function runWeb(args: string[]): Promise<void> {
     return at >= 0 ? args[at + 1] : undefined;
   };
   if (flag("--background")) {
-    const service = await ensureBackground();
-    process.stdout.write(JSON.stringify(service) + "\n");
+    let service: Background;
+    try {
+      service = await ensureBackground();
+    } catch (err) {
+      // The daemon's own stderr was already forwarded; this line says what failed.
+      console.error(`nexon web: ${err instanceof Error ? err.message : String(err)}`);
+      process.exitCode = 1;
+      return;
+    }
+    // The caller exits as soon as this returns, and a pipe write on Windows is asynchronous: wait
+    // for the address to be out of the process before handing control back. A caller that already
+    // closed its end gets no address; it must not get a crash either.
+    surviveClosedPipe(process.stdout);
+    await new Promise<void>((resolve) => process.stdout.write(JSON.stringify(service) + "\n", () => resolve()));
     return;
   }
   const port = Number(value("--port") || 0) || 0;
-  const running = await startServer({ port });
-  writeWeb(nexonHome(), running.url);
+  let running: Awaited<ReturnType<typeof startServer>> | null = null;
+  try {
+    running = await startServer({ port });
+    writeWebRecord(nexonHome(), running.url);
+  } catch (err) {
+    if (running) {
+      running.hub.close();
+      running.http.close();
+    }
+    console.error(`nexon web: ${err instanceof Error ? err.message : String(err)}`);
+    process.exitCode = 1;
+    return;
+  }
+  if (!running) return;
   const record = { url: running.url, version: VERSION };
   if (flag("--daemon") || flag("--json")) {
     process.stdout.write(JSON.stringify(record) + "\n");
+    if (flag("--daemon")) {
+      // The caller reads this one line and goes away (see `surviveClosedPipe`); anything the
+      // service may later report on stderr goes to the same closed pipe.
+      surviveClosedPipe(process.stdout);
+      surviveClosedPipe(process.stderr);
+    }
   } else {
     process.stdout.write(`Nexon ${VERSION} is at ${running.url}\n`
       + "It answers this machine only, and only someone with this address. Ctrl-C stops it.\n");

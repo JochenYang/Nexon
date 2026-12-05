@@ -1,0 +1,93 @@
+# Nexon desktop packaging.
+#
+# The app directory is the repository root: the Electron shell lives in `desktop/`, the compiled CLI the
+# shell starts (`nexon web --background`) lives in `dist/`, and the page lives in `desktop/renderer/dist/`.
+# Build them first (`npm run build`), then pack.
+#
+# Signing is intentionally left unsigned: set CSC_LINK / CSC_KEY_PASSWORD (Windows) or
+# CSC_LINK / CSC_KEY_PASSWORD / APPLE_ID / APPLE_APP_SPECIFIC_PASSWORD / APPLE_TEAM_ID (macOS) and flip
+# `signExecutable` / `hardenedRuntime` accordingly. An unsigned build is fine for local use.
+appId: dev.nexon.desktop
+productName: Nexon
+copyright: MIT
+# Electron itself is a development dependency of `desktop/`, not of the app directory: name the version
+# here so the packager does not have to find it in node_modules.
+electronVersion: 39.8.10
+directories:
+  output: release
+  buildResources: desktop/build
+
+files:
+  - package.json
+  - desktop/main.js
+  - desktop/preload.js
+  - desktop/recovery.js
+  - desktop/notice.js
+  - desktop/notice-preload.js
+  - desktop/notice-sound.js
+  - desktop/notice.html
+  - desktop/build/icon.png
+  - dist/**                       # the compiled CLI the shell runs as `nexon web --background`
+  - desktop/renderer/dist/**      # the built page
+  - node_modules/**                # production dependencies only (devDependencies are not packed)
+  - "!**/*.map"
+  - "!node_modules/.cache/**"
+  - "!desktop/node_modules/**"
+  - "!release/**"
+
+asar: true
+# A native module cannot be loaded from inside an asar archive.
+asarUnpack:
+  - node_modules/node-pty/**
+  - "**/*.node"
+
+# node-pty ships a prebuilt binary that already loads under this Electron's ABI (checked with
+# ELECTRON_RUN_AS_NODE). Rebuilding it from source needs the Spectre-mitigated MSVC libraries, which a
+# plain build machine may not have, so the packager must not try. Run `npm run rebuild:electron` by hand
+# after an Electron upgrade that changes the ABI.
+npmRebuild: false
+
+extraMetadata:
+  main: desktop/main.js
+
+win:
+  target:
+    - target: nsis
+      arch: [x64]
+    - target: zip
+      arch: [x64]
+  icon: desktop/build/icon.png
+  # Skip code signing only. `signAndEditExecutable: false` would also skip writing the icon and the
+  # version info into the exe, leaving Electron's own icon on the desktop shortcut and the taskbar.
+  signExecutable: false
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+
+mac:
+  target:
+    - target: dmg
+      arch: [x64, arm64]
+    - target: zip
+      arch: [x64, arm64]
+  category: public.app-category.developer-tools
+  icon: desktop/build/icon.png
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: null
+
+linux:
+  target:
+    - target: AppImage
+      arch: [x64]
+    - target: deb
+      arch: [x64]
+  category: Development
+  icon: desktop/build/icon.png
+
+# No update feed is configured: `nexon desktop` checks for updates only when a `publish` provider is set
+# here (for example `{ provider: github, owner: ..., repo: ... }`) and the app is packaged.
+publish: null

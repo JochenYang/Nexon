@@ -1,0 +1,490 @@
+/**
+ * OpenAI Responses API adapter (`POST {apiBase}/responses`).
+ *
+ * Same contract as the Chat Completions providers: stream deltas and tool
+ * calls through `onEvent`, return one `ModelReply`, and never let a key reach
+ * an error message. The Responses API is a different wire format (input items,
+ * `function_call` / `function_call_output`, named stream events), so this file
+ * converts explicitly instead of reusing the Chat Completions parser.
+ *
+ * Streaming is used only when the caller passes `onEvent`; otherwise the
+ * non-streaming JSON response is read. Redirects are not followed: an
+ * `Authorization` header must not travel to another host.
+ */
+
+import type { ChatMessage, Config, ModelReply, ToolCall, Usage } from "../types.js";
+import { resolveReasoning, toolArguments, type ChatOpts, type Provider } from "../provider.js";
+import { sanitizeText, sanitizeUrl } from "../trace.js";
+
+export interface ResponsesOptions {
+  /**
+   * Explicit key from a resolved provider profile. `undefined` keeps the
+   * `cfg.apiKeyEnv` path; `null` means "configured without a key" and never
+   * consults the environment.
+   */
+  apiKey?: string | null;
+  /** Base URL from a resolved profile, else `cfg.apiBase`. */
+  baseUrl?: string;
+  /** Model from a resolved profile, else `cfg.model`. */
+  model?: string;
+}
+
+type Block = Record<string, unknown>;
+
+const REQUEST_TIMEOUT_MS = 300_000;
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function num(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+/** Redact the actual credential, then let `sanitizeText` handle the rest. */
+function redact(text: unknown, key: string | undefined): string {
+  const raw = text instanceof Error ? text.message : typeof text === "string" ? text : String(text);
+  return sanitizeText(key ? raw.split(key).join("[redacted]") : raw);
+}
+
+function textOnly(content: ChatMessage["content"]): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.filter((p) => p.type === "text").map((p) => p.text).join("");
+}
+
+function toolOutput(content: ChatMessage["content"]): string {
+  if (typeof content === "string") return content;
+  if (content === null) return "";
+  return content.map((part) => (part.type === "text" ? part.text : "[image]")).join("");
+}
+
+/** Chat Completions content parts -> Responses input content parts. */
+function inputContent(content: ChatMessage["content"]): Block[] {
+  if (content === null) return [];
+  if (typeof content === "string") return content ? [{ type: "input_text", text: content }] : [];
+  const parts: Block[] = [];
+  for (const part of content) {
+    if (part.type === "text") {
+      if (part.text) parts.push({ type: "input_text", text: part.text });
+    } else if (part.type === "image_url") {
+      const url = part.image_url?.url;
+      if (typeof url === "string" && url) {
+        const image: Block = { type: "input_image", image_url: url };
+        if (part.image_url.detail) image.detail = part.image_url.detail;
+        parts.push(image);
+      }
+    }
+  }
+  return parts;
+}
+
+/**
+ * Chat Completions messages -> Responses `input` items.
+ *
+ * System messages become one top-level `instructions` string. Assistant tool
+ * calls and tool results are separate items, not message fields, and tool
+ * results use `call_id` (the value the model returned for the call).
+ */
+function convertInput(messages: ChatMessage[]): { instructions: string; input: Block[] } {
+  const systemParts: string[] = [];
+  const input: Block[] = [];
+
+  for (const msg of messages) {
+    if (msg.role === "system") {
+      const text = textOnly(msg.content);
+      if (text) systemParts.push(text);
+      continue;
+    }
+    if (msg.role === "tool") {
+      input.push({
+        type: "function_call_output",
+        call_id: msg.tool_call_id ?? "",
+        output: toolOutput(msg.content),
+      });
+      continue;
+    }
+    const content = inputContent(msg.content);
+    if (msg.role === "assistant") {
+      if (content.length) input.push({ role: "assistant", content });
+      for (const call of msg.tool_calls ?? []) {
+        input.push({
+          type: "function_call",
+          call_id: call.id,
+          name: call.name,
+          arguments: JSON.stringify(call.arguments ?? {}),
+        });
+      }
+      continue;
+    }
+    if (content.length) input.push({ role: "user", content });
+  }
+
+  return { instructions: systemParts.join("\n\n"), input };
+}
+
+/** OpenAI Chat function tools -> Responses function tools (flat, no `function` wrapper). */
+function convertTools(tools: unknown[]): Block[] {
+  const out: Block[] = [];
+  for (const raw of tools) {
+    const rec = asRecord(raw);
+    const fn = rec ? asRecord(rec.function) : undefined;
+    if (!fn || typeof fn.name !== "string" || !fn.name) continue;
+    const tool: Block = {
+      type: "function",
+      name: fn.name,
+      parameters: asRecord(fn.parameters) ?? { type: "object", properties: {} },
+    };
+    if (typeof fn.description === "string") tool.description = fn.description;
+    out.push(tool);
+  }
+  return out;
+}
+
+function usageOf(raw: unknown): Usage {
+  const u = asRecord(raw) ?? {};
+  const details = asRecord(u.input_tokens_details) ?? asRecord(u.prompt_tokens_details) ?? {};
+  return {
+    promptTokens: num(u.input_tokens ?? u.prompt_tokens),
+    completionTokens: num(u.output_tokens ?? u.completion_tokens),
+    cachedPromptTokens: num(details.cached_tokens),
+  };
+}
+
+function toolCallFrom(item: Block, index: number): ToolCall {
+  const callId = item.call_id;
+  const id = typeof callId === "string" && callId
+    ? callId
+    : typeof item.id === "string" && item.id
+      ? item.id
+      : `call_${index}`;
+  return {
+    id,
+    name: typeof item.name === "string" && item.name ? item.name : "bash",
+    // The tool's own schema survives intact (bash or any MCP tool).
+    arguments: toolArguments(item.arguments),
+  };
+}
+
+function errorMessageOf(payload: unknown): string {
+  const root = asRecord(payload) ?? {};
+  const err = asRecord(root.error) ?? root;
+  return typeof err.message === "string" ? err.message : "the request failed";
+}
+
+function parseReply(payload: unknown, url: string, key: string | undefined): ModelReply {
+  const root = asRecord(payload);
+  if (!root) {
+    throw new Error(`unexpected Responses payload from ${sanitizeUrl(url)}: expected an object`);
+  }
+  if (root.error !== undefined || root.status === "failed") {
+    throw new Error(`Responses error: ${redact(errorMessageOf(root), key)}`);
+  }
+
+  const output = Array.isArray(root.output) ? root.output : [];
+  let content = "";
+  const toolCalls: ToolCall[] = [];
+  output.forEach((raw, index) => {
+    const item = asRecord(raw);
+    if (!item) return;
+    if (item.type === "message") {
+      const parts = Array.isArray(item.content) ? item.content : [];
+      for (const rawPart of parts) {
+        const part = asRecord(rawPart);
+        if (part?.type === "output_text" && typeof part.text === "string") {
+          content += part.text;
+        }
+      }
+    } else if (item.type === "function_call") {
+      toolCalls.push(toolCallFrom(item, index));
+    }
+  });
+
+  return {
+    content: content || null,
+    toolCalls,
+    usage: usageOf(root.usage),
+  };
+}
+
+function linkAbort(signal: AbortSignal | undefined): { signal: AbortSignal; cancel: () => void } {
+  const ctl = new AbortController();
+  const forward = () => ctl.abort(signal?.reason);
+  if (signal) {
+    if (signal.aborted) ctl.abort(signal.reason);
+    else signal.addEventListener("abort", forward, { once: true });
+  }
+  const timer = setTimeout(() => ctl.abort(new Error("request timed out")), REQUEST_TIMEOUT_MS);
+  return {
+    signal: ctl.signal,
+    cancel: () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", forward);
+    },
+  };
+}
+
+interface StreamState {
+  content: string;
+  calls: Map<number, { id: string; name: string; args: string }>;
+  usage: Usage;
+  completed: boolean;
+}
+
+function newStreamState(): StreamState {
+  return {
+    content: "",
+    calls: new Map(),
+    usage: { promptTokens: 0, completionTokens: 0, cachedPromptTokens: 0 },
+    completed: false,
+  };
+}
+
+function callAt(state: StreamState, index: number): { id: string; name: string; args: string } {
+  let cur = state.calls.get(index);
+  if (!cur) {
+    cur = { id: "", name: "", args: "" };
+    state.calls.set(index, cur);
+  }
+  return cur;
+}
+
+function absorbItem(state: StreamState, index: number, item: Block): void {
+  if (item.type !== "function_call") return;
+  const cur = callAt(state, index);
+  if (typeof item.call_id === "string" && item.call_id) cur.id = item.call_id;
+  else if (typeof item.id === "string" && item.id && !cur.id) cur.id = item.id;
+  if (typeof item.name === "string" && item.name) cur.name = item.name;
+  // `done` / terminal payloads carry the complete string; it replaces deltas
+  // rather than being appended a second time.
+  if (typeof item.arguments === "string" && item.arguments) cur.args = item.arguments;
+}
+
+function stateToReply(state: StreamState): ModelReply {
+  const toolCalls: ToolCall[] = [...state.calls.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, c]) => ({
+      id: c.id || `call_${Math.random().toString(36).slice(2)}`,
+      name: c.name || "bash",
+      arguments: toolArguments(c.args || "{}"),
+    }));
+  return { content: state.content || null, toolCalls, usage: state.usage };
+}
+
+export class OpenAIResponsesProvider implements Provider {
+  private readonly apiKey: string | null | undefined;
+  private readonly baseUrl: string | undefined;
+  private readonly model: string | undefined;
+
+  constructor(options: ResponsesOptions = {}) {
+    this.apiKey = options.apiKey;
+    this.baseUrl = options.baseUrl;
+    this.model = options.model;
+  }
+
+  private credential(cfg: Config): string | undefined {
+    if (this.apiKey !== undefined) return this.apiKey ?? undefined;
+    return cfg.apiKeyEnv ? process.env[cfg.apiKeyEnv] : undefined;
+  }
+
+  private buildBody(
+    messages: ChatMessage[],
+    tools: unknown[],
+    cfg: Config,
+    opts: ChatOpts | undefined,
+    stream: boolean,
+  ): Block {
+    const converted = convertInput(messages);
+    const body: Block = {
+      model: this.model && this.model !== "" ? this.model : cfg.model,
+      input: converted.input,
+    };
+    if (converted.instructions) body.instructions = converted.instructions;
+
+    const mappedTools = convertTools(tools);
+    if (mappedTools.length) {
+      body.tools = mappedTools;
+      body.tool_choice = opts?.toolChoice === "none" ? "none" : "auto";
+    }
+
+    // Responses uses `reasoning.effort`; adding it only when opted in keeps the
+    // default body usable by non-reasoning models.
+    const effort = resolveReasoning(cfg);
+    if (effort) body.reasoning = { effort };
+
+    if (stream) body.stream = true;
+    return body;
+  }
+
+  async chat(
+    messages: ChatMessage[],
+    tools: unknown[],
+    cfg: Config,
+    onEvent?: (e: unknown) => void,
+    opts?: ChatOpts,
+  ): Promise<ModelReply> {
+    const base = (this.baseUrl ?? cfg.apiBase).replace(/\/$/, "");
+    const url = `${base}/responses`;
+    const stream = Boolean(onEvent);
+    const body = this.buildBody(messages, tools, cfg, opts, stream);
+    const key = this.credential(cfg);
+
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (key) headers.Authorization = `Bearer ${key}`;
+
+    const abort = linkAbort(opts?.signal);
+    try {
+      let res: Response;
+      try {
+        res = await fetch(url, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body),
+          signal: abort.signal,
+          redirect: "manual",
+        });
+      } catch (err) {
+        if (err instanceof Error && err.name === "AbortError" && opts?.signal?.aborted) throw err;
+        throw new Error(`Responses request failed for ${sanitizeUrl(url)}: ${redact(err, key)}`);
+      }
+
+      if (!res.ok) {
+        const text = await res.text().catch(() => "");
+        const err = new Error(`Responses HTTP ${res.status} from ${sanitizeUrl(url)}: ${redact(text, key)}`);
+        (err as { status?: number }).status = res.status;
+        throw err;
+      }
+
+      if (stream) return await this.readStream(res, onEvent as (e: unknown) => void, key);
+      return await this.readJson(res, url, key);
+    } finally {
+      abort.cancel();
+    }
+  }
+
+  private async readJson(res: Response, url: string, key: string | undefined): Promise<ModelReply> {
+    let payload: unknown;
+    try {
+      payload = await res.json();
+    } catch {
+      throw new Error(`Responses returned invalid JSON from ${sanitizeUrl(url)}`);
+    }
+    return parseReply(payload, url, key);
+  }
+
+  private async readStream(
+    res: Response,
+    onEvent: (e: unknown) => void,
+    key: string | undefined,
+  ): Promise<ModelReply> {
+    if (!res.body) throw new Error("Responses stream returned no body");
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    const state = newStreamState();
+    let buf = "";
+
+    const handle = (line: string) => {
+      const payload = line.trim();
+      if (!payload || payload === "[DONE]") {
+        if (payload === "[DONE]") state.completed = true;
+        return;
+      }
+      let event: Record<string, unknown>;
+      try {
+        const parsed: unknown = JSON.parse(payload);
+        const rec = asRecord(parsed);
+        if (!rec) return;
+        event = rec;
+      } catch {
+        return; // SSE comments / non-JSON keepalives
+      }
+
+      const type = typeof event.type === "string" ? event.type : "";
+      if (type === "error" || type === "response.failed") {
+        const failed = asRecord(event.response);
+        throw new Error(`Responses stream error: ${redact(errorMessageOf(failed ?? event), key)}`);
+      }
+
+      if (type === "response.output_item.added" || type === "response.output_item.done") {
+        const item = asRecord(event.item);
+        if (item) absorbItem(state, num(event.output_index), item);
+        return;
+      }
+
+      if (type === "response.output_text.delta") {
+        if (typeof event.delta === "string" && event.delta) {
+          state.content += event.delta;
+          onEvent({ type: "delta", text: event.delta });
+        }
+        return;
+      }
+
+      if (type === "response.function_call_arguments.delta") {
+        if (typeof event.delta === "string" && event.delta) {
+          const index = num(event.output_index);
+          callAt(state, index).args += event.delta;
+          onEvent({ type: "tool_delta", index });
+        }
+        return;
+      }
+
+      if (type === "response.function_call_arguments.done") {
+        if (typeof event.arguments === "string") {
+          callAt(state, num(event.output_index)).args = event.arguments;
+        }
+        return;
+      }
+
+      if (type === "response.completed" || type === "response.incomplete") {
+        state.completed = true;
+        const response = asRecord(event.response);
+        if (response) {
+          state.usage = usageOf(response.usage);
+          // Some gateways only send the final item list; fill in anything the
+          // incremental events did not carry.
+          const output = Array.isArray(response.output) ? response.output : [];
+          output.forEach((raw, index) => {
+            const item = asRecord(raw);
+            if (!item) return;
+            if (item.type === "function_call") absorbItem(state, index, item);
+            else if (item.type === "message" && !state.content) {
+              const parts = Array.isArray(item.content) ? item.content : [];
+              for (const rawPart of parts) {
+                const part = asRecord(rawPart);
+                if (part?.type === "output_text" && typeof part.text === "string") state.content += part.text;
+              }
+            }
+          });
+        }
+      }
+    };
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let nl: number;
+        while ((nl = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, nl).replace(/\r$/, "");
+          buf = buf.slice(nl + 1);
+          if (line.startsWith("data:")) handle(line.slice(5));
+        }
+      }
+      if (buf.startsWith("data:")) handle(buf.slice(5));
+    } catch (err) {
+      await reader.cancel().catch(() => undefined);
+      if (err instanceof Error && err.name === "AbortError") throw err;
+      throw new Error(`Responses stream interrupted: ${redact(err, key)}`);
+    }
+
+    // A drop after useful output still returns what arrived; only an empty,
+    // unfinished stream is an error.
+    if (!state.completed && !state.content && state.calls.size === 0) {
+      throw new Error("Responses stream ended before response.completed");
+    }
+    return stateToReply(state);
+  }
+}

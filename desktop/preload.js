@@ -10,6 +10,7 @@ contextBridge.exposeInMainWorld("freehandDesktop", {
   saveAs: (name) => ipcRenderer.invoke("save-as", String(name)),
   restartService: () => ipcRenderer.invoke("restart-service"),
   checkUpdates: () => ipcRenderer.invoke("check-updates"),
+  installUpdate: () => ipcRenderer.invoke("install-update"),
   saveUIState: (changes) => ipcRenderer.invoke("save-ui-state", changes),
   ackUIState: (changes) => ipcRenderer.invoke("ack-ui-state", changes),
   lastFolder: () => ipcRenderer.invoke("last-folder"),
@@ -27,4 +28,17 @@ contextBridge.exposeInMainWorld("freehandDesktop", {
     } catch { return ""; }
   },
   onCommand: (listener) => ipcRenderer.on("command", (event, name, value) => listener(name, value)),
+  // The page's own title bar: window controls, the commands only the shell can run, and the clipboard.
+  minimizeWindow: () => ipcRenderer.invoke("window-minimize"),
+  toggleMaximizeWindow: () => ipcRenderer.invoke("window-toggle-maximize"),
+  closeWindow: () => ipcRenderer.invoke("window-close"),
+  isWindowMaximized: () => ipcRenderer.invoke("window-is-maximized"),
+  onWindowMaximized: (listener) => {
+    const forward = (_event, value) => listener(Boolean(value));
+    ipcRenderer.on("window-maximized", forward);
+    return () => ipcRenderer.removeListener("window-maximized", forward);
+  },
+  pageCommand: (name) => ipcRenderer.invoke("page-command", String(name)),
+  clipboardReadText: () => ipcRenderer.invoke("clipboard-read-text"),
+  clipboardWriteText: (text) => ipcRenderer.invoke("clipboard-write-text", String(text ?? "")),
 });

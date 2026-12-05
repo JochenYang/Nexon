@@ -1,0 +1,663 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+
+import { FallbackProvider, OpenAIChatProvider, type Provider } from "../src/provider.js";
+import { AnthropicProvider } from "../src/providers/anthropic.js";
+import { modelsUrl } from "../src/providers/discovery.js";
+import { PROVIDER_TEMPLATES } from "../src/providers/templates.js";
+import { listModels } from "../src/providers/models.js";
+import { sanitizeUrl, TraceCollector, withTrace, type TraceEntry } from "../src/trace.js";
+import type { ChatMessage, Config, ModelReply } from "../src/types.js";
+
+const baseCfg: Config = {
+  model: "m", apiBase: "http://127.0.0.1:1/v1", apiKeyEnv: "NEXON_TEST_NO_KEY", workdir: "/tmp",
+  bashTimeoutS: 5, toolOutputMaxChars: 1000, contextWindow: 0, maxTurns: 10,
+  maxCostUsd: null, stallThreshold: 0, stallHardStop: 1, stallForceFinal: false,
+  stallFinalTimeoutMs: 1000, recursionMaxDepth: 0, pricing: { input: 0, output: 0 },
+};
+
+function makeCfg(over: Partial<Config> = {}): Config {
+  return { ...baseCfg, ...over };
+}
+
+/** reasoningEffort is an opt-in extension field, not part of Config. */
+function withReasoning(cfg: Config, effort: string): Config {
+  return { ...cfg, reasoningEffort: effort } as Config;
+}
+
+function reply(text: string | null): ModelReply {
+  return { content: text, toolCalls: [], usage: { promptTokens: 1, completionTokens: 1, cachedPromptTokens: 0 } };
+}
+
+function httpError(status: number, message: string): Error {
+  const err = new Error(message);
+  (err as { status?: number }).status = status;
+  return err;
+}
+
+function withEnv(name: string, value: string | undefined): () => void {
+  const prev = process.env[name];
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
+  return () => {
+    if (prev === undefined) delete process.env[name];
+    else process.env[name] = prev;
+  };
+}
+
+interface RecordedRequest {
+  url: string;
+  headers: http.IncomingHttpHeaders;
+  body: string;
+}
+
+interface StubServer {
+  url: string;
+  requests: RecordedRequest[];
+  close(): Promise<void>;
+}
+
+/** Local HTTP stub; every request body/headers is recorded for assertions. */
+async function stub(handler: (req: http.IncomingMessage, res: http.ServerResponse, body: string) => void): Promise<StubServer> {
+  const requests: RecordedRequest[] = [];
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(Buffer.from(c)));
+    req.on("end", () => {
+      const body = Buffer.concat(chunks).toString("utf8");
+      requests.push({ url: req.url ?? "", headers: req.headers, body });
+      handler(req, res, body);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address() as AddressInfo;
+  return {
+    url: `http://127.0.0.1:${addr.port}`,
+    requests,
+    close: async () => {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+    },
+  };
+}
+
+function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
+  res.writeHead(status, { "content-type": "application/json" });
+  res.end(JSON.stringify(body));
+}
+
+// ---------------------------------------------------------------------------
+// listModels
+// ---------------------------------------------------------------------------
+
+test("listModels accepts { data: [...] } and sends the Authorization header", async () => {
+  const restore = withEnv("NEXON_TEST_MODELS_KEY", "sk-test-models-key");
+  const server = await stub((_req, res) => {
+    sendJson(res, 200, { data: [{ id: "a", owned_by: "acme", created: 11 }, { id: "b" }] });
+  });
+  try {
+    const models = await listModels(makeCfg({ apiBase: server.url, apiKeyEnv: "NEXON_TEST_MODELS_KEY" }));
+    assert.deepEqual(models.map((m) => m.id), ["a", "b"]);
+    assert.equal(models[0].ownedBy, "acme");
+    assert.equal(models[0].created, 11);
+    assert.equal(server.requests.length, 1);
+    assert.equal(server.requests[0].url, "/models");
+    assert.equal(server.requests[0].headers.authorization, "Bearer sk-test-models-key");
+  } finally {
+    await server.close();
+    restore();
+  }
+});
+
+test("listModels accepts { models: [...] }", async () => {
+  const server = await stub((_req, res) => {
+    sendJson(res, 200, { models: [{ id: "m1" }, { id: "m2" }, { nope: true }] });
+  });
+  try {
+    const models = await listModels(makeCfg({ apiBase: server.url, apiKeyEnv: "" }));
+    assert.deepEqual(models.map((m) => m.id), ["m1", "m2"]);
+    assert.equal(server.requests[0].headers.authorization, undefined, "no key env = no auth header");
+  } finally {
+    await server.close();
+  }
+});
+
+test("listModels errors are readable and never contain the API key", async () => {
+  const secret = "sk-very-secret-key-123456";
+  const restore = withEnv("NEXON_TEST_FAIL_KEY", secret);
+  const server = await stub((_req, res) => {
+    sendJson(res, 500, { error: { message: `upstream rejected ${secret}` } });
+  });
+  try {
+    const err = await listModels(makeCfg({ apiBase: server.url, apiKeyEnv: "NEXON_TEST_FAIL_KEY" }))
+      .then(() => undefined, (e: unknown) => e);
+    assert.ok(err instanceof Error);
+    assert.match(err.message, /HTTP 500/);
+    assert.ok(!err.message.includes(secret), "API key must not leak into the error");
+  } finally {
+    await server.close();
+    restore();
+  }
+});
+
+test("listModels rejects invalid JSON, unknown shapes and timeouts", async () => {
+  const invalid = await stub((_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end("not json at all");
+  });
+  const unknownShape = await stub((_req, res) => sendJson(res, 200, { items: [] }));
+  const slow = await stub((_req, res) => {
+    setTimeout(() => {
+      if (!res.writableEnded && !res.destroyed) sendJson(res, 200, { data: [] });
+    }, 500);
+  });
+  try {
+    await assert.rejects(listModels(makeCfg({ apiBase: invalid.url })), /invalid JSON/);
+    await assert.rejects(listModels(makeCfg({ apiBase: unknownShape.url })), /unexpected model list shape/);
+    await assert.rejects(listModels(makeCfg({ apiBase: slow.url }), { timeoutMs: 40 }), /timed out/);
+  } finally {
+    await invalid.close();
+    await unknownShape.close();
+    await slow.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// FallbackProvider
+// ---------------------------------------------------------------------------
+
+class FakeProvider implements Provider {
+  calls = 0;
+  constructor(private readonly outcome: ModelReply | Error) {}
+  async chat(): Promise<ModelReply> {
+    this.calls++;
+    if (this.outcome instanceof Error) throw this.outcome;
+    return this.outcome;
+  }
+}
+class PrimaryFake extends FakeProvider {}
+class SecondaryFake extends FakeProvider {}
+
+test("FallbackProvider falls back on 5xx and emits a fallback event", async () => {
+  const primary = new PrimaryFake(httpError(500, "primary exploded"));
+  const secondary = new SecondaryFake(reply("from secondary"));
+  const events: Array<Record<string, unknown>> = [];
+  const result = await new FallbackProvider(primary, secondary).chat(
+    [],
+    [],
+    makeCfg(),
+    (e) => events.push(e as Record<string, unknown>),
+  );
+  assert.equal(result.content, "from secondary");
+  assert.equal(primary.calls, 1);
+  assert.equal(secondary.calls, 1);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].type, "fallback");
+  assert.equal(events[0].from, "PrimaryFake");
+  assert.equal(events[0].to, "SecondaryFake");
+  assert.match(String(events[0].reason), /primary exploded/);
+});
+
+test("FallbackProvider does not fall back on 4xx", async () => {
+  const err = httpError(400, "HTTP 400: bad request");
+  const primary = new PrimaryFake(err);
+  const secondary = new SecondaryFake(reply("unused"));
+  const events: unknown[] = [];
+  await assert.rejects(
+    new FallbackProvider(primary, secondary).chat([], [], makeCfg(), (e) => events.push(e)),
+    (e: unknown) => e === err,
+  );
+  assert.equal(secondary.calls, 0);
+  assert.equal(events.length, 0);
+});
+
+test("FallbackProvider surfaces the secondary error when both fail", async () => {
+  const primary = new PrimaryFake(httpError(503, "primary down"));
+  const secondary = new SecondaryFake(httpError(500, "secondary down"));
+  const events: Array<Record<string, unknown>> = [];
+  await assert.rejects(
+    new FallbackProvider(primary, secondary).chat([], [], makeCfg(), (e) => events.push(e as Record<string, unknown>)),
+    /secondary down/,
+  );
+  assert.equal(events.length, 1);
+  assert.equal(events[0].type, "fallback");
+  assert.match(String(events[0].reason), /primary down/, "primary reason is preserved on the event");
+});
+
+test("FallbackProvider does not replay a 4xx-shaped message that merely mentions stream", async () => {
+  const err = new Error("HTTP 400: invalid stream option");
+  const primary = new PrimaryFake(err);
+  const secondary = new SecondaryFake(reply("unused"));
+  const events: unknown[] = [];
+  await assert.rejects(
+    new FallbackProvider(primary, secondary).chat([], [], makeCfg(), (e) => events.push(e)),
+    (e: unknown) => e === err,
+  );
+  assert.equal(secondary.calls, 0, "a request-shape error must not be replayed on the other provider");
+  assert.equal(events.length, 0);
+});
+
+test("FallbackProvider still falls back on real transport symptoms without a status", async () => {
+  const messages = [
+    "fetch failed",
+    "read ECONNRESET",
+    "getaddrinfo ENOTFOUND gw.example",
+    "getaddrinfo EAI_AGAIN gw.example",
+    "connect ETIMEDOUT 10.0.0.1:443",
+    "socket hang up",
+    "stream terminated",
+    "premature close",
+    "empty response body",
+    "request timed out",
+    "network error",
+  ];
+  for (const message of messages) {
+    const primary = new PrimaryFake(new Error(message));
+    const secondary = new SecondaryFake(reply("from secondary"));
+    const result = await new FallbackProvider(primary, secondary).chat([], [], makeCfg());
+    assert.equal(result.content, "from secondary", `must fall back on: ${message}`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// withTrace / TraceCollector
+// ---------------------------------------------------------------------------
+
+test("withTrace records success with tokens, timing and a sanitized URL", async () => {
+  const collector = new TraceCollector();
+  const value = await withTrace(
+    collector,
+    { provider: "p", model: "m", url: "https://gw.example/v1/chat?token=secret&foo=1", stream: true },
+    async () => ({ ok: true }),
+    () => ({ status: 200, promptTokens: 3, completionTokens: 2, cachedPromptTokens: 1 }),
+  );
+  assert.deepEqual(value, { ok: true });
+  const [entry] = collector.list();
+  assert.equal(entry.provider, "p");
+  assert.equal(entry.model, "m");
+  assert.equal(entry.status, 200);
+  assert.equal(entry.stream, true);
+  assert.ok(entry.durationMs >= 0);
+  assert.equal(entry.promptTokens, 3);
+  assert.equal(entry.completionTokens, 2);
+  assert.equal(entry.cachedPromptTokens, 1);
+  assert.ok(!entry.url.includes("secret"), "sensitive query param removed");
+  assert.ok(entry.url.includes("foo=1"), "harmless query param kept");
+});
+
+test("withTrace records sanitized, truncated failures and rethrows the original error", async () => {
+  const collector = new TraceCollector();
+  const original = new Error("HTTP 401: Bearer sk-test-123 rejected");
+  await assert.rejects(
+    withTrace(collector, { provider: "p", model: "m", url: "https://gw.example/v1/chat", stream: false }, async () => {
+      throw original;
+    }),
+    (e: unknown) => e === original,
+  );
+  const [entry] = collector.list();
+  assert.equal(entry.status, null);
+  assert.ok(entry.error, "an error summary is recorded");
+  assert.ok(!entry.error.includes("sk-test-123"), "credential fragment removed");
+  assert.ok((entry.error ?? "").length <= 300);
+
+  await assert.rejects(
+    withTrace(collector, { provider: "p", model: "m", url: "https://gw.example/v1/chat", stream: false }, async () => {
+      throw new Error("x".repeat(400));
+    }),
+  );
+  assert.ok((collector.list()[0].error ?? "").length <= 300, "long errors are truncated");
+});
+
+test("TraceCollector is a newest-first ring buffer with a hard limit", () => {
+  const collector = new TraceCollector(3);
+  for (let i = 0; i < 5; i++) {
+    const entry: TraceEntry = {
+      at: i, provider: "p", model: "m", url: "u", status: 200, stream: false,
+      attempts: 1, durationMs: 0, promptTokens: 0, completionTokens: 0, cachedPromptTokens: 0,
+    };
+    collector.add(entry);
+  }
+  assert.equal(collector.list().length, 3);
+  assert.deepEqual(collector.list().map((e) => e.at), [4, 3, 2]);
+  collector.clear();
+  assert.equal(collector.list().length, 0);
+});
+
+test("sanitizeUrl drops credential params whatever they are called", () => {
+  const url = sanitizeUrl(
+    "https://gw.example/v1/chat?api_key=A1&apikey=A2&access_token=A3&Authorization=A4&password=A5&client_secret=A6&foo=1",
+  );
+  for (const value of ["A1", "A2", "A3", "A4", "A5", "A6"]) {
+    assert.equal(url.includes(value), false, `credential value ${value} must not survive`);
+  }
+  assert.ok(url.includes("foo=1"), "a harmless param is kept");
+
+  // The textual fallback for a value that is not an absolute URL.
+  assert.equal(sanitizeUrl("/v1/chat?api_key=A1&foo=1"), "/v1/chat?api_key=[redacted]&foo=1");
+});
+
+// ---------------------------------------------------------------------------
+// AnthropicProvider
+// ---------------------------------------------------------------------------
+
+const ANTHROPIC_KEY_ENV = "NEXON_TEST_ANTHROPIC_KEY";
+
+test("Anthropic: non-streaming text reply, system split out, usage mapped", async () => {
+  const restore = withEnv(ANTHROPIC_KEY_ENV, "sk-ant-test-key");
+  const server = await stub((_req, res) => {
+    sendJson(res, 200, {
+      type: "message",
+      role: "assistant",
+      content: [{ type: "text", text: "pong" }],
+      stop_reason: "end_turn",
+      usage: { input_tokens: 10, output_tokens: 4, cache_read_input_tokens: 2 },
+    });
+  });
+  try {
+    const provider = new AnthropicProvider({ apiKeyEnv: ANTHROPIC_KEY_ENV, baseUrl: `${server.url}/v1` });
+    const messages: ChatMessage[] = [
+      { role: "system", content: "sys" },
+      { role: "user", content: "hi" },
+    ];
+    const result = await provider.chat(messages, [], makeCfg({ model: "claude-test" }));
+
+    assert.equal(result.content, "pong");
+    assert.deepEqual(result.usage, { promptTokens: 10, completionTokens: 4, cachedPromptTokens: 2 });
+
+    const req = server.requests[0];
+    assert.equal(req.url, "/v1/messages");
+    assert.equal(req.headers["x-api-key"], "sk-ant-test-key");
+    assert.equal(req.headers["anthropic-version"], "2023-06-01");
+    const body = JSON.parse(req.body) as Record<string, unknown>;
+    assert.equal(body.model, "claude-test");
+    assert.equal(body.system, "sys");
+    assert.equal(body.stream, undefined, "no onEvent = non-streaming");
+    assert.deepEqual(body.messages, [{ role: "user", content: [{ type: "text", text: "hi" }] }]);
+  } finally {
+    await server.close();
+    restore();
+  }
+});
+
+test("Anthropic: tools, tool_use/tool_result blocks and image data URLs are converted", async () => {
+  const server = await stub((_req, res) => {
+    sendJson(res, 200, {
+      type: "message",
+      role: "assistant",
+      content: [
+        { type: "text", text: "calling" },
+        { type: "tool_use", id: "tu1", name: "bash", input: { command: "pwd", timeout_s: 5 } },
+      ],
+      stop_reason: "tool_use",
+      usage: { input_tokens: 7, output_tokens: 3 },
+    });
+  });
+  try {
+    const provider = new AnthropicProvider({ apiKeyEnv: "", baseUrl: `${server.url}/v1` });
+    const tools = [{
+      type: "function",
+      function: {
+        name: "bash",
+        description: "run a command",
+        parameters: { type: "object", properties: { command: { type: "string" } } },
+      },
+    }];
+    const messages: ChatMessage[] = [
+      { role: "user", content: "start" },
+      { role: "assistant", content: null, tool_calls: [{ id: "t1", name: "bash", arguments: { command: "ls" } }] },
+      { role: "tool", content: "out", tool_call_id: "t1" },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "see" },
+          { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } },
+        ],
+      },
+    ];
+    const result = await provider.chat(messages, tools, makeCfg({ model: "claude-test" }));
+
+    assert.equal(result.toolCalls.length, 1);
+    assert.equal(result.toolCalls[0].id, "tu1");
+    assert.equal(result.toolCalls[0].name, "bash");
+    assert.equal(result.toolCalls[0].arguments.command, "pwd");
+    assert.equal(result.toolCalls[0].arguments.timeout_s, 5);
+
+    const body = JSON.parse(server.requests[0].body) as {
+      tools: Array<Record<string, unknown>>;
+      messages: Array<{ role: string; content: Array<Record<string, unknown>> }>;
+    };
+    assert.deepEqual(body.tools[0], {
+      name: "bash",
+      description: "run a command",
+      input_schema: { type: "object", properties: { command: { type: "string" } } },
+    });
+    assert.deepEqual(body.messages[1].content[0], {
+      type: "tool_use", id: "t1", name: "bash", input: { command: "ls" },
+    });
+    assert.equal(body.messages[2].role, "user");
+    assert.deepEqual(body.messages[2].content[0], { type: "tool_result", tool_use_id: "t1", content: "out" });
+    assert.deepEqual(body.messages[3].content[1], {
+      type: "image", source: { type: "base64", media_type: "image/png", data: "AAAA" },
+    });
+  } finally {
+    await server.close();
+  }
+});
+
+test("Anthropic: streaming assembles text and partial tool JSON", async () => {
+  const server = await stub((_req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    const emit = (event: unknown) => res.write(`data: ${JSON.stringify(event)}\n\n`);
+    emit({ type: "message_start", message: { usage: { input_tokens: 7, output_tokens: 0, cache_read_input_tokens: 2 } } });
+    emit({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
+    emit({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Hel" } });
+    emit({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "lo" } });
+    emit({ type: "content_block_stop", index: 0 });
+    emit({ type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "tu2", name: "bash" } });
+    emit({ type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: '{"command":"ec' } });
+    emit({ type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: 'ho hi"}' } });
+    emit({ type: "content_block_stop", index: 1 });
+    emit({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 9 } });
+    emit({ type: "message_stop" });
+    res.end();
+  });
+  try {
+    const provider = new AnthropicProvider({ apiKeyEnv: "", baseUrl: `${server.url}/v1` });
+    const events: Array<Record<string, unknown>> = [];
+    const result = await provider.chat(
+      [{ role: "user", content: "go" }],
+      [],
+      makeCfg({ model: "claude-test" }),
+      (e) => events.push(e as Record<string, unknown>),
+    );
+
+    const body = JSON.parse(server.requests[0].body) as Record<string, unknown>;
+    assert.equal(body.stream, true);
+    assert.equal(result.content, "Hello");
+    assert.equal(result.toolCalls.length, 1);
+    assert.equal(result.toolCalls[0].id, "tu2");
+    assert.equal(result.toolCalls[0].arguments.command, "echo hi");
+    assert.deepEqual(result.usage, { promptTokens: 7, completionTokens: 9, cachedPromptTokens: 2 });
+    assert.ok(events.some((e) => e.type === "delta" && e.text === "Hel"));
+    assert.ok(events.some((e) => e.type === "tool_delta"));
+  } finally {
+    await server.close();
+  }
+});
+
+test("Anthropic: provider adds thinking only when reasoning effort is set", async () => {
+  const server = await stub((_req, res) => {
+    sendJson(res, 200, { content: [{ type: "text", text: "ok" }], usage: {} });
+  });
+  try {
+    const provider = new AnthropicProvider({ apiKeyEnv: "", baseUrl: `${server.url}/v1` });
+    await provider.chat([{ role: "user", content: "hi" }], [], makeCfg());
+    await provider.chat([{ role: "user", content: "hi" }], [], withReasoning(makeCfg(), "high"));
+
+    const plain = JSON.parse(server.requests[0].body) as Record<string, unknown>;
+    const thinking = JSON.parse(server.requests[1].body) as Record<string, unknown>;
+    assert.equal(plain.thinking, undefined);
+    assert.deepEqual(thinking.thinking, { type: "enabled", budget_tokens: 4096 });
+  } finally {
+    await server.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Existing OpenAI provider regression
+// ---------------------------------------------------------------------------
+
+test("OpenAIChatProvider request body is unchanged without reasoning effort and extended with it", async () => {
+  const server = await stub((_req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "hi" } }] })}\n\n`);
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 1, completion_tokens: 1 } })}\n\n`);
+    res.write("data: [DONE]\n\n");
+    res.end();
+  });
+  try {
+    const provider = new OpenAIChatProvider();
+    const cfg = makeCfg({ apiBase: server.url, apiKeyEnv: "" });
+    await provider.chat([{ role: "user", content: "hi" }], [], cfg);
+    await provider.chat([{ role: "user", content: "hi" }], [], withReasoning(cfg, "low"));
+
+    const plain = JSON.parse(server.requests[0].body) as Record<string, unknown>;
+    const withEffort = JSON.parse(server.requests[1].body) as Record<string, unknown>;
+    assert.equal("reasoning_effort" in plain, false, "default body must not gain a reasoning field");
+    assert.equal(plain.model, cfg.model);
+    assert.equal(plain.stream, true);
+    assert.equal(plain.temperature, 0);
+    assert.deepEqual(plain.stream_options, { include_usage: true });
+    assert.equal(plain.tool_choice, "auto");
+    assert.equal(withEffort.reasoning_effort, "low");
+  } finally {
+    await server.close();
+  }
+});
+
+test("modelsUrl follows the protocol and the /v1 suffix", () => {
+  assert.equal(modelsUrl("https://api.openai.com/v1", "openai-chat").toString(), "https://api.openai.com/v1/models");
+  assert.equal(modelsUrl("https://api.openai.com/v1/", "openai-chat").toString(), "https://api.openai.com/v1/models");
+  assert.equal(
+    modelsUrl("https://api.openai.com/v1", "openai-responses").toString(),
+    "https://api.openai.com/v1/models",
+  );
+  // Anthropic: a stored /v1 base keeps it; anything else gets /v1 inserted.
+  assert.equal(
+    modelsUrl("https://api.anthropic.com/v1", "anthropic").toString(),
+    "https://api.anthropic.com/v1/models",
+  );
+  assert.equal(
+    modelsUrl("https://api.z.ai/api/anthropic/", "anthropic").toString(),
+    "https://api.z.ai/api/anthropic/v1/models",
+  );
+  assert.throws(() => modelsUrl("not-a-url", "openai-chat"), /Invalid URL/);
+});
+
+// Mirrors `config.providerConfigRules.templateRules` order in ZCode's
+// `config/provider/zcode-builtin.json` snapshot; kept in the test so a
+// reordered or trimmed catalogue fails without needing that repository.
+const TEMPLATE_IDS_IN_SOURCE_ORDER = [
+  "zai-api",
+  "zai-standard-api",
+  "bigmodel-api",
+  "bigmodel-standard-api",
+  "moonshot-kimi",
+  "kimi-code-cn",
+  "kimi-code-intl",
+  "minimax",
+  "minimax-m-plan-cn",
+  "deepseek",
+  "qwen-alibaba-model-studio-cn",
+  "qwen-alibaba-model-studio-intl",
+  "qwen-coding-plan-cn",
+  "qwen-token-plan-team-cn",
+  "xiaomi-mimo",
+  "xiaomi-mimo-token-plan",
+  "tencent-tokenhub-cn",
+  "tencent-tokenhub-intl",
+  "volcengine-ark",
+  "volcengine-coding-plan",
+  "volcengine-agent-plan",
+  "stepfun",
+  "stepfun-step-plan",
+  "openai",
+  "anthropic",
+  "xai",
+  "siliconflow-cn",
+  "openrouter",
+  "opencode-go-responses",
+  "opencode-go-messages",
+  "opencode-go-chat",
+  "opencode-zen-responses",
+  "opencode-zen-messages",
+  "opencode-zen-chat",
+];
+
+/** Strings that would look like a credential value rather than metadata. */
+const KEY_LIKE_VALUE = /(?:^|[^a-z0-9])sk-[a-z0-9_-]{16,}/i;
+
+test("provider templates mirror the ZCode built-in catalogue without credentials", () => {
+  assert.equal(PROVIDER_TEMPLATES.length, 34);
+  assert.deepEqual(PROVIDER_TEMPLATES.map((template) => template.id), TEMPLATE_IDS_IN_SOURCE_ORDER);
+
+  const ids = new Set<string>();
+  for (const template of PROVIDER_TEMPLATES) {
+    assert.ok(!ids.has(template.id), `${template.id}: duplicate id`);
+    ids.add(template.id);
+
+    assert.ok(template.name.length > 0, `${template.id}: name`);
+    assert.ok(template.nameEn.length > 0, `${template.id}: nameEn`);
+    assert.ok(
+      ["anthropic", "openai-chat", "openai-responses"].includes(template.protocol),
+      `${template.id}: protocol`,
+    );
+    assert.match(template.apiBase, /^https:\/\//, `${template.id}: apiBase`);
+    assert.match(template.apiBase, /^https:\/\/[^/]+/, `${template.id}: apiBase has a host`);
+    assert.match(template.keyUrl ?? "", /^https:\/\//, `${template.id}: keyUrl`);
+    assert.ok((template.logoKey ?? "").length > 0, `${template.id}: logoKey`);
+    assert.ok(Array.isArray(template.models) && template.models.length > 0, `${template.id}: models`);
+    for (const model of template.models ?? []) {
+      assert.ok(model.length > 0, `${template.id}: empty model id`);
+    }
+
+    // The picker has no "official / other" sections any more: the template shape must not carry one.
+    assert.equal("group" in template, false, `${template.id}: no group field`);
+    // `docs` was removed: every template left it empty and no caller read it.
+    assert.equal("docs" in template, false, `${template.id}: no unused docs field`);
+
+    // A template carries no credential field; `keyUrl`/`logoKey` are metadata
+    // and a key console path containing `apiKey` or `api-keys` is a URL, not a key.
+    assert.ok(
+      !Object.keys(template).some((field) => /^(api_?key|key|secret|token|password)$/i.test(field)),
+      `${template.id}: no key field`,
+    );
+    const strings: unknown[] = [template.name, template.nameEn, template.note, ...(template.models ?? [])];
+    for (const value of strings) {
+      if (typeof value !== "string") continue;
+      assert.doesNotMatch(value, KEY_LIKE_VALUE, `${template.id}: credential-shaped value`);
+    }
+  }
+
+  assert.equal(PROVIDER_TEMPLATES.length, 34);
+});
+
+test("provider templates keep the ZCode snapshot values for known entries", () => {
+  const deepseek = PROVIDER_TEMPLATES.find((template) => template.id === "deepseek");
+  assert.equal(deepseek?.apiBase, "https://api.deepseek.com/anthropic");
+  assert.equal(deepseek?.protocol, "anthropic");
+  assert.equal(deepseek?.keyUrl, "https://platform.deepseek.com/api_keys");
+  assert.equal(deepseek?.logoKey, "deepseek");
+
+  const openrouter = PROVIDER_TEMPLATES.find((template) => template.id === "openrouter");
+  assert.equal(openrouter?.protocol, "anthropic");
+  assert.equal(openrouter?.apiBase, "https://openrouter.ai/api");
+  assert.equal(openrouter?.logoKey, "openrouter");
+  assert.equal(openrouter?.models?.length, 70);
+
+  // Coding-Plan templates are the only ones carrying a note.
+  const withNote = PROVIDER_TEMPLATES.filter((template) => template.note !== undefined).map((t) => t.id);
+  assert.deepEqual(withNote, ["zai-api", "bigmodel-api"]);
+});

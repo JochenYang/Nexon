@@ -1,4 +1,5 @@
-import type { Config, ChatMessage, ModelReply, ToolCall, Usage } from "./types.js";
+import type { Config, ChatMessage, ModelReply, ToolArguments, ToolCall, Usage } from "./types.js";
+import { sanitizeText, sanitizeUrl } from "./trace.js";
 
 export interface ChatOpts {
   toolChoice?: "auto" | "none";
@@ -12,11 +13,69 @@ export interface Provider {
   chat(messages: ChatMessage[], tools: unknown[], cfg: Config, onEvent?: (e: unknown) => void, opts?: ChatOpts): Promise<ModelReply>;
 }
 
-function authHeader(cfg: Config): Record<string, string> {
+function credentialOf(cfg: Config, explicitKey?: string | null): string | undefined {
+  // An explicit key (from a provider profile) wins; `null` means the profile has
+  // no usable key, so no credential header is sent and no environment variable
+  // is consulted behind the caller's back. `undefined` keeps the legacy
+  // `apiKeyEnv` behaviour.
+  return explicitKey !== undefined
+    ? explicitKey ?? undefined
+    : cfg.apiKeyEnv ? process.env[cfg.apiKeyEnv] : undefined;
+}
+
+function authHeader(cfg: Config, explicitKey?: string | null): Record<string, string> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
-  const key = cfg.apiKeyEnv ? process.env[cfg.apiKeyEnv] : undefined;
+  const key = credentialOf(cfg, explicitKey);
   if (key) headers.Authorization = `Bearer ${key}`;
   return headers;
+}
+
+/** Upstream bodies can echo the request headers; the key never leaves this function. */
+function redactKey(text: string, key: string | undefined): string {
+  return sanitizeText(key ? text.split(key).join("[redacted]") : text);
+}
+
+/** Options that let a resolved provider profile override config-derived values. */
+export interface OpenAIProviderOptions {
+  /** Explicit key; `null` means "configured without a key", `undefined` reads `cfg.apiKeyEnv`. */
+  apiKey?: string | null;
+  /** Base URL from the resolved profile, else `cfg.apiBase`. */
+  baseUrl?: string;
+  /** Model from the resolved profile, else `cfg.model`. */
+  model?: string;
+}
+
+function requestBase(cfg: Config, override?: string): string {
+  return (override ?? cfg.apiBase).replace(/\/$/, "");
+}
+
+function requestModel(cfg: Config, override?: string): string {
+  return override && override !== "" ? override : cfg.model;
+}
+
+export type ReasoningEffort = "minimal" | "low" | "medium" | "high";
+
+const REASONING_EFFORTS: readonly ReasoningEffort[] = ["minimal", "low", "medium", "high"];
+
+/**
+ * Read the optional reasoning-effort setting.
+ *
+ * Deliberately not declared on `Config`: providers treat it as an opt-in
+ * extension so existing configs keep producing byte-identical request bodies
+ * (no `reasoning_effort` / `thinking` field at all). Unknown values are ignored
+ * rather than guessed, so a typo cannot silently change the request.
+ */
+export function resolveReasoning(cfg: Config): ReasoningEffort | undefined {
+  const raw = (cfg as Config & { reasoningEffort?: unknown }).reasoningEffort;
+  return typeof raw === "string" && (REASONING_EFFORTS as readonly string[]).includes(raw)
+    ? (raw as ReasoningEffort)
+    : undefined;
+}
+
+/** Only add the field when the caller opted in; keep the default body unchanged. */
+function reasoningField(cfg: Config): Record<string, unknown> {
+  const effort = resolveReasoning(cfg);
+  return effort ? { reasoning_effort: effort } : {};
 }
 
 function usageOf(raw: unknown): Usage {
@@ -32,27 +91,38 @@ function usageOf(raw: unknown): Usage {
   };
 }
 
+/**
+ * Normalise one tool call's arguments without losing any of them: `bash` reads
+ * `command` / `timeout_s` / `description`, an MCP tool reads its own schema.
+ * A string that is not JSON yields `{}`, which bash reports as a missing
+ * command rather than running anything.
+ *
+ * Exported because the Anthropic adapter has to preserve arguments the same way.
+ */
+export function toolArguments(raw: unknown): ToolArguments {
+  let parsed: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return {};
+    }
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+  // Copy: tools receive this object, and the provider payload must stay untouched.
+  return { ...(parsed as Record<string, unknown>) } as ToolArguments;
+}
+
 function toolCallsOf(msg: Record<string, unknown>): ToolCall[] {
   const raw = msg.tool_calls;
   if (!Array.isArray(raw)) return [];
   return raw.map((t, i) => {
     const tc = (t && typeof t === "object" ? t : {}) as Record<string, unknown>;
     const fn = (tc.function ?? {}) as Record<string, unknown>;
-    let args: Record<string, unknown> = {};
-    try {
-      const a = fn.arguments;
-      args = typeof a === "string" ? JSON.parse(a) : (a && typeof a === "object" ? a as Record<string, unknown> : {});
-    } catch {
-      args = {};
-    }
     return {
       id: String(tc.id ?? `call_${i}`),
       name: String(fn.name ?? "bash"),
-      arguments: {
-        command: typeof args.command === "string" ? args.command : "",
-        timeout_s: typeof args.timeout_s === "number" ? args.timeout_s : undefined,
-        description: typeof args.description === "string" ? args.description : undefined,
-      },
+      arguments: toolArguments(fn.arguments),
     };
   });
 }
@@ -167,23 +237,21 @@ function feedSSE(
 function stateToReply(state: StreamState): ModelReply {
   const toolCalls: ToolCall[] = [...state.calls.entries()]
     .sort((a, b) => a[0] - b[0])
-    .map(([, c]) => {
-      let args: Record<string, unknown> = {};
-      try { args = JSON.parse(c.args || "{}"); } catch { args = {}; }
-      return {
-        id: c.id || `call_${Math.random().toString(36).slice(2)}`,
-        name: c.name || "bash",
-        arguments: {
-          command: typeof args.command === "string" ? args.command : "",
-          timeout_s: typeof args.timeout_s === "number" ? args.timeout_s : undefined,
-          description: typeof args.description === "string" ? args.description : undefined,
-        },
-      };
-    });
+    .map(([, c]) => ({
+      id: c.id || `call_${Math.random().toString(36).slice(2)}`,
+      name: c.name || "bash",
+      arguments: toolArguments(c.args || "{}"),
+    }));
   return { content: state.content || null, toolCalls, usage: state.usage };
 }
 
 export class OpenAIChatProvider implements Provider {
+  private readonly options: OpenAIProviderOptions;
+
+  constructor(options: OpenAIProviderOptions = {}) {
+    this.options = options;
+  }
+
   async chat(
     messages: ChatMessage[],
     tools: unknown[],
@@ -191,14 +259,16 @@ export class OpenAIChatProvider implements Provider {
     onEvent?: (e: unknown) => void,
     opts?: ChatOpts,
   ): Promise<ModelReply> {
-    const url = `${cfg.apiBase.replace(/\/$/, "")}/chat/completions`;
+    const url = `${requestBase(cfg, this.options.baseUrl)}/chat/completions`;
     const body = {
-      model: cfg.model, messages, tools,
+      model: requestModel(cfg, this.options.model), messages, tools,
       tool_choice: opts?.toolChoice ?? "auto",
       stream: true, temperature: 0,
       stream_options: { include_usage: true },
+      ...reasoningField(cfg),
     };
-    const headers = authHeader(cfg);
+    const headers = authHeader(cfg, this.options.apiKey);
+    const key = credentialOf(cfg, this.options.apiKey);
     const maxRetries = opts?.streamMaxRetries ?? 3;
     // State persists across reconnections: partial tool args survive a drop.
     const state = newStreamState();
@@ -209,10 +279,14 @@ export class OpenAIChatProvider implements Provider {
         const res = await fetch(url, {
           method: "POST", headers, body: JSON.stringify(body),
           signal: opts?.signal ?? AbortSignal.timeout(300_000),
+          // A redirect could carry the Authorization header to another host.
+          redirect: "manual",
         });
         if (!res.ok) {
           const text = await res.text();
-          const err = new Error(`HTTP ${res.status}: ${text.slice(0, 300)}`);
+          const hint = res.status >= 300 && res.status < 400
+            ? " (redirects are not followed; point apiBase at the final address)" : "";
+          const err = new Error(`HTTP ${res.status}${hint} from ${sanitizeUrl(url)}: ${redactKey(text.slice(0, 300), key)}`);
           (err as { status?: number }).status = res.status;
           throw err;
         }
@@ -240,16 +314,38 @@ export class OpenAIChatProvider implements Provider {
 
 /** Non-streaming provider, used as a fallback when a relay dislikes SSE. */
 export class OpenAIJsonProvider implements Provider {
+  private readonly options: OpenAIProviderOptions;
+
+  constructor(options: OpenAIProviderOptions = {}) {
+    this.options = options;
+  }
+
   async chat(messages: ChatMessage[], tools: unknown[], cfg: Config, _onEvent?: (e: unknown) => void, opts?: ChatOpts): Promise<ModelReply> {
-    const url = `${cfg.apiBase.replace(/\/$/, "")}/chat/completions`;
+    const url = `${requestBase(cfg, this.options.baseUrl)}/chat/completions`;
+    const key = credentialOf(cfg, this.options.apiKey);
     const res = await fetch(url, {
       method: "POST",
-      headers: authHeader(cfg),
-      body: JSON.stringify({ model: cfg.model, messages, tools, tool_choice: opts?.toolChoice ?? "auto", temperature: 0 }),
+      headers: authHeader(cfg, this.options.apiKey),
+      body: JSON.stringify({
+        model: requestModel(cfg, this.options.model), messages, tools, tool_choice: opts?.toolChoice ?? "auto", temperature: 0,
+        ...reasoningField(cfg),
+      }),
       signal: opts?.signal ?? AbortSignal.timeout(300_000),
+      redirect: "manual",
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
-    const j = (await res.json()) as Record<string, unknown>;
+    if (!res.ok) {
+      const text = await res.text();
+      const hint = res.status >= 300 && res.status < 400
+        ? " (redirects are not followed; point apiBase at the final address)" : "";
+      throw new Error(`HTTP ${res.status}${hint} from ${sanitizeUrl(url)}: ${redactKey(text.slice(0, 300), key)}`);
+    }
+    let j: Record<string, unknown>;
+    try {
+      j = (await res.json()) as Record<string, unknown>;
+    } catch {
+      // A malformed 200 body may echo the key, and a parser message would carry a fragment of it out.
+      throw new Error(`Chat Completions returned invalid JSON from ${sanitizeUrl(url)}`);
+    }
     const choice = ((j.choices as Array<Record<string, unknown>>) ?? [])[0] ?? {};
     const msg = (choice.message ?? {}) as Record<string, unknown>;
     return {
@@ -257,5 +353,63 @@ export class OpenAIJsonProvider implements Provider {
       toolCalls: toolCallsOf(msg),
       usage: usageOf(j.usage),
     };
+  }
+}
+
+function statusOf(err: unknown): number | undefined {
+  const status = err && typeof err === "object" ? (err as { status?: unknown }).status : undefined;
+  return typeof status === "number" ? status : undefined;
+}
+
+/**
+ * A transport failure is worth retrying on another transport; a request-shape
+ * error is not (the other provider would reject it identically). Caller aborts
+ * are never retried.
+ */
+function isTransportFailure(err: unknown): boolean {
+  if (err instanceof Error && err.name === "AbortError") return false;
+  const status = statusOf(err);
+  if (status !== undefined) return status === 429 || status >= 500;
+  const text = err instanceof Error ? err.message : String(err);
+  // Only real transport symptoms. A bare `stream` / `socket` / `terminated`
+  // matched unrelated text ("invalid stream option", a 4xx body quoting the
+  // request) and replayed a request the other provider would reject too.
+  return /fetch failed|network|ECONN|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up|stream terminated|premature close|empty response body|timed out/i.test(text);
+}
+
+function providerLabel(provider: Provider): string {
+  const name = provider.constructor?.name;
+  return name && name !== "Object" ? name : "provider";
+}
+
+/**
+ * Try `primary`, and fall back to `secondary` only on transport failures
+ * (network error, interrupted stream, 429/5xx). A 4xx means the request itself
+ * is wrong, so it is rethrown untouched instead of being replayed elsewhere.
+ */
+export class FallbackProvider implements Provider {
+  constructor(private readonly primary: Provider, private readonly secondary: Provider) {}
+
+  async chat(
+    messages: ChatMessage[],
+    tools: unknown[],
+    cfg: Config,
+    onEvent?: (e: unknown) => void,
+    opts?: ChatOpts,
+  ): Promise<ModelReply> {
+    try {
+      return await this.primary.chat(messages, tools, cfg, onEvent, opts);
+    } catch (err) {
+      if (!isTransportFailure(err) || opts?.signal?.aborted) throw err;
+      onEvent?.({
+        type: "fallback",
+        reason: sanitizeText(err),
+        from: providerLabel(this.primary),
+        to: providerLabel(this.secondary),
+      });
+      // The secondary error is what the caller sees; the primary reason above
+      // is already in the fallback event for diagnostics.
+      return this.secondary.chat(messages, tools, cfg, onEvent, opts);
+    }
   }
 }

@@ -61,6 +61,12 @@
            opacity: 0; transition: opacity .12s, background .12s, color .12s; cursor: pointer; }
   .close svg { width: 10px; height: 10px; }
   .close:hover { background: var(--hair); color: var(--ink); }
+  /* The close button's label, in the page's own style: a native `title` is the system's look, and the browser
+     draws it whether or not the page is receiving mouse events. */
+  .close[data-tip]::after { content: attr(data-tip); position: absolute; top: calc(100% + 6px); right: 0;
+           padding: 3px 7px; border-radius: 6px; background: var(--ink); color: var(--raised); font-size: 11.5px;
+           line-height: 1.3; white-space: nowrap; opacity: 0; pointer-events: none; transition: opacity .12s; }
+  .close[data-tip]:hover::after, .close[data-tip]:focus-visible::after { opacity: 1; }
   .card:hover .close { opacity: 1; }
   .card:hover .when { opacity: 0; }
   @media (prefers-reduced-motion: reduce) { .card, .gone .card { animation-duration: .01s; } }
@@ -93,13 +99,20 @@ function report() {
 }
 
 // Over a card the pointer is the notice's (to hover, to click); anywhere else it passes through to what is under the
-// window. Each card leaves after LIFE; all of them wait while the pointer is over one.
+// window. Which of the two it is, the main process decides from the rectangles below: a window that ignores mouse
+// events only receives forwarded moves, so the page cannot be the one to say when a click will land.
 let hovered = false;
 function hover(over) {
   if (over === hovered) return;
   hovered = over;
-  bridge.pointer(over);
   for (const slot of stack.children) if (over) clearTimeout(slot.timer); else arm(slot, LIFE / 2);
+}
+// The cards' rectangles in the window's own coordinates, sent again whenever they move.
+function reportBounds() {
+  bridge.bounds([...stack.querySelectorAll(".card")].map((card) => {
+    const r = card.getBoundingClientRect();
+    return { x: r.left, y: r.top, width: r.width, height: r.height };
+  }));
 }
 document.addEventListener("mousemove", (event) => hover(Boolean(event.target.closest?.(".card"))));
 document.documentElement.addEventListener("mouseleave", () => hover(false));
@@ -115,6 +128,7 @@ function remove(slot) {
   setTimeout(() => {
     slot.remove();
     if (!stack.querySelector(".card:hover")) hover(false);   // the card under the pointer went
+    reportBounds();
     report();
   }, 380);
 }
@@ -157,15 +171,18 @@ function show(note) {
   status.append(el("span", "body", note.ok ? words.done : (note.body || words.stopped)));
   text.append(head, status);
   const close = el("button", "close");
-  close.title = words.close;
+  close.dataset.tip = words.close;
   close.setAttribute("aria-label", words.close);
   close.innerHTML = CROSS;
   close.addEventListener("click", (event) => { event.stopPropagation(); remove(slot); });
   card.append(art, text, close);
   card.addEventListener("click", () => { bridge.open(note.id || ""); remove(slot); });
+  // A card slides in, so where it is when it settles is not where it was when it was added.
+  card.addEventListener("animationend", reportBounds);
   inner.append(card);
   slot.append(inner);
   stack.prepend(slot);                                // the newest on top, where the eye lands
+  reportBounds();
   arm(slot, LIFE);
   if (note.sound !== false) ring(Boolean(note.ok));
   const live = [...stack.children].filter((s) => !s.classList.contains("gone"));

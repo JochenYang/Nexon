@@ -1,0 +1,1342 @@
+/**
+ * Provider profiles and their credentials.
+ *
+ * Profiles live in `<home>/providers.json` and never carry a key: they only hold
+ * a reference (`store:<id>` meaning THIS provider's own credential entry, or
+ * `env:NAME`). Secrets live in `<home>/credentials.json`, written atomically
+ * with mode 0600 inside a 0700 directory on POSIX, and with an explicit DACL on
+ * Windows (inheritance removed; only the current account, SYSTEM and
+ * Administrators). An over-permissive credentials file is refused on read.
+ *
+ * `readKey` is the ONLY function in this module that returns a secret. Every
+ * other surface (list/get/export/describe) is key-free by construction, and no
+ * error message ever echoes a key.
+ */
+
+import { execFile, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+
+export type ProviderProtocol = "openai-chat" | "anthropic" | "openai-responses";
+
+/** One model entry of a profile. Only `id` is required. */
+export interface ProviderModel {
+  id: string;
+  /** Context window in tokens; a finite non-negative integer. */
+  contextWindow?: number;
+  vision?: boolean;
+  /** Absent means enabled; `false` keeps the model out of default selection. */
+  enabled?: boolean;
+}
+
+/** One provider profile. No secrets: `keyRef` names where the key lives. */
+export interface ProviderProfile {
+  /** Slug of the name plus a short random suffix; stable once created. */
+  id: string;
+  name: string;
+  protocol: ProviderProtocol;
+  apiBase: string;
+  /** `store:<own id>` (this credentials file) or `env:NAME`. Absent = not configured. */
+  keyRef?: string;
+  models?: ProviderModel[];
+  defaultModel?: string;
+  pinned?: boolean;
+  /** Absent means enabled; `false` keeps the profile out of default selection. */
+  enabled?: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** What a caller may pass to {@link saveProvider}. Timestamps are managed here. */
+export interface ProviderDraft {
+  /** Present to update; absent to create (an id is generated from the name). */
+  id?: string;
+  name: string;
+  protocol: ProviderProtocol;
+  apiBase: string;
+  keyRef?: string | null;
+  models?: (string | ProviderModel)[] | null;
+  defaultModel?: string | null;
+  pinned?: boolean | null;
+  enabled?: boolean | null;
+}
+
+/** Key status for the UI: never contains the key itself. */
+export interface KeyDescription {
+  configured: boolean;
+  source: "store" | "env" | "none";
+  writable: boolean;
+  /** First 4 + ellipsis + last 4 for keys of 20+ chars; shorter keys are fully masked. */
+  masked?: string;
+}
+
+export interface ProvidersExport {
+  version: number;
+  providers: ProviderProfile[];
+}
+
+export interface CredentialEntry {
+  key: string;
+  createdAt: number;
+}
+
+/** One parsed `keyRef`. An unrecognised reference yields `null`. */
+export type ParsedKeyRef =
+  | { kind: "store"; id: string }
+  | { kind: "env"; name: string };
+
+const PROVIDERS_VERSION = 1;
+const DIR_MODE = 0o700;
+const FILE_MODE = 0o600;
+const PROVIDER_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+/** Mask reveal threshold: shorter keys disclose no characters. */
+const MASK_REVEAL_MIN = 20;
+/** Fields that would smuggle a secret into an import payload. */
+const SECRET_FIELDS = ["key", "apiKey", "api_key", "secret"] as const;
+/** C0 controls and DEL are never valid in a key. */
+const CONTROL_CHARS = /[\u0000-\u001F\u007F]/;
+/** Field bounds: readable failures instead of unexpected files. */
+const MAX_NAME_CHARS = 200;
+const MAX_MODELS = 500;
+const MAX_MODEL_ID_CHARS = 200;
+const MAX_KEY_BYTES = 8192;
+const MAX_API_BASE_CHARS = 2048;
+const MAX_ENV_NAME_CHARS = 128;
+
+const SYSTEM_SID = "S-1-5-18";
+const ADMINISTRATORS_SID = "S-1-5-32-544";
+/**
+ * Rights that grant reading: ReadData, ReadEA, ReadAttributes, ReadPermissions,
+ * GenericAll, plus WRITE_DAC/WRITE_OWNER (either can re-grant read) and
+ * GENERIC_READ. Unsigned, because the high bit must not be lost to int32.
+ */
+const READ_RIGHTS_MASK = (
+  0x1 | 0x8 | 0x80 | 0x20000 | 0x40000 | 0x80000 | 0x10000000 | 0x80000000
+) >>> 0;
+const READ_RIGHTS_BIG = BigInt(READ_RIGHTS_MASK);
+
+function grantsRead(rights: number): boolean {
+  if (!Number.isFinite(rights)) return false;
+  const normalized = rights < 0 ? rights >>> 0 : Math.trunc(rights);
+  return (BigInt(normalized) & READ_RIGHTS_BIG) !== 0n;
+}
+
+export function providersPath(home: string): string {
+  return path.join(home, "providers.json");
+}
+
+export function credentialsPath(home: string): string {
+  return path.join(home, "credentials.json");
+}
+
+/* -------------------------------------------------------------------------- */
+/* keyRef                                                                      */
+/* -------------------------------------------------------------------------- */
+
+/** Parse a `keyRef`. Returns null for absent/blank/unrecognised references. */
+export function parseKeyRef(ref: string | undefined | null): ParsedKeyRef | null {
+  if (typeof ref !== "string") return null;
+  const trimmed = ref.trim();
+  if (trimmed === "") return null;
+  if (trimmed.startsWith("store:")) {
+    const id = trimmed.slice("store:".length);
+    return PROVIDER_ID.test(id) ? { kind: "store", id } : null;
+  }
+  if (trimmed.startsWith("env:")) {
+    const name = trimmed.slice("env:".length);
+    return ENV_NAME.test(name) && name.length <= MAX_ENV_NAME_CHARS
+      ? { kind: "env", name }
+      : null;
+  }
+  return null;
+}
+
+/** Validate a keyRef that a caller is about to persist; blank means absent. */
+function normalizeKeyRef(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "string") throw new Error("keyRef must be a string.");
+  const trimmed = raw.trim();
+  if (trimmed === "") return undefined;
+  if (parseKeyRef(trimmed) === null) {
+    // The reference itself is not a secret, but quote nothing arbitrary: report
+    // the accepted forms only, so a typo cannot echo a pasted key.
+    throw new Error('Invalid keyRef: use "store:<id>" or "env:NAME".');
+  }
+  return trimmed;
+}
+
+/* -------------------------------------------------------------------------- */
+/* generic helpers                                                             */
+/* -------------------------------------------------------------------------- */
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function finite(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function emptyEntryMap(): Record<string, CredentialEntry> {
+  // Null prototype: an entry named `__proto__` stays an ordinary own key.
+  return Object.create(null) as Record<string, CredentialEntry>;
+}
+
+/* -------------------------------------------------------------------------- */
+/* POSIX ownership / mode                                                      */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Refuse to read a credentials file that other users can read. Exported so the
+ * refusal can be tested on any platform; the filesystem check only runs on
+ * POSIX, where these mode bits are real. The message names the path and the
+ * required mode — never a key.
+ */
+export function assertCredentialsMode(file: string, mode: number): void {
+  const permission = mode & 0o777;
+  if ((permission & 0o077) !== 0) {
+    const found = permission.toString(8).padStart(3, "0");
+    throw new Error(
+      `Refusing to read ${file}: credentials must be mode 0600 (found ${found}). ` +
+        `Run: chmod 600 ${file}`,
+    );
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Windows ACLs                                                                */
+/* -------------------------------------------------------------------------- */
+
+function systemPath(...parts: string[]): string {
+  const root = process.env.SystemRoot ?? "C:\\Windows";
+  const candidate = path.join(root, "System32", ...parts);
+  return fs.existsSync(candidate) ? candidate : parts[parts.length - 1];
+}
+
+function psQuote(value: string): string {
+  return "'" + value.replace(/'/g, "''") + "'";
+}
+
+let cachedUserSid: string | undefined;
+
+/** The current account's SID. Uses the SID, never a localized account name. */
+function currentWindowsUserSid(): string {
+  if (cachedUserSid !== undefined) return cachedUserSid;
+
+  const whoami = spawnSync(systemPath("whoami.exe"), ["/user", "/fo", "csv", "/nh"], {
+    encoding: "utf8",
+    windowsHide: true,
+    timeout: 10_000,
+  });
+  const fromWhoami =
+    !whoami.error && whoami.status === 0 ? /S-1-\d+(?:-\d+)+/.exec(whoami.stdout ?? "") : null;
+  if (fromWhoami) {
+    cachedUserSid = fromWhoami[0];
+    return cachedUserSid;
+  }
+
+  const powershell = spawnSync(
+    systemPath("WindowsPowerShell", "v1.0", "powershell.exe"),
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      "[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
+    ],
+    { encoding: "utf8", windowsHide: true, timeout: 20_000 },
+  );
+  const fromPwsh =
+    !powershell.error && powershell.status === 0
+      ? /S-1-\d+(?:-\d+)+/.exec(powershell.stdout ?? "")
+      : null;
+  if (!fromPwsh) {
+    throw new Error("Could not determine the current Windows user SID; refusing to touch credentials.");
+  }
+  cachedUserSid = fromPwsh[0];
+  return cachedUserSid;
+}
+
+/** Restrict one file/directory to the current account, SYSTEM and Administrators. */
+function secureWindowsAcl(target: string): void {
+  const sid = currentWindowsUserSid();
+  const result = spawnSync(
+    systemPath("icacls.exe"),
+    [
+      target,
+      "/inheritance:r",
+      "/grant:r",
+      `*${sid}:(F)`,
+      `*${SYSTEM_SID}:(F)`,
+      `*${ADMINISTRATORS_SID}:(F)`,
+    ],
+    { encoding: "utf8", windowsHide: true, timeout: 20_000 },
+  );
+  if (result.error || result.status !== 0) {
+    const detail = (result.error?.message ?? result.stderr ?? "").trim().slice(0, 200);
+    throw new Error(
+      `Could not restrict ${target} to the current user, SYSTEM and Administrators` +
+        (detail === "" ? "." : `: ${detail}`),
+    );
+  }
+}
+
+/**
+ * Restrict a file to the current account. POSIX applies `mode`; Windows applies the same explicit
+ * DACL the credentials store uses, because a POSIX mode is ignored on NTFS.
+ */
+export function restrictFileToCurrentUser(file: string, mode = FILE_MODE): void {
+  if (process.platform === "win32") {
+    secureWindowsAcl(file);
+    return;
+  }
+  fs.chmodSync(file, mode);
+}
+
+const aclVerified = new Map<string, string>();
+function statSignature(stat: fs.Stats): string {
+  // Any DACL change on NTFS updates the change time, so this invalidates the
+  // cached verification when an ACE is added or removed externally.
+  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+}
+
+function insecureAclError(file: string, userSid: string): Error {
+  return new Error(
+    `Refusing to read ${file}: it grants read access to principals other than this account, ` +
+      `SYSTEM or Administrators. Restrict it with: ` +
+      `icacls "${file}" /inheritance:r /grant:r "*${userSid}:(F)" ` +
+      `"*${SYSTEM_SID}:(F)" "*${ADMINISTRATORS_SID}:(F)"`,
+  );
+}
+
+function unverifiableAclError(file: string): Error {
+  return new Error(
+    `Refusing to read ${file}: could not verify its Windows permissions. ` +
+      `It must be readable only by this account, SYSTEM and Administrators.`,
+  );
+}
+
+/** The PowerShell that lists a file's ACEs as `sid|type|rights`, one per line. */
+function aclInspectionScript(file: string): string {
+  return [
+    "$ErrorActionPreference = 'Stop';",
+    `$acl = Get-Acl -LiteralPath ${psQuote(file)};`,
+    "$acl.Access | ForEach-Object {",
+    "$sid = $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value;",
+    "Write-Output ($sid + '|' + [int]$_.AccessControlType + '|' + [int]$_.FileSystemRights)",
+    "}",
+  ].join(" ");
+}
+
+/**
+ * Refuse an inspection that shows a principal other than the current user, SYSTEM or Administrators
+ * with read access. Deny ACEs do not grant anything.
+ */
+function refuseInsecureAcl(file: string, userSid: string, stdout: string): void {
+  let seen = 0;
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line === "") continue;
+    const [sid, type, rightsText] = line.split("|");
+    if (sid === undefined || type === undefined || rightsText === undefined) continue;
+    seen++;
+    if (type !== "0") continue; // 0 = Allow; a Deny ACE never grants.
+    if (sid === userSid || sid === SYSTEM_SID || sid === ADMINISTRATORS_SID) continue;
+    const rights = Number(rightsText);
+    if (!Number.isFinite(rights)) continue;
+    if (grantsRead(rights)) throw insecureAclError(file, userSid);
+  }
+  if (seen === 0) throw unverifiableAclError(file);
+}
+
+/** Inspect the DACL and refuse the file when another account can read it. */
+function assertWindowsCredentialsAcl(file: string): void {
+  const userSid = currentWindowsUserSid();
+  const result = spawnSync(
+    systemPath("WindowsPowerShell", "v1.0", "powershell.exe"),
+    ["-NoProfile", "-NonInteractive", "-Command", aclInspectionScript(file)],
+    { encoding: "utf8", windowsHide: true, timeout: 20_000 },
+  );
+  if (result.error || result.status !== 0) throw unverifiableAclError(file);
+  refuseInsecureAcl(file, userSid, result.stdout ?? "");
+}
+
+/**
+ * Refuse a file that other accounts can read. Used before reusing a file that carries a secret
+ * (the web service token): on Windows the DACL is inspected, on POSIX the mode bits.
+ */
+export function assertFileRestricted(file: string): void {
+  if (process.platform === "win32") {
+    assertWindowsCredentialsAcl(file);
+    return;
+  }
+  const mode = fs.statSync(file).mode & 0o777;
+  if ((mode & 0o077) !== 0) {
+    throw new Error(
+      `Refusing to read ${file}: it is readable by other accounts. ` +
+        `Restrict it with: chmod 600 "${file}"`,
+    );
+  }
+}
+
+/**
+ * Whether `file` is restricted, answered within `budgetMs` — or `false` when the inspection did
+ * not finish in time. The desktop's startup handshake asks this before reusing a record: the
+ * inspection starts PowerShell (about a second on an idle machine, far longer on a loaded one), and
+ * a caller with a deadline must never wait on it. An inspection that proves out is remembered for
+ * that file version, so the handshake pays for it at most once.
+ */
+export function fileRestrictedWithin(file: string, budgetMs: number): Promise<boolean> {
+  if (process.platform !== "win32") {
+    try {
+      assertFileRestricted(file);
+    } catch {
+      return Promise.resolve(false);
+    }
+    return Promise.resolve(true);
+  }
+  let before: string;
+  try {
+    before = statSignature(fs.statSync(file));
+  } catch {
+    return Promise.resolve(false);
+  }
+  if (aclVerified.get(file) === before) return Promise.resolve(true);
+  // The account's SID is looked up first, outside the budget: it is a short native command, and a
+  // synchronous call made after the timer was armed would hold its callback back.
+  let userSid: string;
+  try {
+    userSid = currentWindowsUserSid();
+  } catch {
+    return Promise.resolve(false);
+  }
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    let inspection: ReturnType<typeof execFile> | null = null;
+    const answer = (proven: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(proven);
+    };
+    // The budget is a hard limit: when it runs out the inspection is stopped, so that it cannot
+    // compete with the daemon being started for a loaded machine's CPU.
+    const timer = setTimeout(() => {
+      inspection?.kill();
+      answer(false);
+    }, budgetMs);
+    const onInspected = (error: unknown, stdout: string) => {
+      if (error) return answer(false);
+      try {
+        refuseInsecureAcl(file, userSid, stdout ?? "");
+      } catch {
+        return answer(false);
+      }
+      // A file that changed while it was inspected was not proven for what it holds now.
+      let unchanged = false;
+      try {
+        const after = statSignature(fs.statSync(file));
+        unchanged = after === before;
+        if (unchanged) aclVerified.set(file, after);
+      } catch {
+        // It is gone; nothing to remember.
+      }
+      answer(unchanged);
+    };
+    try {
+      inspection = execFile(
+        systemPath("WindowsPowerShell", "v1.0", "powershell.exe"),
+        ["-NoProfile", "-NonInteractive", "-Command", aclInspectionScript(file)],
+        { encoding: "utf8", windowsHide: true, timeout: 20_000 },
+        onInspected,
+      );
+    } catch {
+      // An inspection that cannot start leaves the file unproven; the caller's handshake goes on.
+      answer(false);
+    }
+  });
+}
+
+/* -------------------------------------------------------------------------- */
+/* atomic file writes                                                          */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Write JSON atomically. On Windows a credentials temp file is created EMPTY,
+ * restricted with its final DACL, and only then written, so plaintext never
+ * exists under an inherited ACL; on POSIX the mode is applied by `open`.
+ * Either way the temp file is fsynced and renamed over the target, so a reader
+ * never observes a partial file and never a credentials file without its
+ * final permissions.
+ */
+export function atomicWriteJson(
+  file: string,
+  value: unknown,
+  mode: number,
+  opts: { secureWindows?: boolean } = {},
+): void {
+  const dir = path.dirname(file);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true, mode: DIR_MODE });
+    if (process.platform === "win32") {
+      secureWindowsAcl(dir);
+    } else {
+      try {
+        fs.chmodSync(dir, DIR_MODE);
+      } catch {
+        // Best effort: the write itself must still succeed if chmod is denied.
+      }
+    }
+  }
+
+  const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  try {
+    // "wx" (fail if it exists) keeps a stale/symlinked temp path from being reused.
+    const fd = fs.openSync(tmp, "wx", mode);
+    try {
+      if (process.platform === "win32" && opts.secureWindows === true) {
+        // Empty at this point: no secret has been written under the inherited ACL.
+        secureWindowsAcl(tmp);
+      }
+      fs.writeFileSync(fd, JSON.stringify(value, null, 1) + "\n", "utf8");
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (process.platform !== "win32") fs.chmodSync(tmp, mode);
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // The temp file was never created or already renamed.
+    }
+    throw err;
+  }
+
+  if (opts.secureWindows === true && process.platform === "win32") {
+    try {
+      aclVerified.set(file, statSignature(fs.statSync(file)));
+    } catch {
+      // If the stat fails, the next read re-verifies from scratch.
+    }
+  }
+}
+
+type JsonRead =
+  | { ok: true; value: unknown }
+  | { ok: false; missing: boolean };
+
+function readJson(file: string): JsonRead {
+  let text: string;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return { ok: false, missing: true };
+    throw err;
+  }
+  try {
+    return { ok: true, value: JSON.parse(text) };
+  } catch {
+    return { ok: false, missing: false };
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* profiles                                                                    */
+/* -------------------------------------------------------------------------- */
+
+function protocolOf(value: unknown): ProviderProtocol | undefined {
+  return value === "openai-chat" || value === "anthropic" || value === "openai-responses"
+    ? value
+    : undefined;
+}
+
+/** Parse an absolute http(s) URL, whatever its userinfo. */
+function parseHttpUrl(value: unknown): URL | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (trimmed === "") return undefined;
+  try {
+    const url = new URL(trimmed);
+    return url.protocol === "http:" || url.protocol === "https:" ? url : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * A usable apiBase: absolute http(s) and WITHOUT userinfo. Embedded credentials
+ * would be copied into providers.json and every export.
+ */
+function apiBaseOf(value: unknown): string | undefined {
+  const url = parseHttpUrl(value);
+  if (!url) return undefined;
+  if (url.username !== "" || url.password !== "") return undefined;
+  const trimmed = (value as string).trim();
+  return trimmed.length <= MAX_API_BASE_CHARS ? trimmed : undefined;
+}
+
+/**
+ * One model entry. A plain string is the legacy form and carries no attributes.
+ * Unknown fields are dropped rather than persisted.
+ */
+function normalizeModel(raw: unknown): ProviderModel {
+  if (typeof raw === "string") {
+    const id = raw.trim();
+    if (id === "") throw new Error("models must be an array of non-empty strings or model objects.");
+    if (id.length > MAX_MODEL_ID_CHARS) {
+      throw new Error(`Each model id must be at most ${MAX_MODEL_ID_CHARS} characters.`);
+    }
+    return { id };
+  }
+  const row = asRecord(raw);
+  if (!row) throw new Error("Each model must be a string or an object with a non-empty id.");
+  const id = typeof row.id === "string" ? row.id.trim() : "";
+  if (id === "") throw new Error("Each model object needs a non-empty string id.");
+  if (id.length > MAX_MODEL_ID_CHARS) {
+    throw new Error(`Each model id must be at most ${MAX_MODEL_ID_CHARS} characters.`);
+  }
+  const model: ProviderModel = { id };
+  if (row.contextWindow !== undefined && row.contextWindow !== null) {
+    const window = row.contextWindow;
+    if (typeof window !== "number" || !Number.isInteger(window) || window < 0) {
+      throw new Error("contextWindow must be a finite non-negative integer.");
+    }
+    model.contextWindow = window;
+  }
+  if (row.vision !== undefined && row.vision !== null) {
+    if (typeof row.vision !== "boolean") throw new Error("vision must be a boolean.");
+    model.vision = row.vision;
+  }
+  if (row.enabled !== undefined && row.enabled !== null) {
+    if (typeof row.enabled !== "boolean") throw new Error("enabled must be a boolean.");
+    model.enabled = row.enabled;
+  }
+  return model;
+}
+
+function modelsOf(value: unknown): ProviderModel[] | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value)) throw new Error("models must be an array of model ids or objects.");
+  if (value.length > MAX_MODELS) {
+    throw new Error(`models must contain at most ${MAX_MODELS} entries.`);
+  }
+  const out: ProviderModel[] = [];
+  const seen = new Set<string>();
+  // Duplicate ids keep the FIRST entry: attributes are never merged across a
+  // duplicate, so the stored list is deterministic.
+  for (const item of value) {
+    const model = normalizeModel(item);
+    if (seen.has(model.id)) continue;
+    seen.add(model.id);
+    out.push(model);
+  }
+  return out;
+}
+
+function defaultModelOf(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") throw new Error("defaultModel must be a string.");
+  const trimmed = value.trim();
+  if (trimmed.length > MAX_MODEL_ID_CHARS) {
+    throw new Error(`defaultModel must be at most ${MAX_MODEL_ID_CHARS} characters.`);
+  }
+  return trimmed === "" ? undefined : trimmed;
+}
+
+/** Strict-ish read of one stored row. One malformed row is skipped, not fatal. */
+function parseStoredProvider(raw: unknown): ProviderProfile | undefined {
+  const row = asRecord(raw);
+  if (!row) return undefined;
+
+  const id = typeof row.id === "string" ? row.id.trim() : "";
+  if (!PROVIDER_ID.test(id)) return undefined;
+  const name = typeof row.name === "string" ? row.name.trim() : "";
+  if (name === "" || name.length > MAX_NAME_CHARS) return undefined;
+  const protocol = protocolOf(row.protocol);
+  if (!protocol) return undefined;
+  const apiBase = apiBaseOf(row.apiBase);
+  if (!apiBase) return undefined;
+
+  let keyRef: string | undefined;
+  if (row.keyRef !== undefined && row.keyRef !== null) {
+    const parsed = parseKeyRef(typeof row.keyRef === "string" ? row.keyRef : undefined);
+    if (!parsed) return undefined;
+    // `store:<id>` is this provider's own entry; a foreign id is not a usable
+    // reference and is dropped rather than carried forward.
+    if (!(parsed.kind === "store" && parsed.id !== id)) keyRef = (row.keyRef as string).trim();
+  }
+
+  let models: ProviderModel[] | undefined;
+  try {
+    models = modelsOf(row.models);
+  } catch {
+    models = undefined; // A bad model list does not invalidate the whole row.
+  }
+  let defaultModel: string | undefined;
+  try {
+    defaultModel = defaultModelOf(row.defaultModel);
+  } catch {
+    defaultModel = undefined;
+  }
+
+  const createdAt = finite(row.createdAt) ?? 0;
+  const updatedAt = finite(row.updatedAt) ?? createdAt;
+  const profile: ProviderProfile = { id, name, protocol, apiBase, createdAt, updatedAt };
+  if (keyRef !== undefined) profile.keyRef = keyRef;
+  if (models !== undefined) profile.models = models;
+  if (defaultModel !== undefined) profile.defaultModel = defaultModel;
+  if (typeof row.pinned === "boolean") profile.pinned = row.pinned;
+  if (typeof row.enabled === "boolean") profile.enabled = row.enabled;
+  return profile;
+}
+
+/**
+ * All readable profiles, in stored order. Malformed rows are skipped. A file
+ * that exists but does not parse, or whose root is neither an array nor
+ * `{ providers: [...] }`, is an error: silently treating it as empty would let
+ * the next write erase every profile.
+ */
+function readProviders(home: string): { rows: ProviderProfile[]; unreadable: string[] } {
+  const read = readJson(providersPath(home));
+  if (!read.ok) {
+    if (read.missing) return { rows: [], unreadable: [] };
+    throw new Error(`Providers file is not valid JSON: ${providersPath(home)}`);
+  }
+  const record = asRecord(read.value);
+  let rows: unknown[];
+  if (Array.isArray(read.value)) {
+    rows = read.value;
+  } else if (record && Array.isArray(record.providers)) {
+    rows = record.providers as unknown[];
+  } else {
+    throw new Error(`Providers file has an unexpected shape: ${providersPath(home)}`);
+  }
+  const out: ProviderProfile[] = [];
+  const unreadable: string[] = [];
+  for (const [index, row] of rows.entries()) {
+    const profile = parseStoredProvider(row);
+    if (profile) {
+      out.push(profile);
+      continue;
+    }
+    // Any row that does not parse is remembered, named or not: dropping it silently would leave
+    // nothing to use, and the request path would then fall back to the default gateway with its
+    // environment key. A row with no id gets a stable placeholder instead of disappearing.
+    const named = asRecord(row);
+    const id = named && typeof named.id === "string" ? named.id.trim() : "";
+    unreadable.push(id || `row#${index}`);
+  }
+  return { rows: out, unreadable };
+}
+
+function loadProviders(home: string): ProviderProfile[] {
+  return readProviders(home).rows;
+}
+
+/** Ids the file holds that could not be parsed. */
+export function unreadableProviderIds(home: string): string[] {
+  return readProviders(home).unreadable;
+}
+
+function writeProviders(home: string, rows: ProviderProfile[]): void {
+  atomicWriteJson(providersPath(home), { version: PROVIDERS_VERSION, providers: rows }, FILE_MODE);
+}
+
+/** Copy only the public fields, so an accidental extra property never escapes. */
+function publicProfile(profile: ProviderProfile): ProviderProfile {
+  const out: ProviderProfile = {
+    id: profile.id,
+    name: profile.name,
+    protocol: profile.protocol,
+    apiBase: profile.apiBase,
+    createdAt: profile.createdAt,
+    updatedAt: profile.updatedAt,
+  };
+  if (profile.keyRef !== undefined) out.keyRef = profile.keyRef;
+  if (profile.models !== undefined) out.models = profile.models.map((model) => ({ ...model }));
+  if (profile.defaultModel !== undefined) out.defaultModel = profile.defaultModel;
+  if (profile.pinned !== undefined) out.pinned = profile.pinned;
+  if (profile.enabled !== undefined) out.enabled = profile.enabled;
+  return out;
+}
+
+export function listProviders(home: string): ProviderProfile[] {
+  return loadProviders(home);
+}
+
+export function getProvider(home: string, id: string): ProviderProfile | null {
+  return loadProviders(home).find((row) => row.id === id) ?? null;
+}
+
+function slugOf(name: string): string {
+  return (
+    name
+      .toLowerCase()
+      .normalize("NFKD")
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 40) || "provider"
+  );
+}
+
+function uniqueId(name: string, rows: ProviderProfile[]): string {
+  const base = slugOf(name);
+  const taken = new Set(rows.map((row) => row.id));
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const id = `${base}-${crypto.randomBytes(3).toString("hex")}`;
+    if (!taken.has(id)) return id;
+  }
+  return `${base}-${Date.now().toString(36)}`;
+}
+
+/**
+ * Create or update a provider profile and bump `updatedAt`.
+ *
+ * An existing `id` updates in place (createdAt preserved). A missing id creates
+ * one from the name plus a random suffix. Optional fields are replaced by the
+ * draft's value: passing the object read from {@link listProviders} keeps them,
+ * omitting one clears it — except `defaultModel`, where omitting the field keeps
+ * the saved choice and `null` (or an empty string) clears it.
+ *
+ * A profile that has a stored key may not change its endpoint or protocol: the
+ * existing key would then be sent to a different host. Remove the key first.
+ */
+export function saveProvider(home: string, draft: ProviderDraft): ProviderProfile {
+  const input = asRecord(draft);
+  if (!input) throw new Error("A provider profile is required.");
+
+  const name = typeof input.name === "string" ? input.name.trim() : "";
+  if (name === "") throw new Error("Provider name is required.");
+  if (name.length > MAX_NAME_CHARS) {
+    throw new Error(`Provider name must be at most ${MAX_NAME_CHARS} characters.`);
+  }
+  const protocol = protocolOf(input.protocol);
+  if (!protocol) {
+    throw new Error('protocol must be "openai-chat", "anthropic" or "openai-responses".');
+  }
+
+  const parsedBase = parseHttpUrl(input.apiBase);
+  if (!parsedBase) throw new Error("apiBase must be an absolute http(s) URL.");
+  if (parsedBase.username !== "" || parsedBase.password !== "") {
+    throw new Error("apiBase must not contain a username or password.");
+  }
+  const apiBase = (input.apiBase as string).trim();
+  if (apiBase.length > MAX_API_BASE_CHARS) {
+    throw new Error(`apiBase must be at most ${MAX_API_BASE_CHARS} characters.`);
+  }
+
+  const keyRef = normalizeKeyRef(input.keyRef);
+  let models: ProviderModel[] | undefined;
+  try {
+    models = modelsOf(input.models);
+  } catch (err) {
+    throw err instanceof Error ? err : new Error("models must be an array of model ids or objects.");
+  }
+  // Three states: a string sets the default, `null` clears it, and omitting the field keeps the
+  // saved choice (an update that only renames a provider must not drop its default model).
+  let defaultModel: string | undefined;
+  let defaultModelSet = false;
+  if (input.defaultModel === null) {
+    defaultModelSet = true;
+  } else if (input.defaultModel !== undefined) {
+    defaultModel = defaultModelOf(input.defaultModel);
+    defaultModelSet = true;
+  }
+  const pinned = typeof input.pinned === "boolean" ? input.pinned : undefined;
+  if (input.enabled !== undefined && input.enabled !== null && typeof input.enabled !== "boolean") {
+    throw new Error("enabled must be a boolean.");
+  }
+  const enabled = typeof input.enabled === "boolean" ? input.enabled : undefined;
+
+  const requestedId =
+    input.id === undefined || input.id === null ? undefined : String(input.id).trim();
+  if (requestedId !== undefined && !PROVIDER_ID.test(requestedId)) {
+    throw new Error("Invalid provider id.");
+  }
+
+  const rows = loadProviders(home);
+  const current = requestedId === undefined ? undefined : rows.find((row) => row.id === requestedId);
+  const now = Date.now();
+  const id = current ? current.id : requestedId ?? uniqueId(name, rows);
+
+  const ref = keyRef === undefined ? null : parseKeyRef(keyRef);
+  if (ref?.kind === "store" && ref.id !== id) {
+    throw new Error(
+      `keyRef "store:<id>" must name this provider (expected "store:${id}").`,
+    );
+  }
+
+  if (current) {
+    const currentRef = current.keyRef === undefined ? null : parseKeyRef(current.keyRef);
+    const envName = currentRef?.kind === "env" ? currentRef.name : undefined;
+    const hasKeySource = envName !== undefined || hasStoredCredential(home, id);
+    if (hasKeySource && (current.apiBase !== apiBase || current.protocol !== protocol)) {
+      throw new Error(
+        envName === undefined
+          ? `Provider "${id}" already has a stored key; its endpoint or protocol cannot change. ` +
+              "Remove the key and re-enter it after the change."
+          : `Provider "${id}" already has an env:${envName} key source; its endpoint or protocol ` +
+              "cannot change. Remove the key reference first.",
+      );
+    }
+  } else if (ref?.kind === "store" && hasStoredCredential(home, id)) {
+    throw new Error(
+      `A stored key already exists for "${id}" but no provider profile; ` +
+        "remove the key and re-enter it after creating the profile.",
+    );
+  }
+
+  const profile: ProviderProfile = {
+    id,
+    name,
+    protocol,
+    apiBase,
+    createdAt: current && current.createdAt > 0 ? current.createdAt : now,
+    updatedAt: now,
+  };
+  if (keyRef !== undefined) profile.keyRef = keyRef;
+  if (models !== undefined) profile.models = models;
+  if (defaultModelSet) {
+    if (defaultModel !== undefined) profile.defaultModel = defaultModel;
+  } else if (current?.defaultModel !== undefined) {
+    profile.defaultModel = current.defaultModel;
+  }
+  if (pinned !== undefined) profile.pinned = pinned;
+  if (enabled !== undefined) profile.enabled = enabled;
+
+  const next = current ? rows.map((row) => (row.id === id ? profile : row)) : [...rows, profile];
+  writeProviders(home, next);
+  return profile;
+}
+
+/**
+ * Remove a provider. The credential is kept by default (a remove should not
+ * destroy what the user pasted); pass `{ dropKey: true }` to delete it too.
+ * The key is deleted BEFORE the profile, so a failure never leaves the profile
+ * gone with the key still on disk.
+ */
+export function deleteProvider(
+  home: string,
+  id: string,
+  opts: { dropKey?: boolean } = {},
+): boolean {
+  const rows = loadProviders(home);
+  const next = rows.filter((row) => row.id !== id);
+  if (next.length === rows.length) return false;
+  if (opts.dropKey === true) deleteKey(home, id);
+  writeProviders(home, next);
+  return true;
+}
+
+/* -------------------------------------------------------------------------- */
+/* credentials                                                                 */
+/* -------------------------------------------------------------------------- */
+
+interface CredentialRead {
+  entries: Record<string, CredentialEntry>;
+  /** Entries that exist but are not readable; writing would silently drop them. */
+  skipped: number;
+}
+
+/**
+ * Read the credential map. A missing file is empty; one malformed entry is
+ * counted and skipped; an unreadable (over-permissive, foreign-owned or
+ * symlinked) file is refused.
+ */
+function readCredentials(home: string): CredentialRead {
+  const file = credentialsPath(home);
+  let stat: fs.Stats;
+  try {
+    // lstat: a symlink must not be followed to a file we do not control.
+    stat = fs.lstatSync(file);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return { entries: emptyEntryMap(), skipped: 0 };
+    }
+    throw err;
+  }
+  if (stat.isSymbolicLink()) {
+    throw new Error(`Refusing to read ${file}: it is a symbolic link; credentials must be a regular file.`);
+  }
+  if (!stat.isFile()) throw new Error(`Refusing to read ${file}: it is not a regular file.`);
+
+  if (process.platform === "win32") {
+    const signature = statSignature(stat);
+    if (aclVerified.get(file) !== signature) {
+      assertWindowsCredentialsAcl(file);
+      aclVerified.set(file, signature);
+    }
+  } else {
+    assertCredentialsMode(file, stat.mode);
+    const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+    if (uid !== undefined && stat.uid !== uid) {
+      throw new Error(
+        `Refusing to read ${file}: it is owned by uid ${stat.uid}, not the current user (uid ${uid}). ` +
+          `Run: chown ${uid} ${file}`,
+      );
+    }
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    throw new Error(`Credentials file is not valid JSON: ${file}`);
+  }
+  const root = asRecord(parsed);
+  if (!root) throw new Error(`Credentials file has an unexpected shape: ${file}`);
+
+  const entries = emptyEntryMap();
+  let skipped = 0;
+  for (const [id, value] of Object.entries(root)) {
+    const entry = asRecord(value);
+    if (!entry || typeof entry.key !== "string" || entry.key === "") {
+      skipped++;
+      continue;
+    }
+    entries[id] = { key: entry.key, createdAt: finite(entry.createdAt) ?? 0 };
+  }
+  return { entries, skipped };
+}
+
+/**
+ * Read for a mutation. Refuses when any entry could not be read: rewriting the
+ * map would silently delete that key.
+ */
+function readCredentialsForWrite(home: string): Record<string, CredentialEntry> {
+  const read = readCredentials(home);
+  if (read.skipped > 0) {
+    const noun = read.skipped === 1 ? "entry" : "entries";
+    throw new Error(
+      `Refusing to write ${credentialsPath(home)}: ${read.skipped} credential ${noun} ` +
+        "could not be read. Fix or remove them first.",
+    );
+  }
+  return read.entries;
+}
+
+function writeCredentials(home: string, entries: Record<string, CredentialEntry>): void {
+  atomicWriteJson(credentialsPath(home), entries, FILE_MODE, { secureWindows: true });
+}
+
+function hasStoredCredential(home: string, id: string): boolean {
+  const { entries } = readCredentials(home);
+  return Object.hasOwn(entries, id) && entries[id].key !== "";
+}
+
+/** First 4 + ellipsis + last 4 for 20+ chars; shorter keys are fully masked. */
+function maskKey(key: string): string {
+  if (key.length < MASK_REVEAL_MIN) return "*".repeat(12);
+  return `${key.slice(0, 4)}…${key.slice(-4)}`;
+}
+
+/**
+ * Store a key for a provider in `<home>/credentials.json` and point the profile
+ * at it (`store:<own id>`). Refuses env-backed providers, whose key is owned by
+ * the environment. Any store reference is normalised to this provider's id.
+ */
+export function setKey(home: string, id: string, key: string): KeyDescription {
+  const provider = getProvider(home, id);
+  if (!provider) throw new Error(`Unknown provider: ${id}`);
+  if (typeof key !== "string" || key.trim() === "") throw new Error("The API key is empty.");
+  if (CONTROL_CHARS.test(key)) throw new Error("The API key contains control characters.");
+  if (Buffer.byteLength(key, "utf8") > MAX_KEY_BYTES) {
+    throw new Error(`The API key must be at most ${MAX_KEY_BYTES} bytes.`);
+  }
+
+  const ref = provider.keyRef === undefined ? null : parseKeyRef(provider.keyRef);
+  if (ref?.kind === "env") {
+    throw new Error(
+      `Provider "${provider.name}" reads its key from env:${ref.name}; ` +
+        `set keyRef to "store:${id}" before saving a key here.`,
+    );
+  }
+
+  const entries = readCredentialsForWrite(home);
+  const previous = Object.hasOwn(entries, id) ? { ...entries[id] } : undefined;
+  const createdAt = previous && previous.createdAt > 0 ? previous.createdAt : Date.now();
+  entries[id] = { key, createdAt };
+  writeCredentials(home, entries);
+
+  if (provider.keyRef !== `store:${id}`) {
+    try {
+      // Spread keeps the other fields; saveProvider bumps updatedAt.
+      saveProvider(home, { ...provider, keyRef: `store:${id}` });
+    } catch (err) {
+      // Roll back the credential: a failed profile write must not leave an
+      // orphan key behind (or overwrite the key that was there before).
+      try {
+        const current = readCredentialsForWrite(home);
+        if (previous) current[id] = previous;
+        else delete current[id];
+        writeCredentials(home, current);
+      } catch {
+        // Best effort; the profile-write error is the actionable one.
+      }
+      throw err;
+    }
+  }
+  return describeKey(home, id);
+}
+
+/** Remove the stored credential for a provider. Returns whether one existed. */
+export function deleteKey(home: string, id: string): boolean {
+  const entries = readCredentialsForWrite(home);
+  if (!Object.hasOwn(entries, id)) return false;
+  delete entries[id];
+  writeCredentials(home, entries);
+  return true;
+}
+
+/**
+ * The only function that returns a secret. Returns null when the provider is
+ * unknown, has no usable `keyRef`, or the referenced key is not configured.
+ */
+export function readKey(home: string, id: string): string | null {
+  const provider = getProvider(home, id);
+  if (!provider) return null;
+  const ref = provider.keyRef === undefined ? null : parseKeyRef(provider.keyRef);
+  if (!ref) return null;
+  if (ref.kind === "env") {
+    const value = process.env[ref.name];
+    return typeof value === "string" && value !== "" ? value : null;
+  }
+  // `store:<id>` is THIS provider's entry and nothing else.
+  if (ref.id !== provider.id) return null;
+  const entry = readCredentials(home).entries[ref.id];
+  return entry && entry.key !== "" ? entry.key : null;
+}
+
+/** Key status without the key: configured/source/writable and a mask. */
+export function describeKey(home: string, id: string): KeyDescription {
+  const provider = getProvider(home, id);
+  if (!provider) return { configured: false, source: "none", writable: false };
+  const ref = provider.keyRef === undefined ? null : parseKeyRef(provider.keyRef);
+  if (!ref) return { configured: false, source: "none", writable: true };
+
+  if (ref.kind === "env") {
+    const value = process.env[ref.name];
+    if (typeof value === "string" && value !== "") {
+      return { configured: true, source: "env", writable: false, masked: maskKey(value) };
+    }
+    return { configured: false, source: "none", writable: false };
+  }
+
+  if (ref.id !== provider.id) return { configured: false, source: "none", writable: true };
+  const entry = readCredentials(home).entries[ref.id];
+  if (entry && entry.key !== "") {
+    return { configured: true, source: "store", writable: true, masked: maskKey(entry.key) };
+  }
+  return { configured: false, source: "none", writable: true };
+}
+
+/* -------------------------------------------------------------------------- */
+/* export / import                                                             */
+/* -------------------------------------------------------------------------- */
+
+/** Profiles only: a key can never appear here because profiles never hold one. */
+export function exportProviders(home: string): ProvidersExport {
+  return { version: PROVIDERS_VERSION, providers: loadProviders(home).map(publicProfile) };
+}
+
+function hasSecretField(row: Record<string, unknown>): boolean {
+  return SECRET_FIELDS.some((field) => Object.hasOwn(row, field));
+}
+
+/**
+ * Merge exported/imported profiles by id.
+ *
+ * Security rules, applied before anything is written:
+ * - a key field anywhere in the payload rejects the whole import;
+ * - `env:` references are never adopted from a payload;
+ * - for a NEW id, a `store:` reference to another provider's id is dropped;
+ * - for an EXISTING id, apiBase and protocol must match the local profile (a
+ *   stored key or env value must not move to another host), the payload may
+ *   not change keyRef, and an omitted keyRef keeps the local one;
+ * - a new id may not attach an existing orphan credential.
+ */
+export function importProviders(home: string, data: unknown): ProviderProfile[] {
+  const root = asRecord(data);
+  const rows = Array.isArray(data)
+    ? data
+    : root && Array.isArray(root.providers)
+      ? root.providers
+      : undefined;
+  if (!rows) throw new Error("Import rejected: expected { providers: [...] }.");
+
+  if (root && hasSecretField(root)) {
+    throw new Error("Import rejected: keys must never be part of a provider payload.");
+  }
+  for (const [index, row] of rows.entries()) {
+    const record = asRecord(row);
+    if (!record) throw new Error(`Import rejected: provider row ${index + 1} is not an object.`);
+    if (hasSecretField(record)) {
+      throw new Error(
+        `Import rejected: provider row ${index + 1} carries a key field; ` +
+          "keys belong in the credentials file.",
+      );
+    }
+  }
+
+  interface Incoming {
+    profile: ProviderProfile;
+    /** The raw keyRef as sent, before the lenient row parser drops foreign refs. */
+    rawKeyRef: string | undefined;
+  }
+
+  const incoming: Incoming[] = [];
+  for (const [index, row] of rows.entries()) {
+    const record = asRecord(row);
+    if (!record) throw new Error(`Import rejected: provider row ${index + 1} is malformed.`);
+    // Ids are opaque and exact: surrounding whitespace (including NBSP/tab) is
+    // rejected rather than silently normalized into another provider's id.
+    const rawId = typeof record.id === "string" ? record.id : "";
+    if (rawId === "" || rawId !== rawId.trim() || !PROVIDER_ID.test(rawId)) {
+      throw new Error(`Import rejected: provider row ${index + 1}: invalid provider id.`);
+    }
+    // Check the bounded fields BEFORE the lenient row parser, so an over-limit
+    // payload is reported by name rather than as a generic malformed row.
+    const name = typeof record.name === "string" ? record.name.trim() : "";
+    if (name.length > MAX_NAME_CHARS) {
+      throw new Error(
+        `Import rejected: provider row ${index + 1}: name must be at most ` +
+          `${MAX_NAME_CHARS} characters.`,
+      );
+    }
+    if (typeof record.apiBase === "string" && record.apiBase.trim().length > MAX_API_BASE_CHARS) {
+      throw new Error(
+        `Import rejected: provider row ${index + 1}: apiBase must be at most ` +
+          `${MAX_API_BASE_CHARS} characters.`,
+      );
+    }
+    if (
+      typeof record.defaultModel === "string" &&
+      record.defaultModel.trim().length > MAX_MODEL_ID_CHARS
+    ) {
+      throw new Error(
+        `Import rejected: provider row ${index + 1}: defaultModel must be at most ` +
+          `${MAX_MODEL_ID_CHARS} characters.`,
+      );
+    }
+    if (
+      record.enabled !== undefined &&
+      record.enabled !== null &&
+      typeof record.enabled !== "boolean"
+    ) {
+      throw new Error(`Import rejected: provider row ${index + 1}: enabled must be a boolean.`);
+    }
+    if (
+      typeof record.keyRef === "string" &&
+      record.keyRef.trim() !== "" &&
+      parseKeyRef(record.keyRef.trim()) === null
+    ) {
+      throw new Error(`Import rejected: provider row ${index + 1}: invalid keyRef.`);
+    }
+    try {
+      modelsOf(record.models);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      throw new Error(`Import rejected: provider row ${index + 1}: ${message}`);
+    }
+    const profile = parseStoredProvider(row);
+    if (!profile) throw new Error(`Import rejected: provider row ${index + 1} is malformed.`);
+    const rawKeyRef =
+      typeof record.keyRef === "string" && record.keyRef.trim() !== ""
+        ? record.keyRef.trim()
+        : undefined;
+    incoming.push({ profile, rawKeyRef });
+  }
+
+  const local = loadProviders(home);
+  const localById = new Map(local.map((row) => [row.id, row]));
+  const localIdsByLower = new Map(local.map((row) => [row.id.toLowerCase(), row.id]));
+  const storedIds = new Set(Object.keys(readCredentials(home).entries));
+  const incomingIdsByLower = new Map<string, string>();
+
+  for (const [index, { profile, rawKeyRef }] of incoming.entries()) {
+    // Two ids that differ only by case are easy to confuse and can collide on
+    // case-insensitive transports; refuse the variant instead of adding it.
+    const lower = profile.id.toLowerCase();
+    const sibling = incomingIdsByLower.get(lower);
+    if (sibling !== undefined && sibling !== profile.id) {
+      throw new Error(
+        `Import rejected: provider row ${index + 1} ("${profile.id}") differs only by case ` +
+          `from another imported id "${sibling}".`,
+      );
+    }
+    incomingIdsByLower.set(lower, profile.id);
+    const caseCollision = localIdsByLower.get(lower);
+    if (caseCollision !== undefined && caseCollision !== profile.id) {
+      throw new Error(
+        `Import rejected: provider row ${index + 1} ("${profile.id}") differs only by case ` +
+          `from the existing id "${caseCollision}".`,
+      );
+    }
+    const current = localById.get(profile.id);
+
+    if (!current) {
+      // New profile: never adopt an env ref or another provider's store ref.
+      if (profile.keyRef !== undefined) {
+        const ref = parseKeyRef(profile.keyRef);
+        if (ref?.kind === "env" || (ref?.kind === "store" && ref.id !== profile.id)) {
+          delete profile.keyRef;
+        }
+      }
+      if (
+        storedIds.has(profile.id) &&
+        profile.keyRef !== undefined &&
+        parseKeyRef(profile.keyRef)?.kind === "store"
+      ) {
+        throw new Error(
+          `Import rejected: provider row ${index + 1} ("${profile.id}") would attach an existing ` +
+            "stored key without a matching profile. Re-enter the key after importing.",
+        );
+      }
+      continue;
+    }
+
+    // An existing id may not move its endpoint or protocol, regardless of
+    // whether a key is configured: an env-backed profile carries the same risk.
+    if (current.apiBase !== profile.apiBase || current.protocol !== profile.protocol) {
+      throw new Error(
+        `Import rejected: provider row ${index + 1} ("${profile.id}") changes its endpoint or ` +
+          "protocol. Remove the local provider (or its key) and re-enter it after the change.",
+      );
+    }
+
+    const incomingRef = rawKeyRef === undefined ? null : parseKeyRef(rawKeyRef);
+    if (incomingRef?.kind === "store") {
+      // Compare the raw form so a foreign store ref is a visible change, not a drop.
+      if (rawKeyRef !== (current.keyRef ?? "")) {
+        throw new Error(
+          `Import rejected: provider row ${index + 1} ("${profile.id}") changes keyRef; ` +
+            "remove the local key first if you intend to replace it.",
+        );
+      }
+      profile.keyRef = rawKeyRef;
+    } else {
+      // No keyRef, or an env ref (never imported): keep the local reference.
+      profile.keyRef = current.keyRef;
+    }
+  }
+
+  const now = Date.now();
+  const merged = local;
+  for (const { profile } of incoming) {
+    const next: ProviderProfile = {
+      ...profile,
+      createdAt: profile.createdAt > 0 ? profile.createdAt : now,
+      updatedAt: now,
+    };
+    const index = merged.findIndex((row) => row.id === next.id);
+    if (index >= 0) merged[index] = next;
+    else merged.push(next);
+  }
+  writeProviders(home, merged);
+  return merged;
+}

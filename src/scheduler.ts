@@ -1,0 +1,688 @@
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import { Agent } from "./agent.js";
+import { atomicWriteJson, isTrusted, nexonHome, loadSettings, recordTamper, trustedFile } from "./session.js";
+import { redactSecrets } from "./memory.js";
+import { loadHomeConfig } from "./config.js";
+import { listHooks } from "./hooks.js";
+import { homeInsideWorkdir, pinNexonDir, unattendedHooks } from "./unattended.js";
+import { decide, MODES, type PermissionMode } from "./policy.js";
+import { getProvider, unreadableProviderIds } from "./providers/store.js";
+import { stripControls } from "./text.js";
+import type { Config } from "./types.js";
+
+/**
+ * Scheduled prompts, kept in `<home>/schedules.json` and driven by the running
+ * service process.
+ *
+ * Semantics, deliberately:
+ *  - A schedule is either a five-field cron expression or `everyMinutes`, never
+ *    both. Times are epoch milliseconds in local time.
+ *  - One job never runs twice at once: a trigger that finds it running is
+ *    skipped and recorded, not queued.
+ *  - Nothing is caught up after downtime: at start a due job records the missed
+ *    run and moves on to its next future occurrence.
+ *  - A job only runs in a trusted folder, and it runs under the user's hooks and
+ *    an unattended permission mode (`scheduled_mode`, autonomous by default):
+ *    nobody is at the screen to answer an approval card, so anything the policy
+ *    would ask about is refused rather than silently allowed.
+ *  - `lastError` is a short summary, redacted of credential-shaped text. Full
+ *    model output is never stored here.
+ */
+
+export const MAX_SCHEDULE_PROMPT_CHARS = 8_000;
+const ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const DEFAULT_TICK_MS = 30_000;
+/** A cron search looks at most one year ahead; beyond that it is treated as unmatched. */
+const MAX_CRON_SEARCH_MINUTES = 366 * 24 * 60;
+const ERROR_SUMMARY_CHARS = 500;
+
+export class ScheduleError extends Error {
+  readonly status: number;
+  constructor(message: string, status = 400) {
+    super(message);
+    this.name = "ScheduleError";
+    this.status = status;
+  }
+}
+
+/** A run that stopped because the project's `.nexon/` changed: the job is disabled, not retried. */
+export class ScheduleTamperError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ScheduleTamperError";
+  }
+}
+
+export interface Schedule {
+  id: string;
+  prompt: string;
+  cron: string | null;
+  everyMinutes: number | null;
+  cwd: string | null;
+  enabled: boolean;
+  /** Epoch milliseconds of the last completed run, or null. */
+  lastRun: number | null;
+  /** Epoch milliseconds of the next planned run, or null. */
+  nextRun: number | null;
+  lastError: string | null;
+}
+
+export interface ScheduleInput {
+  id?: string;
+  prompt: string;
+  cron?: string | null;
+  everyMinutes?: number | null;
+  cwd?: string | null;
+  enabled?: boolean;
+}
+
+export interface SchedulerOptions {
+  home?: string;
+  /** Runs one job, resolving to an error summary or "" on success. */
+  execute?: (job: Schedule) => Promise<string>;
+  /** Clock override for tests. */
+  now?: () => number;
+  tickMs?: number;
+  /** Called once when a run stops because its `.nexon/` changed, so the page can refresh trust. */
+  onTamper?: (reason: string, cwd: string) => void;
+}
+
+export interface RunResult {
+  ok: boolean;
+  started: boolean;
+  skipped: boolean;
+  error?: string;
+}
+
+export function schedulesFile(home = nexonHome()): string {
+  return path.join(home, "schedules.json");
+}
+
+/* -------------------------------------------------------------------------- */
+/* cron                                                                        */
+/* -------------------------------------------------------------------------- */
+
+export interface CronFields {
+  minute: Set<number>;
+  hour: Set<number>;
+  dayOfMonth: Set<number>;
+  month: Set<number>;
+  dayOfWeek: Set<number>;
+  /** Whether the day field constrains the date (anything but `*`). */
+  domRestricted: boolean;
+  dowRestricted: boolean;
+}
+
+function parseCronField(text: string, min: number, max: number, sundayIsSeven = false): Set<number> | null {
+  const values = new Set<number>();
+  for (const part of text.split(",")) {
+    if (!part) return null;
+    const pieces = part.split("/");
+    if (pieces.length > 2) return null;
+    const [range, stepText] = pieces;
+    let step = 1;
+    if (stepText !== undefined) {
+      if (!/^\d+$/.test(stepText)) return null;
+      step = Number(stepText);
+      if (step < 1) return null;
+    }
+    let start: number;
+    let end: number;
+    if (range === "*") {
+      start = min;
+      end = max;
+    } else if (/^\d+$/.test(range)) {
+      start = Number(range);
+      end = stepText === undefined ? start : max;
+    } else {
+      const match = /^(\d+)-(\d+)$/.exec(range);
+      if (!match) return null;
+      start = Number(match[1]);
+      end = Number(match[2]);
+    }
+    if (start < min || end > max || start > end) return null;
+    for (let value = start; value <= end; value += step) {
+      values.add(sundayIsSeven && value === 7 ? 0 : value);
+    }
+  }
+  return values.size ? values : null;
+}
+
+/** Parse a standard five-field cron expression; null when it is not valid. */
+export function parseCron(expression: string): CronFields | null {
+  const parts = String(expression ?? "").trim().split(/\s+/);
+  if (parts.length !== 5) return null;
+  const minute = parseCronField(parts[0], 0, 59);
+  const hour = parseCronField(parts[1], 0, 23);
+  const dayOfMonth = parseCronField(parts[2], 1, 31);
+  const month = parseCronField(parts[3], 1, 12);
+  const dayOfWeek = parseCronField(parts[4], 0, 7, true);
+  if (!minute || !hour || !dayOfMonth || !month || !dayOfWeek) return null;
+  return {
+    minute,
+    hour,
+    dayOfMonth,
+    month,
+    dayOfWeek,
+    domRestricted: parts[2] !== "*",
+    dowRestricted: parts[4] !== "*",
+  };
+}
+
+function cronMatches(fields: CronFields, date: Date): boolean {
+  if (!fields.month.has(date.getMonth() + 1)) return false;
+  if (!fields.hour.has(date.getHours())) return false;
+  if (!fields.minute.has(date.getMinutes())) return false;
+  const dom = fields.dayOfMonth.has(date.getDate());
+  const dow = fields.dayOfWeek.has(date.getDay());
+  // The usual cron rule: when both day fields are restricted, either may match.
+  if (fields.domRestricted && fields.dowRestricted) return dom || dow;
+  if (fields.domRestricted) return dom;
+  if (fields.dowRestricted) return dow;
+  return true;
+}
+
+/** The first matching minute strictly after `from` (epoch ms), or null. */
+export function nextCronTime(fields: CronFields, from: number): number | null {
+  const start = Math.floor(from / 60_000) * 60_000 + 60_000;
+  for (let index = 0, at = start; index < MAX_CRON_SEARCH_MINUTES; index++, at += 60_000) {
+    if (cronMatches(fields, new Date(at))) return at;
+  }
+  return null;
+}
+
+/* -------------------------------------------------------------------------- */
+/* scheduler                                                                   */
+/* -------------------------------------------------------------------------- */
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function asTime(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function summary(text: string): string {
+  return stripControls(redactSecrets(text)).slice(0, ERROR_SUMMARY_CHARS);
+}
+
+function cloneSchedule(job: Schedule): Schedule {
+  return { ...job };
+}
+
+function normalize(raw: unknown): Schedule | null {
+  if (!isRecord(raw)) return null;
+  const id = typeof raw.id === "string" ? raw.id : "";
+  if (!ID_RE.test(id)) return null;
+  const prompt = typeof raw.prompt === "string" ? raw.prompt : "";
+  if (!prompt.trim()) return null;
+  const cron = typeof raw.cron === "string" && raw.cron.trim() ? raw.cron.trim() : null;
+  const everyMinutes = typeof raw.everyMinutes === "number" && Number.isInteger(raw.everyMinutes) && raw.everyMinutes > 0
+    ? raw.everyMinutes
+    : null;
+  if ((cron === null) === (everyMinutes === null)) return null;
+  return {
+    id,
+    prompt,
+    cron,
+    everyMinutes,
+    cwd: typeof raw.cwd === "string" && raw.cwd.trim() ? raw.cwd : null,
+    enabled: raw.enabled !== false,
+    lastRun: asTime(raw.lastRun),
+    nextRun: asTime(raw.nextRun),
+    lastError: typeof raw.lastError === "string" && raw.lastError.trim() ? raw.lastError : null,
+  };
+}
+
+/** The permission mode a scheduled run gets: `scheduled_mode` in settings.json, autonomous by default. */
+export function scheduledMode(home: string): PermissionMode {
+  const saved = loadSettings(home).scheduled_mode;
+  if (saved === undefined || saved === null || saved === "") return "autonomous";
+  // A typo in a security setting must not widen the gate: an unknown mode falls back to read-only.
+  return MODES.includes(saved as PermissionMode) ? (saved as PermissionMode) : "plan";
+}
+
+/** Expand one normalized path component as a glob and ask whether it can name `name`. */
+function componentMatches(name: string, component: string): boolean {
+  let pattern = "^";
+  let inBrace = false;
+  for (let i = 0; i < component.length; i++) {
+    const char = component[i];
+    if (char === "*") { pattern += "[^/]*"; continue; }
+    if (char === "?") { pattern += "[^/]"; continue; }
+    if (char === "[") {
+      const close = component.indexOf("]", i + 1);
+      if (close > i + 1) {
+        const body = component.slice(i + 1, close);
+        pattern += `[${body.startsWith("!") ? `^${body.slice(1)}` : body}]`;
+        i = close;
+        continue;
+      }
+    }
+    if (char === "{") { pattern += "(?:"; inBrace = true; continue; }
+    if (char === "}" && inBrace) { pattern += ")"; inBrace = false; continue; }
+    if (char === "," && inBrace) { pattern += "|"; continue; }
+    pattern += char.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+  pattern += "$";
+  try {
+    return new RegExp(pattern).test(name);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether a command can reach the project's `.nexon/` guard in any form. Quotes, backslash
+ * escapes, `$( )` wrappers and glob metacharacters are removed or expanded before the check,
+ * so `.nex*`, `.[n]exon`, `.ne"xon"` and `$(pwd)/.nexon` are all recognized.
+ */
+export function touchesNexonDir(text: string): boolean {
+  const unquoted = String(text ?? "").replace(/["'`]/g, "");
+  // A backslash escapes the next character on POSIX, but separates path components on Windows:
+  // deleting it there would turn `.nexon\hooks.json` into `.nexonhooks.json` and hide the folder
+  // from this check, so on Windows it becomes a separator instead.
+  const normalized = (process.platform === "win32"
+    ? unquoted.replace(/\\/g, "/")
+    : unquoted.replace(/\\(.)/g, "$1"))
+    .replace(/\$\(/g, "")
+    .replace(/[()]/g, "");
+  return normalized.split(/[\s;&|<>=]+/).some((token) =>
+    token.split(/[\\/]+/).some((part) =>
+      part !== "" && componentMatches(".nexon", part.toLowerCase()),
+    ),
+  );
+}
+
+/**
+ * What an unattended run does with one command. Nobody is at the screen to
+ * answer an approval card, so anything the policy would ask about is refused
+ * instead of silently allowed.
+ */
+export function unattendedVerdict(
+  command: string,
+  mode: PermissionMode,
+  cwd: string,
+): "allow" | { deny: string } {
+  const verdict = decide(command, mode, cwd);
+  if (verdict.reason === "credential") return { deny: "the unattended policy never reads credential files" };
+  // A scheduled run must not be able to edit its own guard. The hooks snapshot froze `hooks.json`,
+  // not the scripts a hook command calls, and both live under the project's `.nexon/`. A path into
+  // the home folder (`~/.nexon/…`, an absolute path) is not the project's, so it is left to the
+  // policy above; a relative `.nexon` segment in any form is refused.
+  if (touchesNexonDir(command)) {
+    return { deny: "the unattended policy does not allow touching .nexon/" };
+  }
+  if (verdict.action === "allow") return "allow";
+  if (verdict.reason === "plan") return { deny: "the unattended policy is read-only" };
+  return { deny: `the unattended policy (${mode}) does not allow this without an approval` };
+}
+
+/** Runs a scheduled prompt through the same Agent entry point the CLI uses. */
+async function runWithAgent(
+  job: Schedule,
+  home: string,
+  onTamper?: (reason: string, cwd: string) => void,
+): Promise<string> {
+  const cwd = job.cwd ?? process.cwd();
+  // The same overlap check the CLI applies: a workdir that can reach NEXON_HOME lets the model
+  // rewrite the trust list and the settings the run obeys.
+  if (homeInsideWorkdir(home, cwd)) {
+    throw new Error(
+      `NEXON_HOME ("${home}") overlaps the working directory ("${cwd}"), so a model could rewrite the trust and settings files there; refusing to run.`,
+    );
+  }
+  // The guard snapshot comes first: the hook specs below must be read from the tree the pin
+  // recorded, or a repository could swap hooks.json between the pin and the list.
+  const pin = pinNexonDir(cwd);
+  const sessionDir = path.join(home, "scheduled", job.id);
+  fs.mkdirSync(sessionDir, { recursive: true });
+  // The prompt's memory index is read from the session folder's `info.json`; a scheduled run has
+  // none, so without this the agent would be shown the service's own folder's memory.
+  fs.writeFileSync(path.join(sessionDir, "info.json"), JSON.stringify({ cwd }) + "\n", "utf8");
+  // A scheduled run must reach the endpoint and the model the user configured: the agent's own
+  // defaults are the framework's, not the user's.
+  const saved = loadSettings(home);
+  const override: Partial<Config> = { ...loadHomeConfig(home), workdir: cwd };
+  if (typeof saved.model === "string" && saved.model) override.model = saved.model;
+  const effort = saved.reasoning_effort;
+  if (effort === "minimal" || effort === "low" || effort === "medium" || effort === "high") {
+    override.reasoningEffort = effort;
+  }
+  const mode = scheduledMode(home);
+  // The hooks a run is guarded by are fixed when it starts: a job that rewrites the project's
+  // hooks.json must not be able to switch its own guard off half way through.
+  const hookSpecs = listHooks({ cwd, home, trusted: true });
+  // A scheduled run must reach the provider the settings name, in this scheduler's home: without
+  // both, the agent would resolve profiles from the process's default home.
+  const savedProvider = typeof saved.provider === "string" ? saved.provider : "";
+  if (savedProvider !== "" && !getProvider(home, savedProvider) && unreadableProviderIds(home).includes(savedProvider)) {
+    // The settings name a provider whose row cannot be read: using another one would send the
+    // prompt, and that provider's key, to an endpoint the user did not choose.
+    throw new Error(`The selected provider "${savedProvider}" cannot be read; fix it in Settings.`);
+  }
+  const providerId = savedProvider !== "" && getProvider(home, savedProvider) ? savedProvider : undefined;
+  // A change to the project's `.nexon/` mid-run means the guard may have been replaced: stop the
+  // turn and refuse every command that follows. The reason is re-thrown after `run()` so `trigger`
+  // records it as `lastError`.
+  let tampered: string | null = null;
+  let tamperRecordFailure: string | null = null;
+  let agent: Agent | null = null;
+  const hooks = unattendedHooks({
+    cwd,
+    home,
+    specs: hookSpecs,
+    pin,
+    onTamper: (reason) => {
+      tampered = reason;
+      // The tampered tree must never become the next run's baseline. Quarantine first, then
+      // withdraw trust; each write is independent so one failing does not skip the other.
+      const recorded = recordTamper(cwd, home, reason);
+      tamperRecordFailure = recorded.failure;
+      onTamper?.(reason, cwd);
+      agent?.interrupt();
+      agent?.setGate(async () => ({
+        deny: `the project's .nexon/ changed during this run (${stripControls(reason)}); no further commands will run`,
+      }));
+    },
+  });
+  agent = new Agent({
+    sessionDir,
+    task: job.prompt,
+    configOverride: override,
+    resume: fs.existsSync(path.join(sessionDir, "transcript.json")),
+    home,
+    ...(providerId ? { providerId } : {}),
+    // The user's hooks guard scheduled work too: a PreToolUse hook written to stop a command must
+    // not stop applying the moment nobody is watching.
+    hooks,
+  });
+  agent.setGate(async (command) => unattendedVerdict(command, mode, cwd));
+  const result = await agent.run();
+  if (tampered !== null) {
+    const stopped = `Stopped: the project's .nexon/ changed during the run (${stripControls(tampered)}).`;
+    if (tamperRecordFailure !== null) {
+      // Neither record could be written: the person has to remove the trust entry by hand, and the
+      // job is disabled so it cannot re-pin the changed tree.
+      throw new ScheduleTamperError(
+        `${stopped} ${stripControls(tamperRecordFailure)}; remove "${trustedFile(home)}" by hand.`,
+      );
+    }
+    throw new ScheduleTamperError(stopped);
+  }
+  if (result.status === "done") return "";
+  const detail = String(result.reply ?? "").trim();
+  return detail ? `${result.status}: ${detail}` : result.status;
+}
+
+export class Scheduler {
+  readonly home: string;
+  readonly file: string;
+  private jobs: Schedule[] = [];
+  private readonly execute: (job: Schedule) => Promise<string>;
+  private readonly clock: () => number;
+  private readonly tickMs: number;
+  private readonly onTamper: ((reason: string, cwd: string) => void) | undefined;
+  private readonly running = new Set<string>();
+  private timer: NodeJS.Timeout | null = null;
+  /** Read errors are kept for callers that want to explain an empty list. */
+  readonly loadError: string | null = null;
+
+  constructor(opts: SchedulerOptions = {}) {
+    this.home = opts.home ?? nexonHome();
+    this.file = schedulesFile(this.home);
+    this.onTamper = opts.onTamper;
+    this.execute = opts.execute ?? ((job) => runWithAgent(job, this.home, this.onTamper));
+    this.clock = opts.now ?? Date.now;
+    this.tickMs = Math.max(1_000, opts.tickMs ?? DEFAULT_TICK_MS);
+    let raw: unknown = [];
+    let loadError: string | null = null;
+    try {
+      raw = JSON.parse(fs.readFileSync(this.file, "utf8"));
+    } catch (err) {
+      loadError = (err as NodeJS.ErrnoException).code === "ENOENT" ? null : `could not read schedules: ${errorMessage(err)}`;
+      raw = [];
+    }
+    this.loadError = loadError;
+    if (Array.isArray(raw)) {
+      for (const row of raw) {
+        const job = normalize(row);
+        if (job) this.jobs.push(job);
+      }
+    } else {
+      // A corrupt file must not stop the service; the next save replaces it.
+      this.loadError = this.loadError ?? "schedules.json is not an array; starting empty";
+    }
+  }
+
+  /** The jobs as the page sees them. */
+  list(): Schedule[] {
+    return this.jobs.map(cloneSchedule);
+  }
+
+  get(id: string): Schedule | null {
+    const job = this.jobs.find((row) => row.id === id);
+    return job ? cloneSchedule(job) : null;
+  }
+
+  /** True while this id has an in-flight run. */
+  isRunning(id: string): boolean {
+    return this.running.has(id);
+  }
+
+  /**
+   * Create a schedule, or update one when `id` names an existing job. Validation
+   * happens before anything is written; `cron` and `everyMinutes` are mutually
+   * exclusive and one of them is required.
+   */
+  save(input: ScheduleInput): Schedule {
+    const prompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
+    if (!prompt) throw new ScheduleError("A schedule needs a prompt.");
+    if (prompt.length > MAX_SCHEDULE_PROMPT_CHARS) {
+      throw new ScheduleError(`A scheduled prompt may be at most ${MAX_SCHEDULE_PROMPT_CHARS} characters.`);
+    }
+
+    const cronText = typeof input.cron === "string" && input.cron.trim() ? input.cron.trim() : null;
+    const everyMinutes = typeof input.everyMinutes === "number" && input.everyMinutes !== null ? input.everyMinutes : null;
+    if ((cronText === null) === (everyMinutes === null)) {
+      throw new ScheduleError("Choose either a cron expression or everyMinutes, not both.");
+    }
+    if (cronText !== null && !parseCron(cronText)) {
+      throw new ScheduleError("The cron expression is not valid (five fields: minute hour day month weekday).");
+    }
+    if (everyMinutes !== null) {
+      if (!Number.isInteger(everyMinutes) || everyMinutes < 1 || everyMinutes > 525_600) {
+        throw new ScheduleError("everyMinutes must be a whole number between 1 and 525600.");
+      }
+    }
+
+    const existingId = typeof input.id === "string" && input.id.trim() ? input.id.trim() : "";
+    let existing: Schedule | undefined;
+    if (existingId) {
+      if (!ID_RE.test(existingId)) throw new ScheduleError("A schedule id may only use lowercase letters, digits and dashes.");
+      existing = this.jobs.find((row) => row.id === existingId);
+      if (!existing) throw new ScheduleError("No such schedule.", 404);
+    }
+    const id = existing?.id ?? `${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
+
+    const cwd = typeof input.cwd === "string" && input.cwd.trim()
+      ? path.resolve(input.cwd)
+      : existing?.cwd ?? path.resolve(process.cwd());
+    const enabled = input.enabled === undefined ? existing?.enabled ?? true : input.enabled === true;
+    const now = this.clock();
+    const draft: Schedule = {
+      id,
+      prompt,
+      cron: cronText,
+      everyMinutes,
+      cwd,
+      enabled,
+      lastRun: existing?.lastRun ?? null,
+      nextRun: this.nextAfter(cronText, everyMinutes, now),
+      lastError: existing?.lastError ?? null,
+    };
+
+    const at = this.jobs.findIndex((row) => row.id === id);
+    if (at >= 0) this.jobs[at] = draft;
+    else this.jobs.push(draft);
+    this.persist();
+    return cloneSchedule(draft);
+  }
+
+  /** Delete one schedule. Throws on a malformed id; false when it is unknown. */
+  remove(id: string): boolean {
+    if (!ID_RE.test(id)) {
+      throw new ScheduleError("A schedule id may only use lowercase letters, digits and dashes.");
+    }
+    const at = this.jobs.findIndex((row) => row.id === id);
+    if (at < 0) return false;
+    this.jobs.splice(at, 1);
+    this.persist();
+    return true;
+  }
+
+  /**
+   * Run one job now, without waiting for it. Returns at once; `skipped` says the
+   * same job was already running.
+   */
+  runNow(id: string): RunResult {
+    const job = this.get(id);
+    if (!job) return { ok: false, started: false, skipped: false, error: "No such schedule." };
+    if (this.running.has(id)) {
+      this.noteSkip(id, this.clock());
+      return { ok: true, started: false, skipped: true };
+    }
+    void this.trigger(job);
+    return { ok: true, started: true, skipped: false };
+  }
+
+  /**
+   * One polling pass: run every enabled job whose `nextRun` is due. A job that
+   * is still running is skipped and its next occurrence is planned from `at`.
+   */
+  async tick(at = this.clock()): Promise<void> {
+    const due = this.jobs.filter((job) => job.enabled && job.nextRun !== null && job.nextRun <= at);
+    const work: Promise<void>[] = [];
+    let changed = false;
+    for (const job of due) {
+      if (this.running.has(job.id)) {
+        this.noteSkip(job.id, at);
+        const fresh = this.jobs.find((row) => row.id === job.id);
+        if (fresh) {
+          fresh.nextRun = this.nextAfter(fresh.cron, fresh.everyMinutes, at);
+          changed = true;
+        }
+        continue;
+      }
+      work.push(this.trigger(job));
+    }
+    if (changed) this.persist();
+    await Promise.all(work);
+  }
+
+  /**
+   * Start polling. A job whose next occurrence passed while the process was not
+   * running is recorded as missed and never executed late.
+   */
+  start(): void {
+    if (this.timer) return;
+    const now = this.clock();
+    let changed = false;
+    for (const job of this.jobs) {
+      if (!job.enabled) continue;
+      if (job.nextRun === null) {
+        job.nextRun = this.nextAfter(job.cron, job.everyMinutes, now);
+        changed = true;
+        continue;
+      }
+      if (job.nextRun <= now) {
+        job.lastError = summary(
+          `Missed a scheduled run at ${new Date(job.nextRun).toISOString()} while Nexon was not running.`,
+        );
+        job.nextRun = this.nextAfter(job.cron, job.everyMinutes, now);
+        changed = true;
+      }
+    }
+    if (changed) this.persist();
+    this.timer = setInterval(() => {
+      void this.tick().catch(() => undefined);
+    }, this.tickMs);
+    // A scheduler must not keep a short-lived process (tests, `nexon web --json`) alive.
+    this.timer.unref?.();
+  }
+
+  stop(): void {
+    if (!this.timer) return;
+    clearInterval(this.timer);
+    this.timer = null;
+  }
+
+  private async trigger(job: Schedule): Promise<void> {
+    if (this.running.has(job.id)) return;
+    this.running.add(job.id);
+    try {
+      const cwd = job.cwd ?? process.cwd();
+      // A folder that can reach NEXON_HOME can rewrite the trust list and the settings this job
+      // obeys, so it is refused with the same rule the CLI uses.
+      const outcome = homeInsideWorkdir(this.home, cwd)
+        ? `Not run: NEXON_HOME ("${this.home}") overlaps the working directory ("${cwd}").`
+        : isTrusted(cwd, this.home)
+          ? await this.execute(job)
+          : "Not run: the folder is not trusted.";
+      const finished = this.clock();
+      this.patch(job.id, {
+        lastRun: finished,
+        nextRun: this.nextAfter(job.cron, job.everyMinutes, finished),
+        lastError: outcome ? summary(outcome) : null,
+      });
+    } catch (err) {
+      const finished = this.clock();
+      const tampered = err instanceof ScheduleTamperError;
+      this.patch(job.id, {
+        lastRun: finished,
+        // A tampered run stops the job: it must not re-pin the changed tree on its next occurrence.
+        nextRun: tampered ? null : this.nextAfter(job.cron, job.everyMinutes, finished),
+        lastError: summary(errorMessage(err)),
+        ...(tampered ? { enabled: false } : {}),
+      });
+    } finally {
+      this.running.delete(job.id);
+    }
+  }
+
+  /** Update a job that still exists; a job deleted while running is not resurrected. */
+  private patch(id: string, changes: Partial<Schedule>): void {
+    const job = this.jobs.find((row) => row.id === id);
+    if (!job) return;
+    Object.assign(job, changes);
+    this.persist();
+  }
+
+  private noteSkip(id: string, at: number): void {
+    const job = this.jobs.find((row) => row.id === id);
+    if (!job) return;
+    job.lastError = summary(`Skipped at ${new Date(at).toISOString()}: the previous run was still in progress.`);
+    this.persist();
+  }
+
+  private nextAfter(cron: string | null, everyMinutes: number | null, from: number): number | null {
+    if (cron) {
+      const fields = parseCron(cron);
+      return fields ? nextCronTime(fields, from) : null;
+    }
+    if (everyMinutes) return from + everyMinutes * 60_000;
+    return null;
+  }
+
+  private persist(): void {
+    fs.mkdirSync(this.home, { recursive: true });
+    atomicWriteJson(this.file, this.jobs);
+  }
+}

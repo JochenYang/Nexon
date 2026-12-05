@@ -1,5 +1,9 @@
 import fs from "node:fs";
-import type { Config, Pricing, Meta } from "./types.js";
+import path from "node:path";
+import type { Config, Pricing, Meta, ReasoningEffort } from "./types.js";
+
+/** Kept in sync with `provider.ts`; an unknown value is ignored, never guessed. */
+const REASONING_EFFORTS: readonly ReasoningEffort[] = ["minimal", "low", "medium", "high"];
 
 const DEFAULTS: Config = {
   model: "auto/hy4flash-free",
@@ -41,6 +45,9 @@ export function loadConfig(path?: string): Config {
   const bool = ["stallForceFinal", "compactionEnabled"] as const;
   for (const k of bool) if (typeof file[k] === "boolean") cfg[k] = file[k] as boolean;
   if (typeof file.maxCostUsd === "number") cfg.maxCostUsd = file.maxCostUsd;
+  if (typeof file.reasoningEffort === "string" && (REASONING_EFFORTS as readonly string[]).includes(file.reasoningEffort)) {
+    cfg.reasoningEffort = file.reasoningEffort as ReasoningEffort;
+  }
   if (file.pricing && typeof file.pricing === "object") {
     const p = file.pricing as Partial<Pricing>;
     cfg.pricing = {
@@ -50,6 +57,56 @@ export function loadConfig(path?: string): Config {
     };
   }
   return cfg;
+}
+
+/**
+ * Whether a raw `config.json` value is usable for a key. `loadConfig` already drops wrong
+ * types, but it then keeps its own default; a null / number / object written by hand must be
+ * treated as absent instead of being carried back as an "explicit" default.
+ */
+function homeValueValid(key: keyof Config, value: unknown): boolean {
+  switch (key) {
+    case "model":
+    case "apiBase":
+    case "apiKeyEnv":
+    case "workdir":
+    case "reasoningEffort":
+      return typeof value === "string" && value.trim() !== "";
+    case "maxCostUsd":
+      return value === null || typeof value === "number";
+    case "pricing":
+      return typeof value === "object" && value !== null && !Array.isArray(value);
+    case "stallForceFinal":
+    case "compactionEnabled":
+      return typeof value === "boolean";
+    default:
+      // Every remaining key is a numeric limit or window.
+      return typeof value === "number" && Number.isFinite(value);
+  }
+}
+
+/**
+ * The file config a service reads from a home folder, as an override for a session: everything the
+ * file says except the folder it would default to, since a session runs in its own.
+ */
+export function loadHomeConfig(home: string): Partial<Config> {
+  const file = path.join(home, "config.json");
+  const full: Partial<Config> = { ...loadConfig(file) };
+  // Only what the file actually sets and what the value can mean. A framework default must not
+  // outrank a provider profile's own model or endpoint when the request path resolves a profile,
+  // and `{"model": null}` must not bring the default model back.
+  let present: Record<string, unknown> = {};
+  try {
+    const raw: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) present = raw as Record<string, unknown>;
+  } catch {
+    // Missing or invalid: `loadConfig` already fell back to its defaults.
+  }
+  for (const key of Object.keys(full) as Array<keyof Config>) {
+    if (!(key in present) || !homeValueValid(key, present[key])) delete full[key];
+  }
+  delete full.workdir;
+  return full;
 }
 
 export function newMeta(): Meta {

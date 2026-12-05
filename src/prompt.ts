@@ -1,18 +1,48 @@
+import fs from "node:fs";
+import path from "node:path";
+import { memoryIndexText, type MemoryOptions } from "./memory.js";
+
+/**
+ * The folder a session belongs to. Session folders carry `info.json` with the
+ * `cwd` they were opened for; a one-off CLI session has no such file, and then
+ * the process folder is the best available answer. Memory is gated on this
+ * folder's trust.
+ */
+function sessionFolder(transcriptPath: string): string | undefined {
+  try {
+    const raw: unknown = JSON.parse(fs.readFileSync(path.join(path.dirname(transcriptPath), "info.json"), "utf8"));
+    if (raw && typeof raw === "object" && typeof (raw as { cwd?: unknown }).cwd === "string") {
+      const cwd = (raw as { cwd: string }).cwd;
+      if (cwd) return cwd;
+    }
+  } catch {
+    // No info.json (a one-off session) or an unreadable one: fall through.
+  }
+  return undefined;
+}
+
 /**
  * The entire model-facing description. Nexon, like Freehand, deliberately gives
  * the model no strategy rules — only a description of the loop, the one tool,
  * its editable context, and the status line it sees after every turn.
  *
- * Placeholders are filled with the session's concrete paths.
+ * Placeholders are filled with the session's concrete paths. The memory index
+ * is appended when the folder is trusted and has entries; bodies stay on disk
+ * and the model reads them with its existing file access.
  */
-export const RUNTIME_PROMPT = (transcriptPath: string): string =>
-  `You are a coding agent. You run inside a minimal framework: one loop that sends this conversation to you, executes the tools you call, and appends their results. Nothing else is decided for you. How you approach the task, how you use your context, and so on are all yours to manage. We do not restrict how you complete the task; your goal is to complete it as efficiently and accurately as possible, giving it your best effort.
+export const RUNTIME_PROMPT = (transcriptPath: string, memory: MemoryOptions = {}): string => {
+  const base = `You are a coding agent inside a minimal framework: one loop sends this conversation to you, executes the tools you call, and appends their results. Nothing else is decided for you; how you approach the task and use your context is yours. Complete it as efficiently and accurately as possible.
 
 Tool: bash.
 
-Your editable context is stored in ${transcriptPath}. The framework writes it after every turn. You can edit it to remove, shorten or reorganize anything; if the file changes, your version is what gets sent next. Good context management should reduce overhead and remove irrelevant information from the context so you can stay more focused and do better work. To view an image, edit a message's "content" in that file into an array of parts and add {"type":"image_url","image_url":{"url":"<data-uri-or-http-url>"}}; you will see it on the next turn.
+Plan: when you and the user agree on a plan, or you make one for a multi-step task, keep it in your reply as a \`\`\`todo fenced block: a JSON array of {"title": string, "status": "pending" | "in-progress" | "completed" | "cancelled"}. Update the statuses as the work progresses; omit the block when there is no plan. A status must be true: never mark an item completed before it is done, and keep at most one item in-progress.
 
-After each turn the framework appends one line with the turn number, the current context size, tokens and cost so far, and elapsed time. When the task is done, reply without calling a tool: that reply ends the task, so say what was produced and where.`;
+Your editable context is in ${transcriptPath}, rewritten after every turn. Edit it to remove, shorten or reorganize anything; your version is what gets sent next. Trim what no longer matters. To view an image, edit a message's "content" there into an array of parts and add {"type":"image_url","image_url":{"url":"<data-uri-or-http-url>"}}; you will see it next turn.
+
+After each turn the framework appends one line with the turn number, context size, tokens, cost and elapsed time. When the task is done, reply without calling a tool: that reply ends the task, so say what was produced and where.`;
+  const index = memoryIndexText({ ...memory, cwd: memory.cwd ?? sessionFolder(transcriptPath) });
+  return index.text ? `${base}\n\n${index.text}` : base;
+};
 
 /** The single tool, in OpenAI Chat Completions function-calling shape. */
 export const BASH_TOOL = {

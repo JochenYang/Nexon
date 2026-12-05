@@ -1,0 +1,400 @@
+/** The local service's API, in the shape the page uses. */
+
+export interface SessionRow {
+  id: string;
+  title: string;
+  updated: number;
+  asked: number;
+  project: string;
+  calls: number;
+  busy: boolean;
+  pinned: boolean;
+  archived: boolean;
+}
+
+export interface ProjectGroup {
+  path: string | null;
+  name: string;
+  missing: boolean;
+  sessions: SessionRow[];
+  count: number;
+  archived: number;
+}
+
+export interface Overview {
+  version: string;
+  cwd: string | null;
+  sessions: SessionRow[];
+  no_project: ProjectGroup;
+  projects: ProjectGroup[];
+  pinned: SessionRow[];
+  model: string;
+  theme: string;
+  ready: boolean;
+  /** Whether the open folder is trusted; the service refuses to keep memory for one that is not. */
+  trust?: boolean;
+}
+
+export interface SessionState {
+  id: string;
+  title: string;
+  cwd: string;
+  project?: string | null;
+  busy: boolean;
+  stopping: boolean;
+  pinned?: boolean;
+  archived?: boolean;
+  model: string;
+  context_tokens: number;
+  context_window: number;
+  context_share: number | null;
+  cost: string;
+  model_calls: number;
+  commands: number;
+  items: number;
+  queued_messages: { id: string; text: string; mode: string }[];
+  mode?: string;
+  /** False until the person trusts this folder; nothing runs before that. */
+  trusted?: boolean;
+  /** True once an unattended run found this folder's `.nexon/` changed: it stays refused until it is trusted again. */
+  quarantined?: boolean;
+  /** Whether project-level configuration here (hooks, MCP servers, memory) counts as the person's. A scratch folder runs commands without being one. */
+  config_trusted?: boolean;
+  reasoning_effort?: string;
+  trace?: number;
+  snapshots?: number;
+  mcp_tools?: number;
+  skills?: number;
+  /** The plan the model keeps in its replies; empty until it states one. */
+  todos?: { id: string; title: string; status: "pending" | "in-progress" | "completed" | "cancelled" }[];
+}
+
+export type UiEvent = { type: string; seq?: number; at?: number } & Record<string, unknown>;
+
+export interface Settings {
+  values: Record<string, unknown>;
+  version: string;
+}
+
+export interface FileEntry {
+  name: string;
+  path: string;
+  directory: boolean;
+  bytes: number;
+  modified: number;
+}
+
+export interface GitStatus {
+  root: string;
+  branch: string;
+  branches: string[];
+  files: { index: string; worktree: string; path: string; from: string }[];
+  log: string;
+  upstream: string;
+  ahead: number;
+  behind: number;
+}
+
+export interface Attachment {
+  id: string;
+  name: string;
+  path: string;
+  bytes: number;
+  mime: string;
+  kind: "image" | "text" | "file";
+  createdAt: number;
+}
+
+export type ProviderProtocol = "openai-chat" | "anthropic" | "openai-responses";
+
+/** What the service says about a provider's key; it never contains the key. */
+export interface KeyDescription {
+  configured: boolean;
+  source: "store" | "env" | "none";
+  writable: boolean;
+  masked?: string;
+}
+
+export interface ProviderRow {
+  id: string;
+  name: string;
+  protocol: ProviderProtocol;
+  apiBase: string;
+  keyRef?: string;
+  models?: ProviderModel[];
+  /** The model a conversation starts with while this profile is the default; `null` or absent when none is set. */
+  defaultModel?: string | null;
+  pinned?: boolean;
+  /** Absent means enabled; a profile that is off is never picked for a session. */
+  enabled?: boolean;
+  key: KeyDescription;
+}
+
+/** One model a profile offers, with what was set for it. */
+export interface ProviderModel {
+  id: string;
+  /** Context window in tokens; the composer's meter uses it when the model is the session's. */
+  contextWindow?: number;
+  vision?: boolean;
+  /** A model that is off stays listed but is not offered. */
+  enabled?: boolean;
+}
+
+/** What a create or update sends; `null` clears an optional field. */
+export interface ProviderDraft {
+  id?: string;
+  name: string;
+  protocol: ProviderProtocol;
+  apiBase: string;
+  keyRef?: string | null;
+  models?: (string | ProviderModel)[] | null;
+  defaultModel?: string | null;
+  pinned?: boolean | null;
+  enabled?: boolean;
+}
+
+export interface ProviderTemplate {
+  id: string;
+  /** The preset's name in Chinese; `nameEn` is the same name for every other language. */
+  name: string;
+  nameEn: string;
+  protocol: ProviderProtocol;
+  apiBase: string;
+  note?: string;
+  /** Where a key is requested; absent when the provider needs none. */
+  keyUrl?: string;
+  /** Which of the provider's marks to show; see `settings/provider-logo`. */
+  logoKey: string;
+  /** The models the provider lists, to prefill a profile made from this preset. */
+  models?: string[];
+}
+
+export interface ProvidersPayload {
+  providers: ProviderRow[];
+  default: string;
+}
+
+export interface ProvidersExport {
+  version: number;
+  providers: Omit<ProviderRow, "key">[];
+}
+
+/** One remembered note; the body stays on disk, the service only describes it. */
+export type MemoryKind = "user" | "feedback" | "project" | "reference";
+
+export interface MemoryEntry {
+  name: string;
+  description: string;
+  type: MemoryKind;
+  file: string;
+  bytes: number;
+}
+
+export interface MemoryPayload {
+  /** The project the entries belong to; the service keeps one set per folder. */
+  cwd: string;
+  /** Whether that folder is trusted; an untrusted one reads as empty and refuses writes. */
+  trusted: boolean;
+  entries: MemoryEntry[];
+  /** The text the service injects into the system prompt; the page shows the same thing. */
+  index: string;
+  truncated: boolean;
+}
+
+export interface MemoryDraft {
+  name: string;
+  description: string;
+  type: MemoryKind;
+  body: string;
+  /** The project the note belongs to; omitted, the service uses the folder it serves. */
+  cwd?: string;
+}
+
+/** A task the service runs on a timer. `cron` and `everyMinutes` are exclusive. */
+export interface ScheduleRow {
+  id: string;
+  prompt: string;
+  cron: string | null;
+  everyMinutes: number | null;
+  cwd: string | null;
+  enabled: boolean;
+  lastRun: number | null;
+  nextRun: number | null;
+  lastError: string | null;
+}
+
+export interface ScheduleDraft {
+  id?: string;
+  prompt: string;
+  cron?: string | null;
+  everyMinutes?: number | null;
+  cwd?: string | null;
+  enabled?: boolean;
+}
+
+async function request<T>(path: string, body?: unknown, method?: string): Promise<T> {
+  const response = await fetch(path, {
+    method: method ?? (body === undefined ? "GET" : "POST"),
+    headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = (await response.json().catch(() => ({}))) as T & { error?: string };
+  if (!response.ok) throw new Error(data.error || `The local service refused ${path}.`);
+  return data;
+}
+
+export const api = {
+  overview: (cwd?: string | null) =>
+    request<Overview>(`/api/state${cwd === null ? "?no_project=1" : cwd ? `?cwd=${encodeURIComponent(cwd)}` : ""}`),
+  settings: () => request<Settings>("/api/settings"),
+  saveSetting: (key: string, value: unknown) => request<Settings>("/api/settings", { key, value }),
+  createSession: (cwd?: string | null) =>
+    request<{ id: string }>("/api/sessions", cwd === null ? { no_project: true } : cwd ? { cwd } : {}),
+  session: (id: string) => request<{ state: SessionState; history: UiEvent[] }>(`/api/sessions/${id}`),
+  message: (id: string, text: string, mode: "steer" | "queue" = "steer") =>
+    request<{ result: string }>(`/api/sessions/${id}/message`, { text, mode }),
+  interrupt: (id: string) => request<{ ok: true }>(`/api/sessions/${id}/interrupt`, {}),
+  approve: (id: string, approvalId: string, allow: boolean) =>
+    request<{ ok: true }>(`/api/sessions/${id}/approve`, { id: approvalId, allow }),
+  config: (id: string, key: string, value: unknown) =>
+    request<{ state: SessionState }>(`/api/sessions/${id}/config`, { key, value }),
+  title: (id: string, title: string) => request<{ state: SessionState }>(`/api/sessions/${id}/title`, { title }),
+  flag: (id: string, name: "pinned" | "archived", on: boolean) =>
+    request<{ state: SessionState }>(`/api/sessions/${id}/flag`, { name, on }),
+  remove: (id: string) => request<{ ok: true }>(`/api/sessions/${id}/delete`, {}),
+  files: (cwd: string, path = ".") =>
+    request<{ root: string; folder: string; items: FileEntry[] }>(
+      `/api/workbench/files?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(path)}`,
+    ),
+  file: (cwd: string, path: string) =>
+    request<{ kind: string; name: string; path: string; text?: string; dataUrl?: string; bytes?: number }>(
+      `/api/workbench/file?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(path)}`,
+    ),
+  addProject: (path: string) => request<{ path: string }>("/api/projects", { path }),
+  git: (cwd: string) => request<GitStatus>(`/api/workbench/git?cwd=${encodeURIComponent(cwd)}`),
+  context: (id: string) =>
+    request<{ items: { kind: string; chars: number; tokens: number; text: string }[]; tokens: number; window: number }>(
+      `/api/sessions/${id}/context`,
+    ),
+  changes: (id: string) =>
+    request<{ files: { path: string; added: number; deleted: number }[]; patch: string }>(
+      `/api/sessions/${id}/changes`,
+    ),
+  terminalStart: (id: string, cwd: string, shell?: string) =>
+    request<{ id: string; output: string; cursor: number; cwd: string; shell?: string | null }>("/api/workbench/terminal", {
+      action: "start", session: id, cwd, ...(shell ? { shell } : {}),
+    }),
+  terminalShells: () =>
+    request<{ shells: { id: string; label: string; kind: string }[]; default: string }>("/api/workbench/shells"),
+  terminalInput: (id: string, terminalId: string, text: string) =>
+    request<{ ok: true }>("/api/workbench/terminal", { action: "input", session: id, id: terminalId, text }),
+  terminalRead: (id: string, terminalId: string, after: number) =>
+    request<{ items: { id: string; output: string; cursor: number; exit: number | null; cwd: string; reset?: boolean }[] }>(
+      `/api/workbench/terminals?session=${encodeURIComponent(id)}&id=${encodeURIComponent(terminalId)}&after=${after}`,
+    ),
+  /** Where the panel listens for what the shell writes; `after` is the cursor it already holds. */
+  terminalStreamUrl: (id: string, terminalId: string, after: number) =>
+    `/api/workbench/terminals/stream?session=${encodeURIComponent(id)}&id=${encodeURIComponent(terminalId)}&after=${after}`,
+  terminalResize: (id: string, terminalId: string, cols: number, rows: number) =>
+    request<{ ok: true }>("/api/workbench/terminal", { action: "resize", session: id, id: terminalId, cols, rows }),
+  terminalClose: (id: string, terminalId: string) =>
+    request<{ ok: true }>("/api/workbench/terminal", { action: "close", session: id, id: terminalId }),
+  // What the session offers the model: skills, `/name` commands, hooks, MCP servers and file checkpoints.
+  skills: (id: string) =>
+    request<{ skills: { name: string; description: string; path: string; source: string; error?: string }[] }>(
+      `/api/sessions/${id}/skills`),
+  commands: (id: string) =>
+    request<{ commands: { name: string; description: string; argumentHint?: string; source: string }[] }>(
+      `/api/sessions/${id}/commands`),
+  hooks: (id: string) =>
+    request<{ specs: { event: string; matcher?: string; command: string; source: string }[]; error?: string }>(
+      `/api/sessions/${id}/hooks`),
+  snapshots: (id: string) =>
+    request<{ snapshots: { id: string; label: string; at: number; files: number }[] }>(`/api/sessions/${id}/snapshots`),
+  rewind: (id: string, snapshotId: string) =>
+    request<{ ok: boolean; restored: string[]; removed: string[]; error?: string }>(
+      `/api/sessions/${id}/rewind`, { id: snapshotId }),
+  trust: (id: string) => request<{ state: SessionState }>(`/api/sessions/${id}/trust`, {}),
+  mcp: (id: string) =>
+    request<{ servers: { name: string; type: string; scope?: string; state: string; error?: string; blocked?: string; tools: number }[];
+      tools: { server: string; name: string; description: string; qualified: string }[] }>(`/api/sessions/${id}/mcp`),
+  search: (q: string, archived = false) =>
+    request<{ hits: { sessionId: string; title: string; at: number; kind: string; snippet: string }[] }>(
+      `/api/search?q=${encodeURIComponent(q)}${archived ? "&archived=1" : ""}`),
+  // The Git panel's writes; the server answers with the new status so the list redraws once.
+  gitOp: (cwd: string, action: string, body: Record<string, unknown> = {}) =>
+    request<{ ok: boolean; output?: string; error?: string; status?: GitStatus }>(
+      "/api/workbench/git", { action, cwd, ...body }),
+  gitDiff: (cwd: string, path: string, staged = false) =>
+    request<{ patch: string }>(
+      `/api/workbench/git-diff?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(path)}${staged ? "&staged=1" : ""}`),
+  downloadUrl: (cwd: string, path: string) =>
+    `/api/workbench/download?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(path)}`,
+  // Attachments travel with the next message; the server keeps the files after it is sent.
+  attachments: (id: string) =>
+    request<{ items: Attachment[]; pending: string[] }>(`/api/sessions/${id}/attachments`),
+  addAttachment: (id: string, name: string, data: string, mime?: string) =>
+    request<{ item: Attachment }>(`/api/sessions/${id}/attachments`, { name, data, mime }),
+  removeAttachment: (id: string, attachmentId: string) =>
+    request<{ ok: boolean }>(`/api/sessions/${id}/attachments`, { id: attachmentId }, "DELETE"),
+  suggestions: (id: string) =>
+    request<{ suggestions: { text: string }[] }>(`/api/sessions/${id}/suggestions`),
+  trace: (id: string) =>
+    request<{ entries: { at: number; provider: string; model: string; url: string; status: number | null;
+      stream: boolean; attempts: number; durationMs: number; promptTokens: number; completionTokens: number;
+      cachedPromptTokens: number; error?: string }[] }>(`/api/sessions/${id}/trace`),
+  models: () =>
+    request<{ models: string[]; current: string; models_scope: string }>("/api/models"),
+  // Providers: profiles never carry a key; `key` is what the service will say about one.
+  providers: () => request<ProvidersPayload>("/api/providers"),
+  saveProvider: (draft: ProviderDraft) => request<{ provider: ProviderRow }>("/api/providers", draft),
+  deleteProvider: (id: string, dropKey = false) =>
+    request<{ ok: boolean; droppedKey: boolean }>(
+      `/api/providers/${encodeURIComponent(id)}${dropKey ? "?dropKey=1" : ""}`, {}, "DELETE",
+    ),
+  setProviderKey: (id: string, key: string) =>
+    request<{ key: KeyDescription }>(`/api/providers/${encodeURIComponent(id)}/key`, { key }),
+  clearProviderKey: (id: string) =>
+    request<{ key: KeyDescription }>(`/api/providers/${encodeURIComponent(id)}/key`, {}, "DELETE"),
+  probeProvider: (id: string) =>
+    request<{ ok: boolean; status: number | null; ms: number; error?: string }>(
+      `/api/providers/${encodeURIComponent(id)}/probe`, {},
+    ),
+  providerModels: (id: string) =>
+    request<{ models: string[] }>(`/api/providers/${encodeURIComponent(id)}/models`),
+  providerTemplates: () => request<{ templates: ProviderTemplate[] }>("/api/providers/templates"),
+  exportProviders: () => request<ProvidersExport>("/api/providers/export"),
+  importProviders: (data: unknown) => request<{ providers: ProviderRow[] }>("/api/providers/import", { data }),
+
+  // Memory: the user writes it, the model only reads the index the service injects.
+  memory: (cwd?: string) => request<MemoryPayload>(`/api/memory${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ""}`),
+  saveMemory: (draft: MemoryDraft) => request<{ entry: MemoryEntry }>("/api/memory", draft),
+  deleteMemory: (name: string, cwd?: string) =>
+    request<{ ok: true }>(
+      `/api/memory/${encodeURIComponent(name)}${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ""}`, {}, "DELETE",
+    ),
+
+  // Schedules: the service runs them in its own process and never catches up after a restart.
+  schedules: () => request<{ schedules: ScheduleRow[] }>("/api/schedules"),
+  saveSchedule: (draft: ScheduleDraft) => request<{ schedule: ScheduleRow }>("/api/schedules", draft),
+  deleteSchedule: (id: string) =>
+    request<{ ok: true }>(`/api/schedules/${encodeURIComponent(id)}`, {}, "DELETE"),
+  runSchedule: (id: string) =>
+    request<{ ok: boolean; started: boolean; skipped: boolean; error?: string }>(
+      `/api/schedules/${encodeURIComponent(id)}/run`, {},
+    ),
+};
+
+export function eventSource(id: string, onEvent: (event: UiEvent) => void, onHello: () => void): () => void {
+  const source = new EventSource(`/api/sessions/${id}/events`);
+  source.onmessage = (message) => {
+    try {
+      const event = JSON.parse(message.data) as UiEvent;
+      if (event.type === "hello") onHello();
+      onEvent(event);
+    } catch {
+      // A partial frame is dropped; the next one carries the rest.
+    }
+  };
+  return () => source.close();
+}

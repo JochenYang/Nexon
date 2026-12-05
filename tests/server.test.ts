@@ -105,6 +105,7 @@ test("server: a tool call runs bash and its card is in the history", async () =>
   const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
   try {
     const made = await (await fetch(`${origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: home }) })).json() as { id: string };
+    await fetch(`${origin}/api/sessions/${made.id}/trust`, { method: "POST", headers, body: "{}" });
     const events = sseUntil(`${origin}/api/sessions/${made.id}/events`, token, (ev) => ev.type === "idle");
     await new Promise((r) => setTimeout(r, 150));
     await fetch(`${origin}/api/sessions/${made.id}/message`, { method: "POST", headers, body: JSON.stringify({ text: "run it" }) });
@@ -120,6 +121,70 @@ test("server: a tool call runs bash and its card is in the history", async () =>
     const tool = again.history.find((e) => e.type === "tool") as Record<string, unknown>;
     assert.ok(tool, "a reload shows the command's card");
     assert.match(String(tool.output), /tool-ran/);
+  } finally {
+    running.hub.close();
+    running.http.close();
+  }
+});
+
+test("server: an untrusted folder runs no command until the person trusts it", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-trust-"));
+  const store = new SessionStore(home);
+  const file = path.join(home, "trusted.txt");
+  const write = () => ({
+    content: "writing",
+    toolCalls: [{ id: `c${Math.random().toString(36).slice(2, 7)}`, name: "bash", arguments: { command: `echo x > "${file}"`, description: "write a file" } }],
+    usage,
+  });
+  const provider = new Scripted([write, (onEvent) => say("done", onEvent), write, (onEvent) => say("done", onEvent)]);
+  const running = await startServer({ store, provider });
+  const url = new URL(running.url);
+  const origin = url.origin;
+  const token = url.searchParams.get("token")!;
+  const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+  try {
+    const made = await (await fetch(`${origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: home }) })).json() as { id: string };
+    await fetch(`${origin}/api/sessions/${made.id}/config`, { method: "POST", headers, body: JSON.stringify({ key: "mode", value: "autonomous" }) });
+    const state = await (await fetch(`${origin}/api/sessions/${made.id}`, { headers })).json() as { state: { trusted: boolean } };
+    assert.equal(state.state.trusted, false, "a folder nobody trusted starts untrusted");
+
+    const first = sseUntil(`${origin}/api/sessions/${made.id}/events`, token, (ev) => ev.type === "idle");
+    await new Promise((r) => setTimeout(r, 150));
+    await fetch(`${origin}/api/sessions/${made.id}/message`, { method: "POST", headers, body: JSON.stringify({ text: "write it" }) });
+    const denied = (await first).find((e) => e.type === "tool_end") as Record<string, unknown>;
+    assert.equal(denied.status, "denied");
+    assert.match(String(denied.output), /not trusted/);
+    assert.equal(fs.existsSync(file), false, "nothing was written");
+
+    await fetch(`${origin}/api/sessions/${made.id}/trust`, { method: "POST", headers, body: "{}" });
+    const second = sseUntil(`${origin}/api/sessions/${made.id}/events`, token, (ev) => ev.type === "idle");
+    await new Promise((r) => setTimeout(r, 150));
+    await fetch(`${origin}/api/sessions/${made.id}/message`, { method: "POST", headers, body: JSON.stringify({ text: "write it again" }) });
+    await second;
+    assert.equal(fs.existsSync(file), true, "the trusted folder runs the command");
+  } finally {
+    running.hub.close();
+    running.http.close();
+  }
+});
+
+test("server: a saved model setting is what a new session uses", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-settings-"));
+  const store = new SessionStore(home);
+  const provider = new Scripted([(onEvent) => say("ok", onEvent)]);
+  const running = await startServer({ store, provider });
+  const url = new URL(running.url);
+  const origin = url.origin;
+  const token = url.searchParams.get("token")!;
+  const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+  try {
+    const saved = await (await fetch(`${origin}/api/settings`, {
+      method: "POST", headers, body: JSON.stringify({ key: "model", value: "test-model" }),
+    })).json() as { values: { model: string } };
+    assert.equal(saved.values.model, "test-model");
+    const made = await (await fetch(`${origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: home }) })).json() as { id: string };
+    const state = await (await fetch(`${origin}/api/sessions/${made.id}`, { headers })).json() as { state: { model: string } };
+    assert.equal(state.state.model, "test-model");
   } finally {
     running.hub.close();
     running.http.close();

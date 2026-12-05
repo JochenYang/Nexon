@@ -5,11 +5,104 @@ import os from "node:os";
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { SessionStore, loadSettings, saveSettings, nexonHome } from "./session.js";
+import {
+  SessionStore, atomicWriteJson, loadSettings, saveSettings, nexonHome, isQuarantined, isTrusted,
+  sameFolder, trustFolder, withFileLock,
+} from "./session.js";
+import { MemoryStore, MemoryError } from "./memory.js";
+import { Scheduler, ScheduleError } from "./scheduler.js";
 import { SessionController, workingChanges, gitRoot } from "./controller.js";
 import { Terminal } from "./terminal.js";
-import { loadConfig } from "./config.js";
+import { PtyTerminal, listShells, ptyAvailable, type TerminalListener } from "./pty.js";
+import * as gitOps from "./git.js";
+import { McpRegistry, readMcpConfig, type McpTool } from "./mcp.js";
+import { searchSessions } from "./search.js";
+import { listSkills } from "./skills.js";
+import { listCommands } from "./commands.js";
+import { loadConfig, loadHomeConfig } from "./config.js";
+import { sanitizeUrl } from "./trace.js";
+import { oneLine } from "./text.js";
+import { listModels } from "./providers/models.js";
+import { providerModels } from "./providers/discovery.js";
+import { probeProvider } from "./providers/probe.js";
+import {
+  deleteKey,
+  deleteProvider,
+  describeKey,
+  exportProviders,
+  getProvider,
+  importProviders,
+  listProviders,
+  readKey,
+  saveProvider,
+  setKey,
+  unreadableProviderIds,
+  type KeyDescription,
+  type ProviderDraft,
+  type ProviderModel,
+  type ProviderProfile,
+} from "./providers/store.js";
+import { PROVIDER_TEMPLATES } from "./providers/templates.js";
+import { providerForResolved } from "./providers/factory.js";
+import { resolveProvider } from "./providers/resolve.js";
+import { FallbackProvider, OpenAIChatProvider, OpenAIJsonProvider } from "./provider.js";
+import type { Config } from "./types.js";
 import type { Provider } from "./provider.js";
+
+/** What the terminal panel needs from a shell, whether it is a pty or a pipe. */
+interface ShellTerminal {
+  readonly id: string;
+  name: string;
+  readonly cwd: string;
+  readonly owner: string;
+  onExit?: (code: number) => void;
+  write(text: string): void;
+  resize(cols: number, rows: number): void;
+  read(after?: number): { id: string; name: string; output: string; cursor: number; cwd: string; exit: number | null; reset: boolean };
+  running(): boolean;
+  close(): void;
+  /** Subscribe to what the shell writes; the returned function unsubscribes. */
+  onData(listener: TerminalListener): () => void;
+}
+
+/**
+ * The model the selected provider profile gives a new session, or null when no profile applies
+ * (the legacy config path). Read failures return null so the page still opens; the session path
+ * itself reports a broken provider explicitly.
+ */
+function selectedProviderModel(home: string): string | null {
+  try {
+    const saved = loadSettings(home);
+    const savedProvider = typeof saved.provider === "string" ? saved.provider : "";
+    const providerId =
+      savedProvider !== "" && getProvider(home, savedProvider) ? savedProvider : undefined;
+    const resolved = resolveProvider({
+      home,
+      providerId,
+      ...(typeof saved.model === "string" && saved.model ? { model: saved.model } : {}),
+      preferDefaultModel: true,
+    });
+    return resolved.providerId === null ? null : resolved.model;
+  } catch {
+    return null;
+  }
+}
+
+/** The file config with the page's saved model choice on top. The endpoint and key variable stay file-only. */
+function currentConfig(cwd?: string, home = nexonHome()): Config {
+  const saved = loadSettings(home);
+  const cfg: Config = { ...loadConfig(path.join(home, "config.json")), workdir: cwd ?? process.cwd() };
+  // A provider profile's default model is what a new session requests, so the page's model name
+  // matches it. With no profiles, the saved choice and then the config file keep their old meaning.
+  const providerModel = selectedProviderModel(home);
+  if (providerModel !== null) cfg.model = providerModel;
+  else if (typeof saved.model === "string" && saved.model) cfg.model = saved.model;
+  const effort = saved.reasoning_effort;
+  if (effort === "minimal" || effort === "low" || effort === "medium" || effort === "high") {
+    cfg.reasoningEffort = effort;
+  }
+  return cfg;
+}
 
 export const VERSION = "0.2.0";
 const MIME: Record<string, string> = {
@@ -30,9 +123,9 @@ export function defaultWebDir(): string {
   if (process.env.NEXON_WEB_DIR) return process.env.NEXON_WEB_DIR;
   const here = path.dirname(fileURLToPath(import.meta.url));
   const candidates = [
-    path.resolve(here, "..", "desktop", "web"),   // dist/ -> project root
-    path.resolve(here, "..", "..", "desktop", "web"),
-    path.resolve(process.cwd(), "desktop", "web"),
+    path.resolve(here, "..", "desktop", "renderer", "dist"),   // dist/ -> project root
+    path.resolve(here, "..", "..", "desktop", "renderer", "dist"),
+    path.resolve(process.cwd(), "desktop", "renderer", "dist"),
   ];
   for (const dir of candidates) {
     if (fs.existsSync(path.join(dir, "index.html"))) return dir;
@@ -46,6 +139,10 @@ export interface ServerOptions {
   store?: SessionStore;
   provider?: Provider;
   webDir?: string;
+  /** Start the MCP servers configured for this folder (default true). */
+  mcp?: boolean;
+  /** Extra config for every controller this hub creates (tests, embedding). */
+  configOverride?: Partial<Config>;
 }
 
 interface SessionRow {
@@ -61,11 +158,6 @@ interface SessionRow {
   archived: boolean;
 }
 
-function git(cwd: string, args: string[]): string {
-  const r = spawnSync("git", args, { cwd, encoding: "utf8", timeout: 10_000, windowsHide: true });
-  return r.status === 0 ? String(r.stdout ?? "") : "";
-}
-
 function projectsFile(home: string): string {
   return path.join(home, "projects.json");
 }
@@ -79,11 +171,15 @@ function readProjects(home: string): string[] {
   }
 }
 
-function writeProjects(home: string, rows: string[]): void {
+/**
+ * Apply a change to `projects.json` with the read, the merge and the write all inside one lock.
+ * Two windows adding different folders must not lose one side's entry.
+ */
+function updateProjects(home: string, mutate: (rows: string[]) => string[]): void {
   const file = projectsFile(home);
-  const tmp = file + ".tmp";
-  fs.writeFileSync(tmp, JSON.stringify(rows, null, 1) + "\n", "utf8");
-  fs.renameSync(tmp, file);
+  withFileLock(file, () => {
+    atomicWriteJson(file, mutate(readProjects(home)));
+  });
 }
 
 /** The page's saved drafts and preferences, one JSON file under the home folder. */
@@ -100,11 +196,68 @@ function readUiState(home: string): Record<string, string> {
   }
 }
 
-function writeUiState(home: string, value: Record<string, string>): void {
+/**
+ * Apply one batch of page-state changes. The current map is read inside the lock, so two windows
+ * saving at the same time cannot drop each other's keys.
+ */
+function updateUiState(home: string, changes: Record<string, unknown>): void {
   const file = stateFile(home);
-  const tmp = file + ".tmp";
-  fs.writeFileSync(tmp, JSON.stringify(value), "utf8");
-  fs.renameSync(tmp, file);
+  withFileLock(file, () => {
+    const current = readUiState(home);
+    for (const [key, value] of Object.entries(changes)) {
+      if (value === null) delete current[key];
+      else current[key] = typeof value === "string" ? value : JSON.stringify(value);
+    }
+    atomicWriteJson(file, current);
+  });
+}
+
+/** One provider as the page sees it: the profile plus a key description, never the key. */
+interface ProviderRow {
+  id: string;
+  name: string;
+  protocol: string;
+  apiBase: string;
+  keyRef: string;
+  models: ProviderModel[];
+  defaultModel: string;
+  pinned: boolean;
+  enabled: boolean;
+  key: KeyDescription;
+}
+
+function providerRow(home: string, profile: ProviderProfile): ProviderRow {
+  return {
+    id: profile.id,
+    name: profile.name,
+    protocol: profile.protocol,
+    apiBase: profile.apiBase,
+    keyRef: profile.keyRef ?? "",
+    models: profile.models ? profile.models.map((model) => ({ ...model })) : [],
+    defaultModel: profile.defaultModel ?? "",
+    pinned: profile.pinned === true,
+    // Explicit so the page never has to infer "absent means enabled".
+    enabled: profile.enabled !== false,
+    key: describeKey(home, profile.id),
+  };
+}
+
+/** The pinned enabled provider, else the first enabled one, else no default. */
+function pickDefaultProvider(rows: ProviderProfile[]): string {
+  const usable = rows.filter((row) => row.enabled !== false);
+  return usable.find((row) => row.pinned === true)?.id ?? usable[0]?.id ?? "";
+}
+
+function defaultProviderId(home: string): string {
+  return pickDefaultProvider(listProviders(home));
+}
+
+function providerList(home: string): { providers: ProviderRow[]; default: string } {
+  const rows = listProviders(home);
+  return {
+    providers: rows.map((row) => providerRow(home, row)),
+    default: pickDefaultProvider(rows),
+  };
 }
 
 export class WebHub {
@@ -114,16 +267,50 @@ export class WebHub {
   readonly build = "nexon-" + VERSION;
   readonly webDir: string;
   private controllers = new Map<string, SessionController>();
-  readonly terminals = new Map<string, Terminal>();
+  readonly terminals = new Map<string, ShellTerminal>();
   private provider?: Provider;
+  /** Applied on top of `loadConfig()` for every session this hub opens. */
+  readonly configOverride: Partial<Config>;
+  /** The MCP servers this process started, and the tools they offer right now. */
+  mcp: { registry: McpRegistry; tools: McpTool[] } | null = null;
+  /** Registries replaced while a turn was still using them; closed with the hub. */
+  private retired: McpRegistry[] = [];
+  /** Serializes `startMcp()` so overlapping restarts cannot close each other's registry. */
+  private mcpStart: Promise<void> = Promise.resolve();
   readonly cwd: string;
+  /** Scheduled prompts for this home folder; runs inside the service process. */
+  readonly scheduler: Scheduler;
   lastActive = Date.now();
 
   constructor(opts: ServerOptions = {}) {
     this.store = opts.store ?? new SessionStore();
     this.provider = opts.provider;
+    // The service reads the same file config the CLI does, from this home folder: without it the
+    // context window, and everything else that is file-only, would stay at its default.
+    this.configOverride = { ...loadHomeConfig(this.store.home), ...(opts.configOverride ?? {}) };
     this.webDir = opts.webDir ?? defaultWebDir();
     this.cwd = opts.cwd ?? process.cwd();
+    this.scheduler = new Scheduler({
+      home: this.store.home,
+      // A scheduled run that found its `.nexon/` changed quarantined the folder: tell an open
+      // session in that folder, so its trust banner can switch to the quarantine wording.
+      onTamper: (reason, cwd) => this.notifyTamper(cwd, reason),
+    });
+  }
+
+  /** Push fresh state to the open sessions of one folder after a scheduled run quarantined it. */
+  private notifyTamper(cwd: string, reason: string): void {
+    for (const controller of this.controllers.values()) {
+      // Same folder identity `isQuarantined` uses: a `\\?\` prefix, an 8.3 short name or a different
+      // case still reaches the session of that folder.
+      if (!sameFolder(controller.cwd, cwd)) continue;
+      controller.notifyState(reason);
+    }
+  }
+
+  /** Memory for one project folder, or the served folder when none is named. */
+  memory(cwd = this.cwd): MemoryStore {
+    return new MemoryStore({ home: this.store.home, cwd });
   }
 
   busy(): boolean {
@@ -136,10 +323,121 @@ export class WebHub {
     let c = this.controllers.get(id);
     if (!c) {
       const record = this.store.get(id)!;
-      c = new SessionController({ id, cwd: record.cwd, store: this.store, provider: this.provider });
+      const saved = loadSettings(this.store.home);
+      const override: Partial<Config> = { ...this.configOverride };
+      if (typeof saved.model === "string" && saved.model) override.model = saved.model;
+      const effort = saved.reasoning_effort;
+      if (effort === "minimal" || effort === "low" || effort === "medium" || effort === "high") {
+        override.reasoningEffort = effort;
+      }
+      // Without an injected provider, the saved provider profile selects the
+      // protocol; with no profiles at all the legacy fallback is unchanged.
+      const selection: { provider: Provider; contextWindow?: number; model?: string } = this.provider
+        ? { provider: this.provider }
+        : this.sessionProvider(saved);
+      // The model this session will actually request, so `cfg.model`, the page's composer and the
+      // trace all agree. A provider profile's default model wins over the saved settings model.
+      if (typeof selection.model === "string" && selection.model) {
+        override.model = selection.model;
+      }
+      // A model's own context window (from its profile entry) wins over the
+      // configured default; an absent value leaves the config untouched.
+      if (selection.contextWindow !== undefined) override.contextWindow = selection.contextWindow;
+      c = new SessionController({ id, cwd: record.cwd, store: this.store, provider: selection.provider,
+        configOverride: override, ...(this.mcp ? { mcp: this.mcp } : {}) });
       this.controllers.set(id, c);
     }
     return c;
+  }
+
+  /**
+   * The transport for a new session, from the provider profile the settings
+   * name (or the structural default). No profiles = the legacy config path, so
+   * an existing installation keeps working unchanged. A stale saved id falls
+   * back to the structural default instead of resolving to a keyless legacy
+   * endpoint while profiles exist.
+   */
+  private sessionProvider(saved: ReturnType<typeof loadSettings>): {
+    provider: Provider;
+    contextWindow?: number;
+    /** The model a new session actually requests; written into its config override. */
+    model?: string;
+  } {
+    const savedProvider = typeof saved.provider === "string" ? saved.provider : "";
+    if (savedProvider !== "" && !getProvider(this.store.home, savedProvider)
+      && unreadableProviderIds(this.store.home).includes(savedProvider)) {
+      // The settings name a provider whose row cannot be read: using another one would send the
+      // prompt, and that provider's key, to an endpoint the user did not choose.
+      throw new Error(`The selected provider "${savedProvider}" cannot be read; fix it in Settings.`);
+    }
+    const providerId =
+      savedProvider !== "" && getProvider(this.store.home, savedProvider)
+        ? savedProvider
+        : undefined;
+    const resolved = resolveProvider({
+      home: this.store.home,
+      providerId,
+      ...(typeof saved.model === "string" && saved.model ? { model: saved.model } : {}),
+      // A new session starts with the provider's own default model; `settings.model` is the
+      // fallback when the profile names none.
+      preferDefaultModel: true,
+    });
+    if (resolved.providerId === null) {
+      return { provider: new FallbackProvider(new OpenAIChatProvider(), new OpenAIJsonProvider()) };
+    }
+    return {
+      provider: providerForResolved(resolved),
+      model: resolved.model,
+      ...(resolved.contextWindow !== undefined ? { contextWindow: resolved.contextWindow } : {}),
+    };
+  }
+
+  /**
+   * Start the configured MCP servers and remember the tools they offer.
+   * Project-level servers come from the repository, so they only start once the
+   * folder is trusted; trusting a folder calls this again.
+   *
+   * Calls are serialized: two overlapping restarts must not close each other's
+   * registry while a session is still using it.
+   */
+  startMcp(): Promise<void> {
+    const run = this.mcpStart.then(() => this.startMcpNow());
+    this.mcpStart = run.catch(() => undefined);
+    return run;
+  }
+
+  private async startMcpNow(): Promise<void> {
+    let configs;
+    try {
+      configs = readMcpConfig({
+        cwd: this.cwd,
+        home: this.store.home,
+        trusted: isTrusted(this.cwd, this.store.home),
+      });
+    } catch {
+      return; // a broken mcp.json must not stop the page from opening
+    }
+    const enabled = configs.filter((row) => row.enabled);
+    // A registry with nothing to start is still worth keeping when entries are
+    // blocked: the page can then show why a project server is not running.
+    if (!enabled.length && !configs.some((row) => row.blocked)) return;
+    const previous = this.mcp;
+    const registry = new McpRegistry(configs);
+    await registry.start();
+    let tools: McpTool[] = [];
+    try {
+      tools = await registry.listTools();
+    } catch {
+      tools = [];
+    }
+    this.mcp = { registry, tools };
+    // Sessions already open were built with the previous set: hand them the new one.
+    for (const controller of this.controllers.values()) controller.setMcp(this.mcp);
+    if (!previous) return;
+    // A turn may still be calling the old servers; they stay up until it is over
+    // and are closed with the hub.
+    if (this.busy()) this.retired.push(previous.registry);
+    else await previous.registry.close().catch(() => undefined);
   }
 
   row(record: ReturnType<SessionStore["get"]> & object): SessionRow {
@@ -174,8 +472,8 @@ export class WebHub {
   }
 
   overview(cwd: string | null): Record<string, unknown> {
-    const settings = loadSettings();
-    const cfg = { ...loadConfig(), workdir: cwd ?? this.cwd };
+    const settings = loadSettings(this.store.home);
+    const cfg = currentConfig(cwd ?? this.cwd, this.store.home);
     const projects = readProjects(this.store.home)
       .map((p) => this.projectRows(p))
       .filter((p) => p.count || p.archived || fs.existsSync(p.path ?? ""));
@@ -196,10 +494,11 @@ export class WebHub {
       projects,
       projects_total: projects.length,
       pinned,
-      trust: true,
+      trust: cwd ? isTrusted(cwd, this.store.home) : true,
+      quarantined: cwd ? isQuarantined(cwd, this.store.home) : false,
       project: cwd,
       efforts: [],
-      theme: settings.web_theme || "dark",
+      theme: settings.web_theme || "light",
       show_thinking: settings.show_thinking || "full",
       ready: true,
       git: Boolean(cwd && gitRoot(cwd)),
@@ -207,24 +506,50 @@ export class WebHub {
   }
 
   settings(): Record<string, unknown> {
-    const s = loadSettings();
-    const cfg = loadConfig();
+    const s = loadSettings(this.store.home);
+    const cfg = currentConfig(this.cwd, this.store.home);
+    // A corrupt providers file must not take the whole settings page down: the
+    // provider fields degrade to empty and the reason is reported separately.
+    // The read error names the file, never its content (and never a key).
+    let providersError = "";
+    let defaultProvider = "";
+    try {
+      // The saved choice wins while it still names a stored provider; otherwise
+      // the structural default (pinned, then first) is what a session would use.
+      const savedProvider = typeof s.provider === "string" ? s.provider : "";
+      defaultProvider =
+        savedProvider !== "" && getProvider(this.store.home, savedProvider)
+          ? savedProvider
+          : defaultProviderId(this.store.home);
+    } catch (err) {
+      providersError = errorText(err);
+    }
     return {
       credentials: [],
       signin: { url: null, error: null, done: false, code: null, service: null },
-      provider: "openai-chat",
+      provider: providersError === "" ? "openai-chat" : "",
+      providers_error: providersError,
       model: cfg.model,
       current: "config",
       gateway: false,
-      api_base: cfg.apiBase,
+      api_base: sanitizeUrl(cfg.apiBase),
       connection_name: null,
       connection_credential: null,
       values: {
         notify: s.notify ?? "system",
-        web_theme: s.web_theme ?? "dark",
+        web_theme: s.web_theme ?? "light",
         show_thinking: s.show_thinking ?? "full",
         progress_updates: s.progress_updates ?? true,
         next_question: s.next_question ?? false,
+        language: s.language ?? "system",
+        reasoning_effort: s.reasoning_effort ?? cfg.reasoningEffort ?? "",
+        model: cfg.model,
+        provider: defaultProvider,
+        api_base: sanitizeUrl(cfg.apiBase),
+        api_key_env: cfg.apiKeyEnv,
+        // The terminal's own choices: the shell a new tab starts, and whether Nexon's prompt shows.
+        terminal_shell: s.terminal_shell ?? "",
+        terminal_prompt: s.terminal_prompt !== false,
       },
       mcp: [],
       skills: [],
@@ -249,8 +574,12 @@ export class WebHub {
   }
 
   close(): void {
+    this.scheduler.stop();
     for (const c of this.controllers.values()) c.close();
     for (const t of this.terminals.values()) t.close();
+    void this.mcp?.registry.close().catch(() => {});
+    for (const registry of this.retired) void registry.close().catch(() => {});
+    this.retired = [];
   }
 }
 
@@ -278,20 +607,26 @@ function cookieToken(req: http.IncomingMessage): string | null {
   return null;
 }
 
-function bodyOf(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+function bodyOf(req: http.IncomingMessage, limit = 4_000_000): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     let size = 0;
+    let tooLarge = false;
     const chunks: Buffer[] = [];
     req.on("data", (chunk: Buffer) => {
+      if (tooLarge) return; // keep draining so the client can read the error reply
       size += chunk.length;
-      if (size > 4_000_000) {
-        reject(new Error("The request body is too large."));
-        req.destroy();
+      if (size > limit) {
+        tooLarge = true;
+        chunks.length = 0;
+        const err = new Error(`The request body is too large (limit ${limit} bytes).`);
+        (err as { status?: number }).status = 413;
+        reject(err);
         return;
       }
       chunks.push(chunk);
     });
     req.on("end", () => {
+      if (tooLarge) return;
       if (!chunks.length) return resolve({});
       try {
         const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
@@ -316,10 +651,17 @@ export interface RunningServer {
 /** Start the local page and its API on 127.0.0.1. */
 export async function startServer(opts: ServerOptions = {}): Promise<RunningServer> {
   const hub = new WebHub(opts);
+  if (opts.mcp !== false) await hub.startMcp();
+  // Polling continues while the service runs; jobs missed while it was down are
+  // recorded, never executed late.
+  hub.scheduler.start();
   const server = http.createServer((req, res) => {
     void handle(req, res, hub).catch((err) => {
       if (res.headersSent) return res.end();
-      json(res, 500, { error: err instanceof Error ? err.message : String(err) });
+      const status = (err as { status?: unknown }).status;
+      json(res, typeof status === "number" ? status : 500, {
+        error: err instanceof Error ? err.message : String(err),
+      });
     });
   });
   await new Promise<void>((resolve) => server.listen(opts.port ?? 0, "127.0.0.1", resolve));
@@ -352,24 +694,41 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, hub: 
 
   if (req.method === "GET") return get(req, res, hub, url, parts);
   if (req.method === "POST") return post(req, res, hub, url, parts);
+  if (req.method === "DELETE") return del(req, res, hub, url, parts);
   json(res, 405, { error: "Method not allowed." });
 }
 
 function staticFile(res: http.ServerResponse, webDir: string, pathname: string): void {
   const relative = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
-  const file = path.resolve(webDir, relative);
-  if (!file.startsWith(path.resolve(webDir))) return text(res, 403, "Forbidden");
+  const root = path.resolve(webDir);
+  const file = path.resolve(root, relative);
+  if (file !== root && !file.startsWith(root + path.sep)) return text(res, 403, "Forbidden");
   let body: Buffer;
   try {
     body = fs.readFileSync(file);
   } catch {
     return text(res, 404, "Not found.");
   }
-  const kind = MIME[path.extname(file).toLowerCase()] ?? "application/octet-stream";
-  text(res, 200, body.toString("utf8"), kind, {
-    "Content-Security-Policy": "default-src 'self'; img-src 'self' data: blob: https://www.google.com https://*.gstatic.com; "
-      + "frame-src 'self' blob: http://localhost:* http://127.0.0.1:*; frame-ancestors 'none'",
+  const extension = path.extname(file).toLowerCase();
+  const kind = MIME[extension] ?? "application/octet-stream";
+  // A model-written page or image must never run as this app's origin: only the entry is a document.
+  const document = extension === ".html" || extension === ".svg";
+  const attachment = document && relative !== "index.html";
+  const csp = attachment
+    ? "sandbox; default-src 'none'"
+    : "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: "
+      + "https://www.google.com https://*.gstatic.com; font-src 'self' data:; "
+      + "frame-src 'self' blob: http://localhost:* http://127.0.0.1:*; frame-ancestors 'none'; "
+      + "object-src 'none'; base-uri 'none'; form-action 'none'";
+  res.writeHead(200, {
+    "Content-Type": attachment ? "application/octet-stream" : kind,
+    "Cache-Control": "no-store",
+    "Content-Length": body.length,
+    "X-Content-Type-Options": "nosniff",
+    ...(attachment ? { "Content-Disposition": "attachment" } : {}),
+    "Content-Security-Policy": csp,
   });
+  res.end(body);
 }
 
 function sse(req: http.IncomingMessage, res: http.ServerResponse, controller: SessionController): void {
@@ -387,6 +746,129 @@ function sse(req: http.IncomingMessage, res: http.ServerResponse, controller: Se
     clearInterval(ping);
     unsubscribe();
   };
+  req.on("close", close);
+  req.on("error", close);
+}
+
+/**
+ * The terminal's output as it is written: one `data:` frame per block, plus a
+ * last frame carrying `exit` when the shell ends. `after` (the cursor the panel
+ * already holds) is answered with whatever it missed before the stream opened.
+ * A stream opened on a shell that has already ended gets the exit frame at once.
+ * When the client reads slower than the shell writes, forwarding pauses until
+ * the response drains and then takes the missed blocks from the terminal's own
+ * buffer, so a flood is neither buffered without bound nor lost.
+ * A disconnect unsubscribes and stops the pings; the shell itself keeps running.
+ */
+function terminalStream(req: http.IncomingMessage, res: http.ServerResponse, hub: WebHub, q: URLSearchParams): void {
+  const sid = q.get("session") ?? "";
+  const found = hub.terminals.get(q.get("id") ?? "");
+  if (!found || (sid && found.owner !== sid)) return json(res, 404, { error: "No such terminal in this session." });
+  const term: ShellTerminal = found;
+
+  res.writeHead(200, {
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "no-store",
+    Connection: "keep-alive",
+  });
+  let open = true;
+  // `res.write` answers false when the response's own buffer is full. Stop
+  // handing it blocks until it drains, then read what was missed from the
+  // terminal's buffer starting at `sent`, so no block is dropped or repeated.
+  let paused = false;
+  let sent = 0;
+  let pendingExit: number | null = null;
+  // Subscribe before reading the backlog, and hold what arrives meanwhile, so a
+  // block written in between is neither lost nor sent twice.
+  const held: { cursor: number; output: string }[] = [];
+  let flushed = false;
+
+  function writeFrame(payload: Record<string, unknown>): boolean {
+    if (!open || res.writableEnded || res.destroyed) return true;
+    return res.write(`data: ${JSON.stringify(payload)}\n\n`);
+  }
+  function deliver(cursor: number, output: string): void {
+    if (!open || paused) return;
+    const ok = writeFrame({ cursor, output });
+    sent = cursor;
+    if (!ok) paused = true;
+  }
+  /** Read the blocks the response has not seen yet; keep `sent` on the same cursor as the frame. */
+  function catchUp(): void {
+    if (!open || !paused) return;
+    const snapshot = term.read(sent);
+    if (snapshot.output) {
+      const ok = writeFrame({ cursor: snapshot.cursor, output: snapshot.output });
+      sent = snapshot.cursor;
+      if (!ok) return; // Still behind: the next drain reads the rest.
+    }
+    paused = false;
+  }
+  function flushExit(): void {
+    if (!open || pendingExit === null) return;
+    if (paused) {
+      catchUp();
+      if (paused) return; // The exit frame follows the backlog once the client reads.
+    }
+    const code = pendingExit;
+    pendingExit = null;
+    writeFrame({ cursor: sent, output: "", exit: code });
+    close();
+  }
+  function onDrain(): void {
+    catchUp();
+    if (!paused) flushExit();
+  }
+  function close(): void {
+    if (!open) return;
+    open = false;
+    clearInterval(ping);
+    unsubscribe();
+    res.removeListener("drain", onDrain);
+    if (term.onExit === onExit) term.onExit = previousExit;
+    try {
+      if (!res.writableEnded) res.end();
+    } catch {
+      // The client is already gone; the unsubscribe above is what mattered.
+    }
+  }
+
+  const unsubscribe = term.onData((output, cursor) => {
+    if (!flushed) held.push({ cursor, output });
+    else deliver(cursor, output);
+  });
+  const ping = setInterval(() => { if (open && !paused) res.write(": ping\n\n"); }, 15_000);
+  // Chain the exit hook so an earlier subscriber still hears it, and hand the
+  // previous one back when this stream goes away. A paused stream reports its
+  // exit only after the blocks it missed have been sent.
+  const previousExit = term.onExit;
+  function onExit(code: number): void {
+    pendingExit = code;
+    previousExit?.(code);
+    flushExit();
+  }
+  res.on("drain", onDrain);
+  term.onExit = onExit;
+
+  const after = q.get("after");
+  const snapshot = term.read(after === null || after === "" ? 0 : Number(after));
+  sent = snapshot.cursor;
+  if (snapshot.output) {
+    const ok = writeFrame({ cursor: snapshot.cursor, output: snapshot.output });
+    if (!ok) paused = true;
+  }
+  flushed = true;
+  for (const frame of held) {
+    // What the backlog already carried is not repeated.
+    if (frame.cursor > snapshot.cursor) deliver(frame.cursor, frame.output);
+  }
+  held.length = 0;
+  // A shell that already ended has nothing more to say: report it and close.
+  if (snapshot.exit !== null) {
+    pendingExit = snapshot.exit;
+    flushExit();
+    return;
+  }
   req.on("close", close);
   req.on("error", close);
 }
@@ -411,17 +893,46 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
     return json(res, 200, hub.overview(cwd));
   }
   if (parts.join("/") === "api/settings") return json(res, 200, hub.settings());
-  if (parts.join("/") === "api/models") {
-    const cfg = loadConfig();
-    return json(res, 200, { models: [cfg.model], current: cfg.model, models_scope: "config" });
+  if (parts.join("/") === "api/memory") {
+    // The index is the same text RUNTIME_PROMPT appends, so the page and the
+    // model cannot drift apart. `cwd` names the project whose memory is shown;
+    // an untrusted project reads as empty rather than as an error.
+    const folder = memoryFolder(hub, q.get("cwd"));
+    if ("error" in folder) return json(res, 400, { error: folder.error });
+    const store = hub.memory(folder.cwd);
+    const index = store.index();
+    return json(res, 200, {
+      cwd: store.cwd,
+      trusted: store.trusted,
+      entries: store.list(),
+      index: index.text,
+      truncated: index.truncated,
+    });
   }
-  if (parts.join("/") === "api/commands") return json(res, 200, { commands: [] });
+  if (parts.join("/") === "api/schedules") {
+    return json(res, 200, { schedules: hub.scheduler.list() });
+  }
+  if (parts[0] === "api" && parts[1] === "providers") return providersGet(res, hub, parts);
+  if (parts.join("/") === "api/models") {
+    const cfg: Config = { ...currentConfig(undefined, hub.store.home), ...hub.configOverride };
+    return json(res, 200, await discoverModels(cfg));
+  }
+  if (parts.join("/") === "api/commands") {
+    const cwd = q.get("cwd") ?? hub.cwd;
+    return json(res, 200, { commands: listCommands({ cwd, home: hub.store.home }) });
+  }
   if (parts.join("/") === "api/files") {
     const cwd = q.get("cwd") ?? hub.cwd;
     const needle = (q.get("q") ?? "").toLowerCase();
     return json(res, 200, { files: listFiles(cwd, needle) });
   }
-  if (parts.join("/") === "api/search") return json(res, 200, { hits: [], projects: [] });
+  if (parts.join("/") === "api/search") {
+    const needle = q.get("q") ?? "";
+    return json(res, 200, {
+      hits: searchSessions(hub.store.home, needle, { includeArchived: q.get("archived") === "1" }),
+      projects: [],
+    });
+  }
   if (parts.join("/") === "api/archived") {
     const project = q.get("no_project") === "1" ? null : q.get("path");
     return json(res, 200, {
@@ -444,12 +955,37 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   }
   if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "models" && parts.length === 4) {
     const c = session(parts[2]);
-    return json(res, 200, { models: [c.agent.cfg.model], current: c.agent.cfg.model, models_scope: "config" });
+    return json(res, 200, await discoverModels(c.agent.cfg));
+  }
+  if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "attachments" && parts.length === 4) {
+    return json(res, 200, session(parts[2]).attachments());
+  }
+  if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "trace" && parts.length === 4) {
+    return json(res, 200, { entries: session(parts[2]).traceEntries() });
+  }
+  if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "suggestions" && parts.length === 4) {
+    const c = session(parts[2]);
+    // Suggestions are optional per-user: off by default, and never fatal.
+    if (loadSettings(hub.store.home).next_question !== true) return json(res, 200, { suggestions: [] });
+    return json(res, 200, { suggestions: await c.suggest(3) });
   }
   if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "export" && parts.length === 4) {
     const c = session(parts[2]);
     if (q.get("format") === "md") return exportMarkdown(res, c);
     return exportHtml(res, c);
+  }
+  if (parts[0] === "api" && parts[1] === "sessions" && parts.length === 4) {
+    const action = parts[3];
+    const c = session(parts[2]);
+    if (action === "skills") return json(res, 200, { skills: c.skillList() });
+    if (action === "commands") return json(res, 200, { commands: c.commandList() });
+    if (action === "hooks") return json(res, 200, c.hookList());
+    if (action === "snapshots") return json(res, 200, { snapshots: c.snapshotList() });
+    if (action === "mcp") return json(res, 200, { servers: c.mcpStatus(), tools: hub.mcp?.tools ?? [] });
+  }
+
+  if (parts[0] === "api" && parts[1] === "workbench" && parts[2] === "terminals" && parts[3] === "stream" && parts.length === 4) {
+    return terminalStream(req, res, hub, q);
   }
 
   if (parts[0] === "api" && parts[1] === "workbench" && parts.length === 3) {
@@ -459,7 +995,9 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
 }
 
 async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: WebHub, url: URL, parts: string[]): Promise<void> {
-  const data = await bodyOf(req);
+  // Only an attachment upload gets the larger envelope; every other route keeps 4 MB.
+  const upload = parts[0] === "api" && parts[1] === "sessions" && parts[3] === "attachments" && parts.length === 4;
+  const data = await bodyOf(req, upload ? 32 * 1024 * 1024 : undefined);
   const q = url.searchParams;
   const session = (id: string) => {
     const c = hub.controller(id);
@@ -472,18 +1010,49 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     return json(res, 200, hub.create(cwd));
   }
   if (parts.join("/") === "api/projects") {
-    const rows = readProjects(hub.store.home);
     const chosen = String(data.path ?? "");
-    if (data.remove === true) return json(res, 200, { path: chosen, removed: !rows.includes(chosen) ? false : (writeProjects(hub.store.home, rows.filter((p) => p !== chosen)), true) });
-    if (chosen && !rows.includes(chosen)) rows.push(chosen);
-    writeProjects(hub.store.home, rows);
+    if (data.remove === true) {
+      let removed = false;
+      updateProjects(hub.store.home, (rows) => {
+        if (!rows.includes(chosen)) return rows;
+        removed = true;
+        return rows.filter((p) => p !== chosen);
+      });
+      return json(res, 200, { path: chosen, removed });
+    }
+    updateProjects(hub.store.home, (rows) => (chosen && !rows.includes(chosen) ? [...rows, chosen] : rows));
     return json(res, 200, { path: chosen });
   }
-  if (parts.join("/") === "api/trust") return json(res, 200, { ok: true });
+  if (parts.join("/") === "api/trust") {
+    const target = String(data.path ?? "");
+    if (!target) return json(res, 400, { error: "Choose a folder to trust." });
+    const already = isTrusted(target, hub.store.home);
+    const folders = trustFolder(target, hub.store.home);
+    // Trusting the folder this hub serves lets its project MCP servers start.
+    // A repeat call changes nothing, so it must not spawn another server set.
+    if (!already && path.resolve(target) === path.resolve(hub.cwd)) await hub.startMcp();
+    return json(res, 200, { ok: true, folders });
+  }
   if (parts.join("/") === "api/settings") {
     const key = String(data.key ?? "");
     const value = data.value ?? null;
-    const allowed = new Set(["notify", "web_theme", "show_thinking", "progress_updates", "next_question", "model", "api_base", "api_key_env"]);
+    const allowed = new Set([
+      "notify", "web_theme", "show_thinking", "progress_updates", "next_question",
+      "model", "language", "reasoning_effort", "provider", "terminal_prompt",
+    ]);
+    // A shell is chosen from what this machine has: an id that is not one of them would leave
+    // every new terminal with a tab that cannot open. Clearing the choice (null) is always allowed.
+    if (key === "terminal_shell") {
+      if (value === null || value === "") {
+        saveSettings({ terminal_shell: null }, hub.store.home);
+        return json(res, 200, hub.settings());
+      }
+      if (typeof value !== "string" || !listShells().some((shell) => shell.id === value)) {
+        return json(res, 400, { error: "That shell is not available on this machine." });
+      }
+      saveSettings({ terminal_shell: value }, hub.store.home);
+      return json(res, 200, hub.settings());
+    }
     if (!allowed.has(key)) return json(res, 400, { error: `${key} cannot be set here.` });
     saveSettings({ [key]: value }, hub.store.home);
     return json(res, 200, hub.settings());
@@ -492,6 +1061,49 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     json(res, 200, { ok: true });
     setTimeout(() => hub.close(), 50);
     return;
+  }
+  if (parts.join("/") === "api/memory") {
+    const folder = memoryFolder(hub, typeof data.cwd === "string" ? data.cwd : null);
+    if ("error" in folder) return json(res, 400, { error: folder.error });
+    const store = hub.memory(folder.cwd);
+    try {
+      const entry = store.write({
+        name: String(data.name ?? ""),
+        description: typeof data.description === "string" ? data.description : "",
+        type: data.type === undefined ? "user" : String(data.type),
+        body: String(data.body ?? ""),
+      });
+      return json(res, 200, { entry });
+    } catch (err) {
+      return json(res, err instanceof MemoryError ? err.status : 500, { error: errorText(err) });
+    }
+  }
+  if (parts.join("/") === "api/schedules") {
+    try {
+      const schedule = hub.scheduler.save({
+        prompt: typeof data.prompt === "string" ? data.prompt : "",
+        ...(typeof data.id === "string" && data.id.trim() ? { id: data.id } : {}),
+        ...(data.cron !== undefined ? { cron: typeof data.cron === "string" ? data.cron : null } : {}),
+        ...(data.everyMinutes !== undefined
+          ? { everyMinutes: typeof data.everyMinutes === "number" ? data.everyMinutes : null }
+          : {}),
+        ...(data.cwd !== undefined ? { cwd: typeof data.cwd === "string" ? data.cwd : null } : {}),
+        ...(data.enabled !== undefined ? { enabled: data.enabled === true } : {}),
+      });
+      return json(res, 200, { schedule });
+    } catch (err) {
+      return json(res, err instanceof ScheduleError ? err.status : 400, { error: errorText(err) });
+    }
+  }
+  if (parts[0] === "api" && parts[1] === "schedules" && parts.length === 4 && parts[3] === "run") {
+    const id = decodeSegment(parts[2]);
+    if (id === null) return json(res, 400, { error: "A schedule id is required." });
+    const result = hub.scheduler.runNow(id);
+    if (!result.ok) return json(res, 404, { error: result.error ?? "No such schedule." });
+    return json(res, 200, result);
+  }
+  if (parts[0] === "api" && parts[1] === "providers") {
+    return providersPost(res, hub, parts, data);
   }
 
   if (parts[0] === "api" && parts[1] === "sessions" && parts.length === 4) {
@@ -505,11 +1117,15 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       c.interrupt();
       return json(res, 200, { ok: true });
     }
+    if (action === "approve") {
+      return json(res, 200, { ok: c.approve(String(data.id ?? ""), data.allow === true) });
+    }
     if (action === "unqueue") return json(res, 200, c.unqueue(String(data.text ?? ""), String(data.queue_id ?? "")));
     if (action === "shell") return json(res, 200, await c.shell(String(data.command ?? ""), data.share !== false));
     if (action === "title") {
-      const title = String(data.title ?? "").replace(/\s+/g, " ").slice(0, 200);
-      hub.store.patch(parts[2], { title });
+      const title = oneLine(String(data.title ?? "")).slice(0, 200);
+      // A name the person typed stops the automatic title; clearing it gives the title back to the task.
+      hub.store.patch(parts[2], { title, titleLocked: title !== "" });
       return json(res, 200, { state: c.state() });
     }
     if (action === "flag") {
@@ -521,6 +1137,31 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       return json(res, 200, { state: c.state() });
     }
     if (action === "config") return json(res, 200, c.configure(String(data.key ?? ""), data.value));
+    if (action === "attachments") {
+      const name = data.name;
+      const payload = data.data;
+      if (typeof name !== "string" || !name.trim()) return json(res, 400, { error: "An attachment needs a name." });
+      if (typeof payload !== "string" || !payload.trim()) return json(res, 400, { error: "An attachment needs base64 data." });
+      const mime = typeof data.mime === "string" && data.mime.trim() ? data.mime : undefined;
+      try {
+        return json(res, 200, { item: c.addAttachment(name, payload, mime) });
+      } catch (err) {
+        return json(res, 400, { error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+    if (action === "trust") {
+      const already = isTrusted(c.cwd, hub.store.home);
+      c.trust();
+      // The session's folder may be the one this hub serves: its project MCP
+      // servers can start now, and open sessions adopt them. A repeat call must
+      // not spawn another server set.
+      if (!already && path.resolve(c.cwd) === path.resolve(hub.cwd)) await hub.startMcp();
+      return json(res, 200, { state: c.state() });
+    }
+    if (action === "rewind") {
+      const result = c.rewind(String(data.id ?? ""));
+      return json(res, result.ok ? 200 : 400, result);
+    }
     if (action === "delete") {
       c.close();
       hub.store.remove(parts[2]);
@@ -532,6 +1173,233 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     return workbenchPost(res, hub, parts[2], data, q);
   }
   json(res, 404, { error: "Not found." });
+}
+
+/** DELETE carries its target in the JSON body, like POST does. */
+async function del(req: http.IncomingMessage, res: http.ServerResponse, hub: WebHub, url: URL, parts: string[]): Promise<void> {
+  if (parts[0] === "api" && parts[1] === "memory" && parts.length === 3) {
+    const name = decodeSegment(parts[2]);
+    if (name === null) return json(res, 400, { error: "A memory name is required." });
+    const folder = memoryFolder(hub, url.searchParams.get("cwd"));
+    if ("error" in folder) return json(res, 400, { error: folder.error });
+    try {
+      const removed = hub.memory(folder.cwd).remove(name);
+      return removed ? json(res, 200, { ok: true }) : json(res, 404, { error: "No such memory entry." });
+    } catch (err) {
+      return json(res, err instanceof MemoryError ? err.status : 500, { error: errorText(err) });
+    }
+  }
+  if (parts[0] === "api" && parts[1] === "schedules" && parts.length === 3) {
+    const id = decodeSegment(parts[2]);
+    if (id === null) return json(res, 400, { error: "A schedule id is required." });
+    try {
+      const removed = hub.scheduler.remove(id);
+      return removed ? json(res, 200, { ok: true }) : json(res, 404, { error: "No such schedule." });
+    } catch (err) {
+      return json(res, err instanceof ScheduleError ? err.status : 400, { error: errorText(err) });
+    }
+  }
+  if (parts[0] === "api" && parts[1] === "providers" && parts.length === 3) {
+    return providersDelete(res, hub, parts[2], url.searchParams);
+  }
+  if (parts[0] === "api" && parts[1] === "providers" && parts.length === 4 && parts[3] === "key") {
+    return providersDeleteKey(res, hub, parts[2]);
+  }
+  const attachments = parts[0] === "api" && parts[1] === "sessions" && parts[3] === "attachments" && parts.length === 4;
+  if (!attachments) return json(res, 404, { error: "Not found." });
+  const data = await bodyOf(req);
+  const c = hub.controller(parts[2]);
+  if (!c) return json(res, 404, { error: "No such session." });
+  const id = typeof data.id === "string" ? data.id : "";
+  if (!id) return json(res, 400, { error: "Choose an attachment to remove." });
+  return json(res, 200, { ok: c.removeAttachment(id) });
+}
+
+/* -------------------------------------------------------------------------- */
+/* providers                                                                   */
+/* -------------------------------------------------------------------------- */
+
+/** Fields that would smuggle a secret into a profile payload. */
+const PROVIDER_SECRET_FIELDS = ["key", "apiKey", "api_key", "secret"] as const;
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** A path segment as text, or null when its percent-encoding is malformed. */
+function decodeSegment(value: string): string | null {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The project folder a memory request names: `cwd` when given, the served
+ * folder otherwise. It must be an existing absolute directory, but it is not a
+ * traversal surface — entries still live under `<home>/memory/` and names keep
+ * their own validation.
+ */
+function memoryFolder(hub: WebHub, raw: string | null | undefined): { cwd: string } | { error: string } {
+  const value = typeof raw === "string" && raw.trim() ? raw.trim() : hub.cwd;
+  if (!path.isAbsolute(value)) return { error: "The folder must be an absolute path." };
+  const cwd = path.resolve(value);
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(cwd);
+  } catch {
+    return { error: "That folder does not exist." };
+  }
+  if (!stat.isDirectory()) return { error: "That path is not a folder." };
+  return { cwd };
+}
+
+async function providersGet(res: http.ServerResponse, hub: WebHub, parts: string[]): Promise<void> {
+  const home = hub.store.home;
+  const route = parts.join("/");
+  if (route === "api/providers") return json(res, 200, providerList(home));
+  if (route === "api/providers/templates") {
+    // Explicit projection: this is the picker contract, and nothing beyond it
+    // can reach the response even if the template shape grows later.
+    return json(res, 200, {
+      templates: PROVIDER_TEMPLATES.map((template) => ({
+        id: template.id,
+        name: template.name,
+        nameEn: template.nameEn,
+        protocol: template.protocol,
+        apiBase: template.apiBase,
+        keyUrl: template.keyUrl,
+        logoKey: template.logoKey,
+        models: template.models,
+        note: template.note,
+      })),
+    });
+  }
+  if (route === "api/providers/export") return json(res, 200, exportProviders(home));
+
+  if (parts.length === 4 && parts[3] === "models") {
+    const profile = getProvider(home, parts[2]);
+    if (!profile) return json(res, 404, { error: "No such provider." });
+    try {
+      const models = await providerModels({
+        apiBase: profile.apiBase,
+        protocol: profile.protocol,
+        apiKey: readKey(home, profile.id),
+      });
+      return json(res, 200, { models });
+    } catch (err) {
+      // The module's messages name the sanitized URL only, never the key.
+      return json(res, 502, { error: errorText(err) });
+    }
+  }
+  return json(res, 404, { error: "Not found." });
+}
+
+async function providersPost(
+  res: http.ServerResponse,
+  hub: WebHub,
+  parts: string[],
+  data: Record<string, unknown>,
+): Promise<void> {
+  const home = hub.store.home;
+  const route = parts.join("/");
+
+  if (route === "api/providers") {
+    // Refuse rather than silently drop a pasted key: profiles never hold one.
+    for (const field of PROVIDER_SECRET_FIELDS) {
+      if (Object.prototype.hasOwnProperty.call(data, field)) {
+        return json(res, 400, {
+          error: "Keys are not accepted here; use POST /api/providers/:id/key.",
+        });
+      }
+    }
+    try {
+      const profile = saveProvider(home, data as unknown as ProviderDraft);
+      return json(res, 200, { provider: providerRow(home, profile) });
+    } catch (err) {
+      return json(res, 400, { error: errorText(err) });
+    }
+  }
+
+  if (route === "api/providers/import") {
+    const incoming = Array.isArray(data.providers) ? data.providers.length : 0;
+    try {
+      importProviders(home, data);
+      return json(res, 200, { imported: incoming, ...providerList(home) });
+    } catch (err) {
+      return json(res, 400, { error: errorText(err) });
+    }
+  }
+
+  if (parts.length === 4 && parts[3] === "key") {
+    const profile = getProvider(home, parts[2]);
+    if (!profile) return json(res, 404, { error: "No such provider." });
+    if (typeof data.key !== "string") {
+      return json(res, 400, { error: "The API key must be a string." });
+    }
+    try {
+      return json(res, 200, { key: setKey(home, profile.id, data.key) });
+    } catch (err) {
+      return json(res, 400, { error: errorText(err) });
+    }
+  }
+
+  if (parts.length === 4 && parts[3] === "probe") {
+    const profile = getProvider(home, parts[2]);
+    if (!profile) return json(res, 404, { error: "No such provider." });
+    // The URL is the profile's; a `url` in the body is ignored by design.
+    return json(
+      res,
+      200,
+      await probeProvider({
+        apiBase: profile.apiBase,
+        protocol: profile.protocol,
+        apiKey: readKey(home, profile.id),
+      }),
+    );
+  }
+
+  return json(res, 404, { error: "Not found." });
+}
+
+function providersDelete(
+  res: http.ServerResponse,
+  hub: WebHub,
+  id: string,
+  q: URLSearchParams,
+): void {
+  const home = hub.store.home;
+  const profile = getProvider(home, id);
+  if (!profile) return json(res, 404, { error: "No such provider." });
+  const drop = q.get("dropKey") === "1";
+  // Read the description while the profile still exists: it names the keyRef.
+  const droppedKey = drop && describeKey(home, profile.id).source === "store";
+  deleteProvider(home, profile.id, { dropKey: drop });
+  return json(res, 200, { ok: true, droppedKey });
+}
+
+function providersDeleteKey(res: http.ServerResponse, hub: WebHub, id: string): void {
+  const home = hub.store.home;
+  const profile = getProvider(home, id);
+  if (!profile) return json(res, 404, { error: "No such provider." });
+  deleteKey(home, profile.id);
+  return json(res, 200, { key: describeKey(home, profile.id) });
+}
+
+/**
+ * The model list, from the gateway when it answers and from the config when it
+ * does not. Never throws and never reports a key: only ids travel back.
+ */
+async function discoverModels(cfg: Config): Promise<{ models: string[]; current: string; models_scope: "api" | "config" }> {
+  try {
+    const found = await listModels(cfg, { timeoutMs: 8000 });
+    const ids = found.map((row) => row.id).filter((id) => typeof id === "string" && id.length > 0);
+    if (ids.length) return { models: ids, current: cfg.model, models_scope: "api" };
+  } catch {
+    // An unreachable or unusual endpoint falls back to the configured model.
+  }
+  return { models: [cfg.model], current: cfg.model, models_scope: "config" };
 }
 
 function listFiles(cwd: string, needle: string, limit = 200): string[] {
@@ -590,34 +1458,65 @@ async function workbenchGet(res: http.ServerResponse, hub: WebHub, action: strin
   const cwd = q.get("cwd") ?? hub.cwd;
   const sid = q.get("session") ?? "";
   if (action === "state") return json(res, 200, readUiState(hub.store.home));
-  if (action === "health") {
-    let diskFree = 0;
-    try {
-      const stat = fs.statfsSync(hub.store.home);
-      diskFree = stat.bavail * stat.bsize;
-    } catch {
-      // A folder that cannot be measured reports no free space.
-    }
-    return json(res, 200, {
-      version: VERSION, pid: process.pid, started: hub.started, busy: hub.busy(), build: hub.build,
-      home: hub.store.home, git: Boolean(gitRoot(cwd)), disk_free: diskFree,
-      ui_bytes: 0, terminals: hub.terminals.size, config_ok: true, config_error: null,
-    });
-  }
   if (action === "files") {
     const base = q.get("root") === "session" && sid && hub.store.get(sid) ? hub.store.dir(sid) : cwd;
     const folder = path.resolve(base, q.get("path") || ".");
     if (!folder.startsWith(path.resolve(base))) return json(res, 400, { error: "Select a directory." });
     return json(res, 200, listFolder(base, folder));
   }
+  if (action === "file") {
+    const base = q.get("root") === "session" && sid && hub.store.get(sid) ? hub.store.dir(sid) : cwd;
+    const file = path.resolve(base, q.get("path") || ".");
+    if (file !== path.resolve(base) && !file.startsWith(path.resolve(base) + path.sep)) {
+      return json(res, 400, { error: "Select a file in this folder." });
+    }
+    return json(res, 200, readPreview(file));
+  }
   if (action === "git") return json(res, 200, gitStatus(cwd));
+  if (action === "git-diff") {
+    const target = q.get("path");
+    return json(res, 200, {
+      patch: gitOps.diff(cwd, { path: target ?? undefined, staged: q.get("staged") === "1" }),
+    });
+  }
+  if (action === "download") {
+    const base = q.get("root") === "session" && sid && hub.store.get(sid) ? hub.store.dir(sid) : cwd;
+    const file = path.resolve(base, q.get("path") || ".");
+    if (file !== path.resolve(base) && !file.startsWith(path.resolve(base) + path.sep)) {
+      return json(res, 400, { error: "Select a file in this folder." });
+    }
+    let body: Buffer;
+    try {
+      body = fs.readFileSync(file);
+    } catch {
+      return json(res, 404, { error: "That file is not here." });
+    }
+    const name = path.basename(file).replace(/["\\\r\n]/g, "_");
+    res.writeHead(200, {
+      "Content-Type": "application/octet-stream",
+      "Content-Length": body.length,
+      "Content-Disposition": `attachment; filename="${name}"`,
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "sandbox; default-src 'none'",
+      "Cache-Control": "no-store",
+    });
+    res.end(body);
+    return;
+  }
   if (action === "git-summary") {
     const s = gitStatus(cwd);
     return json(res, 200, {
       repo: Boolean(s.root), branch: s.branch, remote: s.remotes[0]?.split("\t")[0] ?? "origin",
       upstream: s.upstream, ahead: s.ahead, behind: s.behind, changed: s.files.map((f) => f.path),
       changes: s.files.length, quick: { action: "" }, pr: null, main: "", default: "main", gh: false,
-    });  }
+    });
+  }
+  if (action === "shells") {
+    // The id the caller sends back, its label, and `kind`, the shell family
+    // (powershell/bash/wsl/cmd/posix) exposed for clients; nothing groups on it.
+    const shells = listShells().map(({ id, label, kind }) => ({ id, label, kind }));
+    return json(res, 200, { shells, default: shells[0]?.id ?? "" });
+  }
   if (action === "terminals") {
     const id = q.get("id");
     const after = Number(q.get("after") ?? 0);
@@ -633,12 +1532,48 @@ async function workbenchGet(res: http.ServerResponse, hub: WebHub, action: strin
   if (action === "connections") return json(res, 200, { connections: [] });
   if (action === "model-metadata") return json(res, 200, {});
   if (action === "advanced") return json(res, 200, {});
-  if (action === "skills") return json(res, 200, { skills: [] });
+  if (action === "skills") {
+    const c = sid ? hub.controller(sid) : null;
+    // Without a session the folder's own skills are read only when it is trusted: an untrusted
+    // folder's descriptions must not be offered to anyone.
+    return json(res, 200, {
+      skills: c ? c.skillList() : listSkills({ cwd, home: hub.store.home, trusted: isTrusted(cwd, hub.store.home) }),
+    });
+  }
   if (action === "scripts") return json(res, 200, { items: [] });
   if (action === "trash") return json(res, 200, { items: [] });
   if (action === "workspaces") return json(res, 200, { items: [], free: 0 });
   if (action === "usage") return json(res, 200, { rows: [] });
   json(res, 404, { error: "Not found." });
+}
+
+const PREVIEW_TEXT = new Set([
+  ".txt", ".md", ".markdown", ".json", ".jsonl", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".css",
+  ".html", ".htm", ".yml", ".yaml", ".toml", ".ini", ".cfg", ".csv", ".tsv", ".log", ".sh", ".bash",
+  ".py", ".rb", ".rs", ".go", ".java", ".c", ".h", ".cpp", ".hpp", ".cs", ".php", ".sql", ".xml",
+]);
+const PREVIEW_IMAGE: Record<string, string> = {
+  ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
+  ".webp": "image/webp", ".bmp": "image/bmp", ".svg": "image/svg+xml",
+};
+
+/** A file's first page: text to read, an image to show, or a note that it is neither. */
+function readPreview(file: string): Record<string, unknown> {
+  const name = path.basename(file);
+  let stat: fs.Stats;
+  try { stat = fs.statSync(file); } catch { return { kind: "missing", name, path: file }; }
+  if (!stat.isFile()) return { kind: "directory", name, path: file };
+  const extension = path.extname(file).toLowerCase();
+  const image = PREVIEW_IMAGE[extension];
+  if (image && stat.size <= 4 * 1024 * 1024) {
+    return { kind: "image", name, path: file, dataUrl: `data:${image};base64,${fs.readFileSync(file).toString("base64")}` };
+  }
+  if (stat.size > 1_000_000) return { kind: "large", name, path: file, bytes: stat.size };
+  if (PREVIEW_TEXT.has(extension) || !extension) {
+    const text = fs.readFileSync(file, "utf8");
+    return { kind: "text", name, path: file, text: text.slice(0, 200_000), truncated: text.length > 200_000 };
+  }
+  return { kind: "binary", name, path: file, bytes: stat.size };
 }
 
 function listFolder(base: string, folder: string): Record<string, unknown> {
@@ -678,33 +1613,30 @@ interface GitStatus {
   stashes: string[];
 }
 
+/** The repository's state in the shape the panel draws: status plus worktrees, remotes and stashes. */
 function gitStatus(cwd: string): GitStatus {
-  const root = gitRoot(cwd);
-  if (!root) return { root: "", branch: "", branches: [], files: [], log: "", upstream: "", ahead: 0, behind: 0, worktrees: [], remotes: [], stashes: [] };
-  const status = git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=normal"]);
-  const fields = status.split("\0");
-  const files: { index: string; worktree: string; path: string; from: string }[] = [];
-  while (fields.length) {
-    const row = fields.shift()!;
-    if (!row) continue;
-    if (row[0] === "R" || row[1] === "R" || row[0] === "C" || row[1] === "C") fields.shift();
-    files.push({ index: row[0], worktree: row[1], path: row.slice(3), from: "" });
+  const empty: GitStatus = {
+    root: "", branch: "", branches: [], files: [], log: "", upstream: "", ahead: 0, behind: 0,
+    worktrees: [], remotes: [], stashes: [],
+  };
+  let status: gitOps.GitStatus;
+  try {
+    status = gitOps.status(cwd);
+  } catch {
+    return empty;
   }
-  const branch = git(root, ["branch", "--show-current"]).trim();
-  const branches = git(root, ["for-each-ref", "--format=%(refname:short)", "refs/heads"]).split("\n").filter(Boolean);
-  const log = git(root, ["log", "-30", "--format=%h%x09%an%x09%ar%x09%s"]);
-  let upstream = "", ahead = 0, behind = 0;
-  const up = git(root, ["rev-parse", "--abbrev-ref", "@{upstream}"]).trim();
-  if (up) {
-    upstream = up;
-    const counts = git(root, ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"]).trim().split(/\s+/);
-    ahead = Number(counts[0] ?? 0) || 0;
-    behind = Number(counts[1] ?? 0) || 0;
+  if (!status.root) return empty;
+  const lines = (args: string[]): string[] => gitOps.gitRun(cwd, args).output.split("\n").filter(Boolean);
+  let worktrees: string[] = [];
+  try {
+    worktrees = gitOps.worktrees(cwd).map((row) => row.path);
+  } catch {
+    worktrees = [];
   }
   return {
-    root, branch, branches, files, log, upstream, ahead, behind,
-    worktrees: [], remotes: git(root, ["remote"]).split("\n").filter(Boolean),
-    stashes: git(root, ["stash", "list"]).split("\n").filter(Boolean),
+    root: status.root, branch: status.branch, branches: status.branches, files: status.files,
+    log: status.log, upstream: status.upstream, ahead: status.ahead, behind: status.behind,
+    worktrees, remotes: lines(["remote"]), stashes: lines(["stash", "list"]),
   };
 }
 
@@ -714,12 +1646,7 @@ async function workbenchPost(res: http.ServerResponse, hub: WebHub, action: stri
   if (action === "state") {
     const changes = data.changes;
     if (changes && typeof changes === "object") {
-      const current = readUiState(hub.store.home);
-      for (const [key, value] of Object.entries(changes as Record<string, unknown>)) {
-        if (value === null) delete current[key];
-        else current[key] = typeof value === "string" ? value : JSON.stringify(value);
-      }
-      writeUiState(hub.store.home, current);
+      updateUiState(hub.store.home, changes as Record<string, unknown>);
     }
     return json(res, 200, { ok: true });
   }
@@ -729,7 +1656,29 @@ async function workbenchPost(res: http.ServerResponse, hub: WebHub, action: stri
       const record = hub.store.get(sid);
       if (!record) return json(res, 404, { error: "No such session." });
       const command = typeof data.command === "string" ? data.command : "";
-      const term = new Terminal(record.cwd, sid, String(data.name ?? ""));
+      const name = String(data.name ?? "");
+      // The panel sends one of `GET workbench/shells`'s ids for a tab that was started with a
+      // chosen shell; nothing means the shell chosen in settings, or the first one this machine has.
+      const saved = loadSettings(hub.store.home);
+      const savedShell = typeof saved.terminal_shell === "string" ? saved.terminal_shell.trim() : "";
+      // A shell chosen in settings can have been uninstalled since. That choice is only a default,
+      // so it is not passed on when this machine no longer has it, and the first shell is started
+      // instead: every new tab would otherwise fail until the person opened settings again. A shell
+      // the caller asked for by name is different: that is a request, and it is refused if it cannot
+      // be met.
+      const chosen = savedShell !== "" && listShells().some((shell) => shell.id === savedShell) ? savedShell : undefined;
+      const shell = typeof data.shell === "string" && data.shell.trim() ? data.shell.trim() : chosen;
+      let term: ShellTerminal;
+      try {
+        const options = { shell, prompt: saved.terminal_prompt !== false };
+        // A real pty when the platform offers one; the pipe shell otherwise.
+        term = ptyAvailable()
+          ? new PtyTerminal(record.cwd, sid, name, options)
+          : new Terminal(record.cwd, sid, name, options);
+      } catch (error) {
+        // An unknown shell id or a shell that cannot start is the caller's to fix.
+        return json(res, 400, { error: error instanceof Error ? error.message : String(error) });
+      }
       hub.terminals.set(term.id, term);
       if (command) term.write(command.trim() + "\r");
       return json(res, 200, term.read(0));
@@ -739,16 +1688,68 @@ async function workbenchPost(res: http.ServerResponse, hub: WebHub, action: stri
     if (operation === "input") {
       if (typeof data.text !== "string") return json(res, 400, { error: "Terminal input must be text." });
       term.write(data.text);
-    } else if (operation === "resize") term.resize();
-    else if (operation === "close") { term.close(); hub.terminals.delete(term.id); }
+    } else if (operation === "resize") {
+      const cols = Number(data.cols ?? 80);
+      const rows = Number(data.rows ?? 24);
+      if (Number.isFinite(cols) && Number.isFinite(rows)) term.resize(Math.max(2, Math.floor(cols)), Math.max(2, Math.floor(rows)));
+    } else if (operation === "close") { term.close(); hub.terminals.delete(term.id); }
     else return json(res, 400, { error: "Unknown terminal operation." });
     return json(res, 200, { ok: true });
   }
   if (action === "git") {
-    const allowed = new Set(["status", "log", "branch"]);
     const operation = String(data.action ?? "");
-    if (!allowed.has(operation)) return json(res, 400, { error: "Git writes are not available in Nexon's panel yet." });
-    return json(res, 200, gitStatus(cwd));
+    const paths = Array.isArray(data.paths) ? data.paths.map((row) => String(row)) : [];
+    const done = (result: gitOps.GitResult) =>
+      json(res, result.ok ? 200 : 400, { ok: result.ok, output: result.output, error: result.error, status: gitStatus(cwd) });
+    const stashModes = ["push", "pop", "list", "drop"] as const;
+    switch (operation) {
+      case "status": return json(res, 200, gitStatus(cwd));
+      case "diff":
+        return json(res, 200, {
+          patch: gitOps.diff(cwd, {
+            path: typeof data.path === "string" ? data.path : undefined,
+            staged: data.staged === true,
+          }),
+        });
+      case "stage": return done(gitOps.stage(cwd, paths));
+      case "unstage": return done(gitOps.unstage(cwd, paths));
+      case "discard": return done(gitOps.discard(cwd, paths));
+      case "commit":
+        return done(gitOps.commit(cwd, String(data.message ?? ""), {
+          amend: data.amend === true, signoff: data.signoff === true,
+        }));
+      case "branch":
+        return done(gitOps.createBranch(cwd, String(data.name ?? ""), {
+          from: typeof data.from === "string" ? data.from : undefined,
+          checkout: data.checkout !== false,
+        }));
+      case "delete-branch":
+        return done(gitOps.deleteBranch(cwd, String(data.name ?? ""), { force: data.force === true }));
+      case "checkout":
+        return done(gitOps.checkout(cwd, String(data.ref ?? ""), { create: data.create === true }));
+      case "stash": {
+        const mode = stashModes.find((row) => row === data.mode) ?? "push";
+        return done(gitOps.stash(cwd, mode, {
+          message: typeof data.message === "string" ? data.message : undefined,
+          index: typeof data.index === "number" ? data.index : undefined,
+        }));
+      }
+      case "pull": return done(gitOps.pull(cwd, { rebase: data.rebase === true }));
+      case "push":
+        return done(gitOps.push(cwd, { setUpstream: data.set_upstream === true, force: data.force === true }));
+      case "worktree-add":
+        return done(gitOps.addWorktree(cwd, String(data.path ?? ""), String(data.branch ?? ""), { create: data.create !== false }));
+      case "worktree-remove":
+        return done(gitOps.removeWorktree(cwd, String(data.path ?? ""), { force: data.force === true }));
+      case "pr":
+        return done(gitOps.createPullRequest(cwd, {
+          title: String(data.title ?? ""),
+          body: typeof data.body === "string" ? data.body : undefined,
+          base: typeof data.base === "string" ? data.base : undefined,
+          draft: data.draft === true,
+        }));
+      default: return json(res, 400, { error: "Unknown git operation." });
+    }
   }
   if (action === "open-folder") {
     const target = String(data.path ?? cwd);

@@ -35,7 +35,15 @@ export interface Config {
   compactionMaxAttempts: number;
   /** USD per 1M tokens for the cost estimate. */
   pricing: Pricing;
+  /**
+   * Optional reasoning effort. Providers treat it as an opt-in extension: when
+   * absent the request body carries no `reasoning_effort` / `thinking` field.
+   */
+  reasoningEffort?: ReasoningEffort;
 }
+
+/** The effort levels the providers know how to translate. */
+export type ReasoningEffort = "minimal" | "low" | "medium" | "high";
 
 export interface Pricing {
   input: number;
@@ -43,10 +51,18 @@ export interface Pricing {
   cachedInput?: number;
 }
 
+/**
+ * The model's arguments for one tool call, verbatim. `bash` reads `command` /
+ * `timeout_s` / `description`; every other tool (an MCP tool) carries its own
+ * schema, so a provider must never project the object down to the bash fields
+ * — that would hand every MCP call an empty argument object.
+ */
+export type ToolArguments = { command?: string; timeout_s?: number; description?: string } & Record<string, unknown>;
+
 export interface ToolCall {
   id: string;
   name: string;
-  arguments: { command: string; timeout_s?: number; description?: string };
+  arguments: ToolArguments;
 }
 
 export interface Usage {

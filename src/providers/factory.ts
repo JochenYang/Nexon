@@ -1,0 +1,49 @@
+/**
+ * Build the transport that a resolved provider profile names.
+ *
+ * The profile decides the protocol; the resolved key is passed explicitly so a
+ * stored credential is used (and a profile without a key never borrows an
+ * environment variable or another provider's key). An unknown protocol fails
+ * closed: falling back to Chat Completions would send the request to a shape
+ * the profile did not ask for.
+ */
+
+import {
+  FallbackProvider,
+  OpenAIChatProvider,
+  OpenAIJsonProvider,
+  type Provider,
+} from "../provider.js";
+import { AnthropicProvider } from "./anthropic.js";
+import type { ResolvedProvider } from "./resolve.js";
+import { OpenAIResponsesProvider } from "./responses.js";
+
+export function providerForResolved(resolved: ResolvedProvider): Provider {
+  const key = resolved.apiKey;
+  switch (resolved.protocol) {
+    case "openai-chat":
+      // Chat first, then the non-streaming JSON shape when a relay dislikes SSE.
+      return new FallbackProvider(
+        new OpenAIChatProvider({ apiKey: key, baseUrl: resolved.apiBase, model: resolved.model }),
+        new OpenAIJsonProvider({ apiKey: key, baseUrl: resolved.apiBase, model: resolved.model }),
+      );
+    case "anthropic":
+      return new AnthropicProvider({
+        apiKey: key,
+        baseUrl: resolved.apiBase,
+        model: resolved.model,
+      });
+    case "openai-responses":
+      return new OpenAIResponsesProvider({
+        apiKey: key,
+        baseUrl: resolved.apiBase,
+        model: resolved.model,
+      });
+    default: {
+      // The union is closed, so this is only reachable with data that bypassed
+      // validation (a hand-built object or a corrupt store read).
+      const protocol: never = resolved.protocol;
+      throw new Error(`Unsupported provider protocol: ${String(protocol)}`);
+    }
+  }
+}

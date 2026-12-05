@@ -1,0 +1,413 @@
+/*
+ * Nexon Token 约定（design.md §2 / §3 / §5）
+ *
+ * 间距档位 = Tailwind 默认 scale（--spacing 步进 0.25rem），本项目只用：
+ *   1 = 4px / 2 = 8px / 3 = 12px / 4 = 16px / 6 = 24px / 8 = 32px / 12 = 48px / 16 = 64px
+ * 即 design.md §2.2 的 --space-1..8（4/8/12/16/24/32/48/64）。因此不新增 --spacing-* 主题键：
+ * 页面直接写 p-4 / gap-3 / px-6 就落在档位上，Primitive 值另见 :root 的 --space-*。
+ *
+ * 圆角：--radius-sm / -md 已由 --radius(0.625rem) 推导为 6px / 8px，--radius-lg = 10px；
+ * 本文件只新增 --radius-full = 9999px，不改动既有圆角变量。
+ */
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+@import "@fontsource-variable/geist";
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+    --font-heading: var(--font-sans);
+    --font-sans: 'Geist Variable', sans-serif;
+    --color-sidebar-ring: var(--sidebar-ring);
+    --color-sidebar-border: var(--sidebar-border);
+    --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+    --color-sidebar-accent: var(--sidebar-accent);
+    --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+    --color-sidebar-primary: var(--sidebar-primary);
+    --color-sidebar-foreground: var(--sidebar-foreground);
+    --color-sidebar: var(--sidebar);
+    --color-chart-5: var(--chart-5);
+    --color-chart-4: var(--chart-4);
+    --color-chart-3: var(--chart-3);
+    --color-chart-2: var(--chart-2);
+    --color-chart-1: var(--chart-1);
+    --color-ring: var(--ring);
+    --color-input: var(--input);
+    --color-border: var(--border);
+    --color-destructive: var(--destructive);
+    --color-accent-foreground: var(--accent-foreground);
+    --color-accent: var(--accent);
+    --color-muted-foreground: var(--muted-foreground);
+    --color-muted: var(--muted);
+    --color-secondary-foreground: var(--secondary-foreground);
+    --color-secondary: var(--secondary);
+    --color-primary-foreground: var(--primary-foreground);
+    --color-primary: var(--primary);
+    --color-popover-foreground: var(--popover-foreground);
+    --color-popover: var(--popover);
+    --color-card-foreground: var(--card-foreground);
+    --color-card: var(--card);
+    --color-foreground: var(--foreground);
+    --color-background: var(--background);
+    --radius-sm: calc(var(--radius) * 0.6);
+    --radius-md: calc(var(--radius) * 0.8);
+    --radius-lg: var(--radius);
+    --radius-xl: calc(var(--radius) * 1.4);
+    --radius-2xl: calc(var(--radius) * 1.8);
+    --radius-3xl: calc(var(--radius) * 2.2);
+    --radius-4xl: calc(var(--radius) * 2.6);
+    --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+    --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+    --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+    --color-border-strong: var(--border-strong);
+    --color-neon: var(--neon);
+    --color-success: var(--success);
+    --color-warning: var(--warning);
+    --animate-marquee: marquee 30s linear infinite;
+    --animate-marquee-vertical: marquee-vertical 30s linear infinite;
+    --animate-shimmer: shimmer 2.5s linear infinite;
+    --color-glass-thin-bg: var(--glass-thin-bg);
+    --color-glass-strong-bg: var(--glass-strong-bg);
+    --color-glass-border: var(--glass-border);
+    --color-glass-bg: var(--glass-bg);
+    --color-paper: #fbfaf5;
+    --color-paper-hi: #fffefb;
+    --color-ink: #23262d;
+    --color-highlighter: #ffe24a;
+    --color-pen-pink: #e6336d;
+    --color-pen-blue: #2563eb;
+    --color-pen-orange: #d4560a;
+    --color-pen-purple: #7c3aed;
+    --color-pen-green: #0b8f47;
+    --font-serif: "Noto Serif SC", "Source Han Serif SC", Georgia, "Times New Roman", serif;
+
+    /* —— design.md §2.3 Semantic 补充（工具类入口） —— */
+    --color-tertiary: var(--text-tertiary);
+    --color-surface-active: var(--surface-active);
+    --color-surface-sunken: var(--surface-sunken);
+    --color-brand-mark: var(--brand-mark);
+    --color-feedback-warning: var(--feedback-warning);
+    /* Modal scrim: the one place a neutral black is correct, in both themes. */
+    --color-scrim: var(--scrim);
+
+    /* —— design.md §2.2 圆角：只新增 -full，-sm/-md/-lg 保持既有值 —— */
+    --radius-full: 9999px;
+
+    /* —— design.md §2.6 Elevation —— */
+    --shadow-elevation-low: var(--elevation-low);
+    --shadow-elevation-high: var(--elevation-high);
+
+    /* —— design.md §5 曲线档 —— */
+    --ease-standard: var(--easing-standard);
+    --ease-decelerate: var(--easing-decelerate);
+    --ease-accelerate: var(--easing-accelerate);
+
+    /* —— design.md §3 字阶（含行高） —— */
+    --text-caption: var(--font-size-caption);
+    --text-caption--line-height: var(--line-height-caption);
+    --text-body: var(--font-size-body);
+    --text-body--line-height: var(--line-height-body);
+    --text-subtitle: var(--font-size-subtitle);
+    --text-subtitle--line-height: var(--line-height-subtitle);
+    --text-title: var(--font-size-title);
+    --text-title--line-height: var(--line-height-title);
+    --text-display: var(--font-size-display);
+    --text-display--line-height: var(--line-height-display);
+  @keyframes marquee {
+  from {
+    transform: translateX(0);
+        }
+  to {
+    transform: translateX(calc(-100% - var(--gap, 1rem)));
+        }
+    }
+  @keyframes marquee-vertical {
+  from {
+    transform: translateY(0);
+        }
+  to {
+    transform: translateY(calc(-100% - var(--gap, 1rem)));
+        }
+    }
+  @keyframes shimmer {
+  from {
+    background-position: 200% 0;
+        }
+  to {
+    background-position: -200% 0;
+        }
+    }
+}
+
+:root {
+    --background: #fbfaf5;
+    --foreground: #23262d;
+    --card: #fffefb;
+    --card-foreground: #23262d;
+    --popover: #fffefb;
+    --popover-foreground: #23262d;
+    --primary: #23262d;
+    --primary-foreground: #fbfaf5;
+    --secondary: #f1efe6;
+    --secondary-foreground: #23262d;
+    --muted: #f1efe6;
+    --muted-foreground: #555d6a;
+    --accent: #ffe24a;
+    --accent-foreground: #23262d;
+    --destructive: #b3261e;
+    --border: #d5dbe4;
+    --input: #d5dbe4;
+    --ring: #2563eb;
+    --chart-1: #e6336d;
+    --chart-2: #2563eb;
+    --chart-3: #d4560a;
+    --chart-4: #7c3aed;
+    --chart-5: #0b8f47;
+    --radius: 0.625rem;
+    --sidebar: #f6f3ea;
+    --sidebar-foreground: #23262d;
+    --sidebar-primary: #23262d;
+    --sidebar-primary-foreground: #fbfaf5;
+    --sidebar-accent: #ece8dc;
+    --sidebar-accent-foreground: #23262d;
+    --sidebar-border: #d5dbe4;
+    --sidebar-ring: #2563eb;
+    --border-strong: rgb(35 38 45 / 0.16);
+    --neon: #0b8f47;
+    --success: #0b8f47;
+    --warning: #d4560a;
+    --glass-bg: rgb(251 250 245 / 0.72);
+    --glass-border: rgb(35 38 45 / 0.08);
+    --glass-strong-bg: rgb(255 254 251 / 0.86);
+    --glass-thin-bg: rgb(251 250 245 / 0.55);
+
+    /* —— design.md §2.2 Primitive：间距（工具类用 Tailwind 默认 scale） —— */
+    --space-1: 4px;
+    --space-2: 8px;
+    --space-3: 12px;
+    --space-4: 16px;
+    --space-5: 24px;
+    --space-6: 32px;
+    --space-7: 48px;
+    --space-8: 64px;
+
+    /* —— design.md §4 图标尺寸档 —— */
+    --icon-xs: 12px;
+    --icon-s: 16px;
+    --icon-m: 20px;
+    --icon-l: 24px;
+    --icon-xl: 32px;
+
+    /* —— design.md §2.5 z-index 分层（禁止散值） —— */
+    --z-base: 0;
+    --z-raised: 10;
+    --z-sticky: 100;
+    --z-overlay: 1000;
+    --z-modal: 2000;
+    --z-toast: 3000;
+
+    /* —— design.md §5 动效档 —— */
+    --duration-instant: 80ms;
+    --duration-fast: 150ms;
+    --duration-base: 240ms;
+    --duration-slow: 400ms;
+    --easing-standard: cubic-bezier(0.2, 0, 0, 1);
+    --easing-decelerate: cubic-bezier(0.16, 1, 0.3, 1);
+    --easing-accelerate: cubic-bezier(0.4, 0, 1, 1);
+
+    /* —— design.md §2.6 Elevation（纸面语言默认无阴影） —— */
+    --elevation-none: none;
+    --elevation-low: 0 1px 0 0 rgb(35 38 45 / 0.06), 0 8px 24px -16px rgb(35 38 45 / 0.28);
+    --elevation-high: 0 24px 60px -24px rgb(0 0 0 / 0.45);
+
+    /* —— design.md §3 字阶与行高 —— */
+    --font-size-caption: 12px;
+    --font-size-body: 14px;
+    --font-size-subtitle: 16px;
+    --font-size-title: 20px;
+    --font-size-display: 28px;
+    --line-height-caption: 1.5;
+    --line-height-body: 1.6;
+    --line-height-subtitle: 1.5;
+    --line-height-title: 1.4;
+    --line-height-display: 1.25;
+
+    /* —— design.md §2.3 Semantic 补充 —— */
+    --text-tertiary: #666e7b;
+    --surface-active: #ece8dc;
+    --surface-sunken: #f6f3ea;
+    --brand-mark: #23262d;
+    --feedback-warning: #d4560a;
+    --scrim: rgb(0 0 0 / 0.4);
+}
+
+.dark {
+    --background: #16181c;
+    --foreground: #f5f2e8;
+    --card: #1d2025;
+    --card-foreground: #f5f2e8;
+    --popover: #1d2025;
+    --popover-foreground: #f5f2e8;
+    --primary: #f5f2e8;
+    --primary-foreground: #16181c;
+    --secondary: #262a31;
+    --secondary-foreground: #f5f2e8;
+    --muted: #262a31;
+    --muted-foreground: #a8adb8;
+    --accent: #ffe24a;
+    --accent-foreground: #16181c;
+    --destructive: #ff8a80;
+    --border: #2f343d;
+    --input: #2f343d;
+    --ring: #f5f2e8;
+    --chart-1: #ff6b9d;
+    --chart-2: #6ea8ff;
+    --chart-3: #ff9b5c;
+    --chart-4: #b18cff;
+    --chart-5: #5ad68f;
+    --sidebar: #191c21;
+    --sidebar-foreground: #f5f2e8;
+    --sidebar-primary: #f5f2e8;
+    --sidebar-primary-foreground: #16181c;
+    --sidebar-accent: #24282f;
+    --sidebar-accent-foreground: #f5f2e8;
+    --sidebar-border: #2f343d;
+    --sidebar-ring: #f5f2e8;
+    --border-strong: rgb(245 242 232 / 0.12);
+    --neon: #5ad68f;
+    --success: #5ad68f;
+    --warning: #ff9b5c;
+    --glass-bg: rgb(22 24 28 / 0.66);
+    --glass-border: rgb(245 242 232 / 0.08);
+    --glass-strong-bg: rgb(29 32 37 / 0.82);
+    --glass-thin-bg: rgb(22 24 28 / 0.5);
+
+    /* —— design.md §2.3 Semantic 补充（暗色重校） —— */
+    --text-tertiary: #a8adb8;
+    --surface-active: #24282f;
+    --surface-sunken: #191c21;
+    --brand-mark: #f5f2e8;
+    --feedback-warning: #ff9b5c;
+    --scrim: rgb(0 0 0 / 0.55);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+    }
+  body {
+    @apply bg-background text-foreground;
+    }
+  html {
+    @apply font-sans;
+    }
+}
+
+@utility scrollbar-hide {
+  &::-webkit-scrollbar {
+    display: none;
+    }
+    scrollbar-width: none;
+}
+
+@utility mask-radial-fade {
+    mask-image: radial-gradient(ellipse at center, black 40%, transparent 75%);
+}
+
+@utility mask-b-fade {
+    mask-image: linear-gradient(to bottom, black 60%, transparent);
+}
+
+@utility glass {
+    background: var(--glass-bg);
+    backdrop-filter: blur(20px) saturate(160%);
+    border: 1px solid var(--glass-border);
+    box-shadow: 0 1px 0 0 rgb(255 255 255 / 0.06) inset, 0 24px 60px -24px rgb(0 0 0 / 0.45);
+}
+
+@utility glass-strong {
+    background: var(--glass-strong-bg);
+    backdrop-filter: blur(16px);
+}
+
+@utility glass-thin {
+    background: var(--glass-thin-bg);
+    backdrop-filter: blur(12px);
+    border: 1px solid var(--glass-border);
+}
+
+@utility press {
+    transition: transform 120ms var(--ease-out);
+  &:active {
+    transform: scale(0.97);
+    }
+}
+
+/* —— design.md §2.5 z-index 档位（Tailwind v4 没有 --z-index-* 命名空间，用 @utility 暴露） —— */
+@utility z-base {
+    z-index: var(--z-base);
+}
+
+@utility z-raised {
+    z-index: var(--z-raised);
+}
+
+@utility z-sticky {
+    z-index: var(--z-sticky);
+}
+
+@utility z-overlay {
+    z-index: var(--z-overlay);
+}
+
+@utility z-modal {
+    z-index: var(--z-modal);
+}
+
+@utility z-toast {
+    z-index: var(--z-toast);
+}
+
+/* —— design.md §5 动效时长档（配合 ease-standard / -decelerate / -accelerate 使用） —— */
+@utility duration-instant {
+    transition-duration: var(--duration-instant);
+}
+
+@utility duration-fast {
+    transition-duration: var(--duration-fast);
+}
+
+@utility duration-base {
+    transition-duration: var(--duration-base);
+}
+
+@utility duration-slow {
+    transition-duration: var(--duration-slow);
+}
+
+/* —— design.md §4 图标尺寸档 —— */
+@utility size-icon-xs {
+    width: var(--icon-xs);
+    height: var(--icon-xs);
+}
+
+@utility size-icon-s {
+    width: var(--icon-s);
+    height: var(--icon-s);
+}
+
+@utility size-icon-m {
+    width: var(--icon-m);
+    height: var(--icon-m);
+}
+
+@utility size-icon-l {
+    width: var(--icon-l);
+    height: var(--icon-l);
+}
+
+@utility size-icon-xl {
+    width: var(--icon-xl);
+    height: var(--icon-xl);
+}

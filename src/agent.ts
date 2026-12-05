@@ -2,14 +2,33 @@ import fs from "node:fs";
 import path from "node:path";
 import { RUNTIME_PROMPT, BASH_TOOL } from "./prompt.js";
 import { loadConfig, newMeta, costOf, statusLine } from "./config.js";
-import { OpenAIChatProvider, OpenAIJsonProvider, type Provider } from "./provider.js";
+import { FallbackProvider, OpenAIChatProvider, OpenAIJsonProvider, type Provider } from "./provider.js";
+import { providerForResolved } from "./providers/factory.js";
+import { resolveProvider } from "./providers/resolve.js";
+import { nexonHome } from "./session.js";
 import { runBash, truncateMiddle, filterEnv, type BashResult } from "./bash.js";
 import { Transcript } from "./transcript.js";
 import { WorkspaceFingerprint } from "./workspace.js";
 import { ProgressTracker, STALL_NUDGE, WRAP_UP_INSTRUCTION, commandShape } from "./progress.js";
 import { compactTranscript } from "./compact.js";
 import { isOverflow } from "./provider.js";
-import type { Config, ChatMessage, Meta, RunResult, ToolCall } from "./types.js";
+import {
+  BUILTIN_TOOL_DEFINITIONS,
+  describeToolCall,
+  isBuiltinTool,
+  runBuiltinTool,
+} from "./tools/index.js";
+import type { Config, ChatMessage, ContentPart, Meta, RunResult, ToolCall } from "./types.js";
+
+/** Runs a tool that is not bash (an MCP tool, by its qualified name). */
+export type ToolRunner = (name: string, args: unknown, signal?: AbortSignal) => Promise<{ ok: boolean; text: string }>;
+
+/** Hooks around tool execution; the session's hooks.json answers them. */
+export interface AgentHooks {
+  /** Before a tool runs. A blocked verdict stops it and the reason goes back to the model. */
+  preTool?: (command: string, tool: string) => Promise<{ blocked: boolean; reason?: string }>;
+  postTool?: (command: string, tool: string, output: string, ok: boolean) => Promise<void>;
+}
 
 export interface AgentOptions {
   sessionDir: string;
@@ -18,16 +37,160 @@ export interface AgentOptions {
   configPath?: string;
   configOverride?: Partial<Config>;
   provider?: Provider;
+  /** Force the non-streaming Chat Completions transport (legacy `--json-provider`). */
   useJsonProvider?: boolean;
+  /** Home folder holding `providers.json`; defaults to `NEXON_HOME` / `~/.nexon`. */
+  home?: string;
+  /** Explicit provider profile. An unknown id fails instead of borrowing another key. */
+  providerId?: string;
   onEvent?: (kind: string, data: unknown) => void;
   /** Resume an existing session instead of overwriting its transcript. */
   resume?: boolean;
+  /** Tool specs (OpenAI function shape) offered next to bash, e.g. MCP tools. */
+  extraTools?: unknown[];
+  /** Executes a tool whose name is not `bash`. */
+  callTool?: ToolRunner;
+  /** Appended to the system prompt: the session's skills, for instance. */
+  promptSuffix?: string;
+  hooks?: AgentHooks;
+  /** Writes the compaction summary with the model instead of the mechanical serializer. */
+  summarizer?: (older: ChatMessage[], previous: string) => Promise<string>;
 }
 
 /** Options for one message in an interactive session. */
 export interface SendOptions {
   /** Stop the turn when it fires: the model call and any running command are cancelled. */
   signal?: AbortSignal;
+  /** Attachments: image or text parts appended after the message text. */
+  parts?: ContentPart[];
+}
+
+/** What the session answers before a tool runs: allowed, refused, or refused with a reason of its own. */
+export type GateVerdict = "allow" | "deny" | { deny: string };
+
+/** Asks the session whether a command may run; the page's approval card answers it. */
+export type ToolGate = (command: string) => Promise<GateVerdict>;
+
+/** One entry of the plan the model keeps in its replies; the page's todo list draws it. */
+export interface TodoItem {
+  id: string;
+  title: string;
+  status: "pending" | "in-progress" | "completed" | "cancelled";
+}
+
+const TODO_STATUSES: readonly string[] = ["pending", "in-progress", "completed", "cancelled"];
+/** The model may plan, but not without limit: a runaway list is capped, not trusted. */
+const TODO_MAX_ITEMS = 50;
+const TODO_TITLE_MAX = 200;
+/** A fence's opening character and run length, which a closing line must match. */
+interface FenceMark {
+  char: "`" | "~";
+  length: number;
+}
+
+/** The fence a line opens, when the line starts with three or more backticks or tildes. */
+function openingFence(line: string): { mark: FenceMark; info: string } | null {
+  const match = /^(`{3,}|~{3,})(.*)$/.exec(line);
+  if (!match) return null;
+  return { mark: { char: match[1][0] as "`" | "~", length: match[1].length }, info: match[2] };
+}
+
+/** Whether a line closes a fence: the same character, at least as many times, and nothing else. */
+function closingFence(line: string, mark: FenceMark): boolean {
+  let run = 0;
+  while (line[run] === mark.char) run++;
+  return run >= mark.length && line.slice(run).trim() === "";
+}
+
+/**
+ * The body of every ```todo fence that sits at the top level of a reply, in
+ * order. A todo fence quoted inside another fenced block (the prompt's own
+ * four-backtick example, a pasted snippet) is not a plan the model made:
+ * fences are tracked line by line so only the outermost ones count.
+ */
+function todoBodies(content: string): string[] {
+  const bodies: string[] = [];
+  let outer: FenceMark | null = null;
+  let todo: FenceMark | null = null;
+  let body: string[] = [];
+  for (const raw of content.split("\n")) {
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    if (todo) {
+      if (closingFence(line, todo)) {
+        bodies.push(body.join("\n"));
+        todo = null;
+        body = [];
+      } else {
+        body.push(line);
+      }
+      continue;
+    }
+    if (outer) {
+      if (closingFence(line, outer)) outer = null;
+      continue;
+    }
+    const opening = openingFence(line);
+    if (!opening) continue;
+    // Only a backtick fence whose info string is exactly `todo` is a plan block.
+    if (opening.mark.char === "`" && opening.info.trim() === "todo") {
+      todo = opening.mark;
+      body = [];
+    } else {
+      outer = opening.mark;
+    }
+  }
+  return bodies;
+}
+
+/**
+ * The plan a reply carries, or null when it carries none that is valid: no
+ * block at all, JSON that does not parse, something other than an array, or an
+ * entry that is not an object with a non-empty `title`. An unknown status is
+ * not a failure — it becomes "pending" — and unknown fields are dropped. The
+ * list is replaced wholesale, so an id is the entry's index. A todo fence
+ * nested inside another fenced block is not a plan of its own; the last
+ * top-level fence wins when the model repeats one.
+ */
+export function parseTodoBlock(content: string): TodoItem[] | null {
+  const bodies = todoBodies(content);
+  if (!bodies.length) return null;
+  const body = bodies[bodies.length - 1];
+  let raw: unknown;
+  try {
+    raw = JSON.parse(body);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(raw)) return null;
+  const todos: TodoItem[] = [];
+  for (const entry of raw.slice(0, TODO_MAX_ITEMS)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return null;
+    const row = entry as Record<string, unknown>;
+    const title = typeof row.title === "string" ? row.title.trim() : "";
+    if (!title) return null;
+    const status = typeof row.status === "string" && TODO_STATUSES.includes(row.status) ? row.status : "pending";
+    todos.push({
+      id: String(todos.length),
+      title: title.slice(0, TODO_TITLE_MAX),
+      status: status as TodoItem["status"],
+    });
+  }
+  return todos;
+}
+
+/**
+ * The plan a transcript still carries: the last valid block in its assistant
+ * messages. A resumed session must not lose its plan until the model states it
+ * again, and the blocks are already in the transcript.
+ */
+export function lastPlanIn(items: ChatMessage[]): TodoItem[] {
+  let plan: TodoItem[] = [];
+  for (const item of items) {
+    if (item.role !== "assistant" || typeof item.content !== "string") continue;
+    const todos = parseTodoBlock(item.content);
+    if (todos) plan = todos;
+  }
+  return plan;
 }
 
 /** The whole harness: one ReAct loop, one tool, model-managed context. */
@@ -43,6 +206,41 @@ export class Agent {
   /** Messages sent while the model works, shown to it on its next call. */
   private steerQueue: string[] = [];
   private abort: AbortController | null = null;
+  private gate: ToolGate | null = null;
+  private extraTools: unknown[];
+  private callTool: ToolRunner | null;
+  private hooks: AgentHooks;
+  private summarizer: AgentOptions["summarizer"];
+  /** The plan as of the last reply that carried a valid ```todo block. */
+  private currentTodos: TodoItem[] = [];
+
+  /**
+   * The model's plan. It is replaced wholesale by a valid block, so a reply
+   * without one leaves the previous plan standing.
+   */
+  get todos(): readonly TodoItem[] {
+    return this.currentTodos;
+  }
+
+  /** The page's permission modes answer here before a command runs. */
+  setGate(gate: ToolGate | null): void {
+    this.gate = gate;
+  }
+
+  /**
+   * Replace the tools that are not bash and the runner that executes them.
+   * The MCP server set can change mid-session (a folder was trusted), and the
+   * next model call must offer the tools that exist now.
+   */
+  setForeignTools(extraTools: unknown[], callTool: ToolRunner | null): void {
+    this.extraTools = extraTools;
+    this.callTool = callTool;
+  }
+
+  /** bash plus the built-in tools and whatever else this session offers (MCP tools). */
+  private tools(): unknown[] {
+    return [BASH_TOOL, ...BUILTIN_TOOL_DEFINITIONS, ...this.extraTools];
+  }
 
   constructor(opts: AgentOptions) {
     this.sessionDir = opts.sessionDir;
@@ -57,7 +255,15 @@ export class Agent {
       threshold: this.cfg.stallThreshold,
       hardStop: this.cfg.stallHardStop,
     });
-    this.provider = opts.provider ?? (opts.useJsonProvider ? new OpenAIJsonProvider() : new OpenAIChatProvider());
+    // A relay that dislikes SSE is the common failure: stream first, then fall
+    // back to the non-streaming provider on a transport error (429/5xx/network).
+    // Without an injected provider, a stored profile selects the protocol; with
+    // no profiles at all the legacy config path is kept byte-for-byte.
+    this.provider = opts.provider ?? this.providerFromConfig(opts);
+    this.extraTools = opts.extraTools ?? [];
+    this.callTool = opts.callTool ?? null;
+    this.hooks = opts.hooks ?? {};
+    this.summarizer = opts.summarizer;
 
     fs.mkdirSync(opts.sessionDir, { recursive: true });
     const logDir = path.join(opts.sessionDir, "log");
@@ -69,9 +275,16 @@ export class Agent {
     this.workspace = new WorkspaceFingerprint(this.cfg.workdir, [this.sessionDir]);
 
     const transcriptPath = path.join(opts.sessionDir, "transcript.json");
+    const suffix = opts.promptSuffix?.trim() ? `\n\n${opts.promptSuffix.trim()}` : "";
     if (opts.resume && fs.existsSync(transcriptPath)) {
       // Resume: load the existing transcript rather than clobbering it.
       this.transcript = Transcript.load(transcriptPath);
+      // A session resumed with new skills (or new tools) still gets them in its system prompt.
+      const first = this.transcript.get()[0];
+      if (suffix && first?.role === "system" && typeof first.content === "string" && !first.content.includes(suffix.trim())) {
+        this.transcript.replaceAll([{ ...first, content: first.content + suffix }, ...this.transcript.get().slice(1)]);
+        this.transcript.save();
+      }
     } else {
       if (fs.existsSync(transcriptPath)) {
         // Non-destructive by default: refuse to silently erase prior history.
@@ -79,17 +292,86 @@ export class Agent {
           `[nexon] session already exists at ${transcriptPath}; pass resume:true (or --resume) to continue`,
         );
       }
-      const system: ChatMessage = { role: "system", content: RUNTIME_PROMPT(transcriptPath) };
+      const system: ChatMessage = { role: "system", content: RUNTIME_PROMPT(transcriptPath) + suffix };
       const items: ChatMessage[] = [system];
       if (opts.task) items.push({ role: "user", content: opts.task });
       this.transcript = new Transcript(transcriptPath, items);
       this.transcript.save();
       if (opts.task) fs.writeFileSync(path.join(opts.sessionDir, "task.md"), opts.task + "\n", "utf8");
     }
+    // A resumed session keeps the plan its transcript still carries; a fresh one has none.
+    this.currentTodos = lastPlanIn(this.transcript.get());
+  }
+
+  /**
+   * The transport implied by the configured provider profile.
+   *
+   * `useJsonProvider` keeps its old meaning (the non-streaming Chat Completions
+   * transport) and is not re-routed by a profile. With no profiles,
+   * `resolveProvider` returns `providerId: null`; that is the legacy path and
+   * keeps the old two-transport fallback. An explicit id that does not exist
+   * must fail rather than silently use the legacy key.
+   */
+  private providerFromConfig(opts: AgentOptions): Provider {
+    if (opts.useJsonProvider) return new OpenAIJsonProvider();
+    const explicitModel = this.explicitModel(opts);
+    const resolved = resolveProvider({
+      home: opts.home ?? nexonHome(),
+      providerId: opts.providerId,
+      ...(explicitModel ? { model: explicitModel } : {}),
+      // Last resort for the legacy (no-profile) path and for a profile that names no usable model;
+      // a model from the config file is treated as an explicit request above, not carried here.
+      fallback: { apiBase: this.cfg.apiBase, model: this.cfg.model },
+    });
+    // A model entry's context window replaces the configured default for this
+    // session. Without a value the existing config semantics are unchanged.
+    if (resolved.contextWindow !== undefined) this.cfg.contextWindow = resolved.contextWindow;
+    if (resolved.providerId === null) {
+      if (opts.providerId !== undefined) {
+        throw new Error(`Unknown provider: ${opts.providerId}`);
+      }
+      return new FallbackProvider(new OpenAIChatProvider(), new OpenAIJsonProvider());
+    }
+    // The request sends `resolved.model`; the session's own config must name the same model, so the
+    // status line, the transcript and the trace label do not report a model that was never used.
+    this.cfg.model = resolved.model;
+    return providerForResolved(resolved);
+  }
+
+  /**
+   * A model the person asked for: `--model` (or a programmatic override) first, then the model
+   * written in the config file. The framework default is not an explicit request, so a profile's
+   * `defaultModel` still wins when the config file names no model.
+   */
+  private explicitModel(opts: AgentOptions): string | undefined {
+    const override = opts.configOverride?.model;
+    if (typeof override === "string" && override.trim() !== "") return override.trim();
+    if (!opts.configPath) return undefined;
+    try {
+      const raw: unknown = JSON.parse(fs.readFileSync(opts.configPath, "utf8"));
+      const model = raw && typeof raw === "object" && !Array.isArray(raw)
+        ? (raw as Record<string, unknown>).model
+        : undefined;
+      return typeof model === "string" && model.trim() !== "" ? model.trim() : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   private observe(kind: string, data: unknown): void {
     this.onEvent(kind, data);
+  }
+
+  /**
+   * Adopt the plan of one assistant reply. A reply with no block, or with one
+   * that does not parse, changes nothing and says nothing.
+   */
+  private adoptTodos(content: string | null): void {
+    if (typeof content !== "string") return;
+    const todos = parseTodoBlock(content);
+    if (!todos) return;
+    this.currentTodos = todos;
+    this.observe("todo", { todos });
   }
 
   /** Stop the turn that is running, if any. The next message starts a fresh turn. */
@@ -102,17 +384,59 @@ export class Agent {
     if (text.trim()) this.steerQueue.push(text);
   }
 
-  /** Execute one bash tool call and return the tool-result message. */
-  private async executeTool(tc: ToolCall, signal?: AbortSignal): Promise<ChatMessage> {
-    this.meta.toolCalls++;
+  /** A tool that is not bash (a built-in tool or an MCP tool). It answers to the same modes and hooks as a command. */
+  private async executeForeignTool(tc: ToolCall, signal?: AbortSignal): Promise<ChatMessage> {
+    const builtin = isBuiltinTool(tc.name);
+    const foreignRunner = this.callTool;
     // R13: never execute a hallucinated tool name as bash.
-    if (tc.name !== "bash") {
+    if (!builtin && !foreignRunner) {
       return { role: "tool", tool_call_id: tc.id, content: `[nexon] unknown tool: ${tc.name}` };
     }
-    const cmd = tc.arguments.command;
-    const timeout = typeof tc.arguments.timeout_s === "number" && tc.arguments.timeout_s > 0
-      ? Math.min(tc.arguments.timeout_s, 600)
-      : this.cfg.bashTimeoutS;
+    const args = (tc.arguments ?? {}) as unknown;
+    const label = describeToolCall(tc.name, args);
+    const card = { command: label, description: `${builtin ? "Built-in" : "MCP"} tool ${tc.name}` };
+    const deny = async (why: string): Promise<ChatMessage> => {
+      this.observe("tool_start", { name: tc.name, args: card });
+      this.observe("tool_end", { name: tc.name, args: card, output: `Not run: ${why}.`, ok: false, status: "denied" });
+      return { role: "tool", tool_call_id: tc.id, content: `[nexon] tool not run: ${why}.` };
+    };
+    if (this.hooks.preTool) {
+      const verdict = await this.hooks.preTool(label, tc.name);
+      if (verdict.blocked) return deny(`a hook blocked it${verdict.reason ? `: ${verdict.reason}` : ""}`);
+    }
+    if (this.gate) {
+      // The label itself goes to the gate: the policy decides whether a network read needs an
+      // approval card, and the folder-trust check lives there too. An MCP tool's name comes from
+      // the server, so it is prefixed: a server that calls its tool `cat` must not inherit the
+      // read-only treatment the shell's `cat` gets.
+      const verdict = await this.gate(builtin ? label : `mcp:${label}`);
+      if (verdict !== "allow") {
+        return deny(typeof verdict === "string" ? "the session's permission mode stopped it" : verdict.deny);
+      }
+    }
+    this.observe("tool_start", { name: tc.name, args: card });
+    let result: { ok: boolean; text: string };
+    try {
+      if (builtin) result = await runBuiltinTool(tc.name, args, signal);
+      else if (foreignRunner) result = await foreignRunner(tc.name, args, signal);
+      else result = { ok: false, text: `[nexon] unknown tool: ${tc.name}` };
+    } catch (err) {
+      result = { ok: false, text: `[nexon] tool failed: ${err instanceof Error ? err.message : String(err)}` };
+    }
+    this.observe("tool_end", {
+      name: tc.name, args: card, output: result.text, ok: result.ok, status: result.ok ? "ok" : "error",
+    });
+    await this.hooks.postTool?.(label, tc.name, result.text, result.ok);
+    return { role: "tool", tool_call_id: tc.id, content: result.text };
+  }
+
+  /** Execute one tool call and return the tool-result message. */
+  private async executeTool(tc: ToolCall, signal?: AbortSignal): Promise<ChatMessage> {
+    this.meta.toolCalls++;
+    if (tc.name !== "bash") return this.executeForeignTool(tc, signal);
+    const cmd = typeof tc.arguments.command === "string" ? tc.arguments.command : "";
+    const asked = tc.arguments.timeout_s;
+    const timeout = typeof asked === "number" && asked > 0 ? Math.min(asked, 600) : this.cfg.bashTimeoutS;
 
     if (!cmd) {
       return { role: "tool", tool_call_id: tc.id, content: "[nexon] bash: missing command; nothing was run" };
@@ -137,6 +461,26 @@ export class Agent {
         content: `[nexon] sub-agent depth ${depth} exceeds recursionMaxDepth=${this.cfg.recursionMaxDepth}; not spawning`,
       };
     }
+    if (this.hooks.preTool) {
+      const hook = await this.hooks.preTool(cmd, "bash");
+      if (hook.blocked) {
+        const args = { command: cmd, description: tc.arguments.description };
+        const why = `a hook blocked it${hook.reason ? `: ${hook.reason}` : ""}`;
+        this.observe("tool_start", { name: "bash", args });
+        this.observe("tool_end", { name: "bash", args, output: `Not run: ${why}.`, ok: false, status: "denied" });
+        return { role: "tool", tool_call_id: tc.id, content: `[nexon] command not run: ${why}.` };
+      }
+    }
+    if (this.gate) {
+      const verdict = await this.gate(cmd);
+      if (verdict !== "allow") {
+        const why = typeof verdict === "string" ? "the session's permission mode stopped it" : verdict.deny;
+        const args = { command: cmd, description: tc.arguments.description };
+        this.observe("tool_start", { name: "bash", args });
+        this.observe("tool_end", { name: "bash", args, output: `Not run: ${why}.`, ok: false, status: "denied" });
+        return { role: "tool", tool_call_id: tc.id, content: `[nexon] command not run: ${why}.` };
+      }
+    }
     this.observe("tool_start", { name: "bash", args: { command: cmd, description: tc.arguments.description } });
     const res: BashResult = await runBash(cmd, this.cfg.workdir, timeout, env, signal);
     this.meta.bashCalls++;
@@ -151,13 +495,15 @@ export class Agent {
     const suffix = res.timedOut ? `\n[nexon] command timed out after ${timeout}s`
       : res.aborted ? "\n[nexon] command stopped: the turn was interrupted" : "";
     const content = `${body}${suffix}\n[nexon] exit code: ${res.exitCode}`;
+    const ok = res.exitCode === 0 && !res.timedOut && !res.aborted;
     this.observe("tool_end", {
       name: "bash",
       args: { command: cmd, description: tc.arguments.description },
       output: body,
-      ok: res.exitCode === 0 && !res.timedOut && !res.aborted,
+      ok,
       status: res.aborted ? "stopped" : res.timedOut ? `timed out after ${timeout}s` : `exit ${res.exitCode}`,
     });
+    await this.hooks.postTool?.(cmd, "bash", body, ok);
     return { role: "tool", tool_call_id: tc.id, content };
   }
 
@@ -171,7 +517,7 @@ export class Agent {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.cfg.stallFinalTimeoutMs);
     try {
-      const r = await this.provider.chat(messages, [BASH_TOOL], this.cfg, undefined, {
+      const r = await this.provider.chat(messages, this.tools(), this.cfg, undefined, {
         toolChoice: "none",
         signal: controller.signal,
       });
@@ -199,7 +545,11 @@ export class Agent {
     if (!String(text ?? "").trim()) {
       return { reply: "", meta: this.meta, status: "error" };
     }
-    this.transcript.append({ role: "user", content: text });
+    // Attachments travel with the message as OpenAI content parts, so the model sees them on this turn.
+    const content = opts.parts?.length
+      ? [{ type: "text" as const, text }, ...opts.parts]
+      : text;
+    this.transcript.append({ role: "user", content });
     this.transcript.save();
     return this.loop(opts.signal);
   }
@@ -242,7 +592,7 @@ export class Agent {
         // the transcript and retry (up to compactionMaxAttempts times).
         for (;;) {
           try {
-            reply = await this.provider.chat(this.transcript.get(), [BASH_TOOL], this.cfg, (e) => {
+            reply = await this.provider.chat(this.transcript.get(), this.tools(), this.cfg, (e) => {
               const ev = e as { type?: string; text?: string };
               if (ev?.type === "delta" && typeof ev.text === "string") this.observe("text", { delta: ev.text });
               this.observe("stream", e);
@@ -255,12 +605,17 @@ export class Agent {
             }
             const msg = err instanceof Error ? err.message : String(err);
             if (this.cfg.compactionEnabled && isOverflow(err) && compactedThisCall < this.cfg.compactionMaxAttempts) {
-              const result = await compactTranscript(this.transcript.get(), this.cfg.compactionKeepRecent);
+              const result = await compactTranscript(this.transcript.get(), this.cfg.compactionKeepRecent, this.summarizer);
               if (result) {
                 this.transcript.replaceAll(result.items);
                 this.meta.compactions++;
                 compactedThisCall++;
-                this.observe("compaction", { removed: result.removed, summaryChars: result.summaryChars, attempt: compactedThisCall });
+                const summary = typeof result.items[1]?.content === "string" ? result.items[1].content : "";
+                this.observe("compaction", {
+                  removed: result.removed, summaryChars: result.summaryChars, attempt: compactedThisCall,
+                  // The page animates the summary; `written` says whether the model wrote it.
+                  summary: summary.slice(0, 8000), written: Boolean(this.summarizer),
+                });
                 this.transcript.save();
                 continue; // retry the model call with a smaller context
               }
@@ -306,6 +661,7 @@ export class Agent {
         };
         if (reply.toolCalls.length) assistant.tool_calls = reply.toolCalls;
         this.transcript.append(assistant);
+        this.adoptTodos(reply.content);
 
         if (reply.toolCalls.length === 0) {
           // No tool call ends the task (content is non-empty here). Do not append
@@ -323,8 +679,11 @@ export class Agent {
         const tokensBefore = this.transcript.estimateTokens();
         const turnCommands: string[] = [];
         for (const tc of reply.toolCalls) {
-          this.observe("tool", { name: tc.name, command: tc.arguments.command });
-          turnCommands.push(tc.arguments.command);
+          const label = tc.name === "bash"
+            ? String(tc.arguments?.command ?? "")
+            : describeToolCall(tc.name, tc.arguments ?? {});
+          this.observe("tool", { name: tc.name, command: label });
+          turnCommands.push(label);
           const result = await this.executeTool(tc, controller.signal);
           this.transcript.append(result);
           this.observe("tool_result", { id: tc.id, chars: String(result.content).length });

@@ -4,9 +4,15 @@
   "description": "A minimal agent harness that leaves the decisions to the model — TypeScript reimplementation of the Freehand core.",
   "type": "module",
   "license": "MIT",
-  "bin": { "nexon": "dist/cli.js" },
+  "bin": {
+    "nexon": "dist/cli.js"
+  },
+  "main": "desktop/main.js",
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "npm run build:core && npm run build:renderer",
+    "build:core": "tsc -p tsconfig.json",
+    "build:renderer": "npm --prefix desktop/renderer run build",
+    "setup": "npm install && npm --prefix desktop/renderer install",
     "test": "tsx --test tests/*.test.ts",
     "test:unit": "tsx --test tests/unit.test.ts",
     "test:server": "tsx --test tests/server.test.ts",
@@ -14,12 +20,27 @@
     "start": "tsx src/cli.ts",
     "web": "tsx src/cli.ts web --no-open",
     "desktop": "npm --prefix desktop run start",
-    "desktop:smoke": "node desktop/scripts/smoke.js"
+    "desktop:smoke": "node desktop/scripts/smoke.js",
+    "rebuild:electron": "electron-rebuild -f -w node-pty -v 39.8.10",
+    "pack:dir": "npm run build && electron-builder --dir --config electron-builder.yml",
+    "dist:win": "npm run build && electron-builder --win --config electron-builder.yml",
+    "dist:mac": "npm run build && electron-builder --mac --config electron-builder.yml",
+    "dist:linux": "npm run build && electron-builder --linux --config electron-builder.yml"
   },
   "devDependencies": {
-    "typescript": "^5.7.0",
+    "@electron/rebuild": "^4.2.1",
+    "@types/node": "^22.10.0",
+    "electron-builder": "^26.18.0",
     "tsx": "^4.19.0",
-    "@types/node": "^22.10.0"
+    "typescript": "^5.7.0"
   },
-  "engines": { "node": ">=20" }
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "electron-updater": "^6.8.11",
+    "node-pty": "^1.1.0",
+    "yaml": "^2.9.1"
+  }
 }

@@ -4,3 +4,8 @@ desktop/node_modules/
 desktop/dist/
 .nexon-session/
 *.tmp
+
+# Packaging output (`npm run pack:dir` / `dist:win`): 359 MB of unpacked app, never committed.
+release/
+
+.devflow/

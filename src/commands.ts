@@ -1,0 +1,175 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { parse as parseYaml } from "yaml";
+
+/**
+ * User commands are prompt templates expanded by the CLI/web composer when the
+ * person types `/name args`. Unlike skills, project commands override user
+ * commands: a repo should be able to redefine `/review` for itself.
+ */
+export interface UserCommand {
+  name: string;
+  description: string;
+  argumentHint?: string;
+  /** Absolute path to the command's .md file. */
+  path: string;
+  source: "nexon" | "project";
+  body: string;
+  error?: string;
+}
+
+interface ParsedCommandFile {
+  data: Record<string, unknown>;
+  body: string;
+  error?: string;
+}
+
+interface CommandRoot {
+  path: string;
+  source: UserCommand["source"];
+}
+
+const FRONTMATTER_OPEN = /^---[ \t]*\r?\n/;
+const FRONTMATTER_BLOCK = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;
+const PLACEHOLDER = /\$(ARGUMENTS|[1-9])(?!\d)/g;
+
+function nexonHome(opts?: { home?: string }): string {
+  return opts?.home ?? process.env.NEXON_HOME ?? path.join(os.homedir(), ".nexon");
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function realpathOrNull(p: string): string | null {
+  try {
+    return fs.realpathSync.native(p);
+  } catch {
+    return null;
+  }
+}
+
+function isWithin(rootReal: string, targetReal: string): boolean {
+  const rel = path.relative(rootReal, targetReal);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+/**
+ * Commands may omit frontmatter: the body alone is a complete template. Only a
+ * present-but-broken block is an error.
+ */
+function parseFrontmatter(text: string): ParsedCommandFile {
+  if (!FRONTMATTER_OPEN.test(text)) return { data: {}, body: text };
+  const match = FRONTMATTER_BLOCK.exec(text);
+  if (!match) return { data: {}, body: text, error: "unterminated YAML frontmatter (no closing '---')" };
+  const body = text.slice(match[0].length);
+  let parsed: unknown;
+  try {
+    parsed = parseYaml(match[1]);
+  } catch (err) {
+    return { data: {}, body, error: `invalid YAML frontmatter: ${errorMessage(err)}` };
+  }
+  if (parsed === null || parsed === undefined) return { data: {}, body };
+  if (typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { data: {}, body, error: "YAML frontmatter must be a mapping of field names to values" };
+  }
+  return { data: parsed as Record<string, unknown>, body };
+}
+
+function readCommandFile(file: string, name: string, source: UserCommand["source"]): UserCommand {
+  const base: UserCommand = { name, description: "", path: file, source, body: "" };
+  let text: string;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch (err) {
+    return { ...base, error: `cannot read command file: ${errorMessage(err)}` };
+  }
+  const frontmatter = parseFrontmatter(text);
+  const description = typeof frontmatter.data.description === "string" ? frontmatter.data.description.trim() : "";
+  const hint = frontmatter.data["argument-hint"];
+  const argumentHint = typeof hint === "string" && hint.trim() !== "" ? hint.trim() : undefined;
+  return {
+    ...base,
+    description,
+    ...(argumentHint ? { argumentHint } : {}),
+    body: frontmatter.body,
+    ...(frontmatter.error ? { error: frontmatter.error } : {}),
+  };
+}
+
+function scanRoot(root: string, source: UserCommand["source"]): UserCommand[] {
+  const rootReal = realpathOrNull(root);
+  if (!rootReal) return []; // missing directory is normal: no commands installed
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(root, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+
+  const commands: UserCommand[] = [];
+  for (const entry of entries) {
+    if (!entry.name.endsWith(".md")) continue;
+    const file = path.join(root, entry.name);
+    const fileReal = realpathOrNull(file);
+    if (!fileReal) continue; // broken symlink or vanished entry
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(fileReal);
+    } catch {
+      continue;
+    }
+    if (!stat.isFile()) continue;
+    const name = entry.name.slice(0, -3);
+    if (!name) continue;
+    if (!isWithin(rootReal, fileReal)) {
+      commands.push({
+        name,
+        description: "",
+        path: file,
+        source,
+        body: "",
+        error: `skipped '${entry.name}': resolved path ${fileReal} is outside command root ${rootReal}`,
+      });
+      continue;
+    }
+    commands.push(readCommandFile(file, name, source));
+  }
+  return commands;
+}
+
+/** Discovered commands, sorted by name. Later roots (project) override earlier ones. */
+export function listCommands(opts?: { cwd?: string; home?: string }): UserCommand[] {
+  const cwd = path.resolve(opts?.cwd ?? process.cwd());
+  const roots: CommandRoot[] = [
+    { path: path.join(nexonHome(opts), "commands"), source: "nexon" },
+    { path: path.join(cwd, ".nexon", "commands"), source: "project" },
+  ];
+
+  const byName = new Map<string, UserCommand>();
+  const seenRoots = new Set<string>();
+  for (const root of roots) {
+    const key = path.resolve(root.path);
+    if (seenRoots.has(key)) continue;
+    seenRoots.add(key);
+    for (const command of scanRoot(root.path, root.source)) byName.set(command.name, command);
+  }
+  return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/**
+ * Replaces `$ARGUMENTS` with the raw argument string and `$1..$9` with
+ * whitespace-separated positions. Missing positions become empty strings. The
+ * single pass avoids re-expanding placeholders that appear inside the user's
+ * own arguments.
+ */
+export function expandCommand(command: UserCommand, args: string): string {
+  const raw = args.trim();
+  const positional = raw === "" ? [] : raw.split(/\s+/);
+  return command.body.replace(PLACEHOLDER, (_match, key: string) => {
+    if (key === "ARGUMENTS") return raw;
+    return positional[Number(key) - 1] ?? "";
+  });
+}

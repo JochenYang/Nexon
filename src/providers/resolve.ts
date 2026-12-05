@@ -1,0 +1,220 @@
+/**
+ * Resolve the provider a model call should use.
+ *
+ * The resolved shape is what the request path needs: protocol, base URL, key,
+ * model. A provider whose key is missing resolves to `apiKey: null` with
+ * `keySource: "none"` instead of throwing — callers can fail safely with a
+ * "not configured" message. With no provider configured the legacy
+ * `config.ts` values are returned unchanged, so existing callers keep working.
+ *
+ * An explicit `providerId` that does not exist is NOT treated as "pick the
+ * default": doing so would silently send one provider's key to another
+ * endpoint. It resolves as not configured with no key.
+ *
+ * Disabled profiles (`enabled: false`) are never selected by default and never
+ * used by an explicit id: both fail with an explicit error rather than falling
+ * back to another profile or to the legacy environment gateway.
+ */
+
+import { loadConfig } from "../config.js";
+import {
+  getProvider,
+  listProviders,
+  parseKeyRef,
+  providersPath,
+  readKey,
+  unreadableProviderIds,
+  type ProviderProfile,
+  type ProviderProtocol,
+} from "./store.js";
+
+export type KeySource = "store" | "env" | "none";
+
+export interface ResolveProviderInput {
+  home: string;
+  /** Environment to read `env:NAME` references from (defaults to `process.env`). */
+  env?: NodeJS.ProcessEnv;
+  /** Explicit provider to use. An unknown id resolves as not configured. */
+  providerId?: string;
+  /** Explicit model override; otherwise the profile default, then the legacy model. */
+  model?: string;
+  /**
+   * Put the profile's `defaultModel` ahead of `model` when it is not disabled. The desktop's
+   * "new session" path uses this: the provider's own default is what a new conversation starts
+   * with, and a saved `settings.model` only applies when the profile names no usable default.
+   */
+  preferDefaultModel?: boolean;
+  /**
+   * The caller's own configuration, used when no profile supplies a value.
+   * A caller that loaded a custom config file passes its values here instead
+   * of relying on `loadConfig()`'s defaults.
+   */
+  fallback?: { apiBase?: string; model?: string };
+}
+
+export interface ResolvedProvider {
+  providerId: string | null;
+  protocol: ProviderProtocol;
+  apiBase: string;
+  /** Null means "not configured"; never substitute an empty string. */
+  apiKey: string | null;
+  model: string;
+  keySource: KeySource;
+  /**
+   * The resolved model's `contextWindow` from its profile entry, when it has a
+   * positive value. Absent means "keep the configured/session default".
+   */
+  contextWindow?: number;
+}
+
+function nonEmpty(value: string | undefined): string | undefined {
+  return typeof value === "string" && value !== "" ? value : undefined;
+}
+
+function modelOf(
+  profile: ProviderProfile,
+  requested: string | undefined,
+  fallback: string,
+  preferDefaultModel = false,
+): string {
+  const models = profile.models ?? [];
+  const requestedId = nonEmpty(requested);
+  const defaultModel = nonEmpty(profile.defaultModel);
+  // A default the profile disabled must never be sent, whichever branch would otherwise pick it.
+  const usableDefault = defaultModel !== undefined
+    && !models.some((model) => model.id === defaultModel && model.enabled === false)
+    ? defaultModel
+    : undefined;
+  if (preferDefaultModel && usableDefault !== undefined) {
+    return usableDefault;
+  }
+  if (requestedId !== undefined) {
+    // An explicitly named model that the profile marks disabled is refused
+    // rather than sent: the user asked for a model they turned off.
+    if (models.some((model) => model.id === requestedId && model.enabled === false)) {
+      throw new Error(
+        `Model "${requestedId}" is disabled for provider "${profile.id}"; enable it or pick another model.`,
+      );
+    }
+    return requestedId;
+  }
+  return (
+    usableDefault ??
+    models.find((model) => model.enabled !== false)?.id ??
+    fallback
+  );
+}
+
+/** The context window of the resolved model, when the profile carries one. */
+function contextWindowOf(profile: ProviderProfile, model: string): number | undefined {
+  const entry = profile.models?.find((row) => row.id === model);
+  return entry?.contextWindow !== undefined && entry.contextWindow > 0
+    ? entry.contextWindow
+    : undefined;
+}
+
+function keyOf(
+  home: string,
+  profile: ProviderProfile,
+  env: NodeJS.ProcessEnv,
+): { apiKey: string | null; keySource: KeySource } {
+  const ref = profile.keyRef === undefined ? null : parseKeyRef(profile.keyRef);
+  if (!ref) return { apiKey: null, keySource: "none" };
+  if (ref.kind === "env") {
+    const value = nonEmpty(env[ref.name]);
+    return value === undefined
+      ? { apiKey: null, keySource: "none" }
+      : { apiKey: value, keySource: "env" };
+  }
+  // `store:<id>` must be this provider's own entry; `readKey` enforces the
+  // same rule, checked here too so a foreign reference never contributes key.
+  if (ref.id !== profile.id) return { apiKey: null, keySource: "none" };
+  const value = readKey(home, profile.id);
+  return value === null
+    ? { apiKey: null, keySource: "none" }
+    : { apiKey: value, keySource: "store" };
+}
+
+function fromProfile(
+  input: ResolveProviderInput,
+  profile: ProviderProfile,
+  env: NodeJS.ProcessEnv,
+  fallbackModel: string,
+): ResolvedProvider {
+  const { apiKey, keySource } = keyOf(input.home, profile, env);
+  const model = modelOf(profile, input.model, fallbackModel, input.preferDefaultModel === true);
+  const resolved: ResolvedProvider = {
+    providerId: profile.id,
+    protocol: profile.protocol,
+    apiBase: profile.apiBase,
+    apiKey,
+    model,
+    keySource,
+  };
+  const contextWindow = contextWindowOf(profile, model);
+  if (contextWindow !== undefined) resolved.contextWindow = contextWindow;
+  return resolved;
+}
+
+function legacy(
+  input: ResolveProviderInput,
+  env: NodeJS.ProcessEnv,
+  cfg: ReturnType<typeof loadConfig>,
+  withKey: boolean,
+): ResolvedProvider {
+  const legacyKey = withKey && cfg.apiKeyEnv ? nonEmpty(env[cfg.apiKeyEnv]) : undefined;
+  return {
+    providerId: null,
+    protocol: "openai-chat",
+    apiBase: nonEmpty(input.fallback?.apiBase) ?? cfg.apiBase,
+    apiKey: legacyKey ?? null,
+    model: nonEmpty(input.model) ?? nonEmpty(input.fallback?.model) ?? cfg.model,
+    keySource: legacyKey === undefined ? "none" : "env",
+  };
+}
+
+export function resolveProvider(input: ResolveProviderInput): ResolvedProvider {
+  const env = input.env ?? process.env;
+  const cfg = loadConfig();
+  const explicitId = nonEmpty(input.providerId);
+
+  if (explicitId !== undefined) {
+    const explicit = getProvider(input.home, explicitId);
+    if (!explicit) {
+      // A row that exists but cannot be read must not fall through to another provider: that would
+      // send the prompt, and that provider's key, to an endpoint the user did not choose.
+      if (unreadableProviderIds(input.home).includes(explicitId)) {
+        throw new Error(`Provider "${explicitId}" cannot be read from ${providersPath(input.home)}; fix the row or pick another provider.`);
+      }
+      // Deliberately no key: an unknown id must not borrow the default
+      // provider's (or the legacy environment variable's) credentials.
+      return legacy(input, env, cfg, false);
+    }
+    // A disabled profile is never silently replaced by another one.
+    if (explicit.enabled === false) {
+      throw new Error(`Provider "${explicit.id}" is disabled; enable it or pick another provider.`);
+    }
+    return fromProfile(input, explicit, env, nonEmpty(input.fallback?.model) ?? cfg.model);
+  }
+
+  const providers = listProviders(input.home);
+  if (providers.length === 0) {
+    // Rows that are present but unreadable leave nothing to use; the legacy default gateway and its
+    // environment key would then receive a prompt the user never sent there.
+    if (unreadableProviderIds(input.home).length > 0) {
+      throw new Error(`No readable provider in ${providersPath(input.home)}; fix or remove the invalid rows.`);
+    }
+    return legacy(input, env, cfg, true);
+  }
+  // Disabled profiles are skipped, including a pinned one. When every profile
+  // is disabled the call fails instead of falling back to the legacy gateway:
+  // that gateway would receive a prompt the user disabled every provider for.
+  const usable = providers.filter((row) => row.enabled !== false);
+  const selected = usable.find((row) => row.pinned === true) ?? usable[0];
+  if (!selected) {
+    throw new Error(
+      `All providers in ${providersPath(input.home)} are disabled; enable one or add a provider.`,
+    );
+  }
+  return fromProfile(input, selected, env, nonEmpty(input.fallback?.model) ?? cfg.model);
+}

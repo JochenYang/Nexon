@@ -1,28 +1,28 @@
-// Renders build/icon.png from the Nexon mark. Run: npx electron scripts/render-icon.js
+// Renders build/icon.png from build/nexon-app-icon.svg, the one source of the app icon: the window's
+// icon, the notification's, and the file the packager turns into the executable's and the shortcut's.
+// Run from desktop/: npx electron scripts/render-icon.js
 const { app, BrowserWindow } = require("electron");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
-<defs>
-<linearGradient id="ink" gradientUnits="userSpaceOnUse" x1="110" y1="420" x2="410" y2="80">
-<stop offset="0" stop-color="#FFC42E"/><stop offset="0.3" stop-color="#FF8A2A"/>
-<stop offset="0.56" stop-color="#FF4A4A"/><stop offset="0.78" stop-color="#D43DD0"/>
-<stop offset="1" stop-color="#7A4DFF"/>
-</linearGradient>
-</defs>
-<rect width="512" height="512" rx="116" fill="#0f0f11"/>
-<path d="M 128 400 C 122 330 122 190 128 112 C 210 220 330 330 392 400 C 398 330 398 190 392 112"
- fill="none" stroke="url(#ink)" stroke-width="64" stroke-linecap="round" stroke-linejoin="round"/>
-</svg>`;
+const SOURCE = path.join(__dirname, "..", "build", "nexon-app-icon.svg");
+const SIZE = 512;
+
+// The same picture on every machine, whatever the display's scaling: one CSS pixel is one texel.
+app.commandLine.appendSwitch("force-device-scale-factor", "1");
 
 app.whenReady().then(async () => {
+  const svg = fs.readFileSync(SOURCE, "utf8");
+  // An <img> keeps the SVG's own viewBox: the mark lands exactly where the file draws it, and a
+  // title or role inside the file never becomes page content.
+  const page = `<body style="margin:0;background:transparent">`
+    + `<img width="${SIZE}" height="${SIZE}" src="data:image/svg+xml;base64,${Buffer.from(svg, "utf8").toString("base64")}">`
+    + `</body>`;
   const win = new BrowserWindow({
-    width: 512, height: 512, show: false, transparent: true,
+    width: SIZE, height: SIZE, show: false, transparent: true,
     webPreferences: { offscreen: true },
   });
-  await win.loadURL("data:text/html," + encodeURIComponent(
-    `<body style="margin:0;background:transparent">${svg}</body>`));
+  await win.loadURL("data:text/html," + encodeURIComponent(page));
   await new Promise((resolve) => setTimeout(resolve, 300));
   const image = await win.webContents.capturePage();
   const target = path.join(__dirname, "..", "build", "icon.png");
