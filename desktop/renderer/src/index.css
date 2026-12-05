@@ -140,6 +140,14 @@
     }
 }
 
+/* Text is selected in the conversation and the terminal only (the page root turns it off). What a
+   person types stays selectable wherever it is: a field is read and corrected, not just written. */
+input,
+textarea,
+[contenteditable="true"] {
+    user-select: text;
+}
+
 :root {
     --background: #fbfaf5;
     --foreground: #23262d;

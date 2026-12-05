@@ -22,9 +22,9 @@ function sessionFolder(transcriptPath: string): string | undefined {
 }
 
 /**
- * The entire model-facing description. Nexon, like Freehand, deliberately gives
- * the model no strategy rules — only a description of the loop, the one tool,
- * its editable context, and the status line it sees after every turn.
+ * The entire model-facing description. It deliberately gives the model no
+ * strategy rules — only a description of the loop, the one tool, its editable
+ * context, and the status line it sees after every turn.
  *
  * Placeholders are filled with the session's concrete paths. The memory index
  * is appended when the folder is trusted and has entries; bodies stay on disk

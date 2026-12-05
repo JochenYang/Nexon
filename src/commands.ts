@@ -12,12 +12,44 @@ export interface UserCommand {
   name: string;
   description: string;
   argumentHint?: string;
-  /** Absolute path to the command's .md file. */
+  /** Absolute path to the command's .md file; empty for one Nexon itself offers. */
   path: string;
-  source: "nexon" | "project";
+  source: "builtin" | "nexon" | "project";
   body: string;
   error?: string;
 }
+
+/**
+ * The commands Nexon itself offers, in every folder. Each is a prompt like any other command's: the
+ * model reads it and decides how to go about it. A file of the same name in a commands folder
+ * replaces one, as a project may redefine `/review`.
+ */
+const BUILTIN_COMMANDS: UserCommand[] = [
+  {
+    name: "init",
+    description: "Write AGENTS.md for this project: what it is, how to build, test and run it",
+    path: "",
+    source: "builtin",
+    body: [
+      "Write an AGENTS.md file at the root of this project for an agent that will work here later.",
+      "Read what the project already has — its README, its build and test scripts, its existing",
+      "conventions — and if an AGENTS.md exists, update it rather than replace what is still true.",
+      "Keep it under 40 lines: what the project is, the commands to build, test and run it, and the",
+      "conventions to follow. Do not describe files an agent can read for itself.",
+    ].join("\n"),
+  },
+  {
+    name: "compact",
+    description: "Have the model summarize the conversation so far and shorten its own context",
+    path: "",
+    source: "builtin",
+    body: [
+      "Your context is getting long. Summarize the conversation so far — the goal, what was decided,",
+      "what was changed, and what is still open — then replace the older messages in your context",
+      "file with that summary, keeping the most recent exchange intact, and continue from there.",
+    ].join("\n"),
+  },
+];
 
 interface ParsedCommandFile {
   data: Record<string, unknown>;
@@ -140,7 +172,7 @@ function scanRoot(root: string, source: UserCommand["source"]): UserCommand[] {
   return commands;
 }
 
-/** Discovered commands, sorted by name. Later roots (project) override earlier ones. */
+/** Discovered commands, sorted by name. Later roots (project) override earlier ones, and every folder overrides what Nexon offers. */
 export function listCommands(opts?: { cwd?: string; home?: string }): UserCommand[] {
   const cwd = path.resolve(opts?.cwd ?? process.cwd());
   const roots: CommandRoot[] = [
@@ -149,6 +181,7 @@ export function listCommands(opts?: { cwd?: string; home?: string }): UserComman
   ];
 
   const byName = new Map<string, UserCommand>();
+  for (const command of BUILTIN_COMMANDS) byName.set(command.name, command);
   const seenRoots = new Set<string>();
   for (const root of roots) {
     const key = path.resolve(root.path);

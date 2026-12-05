@@ -1,8 +1,9 @@
 "use client";
 
 /**
- * About: a centred modal whose whole surface leans toward the pointer. It says what Nexon is and the
- * idea behind it, links to the source when there is one, and signs off with a name and a year.
+ * About: a centred modal whose whole surface leans toward the pointer. It opens with one line that
+ * says what Nexon is for, says a little more about how it works, and signs off centred at the
+ * bottom with who made it and which version this is.
  */
 
 import { ExternalLink } from "lucide-react";
@@ -17,17 +18,28 @@ import { useTilt } from "@/components/motion/tilt-card";
 /** Where the source lives; the row is left out while this is empty. */
 export const REPOSITORY_URL = "";
 
-export function AboutModal({ open, onOpenChange }: {
+/** Who makes Nexon, and the year range shown beside the name. */
+const MAKER = "Jochen";
+const FIRST_YEAR = 2026;
+
+export function AboutModal({ open, onOpenChange, version }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** The running service's version, shown at the bottom. Left out when it is not known yet. */
+  version?: string;
 }) {
   const { t } = useI18n();
   // The panel itself leans: its border, its surface and its text move as one card.
   const tilt = useTilt({ max: 10 });
+  const year = new Date().getFullYear();
+  const years = year > FIRST_YEAR ? `${FIRST_YEAR}–${year}` : String(FIRST_YEAR);
   return (
     <CenterMorphModal open={open} onOpenChange={onOpenChange}>
       <CenterMorphModalContent
         ariaLabel={t("about")}
+        // The library's own words for the close control are English in every language; the
+        // page's own word for "close" follows the language the person chose.
+        closeButtonLabel={t("close")}
         className="w-full max-w-md border border-border bg-card p-6 shadow-elevation-high"
         panelProps={{
           style: tilt.style,
@@ -37,9 +49,11 @@ export function AboutModal({ open, onOpenChange }: {
       >
         <div className="flex items-center gap-2">
           <BrandMark className="h-5 w-5 text-ink dark:text-paper" />
-          <h2 className="font-serif text-title">{t("about")}</h2>
+          <h2 className="font-serif text-subtitle text-foreground">{t("about")}</h2>
         </div>
-        <p className="mt-3 text-body text-muted-foreground">{t("aboutText")}</p>
+        {/* The one line Nexon is for: the largest words on the card. */}
+        <p data-testid="about-headline" className="mt-5 font-serif text-display leading-tight text-foreground">{t("aboutHeadline")}</p>
+        <p className="mt-4 text-body text-muted-foreground">{t("aboutText")}</p>
         <p className="mt-2 text-body text-muted-foreground">{t("aboutIdea")}</p>
         {REPOSITORY_URL ? (
           <a
@@ -52,7 +66,11 @@ export function AboutModal({ open, onOpenChange }: {
             <ExternalLink className="size-icon-s" aria-hidden="true" />
           </a>
         ) : null}
-        <p className="mt-4 text-caption text-tertiary">Jochen · {new Date().getFullYear()}</p>
+        {/* The sign-off sits on its own at the bottom, centred: who made it, then the name and version. */}
+        <div data-testid="about-signoff" className="mt-6 flex flex-col items-center gap-1 border-t border-border pt-4 text-center text-caption text-tertiary">
+          <span>{t("aboutMaker", { name: MAKER })}</span>
+          <span>© {years} Nexon{version ? ` · v${version}` : ""}</span>
+        </div>
         {tilt.glare}
       </CenterMorphModalContent>
     </CenterMorphModal>

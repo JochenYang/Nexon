@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
+import { isCredentialPath } from "./policy.js";
 
 /**
  * Rollback snapshots for a session.
@@ -47,6 +48,14 @@ export interface RestoreResult {
 /** Refuse to snapshot directories above this file count by default. */
 export const MAX_SNAPSHOT_FILES = 20_000;
 
+/** How much of a folder's changes the change card carries, in files. */
+const MAX_CHANGE_FILES = 200;
+/** A file added since a snapshot is read to count its lines; past this it is only named. */
+const ADDED_FILE_READ_LIMIT = 2_000_000;
+/** All the added files a change card reads put together: a folder without a .gitignore can hold
+ *  thousands of them, and the card is made at the end of every turn. */
+const ADDED_READ_BUDGET = 4_000_000;
+
 /** Default per-git-invocation timeout. */
 const DEFAULT_TIMEOUT_MS = 60_000;
 
@@ -70,6 +79,12 @@ interface SnapshotStoreOptions {
   maxFiles?: number;
   /** Override the per-git-command timeout. */
   timeoutMs?: number;
+  /**
+   * Paths of the working folder, relative to it, that the change card never names or shows —
+   * Nexon's own home, when it lies inside the folder. They are still snapshotted, so a rewind
+   * puts them back as it does any other file.
+   */
+  hide?: string[];
 }
 
 interface GitRun {
@@ -208,6 +223,8 @@ export class SnapshotStore {
   private readonly hooksDir: string;
   private readonly maxFiles: number;
   private readonly timeoutMs: number;
+  /** Folder paths the change card leaves out, relative to the working folder and in git's spelling. */
+  private readonly hidden: string[];
   private readonly sessionRel: string | null;
   private lastAt = 0;
   private initialized = false;
@@ -247,6 +264,7 @@ export class SnapshotStore {
       throw new Error(`timeoutMs must be a positive number, got ${String(opts.timeoutMs)}`);
     }
     this.timeoutMs = timeoutMs;
+    this.hidden = (opts.hide ?? []).map((entry) => entry.replace(/^[\\/]+|[\\/]+$/g, "")).filter((entry) => entry !== "");
 
     this.gitDir = path.join(this.dir, "snapshots.git");
     this.indexPath = path.join(this.dir, "snapshots.index");
@@ -322,12 +340,14 @@ export class SnapshotStore {
   /** All snapshot refs, ascending by creation time. */
   list(): Snapshot[] {
     if (!this.repoExists()) return [];
-    const output = this.git(["for-each-ref", "--format=%(refname)", REF_PREFIX]);
+    // One call for every snapshot: each message is asked for here, not ref by ref, so listing
+    // forty snapshots starts one process instead of forty-one.
+    const parts = this.git(["for-each-ref", `--format=%(refname)%00%(contents)%00`, REF_PREFIX]).split("\0");
     const snapshots: Snapshot[] = [];
-    for (const line of output.split(/\r?\n/)) {
-      const ref = line.trim();
+    for (let at = 0; at + 1 < parts.length; at += 2) {
+      const ref = parts[at].trim();
       if (!ref.startsWith(REF_PREFIX)) continue;
-      const snapshot = this.readRef(ref, ref.slice(REF_PREFIX.length));
+      const snapshot = this.parseRef(ref, ref.slice(REF_PREFIX.length), parts[at + 1]);
       if (snapshot) snapshots.push(snapshot);
     }
     snapshots.sort((a, b) => a.at - b.at || a.id.localeCompare(b.id));
@@ -339,6 +359,195 @@ export class SnapshotStore {
     const ref = REF_PREFIX + id;
     if (!this.repoExists() || !this.refExists(ref)) return null;
     return this.readRef(ref, id);
+  }
+
+  /**
+   * What differs between a snapshot and the working folder, in the shape the page's change card
+   * reads. For a folder that is not a Git repository this is the only "before" there is: a file
+   * added since the snapshot counts as added, one that is gone as deleted.
+   */
+  changesSince(id: string): { files: { path: string; added: number; deleted: number }[]; patch: string } {
+    const snapshot = this.get(id);
+    if (!snapshot) return { files: [], patch: "" };
+    const files: { path: string; added: number; deleted: number }[] = [];
+    for (const line of this.git(["diff", "--numstat", snapshot.ref, "--"]).split(/\r?\n/)) {
+      const [added, deleted, file] = line.split("\t");
+      // A file with no line endings (an image) has a dash instead of a count.
+      if (!file || !/^\d+$/.test(added ?? "") || !/^\d+$/.test(deleted ?? "") || this.withheld(file)) continue;
+      // A folder that was already a link when the snapshot was taken let git store what lies
+      // beyond it. Those files are not the folder's, so they are not named either.
+      if (!this.reachesOnlyFolder(path.dirname(path.join(this.cwd, ...file.split("/"))))) continue;
+      files.push({ path: file, added: Number(added), deleted: Number(deleted) });
+    }
+    // A file the snapshot never had is not in that diff; it is listed apart, as a repository's
+    // untracked files are, with its lines counted from the file itself. What the added files hold
+    // is not carried here: the card names them, and a file's diff is asked for when it is opened.
+    // The reading stops at a budget, because the card is made at the end of every turn and a
+    // folder without a .gitignore can hold thousands of files.
+    let budget = ADDED_READ_BUDGET;
+    for (const file of this.untracked()) {
+      if (files.length >= MAX_CHANGE_FILES) break;
+      // A junction or a link in the folder is walked by git as if it were a directory of the
+      // folder; what lies beyond it is not the folder's.
+      if (this.withheld(file) || files.some((row) => row.path === file)
+        || !this.reachesOnlyFolder(path.join(this.cwd, ...file.split("/")))) continue;
+      const added = this.addedFile(file, budget);
+      budget -= added.read;
+      files.push({ path: file, added: added.lines, deleted: 0 });
+    }
+    return { files: files.slice(0, MAX_CHANGE_FILES), patch: "" };
+  }
+
+  /**
+   * Whether the change card leaves a path out. A file that holds a credential is named by no card
+   * and never shown; so is a folder the session asked to have hidden, such as Nexon's own home.
+   * `file` is the path as it is on disk (see `canonical`), so a short name for the same folder
+   * does not get past the comparison. Windows and macOS match names without their case, so a
+   * folder renamed to another case after the session began is compared without it as well.
+   */
+  private withheld(file: string): boolean {
+    if (isCredentialPath(file)) return true;
+    // "." stands for the working folder itself: when it is asked to be hidden, nothing is shown.
+    if (this.hidden.includes(".")) return true;
+    const fold = (value: string) => (process.platform === "win32" || process.platform === "darwin" ? value.toLowerCase() : value);
+    const asked = fold(file);
+    return this.hidden.some((prefix) => asked === fold(prefix) || asked.startsWith(`${fold(prefix)}/`));
+  }
+
+  /**
+   * A path of the working folder as it is on disk, relative to the folder and in git's spelling:
+   * the long name for a short one, and the case the folder really uses. Null when the path is
+   * not inside the folder.
+   */
+  private canonical(target: string): string | null {
+    try {
+      return this.relativeReal(fs.realpathSync.native(target));
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * The same for a file that is no longer there: its folder is looked at as it is on disk, and
+   * the file's own name is kept as it was asked for.
+   */
+  private canonicalIn(folder: string, name: string): string | null {
+    const parent = this.canonical(folder);
+    return parent === null ? null : (parent === "" ? name : `${parent}/${name}`);
+  }
+
+  /** A real path made relative to the working folder, or null when it lies outside it. */
+  private relativeReal(target: string): string | null {
+    const relative = path.relative(fs.realpathSync.native(this.cwd), target);
+    if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return null;
+    return relative.split(path.sep).join("/");
+  }
+
+  /**
+   * Whether a path inside the working folder gets there through the folder's own directories
+   * only. A link or a junction anywhere in the path could lead out of it, so one refuses; so
+   * does a path that cannot be looked at.
+   */
+  private reachesOnlyFolder(target: string): boolean {
+    let at = this.cwd;
+    for (const part of path.relative(this.cwd, target).split(path.sep)) {
+      if (part === "" || part === ".") continue;
+      if (part === "..") return false;
+      at = path.join(at, part);
+      try {
+        if (fs.lstatSync(at).isSymbolicLink()) return false;
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /** Whether the path is a file of the folder itself: not a folder, which would name all it holds. */
+  private isFile(target: string): boolean {
+    try {
+      return fs.lstatSync(target).isFile();
+    } catch {
+      return false;
+    }
+  }
+
+  /** Whether anything is at the path now. A file deleted since the snapshot has none. */
+  private isPresent(target: string): boolean {
+    try {
+      fs.lstatSync(target);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * The files of the folder that the snapshot's tree does not have, as git names them: one entry
+   * per line, and nothing for a nested repository but its folder.
+   */
+  private untracked(path?: string): string[] {
+    const args = ["ls-files", "--others", "--exclude-standard", "-z"];
+    if (path !== undefined) args.push("--", path);
+    return this.git(args, this.indexPath, { literal: true }).split("\0").filter((file) => file !== "");
+  }
+
+  /**
+   * One file's diff since a snapshot. Only a file of the working folder itself has one: the path
+   * is taken as a name and reaches git as one (no pattern, no pathspec magic), it gets there
+   * through the folder's own directories, and what it holds is looked at as the disk spells it.
+   * A file that is still there must be a file and not a folder; one that is gone was deleted
+   * since the snapshot, and its diff is that deletion. A file that holds a credential has no diff.
+   */
+  diffSince(id: string, file: string): string {
+    const snapshot = this.get(id);
+    if (!snapshot) return "";
+    const parts = file.split(/[\\/]+/);
+    // Git is told to take the path literally, so the characters a pattern is made of are just
+    // characters in a name here. A colon is kept out all the same: it opens a pathspec, and on
+    // Windows it names a stream of a file.
+    const inside = file !== "" && !path.isAbsolute(file) && !/^[A-Za-z]:/.test(file)
+      && parts.every((part) => part !== "" && part !== ".." && part !== "." && !part.includes(":") && !/[\u0000-\u001f]/.test(part));
+    if (!inside) return "";
+    const target = path.join(this.cwd, ...parts);
+    const present = this.isPresent(target);
+    if (present ? !this.isFile(target) || !this.reachesOnlyFolder(target) : !this.reachesOnlyFolder(path.dirname(target))) return "";
+    const real = present ? this.canonical(target) : this.canonicalIn(path.dirname(target), path.basename(target));
+    if (real === null || this.withheld(real)) return "";
+    const relative = parts.join("/");
+    // `--` keeps a path that begins with a dash from being read as an option.
+    const diff = this.git(["diff", snapshot.ref, "--", relative], this.indexPath, { literal: true });
+    if (diff !== "") return diff;
+    if (!present) return "";
+    // No diff means the file is as the snapshot left it, or that the snapshot never had it. Only
+    // the second is shown, as a file added.
+    return this.untracked(relative).length > 0 ? this.addedFile(relative, ADDED_FILE_READ_LIMIT).patch : "";
+  }
+
+  /**
+   * A file that was added since the snapshot: how many lines, its diff from nothing, and how much
+   * of it was read to find out. A link is not followed, a file larger than `budget` is named but
+   * not read.
+   */
+  private addedFile(file: string, budget: number): { lines: number; patch: string; read: number } {
+    let body: Buffer;
+    try {
+      const target = path.join(this.cwd, ...file.split("/"));
+      // Looked at, not followed: a link in the folder could point out of it. The size is read
+      // before the file is, so a large one is named and not loaded.
+      const stat = fs.lstatSync(target);
+      if (!stat.isFile() || stat.size > ADDED_FILE_READ_LIMIT || stat.size > budget) return { lines: 0, patch: "", read: 0 };
+      body = fs.readFileSync(target);
+    } catch {
+      return { lines: 0, patch: "", read: 0 };
+    }
+    if (body.subarray(0, 8000).includes(0)) {
+      return { lines: 0, patch: `Binary file ${file} added\n`, read: body.length };
+    }
+    const lines = body.toString("utf8").split("\n");
+    if (lines[lines.length - 1] === "") lines.pop();
+    const patch = ["--- /dev/null", `+++ b/${file}`, `@@ -0,0 +1,${lines.length} @@`, ...lines.map((line) => `+${line}`)].join("\n");
+    return { lines: lines.length, patch: `${patch}\n`, read: body.length };
   }
 
   /**
@@ -425,8 +634,12 @@ export class SnapshotStore {
     return true;
   }
 
-  /** Keep only the newest `keep` snapshots; returns the number removed. */
-  prune(keep: number): number {
+  /**
+   * Keep only the newest `keep` snapshots, and always the one named by `always`; returns the
+   * number removed. The first snapshot of a conversation is what its change card compares a
+   * folder without Git against, so it outlives the rest.
+   */
+  prune(keep: number, always?: string): number {
     if (!Number.isInteger(keep) || keep < 0) {
       throw new Error(`keep must be a non-negative integer, got ${String(keep)}`);
     }
@@ -434,6 +647,7 @@ export class SnapshotStore {
     const excess = Math.max(0, snapshots.length - keep);
     let removed = 0;
     for (const snapshot of snapshots.slice(0, excess)) {
+      if (snapshot.id === always) continue;
       if (this.drop(snapshot.id)) removed++;
     }
     return removed;
@@ -480,6 +694,11 @@ export class SnapshotStore {
       // A ref we cannot read (corrupt or concurrently deleted) is not a snapshot.
       return null;
     }
+    return this.parseRef(ref, id, message);
+  }
+
+  /** The snapshot a ref's message describes, or null when the message is not one of ours. */
+  private parseRef(ref: string, id: string, message: string): Snapshot | null {
     const meta = parseMeta(message);
     if (!meta) return null;
     return {
@@ -628,15 +847,15 @@ export class SnapshotStore {
     return full;
   }
 
-  private git(args: string[], index = this.indexPath): string {
-    const run = this.run(args, { index });
+  private git(args: string[], index = this.indexPath, opts: { literal?: boolean } = {}): string {
+    const run = this.run(args, { index, literal: opts.literal });
     if (run.status !== 0) throw this.gitFailure(args, run);
     return run.stdout;
   }
 
   private run(
     args: string[],
-    opts: { index?: string; init?: boolean; cwd?: string } = {},
+    opts: { index?: string; init?: boolean; cwd?: string; literal?: boolean } = {},
   ): GitRun {
     // Isolate from the user's/system git config. Without this, aliases, commit
     // templates, signing, hooks and line-ending defaults could change the result.
@@ -655,6 +874,10 @@ export class SnapshotStore {
       "GIT_CONFIG_COUNT",
       "GIT_CONFIG_PARAMETERS",
       "GIT_CONFIG_SYSTEM",
+      "GIT_LITERAL_PATHSPECS",
+      "GIT_GLOB_PATHSPECS",
+      "GIT_NOGLOB_PATHSPECS",
+      "GIT_ICASE_PATHSPECS",
     ]) {
       delete env[key];
     }
@@ -665,6 +888,9 @@ export class SnapshotStore {
       env.GIT_DIR = this.gitDir;
       env.GIT_WORK_TREE = this.cwd;
       env.GIT_INDEX_FILE = opts.index ?? this.indexPath;
+      // A path that came from outside is a name, never a pattern: `*` and `:(exclude)…` would
+      // otherwise name every file the folder holds.
+      if (opts.literal) env.GIT_LITERAL_PATHSPECS = "1";
     }
 
     try {

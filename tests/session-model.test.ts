@@ -106,3 +106,40 @@ test("with no providers, the legacy saved model is unchanged", () => {
     fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
+
+test("a session names the provider profile it sends to, and keeps it when the default changes", () => {
+  const home = tmpHome();
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-session-model-cwd-"));
+  try {
+    const first = saveProvider(home, {
+      name: "First",
+      protocol: "openai-chat",
+      apiBase: "https://first.example.test/v1",
+      models: [{ id: "first-model" }],
+    });
+    const second = saveProvider(home, {
+      name: "Second",
+      protocol: "openai-chat",
+      apiBase: "https://second.example.test/v1",
+      models: [{ id: "second-model" }],
+    });
+    saveSettings({ provider: second.id, model: "second-model" }, home);
+
+    const hub = new WebHub({ store: new SessionStore(home) });
+    const controller = hub.controller(hub.store.create(cwd).id);
+    assert.ok(controller, "the hub opened the session");
+    try {
+      // The same model id can exist on another profile, so the page needs the profile to know
+      // whether a model may be handed to this session.
+      assert.equal(controller.state().provider_id, second.id);
+      saveSettings({ provider: first.id, model: "first-model" }, home);
+      assert.equal(controller.state().provider_id, second.id, "an open session keeps its provider");
+      assert.equal(controller.state().model, "second-model");
+    } finally {
+      controller.close();
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});

@@ -56,7 +56,8 @@ export function TerminalDock({ open, sessionId, cwd, onClose }: TerminalDockProp
       aria-label={t("terminal")}
       inert={!open}
       aria-hidden={!open}
-      className="relative shrink-0 overflow-hidden border-t border-border bg-sidebar"
+      // The terminal is a place to copy from too: its selection is the shell's own.
+      className="relative shrink-0 select-text overflow-hidden border-t border-border bg-sidebar"
     >
       {/* The edge that sets the height: dragging it up makes the dock taller. */}
       {open ? (

@@ -66,6 +66,7 @@ export function AISidebar({
   renamable = () => true,
   renderIcon,
   renderMenu,
+  renderAction,
   ariaLabel,
   className,
   labels,
@@ -472,6 +473,7 @@ export function AISidebar({
             }}
             renderIcon={renderIcon}
             renderMenu={renderMenu}
+            renderAction={renderAction}
             t={t}
             setRef={(node) => {
               if (node) rowRefs.current.set(row.item.id, node);

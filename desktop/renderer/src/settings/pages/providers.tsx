@@ -291,6 +291,7 @@ export function ProvidersCard({ settings, change }: {
           onSetKey={setKey}
           onClearKey={clearKey}
           onProbe={probe}
+          onTestModel={(id, model) => api.probeModel(id, model)}
           onFetchModels={fetchModels}
           onMakeDefault={(id) => change("provider", id)}
           onDelete={remove}

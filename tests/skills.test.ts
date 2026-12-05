@@ -438,7 +438,7 @@ test("commands: project commands override user commands and expose frontmatter",
 
   const commands = listCommands({ home, cwd });
   const names = commands.map((command) => command.name);
-  assert.deepEqual(names, ["hint", "review"], "commands are sorted by name");
+  assert.deepEqual(names, ["compact", "hint", "init", "review"], "commands are sorted by name, Nexon's own among them");
 
   const review = commands.find((command) => command.name === "review");
   assert.equal(review?.source, "project");
@@ -449,6 +449,21 @@ test("commands: project commands override user commands and expose frontmatter",
   const hint = commands.find((command) => command.name === "hint");
   assert.equal(hint?.source, "nexon");
   assert.equal(hint?.argumentHint, "<file>");
+});
+
+test("commands: Nexon's own are offered in an empty folder, and a file of the same name replaces one", () => {
+  const home = tmpDir("commands-builtin-home");
+  const cwd = tmpDir("commands-builtin-cwd");
+
+  const empty = listCommands({ home, cwd });
+  assert.deepEqual(empty.map((command) => command.name), ["compact", "init"]);
+  assert.ok(empty.every((command) => command.source === "builtin" && command.path === "" && command.body.length > 0));
+
+  write(path.join(home, "commands", "init.md"), "---\ndescription: our own init\n---\nProject init: $ARGUMENTS\n");
+  const replaced = listCommands({ home, cwd });
+  const init = replaced.find((command) => command.name === "init");
+  assert.equal(init?.source, "nexon", "a file of the same name replaces the built-in command");
+  assert.equal(init?.description, "our own init");
 });
 
 test("commands: $ARGUMENTS and $1..$9 expand, missing positions become empty", () => {

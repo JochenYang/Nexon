@@ -24,7 +24,7 @@ import {
   Trash2,
   Undo2,
 } from "lucide-react";
-import { FileDiff, type FileDiffLine } from "@/components/agents/file-diff";
+import { FileDiff } from "@/components/agents/file-diff";
 import { ToolResult, ToolResultOutput } from "@/components/agents/tool-result";
 import { Button } from "@/components/motion/button";
 import { Input } from "@/components/motion/input";
@@ -33,6 +33,7 @@ import { Switch } from "@/components/motion/switch";
 import { Table, type TableColumn } from "@/components/motion/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/motion/tooltip";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/motion/tabs";
+import { patchToLines } from "@/lib/patch";
 import { api, type GitStatus } from "../api";
 import {
   ConfirmCard,
@@ -73,49 +74,6 @@ function stashIndex(line: string): number | null {
 /** The one letter a reader needs: what the index says, else what the worktree says. */
 function statusCode(file: GitFile): string {
   return file.index.trim() || file.worktree.trim() || "?";
-}
-
-/**
- * A unified patch into the lines `FileDiff` draws. Only the hunk bodies are
- * read: headers (`diff --git`, `index`, `---`, `+++`) and the "\ No newline"
- * marker are skipped, and anything that is not a hunk line ends the hunk, so a
- * second file in the same patch starts clean.
- */
-function patchToLines(patch: string): FileDiffLine[] {
-  const lines: FileDiffLine[] = [];
-  let oldLine = 0;
-  let newLine = 0;
-  let inHunk = false;
-  patch.split("\n").forEach((raw, at) => {
-    if (raw.startsWith("@@")) {
-      const header = /@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(raw);
-      if (header) {
-        oldLine = Number(header[1]);
-        newLine = Number(header[2]);
-        inHunk = true;
-      }
-      return;
-    }
-    if (!inHunk || raw.startsWith("\\")) return;
-    if (raw.startsWith("+")) {
-      lines.push({ id: `line-${at}`, type: "added", newLine, content: raw.slice(1) });
-      newLine += 1;
-      return;
-    }
-    if (raw.startsWith("-")) {
-      lines.push({ id: `line-${at}`, type: "removed", oldLine, content: raw.slice(1) });
-      oldLine += 1;
-      return;
-    }
-    if (raw.startsWith(" ")) {
-      lines.push({ id: `line-${at}`, type: "context", oldLine, newLine, content: raw.slice(1) });
-      oldLine += 1;
-      newLine += 1;
-      return;
-    }
-    inHunk = false;
-  });
-  return lines;
 }
 
 export function GitPanel({ cwd }: { cwd: string }) {

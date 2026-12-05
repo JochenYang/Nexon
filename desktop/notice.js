@@ -73,7 +73,7 @@ function createNotices({ BrowserWindow, screen, platform = process.platform, onO
                         autoplayPolicy: "no-user-gesture-required",     // its chime plays with no click first
                         backgroundThrottling: false },                    // and it paints as soon as it shows
     });
-    win.freehandNotice = true;
+    win.nexonNotice = true;
     if (win.setAlwaysOnTop) win.setAlwaysOnTop(true, "floating");
     if (win.setVisibleOnAllWorkspaces) {
       // keep the app a foreground process on macOS so showing a notice does not drop its Dock icon

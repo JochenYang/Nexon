@@ -1,5 +1,6 @@
 /**
- * Stall detection for the FreeHand-style minimal harness.
+ * Stall detection for a minimal harness: the model is left to decide everything, so the one thing
+ * watched for is a run of turns that get nowhere.
  *
  * The bug it solves: after finishing the real work, a model can spiral into
  * read-only self-inspection (sed/grep/cat/ls/wc ... on its own output) and

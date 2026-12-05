@@ -337,6 +337,25 @@ test("wiring: reasoning effort is a session setting and invalid values are ignor
   }
 });
 
+test("wiring: the two levels above high are settings like the others, on every path that reads them", async () => {
+  for (const level of ["xhigh", "max"]) {
+    const provider = new Scripted([say("unused")]);
+    const s = await openServer(provider);
+    try {
+      const id = await createSession(s);
+      const set = await (await fetch(`${s.origin}/api/sessions/${id}/config`, {
+        method: "POST", headers: s.headers, body: JSON.stringify({ key: "reasoning_effort", value: level }),
+      })).json() as { state: { reasoning_effort: string } };
+      assert.equal(set.state.reasoning_effort, level);
+    } finally {
+      s.close();
+    }
+    const file = path.join(tmpHome("nexon-wiring-effort-"), "config.json");
+    fs.writeFileSync(file, JSON.stringify({ reasoningEffort: level }), "utf8");
+    assert.equal(loadConfig(file).reasoningEffort, level);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // transport fallback
 // ---------------------------------------------------------------------------

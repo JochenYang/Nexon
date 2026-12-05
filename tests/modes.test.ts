@@ -129,6 +129,10 @@ test("policy: a credential read is refused in every mode", () => {
     "python -c \"print(open('/home/me/.nexon/credentials.json').read())\"",
     "node -e \"require('fs').readFileSync(process.env.HOME + '/.ssh/id_rsa')\"",
     "cat \"my dir/.env\"",
+    "cat ~/.aws/credentials",
+    "cat .npmrc",
+    "cat .pypirc",
+    "source .envrc",
     "git show HEAD:.env",
     "fetch .env",
     // A non-JSON label is shell text, not a built-in tool call: brace expansion still names `.env`.
@@ -433,5 +437,64 @@ test("mode confirm: interrupting while waiting ends the turn without running", a
   } finally {
     running.hub.close();
     running.http.close();
+  }
+});
+
+test("a turn stopped while the model is answering ends as interrupted, and runs nothing it asked for", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-stop-mid-"));
+  const file = path.join(home, "late.txt");
+  // The model answers slowly the second time. The person stops the turn during that answer, and
+  // the answer then comes back whole, with a tool call in it: not as a failure.
+  let call = 0;
+  let release: () => void = () => {};
+  const provider: Provider = {
+    async chat(messages: ChatMessage[], _tools, _cfg, onEvent): Promise<ModelReply> {
+      call += 1;
+      if (call === 1) {
+        return {
+          content: "starting",
+          toolCalls: [{ id: "call_1", name: "bash", arguments: { command: "echo first", description: "a first command", timeout_s: 10 } }],
+          usage,
+        };
+      }
+      onEvent?.({ type: "delta", text: "still answering" });
+      await new Promise<void>((resolve) => { release = resolve; });
+      return {
+        content: "here is what I do next",
+        toolCalls: [{ id: "call_2", name: "bash", arguments: { command: `echo x > "${file}"`, description: "a command after the stop", timeout_s: 10 } }],
+        usage,
+      };
+    },
+  };
+  const store = new SessionStore(home);
+  const running = await startServer({ store, provider });
+  const url = new URL(running.url);
+  const origin = url.origin;
+  const token = url.searchParams.get("token")!;
+  const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+  const made = await (await fetch(`${origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: home }) })).json() as { id: string };
+  const id = made.id;
+  try {
+    await fetch(`${origin}/api/sessions/${id}/trust`, { method: "POST", headers, body: "{}" });
+    // The mode that runs commands without asking, so the first command goes through.
+    await fetch(`${origin}/api/sessions/${id}/config`, { method: "POST", headers, body: JSON.stringify({ key: "mode", value: "autonomous" }) });
+    const ended = until(origin, token, id, (ev) => ev.type === "turn_end");
+    await fetch(`${origin}/api/sessions/${id}/message`, { method: "POST", headers, body: JSON.stringify({ text: "go" }) });
+    // The second answer has begun: its first words are out.
+    await until(origin, token, id, (ev) => ev.type === "text");
+    await fetch(`${origin}/api/sessions/${id}/interrupt`, { method: "POST", headers, body: "{}" });
+    release();
+    const events = await ended;
+    assert.equal((events.find((ev) => ev.type === "turn_end") as Record<string, unknown>)?.status, "interrupted",
+      "the turn is reported as stopped, not as finished");
+    assert.equal(fs.existsSync(file), false, "the tool call that came back after the stop was not run");
+    const started = events.filter((ev) => ev.type === "tool_start")
+      .map((ev) => ((ev as Record<string, unknown>).args as { command?: string } | undefined)?.command);
+    assert.deepEqual(started, ["echo first"], "only the command before the stop ran");
+  } finally {
+    running.hub.close();
+    running.http.closeAllConnections?.();
+    running.http.close();
+    try { fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch { /* Windows may hold the folder briefly */ }
   }
 });

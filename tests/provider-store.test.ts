@@ -11,6 +11,7 @@ import {
   deleteKey,
   deleteProvider,
   describeKey,
+  ensureCredentialsReadable,
   exportProviders,
   getProvider,
   importProviders,
@@ -1299,6 +1300,43 @@ test("Windows ACL refuses WRITE_DAC and WRITE_OWNER grants on credentials", { sk
       assert.ok(!message.includes(secret), `${ace}: the error never echoes the key`);
     }
   }
+});
+
+test("Windows: a read waits for the permissions check, which runs once per file version and refuses what a read refuses", { skip: !WINDOWS }, async () => {
+  const home = tmpHome("nexon-win-acl-wait-");
+  // No credentials file yet: nothing to verify, and nothing is refused.
+  await ensureCredentialsReadable(home);
+
+  const provider = saveProvider(home, {
+    name: "Wait For Check",
+    protocol: "openai-chat",
+    apiBase: "https://wait.example.test/v1",
+  });
+  const secret = "sk-wait-for-check-123456789";
+  setKey(home, provider.id, secret);
+  // A file version nobody has verified yet is what a start finds: touching it makes it one.
+  const file = credentialsPath(home);
+  const touched = new Date(Date.now() + 1000);
+  fs.utimesSync(file, touched, touched);
+
+  const first = ensureCredentialsReadable(home);
+  const second = ensureCredentialsReadable(home);
+  assert.strictEqual(second, first, "callers that arrive while one check runs wait on that check");
+  await first;
+  assert.equal(readKey(home, provider.id), secret);
+
+  grantWindowsAce(file, "*S-1-1-0:(R)");
+  await assert.rejects(
+    () => ensureCredentialsReadable(home, 60_000),
+    (err: unknown) => {
+      const message = err instanceof Error ? err.message : String(err);
+      return /read access to principals other than/.test(message) && !message.includes(secret);
+    },
+  );
+  // The read that follows the failed check says the same thing at once, without a second inspection.
+  const started = Date.now();
+  assert.throws(() => readKey(home, provider.id), /read access to principals other than/);
+  assert.ok(Date.now() - started < 1000, "a refusal already given is not waited for again");
 });
 
 test("defaultModel: omitting the field keeps the saved choice, null clears it", () => {

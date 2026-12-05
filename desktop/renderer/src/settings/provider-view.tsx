@@ -11,7 +11,7 @@
  */
 
 import { useEffect, useRef, useState } from "react";
-import { ChevronRight, Eye, EyeOff, MoreHorizontal, Pencil, Plus, Search, Trash2 } from "lucide-react";
+import { Activity, ChevronRight, Eye, EyeOff, Loader2, MoreHorizontal, Pencil, Plus, Search, Trash2 } from "lucide-react";
 import { Button } from "@/components/motion/button";
 import {
   DropdownMenu,
@@ -25,7 +25,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/motion/switch";
 import { TooltipButton } from "@/components/tooltip-button";
 import { cn } from "@/lib/utils";
-import type { KeyDescription, ProviderProtocol } from "../api";
+import type { KeyDescription, ModelProbe, ProviderProtocol } from "../api";
 import { ProviderLogo } from "./provider-logo";
 import { Field } from "./shared";
 import { useSettingsStrings } from "./use-settings-strings";
@@ -50,6 +50,9 @@ export interface ProviderModelView {
   /** A model that is off stays listed but is not offered to a session. */
   enabled?: boolean;
 }
+
+/** What testing a model came to: it is still being asked, or it answered or refused. */
+type ModelTest = { running: true } | { running: false; ok: boolean; text: string };
 
 /** A built-in preset: what a new profile starts from. */
 export interface ProviderPresetView {
@@ -110,6 +113,8 @@ export interface ProviderViewProps {
   onSetKey: (id: string, key: string) => void | Promise<void>;
   onClearKey: (id: string) => void;
   onProbe: (id: string) => void;
+  /** Asks one of the profile's models a shortest question and says what came back. */
+  onTestModel: (id: string, model: string) => Promise<ModelProbe>;
   onFetchModels: (id: string) => void;
   onMakeDefault: (id: string) => void;
   onDelete: (id: string, withKey: boolean) => void;
@@ -140,6 +145,7 @@ export function ProviderView({
   onSetKey,
   onClearKey,
   onProbe,
+  onTestModel,
   onFetchModels,
   onMakeDefault,
   onDelete,
@@ -217,6 +223,7 @@ export function ProviderView({
             onSetKey={(key) => onSetKey(selected.id, key)}
             onClearKey={() => onClearKey(selected.id)}
             onProbe={() => onProbe(selected.id)}
+            onTestModel={(model) => onTestModel(selected.id, model)}
             onFetchModels={() => onFetchModels(selected.id)}
             onMakeDefault={() => onMakeDefault(selected.id)}
             onDelete={(withKey) => onDelete(selected.id, withKey)}
@@ -349,6 +356,7 @@ function ProviderDetail({
   onSetKey,
   onClearKey,
   onProbe,
+  onTestModel,
   onFetchModels,
   onMakeDefault,
   onDelete,
@@ -360,6 +368,7 @@ function ProviderDetail({
   onSetKey: (key: string) => void;
   onClearKey: () => void;
   onProbe: () => void;
+  onTestModel: (model: string) => Promise<ModelProbe>;
   onFetchModels: () => void;
   onMakeDefault: () => void;
   onDelete: (withKey: boolean) => void;
@@ -370,8 +379,13 @@ function ProviderDetail({
   const [showKey, setShowKey] = useState(false);
   const [editing, setEditing] = useState<string | "new" | null>(null);
   const [askDelete, setAskDelete] = useState(false);
+  /** What the last test of each model said, by model id; another profile clears it. */
+  const [tests, setTests] = useState<Record<string, ModelTest>>({});
   /** The key write that may still be in flight when a button is pressed. */
   const keySave = useRef<Promise<unknown>>(Promise.resolve());
+  /** Which profile is on screen now, for an answer that comes back after another was selected. */
+  const profileRef = useRef(row.id);
+  profileRef.current = row.id;
 
   // Another profile was selected: the fields follow it.
   useEffect(() => {
@@ -380,6 +394,7 @@ function ProviderDetail({
     setShowKey(false);
     setEditing(null);
     setAskDelete(false);
+    setTests({});
   }, [row.id, row.apiBase]);
 
   const commitKey = () => {
@@ -389,6 +404,29 @@ function ProviderDetail({
   };
   /** A probe or a model list must not run against the key that is still being written. */
   const afterKey = (work: () => void) => () => { void keySave.current.then(work); };
+  /** One shortest question to one model; the answer stays under its row until the next test. */
+  const testModel = (model: string) => () => {
+    const profile = row.id;
+    void keySave.current.then(async () => {
+      setTests((current) => ({ ...current, [model]: { running: true } }));
+      let result: ModelTest;
+      try {
+        const answer = await onTestModel(model);
+        result = {
+          running: false,
+          ok: answer.ok,
+          text: answer.ok
+            ? t("providersTestModelOk", { ms: answer.ms, reply: answer.reply ?? "" })
+            : t("providersTestModelFail", { error: answer.error ?? "" }),
+        };
+      } catch (failure) {
+        result = { running: false, ok: false, text: failure instanceof Error ? failure.message : String(failure) };
+      }
+      // Another profile was selected while this one was being asked: its rows show its own tests.
+      if (profileRef.current !== profile) return;
+      setTests((current) => ({ ...current, [model]: result }));
+    });
+  };
   const models = row.models ?? [];
   const defaultModel = row.defaultModel ?? "";
   const offered = models.filter((model) => model.enabled !== false);
@@ -536,6 +574,18 @@ function ProviderDetail({
         <div className="flex items-center justify-between gap-2">
           <h4 className="text-caption text-muted-foreground">{t("providersModelsTitle")}</h4>
           <div className="flex items-center gap-1">
+            {models.length > 1 ? (
+              <>
+                <Button variant="ghost" size="sm" data-testid="provider-select-all"
+                  onClick={() => onChange({ models: models.map((item) => ({ ...item, enabled: true })) })}>
+                  {t("providersSelectAll")}
+                </Button>
+                <Button variant="ghost" size="sm" data-testid="provider-deselect-all"
+                  onClick={() => onChange({ models: models.map((item) => ({ ...item, enabled: false })) })}>
+                  {t("providersDeselectAll")}
+                </Button>
+              </>
+            ) : null}
             <Button variant="ghost" size="sm" data-testid="provider-fetch-models" onClick={afterKey(onFetchModels)}>
               {t("providersModels")}
             </Button>
@@ -549,45 +599,71 @@ function ProviderDetail({
           <p className="text-caption text-tertiary">{t("providersModelsEmpty")}</p>
         ) : null}
         <ul className="divide-y divide-border rounded-md border border-border" data-testid="provider-model-list">
-          {models.map((model) => (
-            <li key={model.id} className="px-3 py-2">
-              {editing === model.id ? (
-                <ModelForm initial={model} onCancel={() => setEditing(null)} onSave={(next) => saveModel(next, model.id)} />
-              ) : (
-                <div className="flex items-center gap-2">
-                  <span className="min-w-0 flex-1 truncate font-mono text-caption text-foreground">{model.id}</span>
-                  {model.id === defaultModel ? (
-                    <span data-testid="provider-model-default-tag" className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-caption text-tertiary">
-                      {t("providersDefaultTag")}
-                    </span>
-                  ) : null}
-                  {model.contextWindow ? (
-                    <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-caption text-tertiary">
-                      {compactTokens(model.contextWindow)}
-                    </span>
-                  ) : null}
-                  {model.vision ? (
-                    <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-caption text-tertiary">{t("providersModelVision")}</span>
-                  ) : null}
-                  <TooltipButton label={t("providersEditModel")} variant="ghost" size="icon" className="text-muted-foreground"
-                    onClick={() => setEditing(model.id)}>
-                    <Pencil className="size-icon-s" aria-hidden="true" />
-                  </TooltipButton>
-                  <TooltipButton label={t("providersRemoveModel")} variant="ghost" size="icon" className="text-muted-foreground"
-                    onClick={() => onChange({ models: models.filter((item) => item.id !== model.id) })}>
-                    <Trash2 className="size-icon-s" aria-hidden="true" />
-                  </TooltipButton>
-                  <Switch
-                    checked={model.enabled !== false}
-                    onCheckedChange={(enabled) => onChange({
-                      models: models.map((item) => (item.id === model.id ? { ...item, enabled } : item)),
-                    })}
-                    ariaLabel={t("providersModelEnabled", { model: model.id })}
-                  />
-                </div>
-              )}
-            </li>
-          ))}
+          {models.map((model) => {
+            const test = tests[model.id];
+            return (
+              <li key={model.id} className="px-3 py-2">
+                {editing === model.id ? (
+                  <ModelForm initial={model} onCancel={() => setEditing(null)} onSave={(next) => saveModel(next, model.id)} />
+                ) : (
+                  <>
+                    <div className="flex items-center gap-2" data-testid="provider-model-row">
+                      <span className="min-w-0 flex-1 truncate font-mono text-caption text-foreground">{model.id}</span>
+                      {/* The badges take a fixed width, so a row's controls sit where every other row's do. */}
+                      <span className="flex w-44 shrink-0 items-center gap-1 overflow-hidden">
+                        {model.id === defaultModel ? (
+                          <span data-testid="provider-model-default-tag" className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-caption text-tertiary">
+                            {t("providersDefaultTag")}
+                          </span>
+                        ) : null}
+                        {model.contextWindow ? (
+                          <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-caption text-tertiary">
+                            {compactTokens(model.contextWindow)}
+                          </span>
+                        ) : null}
+                        {model.vision ? (
+                          <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-caption text-tertiary">{t("providersModelVision")}</span>
+                        ) : null}
+                      </span>
+                      <span className="ml-auto flex shrink-0 items-center justify-end gap-1">
+                        <TooltipButton label={test?.running ? t("providersTesting") : t("providersTestModel")} variant="ghost" size="icon"
+                          className="text-muted-foreground" data-testid="provider-test-model" onClick={testModel(model.id)}>
+                          {test?.running
+                            ? <Loader2 className="size-icon-s animate-spin" aria-hidden="true" />
+                            : <Activity className="size-icon-s" aria-hidden="true" />}
+                        </TooltipButton>
+                        <TooltipButton label={t("providersEditModel")} variant="ghost" size="icon" className="text-muted-foreground"
+                          onClick={() => setEditing(model.id)}>
+                          <Pencil className="size-icon-s" aria-hidden="true" />
+                        </TooltipButton>
+                        <TooltipButton label={t("providersRemoveModel")} variant="ghost" size="icon" className="text-muted-foreground"
+                          onClick={() => onChange({
+                            models: models.filter((item) => item.id !== model.id),
+                            // A default that was removed must not linger as a choice nobody can pick.
+                            ...(model.id === defaultModel ? { defaultModel: null } : {}),
+                          })}>
+                          <Trash2 className="size-icon-s" aria-hidden="true" />
+                        </TooltipButton>
+                        <Switch
+                          checked={model.enabled !== false}
+                          onCheckedChange={(enabled) => onChange({
+                            models: models.map((item) => (item.id === model.id ? { ...item, enabled } : item)),
+                          })}
+                          ariaLabel={t("providersModelEnabled", { model: model.id })}
+                        />
+                      </span>
+                    </div>
+                    {test && !test.running ? (
+                      <p data-testid="provider-model-test-result" data-state={test.ok ? "ok" : "failed"}
+                        className={cn("mt-1 break-words text-caption", test.ok ? "text-tertiary" : "text-pen-pink")}>
+                        {test.text}
+                      </p>
+                    ) : null}
+                  </>
+                )}
+              </li>
+            );
+          })}
         </ul>
       </div>
 

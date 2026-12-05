@@ -83,6 +83,8 @@ interface ResourceRowProps {
   onToggle: () => void;
   renderIcon?: (item: SidebarResource) => ReactNode;
   renderMenu?: AISidebarProps["renderMenu"];
+  /** Nexon addition: the row's own button, beside the actions menu and shown on hover with it. */
+  renderAction?: AISidebarProps["renderAction"];
   setRef: (node: HTMLDivElement | null) => void;
   t: Translate;
 }
@@ -113,6 +115,7 @@ export function ResourceRow({
   onToggle,
   renderIcon,
   renderMenu,
+  renderAction,
   setRef,
   t,
 }: ResourceRowProps) {
@@ -289,6 +292,8 @@ export function ResourceRow({
       ) : (
         <MarqueeLabel active={hovered || menuOpen}>{row.item.label}</MarqueeLabel>
       )}
+
+      {!renaming && !row.item.disabled && renderAction ? renderAction(row.item) : null}
 
       {!renaming && !row.item.disabled ? (
         <MorphPopover

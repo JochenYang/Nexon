@@ -1,9 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { Config, Pricing, Meta, ReasoningEffort } from "./types.js";
-
-/** Kept in sync with `provider.ts`; an unknown value is ignored, never guessed. */
-const REASONING_EFFORTS: readonly ReasoningEffort[] = ["minimal", "low", "medium", "high"];
+import { REASONING_EFFORTS, type Config, type Pricing, type Meta, type ReasoningEffort } from "./types.js";
 
 const DEFAULTS: Config = {
   model: "auto/hy4flash-free",

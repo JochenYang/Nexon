@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { startServer } from "../src/server.js";
-import { SessionStore } from "../src/session.js";
+import { saveSettings, SessionStore } from "../src/session.js";
 import type { Provider } from "../src/provider.js";
 import type { ChatMessage, ModelReply } from "../src/types.js";
 
@@ -222,5 +222,85 @@ test("server: interrupting a turn ends it as interrupted", async () => {
   } finally {
     running.hub.close();
     running.http.close();
+  }
+});
+
+test("server: the boot script names the saved theme and language and nothing else a settings file could hold", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-theme-"));
+  const store = new SessionStore(home);
+  const running = await startServer({ store, provider: new Scripted([]) });
+  const url = new URL(running.url);
+  const headers = { Authorization: `Bearer ${url.searchParams.get("token")}` };
+  const script = async () => (await fetch(`${url.origin}/api/boot.js`, { headers })).text();
+  try {
+    const fresh = await script();
+    assert.match(fresh, /var theme = "system";/, "no saved theme follows the system");
+    assert.match(fresh, /var language = "system";/, "no saved language follows the browser");
+    saveSettings({ web_theme: "light", language: "zh-CN" }, home);
+    const saved = await script();
+    assert.match(saved, /var theme = "light";/);
+    assert.match(saved, /var language = "zh-CN";/);
+    assert.match(saved, /document\.documentElement\.lang = language;/, "the page's language is set before its first frame");
+    // The service's port is new at every start, so the page keeps nothing from the last one: this
+    // script is what stops the startup screen from showing the system's theme and the browser's
+    // language until the settings arrive. Its values are one of three words and one of the page's
+    // own languages, or nothing.
+    saveSettings({ web_theme: 'light"; alert(1); "', language: 'zh-CN"; alert(2); "' }, home);
+    const smuggled = await script();
+    assert.match(smuggled, /var theme = "system";/, "a value that is not one of the three words is not passed on");
+    assert.match(smuggled, /var language = "system";/, "a value that is not one of the page's languages is not passed on");
+    assert.doesNotMatch(smuggled, /alert/);
+  } finally {
+    running.hub.close();
+    running.http.close();
+  }
+});
+
+test("server: in a folder without Git, a conversation's changes are read against its first snapshot", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-changes-home-"));
+  // A folder of its own, outside any repository.
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-changes-cwd-"));
+  fs.writeFileSync(path.join(cwd, "a.txt"), "one\n");
+  const running = await startServer({ store: new SessionStore(home), provider: new Scripted([(onEvent) => say("done", onEvent)]) });
+  const url = new URL(running.url);
+  const headers = { Authorization: `Bearer ${url.searchParams.get("token")}`, "Content-Type": "application/json" };
+  try {
+    const made = await (await fetch(`${url.origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd }) })).json() as { id: string };
+    const events = sseUntil(`${url.origin}/api/sessions/${made.id}/events`, url.searchParams.get("token")!, (ev) => ev.type === "turn_end");
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    await fetch(`${url.origin}/api/sessions/${made.id}/message`, { method: "POST", headers, body: JSON.stringify({ text: "hi" }) });
+    await events;
+
+    // What the conversation changed: one file edited, one added.
+    fs.writeFileSync(path.join(cwd, "a.txt"), "one\ntwo\n");
+    fs.writeFileSync(path.join(cwd, "b.txt"), "new\n");
+    const changes = await (await fetch(`${url.origin}/api/sessions/${made.id}/changes`, { headers })).json() as {
+      label: string; files: { path: string; added: number; deleted: number }[];
+    };
+    assert.equal(changes.label, "snapshot", "the page is told where the comparison comes from");
+    assert.deepEqual(
+      [...changes.files].sort((a, b) => a.path.localeCompare(b.path)),
+      [{ path: "a.txt", added: 1, deleted: 0 }, { path: "b.txt", added: 1, deleted: 0 }],
+    );
+
+    const diff = async (file: string) =>
+      ((await (await fetch(`${url.origin}/api/sessions/${made.id}/changes/diff?path=${encodeURIComponent(file)}`, { headers })).json()) as { patch: string }).patch;
+    assert.match(await diff("a.txt"), /\+two/);
+    assert.match(await diff("b.txt"), /\+new/, "a file the snapshot never had still has a diff");
+    assert.equal(await diff("../a.txt"), "", "a path that climbs out of the folder reads nothing");
+    assert.equal(await diff(path.join(cwd, "a.txt")), "", "nor does an absolute one");
+
+    // The next turn's change event tells the page where the list came from, so it asks this
+    // conversation, and not Git, for each file's diff.
+    const next = sseUntil(`${url.origin}/api/sessions/${made.id}/events`, url.searchParams.get("token")!, (ev) => ev.type === "changes");
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    await fetch(`${url.origin}/api/sessions/${made.id}/message`, { method: "POST", headers, body: JSON.stringify({ text: "again" }) });
+    const changeEvents = (await next).filter((ev) => ev.type === "changes");
+    assert.equal(changeEvents[changeEvents.length - 1]?.label, "snapshot");
+  } finally {
+    running.hub.close();
+    running.http.close();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

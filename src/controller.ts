@@ -8,6 +8,7 @@ import { runBash, filterEnv } from "./bash.js";
 import { decide, type PermissionMode } from "./policy.js";
 import { loadConfig } from "./config.js";
 import { listSkills, skillPrompt, expandSkill, type Skill } from "./skills.js";
+import { instructionPrompt, listInstructions, type InstructionFile } from "./instructions.js";
 import { listHooks, runHooks, type HookSpec } from "./hooks.js";
 import { listCommands, expandCommand, type UserCommand } from "./commands.js";
 import { SnapshotStore, type Snapshot } from "./snapshots.js";
@@ -17,7 +18,7 @@ import { AttachmentStore, type Attachment } from "./attachments.js";
 import { suggestNext, type Suggestion } from "./suggestions.js";
 import { TraceCollector, withTrace, sanitizeUrl, type TraceEntry } from "./trace.js";
 import { oneLine } from "./text.js";
-import type { Provider, ReasoningEffort } from "./provider.js";
+import { isReasoningEffort, type Provider } from "./provider.js";
 import type { Config, ChatMessage, ContentPart } from "./types.js";
 
 /** One event of the page's protocol. `seq` is set when it is emitted. */
@@ -35,14 +36,43 @@ export interface ControllerOptions {
   configPath?: string;
   configOverride?: Partial<Config>;
   provider?: Provider;
+  /**
+   * The provider profile this session was started on, so the page can tell whether a model
+   * belongs to it: the same model id can mean something else on another profile. Null for the
+   * legacy config path, which has no profile.
+   */
+  providerId?: string | null;
   /** MCP servers shared by the process, and the tools they currently offer. */
   mcp?: { registry: McpRegistry; tools: McpTool[] };
 }
 
 const HISTORY_TYPES = new Set([
   "user", "assistant", "tool", "finish", "compaction", "interrupt", "turn_end", "changes", "context_edit", "shared",
-  "approval_request", "approval_result",
+  "approval_request", "approval_result", "stall_warning", "stall_stop",
 ]);
+
+/**
+ * Nexon's home as a path inside the working folder, when the folder contains it; "" when it does
+ * not, and "." when the working folder is that home itself, so that nothing in it is shown. Both
+ * are compared through their real paths, so a short name and a long one for one folder are not
+ * taken for two.
+ */
+export function homeInside(cwd: string, home: string): string {
+  try {
+    // The native call gives each folder's name as the disk spells it, so that a folder opened
+    // under another case is still recognised in the paths the change card compares.
+    const relative = path.relative(fs.realpathSync.native(cwd), fs.realpathSync.native(home));
+    if (path.isAbsolute(relative) || relative === ".." || relative.startsWith(`..${path.sep}`)) return "";
+    if (relative === "") return ".";
+    return relative.split(path.sep).join("/");
+  } catch {
+    // A folder that cannot be looked at right now is hidden all the same when its path lies
+    // inside the working folder: the spelling is taken as given.
+    const relative = path.relative(path.resolve(cwd), path.resolve(home));
+    if (path.isAbsolute(relative) || relative === ".." || relative.startsWith(`..${path.sep}`)) return "";
+    return relative === "" ? "." : relative.split(path.sep).join("/");
+  }
+}
 
 /** Run git in a folder; "" when it is not a repository or git is missing. */
 function git(cwd: string, args: string[]): string {
@@ -55,9 +85,12 @@ export function gitRoot(cwd: string): string | null {
   return out || null;
 }
 
-/** The working directory's changes, as the page's "files changed" chip shows them. */
-export function workingChanges(cwd: string): { files: { path: string; added: number; deleted: number }[]; patch: string; label: string } {
-  if (!gitRoot(cwd)) return { files: [], patch: "", label: "" };
+/**
+ * The working directory's changes, as the page's "files changed" chip shows them. `root` is the
+ * repository's root when the caller has already asked for it, so the question is asked once.
+ */
+export function workingChanges(cwd: string, root: string | null = gitRoot(cwd)): { files: { path: string; added: number; deleted: number }[]; patch: string; label: string } {
+  if (!root) return { files: [], patch: "", label: "" };
   const status = git(cwd, ["status", "--porcelain=v1", "-z", "--untracked-files=normal"]);
   const fields = status.split("\0");
   const rows: { path: string; added: number; deleted: number }[] = [];
@@ -110,12 +143,6 @@ interface QueuedMessage {
   names?: string[];
 }
 
-/** The effort levels the providers understand; anything else is ignored. */
-const REASONING_EFFORTS: readonly ReasoningEffort[] = ["minimal", "low", "medium", "high"];
-
-function isReasoningEffort(value: string): value is ReasoningEffort {
-  return (REASONING_EFFORTS as readonly string[]).includes(value);
-}
 
 /**
  * One interactive session: the page's messages go in, the model's work comes
@@ -142,12 +169,17 @@ export class SessionController {
   /** Commands waiting for the person's answer, by approval id. */
   private approvals = new Map<string, { command: string; resolve: (allow: boolean) => void }>();
   private provider: Provider | undefined;
+  /** The profile `provider` was built from; "" when there is none. */
+  private readonly providerId: string;
   private mcp: { registry: McpRegistry; tools: McpTool[] } | undefined;
   /** SessionStart fires once, before this session's first turn. */
   private started = false;
   private skills: Skill[] = [];
+  private instructions: InstructionFile[] = [];
   private userCommands: UserCommand[] = [];
   private snapshots: SnapshotStore | null = null;
+  /** The conversation's first snapshot once looked up; undefined until then. */
+  private baselineSnapshot: Snapshot | null | undefined;
   /** Uploads kept under this session's folder, and the subset the next message carries. */
   private attachmentStore: AttachmentStore;
   private pendingAttachments = new Set<string>();
@@ -164,6 +196,7 @@ export class SessionController {
     const home = opts.store.home;
     this.journal = path.join(dir, "log", "journal.jsonl");
     const record = opts.store.get(opts.id);
+    this.providerId = opts.providerId ?? "";
     this.asked = record?.asked ?? 0;
     const hasTranscript = fs.existsSync(path.join(dir, "transcript.json"));
     // Uploads live beside the transcript, so a session folder stays portable.
@@ -171,9 +204,14 @@ export class SessionController {
     // Read once per session: `~/.nexon/skills`, then `~/.agents/skills`, then the project's own —
     // the last only when the folder's configuration is the person's.
     this.skills = listSkills({ cwd: opts.cwd, home, trusted: this.trusted() });
+    // The instruction files that apply in this folder, named in the prompt for the model to read
+    // when it needs them; the project's own only once the folder is trusted.
+    this.instructions = this.trusted() ? listInstructions(opts.cwd, { trustedRoot: opts.cwd, home }) : [];
     this.userCommands = listCommands({ cwd: opts.cwd, home });
     try {
-      this.snapshots = new SnapshotStore(dir, opts.cwd);
+      // The change card never names Nexon's own home when the working folder contains it: its
+      // files can hold a key. They are still snapshotted, so a rewind puts them back like any other.
+      this.snapshots = new SnapshotStore(dir, opts.cwd, { hide: [homeInside(opts.cwd, home)] });
     } catch {
       // No snapshots in this session (the workdir is the session folder, for instance).
       this.snapshots = null;
@@ -184,9 +222,8 @@ export class SessionController {
       configOverride: { workdir: opts.cwd, ...(opts.configOverride ?? {}) },
       // Every model call this session makes is recorded (sanitized) for the trace view.
       provider: this.tracedProvider(opts.provider),
-      resume: hasTranscript,
-      onEvent: (kind, data) => this.onAgentEvent(kind, data),
-      promptSuffix: skillPrompt(this.skills),
+      resume: hasTranscript,      onEvent: (kind, data) => this.onAgentEvent(kind, data),
+      promptSuffix: [skillPrompt(this.skills), instructionPrompt(this.instructions)].filter(Boolean).join("\n\n"),
       extraTools: opts.mcp ? mcpToolDefinitions(opts.mcp.tools) : [],
       callTool: opts.mcp
         ? (name, args, signal) => opts.mcp!.registry.callTool(name, args, { signal })
@@ -374,11 +411,19 @@ export class SessionController {
         break;
       }
       case "context_edit":
-        this.emit({ type: "context_edit", you: false,
-          note: `context is now ${String(d.tokens ?? 0)} tokens`, state: this.state() });
+        this.emit({ type: "context_edit", you: false, tokens: Number(d.tokens ?? 0) });
         break;
       case "compaction":
-        this.emit({ type: "compaction", note: "Context compacted.", state: this.state() });
+        // The page says this in its own words and shows the summary; the service only says that it
+        // happened and what was removed. `emit` keeps it in the journal, so a reload shows it too.
+        this.emit({ type: "compaction", removed: Number(d.removed ?? 0), summary: String(d.summary ?? ""), at: Date.now() / 1000 });
+        break;
+      case "stall_warning":
+      case "stall_stop":
+        // The model has been going round in circles and the harness has said so to it. The person
+        // watching could not see that: the turn looked like it repeated itself and then ended. The
+        // event is passed on, and `emit` keeps it in the journal for a reload.
+        this.emit({ type: kind, streak: Number(d.streak ?? 0), at: Date.now() / 1000 });
         break;
       case "todo":
         // The plan the model keeps in its replies; the page draws it from here
@@ -410,6 +455,8 @@ export class SessionController {
       pinned: Boolean(info?.pinned),
       archived: Boolean(info?.archived),
       model: cfg.model,
+      /** The profile this session sends to; "" on the legacy config path. */
+      provider_id: this.providerId,
       mode: info?.mode ?? "confirm",
       reasoning_effort: cfg.reasoningEffort ?? "",
       compaction: "auto",
@@ -475,7 +522,50 @@ export class SessionController {
   }
 
   changes(): { files: { path: string; added: number; deleted: number }[]; patch: string; label: string } {
-    return workingChanges(this.cwd);
+    // A Git repository shows what differs from its last commit. A folder without Git has one
+    // "before" — the snapshot taken before this conversation's first message — so the change card
+    // compares the folder with that, and the page asks this session for each file's diff.
+    const root = gitRoot(this.cwd);
+    if (root) return workingChanges(this.cwd, root);
+    const baseline = this.baseline();
+    if (!this.snapshots || !baseline) return { files: [], patch: "", label: "" };
+    try {
+      return { ...this.snapshots.changesSince(baseline.id), label: "snapshot" };
+    } catch {
+      // The turn is over by the time this is read; a folder git cannot describe shows no card
+      // rather than an error for a turn that succeeded.
+      return { files: [], patch: "", label: "" };
+    }
+  }
+
+  /** One file's diff against the snapshot `changes()` compares with; "" when Git answers instead. */
+  diffSinceBaseline(file: string): string {
+    if (gitRoot(this.cwd)) return "";
+    const baseline = this.baseline();
+    if (!this.snapshots || !baseline) return "";
+    try {
+      return this.snapshots.diffSince(baseline.id, file);
+    } catch {
+      return "";
+    }
+  }
+
+  /**
+   * The first snapshot of this conversation: the folder as it was before the first message. It is
+   * looked up once and kept for the session, and `prune` is told to keep it too, because a folder
+   * without Git reads every change against it. Null until that snapshot exists, or when the
+   * session keeps none.
+   */
+  private baseline(): Snapshot | null {
+    if (!this.snapshots) return null;
+    // Only a snapshot that exists is kept: "none yet" is asked again, because the first attempt
+    // at one can fail and the next message can succeed.
+    if (this.baselineSnapshot === undefined) {
+      const first = this.snapshots.list()[0];
+      if (first) this.baselineSnapshot = first;
+      return first ?? null;
+    }
+    return this.baselineSnapshot;
   }
 
   /**
@@ -675,6 +765,13 @@ export class SessionController {
       (skill) => !known.has(`${skill.name}\u0000${skill.description}\u0000${skill.path}`),
     ));
     if (block) this.pendingSkillBlock = block;
+    // The same for the folder's instruction files: none were named while it was untrusted, so the
+    // whole list is new. It goes in with the skills' block, or on its own when there are no new ones.
+    this.instructions = listInstructions(this.cwd, { trustedRoot: this.cwd, home: this.store.home });
+    const instructions = instructionPrompt(this.instructions);
+    if (instructions) {
+      this.pendingSkillBlock = this.pendingSkillBlock ? `${this.pendingSkillBlock}\n\n${instructions}` : instructions;
+    }
     this.flushSkillBlock();
     this.emit({ type: "trust", cwd: this.cwd, state: this.state() });
     return { state: this.state() };
@@ -689,7 +786,10 @@ export class SessionController {
     this.emit({ type: "state", ...(reason ? { reason: oneLine(reason) } : {}), state: this.state() });
   }
 
-  /** Add the skills a mid-session trust brought in, once no turn is writing the transcript. */
+  /**
+   * Add what a mid-session trust brought in, once no turn is writing the transcript: the skills
+   * and the instruction files that were left out while the folder was untrusted.
+   */
   private flushSkillBlock(): void {
     const block = this.pendingSkillBlock;
     if (!block || this.busy) return;
@@ -814,6 +914,10 @@ export class SessionController {
     this.emit({
       type: "user", text, n: this.asked, at: this.since,
       ...(attachmentNames.length ? { attachments: attachmentNames } : {}),
+      // The state as the turn begins, busy already: an interface showing this session learns that
+      // the turn is running from its first moment, whoever or whatever started it, and can offer
+      // to stop it before the model has said anything.
+      state: this.state(),
     });
     this.emit({ type: "title", title: this.info()?.title ?? "" });
     // A checkpoint before the model may write anything, so this message can be undone.
@@ -821,7 +925,9 @@ export class SessionController {
       const snapshot = this.snapshots?.create(`before message ${this.asked}`, { messageId: String(this.asked) });
       if (snapshot) {
         this.emit({ type: "snapshot", id: snapshot.id, label: snapshot.label, at: snapshot.at, files: snapshot.files });
-        this.snapshots?.prune(40);
+        // The first snapshot stays when the older ones are pruned: it is what a folder without Git
+        // is compared with.
+        this.snapshots?.prune(40, this.baseline()?.id);
       }
     } catch {
       // Checkpoints are best effort: a folder too large to snapshot must not stop the turn.
@@ -835,8 +941,10 @@ export class SessionController {
             : result.status === "max_cost" ? "stopped_max_cost" : "error";
       const summary = status === "error" ? result.reply : "";
       this.emit({ type: "turn_end", status, summary, at: Date.now() / 1000, state: this.state() });
-      const changed = this.changes().files;
-      if (changed.length) this.emit({ type: "changes", files: changed, commit: null, to: null });
+      // The label says where the list was read from, so the page knows where to ask for each
+      // file's diff: the repository, or this conversation's first snapshot.
+      const changes = this.changes();
+      if (changes.files.length) this.emit({ type: "changes", files: changes.files, label: changes.label, commit: null, to: null });
     } finally {
       this.busy = false;
       this.stopping = false;
@@ -866,7 +974,7 @@ export class SessionController {
     if (key === "mode" && typeof value === "string" && ["plan", "confirm", "autonomous", "full"].includes(value)) {
       this.patch({ mode: value });
     }
-    if (key === "reasoning_effort" && typeof value === "string" && isReasoningEffort(value)) {
+    if (key === "reasoning_effort" && isReasoningEffort(value)) {
       // Session-scoped: `session.ts` owns the persisted settings keys, so this
       // stays on the live config rather than in settings.json.
       this.agent.cfg.reasoningEffort = value;

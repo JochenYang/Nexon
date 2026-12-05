@@ -1,0 +1,136 @@
+"use client";
+
+/**
+ * The panel that opens above the composer while the prompt starts with `/`: Nexon's commands and
+ * the person's own first, then the skills the agent knows, each group narrowed by what was typed.
+ * Picking a command leaves `/name ` in the prompt for the service to expand; picking a skill
+ * writes `$name `, the syntax the prompt uses for a skill.
+ *
+ * It says nothing itself: every word comes from `labels`. The page owns which row is active, so
+ * the arrow keys and Enter keep working while focus stays in the prompt.
+ */
+
+import { Info, Search } from "lucide-react";
+import { AgentDisclosure } from "@/components/agents/agent-disclosure";
+import { Button } from "@/components/motion/button";
+import { cn } from "@/lib/utils";
+
+export interface SlashPanelCommand {
+  name: string;
+  description: string;
+  /** Where the command comes from: Nexon itself, the person's folders, or this project. A file
+   * of the same name in a project replaces one Nexon offers, so the source is what tells them apart. */
+  source?: string;
+}
+
+export interface SlashPanelSkill {
+  name: string;
+  description: string;
+  /** Where the skill came from: the person's own folders, or this project. */
+  source?: string;
+}
+
+export interface SlashPanelLabels {
+  /** The group headings. */
+  commands: string;
+  skills: string;
+  noMatches: string;
+  /** The line at the bottom: that typing narrows both groups. */
+  hint: string;
+  /** How a command's or a skill's source is named: Nexon's own, the person's, or this project's. */
+  builtin: string;
+  user: string;
+  project: string;
+}
+
+export interface SlashPanelProps {
+  /** What follows the slash. */
+  query: string;
+  commands: SlashPanelCommand[];
+  skills: SlashPanelSkill[];
+  /** The row the arrow keys are on, counted across both groups. */
+  active: number;
+  labels: SlashPanelLabels;
+  onPickCommand: (name: string) => void;
+  onPickSkill: (name: string) => void;
+}
+
+/** Whether a row's name or description carries the text that was typed. */
+export function slashMatches(query: string, name: string, description: string): boolean {
+  const needle = query.trim().toLowerCase();
+  return needle === "" || name.toLowerCase().includes(needle) || description.toLowerCase().includes(needle);
+}
+
+const ROW = "h-auto w-full items-start justify-start gap-2 rounded-lg px-2 py-1.5 text-left font-normal";
+
+/** The word for where a command or a skill comes from. */
+function sourceWord(source: string | undefined, labels: SlashPanelLabels): string {
+  if (source === "builtin") return labels.builtin;
+  return source === "project" ? labels.project : labels.user;
+}
+
+export function SlashPanel({ query, commands, skills, active, labels, onPickCommand, onPickSkill }: SlashPanelProps) {
+  return (
+    <AgentDisclosure open className="mb-2 rounded-2xl border border-border bg-card shadow-elevation-high">
+      <div className="p-2" data-testid="slash-panel">
+        {/* What was typed, as the panel's own first line: the prompt keeps the focus. */}
+        <div className="flex items-center gap-2 px-2 py-1 text-caption text-muted-foreground" data-testid="slash-query">
+          <Search className="size-icon-s shrink-0" aria-hidden="true" />
+          <span className="min-w-0 truncate font-mono">{query}</span>
+        </div>
+
+        {commands.length === 0 && skills.length === 0 ? (
+          <p className="px-2 py-3 text-caption text-tertiary">{labels.noMatches}</p>
+        ) : null}
+
+        {commands.length > 0 ? (
+          <>
+            <p className="px-2 pt-1 text-caption text-tertiary">{labels.commands}</p>
+            <ul data-testid="slash-commands">
+              {commands.map((command, index) => (
+                <li key={command.name}>
+                  <Button variant="ghost" data-testid={`slash-command-${command.name}`} data-active={index === active || undefined}
+                    onClick={() => onPickCommand(command.name)}
+                    className={cn(ROW, index === active && "bg-muted")}>
+                    <span className="shrink-0 font-mono text-caption font-semibold text-foreground">/{command.name}</span>
+                    <span className="min-w-0 flex-1 truncate text-caption text-tertiary">
+                      {sourceWord(command.source, labels)} · {command.description}
+                    </span>
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          </>
+        ) : null}
+
+        {skills.length > 0 ? (
+          <>
+            <p className="px-2 pt-2 text-caption text-tertiary">{labels.skills}</p>
+            <ul className="max-h-56 overflow-y-auto" data-testid="slash-skills">
+              {skills.map((skill, index) => {
+                const at = commands.length + index;
+                return (
+                  <li key={`${skill.source ?? ""}:${skill.name}`}>
+                    <Button variant="ghost" data-testid={`slash-skill-${skill.name}`} data-active={at === active || undefined}
+                      onClick={() => onPickSkill(skill.name)}
+                      className={cn(ROW, at === active && "bg-muted")}>
+                      <span className="shrink-0 font-mono text-caption font-semibold text-foreground">${skill.name}</span>
+                      <span className="min-w-0 flex-1 truncate text-caption text-tertiary">
+                        {sourceWord(skill.source, labels)} · {skill.description}
+                      </span>
+                    </Button>
+                  </li>
+                );
+              })}
+            </ul>
+          </>
+        ) : null}
+
+        <footer className="flex items-center gap-1.5 px-2 pt-2 text-caption text-tertiary">
+          <Info className="size-icon-xs shrink-0" aria-hidden="true" />
+          <span>{labels.hint}</span>
+        </footer>
+      </div>
+    </AgentDisclosure>
+  );
+}

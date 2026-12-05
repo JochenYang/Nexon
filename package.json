@@ -1,7 +1,7 @@
 {
   "name": "nexon",
   "version": "0.1.0",
-  "description": "A minimal agent harness that leaves the decisions to the model — TypeScript reimplementation of the Freehand core.",
+  "description": "A minimal agent harness that leaves the decisions to the model.",
   "type": "module",
   "license": "MIT",
   "bin": {

@@ -75,7 +75,7 @@ const NETWORK_TOOLS = new Set(["fetch", "websearch"]);
  * on its next call. Matched on the last path segment only, so a project file
  * called `mycredentials.json` is not caught and prose never is.
  */
-const CREDENTIAL_FILE = /(?:^|[\\/])(?:credentials\.json|\.git-credentials|\.netrc|\.pgpass|id_(?:rsa|dsa|ecdsa|ed25519)|\.env(?:\.[^\\/]*)?|[^\\/]*\.(?:pem|key|p12|pfx|keystore|jks))$/i;
+const CREDENTIAL_FILE = /(?:^|[\\/])(?:credentials\.json|\.git-credentials|\.netrc|\.pgpass|\.npmrc|\.pypirc|\.envrc|id_(?:rsa|dsa|ecdsa|ed25519)|\.env(?:\.[^\\/]*)?|[^\\/]*\.(?:pem|key|p12|pfx|keystore|jks))$|\.aws[\\/]credentials$/i;
 
 /** The command word of one segment and its arguments, with leading `VAR=value` assignments dropped. */
 function commandWords(segment: string): { name: string; args: string[] } {
@@ -141,7 +141,11 @@ function inputTargets(command: string): string[] {
 /** Templates that ship with a project: they hold names, not keys. */
 const CREDENTIAL_TEMPLATE = /\.env\.(?:example|sample|template|dist)$/i;
 
-function isCredentialPath(value: string): boolean {
+/**
+ * Whether a path names a file that holds a credential. Shared with the change card, which names
+ * such a file but never shows what is in it.
+ */
+export function isCredentialPath(value: string): boolean {
   // Trailing punctuation belongs to the shell or to the surrounding `$( )`, not to the file name.
   const candidate = value.replace(/[)\]}'",;]+$/, "").trim();
   if (!candidate || CREDENTIAL_TEMPLATE.test(candidate)) return false;

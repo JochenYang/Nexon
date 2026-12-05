@@ -13,14 +13,18 @@ import { Card, Row } from "../shared";
 import { useSettingsStrings } from "../use-settings-strings";
 import { ProvidersCard } from "./providers";
 
-const EFFORTS = ["", "minimal", "low", "medium", "high"] as const;
+const EFFORTS = ["", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 const EFFORT_LABELS: Record<(typeof EFFORTS)[number], string> = {
   "": "effortNone",
   minimal: "effortMinimal",
   low: "effortLow",
   medium: "effortMedium",
   high: "effortHigh",
+  xhigh: "effortXhigh",
+  max: "effortMax",
 };
+/** The levels that exist on some models only; choosing one says so under the list. */
+const NOT_EVERYWHERE = new Set<string>(["xhigh", "max"]);
 
 export function ModelsPage({ settings, change, session }: {
   settings: Record<string, unknown>;
@@ -28,6 +32,7 @@ export function ModelsPage({ settings, change, session }: {
   session: SessionState | null;
 }) {
   const { t } = useSettingsStrings();
+  const effort = String(settings.reasoning_effort ?? "");
 
   return (
     <>
@@ -35,7 +40,7 @@ export function ModelsPage({ settings, change, session }: {
       <Card title={t("cardNewConversations")}>
         <Row label={t("effortLabel")} hint={t("effortHint")}>
           <Select
-            value={String(settings.reasoning_effort ?? "")}
+            value={effort}
             onValueChange={(value) => {
               // The default for new conversations, and the open one follows while it is showing.
               change("reasoning_effort", value || null);
@@ -50,6 +55,9 @@ export function ModelsPage({ settings, change, session }: {
             </SelectContent>
           </Select>
         </Row>
+        {NOT_EVERYWHERE.has(effort) ? (
+          <p data-testid="effort-unsupported-hint" className="mt-2 text-caption text-pen-orange">{t("effortUnsupportedHint")}</p>
+        ) : null}
       </Card>
     </>
   );

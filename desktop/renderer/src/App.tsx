@@ -30,21 +30,28 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { AgentActivity, type AgentActivityItem } from "@/components/agents/agent-activity";
-import { Citations, type CitationItem } from "@/components/agents/citations";
+import { AgentDisclosure } from "@/components/agents/agent-disclosure";
+import { type CitationItem } from "@/components/agents/citations";
 import { ContextMeter, type ContextSegment } from "@/components/agents/context-meter";
 import { AgentProgress } from "@/components/agents/loading-states/agent-progress";
 import { ReasoningText } from "@/components/agents/loading-states/reasoning-text";
 import { ThinkingShimmer } from "@/components/agents/loading-states/thinking-shimmer";
+import { StreamingResponse } from "@/components/agents/streaming-response";
 import { Message, MessageBubble, MessageContent } from "@/components/agents/message";
 import { MessageScroller } from "@/components/agents/message-scroller";
 import { PromptInput } from "@/components/agents/prompt-input";
 import { TodoList, type TodoItem as TodoRow } from "@/components/agents/todo-list";
 import { ToolApproval } from "@/components/agents/tool-approval";
 import { ToolResult, ToolResultOutput } from "@/components/agents/tool-result";
+import { FileDiff } from "@/components/agents/file-diff";
 import { AnimatedSidebarProvider } from "@/components/motion/animated-sidebar";
 import { escapeClaimed } from "@/lib/layers";
 import { useLayoutSize } from "@/lib/layout";
+import { languageOf, patchToLines } from "@/lib/patch";
+import { orderThreadRows } from "@/lib/thread-rows";
+import { useAsync } from "./panels/shared";
 import { Button } from "@/components/motion/button";
+import { CenterMorphModal, CenterMorphModalContent } from "@/components/motion/center-morph-modal";
 import { Input } from "@/components/motion/input";
 import { CommandPalette, type CommandItem } from "@/components/motion/command-palette";
 import { AnimatedToastStack, useAnimatedToastStack } from "@/components/motion/animated-toast-stack";
@@ -59,7 +66,7 @@ import {
 } from "@/components/motion/dropdown-menu";
 import { SPRING_SWAP } from "@/lib/ease";
 import { cn } from "@/lib/utils";
-import { api, eventSource, type Attachment, type Overview, type SessionRow, type SessionState, type UiEvent } from "./api";
+import { api, eventSource, type Attachment, type Overview, type ProviderRow, type SessionRow, type SessionState, type UiEvent } from "./api";
 import { I18nProvider, resolveLocale, useI18n, type Locale } from "./i18n";
 import { BrandMark, Splash } from "./Brand";
 import { TitleBar, bridge } from "./TitleBar";
@@ -70,6 +77,8 @@ import { Sidebar } from "./sidebar";
 import { TerminalDock } from "./panels/terminal-dock";
 import { AboutModal } from "./components/about-modal";
 import { AddContextPanel, type AddContextSkill } from "./components/add-context-panel";
+import { ModelPicker, ModelPickerButton } from "./components/model-picker";
+import { SlashPanel, slashMatches } from "./components/slash-panel";
 import { HelpModal } from "./components/help-modal";
 import { TooltipButton } from "./components/tooltip-button";
 import { SettingsWindow } from "./settings";
@@ -117,9 +126,15 @@ type Item =
   | { id: string; kind: "assistant"; text: string; live?: boolean; at?: number; fresh?: boolean }
   | { id: string; kind: "tool"; command: string; description?: string; output: string;
       status: ToolStatus }
-  | { id: string; kind: "changes"; files: { path: string; added: number; deleted: number }[] }
-  | { id: string; kind: "note"; text: string }
-  | { id: string; kind: "receipt"; text: string; error?: boolean }
+  // `source` says where the list came from: a snapshot when the folder has no Git, and then each
+  // file's diff is this conversation's to give.
+  | { id: string; kind: "changes"; files: { path: string; added: number; deleted: number }[]; source?: "snapshot" }
+  // A line the page adds between the messages, saying what happened around them. Which kind it is
+  // decides its words: the page translates them, so they are not the service's own English.
+  | { id: string; kind: "note"; text: string; note?: "stall-warning" | "stall-stop" | "compacted" | "context-edited"; tokens?: number; summary?: string }
+  // A line the harness adds when a turn ends some way other than with a reply. `stopped` marks the
+  // ones the person ended; `detail` is the harness's own reason, for anyone who wants it.
+  | { id: string; kind: "receipt"; text: string; error?: boolean; stopped?: boolean; detail?: string }
   | { id: string; kind: "approval"; approvalId: string; command: string; description?: string;
       reason?: string; status: "pending" | "approved" | "denied" }
   | ActivityCard;
@@ -273,23 +288,34 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       return [...items, {
         id: nextId("c"), kind: "changes",
         files: (ev.files as { path: string; added: number; deleted: number }[]) ?? [],
+        ...(ev.label === "snapshot" ? { source: "snapshot" as const } : {}),
       }];
     case "context_edit":
-      return [...items, { id: nextId("n"), kind: "note", text: String(ev.note ?? "") }];
+      return [...items, { id: nextId("n"), kind: "note", text: "", note: "context-edited", tokens: Number(ev.tokens ?? 0) }];
+    case "stall_warning":
+    case "stall_stop":
+      // The harness stepped in because the model was repeating itself. The person watching could
+      // not otherwise tell: the turn looked like it repeated itself and then ended.
+      return [...items, {
+        id: nextId("n"), kind: "note", text: "", note: ev.type === "stall_warning" ? "stall-warning" : "stall-stop",
+      }];
     case "compaction":
       return [...items, {
-        id: nextId("n"), kind: "note",
-        text: String(ev.note ?? "Context compacted."),
+        id: nextId("n"), kind: "note", text: "", note: "compacted", summary: String(ev.summary ?? ""),
       }];
     case "turn_end": {
       const status = String(ev.status ?? "");
       const closed = closeActivity(items, at);
       if (status === "interrupted") {
-        return [...closed, { id: nextId("r"), kind: "note", text: String(ev.summary ?? "stopped") }];
+        return [...closed, { id: nextId("r"), kind: "receipt", text: "", stopped: true }];
       }
       if (status === "done" || status === "replied") return closed;
+      // The harness words its reasons for the model, which reads them as part of its status line, so
+      // they start with a marker it recognises. That marker means nothing to a person and is taken
+      // off here; the reason itself is kept as the detail.
+      const detail = String(ev.summary ?? status).replace(/^\[nexon[^\]]*\]\s*/, "");
       return [...closed, {
-        id: nextId("r"), kind: "receipt", text: String(ev.summary ?? status), error: true,
+        id: nextId("r"), kind: "receipt", text: "", error: true, detail: detail || status,
       }];
     }
     case "idle":
@@ -483,9 +509,23 @@ function useTheme(theme: string | undefined) {
   }, [theme]);
 }
 
+/** What `/api/boot.js` applied before the first frame: the theme when it named one of the three, and the language. */
+function initialBoot(): { theme?: string; language?: string } {
+  const boot = (window as unknown as { __nexonBoot?: { theme?: unknown; language?: unknown } }).__nexonBoot;
+  return {
+    ...(boot?.theme === "light" || boot?.theme === "dark" || boot?.theme === "system" ? { theme: boot.theme } : {}),
+    ...(typeof boot?.language === "string" && boot.language !== "system" ? { language: boot.language } : {}),
+  };
+}
+
 export default function App() {
-  const [settings, setSettings] = useState<Record<string, unknown>>({});
-  const [locale, setLocale] = useState<Locale>("en");
+  // The first render uses the theme and the language the page already has, so the startup screen
+  // never shows the system's or the browser's while the saved ones are on their way.
+  const [settings, setSettings] = useState<Record<string, unknown>>(() => {
+    const { theme } = initialBoot();
+    return theme === undefined ? {} : { web_theme: theme };
+  });
+  const [locale, setLocale] = useState<Locale>(() => resolveLocale(initialBoot().language));
   const [splashed, setSplashed] = useState(() => sessionStorage.getItem("nexon.splashed") === "1");
 
   useEffect(() => {
@@ -547,6 +587,15 @@ function Workbench({ settings, changeSetting }: {
   const [launcher, setLauncher] = useState(false);
   /** Whether the right-hand column is showing; the title bar's control toggles it. */
   const [rightOpen, setRightOpen] = useState(false);
+  /** Full access is asked for before it is turned on: it is the one mode that stops asking. */
+  const [askFullAccess, setAskFullAccess] = useState(false);
+  // The question is about the conversation that was open when it was asked: opening another one
+  // withdraws it, so a confirmation cannot land on a conversation the person did not choose it for.
+  useEffect(() => { setAskFullAccess(false); }, [sessionId]);
+  const applyMode = useCallback((next: PermissionMode) => {
+    setMode(next);
+    if (sessionId) void api.config(sessionId, "mode", next);
+  }, [sessionId]);
   /**
    * Closing keeps the column's content while it animates shut, then drops it: a panel left mounted
    * behind a closed column would keep loading for every session the person visits.
@@ -574,7 +623,7 @@ function Workbench({ settings, changeSetting }: {
   const [helpOpen, setHelpOpen] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [renameText, setRenameText] = useState("");
-  const [commands, setCommands] = useState<{ value: string; label: string; description?: string }[]>([]);
+  const [commands, setCommands] = useState<{ value: string; label: string; description?: string; source?: string }[]>([]);
   const [suggestions, setSuggestions] = useState<string[]>([]);
   // The files waiting to go out with the next message; the service owns that list and this mirrors it.
   const [pendingItems, setPendingItems] = useState<Attachment[]>([]);
@@ -582,7 +631,12 @@ function Workbench({ settings, changeSetting }: {
   const fileInput = useRef<HTMLInputElement>(null);
   // The panel the composer's plus opens: what this prompt can be given, beyond the text.
   const [addOpen, setAddOpen] = useState(false);
+  /** The model menu above the input, and the provider profiles it lists. */
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [providerRows, setProviderRows] = useState<ProviderRow[]>([]);
   const [skills, setSkills] = useState<AddContextSkill[]>([]);
+  /** Whether this conversation's skills were asked for, so the `/` panel does not ask twice. */
+  const skillsLoaded = useRef(false);
   /** Which skills request the panel's list still answers for. */
   const skillsTicket = useRef(0);
   const { toasts, showToast, dismissToast } = useAnimatedToastStack();
@@ -643,11 +697,20 @@ function Workbench({ settings, changeSetting }: {
       setPendingItems([]);
       return;
     }
-    void loadSession(sessionId).catch(() => showToast({ title: t("sessionMissing"), status: "error" }));
+    void loadSession(sessionId).catch((error: unknown) => {
+      // The service says why a conversation could not be opened, and the page cannot tell on its
+      // own: a file it refuses to read, a folder that is gone. The reason is shown with the title.
+      const reason = error instanceof Error ? error.message : "";
+      showToast({
+        title: t("sessionMissing"),
+        ...(reason && !/no such session/i.test(reason) ? { description: reason } : {}),
+        status: "error",
+      });
+    });
     void refreshAttachments(sessionId);
     void api.commands(sessionId)
       .then((data) => setCommands(data.commands.map((row) => ({
-        value: row.name, label: row.name, description: row.description || row.argumentHint || "",
+        value: row.name, label: row.name, description: row.description || row.argumentHint || "", source: row.source,
       }))))
       .catch(() => setCommands([]));
     const close = eventSource(
@@ -659,6 +722,12 @@ function Workbench({ settings, changeSetting }: {
         }
         if (event.type === "idle" || event.type === "hello") {
           setSession((event.state as SessionState) ?? null);
+          setTodos(readTodos(event.state));
+        }
+        // A message that starts a turn carries the state as the turn begins, so the page shows the
+        // turn as running from its first moment, whichever window or schedule started it.
+        if (event.type === "user" && event.state) {
+          setSession(event.state as SessionState);
           setTodos(readTodos(event.state));
         }
         if (event.type === "todo") {
@@ -738,9 +807,14 @@ function Workbench({ settings, changeSetting }: {
     if (!id) id = await create();
     await api.config(id, "mode", mode);
     await api.message(id, clean, sendMode);
+    // The turn is running from here. The session's own state arrives with the service's next event
+    // that carries one, which for a slow model is the first streamed words: until then the composer
+    // would still offer nothing to stop the turn with. Marking it busy now shows the stop button at
+    // once; the service's state replaces this as soon as it arrives.
+    if (session) setSession({ ...session, busy: true });
     setDraft("");
     setSuggestions([]);
-  }, [sessionId, create, mode]);
+  }, [sessionId, session, create, mode]);
 
   /** The plus panel's file row: the picker opens at once, and what comes back goes to the service. */
   const uploadAttachments = useCallback(async (files: File[]) => {
@@ -788,18 +862,8 @@ function Workbench({ settings, changeSetting }: {
     }
   }, [sessionId, refreshAttachments]);
 
-  /**
-   * The plus: a panel above the input that lists what this prompt can be given. Skills belong to a
-   * conversation, so one is started first when there is none — the same thing sending does.
-   */
-  const toggleAddContext = useCallback(async () => {
-    if (addOpen) {
-      setAddOpen(false);
-      return;
-    }
-    setAddOpen(true);
-    let id = sessionId;
-    if (!id) id = await create();
+  /** Skills belong to a conversation: the list is the one the conversation's folder offers. */
+  const loadSkills = useCallback(async (id: string) => {
     const ticket = ++skillsTicket.current;
     try {
       const data = await api.skills(id);
@@ -814,7 +878,122 @@ function Workbench({ settings, changeSetting }: {
       // The panel stays open with the attachment row; it just has no skills to offer.
       if (ticket === skillsTicket.current) setSkills([]);
     }
-  }, [addOpen, sessionId, create]);
+  }, []);
+
+  /**
+   * The plus: a panel above the input that lists what this prompt can be given. Skills belong to a
+   * conversation, so one is started first when there is none — the same thing sending does.
+   */
+  const toggleAddContext = useCallback(async () => {
+    if (addOpen) {
+      setAddOpen(false);
+      return;
+    }
+    setPickerOpen(false);
+    setAddOpen(true);
+    let id = sessionId;
+    if (!id) id = await create();
+    await loadSkills(id);
+  }, [addOpen, sessionId, create, loadSkills]);
+
+  /**
+   * The model menu: opening it closes the add-context panel, so one thing at a time sits above the
+   * input, and reads the provider profiles the service has stored.
+   */
+  const openPicker = useCallback(async () => {
+    if (pickerOpen) {
+      setPickerOpen(false);
+      return;
+    }
+    setAddOpen(false);
+    setPickerOpen(true);
+    try {
+      setProviderRows((await api.providers()).providers.filter((row) => row.enabled !== false));
+    } catch {
+      // The menu opens without a list; the page's error toast already says why.
+    }
+  }, [pickerOpen]);
+
+  const savedProviderId = String(settings.provider ?? "");
+  const savedModel = String(settings.model ?? "");
+  /** The open conversation's own state; a session that is still loading shows none of it. */
+  const liveSession = session?.id === sessionId ? session : null;
+  const pickerEffort = liveSession ? String(liveSession.reasoning_effort ?? "") : String(settings.reasoning_effort ?? "");
+
+  /**
+   * A model chosen in the menu is what new conversations start with. The open conversation follows
+   * only on its own provider: the same id on another profile is a different model.
+   */
+  const pickModel = useCallback(async (providerId: string, model: string) => {
+    setPickerOpen(false);
+    void changeSetting("provider", providerId);
+    void changeSetting("model", model);
+    // Only the two fields the service was asked about are taken from its answer, so a turn event
+    // that arrives in between is not overwritten by a state that was a moment older.
+    if (sessionId && liveSession?.provider_id === providerId) {
+      void api.config(sessionId, "model", model)
+        .then((data) => setSession((current) => (current?.id === sessionId ? { ...current, model: data.state.model } : current)))
+        .catch(() => undefined);
+    }
+  }, [changeSetting, sessionId, liveSession?.provider_id]);
+
+  /**
+   * The reasoning effort is a default for new conversations, and the open one takes it at once.
+   * What the open conversation now has is read from its answer: the page shows that value, and
+   * would otherwise keep showing the old one until the next event of the conversation.
+   */
+  const changeEffort = useCallback((level: string) => {
+    void changeSetting("reasoning_effort", level || null);
+    if (!sessionId) return;
+    void api.config(sessionId, "reasoning_effort", level)
+      .then((data) => setSession((current) => (current?.id === sessionId ? { ...current, reasoning_effort: data.state.reasoning_effort } : current)))
+      .catch(() => undefined);
+  }, [changeSetting, sessionId]);
+
+  /**
+   * The `/` panel is open while the prompt is a slash and the start of one word. What follows the
+   * slash narrows both groups; the arrow keys and Enter work from the prompt, which keeps the focus.
+   */
+  const slashQuery = /^\/([\w-]*)$/.exec(draft)?.[1] ?? null;
+  const slashOpen = slashQuery !== null;
+  const slashCommands = useMemo(
+    () => commands.filter((row) => slashMatches(slashQuery ?? "", row.value, row.description ?? "")),
+    [commands, slashQuery],
+  );
+  const slashSkills = useMemo(
+    () => skills.filter((row) => slashMatches(slashQuery ?? "", row.name, row.description)),
+    [skills, slashQuery],
+  );
+  const [slashActive, setSlashActive] = useState(0);
+  useEffect(() => { setSlashActive(0); }, [slashQuery]);
+  useEffect(() => { skillsLoaded.current = false; }, [sessionId]);
+  useEffect(() => {
+    if (!slashOpen) return;
+    // One panel at a time above the input.
+    setAddOpen(false);
+    setPickerOpen(false);
+    // Skills belong to a conversation, so their group fills in once there is one; the commands
+    // of the folder are listed before that.
+    if (sessionId && !skillsLoaded.current) {
+      skillsLoaded.current = true;
+      void loadSkills(sessionId);
+    } else if (!sessionId && commands.length === 0) {
+      void api.folderCommands()
+        .then((data) => setCommands(data.commands.map((row) => ({
+          value: row.name, label: row.name, description: row.description || row.argumentHint || "", source: row.source,
+        }))))
+        .catch(() => undefined);
+    }
+  }, [slashOpen, sessionId, commands.length, loadSkills]);
+  const pickSlash = (index: number) => {
+    const command = slashCommands[index];
+    if (command) {
+      setDraft(`/${command.value} `);
+      return;
+    }
+    const skill = slashSkills[index - slashCommands.length];
+    if (skill) setDraft(`$${skill.name} `);
+  };
 
   /**
    * A skill picked from the panel goes into the prompt as a leading `$name`, which the service
@@ -1103,7 +1282,10 @@ function Workbench({ settings, changeSetting }: {
   const todoItems = todos ?? [];
 
   return (
-    <div className="flex h-dvh flex-col overflow-hidden bg-background text-foreground">
+    // Text can be selected where there is something to copy from — the conversation and the
+    // terminal — and nowhere else: a sidebar, a settings page or a title bar is not a document,
+    // and a selection there is always an accident.
+    <div className="flex h-dvh select-none flex-col overflow-hidden bg-background text-foreground">
       <TitleBar onCommand={(name, value) => void runCommand(name, value)}
         sidebarOpen={sideOpen} panelOpen={rightOpen} terminalOpen={terminalOpen} />
       <CommandPalette items={paletteItems} shortcut="k" labels={{
@@ -1142,6 +1324,8 @@ function Workbench({ settings, changeSetting }: {
           onCreateIn={(cwd) => void createIn(cwd)}
           onFlag={(id, name, on) => void flagSession(id, name, on)}
           onDelete={(id) => void deleteSession(id)}
+          onExport={(id) => { location.href = `/api/sessions/${id}/export?format=md`; }}
+          onRemoveProject={(path) => void api.removeProject(path).then(loadOverview)}
           onRename={renameFromTree}
           onSettings={() => setSettingsOpen(true)}
         />
@@ -1230,20 +1414,35 @@ function Workbench({ settings, changeSetting }: {
           )}
 
           <MessageScroller
+            data-testid="thread"
             className="min-h-0 flex-1"
             viewportClassName="px-5 py-6"
-            contentClassName="mx-auto flex min-h-full w-full max-w-3xl flex-col gap-3"
+            contentClassName="mx-auto flex min-h-full w-full max-w-3xl select-text flex-col gap-3"
             followOutput
             busy={busy}
             jumpButton
           >
             {!sessionId && (
-              <div data-testid="empty-state" className="mx-auto flex w-full max-w-2xl flex-1 flex-col items-center justify-center gap-4 text-center">
-                <BrandMarkLarge />
-                <p className="text-body text-muted-foreground">{t("welcomeTagline")}</p>
+              <div data-testid="empty-state" className="mx-auto flex w-full max-w-2xl flex-1 flex-col items-center justify-center gap-8 text-center">
+                <div className="flex flex-col items-center gap-4">
+                  <BrandMarkLarge />
+                  <p className="text-body text-muted-foreground">{t("welcomeTagline")}</p>
+                </div>
+                {/* What makes this agent different, in three lines a person can read before typing:
+                    the model is given a shell and left to decide. Stated as what it does for them,
+                    with no borders or shading: the blank space separates the lines here, as the
+                    design asks of an empty page. */}
+                <dl data-testid="empty-principles" className="grid w-full gap-5 sm:grid-cols-3 sm:gap-6">
+                  {PRINCIPLES.map((principle) => (
+                    <div key={principle.title} className="flex flex-col gap-1">
+                      <dt className="text-body font-medium text-foreground">{t(principle.title)}</dt>
+                      <dd className="text-caption leading-relaxed text-tertiary">{t(principle.body)}</dd>
+                    </div>
+                  ))}
+                </dl>
               </div>
             )}
-            {items.map((item) => <ThreadItem key={item.id} item={item} onApprove={async (id, allow) => {
+            {orderThreadRows(items).map((item) => <ThreadItem key={item.id} item={item} cwd={session?.cwd ?? ""} sessionId={sessionId} onApprove={async (id, allow) => {
               if (!sessionId) return;
               await api.approve(sessionId, id, allow);
             }} />)}
@@ -1262,7 +1461,18 @@ function Workbench({ settings, changeSetting }: {
           </MessageScroller>
 
           <div className="border-t border-border px-5 py-3">
-            <div className="mx-auto max-w-3xl">
+            {/* The panels above the input and the input itself share this element, so Escape reaches
+                it from a panel's own search box as well as from the prompt. */}
+            <div className="mx-auto max-w-3xl" onKeyDownCapture={(event) => {
+              if (event.key === "Escape" && (addOpen || pickerOpen || slashOpen)) {
+                event.preventDefault();
+                event.stopPropagation();
+                setAddOpen(false);
+                setPickerOpen(false);
+                // The `/` panel follows the prompt: it closes when the slash is taken back out.
+                if (slashOpen) setDraft(draft.replace(/\/[\w-]*$/, ""));
+              }
+            }}>
               {sessionId && (todoItems.length > 0 || busy) && (
                 // The card sits on the composer, so it opens upward: the header stays where it is
                 // and the list grows into the thread above it.
@@ -1326,7 +1536,70 @@ function Workbench({ settings, changeSetting }: {
                 }}
                 onPickSkill={pickSkill}
               />
+              <ModelPicker
+                open={pickerOpen}
+                providers={providerRows}
+                defaultProviderId={providerRows.find((row) => row.pinned)?.id ?? providerRows[0]?.id ?? ""}
+                saved={{ providerId: savedProviderId, model: savedModel }}
+                session={liveSession?.provider_id ? { providerId: liveSession.provider_id, model: liveSession.model } : null}
+                effort={pickerEffort}
+                onPick={(providerId, model) => void pickModel(providerId, model)}
+                onEffort={changeEffort}
+                labels={{
+                  menu: t("modelMenu"),
+                  provider: t("pickerProvider"),
+                  search: t("pickerSearch"),
+                  noMatches: t("pickerNoMatches"),
+                  noModels: t("pickerNoModels"),
+                  noProviders: t("pickerNoProviders"),
+                  effort: t("reasoningEffort"),
+                  effortDefault: t("reasoningEffortNone"),
+                  effortDefaultHint: t("pickerEffortDefaultHint"),
+                  effortUnsupported: t("effortUnsupportedHint"),
+                  current: t("pickerCurrent"),
+                  levels: {
+                    minimal: t("reasoningEffortMinimal"),
+                    low: t("reasoningEffortLow"),
+                    medium: t("reasoningEffortMedium"),
+                    high: t("reasoningEffortHigh"),
+                    xhigh: t("reasoningEffortXhigh"),
+                    max: t("reasoningEffortMax"),
+                  },
+                }}
+              />
+              {slashOpen ? (
+                <SlashPanel
+                  query={slashQuery ?? ""}
+                  commands={slashCommands.map((row) => ({ name: row.value, description: row.description ?? "", source: row.source }))}
+                  skills={skills
+                    .filter((row) => slashMatches(slashQuery ?? "", row.name, row.description))
+                    .map((row) => ({ name: row.name, description: row.description, source: row.source }))}
+                  active={slashActive}
+                  labels={{
+                    commands: t("slashCommands"),
+                    skills: t("slashSkills"),
+                    noMatches: t("slashNoMatches"),
+                    hint: t("slashHint"),
+                    builtin: t("slashBuiltin"),
+                    user: t("slashUser"),
+                    project: t("slashProject"),
+                  }}
+                  onPickCommand={(name) => setDraft(`/${name} `)}
+                  onPickSkill={(name) => setDraft(`$${name} `)}
+                />
+              ) : null}
               <div className="@container" onKeyDownCapture={(event) => {
+                // While the `/` panel is open its rows take the arrow keys, Enter and Tab; the
+                // prompt keeps the focus and shows what was picked.
+                const rows = slashCommands.length + slashSkills.length;
+                if (slashOpen && rows > 0 && ["ArrowDown", "ArrowUp", "Enter", "Tab"].includes(event.key)) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  if (event.key === "ArrowDown") setSlashActive((at) => Math.min(rows - 1, at + 1));
+                  else if (event.key === "ArrowUp") setSlashActive((at) => Math.max(0, at - 1));
+                  else pickSlash(slashActive);
+                  return;
+                }
                 if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && draft.trim()) {
                   event.preventDefault();
                   event.stopPropagation();
@@ -1339,9 +1612,9 @@ function Workbench({ settings, changeSetting }: {
                   loading={Boolean(session?.busy)}
                   onStop={() => sessionId && void api.interrupt(sessionId)}
                   onSubmit={(value) => send(value)}
-                  model={session?.model ?? overview?.model}
-                  models={[{ value: session?.model ?? overview?.model ?? "", label: session?.model ?? overview?.model ?? "" }]}
-                  commands={commands}
+                  // The `/` panel above the input replaces the composer's own command list: it
+                  // groups commands and skills, and narrows both by what was typed.
+                  commands={[]}
                   leadingAction={
                     // The row under the input: what can be added to the prompt, then the mode, on the
                     // left; the context meter is pushed to the right, where beUI's own model menu
@@ -1355,9 +1628,17 @@ function Workbench({ settings, changeSetting }: {
                         {pendingItems.length > 0 && <span className="text-caption">{pendingItems.length}</span>}
                       </TooltipButton>
                       <ModeSelect value={mode} onChange={(next) => {
-                        setMode(next);
-                        if (sessionId) void api.config(sessionId, "mode", next);
+                        // Turning full access on is a deliberate step; turning it off or moving
+                        // between the other modes is not.
+                        if (next === "full" && mode !== "full") setAskFullAccess(true);
+                        else applyMode(next);
                       }} />
+                      <ModelPickerButton
+                        model={liveSession?.model || overview?.model || savedModel}
+                        open={pickerOpen}
+                        label={t("modelMenu")}
+                        onClick={() => void openPicker()}
+                      />
                       {contextLimit > 0 && (
                         <ContextMeter
                           segments={contextSegments}
@@ -1378,7 +1659,16 @@ function Workbench({ settings, changeSetting }: {
                   }}
                 />
               </div>
-              <p className="mt-1.5 px-1 text-caption text-tertiary">{t("hint")}</p>
+              <ul data-testid="composer-hint" className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 px-1 text-caption text-tertiary">
+                {/* Each key with what it does, as its own item: a narrow composer wraps between
+                    items instead of breaking a sentence in the middle. */}
+                {SHORTCUTS.map((shortcut) => (
+                  <li key={shortcut.keys} className="flex items-center gap-1">
+                    <kbd className="rounded border border-border bg-muted px-1 py-px font-mono text-caption text-muted-foreground">{shortcut.keys}</kbd>
+                    <span>{t(shortcut.label)}</span>
+                  </li>
+                ))}
+              </ul>
             </div>
           </div>
 
@@ -1444,7 +1734,11 @@ function Workbench({ settings, changeSetting }: {
         />
       )}
       </div>
-      <AboutModal open={aboutOpen} onOpenChange={setAboutOpen} />
+      <AboutModal open={aboutOpen} onOpenChange={setAboutOpen} version={overview?.version} />
+      <FullAccessDialog open={askFullAccess} onOpenChange={setAskFullAccess} onConfirm={() => {
+        setAskFullAccess(false);
+        applyMode("full");
+      }} />
       <HelpModal open={helpOpen} onOpenChange={setHelpOpen} />
       <AnimatedToastStack toasts={toasts} onDismiss={dismissToast} position="bottom-right" fixed />
     </div>
@@ -1456,6 +1750,24 @@ function SplashGate({ onDone }: { onDone: () => void }) {
   const { t } = useI18n();
   return <Splash tagline={t("welcomeTagline")} onDone={onDone} />;
 }
+
+/**
+ * What the empty page says about how this agent works: the model is given a shell and decides for
+ * itself how to go about the task, and the person keeps a say over what runs. Three lines, each
+ * a claim and what it means in practice.
+ */
+const PRINCIPLES = [
+  { title: "principleModel", body: "principleModelBody" },
+  { title: "principleContext", body: "principleContextBody" },
+  { title: "principleControl", body: "principleControlBody" },
+] as const;
+
+/** The keys shown under the composer, each with what it does. The keys are the same in every language. */
+const SHORTCUTS = [
+  { keys: "Enter", label: "hintSend" },
+  { keys: "Shift+Enter", label: "hintNewLine" },
+  { keys: "Ctrl+Enter", label: "hintQueue" },
+] as const;
 
 function BrandMarkLarge() {
   return (
@@ -1483,11 +1795,17 @@ function ModeSelect({ value, onChange }: { value: PermissionMode; onChange: (mod
     hint: t(MODE_HINTS[mode]),
   }));
   const current = rows.find((row) => row.mode === value) ?? rows[0];
+  // Full access is the one mode that stops asking, so it is the one shown in the warning colour.
+  const full = value === "full";
   return (
     <DropdownMenu open={open} onOpenChange={setOpen}>
       <DropdownMenuTrigger>
-        <Button variant="ghost" size="sm" data-testid="mode-select" aria-label={`${t("mode")}: ${current.name}`}
-          className="h-8 min-w-0 gap-1.5 rounded-full px-2.5 text-xs text-muted-foreground hover:text-foreground">
+        <Button variant="ghost" size="sm" data-testid="mode-select" data-mode={value} aria-label={`${t("mode")}: ${current.name}`}
+          // The colour is set inline: the ghost style's own text colour is merged with, not
+          // replaced by, a colour class the merge does not know, and which one wins is up to the
+          // stylesheet's order.
+          style={full ? { color: "var(--color-pen-orange)" } : undefined}
+          className={cn("h-8 min-w-0 gap-1.5 rounded-full px-2.5 text-xs", full ? "hover:text-pen-orange" : "text-muted-foreground hover:text-foreground")}>
           <current.icon className="size-icon-s shrink-0" />
           <span className="min-w-0 truncate">{current.name}</span>
           <motion.span
@@ -1505,11 +1823,12 @@ function ModeSelect({ value, onChange }: { value: PermissionMode; onChange: (mod
         <DropdownMenuRadioGroup value={value} onValueChange={(next) => onChange(next as PermissionMode)}>
           {rows.map((row) => (
             <DropdownMenuRadioItem key={row.mode} value={row.mode} closeOnSelect className="items-start gap-2.5">
-              <span aria-hidden="true" className="mt-0.5 flex size-4 shrink-0 items-center justify-center text-muted-foreground">
+              <span aria-hidden="true" className={cn("mt-0.5 flex size-4 shrink-0 items-center justify-center",
+                row.mode === "full" ? "text-pen-orange" : "text-muted-foreground")}>
                 <row.icon className="size-4" />
               </span>
               <span className="min-w-0 flex-1">
-                <span className="block whitespace-nowrap text-sm text-foreground">{row.name}</span>
+                <span className={cn("block whitespace-nowrap text-sm", row.mode === "full" ? "text-pen-orange" : "text-foreground")}>{row.name}</span>
                 <span className="block text-xs leading-4 text-muted-foreground">{row.hint}</span>
               </span>
             </DropdownMenuRadioItem>
@@ -1520,8 +1839,167 @@ function ModeSelect({ value, onChange }: { value: PermissionMode; onChange: (mod
   );
 }
 
-function ThreadItem({ item, onApprove }: {
+/**
+ * The one step before full access: what stops being asked, and a choice between keeping the current
+ * mode and going ahead. It opens for a change to full access only; the other modes change at once.
+ */
+function FullAccessDialog({ open, onOpenChange, onConfirm }: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onConfirm: () => void;
+}) {
+  const { t } = useI18n();
+  return (
+    <CenterMorphModal open={open} onOpenChange={onOpenChange}>
+      <CenterMorphModalContent
+        ariaLabel={t("fullAccessTitle")}
+        showCloseButton={false}
+        className="w-full max-w-sm border border-border bg-card p-6 shadow-elevation-high"
+      >
+        <div data-testid="full-access-dialog" className="flex items-start gap-3">
+          <span aria-hidden="true" className="grid size-9 shrink-0 place-items-center rounded-full bg-pen-orange/15 text-pen-orange">
+            <Unlock className="size-icon-m" />
+          </span>
+          <div className="min-w-0">
+            <h2 className="font-serif text-subtitle text-foreground">{t("fullAccessTitle")}</h2>
+            <p className="mt-2 text-body text-muted-foreground">{t("fullAccessBody")}</p>
+          </div>
+        </div>
+        {/* Keeping the current mode is the safe answer, so it is the first control reached. */}
+        <div className="mt-5 flex justify-end gap-2">
+          <Button variant="outline" size="sm" data-testid="full-access-cancel" onClick={() => onOpenChange(false)}>
+            {t("fullAccessCancel")}
+          </Button>
+          <Button variant="outline" size="sm" data-testid="full-access-confirm"
+            className="border-pen-orange text-pen-orange hover:bg-pen-orange/10 hover:text-pen-orange"
+            onClick={onConfirm}>
+            {t("fullAccessConfirm")}
+          </Button>
+        </div>
+      </CenterMorphModalContent>
+    </CenterMorphModal>
+  );
+}
+
+/** How many diff lines one file shows before the rest scrolls; a huge patch is not all mounted. */
+const MAX_THREAD_DIFF_LINES = 400;
+
+/**
+ * One changed file in the conversation's change card: its name and counts in a header, and the
+ * diff itself once it is opened. The patch is asked for the first time the file is opened, so a
+ * turn that touched many files does not fetch every patch up front.
+ */
+function ChangedFile({ file, cwd, sessionId, source }: {
+  file: { path: string; added: number; deleted: number };
+  cwd: string;
+  /** The conversation, asked for the diff when its folder has no Git to ask. */
+  sessionId: string | null;
+  /** Where the change list came from: a repository, or this conversation's first snapshot. */
+  source?: "snapshot";
+}) {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  const state = useAsync(() => {
+    if (!open) return Promise.resolve(null);
+    if (source === "snapshot" && sessionId) return api.sessionDiff(sessionId, file.path);
+    return cwd ? api.gitDiff(cwd, file.path) : Promise.resolve(null);
+  }, [open, cwd, sessionId, source, file.path]);
+  const lines = useMemo(() => patchToLines(state.data?.patch ?? ""), [state.data]);
+  return (
+    <div data-testid="changed-file" data-path={file.path} className="flex flex-col gap-1">
+      <FileDiff
+        file={file.path}
+        // Until the patch arrives the header still carries the counts the service reported.
+        lines={lines.slice(0, MAX_THREAD_DIFF_LINES)}
+        status="complete"
+        open={open}
+        onOpenChange={setOpen}
+        language={languageOf(file.path)}
+        maxHeight={260}
+        copyText={state.data?.patch || undefined}
+      />
+      {open && state.loading ? <p className="text-caption text-tertiary">{t("diffLoading")}</p> : null}
+      {open && state.error ? <p className="text-caption text-pen-pink">{state.error}</p> : null}
+      {lines.length > MAX_THREAD_DIFF_LINES ? <p className="text-caption text-tertiary">{t("diffCut", { count: MAX_THREAD_DIFF_LINES })}</p> : null}
+    </div>
+  );
+}
+
+/** The files a turn changed, each one opened to its diff. */
+function ChangesCard({ files, cwd, sessionId, source }: {
+  files: { path: string; added: number; deleted: number }[];
+  cwd: string;
+  sessionId: string | null;
+  source?: "snapshot";
+}) {
+  const { t } = useI18n();
+  const added = files.reduce((n, f) => n + f.added, 0);
+  const deleted = files.reduce((n, f) => n + f.deleted, 0);
+  return (
+    <ToolResult
+      data-testid="changes-card"
+      tool="git"
+      kind="custom"
+      icon={<FolderGit2 className="size-icon-s" />}
+      title={t("filesChanged", { count: files.length })}
+      meta={`+${added} −${deleted}`}
+      status="success"
+      defaultOpen={false}
+      className="my-1"
+    >
+      <div className="flex flex-col gap-2">
+        {files.map((file) => <ChangedFile key={file.path} file={file} cwd={cwd} sessionId={sessionId} source={source} />)}
+      </div>
+    </ToolResult>
+  );
+}
+
+/**
+ * A line between the messages that says what happened around them: the harness asked the model to
+ * stop repeating itself, earlier conversation was folded into a summary, the model trimmed its own
+ * context. The words are the page's, in its language. A folded summary can be opened, so a person
+ * can read what was kept in the earlier conversation's place.
+ */
+function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  const line = item.note === "stall-warning" ? t("stallWarning")
+    : item.note === "stall-stop" ? t("stallStop")
+      : item.note === "compacted" ? t("compacted")
+        : item.note === "context-edited" ? `${t("contextEdited")} ${t("tokensNow", { count: item.tokens ?? 0 })}`
+          : item.text;
+  const dataNote = item.note ?? undefined;
+  return (
+    <div data-testid="thread-note" data-note={dataNote} className="flex flex-col gap-1 text-caption text-tertiary">
+      <span className="italic">{line}</span>
+      {item.note === "compacted" && item.summary ? (
+        <>
+          <button
+            type="button"
+            data-testid="thread-note-toggle"
+            aria-expanded={open}
+            onClick={() => setOpen((value) => !value)}
+            className="flex w-fit items-center gap-1 rounded outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            {/* An open panel shows its chevron turned round: the way this app's other panels read. */}
+            <ChevronDown className={cn("size-icon-xs transition-transform", open && "rotate-180")} aria-hidden="true" />
+            {t("compactedShown")}
+          </button>
+          <AgentDisclosure open={open}>
+            <pre data-testid="thread-note-summary" className="max-h-64 overflow-auto whitespace-pre-wrap rounded-md border border-border bg-muted/40 p-2 font-sans text-caption text-muted-foreground">{item.summary}</pre>
+          </AgentDisclosure>
+        </>
+      ) : null}
+    </div>
+  );
+}
+
+function ThreadItem({ item, cwd, sessionId, onApprove }: {
   item: Item;
+  /** The folder the conversation works in, where the changed files are. */
+  cwd: string;
+  /** The conversation, for what only it can answer: a diff against its own first snapshot. */
+  sessionId: string | null;
   onApprove: (id: string, allow: boolean) => Promise<void>;
 }) {
   const { t } = useI18n();
@@ -1536,15 +2014,23 @@ function ThreadItem({ item, onApprove }: {
   }
   if (item.kind === "assistant") {
     const citations = answerCitations(item.text);
+    const plain = withoutPlanFence(item.text);
     return (
       <Message from="assistant" animateIn={item.fresh === true}>
-        <MessageContent className="prose prose-sm max-w-none dark:prose-invert">
-          <ReactMarkdown remarkPlugins={[remarkGfm]}>{withoutPlanFence(item.text)}</ReactMarkdown>
-        </MessageContent>
+        {/* The library's reply container: the text while it streams, then a copy action and the
+            sources, so a reply can be kept without selecting it by hand. The container marks its
+            own state with `data-state`; it takes no other attribute. */}
+        <StreamingResponse
+          status={item.live ? "streaming" : "complete"}
+          copyText={plain}
+          onCopy={() => bridge()?.clipboardWriteText?.(plain) ?? Promise.reject(new Error("no clipboard"))}
+          sources={citations}
+        >
+          <MessageContent className="prose prose-sm max-w-none dark:prose-invert">
+            <ReactMarkdown remarkPlugins={[remarkGfm]}>{plain}</ReactMarkdown>
+          </MessageContent>
+        </StreamingResponse>
         {item.live && <span className="ml-1 inline-block size-2 animate-pulse rounded-full bg-pen-blue" />}
-        {citations.length > 0 && (
-          <Citations citations={citations} title={t("answerSources")} className="mt-1" />
-        )}
       </Message>
     );
   }
@@ -1587,30 +2073,21 @@ function ThreadItem({ item, onApprove }: {
     );
   }
   if (item.kind === "changes") {
-    const added = item.files.reduce((n, f) => n + f.added, 0);
-    const deleted = item.files.reduce((n, f) => n + f.deleted, 0);
-    return (
-      <ToolResult
-        tool="git"
-        kind="custom"
-        icon={<FolderGit2 className="size-icon-s" />}
-        title={t("filesChanged", { count: item.files.length })}
-        meta={`+${added} −${deleted}`}
-        status="success"
-        defaultOpen={false}
-        className="my-1"
-      >
-        <ToolResultOutput language="text">
-          {item.files.map((file) => `${file.path}  +${file.added} −${file.deleted}`).join("\n")}
-        </ToolResultOutput>
-      </ToolResult>
-    );
+    return <ChangesCard files={item.files} cwd={cwd} sessionId={sessionId} source={item.source} />;
   }
   if (item.kind === "note") {
-    return <p className="text-caption italic text-tertiary">{item.text}</p>;
+    return <ThreadNote item={item} />;
   }
+  // A turn that ended without a reply says which way it ended, in the page's language. A person
+  // stopping it is not a failure and is not drawn as one; the harness's own reason follows in a
+  // quieter line when there is one.
+  const heading = item.stopped ? t("turnStopped") : t("turnIncomplete");
   return (
-    <p className={cn("text-caption", item.error ? "text-pen-pink" : "text-tertiary")}>{item.text}</p>
+    <div data-testid="thread-receipt" data-stopped={item.stopped ? "true" : undefined} data-error={item.error ? "true" : undefined}
+      className={cn("flex flex-col gap-0.5 text-caption", item.stopped ? "text-tertiary" : "text-pen-pink")}>
+      <span>{heading}</span>
+      {item.detail && !item.stopped ? <span className="text-tertiary">{item.detail}</span> : null}
+    </div>
   );
 }
 

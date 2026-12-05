@@ -1,12 +1,11 @@
 import type { ChatMessage } from "./types.js";
 
 /**
- * Mechanical context compaction for overflow recovery. FreeHand's compaction
- * calls a model to write a summary; Nexon keeps the harness simple and
- * deterministic: serialize the older messages into one compact user message
- * and retain the most recent `keepRecent` items intact. A `summarizer` hook is
- * available so callers can upgrade to an LLM-written summary later without
- * changing the harness.
+ * Mechanical context compaction for overflow recovery: the older messages are
+ * serialized into one compact user message and the most recent `keepRecent`
+ * items are kept intact, deterministically and without another model call. A
+ * `summarizer` hook is available so callers can have a model write the summary
+ * instead, without changing the harness.
  */
 
 const SUM_PREFIX = "[nexon] earlier conversation (compacted):\n";

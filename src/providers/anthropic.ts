@@ -27,12 +27,18 @@ const DEFAULT_VERSION = "2023-06-01";
 const DEFAULT_MAX_TOKENS = 8192;
 const REQUEST_TIMEOUT_MS = 300_000;
 
-/** Official extended-thinking budgets; Anthropic requires budget < max_tokens. */
+/**
+ * Extended-thinking budgets; Anthropic requires budget < max_tokens. The first four are the
+ * published ones. `xhigh` and `max` are not Anthropic levels: each gets more room to think, in
+ * step with the levels below it, and stays under the output limit.
+ */
 const THINKING_BUDGET: Record<ReasoningEffort, number> = {
   minimal: 1024,
   low: 1024,
   medium: 2048,
   high: 4096,
+  xhigh: 6144,
+  max: 7168,
 };
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {

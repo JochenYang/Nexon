@@ -303,20 +303,46 @@ function statSignature(stat: fs.Stats): string {
   return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
 }
 
+/** A file that was looked at and found open to another account. Marked so that it alone is remembered. */
 function insecureAclError(file: string, userSid: string): Error {
-  return new Error(
-    `Refusing to read ${file}: it grants read access to principals other than this account, ` +
-      `SYSTEM or Administrators. Restrict it with: ` +
-      `icacls "${file}" /inheritance:r /grant:r "*${userSid}:(F)" ` +
-      `"*${SYSTEM_SID}:(F)" "*${ADMINISTRATORS_SID}:(F)"`,
+  return Object.assign(
+    new Error(
+      `Refusing to read ${file}: it grants read access to principals other than this account, `
+        + `SYSTEM or Administrators. Restrict it with: `
+        + `icacls "${file}" /inheritance:r /grant:r "*${userSid}:(F)" `
+        + `"*${SYSTEM_SID}:(F)" "*${ADMINISTRATORS_SID}:(F)"`,
+    ),
+    { kind: "insecure-acl" as const },
   );
 }
 
-function unverifiableAclError(file: string): Error {
+function unverifiableAclError(file: string, detail: string): Error {
   return new Error(
-    `Refusing to read ${file}: could not verify its Windows permissions. ` +
-      `It must be readable only by this account, SYSTEM and Administrators.`,
+    `Refusing to read ${file}: could not verify its Windows permissions` +
+      (detail === "" ? "" : ` (${detail})`) +
+      ". It must be readable only by this account, SYSTEM and Administrators.",
   );
+}
+
+/**
+ * Why an inspection answered nothing usable: it was stopped for running out of time (reported by
+ * its signal, not by a code), another process error, a non-zero exit with the shell's last words,
+ * or an empty answer. The shell's output names the file at most, never what it holds.
+ */
+function inspectionFailure(
+  error: { code?: unknown; message: string; killed?: boolean; signal?: string | null } | undefined,
+  status: number | null,
+  stderr: string,
+): string {
+  if (error) {
+    if (error.killed || error.signal) return "it did not finish in time";
+    return typeof error.code === "string" && error.code !== "" ? error.code : error.message;
+  }
+  if (status !== 0) {
+    const said = stderr.replace(/\s+/g, " ").trim().slice(-200);
+    return said === "" ? `the inspection exited with status ${status}` : `the inspection exited with status ${status}: ${said}`;
+  }
+  return "the inspection printed nothing";
 }
 
 /** The PowerShell that lists a file's ACEs as `sid|type|rights`, one per line. */
@@ -333,7 +359,8 @@ function aclInspectionScript(file: string): string {
 
 /**
  * Refuse an inspection that shows a principal other than the current user, SYSTEM or Administrators
- * with read access. Deny ACEs do not grant anything.
+ * with read access. Deny ACEs do not grant anything. An inspection that listed nothing proves
+ * nothing either, and says so with what it did print.
  */
 function refuseInsecureAcl(file: string, userSid: string, stdout: string): void {
   let seen = 0;
@@ -349,10 +376,18 @@ function refuseInsecureAcl(file: string, userSid: string, stdout: string): void 
     if (!Number.isFinite(rights)) continue;
     if (grantsRead(rights)) throw insecureAclError(file, userSid);
   }
-  if (seen === 0) throw unverifiableAclError(file);
+  if (seen === 0) {
+    const printed = stdout.replace(/\s+/g, " ").trim().slice(0, 200);
+    throw unverifiableAclError(file, printed === "" ? "the inspection printed nothing" : `the inspection printed: ${printed}`);
+  }
 }
 
-/** Inspect the DACL and refuse the file when another account can read it. */
+/**
+ * Inspect the DACL and refuse the file when another account can read it. This holds the event loop
+ * for as long as the inspection takes — about a second on an idle machine, far longer while the
+ * desktop is starting — so a request that reads credentials waits for `ensureCredentialsReadable`
+ * first, and finds the answer remembered here.
+ */
 function assertWindowsCredentialsAcl(file: string): void {
   const userSid = currentWindowsUserSid();
   const result = spawnSync(
@@ -360,8 +395,116 @@ function assertWindowsCredentialsAcl(file: string): void {
     ["-NoProfile", "-NonInteractive", "-Command", aclInspectionScript(file)],
     { encoding: "utf8", windowsHide: true, timeout: 20_000 },
   );
-  if (result.error || result.status !== 0) throw unverifiableAclError(file);
+  if (result.error || result.status !== 0) {
+    throw unverifiableAclError(file, inspectionFailure(result.error, result.status, result.stderr ?? ""));
+  }
   refuseInsecureAcl(file, userSid, result.stdout ?? "");
+}
+
+const ensuring = new Map<string, Promise<void>>();
+/**
+ * The refusal a waiting check gave for one version of the file, by file. The read that follows
+ * reports it at once, instead of starting an inspection of its own and waiting through its
+ * timeout a second time.
+ */
+const aclRefused = new Map<string, { signature: string; error: Error }>();
+/** How many times an inspection that ran out of time is tried again before its failure stands. */
+const INSPECTION_ATTEMPTS = 3;
+
+/**
+ * One inspection. An answer that the file itself is open to another account is marked as such,
+ * so that it is never tried again; anything else is the inspection failing, not a verdict.
+ */
+function inspectOnce(file: string, signature: string, budgetMs: number): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    let userSid: string;
+    try {
+      userSid = currentWindowsUserSid();
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    execFile(
+      systemPath("WindowsPowerShell", "v1.0", "powershell.exe"),
+      ["-NoProfile", "-NonInteractive", "-Command", aclInspectionScript(file)],
+      { encoding: "utf8", windowsHide: true, timeout: budgetMs },
+      (error, stdout, stderr) => {
+        if (error) {
+          // Not remembered as a refusal of the file: the inspection itself failed — most often by
+          // running out of time on a busy machine — and the next read inspects the file again.
+          reject(unverifiableAclError(file, inspectionFailure(error ?? undefined, null, stderr ?? "")));
+          return;
+        }
+        try {
+          refuseInsecureAcl(file, userSid, stdout ?? "");
+        } catch (refused) {
+          // Only a file that was looked at and found open to another account is refused from now
+          // on, for as long as it stays as it is. An answer that could not be read is not that.
+          if ((refused as { kind?: unknown } | null)?.kind === "insecure-acl") {
+            aclRefused.set(file, { signature, error: refused as Error });
+          }
+          reject(refused);
+          return;
+        }
+        // A file that changed while it was inspected was not proven for what it holds now; the
+        // next read inspects that version instead.
+        try {
+          const after = statSignature(fs.lstatSync(file));
+          if (after === signature) aclVerified.set(file, after);
+        } catch {
+          // It is gone; nothing to remember.
+        }
+        resolve();
+      },
+    );
+  });
+}
+
+/**
+ * An inspection that is tried again when it fails without reaching a verdict. Starting the app
+ * loads the machine, and the shell that lists a file's permissions is slow to come up, or fails
+ * to start, exactly then; the next attempt usually finds it free. A verdict about the file stands
+ * at once.
+ */
+async function inspectWithPatience(file: string, signature: string, budgetMs: number): Promise<void> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await inspectOnce(file, signature, budgetMs);
+    } catch (error) {
+      const verdict = (error as { kind?: unknown } | null)?.kind === "insecure-acl";
+      if (verdict || attempt >= INSPECTION_ATTEMPTS) throw error;
+    }
+  }
+}
+
+/**
+ * Verify the credentials file's permissions without holding the event loop, so that the first read
+ * after a start does not depend on how busy the machine is at that moment. Concurrent callers share
+ * one inspection; the reads that follow find its answer remembered for that version of the file.
+ * An inspection that fails, or does not finish within `budgetMs`, is refused with the reason.
+ */
+export function ensureCredentialsReadable(home: string, budgetMs = 30_000): Promise<void> {
+  if (process.platform !== "win32") return Promise.resolve();
+  const file = credentialsPath(home);
+  let signature: string;
+  try {
+    const stat = fs.lstatSync(file);
+    // Gone, or not a regular file: `readCredentials` reports that in its own words.
+    if (!stat.isFile()) return Promise.resolve();
+    signature = statSignature(stat);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return Promise.resolve();
+    throw error;
+  }
+  if (aclVerified.get(file) === signature) return Promise.resolve();
+
+  const running = ensuring.get(file);
+  if (running) return running;
+  const inspection = inspectWithPatience(file, signature, budgetMs).finally(() => {
+    ensuring.delete(file);
+  });
+  ensuring.set(file, inspection);
+  return inspection;
 }
 
 /**
@@ -968,6 +1111,8 @@ function readCredentials(home: string): CredentialRead {
   if (process.platform === "win32") {
     const signature = statSignature(stat);
     if (aclVerified.get(file) !== signature) {
+      const refusal = aclRefused.get(file);
+      if (refusal?.signature === signature) throw refusal.error;
       assertWindowsCredentialsAcl(file);
       aclVerified.set(file, signature);
     }

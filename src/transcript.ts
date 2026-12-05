@@ -37,8 +37,9 @@ function validTranscript(v: unknown): v is ChatMessage[] {
 /**
  * The model's editable context. The framework writes items to transcript.json
  * after every turn; if the model edits that file, its version replaces the
- * in-memory transcript before the next call. This is Freehand's central idea:
- * the model manages its own context rather than the harness auto-compacting it.
+ * in-memory transcript before the next call. The idea at the centre of this
+ * harness: the model manages its own context rather than the harness
+ * auto-compacting it.
  */
 export class Transcript {
   readonly file: string;
@@ -52,6 +53,21 @@ export class Transcript {
 
   get(): ChatMessage[] {
     return this.items;
+  }
+
+  /** The conversation as it is now, to put back if the model's edit to it is refused. */
+  snapshot(): ChatMessage[] {
+    return this.items.map((item) => ({ ...item }));
+  }
+
+  /**
+   * Puts back a conversation taken by `snapshot`, and writes it out. Used when a provider refused
+   * the shape of the conversation after the model edited it: the edit is the model's to make, but
+   * one the provider will not take ends the turn, and the conversation before it still works.
+   */
+  restore(items: ChatMessage[]): void {
+    this.items = items.map((item) => ({ ...item }));
+    this.save();
   }
 
   private hash(s: string): string {

@@ -1,5 +1,13 @@
 /** The local service's API, in the shape the page uses. */
 
+/** What testing one model came back with: the model answered, or why it did not. */
+export interface ModelProbe {
+  ok: boolean;
+  ms: number;
+  reply?: string;
+  error?: string;
+}
+
 export interface SessionRow {
   id: string;
   title: string;
@@ -45,6 +53,8 @@ export interface SessionState {
   pinned?: boolean;
   archived?: boolean;
   model: string;
+  /** The provider profile the session sends to; "" when it has none. */
+  provider_id?: string;
   context_tokens: number;
   context_window: number;
   context_share: number | null;
@@ -271,6 +281,9 @@ export const api = {
       `/api/workbench/file?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(path)}`,
     ),
   addProject: (path: string) => request<{ path: string }>("/api/projects", { path }),
+  /** Takes the project off the sidebar; the folder and its conversations stay. */
+  removeProject: (path: string) =>
+    request<{ path: string; removed: boolean }>("/api/projects", { path, remove: true }),
   git: (cwd: string) => request<GitStatus>(`/api/workbench/git?cwd=${encodeURIComponent(cwd)}`),
   context: (id: string) =>
     request<{ items: { kind: string; chars: number; tokens: number; text: string }[]; tokens: number; window: number }>(
@@ -306,6 +319,10 @@ export const api = {
   commands: (id: string) =>
     request<{ commands: { name: string; description: string; argumentHint?: string; source: string }[] }>(
       `/api/sessions/${id}/commands`),
+  /** The same list for a folder, before any conversation in it exists. */
+  folderCommands: (cwd?: string | null) =>
+    request<{ commands: { name: string; description: string; argumentHint?: string; source: string }[] }>(
+      `/api/commands${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ""}`),
   hooks: (id: string) =>
     request<{ specs: { event: string; matcher?: string; command: string; source: string }[]; error?: string }>(
       `/api/sessions/${id}/hooks`),
@@ -328,6 +345,9 @@ export const api = {
   gitDiff: (cwd: string, path: string, staged = false) =>
     request<{ patch: string }>(
       `/api/workbench/git-diff?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(path)}${staged ? "&staged=1" : ""}`),
+  /** A file's diff for a folder without Git, read against the conversation's first snapshot. */
+  sessionDiff: (id: string, path: string) =>
+    request<{ patch: string }>(`/api/sessions/${id}/changes/diff?path=${encodeURIComponent(path)}`),
   downloadUrl: (cwd: string, path: string) =>
     `/api/workbench/download?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(path)}`,
   // Attachments travel with the next message; the server keeps the files after it is sent.
@@ -360,6 +380,9 @@ export const api = {
     request<{ ok: boolean; status: number | null; ms: number; error?: string }>(
       `/api/providers/${encodeURIComponent(id)}/probe`, {},
     ),
+  /** Asks one model a shortest question through the transport a conversation uses. */
+  probeModel: (id: string, model: string) =>
+    request<ModelProbe>(`/api/providers/${encodeURIComponent(id)}/model-probe`, { model }),
   providerModels: (id: string) =>
     request<{ models: string[] }>(`/api/providers/${encodeURIComponent(id)}/models`),
   providerTemplates: () => request<{ templates: ProviderTemplate[] }>("/api/providers/templates"),

@@ -25,7 +25,7 @@ const val = (flag: string): string | undefined => {
 const help = has("--help") || has("-h");
 
 function usage(): string {
-  return `nexon — a minimal agent harness (TypeScript port of the Freehand core)
+  return `nexon — a minimal agent harness that leaves the decisions to the model
 
 Usage:
   nexon "task description" [options]

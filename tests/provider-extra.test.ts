@@ -9,7 +9,7 @@ import { modelsUrl } from "../src/providers/discovery.js";
 import { PROVIDER_TEMPLATES } from "../src/providers/templates.js";
 import { listModels } from "../src/providers/models.js";
 import { sanitizeUrl, TraceCollector, withTrace, type TraceEntry } from "../src/trace.js";
-import type { ChatMessage, Config, ModelReply } from "../src/types.js";
+import type { ChatMessage, Config, ModelReply, ReasoningEffort } from "../src/types.js";
 
 const baseCfg: Config = {
   model: "m", apiBase: "http://127.0.0.1:1/v1", apiKeyEnv: "NEXON_TEST_NO_KEY", workdir: "/tmp",
@@ -537,6 +537,43 @@ test("OpenAIChatProvider request body is unchanged without reasoning effort and 
   }
 });
 
+test("the levels above high are sent as named, and give Anthropic more room under its output limit", async () => {
+  const server = await stub((_req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "ok" } }, { delta: {}, finish_reason: "stop" }] })}\n\n`);
+    res.write("data: [DONE]\n\n");
+    res.end();
+  });
+  try {
+    const provider = new OpenAIChatProvider();
+    const cfg = makeCfg({ apiBase: server.url, apiKeyEnv: "" });
+    await provider.chat([{ role: "user", content: "hi" }], [], withReasoning(cfg, "xhigh"));
+    await provider.chat([{ role: "user", content: "hi" }], [], withReasoning(cfg, "max"));
+    assert.equal((JSON.parse(server.requests[0].body) as Record<string, unknown>).reasoning_effort, "xhigh");
+    assert.equal((JSON.parse(server.requests[1].body) as Record<string, unknown>).reasoning_effort, "max");
+  } finally {
+    await server.close();
+  }
+
+  const anthropic = await stub((_req, res) => {
+    sendJson(res, 200, { content: [{ type: "text", text: "ok" }], usage: {} });
+  });
+  try {
+    const provider = new AnthropicProvider({ apiKeyEnv: "", baseUrl: `${anthropic.url}/v1` });
+    const budgets: Array<[ReasoningEffort, number]> = [["high", 4096], ["xhigh", 6144], ["max", 7168]];
+    for (const [level] of budgets) {
+      await provider.chat([{ role: "user", content: "hi" }], [], withReasoning(makeCfg(), level));
+    }
+    for (const [index, [, budget]] of budgets.entries()) {
+      const body = JSON.parse(anthropic.requests[index].body) as { thinking: { budget_tokens: number }; max_tokens: number };
+      assert.equal(body.thinking.budget_tokens, budget);
+      assert.ok(body.thinking.budget_tokens < body.max_tokens, `${budget} stays below the output limit`);
+    }
+  } finally {
+    await anthropic.close();
+  }
+});
+
 test("modelsUrl follows the protocol and the /v1 suffix", () => {
   assert.equal(modelsUrl("https://api.openai.com/v1", "openai-chat").toString(), "https://api.openai.com/v1/models");
   assert.equal(modelsUrl("https://api.openai.com/v1/", "openai-chat").toString(), "https://api.openai.com/v1/models");
@@ -556,9 +593,8 @@ test("modelsUrl follows the protocol and the /v1 suffix", () => {
   assert.throws(() => modelsUrl("not-a-url", "openai-chat"), /Invalid URL/);
 });
 
-// Mirrors `config.providerConfigRules.templateRules` order in ZCode's
-// `config/provider/zcode-builtin.json` snapshot; kept in the test so a
-// reordered or trimmed catalogue fails without needing that repository.
+// The catalogue's order as it is published; kept in the test so a reordered or trimmed catalogue
+// fails without needing the source list.
 const TEMPLATE_IDS_IN_SOURCE_ORDER = [
   "zai-api",
   "zai-standard-api",
@@ -599,7 +635,7 @@ const TEMPLATE_IDS_IN_SOURCE_ORDER = [
 /** Strings that would look like a credential value rather than metadata. */
 const KEY_LIKE_VALUE = /(?:^|[^a-z0-9])sk-[a-z0-9_-]{16,}/i;
 
-test("provider templates mirror the ZCode built-in catalogue without credentials", () => {
+test("provider templates mirror the built-in catalogue without credentials", () => {
   assert.equal(PROVIDER_TEMPLATES.length, 34);
   assert.deepEqual(PROVIDER_TEMPLATES.map((template) => template.id), TEMPLATE_IDS_IN_SOURCE_ORDER);
 
@@ -644,7 +680,7 @@ test("provider templates mirror the ZCode built-in catalogue without credentials
   assert.equal(PROVIDER_TEMPLATES.length, 34);
 });
 
-test("provider templates keep the ZCode snapshot values for known entries", () => {
+test("provider templates keep the catalogue's values for known entries", () => {
   const deepseek = PROVIDER_TEMPLATES.find((template) => template.id === "deepseek");
   assert.equal(deepseek?.apiBase, "https://api.deepseek.com/anthropic");
   assert.equal(deepseek?.protocol, "anthropic");

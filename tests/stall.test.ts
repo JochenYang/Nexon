@@ -99,3 +99,42 @@ test("stall: writing commands reset the counter (a working agent is never stalle
   assert.equal(result.meta.stallWarnings, 0);
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test("interrupt: tool calls that never ran each get a result, so the conversation stays well-formed", async () => {
+  const dir = tmp();
+  const session = path.join(dir, "s");
+  const second = path.join(dir, "second.txt");
+  // The model asks for two commands at once. The first takes a moment, and the turn is stopped
+  // while it runs: the second is then never executed.
+  const slow = process.platform === "win32" ? "ping -n 4 127.0.0.1 > nul" : "sleep 3";
+  const provider = new ScriptProvider([
+    reply(null, [readCmd(slow, "c1"), readCmd(`echo x > "${second}"`, "c2")]),
+  ]);
+  let firstStarted: () => void = () => {};
+  const started = new Promise<void>((resolve) => { firstStarted = resolve; });
+  const agent = new Agent({
+    sessionDir: session, task: "two things at once", provider,
+    configOverride: { workdir: dir, maxTurns: 5, stallThreshold: 0 },
+    onEvent: (kind) => { if (kind === "tool") firstStarted(); },
+  });
+  const run = agent.run();
+  await Promise.race([started, new Promise<never>((_resolve, reject) => {
+    setTimeout(() => reject(new Error("the first command never started")), 10000);
+  })]);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  agent.interrupt();
+  const result = await run;
+  assert.equal(result.status, "interrupted");
+  assert.equal(fs.existsSync(second), false, "the second command was not run after the stop");
+  // Every call the model made has a result of its own: a conversation with a call and no result
+  // is one that providers refuse to take.
+  const saved = JSON.parse(fs.readFileSync(path.join(session, "transcript.json"), "utf8")) as Array<Record<string, unknown>>;
+  const calls = (saved.find((m) => m.role === "assistant" && Array.isArray(m.tool_calls))?.tool_calls as { id: string }[])
+    .map((tc) => tc.id);
+  assert.deepEqual(calls, ["c1", "c2"]);
+  const results = saved.filter((m) => m.role === "tool").map((m) => String(m.tool_call_id));
+  assert.deepEqual([...results].sort(), ["c1", "c2"], "both calls have a result");
+  const late = saved.find((m) => m.role === "tool" && m.tool_call_id === "c2");
+  assert.match(String(late?.content), /not run/i, "the result that was never run says so");
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});

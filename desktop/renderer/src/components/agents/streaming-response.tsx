@@ -71,6 +71,12 @@ export interface StreamingResponseProps {
   announce?: boolean;
   /** Hides the built-in completion actions without changing response status. */
   showActions?: boolean;
+  /**
+   * Nexon addition: whether the helpful / not-helpful buttons are shown. They are shown only when
+   * something is done with the rating (`onFeedbackChange`); a button that changes nothing when
+   * pressed is not offered. Default: true when `onFeedbackChange` is given, false otherwise.
+   */
+  showFeedback?: boolean;
   /** Override any built-in string. `{count}` fills `source` (one) and `sources` (many). */
   labels?: Partial<StreamingResponseMessages>;
   /** Classes merged onto the root element. */
@@ -133,6 +139,7 @@ export function StreamingResponse({
   onFeedbackChange,
   announce = true,
   showActions = true,
+  showFeedback,
   labels,
   className,
   contentClassName,
@@ -141,6 +148,8 @@ export function StreamingResponse({
   const t = useMessages("streamingResponse", streamingResponseMessages, labels);
   const reduce = useReducedMotion() ?? false;
   const baseId = useId();
+  // Nexon addition: the rating is shown only when someone will act on it.
+  const feedbackShown = showFeedback ?? Boolean(onFeedbackChange);
   const { copied, copy: handleCopy } = useCopy({ text: copyText, onCopy });
   const [internalFeedback, setInternalFeedback] =
     useState<StreamingResponseFeedback>(defaultFeedback);
@@ -217,7 +226,7 @@ export function StreamingResponse({
                   <RotateCcw className="size-3.5" />
                 </ResponseAction>
               ) : null}
-              {complete ? (
+              {complete && feedbackShown ? (
                 <>
                   <ResponseAction
                     label={t("helpful")}

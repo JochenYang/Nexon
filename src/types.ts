@@ -42,8 +42,13 @@ export interface Config {
   reasoningEffort?: ReasoningEffort;
 }
 
-/** The effort levels the providers know how to translate. */
-export type ReasoningEffort = "minimal" | "low" | "medium" | "high";
+/**
+ * The effort levels the providers know how to translate. `xhigh` and `max` are sent as named:
+ * not every model has them, and one that does not refuses the request.
+ */
+export const REASONING_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
 
 export interface Pricing {
   input: number;

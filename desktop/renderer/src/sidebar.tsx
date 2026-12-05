@@ -8,11 +8,14 @@
 import {
   Archive,
   CalendarClock,
+  Download,
+  FolderMinus,
   FolderOpen,
   MessageSquare,
   Pencil,
   Pin,
   PinOff,
+  Plus,
   Search,
   Settings,
   SquarePen,
@@ -26,6 +29,7 @@ import {
 } from "@/components/agents/ai-sidebar";
 import { ResourceMenuAction } from "@/components/agents/ai-sidebar/resource-menu-action";
 import { CitationList } from "@/components/agents/citations";
+import { TooltipButton } from "@/components/tooltip-button";
 import {
   AnimatedSidebar,
   AnimatedSidebarContent,
@@ -65,6 +69,10 @@ export interface SidebarProps {
   onCreateIn: (cwd: string | null) => void;
   onFlag: (id: string, name: "pinned" | "archived", on: boolean) => void;
   onDelete: (id: string) => void;
+  /** Exports a conversation as a Markdown file. */
+  onExport: (id: string) => void;
+  /** Takes a project off the sidebar; its folder and conversations are not touched. */
+  onRemoveProject: (path: string) => void;
   /** Renames a conversation. A rejected promise puts its old name back in the tree. */
   onRename: (id: string, title: string) => Promise<void>;
   onSettings: () => void;
@@ -95,6 +103,8 @@ export function Sidebar({
   onCreateIn,
   onFlag,
   onDelete,
+  onExport,
+  onRemoveProject,
   onRename,
   onSettings,
 }: SidebarProps) {
@@ -110,7 +120,11 @@ export function Sidebar({
       // The conversations that belong to no project come first: that is the folder a new
       // conversation starts in. A project stays listed while it has no conversation, so one can be
       // started in it from its row; a search hides every folder without a hit.
-      for (const group of [overview.no_project, ...overview.projects]) {
+      // A project with a pinned conversation moves to the front: pinning is the one way to keep
+      // something at hand, and it lifts the whole project with it.
+      const groups = [overview.no_project, ...overview.projects].sort((a, b) =>
+        Number(b.sessions.some((row) => row.pinned)) - Number(a.sessions.some((row) => row.pinned)));
+      for (const group of groups) {
         const name = group.path === null ? t("noProject") : group.name;
         const id = projectKey(group);
         for (const row of group.sessions) {
@@ -152,11 +166,45 @@ export function Sidebar({
     // Folders keep the library's own icon, closed or open.
     if (item.kind !== "file") return undefined;
     const row = rows.get(item.id);
-    // A running conversation shows that instead of its icon; a pinned one, the pin.
+    // A running conversation shows that instead of its icon.
     if (row?.busy) return <span className="size-2 rounded-full bg-pen-green" />;
-    if (row?.pinned) return <Pin className="size-4" />;
-    return <MessageSquare className="size-4" />;
-  }, [rows]);
+    // A pinned conversation keeps its pin in view; the pin appears for the others when the row is
+    // pointed at, so pinning is one click on the row itself.
+    if (row?.pinned) {
+      return (
+        <button type="button" data-testid={`session-pin-${row.id}`} aria-pressed="true" aria-label={t("unpin")}
+          onClick={(event) => { event.stopPropagation(); onFlag(row.id, "pinned", false); }}
+          className="grid size-4 place-items-center text-pen-blue hover:text-foreground">
+          <Pin className="size-4" />
+        </button>
+      );
+    }
+    if (!row) return <MessageSquare className="size-4" />;
+    return (
+      <span className="relative grid size-4 place-items-center">
+        <MessageSquare className="size-4 group-hover/resource:hidden" />
+        <button type="button" data-testid={`session-pin-${row.id}`} aria-pressed="false" aria-label={t("pin")}
+          onClick={(event) => { event.stopPropagation(); onFlag(row.id, "pinned", true); }}
+          className="hidden size-4 place-items-center text-muted-foreground hover:text-foreground focus-visible:grid group-hover/resource:grid">
+          <Pin className="size-4" />
+        </button>
+      </span>
+    );
+  }, [onFlag, rows, t]);
+
+  /** A project row's own button, beside its menu: a new conversation in that project. */
+  const renderAction = useCallback((item: SidebarResource) => {
+    const cwd = folders.get(item.id);
+    if (cwd === undefined) return null;
+    return (
+      <TooltipButton label={t("newInProject")} variant="ghost" size="icon" side="top"
+        data-testid={`project-new-${item.id}`} aria-label={t("newInProject")}
+        onClick={(event) => { event.stopPropagation(); onCreateIn(cwd); }}
+        className="size-7 text-muted-foreground opacity-0 hover:text-foreground focus-visible:opacity-100 group-hover/resource:opacity-100">
+        <Plus className="size-4" aria-hidden="true" />
+      </TooltipButton>
+    );
+  }, [folders, onCreateIn, t]);
 
   // Deleting from a menu is one slip away from losing a conversation, so the first click only arms
   // it and the menu stays open for the second.
@@ -178,10 +226,19 @@ export function Sidebar({
         action();
       };
       if (folders.has(item.id)) {
+        const cwd = folders.get(item.id) ?? null;
         return (
-          <ResourceMenuAction icon={SquarePen} onSelect={act(() => onCreateIn(folders.get(item.id) ?? null))}>
-            {t("newInProject")}
-          </ResourceMenuAction>
+          <>
+            <ResourceMenuAction icon={SquarePen} onSelect={act(() => onCreateIn(cwd))}>
+              {t("newInProject")}
+            </ResourceMenuAction>
+            {/* The conversations are not listed without a project, so leaving is offered apart. */}
+            {cwd !== null ? (
+              <ResourceMenuAction icon={FolderMinus} onSelect={act(() => onRemoveProject(cwd))}>
+                {t("removeProject")}
+              </ResourceMenuAction>
+            ) : null}
+          </>
         );
       }
       const row = rows.get(item.id);
@@ -197,6 +254,9 @@ export function Sidebar({
           </ResourceMenuAction>
           <ResourceMenuAction icon={Pencil} onSelect={controls.rename}>
             {t("rename")}
+          </ResourceMenuAction>
+          <ResourceMenuAction icon={Download} onSelect={act(() => onExport(row.id))}>
+            {t("exportMarkdown")}
           </ResourceMenuAction>
           <div aria-hidden="true" className="my-1 h-px bg-border" />
           <ResourceMenuAction icon={Archive} onSelect={act(() => onFlag(row.id, "archived", true))}>
@@ -221,7 +281,7 @@ export function Sidebar({
         </>
       );
     },
-    [armedDelete, armDelete, folders, onCreateIn, onDelete, onFlag, onOpen, rows, t],
+    [armedDelete, armDelete, folders, onCreateIn, onDelete, onExport, onFlag, onOpen, onRemoveProject, rows, t],
   );
 
   // Offcanvas, not the icon rail: the collapsed state stays the one the shell already had. The
@@ -289,6 +349,7 @@ export function Sidebar({
                 onActiveChange={onOpen}
                 onRename={(item, title) => onRename(item.id, title)}
                 renderIcon={renderIcon}
+                renderAction={renderAction}
                 renderMenu={renderMenu}
                 ariaLabel={t("projects")}
               />

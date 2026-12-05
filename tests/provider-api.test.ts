@@ -72,6 +72,7 @@ function assertNoSecret(answer: Answer, label: string): void {
 interface StubHit {
   url: string;
   headers: http.IncomingHttpHeaders;
+  body: string;
 }
 
 interface Stub {
@@ -89,7 +90,7 @@ async function startStub(
     const chunks: Buffer[] = [];
     req.on("data", (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
     req.on("end", () => {
-      hits.push({ url: req.url ?? "", headers: req.headers });
+      hits.push({ url: req.url ?? "", headers: req.headers, body: Buffer.concat(chunks).toString() });
       handler(req, res);
     });
   });
@@ -637,4 +638,62 @@ test("discovery redacts even a 2-character key in error text", async () => {
   );
   assert.ok(message.includes("[redacted]"), message);
   assert.ok(!message.includes(shortKey), message);
+});
+
+test("a model can be tested on its own: one shortest request, then the answer or a reason, never the key", async () => {
+  // One model answers with a stream, one refuses and echoes the request's key back in its error.
+  const stub = await startStub((_req, res) => {
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "ok" } }] })}\n\n`);
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n`);
+    res.end("data: [DONE]\n\n");
+  });
+  const h = await openHarness();
+  try {
+    const provider = await createProvider(h, {
+      apiBase: `${stub.url}/v1`,
+      models: [{ id: "auto/good", enabled: true }, { id: "auto/off", enabled: false }],
+    });
+    await h.call("POST", `/api/providers/${provider.id}/key`, { key: SECRET });
+
+    const good = await h.call("POST", `/api/providers/${provider.id}/model-probe`, { model: "auto/good" });
+    assert.equal(good.status, 200, good.text);
+    assert.equal(good.body.ok, true);
+    assert.equal(good.body.reply, "ok");
+    assertNoSecret(good, "a passing model test");
+    const sent = stub.hits.find((hit) => hit.url === "/v1/chat/completions");
+    assert.equal(sent?.headers.authorization, `Bearer ${SECRET}`, "the key travels in a header only");
+    const request = JSON.parse(sent?.body ?? "{}");
+    assert.equal(request.model, "auto/good", "the request names the model that was asked about");
+    assert.equal(request.tools.length, 0, "a test offers no tools");
+
+    const off = await h.call("POST", `/api/providers/${provider.id}/model-probe`, { model: "auto/off" });
+    assert.equal(off.body.ok, true, "a disabled model can be tested: that is how one decides to enable it");
+
+    const missing = await h.call("POST", `/api/providers/${provider.id}/model-probe`, {});
+    assert.equal(missing.status, 400);
+  } finally {
+    await h.close();
+    await stub.close();
+  }
+});
+
+test("a model test that is refused reports the status without the key the endpoint echoed", async () => {
+  const stub = await startStub((req, res) => {
+    res.writeHead(401, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: `rejected ${req.headers.authorization}` }));
+  });
+  const h = await openHarness();
+  try {
+    const provider = await createProvider(h, { apiBase: `${stub.url}/v1` });
+    await h.call("POST", `/api/providers/${provider.id}/key`, { key: SECRET });
+    const refused = await h.call("POST", `/api/providers/${provider.id}/model-probe`, { model: "auto/refuses" });
+    assert.equal(refused.status, 200, "the test itself ran; the model is what failed");
+    assert.equal(refused.body.ok, false);
+    assert.match(refused.body.error, /401/);
+    assertNoSecret(refused, "a refused model test");
+  } finally {
+    await h.close();
+    await stub.close();
+  }
 });

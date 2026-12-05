@@ -24,11 +24,13 @@ import { sanitizeUrl } from "./trace.js";
 import { oneLine } from "./text.js";
 import { listModels } from "./providers/models.js";
 import { providerModels } from "./providers/discovery.js";
+import { probeModel } from "./providers/model-probe.js";
 import { probeProvider } from "./providers/probe.js";
 import {
   deleteKey,
   deleteProvider,
   describeKey,
+  ensureCredentialsReadable,
   exportProviders,
   getProvider,
   importProviders,
@@ -45,7 +47,7 @@ import {
 import { PROVIDER_TEMPLATES } from "./providers/templates.js";
 import { providerForResolved } from "./providers/factory.js";
 import { resolveProvider } from "./providers/resolve.js";
-import { FallbackProvider, OpenAIChatProvider, OpenAIJsonProvider } from "./provider.js";
+import { FallbackProvider, isReasoningEffort, OpenAIChatProvider, OpenAIJsonProvider } from "./provider.js";
 import type { Config } from "./types.js";
 import type { Provider } from "./provider.js";
 
@@ -98,7 +100,7 @@ function currentConfig(cwd?: string, home = nexonHome()): Config {
   if (providerModel !== null) cfg.model = providerModel;
   else if (typeof saved.model === "string" && saved.model) cfg.model = saved.model;
   const effort = saved.reasoning_effort;
-  if (effort === "minimal" || effort === "low" || effort === "medium" || effort === "high") {
+  if (isReasoningEffort(effort)) {
     cfg.reasoningEffort = effort;
   }
   return cfg;
@@ -327,13 +329,13 @@ export class WebHub {
       const override: Partial<Config> = { ...this.configOverride };
       if (typeof saved.model === "string" && saved.model) override.model = saved.model;
       const effort = saved.reasoning_effort;
-      if (effort === "minimal" || effort === "low" || effort === "medium" || effort === "high") {
+      if (isReasoningEffort(effort)) {
         override.reasoningEffort = effort;
       }
       // Without an injected provider, the saved provider profile selects the
       // protocol; with no profiles at all the legacy fallback is unchanged.
-      const selection: { provider: Provider; contextWindow?: number; model?: string } = this.provider
-        ? { provider: this.provider }
+      const selection: { provider: Provider; contextWindow?: number; model?: string; providerId?: string | null } = this.provider
+        ? { provider: this.provider, providerId: null }
         : this.sessionProvider(saved);
       // The model this session will actually request, so `cfg.model`, the page's composer and the
       // trace all agree. A provider profile's default model wins over the saved settings model.
@@ -344,7 +346,7 @@ export class WebHub {
       // configured default; an absent value leaves the config untouched.
       if (selection.contextWindow !== undefined) override.contextWindow = selection.contextWindow;
       c = new SessionController({ id, cwd: record.cwd, store: this.store, provider: selection.provider,
-        configOverride: override, ...(this.mcp ? { mcp: this.mcp } : {}) });
+        providerId: selection.providerId ?? null, configOverride: override, ...(this.mcp ? { mcp: this.mcp } : {}) });
       this.controllers.set(id, c);
     }
     return c;
@@ -362,6 +364,8 @@ export class WebHub {
     contextWindow?: number;
     /** The model a new session actually requests; written into its config override. */
     model?: string;
+    /** The profile the transport was built from; null on the legacy config path. */
+    providerId: string | null;
   } {
     const savedProvider = typeof saved.provider === "string" ? saved.provider : "";
     if (savedProvider !== "" && !getProvider(this.store.home, savedProvider)
@@ -383,11 +387,12 @@ export class WebHub {
       preferDefaultModel: true,
     });
     if (resolved.providerId === null) {
-      return { provider: new FallbackProvider(new OpenAIChatProvider(), new OpenAIJsonProvider()) };
+      return { provider: new FallbackProvider(new OpenAIChatProvider(), new OpenAIJsonProvider()), providerId: null };
     }
     return {
       provider: providerForResolved(resolved),
       model: resolved.model,
+      providerId: resolved.providerId,
       ...(resolved.contextWindow !== undefined ? { contextWindow: resolved.contextWindow } : {}),
     };
   }
@@ -585,6 +590,14 @@ export class WebHub {
 
 function json(res: http.ServerResponse, status: number, body: unknown): void {
   const data = JSON.stringify(body);
+  if (status >= 500) {
+    // The page shows only the status; the reason is kept where the person can read it: the
+    // terminal the service was started from. It is the same text the page is given, without the
+    // sign-in token.
+    const request = res.req;
+    const reason = String((body as { error?: unknown } | null)?.error ?? "").replace(/token=[^&\s"']+/g, "token=***");
+    process.stderr.write(`[nexon:service] ${status} ${request?.method ?? "?"} ${(request?.url ?? "?").split("?")[0]}: ${reason.slice(0, 300)}\n`);
+  }
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
@@ -670,6 +683,39 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
   return { http: server, hub, url: `http://127.0.0.1:${port}/?token=${hub.token}` };
 }
 
+/** The api routes through which a key can be read. */
+const READS_CREDENTIALS = new Set(["state", "settings", "models", "providers", "sessions"]);
+/** The ones among them that cannot answer at all without a key. */
+const NEEDS_CREDENTIALS = new Set(["providers", "sessions"]);
+
+/** The languages the page has; a saved setting naming anything else follows the system. */
+const PAGE_LANGUAGES = new Set(["en", "zh-CN", "ja", "ko", "fr", "es"]);
+
+/**
+ * What the page needs before its first frame: the saved theme and the saved language. The
+ * service's port is new at every start, so the page can keep nothing from the last one; without
+ * this the startup screen follows the system theme and the browser's language until the settings
+ * request returns, and switches if they differ. The theme is one of three words, and the language
+ * one of the page's own, so nothing a settings file could hold reaches the page as code.
+ */
+function bootScript(hub: WebHub): string {
+  const saved = loadSettings(hub.store.home);
+  const theme = saved.web_theme === "light" || saved.web_theme === "dark" ? saved.web_theme : "system";
+  const language = typeof saved.language === "string" && PAGE_LANGUAGES.has(saved.language) ? saved.language : "system";
+  return [
+    "(function () {",
+    `  var theme = ${JSON.stringify(theme)};`,
+    `  var language = ${JSON.stringify(language)};`,
+    "  var dark = theme === \"dark\" || (theme === \"system\" && window.matchMedia(\"(prefers-color-scheme: dark)\").matches);",
+    "  window.__nexonBoot = { theme: theme, language: language };",
+    "  document.documentElement.classList.toggle(\"dark\", dark);",
+    "  document.documentElement.style.colorScheme = dark ? \"dark\" : \"light\";",
+    "  if (language !== \"system\") document.documentElement.lang = language;",
+    "})();",
+    "",
+  ].join("\n");
+}
+
 async function handle(req: http.IncomingMessage, res: http.ServerResponse, hub: WebHub): Promise<void> {
   hub.lastActive = Date.now();
   const url = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -691,6 +737,19 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, hub: 
 
   if (req.method === "GET" && parts.length === 0) return staticFile(res, hub.webDir, "/index.html");
   if (req.method === "GET" && !["api"].includes(parts[0] ?? "")) return staticFile(res, hub.webDir, url.pathname);
+
+  // The routes that may read a key wait until the credentials file's permissions are verified, so
+  // that the read itself never starts an inspection of its own (see `ensureCredentialsReadable`).
+  // A route that only shows the model keeps working without a key, so for those the failure is
+  // left to the read. A conversation or the provider list cannot be shown without one: those say
+  // at once why, instead of starting a second inspection of their own and waiting through it.
+  if (parts[0] === "api" && READS_CREDENTIALS.has(parts[1] ?? "")) {
+    try {
+      await ensureCredentialsReadable(hub.store.home);
+    } catch (error) {
+      if (NEEDS_CREDENTIALS.has(parts[1] ?? "")) return json(res, 500, { error: errorText(error) });
+    }
+  }
 
   if (req.method === "GET") return get(req, res, hub, url, parts);
   if (req.method === "POST") return post(req, res, hub, url, parts);
@@ -883,8 +942,9 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
 
   if (parts.join("/") === "api/workbench/bootstrap.js") {
     const values = JSON.stringify(readUiState(hub.store.home)).replace(/</g, "\\u003c");
-    return text(res, 200, `window.freehandSavedState=${values};`, "text/javascript; charset=utf-8");
+    return text(res, 200, `window.nexonSavedState=${values};`, "text/javascript; charset=utf-8");
   }
+  if (parts.join("/") === "api/boot.js") return text(res, 200, bootScript(hub), "text/javascript; charset=utf-8");
   if (parts.join("/") === "api/ping") {
     return json(res, 200, { build: hub.build, version: VERSION, busy: hub.busy(), pid: process.pid });
   }
@@ -949,6 +1009,10 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   }
   if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "changes" && parts.length === 4) {
     return json(res, 200, session(parts[2]).changes());
+  }
+  // One file's diff for a folder without Git, where the "before" is this session's first snapshot.
+  if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "changes" && parts.length === 5 && parts[4] === "diff") {
+    return json(res, 200, { patch: session(parts[2]).diffSinceBaseline(q.get("path") ?? "") });
   }
   if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "context" && parts.length === 4) {
     return json(res, 200, session(parts[2]).context());
@@ -1358,6 +1422,16 @@ async function providersPost(
         apiKey: readKey(home, profile.id),
       }),
     );
+  }
+
+  if (parts.length === 4 && parts[3] === "model-probe") {
+    const profile = getProvider(home, parts[2]);
+    if (!profile) return json(res, 404, { error: "No such provider." });
+    // The model travels in the body because its id can contain a slash.
+    if (typeof data.model !== "string" || data.model === "") {
+      return json(res, 400, { error: "Name the model to test." });
+    }
+    return json(res, 200, await probeModel(home, profile.id, data.model));
   }
 
   return json(res, 404, { error: "Not found." });

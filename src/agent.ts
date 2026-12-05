@@ -11,7 +11,7 @@ import { Transcript } from "./transcript.js";
 import { WorkspaceFingerprint } from "./workspace.js";
 import { ProgressTracker, STALL_NUDGE, WRAP_UP_INSTRUCTION, commandShape } from "./progress.js";
 import { compactTranscript } from "./compact.js";
-import { isOverflow } from "./provider.js";
+import { isMalformedConversation, isOverflow } from "./provider.js";
 import {
   BUILTIN_TOOL_DEFINITIONS,
   describeToolCall,
@@ -443,7 +443,7 @@ export class Agent {
     }
 
     // Recursive Nexon: let the model spawn sub-agents via bash without guessing
-    // a path, and cap the depth. True to FreeHand — still one tool, one loop.
+    // a path, and cap the depth. Still one tool, one loop.
     const depth = Number(process.env.NEXON_DEPTH ?? 0) + 1;
     const self = process.argv[1] ?? "";
     const env = filterEnv(process.env, {
@@ -564,6 +564,18 @@ export class Agent {
     if (external?.aborted) controller.abort();
     this.abort = controller;
     const turnLimit = this.meta.turn + Math.max(1, this.cfg.maxTurns);
+    // The conversation as the provider last accepted it. Null until a call has worked: an edit
+    // refused before any call succeeded has nothing accepted to go back to.
+    let accepted: ChatMessage[] | null = null;
+    // Messages the person queued during the turn that were put into the conversation for the call
+    // being made. They are put back if that conversation is put back.
+    let steeredPending: string[] = [];
+    let steeredThisTurn: string[] = [];
+    // Whether this message's turn already put the conversation back after a refused edit. It is
+    // done once for the whole turn, not once per call: a model that makes the same edit again
+    // after seeing it undone would otherwise be undone again on every turn, each time repeating
+    // the call and the tools it asked for, until the turn limit.
+    let undone = false;
     try {
       for (;;) {
         // Adopt any context edit the model made between turns.
@@ -585,6 +597,9 @@ export class Agent {
           return { reply: finalReply || lastReply, meta: this.meta, status: "max_cost" };
         }
 
+        // What was put into the conversation for the call about to be made is what a refused edit
+        // hands back. A turn that ends here, before any call, leaves nothing to hand back.
+        steeredPending = steeredThisTurn;
         const t0 = Date.now();
         let reply;
         let compactedThisCall = 0;
@@ -604,6 +619,21 @@ export class Agent {
               return { reply: finalReply || lastReply, meta: this.meta, status: "interrupted" };
             }
             const msg = err instanceof Error ? err.message : String(err);
+            // The model may have edited its own context since the last call that worked, and the
+            // provider now refuses the shape of the conversation. The edit is the model's to make,
+            // but one the provider will not take ends the turn; the conversation as it stood after
+            // that last call is put back and the call is made once more. An edit that is not the
+            // cause is left alone: with nothing of the edit left to undo, the retry fails the same
+            // way and the turn ends with the provider's reason.
+            if (!undone && accepted && isMalformedConversation(err)) {
+              this.transcript.restore(accepted);
+              // What the person queued during the turn was taken out of the conversation with the
+              // rest: it goes back in, in the same order, so the model reads it on the retry.
+              for (const text of steeredPending) this.transcript.append({ role: "user", content: text });
+              undone = true;
+              this.observe("context_edit_undone", { reason: "refused" });
+              continue;
+            }
             if (this.cfg.compactionEnabled && isOverflow(err) && compactedThisCall < this.cfg.compactionMaxAttempts) {
               const result = await compactTranscript(this.transcript.get(), this.cfg.compactionKeepRecent, this.summarizer);
               if (result) {
@@ -622,11 +652,28 @@ export class Agent {
             }
             this.observe("error", { message: msg });
             this.observe("turn_end", { status: "error" });
-            return { reply: finalReply || lastReply || `[nexon] model call failed: ${msg}`, meta: this.meta, status: "error" };
+            // The failure is the reply's first line, whatever the model said before it: a turn that
+            // ended on an error and reads only "Working." tells the person nothing about why.
+            const said = finalReply || lastReply;
+            return {
+              reply: `[nexon] model call failed: ${msg}${said ? `\n\nWhat the model said before that: ${said}` : ""}`,
+              meta: this.meta, status: "error",
+            };
           }
+        }
+        // The person may have stopped the turn while the model was answering, and the answer may
+        // still have come back whole rather than as a failure. That is a stopped turn all the same:
+        // taking the reply here would run any tool it asked for after the person said to stop, and
+        // would report the turn as finished when it was cut short.
+        if (controller.signal.aborted) {
+          this.observe("interrupted", {});
+          return { reply: finalReply || lastReply, meta: this.meta, status: "interrupted" };
         }
         this.meta.modelLatencyMs += Date.now() - t0;
         this.meta.modelCalls++;
+        // The conversation the provider just took. It is what is put back if the model's next edit
+        // to its context is refused.
+        accepted = this.transcript.snapshot();
         this.meta.inputTokens += reply.usage.promptTokens;
         this.meta.cachedTokens += reply.usage.cachedPromptTokens ?? 0;
         this.meta.outputTokens += reply.usage.completionTokens;
@@ -678,7 +725,7 @@ export class Agent {
 
         const tokensBefore = this.transcript.estimateTokens();
         const turnCommands: string[] = [];
-        for (const tc of reply.toolCalls) {
+        for (const [at, tc] of reply.toolCalls.entries()) {
           const label = tc.name === "bash"
             ? String(tc.arguments?.command ?? "")
             : describeToolCall(tc.name, tc.arguments ?? {});
@@ -688,6 +735,16 @@ export class Agent {
           this.transcript.append(result);
           this.observe("tool_result", { id: tc.id, chars: String(result.content).length });
           if (controller.signal.aborted) {
+            // The model asked for several things and the person stopped the turn after the first
+            // of them. A tool call with no result of its own leaves the conversation in a shape a
+            // provider refuses to take: the next request would fail on it. Each call that never
+            // ran gets a result saying so, which is also the truth of what happened.
+            for (const rest of reply.toolCalls.slice(at + 1)) {
+              this.transcript.append({
+                role: "tool", tool_call_id: rest.id,
+                content: "[nexon] not run: the turn was stopped before this call.",
+              });
+            }
             this.transcript.save();
             this.observe("interrupted", {});
             return { reply: finalReply || lastReply, meta: this.meta, status: "interrupted" };
@@ -702,9 +759,16 @@ export class Agent {
           shrank = this.transcript.estimateTokens() < tokensBefore * 0.95;
         }
 
-        // A message the person sent while this ran is read on the next call.
+        // A message the person sent while this ran is read on the next call. What is taken here is
+        // remembered until the model has taken the conversation it went into: if the model's edit
+        // is then refused and the conversation is put back, the messages are put back into it, in
+        // the same order, for the call that follows. They must not be lost, and the person must
+        // not see them as sent when the model never read them.
+        steeredThisTurn = [];
         while (this.steerQueue.length) {
-          this.transcript.append({ role: "user", content: this.steerQueue.shift()! });
+          const text = this.steerQueue.shift()!;
+          steeredThisTurn.push(text);
+          this.transcript.append({ role: "user", content: text });
         }
 
         this.meta.turn++;

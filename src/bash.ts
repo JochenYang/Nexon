@@ -22,7 +22,7 @@ function globMatch(name: string, pattern: string): boolean {
   return re.test(name);
 }
 
-/** Like Freehand's shellenv: keep secrets out of command output by default. */
+/** Keep secrets out of command output by default: the shell a command runs in is given a filtered environment. */
 export function filterEnv(base: NodeJS.ProcessEnv = process.env, policy?: {
   inherit?: string; ignoreDefaultExcludes?: boolean; exclude?: string[]; includeOnly?: string[]; set?: Record<string, string>;
 }): Record<string, string> {

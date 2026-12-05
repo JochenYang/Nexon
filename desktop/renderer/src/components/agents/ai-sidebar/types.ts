@@ -85,6 +85,8 @@ export interface AISidebarProps {
     item: SidebarResource,
     controls: SidebarResourceMenuControls,
   ) => ReactNode;
+  /** Nexon addition: a row's own button, shown on hover to the left of the actions menu. */
+  renderAction?: (item: SidebarResource) => ReactNode;
   /** Accessible name for the tree. Default: "Resources" */
   ariaLabel?: string;
   /** Classes merged onto the tree element. */

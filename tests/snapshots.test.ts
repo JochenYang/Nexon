@@ -366,3 +366,213 @@ test("the file-count guard rejects oversized directories and honors the configur
   const snapshot = tiny.create("at-limit");
   assert.equal(snapshot.files, 2);
 });
+
+test("a folder without Git shows its changes against a snapshot, and a diff stays inside the folder", (t) => {
+  const root = makeRoot(t);
+  const session = path.join(root, "session");
+  const work = makeWork(root);
+  write(work, "keep.txt", "same\n");
+  write(work, "edit.txt", "one\ntwo\n");
+  const store = new SnapshotStore(session, work);
+  const before = store.create("before message 1");
+
+  write(work, "edit.txt", "one\nTWO\nthree\n");
+  write(work, "new.txt", "added\n");
+  fs.rmSync(path.join(work, "keep.txt"));
+
+  const changes = store.changesSince(before.id);
+  assert.deepEqual(
+    [...changes.files].sort((a, b) => a.path.localeCompare(b.path)),
+    [
+      { path: "edit.txt", added: 2, deleted: 1 },
+      { path: "keep.txt", added: 0, deleted: 1 },
+      { path: "new.txt", added: 1, deleted: 0 },
+    ],
+    "an edited, a deleted and an added file are each counted",
+  );
+  // What the files hold is not carried with the list: a card names files, and a diff is asked for
+  // when one is opened.
+  assert.equal(changes.patch, "");
+
+  const one = store.diffSince(before.id, "edit.txt");
+  assert.match(one, /-two/);
+  assert.match(one, /\+TWO/);
+  assert.ok(!one.includes("added"), "one file's diff does not include another file's");
+
+  // The path is the one the change list gave: nothing that climbs out of the folder is read.
+  assert.equal(store.diffSince(before.id, "../session/info.json"), "");
+  assert.equal(store.diffSince(before.id, path.join(root, "keep.txt")), "");
+  assert.equal(store.changesSince("no-such-snapshot").files.length, 0);
+
+  // A file the snapshot has and nobody touched has no diff: it is not shown as added. One that
+  // appears after the snapshot still is.
+  write(work, "untouched.txt", "same\n");
+  const second = store.create("before message 2");
+  write(work, "later.txt", "later\n");
+  assert.equal(store.diffSince(second.id, "untouched.txt"), "", "an unchanged file has an empty diff");
+  assert.match(store.diffSince(second.id, "later.txt"), /\+later/, "a file the snapshot never had still shows as added");
+
+  // A file that holds a credential is named by no card and has no diff, added or changed.
+  write(work, ".env", "TOKEN=not-for-the-card\n");
+  assert.equal(store.changesSince(second.id).files.some((row) => row.path === ".env"), false);
+  assert.equal(store.diffSince(second.id, ".env"), "");
+});
+
+test("the change card leaves out a hidden folder and does not follow a link out of the folder", (t) => {
+  const root = makeRoot(t);
+  const session = path.join(root, "session");
+  const work = makeWork(root);
+  const store = new SnapshotStore(session, work, { hide: ["nexon-home"] });
+  write(work, "shown.txt", "one\n");
+  write(work, "nexon-home/settings.json", "{}\n");
+  store.create("before message 1");
+
+  write(work, "shown.txt", "one\ntwo\n");
+  write(work, "nexon-home/credentials.json", "{\"key\":\"sk-not-for-the-card\"}\n");
+  const changes = store.changesSince(store.list()[0].id);
+  assert.deepEqual(changes.files.map((row) => row.path), ["shown.txt"], "a hidden folder is neither named nor shown");
+  assert.equal(store.diffSince(store.list()[0].id, "nexon-home/credentials.json"), "");
+
+  // A link added after the snapshot is not followed to what it points at.
+  const outside = path.join(root, "outside.txt");
+  fs.writeFileSync(outside, "outside the folder\n");
+  let linked = false;
+  try {
+    fs.symlinkSync(outside, path.join(work, "leak.txt"), "file");
+    linked = true;
+  } catch {
+    // Making a link needs a right this account does not have; the rest of the step still holds.
+  }
+  if (linked) {
+    assert.equal(store.diffSince(store.list()[0].id, "leak.txt"), "", "a link is not followed out of the folder");
+    assert.equal(store.changesSince(store.list()[0].id).files.some((row) => row.path === "leak.txt" && row.added > 0), false);
+  }
+});
+
+test("a diff is asked for by one file's own name: a pattern, a folder, or another spelling gets nothing", (t) => {
+  const root = makeRoot(t);
+  const session = path.join(root, "session");
+  const work = makeRoot(t);
+  const store = new SnapshotStore(session, work, { hide: ["vendor/nexon-home"] });
+  write(work, "shown.txt", "one\n");
+  write(work, "secrets/keep.txt", "kept\n");
+  write(work, "vendor/nexon-home/mcp.json", "{}\n");
+  store.create("before message 1");
+  write(work, "shown.txt", "one\ntwo\n");
+  write(work, "secrets/credentials.json", "{\"key\":\"sk-not-for-the-card\"}\n");
+  write(work, ".env", "TOKEN=not-for-the-card\n");
+  const first = store.list()[0].id;
+
+  // The one file that may be shown still is.
+  assert.match(store.diffSince(first, "shown.txt"), /\+two/);
+  // Patterns are names here: none of these reaches the files it would match.
+  for (const asked of ["*", "**", ":(exclude)nothing", ":(glob)**", "secrets/*", "s*"]) {
+    assert.equal(store.diffSince(first, asked), "", asked);
+  }
+  // A folder names everything under it, so it has no diff of its own; neither does a file that
+  // holds a credential, however its folder is spelled.
+  for (const asked of ["secrets", "vendor", "vendor/nexon-home", "secrets/credentials.json", ".env", "secrets/../.env"]) {
+    assert.equal(store.diffSince(first, asked), "", asked);
+  }
+  assert.equal(store.diffSince(first, "VENDOR/NEXON-HOME/mcp.json"), "", "another case for a hidden folder is still hidden");
+  assert.equal(store.diffSince(first, "SECRETS/credentials.json"), "", "another case for a credential is still withheld");
+  // The list itself names none of them.
+  const listed = store.changesSince(first).files.map((row) => row.path);
+  assert.deepEqual(listed, ["shown.txt"]);
+});
+
+test("when the working folder is Nexon's home, the change card names nothing", (t) => {
+  const root = makeRoot(t);
+  const work = makeWork(root);
+  const store = new SnapshotStore(path.join(root, "session"), work, { hide: ["."] });
+  write(work, "mcp.json", "{}\n");
+  store.create("before message 1");
+  write(work, "mcp.json", "{\"env\":{\"TOKEN\":\"x\"}}\n");
+  write(work, "notes.txt", "new\n");
+  assert.deepEqual(store.changesSince(store.list()[0].id).files, []);
+  assert.equal(store.diffSince(store.list()[0].id, "mcp.json"), "");
+  assert.equal(store.diffSince(store.list()[0].id, "notes.txt"), "");
+});
+
+test("a junction added after the snapshot is not walked: what lies beyond it is not the folder's", (t) => {
+  const root = makeRoot(t);
+  const work = makeWork(root);
+  const store = new SnapshotStore(path.join(root, "session"), work);
+  write(work, "own.txt", "one\n");
+  store.create("before message 1");
+  const outside = path.join(root, "outside");
+  fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, "secret.txt"), "not the folder's\n");
+  // A junction needs no right this account lacks, unlike a symbolic link.
+  fs.symlinkSync(outside, path.join(work, "jlink"), "junction");
+  const listed = store.changesSince(store.list()[0].id).files.map((row) => row.path);
+  assert.equal(listed.includes("jlink/secret.txt"), false, "a file beyond a junction is not named");
+  assert.equal(store.diffSince(store.list()[0].id, "jlink/secret.txt"), "");
+});
+
+test("a deleted file keeps its diff, and a name with brackets is still a name", (t) => {
+  const root = makeRoot(t);
+  const work = makeWork(root);
+  const store = new SnapshotStore(path.join(root, "session"), work);
+  write(work, "gone.txt", "one\ntwo\n");
+  write(work, "notes[1].txt", "old\n");
+  store.create("before message 1");
+
+  fs.rmSync(path.join(work, "gone.txt"));
+  write(work, "notes[1].txt", "old\nnew\n");
+  write(work, "draft[2].txt", "added\n");
+
+  const first = store.list()[0].id;
+  const changes = store.changesSince(first);
+  assert.deepEqual(
+    changes.files.map((row) => `${row.path} +${row.added} -${row.deleted}`).sort(),
+    ["draft[2].txt +1 -0", "gone.txt +0 -2", "notes[1].txt +1 -0"],
+  );
+  // The file is gone, so what is shown is its deletion.
+  assert.match(store.diffSince(first, "gone.txt"), /-one\n-two/);
+  assert.match(store.diffSince(first, "notes[1].txt"), /\+new/);
+  assert.match(store.diffSince(first, "draft[2].txt"), /\+added/);
+});
+
+test("a hidden folder renamed to another case after the session began stays hidden", { skip: process.platform !== "win32" }, (t) => {
+  const root = makeRoot(t);
+  const work = makeWork(root);
+  const store = new SnapshotStore(path.join(root, "session"), work, { hide: ["nexon-home"] });
+  write(work, "shown.txt", "one\n");
+  write(work, "nexon-home/keep.txt", "kept\n");
+  store.create("before message 1");
+
+  // Only the case of the folder's name changes; it is the same folder.
+  fs.renameSync(path.join(work, "nexon-home"), path.join(root, "moved-aside"));
+  fs.renameSync(path.join(root, "moved-aside"), path.join(work, "NEXON-HOME"));
+  write(work, "NEXON-HOME/notes.txt", "not for the card\n");
+  write(work, "shown.txt", "one\ntwo\n");
+
+  const first = store.list()[0].id;
+  assert.deepEqual(store.changesSince(first).files.map((row) => row.path), ["shown.txt"]);
+  assert.equal(store.diffSince(first, "NEXON-HOME/notes.txt"), "");
+});
+
+test("prune keeps the snapshot it is told to keep, and listing costs one git call", (t) => {
+  const root = makeRoot(t);
+  const session = path.join(root, "session");
+  const work = makeWork(root);
+  const store = new SnapshotStore(session, work);
+  const ids: string[] = [];
+  for (let n = 1; n <= 4; n += 1) {
+    write(work, `f${n}.txt`, `${n}\n`);
+    ids.push(store.create(`before message ${n}`).id);
+  }
+
+  // Without a name to keep, the oldest ones go, as before.
+  assert.equal(store.prune(2), 2);
+  assert.deepEqual(store.list().map((snapshot) => snapshot.label), ["before message 3", "before message 4"]);
+
+  // With one, it stays although it is the oldest: a folder without Git reads its changes
+  // against the first snapshot of a conversation. The two kept from before go with the rest.
+  const kept = store.create("the one to keep");
+  store.create("newer");
+  store.create("newest");
+  assert.equal(store.prune(1, kept.id), 3);
+  assert.deepEqual(store.list().map((snapshot) => snapshot.label), ["the one to keep", "newest"]);
+});

@@ -1,22 +1,19 @@
 /**
  * Curated provider templates for the UI's "add provider" picker.
  *
- * The catalogue is a static snapshot of ZCode's built-in provider list:
- * `config/provider/zcode-builtin.json` in the ZCode repository, section
- * `config.providerConfigRules.templateRules` (34 entries, order preserved).
- * It is a snapshot only: it does not follow ZCode's remote config updates, so
- * a new catalogue is picked up by refreshing this file by hand.
+ * The catalogue is a static snapshot of a built-in provider list (34 entries,
+ * order preserved). It is a snapshot only: it does not follow anyone's remote
+ * configuration, so a new catalogue is picked up by refreshing this file by
+ * hand. Where the data and the provider marks come from is recorded in
+ * `desktop/NOTICE.md`.
  *
- * Static data only: no keys and no network. Protocol values are mapped from
- * ZCode's API types onto the protocols this harness speaks (`anthropic` from
- * `anthropic-messages`, `openai-chat` from `openai-chat-completions`,
- * `openai-responses` from `openai-responses`). `keyUrl` is the console page
- * where the user creates the API key.
- * `logoKey` names an icon owned by the provider (see `desktop/NOTICE.md`);
- * `models` prefills the model list when a profile is created from the
- * template. Account-type ZCode entries (`zhipu-account`, login entitlements)
- * are intentionally absent, as are entries whose API this harness cannot
- * speak.
+ * Static data only: no keys and no network. Protocol values are mapped onto
+ * the protocols this harness speaks (`anthropic`, `openai-chat`,
+ * `openai-responses`). `keyUrl` is the console page where the user creates the
+ * API key. `logoKey` names an icon owned by the provider (see
+ * `desktop/NOTICE.md`); `models` prefills the model list when a profile is
+ * created from the template. Account-type entries (login entitlements) are
+ * intentionally absent, as are entries whose API this harness cannot speak.
  */
 
 import type { ProviderProtocol } from "./store.js";
@@ -26,7 +23,7 @@ export interface ProviderTemplate {
   id: string;
   /** Provider name in the primary catalogue language (zh-CN). */
   name: string;
-  /** Provider name as ZCode publishes it for English (en-US). */
+  /** Provider name in English (en-US). */
   nameEn: string;
   protocol: ProviderProtocol;
   apiBase: string;

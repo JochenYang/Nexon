@@ -180,7 +180,7 @@ async function runTour(win, context = {}) {
   await step("boot", async () => ({
     ok: await js(`Boolean(document.querySelector('#root')?.childElementCount) && window.__nexonReady === true`),
     title: await js("document.title"),
-    bridge: await js("typeof window.freehandDesktop?.pickFolder"),
+    bridge: await js("typeof window.nexonDesktop?.pickFolder"),
   }));
 
   // The language switch, both ways: to Chinese and back to English, so the report that follows reads
@@ -1199,11 +1199,11 @@ async function runTour(win, context = {}) {
   });
 
   await step("window", async () => {
-    const before = await js("window.freehandDesktop?.isWindowMaximized?.() ?? null");
-    await js("window.freehandDesktop?.toggleMaximizeWindow?.()");
+    const before = await js("window.nexonDesktop?.isWindowMaximized?.() ?? null");
+    await js("window.nexonDesktop?.toggleMaximizeWindow?.()");
     await sleep(500);
-    const after = await js("window.freehandDesktop?.isWindowMaximized?.() ?? null");
-    await js("window.freehandDesktop?.toggleMaximizeWindow?.()");
+    const after = await js("window.nexonDesktop?.isWindowMaximized?.() ?? null");
+    await js("window.nexonDesktop?.toggleMaximizeWindow?.()");
     return { ok: before !== null && after !== null, before, after };
   });
 

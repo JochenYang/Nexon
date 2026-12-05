@@ -1,4 +1,4 @@
-import type { Config, ChatMessage, ModelReply, ToolArguments, ToolCall, Usage } from "./types.js";
+import { REASONING_EFFORTS, type Config, type ChatMessage, type ModelReply, type ReasoningEffort, type ToolArguments, type ToolCall, type Usage } from "./types.js";
 import { sanitizeText, sanitizeUrl } from "./trace.js";
 
 export interface ChatOpts {
@@ -53,9 +53,12 @@ function requestModel(cfg: Config, override?: string): string {
   return override && override !== "" ? override : cfg.model;
 }
 
-export type ReasoningEffort = "minimal" | "low" | "medium" | "high";
+export type { ReasoningEffort } from "./types.js";
 
-const REASONING_EFFORTS: readonly ReasoningEffort[] = ["minimal", "low", "medium", "high"];
+/** Whether a value is one of the effort levels; anything else is ignored, never guessed. */
+export function isReasoningEffort(value: unknown): value is ReasoningEffort {
+  return typeof value === "string" && (REASONING_EFFORTS as readonly string[]).includes(value);
+}
 
 /**
  * Read the optional reasoning-effort setting.
@@ -67,9 +70,7 @@ const REASONING_EFFORTS: readonly ReasoningEffort[] = ["minimal", "low", "medium
  */
 export function resolveReasoning(cfg: Config): ReasoningEffort | undefined {
   const raw = (cfg as Config & { reasoningEffort?: unknown }).reasoningEffort;
-  return typeof raw === "string" && (REASONING_EFFORTS as readonly string[]).includes(raw)
-    ? (raw as ReasoningEffort)
-    : undefined;
+  return isReasoningEffort(raw) ? raw : undefined;
 }
 
 /** Only add the field when the caller opted in; keep the default body unchanged. */
@@ -151,10 +152,32 @@ export function newStreamState(): StreamState {
 
 /** Detect a context-window overflow from a provider error. */
 export function isOverflow(err: unknown): boolean {
-  const text = String(
-    (err && typeof err === "object" && "body" in err ? (err as { body: unknown }).body : "") ?? "",
-  ) + " " + (err instanceof Error ? err.message : "");
+  const text = providerErrorText(err);
   return /context (length|window)|prompt is too long|input token count.*exceeds|maximum context|token limit/i.test(text);
+}
+
+/**
+ * Detect a provider refusing the shape of the conversation itself: a tool call with no result, a
+ * result with no call, messages out of order. Each provider words it differently; these are the
+ * phrases they share, in the words each of them uses.
+ *
+ * A message named by position (`messages[3]`) is not enough on its own: providers also name a
+ * message that way when its content is merely too long, and putting the conversation back would
+ * not help with that. So a position counts only together with a word about shape.
+ */
+export function isMalformedConversation(err: unknown): boolean {
+  const text = providerErrorText(err);
+  if (/tool_call_id|tool_use ids|tool_use_id|tool call(?:s)? (?:id|output|result)|roles must alternate|response to a preceeding|function (?:call|response) parts|invalid (?:request|messages)|message (?:order|sequence)|must be (?:followed|preceded)|expected (?:a )?(?:tool|function)/i.test(text)) {
+    return true;
+  }
+  return /messages\[\d+\]/i.test(text) && /role|tool|order|required|missing|expected|invalid/i.test(text) && !/too long|maximum length|exceeds/i.test(text);
+}
+
+/** What a provider said about a failure, wherever in the error it put it. Exported for tests. */
+export function providerErrorText(err: unknown): string {
+  const body = err && typeof err === "object" && "body" in err ? String((err as { body: unknown }).body ?? "") : "";
+  const message = err instanceof Error ? err.message : String(err ?? "");
+  return `${body} ${message}`;
 }
 
 /**
@@ -306,7 +329,7 @@ export class OpenAIChatProvider implements Provider {
       if (attempt < maxRetries) await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
     }
     // If we accumulated anything useful, return it rather than throwing away
-    // a partial answer (FreeHand: a completed-but-empty reply is still useful).
+    // a partial answer (a completed-but-empty reply is still useful).
     if (state.content || state.calls.size) return stateToReply(state);
     throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
   }

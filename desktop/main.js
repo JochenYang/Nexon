@@ -300,7 +300,8 @@ function createWindow(url) {
       console.error("[nexon:desktop] smoke watchdog: giving up");
       try { serviceChild?.kill(); } catch { /* gone */ }
       stopService().finally(() => app.exit(3));
-    }, process.env.NEXON_DESKTOP_TOUR === "1" || process.env.NEXON_DESKTOP_MOTION === "1" ? 300000 : 120000);
+    }, process.env.NEXON_DESKTOP_TOUR === "1" || process.env.NEXON_DESKTOP_MOTION === "1"
+      || process.env.NEXON_DESKTOP_STATES === "1" ? 300000 : 120000);
     win.webContents.once("did-finish-load", async () => {
       try {
       await win.webContents.executeJavaScript("new Promise(resolve => {const started = Date.now(); "
@@ -308,7 +309,7 @@ function createWindow(url) {
         + "? resolve() : setTimeout(check, 100); check();})");
       const report = await win.webContents.executeJavaScript(
         "({title: document.title, page: Boolean(document.querySelector('#root')?.childElementCount), "
-        + "bridge: typeof window.freehandDesktop?.pickFolder, "
+        + "bridge: typeof window.nexonDesktop?.pickFolder, "
         + "ready: window.__nexonReady === true, "
         + "sessions: document.querySelectorAll('aside button').length, "
         + "text: document.body.innerText.replace(/\\s+/g, ' ').slice(0, 160)})");
@@ -480,6 +481,10 @@ function createWindow(url) {
         const { runMotionProbe } = require("./scripts/motion-probe.js");
         report.motion = await runMotionProbe(win);
       }
+      if (process.env.NEXON_DESKTOP_STATES === "1") {   // what the page shows for each way a turn can end
+        const { runStates } = require("./scripts/states.js");
+        report.states = await runStates(win);
+      }
       if (process.env.NEXON_DESKTOP_SHOT) {        // a hidden window paints nothing on Windows: show it for the picture
         win.show();
         await new Promise((resolve) => setTimeout(resolve, process.env.NEXON_DESKTOP_MOCK === "1" ? 4000 : 3000));
@@ -647,7 +652,7 @@ async function restartService() {
     const hash = win ? new URL(win.webContents.getURL()).hash : readState().session || "";
     if (win) await win.webContents.executeJavaScript(
       "keepDraft(); saveDrafts(); document.body.inert = true; notice('Reconnecting to the local service…'); "
-      + "window.freehandStorage?.flush()").catch(() => {});
+      + "window.nexonStorage?.flush()").catch(() => {});
     if (address) {
       await stopService();
       await new Promise((resolve) => setTimeout(resolve, 750));

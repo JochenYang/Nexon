@@ -35,7 +35,7 @@ export interface DesktopBridge {
 }
 
 export function bridge(): DesktopBridge | undefined {
-  return (window as unknown as { freehandDesktop?: DesktopBridge }).freehandDesktop;
+  return (window as unknown as { nexonDesktop?: DesktopBridge }).nexonDesktop;
 }
 
 const isMac = () => bridge()?.platform === "darwin";
@@ -194,9 +194,9 @@ export function TitleBar({ onCommand, sidebarOpen, panelOpen, terminalOpen }: {
     >
       {mac && <span className="w-[70px] shrink-0" aria-hidden="true" />}
       <span className="flex items-center gap-1.5 px-1">
-        {/* The logo is the sidebar's control, done the way the reference app (coding-usage) does it:
-            the mark rests in place and fades out on hover while the panel icon fades in, so the window
-            keeps one brand and the affordance is still where the sidebar is. The mark sits in a
+        {/* The logo is the sidebar's control: the mark rests in place and fades out on hover while
+            the panel icon fades in, so the window keeps one brand and the affordance is still where
+            the sidebar is. The mark sits in a
             flex-centred layer and the icon is centred by its own auto margins. The button is taken out
             of the title bar's drag region: inside it, a real pointer neither hovers nor clicks. */}
         <TooltipButton
