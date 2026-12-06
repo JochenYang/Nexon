@@ -133,8 +133,10 @@ export function SettingsWindow({
           </div>
         </header>
 
-        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
-          <div className="mx-auto flex w-full max-w-3xl flex-col gap-4">
+        {/* The providers page is a workspace of its own: it fills the panel and scrolls inside it.
+            A window too small for that, narrow or short, scrolls the page as the others do. */}
+        <div className={cn("min-h-0 flex-1 px-5 py-4", page === "models" ? "flex overflow-y-auto" : "overflow-y-auto")}>
+          <div className={cn("mx-auto flex w-full flex-col gap-4", page === "models" ? "md:min-h-[32rem] md:min-w-0 md:flex-1" : "max-w-3xl")}>
             {page === "general" ? <GeneralPage settings={settings} change={change} /> : null}
             {page === "appearance" ? <AppearancePage settings={settings} change={change} /> : null}
             {page === "shortcuts" ? <ShortcutsPage /> : null}

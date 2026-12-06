@@ -11,16 +11,19 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/motion/button";
+import { CenterMorphModal, CenterMorphModalContent } from "@/components/motion/center-morph-modal";
 import {
   api,
   type ProviderDraft,
   type ProviderModel,
+  type ProviderModelInfo,
   type ProviderProtocol,
   type ProviderRow,
   type ProviderTemplate,
 } from "../../api";
 import {
   ProviderView,
+  type ModelCatalogueEntry,
   type ProviderChanges,
   type ProviderPresetView,
   type ProviderViewRow,
@@ -29,7 +32,7 @@ import { useI18n } from "../../i18n";
 import { Card, Row } from "../shared";
 import { useSettingsStrings } from "../use-settings-strings";
 
-function normalizeBase(value: string): string {
+export function normalizeBase(value: string): string {
   return value.trim().replace(/\/+$/, "").toLowerCase();
 }
 
@@ -60,6 +63,8 @@ export function ProvidersCard({ settings, change }: {
   const [selected, setSelected] = useState<string | null>(null);
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [error, setError] = useState("");
+  /** A change the service will not make until the person says a key may be sent to another host. */
+  const [redirect, setRedirect] = useState<{ id: string; changes: ProviderChanges; host: string } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const didInit = useRef(false);
   /** The list as the last reload saw it: a queued change reads the row from here, not from a render. */
@@ -105,7 +110,7 @@ export function ProvidersCard({ settings, change }: {
   const broken = String(settings.providers_error ?? "").trim();
   const note = (id: string, text: string) => setNotes((current) => ({ ...current, [id]: text }));
   /** One action on one profile, in the queue: it reports, then the list is re-read. */
-  const run = (id: string, work: () => Promise<string>): Promise<void> => {
+  const run = (id: string, work: () => Promise<string>, quiet?: (failure: unknown) => boolean): Promise<void> => {
     const next = saves.current.then(async () => {
       let failure: unknown = null;
       try {
@@ -115,7 +120,7 @@ export function ProvidersCard({ settings, change }: {
         failure = error;
       }
       // The list is re-read first: what the action said is the message to keep, unless the reload itself failed.
-      if (await reload()) setError(failure === null ? "" : messageOf(failure));
+      if (await reload()) setError(failure === null || quiet?.(failure) ? "" : messageOf(failure));
     });
     saves.current = next.catch(() => undefined);
     return next;
@@ -162,7 +167,30 @@ export function ProvidersCard({ settings, change }: {
     models: row.models,
   }));
 
+  /** What the provider itself lists, asked once per profile and kept for the dialog's lookups. */
+  const ownModels = useRef(new Map<string, Promise<ProviderModelInfo[]>>());
+  const listedBy = useCallback((providerId: string) => {
+    const known = ownModels.current.get(providerId);
+    if (known) return known;
+    const asked = api.providerModels(providerId).then((data) => data.models).catch(() => {
+      // A provider that will not list its models is asked again next time, not remembered as empty.
+      ownModels.current.delete(providerId);
+      return [] as ProviderModelInfo[];
+    });
+    ownModels.current.set(providerId, asked);
+    return asked;
+  }, []);
+  /** The list belongs to an endpoint and a key: a change to either makes the copy stale. */
+  const forgetModels = (id: string) => {
+    ownModels.current.delete(id);
+  };
+
+  /** A save the service refused because a key would be sent to another host; the person is asked first. */
+  const isKeyRedirect = (failure: unknown): failure is Error & { host?: string } =>
+    (failure as { code?: unknown } | null)?.code === "key-redirect";
+
   const patch = (id: string, changes: ProviderChanges) => {
+    if (changes.apiBase !== undefined || changes.protocol !== undefined) forgetModels(id);
     // The row shows what was asked for at once: a second click before the reload would otherwise
     // compute its next value from the state the first click has not replaced yet, and a switch
     // clicked twice quickly would send the same value twice.
@@ -172,18 +200,49 @@ export function ProvidersCard({ settings, change }: {
     void run(id, async () => {
       const row = providersRef.current.find((item) => item.id === id);
       if (!row) return "";
-      await api.saveProvider(draftOf(row, changes));
+      try {
+        await api.saveProvider(draftOf(row, changes));
+      } catch (failure) {
+        // The service will not point a profile with a key at another host on its own: the question
+        // is put to the person, and the same change is sent again once it is answered.
+        if (isKeyRedirect(failure)) setRedirect({ id, changes, host: failure.host ?? "" });
+        throw failure;
+      }
       return "";
-    });
+    }, isKeyRedirect);
   };
+
+  /**
+   * What is known about an id: what the provider itself says first, the public catalogue for what
+   * the provider left unsaid. A field the provider did state wins, an empty level list included.
+   * The dialog asks as the id is typed.
+   */
+  const lookupModel = useCallback(async (model: string, providerId: string): Promise<ModelCatalogueEntry | null> => {
+    const [own, catalogue] = await Promise.all([
+      listedBy(providerId),
+      api.modelCatalog(model).catch((): { found: boolean; contextWindow?: number; maxOutput?: number; efforts?: string[] } => ({ found: false })),
+    ]);
+    const mine = own.find((row) => row.id === model);
+    const answer: ModelCatalogueEntry = {
+      contextWindow: mine?.contextWindow ?? catalogue.contextWindow,
+      maxOutput: mine?.maxOutput ?? catalogue.maxOutput,
+      efforts: mine?.efforts ?? catalogue.efforts,
+      inputs: mine?.inputs,
+    };
+    const known = answer.contextWindow !== undefined || answer.maxOutput !== undefined
+      || answer.efforts !== undefined || answer.inputs !== undefined;
+    return known ? answer : null;
+  }, [listedBy]);
 
   const setKey = (id: string, key: string) => run(id, async () => {
     await api.setProviderKey(id, key);
+    forgetModels(id);
     return "";
   });
 
   const clearKey = (id: string) => void run(id, async () => {
     await api.clearProviderKey(id);
+    forgetModels(id);
     return "";
   });
 
@@ -199,10 +258,24 @@ export function ProvidersCard({ settings, change }: {
       const row = providersRef.current.find((item) => item.id === id);
       if (!row) return "";
       const found = await api.providerModels(id);
+      // What was just listed is what the dialog's lookups answer from now on.
+      forgetModels(id);
       const known = new Map((row.models ?? []).map((model) => [model.id, model]));
       // What the provider lists comes first; a model added by hand that the list no longer has is
-      // kept, so fetching never deletes something the person typed.
-      const merged: ProviderModel[] = found.models.map((modelId) => known.get(modelId) ?? { id: modelId, enabled: true });
+      // kept, so fetching never deletes something the person typed. What the provider says about a
+      // model fills only the fields nobody has filled: a size or a level set by hand stays.
+      const merged: ProviderModel[] = found.models.map((info) => {
+        const existing = known.get(info.id);
+        const fills = {
+          ...((existing?.contextWindow ?? info.contextWindow) !== undefined ? { contextWindow: existing?.contextWindow ?? info.contextWindow } : {}),
+          ...((existing?.maxOutput ?? info.maxOutput) !== undefined ? { maxOutput: existing?.maxOutput ?? info.maxOutput } : {}),
+          ...((existing?.efforts ?? info.efforts) !== undefined ? { efforts: existing?.efforts ?? info.efforts } : {}),
+          ...((existing?.inputs ?? info.inputs) !== undefined
+            ? { inputs: existing?.inputs ?? info.inputs, vision: (existing?.inputs ?? info.inputs)?.includes("image") }
+            : {}),
+        };
+        return existing ? { ...existing, ...fills } : { id: info.id, enabled: true, ...fills };
+      });
       for (const model of row.models ?? []) {
         if (!merged.some((item) => item.id === model.id)) merged.push(model);
       }
@@ -278,8 +351,8 @@ export function ProvidersCard({ settings, change }: {
   };
 
   return (
-    <Card title={t("cardProviders")}>
-      <div className="p-3">
+      <Card title={t("cardProviders")} fill>
+        <div className="flex min-h-0 flex-1 p-3">
         <ProviderView
           providers={rows}
           presets={presets}
@@ -292,6 +365,7 @@ export function ProvidersCard({ settings, change }: {
           onClearKey={clearKey}
           onProbe={probe}
           onTestModel={(id, model) => api.probeModel(id, model)}
+          onLookupModel={lookupModel}
           onFetchModels={fetchModels}
           onMakeDefault={(id) => change("provider", id)}
           onDelete={remove}
@@ -300,6 +374,33 @@ export function ProvidersCard({ settings, change }: {
           error={error && error !== broken ? error : undefined}
           broken={broken || undefined}
         />
+        {redirect ? (
+          <CenterMorphModal open onOpenChange={(next) => { if (!next) setRedirect(null); }}>
+            <CenterMorphModalContent
+              ariaLabel={t("providersKeyRedirectTitle")}
+              className="w-full max-w-md border border-border bg-card p-0 shadow-elevation-high"
+            >
+              <div className="p-5" data-testid="provider-key-redirect">
+                <h3 className="text-subtitle font-medium text-foreground">{t("providersKeyRedirectTitle")}</h3>
+                <p className="mt-2 text-body text-muted-foreground">
+                  {t(/^http:\/\//i.test(redirect.changes.apiBase ?? "") ? "providersKeyRedirectPlainBody" : "providersKeyRedirectBody", { host: redirect.host })}
+                </p>
+                <div className="mt-5 flex justify-end gap-2">
+                  <Button variant="ghost" size="sm" data-testid="provider-key-redirect-cancel" onClick={() => setRedirect(null)}>
+                    {t("providersCancel")}
+                  </Button>
+                  <Button size="sm" data-testid="provider-key-redirect-confirm" onClick={() => {
+                    const asked = redirect;
+                    setRedirect(null);
+                    patch(asked.id, { ...asked.changes, confirmKeyRedirect: true });
+                  }}>
+                    {t("providersKeyRedirectConfirm")}
+                  </Button>
+                </div>
+              </div>
+            </CenterMorphModalContent>
+          </CenterMorphModal>
+        ) : null}
       </div>
 
       <Row label={t("providersTransfer")} hint={t("providersTransferHint")}>

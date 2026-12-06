@@ -40,6 +40,11 @@ export interface Config {
    * absent the request body carries no `reasoning_effort` / `thinking` field.
    */
   reasoningEffort?: ReasoningEffort;
+  /**
+   * The reasoning levels the selected model has. Absent means every level may be
+   * sent; a list means only those may be; an empty list means none is sent.
+   */
+  reasoningEfforts?: ReasoningEffort[];
 }
 
 /**
@@ -49,6 +54,43 @@ export interface Config {
 export const REASONING_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
+
+/**
+ * A provider's declared levels, mapped to Nexon's own vocabulary: lower-cased,
+ * `none` dropped (it means "no reasoning", not a level), unknown names dropped,
+ * and duplicates kept once in first-seen order. An array with nothing left is a
+ * real answer: the provider listed levels and none of them is one Nexon has.
+ * `undefined` means the input was not a list at all, so nothing was declared.
+ */
+export function normalizeReasoningLevels(values: unknown): ReasoningEffort[] | undefined {
+  if (!Array.isArray(values)) return undefined;
+  const levels: ReasoningEffort[] = [];
+  for (const value of values) {
+    if (typeof value !== "string") continue;
+    const level = value.trim().toLowerCase();
+    if (level === "none") continue;
+    if (!(REASONING_EFFORTS as readonly string[]).includes(level)) continue;
+    if (!levels.includes(level as ReasoningEffort)) levels.push(level as ReasoningEffort);
+  }
+  return levels;
+}
+
+/**
+ * The levels one declared list names. A list with no string entries at all says
+ * nothing. `none` is not a level; when nothing survives, an empty list means the
+ * model has no levels only when every entry was `none`, and "not said" otherwise.
+ */
+export function declaredReasoningLevels(values: unknown): ReasoningEffort[] | undefined {
+  if (!Array.isArray(values)) return undefined;
+  const named = values.filter((value): value is string => typeof value === "string");
+  if (named.length === 0) return undefined;
+  const levels = normalizeReasoningLevels(named) ?? [];
+  if (levels.length > 0) return levels;
+  // "no levels" is the answer only when that is all the list said: every entry, not just every string.
+  return values.every((value) => typeof value === "string" && value.trim().toLowerCase() === "none")
+    ? []
+    : undefined;
+}
 
 export interface Pricing {
   input: number;

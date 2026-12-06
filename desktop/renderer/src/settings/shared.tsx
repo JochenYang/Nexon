@@ -9,19 +9,21 @@
 import type { ReactNode } from "react";
 import { cn } from "@/lib/utils";
 
-export function Card({ title, children, className }: {
+export function Card({ title, children, className, fill = false }: {
   title?: string;
   children: ReactNode;
   className?: string;
+  /** The card takes the height its page has left, and its body stretches with it. */
+  fill?: boolean;
 }) {
   return (
-    <section className={cn("rounded-lg border border-border bg-background", className)}>
+    <section className={cn("rounded-lg border border-border bg-background", fill && "flex min-h-0 flex-1 flex-col", className)}>
       {title ? (
         <h3 className="border-b border-border px-4 py-2 text-caption font-medium text-muted-foreground">
           {title}
         </h3>
       ) : null}
-      <div className="divide-y divide-border">{children}</div>
+      <div className={cn("divide-y divide-border", fill && "flex min-h-0 flex-1 flex-col")}>{children}</div>
     </section>
   );
 }

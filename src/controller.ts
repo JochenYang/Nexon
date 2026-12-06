@@ -19,6 +19,7 @@ import { suggestNext, type Suggestion } from "./suggestions.js";
 import { TraceCollector, withTrace, sanitizeUrl, type TraceEntry } from "./trace.js";
 import { oneLine } from "./text.js";
 import { isReasoningEffort, type Provider } from "./provider.js";
+import { modelEntry, modelInputs } from "./providers/store.js";
 import { redactSecrets } from "./memory.js";
 import type { Config, ChatMessage, ContentPart } from "./types.js";
 
@@ -48,7 +49,7 @@ export interface ControllerOptions {
 }
 
 const HISTORY_TYPES = new Set([
-  "user", "assistant", "reasoning", "tool", "finish", "compaction", "interrupt", "turn_end", "changes", "context_edit", "shared",
+  "user", "assistant", "reasoning", "model_call", "tool", "finish", "compaction", "interrupt", "turn_end", "changes", "context_edit", "shared",
   "approval_request", "approval_result", "stall_warning", "stall_stop",
 ]);
 
@@ -166,6 +167,8 @@ export class SessionController {
   private liveReasoningStarted = 0;
   /** When the thought was over: the moment the reply's first word arrived. What the reply then took is not the thought's time. */
   private liveReasoningEnded = 0;
+  /** When the tool that is running began. */
+  private liveToolStarted = 0;
   busy = false;
   stopping = false;
   since: number | null = null;
@@ -431,11 +434,17 @@ export class SessionController {
         break;
       case "model_call": {
         this.keepAnswer();
-        this.emit({ type: "model_call", turn: this.agent.meta.turn });
+        // Kept in the journal as well: what each call of a turn used and how long it took is what
+        // the call trace shows for that step, after a reload as while it runs.
+        this.emit({
+          type: "model_call", turn: this.agent.meta.turn, at: Date.now() / 1000,
+          usage: d.usage ?? null, durationMs: Number(d.durationMs ?? 0), toolCalls: Number(d.toolCalls ?? 0),
+        });
         this.patch({ turns: this.agent.meta.modelCalls });
         break;
       }
       case "tool_start":
+        this.liveToolStarted = Date.now() / 1000;
         this.emit({ type: "tool_start", name: String(d.name ?? "bash"), args: d.args ?? {} });
         break;
       case "tool_end": {
@@ -446,6 +455,9 @@ export class SessionController {
         this.write({
           type: "tool", name: String(d.name ?? "bash"), args, done: true,
           ok: d.ok !== false, status: String(d.status ?? ""), output: String(d.output ?? ""), at: Date.now() / 1000,
+          // When the tool began, for how long it took on a reload. Approvals come before the start,
+          // so the time a person took to answer is not counted as the tool's.
+          startedAt: this.liveToolStarted || undefined,
         });
         break;
       }
@@ -620,7 +632,8 @@ export class SessionController {
         this.agent.steer(this.expand(clean));
         this.asked += 1;
         this.patch({ asked: this.asked });
-        const ev: UiEvent = { type: "user", text: clean, n: this.asked, at: Date.now() / 1000 };
+        // Said in the record as a steer: it belongs to the turn that is running, and does not start another.
+        const ev: UiEvent = { type: "user", text: clean, n: this.asked, at: Date.now() / 1000, steer: true };
         this.emit(ev);
         return { result: "steered" };
       }
@@ -647,9 +660,30 @@ export class SessionController {
   /** Save one upload and mark it for the next message. */
   addAttachment(name: string, data: string | Buffer, mime?: string): Attachment {
     const item = this.attachmentStore.add(name, data, mime);
+    // A model said not to take images is not sent one. The upload is undone at once, so nothing
+    // of it is kept, and the reason is the service's to give. Whether the model takes images is
+    // read after the upload only so that the file is classified once; when that cannot be read
+    // the model counts as not said either way, and the upload is kept.
+    let takes = true;
+    try {
+      takes = this.modelTakesImages();
+    } catch {
+      takes = true;
+    }
+    if (item.kind === "image" && !takes) {
+      this.attachmentStore.remove(item.id);
+      throw new Error("This model does not take images. Pick a model that does, or say so in the provider's settings.");
+    }
     this.pendingAttachments.add(item.id);
     this.emitAttachmentsChanged();
     return item;
+  }
+
+  /** Whether the session's model takes images. A model that was not said either way is not refused. */
+  private modelTakesImages(): boolean {
+    if (this.providerId === null) return true;
+    const inputs = modelInputs(modelEntry(this.store.home, this.providerId, this.agent.cfg.model));
+    return inputs === undefined || inputs.includes("image");
   }
 
   /** Remove one upload (its file too). False when the id is unknown. */
@@ -671,13 +705,23 @@ export class SessionController {
     // shortcut: this reads every stored attachment, history included. Revisit if
     // sessions accumulate large images; the store's part builder needs a filter.
     const all = this.attachmentStore.contentParts("");
+    // An image attached before the model was changed to one that does not take them is left out
+    // here: the message goes with what the model can read.
+    let takes = true;
+    try {
+      takes = this.modelTakesImages();
+    } catch {
+      takes = true;
+    }
     const parts: ContentPart[] = [];
     const names: string[] = [];
     items.forEach((item, index) => {
       if (!this.pendingAttachments.has(item.id)) return;
       const part = all[index];
-      if (part) parts.push(part);
-      names.push(item.name);
+      if (part && (takes || part.type !== "image_url")) {
+        parts.push(part);
+        names.push(item.name);
+      }
     });
     this.pendingAttachments.clear();
     // The page draws its badge from `pending`; clearing it here must tell the page, or the badge
@@ -992,6 +1036,7 @@ export class SessionController {
       this.liveReasoning = "";
       this.liveReasoningStarted = 0;
       this.liveReasoningEnded = 0;
+      this.liveToolStarted = 0;
       this.patch({ turns: this.agent.meta.turn });
       // A trust granted during the turn could not touch the transcript; it can now.
       this.flushSkillBlock();
@@ -1012,6 +1057,12 @@ export class SessionController {
     if (key === "model" && typeof value === "string" && value) {
       this.agent.cfg.model = value;
       this.patch({ model: value });
+      // The levels the model was said to have follow the model, so an effort the new one lacks is
+      // left out of its requests from now on, and one it has is sent again.
+      const efforts = this.providerId === null ? undefined : modelEntry(this.store.home, this.providerId, value)?.efforts;
+      const cfg = this.agent.cfg;
+      if (Array.isArray(efforts)) cfg.reasoningEfforts = [...efforts];
+      else delete cfg.reasoningEfforts;
     }
     if (key === "mode" && typeof value === "string" && ["plan", "confirm", "autonomous", "full"].includes(value)) {
       this.patch({ mode: value });

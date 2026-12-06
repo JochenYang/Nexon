@@ -10,7 +10,7 @@ import { Agent } from "../src/agent.js";
 import { startServer, type RunningServer } from "../src/server.js";
 import { SessionStore, saveSettings } from "../src/session.js";
 import { providerForResolved } from "../src/providers/factory.js";
-import { providerModels } from "../src/providers/discovery.js";
+import { discoverProviderModels } from "../src/providers/discovery.js";
 import { probeProvider } from "../src/providers/probe.js";
 import { resolveProvider } from "../src/providers/resolve.js";
 import {
@@ -454,10 +454,10 @@ test("probe and discovery accept openai-responses and send the bearer header", a
     assert.equal(server.requests[0].url, "/v1/models");
     assert.equal(server.requests[0].headers.authorization, `Bearer ${secret}`);
 
-    const models = await providerModels({
+    const models = await discoverProviderModels({
       apiBase: `${server.url}/v1`, protocol: "openai-responses", apiKey: secret,
     }, { resolver: async () => [{ address: "127.0.0.1", family: 4 }] });
-    assert.deepEqual(models, ["resp-model"]);
+    assert.deepEqual(models.map((model) => model.id), ["resp-model"]);
     assert.equal(server.requests[1].url, "/v1/models");
     assert.equal(server.requests[1].headers.authorization, `Bearer ${secret}`);
   } finally {

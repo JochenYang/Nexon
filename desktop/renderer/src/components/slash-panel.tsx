@@ -71,7 +71,7 @@ function sourceWord(source: string | undefined, labels: SlashPanelLabels): strin
 
 export function SlashPanel({ query, commands, skills, active, labels, onPickCommand, onPickSkill }: SlashPanelProps) {
   return (
-    <AgentDisclosure open className="mb-2 rounded-2xl border border-border bg-card shadow-elevation-high">
+    <AgentDisclosure open bleed className="mb-2 rounded-2xl border border-border bg-card shadow-elevation-high">
       <div className="p-2" data-testid="slash-panel">
         {/* What was typed, as the panel's own first line: the prompt keeps the focus. */}
         <div className="flex items-center gap-2 px-2 py-1 text-caption text-muted-foreground" data-testid="slash-query">

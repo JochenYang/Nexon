@@ -18,7 +18,7 @@
 import { useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/utils";
 
-/** The levels, from the least to the most reasoning. A model that lacks one says so when asked. */
+/** The levels, from the least to the most reasoning; a track offers the ones the model was said to have. */
 export const EFFORT_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type EffortLevel = (typeof EFFORT_LEVELS)[number];
 
@@ -41,20 +41,31 @@ interface Palette {
   dark: boolean;
 }
 
-export function EffortSlider({ value, onChange, label, dimmed = false, active = true }: {
+export function EffortSlider({ value, onChange, label, levels = EFFORT_LEVELS, dimmed = false, active = true }: {
   value: EffortLevel;
   onChange: (level: EffortLevel) => void;
   /** The track's accessible name. */
   label: string;
+  /**
+   * The levels the track offers, from the least to the most reasoning: the ones the model was said
+   * to have, in the order they are named here. All of them when the model was not said to lack any.
+   */
+  levels?: readonly EffortLevel[];
   /** Shown while no level is chosen: the track then shows where "medium" is, faintly. */
   dimmed?: boolean;
   /** Whether the track is on screen. While it is not, nothing is drawn. */
   active?: boolean;
 }) {
+  const stops = levels.length > 0 ? levels : EFFORT_LEVELS;
   const trackRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const targetRef = useRef(0);
-  targetRef.current = EFFORT_LEVELS.indexOf(value) / (EFFORT_LEVELS.length - 1);
+  // Where the knob is on a track of this many stops; a track of one stop keeps it at its start.
+  const placeOf = (level: EffortLevel): number => {
+    const at = stops.indexOf(level);
+    return at < 0 || stops.length === 1 ? 0 : at / (stops.length - 1);
+  };
+  targetRef.current = placeOf(value);
   /** Puts the knob and the field at the chosen level without animation; set while the track is drawn. */
   const placeNow = useRef<() => void>(() => {});
   // Read from the system, and read again when the person changes the setting while the track is shown.
@@ -175,25 +186,26 @@ export function EffortSlider({ value, onChange, label, dimmed = false, active = 
     };
   }, [active, reduced]);
 
-  // Without animation there is no loop to carry the knob to a new level: it is placed there.
+  // Without animation there is no loop to carry the knob to a new level: it is placed there, also
+  // when the stops themselves change and the level stays.
   useEffect(() => {
     if (active && reduced) placeNow.current();
-  }, [value, active, reduced]);
+  }, [value, active, reduced, levels]);
 
   const pickFrom = (clientX: number) => {
     const track = trackRef.current;
     if (!track) return;
     const box = track.getBoundingClientRect();
     const across = (clientX - box.left - KNOB / 2) / Math.max(1, box.width - KNOB);
-    const index = Math.round(Math.max(0, Math.min(1, across)) * (EFFORT_LEVELS.length - 1));
-    onChange(EFFORT_LEVELS[index]);
+    const index = Math.round(Math.max(0, Math.min(1, across)) * (stops.length - 1));
+    onChange(stops[index]);
   };
   const step = (direction: number) => {
-    const index = Math.max(0, Math.min(EFFORT_LEVELS.length - 1, EFFORT_LEVELS.indexOf(value) + direction));
-    onChange(EFFORT_LEVELS[index]);
+    const index = Math.max(0, Math.min(stops.length - 1, stops.indexOf(value) + direction));
+    onChange(stops[index]);
   };
 
-  const index = EFFORT_LEVELS.indexOf(value);
+  const index = stops.indexOf(value);
   return (
     <div
       ref={trackRef}
@@ -201,11 +213,12 @@ export function EffortSlider({ value, onChange, label, dimmed = false, active = 
       tabIndex={0}
       aria-label={label}
       aria-valuemin={1}
-      aria-valuemax={EFFORT_LEVELS.length}
+      aria-valuemax={stops.length}
       aria-valuenow={index + 1}
       aria-valuetext={value}
       data-testid="effort-slider"
       data-level={value}
+      data-levels={stops.join(" ")}
       onPointerDown={(event) => {
         event.currentTarget.setPointerCapture(event.pointerId);
         pickFrom(event.clientX);
@@ -214,8 +227,8 @@ export function EffortSlider({ value, onChange, label, dimmed = false, active = 
       onKeyDown={(event) => {
         if (event.key === "ArrowLeft" || event.key === "ArrowDown") { event.preventDefault(); step(-1); }
         else if (event.key === "ArrowRight" || event.key === "ArrowUp") { event.preventDefault(); step(1); }
-        else if (event.key === "Home") { event.preventDefault(); onChange(EFFORT_LEVELS[0]); }
-        else if (event.key === "End") { event.preventDefault(); onChange(EFFORT_LEVELS[EFFORT_LEVELS.length - 1]); }
+        else if (event.key === "Home") { event.preventDefault(); onChange(stops[0]); }
+        else if (event.key === "End") { event.preventDefault(); onChange(stops[stops.length - 1]); }
       }}
       className={cn(
         "relative h-[26px] w-full cursor-pointer touch-none rounded-full border border-border bg-muted select-none",
@@ -235,8 +248,8 @@ export function EffortSlider({ value, onChange, label, dimmed = false, active = 
       />
       <canvas ref={canvasRef} aria-hidden="true" className="absolute inset-0 h-full w-full rounded-full" />
       {/* A stopper for each level, so the steps can be counted without reading the label. */}
-      {EFFORT_LEVELS.map((level, at) => {
-        const across = at / (EFFORT_LEVELS.length - 1);
+      {stops.map((level, at) => {
+        const across = stops.length === 1 ? 0 : at / (stops.length - 1);
         return (
           <span
             key={level}

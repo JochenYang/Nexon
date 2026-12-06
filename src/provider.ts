@@ -43,6 +43,8 @@ export interface OpenAIProviderOptions {
   baseUrl?: string;
   /** Model from the resolved profile, else `cfg.model`. */
   model?: string;
+  /** Output limit from the resolved model entry; absent keeps the request body unchanged. */
+  maxOutput?: number;
 }
 
 function requestBase(cfg: Config, override?: string): string {
@@ -63,20 +65,30 @@ export function isReasoningEffort(value: unknown): value is ReasoningEffort {
 /**
  * Read the optional reasoning-effort setting.
  *
- * Deliberately not declared on `Config`: providers treat it as an opt-in
- * extension so existing configs keep producing byte-identical request bodies
- * (no `reasoning_effort` / `thinking` field at all). Unknown values are ignored
+ * It is an opt-in extension: when absent the request body carries no
+ * `reasoning_effort` / `thinking` field at all. Unknown values are ignored
  * rather than guessed, so a typo cannot silently change the request.
  */
 export function resolveReasoning(cfg: Config): ReasoningEffort | undefined {
-  const raw = (cfg as Config & { reasoningEffort?: unknown }).reasoningEffort;
-  return isReasoningEffort(raw) ? raw : undefined;
+  const raw = cfg.reasoningEffort;
+  if (!isReasoningEffort(raw)) return undefined;
+  // A model said to have certain levels is not asked for another: the request goes without one,
+  // instead of being refused for a level the model does not have. An empty list means the model
+  // has no levels at all, so nothing is sent.
+  const has = cfg.reasoningEfforts;
+  if (Array.isArray(has) && !has.includes(raw)) return undefined;
+  return raw;
 }
 
 /** Only add the field when the caller opted in; keep the default body unchanged. */
 function reasoningField(cfg: Config): Record<string, unknown> {
   const effort = resolveReasoning(cfg);
   return effort ? { reasoning_effort: effort } : {};
+}
+
+/** Chat Completions calls the output limit `max_tokens`; add it only when one was set. */
+function maxTokensField(maxOutput: number | undefined): Record<string, unknown> {
+  return maxOutput !== undefined ? { max_tokens: maxOutput } : {};
 }
 
 function usageOf(raw: unknown): Usage {
@@ -302,6 +314,7 @@ export class OpenAIChatProvider implements Provider {
       stream: true, temperature: 0,
       stream_options: { include_usage: true },
       ...reasoningField(cfg),
+      ...maxTokensField(this.options.maxOutput),
     };
     const headers = authHeader(cfg, this.options.apiKey);
     const key = credentialOf(cfg, this.options.apiKey);
@@ -365,6 +378,7 @@ export class OpenAIJsonProvider implements Provider {
       body: JSON.stringify({
         model: requestModel(cfg, this.options.model), messages, tools, tool_choice: opts?.toolChoice ?? "auto", temperature: 0,
         ...reasoningField(cfg),
+        ...maxTokensField(this.options.maxOutput),
       }),
       signal: opts?.signal ?? AbortSignal.timeout(300_000),
       redirect: "manual",

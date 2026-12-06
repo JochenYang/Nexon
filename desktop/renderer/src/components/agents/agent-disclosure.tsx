@@ -9,6 +9,13 @@ export interface AgentDisclosureProps
   extends Omit<HTMLMotionProps<"div">, "animate" | "initial"> {
   open: boolean;
   openHeight?: CSSProperties["height"];
+  /**
+   * Lets what the box paints outside its border — a floating panel's shadow — be seen while it is
+   * open: the clip then reaches past the box on every side. Without it the shadow exists only
+   * inside the box's rectangle, so it shows in the notches of the rounded corners alone, as a
+   * dark wedge under each corner.
+   */
+  bleed?: boolean;
 }
 
 /**
@@ -20,6 +27,7 @@ export interface AgentDisclosureProps
 export function AgentDisclosure({
   open,
   openHeight = "auto",
+  bleed = false,
   className,
   style,
   transition,
@@ -41,7 +49,12 @@ export function AgentDisclosure({
           ? { opacity: open ? 1 : 0 }
           : {
               opacity: open ? 1 : 0,
-              clipPath: open ? "inset(0 0 0% 0)" : "inset(0 0 100% 0)",
+              // The open clip reaches past the box when the box has a shadow to show. Both ends of
+              // the move are written with the same units, so every frame between them is a valid
+              // inset and the reveal plays as one; a percentage beside a length would not be.
+              clipPath: open
+                ? (bleed ? "inset(-40px -40px -40px -40px)" : "inset(0 0 0% 0)")
+                : (bleed ? "inset(0px 0px 100% 0px)" : "inset(0 0 100% 0)"),
               y: open ? 0 : -4,
             }
       }

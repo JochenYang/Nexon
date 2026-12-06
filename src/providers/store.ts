@@ -17,17 +17,32 @@ import { execFile, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { REASONING_EFFORTS, type ReasoningEffort } from "../types.js";
 
 export type ProviderProtocol = "openai-chat" | "anthropic" | "openai-responses";
+
+/** What a model can be said to take as input. Only images reach the model today; the rest is said about a model and not yet used. */
+export const MODEL_INPUTS = ["text", "image", "file", "audio", "video"] as const;
+export type ModelInput = (typeof MODEL_INPUTS)[number];
 
 /** One model entry of a profile. Only `id` is required. */
 export interface ProviderModel {
   id: string;
   /** Context window in tokens; a finite non-negative integer. */
   contextWindow?: number;
+  /** Said the model takes images, before `inputs` existed; `inputs` wins when both are present. */
   vision?: boolean;
   /** Absent means enabled; `false` keeps the model out of default selection. */
   enabled?: boolean;
+  /**
+   * The reasoning levels the model has. Absent means unknown (every level may be
+   * offered). An empty array means the model has none: no level is ever sent.
+   */
+  efforts?: ReasoningEffort[];
+  /** What the model takes as input. Absent means it was not said. */
+  inputs?: ModelInput[];
+  /** Output limit in tokens for this model; absent means the request is sent without one. */
+  maxOutput?: number;
 }
 
 /** One provider profile. No secrets: `keyRef` names where the key lives. */
@@ -60,6 +75,11 @@ export interface ProviderDraft {
   defaultModel?: string | null;
   pinned?: boolean | null;
   enabled?: boolean | null;
+  /**
+   * Set to true to allow moving a keyed profile to a different host. Without it the save is
+   * refused, so a stored or env-provided key is never sent to a new host by a silent edit.
+   */
+  confirmKeyRedirect?: boolean;
 }
 
 /** Key status for the UI: never contains the key itself. */
@@ -101,6 +121,8 @@ const CONTROL_CHARS = /[\u0000-\u001F\u007F]/;
 const MAX_NAME_CHARS = 200;
 const MAX_MODELS = 500;
 const MAX_MODEL_ID_CHARS = 200;
+/** Upper bound for a model's output limit; far above any model's real ceiling. */
+export const MAX_OUTPUT_TOKENS = 2_000_000;
 const MAX_KEY_BYTES = 8192;
 const MAX_API_BASE_CHARS = 2048;
 const MAX_ENV_NAME_CHARS = 128;
@@ -223,6 +245,41 @@ function psQuote(value: string): string {
 
 let cachedUserSid: string | undefined;
 
+/** Windows PowerShell, wherever it is on this machine. */
+function windowsPowerShell(): string {
+  return systemPath("WindowsPowerShell", "v1.0", "powershell.exe");
+}
+
+/**
+ * Windows PowerShell started with the one module path that can be trusted: its own. Started with
+ * the module path of PowerShell 7 in its environment, as it is when the app was launched from that
+ * shell, it finds that shell's copy of a module first and cannot load it, so `Get-Acl` fails.
+ * Started without the variable it would also look in the person's own documents folder, where
+ * anything could stand in for a command the permission check relies on. Whatever spelling of the
+ * variable the environment already holds is replaced.
+ */
+function windowsPowerShellOptions(timeout: number): { encoding: "utf8"; windowsHide: true; env: NodeJS.ProcessEnv; timeout: number } {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [name, value] of Object.entries(process.env)) {
+    if (name.toLowerCase() !== "psmodulepath") env[name] = value;
+  }
+  env.PSModulePath = systemPath("WindowsPowerShell", "v1.0", "Modules");
+  return { encoding: "utf8", windowsHide: true, env, timeout };
+}
+
+/**
+ * The arguments for one command. Its output is asked for in UTF-8 first, so that an error the shell
+ * reports on the way is readable whatever encoding the console uses.
+ */
+function windowsPowerShellArgs(command: string): string[] {
+  return [
+    "-NoProfile",
+    "-NonInteractive",
+    "-Command",
+    `try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}; ${command}`,
+  ];
+}
+
 /** The current account's SID. Uses the SID, never a localized account name. */
 function currentWindowsUserSid(): string {
   if (cachedUserSid !== undefined) return cachedUserSid;
@@ -239,16 +296,9 @@ function currentWindowsUserSid(): string {
     return cachedUserSid;
   }
 
-  const powershell = spawnSync(
-    systemPath("WindowsPowerShell", "v1.0", "powershell.exe"),
-    [
-      "-NoProfile",
-      "-NonInteractive",
-      "-Command",
-      "[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
-    ],
-    { encoding: "utf8", windowsHide: true, timeout: 20_000 },
-  );
+  const powershell = spawnSync(windowsPowerShell(), windowsPowerShellArgs(
+    "[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
+  ), windowsPowerShellOptions(20_000));
   const fromPwsh =
     !powershell.error && powershell.status === 0
       ? /S-1-\d+(?:-\d+)+/.exec(powershell.stdout ?? "")
@@ -326,20 +376,31 @@ function unverifiableAclError(file: string, detail: string): Error {
 
 /**
  * Why an inspection answered nothing usable: it was stopped for running out of time (reported by
- * its signal, not by a code), another process error, a non-zero exit with the shell's last words,
- * or an empty answer. The shell's output names the file at most, never what it holds.
+ * its signal, not by a code), could not start, exited without an answer and said why, or printed
+ * nothing. What the shell said is passed on in its first line, the one a person can read; the
+ * lines after it only say where in the script it happened and how the shell classifies it. The
+ * command it was asked to run is not passed on, since it is long and says nothing to act on. The
+ * shell's output names the file at most, never what it holds.
  */
 function inspectionFailure(
   error: { code?: unknown; message: string; killed?: boolean; signal?: string | null } | undefined,
   status: number | null,
   stderr: string,
 ): string {
+  let said = "";
+  for (const raw of stderr.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line === "" || /^[+|~]/.test(line) || /^(at |in |categoryinfo|fullyqualifiederrorid)/i.test(line)) continue;
+    said = line.replace(/\s+/g, " ").slice(0, 200);
+    break;
+  }
   if (error) {
     if (error.killed || error.signal) return "it did not finish in time";
-    return typeof error.code === "string" && error.code !== "" ? error.code : error.message;
+    if (said !== "") return `the inspection failed: ${said}`;
+    if (typeof error.code === "string" && error.code !== "") return error.code;
+    return "the inspection could not run";
   }
   if (status !== 0) {
-    const said = stderr.replace(/\s+/g, " ").trim().slice(-200);
     return said === "" ? `the inspection exited with status ${status}` : `the inspection exited with status ${status}: ${said}`;
   }
   return "the inspection printed nothing";
@@ -391,9 +452,9 @@ function refuseInsecureAcl(file: string, userSid: string, stdout: string): void 
 function assertWindowsCredentialsAcl(file: string): void {
   const userSid = currentWindowsUserSid();
   const result = spawnSync(
-    systemPath("WindowsPowerShell", "v1.0", "powershell.exe"),
-    ["-NoProfile", "-NonInteractive", "-Command", aclInspectionScript(file)],
-    { encoding: "utf8", windowsHide: true, timeout: 20_000 },
+    windowsPowerShell(),
+    windowsPowerShellArgs(aclInspectionScript(file)),
+    windowsPowerShellOptions(20_000),
   );
   if (result.error || result.status !== 0) {
     throw unverifiableAclError(file, inspectionFailure(result.error, result.status, result.stderr ?? ""));
@@ -425,9 +486,9 @@ function inspectOnce(file: string, signature: string, budgetMs: number): Promise
       return;
     }
     execFile(
-      systemPath("WindowsPowerShell", "v1.0", "powershell.exe"),
-      ["-NoProfile", "-NonInteractive", "-Command", aclInspectionScript(file)],
-      { encoding: "utf8", windowsHide: true, timeout: budgetMs },
+      windowsPowerShell(),
+      windowsPowerShellArgs(aclInspectionScript(file)),
+      windowsPowerShellOptions(budgetMs),
       (error, stdout, stderr) => {
         if (error) {
           // Not remembered as a refusal of the file: the inspection itself failed — most often by
@@ -591,9 +652,9 @@ export function fileRestrictedWithin(file: string, budgetMs: number): Promise<bo
     };
     try {
       inspection = execFile(
-        systemPath("WindowsPowerShell", "v1.0", "powershell.exe"),
-        ["-NoProfile", "-NonInteractive", "-Command", aclInspectionScript(file)],
-        { encoding: "utf8", windowsHide: true, timeout: 20_000 },
+        windowsPowerShell(),
+        windowsPowerShellArgs(aclInspectionScript(file)),
+        windowsPowerShellOptions(20_000),
         onInspected,
       );
     } catch {
@@ -754,6 +815,25 @@ function normalizeModel(raw: unknown): ProviderModel {
   if (row.vision !== undefined && row.vision !== null) {
     if (typeof row.vision !== "boolean") throw new Error("vision must be a boolean.");
     model.vision = row.vision;
+  }
+  if (row.efforts !== undefined && row.efforts !== null) {
+    if (!Array.isArray(row.efforts) || row.efforts.some((level) => !(REASONING_EFFORTS as readonly unknown[]).includes(level))) {
+      throw new Error(`efforts must be a list of reasoning levels: ${REASONING_EFFORTS.join(", ")}.`);
+    }
+    model.efforts = [...new Set(row.efforts as ReasoningEffort[])];
+  }
+  if (row.inputs !== undefined && row.inputs !== null) {
+    if (!Array.isArray(row.inputs) || row.inputs.some((kind) => !(MODEL_INPUTS as readonly string[]).includes(kind))) {
+      throw new Error(`inputs must be a list of input types: ${MODEL_INPUTS.join(", ")}.`);
+    }
+    model.inputs = [...new Set(row.inputs as ModelInput[])];
+  }
+  if (row.maxOutput !== undefined && row.maxOutput !== null) {
+    const limit = row.maxOutput;
+    if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > MAX_OUTPUT_TOKENS) {
+      throw new Error(`maxOutput must be an integer from 1 to ${MAX_OUTPUT_TOKENS}.`);
+    }
+    model.maxOutput = limit;
   }
   if (row.enabled !== undefined && row.enabled !== null) {
     if (typeof row.enabled !== "boolean") throw new Error("enabled must be a boolean.");
@@ -916,6 +996,20 @@ export function getProvider(home: string, id: string): ProviderProfile | null {
   return loadProviders(home).find((row) => row.id === id) ?? null;
 }
 
+/** A profile's entry for one of its models; undefined for a model it does not list. */
+export function modelEntry(home: string, providerId: string, model: string): ProviderModel | undefined {
+  return getProvider(home, providerId)?.models?.find((row) => row.id === model);
+}
+
+/**
+ * What a model takes as input, when that was said for it: `inputs` when it has one, else images
+ * when it was marked as seeing them. A model that says nothing about it is not refused anything.
+ */
+export function modelInputs(entry: ProviderModel | undefined): ModelInput[] | undefined {
+  if (entry?.inputs) return entry.inputs;
+  return entry?.vision ? ["text", "image"] : undefined;
+}
+
 function slugOf(name: string): string {
   return (
     name
@@ -945,9 +1039,6 @@ function uniqueId(name: string, rows: ProviderProfile[]): string {
  * draft's value: passing the object read from {@link listProviders} keeps them,
  * omitting one clears it — except `defaultModel`, where omitting the field keeps
  * the saved choice and `null` (or an empty string) clears it.
- *
- * A profile that has a stored key may not change its endpoint or protocol: the
- * existing key would then be sent to a different host. Remove the key first.
  */
 export function saveProvider(home: string, draft: ProviderDraft): ProviderProfile {
   const input = asRecord(draft);
@@ -1014,20 +1105,33 @@ export function saveProvider(home: string, draft: ProviderDraft): ProviderProfil
     );
   }
 
-  if (current) {
-    const currentRef = current.keyRef === undefined ? null : parseKeyRef(current.keyRef);
-    const envName = currentRef?.kind === "env" ? currentRef.name : undefined;
-    const hasKeySource = envName !== undefined || hasStoredCredential(home, id);
-    if (hasKeySource && (current.apiBase !== apiBase || current.protocol !== protocol)) {
-      throw new Error(
-        envName === undefined
-          ? `Provider "${id}" already has a stored key; its endpoint or protocol cannot change. ` +
-              "Remove the key and re-enter it after the change."
-          : `Provider "${id}" already has an env:${envName} key source; its endpoint or protocol ` +
-              "cannot change. Remove the key reference first.",
-      );
-    }
-  } else if (ref?.kind === "store" && hasStoredCredential(home, id)) {
+  // The confirmation covers every key the resulting profile could read, and an origin change
+  // includes a scheme change: `URL.host` alone would let https become http without a word, and the
+  // key would then travel in plain text.
+  const currentRef = current?.keyRef === undefined ? null : parseKeyRef(current.keyRef);
+  const draftReadsEnv = ref?.kind === "env";
+  const currentReadsEnv = currentRef?.kind === "env";
+  const hasKeySource = draftReadsEnv || currentReadsEnv || hasStoredCredential(home, id);
+  const origin = parsedBase.origin.toLowerCase();
+  const before = current === undefined ? null : new URL(current.apiBase).origin.toLowerCase();
+  // A profile being created has no previous origin, so its endpoint always counts as changed.
+  const originChanged = before === null || before !== origin;
+  if (hasKeySource && originChanged && input.confirmKeyRedirect !== true) {
+    const host = parsedBase.host;
+    const plainText = parsedBase.protocol === "http:" ? " in plain text" : "";
+    // The message names origins, never the stored addresses: an address may carry a query string.
+    const change = before === null
+      ? `its key is sent to ${origin}`
+      : `changing the endpoint from ${before} to ${origin} sends that key there`;
+    throw Object.assign(
+      new Error(
+        `Provider "${id}" has a key; ${change}${plainText}. Confirm the change to proceed.`,
+      ),
+      { code: "key-redirect" as const, host },
+    );
+  }
+
+  if (!current && ref?.kind === "store" && hasStoredCredential(home, id)) {
     throw new Error(
       `A stored key already exists for "${id}" but no provider profile; ` +
         "remove the key and re-enter it after creating the profile.",
@@ -1055,6 +1159,23 @@ export function saveProvider(home: string, draft: ProviderDraft): ProviderProfil
   const next = current ? rows.map((row) => (row.id === id ? profile : row)) : [...rows, profile];
   writeProviders(home, next);
   return profile;
+}
+
+/**
+ * Set or clear one profile's default model without the caller writing the rest of the profile.
+ * The read and the write happen here, so an edit the settings page made in between the composer's
+ * read and this call is never rolled back. `null` clears the choice.
+ */
+export function setDefaultModel(home: string, id: string, model: string | null): ProviderProfile {
+  const current = getProvider(home, id);
+  if (!current) throw new Error(`Unknown provider: ${id}`);
+  if (model !== null && typeof model !== "string") {
+    throw new Error("defaultModel must be a string or null.");
+  }
+  if (typeof model === "string" && model.trim() === "") {
+    throw new Error("defaultModel must be a non-empty string, or null to clear it.");
+  }
+  return saveProvider(home, { ...current, defaultModel: model });
 }
 
 /**

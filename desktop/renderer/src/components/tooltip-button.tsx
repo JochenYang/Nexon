@@ -36,7 +36,8 @@ export function TooltipButton({ label, side = "bottom", children, ...props }: To
           {children}
         </Button>
       </TooltipTrigger>
-      <TooltipContent side={side}>{label}</TooltipContent>
+      {/* The label is words, not a control: it must never take a press meant for what lies under it. */}
+      <TooltipContent side={side} interactive={false}>{label}</TooltipContent>
     </Tooltip>
   );
 }

@@ -70,6 +70,7 @@ export function AddContextPanel({ open, skills, labels, onAttach, onPickSkill }:
   return (
     <AgentDisclosure
       open={open}
+      bleed
       className={cn("rounded-2xl border border-border bg-card shadow-elevation-high", open && "mb-2")}
     >
       <div className="p-3" data-testid="add-context-panel">

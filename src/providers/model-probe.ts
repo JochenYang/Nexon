@@ -20,6 +20,8 @@ import { describeKey, getProvider, readKey } from "./store.js";
 export interface ModelProbe {
   ok: boolean;
   ms: number;
+  /** 200 when the model answered; the transport's HTTP status when the request was refused. */
+  status?: number;
   /** The start of the model's answer. */
   reply?: string;
   /** Why the model could not be reached; the key never appears in it. */
@@ -38,6 +40,12 @@ const inFlight = new Map<string, Promise<ModelProbe>>();
 const MAX_AT_ONCE = 4;
 let atOnce = 0;
 const waiting: Array<() => void> = [];
+
+/** The HTTP status a transport attached to its error; absent for a network-level failure. */
+function statusOf(error: unknown): number | undefined {
+  const status = error && typeof error === "object" ? (error as { status?: unknown }).status : undefined;
+  return typeof status === "number" ? status : undefined;
+}
 
 /** Runs `work` once a place is free, in the order the requests came. */
 async function oneOfFew<T>(work: () => Promise<T>): Promise<T> {
@@ -68,11 +76,16 @@ export function probeModel(home: string, providerId: string, model: string): Pro
 
 async function askModel(home: string, providerId: string, model: string): Promise<ModelProbe> {
   const started = Date.now();
-  const failed = (error: unknown): ModelProbe => ({
-    ok: false,
-    ms: Date.now() - started,
-    error: sanitizeText(error instanceof Error ? error.message : String(error)),
-  });
+  const failed = (error: unknown): ModelProbe => {
+    const status = statusOf(error);
+    return {
+      ok: false,
+      ms: Date.now() - started,
+      // A network failure has no HTTP status; the field stays absent rather than becoming a guess.
+      ...(status !== undefined ? { status } : {}),
+      error: sanitizeText(error instanceof Error ? error.message : String(error)),
+    };
+  };
 
   const profile = getProvider(home, providerId);
   if (!profile) return failed(new Error("No such provider."));
@@ -101,7 +114,7 @@ async function askModel(home: string, providerId: string, model: string): Promis
       undefined,
       { toolChoice: "none", signal: AbortSignal.timeout(TIMEOUT_MS), streamMaxRetries: 0 },
     );
-    return { ok: true, ms: Date.now() - started, reply: (answer.content ?? "").trim().slice(0, REPLY_CHARS) };
+    return { ok: true, ms: Date.now() - started, status: 200, reply: (answer.content ?? "").trim().slice(0, REPLY_CHARS) };
   } catch (error) {
     return failed(error);
   }

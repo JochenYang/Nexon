@@ -23,7 +23,8 @@ import { loadConfig, loadHomeConfig } from "./config.js";
 import { sanitizeUrl } from "./trace.js";
 import { oneLine } from "./text.js";
 import { listModels } from "./providers/models.js";
-import { providerModels } from "./providers/discovery.js";
+import { discoverProviderModels } from "./providers/discovery.js";
+import { lookupModel } from "./providers/model-catalog.js";
 import { probeModel } from "./providers/model-probe.js";
 import { probeProvider } from "./providers/probe.js";
 import {
@@ -37,6 +38,7 @@ import {
   listProviders,
   readKey,
   saveProvider,
+  setDefaultModel,
   setKey,
   unreadableProviderIds,
   type KeyDescription,
@@ -48,7 +50,7 @@ import { PROVIDER_TEMPLATES } from "./providers/templates.js";
 import { providerForResolved } from "./providers/factory.js";
 import { resolveProvider } from "./providers/resolve.js";
 import { FallbackProvider, isReasoningEffort, OpenAIChatProvider, OpenAIJsonProvider } from "./provider.js";
-import type { Config } from "./types.js";
+import type { Config, ReasoningEffort } from "./types.js";
 import type { Provider } from "./provider.js";
 
 /** What the terminal panel needs from a shell, whether it is a pty or a pipe. */
@@ -334,7 +336,7 @@ export class WebHub {
       }
       // Without an injected provider, the saved provider profile selects the
       // protocol; with no profiles at all the legacy fallback is unchanged.
-      const selection: { provider: Provider; contextWindow?: number; model?: string; providerId?: string | null } = this.provider
+      const selection: { provider: Provider; contextWindow?: number; model?: string; providerId?: string | null; efforts?: ReasoningEffort[] } = this.provider
         ? { provider: this.provider, providerId: null }
         : this.sessionProvider(saved);
       // The model this session will actually request, so `cfg.model`, the page's composer and the
@@ -345,6 +347,11 @@ export class WebHub {
       // A model's own context window (from its profile entry) wins over the
       // configured default; an absent value leaves the config untouched.
       if (selection.contextWindow !== undefined) override.contextWindow = selection.contextWindow;
+      // The levels the model was said to have travel with the session, so a saved effort outside
+      // them is left out of the request rather than sent and refused.
+      if (selection.efforts !== undefined) {
+        override.reasoningEfforts = selection.efforts;
+      }
       c = new SessionController({ id, cwd: record.cwd, store: this.store, provider: selection.provider,
         providerId: selection.providerId ?? null, configOverride: override, ...(this.mcp ? { mcp: this.mcp } : {}) });
       this.controllers.set(id, c);
@@ -366,6 +373,8 @@ export class WebHub {
     model?: string;
     /** The profile the transport was built from; null on the legacy config path. */
     providerId: string | null;
+    /** The reasoning levels the model was said to have; absent when the profile said nothing. */
+    efforts?: ReasoningEffort[];
   } {
     const savedProvider = typeof saved.provider === "string" ? saved.provider : "";
     if (savedProvider !== "" && !getProvider(this.store.home, savedProvider)
@@ -394,6 +403,7 @@ export class WebHub {
       model: resolved.model,
       providerId: resolved.providerId,
       ...(resolved.contextWindow !== undefined ? { contextWindow: resolved.contextWindow } : {}),
+      ...(resolved.efforts !== undefined ? { efforts: resolved.efforts } : {}),
     };
   }
 
@@ -986,6 +996,13 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
     const cfg: Config = { ...currentConfig(undefined, hub.store.home), ...hub.configOverride };
     return json(res, 200, await discoverModels(cfg));
   }
+  // The public catalog, matched locally: this route reads no key, so it is not in
+  // READS_CREDENTIALS; the token check in `handle` still guards it like every API route.
+  if (parts.join("/") === "api/model-catalog") {
+    const model = (q.get("model") ?? "").trim();
+    if (!model) return json(res, 200, { found: false });
+    return json(res, 200, await lookupModel(hub.store.home, model));
+  }
   if (parts.join("/") === "api/commands") {
     const cwd = q.get("cwd") ?? hub.cwd;
     return json(res, 200, { commands: listCommands({ cwd, home: hub.store.home }) });
@@ -1349,7 +1366,7 @@ async function providersGet(res: http.ServerResponse, hub: WebHub, parts: string
     const profile = getProvider(home, parts[2]);
     if (!profile) return json(res, 404, { error: "No such provider." });
     try {
-      const models = await providerModels({
+      const models = await discoverProviderModels({
         apiBase: profile.apiBase,
         protocol: profile.protocol,
         apiKey: readKey(home, profile.id),
@@ -1385,6 +1402,12 @@ async function providersPost(
       const profile = saveProvider(home, data as unknown as ProviderDraft);
       return json(res, 200, { provider: providerRow(home, profile) });
     } catch (err) {
+      // Moving a keyed profile to another host needs the page's explicit confirmation. The answer
+      // names the host so the confirmation can say where the key would go.
+      const redirect = err as { code?: unknown; host?: unknown } | null;
+      if (redirect?.code === "key-redirect") {
+        return json(res, 409, { error: errorText(err), code: "key-redirect", host: redirect.host });
+      }
       return json(res, 400, { error: errorText(err) });
     }
   }
@@ -1435,6 +1458,20 @@ async function providersPost(
       return json(res, 400, { error: "Name the model to test." });
     }
     return json(res, 200, await probeModel(home, profile.id, data.model));
+  }
+
+  if (parts.length === 4 && parts[3] === "default-model") {
+    const profile = getProvider(home, parts[2]);
+    if (!profile) return json(res, 404, { error: "No such provider." });
+    const model = data.model;
+    if (model !== null && typeof model !== "string") {
+      return json(res, 400, { error: "defaultModel must be a string or null." });
+    }
+    try {
+      return json(res, 200, { provider: providerRow(home, setDefaultModel(home, profile.id, model)) });
+    } catch (err) {
+      return json(res, 400, { error: errorText(err) });
+    }
   }
 
   return json(res, 404, { error: "Not found." });

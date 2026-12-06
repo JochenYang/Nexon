@@ -79,6 +79,7 @@ import { SlashPanel, slashMatches } from "./components/slash-panel";
 import { HelpModal } from "./components/help-modal";
 import { TooltipButton } from "./components/tooltip-button";
 import { SettingsWindow } from "./settings";
+import { normalizeBase } from "./settings/pages/providers";
 import { SchedulesView } from "./views/schedules";
 
 type PermissionMode = "plan" | "confirm" | "autonomous" | "full";
@@ -667,6 +668,8 @@ function Workbench({ settings, changeSetting }: {
   const [addOpen, setAddOpen] = useState(false);
   /** The model menu above the input, and the provider profiles it lists. */
   const [pickerOpen, setPickerOpen] = useState(false);
+  /** Bumped by "try again" on a conversation that could not be read: it is opened again from its first request. */
+  const [reconnect, setReconnect] = useState(0);
   const [providerRows, setProviderRows] = useState<ProviderRow[]>([]);
   const [skills, setSkills] = useState<AddContextSkill[]>([]);
   /** Whether this conversation's skills were asked for, so the `/` panel does not ask twice. */
@@ -682,6 +685,9 @@ function Workbench({ settings, changeSetting }: {
   // What the transcript is made of, for the context meter's segments.
   const [breakdown, setBreakdown] = useState<Awaited<ReturnType<typeof api.context>> | null>(null);
   useEffect(() => { notifyRef.current = settings.notify; }, [settings.notify]);
+  /** What an event's handler reads at the moment the event arrives; the stream is not reopened when these change. */
+  const streamRef = useRef({ nextQuestion: settings.next_question, locale, t });
+  streamRef.current = { nextQuestion: settings.next_question, locale, t };
 
   const loadOverview = useCallback(async () => {
     try {
@@ -747,19 +753,15 @@ function Workbench({ settings, changeSetting }: {
       setCommands([]);
       setSuggestions([]);
       setPendingItems([]);
+      setSessionFailure(null);
       return;
     }
     setSessionFailure(null);
-    void loadSession(sessionId).catch(() => {});
-    void refreshAttachments(sessionId);
-    void api.commands(sessionId)
-      .then((data) => setCommands(data.commands.map((row) => ({
-        value: row.name, label: row.name, description: row.description || row.argumentHint || "", source: row.source,
-      }))))
-      .catch(() => setCommands([]));
-    // A new stream starts its numbering afresh.
-    trackRef.current = newTrack();
-    const close = eventSource(
+    let alive = true;
+    let close: (() => void) | null = null;
+    // A conversation that cannot be read is asked for once. Nothing else is asked for until it
+    // can be: the lists beside it, and the event stream, which would keep retrying on its own.
+    const open = () => eventSource(
       sessionId,
       (event) => {
         if (event.type === "hello") {
@@ -790,7 +792,9 @@ function Workbench({ settings, changeSetting }: {
         }
         if (event.type === "turn_end") {
           void loadOverview();
-          if (event.status === "done" && settings.next_question === true) {
+          // What the page was set to when the event arrived, not when the stream was opened.
+          const { t, locale, nextQuestion } = streamRef.current;
+          if (event.status === "done" && nextQuestion === true) {
             void api.suggestions(sessionId)
               .then((data) => setSuggestions(data.suggestions.map((row) => row.text)))
               .catch(() => setSuggestions([]));
@@ -816,12 +820,26 @@ function Workbench({ settings, changeSetting }: {
       },
       () => {},
     );
-    return close;
-  }, [sessionId, loadSession, loadOverview, refreshAttachments, settings.next_question, locale, t, showToast]);
+    void loadSession(sessionId).then(() => {
+      if (!alive) return;
+      void refreshAttachments(sessionId);
+      void api.commands(sessionId)
+        .then((data) => setCommands(data.commands.map((row) => ({
+          value: row.name, label: row.name, description: row.description || row.argumentHint || "", source: row.source,
+        }))))
+        .catch(() => setCommands([]));
+      // A new stream starts its numbering afresh.
+      trackRef.current = newTrack();
+      close = open();
+    }).catch(() => {});
+    return () => { alive = false; close?.(); };
+  }, [sessionId, reconnect, loadSession, loadOverview, refreshAttachments]);
 
   // The transcript's own per-item token counts, refetched when a turn changes it.
   useEffect(() => {
-    if (!sessionId) {
+    // Asked for only once the conversation itself has been read: a conversation that is not there
+    // must not be asked about in six different ways.
+    if (!sessionId || session?.id !== sessionId) {
       setBreakdown(null);
       return;
     }
@@ -831,7 +849,7 @@ function Workbench({ settings, changeSetting }: {
       () => { if (alive) setBreakdown(null); },
     );
     return () => { alive = false; };
-  }, [sessionId, session?.context_tokens, session?.context_window]);
+  }, [sessionId, reconnect, session?.id, session?.context_tokens, session?.context_window]);
 
   // Full-text search across sessions, next to the title filter.
   useEffect(() => {
@@ -946,10 +964,13 @@ function Workbench({ settings, changeSetting }: {
     }
     setPickerOpen(false);
     setAddOpen(true);
+    // A conversation that could not be read has no skills to list: the panel opens with its
+    // attachment row alone, and nothing more is asked of a conversation that is not there.
+    if (sessionFailure !== null) return;
     let id = sessionId;
     if (!id) id = await create();
     await loadSkills(id);
-  }, [addOpen, sessionId, create, loadSkills]);
+  }, [addOpen, sessionId, sessionFailure, create, loadSkills]);
 
   /**
    * The model menu: opening it closes the add-context panel, so one thing at a time sits above the
@@ -963,7 +984,16 @@ function Workbench({ settings, changeSetting }: {
     setAddOpen(false);
     setPickerOpen(true);
     try {
-      setProviderRows((await api.providers()).providers.filter((row) => row.enabled !== false));
+      const [data, catalogue] = await Promise.all([
+        api.providers(),
+        api.providerTemplates().catch(() => ({ templates: [] })),
+      ]);
+      // A profile made from a preset keeps the preset's mark; one made by hand has none.
+      const marks = new Map(catalogue.templates.map((row) => [`${normalizeBase(row.apiBase)}\u0000${row.protocol}`, row.logoKey]));
+      setProviderRows(data.providers.filter((row) => row.enabled !== false).map((row) => ({
+        ...row,
+        logoKey: marks.get(`${normalizeBase(row.apiBase)}\u0000${row.protocol}`),
+      })));
     } catch {
       // The menu opens without a list; the page's error toast already says why.
     }
@@ -974,6 +1004,10 @@ function Workbench({ settings, changeSetting }: {
   /** The open conversation's own state; a session that is still loading shows none of it. */
   const liveSession = session?.id === sessionId ? session : null;
   const pickerEffort = liveSession ? String(liveSession.reasoning_effort ?? "") : String(settings.reasoning_effort ?? "");
+  // The track offers the levels of the model the effort is for: the open conversation's, else the
+  // one saved for new conversations. A model nothing was said about offers every level.
+  const effortProfile = providerRows.find((row) => row.id === (liveSession?.provider_id || savedProviderId));
+  const pickerEfforts = effortProfile?.models?.find((model) => model.id === (liveSession?.model || savedModel))?.efforts;
 
   /**
    * A model chosen in the menu is what new conversations start with. The open conversation follows
@@ -981,8 +1015,20 @@ function Workbench({ settings, changeSetting }: {
    */
   const pickModel = useCallback(async (providerId: string, model: string) => {
     setPickerOpen(false);
-    void changeSetting("provider", providerId);
-    void changeSetting("model", model);
+    // The choice is the profile's own default first, so what the service answers for the saved
+    // settings already names the new model: the button, the menu's mark and the track then read
+    // one value. The service does the read and the write in one step, so a save the settings page
+    // makes in between is not rolled back.
+    try {
+      await api.setDefaultModel(providerId, model);
+    } catch (failure) {
+      showToast({
+        title: t("pickerDefaultFailed", { error: failure instanceof Error ? failure.message : String(failure) }),
+        status: "error",
+      });
+    }
+    await Promise.all([changeSetting("provider", providerId), changeSetting("model", model)]);
+    void loadOverview();
     // Only the two fields the service was asked about are taken from its answer, so a turn event
     // that arrives in between is not overwritten by a state that was a moment older.
     if (sessionId && liveSession?.provider_id === providerId) {
@@ -990,7 +1036,7 @@ function Workbench({ settings, changeSetting }: {
         .then((data) => setSession((current) => (current?.id === sessionId ? { ...current, model: data.state.model } : current)))
         .catch(() => undefined);
     }
-  }, [changeSetting, sessionId, liveSession?.provider_id]);
+  }, [changeSetting, loadOverview, sessionId, liveSession?.provider_id, showToast, t]);
 
   /**
    * The reasoning effort is a default for new conversations, and the open one takes it at once.
@@ -1021,12 +1067,15 @@ function Workbench({ settings, changeSetting }: {
   );
   const [slashActive, setSlashActive] = useState(0);
   useEffect(() => { setSlashActive(0); }, [slashQuery]);
-  useEffect(() => { skillsLoaded.current = false; }, [sessionId]);
+  // A retry reads the conversation again: what the panel learned about its skills is asked afresh.
+  useEffect(() => { skillsLoaded.current = false; }, [sessionId, reconnect]);
   useEffect(() => {
     if (!slashOpen) return;
     // One panel at a time above the input.
     setAddOpen(false);
     setPickerOpen(false);
+    // A conversation that could not be read has no skills to list: nothing more is asked of it.
+    if (sessionFailure !== null) return;
     // Skills belong to a conversation, so their group fills in once there is one; the commands
     // of the folder are listed before that.
     if (sessionId && !skillsLoaded.current) {
@@ -1039,7 +1088,7 @@ function Workbench({ settings, changeSetting }: {
         }))))
         .catch(() => undefined);
     }
-  }, [slashOpen, sessionId, commands.length, loadSkills]);
+  }, [slashOpen, sessionId, sessionFailure, commands.length, loadSkills]);
   const pickSlash = (index: number) => {
     const command = slashCommands[index];
     if (command) {
@@ -1517,7 +1566,7 @@ function Workbench({ settings, changeSetting }: {
                       size="sm"
                       variant="secondary"
                       data-testid="thread-failure-retry"
-                      onClick={() => { void loadSession(sessionId).catch(() => {}); }}
+                      onClick={() => setReconnect((at) => at + 1)}
                     >
                       {t("tryAgain")}
                     </Button>
@@ -1559,7 +1608,7 @@ function Workbench({ settings, changeSetting }: {
           <div className="border-t border-border px-5 py-3">
             {/* The panels above the input and the input itself share this element, so Escape reaches
                 it from a panel's own search box as well as from the prompt. */}
-            <div className="mx-auto max-w-3xl" onKeyDownCapture={(event) => {
+            <div className="relative mx-auto max-w-3xl" onKeyDownCapture={(event) => {
               if (event.key === "Escape" && (addOpen || pickerOpen || slashOpen)) {
                 event.preventDefault();
                 event.stopPropagation();
@@ -1608,6 +1657,13 @@ function Workbench({ settings, changeSetting }: {
                   void uploadAttachments(files);
                 }}
               />
+            {/* The panels that open from the composer float above it, over the conversation, the way
+                a menu opens from its control: the conversation keeps its height while one is open.
+                The wrapper takes no clicks itself where a panel is closed. It is no taller than the
+                room above the composer, and scrolls when a panel is longer than that. Its padding
+                is the room a panel's shadow needs: without it the scroll box would cut the shadow
+                off at the panel's own edge. */}
+            <div className="pointer-events-none absolute -inset-x-10 bottom-[calc(100%-2.5rem)] z-20 max-h-[calc(100dvh-10rem)] overflow-y-auto px-10 pb-10 pt-10 [&>*]:pointer-events-auto">
               <AddContextPanel
                 open={addOpen}
                 skills={skills}
@@ -1626,37 +1682,6 @@ function Workbench({ settings, changeSetting }: {
                   fileInput.current?.click();
                 }}
                 onPickSkill={pickSkill}
-              />
-              <ModelPicker
-                open={pickerOpen}
-                providers={providerRows}
-                defaultProviderId={providerRows.find((row) => row.pinned)?.id ?? providerRows[0]?.id ?? ""}
-                saved={{ providerId: savedProviderId, model: savedModel }}
-                session={liveSession?.provider_id ? { providerId: liveSession.provider_id, model: liveSession.model } : null}
-                effort={pickerEffort}
-                onPick={(providerId, model) => void pickModel(providerId, model)}
-                onEffort={changeEffort}
-                labels={{
-                  menu: t("modelMenu"),
-                  provider: t("pickerProvider"),
-                  search: t("pickerSearch"),
-                  noMatches: t("pickerNoMatches"),
-                  noModels: t("pickerNoModels"),
-                  noProviders: t("pickerNoProviders"),
-                  effort: t("reasoningEffort"),
-                  effortDefault: t("reasoningEffortNone"),
-                  effortDefaultHint: t("pickerEffortDefaultHint"),
-                  effortUnsupported: t("effortUnsupportedHint"),
-                  current: t("pickerCurrent"),
-                  levels: {
-                    minimal: t("reasoningEffortMinimal"),
-                    low: t("reasoningEffortLow"),
-                    medium: t("reasoningEffortMedium"),
-                    high: t("reasoningEffortHigh"),
-                    xhigh: t("reasoningEffortXhigh"),
-                    max: t("reasoningEffortMax"),
-                  },
-                }}
               />
               {slashOpen ? (
                 <SlashPanel
@@ -1679,6 +1704,7 @@ function Workbench({ settings, changeSetting }: {
                   onPickSkill={(name) => setDraft(`$${name} `)}
                 />
               ) : null}
+            </div>
               <div className="@container" onKeyDownCapture={(event) => {
                 // While the `/` panel is open its rows take the arrow keys, Enter and Tab; the
                 // prompt keeps the focus and shows what was picked.
@@ -1729,7 +1755,42 @@ function Workbench({ settings, changeSetting }: {
                         open={pickerOpen}
                         label={t("modelMenu")}
                         onClick={() => void openPicker()}
-                      />
+                      >
+                        <ModelPicker
+                          open={pickerOpen}
+                          providers={providerRows}
+                          defaultProviderId={providerRows.find((row) => row.pinned)?.id ?? providerRows[0]?.id ?? ""}
+                          saved={{ providerId: savedProviderId, model: savedModel }}
+                          session={liveSession?.provider_id ? { providerId: liveSession.provider_id, model: liveSession.model } : null}
+                          effort={pickerEffort}
+                          efforts={pickerEfforts}
+                          onPick={(providerId, model) => void pickModel(providerId, model)}
+                          onEffort={changeEffort}
+                          onClose={() => setPickerOpen(false)}
+                          labels={{
+                            menu: t("modelMenu"),
+                            provider: t("pickerProvider"),
+                            search: t("pickerSearch"),
+                            noMatches: t("pickerNoMatches"),
+                            noModels: t("pickerNoModels"),
+                            noProviders: t("pickerNoProviders"),
+                            effort: t("reasoningEffort"),
+                            effortDefault: t("reasoningEffortNone"),
+                            effortDefaultHint: t("pickerEffortDefaultHint"),
+                            effortOutside: t("effortOutsideHint"),
+                            current: t("pickerCurrent"),
+                            vision: t("pickerVision"),
+                            levels: {
+                              minimal: t("reasoningEffortMinimal"),
+                              low: t("reasoningEffortLow"),
+                              medium: t("reasoningEffortMedium"),
+                              high: t("reasoningEffortHigh"),
+                              xhigh: t("reasoningEffortXhigh"),
+                              max: t("reasoningEffortMax"),
+                            },
+                          }}
+                        />
+                      </ModelPickerButton>
                       {contextLimit > 0 && (
                         <ContextMeter
                           segments={contextSegments}

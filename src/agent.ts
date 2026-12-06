@@ -326,6 +326,9 @@ export class Agent {
     // A model entry's context window replaces the configured default for this
     // session. Without a value the existing config semantics are unchanged.
     if (resolved.contextWindow !== undefined) this.cfg.contextWindow = resolved.contextWindow;
+    // The model's own levels travel with the session, so a configured effort the
+    // model does not have is left out of the request instead of being refused.
+    if (resolved.efforts !== undefined) this.cfg.reasoningEfforts = [...resolved.efforts];
     if (resolved.providerId === null) {
       if (opts.providerId !== undefined) {
         throw new Error(`Unknown provider: ${opts.providerId}`);
@@ -673,7 +676,8 @@ export class Agent {
           this.observe("interrupted", {});
           return { reply: finalReply || lastReply, meta: this.meta, status: "interrupted" };
         }
-        this.meta.modelLatencyMs += Date.now() - t0;
+        const took = Date.now() - t0;
+        this.meta.modelLatencyMs += took;
         this.meta.modelCalls++;
         // The conversation the provider just took. It is what is put back if the model's next edit
         // to its context is refused.
@@ -687,7 +691,7 @@ export class Agent {
           reply.usage.cachedPromptTokens ?? 0,
           this.cfg.pricing,
         );
-        this.observe("model_call", { usage: reply.usage, toolCalls: reply.toolCalls.length });
+        this.observe("model_call", { usage: reply.usage, toolCalls: reply.toolCalls.length, durationMs: took });
 
         // Empty no-tool reply: retry instead of treating it as task completion;
         // never append the empty assistant turn (it would poison later requests).

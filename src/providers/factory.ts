@@ -24,20 +24,22 @@ export function providerForResolved(resolved: ResolvedProvider): Provider {
     case "openai-chat":
       // Chat first, then the non-streaming JSON shape when a relay dislikes SSE.
       return new FallbackProvider(
-        new OpenAIChatProvider({ apiKey: key, baseUrl: resolved.apiBase, model: resolved.model }),
-        new OpenAIJsonProvider({ apiKey: key, baseUrl: resolved.apiBase, model: resolved.model }),
+        new OpenAIChatProvider({ apiKey: key, baseUrl: resolved.apiBase, model: resolved.model, maxOutput: resolved.maxOutput }),
+        new OpenAIJsonProvider({ apiKey: key, baseUrl: resolved.apiBase, model: resolved.model, maxOutput: resolved.maxOutput }),
       );
     case "anthropic":
       return new AnthropicProvider({
         apiKey: key,
         baseUrl: resolved.apiBase,
         model: resolved.model,
+        maxOutput: resolved.maxOutput,
       });
     case "openai-responses":
       return new OpenAIResponsesProvider({
         apiKey: key,
         baseUrl: resolved.apiBase,
         model: resolved.model,
+        maxOutput: resolved.maxOutput,
       });
     default: {
       // The union is closed, so this is only reachable with data that bypassed

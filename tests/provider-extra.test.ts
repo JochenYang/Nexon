@@ -1,12 +1,19 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
+import path from "node:path";
 import type { AddressInfo } from "node:net";
 
 import { FallbackProvider, OpenAIChatProvider, OpenAIJsonProvider, type Provider } from "../src/provider.js";
+import { Agent } from "../src/agent.js";
 import { AnthropicProvider } from "../src/providers/anthropic.js";
 import { OpenAIResponsesProvider } from "../src/providers/responses.js";
 import { modelsUrl } from "../src/providers/discovery.js";
+import { providerForResolved } from "../src/providers/factory.js";
+import { resolveProvider } from "../src/providers/resolve.js";
+import { saveProvider } from "../src/providers/store.js";
 import { PROVIDER_TEMPLATES } from "../src/providers/templates.js";
 import { listModels } from "../src/providers/models.js";
 import { sanitizeUrl, TraceCollector, withTrace, type TraceEntry } from "../src/trace.js";
@@ -510,6 +517,132 @@ test("Anthropic: provider adds thinking only when reasoning effort is set", asyn
 // Existing OpenAI provider regression
 // ---------------------------------------------------------------------------
 
+test("Chat Completions sends max_tokens only when the model entry sets an output limit", async () => {
+  const streamed = await stub((_req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] })}\n\n`);
+    res.write("data: [DONE]\n\n");
+    res.end();
+  });
+  const plain = await stub((_req, res) => sendJson(res, 200, {
+    choices: [{ message: { role: "assistant", content: "ok" } }], usage: {},
+  }));
+  try {
+    const cfg = makeCfg({ apiBase: streamed.url, apiKeyEnv: "" });
+    await new OpenAIChatProvider({ maxOutput: 512 }).chat([{ role: "user", content: "hi" }], [], cfg);
+    await new OpenAIChatProvider().chat([{ role: "user", content: "hi" }], [], cfg);
+    const limited = JSON.parse(streamed.requests[0].body) as Record<string, unknown>;
+    const unchanged = JSON.parse(streamed.requests[1].body) as Record<string, unknown>;
+    assert.equal(limited.max_tokens, 512);
+    assert.equal("max_tokens" in unchanged, false, "no limit = no field, as before");
+
+    const jsonCfg = makeCfg({ apiBase: plain.url, apiKeyEnv: "" });
+    await new OpenAIJsonProvider({ maxOutput: 256 }).chat([{ role: "user", content: "hi" }], [], jsonCfg);
+    await new OpenAIJsonProvider().chat([{ role: "user", content: "hi" }], [], jsonCfg);
+    const jsonLimited = JSON.parse(plain.requests[0].body) as Record<string, unknown>;
+    const jsonUnchanged = JSON.parse(plain.requests[1].body) as Record<string, unknown>;
+    assert.equal(jsonLimited.max_tokens, 256, "the non-streaming Chat transport uses the same field");
+    assert.equal("max_tokens" in jsonUnchanged, false);
+  } finally {
+    await streamed.close();
+    await plain.close();
+  }
+});
+
+test("Responses sends max_output_tokens only when the model entry sets an output limit", async () => {
+  const server = await stub((_req, res) => sendJson(res, 200, {
+    output: [{ type: "message", content: [{ type: "output_text", text: "ok" }] }],
+    usage: {},
+  }));
+  try {
+    const cfg = makeCfg();
+    await new OpenAIResponsesProvider({ baseUrl: server.url, maxOutput: 1024 })
+      .chat([{ role: "user", content: "hi" }], [], cfg);
+    await new OpenAIResponsesProvider({ baseUrl: server.url })
+      .chat([{ role: "user", content: "hi" }], [], cfg);
+    const limited = JSON.parse(server.requests[0].body) as Record<string, unknown>;
+    const unchanged = JSON.parse(server.requests[1].body) as Record<string, unknown>;
+    assert.equal(limited.max_output_tokens, 1024);
+    assert.equal("max_output_tokens" in unchanged, false, "no limit = no field, as before");
+  } finally {
+    await server.close();
+  }
+});
+
+test("Anthropic uses the output limit and keeps thinking strictly below it", async () => {
+  const server = await stub((_req, res) => sendJson(res, 200, { content: [{ type: "text", text: "ok" }], usage: {} }));
+  try {
+    const high = withReasoning(makeCfg(), "high");
+    await new AnthropicProvider({ apiKeyEnv: "", baseUrl: `${server.url}/v1`, maxOutput: 2048 })
+      .chat([{ role: "user", content: "hi" }], [], high);
+    await new AnthropicProvider({ apiKeyEnv: "", baseUrl: `${server.url}/v1` })
+      .chat([{ role: "user", content: "hi" }], [], high);
+    await new AnthropicProvider({ apiKeyEnv: "", baseUrl: `${server.url}/v1`, maxOutput: 1024 })
+      .chat([{ role: "user", content: "hi" }], [], high);
+    await new AnthropicProvider({ apiKeyEnv: "", baseUrl: `${server.url}/v1`, maxOutput: 8192 })
+      .chat([{ role: "user", content: "hi" }], [], high);
+    // A limit between 1025 and the level's budget: the answer keeps a quarter of the limit.
+    await new AnthropicProvider({ apiKeyEnv: "", baseUrl: `${server.url}/v1`, maxOutput: 3000 })
+      .chat([{ role: "user", content: "hi" }], [], high);
+
+    const lowered = JSON.parse(server.requests[0].body) as { max_tokens: number; thinking?: { budget_tokens: number } };
+    const unchanged = JSON.parse(server.requests[1].body) as { max_tokens: number; thinking?: { budget_tokens: number } };
+    const tooSmall = JSON.parse(server.requests[2].body) as { max_tokens: number; thinking?: unknown };
+    const roomy = JSON.parse(server.requests[3].body) as { max_tokens: number; thinking?: { budget_tokens: number } };
+    const between = JSON.parse(server.requests[4].body) as { max_tokens: number; thinking?: { budget_tokens: number } };
+    assert.equal(lowered.max_tokens, 2048);
+    assert.equal(
+      lowered.thinking?.budget_tokens,
+      1536,
+      "a quarter of the limit is kept for the answer, not a single token",
+    );
+    assert.equal(unchanged.max_tokens, 8192, "no limit keeps the previous default");
+    assert.deepEqual(unchanged.thinking, { type: "enabled", budget_tokens: 4096 });
+    assert.equal(tooSmall.max_tokens, 1024);
+    assert.equal(tooSmall.thinking, undefined, "a limit that cannot fit a valid budget sends no thinking at all");
+    assert.equal(roomy.max_tokens, 8192);
+    assert.equal(roomy.thinking?.budget_tokens, 4096, "a limit above the budget leaves it alone");
+    assert.equal(between.max_tokens, 3000);
+    assert.equal(between.thinking?.budget_tokens, 2250, "a limit inside the budget still reserves room for the answer");
+  } finally {
+    await server.close();
+  }
+});
+
+test("a model's output limit resolves from its own profile entry and reaches the request", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-max-output-resolve-"));
+  const server = await stub((_req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] })}\n\n`);
+    res.write("data: [DONE]\n\n");
+    res.end();
+  });
+  try {
+    const saved = saveProvider(home, {
+      name: "Max Output Profile",
+      protocol: "openai-chat",
+      apiBase: `${server.url}/v1`,
+      models: [{ id: "short", maxOutput: 300 }, { id: "long", maxOutput: 700 }, { id: "plain" }],
+    });
+
+    const long = resolveProvider({ home, env: {}, providerId: saved.id, model: "long" });
+    assert.equal(long.model, "long");
+    assert.equal(long.maxOutput, 700, "the limit comes from the model that was chosen");
+    await providerForResolved(long).chat([{ role: "user", content: "hi" }], [], makeCfg());
+    assert.equal((JSON.parse(server.requests[0].body) as Record<string, unknown>).max_tokens, 700);
+
+    assert.equal(resolveProvider({ home, env: {}, providerId: saved.id, model: "short" }).maxOutput, 300);
+    assert.equal(
+      resolveProvider({ home, env: {}, providerId: saved.id, model: "plain" }).maxOutput,
+      undefined,
+      "a model without a limit resolves without the field",
+    );
+  } finally {
+    await server.close();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
 test("OpenAIChatProvider request body is unchanged without reasoning effort and extended with it", async () => {
   const server = await stub((_req, res) => {
     res.writeHead(200, { "content-type": "text/event-stream" });
@@ -535,6 +668,72 @@ test("OpenAIChatProvider request body is unchanged without reasoning effort and 
     assert.equal(withEffort.reasoning_effort, "low");
   } finally {
     await server.close();
+  }
+});
+
+test("an effort the model was said not to have is left out of the request", async () => {
+  const server = await stub((_req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "hi" } }] })}\n\n`);
+    res.write("data: [DONE]\n\n");
+    res.end();
+  });
+  try {
+    const provider = new OpenAIChatProvider();
+    const saved = withReasoning(makeCfg({ apiBase: server.url, apiKeyEnv: "" }), "xhigh");
+    const narrow = { ...saved, reasoningEfforts: ["high"] } as Config;
+    await provider.chat([{ role: "user", content: "hi" }], [], narrow);
+    await provider.chat([{ role: "user", content: "hi" }], [], { ...narrow, reasoningEffort: "high" } as Config);
+
+    const leftOut = JSON.parse(server.requests[0].body) as Record<string, unknown>;
+    const kept = JSON.parse(server.requests[1].body) as Record<string, unknown>;
+    assert.equal("reasoning_effort" in leftOut, false, "a level the model does not have is not asked for");
+    assert.equal(kept.reasoning_effort, "high", "one it has is sent as before");
+  } finally {
+    await server.close();
+  }
+});
+
+test("a standalone Agent carries the model's levels into its requests", async () => {
+  const server = await stub((_req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "ok" } }] })}\n\n`);
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n`);
+    res.write("data: [DONE]\n\n");
+    res.end();
+  });
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-agent-levels-"));
+  try {
+    saveProvider(home, {
+      name: "Agent Levels",
+      protocol: "openai-chat",
+      apiBase: server.url,
+      models: [
+        { id: "high-only", efforts: ["high"] },
+        { id: "no-levels", efforts: [] },
+        { id: "any-level" },
+      ],
+    });
+    const models = ["high-only", "no-levels", "any-level"];
+    for (const [index, model] of models.entries()) {
+      const agent = new Agent({
+        sessionDir: path.join(home, `session-${index}`),
+        task: "hi",
+        home,
+        configOverride: { model, reasoningEffort: "low", workdir: home },
+      });
+      await agent.run();
+    }
+    assert.equal(server.requests.length, 3);
+    const [narrow, none, any] = server.requests.map(
+      (request) => JSON.parse(request.body) as Record<string, unknown>,
+    );
+    assert.equal("reasoning_effort" in narrow, false, "a level the model does not have is not sent");
+    assert.equal("reasoning_effort" in none, false, "a model with no levels sends none");
+    assert.equal(any.reasoning_effort, "low", "a model that said nothing still sends the configured level");
+  } finally {
+    await server.close();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 

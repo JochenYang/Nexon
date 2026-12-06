@@ -108,6 +108,7 @@ test("env:NAME providers resolve from the provided environment at call time", ()
     protocol: "openai-chat",
     apiBase: "https://env.example.test/v1",
     keyRef: "env:NEXON_RESOLVE_TEST_KEY",
+    confirmKeyRedirect: true,
     defaultModel: "env-model",
   });
 

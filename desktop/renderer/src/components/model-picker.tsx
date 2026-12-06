@@ -1,9 +1,9 @@
 "use client";
 
 /**
- * The composer's model menu: a panel above the input that shows the providers the person has set
- * up, the models of one of them, and the reasoning effort as a track. A search box narrows the
- * models, so a provider with a dozen of them is still one glance.
+ * The composer's model menu: a panel that opens from the model button and shows the providers the
+ * person has set up, the models of one of them, and the reasoning effort as a track. A search box
+ * narrows the models, so a provider with a dozen of them is still one glance.
  *
  * The panel decides nothing about what a choice means. It says which provider and model were
  * picked, and the page applies that: the model becomes what new conversations start with, and the
@@ -11,15 +11,22 @@
  * `labels`, so the panel follows the app's language.
  */
 
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, Cpu, Search } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Check, ChevronDown, ChevronsUpDown, Cpu, Search } from "lucide-react";
 import { AgentDisclosure } from "@/components/agents/agent-disclosure";
 import { Button } from "@/components/motion/button";
 import { Input } from "@/components/motion/input";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/motion/select";
 import { cn } from "@/lib/utils";
-import type { ProviderRow } from "../api";
+import type { ProviderProtocol, ProviderRow } from "../api";
+import { ProviderLogo } from "../settings/provider-logo";
 import { EffortSlider, EFFORT_LEVELS, type EffortLevel } from "./effort-slider";
+
+/** The short name of each API format, as the provider's header shows it. */
+const FORMAT: Record<ProviderProtocol, string> = {
+  anthropic: "Messages",
+  "openai-chat": "Chat",
+  "openai-responses": "Responses",
+};
 
 export interface ModelPickerLabels {
   /** The menu's name, and the row that says which provider is shown. */
@@ -35,9 +42,12 @@ export interface ModelPickerLabels {
   effortDefault: string;
   /** Said while no level is chosen, so the dimmed track is understood. */
   effortDefaultHint: string;
-  effortUnsupported: string;
-  /** The tag on the model the open conversation is using. */
+  /** Said when the level saved is one the model was said not to have. */
+  effortOutside: string;
+  /** The name of the model the open conversation is using, for a reader that cannot see the check. */
   current: string;
+  /** The tag on a model that takes images. */
+  vision: string;
   levels: Record<EffortLevel, string>;
 }
 
@@ -56,33 +66,76 @@ export interface ModelPickerProps {
   session: { providerId: string; model: string } | null;
   /** The effort for new conversations and the open one; "" follows the model's own default. */
   effort: string;
+  /**
+   * The reasoning levels the model in use was said to have; all levels when it was not said to
+   * lack any, or when nothing is said about it.
+   */
+  efforts?: string[];
   onPick: (providerId: string, model: string) => void;
   onEffort: (level: string) => void;
+  /** The menu closed without a choice: a press somewhere else on the page. */
+  onClose: () => void;
   labels: ModelPickerLabels;
 }
 
 /** The composer's button for the menu: the model in use, and the arrow that says it opens upward. */
-export function ModelPickerButton({ model, open, label, onClick }: {
+export function ModelPickerButton({ model, open, label, onClick, children }: {
   model: string;
   open: boolean;
   label: string;
   onClick: () => void;
+  /** The panel that opens from the button; it places itself against this row. */
+  children?: ReactNode;
 }) {
   return (
-    <Button variant="ghost" size="sm" data-testid="model-picker" aria-label={`${label}: ${model}`} aria-expanded={open}
-      onClick={onClick}
-      className="h-8 min-w-0 max-w-[14rem] gap-1.5 rounded-full px-2.5 text-xs text-muted-foreground hover:text-foreground">
-      <Cpu className="size-icon-s shrink-0" aria-hidden="true" />
-      <span className="min-w-0 truncate font-mono">{model}</span>
-      <ChevronDown className={cn("size-icon-s shrink-0 text-tertiary transition-transform duration-200", open && "rotate-180")} aria-hidden="true" />
-    </Button>
+    <div className="relative">
+      <Button variant="ghost" size="sm" data-testid="model-picker" aria-label={`${label}: ${model}`} aria-expanded={open}
+        onClick={onClick}
+        className="h-8 min-w-0 max-w-[14rem] gap-1.5 rounded-full px-2.5 text-xs text-muted-foreground hover:text-foreground">
+        <Cpu className="size-icon-s shrink-0" aria-hidden="true" />
+        <span className="min-w-0 truncate font-mono">{model}</span>
+        <ChevronDown className={cn("size-icon-s shrink-0 text-tertiary transition-transform duration-200", open && "rotate-180")} aria-hidden="true" />
+      </Button>
+      {children}
+    </div>
   );
 }
 
-export function ModelPicker({ open, providers, defaultProviderId, saved, session, effort, onPick, onEffort, labels }: ModelPickerProps) {
+/** The provider the menu is showing: its mark, its name, the format it speaks, and the arrow that switches. */
+function ProviderHead({ row, switchable, open, label, onToggle }: {
+  row: ProviderRow;
+  switchable: boolean;
+  open: boolean;
+  label: string;
+  onToggle: () => void;
+}) {
+  const body = (
+    <>
+      <span className="min-w-0 truncate">{row.name}</span>
+      <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-caption text-tertiary">{FORMAT[row.protocol]}</span>
+      {switchable ? <ChevronsUpDown className="ml-auto size-icon-xs shrink-0 text-tertiary" aria-hidden="true" /> : null}
+    </>
+  );
+  // With one provider there is nothing to switch to, so the header is a line and not a control.
+  return switchable ? (
+    <Button variant="ghost" size="sm" data-testid="model-picker-provider" aria-expanded={open} aria-label={label} onClick={onToggle}
+      className="h-7 min-w-0 flex-1 justify-start gap-1.5 rounded-lg px-1.5 text-caption font-normal text-foreground">
+      {body}
+    </Button>
+  ) : (
+    <div data-testid="model-picker-provider" className="flex h-7 min-w-0 flex-1 items-center gap-1.5 px-1.5 text-caption text-foreground">
+      {body}
+    </div>
+  );
+}
+
+export function ModelPicker({ open, providers, defaultProviderId, saved, session, effort, efforts, onPick, onEffort, onClose, labels }: ModelPickerProps) {
   /** The profile whose models are listed; the saved one, else the default, until another is chosen. */
   const [viewing, setViewing] = useState<string | null>(null);
+  /** Whether the list of providers is unfolded under the header. */
+  const [switching, setSwitching] = useState(false);
   const [needle, setNeedle] = useState("");
+  const rootRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const shownId = viewing ?? (providers.some((row) => row.id === saved.providerId) ? saved.providerId : defaultProviderId);
   const shown = providers.find((row) => row.id === shownId) ?? providers[0] ?? null;
@@ -92,8 +145,24 @@ export function ModelPicker({ open, providers, defaultProviderId, saved, session
     if (!open) return;
     setNeedle("");
     setViewing(null);
+    setSwitching(false);
     searchRef.current?.focus();
   }, [open]);
+
+  // A press anywhere else closes the menu, as it closes any menu that lost the pointer.
+  useEffect(() => {
+    if (!open) return;
+    const onPress = (event: PointerEvent) => {
+      const target = event.target as Element | null;
+      if (rootRef.current?.contains(target)) return;
+      // The model button folds the menu itself: closing here and opening on its click would
+      // leave it open.
+      if (target?.closest?.("[data-testid=model-picker]")) return;
+      onClose();
+    };
+    document.addEventListener("pointerdown", onPress);
+    return () => document.removeEventListener("pointerdown", onPress);
+  }, [open, onClose]);
 
   const models = useMemo(() => {
     const query = needle.trim().toLowerCase();
@@ -103,32 +172,61 @@ export function ModelPicker({ open, providers, defaultProviderId, saved, session
 
   const level = (EFFORT_LEVELS as readonly string[]).includes(effort) ? (effort as EffortLevel) : null;
   const levels = labels.levels;
+  // The track offers what the model was said to have. A saved level it does not have is kept as
+  // saved — the service leaves it out of the request — and the track rests on its middle level.
+  // Nothing said offers every level; a model said to have none shows no track at all.
+  const declared = efforts !== undefined;
+  const offered: readonly EffortLevel[] = efforts !== undefined
+    ? EFFORT_LEVELS.filter((name) => efforts.includes(name))
+    : EFFORT_LEVELS;
+  const showEffort = !declared || offered.length > 0;
+  const outside = level !== null && !offered.includes(level);
+  const shownLevel = level !== null && !outside ? level : offered.includes("medium") ? "medium" : offered[0] ?? "medium";
 
   return (
-    <AgentDisclosure open={open} className={cn("rounded-2xl border border-border bg-card shadow-elevation-high", open && "mb-2")}>
-      <div className="p-3" data-testid="model-picker-panel">
-        {providers.length === 0 ? (
+    <AgentDisclosure
+      open={open}
+      bleed
+      className="absolute bottom-full left-0 z-30 mb-2 w-80 max-w-[calc(100vw-3rem)] rounded-2xl border border-border bg-card shadow-elevation-high"
+    >
+      <div
+        ref={rootRef}
+        className="max-h-[min(26rem,calc(100dvh-14rem))] overflow-y-auto p-3"
+        data-testid="model-picker-panel"
+      >
+        {providers.length === 0 || !shown ? (
           <p className="px-1 py-2 text-body text-muted-foreground">{labels.noProviders}</p>
         ) : (
           <>
-            <div className="flex items-center gap-2 px-1">
-              <span className="shrink-0 text-caption text-tertiary">{labels.provider}</span>
-              {providers.length > 1 && shown ? (
-                <Select value={shown.id} onValueChange={setViewing}>
-                  <SelectTrigger className="h-7 min-w-0 flex-1 border-0 bg-transparent px-1 text-caption" aria-label={labels.provider}
-                    data-testid="model-picker-provider">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {providers.map((row) => (
-                      <SelectItem key={row.id} value={row.id}>{row.name}</SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              ) : (
-                <span className="min-w-0 flex-1 truncate text-caption text-foreground">{shown?.name ?? ""}</span>
-              )}
+            <div className="flex items-center gap-2">
+              <ProviderLogo logoKey={shown.logoKey} />
+              <ProviderHead
+                row={shown}
+                switchable={providers.length > 1}
+                open={switching}
+                label={labels.provider}
+                onToggle={() => setSwitching((on) => !on)}
+              />
             </div>
+            {switching ? (
+              <ul className="mt-1 max-h-40 overflow-y-auto rounded-lg border border-border p-1" data-testid="model-picker-providers">
+                {providers.map((row) => (
+                  <li key={row.id}>
+                    <Button
+                      variant="ghost"
+                      data-testid={`model-picker-provider-${row.id}`}
+                      aria-current={row.id === shown.id ? "true" : undefined}
+                      onClick={() => { setViewing(row.id); setSwitching(false); }}
+                      className="h-8 w-full justify-start gap-2 rounded-lg px-2 text-left font-normal text-foreground"
+                    >
+                      <ProviderLogo logoKey={row.logoKey} />
+                      <span className="min-w-0 flex-1 truncate text-caption">{row.name}</span>
+                      {row.id === shown.id ? <Check className="size-icon-xs shrink-0" aria-hidden="true" /> : null}
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
 
             <Input
               ref={searchRef}
@@ -142,28 +240,33 @@ export function ModelPicker({ open, providers, defaultProviderId, saved, session
               data-testid="model-picker-search"
             />
             {models.length === 0 ? (
-              <p className="px-2 py-3 text-caption text-tertiary">{(shown?.models ?? []).length === 0 ? labels.noModels : labels.noMatches}</p>
+              <p className="px-2 py-3 text-caption text-tertiary">{(shown.models ?? []).length === 0 ? labels.noModels : labels.noMatches}</p>
             ) : (
               <ul className="max-h-52 overflow-y-auto py-1" data-testid="model-picker-list">
                 {models.map((model) => {
-                  const current = session !== null && session.providerId === shown?.id && model.id === session.model;
-                  const chosen = model.id === saved.model && shown?.id === saved.providerId;
+                  const current = session !== null && session.providerId === shown.id && model.id === session.model;
+                  const chosen = model.id === saved.model && shown.id === saved.providerId;
+                  // What was said about the inputs wins; the old single mark stands in when nothing was.
+                  const sees = model.inputs?.includes("image") ?? model.vision === true;
                   return (
                     <li key={model.id}>
                       <Button
                         variant="ghost"
                         data-testid={`model-picker-model-${model.id}`}
                         aria-current={current ? "true" : undefined}
-                        onClick={() => shown && onPick(shown.id, model.id)}
+                        onClick={() => onPick(shown.id, model.id)}
                         className="h-8 w-full justify-start gap-2 rounded-lg px-2 text-left font-normal text-foreground"
                       >
                         <span aria-hidden="true" className="grid w-4 shrink-0 place-items-center">
                           {current ? <Check className="size-icon-xs" /> : chosen ? <span className="size-1.5 rounded-full bg-pen-blue" /> : null}
                         </span>
                         <span className="min-w-0 flex-1 truncate font-mono text-caption">{model.id}</span>
-                        {current ? (
-                          <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-caption text-tertiary">{labels.current}</span>
+                        {sees ? (
+                          <span data-testid="model-picker-vision" className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-caption text-tertiary">
+                            {labels.vision}
+                          </span>
                         ) : null}
+                        {current ? <span className="sr-only">{labels.current}</span> : null}
                       </Button>
                     </li>
                   );
@@ -171,6 +274,7 @@ export function ModelPicker({ open, providers, defaultProviderId, saved, session
               </ul>
             )}
 
+            {showEffort ? (
             <div className="mt-2 border-t border-border px-1 pt-2">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-caption text-tertiary">{labels.effort}</span>
@@ -180,16 +284,17 @@ export function ModelPicker({ open, providers, defaultProviderId, saved, session
               </div>
               <div className="mt-1.5">
                 <EffortSlider
-                  value={level ?? "medium"}
-                  dimmed={level === null}
+                  value={shownLevel}
+                  levels={offered}
+                  dimmed={level === null || outside}
                   active={open}
                   label={labels.effort}
                   onChange={(next) => onEffort(next)}
                 />
               </div>
-              {(level === null || level === "xhigh" || level === "max") ? (
+              {level === null || outside ? (
                 <p data-testid="effort-hint" className="mt-1.5 text-caption text-tertiary">
-                  {level === null ? labels.effortDefaultHint : labels.effortUnsupported}
+                  {level === null ? labels.effortDefaultHint : labels.effortOutside}
                 </p>
               ) : null}
               {level !== null ? (
@@ -199,6 +304,7 @@ export function ModelPicker({ open, providers, defaultProviderId, saved, session
                 </Button>
               ) : null}
             </div>
+            ) : null}
           </>
         )}
       </div>

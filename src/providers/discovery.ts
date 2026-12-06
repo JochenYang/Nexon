@@ -1,7 +1,9 @@
 /**
  * Model discovery for one stored provider profile.
  *
- * Fetches the model list with the profile's key and returns model ids only.
+ * Fetches the model list with the profile's key. {@link discoverProviderModels}
+ * keeps the capabilities the payload declares (levels, context window, output
+ * limit and input kinds), mapped to Nexon's vocabulary.
  * The route depends on the protocol (see {@link modelsUrl}): OpenAI-shaped
  * gateways answer `{base}/models`, while an Anthropic base that already ends in
  * `/v1` answers `{base}/models` and one without it needs `{base}/v1/models`.
@@ -17,8 +19,14 @@
  */
 
 import { sanitizeText, sanitizeUrl } from "../trace.js";
+import { declaredReasoningLevels, type ReasoningEffort } from "../types.js";
 import { authHeaders, resolveProbeTarget } from "./probe.js";
-import type { ProviderProtocol } from "./store.js";
+import {
+  MODEL_INPUTS,
+  MAX_OUTPUT_TOKENS,
+  type ModelInput,
+  type ProviderProtocol,
+} from "./store.js";
 
 export interface DiscoveryTarget {
   apiBase: string;
@@ -68,11 +76,35 @@ function safeMessage(err: unknown, apiKey: string | null, max?: number): string 
   return sanitizeText(withoutKey, max);
 }
 
-export async function providerModels(
+/** One model a provider lists, with the capabilities the payload declared. */
+export interface DiscoveredModel {
+  id: string;
+  /**
+   * Levels Nexon can offer. An empty array means the model has none. Absent
+   * means the provider said nothing.
+   */
+  efforts?: ReasoningEffort[];
+  /** Context window in tokens; only a positive integer is kept. */
+  contextWindow?: number;
+  /** Output limit in tokens; only a value the profile store accepts is kept. */
+  maxOutput?: number;
+  /** What the model takes as input; only values from {@link MODEL_INPUTS}. */
+  inputs?: ModelInput[];
+}
+
+export async function discoverProviderModels(
   target: DiscoveryTarget,
   opts: DiscoveryOptions = {},
-): Promise<string[]> {
-  const limit = opts.limit ?? MAX_MODELS;
+): Promise<DiscoveredModel[]> {
+  const { payload, label } = await fetchModelPayload(target, opts);
+  return parseDiscoveredModels(payload, label, opts.limit ?? MAX_MODELS);
+}
+
+/** Fetch and parse the payload; `label` is the sanitized URL used in every error. */
+async function fetchModelPayload(
+  target: DiscoveryTarget,
+  opts: DiscoveryOptions,
+): Promise<{ payload: unknown; label: string }> {
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   let url: URL;
   try {
@@ -164,7 +196,7 @@ export async function providerModels(
       const bytes = Buffer.byteLength(text, "utf8");
       throw new Error(`Model discovery returned invalid JSON from ${label} (${bytes} bytes).`);
     }
-    return parseModelIds(parsed, label, limit);
+    return { payload: parsed, label };
   } finally {
     clearTimeout(timer);
   }
@@ -195,7 +227,8 @@ async function readCapped(res: Response, limit: number): Promise<string> {
   return Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))).toString("utf8");
 }
 
-function parseModelIds(payload: unknown, url: string, limit: number): string[] {
+/** The accepted list shapes: `{ data: [...] }` (OpenAI) and `{ models: [...] }` (Ollama-style). */
+function modelList(payload: unknown, url: string): unknown[] {
   const root = asRecord(payload);
   if (!root) {
     throw new Error(`Unexpected model list from ${sanitizeUrl(url)}: expected an object.`);
@@ -210,17 +243,82 @@ function parseModelIds(payload: unknown, url: string, limit: number): string[] {
       `Unexpected model list from ${sanitizeUrl(url)}: expected { data: [...] } or { models: [...] }.`,
     );
   }
+  return list;
+}
 
-  const ids: string[] = [];
-  for (const item of list) {
-    const id = typeof item === "string" ? item.trim() : asRecord(item)?.id;
-    if (typeof id !== "string" || id.trim() === "") continue;
-    const value = id.trim();
-    // Store cannot hold it; truncation would produce an unusable id. Drop it.
-    if (value.length > MAX_MODEL_ID_CHARS) continue;
-    if (ids.includes(value)) continue;
-    ids.push(value);
-    if (ids.length >= limit) break;
+/** A plain string entry carries no capabilities; an object entry is read by its `id`. */
+function modelEntryOf(item: unknown): { id: string; row?: Record<string, unknown> } {
+  const row = asRecord(item);
+  const id = typeof item === "string" ? item.trim() : typeof row?.id === "string" ? row.id.trim() : "";
+  return row ? { id, row } : { id };
+}
+
+/** A positive whole number from a number or a numeric string; every other value is dropped. */
+function positiveInteger(value: unknown): number | undefined {
+  const parsed =
+    typeof value === "number"
+      ? value
+      : typeof value === "string" && value.trim() !== ""
+        ? Number(value)
+        : undefined;
+  return parsed !== undefined && Number.isFinite(parsed) && Number.isInteger(parsed) && parsed > 0
+    ? parsed
+    : undefined;
+}
+
+/** The levels the payload declared; absent when it named neither a list nor `reasoning: false`. */
+function declaredEfforts(row: Record<string, unknown>): ReasoningEffort[] | undefined {
+  if (row.reasoning === false || row.reasoning === "false") return [];
+  if (Array.isArray(row.reasoning_levels)) {
+    return declaredReasoningLevels(row.reasoning_levels);
   }
-  return ids;
+  if (Array.isArray(row.supported_reasoning_levels)) {
+    return declaredReasoningLevels(row.supported_reasoning_levels.map((entry) => asRecord(entry)?.effort));
+  }
+  return undefined;
+}
+
+/**
+ * The declared input kinds. A list that names anything the store cannot accept
+ * says nothing at all: keeping only the known names would turn an unknown value
+ * into a claim the model takes no images.
+ */
+function declaredInputs(raw: unknown): ModelInput[] | undefined {
+  const input = asRecord(raw)?.input;
+  if (!Array.isArray(input)) return undefined;
+  const kinds: ModelInput[] = [];
+  for (const value of input) {
+    if (typeof value !== "string") return undefined;
+    if (!(MODEL_INPUTS as readonly string[]).includes(value)) return undefined;
+    if (!kinds.includes(value as ModelInput)) kinds.push(value as ModelInput);
+  }
+  return kinds.length > 0 ? kinds : undefined;
+}
+
+function parseDiscoveredModels(
+  payload: unknown,
+  url: string,
+  limit: number,
+): DiscoveredModel[] {
+  const list = modelList(payload, url);
+  const models: DiscoveredModel[] = [];
+  for (const item of list) {
+    const { id, row } = modelEntryOf(item);
+    if (id === "" || id.length > MAX_MODEL_ID_CHARS) continue;
+    if (models.some((model) => model.id === id)) continue;
+    const model: DiscoveredModel = { id };
+    if (row) {
+      const efforts = declaredEfforts(row);
+      if (efforts !== undefined) model.efforts = efforts;
+      const contextWindow = positiveInteger(row.context_window) ?? positiveInteger(row.context_length);
+      if (contextWindow !== undefined) model.contextWindow = contextWindow;
+      const maxOutput = positiveInteger(row.max_output_tokens);
+      if (maxOutput !== undefined && maxOutput <= MAX_OUTPUT_TOKENS) model.maxOutput = maxOutput;
+      const inputs = declaredInputs(row.modalities);
+      if (inputs !== undefined) model.inputs = inputs;
+    }
+    models.push(model);
+    if (models.length >= limit) break;
+  }
+  return models;
 }

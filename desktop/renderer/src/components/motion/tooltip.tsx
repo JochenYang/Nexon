@@ -630,6 +630,13 @@ export interface TooltipContentProps {
   anchorPoint?: TooltipPoint;
   /** Classes merged onto the tooltip surface. */
   className?: string;
+  /**
+   * Whether the pointer can rest on the tooltip. Default: true.
+   *
+   * Nexon addition: a label over a column of controls must not take the press meant for the
+   * control under it — a tooltip that can be hovered covers the button below its own.
+   */
+  interactive?: boolean;
 }
 
 export function TooltipContent({
@@ -640,6 +647,7 @@ export function TooltipContent({
   arrow = false,
   anchorPoint,
   className,
+  interactive = true,
 }: TooltipContentProps) {
   const {
     open,
@@ -698,7 +706,7 @@ export function TooltipContent({
                 instant={instant}
                 onPointerEnter={onContentEnter}
                 onPointerLeave={onContentLeave}
-                style={{ pointerEvents: isPresent && !followCursor ? "auto" : "none" }}
+                style={{ pointerEvents: isPresent && interactive && !followCursor ? "auto" : "none" }}
                 className={cn(
                   "max-w-[min(20rem,calc(100vw-16px))] whitespace-normal break-words",
                   arrow && "relative",

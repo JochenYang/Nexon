@@ -21,6 +21,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/motion/dropdown-menu";
 import { Input } from "@/components/motion/input";
+import { CenterMorphModal, CenterMorphModalContent } from "@/components/motion/center-morph-modal";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/motion/select";
 import { Switch } from "@/components/motion/switch";
 import { TooltipButton } from "@/components/tooltip-button";
@@ -45,10 +46,39 @@ export interface ProviderModelView {
   id: string;
   /** Context window in tokens; shown as a badge and used by the composer's meter. */
   contextWindow?: number;
-  /** Whether the model takes images. */
+  /** Whether the model takes images; kept in step with `inputs`. */
   vision?: boolean;
   /** A model that is off stays listed but is not offered to a session. */
   enabled?: boolean;
+  /** The reasoning levels the model has; absent means every level is offered, an empty list means it has none. */
+  efforts?: string[];
+  /** What the model takes as input, when that was said for it. */
+  inputs?: string[];
+  /** The most tokens the model may answer with; absent means the request carries no limit. */
+  maxOutput?: number;
+}
+
+/** What is known about one model id: what the provider itself says, else what the catalogue knows. */
+export interface ModelCatalogueEntry {
+  contextWindow?: number;
+  maxOutput?: number;
+  /** The levels the model has; an empty list means it has none. */
+  efforts?: string[];
+  /** What the model takes as input, when the provider says so. */
+  inputs?: string[];
+}
+
+/** What a model can be said to take as input, and the word for each. */
+const MODEL_INPUTS = ["text", "image", "file", "audio", "video"] as const;
+const INPUT_LABEL = { text: "inputText", image: "inputImage", file: "inputFile", audio: "inputAudio", video: "inputVideo" } as const;
+
+/** The reasoning levels, least to most, and the word for each. */
+const MODEL_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+const EFFORT_LABEL = { minimal: "effortMinimal", low: "effortLow", medium: "effortMedium", high: "effortHigh", xhigh: "effortXhigh", max: "effortMax" } as const;
+
+/** What a model takes as input as the page knows it: what was said, else images when it was marked as seeing them. */
+function inputsOf(model: ProviderModelView): string[] {
+  return model.inputs ?? (model.vision ? ["text", "image"] : []);
 }
 
 /** What testing a model came to: it is still being asked, or it answered or refused. */
@@ -97,6 +127,8 @@ export interface ProviderChanges {
   pinned?: boolean;
   /** A model id, or `null` to follow the list's order again. */
   defaultModel?: string | null;
+  /** Said after the person was told that a key will be sent to the new host of the endpoint. */
+  confirmKeyRedirect?: boolean;
 }
 
 export interface ProviderViewProps {
@@ -115,6 +147,8 @@ export interface ProviderViewProps {
   onProbe: (id: string) => void;
   /** Asks one of the profile's models a shortest question and says what came back. */
   onTestModel: (id: string, model: string) => Promise<ModelProbe>;
+  /** What the provider and the catalogue know about a model id; `null` when neither knows anything. */
+  onLookupModel: (model: string, providerId: string) => Promise<ModelCatalogueEntry | null>;
   onFetchModels: (id: string) => void;
   onMakeDefault: (id: string) => void;
   onDelete: (id: string, withKey: boolean) => void;
@@ -146,6 +180,7 @@ export function ProviderView({
   onClearKey,
   onProbe,
   onTestModel,
+  onLookupModel,
   onFetchModels,
   onMakeDefault,
   onDelete,
@@ -159,8 +194,8 @@ export function ProviderView({
   const [creating, setCreating] = useState(false);
 
   return (
-    <div className="grid overflow-hidden rounded-lg border border-border md:grid-cols-[220px_minmax(0,1fr)]">
-      <aside className="border-b border-border md:border-b-0 md:border-r">
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border border-border md:flex-row">
+      <aside className="shrink-0 border-b border-border md:w-56 md:overflow-y-auto md:border-b-0 md:border-r">
         <ul className="p-2">
           {providers.map((row) => (
             <li key={row.id}>
@@ -205,7 +240,7 @@ export function ProviderView({
         </ul>
       </aside>
 
-      <section className="min-w-0 p-4">
+      <section className="min-w-0 flex-1 p-4 md:min-h-0 md:overflow-y-auto">
         {broken ? (
           <p data-testid="providers-broken" className="pb-3 text-caption text-pen-pink">{broken}</p>
         ) : null}
@@ -224,6 +259,7 @@ export function ProviderView({
             onClearKey={() => onClearKey(selected.id)}
             onProbe={() => onProbe(selected.id)}
             onTestModel={(model) => onTestModel(selected.id, model)}
+            onLookupModel={onLookupModel}
             onFetchModels={() => onFetchModels(selected.id)}
             onMakeDefault={() => onMakeDefault(selected.id)}
             onDelete={(withKey) => onDelete(selected.id, withKey)}
@@ -316,10 +352,10 @@ function CustomProviderForm({ onCreate, onCancel }: {
       </Field>
       <Field label={t("providersProtocol")}>
         <Select value={protocol} onValueChange={(value) => setProtocol(value as ProviderProtocol)}>
-          <SelectTrigger className="w-full" aria-label={t("providersProtocol")}><SelectValue /></SelectTrigger>
+          <SelectTrigger className="w-full" data-testid="provider-new-protocol" aria-label={t("providersProtocol")}><SelectValue /></SelectTrigger>
           <SelectContent>
             {PROTOCOLS.map((row) => (
-              <SelectItem key={row.value} value={row.value}>
+              <SelectItem key={row.value} value={row.value} label={row.label}>
                 {row.label} <span className="text-tertiary">({row.path})</span>
               </SelectItem>
             ))}
@@ -357,6 +393,7 @@ function ProviderDetail({
   onClearKey,
   onProbe,
   onTestModel,
+  onLookupModel,
   onFetchModels,
   onMakeDefault,
   onDelete,
@@ -369,6 +406,7 @@ function ProviderDetail({
   onClearKey: () => void;
   onProbe: () => void;
   onTestModel: (model: string) => Promise<ModelProbe>;
+  onLookupModel: (model: string, providerId: string) => Promise<ModelCatalogueEntry | null>;
   onFetchModels: () => void;
   onMakeDefault: () => void;
   onDelete: (withKey: boolean) => void;
@@ -404,26 +442,47 @@ function ProviderDetail({
   };
   /** A probe or a model list must not run against the key that is still being written. */
   const afterKey = (work: () => void) => () => { void keySave.current.then(work); };
+  /** The run of a test each model's answer belongs to; editing or removing the model makes its run stale. */
+  const testRuns = useRef<Record<string, number>>({});
+  const runCount = useRef(0);
+  /** Forgets what a test said about a model: it was edited or removed, so the answer is not about what is saved. */
+  const forgetTests = (ids: string[]) => {
+    for (const id of ids) delete testRuns.current[id];
+    setTests((current) => {
+      const rest = { ...current };
+      for (const id of ids) delete rest[id];
+      return rest;
+    });
+  };
   /** One shortest question to one model; the answer stays under its row until the next test. */
   const testModel = (model: string) => () => {
     const profile = row.id;
+    const run = ++runCount.current;
+    testRuns.current[model] = run;
     void keySave.current.then(async () => {
       setTests((current) => ({ ...current, [model]: { running: true } }));
       let result: ModelTest;
       try {
         const answer = await onTestModel(model);
-        result = {
-          running: false,
-          ok: answer.ok,
-          text: answer.ok
-            ? t("providersTestModelOk", { ms: answer.ms, reply: answer.reply ?? "" })
-            : t("providersTestModelFail", { error: answer.error ?? "" }),
-        };
+        // The test says whether the model can be reached and nothing more: the status on its own,
+        // then the reason when there is one.
+        result = answer.ok
+          ? { running: false, ok: true, text: t("providersTestModelOk", { status: answer.status ?? 200, ms: answer.ms }) }
+          : {
+            running: false,
+            ok: false,
+            text: t("providersTestModelFail", {
+              status: answer.status === undefined ? "" : ` ${answer.status}`,
+              error: reasonOf(answer.error),
+            }),
+          };
       } catch (failure) {
         result = { running: false, ok: false, text: failure instanceof Error ? failure.message : String(failure) };
       }
       // Another profile was selected while this one was being asked: its rows show its own tests.
       if (profileRef.current !== profile) return;
+      // The model was edited or removed while it was being asked: the answer is not about what is saved.
+      if (testRuns.current[model] !== run) return;
       setTests((current) => ({ ...current, [model]: result }));
     });
   };
@@ -438,7 +497,12 @@ function ProviderDetail({
     const next = previous
       ? models.map((item) => (item.id === previous ? model : item))
       : [...models, model];
-    onChange({ models: next });
+    // A default that was renamed follows the model it named.
+    const renamed = previous !== undefined && previous !== model.id && previous === defaultModel;
+    onChange({ models: next, ...(renamed ? { defaultModel: model.id } : {}) });
+    // What a test said was about the model as it was. An edited model starts with no result, so
+    // the row shows what is saved and nothing else.
+    forgetTests(previous !== undefined && previous !== model.id ? [model.id, previous] : [model.id]);
     setEditing(null);
   };
 
@@ -526,10 +590,10 @@ function ProviderDetail({
 
       <Field label={t("providersProtocol")}>
         <Select value={row.protocol} onValueChange={(value) => onChange({ protocol: value as ProviderProtocol })}>
-          <SelectTrigger className="w-full" aria-label={t("providersProtocol")}><SelectValue /></SelectTrigger>
+          <SelectTrigger className="w-full" data-testid="provider-protocol" aria-label={t("providersProtocol")}><SelectValue /></SelectTrigger>
           <SelectContent>
             {PROTOCOLS.map((option) => (
-              <SelectItem key={option.value} value={option.value}>
+              <SelectItem key={option.value} value={option.value} label={option.label}>
                 {option.label} <span className="text-tertiary">({option.path})</span>
               </SelectItem>
             ))}
@@ -574,18 +638,6 @@ function ProviderDetail({
         <div className="flex items-center justify-between gap-2">
           <h4 className="text-caption text-muted-foreground">{t("providersModelsTitle")}</h4>
           <div className="flex items-center gap-1">
-            {models.length > 1 ? (
-              <>
-                <Button variant="ghost" size="sm" data-testid="provider-select-all"
-                  onClick={() => onChange({ models: models.map((item) => ({ ...item, enabled: true })) })}>
-                  {t("providersSelectAll")}
-                </Button>
-                <Button variant="ghost" size="sm" data-testid="provider-deselect-all"
-                  onClick={() => onChange({ models: models.map((item) => ({ ...item, enabled: false })) })}>
-                  {t("providersDeselectAll")}
-                </Button>
-              </>
-            ) : null}
             <Button variant="ghost" size="sm" data-testid="provider-fetch-models" onClick={afterKey(onFetchModels)}>
               {t("providersModels")}
             </Button>
@@ -594,77 +646,98 @@ function ProviderDetail({
             </Button>
           </div>
         </div>
-        {editing === "new" ? <ModelForm onCancel={() => setEditing(null)} onSave={(model) => saveModel(model)} /> : null}
-        {models.length === 0 && editing !== "new" ? (
+        {models.length === 0 ? (
           <p className="text-caption text-tertiary">{t("providersModelsEmpty")}</p>
         ) : null}
         <ul className="divide-y divide-border rounded-md border border-border" data-testid="provider-model-list">
           {models.map((model) => {
             const test = tests[model.id];
+            const off = model.enabled === false;
             return (
               <li key={model.id} className="px-3 py-2">
-                {editing === model.id ? (
-                  <ModelForm initial={model} onCancel={() => setEditing(null)} onSave={(next) => saveModel(next, model.id)} />
-                ) : (
-                  <>
-                    <div className="flex items-center gap-2" data-testid="provider-model-row">
-                      <span className="min-w-0 flex-1 truncate font-mono text-caption text-foreground">{model.id}</span>
-                      {/* The badges take a fixed width, so a row's controls sit where every other row's do. */}
-                      <span className="flex w-44 shrink-0 items-center gap-1 overflow-hidden">
-                        {model.id === defaultModel ? (
-                          <span data-testid="provider-model-default-tag" className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-caption text-tertiary">
-                            {t("providersDefaultTag")}
-                          </span>
-                        ) : null}
-                        {model.contextWindow ? (
-                          <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-caption text-tertiary">
-                            {compactTokens(model.contextWindow)}
-                          </span>
-                        ) : null}
-                        {model.vision ? (
-                          <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-caption text-tertiary">{t("providersModelVision")}</span>
-                        ) : null}
-                      </span>
-                      <span className="ml-auto flex shrink-0 items-center justify-end gap-1">
-                        <TooltipButton label={test?.running ? t("providersTesting") : t("providersTestModel")} variant="ghost" size="icon"
-                          className="text-muted-foreground" data-testid="provider-test-model" onClick={testModel(model.id)}>
-                          {test?.running
-                            ? <Loader2 className="size-icon-s animate-spin" aria-hidden="true" />
-                            : <Activity className="size-icon-s" aria-hidden="true" />}
-                        </TooltipButton>
-                        <TooltipButton label={t("providersEditModel")} variant="ghost" size="icon" className="text-muted-foreground"
-                          onClick={() => setEditing(model.id)}>
-                          <Pencil className="size-icon-s" aria-hidden="true" />
-                        </TooltipButton>
-                        <TooltipButton label={t("providersRemoveModel")} variant="ghost" size="icon" className="text-muted-foreground"
-                          onClick={() => onChange({
-                            models: models.filter((item) => item.id !== model.id),
-                            // A default that was removed must not linger as a choice nobody can pick.
-                            ...(model.id === defaultModel ? { defaultModel: null } : {}),
-                          })}>
-                          <Trash2 className="size-icon-s" aria-hidden="true" />
-                        </TooltipButton>
-                        <Switch
-                          checked={model.enabled !== false}
-                          onCheckedChange={(enabled) => onChange({
-                            models: models.map((item) => (item.id === model.id ? { ...item, enabled } : item)),
-                          })}
-                          ariaLabel={t("providersModelEnabled", { model: model.id })}
-                        />
-                      </span>
-                    </div>
-                    {test && !test.running ? (
-                      <p data-testid="provider-model-test-result" data-state={test.ok ? "ok" : "failed"}
-                        className={cn("mt-1 break-words text-caption", test.ok ? "text-tertiary" : "text-pen-pink")}>
-                        {test.text}
-                      </p>
+                <div className="flex items-center gap-2" data-testid="provider-model-row">
+                  <span className={cn("min-w-0 flex-1 truncate font-mono text-caption", off ? "text-tertiary" : "text-foreground")}>{model.id}</span>
+                  <span className="flex shrink-0 items-center gap-1">
+                    {off ? (
+                      <span data-testid="provider-model-off-tag" className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-caption text-tertiary">{t("providersModelOff")}</span>
                     ) : null}
-                  </>
-                )}
+                    {model.id === defaultModel ? (
+                      <span data-testid="provider-model-default-tag" className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-caption text-tertiary">
+                        {t("providersDefaultTag")}
+                      </span>
+                    ) : null}
+                    {model.contextWindow ? (
+                      <span data-testid="provider-model-context-tag" className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-caption text-tertiary">
+                        {compactTokens(model.contextWindow)}
+                      </span>
+                    ) : null}
+                    {model.maxOutput ? (
+                      <span data-testid="provider-model-output-tag" className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-caption text-tertiary">
+                        {t("providersModelOutput")} {compactTokens(model.maxOutput)}
+                      </span>
+                    ) : null}
+                    {inputsOf(model).includes("image") ? (
+                      <span data-testid="provider-model-image-tag" className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-caption text-tertiary">{t("inputImage")}</span>
+                    ) : null}
+                    {model.efforts && model.efforts.length > 0 ? (
+                      <span data-testid="provider-model-efforts-tag" className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-caption text-tertiary">
+                        {MODEL_EFFORTS.filter((level) => model.efforts?.includes(level)).map((level) => t(EFFORT_LABEL[level])).join("·")}
+                      </span>
+                    ) : null}
+                    {model.efforts && model.efforts.length === 0 ? (
+                      <span data-testid="provider-model-no-reasoning-tag" className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-caption text-tertiary">
+                        {t("providersModelNoReasoning")}
+                      </span>
+                    ) : null}
+                  </span>
+                  {/* The three actions sit at the row's right edge, so they line up in every row. */}
+                  <span className="ml-auto flex shrink-0 items-center justify-end gap-1">
+                    <TooltipButton label={test?.running ? t("providersTesting") : t("providersTestModel")} variant="ghost" size="icon"
+                      className="text-muted-foreground" data-testid="provider-test-model" onClick={testModel(model.id)}>
+                      {test?.running
+                        ? <Loader2 className="size-icon-s animate-spin" aria-hidden="true" />
+                        : <Activity className="size-icon-s" aria-hidden="true" />}
+                    </TooltipButton>
+                    <TooltipButton label={t("providersEditModel")} variant="ghost" size="icon" className="text-muted-foreground"
+                      data-testid="provider-edit-model" onClick={() => setEditing(model.id)}>
+                      <Pencil className="size-icon-s" aria-hidden="true" />
+                    </TooltipButton>
+                    <TooltipButton label={t("providersRemoveModel")} variant="ghost" size="icon" className="text-muted-foreground"
+                      data-testid="provider-remove-model"
+                      onClick={() => {
+                        // A removed model takes its test result with it: a model added under the
+                        // same name later starts with none.
+                        forgetTests([model.id]);
+                        onChange({
+                          models: models.filter((item) => item.id !== model.id),
+                          // A default that was removed must not linger as a choice nobody can pick.
+                          ...(model.id === defaultModel ? { defaultModel: null } : {}),
+                        });
+                      }}>
+                      <Trash2 className="size-icon-s" aria-hidden="true" />
+                    </TooltipButton>
+                  </span>
+                </div>
+                {test && !test.running ? (
+                  <p data-testid="provider-model-test-result" data-state={test.ok ? "ok" : "failed"}
+                    className={cn("mt-1 break-words text-caption", test.ok ? "text-tertiary" : "text-pen-pink")}>
+                    {test.text}
+                  </p>
+                ) : null}
               </li>
             );
           })}
         </ul>
+        {editing !== null ? (
+          <ModelDialog
+            key={editing}
+            initial={editing === "new" ? undefined : models.find((model) => model.id === editing)}
+            listed={models.map((model) => model.id)}
+            onLookup={(model) => onLookupModel(model, row.id)}
+            onCancel={() => setEditing(null)}
+            onSave={(model) => saveModel(model, editing === "new" ? undefined : editing)}
+          />
+        ) : null}
       </div>
 
       <footer className="flex flex-wrap items-center gap-2">
@@ -675,41 +748,223 @@ function ProviderDetail({
   );
 }
 
-/** One model, added or edited in place. */
-function ModelForm({ initial, onSave, onCancel }: {
+/** One choice in a group where any number may be on: it looks pressed while it is. */
+function Choice({ pressed, name, onClick, children }: { pressed: boolean; name: string; onClick: () => void; children: string }) {
+  return (
+    <Button
+      variant="outline"
+      size="sm"
+      aria-pressed={pressed}
+      data-testid={name}
+      onClick={onClick}
+      className={cn("h-7 rounded-full px-2.5 text-caption font-normal", pressed && "border-primary bg-primary/10 text-foreground")}
+    >
+      {children}
+    </Button>
+  );
+}
+
+/**
+ * One model, added or edited in a dialog: everything said about it is in one place, and the row
+ * behind it stays a line. The sizes, the levels and the inputs can be filled from what the provider
+ * and the catalogue know as the id is typed — only into fields that are still empty, so what the
+ * person wrote is never replaced.
+ */
+function ModelDialog({ initial, listed, onLookup, onSave, onCancel }: {
   initial?: ProviderModelView;
+  /** The ids the profile already lists; a model cannot be listed twice. */
+  listed: string[];
+  onLookup: (model: string) => Promise<ModelCatalogueEntry | null>;
   onSave: (model: ProviderModelView) => void;
   onCancel: () => void;
 }) {
   const { t } = useSettingsStrings();
   const [id, setId] = useState(initial?.id ?? "");
   const [context, setContext] = useState(initial?.contextWindow ? String(initial.contextWindow) : "");
-  const [vision, setVision] = useState(initial?.vision ?? false);
-  const tokens = Number(context.replace(/[^\d]/g, ""));
+  const [output, setOutput] = useState(initial?.maxOutput ? String(initial.maxOutput) : "");
+  // What the model takes as input starts from what was said for it, and from nothing when nothing
+  // was: saving then leaves it unsaid, which never refuses an image.
+  const [inputs, setInputs] = useState<string[]>(() => initial?.inputs ?? (initial?.vision ? ["text", "image"] : []));
+  // The levels have three states: nothing said (every level is offered), none (the model does not
+  // reason), and the levels chosen. `none` is a switch of its own so an empty list can be saved.
+  const [efforts, setEfforts] = useState<string[] | undefined>(initial?.efforts);
+  const [none, setNone] = useState(initial?.efforts !== undefined && initial.efforts.length === 0);
+  const [enabled, setEnabled] = useState(initial?.enabled ?? true);
+  const [filled, setFilled] = useState(false);
+  /** What the person has already decided: an answer that arrives late never replaces it. */
+  const touched = useRef({ efforts: false, inputs: false });
+  const toggle = (list: string[], set: (next: string[]) => void, value: string) => {
+    set(list.includes(value) ? list.filter((item) => item !== value) : [...list, value]);
+  };
+  const chooseInput = (kind: string) => {
+    touched.current.inputs = true;
+    toggle(inputs, setInputs, kind);
+  };
+  const chooseEffort = (level: string) => {
+    touched.current.efforts = true;
+    if (none) {
+      setNone(false);
+      setEfforts([level]);
+      return;
+    }
+    const list = efforts ?? [];
+    setEfforts(list.includes(level) ? list.filter((item) => item !== level) : [...list, level]);
+  };
+  const chooseNone = () => {
+    touched.current.efforts = true;
+    if (none) {
+      setNone(false);
+      setEfforts(undefined);
+    } else {
+      setNone(true);
+      setEfforts([]);
+    }
+  };
+
+  const name = id.trim();
+  const contextTokens = parseTokens(context);
+  const outputTokens = parseTokens(output);
+  const contextBad = context.trim() !== "" && contextTokens === undefined;
+  const outputBad = output.trim() !== "" && outputTokens === undefined;
+  const clash = name !== "" && name !== initial?.id && listed.includes(name);
+  const ready = name !== "" && !clash && !contextBad && !outputBad;
+
+  /** What the fields are right now, for an answer that arrives after the person has typed. */
+  const now = useRef({ context, output, efforts, inputs, none, touched });
+  now.current = { context, output, efforts, inputs, none, touched };
+  /** The id the catalogue was last asked about: it is asked once per id, not once per edit. */
+  const asked = useRef<string | null>(null);
+  /** The lookup as it is now. The effect reads it through this, so a re-render of the page behind
+   *  the dialog neither cancels a question that is on its way nor asks the same id again. */
+  const lookup = useRef(onLookup);
+  lookup.current = onLookup;
+
+  // What is known about an id is asked once for each id the person settles on, and only into a
+  // field that is still empty when the answer comes: a field that was filled and then cleared
+  // stays cleared, and a level or an input the person chose is never replaced.
+  useEffect(() => {
+    if (name.length < 3 || asked.current === name) return;
+    asked.current = name;
+    let alive = true;
+    const timer = setTimeout(() => {
+      void lookup.current(name).then((found) => {
+        if (!alive || !found) return;
+        const at = now.current;
+        const chosen = at.touched.current;
+        const levels = found.efforts;
+        const kinds = found.inputs;
+        const fillContext = !at.context.trim() && found.contextWindow !== undefined;
+        const fillOutput = !at.output.trim() && found.maxOutput !== undefined;
+        const fillEfforts = !chosen.efforts && !at.none && at.efforts === undefined && levels !== undefined;
+        const fillInputs = !chosen.inputs && at.inputs.length === 0 && kinds !== undefined;
+        if (!fillContext && !fillOutput && !fillEfforts && !fillInputs) return;
+        if (fillContext) setContext(String(found.contextWindow));
+        if (fillOutput) setOutput(String(found.maxOutput));
+        if (fillEfforts && levels !== undefined) {
+          if (levels.length === 0) setNone(true);
+          else setEfforts(levels);
+        }
+        if (fillInputs && kinds !== undefined) setInputs(kinds);
+        setFilled(true);
+      }).catch(() => undefined);
+    }, 500);
+    return () => { alive = false; clearTimeout(timer); };
+  }, [name]);
+
   return (
-    <div className="flex flex-wrap items-end gap-2">
-      <Field label={t("providersModelId")}>
-        <Input data-testid="provider-model-id" value={id} onChange={setId} className="w-48" />
-      </Field>
-      <Field label={t("providersModelContext")}>
-        <Input data-testid="provider-model-context" value={context} onChange={setContext} inputMode="numeric" className="w-28" />
-      </Field>
-      <span className="flex items-center gap-2 pb-2">
-        <Switch checked={vision} onCheckedChange={setVision} ariaLabel={t("providersModelVision")} />
-        <span className="text-caption text-muted-foreground">{t("providersModelVision")}</span>
-      </span>
-      <Button size="sm" data-testid="provider-model-save" disabled={!id.trim()}
-        onClick={() => onSave({
-          id: id.trim(),
-          contextWindow: Number.isFinite(tokens) && tokens > 0 ? tokens : undefined,
-          vision,
-          enabled: initial?.enabled ?? true,
-        })}>
-        {t("providersSave")}
-      </Button>
-      <Button variant="ghost" size="sm" onClick={onCancel}>{t("providersCancel")}</Button>
-    </div>
+    <CenterMorphModal open onOpenChange={(next) => { if (!next) onCancel(); }}>
+      <CenterMorphModalContent
+        ariaLabel={initial ? t("providersEditModel") : t("providersAddModel")}
+        className="w-full max-w-lg border border-border bg-card p-0 shadow-elevation-high"
+      >
+        <div className="max-h-[32rem] overflow-y-auto p-5" data-testid="provider-model-form">
+          <h3 className="text-subtitle font-medium text-foreground">{initial ? t("providersEditModel") : t("providersAddModel")}</h3>
+          <div className="mt-4 grid gap-3 sm:grid-cols-[minmax(0,1fr)_9rem_9rem]">
+            <Field label={t("providersModelId")}>
+              <Input data-testid="provider-model-id" value={id} onChange={setId} error={clash} />
+            </Field>
+            <Field label={t("providersModelContext")}>
+              <Input data-testid="provider-model-context" value={context} onChange={setContext} inputMode="numeric"
+                placeholder="128000" error={contextBad} />
+            </Field>
+            <Field label={t("providersModelOutput")}>
+              <Input data-testid="provider-model-output" value={output} onChange={setOutput} inputMode="numeric"
+                placeholder="8192" error={outputBad} />
+            </Field>
+          </div>
+          {clash ? <p data-testid="provider-model-clash" className="mt-1 text-caption text-pen-pink">{t("providersModelDuplicate")}</p> : null}
+          {filled ? <p data-testid="provider-model-autofill" className="mt-1 text-caption text-tertiary">{t("providersModelAutoFill")}</p> : null}
+
+          <div className="mt-4 flex flex-col gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="w-28 shrink-0 text-caption text-muted-foreground">{t("providersModelInputs")}</span>
+              {MODEL_INPUTS.map((kind) => (
+                <Choice key={kind} pressed={inputs.includes(kind)} name={`provider-model-input-${kind}`} onClick={() => chooseInput(kind)}>
+                  {t(INPUT_LABEL[kind])}
+                </Choice>
+              ))}
+              {inputs.length === 0 ? <span className="text-caption text-tertiary">{t("providersModelInputsUnset")}</span> : null}
+            </div>
+            <div className="flex flex-wrap items-center gap-2" data-testid="provider-model-efforts">
+              <span className="w-28 shrink-0 text-caption text-muted-foreground">{t("providersModelEfforts")}</span>
+              {MODEL_EFFORTS.map((level) => (
+                <Choice key={level} pressed={!none && (efforts ?? []).includes(level)} name={`provider-model-effort-${level}`} onClick={() => chooseEffort(level)}>
+                  {t(EFFORT_LABEL[level])}
+                </Choice>
+              ))}
+              <Choice pressed={none} name="provider-model-effort-none" onClick={chooseNone}>
+                {t("providersModelNoReasoning")}
+              </Choice>
+              {!none && (efforts ?? []).length === 0 ? <span className="text-caption text-tertiary">{t("providersModelAllEfforts")}</span> : null}
+            </div>
+          </div>
+
+          <div className="mt-4 flex items-center justify-between gap-2" data-testid="provider-model-enabled">
+            <span className="text-caption text-muted-foreground">{t("providersModelEnabledLabel")}</span>
+            <Switch checked={enabled} onCheckedChange={setEnabled} ariaLabel={t("providersModelEnabledLabel")} />
+          </div>
+
+          <div className="mt-5 flex justify-end gap-2">
+            <Button variant="ghost" size="sm" onClick={onCancel}>{t("providersCancel")}</Button>
+            <Button size="sm" data-testid="provider-model-save" disabled={!ready}
+              onClick={() => onSave({
+                id: name,
+                contextWindow: contextTokens,
+                maxOutput: outputTokens,
+                // The old single switch is kept in step with the inputs, for whatever still reads it.
+                vision: inputs.includes("image"),
+                // Nothing chosen is not a choice of "text only": it is left unsaid.
+                inputs: inputs.length > 0 ? inputs : undefined,
+                // Saved from the least to the most, whatever order they were chosen in; a model said
+                // to have no levels saves an empty list, which is not the same as nothing said.
+                efforts: none ? [] : efforts && efforts.length > 0 ? MODEL_EFFORTS.filter((level) => efforts.includes(level)) : undefined,
+                enabled,
+              })}>
+              {t("providersSave")}
+            </Button>
+          </div>
+        </div>
+      </CenterMorphModalContent>
+    </CenterMorphModal>
   );
+}
+
+/**
+ * A token count as a person may write it: `128000`, `128,000`, `128K` or `1.5M`. A suffix counts
+ * in units of 1024, as the sizes model makers quote are counted (`128K` is 131072). Anything else
+ * is not a count, and a field holding one cannot be saved.
+ */
+function parseTokens(text: string): number | undefined {
+  const match = /^(\d+(?:\.\d+)?)\s*([km])?$/i.exec(text.trim().replace(/[,_\s]/g, ""));
+  if (!match) return undefined;
+  const scale = match[2]?.toLowerCase() === "k" ? 1024 : match[2]?.toLowerCase() === "m" ? 1024 * 1024 : 1;
+  const tokens = Math.round(Number(match[1]) * scale);
+  return Number.isFinite(tokens) && tokens > 0 ? tokens : undefined;
+}
+
+/** Why a model test failed, without the prefix the transport puts on it: the status is shown on its own. */
+function reasonOf(error: string | undefined): string {
+  return (error ?? "").replace(/^(?:\w+ )?HTTP \d+(?: from \S+)?:?\s*/i, "").trim();
 }
 
 /** 128000 reads as "128K" on a model row. */

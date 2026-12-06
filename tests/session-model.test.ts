@@ -6,7 +6,9 @@ import { test } from "node:test";
 
 import { WebHub } from "../src/server.js";
 import { SessionStore, saveSettings } from "../src/session.js";
+import { resolveReasoning } from "../src/provider.js";
 import { saveProvider } from "../src/providers/store.js";
+import type { Config } from "../src/types.js";
 
 /**
  * A new desktop session must request the provider's own default model. The saved settings model is
@@ -28,6 +30,116 @@ function stateModel(home: string, cwd: string): { session: string; overview: unk
     controller.close();
   }
 }
+
+/** A session whose model comes from a provider profile, opened the way the service opens one. */
+function sessionOn(home: string, cwd: string): ReturnType<WebHub["controller"]> {
+  const hub = new WebHub({ store: new SessionStore(home) });
+  const controller = hub.controller(hub.store.create(cwd).id);
+  assert.ok(controller, "the hub opened the session");
+  return controller;
+}
+
+test("the levels a model was said to have travel with its session, and a saved level outside them is not sent", () => {
+  const home = tmpHome();
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-session-levels-cwd-"));
+  try {
+    const provider = saveProvider(home, {
+      name: "Levels",
+      protocol: "openai-chat",
+      apiBase: "https://levels.example.test/v1",
+      models: [
+        { id: "high-only", efforts: ["high"] },
+        { id: "any-level" },
+        { id: "no-levels", efforts: [] },
+      ],
+    });
+    saveSettings({ provider: provider.id, model: "high-only", reasoning_effort: "xhigh" }, home);
+    const narrow = sessionOn(home, cwd);
+    try {
+      const cfg = narrow.agent.cfg as Config & { reasoningEfforts?: string[] };
+      assert.deepEqual(cfg.reasoningEfforts, ["high"], "the session is told what its model has");
+      assert.equal(cfg.reasoningEffort, "xhigh", "what was saved is kept");
+      assert.equal(resolveReasoning(cfg), undefined, "and left out of the request instead of being refused");
+      narrow.configure("reasoning_effort", "high");
+      assert.equal(resolveReasoning(narrow.agent.cfg), "high");
+      // The levels follow the model when the session changes it: one that has every level is asked
+      // for whatever is saved, and one that has few is not asked for what it lacks.
+      narrow.configure("model", "any-level");
+      narrow.configure("reasoning_effort", "xhigh");
+      assert.equal(resolveReasoning(narrow.agent.cfg), "xhigh", "a model said to have every level is asked for the saved one");
+      narrow.configure("model", "high-only");
+      assert.equal(resolveReasoning(narrow.agent.cfg), undefined, "and one that lacks it is not");
+    } finally {
+      narrow.close();
+    }
+
+    // A model that was not said to lack any level is asked for whatever was saved.
+    saveSettings({ provider: provider.id, model: "any-level", reasoning_effort: "xhigh" }, home);
+    const any = sessionOn(home, cwd);
+    try {
+      assert.equal(resolveReasoning(any.agent.cfg), "xhigh");
+    } finally {
+      any.close();
+    }
+
+    // An empty list is a real answer: the model has no levels, so nothing is sent.
+    saveSettings({ provider: provider.id, model: "no-levels", reasoning_effort: "high" }, home);
+    const none = sessionOn(home, cwd);
+    try {
+      const cfg = none.agent.cfg as Config & { reasoningEfforts?: string[] };
+      assert.deepEqual(cfg.reasoningEfforts, [], "an empty list travels with the session");
+      assert.equal(resolveReasoning(cfg), undefined, "and no level is sent for a model that has none");
+      none.configure("model", "any-level");
+      none.configure("reasoning_effort", "high");
+      assert.equal(resolveReasoning(none.agent.cfg), "high", "a model said to have every level still sends it");
+      none.configure("model", "no-levels");
+      assert.equal(resolveReasoning(none.agent.cfg), undefined, "switching back to a model with none sends nothing");
+    } finally {
+      none.close();
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("a model said not to take images refuses an image upload; one that was not said either way takes it", () => {
+  const home = tmpHome();
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-session-images-cwd-"));
+  // One pixel, as a PNG.
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64");
+  const provider = saveProvider(home, {
+    name: "Inputs",
+    protocol: "openai-chat",
+    apiBase: "https://inputs.example.test/v1",
+    models: [{ id: "text-only", inputs: ["text"] }, { id: "sees", inputs: ["text", "image"] }, { id: "unsaid" }],
+  });
+  try {
+    saveSettings({ provider: provider.id, model: "text-only" }, home);
+    const textOnly = sessionOn(home, cwd);
+    try {
+      assert.throws(() => textOnly.addAttachment("dot.png", png.toString("base64"), "image/png"), /does not take images/);
+      assert.deepEqual(textOnly.attachments().items, [], "nothing of the refused upload is kept");
+    } finally {
+      textOnly.close();
+    }
+
+    for (const model of ["sees", "unsaid"]) {
+      saveSettings({ provider: provider.id, model }, home);
+      const session = sessionOn(home, cwd);
+      try {
+        const item = session.addAttachment("dot.png", png.toString("base64"), "image/png");
+        assert.equal(item.kind, "image", model);
+        assert.deepEqual(session.attachments().pending, [item.id], model);
+      } finally {
+        session.close();
+      }
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
 
 test("a new session uses the provider default model, and the page reports the same name", () => {
   const home = tmpHome();

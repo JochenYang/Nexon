@@ -5,6 +5,8 @@ import path from "node:path";
 import { test } from "node:test";
 import { startServer } from "../src/server.js";
 import { saveSettings, SessionStore } from "../src/session.js";
+import { lookupModel } from "../src/providers/model-catalog.js";
+import { saveProvider } from "../src/providers/store.js";
 import type { Provider } from "../src/provider.js";
 import type { ChatMessage, ModelReply } from "../src/types.js";
 
@@ -131,6 +133,14 @@ test("server: a tool call runs bash and its card is in the history", async () =>
     const tool = again.history.find((e) => e.type === "tool") as Record<string, unknown>;
     assert.ok(tool, "a reload shows the command's card");
     assert.match(String(tool.output), /tool-ran/);
+    // What the call trace shows for each step of the turn: every model call with what it used and
+    // how long it took, and each tool call with when it began.
+    const calls = again.history.filter((e) => e.type === "model_call");
+    assert.equal(calls.length, 2, "one entry per model call");
+    assert.equal((calls[0].usage as { promptTokens: number }).promptTokens, 10);
+    assert.equal(calls[0].toolCalls, 1, "the first call asked for the command");
+    assert.ok(typeof calls[0].durationMs === "number" && calls[0].durationMs >= 0);
+    assert.ok(typeof tool.startedAt === "number" && tool.startedAt <= (tool.at as number), "when the tool began is kept");
   } finally {
     running.hub.close();
     running.http.close();
@@ -409,5 +419,72 @@ test("server: in a folder without Git, a conversation's changes are read against
     running.http.close();
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("server: the model catalog route answers known ids with numbers and unknown ids with found: false", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-server-catalog-"));
+  // Prime the same cache the route reads, so the route never needs the network.
+  const catalog = {
+    vendor: { models: { "known-model": { limit: { context: 128_000, output: 4_096 } } } },
+  };
+  const fetcher = (async () => new Response(JSON.stringify(catalog), { status: 200 })) as typeof fetch;
+  await lookupModel(home, "known-model", { fetch: fetcher, now: () => Date.now() });
+
+  const running = await startServer({ store: new SessionStore(home), provider: new Scripted([]) });
+  const url = new URL(running.url);
+  const headers = { Authorization: `Bearer ${url.searchParams.get("token")}` };
+  const ask = async (model?: string) => {
+    const query = model === undefined ? "" : `?model=${encodeURIComponent(model)}`;
+    const res = await fetch(`${url.origin}/api/model-catalog${query}`, { headers });
+    return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+  };
+  try {
+    assert.deepEqual(
+      await ask("known-model"),
+      { status: 200, body: { found: true, contextWindow: 128_000, maxOutput: 4_096 } },
+      "a listed id comes back with its numbers",
+    );
+    assert.deepEqual(
+      await ask("not-listed"),
+      { status: 200, body: { found: false } },
+      "an id the catalog does not have invents nothing",
+    );
+    assert.deepEqual(
+      await ask(),
+      { status: 200, body: { found: false } },
+      "a request without a model answers found: false",
+    );
+    const unsigned = await fetch(`${url.origin}/api/model-catalog?model=known-model`);
+    assert.equal(unsigned.status, 403, "the route keeps the service's token check");
+  } finally {
+    running.hub.close();
+    running.http.close();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("server: the provider list carries each model's output limit", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-server-provider-"));
+  const store = new SessionStore(home);
+  saveProvider(home, {
+    name: "Listed",
+    protocol: "openai-chat",
+    apiBase: "https://listed.example.test/v1",
+    models: [{ id: "limited", maxOutput: 2048 }, { id: "plain" }],
+  });
+  const running = await startServer({ store, provider: new Scripted([]) });
+  const url = new URL(running.url);
+  try {
+    const headers = { Authorization: `Bearer ${url.searchParams.get("token")}` };
+    const list = await (await fetch(`${url.origin}/api/providers`, { headers })).json() as {
+      providers: Array<{ models: Array<Record<string, unknown>> }>;
+    };
+    assert.equal(list.providers[0]?.models[0]?.maxOutput, 2048, "the page receives the saved limit");
+    assert.equal("maxOutput" in (list.providers[0]?.models[1] ?? {}), false, "a model without one does not invent it");
+  } finally {
+    running.hub.close();
+    running.http.close();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

@@ -81,7 +81,12 @@ const provider = {
       return { content: "The answer after thinking.", toolCalls: [], usage };
     }
     if (state === "fail") {
-      // A command that runs and fails: the card must say so and keep what it printed.
+      // A command that runs and fails: the card must say so and keep what it printed, and the turn
+      // goes on to the model's reply.
+      if (answered) {
+        onEvent?.({ type: "delta", text: "The command failed; its card says so above." });
+        return { content: "The command failed; its card says so above.", toolCalls: [], usage };
+      }
       onEvent?.({ type: "delta", text: "Running a command that fails." });
       return {
         content: "Running a command that fails.",
@@ -143,5 +148,10 @@ const provider = {
   },
 };
 
-const running = await startServer({ store: new SessionStore(process.env.NEXON_HOME), provider });
+// The scripted service is only ever started for a check, against a home made for it. Without one
+// it would answer for the person's real configuration, and the checks write to what they find.
+const home = process.env.NEXON_HOME;
+if (!home) throw new Error("NEXON_HOME must be set: the scripted service must not run against the real home.");
+
+const running = await startServer({ store: new SessionStore(home), provider });
 process.stdout.write(JSON.stringify({ url: running.url }) + "\n");

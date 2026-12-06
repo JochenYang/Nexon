@@ -590,6 +590,11 @@ export interface SelectItemProps {
   disabled?: boolean;
   /** Classes merged onto the option button. */
   className?: string;
+  /**
+   * The option's name on the trigger once it is picked. Needed when the option is not a plain
+   * string — a row with a hint beside its name — which would otherwise show the raw value.
+   */
+  label?: string;
   children: ReactNode;
 }
 
@@ -597,13 +602,14 @@ export function SelectItem({
   value,
   disabled = false,
   className,
+  label: name,
   children,
 }: SelectItemProps) {
   const ctx = useSelectContext("SelectItem");
   const { activeId, glide, setActive } = useContext(ActiveOptionContext);
   const selected = ctx.value === value;
   const active = activeId === value;
-  const label = typeof children === "string" ? children : value;
+  const label = name ?? (typeof children === "string" ? children : value);
 
   useLayoutEffect(() => {
     ctx.register(value, label, disabled);

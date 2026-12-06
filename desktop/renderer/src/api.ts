@@ -4,6 +4,8 @@
 export interface ModelProbe {
   ok: boolean;
   ms: number;
+  /** The HTTP status of the answer: 200 when the model answered, the refusal's status when it did not. */
+  status?: number;
   reply?: string;
   error?: string;
 }
@@ -137,6 +139,8 @@ export interface ProviderRow {
   pinned?: boolean;
   /** Absent means enabled; a profile that is off is never picked for a session. */
   enabled?: boolean;
+  /** Which of the provider's marks to show, when a preset matches the profile; the page fills it in. */
+  logoKey?: string;
   key: KeyDescription;
 }
 
@@ -148,6 +152,22 @@ export interface ProviderModel {
   vision?: boolean;
   /** A model that is off stays listed but is not offered. */
   enabled?: boolean;
+  /** The reasoning levels the model was said to have; absent means every level is offered, an empty list means it has none. */
+  efforts?: string[];
+  /** What the model takes as input, when it was said for it. */
+  inputs?: string[];
+  /** The most tokens the model may answer with; absent means the request carries no limit of its own. */
+  maxOutput?: number;
+}
+
+/** One model a provider lists, with what the provider itself says about it. */
+export interface ProviderModelInfo {
+  id: string;
+  /** The reasoning levels the model has; an empty list means it has none, absent means the provider said nothing. */
+  efforts?: string[];
+  contextWindow?: number;
+  maxOutput?: number;
+  inputs?: string[];
 }
 
 /** What a create or update sends; `null` clears an optional field. */
@@ -161,6 +181,8 @@ export interface ProviderDraft {
   defaultModel?: string | null;
   pinned?: boolean | null;
   enabled?: boolean;
+  /** Said after the person was told that a key will be sent to the new host of the endpoint. */
+  confirmKeyRedirect?: boolean;
 }
 
 export interface ProviderTemplate {
@@ -248,8 +270,15 @@ async function request<T>(path: string, body?: unknown, method?: string): Promis
     headers: body === undefined ? undefined : { "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  const data = (await response.json().catch(() => ({}))) as T & { error?: string };
-  if (!response.ok) throw new Error(data.error || `The local service refused ${path}.`);
+  const data = (await response.json().catch(() => ({}))) as T & { error?: string; code?: string; host?: string };
+  if (!response.ok) {
+    // What kind of refusal it was travels with the error: a save the person has to confirm carries
+    // its code and the host it is about.
+    const failure = new Error(data.error || `The local service refused ${path}.`) as Error & { code?: string; host?: string };
+    if (typeof data.code === "string") failure.code = data.code;
+    if (typeof data.host === "string") failure.host = data.host;
+    throw failure;
+  }
   return data;
 }
 
@@ -370,6 +399,9 @@ export const api = {
   // Providers: profiles never carry a key; `key` is what the service will say about one.
   providers: () => request<ProvidersPayload>("/api/providers"),
   saveProvider: (draft: ProviderDraft) => request<{ provider: ProviderRow }>("/api/providers", draft),
+  /** Makes one model the profile's own default; the service does the read and the write in one step. */
+  setDefaultModel: (id: string, model: string | null) =>
+    request<{ provider: ProviderRow }>(`/api/providers/${encodeURIComponent(id)}/default-model`, { model }),
   deleteProvider: (id: string, dropKey = false) =>
     request<{ ok: boolean; droppedKey: boolean }>(
       `/api/providers/${encodeURIComponent(id)}${dropKey ? "?dropKey=1" : ""}`, {}, "DELETE",
@@ -385,8 +417,12 @@ export const api = {
   /** Asks one model a shortest question through the transport a conversation uses. */
   probeModel: (id: string, model: string) =>
     request<ModelProbe>(`/api/providers/${encodeURIComponent(id)}/model-probe`, { model }),
+  /** What the model catalogue knows about one model id; `found` is false when it knows nothing about it. */
+  modelCatalog: (model: string) =>
+    request<{ found: boolean; contextWindow?: number; maxOutput?: number; efforts?: string[] }>(`/api/model-catalog?model=${encodeURIComponent(model)}`),
+  /** What the provider itself lists, with the levels, sizes and inputs it says each model has. */
   providerModels: (id: string) =>
-    request<{ models: string[] }>(`/api/providers/${encodeURIComponent(id)}/models`),
+    request<{ models: ProviderModelInfo[] }>(`/api/providers/${encodeURIComponent(id)}/models`),
   providerTemplates: () => request<{ templates: ProviderTemplate[] }>("/api/providers/templates"),
   exportProviders: () => request<ProvidersExport>("/api/providers/export"),
   importProviders: (data: unknown) => request<{ providers: ProviderRow[] }>("/api/providers/import", { data }),

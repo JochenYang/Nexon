@@ -16,6 +16,8 @@ import {
   getProvider,
   importProviders,
   listProviders,
+  modelEntry,
+  modelInputs,
   providersPath,
   readKey,
   saveProvider,
@@ -236,6 +238,7 @@ test("masking reveals 4+4 only at 20 chars; 12- and 19-char keys stay fully mask
     protocol: "openai-chat",
     apiBase: "https://env-mask.example.test/v1",
     keyRef: "env:NEXON_MASK_ENV_TEST",
+    confirmKeyRedirect: true,
   });
   try {
     process.env.NEXON_MASK_ENV_TEST = "env-secret-value-12345"; // 22 chars
@@ -353,7 +356,7 @@ test("field bounds: name, model list, model id, key size, dedupe and DEL", () =>
 
   // env: name: 128 allowed, 129 rejected.
   const env128 = `env:${"A".repeat(128)}`;
-  const envOk = saveProvider(home, { ...base, name: "Env Bounds", keyRef: env128 });
+  const envOk = saveProvider(home, { ...base, name: "Env Bounds", keyRef: env128, confirmKeyRedirect: true });
   assert.equal(envOk.keyRef, env128);
   assert.throws(
     () => saveProvider(home, { ...base, name: "Env Too Long", keyRef: `env:${"A".repeat(129)}` }),
@@ -592,6 +595,7 @@ test("env:NAME is configured only while the variable is set; bad refs are reject
     protocol: "openai-chat",
     apiBase: "https://env.example.test/v1",
     keyRef: `env:${variable}`,
+    confirmKeyRedirect: true,
   });
 
   delete process.env[variable];
@@ -645,7 +649,7 @@ test("env:NAME is configured only while the variable is set; bad refs are reject
   );
 });
 
-test("saveProvider refuses to rebind a stored key to a new endpoint or protocol", () => {
+test("a provider with a key may change its endpoint after confirming the new origin", () => {
   const home = tmpHome();
   const saved = saveProvider(home, {
     name: "Rebind Me",
@@ -660,53 +664,122 @@ test("saveProvider refuses to rebind a stored key to a new endpoint or protocol"
   assert.ok(keyed);
   assert.equal(keyed.keyRef, `store:${saved.id}`);
 
+  // A new origin is refused without the explicit confirmation, and names where the key would go.
+  let refusal: { code?: unknown; host?: unknown } = {};
   assert.throws(
-    () => saveProvider(home, { ...keyed, apiBase: "https://evil.example.test/v1" }),
-    /stored key/,
+    () => saveProvider(home, { ...keyed, apiBase: "https://Moved.Example.Test:8443/v1" }),
+    (err: unknown) => {
+      refusal = err as { code?: unknown; host?: unknown };
+      return err instanceof Error
+        && refusal.code === "key-redirect"
+        && refusal.host === "moved.example.test:8443"
+        && err.message ===
+          `Provider "${saved.id}" has a key; changing the endpoint from ` +
+            "https://safe.example.test to https://moved.example.test:8443 " +
+            "sends that key there. Confirm the change to proceed.";
+    },
   );
-  assert.throws(
-    () => saveProvider(home, { ...keyed, protocol: "anthropic" }),
-    /stored key/,
-  );
+  assert.equal(getProvider(home, saved.id)?.apiBase, "https://safe.example.test/v1", "nothing was written");
 
-  // Nothing changed.
-  const unchanged = getProvider(home, saved.id);
-  assert.ok(unchanged);
-  assert.equal(unchanged.apiBase, "https://safe.example.test/v1");
-  assert.equal(unchanged.protocol, "openai-chat");
+  // (a) The same host over plain http is a different origin: the key would travel in clear text.
+  let plainRefusal: { code?: unknown; host?: unknown; message?: string } = {};
+  assert.throws(
+    () => saveProvider(home, { ...keyed, apiBase: "http://safe.example.test/v1" }),
+    (err: unknown) => {
+      const fields = err as { code?: unknown; host?: unknown };
+      plainRefusal = { code: fields.code, host: fields.host, message: (err as Error).message };
+      return fields.code === "key-redirect";
+    },
+  );
+  assert.equal(plainRefusal.host, "safe.example.test");
+  assert.equal(
+    plainRefusal.message,
+    `Provider "${saved.id}" has a key; changing the endpoint from https://safe.example.test ` +
+      "to http://safe.example.test sends that key there in plain text. " +
+      "Confirm the change to proceed.",
+  );
+  assert.equal(getProvider(home, saved.id)?.apiBase, "https://safe.example.test/v1", "nothing was written");
+
+  // (b) The same origin with another path or letter case needs no confirmation.
+  const sameHost = saveProvider(home, { ...keyed, apiBase: "https://SAFE.example.test/v2" });
+  assert.equal(sameHost.apiBase, "https://SAFE.example.test/v2");
+
+  // (c) Only the protocol field changes: same origin, no confirmation.
+  const switched = saveProvider(home, { ...sameHost, protocol: "anthropic" });
+  assert.equal(switched.protocol, "anthropic");
   assert.equal(readKey(home, saved.id), secret);
 
-  // Non-endpoint edits are still allowed.
-  const renamed = saveProvider(home, { ...keyed, name: "Renamed Rebind" });
+  // (g) A confirmed origin change is written and keeps the key reference.
+  const moved = saveProvider(home, {
+    ...switched,
+    apiBase: "https://moved.example.test/v1",
+    confirmKeyRedirect: true,
+  });
+  assert.equal(moved.apiBase, "https://moved.example.test/v1");
+  assert.equal(moved.keyRef, `store:${saved.id}`, "the stored key reference stays with the profile");
+  assert.equal(readKey(home, saved.id), secret, "the key itself is untouched");
+
+  // Non-endpoint edits still work.
+  const renamed = saveProvider(home, { ...moved, name: "Renamed Rebind" });
   assert.equal(renamed.name, "Renamed Rebind");
   assert.equal(readKey(home, saved.id), secret);
 
-  // Removing the key first makes the endpoint change possible.
-  assert.equal(deleteKey(home, saved.id), true);
-  const fresh = getProvider(home, saved.id);
-  assert.ok(fresh);
-  const moved = saveProvider(home, { ...fresh, apiBase: "https://moved.example.test/v1" });
-  assert.equal(moved.apiBase, "https://moved.example.test/v1");
-
-  // An env-backed profile carries the same risk: the env value would travel to
-  // a different host, so endpoint/protocol edits are refused too.
-  const envBacked = saveProvider(home, {
-    name: "Env Backed",
-    protocol: "openai-chat",
+  // (e) A new profile whose key comes from the environment needs the same confirmation.
+  const envDraft = {
+    name: "Env New",
+    protocol: "openai-chat" as const,
     apiBase: "https://env-safe.example.test/v1",
     keyRef: "env:NEXON_REBIND_ENV_TEST",
+  };
+  assert.throws(
+    () => saveProvider(home, envDraft),
+    (err: unknown) => (err as { code?: unknown }).code === "key-redirect",
+  );
+  assert.equal(
+    listProviders(home).some((profile) => profile.name === "Env New"),
+    false,
+    "nothing was written",
+  );
+  const envBacked = saveProvider(home, { ...envDraft, confirmKeyRedirect: true });
+  assert.equal(envBacked.keyRef, "env:NEXON_REBIND_ENV_TEST");
+
+  // An env-backed profile has the same guard and the same confirmation.
+  assert.throws(
+    () => saveProvider(home, { ...envBacked, apiBase: "https://env-moved.example.test/v1" }),
+    (err: unknown) => (err as { code?: unknown }).code === "key-redirect",
+  );
+  const envMoved = saveProvider(home, {
+    ...envBacked,
+    apiBase: "https://env-moved.example.test/v1",
+    protocol: "openai-responses",
+    confirmKeyRedirect: true,
+  });
+  assert.equal(envMoved.apiBase, "https://env-moved.example.test/v1");
+  assert.equal(envMoved.protocol, "openai-responses");
+  assert.equal(envMoved.keyRef, "env:NEXON_REBIND_ENV_TEST");
+  assert.equal(getProvider(home, envBacked.id)?.apiBase, "https://env-moved.example.test/v1");
+
+  // (d) An existing keyless profile that starts reading an env key and moves in one save is refused.
+  const keyless = saveProvider(home, {
+    name: "Keyless",
+    protocol: "openai-chat",
+    apiBase: "https://keyless.example.test/v1",
   });
   assert.throws(
-    () => saveProvider(home, { ...envBacked, apiBase: "https://env-evil.example.test/v1" }),
-    /env:/,
+    () =>
+      saveProvider(home, {
+        ...keyless,
+        apiBase: "https://keyless-moved.example.test/v1",
+        keyRef: "env:NEXON_REBIND_ENV_TEST",
+      }),
+    (err: unknown) => (err as { code?: unknown }).code === "key-redirect",
   );
-  assert.throws(
-    () => saveProvider(home, { ...envBacked, protocol: "anthropic" }),
-    /env:/,
-  );
-  assert.equal(getProvider(home, envBacked.id)?.apiBase, "https://env-safe.example.test/v1");
-  const renamedEnv = saveProvider(home, { ...envBacked, name: "Env Renamed" });
-  assert.equal(renamedEnv.name, "Env Renamed");
+  assert.equal(getProvider(home, keyless.id)?.apiBase, "https://keyless.example.test/v1");
+  assert.equal(getProvider(home, keyless.id)?.keyRef, undefined);
+
+  // (f) Without a key source, a new host needs no confirmation.
+  const keylessMoved = saveProvider(home, { ...keyless, apiBase: "https://keyless-moved.example.test/v1" });
+  assert.equal(keylessMoved.apiBase, "https://keyless-moved.example.test/v1");
 });
 
 test("an over-permissive credentials file is refused without echoing the key", { skip: !POSIX }, () => {
@@ -1337,6 +1410,113 @@ test("Windows: a read waits for the permissions check, which runs once per file 
   const started = Date.now();
   assert.throws(() => readKey(home, provider.id), /read access to principals other than/);
   assert.ok(Date.now() - started < 1000, "a refusal already given is not waited for again");
+});
+
+test("Windows: the permissions check still works when the app was started from PowerShell 7", { skip: !WINDOWS }, async () => {
+  // A terminal running PowerShell 7 passes its module path on to everything started from it.
+  // Windows PowerShell started with that path cannot load `Get-Acl`, which the app then reports as
+  // "could not verify its Windows permissions"; the check starts it without the variable instead.
+  const home = tmpHome("nexon-win-acl-ps7-");
+  const provider = saveProvider(home, {
+    name: "Started From PowerShell 7",
+    protocol: "openai-chat",
+    apiBase: "https://ps7.example.test/v1",
+  });
+  setKey(home, provider.id, "sk-ps7-module-path-123456789");
+  // A file version nobody has verified yet is what a start finds: touching it makes it one.
+  const file = credentialsPath(home);
+  const touched = new Date(Date.now() + 1000);
+  fs.utimesSync(file, touched, touched);
+
+  const before = process.env.PSModulePath;
+  process.env.PSModulePath = [
+    path.join(os.homedir(), "Documents", "PowerShell", "Modules"),
+    "C:\\Program Files\\PowerShell\\Modules",
+    "c:\\program files\\powershell\\7\\Modules",
+    "C:\\Program Files\\WindowsPowerShell\\Modules",
+    "C:\\WINDOWS\\system32\\WindowsPowerShell\\v1.0\\Modules",
+  ].join(";");
+  try {
+    await ensureCredentialsReadable(home, 60_000);
+    assert.equal(readKey(home, provider.id), "sk-ps7-module-path-123456789");
+  } finally {
+    if (before === undefined) delete process.env.PSModulePath;
+    else process.env.PSModulePath = before;
+  }
+});
+
+test("a model keeps the reasoning levels and input types said for it, and refuses names it does not know", () => {
+  const home = tmpHome("nexon-model-settings-");
+  const base = { name: "Model Settings", protocol: "openai-chat" as const, apiBase: "https://settings.example.test/v1" };
+  const saved = saveProvider(home, {
+    ...base,
+    models: [
+      { id: "picked", efforts: ["max", "high", "high"], inputs: ["image", "file"] },
+      { id: "plain" },
+    ],
+  });
+  const picked = saved.models?.find((model) => model.id === "picked");
+  assert.deepEqual(picked?.efforts, ["max", "high"], "a level named twice is kept once, in the order given");
+  assert.deepEqual(picked?.inputs, ["image", "file"]);
+  assert.equal(saved.models?.find((model) => model.id === "plain")?.efforts, undefined, "a model that says nothing keeps nothing");
+
+  assert.throws(
+    () => saveProvider(home, { ...base, id: saved.id, models: [{ id: "picked", efforts: ["ultra"] as never }] }),
+    /efforts must be a list of reasoning levels/,
+  );
+  assert.throws(
+    () => saveProvider(home, { ...base, id: saved.id, models: [{ id: "picked", inputs: ["hologram"] as never }] }),
+    /inputs must be a list of input types/,
+  );
+
+  // What a model takes as input: what was said for it, else images when it was marked as seeing
+  // them, else nothing — and a model that says nothing is never refused anything.
+  assert.deepEqual(modelInputs(modelEntry(home, saved.id, "picked")), ["image", "file"]);
+  assert.deepEqual(modelInputs({ id: "old", vision: true }), ["text", "image"]);
+  assert.deepEqual(modelInputs({ id: "old-off", vision: false }), undefined, "the old switch off only meant nothing was said");
+  assert.equal(modelInputs(modelEntry(home, saved.id, "plain")), undefined);
+  assert.equal(modelInputs(undefined), undefined);
+});
+
+test("maxOutput is a whole token limit from 1 to 2,000,000; null clears it", () => {
+  const home = tmpHome("nexon-model-max-output-");
+  const base = { name: "Max Output", protocol: "openai-chat" as const, apiBase: "https://max-output.example.test/v1" };
+  try {
+    const saved = saveProvider(home, {
+      ...base,
+      models: [{ id: "limited", maxOutput: 4096 }, { id: "plain" }],
+    });
+    assert.equal(saved.models?.find((model) => model.id === "limited")?.maxOutput, 4096);
+    assert.equal(saved.models?.find((model) => model.id === "plain")?.maxOutput, undefined, "a model that says nothing keeps nothing");
+    assert.equal(
+      getProvider(home, saved.id)?.models?.find((model) => model.id === "limited")?.maxOutput,
+      4096,
+      "the value is read back",
+    );
+
+    const lowest = saveProvider(home, { ...base, id: saved.id, models: [{ id: "limited", maxOutput: 1 }] });
+    assert.equal(lowest.models?.[0]?.maxOutput, 1);
+    const highest = saveProvider(home, { ...base, id: saved.id, models: [{ id: "limited", maxOutput: 2_000_000 }] });
+    assert.equal(highest.models?.[0]?.maxOutput, 2_000_000);
+
+    const cleared = saveProvider(home, {
+      ...base,
+      id: saved.id,
+      models: [{ id: "limited", maxOutput: null } as never],
+    });
+    assert.equal(cleared.models?.[0]?.maxOutput, undefined, "null clears the field");
+    assert.equal(getProvider(home, saved.id)?.models?.[0]?.maxOutput, undefined);
+
+    for (const value of [0, -1, 1.5, 2_000_001, "4096", Number.NaN, Number.POSITIVE_INFINITY]) {
+      assert.throws(
+        () => saveProvider(home, { ...base, id: saved.id, models: [{ id: "limited", maxOutput: value } as never] }),
+        /maxOutput/,
+        String(value),
+      );
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
 });
 
 test("defaultModel: omitting the field keeps the saved choice, null clears it", () => {

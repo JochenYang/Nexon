@@ -17,6 +17,7 @@
  */
 
 import { loadConfig } from "../config.js";
+import type { ReasoningEffort } from "../types.js";
 import {
   getProvider,
   listProviders,
@@ -65,6 +66,16 @@ export interface ResolvedProvider {
    * positive value. Absent means "keep the configured/session default".
    */
   contextWindow?: number;
+  /**
+   * The reasoning levels the resolved model was said to have, when its entry names any. A saved
+   * effort outside them is not sent; absent means the model was not said to lack any.
+   */
+  efforts?: ReasoningEffort[];
+  /**
+   * The resolved model's own output limit, when its profile entry sets one. Absent means the
+   * request is sent without an output limit, exactly as before this setting existed.
+   */
+  maxOutput?: number;
 }
 
 function nonEmpty(value: string | undefined): string | undefined {
@@ -113,6 +124,21 @@ function contextWindowOf(profile: ProviderProfile, model: string): number | unde
     : undefined;
 }
 
+/**
+ * The reasoning levels the resolved model was said to have. An empty array is a
+ * real answer (the model has none); `undefined` means the profile said nothing.
+ */
+function effortsOf(profile: ProviderProfile, model: string): ReasoningEffort[] | undefined {
+  const efforts = profile.models?.find((row) => row.id === model)?.efforts;
+  return Array.isArray(efforts) ? [...efforts] : undefined;
+}
+
+/** The resolved model's output limit, when its own entry carries one. */
+function maxOutputOf(profile: ProviderProfile, model: string): number | undefined {
+  const limit = profile.models?.find((row) => row.id === model)?.maxOutput;
+  return typeof limit === "number" && limit > 0 ? limit : undefined;
+}
+
 function keyOf(
   home: string,
   profile: ProviderProfile,
@@ -153,6 +179,10 @@ function fromProfile(
   };
   const contextWindow = contextWindowOf(profile, model);
   if (contextWindow !== undefined) resolved.contextWindow = contextWindow;
+  const efforts = effortsOf(profile, model);
+  if (efforts !== undefined) resolved.efforts = efforts;
+  const maxOutput = maxOutputOf(profile, model);
+  if (maxOutput !== undefined) resolved.maxOutput = maxOutput;
   return resolved;
 }
 

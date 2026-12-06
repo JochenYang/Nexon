@@ -196,6 +196,34 @@ async function runStates(win) {
     return { ok: approved && Boolean(failed), approved, failed: failed ?? null, cards: cards.slice(-4), activity };
   });
 
+  // The call trace lists what each turn did, step by step: the conversation open now asked for a
+  // command, ran it, and replied. Each step opens to say more; the requests are a second view.
+  await step("traceTimeline", async () => {
+    await key("7", { modifiers: ["alt"] });
+    const shown = await wait("document.querySelector('[data-testid=trace-timeline] [data-testid=trace-turn]')", 12000);
+    await sleep(600);
+    const turns = await js(`[...document.querySelectorAll('[data-testid=trace-turn]')].map(n => ({ `
+      + `steps: [...n.querySelectorAll('[data-testid^=trace-step-]')].filter(x => !x.dataset.testid.includes('detail')).map(x => x.dataset.testid.replace('trace-step-', '')), `
+      + `end: n.querySelector('[data-testid=trace-turn-end]')?.textContent ?? '' }))`);
+    const withTool = turns.find((row) => row.steps.join(",") === "model,approval,tool,model");
+    // What the step says before it is opened: the command on the tool's line, and the time the model's call took.
+    const lines = await js(`[...document.querySelectorAll('[data-testid=trace-step-model], [data-testid=trace-step-tool]')].map(n => (n.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 70))`);
+    const opened = await js(`(() => { const b = [...document.querySelectorAll('[data-testid=trace-step-tool]')].pop(); if (!b) return false; b.click(); return true; })()`);
+    await sleep(700);
+    const detail = await js("document.querySelector('[data-testid=trace-step-detail-tool]')?.textContent?.replace(/\\s+/g, ' ').trim().slice(0, 80) ?? ''");
+    const switched = await js(`(() => { const b = document.querySelector('[data-testid=trace-view-requests]'); if (!b) return false; b.click(); return true; })()`);
+    const table = await wait("document.querySelector('table')", 8000);
+    // The column closes with its own button, the last one in its heading, and slides out.
+    const closed = await js(`(() => { const aside = document.querySelector('[data-testid=trace-view-timeline]')?.closest('aside'); const b = aside?.querySelector('header button:last-of-type'); if (!b) return false; b.click(); return true; })()`);
+    const gone = await wait("!document.querySelector('[data-testid=trace-view-timeline]')", 6000);
+    return {
+      ok: shown && Boolean(withTool) && /完成|done|termin|完了|완료/i.test(withTool?.end ?? "")
+        && lines.some((line) => /before the failure/.test(line)) && lines.some((line) => /ms|毫秒/.test(line))
+        && opened && /before the failure/.test(detail) && switched && table && closed && gone,
+      shown, turns: turns.slice(-2), lines: lines.slice(-3), opened, detail, switched, table, closed, gone,
+    };
+  });
+
   // Stopping while the model is still thinking: the thought stays, folded, and the turn says it
   // was stopped.
   await step("thoughtStop", async () => {
@@ -328,16 +356,74 @@ async function runStates(win) {
       + `return n ? { text: (n.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 160), retry: Boolean(n.querySelector('[data-testid=thread-failure-retry]')), fresh: Boolean(n.querySelector('[data-testid=thread-failure-new]')) } : null; })()`);
     // The notices of the corner are listed in a hidden region that reads them out.
     const corner = await js(`[...document.querySelectorAll('[aria-live=polite] p')].map(p => (p.textContent || '').trim()).filter(Boolean)`);
+    // What the page asked of the conversation that is not there: the conversation itself, once,
+    // and nothing beside it.
+    const asked = await js(`(() => { const id = '/api/sessions/' + encodeURIComponent(location.hash.slice(1)); `
+      + `return performance.getEntriesByType('resource').map((e) => new URL(e.name).pathname).filter((p) => p === id || p.startsWith(id + '/')); })()`);
     // Reading it again keeps the notice, since the conversation is still gone; the other way on
     // leaves it for a new conversation.
     const again = await js(`(() => { const b = document.querySelector('[data-testid=thread-failure-retry]'); if (!b) return false; b.click(); return true; })()`);
     await sleep(800);
     const still = await js("Boolean(document.querySelector('[data-testid=thread-failure]'))");
+    // Reading it again asks for it once more, and for nothing else.
+    const askedAgain = await js(`(() => { const id = '/api/sessions/' + encodeURIComponent(location.hash.slice(1)); `
+      + `return performance.getEntriesByType('resource').map((e) => new URL(e.name).pathname).filter((p) => p === id || p.startsWith(id + '/')); })()`);
     const left = await js(`(() => { const b = document.querySelector('[data-testid=thread-failure-new]'); if (!b) return false; b.click(); return true; })()`);
     const empty = await wait("document.querySelector('[data-testid=empty-state]') && !document.querySelector('[data-testid=thread-failure]')", 10000);
     return {
-      ok: removed === 200 && shown && notice?.retry === true && notice?.fresh === true && corner.length === 0 && again && still && left && empty,
-      removed, shown, notice, corner, again, still, left, empty,
+      ok: removed === 200 && shown && notice?.retry === true && notice?.fresh === true && corner.length === 0 && again && still && left && empty
+        && asked.length === 1 && askedAgain.length === 2,
+      removed, shown, notice, corner, again, still, left, empty, asked, askedAgain,
+    };
+  });
+
+  // The reasoning track offers what the model was said to have: a model with two levels has two
+  // stops, and a saved level it has comes with no warning.
+  await step("effortLevels", async () => {
+    // This step adds a profile and changes settings: only ever in a home made for the check.
+    if (!process.env.NEXON_HOME) return { ok: false, skipped: "NEXON_HOME is not set, so the step would write into the real home" };
+    const made = await js(`fetch('/api/providers', { method: 'POST', headers: { 'Content-Type': 'application/json' }, `
+      + `body: JSON.stringify({ name: 'Levels probe', protocol: 'openai-chat', apiBase: 'https://levels.example.test/v1', defaultModel: 'narrow', models: [{ id: 'narrow', efforts: ['high', 'max'], inputs: ['text'] }] }) })`
+      + `.then(r => r.json()).then(d => d.provider?.id ?? null)`);
+    for (const [name, value] of [["provider", made], ["model", "narrow"], ["reasoning_effort", "high"]]) {
+      await js(`fetch('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: ${JSON.stringify(name)}, value: ${JSON.stringify(value)} }) }).then(r => r.status)`);
+    }
+    win.webContents.reload();
+    await sleep(3000);
+    await wait("window.__nexonReady === true", 20000);
+    await sleep(800);
+    const opened = await js(`(() => { const b = document.querySelector('[data-testid=model-picker]'); if (!b) return false; b.click(); return true; })()`);
+    const track = await wait("document.querySelector('[data-testid=effort-slider]')", 10000);
+    await sleep(500);
+    const slider = await js(`(() => { const s = document.querySelector('[data-testid=effort-slider]'); `
+      + `return s ? { levels: s.dataset.levels, stops: s.querySelectorAll('span.size-1').length, most: s.getAttribute('aria-valuemax'), level: s.dataset.level, dimmed: s.className.includes('opacity-60') } : null; })()`);
+    const hint = await js("(document.querySelector('[data-testid=effort-hint]')?.textContent || '').trim()");
+    await key("Escape");
+    return {
+      ok: made !== null && opened && track && slider?.levels === "high max" && slider.stops === 2 && slider.most === "2"
+        && slider.level === "high" && slider.dimmed === false && hint === "",
+      made, opened, track, slider, hint,
+    };
+  });
+
+  // The `/` panel opens over the conversation from the composer: the conversation keeps its height.
+  await step("slashFloats", async () => {
+    const before = await js("document.querySelector('[data-testid=thread]')?.getBoundingClientRect().height ?? 0");
+    // The prompt has the focus, as it does when a person types the slash: the keys that follow reach it.
+    await js(`(() => { const field = document.querySelector('textarea'); if (!field) return false; field.focus(); `
+      + `const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set; `
+      + `set.call(field, '/'); field.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
+    const shown = await wait("document.querySelector('[data-testid=slash-panel]')", 8000);
+    await sleep(700);
+    const after = await js(`(() => { const thread = document.querySelector('[data-testid=thread]')?.getBoundingClientRect().height ?? 0; `
+      + `const panel = document.querySelector('[data-testid=slash-panel]')?.getBoundingClientRect(); const form = document.querySelector('form')?.getBoundingClientRect(); `
+      + `return { thread, gap: form && panel ? Math.round(form.top - panel.bottom) : null, above: form && panel ? panel.bottom <= form.top + 2 : false }; })()`);
+    await key("Escape");
+    await sleep(500);
+    const closed = await js("!document.querySelector('[data-testid=slash-panel]')");
+    return {
+      ok: shown && Math.abs(after.thread - before) < 1.5 && after.above && after.gap !== null && after.gap <= 24 && closed,
+      before, shown, after, closed,
     };
   });
 

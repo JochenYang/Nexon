@@ -18,7 +18,7 @@ import {
   setKey,
 } from "../src/providers/store.js";
 import { isBlockedAddress, isForbiddenTarget, probeProvider } from "../src/providers/probe.js";
-import { providerModels } from "../src/providers/discovery.js";
+import { discoverProviderModels } from "../src/providers/discovery.js";
 
 /** Long enough that `masked` is first4…last4, and unique to this file. */
 const SECRET = "sk-live-abcdefghijklmnopqrstuvwxyz-0123456789";
@@ -205,6 +205,57 @@ test("providers API: list, create, update and settings never carry the key", asy
   }
 });
 
+test("providers API: a keyed profile needs an explicit confirmation to change the endpoint host", async () => {
+  const h = await openHarness();
+  try {
+    const provider = await createProvider(h, { apiBase: "https://safe.example.test/v1" });
+    await h.call("POST", `/api/providers/${provider.id}/key`, { key: SECRET });
+
+    const unconfirmed = await h.call("POST", "/api/providers", {
+      id: provider.id,
+      name: provider.name,
+      protocol: "openai-chat",
+      apiBase: "https://moved.example.test/v1",
+      keyRef: `store:${provider.id}`,
+    });
+    assert.equal(unconfirmed.status, 409, unconfirmed.text);
+    assert.equal(unconfirmed.body.code, "key-redirect");
+    assert.equal(unconfirmed.body.host, "moved.example.test");
+    assert.match(unconfirmed.body.error, /changing the endpoint from https:\/\/safe\.example\.test to https:\/\/moved\.example\.test sends that key there/);
+    assertNoSecret(unconfirmed, "an unconfirmed host change");
+    assert.equal(
+      getProvider(h.home, provider.id)?.apiBase,
+      "https://safe.example.test/v1",
+      "the profile was not moved",
+    );
+
+    const confirmed = await h.call("POST", "/api/providers", {
+      id: provider.id,
+      name: provider.name,
+      protocol: "openai-chat",
+      apiBase: "https://moved.example.test/v1",
+      keyRef: `store:${provider.id}`,
+      confirmKeyRedirect: true,
+    });
+    assert.equal(confirmed.status, 200, confirmed.text);
+    assert.equal(confirmed.body.provider.apiBase, "https://moved.example.test/v1");
+    assert.equal(readKey(h.home, provider.id), SECRET);
+
+    // Same host, another path: no confirmation.
+    const pathOnly = await h.call("POST", "/api/providers", {
+      id: provider.id,
+      name: provider.name,
+      protocol: "openai-chat",
+      apiBase: "https://moved.example.test/v2",
+      keyRef: `store:${provider.id}`,
+    });
+    assert.equal(pathOnly.status, 200, pathOnly.text);
+    assert.equal(pathOnly.body.provider.apiBase, "https://moved.example.test/v2");
+  } finally {
+    await h.close();
+  }
+});
+
 test("providers API: delete keeps the credential unless dropKey=1", async () => {
   const h = await openHarness();
   try {
@@ -262,7 +313,7 @@ test("providers API: key routes describe the key, support clearing, and refuse e
     assert.equal(empty.status, 400);
     assertNoSecret(empty, "POST key without a key");
 
-    const env = await createProvider(h, { name: "From Env", apiBase: "https://env.example.test/v1", keyRef: `env:${ENV_KEY_NAME}` });
+    const env = await createProvider(h, { name: "From Env", apiBase: "https://env.example.test/v1", keyRef: `env:${ENV_KEY_NAME}`, confirmKeyRedirect: true });
     const refused = await h.call("POST", `/api/providers/${env.id}/key`, { key: SECRET });
     assert.equal(refused.status, 400);
     assert.match(refused.body.error, /env:/);
@@ -377,8 +428,16 @@ test("providers API: probe does not follow a redirect or read the response body"
   }
 });
 
-test("providers API: model discovery caps the list and never returns the key", async () => {
-  const many = Array.from({ length: 250 }, (_, index) => ({ id: `m-${index}` }));
+test("providers API: model discovery caps the list, keeps capabilities, and never returns the key", async () => {
+  const many = Array.from({ length: 250 }, (_, index) => index === 0
+    ? {
+        id: "m-0",
+        reasoning_levels: ["none", "low"],
+        context_window: "192000",
+        max_output_tokens: "65536",
+        modalities: { input: ["text", "image"] },
+      }
+    : { id: `m-${index}` });
   const stub = await startStub((req, res) => {
     if (req.url?.startsWith("/deny")) {
       res.writeHead(401, { "Content-Type": "application/json" });
@@ -397,8 +456,15 @@ test("providers API: model discovery caps the list and never returns the key", a
     assert.equal(found.status, 200, found.text);
     assertNoSecret(found, "GET models");
     assert.equal(found.body.models.length, 200);
-    assert.equal(found.body.models[0], "m-0");
-    assert.equal(found.body.models[199], "m-199");
+    assert.deepEqual(found.body.models[0], {
+      id: "m-0",
+      efforts: ["low"],
+      contextWindow: 192000,
+      maxOutput: 65536,
+      inputs: ["text", "image"],
+    });
+    assert.ok(Array.isArray(found.body.models[0].efforts), "the route answers the levels as an array");
+    assert.deepEqual(found.body.models[199], { id: "m-199" });
     assert.equal(stub.hits.length, 1);
     assert.equal(stub.hits[0].url, "/models");
     assert.equal(stub.hits[0].headers.authorization, `Bearer ${SECRET}`);
@@ -414,6 +480,123 @@ test("providers API: model discovery caps the list and never returns the key", a
     assert.equal(unknown.status, 404);
   } finally {
     await h.close();
+    await stub.close();
+  }
+});
+
+test("model discovery maps declared capabilities to Nexon's vocabulary", async () => {
+  const payload = {
+    data: [
+      {
+        id: "auto/hy3",
+        object: "model",
+        display_name: "Hy3",
+        reasoning: "true",
+        reasoning_levels: ["none", "low", "High", "max", "low", "unknown"],
+        context_window: "192000",
+        max_output_tokens: "65536",
+        modalities: { input: ["text", "image", "image", "unknown"] },
+      },
+      { id: "auto/hy4flash-free", reasoning_levels: ["high"] },
+      { id: "none-only", reasoning_levels: ["none"] },
+      { id: "off", reasoning: false, reasoning_levels: ["low", "high"] },
+      { id: "off-string", reasoning: "false", supported_reasoning_levels: [{ effort: "high" }] },
+      { id: "silent" },
+      { id: "reasoning-true", reasoning: true },
+      {
+        id: "supported",
+        supported_reasoning_levels: [{ effort: "NONE" }, { effort: "low" }, { effort: "bogus" }, {}, "high"],
+      },
+      { id: "supported-none", supported_reasoning_levels: [{ effort: "none" }] },
+      { id: "context-length", context_length: 128000, max_output_tokens: 0 },
+      { id: "prefers-context-window", context_window: 5, context_length: 999 },
+      { id: "bad-numbers", context_window: "1.5", max_output_tokens: "abc" },
+      { id: "negative", context_window: -1, max_output_tokens: -5 },
+      { id: "huge-output", max_output_tokens: 2_000_001 },
+      { id: "bad-modalities", modalities: { input: "text" } },
+      { id: "empty-inputs", modalities: { input: ["unknown"] } },
+      { id: "known-inputs", modalities: { input: ["text", "image", "image"] } },
+      { id: "mixed-inputs", modalities: { input: ["text", "image_url", "IMAGE"] } },
+      { id: "empty-levels", reasoning_levels: [] },
+      { id: "object-levels", reasoning_levels: [{ effort: "low" }, 3] },
+      { id: "unknown-levels", reasoning_levels: ["bogus"] },
+      { id: "none-and-unknown", reasoning_levels: ["none", "bogus"] },
+      { id: "none-and-number", reasoning_levels: ["none", 3] },
+      { id: "supported-empty", supported_reasoning_levels: [{}] },
+      { id: 42 },
+      {},
+      "",
+      "plain-string",
+      { id: "x".repeat(201) },
+      { id: "auto/hy3" },
+    ],
+  };
+  const stub = await startStub((_req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(payload));
+  });
+  try {
+    const models = await discoverProviderModels({
+      apiBase: stub.url,
+      protocol: "openai-chat",
+      apiKey: SECRET,
+    });
+    assert.deepEqual(models, [
+      {
+        id: "auto/hy3",
+        efforts: ["low", "high", "max"],
+        contextWindow: 192000,
+        maxOutput: 65536,
+      },
+      { id: "auto/hy4flash-free", efforts: ["high"] },
+      { id: "none-only", efforts: [] },
+      { id: "off", efforts: [] },
+      { id: "off-string", efforts: [] },
+      { id: "silent" },
+      { id: "reasoning-true" },
+      { id: "supported", efforts: ["low"] },
+      { id: "supported-none", efforts: [] },
+      { id: "context-length", contextWindow: 128000 },
+      { id: "prefers-context-window", contextWindow: 5 },
+      { id: "bad-numbers" },
+      { id: "negative" },
+      { id: "huge-output" },
+      { id: "bad-modalities" },
+      { id: "empty-inputs" },
+      { id: "known-inputs", inputs: ["text", "image"] },
+      { id: "mixed-inputs" },
+      { id: "empty-levels" },
+      { id: "object-levels" },
+      { id: "unknown-levels" },
+      { id: "none-and-unknown" },
+      { id: "none-and-number" },
+      { id: "supported-empty" },
+      { id: "plain-string" },
+    ]);
+  } finally {
+    await stub.close();
+  }
+});
+
+test("capability discovery never echoes the key or the response body", async () => {
+  const marker = "INTERNAL-PAGE-SECRET-MARKER";
+  const stub = await startStub((_req, res) => {
+    res.writeHead(200, { "Content-Type": "text/html" });
+    res.end(`<html>${marker}</html>`);
+  });
+  try {
+    let message = "";
+    await assert.rejects(
+      () => discoverProviderModels({ apiBase: stub.url, protocol: "openai-chat", apiKey: SECRET }),
+      (err: unknown) => {
+        message = err instanceof Error ? err.message : String(err);
+        return true;
+      },
+    );
+    assert.match(message, /invalid JSON/i);
+    assert.ok(!message.includes(marker), "the upstream body must not be echoed");
+    assert.ok(!message.includes(SECRET), "the key must not be echoed");
+  } finally {
     await stub.close();
   }
 });
@@ -449,6 +632,51 @@ test("providers API: export/import, and an import carrying a key is rejected", a
     const malformed = await h.call("POST", "/api/providers/import", { providers: [{ id: "broken" }] });
     assert.equal(malformed.status, 400);
     assertNoSecret(malformed, "import malformed");
+  } finally {
+    await h.close();
+  }
+});
+
+test("POST /api/providers/:id/default-model changes only the default model", async () => {
+  const h = await openHarness();
+  try {
+    const provider = await createProvider(h, {
+      models: [{ id: "first" }, { id: "second" }],
+      defaultModel: "first",
+      pinned: true,
+      enabled: false,
+    });
+    await h.call("POST", `/api/providers/${provider.id}/key`, { key: SECRET });
+    const before = getProvider(h.home, provider.id);
+    assert.ok(before);
+
+    const set = await h.call("POST", `/api/providers/${provider.id}/default-model`, { model: "second" });
+    assert.equal(set.status, 200, set.text);
+    assert.equal(set.body.provider.defaultModel, "second");
+    assertNoSecret(set, "default-model");
+    const after = getProvider(h.home, provider.id);
+    assert.ok(after);
+    assert.equal(after.defaultModel, "second");
+    assert.equal(after.keyRef, before.keyRef, "the key reference is untouched");
+    assert.deepEqual(after.models, before.models, "the model list is untouched");
+    assert.equal(after.pinned, true);
+    assert.equal(after.enabled, false);
+
+    const cleared = await h.call("POST", `/api/providers/${provider.id}/default-model`, { model: null });
+    assert.equal(cleared.status, 200, cleared.text);
+    assert.equal(getProvider(h.home, provider.id)?.defaultModel, undefined, "null clears the default");
+    assert.equal(readKey(h.home, provider.id), SECRET, "the key is untouched");
+
+    const unknown = await h.call("POST", "/api/providers/nope/default-model", { model: "second" });
+    assert.equal(unknown.status, 404);
+    assertNoSecret(unknown, "default-model on an unknown provider");
+
+    const tooLong = await h.call("POST", `/api/providers/${provider.id}/default-model`, { model: "m".repeat(201) });
+    assert.equal(tooLong.status, 400);
+    assert.match(tooLong.body.error, /defaultModel/);
+
+    const missing = await h.call("POST", `/api/providers/${provider.id}/default-model`, {});
+    assert.equal(missing.status, 400);
   } finally {
     await h.close();
   }
@@ -528,7 +756,7 @@ test("discovery refuses link-local/metadata targets and never echoes the respons
     "http://100.100.100.200/latest",
   ]) {
     await assert.rejects(
-      () => providerModels({ apiBase, protocol: "openai-chat", apiKey: SECRET }),
+      () => discoverProviderModels({ apiBase, protocol: "openai-chat", apiKey: SECRET }),
       /link-local|metadata|not allowed/i,
     );
   }
@@ -541,7 +769,7 @@ test("discovery refuses link-local/metadata targets and never echoes the respons
   try {
     let message = "";
     await assert.rejects(
-      () => providerModels({ apiBase: stub.url, protocol: "openai-chat", apiKey: SECRET }),
+      () => discoverProviderModels({ apiBase: stub.url, protocol: "openai-chat", apiKey: SECRET }),
       (err: unknown) => {
         message = err instanceof Error ? err.message : String(err);
         return true;
@@ -561,7 +789,7 @@ test("discovery bounds DNS resolution by its timeout", async () => {
   const hanging = Date.now();
   await assert.rejects(
     () =>
-      providerModels(
+      discoverProviderModels(
         { apiBase: "http://slow.example.test/v1", protocol: "openai-chat", apiKey: SECRET },
         {
           timeoutMs: 100,
@@ -576,7 +804,7 @@ test("discovery bounds DNS resolution by its timeout", async () => {
   const unroutable = Date.now();
   await assert.rejects(
     () =>
-      providerModels(
+      discoverProviderModels(
         {
           apiBase: "http://nexon-does-not-exist.invalid/v1",
           protocol: "openai-chat",
@@ -603,12 +831,12 @@ test("discovery drops model ids longer than 200 characters without truncating", 
     );
   });
   try {
-    const ids = await providerModels({
+    const models = await discoverProviderModels({
       apiBase: stub.url,
       protocol: "openai-chat",
       apiKey: SECRET,
     });
-    assert.deepEqual(ids, ["short", "y".repeat(200)]);
+    assert.deepEqual(models.map((model) => model.id), ["short", "y".repeat(200)]);
   } finally {
     await stub.close();
   }
@@ -619,7 +847,7 @@ test("discovery redacts even a 2-character key in error text", async () => {
   let message = "";
   await assert.rejects(
     () =>
-      providerModels(
+      discoverProviderModels(
         {
           apiBase: "http://zz-secret-host.example/v1",
           protocol: "openai-chat",
@@ -659,6 +887,7 @@ test("a model can be tested on its own: one shortest request, then the answer or
     const good = await h.call("POST", `/api/providers/${provider.id}/model-probe`, { model: "auto/good" });
     assert.equal(good.status, 200, good.text);
     assert.equal(good.body.ok, true);
+    assert.equal(good.body.status, 200, "a passing model test reports the HTTP status");
     assert.equal(good.body.reply, "ok");
     assertNoSecret(good, "a passing model test");
     const sent = stub.hits.find((hit) => hit.url === "/v1/chat/completions");
@@ -690,10 +919,26 @@ test("a model test that is refused reports the status without the key the endpoi
     const refused = await h.call("POST", `/api/providers/${provider.id}/model-probe`, { model: "auto/refuses" });
     assert.equal(refused.status, 200, "the test itself ran; the model is what failed");
     assert.equal(refused.body.ok, false);
+    assert.equal(refused.body.status, 401, "the HTTP status the endpoint returned travels with the failure");
     assert.match(refused.body.error, /401/);
     assertNoSecret(refused, "a refused model test");
   } finally {
     await h.close();
     await stub.close();
+  }
+});
+
+test("a model test that never reached the endpoint reports no HTTP status", async () => {
+  const h = await openHarness();
+  try {
+    const provider = await createProvider(h, { apiBase: "http://127.0.0.1:1/v1" });
+    await h.call("POST", `/api/providers/${provider.id}/key`, { key: SECRET });
+    const unreachable = await h.call("POST", `/api/providers/${provider.id}/model-probe`, { model: "auto/unreachable" });
+    assert.equal(unreachable.status, 200, "the test itself ran; the endpoint is what failed");
+    assert.equal(unreachable.body.ok, false);
+    assert.equal("status" in unreachable.body, false, "a network failure has no HTTP status to report");
+    assertNoSecret(unreachable, "an unreachable model test");
+  } finally {
+    await h.close();
   }
 });

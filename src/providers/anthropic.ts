@@ -15,6 +15,8 @@ export interface AnthropicOptions {
   baseUrl?: string;
   /** Model from a resolved profile, else `cfg.model`. */
   model?: string;
+  /** Output limit from the resolved model entry; absent keeps the default limit. */
+  maxOutput?: number;
   /** Value for the required anthropic-version header. */
   version?: string;
 }
@@ -25,6 +27,11 @@ interface AnthropicMessage { role: "user" | "assistant"; content: Block[] }
 const DEFAULT_BASE_URL = "https://api.anthropic.com/v1";
 const DEFAULT_VERSION = "2023-06-01";
 const DEFAULT_MAX_TOKENS = 8192;
+/**
+ * Anthropic's smallest extended-thinking budget. A budget below it is refused, so an output limit
+ * that leaves no room for a valid budget omits thinking instead of sending a rejected request.
+ */
+const MIN_THINKING_BUDGET = 1024;
 const REQUEST_TIMEOUT_MS = 300_000;
 
 /**
@@ -255,6 +262,7 @@ export class AnthropicProvider implements Provider {
   private readonly apiKey: string | null | undefined;
   private readonly baseUrl: string;
   private readonly model: string | undefined;
+  private readonly maxOutput: number | undefined;
   private readonly version: string;
 
   constructor(opts: AnthropicOptions = {}) {
@@ -262,6 +270,7 @@ export class AnthropicProvider implements Provider {
     this.apiKey = opts.apiKey;
     this.baseUrl = (opts.baseUrl ?? process.env.ANTHROPIC_BASE_URL ?? DEFAULT_BASE_URL).replace(/\/$/, "");
     this.model = opts.model;
+    this.maxOutput = opts.maxOutput;
     this.version = opts.version ?? DEFAULT_VERSION;
   }
 
@@ -333,9 +342,10 @@ export class AnthropicProvider implements Provider {
     stream: boolean,
   ): Record<string, unknown> {
     const converted = convertMessages(messages);
+    const maxTokens = this.maxOutput ?? DEFAULT_MAX_TOKENS;
     const body: Record<string, unknown> = {
       model: this.model && this.model !== "" ? this.model : cfg.model,
-      max_tokens: DEFAULT_MAX_TOKENS,
+      max_tokens: maxTokens,
       messages: converted.messages,
     };
     if (converted.system) body.system = converted.system;
@@ -347,7 +357,16 @@ export class AnthropicProvider implements Provider {
     }
 
     const effort = resolveReasoning(cfg);
-    if (effort) body.thinking = { type: "enabled", budget_tokens: THINKING_BUDGET[effort] };
+    if (effort) {
+      // Anthropic requires a thinking budget strictly below max_tokens. A model output limit also
+      // has to leave room for the answer: a quarter of the limit, at least 256 tokens. Without a
+      // limit the previous one-token margin stays, so the default body is unchanged.
+      const room = this.maxOutput !== undefined
+        ? Math.max(256, Math.floor(maxTokens / 4))
+        : 1;
+      const budget = Math.min(THINKING_BUDGET[effort], maxTokens - room);
+      if (budget >= MIN_THINKING_BUDGET) body.thinking = { type: "enabled", budget_tokens: budget };
+    }
     if (stream) body.stream = true;
     return body;
   }

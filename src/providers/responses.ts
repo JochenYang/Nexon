@@ -27,6 +27,8 @@ export interface ResponsesOptions {
   baseUrl?: string;
   /** Model from a resolved profile, else `cfg.model`. */
   model?: string;
+  /** Output limit from the resolved model entry; absent keeps the request body unchanged. */
+  maxOutput?: number;
 }
 
 type Block = Record<string, unknown>;
@@ -277,11 +279,13 @@ export class OpenAIResponsesProvider implements Provider {
   private readonly apiKey: string | null | undefined;
   private readonly baseUrl: string | undefined;
   private readonly model: string | undefined;
+  private readonly maxOutput: number | undefined;
 
   constructor(options: ResponsesOptions = {}) {
     this.apiKey = options.apiKey;
     this.baseUrl = options.baseUrl;
     this.model = options.model;
+    this.maxOutput = options.maxOutput;
   }
 
   private credential(cfg: Config): string | undefined {
@@ -313,6 +317,9 @@ export class OpenAIResponsesProvider implements Provider {
     // default body usable by non-reasoning models.
     const effort = resolveReasoning(cfg);
     if (effort) body.reasoning = { effort };
+
+    // Responses names the output limit `max_output_tokens`; add it only when one was set.
+    if (this.maxOutput !== undefined) body.max_output_tokens = this.maxOutput;
 
     if (stream) body.stream = true;
     return body;
