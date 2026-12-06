@@ -11,7 +11,7 @@ import type { ChatMessage, ModelReply } from "../src/types.js";
 /** A provider whose replies are scripted, so the page's whole path runs without a network. */
 class Scripted implements Provider {
   calls = 0;
-  constructor(private script: Array<(onEvent?: (e: unknown) => void) => ModelReply>) {}
+  constructor(private script: Array<(onEvent?: (e: unknown) => void) => ModelReply | Promise<ModelReply>>) {}
   async chat(_messages: ChatMessage[], _tools: unknown[], _cfg: unknown, onEvent?: (e: unknown) => void): Promise<ModelReply> {
     const step = this.script[Math.min(this.calls, this.script.length - 1)];
     this.calls++;
@@ -24,6 +24,16 @@ const say = (text: string, onEvent?: (e: unknown) => void): ModelReply => {
   onEvent?.({ type: "delta", text });
   return { content: text, toolCalls: [], usage };
 };
+
+/** A model that thinks at once, then writes its answer slowly: the first word at once, the rest one by one. */
+async function thinkThenWrite(thought: string, answer: string, onEvent?: (e: unknown) => void): Promise<ModelReply> {
+  for (const [at, piece] of thought.split(" ").entries()) onEvent?.({ type: "reasoning_delta", text: at ? ` ${piece}` : piece });
+  for (const [at, piece] of answer.split(" ").entries()) {
+    if (at > 0) await new Promise((resolve) => setTimeout(resolve, 200));
+    onEvent?.({ type: "delta", text: at ? ` ${piece}` : piece });
+  }
+  return { content: answer, toolCalls: [], usage };
+}
 
 async function sseUntil(url: string, token: string, done: (ev: Record<string, unknown>) => boolean) {
   const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
@@ -250,6 +260,103 @@ test("server: the boot script names the saved theme and language and nothing els
     assert.match(smuggled, /var theme = "system";/, "a value that is not one of the three words is not passed on");
     assert.match(smuggled, /var language = "system";/, "a value that is not one of the page's languages is not passed on");
     assert.doesNotMatch(smuggled, /alert/);
+  } finally {
+    running.hub.close();
+    running.http.close();
+  }
+});
+
+test("server: what the model thought is streamed as it arrives, and kept whole with the reply for a reload", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-reasoning-"));
+  const provider = new Scripted([(onEvent) => thinkThenWrite("Let me check.", "Here it is for you", onEvent)]);
+  const running = await startServer({ store: new SessionStore(home), provider });
+  const url = new URL(running.url);
+  const headers = { Authorization: `Bearer ${url.searchParams.get("token")}`, "Content-Type": "application/json" };
+  try {
+    const made = await (await fetch(`${url.origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: home }) })).json() as { id: string };
+    const events = sseUntil(`${url.origin}/api/sessions/${made.id}/events`, url.searchParams.get("token")!, (ev) => ev.type === "turn_end");
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    await fetch(`${url.origin}/api/sessions/${made.id}/message`, { method: "POST", headers, body: JSON.stringify({ text: "hi" }) });
+    const got = await events;
+    // While the turn runs the thought is streamed in pieces, before the reply.
+    const thought = got.filter((ev) => ev.type === "reasoning_delta").map((ev) => String(ev.delta ?? "")).join("");
+    assert.equal(thought, "Let me check.");
+    assert.ok(got.findIndex((ev) => ev.type === "reasoning_delta") < got.findIndex((ev) => ev.type === "text"), "the thought comes before the reply");
+
+    // A reload shows the thought whole, and the last reply of a turn with it.
+    const again = await (await fetch(`${url.origin}/api/sessions/${made.id}`, { headers })).json() as { history: Array<Record<string, unknown>> };
+    const kept = again.history.filter((ev) => ev.type === "reasoning" || ev.type === "assistant");
+    assert.deepEqual(kept.map((ev) => ev.type), ["reasoning", "assistant"]);
+    assert.equal(kept[0].text, "Let me check.");
+    assert.equal(kept[1].text, "Here it is for you");
+    // How long the thought took is the wait for the reply's first word, not the time the reply
+    // then took to arrive: the same number the page showed while the turn ran.
+    assert.ok(typeof kept[0].startedAt === "number", "the thought's start is kept");
+    const waited = (kept[0].at as number) - (kept[0].startedAt as number);
+    const wholeCall = (kept[1].at as number) - (kept[0].startedAt as number);
+    assert.ok(wholeCall >= 0.5, `the reply took its time (${wholeCall.toFixed(2)}s)`);
+    assert.ok(waited < wholeCall / 2, `the thought is not charged with the reply's time (${waited.toFixed(2)}s of ${wholeCall.toFixed(2)}s)`);
+    // The page is told when the wait began, so what it shows while the turn runs counts from there too.
+    assert.equal(got.find((ev) => ev.type === "reasoning_delta")?.at, kept[0].startedAt, "the first piece of the thought says when the wait began");
+  } finally {
+    running.hub.close();
+    running.http.close();
+  }
+});
+
+test("server: a key the model repeats in its thought is not kept in the conversation's record", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-thought-key-"));
+  // Shaped like a key, and made up here.
+  const key = `sk-${"a1B2c3D4e5".repeat(3)}`;
+  const provider = new Scripted([(onEvent) => {
+    onEvent?.({ type: "reasoning_delta", text: `The file holds ${key} and nothing else.` });
+    return say("Done", onEvent);
+  }]);
+  const running = await startServer({ store: new SessionStore(home), provider });
+  const url = new URL(running.url);
+  const headers = { Authorization: `Bearer ${url.searchParams.get("token")}`, "Content-Type": "application/json" };
+  try {
+    const made = await (await fetch(`${url.origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: home }) })).json() as { id: string };
+    const events = sseUntil(`${url.origin}/api/sessions/${made.id}/events`, url.searchParams.get("token")!, (ev) => ev.type === "turn_end");
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    await fetch(`${url.origin}/api/sessions/${made.id}/message`, { method: "POST", headers, body: JSON.stringify({ text: "hi" }) });
+    await events;
+    const again = await (await fetch(`${url.origin}/api/sessions/${made.id}`, { headers })).json() as { history: Array<Record<string, unknown>> };
+    const thought = again.history.find((ev) => ev.type === "reasoning");
+    assert.ok(thought, "the thought is kept for a reload");
+    assert.ok(!String(thought.text).includes(key), "the key itself is not written down");
+    assert.match(String(thought.text), /\[redacted\]/, "its place is marked");
+  } finally {
+    running.hub.close();
+    running.http.close();
+  }
+});
+
+test("server: the conversations put away are listed for the settings page, and come back or go for good", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-archived-"));
+  const running = await startServer({ store: new SessionStore(home), provider: new Scripted([]) });
+  const url = new URL(running.url);
+  const headers = { Authorization: `Bearer ${url.searchParams.get("token")}`, "Content-Type": "application/json" };
+  const call = async (method: string, target: string, body?: unknown) => {
+    const res = await fetch(`${url.origin}${target}`, { method, headers, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+  };
+  try {
+    const made = await (await fetch(`${url.origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: home }) })).json() as { id: string };
+    const other = await (await fetch(`${url.origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: home }) })).json() as { id: string };
+
+    assert.deepEqual((await call("GET", "/api/archived")).body, { sessions: [] }, "nothing is put away yet");
+    assert.equal((await call("POST", `/api/sessions/${made.id}/flag`, { name: "archived", on: true })).status, 200);
+    const listed = (await call("GET", "/api/archived")).body.sessions as Array<{ id: string; archived: boolean }>;
+    assert.deepEqual(listed.map((row) => row.id), [made.id], "only the archived one is listed, and it says so");
+    assert.equal(listed[0].archived, true);
+
+    assert.equal((await call("POST", `/api/sessions/${made.id}/flag`, { name: "archived", on: false })).status, 200);
+    assert.deepEqual((await call("GET", "/api/archived")).body, { sessions: [] }, "restored: no longer put away");
+
+    await call("POST", `/api/sessions/${other.id}/flag`, { name: "archived", on: true });
+    assert.equal((await call("POST", `/api/sessions/${other.id}/delete`, {})).status, 200);
+    assert.deepEqual((await call("GET", "/api/archived")).body, { sessions: [] }, "deleted for good");
   } finally {
     running.hub.close();
     running.http.close();

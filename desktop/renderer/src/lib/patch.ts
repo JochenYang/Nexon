@@ -25,6 +25,23 @@ export function languageOf(path: string): AgentCodeLanguage {
   return EXTENDED[path.split(".").pop()?.toLowerCase() ?? ""] ?? "text";
 }
 
+/** The names a fenced Markdown block can carry, mapped to the highlighter's language. */
+const NAMED: Record<string, AgentCodeLanguage> = {
+  ts: "typescript", typescript: "typescript", mts: "typescript", cts: "typescript",
+  js: "typescript", javascript: "typescript", mjs: "typescript", cjs: "typescript",
+  jsx: "tsx", tsx: "tsx",
+  sh: "bash", bash: "bash", shell: "bash", zsh: "bash",
+  json: "json", diff: "diff", patch: "diff",
+};
+
+/**
+ * The language a fenced block's name stands for. The highlighter knows six languages; a block in
+ * any other language is shown as plain text.
+ */
+export function codeLanguageOf(name: string): AgentCodeLanguage {
+  return NAMED[name.toLowerCase()] ?? "text";
+}
+
 export function patchToLines(patch: string): FileDiffLine[] {
   const lines: FileDiffLine[] = [];
   let oldLine = 0;

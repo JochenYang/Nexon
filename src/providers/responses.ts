@@ -421,6 +421,15 @@ export class OpenAIResponsesProvider implements Provider {
         return;
       }
 
+      // What the model thought before it answered, as a summary or as text; it never becomes part
+      // of the reply.
+      if (type === "response.reasoning_summary_text.delta" || type === "response.reasoning_text.delta") {
+        if (typeof event.delta === "string" && event.delta) {
+          onEvent({ type: "reasoning_delta", text: event.delta });
+        }
+        return;
+      }
+
       if (type === "response.function_call_arguments.delta") {
         if (typeof event.delta === "string" && event.delta) {
           const index = num(event.output_index);

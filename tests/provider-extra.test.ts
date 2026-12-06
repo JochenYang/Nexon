@@ -3,8 +3,9 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 
-import { FallbackProvider, OpenAIChatProvider, type Provider } from "../src/provider.js";
+import { FallbackProvider, OpenAIChatProvider, OpenAIJsonProvider, type Provider } from "../src/provider.js";
 import { AnthropicProvider } from "../src/providers/anthropic.js";
+import { OpenAIResponsesProvider } from "../src/providers/responses.js";
 import { modelsUrl } from "../src/providers/discovery.js";
 import { PROVIDER_TEMPLATES } from "../src/providers/templates.js";
 import { listModels } from "../src/providers/models.js";
@@ -696,4 +697,80 @@ test("provider templates keep the catalogue's values for known entries", () => {
   // Coding-Plan templates are the only ones carrying a note.
   const withNote = PROVIDER_TEMPLATES.filter((template) => template.note !== undefined).map((t) => t.id);
   assert.deepEqual(withNote, ["zai-api", "bigmodel-api"]);
+});
+
+test("what the model thought is passed on as it arrives, and never becomes part of the reply", async () => {
+  // Chat Completions while streaming: gateways name the thought `reasoning_content`.
+  const streamed = await stub((_req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "Let me " } }] })}\n\n`);
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "think." } }] })}\n\n`);
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "Hi" } }] })}\n\n`);
+    res.write("data: [DONE]\n\n");
+    res.end();
+  });
+  const events: Array<{ type?: string; text?: string }> = [];
+  try {
+    const reply = await new OpenAIChatProvider().chat([{ role: "user", content: "hi" }], [], makeCfg({ apiBase: streamed.url, apiKeyEnv: "" }),
+      (e) => events.push(e as { type: string; text: string }));
+    assert.equal(reply.content, "Hi");
+    assert.deepEqual(events.filter((e) => e.type === "reasoning_delta").map((e) => e.text), ["Let me ", "think."]);
+  } finally {
+    await streamed.close();
+  }
+
+  // Chat Completions without streaming: the thought comes whole with the message.
+  const plain = await stub((_req, res) => sendJson(res, 200, {
+    choices: [{ message: { role: "assistant", content: "Hi again", reasoning_content: "One thought." } }], usage: {},
+  }));
+  const whole: Array<{ type?: string; text?: string }> = [];
+  try {
+    const reply = await new OpenAIJsonProvider().chat([{ role: "user", content: "hi" }], [], makeCfg({ apiBase: plain.url, apiKeyEnv: "" }),
+      (e) => whole.push(e as { type: string; text: string }));
+    assert.equal(reply.content, "Hi again");
+    assert.deepEqual(whole, [{ type: "reasoning_delta", text: "One thought." }]);
+  } finally {
+    await plain.close();
+  }
+});
+
+test("Anthropic and Responses pass on what the model thought, as it arrives", async () => {
+  const server = await stub((req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    if (req.url?.startsWith("/v1/messages")) {
+      const emit = (event: unknown) => res.write(`data: ${JSON.stringify(event)}\n\n`);
+      emit({ type: "message_start", message: { usage: { input_tokens: 3, output_tokens: 0 } } });
+      emit({ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "First, " } });
+      emit({ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "look." } });
+      emit({ type: "content_block_stop", index: 0 });
+      emit({ type: "content_block_start", index: 1, content_block: { type: "text", text: "" } });
+      emit({ type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "Done" } });
+      emit({ type: "content_block_stop", index: 1 });
+      emit({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 4 } });
+      emit({ type: "message_stop" });
+    } else {
+      res.write(`data: ${JSON.stringify({ type: "response.reasoning_summary_text.delta", delta: "A summary." })}\n\n`);
+      res.write(`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "Done" })}\n\n`);
+      res.write(`data: ${JSON.stringify({ type: "response.completed", response: { usage: { input_tokens: 1, output_tokens: 1 } } })}\n\n`);
+    }
+    res.end();
+  });
+  const collect = () => {
+    const events: Array<{ type?: string; text?: string }> = [];
+    return { events, onEvent: (e: unknown) => events.push(e as { type: string; text: string }) };
+  };
+  try {
+    const claude = collect();
+    const anthropic = await new AnthropicProvider({ apiKeyEnv: "", baseUrl: `${server.url}/v1` })
+      .chat([{ role: "user", content: "hi" }], [], makeCfg(), claude.onEvent);
+    const responses = collect();
+    const openai = await new OpenAIResponsesProvider({ apiKeyEnv: "", baseUrl: `${server.url}/v1` })
+      .chat([{ role: "user", content: "hi" }], [], makeCfg(), responses.onEvent);
+    assert.equal(anthropic.content, "Done");
+    assert.equal(openai.content, "Done");
+    assert.deepEqual(claude.events.filter((e) => e.type === "reasoning_delta").map((e) => e.text), ["First, ", "look."]);
+    assert.deepEqual(responses.events.filter((e) => e.type === "reasoning_delta").map((e) => e.text), ["A summary."]);
+  } finally {
+    await server.close();
+  }
 });

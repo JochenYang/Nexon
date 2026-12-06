@@ -14,6 +14,8 @@ import { Agent } from "../src/agent.js";
  * file on disk, proving the full model -> tool -> result -> finish path works.
  */
 function magpieConfig() {
+  // A machine without that file has no key for this test: it is skipped, not counted as a failure.
+  if (!fs.existsSync("/root/.hermes/config.yaml")) return { model: "", apiBase: "", apiKeyEnv: "NEXON_TEST_API_KEY", enabled: false };
   const cfg = yaml.parse("/root/.hermes/config.yaml");
   const model = (cfg.model ?? {}) as Record<string, unknown>;
   const apiBase = String(model.base_url ?? "");

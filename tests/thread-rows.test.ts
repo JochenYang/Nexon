@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { orderThreadRows } from "../desktop/renderer/src/lib/thread-rows.js";
+import { orderThreadRows, threadTurns } from "../desktop/renderer/src/lib/thread-rows.js";
 
 type Row = { kind: string; name: string };
 const row = (kind: string, name: string): Row => ({ kind, name });
@@ -45,4 +45,22 @@ test("the rows given are not changed, and a card before the first message stays 
   const copy = rows.slice();
   assert.equal(names(orderThreadRows(rows)), "a0 u r a1");
   assert.deepEqual(rows, copy, "the input keeps its order");
+});
+
+test("a turn is the person's message and the rows after it, up to the next message", () => {
+  const rows = [
+    row("user", "u1"), row("activity", "a1"), row("reply", "r1"),
+    row("user", "u2"), row("activity", "a2"), row("receipt", "end2"),
+  ];
+  const turns = threadTurns(rows);
+  assert.deepEqual(turns.map((turn) => [turn.user?.name ?? null, names(turn.rows)]), [
+    ["u1", "r1 a1"],
+    ["u2", "end2 a2"],
+  ], "each turn holds its own rows only, with the activity card last");
+});
+
+test("rows before the first message form a turn of their own, with no message", () => {
+  const turns = threadTurns([row("activity", "a0"), row("user", "u"), row("reply", "r")]);
+  assert.deepEqual(turns.map((turn) => [turn.user?.name ?? null, names(turn.rows)]), [[null, "a0"], ["u", "r"]]);
+  assert.deepEqual(threadTurns([]), []);
 });

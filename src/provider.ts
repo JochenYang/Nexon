@@ -134,6 +134,8 @@ function toolCallsOf(msg: Record<string, unknown>): ToolCall[] {
  */
 export interface StreamState {
   content: string;
+  /** What the model thought before it answered, when it sends that; only used to drop a replayed tail. */
+  reasoning: string;
   calls: Map<number, { id: string; name: string; args: string }>;
   usage: Usage;
   sawDone: boolean;
@@ -143,6 +145,7 @@ export interface StreamState {
 export function newStreamState(): StreamState {
   return {
     content: "",
+    reasoning: "",
     calls: new Map(),
     usage: { promptTokens: 0, completionTokens: 0, cachedPromptTokens: 0 },
     sawDone: false,
@@ -215,6 +218,16 @@ function feedSSE(
       if (!replay) {
         state.content += delta.content;
         onEvent?.({ type: "delta", text: delta.content });
+      }
+    }
+    // What the model thought before it answered. Gateways name it `reasoning_content`, some
+    // `reasoning`; it is passed on as it arrives and never becomes part of the reply.
+    const thought = delta.reasoning_content ?? delta.reasoning;
+    if (typeof thought === "string" && thought) {
+      const replay = isReconnect && state.reasoning.endsWith(thought);
+      if (!replay) {
+        state.reasoning += thought;
+        onEvent?.({ type: "reasoning_delta", text: thought });
       }
     }
     const tcs = delta.tool_calls as Array<Record<string, unknown>> | undefined;
@@ -343,7 +356,7 @@ export class OpenAIJsonProvider implements Provider {
     this.options = options;
   }
 
-  async chat(messages: ChatMessage[], tools: unknown[], cfg: Config, _onEvent?: (e: unknown) => void, opts?: ChatOpts): Promise<ModelReply> {
+  async chat(messages: ChatMessage[], tools: unknown[], cfg: Config, onEvent?: (e: unknown) => void, opts?: ChatOpts): Promise<ModelReply> {
     const url = `${requestBase(cfg, this.options.baseUrl)}/chat/completions`;
     const key = credentialOf(cfg, this.options.apiKey);
     const res = await fetch(url, {
@@ -371,6 +384,8 @@ export class OpenAIJsonProvider implements Provider {
     }
     const choice = ((j.choices as Array<Record<string, unknown>>) ?? [])[0] ?? {};
     const msg = (choice.message ?? {}) as Record<string, unknown>;
+    const thought = msg.reasoning_content ?? msg.reasoning;
+    if (typeof thought === "string" && thought) onEvent?.({ type: "reasoning_delta", text: thought });
     return {
       content: typeof msg.content === "string" ? msg.content : null,
       toolCalls: toolCallsOf(msg),

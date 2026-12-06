@@ -461,6 +461,14 @@ export class WebHub {
     };
   }
 
+  /** The conversations put away, newest first: what the settings page offers to restore or delete. */
+  archived(): SessionRow[] {
+    return this.store.list()
+      .filter((record) => record.archived)
+      .sort((a, b) => b.updated - a.updated)
+      .map((record) => this.row(record));
+  }
+
   private projectRows(cwd: string | null): { path: string | null; name: string; missing: boolean; sessions: SessionRow[]; count: number; archived: number } {
     const all = this.store.list();
     const inProject = all.filter((s) => (cwd === null ? s.project === null : s.project === cwd));
@@ -952,6 +960,7 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
     const cwd = q.get("no_project") === "1" ? null : q.get("cwd");
     return json(res, 200, hub.overview(cwd));
   }
+  if (parts.join("/") === "api/archived") return json(res, 200, { sessions: hub.archived() });
   if (parts.join("/") === "api/settings") return json(res, 200, hub.settings());
   if (parts.join("/") === "api/memory") {
     // The index is the same text RUNTIME_PROMPT appends, so the page and the
@@ -991,12 +1000,6 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
     return json(res, 200, {
       hits: searchSessions(hub.store.home, needle, { includeArchived: q.get("archived") === "1" }),
       projects: [],
-    });
-  }
-  if (parts.join("/") === "api/archived") {
-    const project = q.get("no_project") === "1" ? null : q.get("path");
-    return json(res, 200, {
-      hits: hub.store.list().filter((s) => s.archived && s.project === project).map((s) => hub.row(s)),
     });
   }
 

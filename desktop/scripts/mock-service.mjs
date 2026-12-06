@@ -70,6 +70,31 @@ const provider = {
       }
       return { content: "streamed to the end", toolCalls: [], usage };
     }
+    if (state === "thought") {
+      // What the model thinks arrives slowly before anything else, then the answer.
+      for (let index = 0; index < 24; index += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        onEvent?.({ type: "reasoning_delta", text: `thought ${index} ` });
+      }
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      onEvent?.({ type: "delta", text: "The answer after thinking." });
+      return { content: "The answer after thinking.", toolCalls: [], usage };
+    }
+    if (state === "fail") {
+      // A command that runs and fails: the card must say so and keep what it printed.
+      onEvent?.({ type: "delta", text: "Running a command that fails." });
+      return {
+        content: "Running a command that fails.",
+        toolCalls: [{ id: "call_fail", name: "bash", arguments: { command: "echo 'before the failure'; exit 3", description: "a command that fails", timeout_s: 10 } }],
+        usage,
+      };
+    }
+    if (state === "code") {
+      // A reply with a fenced block: it is drawn as the library's code block, with its language and a copy button.
+      const reply = "Here it is:\n\n```ts\nconst answer = 42;\n```\n\nThat is all.";
+      onEvent?.({ type: "delta", text: reply });
+      return { content: reply, toolCalls: [], usage };
+    }
     if (state === "overflow") {
       // The way a provider says the context is too large, in words the harness has to recognise.
       const error = new Error("This model's maximum context length is 128000 tokens. However, your messages resulted in 150000 tokens.");

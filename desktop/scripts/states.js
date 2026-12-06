@@ -106,12 +106,14 @@ async function runStates(win) {
     await say("nexon-state-interrupt");
     const streaming = await wait("document.querySelector('[data-testid=thread]')?.innerText.includes('streamed word 3 ')", 10000);
     await sleep(200);
-    // While the turn runs, its activity card is the thread's last row: the work is the newest thing
-    // on screen, and the reply it is producing shows above it.
+    // While the turn runs the reply being streamed is the turn's last row. A turn that ran no tool
+    // has no activity card, so nothing follows the reply until the turn ends. A turn is one message
+    // of the agent's, so the rows are read inside the last message.
     const order = await js(
       `(() => { const log = document.querySelector('[data-testid=thread] [role=log]'); if (!log) return null; `
-      + `const rows = [...log.children].map(n => (n.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 50)); const last = rows[rows.length - 1] || ''; `
-      + `return { last, activityLast: /次工具调用|tool call|正在处理|working|処理|처리 중|en cours|procesando/i.test(last), replyBefore: /streamed word/.test(rows[rows.length - 2] || ''), rows: rows.slice(-3) }; })()`,
+      + `const messages = [...log.querySelectorAll(':scope > [data-slot=message]')]; const last = messages[messages.length - 1]; `
+      + `const rows = [...(last?.querySelector('[data-slot=message-content]')?.children ?? [])].map(n => (n.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 50)); const tail = rows[rows.length - 1] || ''; `
+      + `return { last: tail, replyLast: /streamed word/.test(tail), rows: rows.slice(-3), from: last?.dataset.from }; })()`,
     );
     // Every button the composer offers while the turn runs, as it is: the one that stops the turn is
     // the send button with another job, and its name is what a person using a screen reader gets.
@@ -128,18 +130,87 @@ async function runStates(win) {
     const state = await thread();
     const text = state?.text ?? "";
     const last = (state?.receipts ?? []).pop();
-    // Once the turn is over the card is still the last row of that turn: below the reply and the
-    // line that says the turn was stopped.
+    // Once the turn is over the line that says it was stopped is the turn's last row.
     const orderAfter = await js(
       `(() => { const log = document.querySelector('[data-testid=thread] [role=log]'); if (!log) return null; `
-      + `const rows = [...log.children].map(n => (n.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 40)); return { last: rows[rows.length - 1] || '', activityLast: /次工具调用|tool call|處理|処理|처리|terminé|completed|完成/i.test(rows[rows.length - 1] || '') }; })()`,
+      + `const messages = [...log.querySelectorAll(':scope > [data-slot=message]')]; const last = messages[messages.length - 1]; `
+      + `const rows = [...(last?.querySelector('[data-slot=message-content]')?.children ?? [])].map(n => (n.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 40)); const tail = rows[rows.length - 1] || ''; `
+      + `return { last: tail, stoppedLast: /已按你的要求停止|stopped|停止|中止|중지|arrêté|detenid/i.test(tail) }; })()`,
     );
     return {
       ok: streaming && clicked && shown && wordsLater <= wordsAtEnd
         && /stopped|已按你的要求停止|停止/i.test(last?.text ?? "") && last.error !== "true"
-        && order?.activityLast === true && order?.replyBefore === true
-        && orderAfter?.activityLast === true,
+        && order?.replyLast === true && order?.from === "assistant"
+        && orderAfter?.stoppedLast === true,
       streaming, clicked, shown, wordsAtStop, wordsAtEnd, wordsLater, order, orderAfter, lastReceipt: last ?? null, tail: text.slice(-200),
+    };
+  });
+
+  // A turn where the model thinks before it answers: the library's activity with text rows shows the
+  // thought as it arrives (its state is "working"), then folds to "Thought for N s" once the model
+  // moves on, and opens again when clicked. The thought stays in the turn it belongs to, and a turn
+  // that ran no tool has no tool card.
+  await step("thought", async () => {
+    await say("nexon-state-thought");
+    const block = "[data-testid=thread-reasoning] > [data-state]";
+    const streaming = await wait(`(() => { const r = document.querySelector(${JSON.stringify(block)}); `
+      + `return r && r.dataset.state === 'working' && /thought 5 /.test(r.textContent || ''); })()`, 15000);
+    const whileThinking = await js(`(() => { const r = document.querySelector(${JSON.stringify(block)}); `
+      + `return { state: r?.dataset.state ?? null, status: (r?.querySelector('[role=status]')?.innerText || '').trim().slice(0, 40) }; })()`);
+    const foldedTitle = await wait(`(() => { const r = document.querySelector(${JSON.stringify(block)}); `
+      + `return r && r.dataset.state === 'closed' && /思考了|Thought for/.test(r.querySelector('button')?.textContent || '') `
+      + `&& /The answer after thinking/.test(document.querySelector('[data-testid=thread]')?.innerText || ''); })()`, 15000);
+    const clicked = await js(`(() => { const b = document.querySelector(${JSON.stringify(block)})?.querySelector('button'); if (!b) return false; b.click(); return true; })()`);
+    const opened = await wait(`document.querySelector(${JSON.stringify(block)})?.dataset.state === 'open'`, 5000);
+    const text = await js(`(document.querySelector(${JSON.stringify(block)})?.textContent || '').replace(/\\s+/g, ' ').trim()`);
+    await settled(15000);
+    await sleep(400);
+    const structure = await js(`(() => { const log = document.querySelector('[data-testid=thread] [role=log]'); const messages = [...log.querySelectorAll(':scope > [data-slot=message]')]; `
+      + `const last = messages[messages.length - 1]; const rows = [...(last?.querySelector('[data-slot=message-content]')?.children ?? [])].map(c => c.querySelector('[data-testid]')?.dataset.testid ?? 'row'); `
+      + `return { messages: messages.map(m => m.dataset.from), rows }; })()`);
+    return {
+      ok: streaming && foldedTitle && clicked && opened
+        && whileThinking?.state === "working"
+        && structure.messages.join(",") === "user,assistant"
+        && structure.rows[0] === "thread-reasoning" && structure.rows.length === 2
+        && /^思考了 \d+ 秒\s*thought 0 thought 1/.test(text) && /thought 23/.test(text),
+      streaming, whileThinking, foldedTitle, clicked, opened, text: text.slice(0, 120), structure,
+    };
+  });
+
+  // A command that fails: its card keeps what it printed, says that it failed, and the turn goes
+  // on to the model's reply.
+  await step("toolFailure", async () => {
+    await say("nexon-state-fail");
+    const approved = await js(
+      `new Promise(resolve => { const started = Date.now(); const check = () => { `
+      + `const b = [...document.querySelectorAll('[data-testid=thread] button')].find(x => /allow|once|允许|許可|허용|autoriser|permitir/i.test((x.textContent || '').trim()) `
+      + `&& !/always|deny|总是|拒绝|拒否|거부|toujours|siempre/i.test((x.textContent || '').trim())); `
+      + `if (b) { b.click(); resolve(true); return; } Date.now() - started > 15000 ? resolve(false) : setTimeout(check, 80); }; check(); })`,
+    );
+    await settled(15000);
+    await sleep(500);
+    const cards = await js(`[...document.querySelectorAll('[data-testid=thread] [data-state]')].map(n => ({ state: n.dataset.state, text: (n.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 90) }))`);
+    const failed = cards.find((card) => /before the failure/.test(card.text) && /error|failed|失败|エラー|실패|échec|error/i.test(card.state + " " + card.text));
+    const activity = await js(`(() => { const items = [...document.querySelectorAll('[data-testid=thread] [data-slot^=activity] [data-slot], [data-testid=thread] [data-slot=activity-tool], [data-testid=thread] [data-slot=activity-row]')]; return items.length; })()`);
+    return { ok: approved && Boolean(failed), approved, failed: failed ?? null, cards: cards.slice(-4), activity };
+  });
+
+  // Stopping while the model is still thinking: the thought stays, folded, and the turn says it
+  // was stopped.
+  await step("thoughtStop", async () => {
+    await say("nexon-state-thought");
+    const thinking = await wait("(() => { const r = document.querySelector('[data-testid=thread-reasoning] > [data-state]'); return r && r.dataset.state === 'working' && /thought 6 /.test(r.textContent || ''); })()", 15000);
+    const clicked = await js(`(() => { const b = [...document.querySelectorAll('form button')].pop(); if (!b || b.disabled) return false; b.click(); return true; })()`);
+    const shown = await wait("document.querySelector('[data-testid=thread-receipt][data-stopped=\"true\"]')", 10000);
+    await sleep(600);
+    const thought = await js(`(() => { const r = document.querySelector('[data-testid=thread-reasoning] > [data-state]'); return { state: r?.dataset.state ?? null, title: (r?.querySelector('button')?.textContent || '').trim(), text: (r?.textContent || '').replace(/\\s+/g, ' ').trim() }; })()`);
+    const later = await js(`(() => { const r = document.querySelector('[data-testid=thread-reasoning] > [data-state]'); return (r?.textContent || '').replace(/\\s+/g, ' ').trim().length; })()`);
+    await sleep(2500);
+    const stillLater = await js(`(() => { const r = document.querySelector('[data-testid=thread-reasoning] > [data-state]'); return (r?.textContent || '').replace(/\\s+/g, ' ').trim().length; })()`);
+    return {
+      ok: thinking && clicked && shown && thought.state === "closed" && /thought 6 /.test(thought.text) && stillLater <= later,
+      thinking, clicked, shown, thought: { ...thought, text: thought.text.slice(0, 60) }, later, stillLater,
     };
   });
 
@@ -221,6 +292,52 @@ async function runStates(win) {
     return {
       ok: approved && card && opened && drawn && /two/.test(text) && /three/.test(text) && !/console\\.error/.test(text),
       approved, card, opened, files: files.filter((path) => /nexon-state-diff/.test(path)), drawn, shown: text,
+    };
+  });
+
+  // A reply with a fenced block: the block is the library's code block, inside the turn's message,
+  // with its language named and a copy button that says when it has copied.
+  await step("codeBlock", async () => {
+    await say("nexon-state-code");
+    await settled(15000);
+    await sleep(700);
+    const blocks = await js(`[...document.querySelectorAll('[data-testid=thread] span.uppercase')].map(n => ({ language: (n.textContent || '').trim(), copy: n.parentElement?.querySelector('button[aria-label]')?.getAttribute('aria-label') ?? '', text: (n.parentElement?.parentElement?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 90), inReply: Boolean(n.closest('[data-state=complete]')) }))`);
+    const block = blocks.find((row) => /typescript/i.test(row.language) && /const answer = 42/.test(row.text));
+    const copied = await js(`(() => { const n = [...document.querySelectorAll('[data-testid=thread] span.uppercase')].find(x => /typescript/i.test(x.textContent || '')); `
+      + `const b = n?.parentElement?.querySelector('button[aria-label]'); if (!b) return null; b.click(); return true; })()`);
+    await sleep(700);
+    const copiedLabel = await js(`(() => { const n = [...document.querySelectorAll('[data-testid=thread] span.uppercase')].find(x => /typescript/i.test(x.textContent || '')); `
+      + `return n?.parentElement?.querySelector('button[aria-label]')?.getAttribute('aria-label') ?? ''; })()`);
+    return {
+      ok: Boolean(block) && block.copy.length > 0 && copied === true && copiedLabel.length > 0 && copiedLabel !== block.copy,
+      block: block ?? null, blocks, copied, copiedLabel,
+    };
+  });
+
+  // A conversation that is gone while it is the one open: the thread says so where the conversation
+  // would be, with the two ways on, and nothing about it passes by in the corner.
+  await step("missingConversation", async () => {
+    // The conversation of the step before is the open one. It is removed the way the settings page
+    // or another window removes it, and the page is opened on it again, as the window is on start.
+    const removed = await js(`fetch('/api/sessions/' + encodeURIComponent(location.hash.slice(1)) + '/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).then(r => r.status)`);
+    win.webContents.reload();
+    await sleep(3000);
+    const shown = await wait("document.querySelector('[data-testid=thread-failure][role=alert]')", 20000);
+    await sleep(500);
+    const notice = await js(`(() => { const n = document.querySelector('[data-testid=thread-failure]'); `
+      + `return n ? { text: (n.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 160), retry: Boolean(n.querySelector('[data-testid=thread-failure-retry]')), fresh: Boolean(n.querySelector('[data-testid=thread-failure-new]')) } : null; })()`);
+    // The notices of the corner are listed in a hidden region that reads them out.
+    const corner = await js(`[...document.querySelectorAll('[aria-live=polite] p')].map(p => (p.textContent || '').trim()).filter(Boolean)`);
+    // Reading it again keeps the notice, since the conversation is still gone; the other way on
+    // leaves it for a new conversation.
+    const again = await js(`(() => { const b = document.querySelector('[data-testid=thread-failure-retry]'); if (!b) return false; b.click(); return true; })()`);
+    await sleep(800);
+    const still = await js("Boolean(document.querySelector('[data-testid=thread-failure]'))");
+    const left = await js(`(() => { const b = document.querySelector('[data-testid=thread-failure-new]'); if (!b) return false; b.click(); return true; })()`);
+    const empty = await wait("document.querySelector('[data-testid=empty-state]') && !document.querySelector('[data-testid=thread-failure]')", 10000);
+    return {
+      ok: removed === 200 && shown && notice?.retry === true && notice?.fresh === true && corner.length === 0 && again && still && left && empty,
+      removed, shown, notice, corner, again, still, left, empty,
     };
   });
 

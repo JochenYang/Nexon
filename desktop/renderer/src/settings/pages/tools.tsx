@@ -3,7 +3,9 @@
 /** Tools and Data: what this folder offers the model, and what Nexon keeps on this machine. */
 
 import { useEffect, useState } from "react";
-import { api, type Overview, type SessionState } from "../../api";
+import { api, type Overview, type SessionRow, type SessionState } from "../../api";
+import { Button } from "@/components/motion/button";
+import { Alert, AlertContent, AlertDescription, AlertIcon, AlertTitle } from "@/components/motion/alert";
 import { Card, Empty, Row, Value } from "../shared";
 import { useSettingsStrings, type SettingsTranslate } from "../use-settings-strings";
 
@@ -91,8 +93,60 @@ export function DataPage({ overview, settings }: {
   const { t } = useSettingsStrings();
   const projects = overview?.projects ?? [];
   const paths = (settings.paths ?? {}) as Record<string, string>;
+  // The conversations put away: each can be brought back to its project or deleted for good.
+  const [archived, setArchived] = useState<SessionRow[] | null>(null);
+  useEffect(() => {
+    let alive = true;
+    void api.archived()
+      .then((data) => { if (alive) setArchived(data.sessions); })
+      .catch(() => { if (alive) setArchived([]); });
+    return () => { alive = false; };
+  }, []);
+  const keep = (id: string) => setArchived((current) => (current ?? []).filter((row) => row.id !== id));
+  // A conversation leaves the list only once the service has done what was asked of it; when that
+  // fails the row stays and the card says why.
+  const [failure, setFailure] = useState<string | null>(null);
+  const act = (id: string, action: () => Promise<unknown>) => {
+    setFailure(null);
+    void action()
+      .then(() => keep(id))
+      .catch((error: unknown) => setFailure(error instanceof Error ? error.message : String(error)));
+  };
   return (
     <>
+      <Card title={t("cardArchived")}>
+        {archived === null ? null : archived.length === 0 ? <Empty>{t("archivedEmpty")}</Empty> : archived.map((row) => (
+          <Row key={row.id} label={row.title || t("archivedUntitled")} hint={row.project}>
+            <div className="flex gap-2">
+              <Button
+                variant="secondary"
+                size="sm"
+                data-testid="archived-restore"
+                onClick={() => act(row.id, () => api.flag(row.id, "archived", false))}
+              >
+                {t("archivedRestore")}
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                data-testid="archived-delete"
+                onClick={() => act(row.id, () => api.remove(row.id))}
+              >
+                {t("archivedDelete")}
+              </Button>
+            </div>
+          </Row>
+        ))}
+        {failure && (
+          <Alert data-testid="archived-failure" variant="destructive">
+            <AlertIcon />
+            <AlertContent>
+              <AlertTitle>{t("archivedActionFailed")}</AlertTitle>
+              <AlertDescription>{failure}</AlertDescription>
+            </AlertContent>
+          </Alert>
+        )}
+      </Card>
       <Card title={t("cardWorkspaces")}>
         {projects.length === 0 ? <Empty>{t("workspacesEmpty")}</Empty> : projects.map((project) => (
           <Row key={project.path ?? project.name} label={project.name} hint={project.path ?? undefined}>

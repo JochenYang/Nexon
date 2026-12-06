@@ -405,6 +405,10 @@ export class AnthropicProvider implements Provider {
         if (typeof block.id === "string") entry.id = block.id;
         if (typeof block.name === "string") entry.name = block.name;
         if (entry.type === "text" && typeof block.text === "string") entry.text = block.text;
+        // A block of thinking comes in parts; the first part is in the start event.
+        if (entry.type === "thinking" && typeof block.thinking === "string" && block.thinking) {
+          onEvent({ type: "reasoning_delta", text: block.thinking });
+        }
         blocks.set(index, entry);
         return;
       }
@@ -416,6 +420,8 @@ export class AnthropicProvider implements Provider {
         if (delta.type === "text_delta" && typeof delta.text === "string") {
           entry.text += delta.text;
           onEvent({ type: "delta", text: delta.text });
+        } else if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
+          onEvent({ type: "reasoning_delta", text: delta.thinking });
         } else if (delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
           entry.json += delta.partial_json;
           onEvent({ type: "tool_delta", index });

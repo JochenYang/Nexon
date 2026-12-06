@@ -19,6 +19,7 @@ import { suggestNext, type Suggestion } from "./suggestions.js";
 import { TraceCollector, withTrace, sanitizeUrl, type TraceEntry } from "./trace.js";
 import { oneLine } from "./text.js";
 import { isReasoningEffort, type Provider } from "./provider.js";
+import { redactSecrets } from "./memory.js";
 import type { Config, ChatMessage, ContentPart } from "./types.js";
 
 /** One event of the page's protocol. `seq` is set when it is emitted. */
@@ -47,7 +48,7 @@ export interface ControllerOptions {
 }
 
 const HISTORY_TYPES = new Set([
-  "user", "assistant", "tool", "finish", "compaction", "interrupt", "turn_end", "changes", "context_edit", "shared",
+  "user", "assistant", "reasoning", "tool", "finish", "compaction", "interrupt", "turn_end", "changes", "context_edit", "shared",
   "approval_request", "approval_result", "stall_warning", "stall_stop",
 ]);
 
@@ -159,6 +160,12 @@ export class SessionController {
   private seq = 0;
   private asked = 0;
   private liveText = "";
+  /** What the model has thought so far in the answer being made; kept whole for a reload when the answer is over. */
+  private liveReasoning = "";
+  /** When the wait for the answer began: the moment the model was asked. */
+  private liveReasoningStarted = 0;
+  /** When the thought was over: the moment the reply's first word arrived. What the reply then took is not the thought's time. */
+  private liveReasoningEnded = 0;
   busy = false;
   stopping = false;
   since: number | null = null;
@@ -361,6 +368,26 @@ export class SessionController {
     }
   }
 
+  /**
+   * Keep the answer just finished for a reload: what the model thought, then what it said. While
+   * the turn runs the page streams both; the journal holds each whole, once per model call.
+   */
+  private keepAnswer(): void {
+    const at = Date.now() / 1000;
+    if (this.liveReasoning.trim()) {
+      // A key the model repeats in its thought is not kept in the record of this conversation.
+      this.write({
+        type: "reasoning", text: redactSecrets(this.liveReasoning),
+        at: this.liveReasoningEnded || at, startedAt: this.liveReasoningStarted || at,
+      });
+    }
+    if (this.liveText.trim()) this.write({ type: "assistant", text: this.liveText, at });
+    this.liveReasoning = "";
+    this.liveReasoningStarted = 0;
+    this.liveReasoningEnded = 0;
+    this.liveText = "";
+  }
+
   private emit(event: UiEvent): void {
     this.seq += 1;
     event.seq = this.seq;
@@ -382,16 +409,28 @@ export class SessionController {
   private onAgentEvent(kind: string, data: unknown): void {
     const d = (data ?? {}) as Record<string, unknown>;
     switch (kind) {
+      case "model_start":
+        // Timed from the moment the model is asked: a model that says nothing while it thinks is
+        // still thinking for as long as the person is waiting.
+        this.liveReasoningStarted = Date.now() / 1000;
+        this.liveReasoningEnded = 0;
+        break;
       case "text":
+        // The reply's first word is where the thought ends.
+        if (this.liveReasoning && !this.liveReasoningEnded) this.liveReasoningEnded = Date.now() / 1000;
         this.liveText += String(d.delta ?? "");
         this.emit({ type: "text", delta: String(d.delta ?? "") });
         break;
+      case "reasoning":
+        // What the model thought before this answer, shown as it arrives; the journal keeps the
+        // whole of it once the answer is over (see `keepAnswer`). The page is told when the wait
+        // began, so the thought it shows counts from the same moment as the one kept for a reload.
+        if (!this.liveReasoningStarted) this.liveReasoningStarted = Date.now() / 1000;
+        this.liveReasoning += String(d.delta ?? "");
+        this.emit({ type: "reasoning_delta", delta: String(d.delta ?? ""), at: this.liveReasoningStarted });
+        break;
       case "model_call": {
-        // The page streams the text as it arrives; the journal keeps the whole reply for a reload.
-        if (this.liveText.trim()) {
-          this.write({ type: "assistant", text: this.liveText, at: Date.now() / 1000 });
-        }
-        this.liveText = "";
+        this.keepAnswer();
         this.emit({ type: "model_call", turn: this.agent.meta.turn });
         this.patch({ turns: this.agent.meta.modelCalls });
         break;
@@ -950,6 +989,9 @@ export class SessionController {
       this.stopping = false;
       this.since = null;
       this.liveText = "";
+      this.liveReasoning = "";
+      this.liveReasoningStarted = 0;
+      this.liveReasoningEnded = 0;
       this.patch({ turns: this.agent.meta.turn });
       // A trust granted during the turn could not touch the transcript; it can now.
       this.flushSkillBlock();

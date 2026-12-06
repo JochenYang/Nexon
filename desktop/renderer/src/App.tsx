@@ -1,17 +1,15 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import ReactMarkdown from "react-markdown";
+import { isValidElement, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { motion, useReducedMotion } from "motion/react";
 import {
   Archive,
   Bot,
-  Check,
   ChevronDown,
   ClipboardList,
   Download,
   FileCode2,
   FolderGit2,
-  LoaderCircle,
   MoreHorizontal,
   PanelLeftClose,
   Paperclip,
@@ -22,9 +20,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sparkles,
-  Square,
   Trash2,
-  TriangleAlert,
   Unlock,
   X,
   type LucideIcon,
@@ -34,8 +30,6 @@ import { AgentDisclosure } from "@/components/agents/agent-disclosure";
 import { type CitationItem } from "@/components/agents/citations";
 import { ContextMeter, type ContextSegment } from "@/components/agents/context-meter";
 import { AgentProgress } from "@/components/agents/loading-states/agent-progress";
-import { ReasoningText } from "@/components/agents/loading-states/reasoning-text";
-import { ThinkingShimmer } from "@/components/agents/loading-states/thinking-shimmer";
 import { StreamingResponse } from "@/components/agents/streaming-response";
 import { Message, MessageBubble, MessageContent } from "@/components/agents/message";
 import { MessageScroller } from "@/components/agents/message-scroller";
@@ -45,10 +39,13 @@ import { ToolApproval } from "@/components/agents/tool-approval";
 import { ToolResult, ToolResultOutput } from "@/components/agents/tool-result";
 import { FileDiff } from "@/components/agents/file-diff";
 import { AnimatedSidebarProvider } from "@/components/motion/animated-sidebar";
+import { Alert, AlertAction, AlertContent, AlertDescription, AlertIcon, AlertTitle } from "@/components/motion/alert";
 import { escapeClaimed } from "@/lib/layers";
 import { useLayoutSize } from "@/lib/layout";
-import { languageOf, patchToLines } from "@/lib/patch";
-import { orderThreadRows } from "@/lib/thread-rows";
+import { codeLanguageOf, languageOf, patchToLines } from "@/lib/patch";
+import { CodeBlock } from "@/components/agents/code-block";
+import { threadTurns, type ThreadTurn } from "@/lib/thread-rows";
+import { endsThought, newTrack, place, type Track } from "@/lib/conversation/adapter";
 import { useAsync } from "./panels/shared";
 import { Button } from "@/components/motion/button";
 import { CenterMorphModal, CenterMorphModalContent } from "@/components/motion/center-morph-modal";
@@ -109,6 +106,10 @@ type ActivityEntry = {
   label: string;
   detail?: string;
   status?: ToolStatus;
+  /** Which built-in tool ran: `bash`, `fetch` or `websearch`. */
+  tool?: string;
+  /** What a search looked for or what a fetch read, when it is one of those. */
+  arg?: string;
 };
 
 /** A turn's activity card; `live` while the turn runs, so it stays expanded. */
@@ -124,8 +125,16 @@ type ActivityCard = {
 type Item =
   | { id: string; kind: "user"; text: string; at?: number; fresh?: boolean }
   | { id: string; kind: "assistant"; text: string; live?: boolean; at?: number; fresh?: boolean }
+  // What the model thought before an answer: as it arrived (`at` is when it began) or as the
+  // journal kept it whole. `endedAt` is when the model moved on.
+  | { id: string; kind: "reasoning"; text: string; at?: number; endedAt?: number }
   | { id: string; kind: "tool"; command: string; description?: string; output: string;
-      status: ToolStatus }
+      status: ToolStatus;
+      /** Which call this row is, from the event adapter; a call keeps one identity from start to end. */
+      callId?: string;
+      /** When the command began and ended, for how long it took. */
+      startedAt?: number;
+      endedAt?: number }
   // `source` says where the list came from: a snapshot when the folder has no Git, and then each
   // file's diff is this conversation's to give.
   | { id: string; kind: "changes"; files: { path: string; added: number; deleted: number }[]; source?: "snapshot" }
@@ -142,6 +151,13 @@ type Item =
 let counter = 0;
 const nextId = (prefix: string) => `${prefix}-${Date.now().toString(36)}-${counter++}`;
 
+/** Closes the thought being streamed, if the turn still has one open, at `at`. */
+function endThought(items: Item[], at: number): Item[] {
+  const last = items[items.length - 1];
+  if (!last || last.kind !== "reasoning" || last.endedAt !== undefined) return items;
+  return [...items.slice(0, -1), { ...last, endedAt: at }];
+}
+
 /** Seconds since the epoch, the unit the event stream stamps its events with. */
 const nowSeconds = () => Date.now() / 1000;
 
@@ -152,6 +168,12 @@ function liveActivityIndex(items: Item[]): number {
     if (item.kind === "activity" && item.live) return at;
   }
   return -1;
+}
+
+/** What a search looked for, or what address a fetch read: the built-in tools name it in their arguments. */
+function toolTarget(args: { query?: string; url?: string }): string | undefined {
+  const named = typeof args.query === "string" ? args.query : typeof args.url === "string" ? args.url : "";
+  return named.trim() ? named.trim() : undefined;
 }
 
 /** Appends a row to the running turn's card, opening one when the turn has none yet. */
@@ -200,11 +222,27 @@ function closeActivity(items: Item[], at: number): Item[] {
  */
 function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
   const at = typeof ev.at === "number" ? ev.at : nowSeconds();
+  // What the model or the turn does next ends the thought being streamed: its time is kept for its
+  // title. A message queued or a setting changed meanwhile does not.
+  if (endsThought(ev.type)) items = endThought(items, at);
   switch (ev.type) {
     case "user":
       return [...items, { id: nextId("u"), kind: "user", text: String(ev.text ?? ""), at: ev.at, fresh: live }];
     case "assistant":
       return [...items, { id: nextId("a"), kind: "assistant", text: String(ev.text ?? ""), at: ev.at, fresh: live }];
+    case "reasoning_delta": {
+      // The thought arrives in pieces; they make one block where the thought happened.
+      const delta = String(ev.delta ?? "");
+      const last = items[items.length - 1];
+      if (last && last.kind === "reasoning" && last.endedAt === undefined) {
+        return [...items.slice(0, -1), { ...last, text: last.text + delta }];
+      }
+      return [...items, { id: nextId("th"), kind: "reasoning", text: delta, at }];
+    }
+    case "reasoning":
+      // A reload brings the thought whole, before the reply it preceded; the journal says when it
+      // began and ended, so the block can still say how long it took.
+      return [...items, { id: nextId("th"), kind: "reasoning", text: String(ev.text ?? ""), at: typeof ev.startedAt === "number" ? ev.startedAt : ev.at, endedAt: ev.at }];
     case "text": {
       const delta = String(ev.delta ?? "");
       const last = items[items.length - 1];
@@ -224,14 +262,14 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       return items;
     }
     case "tool_start": {
-      const args = (ev.args ?? {}) as { command?: string; description?: string };
+      const args = (ev.args ?? {}) as { command?: string; description?: string; query?: string; url?: string };
       const command = String(args.command ?? "");
       const withActivity = addActivity(items, {
         id: nextId("act-tool"), kind: "tool", label: String(args.description ?? ""),
-        detail: command, status: "running",
+        detail: command, status: "running", tool: String(ev.name ?? "bash"), arg: toolTarget(args),
       }, at);
       return [...withActivity, {
-        id: nextId("t"), kind: "tool", command,
+        id: nextId("t"), kind: "tool", command, callId: ev.callId as string | undefined, startedAt: at,
         description: args.description, output: "", status: "running",
       }];
     }
@@ -246,14 +284,14 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       const status: ToolStatus = ev.status === "denied" ? "denied"
         : ev.status === "stopped" ? "stopped"
           : ev.ok === false ? "error" : "success";
-      const args = (ev.args ?? {}) as { command?: string; description?: string };
+      const args = (ev.args ?? {}) as { command?: string; description?: string; query?: string; url?: string };
       const command = String(args.command ?? "");
       const last = items[items.length - 1];
       const base = last && last.kind === "tool"
         ? settleActivity(items, status)
         : addActivity(items, {
           id: nextId("act-tool"), kind: "tool", label: String(args.description ?? ""),
-          detail: command, status,
+          detail: command, status, tool: String(ev.name ?? "bash"), arg: toolTarget(args),
         }, at);
       const tail = base[base.length - 1];
       if (tail && tail.kind === "tool") {
@@ -261,20 +299,21 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
           ...tail,
           output: String(ev.output ?? tail.output),
           status,
+          endedAt: at,
         }];
       }
       return [...base, {
         id: nextId("t"), kind: "tool", command,
-        output: String(ev.output ?? ""), status,
+        output: String(ev.output ?? ""), status, callId: ev.callId as string | undefined, endedAt: at,
       }];
     }
     case "tool": {
-      const args = (ev.args ?? {}) as { command?: string; description?: string };
+      const args = (ev.args ?? {}) as { command?: string; description?: string; query?: string; url?: string };
       const command = String(args.command ?? "");
       const status: ToolStatus = ev.ok === false ? "error" : "success";
       const withActivity = addActivity(items, {
         id: nextId("act-tool"), kind: "tool", label: String(args.description ?? ""),
-        detail: command, status,
+        detail: command, status, tool: String(ev.name ?? "bash"), arg: toolTarget(args),
       }, at);
       return [...withActivity, {
         id: nextId("t"), kind: "tool",
@@ -421,34 +460,32 @@ function answerCitations(text: string): CitationItem[] {
   return [...found.values()];
 }
 
-/** The word a screen reader hears for a tool row's state; the icon beside it is silent. */
-function statusWord(status: ToolStatus | undefined, t: Translate): string {
-  switch (status) {
-    case "running": return t("activityRunning");
-    case "success": return t("activityDone");
-    case "error": return t("activityFailed");
-    case "denied": return t("activityDenied");
-    case "stopped": return t("stopped");
-    default: return "";
-  }
-}
-
-function ActivityStatusIcon({ status, reduce }: { status?: ToolStatus; reduce: boolean }) {
-  if (status === "running") return <LoaderCircle className={cn("size-4", !reduce && "animate-spin")} />;
-  if (status === "error") return <TriangleAlert className="size-4" />;
-  if (status === "denied") return <ShieldAlert className="size-4" />;
-  if (status === "stopped") return <Square className="size-4" />;
-  if (status === "success") return <Check className="size-4" />;
-  return null;
-}
+/** What a running turn is doing, read from what it has produced so far — never assumed. */
+type TurnPhase = "thinking" | "executing" | "approval";
 
 /**
- * One turn's activity: what it ran, in order, with the state each call ended in. The card stays open
- * while the turn runs and folds into a summary once it is over.
+ * The turn's phase from its rows, for the wait shown until the turn has produced anything of its
+ * own: a command waiting for the person comes first, then a command running; with none of these
+ * the model is thinking. A reply being written needs no label: the words are the sign.
+ */
+function turnPhase(rows: Item[]): TurnPhase {
+  if (rows.some((row) => row.kind === "approval" && row.status === "pending")) return "approval";
+  if (rows.some((row) => row.kind === "tool" && row.status === "running")) return "executing";
+  return "thinking";
+}
+
+const PHASE_LABEL = {
+  thinking: "phaseThinking",
+  executing: "phaseExecuting",
+  approval: "phaseApproval",
+} as const;
+
+/**
+ * One turn's activity: what it ran, in order, with the state each call ended in. While the turn
+ * runs its title says what the turn is doing; once over it folds into a summary.
  */
 function TurnActivity({ card }: { card: ActivityCard }) {
   const { t } = useI18n();
-  const reduce = useReducedMotion() ?? false;
   const [elapsed, setElapsed] = useState(() => Math.max(0, nowSeconds() - card.startedAt));
 
   useEffect(() => {
@@ -462,33 +499,28 @@ function TurnActivity({ card }: { card: ActivityCard }) {
     return () => window.clearInterval(timer);
   }, [card.live, card.startedAt, card.endedAt]);
 
-  const rows = useMemo<AgentActivityItem[]>(() => card.entries.map((entry) => {
-    if (entry.kind === "message") {
-      return { id: entry.id, type: "trace", kind: "message", label: t("activityReply") };
+  // The card holds the turn's tool calls, each as the library's row for its kind: a web search is
+  // a search row, a fetch is a read, a command is a run. The reply is its own row in the turn,
+  // so it is not repeated here.
+  const rows = useMemo<AgentActivityItem[]>(() => card.entries.flatMap((entry): AgentActivityItem[] => {
+    if (entry.kind !== "tool") return [];
+    if (entry.tool === "websearch") {
+      return [{ id: entry.id, type: "search", query: entry.arg ?? entry.detail ?? entry.label }];
     }
-    return {
-      id: entry.id,
-      type: "trace",
-      kind: "run",
-      label: (
-        <>
-          {entry.label || t("activityRun")}
-          <span className="sr-only">: {statusWord(entry.status, t)}</span>
-        </>
-      ),
-      detail: entry.detail || undefined,
-      icon: <ActivityStatusIcon status={entry.status} reduce={reduce} />,
-    };
-  }), [card.entries, t, reduce]);
+    const action = entry.tool === "fetch" ? "read" : "run";
+    const target = entry.arg ?? entry.detail ?? (entry.label || t("activityRun"));
+    return [{ id: entry.id, type: "tool", action, target }];
+  }), [card.entries, t]);
+
+  // The card is the turn's tool calls, and only that: a turn that has run nothing yet has no
+  // card, and one that ran nothing has nothing to look back at.
+  if (rows.length === 0) return null;
 
   return (
     <AgentActivity
       items={rows}
       status={card.live ? "working" : "complete"}
       duration={elapsed}
-      renderWorkingStatus={({ label }) => (
-        <AgentProgress label={typeof label === "string" ? label : undefined} elapsedSeconds={elapsed} />
-      )}
     />
   );
 }
@@ -579,6 +611,8 @@ function Workbench({ settings, changeSetting }: {
   const sessionIdRef = useRef(sessionId);
   sessionIdRef.current = sessionId;
   const [session, setSession] = useState<SessionState | null>(null);
+  // Why the open conversation could not be read, while it cannot: it is said in the conversation.
+  const [sessionFailure, setSessionFailure] = useState<string | null>(null);
   const [items, setItems] = useState<Item[]>([]);
   const [draft, setDraft] = useState("");
   const [mode, setMode] = useState<PermissionMode>("confirm");
@@ -639,6 +673,8 @@ function Workbench({ settings, changeSetting }: {
   const skillsLoaded = useRef(false);
   /** Which skills request the panel's list still answers for. */
   const skillsTicket = useRef(0);
+  /** Where the event stream is: the last number applied and the turn and tool call it is on. */
+  const trackRef = useRef<Track>(newTrack());
   const { toasts, showToast, dismissToast } = useAnimatedToastStack();
   const notifyRef = useRef<unknown>(settings.notify);
   // The plan the model keeps; `null` until a session state or a `todo` event carries one.
@@ -655,6 +691,13 @@ function Workbench({ settings, changeSetting }: {
     }
   }, []);
 
+  // The data page can bring a conversation back or delete one: the list behind the settings is
+  // read again on the way out, whichever way it is closed.
+  const closeSettings = useCallback(() => {
+    setSettingsOpen(false);
+    void loadOverview();
+  }, [loadOverview]);
+
   useEffect(() => { void loadOverview(); }, [loadOverview]);
   useEffect(() => {
     if (overview) (window as unknown as { __nexonReady?: boolean }).__nexonReady = true;
@@ -666,12 +709,21 @@ function Workbench({ settings, changeSetting }: {
   }, [session?.busy, loadOverview]);
 
   const loadSession = useCallback(async (id: string) => {
-    const data = await api.session(id);
-    setSession(data.state);
-    setTodos(readTodos(data.state));
-    setItems(data.history.reduce((rows, event) => reduceEvent(rows, event, false), [] as Item[]));
-    const saved = data.state.mode as PermissionMode | undefined;
-    if (saved && MODES.includes(saved)) setMode(saved);
+    try {
+      const data = await api.session(id);
+      setSession(data.state);
+      setTodos(readTodos(data.state));
+      setItems(data.history.reduce((rows, event) => reduceEvent(rows, event, false), [] as Item[]));
+      const saved = data.state.mode as PermissionMode | undefined;
+      if (saved && MODES.includes(saved)) setMode(saved);
+      if (id === sessionIdRef.current) setSessionFailure(null);
+    } catch (error) {
+      // Why a conversation could not be opened is the service's to say: a folder that is gone, a
+      // file it refuses to read, a conversation deleted elsewhere. It is kept where the
+      // conversation would be, and stays until it can be read.
+      if (id === sessionIdRef.current) setSessionFailure(error instanceof Error ? error.message : String(error));
+      throw error;
+    }
   }, []);
 
   /** What the service holds for the next message; the list is its answer, not a local guess. */
@@ -697,22 +749,16 @@ function Workbench({ settings, changeSetting }: {
       setPendingItems([]);
       return;
     }
-    void loadSession(sessionId).catch((error: unknown) => {
-      // The service says why a conversation could not be opened, and the page cannot tell on its
-      // own: a file it refuses to read, a folder that is gone. The reason is shown with the title.
-      const reason = error instanceof Error ? error.message : "";
-      showToast({
-        title: t("sessionMissing"),
-        ...(reason && !/no such session/i.test(reason) ? { description: reason } : {}),
-        status: "error",
-      });
-    });
+    setSessionFailure(null);
+    void loadSession(sessionId).catch(() => {});
     void refreshAttachments(sessionId);
     void api.commands(sessionId)
       .then((data) => setCommands(data.commands.map((row) => ({
         value: row.name, label: row.name, description: row.description || row.argumentHint || "", source: row.source,
       }))))
       .catch(() => setCommands([]));
+    // A new stream starts its numbering afresh.
+    trackRef.current = newTrack();
     const close = eventSource(
       sessionId,
       (event) => {
@@ -757,7 +803,16 @@ function Workbench({ settings, changeSetting }: {
             bridge()?.attention?.();
           }
         }
-        setItems((current) => reduceEvent(current, event));
+        // Each event is placed before it changes the conversation: a replayed one is dropped, a
+        // missed one means the conversation is read again, and a tool event carries its call.
+        const placed = place(event, trackRef.current);
+        trackRef.current = placed.next;
+        if (placed.gap) {
+          void loadSession(sessionId).catch(() => {});
+          return;
+        }
+        if (!placed.keep) return;
+        setItems((current) => reduceEvent(current, { ...event, callId: placed.toolCall ?? undefined }, placed.turn > 0));
       },
       () => {},
     );
@@ -1206,7 +1261,7 @@ function Workbench({ settings, changeSetting }: {
       // closes itself first: the layer registry says whose key this is).
       if (event.key === "Escape" && settingsOpen && !event.defaultPrevented && !escapeClaimed(event)) {
         event.preventDefault();
-        setSettingsOpen(false);
+        closeSettings();
         return;
       }
       // Alt+1..9 open the workbench panels, in the order the switcher shows them.
@@ -1220,7 +1275,7 @@ function Workbench({ settings, changeSetting }: {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [create, addProject, runCommand, settingsOpen]);
+  }, [create, addProject, runCommand, settingsOpen, closeSettings]);
 
   // Everything the command palette lists: every project's conversations, and the ones that belong
   // to no project — the default working directory.
@@ -1262,8 +1317,13 @@ function Workbench({ settings, changeSetting }: {
   const lastItem = items[items.length - 1];
   const streaming = items.some((item) => item.kind === "assistant" && item.live);
   const toolRunning = lastItem?.kind === "tool" && lastItem.status === "running";
-  const liveActivity = items.some((item) => item.kind === "activity" && item.live);
-  const waiting = busy && !streaming && !toolRunning;
+  // The conversation as it is drawn: one turn after each message of the person's.
+  const turns = useMemo(() => threadTurns(items), [items]);
+  const planTurn = turns.reduce((last, turn, at) => (turn.rows.length > 0 ? at : last), -1);
+  // The wait is shown until the turn has produced anything of its own: a thought, a running tool,
+  // or the reply streaming.
+  const thinking = lastItem?.kind === "reasoning";
+  const waiting = busy && !streaming && !toolRunning && !thinking;
 
   // The meter's own numbers: the transcript's per-item token counts when the session has any, and the
   // session's totals when it does not (a brand new session, or a request that failed).
@@ -1442,20 +1502,56 @@ function Workbench({ settings, changeSetting }: {
                 </dl>
               </div>
             )}
-            {orderThreadRows(items).map((item) => <ThreadItem key={item.id} item={item} cwd={session?.cwd ?? ""} sessionId={sessionId} onApprove={async (id, allow) => {
-              if (!sessionId) return;
-              await api.approve(sessionId, id, allow);
-            }} />)}
-            {/* Before the turn has produced anything the thread says so; between steps it says the model
-                is thinking. A running tool already shows its own state, and streaming text is its own row. */}
-            {busy && waiting && !liveActivity && (
-              <div className="flex h-7 items-center text-muted-foreground">
-                <ThinkingShimmer />
-              </div>
+            {/* A conversation that cannot be read says so here, where it would be, with the reason
+                and the two ways on: reading it again, or starting another. */}
+            {sessionFailure !== null && sessionId && (
+              <Alert data-testid="thread-failure" variant="destructive" className="mx-auto w-full max-w-2xl">
+                <AlertIcon />
+                <AlertContent>
+                  <AlertTitle>{t("sessionMissing")}</AlertTitle>
+                  {sessionFailure && !/no such session/i.test(sessionFailure) && (
+                    <AlertDescription>{sessionFailure}</AlertDescription>
+                  )}
+                  <AlertAction>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      data-testid="thread-failure-retry"
+                      onClick={() => { void loadSession(sessionId).catch(() => {}); }}
+                    >
+                      {t("tryAgain")}
+                    </Button>
+                    <Button size="sm" variant="outline" data-testid="thread-failure-new" onClick={() => { location.hash = ""; setSessionId(null); }}>
+                      {t("newConversation")}
+                    </Button>
+                  </AlertAction>
+                </AlertContent>
+              </Alert>
             )}
-            {busy && waiting && liveActivity && (
-              <div className="flex h-7 items-center">
-                <ReasoningText />
+            {turns.map((turn, at) => (
+              <TurnBlock
+                key={turn.user?.id ?? `turn-${at}`}
+                turn={turn}
+                cwd={session?.cwd ?? ""}
+                sessionId={sessionId}
+                // The plan belongs to the turn that is making it: the last one with rows.
+                todo={at === planTurn ? todoItems : []}
+                busy={busy}
+                current={at === turns.length - 1}
+                onApprove={async (id, allow) => {
+                  if (!sessionId) return;
+                  await api.approve(sessionId, id, allow);
+                }}
+              />
+            ))}
+            {/* Until the turn has produced anything the thread says so with the library's wait;
+                from then on what the turn produces is its own row: the thought, a running tool,
+                the streaming reply. */}
+            {busy && waiting && (
+              <div className="flex h-7 items-center text-muted-foreground">
+                {/* What the turn is doing, from what it has produced: waiting for the person's
+                    answer, or thinking until the model's first word. */}
+                <AgentProgress label={t(PHASE_LABEL[turnPhase(items)])} />
               </div>
             )}
           </MessageScroller>
@@ -1473,11 +1569,6 @@ function Workbench({ settings, changeSetting }: {
                 if (slashOpen) setDraft(draft.replace(/\/[\w-]*$/, ""));
               }
             }}>
-              {sessionId && (todoItems.length > 0 || busy) && (
-                // The card sits on the composer, so it opens upward: the header stays where it is
-                // and the list grows into the thread above it.
-                <TodoList items={todoItems} direction="up" className="mb-2" />
-              )}
               {suggestions.length > 0 && !session?.busy && (
                 <div className="mb-2 flex flex-wrap items-center gap-2">
                   <span className="flex items-center gap-1 text-caption text-tertiary">
@@ -1730,7 +1821,7 @@ function Workbench({ settings, changeSetting }: {
           change={changeSetting}
           session={session}
           overview={overview}
-          onClose={() => setSettingsOpen(false)}
+          onClose={closeSettings}
         />
       )}
       </div>
@@ -1945,7 +2036,6 @@ function ChangesCard({ files, cwd, sessionId, source }: {
       meta={`+${added} −${deleted}`}
       status="success"
       defaultOpen={false}
-      className="my-1"
     >
       <div className="flex flex-col gap-2">
         {files.map((file) => <ChangedFile key={file.path} file={file} cwd={cwd} sessionId={sessionId} source={source} />)}
@@ -1994,29 +2084,132 @@ function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
   );
 }
 
-function ThreadItem({ item, cwd, sessionId, onApprove }: {
+/**
+ * One turn of the conversation, drawn the way the library's chat example draws one: the person's
+ * message, then one message of the agent's holding everything the turn produced in the order it
+ * happened — the plan, the calls, the approvals, the changes, the reply — with the activity card
+ * last. Each row is drawn by `ThreadItem`.
+ */
+/**
+ * How the Markdown of a reply is drawn. A fenced block that names a language is the library's
+ * code block, with the language and a copy button; a fenced block without one keeps its line
+ * breaks; anything else is drawn as Markdown draws it.
+ */
+const markdownCode: Components = {
+  pre: ({ children }) => {
+    const only = Array.isArray(children) ? children[0] : children;
+    // The code renderer below already drew the block; only a nameless block needs the element.
+    return isValidElement(only) && only.type === CodeBlock ? <>{children}</> : (
+      <pre className="w-full overflow-x-auto rounded-md border border-border bg-muted/40 p-2 font-mono text-caption">{children}</pre>
+    );
+  },
+  code: ({ className, children }) => {
+    const named = /language-([\w+#.-]+)/.exec(className ?? "")?.[1];
+    if (!named) return <code className={className}>{children}</code>;
+    const text = String(children ?? "").replace(/\n$/, "");
+    return (
+      <CodeBlock
+        className="my-1"
+        code={text}
+        language={codeLanguageOf(named)}
+        onCopy={() => bridge()?.clipboardWriteText?.(text) ?? Promise.reject(new Error("no clipboard"))}
+      />
+    );
+  },
+};
+
+/** The thought as the lines a person reads: one per sentence, the last still being written. */
+function thoughtLines(text: string): string[] {
+  return text.split(/\n+|(?<=[.!?。！？])\s+/).map((line) => line.trim()).filter((line) => line !== "");
+}
+
+/**
+ * What the model thought before an answer, where it happened in the turn — the library's activity
+ * with text rows: the sentences stream in while the model thinks, and once it moves on the block
+ * folds to "Thought for 9 s", to be opened when the person wants to read it.
+ */
+function ReasoningBlock({ item, live }: { item: Extract<Item, { kind: "reasoning" }>; live: boolean }) {
+  // How long the model thought: counted while it thinks, fixed once it moves on.
+  const [now, setNow] = useState(() => nowSeconds());
+  useEffect(() => {
+    if (!live) return;
+    const timer = window.setInterval(() => setNow(nowSeconds()), 500);
+    return () => window.clearInterval(timer);
+  }, [live]);
+  const seconds = Math.max(0, Math.round((item.endedAt ?? (live ? now : item.at ?? now)) - (item.at ?? now)));
+  const rows = useMemo<AgentActivityItem[]>(() => thoughtLines(item.text).map((content, at) => ({ id: `${item.id}:${at}`, type: "text", content })), [item.id, item.text]);
+  return (
+    <div data-testid="thread-reasoning" data-seconds={seconds}>
+      <AgentActivity items={rows} contentType="text" status={live ? "working" : "complete"} duration={seconds} />
+    </div>
+  );
+}
+
+function TurnBlock({ turn, cwd, sessionId, todo, busy, current, onApprove }: {
+  turn: ThreadTurn<Item>;
+  cwd: string;
+  sessionId: string | null;
+  /** The plan the turn is making; empty when there is none. */
+  todo: TodoRow[];
+  /** Whether the conversation is running a turn. */
+  busy: boolean;
+  /** Whether this is the turn the running turn is: the last one. */
+  current: boolean;
+  onApprove: (id: string, allow: boolean) => Promise<void>;
+}) {
+  const user = turn.user;
+  // A card with no tool call shows nothing, and leaves no empty row in the turn.
+  const shown = turn.rows.filter((row) => row.kind !== "activity" || row.entries.some((entry) => entry.kind === "tool"));
+  return (
+    <>
+      {user?.kind === "user" ? (
+        <Message from="user" animateIn={user.fresh === true}>
+          <MessageBubble variant="solid" animateIn={user.fresh === true}>
+            <MessageContent>{user.text}</MessageContent>
+          </MessageBubble>
+        </Message>
+      ) : null}
+      {shown.length > 0 ? (
+        <Message from="assistant" animateIn={shown.some((row) => "fresh" in row && row.fresh === true)}>
+          <MessageContent className="w-full gap-2">
+            {todo.length > 0 ? <TodoList items={todo} /> : null}
+            {shown.map((item, row) => (
+              <div key={item.id} className="w-full">
+                <ThreadItem
+                  item={item}
+                  cwd={cwd}
+                  sessionId={sessionId}
+                  // The last row of the last turn is the one the turn is still producing.
+                  live={busy && current && row === shown.length - 1}
+                  onApprove={onApprove}
+                />
+              </div>
+            ))}
+          </MessageContent>
+        </Message>
+      ) : null}
+    </>
+  );
+}
+
+/** One row of a turn. The turn's message wraps it (see `TurnBlock`); a row is only its own content. */
+function ThreadItem({ item, cwd, sessionId, live, onApprove }: {
   item: Item;
   /** The folder the conversation works in, where the changed files are. */
   cwd: string;
   /** The conversation, for what only it can answer: a diff against its own first snapshot. */
   sessionId: string | null;
+  /** Whether this is the row the running turn is producing right now. */
+  live: boolean;
   onApprove: (id: string, allow: boolean) => Promise<void>;
 }) {
   const { t } = useI18n();
-  if (item.kind === "user") {
-    return (
-      <Message from="user" animateIn={item.fresh === true}>
-        <MessageBubble variant="solid" animateIn={item.fresh === true}>
-          <MessageContent>{item.text}</MessageContent>
-        </MessageBubble>
-      </Message>
-    );
-  }
+  if (item.kind === "reasoning") return <ReasoningBlock item={item} live={live} />;
   if (item.kind === "assistant") {
     const citations = answerCitations(item.text);
     const plain = withoutPlanFence(item.text);
     return (
-      <Message from="assistant" animateIn={item.fresh === true}>
+      <div className="w-full">
         {/* The library's reply container: the text while it streams, then a copy action and the
             sources, so a reply can be kept without selecting it by hand. The container marks its
             own state with `data-state`; it takes no other attribute. */}
@@ -2026,25 +2219,27 @@ function ThreadItem({ item, cwd, sessionId, onApprove }: {
           onCopy={() => bridge()?.clipboardWriteText?.(plain) ?? Promise.reject(new Error("no clipboard"))}
           sources={citations}
         >
-          <MessageContent className="prose prose-sm max-w-none dark:prose-invert">
-            <ReactMarkdown remarkPlugins={[remarkGfm]}>{plain}</ReactMarkdown>
-          </MessageContent>
+          <div className="prose prose-sm max-w-none dark:prose-invert">
+            <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownCode}>{plain}</ReactMarkdown>
+          </div>
         </StreamingResponse>
         {item.live && <span className="ml-1 inline-block size-2 animate-pulse rounded-full bg-pen-blue" />}
-      </Message>
+      </div>
     );
   }
   if (item.kind === "activity") {
     return <TurnActivity card={item} />;
   }
   if (item.kind === "tool") {
+    // How long the command took, when both of its ends were seen.
+    const seconds = item.startedAt !== undefined && item.endedAt !== undefined ? Math.max(0, Math.round(item.endedAt - item.startedAt)) : null;
     return (
       <ToolResult
         tool="bash"
         title={item.description || item.command.split("\n")[0]}
         status={item.status === "running" ? "running" : item.status === "success" ? "success" : "error"}
+        meta={seconds === null ? undefined : t("tookSeconds", { seconds })}
         copyText={item.output}
-        className="my-1"
       >
         <ToolResultOutput language="bash">
           {/* A denied call carries its own reason ("this folder is not trusted yet", "a hook blocked
@@ -2078,6 +2273,8 @@ function ThreadItem({ item, cwd, sessionId, onApprove }: {
   if (item.kind === "note") {
     return <ThreadNote item={item} />;
   }
+  // The person's message is drawn by the turn that holds it (`TurnBlock`); no other row is left.
+  if (item.kind !== "receipt") return null;
   // A turn that ended without a reply says which way it ended, in the page's language. A person
   // stopping it is not a failure and is not drawn as one; the harness's own reason follows in a
   // quieter line when there is one.

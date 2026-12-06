@@ -607,9 +607,13 @@ export class Agent {
         // the transcript and retry (up to compactionMaxAttempts times).
         for (;;) {
           try {
+            // The wait a person sees begins here, before the model's first word: the service times
+            // the thought from this moment.
+            this.observe("model_start", {});
             reply = await this.provider.chat(this.transcript.get(), this.tools(), this.cfg, (e) => {
               const ev = e as { type?: string; text?: string };
               if (ev?.type === "delta" && typeof ev.text === "string") this.observe("text", { delta: ev.text });
+              if (ev?.type === "reasoning_delta" && typeof ev.text === "string") this.observe("reasoning", { delta: ev.text });
               this.observe("stream", e);
             }, { signal: controller.signal });
             break;

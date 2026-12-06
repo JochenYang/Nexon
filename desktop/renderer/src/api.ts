@@ -271,6 +271,8 @@ export const api = {
   title: (id: string, title: string) => request<{ state: SessionState }>(`/api/sessions/${id}/title`, { title }),
   flag: (id: string, name: "pinned" | "archived", on: boolean) =>
     request<{ state: SessionState }>(`/api/sessions/${id}/flag`, { name, on }),
+  /** The conversations put away, for the settings page to restore or delete. */
+  archived: () => request<{ sessions: SessionRow[] }>("/api/archived"),
   remove: (id: string) => request<{ ok: true }>(`/api/sessions/${id}/delete`, {}),
   files: (cwd: string, path = ".") =>
     request<{ root: string; folder: string; items: FileEntry[] }>(
