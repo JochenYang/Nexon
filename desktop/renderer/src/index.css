@@ -319,6 +319,31 @@ textarea,
     scrollbar-width: none;
 }
 
+/* A scrollbar the reader can actually see.
+   The library's thin bar sets `scrollbar-width`, and a browser that honours that property ignores
+   the `::-webkit-scrollbar` rules written under it: what is left is the platform's own thin bar,
+   which in both of our themes is nearly the page colour. So the visible bar is drawn with the
+   pseudo-elements alone, and its thumb takes the muted foreground rather than the border colour. */
+@utility scrollbar-visible {
+  &::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  &::-webkit-scrollbar-thumb {
+    border-radius: 9999px;
+    border: 2px solid transparent;
+    background: color-mix(in oklab, var(--muted-foreground) 55%, transparent);
+    background-clip: content-box;
+  }
+  &::-webkit-scrollbar-thumb:hover {
+    background: color-mix(in oklab, var(--muted-foreground) 85%, transparent);
+    background-clip: content-box;
+  }
+  &::-webkit-scrollbar-track {
+    background: transparent;
+  }
+}
+
 @utility mask-radial-fade {
     mask-image: radial-gradient(ellipse at center, black 40%, transparent 75%);
 }

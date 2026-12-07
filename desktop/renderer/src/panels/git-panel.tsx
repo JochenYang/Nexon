@@ -15,7 +15,7 @@
  *    (already redacted) error and re-reads the status.
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   GitCompare,
   Minus,
@@ -29,11 +29,11 @@ import { ToolResult, ToolResultOutput } from "@/components/agents/tool-result";
 import { Button } from "@/components/motion/button";
 import { Input } from "@/components/motion/input";
 import { Loader } from "@/components/motion/loader";
-import { Switch } from "@/components/motion/switch";
 import { Table, type TableColumn } from "@/components/motion/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/motion/tooltip";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/motion/tabs";
 import { patchToLines } from "@/lib/patch";
+import { cn } from "@/lib/utils";
 import { api, type GitStatus } from "../api";
 import {
   ConfirmCard,
@@ -63,7 +63,16 @@ type Confirm =
 /** How many diff lines the panel draws; a huge patch scrolls instead of mounting. */
 const MAX_DIFF_LINES = 2000;
 const FILE_TABLE_HEIGHT = 320;
-const FILE_ROW_HEIGHT = 40;
+const FILE_ROW_HEIGHT = 32;
+
+/** What each status letter is painted in: a list of one colour says nothing about what changed. */
+const STATUS_TONE: Record<string, string> = {
+  A: "text-pen-green",
+  D: "text-pen-pink",
+  M: "text-warning",
+  R: "text-pen-blue",
+  "!": "text-pen-pink",
+};
 
 /** `stash@{2}: …` → 2, or null when the line is not a stash entry. */
 function stashIndex(line: string): number | null {
@@ -71,12 +80,30 @@ function stashIndex(line: string): number | null {
   return match ? Number(match[1]) : null;
 }
 
-/** The one letter a reader needs: what the index says, else what the worktree says. */
-function statusCode(file: GitFile): string {
-  return file.index.trim() || file.worktree.trim() || "?";
+/** `git status --short`'s two columns, each as it is: the index first, then the worktree. */
+function statusColumns(file: GitFile): [string, string] {
+  return [file.index.trim(), file.worktree.trim()];
 }
 
-export function GitPanel({ cwd }: { cwd: string }) {
+/** An untracked file: git marks both columns with `?`. */
+function isUntracked(file: GitFile): boolean {
+  const [index, worktree] = statusColumns(file);
+  return index === "?" || worktree === "?";
+}
+
+/** Whether the index holds a change for this file: something is staged. */
+function isStaged(file: GitFile): boolean {
+  const [index] = statusColumns(file);
+  return index !== "" && !isUntracked(file);
+}
+
+/** Whether the worktree differs from the index: something is not staged, or untracked. */
+function isUnstaged(file: GitFile): boolean {
+  const [, worktree] = statusColumns(file);
+  return worktree !== "";
+}
+
+export function GitPanel({ cwd, refreshKey = 0 }: { cwd: string; refreshKey?: number }) {
   const { t } = usePanelStrings();
   const [status, setStatus] = useState<GitView | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -93,10 +120,28 @@ export function GitPanel({ cwd }: { cwd: string }) {
   const [prTitle, setPrTitle] = useState("");
   const [prBody, setPrBody] = useState("");
   const [prBase, setPrBase] = useState("");
-  const [setUpstream, setSetUpstream] = useState(false);
 
   const load = useAsync<GitView>(() => api.git(cwd) as Promise<GitView>, [cwd]);
   useEffect(() => { setStatus(load.data); }, [load.data]);
+
+  // The folder changes under the panel when a turn writes to it or a shell does; the app bumps the
+  // key then. A write of the panel's own answers with the new status, so a read that starts while
+  // one is in flight is put off until it ends rather than racing it.
+  const seenRefresh = useRef(refreshKey);
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
+  const refreshLater = useRef(false);
+  useEffect(() => {
+    if (seenRefresh.current === refreshKey) return;
+    seenRefresh.current = refreshKey;
+    if (busyRef.current) refreshLater.current = true;
+    else load.reload();
+  }, [refreshKey, load]);
+  useEffect(() => {
+    if (busy !== null || !refreshLater.current) return;
+    refreshLater.current = false;
+    load.reload();
+  }, [busy, load]);
 
   /** One write: the server's status redraws the list, its error shows as it is. */
   const run = useCallback(async (label: string, action: string, body: Record<string, unknown> = {}) => {
@@ -137,13 +182,16 @@ export function GitPanel({ cwd }: { cwd: string }) {
   const applyConfirm = useCallback((next: Confirm) => {
     switch (next.kind) {
       case "discard-all":
-        void run(t("gitDiscardAll"), "discard", { paths: [] });
+        // Only what is not staged: the staged group keeps its changes, so the paths are named.
+        void run(t("gitDiscardAll"), "discard", {
+          paths: (status?.files ?? []).filter(isUnstaged).map((file) => file.path),
+        });
         return;
       case "delete-branch":
         void run(t("gitDeleteBranch"), "delete-branch", { name: next.name, force: false });
         return;
       case "force-push":
-        void run(t("gitForcePush"), "push", { force: true, set_upstream: setUpstream });
+        void run(t("gitForcePush"), "push", { force: true });
         return;
       case "stash-drop":
         void run(t("gitStashDrop"), "stash", { mode: "drop", index: next.index });
@@ -152,12 +200,14 @@ export function GitPanel({ cwd }: { cwd: string }) {
         void run(t("gitWorktreeRemove"), "worktree-remove", { path: next.path, force: false });
         return;
     }
-  }, [run, setUpstream, t]);
+  }, [run, status, t]);
 
   const confirmTitle = (next: Confirm): string => {
     switch (next.kind) {
       case "discard-all":
-        return t("gitConfirmDiscardMany", { count: status?.files.length ?? 0 });
+        return t("gitConfirmDiscardMany", {
+          count: (status?.files ?? []).filter(isUnstaged).length,
+        });
       case "delete-branch":
         return t("gitConfirmDeleteBranch", { name: next.name });
       case "force-push":
@@ -175,6 +225,9 @@ export function GitPanel({ cwd }: { cwd: string }) {
   if (!status.root) return <PanelEmpty>{t("gitNoRepo")}</PanelEmpty>;
 
   const working = busy !== null;
+  const hasRemote = (status.remotes?.length ?? 0) > 0;
+  const staged = status.files.filter(isStaged);
+  const unstaged = status.files.filter(isUnstaged);
 
   return (
     <div className="flex flex-col gap-3">
@@ -195,7 +248,7 @@ export function GitPanel({ cwd }: { cwd: string }) {
           </p>
         </div>
         {working ? <Loader variant="dots" size={16} label={t("working")} /> : null}
-        <IconButton label={t("refresh")} onClick={load.reload} disabled={working}>
+        <IconButton label={t("refresh")} onClick={load.reload} disabled={working} testId="git-refresh">
           <RefreshCw className="size-icon-s" aria-hidden="true" />
         </IconButton>
       </div>
@@ -221,49 +274,73 @@ export function GitPanel({ cwd }: { cwd: string }) {
           <TabsTrigger value="branches">{t("gitBranches")}</TabsTrigger>
           <TabsTrigger value="stash">{t("gitStash")}</TabsTrigger>
           <TabsTrigger value="worktrees">{t("gitWorktrees")}</TabsTrigger>
-          <TabsTrigger value="pr">{t("gitPullRequest")}</TabsTrigger>
+          {/* A pull request is opened against a remote: without one there is nothing to open it on. */}
+          {hasRemote ? <TabsTrigger value="pr">{t("gitPullRequest")}</TabsTrigger> : null}
         </TabsList>
 
-        <TabsContent value="changes" className="flex flex-col gap-3">
-          <div className="flex flex-wrap items-center gap-1">
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={working || status.files.length === 0}
-              onClick={() => void run(t("gitStageAll"), "stage", { paths: [] })}
-            >
-              {t("gitStageAll")}
-            </Button>
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={working || status.files.length === 0}
-              onClick={() => void run(t("gitUnstageAll"), "unstage", { paths: [] })}
-            >
-              {t("gitUnstageAll")}
-            </Button>
-            <Button
-              variant="ghost"
-              size="sm"
-              disabled={working || status.files.length === 0}
-              onClick={() => setConfirm({ kind: "discard-all" })}
-              className="text-destructive"
-            >
-              {t("gitDiscardAll")}
-            </Button>
-          </div>
-
+        <TabsContent value="changes" className="flex flex-col gap-4">
           {status.files.length === 0 ? (
             <PanelEmpty>{t("gitClean")}</PanelEmpty>
           ) : (
-            <FileTable
-              files={status.files}
-              busy={working}
-              onStage={(path) => void run(t("gitStage"), "stage", { paths: [path] })}
-              onUnstage={(path) => void run(t("gitUnstage"), "unstage", { paths: [path] })}
-              onDiscard={(path) => void run(t("gitDiscard"), "discard", { paths: [path] })}
-              onDiff={(path, staged) => setDiff({ path, staged })}
-            />
+            <>
+              {/* What is staged and what is not are two lists, each with the actions that apply to
+                  it: a file changed in both shows in both, as `git status` reports it. */}
+              <FileGroup title={t("gitStaged")} count={staged.length} empty={t("gitStagedEmpty")}
+                actions={
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={working || staged.length === 0}
+                    onClick={() => void run(t("gitUnstageAll"), "unstage", { paths: [] })}
+                  >
+                    {t("gitUnstageAll")}
+                  </Button>
+                }
+              >
+                <FileTable
+                  files={staged}
+                  kind="staged"
+                  busy={working}
+                  onStage={(path) => void run(t("gitStage"), "stage", { paths: [path] })}
+                  onUnstage={(path) => void run(t("gitUnstage"), "unstage", { paths: [path] })}
+                  onDiscard={(path) => void run(t("gitDiscard"), "discard", { paths: [path] })}
+                  onDiff={(path, staged) => setDiff({ path, staged })}
+                />
+              </FileGroup>
+              <FileGroup title={t("gitUnstaged")} count={unstaged.length} empty={t("gitUnstagedEmpty")}
+                actions={
+                  <>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={working || unstaged.length === 0}
+                      onClick={() => void run(t("gitStageAll"), "stage", { paths: [] })}
+                    >
+                      {t("gitStageAll")}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={working || unstaged.length === 0}
+                      onClick={() => setConfirm({ kind: "discard-all" })}
+                      className="text-destructive"
+                    >
+                      {t("gitDiscardAll")}
+                    </Button>
+                  </>
+                }
+              >
+                <FileTable
+                  files={unstaged}
+                  kind="unstaged"
+                  busy={working}
+                  onStage={(path) => void run(t("gitStage"), "stage", { paths: [path] })}
+                  onUnstage={(path) => void run(t("gitUnstage"), "unstage", { paths: [path] })}
+                  onDiscard={(path) => void run(t("gitDiscard"), "discard", { paths: [path] })}
+                  onDiff={(path, staged) => setDiff({ path, staged })}
+                />
+              </FileGroup>
+            </>
           )}
 
           {diff ? (
@@ -302,39 +379,38 @@ export function GitPanel({ cwd }: { cwd: string }) {
             </Button>
           </div>
 
-          <div className="flex flex-wrap items-center gap-1">
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={working}
-              onClick={() => void run(t("gitPull"), "pull")}
-            >
-              {t("gitPull")}
-            </Button>
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={working}
-              onClick={() => void run(t("gitPush"), "push", { set_upstream: setUpstream })}
-            >
-              {t("gitPush")}
-            </Button>
-            <Button
-              variant="ghost"
-              size="sm"
-              disabled={working}
-              onClick={() => setConfirm({ kind: "force-push" })}
-              className="text-destructive"
-            >
-              {t("gitForcePush")}
-            </Button>
-          </div>
-          <Switch
-            checked={setUpstream}
-            onCheckedChange={setSetUpstream}
-            disabled={working}
-            label={t("gitPushUpstream")}
-          />
+          {/* Only what can work is shown: without a remote there is nothing to pull from or push
+              to, and without an upstream branch git refuses both. Setting an upstream needs the
+              remote and branch named, which the service does not pass yet. */}
+          {hasRemote && status.upstream ? (
+            <div className="flex flex-wrap items-center gap-1">
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={working}
+                onClick={() => void run(t("gitPull"), "pull")}
+              >
+                {t("gitPull")}
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={working}
+                onClick={() => void run(t("gitPush"), "push", {})}
+              >
+                {t("gitPush")}
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={working}
+                onClick={() => setConfirm({ kind: "force-push" })}
+                className="text-destructive"
+              >
+                {t("gitForcePush")}
+              </Button>
+            </div>
+          ) : null}
         </TabsContent>
 
         <TabsContent value="branches" className="flex flex-col gap-3">
@@ -563,8 +639,29 @@ export function GitPanel({ cwd }: { cwd: string }) {
   );
 }
 
-function FileTable({ files, busy, onStage, onUnstage, onDiscard, onDiff }: {
+/** One list of files with its count and the actions that apply to that list alone. */
+function FileGroup({ title, count, empty, actions, children }: {
+  title: string;
+  count: number;
+  empty: string;
+  actions: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <section className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-center gap-1">
+        <SectionTitle className="min-w-0 flex-1">{title} · {count}</SectionTitle>
+        {actions}
+      </div>
+      {count === 0 ? <PanelEmpty>{empty}</PanelEmpty> : children}
+    </section>
+  );
+}
+
+function FileTable({ files, kind, busy, onStage, onUnstage, onDiscard, onDiff }: {
   files: GitFile[];
+  /** Which list this is: the row actions are the ones that move a file out of it. */
+  kind: "staged" | "unstaged";
   busy: boolean;
   onStage: (path: string) => void;
   onUnstage: (path: string) => void;
@@ -576,17 +673,32 @@ function FileTable({ files, busy, onStage, onUnstage, onDiscard, onDiff }: {
     {
       key: "path",
       header: t("gitFile"),
-      cell: (file) => (
-        <span className="flex min-w-0 items-center gap-2">
-          <span className="w-3 shrink-0 font-mono text-warning">{statusCode(file)}</span>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <span className="min-w-0 truncate">{file.path}</span>
-            </TooltipTrigger>
-            <TooltipContent side="top">{file.path}</TooltipContent>
-          </Tooltip>
-        </span>
-      ),
+      cell: (file) => {
+        const [index, worktree] = statusColumns(file);
+        // The name is what a person scans for; where it lives is quieter, and both are in the tip.
+        const slash = file.path.lastIndexOf("/");
+        const folder = slash < 0 ? "" : file.path.slice(0, slash + 1);
+        const name = slash < 0 ? file.path : file.path.slice(slash + 1);
+        return (
+          <span className="flex min-w-0 items-center gap-2">
+            {/* `git status --short`'s own two columns, in its order: the index, then the worktree.
+                A blank column is a space, so the letters line up down the list. */}
+            <span className="flex shrink-0 font-mono" data-testid="git-status-code">
+              <span className={cn("w-3", STATUS_TONE[index] ?? "text-tertiary")}>{index || " "}</span>
+              <span className={cn("w-3", STATUS_TONE[worktree] ?? "text-tertiary")}>{worktree || " "}</span>
+            </span>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span className="flex min-w-0 flex-1 items-baseline gap-1">
+                  <span className="min-w-0 truncate text-foreground">{name}</span>
+                  {folder ? <span className="min-w-0 truncate text-tertiary">{folder}</span> : null}
+                </span>
+              </TooltipTrigger>
+              <TooltipContent side="top">{file.path}</TooltipContent>
+            </Tooltip>
+          </span>
+        );
+      },
       sortValue: (file) => file.path,
     },
     {
@@ -596,6 +708,7 @@ function FileTable({ files, busy, onStage, onUnstage, onDiscard, onDiff }: {
       cell: (file) => (
         <RowActions
           file={file}
+          kind={kind}
           busy={busy}
           onStage={onStage}
           onUnstage={onUnstage}
@@ -605,7 +718,7 @@ function FileTable({ files, busy, onStage, onUnstage, onDiscard, onDiff }: {
       ),
       width: "112px",
     },
-  ], [busy, onDiff, onDiscard, onStage, onUnstage, t]);
+  ], [busy, kind, onDiff, onDiscard, onStage, onUnstage, t]);
 
   return (
     <Table
@@ -619,8 +732,9 @@ function FileTable({ files, busy, onStage, onUnstage, onDiscard, onDiff }: {
   );
 }
 
-function RowActions({ file, busy, onStage, onUnstage, onDiscard, onDiff }: {
+function RowActions({ file, kind, busy, onStage, onUnstage, onDiscard, onDiff }: {
   file: GitFile;
+  kind: "staged" | "unstaged";
   busy: boolean;
   onStage: (path: string) => void;
   onUnstage: (path: string) => void;
@@ -628,7 +742,7 @@ function RowActions({ file, busy, onStage, onUnstage, onDiscard, onDiff }: {
   onDiff: (path: string, staged: boolean) => void;
 }) {
   const { t } = usePanelStrings();
-  const staged = file.index.trim() !== "";
+  const staged = kind === "staged";
   return (
     <span className="flex items-center justify-end gap-1">
       <IconButton
@@ -645,15 +759,18 @@ function RowActions({ file, busy, onStage, onUnstage, onDiscard, onDiff }: {
       <IconButton label={t("gitDiff")} disabled={busy} onClick={() => onDiff(file.path, staged)}>
         <GitCompare className="size-icon-s" aria-hidden="true" />
       </IconButton>
-      {/* Row-level discard: arm once, confirm within three seconds. */}
-      <ConfirmIconButton
-        label={t("gitDiscard")}
-        confirmLabel={t("gitConfirmArm")}
-        disabled={busy}
-        onConfirm={() => onDiscard(file.path)}
-      >
-        <Undo2 className="size-icon-s" aria-hidden="true" />
-      </ConfirmIconButton>
+      {/* Discard belongs to what is not staged; the staged list keeps its changes. Row-level:
+          arm once, confirm within three seconds. */}
+      {staged ? null : (
+        <ConfirmIconButton
+          label={t("gitDiscard")}
+          confirmLabel={t("gitConfirmArm")}
+          disabled={busy}
+          onConfirm={() => onDiscard(file.path)}
+        >
+          <Undo2 className="size-icon-s" aria-hidden="true" />
+        </ConfirmIconButton>
+      )}
     </span>
   );
 }

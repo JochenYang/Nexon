@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { resolveTrustedBinary } from "./trusted-bin.js";
 
 /**
  * Hooks are user/project shell commands around lifecycle and tool events.
@@ -236,7 +237,11 @@ function runShell(shell: Shell, options: RunShellOptions): Promise<ShellAttempt>
   return new Promise((resolve) => {
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(shell.cmd, shell.args, {
+      // A bare name is looked up in the working directory first on Windows, so a project's own
+      // `bash.exe` would run with the user's rights. The absolute path is resolved outside the
+      // project; a shell that cannot be resolved that way counts as missing, and the next one is tried.
+      const binary = resolveTrustedBinary(shell.cmd, options.cwd);
+      child = spawn(binary, shell.args, {
         cwd: options.cwd,
         env: options.env,
         stdio: ["pipe", "pipe", "pipe"],

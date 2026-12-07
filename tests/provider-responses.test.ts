@@ -467,6 +467,7 @@ test("probe and discovery accept openai-responses and send the bearer header", a
 
 test("the web server sends a session to the Responses endpoint of its saved provider", async () => {
   const home = tmpHome();
+  const project = tmpHome("nexon-project-");
   const server = await stub((req, res) => {
     if (req.url === "/v1/responses") {
       return sse(res, [
@@ -491,7 +492,7 @@ test("the web server sends a session to the Responses endpoint of its saved prov
     const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
 
     const made = await (await fetch(`${url.origin}/api/sessions`, {
-      method: "POST", headers, body: JSON.stringify({ cwd: home }),
+      method: "POST", headers, body: JSON.stringify({ cwd: project }),
     })).json() as { id: string };
     assert.ok(made.id);
 

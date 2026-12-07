@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
+import { resolveTrustedBinary } from "./trusted-bin.js";
 import { isCredentialPath } from "./policy.js";
 
 /**
@@ -878,6 +879,13 @@ export class SnapshotStore {
       "GIT_GLOB_PATHSPECS",
       "GIT_NOGLOB_PATHSPECS",
       "GIT_ICASE_PATHSPECS",
+      // Programs and helpers git may run on its own; an inherited one could be made to run a
+      // command of the caller's choosing.
+      "GIT_EXEC_PATH",
+      "GIT_SSH_COMMAND",
+      "GIT_ASKPASS",
+      "GIT_EXTERNAL_DIFF",
+      "GIT_PAGER",
     ]) {
       delete env[key];
     }
@@ -893,8 +901,18 @@ export class SnapshotStore {
       if (opts.literal) env.GIT_LITERAL_PATHSPECS = "1";
     }
 
+    // The folder being snapshotted may be a repository someone cloned: a `git.exe` inside it must
+    // never be the program that runs. A git that cannot be found outside the folder is a failed
+    // run, reported like any other.
+    let binary: string;
     try {
-      const stdout = execFileSync("git", args, {
+      binary = resolveTrustedBinary("git", opts.cwd ?? this.cwd);
+    } catch (error) {
+      return { status: -1, stdout: "", stderr: error instanceof Error ? error.message : String(error) };
+    }
+
+    try {
+      const stdout = execFileSync(binary, args, {
         cwd: opts.cwd ?? this.cwd,
         env,
         timeout: this.timeoutMs,

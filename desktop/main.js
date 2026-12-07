@@ -4,7 +4,7 @@
 // in the background (`nexon web --background`, which starts one when there is none), and shows its page. A daemon
 // this app started is stopped when the app quits; a service the user already ran is left alone. Sessions,
 // settings and credentials live under `~/.nexon`.
-const { app, BrowserWindow, Menu, dialog, ipcMain, shell, nativeImage, nativeTheme, clipboard } = require("electron");
+const { app, BrowserWindow, Menu, dialog, ipcMain, shell, nativeImage, nativeTheme, clipboard, screen } = require("electron");
 const { spawn } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -260,10 +260,20 @@ function buildMenu() {
 
 function createWindow(url) {
   allowedOrigin = new URL(url).origin;
-  const bounds = readState().bounds || {};
+  // A first run has no remembered bounds: open a comfortably wide window, centred on the screen
+  // and never larger than the screen's own work area. Remembered bounds win over all of it.
+  const area = screen.getPrimaryDisplay().workArea;
+  const width = Math.min(area.width, Math.max(1100, Math.min(1680, Math.round(area.width * 0.84))));
+  const height = Math.min(area.height, Math.max(720, Math.min(1050, Math.round(area.height * 0.88))));
+  const bounds = {
+    width, height,
+    x: area.x + Math.round((area.width - width) / 2),
+    y: area.y + Math.round((area.height - height) / 2),
+    ...(readState().bounds || {}),
+  };
   const mac = process.platform === "darwin";
   win = new BrowserWindow({
-    width: bounds.width || 1280, height: bounds.height || 860, x: bounds.x, y: bounds.y, minWidth: 420,
+    width: bounds.width, height: bounds.height, x: bounds.x, y: bounds.y, minWidth: 420,
     minHeight: 480, show: false, title: "Nexon", icon: ICON,
     backgroundColor: nativeTheme?.shouldUseDarkColors ? "#16181c" : "#f6f3ea",
     // The page draws its own title bar, menus and caption buttons; macOS keeps its native
@@ -564,7 +574,9 @@ ipcMain.handle("clipboard-read-text", (event) => (trusted(event) ? clipboard.rea
 ipcMain.handle("clipboard-write-text", (event, text) => {
   if (trusted(event)) clipboard.writeText(String(text ?? "").slice(0, 1_000_000));
 });
-ipcMain.handle("last-folder", (event) => { assertTrusted(event); return selectedFolder(); });
+// The folder the service runs in: the one that was opened, or the home folder when none was. This is
+// where a conversation started from the empty page begins, so it is what the page's side panels read.
+ipcMain.handle("last-folder", (event) => { assertTrusted(event); return lastFolder(); });
 ipcMain.on("folder", (event, folder) => { if (trusted(event)) rememberFolder(folder); });
 ipcMain.on("focus", (event) => {
   if (!trusted(event) || !win) return;

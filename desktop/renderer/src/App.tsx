@@ -1,4 +1,4 @@
-import { isValidElement, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { isValidElement, memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { motion, useReducedMotion } from "motion/react";
@@ -31,11 +31,11 @@ import { type CitationItem } from "@/components/agents/citations";
 import { ContextMeter, type ContextSegment } from "@/components/agents/context-meter";
 import { AgentProgress } from "@/components/agents/loading-states/agent-progress";
 import { StreamingResponse } from "@/components/agents/streaming-response";
-import { Message, MessageBubble, MessageContent } from "@/components/agents/message";
+import { Message, MessageBubble, MessageBubbleContent, MessageContent } from "@/components/agents/message";
 import { MessageScroller } from "@/components/agents/message-scroller";
 import { PromptInput } from "@/components/agents/prompt-input";
 import { TodoList, type TodoItem as TodoRow } from "@/components/agents/todo-list";
-import { ToolApproval } from "@/components/agents/tool-approval";
+import { ToolApproval, ToolApprovalCode } from "@/components/agents/tool-approval";
 import { ToolResult, ToolResultOutput } from "@/components/agents/tool-result";
 import { FileDiff } from "@/components/agents/file-diff";
 import { AnimatedSidebarProvider } from "@/components/motion/animated-sidebar";
@@ -44,7 +44,11 @@ import { escapeClaimed } from "@/lib/layers";
 import { useLayoutSize } from "@/lib/layout";
 import { codeLanguageOf, languageOf, patchToLines } from "@/lib/patch";
 import { CodeBlock } from "@/components/agents/code-block";
+import { warmAgentCode } from "@/components/agents/agent-code";
 import { threadTurns, type ThreadTurn } from "@/lib/thread-rows";
+import { durationText } from "@/lib/duration";
+import { generationMs, tokensPerSecond } from "@/lib/rate";
+import { nextReveal, startReveal } from "@/lib/reveal";
 import { endsThought, newTrack, place, type Track } from "@/lib/conversation/adapter";
 import { useAsync } from "./panels/shared";
 import { Button } from "@/components/motion/button";
@@ -62,12 +66,14 @@ import {
   DropdownMenuTrigger,
 } from "@/components/motion/dropdown-menu";
 import { SPRING_SWAP } from "@/lib/ease";
+import { useStatusOpen } from "@/lib/hooks/use-status-open";
 import { cn } from "@/lib/utils";
 import { api, eventSource, type Attachment, type Overview, type ProviderRow, type SessionRow, type SessionState, type UiEvent } from "./api";
 import { I18nProvider, resolveLocale, useI18n, type Locale } from "./i18n";
 import { BrandMark, Splash } from "./Brand";
 import { TitleBar, bridge } from "./TitleBar";
 import { PANELS, SidePanel, usePanels, type PanelId } from "./panels";
+import { PanelTabs } from "./panels/column-tabs";
 import { PanelLauncher } from "./panels/launcher";
 import { RightColumn } from "./panels/right-column";
 import { Sidebar } from "./sidebar";
@@ -100,37 +106,25 @@ const MODE_HINTS = {
 
 type ToolStatus = "running" | "success" | "error" | "denied" | "stopped";
 
-/** One row of a turn's activity: a tool call with its state, or a reply the model wrote. */
-type ActivityEntry = {
-  id: string;
-  kind: "tool" | "message";
-  label: string;
-  detail?: string;
-  status?: ToolStatus;
-  /** Which built-in tool ran: `bash`, `fetch` or `websearch`. */
-  tool?: string;
-  /** What a search looked for or what a fetch read, when it is one of those. */
-  arg?: string;
-};
-
-/** A turn's activity card; `live` while the turn runs, so it stays expanded. */
-type ActivityCard = {
-  id: string;
-  kind: "activity";
-  live: boolean;
-  entries: ActivityEntry[];
-  startedAt: number;
-  endedAt?: number;
-};
-
 type Item =
-  | { id: string; kind: "user"; text: string; at?: number; fresh?: boolean }
-  | { id: string; kind: "assistant"; text: string; live?: boolean; at?: number; fresh?: boolean }
+  | { id: string; kind: "user"; text: string; at?: number; fresh?: boolean;
+      /** The names of the files that went with the message, as the service kept them. */
+      attachments?: string[];
+      /** Drawn the moment it was sent, before the service echoed it back. */
+      optimistic?: boolean }
+  // `streamStart` / `streamEnd` are when the first and the last piece of this block arrived.
+  | { id: string; kind: "assistant"; text: string; live?: boolean; at?: number; fresh?: boolean;
+      streamStart?: number; streamEnd?: number }
   // What the model thought before an answer: as it arrived (`at` is when it began) or as the
   // journal kept it whole. `endedAt` is when the model moved on.
-  | { id: string; kind: "reasoning"; text: string; at?: number; endedAt?: number }
+  | { id: string; kind: "reasoning"; text: string; at?: number; endedAt?: number;
+      streamStart?: number; streamEnd?: number }
   | { id: string; kind: "tool"; command: string; description?: string; output: string;
       status: ToolStatus;
+      /** Which tool ran, from the event; a built-in file tool is not a shell command. */
+      name?: string;
+      /** What it worked on (a path, a pattern, a query), for rows whose tool takes no `command`. */
+      target?: string;
       /** Which call this row is, from the event adapter; a call keeps one identity from start to end. */
       callId?: string;
       /** When the command began and ended, for how long it took. */
@@ -139,18 +133,54 @@ type Item =
   // `source` says where the list came from: a snapshot when the folder has no Git, and then each
   // file's diff is this conversation's to give.
   | { id: string; kind: "changes"; files: { path: string; added: number; deleted: number }[]; source?: "snapshot" }
+  // What one turn's model calls used and how long they took, for the line under its reply. It is
+  // the turn's own total: every call since the person's last message belongs to it. `modelMs` is
+  // what the calls took altogether; `streamMs` is the part of that in which the model was writing,
+  // which is what a speed is measured against.
+  | { id: string; kind: "stats"; outputTokens: number; inputTokens: number; cachedTokens: number;
+      modelMs: number; streamMs: number; /** The output tokens of the calls that have a writing window. */
+      rateTokens: number; calls: number; endedAt?: number }
   // A line the page adds between the messages, saying what happened around them. Which kind it is
   // decides its words: the page translates them, so they are not the service's own English.
-  | { id: string; kind: "note"; text: string; note?: "stall-warning" | "stall-stop" | "compacted" | "context-edited"; tokens?: number; summary?: string }
+  | { id: string; kind: "note"; text: string; note?: "stall-warning" | "stall-stop" | "compacted" | "auto-compacted" | "context-edited" | "compact-failed"; tokens?: number; summary?: string; usage?: number; window?: number }
   // A line the harness adds when a turn ends some way other than with a reply. `stopped` marks the
   // ones the person ended; `detail` is the harness's own reason, for anyone who wants it.
   | { id: string; kind: "receipt"; text: string; error?: boolean; stopped?: boolean; detail?: string }
   | { id: string; kind: "approval"; approvalId: string; command: string; description?: string;
-      reason?: string; status: "pending" | "approved" | "denied" }
-  | ActivityCard;
+      reason?: string; status: "pending" | "approved" | "denied"; preview?: ApprovalPreview };
+
+/** What a `write` or an `edit` is about to change: shown on the approval card, never stored. */
+interface ApprovalPreview {
+  kind: "write" | "edit";
+  path: string;
+  blocks: { before?: string; after: string }[];
+  truncated: boolean;
+}
+
+/** The service's preview, taken only when it has the shape the card knows how to draw. */
+function approvalPreview(value: unknown): ApprovalPreview | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const row = value as Record<string, unknown>;
+  if (row.kind !== "write" && row.kind !== "edit") return undefined;
+  const blocks = Array.isArray(row.blocks)
+    ? row.blocks.flatMap((block) => {
+      if (!block || typeof block !== "object") return [];
+      const item = block as Record<string, unknown>;
+      if (typeof item.after !== "string") return [];
+      return [{ ...(typeof item.before === "string" ? { before: item.before } : {}), after: item.after }];
+    })
+    : [];
+  if (!blocks.length) return undefined;
+  return {
+    kind: row.kind, path: typeof row.path === "string" ? row.path : "", blocks, truncated: row.truncated === true,
+  };
+}
 
 let counter = 0;
 const nextId = (prefix: string) => `${prefix}-${Date.now().toString(36)}-${counter++}`;
+
+/** The events that only add text to the block that is open; a run of them is folded into one. */
+const APPENDS: ReadonlySet<string> = new Set(["text", "reasoning_delta", "tool_output"]);
 
 /** Closes the thought being streamed, if the turn still has one open, at `at`. */
 function endThought(items: Item[], at: number): Item[] {
@@ -162,58 +192,41 @@ function endThought(items: Item[], at: number): Item[] {
 /** Seconds since the epoch, the unit the event stream stamps its events with. */
 const nowSeconds = () => Date.now() / 1000;
 
-/** Where the running turn's activity card sits, or -1 when no turn is open. */
-function liveActivityIndex(items: Item[]): number {
-  for (let at = items.length - 1; at >= 0; at -= 1) {
-    const item = items[at];
-    if (item.kind === "activity" && item.live) return at;
-  }
+/** What a search looked for, or what address a fetch read: the built-in tools name it in their arguments. */
+function toolTarget(args: { query?: string; url?: string; path?: string; pattern?: string }): string | undefined {
+  const pick = (value: string | undefined) => (typeof value === "string" && value.trim() ? value.trim() : "");
+  const path = pick(args.path);
+  const pattern = pick(args.pattern);
+  // A search names both what it looks for and where; showing one of them loses half the row.
+  if (path && pattern) return `${pattern} · ${path}`;
+  const named = path || pattern || pick(args.query) || pick(args.url);
+  return named || undefined;
+}
+
+/** The last row of a kind, or -1. */
+function lastIndexOfKind(items: Item[], kind: Item["kind"]): number {
+  for (let index = items.length - 1; index >= 0; index -= 1) if (items[index].kind === kind) return index;
   return -1;
 }
 
-/** What a search looked for, or what address a fetch read: the built-in tools name it in their arguments. */
-function toolTarget(args: { query?: string; url?: string }): string | undefined {
-  const named = typeof args.query === "string" ? args.query : typeof args.url === "string" ? args.url : "";
-  return named.trim() ? named.trim() : undefined;
-}
-
-/** Appends a row to the running turn's card, opening one when the turn has none yet. */
-function addActivity(items: Item[], entry: ActivityEntry, at: number): Item[] {
-  const index = liveActivityIndex(items);
-  if (index < 0) {
-    return [...items, { id: nextId("act"), kind: "activity", live: true, entries: [entry], startedAt: at }];
-  }
-  const card = items[index] as ActivityCard;
-  const next = items.slice();
-  next[index] = { ...card, entries: [...card.entries, entry] };
-  return next;
-}
-
-/** Settles the tool row that is still running, which is the one `tool_end` just finished. */
-function settleActivity(items: Item[], status: ToolStatus): Item[] {
-  const index = liveActivityIndex(items);
-  if (index < 0) return items;
-  const card = items[index] as ActivityCard;
-  const entries = card.entries.slice();
-  for (let at = entries.length - 1; at >= 0; at -= 1) {
-    if (entries[at].status === "running") {
-      entries[at] = { ...entries[at], status };
-      break;
-    }
-  }
-  const next = items.slice();
-  next[index] = { ...card, entries };
-  return next;
-}
-
-/** Folds the turn's card once the turn is over. */
-function closeActivity(items: Item[], at: number): Item[] {
-  const index = liveActivityIndex(items);
-  if (index < 0) return items;
-  const card = items[index] as ActivityCard;
-  const next = items.slice();
-  next[index] = { ...card, live: false, endedAt: at };
-  return next;
+/** Marks the turn's totals as finished; the line under its reply shows only once the turn is over. */
+function closeStats(items: Item[], endedAt: number): Item[] {
+  const since = lastIndexOfKind(items, "user");
+  // The turn is over, so nothing it wrote is still arriving. A reply that came after the last
+  // model call was recorded would otherwise stay marked as streaming for good, and what only
+  // shows once a reply has ended — the tail of a plan fence the model left open — would stay
+  // hidden until the conversation was opened again.
+  let settled = false;
+  const list = items.map((item, position) => {
+    if (position <= since || item.kind !== "assistant" || item.live !== true) return item;
+    settled = true;
+    return { ...item, live: false };
+  });
+  const source = settled ? list : items;
+  const index = source.findIndex((item, position) => item.kind === "stats" && position > since);
+  const stats = index < 0 ? null : source[index];
+  if (!stats || stats.kind !== "stats" || stats.endedAt !== undefined) return source;
+  return [...source.slice(0, index), { ...stats, endedAt }, ...source.slice(index + 1)];
 }
 
 /**
@@ -227,8 +240,39 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
   // title. A message queued or a setting changed meanwhile does not.
   if (endsThought(ev.type)) items = endThought(items, at);
   switch (ev.type) {
-    case "user":
-      return [...items, { id: nextId("u"), kind: "user", text: String(ev.text ?? ""), at: ev.at, fresh: live }];
+    case "user": {
+      const names = Array.isArray(ev.attachments) ? ev.attachments.map((name) => String(name)) : undefined;
+      const text = String(ev.text ?? "");
+      // The message the person just sent is on screen from the moment it was sent; the event says
+      // the same thing, so it takes that row's place instead of drawing it a second time.
+      let waiting = -1;
+      let waitingRow: Extract<Item, { kind: "user" }> | null = null;
+      for (let index = items.length - 1; index >= 0; index -= 1) {
+        const item = items[index];
+        if (item.kind === "user" && item.optimistic && item.text === text) {
+          waiting = index;
+          waitingRow = item;
+          break;
+        }
+      }
+      if (waiting >= 0 && waitingRow) {
+        const copy = items.slice();
+        copy[waiting] = {
+          ...waitingRow,
+          text,
+          at: typeof ev.at === "number" ? ev.at : waitingRow.at,
+          optimistic: false,
+          // The pop has already played on the row that was there.
+          fresh: false,
+          ...(names && names.length ? { attachments: names } : {}),
+        };
+        return copy;
+      }
+      return [...items, {
+        id: nextId("u"), kind: "user", text, at: ev.at, fresh: live,
+        ...(names && names.length ? { attachments: names } : {}),
+      }];
+    }
     case "assistant":
       return [...items, { id: nextId("a"), kind: "assistant", text: String(ev.text ?? ""), at: ev.at, fresh: live }];
     case "reasoning_delta": {
@@ -236,9 +280,9 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       const delta = String(ev.delta ?? "");
       const last = items[items.length - 1];
       if (last && last.kind === "reasoning" && last.endedAt === undefined) {
-        return [...items.slice(0, -1), { ...last, text: last.text + delta }];
+        return [...items.slice(0, -1), { ...last, text: last.text + delta, streamEnd: at }];
       }
-      return [...items, { id: nextId("th"), kind: "reasoning", text: delta, at }];
+      return [...items, { id: nextId("th"), kind: "reasoning", text: delta, at, streamStart: at, streamEnd: at }];
     }
     case "reasoning":
       // A reload brings the thought whole, before the reply it preceded; the journal says when it
@@ -249,28 +293,55 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       const last = items[items.length - 1];
       if (last && last.kind === "assistant" && last.live) {
         const copy = items.slice(0, -1);
-        return [...copy, { ...last, text: last.text + delta }];
+        return [...copy, { ...last, text: last.text + delta, streamEnd: at }];
       }
-      // A new block of prose is one more thing the turn did; its card records it.
-      const withActivity = addActivity(items, { id: nextId("act-msg"), kind: "message", label: "" }, at);
-      return [...withActivity, { id: nextId("a"), kind: "assistant", text: delta, live: true, fresh: live }];
+      // A new block of prose is one more thing the turn did, in the place it happened.
+      return [...items, { id: nextId("a"), kind: "assistant", text: delta, live: true, fresh: live, streamStart: at, streamEnd: at }];
     }
     case "model_call": {
       const last = items[items.length - 1];
-      if (last && last.kind === "assistant" && last.live) {
-        return [...items.slice(0, -1), { ...last, live: false }];
-      }
-      return items;
+      const settled = last && last.kind === "assistant" && last.live
+        ? [...items.slice(0, -1), { ...last, live: false }]
+        : items;
+      // What the call used belongs to the turn the person's last message started.
+      const usage = (ev.usage ?? {}) as { promptTokens?: unknown; completionTokens?: unknown; cachedPromptTokens?: unknown };
+      const count = (value: unknown) => (typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0);
+      const added = {
+        outputTokens: count(usage.completionTokens),
+        inputTokens: count(usage.promptTokens),
+        cachedTokens: count(usage.cachedPromptTokens),
+        modelMs: count(ev.durationMs),
+        // The time this call spent writing: from its first output to its end. A call whose first
+        // output is not known has no window, and its own duration is not a stand-in for one — the
+        // wait before the model says anything is not time it spent writing. The tokens of a call
+        // with no window are left out of the speed as well, so that the speed is always tokens
+        // over the time those tokens were written in.
+        streamMs: generationMs(count(ev.durationMs), typeof ev.firstOutputMs === "number" ? ev.firstOutputMs : null),
+        rateTokens: generationMs(count(ev.durationMs), typeof ev.firstOutputMs === "number" ? ev.firstOutputMs : null) > 0
+          ? count(usage.completionTokens) : 0,
+        calls: 1,
+      };
+      const since = lastIndexOfKind(settled, "user");
+      const index = settled.findIndex((item, position) => item.kind === "stats" && position > since);
+      const stats = index < 0 ? null : settled[index];
+      if (!stats || stats.kind !== "stats") return [...settled, { id: nextId("s"), kind: "stats", ...added }];
+      return [...settled.slice(0, index), {
+        ...stats,
+        outputTokens: stats.outputTokens + added.outputTokens,
+        inputTokens: stats.inputTokens + added.inputTokens,
+        cachedTokens: stats.cachedTokens + added.cachedTokens,
+        modelMs: stats.modelMs + added.modelMs,
+        streamMs: stats.streamMs + added.streamMs,
+        rateTokens: stats.rateTokens + added.rateTokens,
+        calls: stats.calls + 1,
+      }, ...settled.slice(index + 1)];
     }
     case "tool_start": {
-      const args = (ev.args ?? {}) as { command?: string; description?: string; query?: string; url?: string };
+      const args = (ev.args ?? {}) as { command?: string; description?: string; query?: string; url?: string; path?: string; pattern?: string };
       const command = String(args.command ?? "");
-      const withActivity = addActivity(items, {
-        id: nextId("act-tool"), kind: "tool", label: String(args.description ?? ""),
-        detail: command, status: "running", tool: String(ev.name ?? "bash"), arg: toolTarget(args),
-      }, at);
-      return [...withActivity, {
+      return [...items, {
         id: nextId("t"), kind: "tool", command, callId: ev.callId as string | undefined, startedAt: at,
+        name: String(ev.name ?? "bash"), target: toolTarget(args),
         description: args.description, output: "", status: "running",
       }];
     }
@@ -285,43 +356,41 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       const status: ToolStatus = ev.status === "denied" ? "denied"
         : ev.status === "stopped" ? "stopped"
           : ev.ok === false ? "error" : "success";
-      const args = (ev.args ?? {}) as { command?: string; description?: string; query?: string; url?: string };
+      const args = (ev.args ?? {}) as { command?: string; description?: string; query?: string; url?: string; path?: string; pattern?: string };
       const command = String(args.command ?? "");
       const last = items[items.length - 1];
-      const base = last && last.kind === "tool"
-        ? settleActivity(items, status)
-        : addActivity(items, {
-          id: nextId("act-tool"), kind: "tool", label: String(args.description ?? ""),
-          detail: command, status, tool: String(ev.name ?? "bash"), arg: toolTarget(args),
-        }, at);
-      const tail = base[base.length - 1];
-      if (tail && tail.kind === "tool") {
-        return [...base.slice(0, -1), {
-          ...tail,
-          output: String(ev.output ?? tail.output),
+      if (last && last.kind === "tool") {
+        return [...items.slice(0, -1), {
+          ...last,
+          name: last.name ?? String(ev.name ?? "bash"),
+          target: last.target ?? toolTarget(args),
+          output: String(ev.output ?? last.output),
           status,
           endedAt: at,
         }];
       }
-      return [...base, {
+      return [...items, {
         id: nextId("t"), kind: "tool", command,
+        name: String(ev.name ?? "bash"), target: toolTarget(args),
         output: String(ev.output ?? ""), status, callId: ev.callId as string | undefined, endedAt: at,
       }];
     }
     case "tool": {
-      const args = (ev.args ?? {}) as { command?: string; description?: string; query?: string; url?: string };
+      const args = (ev.args ?? {}) as { command?: string; description?: string; query?: string; url?: string; path?: string; pattern?: string };
       const command = String(args.command ?? "");
       const status: ToolStatus = ev.ok === false ? "error" : "success";
-      const withActivity = addActivity(items, {
-        id: nextId("act-tool"), kind: "tool", label: String(args.description ?? ""),
-        detail: command, status, tool: String(ev.name ?? "bash"), arg: toolTarget(args),
-      }, at);
-      return [...withActivity, {
+      return [...items, {
         id: nextId("t"), kind: "tool",
         command,
+        name: String(ev.name ?? "bash"),
+        target: toolTarget(args),
         description: args.description,
         output: String(ev.output ?? ""),
         status,
+        // The journal keeps when the call began and ended, so a row read back from it can still
+        // say how long it took.
+        ...(typeof ev.startedAt === "number" ? { startedAt: ev.startedAt } : {}),
+        ...(typeof ev.at === "number" ? { endedAt: ev.at } : {}),
       }];
     }
     case "changes":
@@ -341,11 +410,19 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       }];
     case "compaction":
       return [...items, {
-        id: nextId("n"), kind: "note", text: "", note: "compacted", summary: String(ev.summary ?? ""),
+        id: nextId("n"), kind: "note", text: "",
+        // The kernel folds the conversation for two reasons: the provider said the context was too
+        // large, or the usage reached the limit it compacts at beforehand. The line says which.
+        note: ev.automatic === true ? "auto-compacted" : "compacted",
+        summary: String(ev.summary ?? ""),
+        // An automatic fold only happens when the window is known, so these two are always there.
+        ...(ev.automatic === true ? { usage: Number(ev.usage ?? 0), window: Number(ev.window ?? 0) } : {}),
       }];
     case "turn_end": {
       const status = String(ev.status ?? "");
-      const closed = closeActivity(items, at);
+      // A question that was never answered cannot be answered now that the turn is over, so it does
+      // not stay on the screen either.
+      const closed = closeStats(items.filter((item) => !(item.kind === "approval" && item.status === "pending")), at);
       if (status === "interrupted") {
         return [...closed, { id: nextId("r"), kind: "receipt", text: "", stopped: true }];
       }
@@ -359,18 +436,18 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       }];
     }
     case "idle":
-      return closeActivity(items, at);
+      return items;
     case "approval_request":
       return [...items, {
         id: nextId("p"), kind: "approval", approvalId: String(ev.id ?? ""),
         command: String(ev.command ?? ""), description: String(ev.description ?? ""),
-        reason: String(ev.reason ?? "confirm"), status: "pending",
+        reason: String(ev.reason ?? "confirm"), status: "pending", preview: approvalPreview(ev.preview),
       }];
     case "approval_result": {
       const id = String(ev.id ?? "");
-      const status = ev.allow === true ? "approved" : "denied";
-      return items.map((item) =>
-        item.kind === "approval" && item.approvalId === id ? { ...item, status } : item);
+      // The answer ends the question. What the command then did is the tool row's own story, so
+      // the card does not stay in the conversation for good.
+      return items.filter((item) => !(item.kind === "approval" && item.approvalId === id));
     }
     default:
       return items;
@@ -404,6 +481,7 @@ function contextKindLabel(kind: string, t: Translate): string {
     case "assistant": return t("contextKindAssistant");
     case "call": return t("contextKindCall");
     case "result": return t("contextKindResult");
+    case "system": return t("contextKindSystem");
     default: return t("contextKindNote");
   }
 }
@@ -420,27 +498,38 @@ const MAX_REFERENCES = 12;
  * The prose of a reply without the plan fence the model wrote: `TodoList` draws that plan from the
  * session state, so the message must not show the same JSON a second time. A `todo` fence inside
  * another fenced block is quoted text, not a plan, and stays. A plan fence still being streamed has
- * no closing mark yet, so it goes too — it is the tail of the text.
+ * no closing mark yet, so it goes too — it is the tail of the text. Once the reply is over, a plan
+ * fence that never closed is text the model wrote: it stays, so that a reply whose fence was left
+ * open does not lose everything after it.
  */
-function withoutPlanFence(text: string): string {
+function withoutPlanFence(text: string, streaming: boolean): string {
   const kept: string[] = [];
+  let pending: string[] | null = null;
   let open: { marker: string; plan: boolean } | null = null;
   for (const line of text.split("\n")) {
     if (open) {
       const close = /^\s{0,3}(`{3,}|~{3,})\s*$/.exec(line);
       const closes = Boolean(close) && close![1][0] === open.marker[0] && close![1].length >= open.marker.length;
-      if (!open.plan) kept.push(line);
+      if (open.plan) {
+        pending?.push(line);
+        if (closes) { pending = null; open = null; }
+        continue;
+      }
+      kept.push(line);
       if (closes) open = null;
       continue;
     }
     const fence = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
     if (fence) {
-      open = { marker: fence[1], plan: /^\s*todo\s*$/.test(fence[2]) };
-      if (!open.plan) kept.push(line);
+      const plan = /^\s*todo\s*$/.test(fence[2]);
+      open = { marker: fence[1], plan };
+      if (plan) pending = [line];
+      else kept.push(line);
       continue;
     }
     kept.push(line);
   }
+  if (pending && !streaming) kept.push(...pending);
   return kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
@@ -462,16 +551,17 @@ function answerCitations(text: string): CitationItem[] {
 }
 
 /** What a running turn is doing, read from what it has produced so far — never assumed. */
-type TurnPhase = "thinking" | "executing" | "approval";
+type TurnPhase = "thinking" | "executing" | "approval" | "writing";
 
 /**
- * The turn's phase from its rows, for the wait shown until the turn has produced anything of its
- * own: a command waiting for the person comes first, then a command running; with none of these
- * the model is thinking. A reply being written needs no label: the words are the sign.
+ * The turn's phase from its rows, for the line that says what the agent is doing: a command waiting
+ * for the person comes first, then a command running, then a reply being written; with none of
+ * these the model is thinking.
  */
 function turnPhase(rows: Item[]): TurnPhase {
   if (rows.some((row) => row.kind === "approval" && row.status === "pending")) return "approval";
   if (rows.some((row) => row.kind === "tool" && row.status === "running")) return "executing";
+  if (rows.some((row) => row.kind === "assistant" && row.live === true)) return "writing";
   return "thinking";
 }
 
@@ -479,52 +569,8 @@ const PHASE_LABEL = {
   thinking: "phaseThinking",
   executing: "phaseExecuting",
   approval: "phaseApproval",
+  writing: "phaseWriting",
 } as const;
-
-/**
- * One turn's activity: what it ran, in order, with the state each call ended in. While the turn
- * runs its title says what the turn is doing; once over it folds into a summary.
- */
-function TurnActivity({ card }: { card: ActivityCard }) {
-  const { t } = useI18n();
-  const [elapsed, setElapsed] = useState(() => Math.max(0, nowSeconds() - card.startedAt));
-
-  useEffect(() => {
-    if (!card.live) {
-      setElapsed(Math.max(0, (card.endedAt ?? nowSeconds()) - card.startedAt));
-      return;
-    }
-    const timer = window.setInterval(
-      () => setElapsed(Math.max(0, nowSeconds() - card.startedAt)), 500,
-    );
-    return () => window.clearInterval(timer);
-  }, [card.live, card.startedAt, card.endedAt]);
-
-  // The card holds the turn's tool calls, each as the library's row for its kind: a web search is
-  // a search row, a fetch is a read, a command is a run. The reply is its own row in the turn,
-  // so it is not repeated here.
-  const rows = useMemo<AgentActivityItem[]>(() => card.entries.flatMap((entry): AgentActivityItem[] => {
-    if (entry.kind !== "tool") return [];
-    if (entry.tool === "websearch") {
-      return [{ id: entry.id, type: "search", query: entry.arg ?? entry.detail ?? entry.label }];
-    }
-    const action = entry.tool === "fetch" ? "read" : "run";
-    const target = entry.arg ?? entry.detail ?? (entry.label || t("activityRun"));
-    return [{ id: entry.id, type: "tool", action, target }];
-  }), [card.entries, t]);
-
-  // The card is the turn's tool calls, and only that: a turn that has run nothing yet has no
-  // card, and one that ran nothing has nothing to look back at.
-  if (rows.length === 0) return null;
-
-  return (
-    <AgentActivity
-      items={rows}
-      status={card.live ? "working" : "complete"}
-      duration={elapsed}
-    />
-  );
-}
 
 function useTheme(theme: string | undefined) {
   useEffect(() => {
@@ -617,11 +663,30 @@ function Workbench({ settings, changeSetting }: {
   const [items, setItems] = useState<Item[]>([]);
   const [draft, setDraft] = useState("");
   const [mode, setMode] = useState<PermissionMode>("confirm");
-  const [panel, setPanel] = useState<PanelId | null>(null);
-  // The launcher is the right-hand column listing every panel; a panel replaces it once one is opened.
-  const [launcher, setLauncher] = useState(false);
+  /**
+   * The right-hand column: the panels open as tabs, the one showing, and whether the launcher is.
+   * Opening the column lands on the launcher, which lists everything that can go in it.
+   */
+  const [openPanels, setOpenPanels] = useState<PanelId[]>([]);
+  const [activePanel, setActivePanel] = useState<PanelId | null>(null);
+  const [launcher, setLauncher] = useState(true);
   /** Whether the right-hand column is showing; the title bar's control toggles it. */
   const [rightOpen, setRightOpen] = useState(false);
+  /** Bumped when the folder may have changed under the right-hand panels: a turn, a change card. */
+  const [folderRefresh, setFolderRefresh] = useState(0);
+  /**
+   * The folder the service runs in, which the shell knows and the overview does not say: a
+   * conversation started from the empty page begins there, so the side panels read it there too.
+   */
+  const [appFolder, setAppFolder] = useState<string | null>(null);
+  useEffect(() => {
+    const read = bridge()?.lastFolder;
+    if (!read) return;
+    void read().then(
+      (folder) => setAppFolder(typeof folder === "string" && folder ? folder : null),
+      () => undefined,
+    );
+  }, []);
   /** Full access is asked for before it is turned on: it is the one mode that stops asking. */
   const [askFullAccess, setAskFullAccess] = useState(false);
   // The question is about the conversation that was open when it was asked: opening another one
@@ -648,6 +713,39 @@ function Workbench({ settings, changeSetting }: {
     return () => window.clearTimeout(timer);
   }, [columnClosing]);
   const columnMounted = rightOpen || columnClosing;
+  /** Open a panel as a tab and show it; the launcher steps aside. */
+  const openPanel = useCallback((id: PanelId) => {
+    setOpenPanels((current) => (current.includes(id) ? current : [...current, id]));
+    setActivePanel(id);
+    setLauncher(false);
+    setRightOpen(true);
+  }, []);
+  /** Close one tab: its neighbour takes over, and the column folds once the last one is gone. */
+  const closeTab = useCallback((id: PanelId) => {
+    const index = openPanels.indexOf(id);
+    if (index < 0) return;
+    const next = openPanels.filter((row) => row !== id);
+    setOpenPanels(next);
+    if (activePanel === id) setActivePanel(next[index] ?? next[index - 1] ?? null);
+    if (next.length === 0) {
+      setLauncher(true);
+      closeColumn();
+    }
+  }, [activePanel, closeColumn, openPanels]);
+  /** What the column showed for each conversation, so switching away and back keeps its tabs. */
+  const columnMemory = useRef(new Map<string, { tabs: PanelId[]; active: PanelId | null }>());
+  const columnKey = sessionId ?? "";
+  const columnKeyRef = useRef(columnKey);
+  useEffect(() => {
+    if (columnKeyRef.current === columnKey) return;
+    columnMemory.current.set(columnKeyRef.current, { tabs: openPanels, active: activePanel });
+    const saved = columnMemory.current.get(columnKey);
+    setOpenPanels(saved?.tabs ?? []);
+    setActivePanel(saved?.active ?? null);
+    // A conversation opens on the launcher: the panel that was left is not what was asked for.
+    setLauncher(true);
+    columnKeyRef.current = columnKey;
+  }, [columnKey, openPanels, activePanel]);
   /** The terminal dock: open or closed, and mounted from its first opening so its shells survive. */
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [terminalMounted, setTerminalMounted] = useState(false);
@@ -662,6 +760,21 @@ function Workbench({ settings, changeSetting }: {
   const [suggestions, setSuggestions] = useState<string[]>([]);
   // The files waiting to go out with the next message; the service owns that list and this mirrors it.
   const [pendingItems, setPendingItems] = useState<Attachment[]>([]);
+  /** Every attachment of the conversation, so that a message that carried one can show it. */
+  const [attachmentItems, setAttachmentItems] = useState<Attachment[]>([]);
+  /**
+   * Whether the conversation has been put at its end. Until it has, following is done at once:
+   * a smooth scroll from the top of a long conversation is its whole history flying past.
+   */
+  const [placed, setPlaced] = useState(false);
+  /**
+   * Bumped when a conversation's rows have just been put on screen for the first time. The
+   * transcript is placed at its end in that same commit, whatever the reader was doing in the
+   * conversation before: following belongs to the conversation that was left, not to this one.
+   */
+  const [placement, setPlacement] = useState(0);
+  /** The conversation whose rows were placed last; a read of another one places again. */
+  const placedFor = useRef<string | null>(null);
   /** The hidden input the plus panel's file row opens: a click shows the system picker at once. */
   const fileInput = useRef<HTMLInputElement>(null);
   // The panel the composer's plus opens: what this prompt can be given, beyond the text.
@@ -684,6 +797,9 @@ function Workbench({ settings, changeSetting }: {
   const [todos, setTodos] = useState<TodoRow[] | null>(null);
   // What the transcript is made of, for the context meter's segments.
   const [breakdown, setBreakdown] = useState<Awaited<ReturnType<typeof api.context>> | null>(null);
+  // The context meter's Compact button is running: the model is writing the summary and shortening
+  // its own context. The turn's end clears it.
+  const [compacting, setCompacting] = useState(false);
   useEffect(() => { notifyRef.current = settings.notify; }, [settings.notify]);
   /** What an event's handler reads at the moment the event arrives; the stream is not reopened when these change. */
   const streamRef = useRef({ nextQuestion: settings.next_question, locale, t });
@@ -708,6 +824,16 @@ function Workbench({ settings, changeSetting }: {
   useEffect(() => {
     if (overview) (window as unknown as { __nexonReady?: boolean }).__nexonReady = true;
   }, [overview]);
+  // The first code block of a reply would otherwise load and compile the highlighter in the middle
+  // of the stream; it is loaded here, while the page has nothing to draw.
+  useEffect(() => {
+    const idle = window.requestIdleCallback?.(() => warmAgentCode());
+    const timer = idle ? 0 : window.setTimeout(warmAgentCode, 1500);
+    return () => {
+      if (idle) window.cancelIdleCallback?.(idle);
+      if (timer) window.clearTimeout(timer);
+    };
+  }, []);
   useEffect(() => {
     if (!session?.busy) return;
     const timer = setInterval(() => void loadOverview(), 3000);
@@ -717,12 +843,21 @@ function Workbench({ settings, changeSetting }: {
   const loadSession = useCallback(async (id: string) => {
     try {
       const data = await api.session(id);
+      // A read that was on its way when the person opened another conversation must not put that
+      // conversation's rows on the screen.
+      if (id !== sessionIdRef.current) return data;
       setSession(data.state);
       setTodos(readTodos(data.state));
       setItems(data.history.reduce((rows, event) => reduceEvent(rows, event, false), [] as Item[]));
+      // The first read of a conversation is what puts its rows on screen.
+      if (placedFor.current !== id) {
+        placedFor.current = id;
+        setPlacement((count) => count + 1);
+      }
       const saved = data.state.mode as PermissionMode | undefined;
       if (saved && MODES.includes(saved)) setMode(saved);
-      if (id === sessionIdRef.current) setSessionFailure(null);
+      setSessionFailure(null);
+      return data;
     } catch (error) {
       // Why a conversation could not be opened is the service's to say: a folder that is gone, a
       // file it refuses to read, a conversation deleted elsewhere. It is kept where the
@@ -740,9 +875,13 @@ function Workbench({ settings, changeSetting }: {
       if (id !== sessionIdRef.current) return;
       const waiting = new Set(data.pending);
       setPendingItems(data.items.filter((row) => waiting.has(row.id)));
+      // Every attachment of the conversation, sent or not: a message that carried one shows it as
+      // a picture, and the store keeps what it carried.
+      setAttachmentItems(data.items);
     } catch {
       if (id !== sessionIdRef.current) return;
       setPendingItems([]);
+      setAttachmentItems([]);
     }
   }, []);
 
@@ -753,19 +892,105 @@ function Workbench({ settings, changeSetting }: {
       setCommands([]);
       setSuggestions([]);
       setPendingItems([]);
+      setAttachmentItems([]);
       setSessionFailure(null);
       return;
     }
     setSessionFailure(null);
+    setPlaced(false);
     let alive = true;
     let close: (() => void) | null = null;
-    // A conversation that cannot be read is asked for once. Nothing else is asked for until it
-    // can be: the lists beside it, and the event stream, which would keep retrying on its own.
+    // The events that arrived since the last frame, in the order they arrived.
+    const pending: UiEvent[] = [];
+    let frame = 0;
+    let timer = 0;
+    // How many reads of the conversation are on their way. What arrives while one is waiting for
+    // the read: the read answers for everything up to the number it carries, so an event applied
+    // before it lands would be overwritten by it and never come again.
+    let reading = 0;
+    let chain: Promise<void> = Promise.resolve();
+    const flush = () => {
+      if (frame) cancelAnimationFrame(frame);
+      if (timer) window.clearTimeout(timer);
+      frame = 0;
+      timer = 0;
+      if (reading > 0) return;
+      const batch = pending.splice(0, pending.length);
+      if (!batch.length) return;
+      const applied: { event: UiEvent; callId?: string; live: boolean }[] = [];
+      let missed = false;
+      for (const event of batch) {
+        const placed = place(event, trackRef.current);
+        trackRef.current = placed.next;
+        if (placed.gap) { missed = true; break; }
+        if (!placed.keep) continue;
+        applied.push({ event, callId: placed.toolCall ?? undefined, live: placed.turn > 0 });
+      }
+      if (applied.length) {
+        // A burst of pieces of the same block is one update: each piece on its own would copy the
+        // whole conversation again, and a long conversation is copied once per piece that way.
+        const merged: typeof applied = [];
+        for (const row of applied) {
+          const last = merged[merged.length - 1];
+          if (last && last.event.type === row.event.type && APPENDS.has(row.event.type)) {
+            last.event = { ...last.event, delta: String(last.event.delta ?? "") + String(row.event.delta ?? "") };
+            continue;
+          }
+          merged.push({ ...row });
+        }
+        setItems((current) => merged.reduce(
+          (rows, row) => reduceEvent(rows, { ...row.event, callId: row.callId }, row.live), current,
+        ));
+      }
+      // A missed event leaves the conversation out of step: it is read again, and what came after
+      // the gap is dropped rather than guessed at.
+      if (missed) void read();
+    };
+    const schedule = () => {
+      if (reading > 0 || frame || timer) return;
+      frame = requestAnimationFrame(flush);
+      // A window that is not in front runs no frames; the conversation still has to move on.
+      timer = window.setTimeout(flush, 100);
+    };
+    /**
+     * Read the conversation from the record and go on from where the record ends. The record holds
+     * what a running turn has produced so far, and the number of the last event it covers, so
+     * what arrived while the read was on its way is applied on top of it: nothing is lost and
+     * nothing is applied twice. Reads are taken one after another.
+     */
+    const read = () => {
+      reading += 1;
+      chain = chain.then(async () => {
+        try {
+          const data = await loadSession(sessionId);
+          if (!alive) return;
+          trackRef.current = {
+            sequence: data.seq,
+            turn: data.history.filter((event) => event.type === "user").length,
+            tool: null,
+            calls: 0,
+          };
+        } catch {
+          // Why the conversation could not be read is shown where it would be.
+        } finally {
+          reading -= 1;
+          schedule();
+        }
+      }).catch(() => {
+        // One read that went wrong must not stop the ones that follow it.
+      });
+      return chain;
+    };
     const open = () => eventSource(
       sessionId,
       (event) => {
         if (event.type === "hello") {
-          void loadSession(sessionId).catch(() => {});
+          // The stream is open, or has come back after a break during which events were sent to
+          // nobody. Either way the conversation is read from the record, which holds what a running
+          // turn has produced so far; what arrives while that read is on its way waits for it.
+          void read();
+          setSession((event.state as SessionState) ?? null);
+          setTodos(readTodos(event.state));
           return;
         }
         if (event.type === "idle" || event.type === "hello") {
@@ -790,7 +1015,13 @@ function Workbench({ settings, changeSetting }: {
           setSession((current) => (current ? { ...current, title } : current));
           void loadOverview();
         }
+        if (event.type === "changes") {
+          // What the turn changed is on disk: the right-hand panels read the folder again.
+          setFolderRefresh((value) => value + 1);
+        }
         if (event.type === "turn_end") {
+          // A turn may have written to the folder in ways no change card names.
+          setFolderRefresh((value) => value + 1);
           void loadOverview();
           // What the page was set to when the event arrived, not when the stream was opened.
           const { t, locale, nextQuestion } = streamRef.current;
@@ -808,19 +1039,18 @@ function Workbench({ settings, changeSetting }: {
           }
         }
         // Each event is placed before it changes the conversation: a replayed one is dropped, a
-        // missed one means the conversation is read again, and a tool event carries its call.
-        const placed = place(event, trackRef.current);
-        trackRef.current = placed.next;
-        if (placed.gap) {
-          void loadSession(sessionId).catch(() => {});
-          return;
-        }
-        if (!placed.keep) return;
-        setItems((current) => reduceEvent(current, { ...event, callId: placed.toolCall ?? undefined }, placed.turn > 0));
+        // missed one means the conversation is read again, and a tool event carries its call. The
+        // events wait here for the next frame, so a reply that arrives in pieces redraws the
+        // conversation once a frame instead of once a piece.
+        pending.push(event);
+        schedule();
       },
       () => {},
     );
-    void loadSession(sessionId).then(() => {
+    // The stream is opened once the conversation could be read: one that cannot be read must not
+    // have a stream retrying beside it. The read it starts is answered again by the stream's own
+    // hello, which is what covers the moment between this read and the stream.
+    void read().then(() => {
       if (!alive) return;
       void refreshAttachments(sessionId);
       void api.commands(sessionId)
@@ -828,12 +1058,31 @@ function Workbench({ settings, changeSetting }: {
           value: row.name, label: row.name, description: row.description || row.argumentHint || "", source: row.source,
         }))))
         .catch(() => setCommands([]));
-      // A new stream starts its numbering afresh.
-      trackRef.current = newTrack();
       close = open();
-    }).catch(() => {});
-    return () => { alive = false; close?.(); };
+    });
+    return () => {
+      alive = false;
+      close?.();
+      if (frame) cancelAnimationFrame(frame);
+      if (timer) window.clearTimeout(timer);
+    };
   }, [sessionId, reconnect, loadSession, loadOverview, refreshAttachments]);
+
+  // Following becomes smooth once frames have actually run since the rows were placed at the end.
+  // A window that is not in front runs none: a wall-clock timer would have turned following
+  // smooth while the conversation was still unplaced, and the first frame after the window
+  // appears would have scrolled the whole history past.
+  useEffect(() => {
+    if (placement === 0) return;
+    let second = 0;
+    const first = requestAnimationFrame(() => {
+      second = requestAnimationFrame(() => setPlaced(true));
+    });
+    return () => {
+      cancelAnimationFrame(first);
+      if (second) cancelAnimationFrame(second);
+    };
+  }, [placement]);
 
   // The transcript's own per-item token counts, refetched when a turn changes it.
   useEffect(() => {
@@ -864,22 +1113,65 @@ function Workbench({ settings, changeSetting }: {
     return () => clearTimeout(timer);
   }, [search]);
 
-  const create = useCallback(async () => {
+  const create = useCallback(async (): Promise<string | null> => {
     setView("chat");
-    const made = await api.createSession(overview?.cwd);
-    location.hash = made.id;
-    setSessionId(made.id);
-    await loadOverview();
-    return made.id;
-  }, [overview?.cwd, loadOverview]);
+    // A task started while a project is open belongs to that project, not to the blank workspace.
+    const here = session?.id === sessionId ? session.cwd : "";
+    const inProject = here && (overview?.projects ?? []).some(
+      (project) => project.path === here || (project.path ?? "").toLowerCase() === here.toLowerCase(),
+    );
+    try {
+      const made = await api.createSession(inProject ? here : overview?.cwd);
+      location.hash = made.id;
+      setSessionId(made.id);
+      await loadOverview();
+      return made.id;
+    } catch (failure) {
+      // The service refuses a folder that overlaps its own home. Saying nothing would read as a
+      // dead button, so the reason is shown and no conversation is opened.
+      showToast({
+        title: t("newTask"),
+        description: failure instanceof Error ? failure.message : String(failure),
+        status: "error",
+      });
+      return null;
+    }
+  }, [overview?.cwd, overview?.projects, session, sessionId, loadOverview, showToast, t]);
 
   const send = useCallback(async (text: string, sendMode: "steer" | "queue" = "steer") => {
     const clean = text.trim();
     if (!clean) return;
-    let id = sessionId;
-    if (!id) id = await create();
-    await api.config(id, "mode", mode);
-    await api.message(id, clean, sendMode);
+    const open = sessionId;
+    let id = open;
+    if (!id) {
+      id = await create();
+      if (!id) return;
+    }
+    // The person's own message is on screen from the moment it is sent. Waiting for the service to
+    // echo it back would show the working state before the message that started it.
+    if (open) {
+      const names = pendingItems.map((row) => row.name);
+      setItems((current) => [...current, {
+        id: nextId("u"), kind: "user", text: clean, at: nowSeconds(), fresh: true, optimistic: true,
+        ...(names.length ? { attachments: names } : {}),
+      }]);
+      setDraft("");
+      setSuggestions([]);
+    }
+    try {
+      await api.config(id, "mode", mode);
+      await api.message(id, clean, sendMode);
+    } catch (failure) {
+      // It never reached the service: take it off the screen and give the words back.
+      setItems((current) => current.filter((item) => !(item.kind === "user" && item.optimistic && item.text === clean)));
+      setDraft(clean);
+      showToast({
+        title: t("sendFailed"),
+        description: failure instanceof Error ? failure.message : String(failure),
+        status: "error",
+      });
+      return;
+    }
     // The turn is running from here. The session's own state arrives with the service's next event
     // that carries one, which for a slow model is the first streamed words: until then the composer
     // would still offer nothing to stop the turn with. Marking it busy now shows the stop button at
@@ -887,11 +1179,15 @@ function Workbench({ settings, changeSetting }: {
     if (session) setSession({ ...session, busy: true });
     setDraft("");
     setSuggestions([]);
-  }, [sessionId, session, create, mode]);
+  }, [sessionId, session, create, mode, pendingItems, showToast, t]);
 
-  /** The plus panel's file row: the picker opens at once, and what comes back goes to the service. */
+  /** The plus panel's file row, and a picture pasted into the prompt: what comes back goes to the service. */
   const uploadAttachments = useCallback(async (files: File[]) => {
-    if (!sessionId || files.length === 0) return;
+    if (files.length === 0) return;
+    // A picture pasted before any conversation exists starts one: an attachment belongs to a
+    // conversation, and the person has already said what they want to send.
+    const id = sessionId ?? await create();
+    if (!id) return;
     const room = Math.max(0, MAX_ATTACHMENTS - pendingItems.length);
     const chosen = files.slice(0, room);
     if (chosen.length < files.length) {
@@ -913,7 +1209,7 @@ function Workbench({ settings, changeSetting }: {
           reader.onload = () => resolve(String(reader.result ?? ""));
           reader.readAsDataURL(file);
         });
-        await api.addAttachment(sessionId, file.name, data, file.type || undefined);
+        await api.addAttachment(id, file.name, data, file.type || undefined);
       } catch (failure) {
         showToast({
           title: file.name,
@@ -922,8 +1218,8 @@ function Workbench({ settings, changeSetting }: {
         });
       }
     }
-    await refreshAttachments(sessionId);
-  }, [sessionId, pendingItems.length, refreshAttachments, showToast, t]);
+    await refreshAttachments(id);
+  }, [sessionId, create, pendingItems.length, refreshAttachments, showToast, t]);
 
   /** Dropping a file from the list drops it in the service too; the list is the service's answer. */
   const removeAttachment = useCallback(async (attachmentId: string) => {
@@ -969,6 +1265,7 @@ function Workbench({ settings, changeSetting }: {
     if (sessionFailure !== null) return;
     let id = sessionId;
     if (!id) id = await create();
+    if (!id) return;
     await loadSkills(id);
   }, [addOpen, sessionId, sessionFailure, create, loadSkills]);
 
@@ -1008,6 +1305,21 @@ function Workbench({ settings, changeSetting }: {
   // one saved for new conversations. A model nothing was said about offers every level.
   const effortProfile = providerRows.find((row) => row.id === (liveSession?.provider_id || savedProviderId));
   const pickerEfforts = effortProfile?.models?.find((model) => model.id === (liveSession?.model || savedModel))?.efforts;
+  const effortLevels = {
+    minimal: t("reasoningEffortMinimal"),
+    low: t("reasoningEffortLow"),
+    medium: t("reasoningEffortMedium"),
+    high: t("reasoningEffortHigh"),
+    xhigh: t("reasoningEffortXhigh"),
+    max: t("reasoningEffortMax"),
+  };
+  // What the button says after the model's name: the level the request really carries. A model said
+  // to have no levels carries none, and a saved level it does not have is left out of the request,
+  // so neither is shown as the current one; nothing chosen is the model's own default.
+  const effortKnown = Object.prototype.hasOwnProperty.call(effortLevels, pickerEffort);
+  const effortLabel = (pickerEfforts !== undefined && (pickerEfforts.length === 0 || (effortKnown && !pickerEfforts.includes(pickerEffort))))
+    ? undefined
+    : effortKnown ? effortLevels[pickerEffort as keyof typeof effortLevels] : t("reasoningEffortNone");
 
   /**
    * A model chosen in the menu is what new conversations start with. The open conversation follows
@@ -1046,9 +1358,14 @@ function Workbench({ settings, changeSetting }: {
   const changeEffort = useCallback((level: string) => {
     void changeSetting("reasoning_effort", level || null);
     if (!sessionId) return;
+    // The track already shows the choice, so the session's own state follows it at once; when the
+    // service refuses, the state is read back, so nothing is left showing a level that was not saved.
+    setSession((current) => (current?.id === sessionId ? { ...current, reasoning_effort: level } : current));
     void api.config(sessionId, "reasoning_effort", level)
       .then((data) => setSession((current) => (current?.id === sessionId ? { ...current, reasoning_effort: data.state.reasoning_effort } : current)))
-      .catch(() => undefined);
+      .catch(() => void api.session(sessionId)
+        .then((data) => setSession((current) => (current?.id === sessionId ? data.state : current)))
+        .catch(() => undefined));
   }, [changeSetting, sessionId]);
 
   /**
@@ -1137,13 +1454,24 @@ function Workbench({ settings, changeSetting }: {
   }, [sessionId, loadOverview]);
 
   /** A conversation inside a project, started from that project's row; `null` is the default folder. */
-  const createIn = useCallback(async (cwd: string | null) => {
+  const createIn = useCallback(async (cwd: string | null): Promise<boolean> => {
     setView("chat");
-    const made = await api.createSession(cwd);
-    location.hash = made.id;
-    setSessionId(made.id);
-    await loadOverview();
-  }, [loadOverview]);
+    try {
+      const made = await api.createSession(cwd);
+      location.hash = made.id;
+      setSessionId(made.id);
+      await loadOverview();
+      return true;
+    } catch (failure) {
+      // The service refuses a folder that overlaps its own home; the reason is the way forward.
+      showToast({
+        title: t("newTask"),
+        description: failure instanceof Error ? failure.message : String(failure),
+        status: "error",
+      });
+      return false;
+    }
+  }, [loadOverview, showToast, t]);
 
   /** A conversation renamed from the sidebar's tree; the tree puts the old name back if this fails. */
   const renameFromTree = useCallback(async (id: string, name: string) => {
@@ -1193,10 +1521,12 @@ function Workbench({ settings, changeSetting }: {
     const shell = bridge();
     const picked = shell?.pickFolder ? await shell.pickFolder() : window.prompt(t("projects")) ?? null;
     if (!picked) return;
-    await api.addProject(picked);
     // A folder the person just opened is where they want to work, so the conversation starts there.
-    await createIn(picked);
-  }, [t, createIn]);
+    // A folder the service refuses is not kept in the list either: nothing could ever start in it.
+    if (!(await createIn(picked))) return;
+    await api.addProject(picked);
+    await loadOverview();
+  }, [t, createIn, loadOverview]);
 
   const trust = useCallback(async () => {
     if (!sessionId) return;
@@ -1229,10 +1559,11 @@ function Workbench({ settings, changeSetting }: {
       case "folder": {
         const picked = String(value ?? "");
         if (!picked) return;
-        await api.addProject(picked);
         // The native menu's entry behaves like the page's own: a folder the person opened is where
-        // they want to work, so the conversation starts there.
-        await createIn(picked);
+        // they want to work, so the conversation starts there, and a refused folder is not kept.
+        if (!(await createIn(picked))) return;
+        await api.addProject(picked);
+        await loadOverview();
         return;
       }
       case "find":
@@ -1244,30 +1575,40 @@ function Workbench({ settings, changeSetting }: {
       case "workbench": {
         const key = String(value ?? "") as PanelId;
         if (!PANELS.some((row) => row.id === key)) return;
-        if (!sessionId) await create();
         if (key === "terminal") {
           // The terminal is a dock at the bottom of the session page, not a column panel; its
           // shortcut opens it, and the dock's own close button or the title bar's toggle hides it.
+          // Without a conversation to put it under, a refused folder leaves the dock closed.
+          if (!sessionId && !(await create())) return;
           setTerminalMounted(true);
           setTerminalOpen(true);
           return;
         }
         // Pressing the shortcut of the panel already showing closes the column.
-        const showing = rightOpen && !launcher && panel === key;
-        setPanel(key);
-        setLauncher(false);
-        if (showing) closeColumn();
-        else setRightOpen(true);
+        if (rightOpen && !launcher && activePanel === key) {
+          closeColumn();
+          return;
+        }
+        // The column works without a conversation: the panels that are about one say so.
+        openPanel(key);
         return;
       }
       case "panel": {
         if (rightOpen) { closeColumn(); return; }
-        // An empty column would be a blank strip: the launcher lists what can go in it.
-        if (!panel && !launcher) setLauncher(true);
+        // The column opens on its launcher, which lists what can go in it.
+        setLauncher(true);
         setRightOpen(true);
         return;
       }
       case "terminal":
+        // The dock's shells belong to a conversation's folder, so the empty page starts one; the
+        // state read here is the one before that, so the dock is opened outright rather than toggled.
+        if (!sessionId) {
+          if (!(await create())) return;
+          setTerminalMounted(true);
+          setTerminalOpen(true);
+          return;
+        }
         setTerminalMounted(true);
         setTerminalOpen((open) => !open);
         return;
@@ -1283,7 +1624,7 @@ function Workbench({ settings, changeSetting }: {
       default:
         return;
     }
-  }, [create, addProject, createIn, openSession, sessionId, showToast, t, launcher, panel, rightOpen, closeColumn]);
+  }, [create, addProject, createIn, openSession, sessionId, showToast, t, launcher, activePanel, rightOpen, closeColumn, openPanel, loadOverview]);
 
   // The shell's menu and the page's own menu bar both end here; the listener is registered once and
   // reads the newest handler, so a changing session never stacks duplicate listeners.
@@ -1334,10 +1675,28 @@ function Workbench({ settings, changeSetting }: {
   ], [overview]);
 
   const panels = usePanels();
+  /** The open panels as launcher rows, in the order they were opened, and the strip that shows them. */
+  const openPanelRows = panels.filter((row) => openPanels.includes(row.id));
+  const tabs = openPanelRows.length > 0 ? (
+    <PanelTabs
+      panels={openPanelRows}
+      active={activePanel}
+      launcher={launcher}
+      onSelect={(id) => {
+        setActivePanel(id);
+        setLauncher(false);
+        setRightOpen(true);
+      }}
+      onCloseTab={closeTab}
+      onShowLauncher={() => setLauncher(true)}
+    />
+  ) : undefined;
+  /** The folder the column's panels read: the open conversation's, or the app's when none is open. */
+  const columnCwd = (session?.id === sessionId ? session.cwd : "") || overview?.cwd || appFolder || "";
 
   const paletteItems = useMemo<CommandItem[]>(() => {
     const actions: CommandItem[] = [
-      { id: "new", label: t("newConversation"), group: t("menuFile"), hint: "Ctrl+N", icon: Plus, onSelect: () => void runCommand("new") },
+      { id: "new", label: t("newTask"), group: t("menuFile"), hint: "Ctrl+N", icon: Plus, onSelect: () => void runCommand("new") },
       { id: "settings", label: t("settingsTitle"), group: t("menuFile"), hint: "Ctrl+,", icon: SettingsIcon, onSelect: () => setSettingsOpen(true) },
       { id: "folder", label: t("openFolder"), group: t("menuFile"), hint: "Ctrl+O", icon: FolderGit2, onSelect: () => void runCommand("open-folder") },
       { id: "sidebar", label: t("toggleSidebar"), group: t("menuView"), hint: "Ctrl+B", icon: PanelLeftClose, onSelect: () => setSideOpen((open) => !open) },
@@ -1359,20 +1718,25 @@ function Workbench({ settings, changeSetting }: {
     return [...actions, ...sessions, ...projects];
   }, [t, overview, panels, runCommand, openSession, allSessions, createIn]);
 
-  // The one panel the header names; the launcher behind it lists all eight.
-
-  // What the thread shows while a turn runs: nothing is streaming and no tool is running.
+  // What the thread shows while a turn runs.
   const busy = Boolean(session?.busy);
-  const lastItem = items[items.length - 1];
-  const streaming = items.some((item) => item.kind === "assistant" && item.live);
-  const toolRunning = lastItem?.kind === "tool" && lastItem.status === "running";
-  // The conversation as it is drawn: one turn after each message of the person's.
-  const turns = useMemo(() => threadTurns(items), [items]);
-  const planTurn = turns.reduce((last, turn, at) => (turn.rows.length > 0 ? at : last), -1);
-  // The wait is shown until the turn has produced anything of its own: a thought, a running tool,
-  // or the reply streaming.
-  const thinking = lastItem?.kind === "reasoning";
-  const waiting = busy && !streaming && !toolRunning && !thinking;
+  // A finished turn ends whatever the Compact button started.
+  useEffect(() => { if (!busy) setCompacting(false); }, [busy]);
+  // The conversation as it is drawn: one turn after each message of the person's. A turn whose rows
+  // did not change is the same object as before, so the turn that is still being written does not
+  // redraw the whole conversation above it on every frame.
+  const previousTurns = useRef<ThreadTurn<Item>[]>([]);
+  const turns = useMemo(() => {
+    const next = threadTurns(items, previousTurns.current);
+    previousTurns.current = next;
+    return next;
+  }, [items]);
+  // The rows of a turn keep their own identity, so a row that did not change is not drawn again
+  // when the turn's reply grows: this has to be one function for every row to see.
+  const approve = useCallback(async (id: string, allow: boolean) => {
+    if (!sessionId) return;
+    await api.approve(sessionId, id, allow);
+  }, [sessionId]);
 
   // The meter's own numbers: the transcript's per-item token counts when the session has any, and the
   // session's totals when it does not (a brand new session, or a request that failed).
@@ -1460,7 +1824,7 @@ function Workbench({ settings, changeSetting }: {
                   }}
                 />
               ) : (
-                <h1 className="truncate font-serif text-title">{session?.title || t("newConversation")}</h1>
+                <h1 className="truncate font-serif text-subtitle">{session?.title || t("newConversation")}</h1>
               )}
             </div>
             {session && (
@@ -1506,28 +1870,39 @@ function Workbench({ settings, changeSetting }: {
           {session && session.trusted === false && (
             // A folder that was isolated after an unattended run found its `.nexon/` changed says so:
             // trusting it again lifts the isolation, which is not a decision to make without knowing.
+            // A folder that overlaps NEXON_HOME is never trusted, so it offers no button at all.
             <div
               data-testid="trust-banner"
               data-quarantined={session.quarantined === true ? "true" : undefined}
+              data-overlap={session.overlap === true ? "true" : undefined}
               className="flex items-center gap-3 border-b border-border bg-accent/40 px-5 py-2 text-body dark:bg-accent/15"
             >
               <ShieldAlert className="size-icon-m shrink-0" />
               <div className="min-w-0 flex-1">
-                <p className="font-medium">{session.quarantined ? t("trustQuarantinedTitle") : t("trustTitle")}</p>
+                <p className="font-medium">
+                  {session.overlap ? t("trustOverlapTitle") : session.quarantined ? t("trustQuarantinedTitle") : t("trustTitle")}
+                </p>
                 <p className="text-caption text-muted-foreground">
-                  {session.quarantined ? t("trustQuarantinedBody") : t("trustBody")}
+                  {session.overlap ? t("trustOverlapBody") : session.quarantined ? t("trustQuarantinedBody") : t("trustBody")}
                 </p>
               </div>
-              <Button size="sm" onClick={() => void trust()}>{t("trustAction")}</Button>
+              {session.overlap ? null : <Button size="sm" onClick={() => void trust()}>{t("trustAction")}</Button>}
             </div>
           )}
 
           <MessageScroller
             data-testid="thread"
             className="min-h-0 flex-1"
-            viewportClassName="px-5 py-6"
-            contentClassName="mx-auto flex min-h-full w-full max-w-3xl select-text flex-col gap-3"
+            viewportClassName="scrollbar-visible px-5 py-6"
+            contentClassName="mx-auto flex min-h-full w-full max-w-5xl select-text flex-col gap-3"
             followOutput
+            // While a turn runs the content grows on every frame, so a smooth scroll is started
+            // again before the last one has finished and the scrollbar moves back and forth. The
+            // end is followed at once while it works; a jump made by hand stays smooth. A
+            // conversation whose rows have just been put on screen is placed at its end at once
+            // too, and following stays instant until frames have run since then.
+            smooth={!busy && placed}
+            placementKey={placement}
             busy={busy}
             jumpButton
           >
@@ -1571,7 +1946,7 @@ function Workbench({ settings, changeSetting }: {
                       {t("tryAgain")}
                     </Button>
                     <Button size="sm" variant="outline" data-testid="thread-failure-new" onClick={() => { location.hash = ""; setSessionId(null); }}>
-                      {t("newConversation")}
+                      {t("newTask")}
                     </Button>
                   </AlertAction>
                 </AlertContent>
@@ -1583,23 +1958,17 @@ function Workbench({ settings, changeSetting }: {
                 turn={turn}
                 cwd={session?.cwd ?? ""}
                 sessionId={sessionId}
-                // The plan belongs to the turn that is making it: the last one with rows.
-                todo={at === planTurn ? todoItems : []}
                 busy={busy}
                 current={at === turns.length - 1}
-                onApprove={async (id, allow) => {
-                  if (!sessionId) return;
-                  await api.approve(sessionId, id, allow);
-                }}
+                attachments={attachmentItems}
+                onApprove={approve}
               />
             ))}
-            {/* Until the turn has produced anything the thread says so with the library's wait;
-                from then on what the turn produces is its own row: the thought, a running tool,
-                the streaming reply. */}
-            {busy && waiting && (
+            {/* What the agent is doing while the turn runs: one line that stays for the whole turn
+                and says which of its states it is in — thinking, running a command, waiting for an
+                answer, writing the reply. */}
+            {busy && (
               <div className="flex h-7 items-center text-muted-foreground">
-                {/* What the turn is doing, from what it has produced: waiting for the person's
-                    answer, or thinking until the model's first word. */}
                 <AgentProgress label={t(PHASE_LABEL[turnPhase(items)])} />
               </div>
             )}
@@ -1607,8 +1976,10 @@ function Workbench({ settings, changeSetting }: {
 
           <div className="border-t border-border px-5 py-3">
             {/* The panels above the input and the input itself share this element, so Escape reaches
-                it from a panel's own search box as well as from the prompt. */}
-            <div className="relative mx-auto max-w-3xl" onKeyDownCapture={(event) => {
+                it from a panel's own search box as well as from the prompt. The composer is wider
+                than the thread above it: a prompt is read and written here, and the room matters
+                more than the measure of the replies. */}
+            <div className="relative mx-auto max-w-5xl" onKeyDownCapture={(event) => {
               if (event.key === "Escape" && (addOpen || pickerOpen || slashOpen)) {
                 event.preventDefault();
                 event.stopPropagation();
@@ -1632,7 +2003,15 @@ function Workbench({ settings, changeSetting }: {
                 <ul data-testid="pending-attachments" className="mb-2 flex flex-wrap items-center gap-1.5">
                   {pendingItems.map((row) => (
                     <li key={row.id} className="flex items-center gap-1 rounded-full border border-border bg-card px-2 py-1 text-caption">
-                      <Paperclip className="size-icon-xs text-muted-foreground" aria-hidden="true" />
+                      {row.kind === "image" && sessionId ? (
+                        <img
+                          src={`/api/sessions/${sessionId}/attachments/${encodeURIComponent(row.id)}`}
+                          alt=""
+                          className="size-5 rounded-full object-cover"
+                        />
+                      ) : (
+                        <Paperclip className="size-icon-xs text-muted-foreground" aria-hidden="true" />
+                      )}
                       <span className="max-w-40 truncate">{row.name}</span>
                       <TooltipButton label={t("attachmentsRemove")} variant="ghost" size="icon"
                         onClick={() => void removeAttachment(row.id)} className="size-5 rounded-full">
@@ -1664,6 +2043,14 @@ function Workbench({ settings, changeSetting }: {
                 is the room a panel's shadow needs: without it the scroll box would cut the shadow
                 off at the panel's own edge. */}
             <div className="pointer-events-none absolute -inset-x-10 bottom-[calc(100%-2.5rem)] z-20 max-h-[calc(100dvh-10rem)] overflow-y-auto px-10 pb-10 pt-10 [&>*]:pointer-events-auto">
+              {/* The plan the model keeps opens over the conversation from the composer's top edge,
+                  like the other panels here: it belongs to the whole conversation, not to the box
+                  the person types into, and the conversation keeps its height while it is shown. */}
+              {todoItems.length > 0 ? (
+                <div className="mb-2 w-full" data-testid="todo-strip">
+                  <TodoList items={todoItems} direction="up" />
+                </div>
+              ) : null}
               <AddContextPanel
                 open={addOpen}
                 skills={skills}
@@ -1722,6 +2109,23 @@ function Workbench({ settings, changeSetting }: {
                   event.stopPropagation();
                   void send(draft, "queue");
                 }
+              }}
+              onPaste={(event) => {
+                // A picture on the clipboard is something to send with the message, not something
+                // to paste as text: it goes to the conversation as an attachment, the way a file
+                // from the plus panel does. Anything else on the clipboard is left to the prompt.
+                const clip = event.clipboardData;
+                if (!clip) return;
+                const fromItems = [...clip.items]
+                  .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
+                  .map((item) => item.getAsFile())
+                  .filter((file): file is File => file !== null);
+                const files = fromItems.length > 0
+                  ? fromItems
+                  : [...clip.files].filter((file) => file.type.startsWith("image/"));
+                if (files.length === 0) return;
+                event.preventDefault();
+                void uploadAttachments(files);
               }}>
                 <PromptInput
                   value={draft}
@@ -1750,58 +2154,73 @@ function Workbench({ settings, changeSetting }: {
                         if (next === "full" && mode !== "full") setAskFullAccess(true);
                         else applyMode(next);
                       }} />
-                      <ModelPickerButton
-                        model={liveSession?.model || overview?.model || savedModel}
-                        open={pickerOpen}
-                        label={t("modelMenu")}
-                        onClick={() => void openPicker()}
-                      >
-                        <ModelPicker
+                      {/* The context meter and the model menu are one group pushed to the right, so the
+                          model sits next to the send button in every state: with a conversation, and
+                          on the empty page where there is no context to meter yet. */}
+                      <div className="ml-auto flex min-w-0 items-center gap-1">
+                        {contextLimit > 0 && (
+                          <ContextMeter
+                            segments={contextSegments}
+                            limit={contextLimit}
+                            side="top"
+                            align="end"
+                            // The service folds the older messages into a summary on its own: no model
+                            // call, no tools, no approval, and nothing is sent as a message of the
+                            // person's. The note that says what was folded arrives with the event.
+                            onCompact={sessionId ? () => {
+                              setCompacting(true);
+                              void api.compact(sessionId)
+                                .then(() => api.context(sessionId).then(setBreakdown, () => undefined))
+                                .catch((failure: unknown) => {
+                                  // The refusal is about this conversation, so it is shown in it.
+                                  setItems((current) => [...current, {
+                                    id: nextId("n"), kind: "note", note: "compact-failed",
+                                    text: failure instanceof Error ? failure.message : String(failure),
+                                  }]);
+                                })
+                                .finally(() => setCompacting(false));
+                            } : undefined}
+                            compacting={compacting}
+                            compactDisabled={busy && !compacting}
+                            className="shrink-0 @max-[420px]:hidden"
+                          />
+                        )}
+                        <ModelPickerButton
+                          model={liveSession?.model || overview?.model || savedModel}
                           open={pickerOpen}
-                          providers={providerRows}
-                          defaultProviderId={providerRows.find((row) => row.pinned)?.id ?? providerRows[0]?.id ?? ""}
-                          saved={{ providerId: savedProviderId, model: savedModel }}
-                          session={liveSession?.provider_id ? { providerId: liveSession.provider_id, model: liveSession.model } : null}
-                          effort={pickerEffort}
-                          efforts={pickerEfforts}
-                          onPick={(providerId, model) => void pickModel(providerId, model)}
-                          onEffort={changeEffort}
-                          onClose={() => setPickerOpen(false)}
-                          labels={{
-                            menu: t("modelMenu"),
-                            provider: t("pickerProvider"),
-                            search: t("pickerSearch"),
-                            noMatches: t("pickerNoMatches"),
-                            noModels: t("pickerNoModels"),
-                            noProviders: t("pickerNoProviders"),
-                            effort: t("reasoningEffort"),
-                            effortDefault: t("reasoningEffortNone"),
-                            effortDefaultHint: t("pickerEffortDefaultHint"),
-                            effortOutside: t("effortOutsideHint"),
-                            current: t("pickerCurrent"),
-                            vision: t("pickerVision"),
-                            levels: {
-                              minimal: t("reasoningEffortMinimal"),
-                              low: t("reasoningEffortLow"),
-                              medium: t("reasoningEffortMedium"),
-                              high: t("reasoningEffortHigh"),
-                              xhigh: t("reasoningEffortXhigh"),
-                              max: t("reasoningEffortMax"),
-                            },
-                          }}
-                        />
-                      </ModelPickerButton>
-                      {contextLimit > 0 && (
-                        <ContextMeter
-                          segments={contextSegments}
-                          limit={contextLimit}
-                          side="top"
-                          align="end"
-                          // A composer this narrow has no room for the meter beside the model menu:
-                          // it would push the row to a third line, so it steps aside.
-                          className="ml-auto shrink-0 @max-[420px]:hidden"
-                        />
-                      )}
+                          label={t("modelMenu")}
+                          effort={effortLabel}
+                          onClick={() => void openPicker()}
+                        >
+                          <ModelPicker
+                            open={pickerOpen}
+                            providers={providerRows}
+                            defaultProviderId={providerRows.find((row) => row.pinned)?.id ?? providerRows[0]?.id ?? ""}
+                            saved={{ providerId: savedProviderId, model: savedModel }}
+                            session={liveSession?.provider_id ? { providerId: liveSession.provider_id, model: liveSession.model } : null}
+                            effort={pickerEffort}
+                            efforts={pickerEfforts}
+                            onPick={(providerId, model) => void pickModel(providerId, model)}
+                            onEffort={changeEffort}
+                            onClose={() => setPickerOpen(false)}
+                            labels={{
+                              menu: t("modelMenu"),
+                              provider: t("pickerProvider"),
+                              search: t("pickerSearch"),
+                              noMatches: t("pickerNoMatches"),
+                              noModels: t("pickerNoModels"),
+                              noProviders: t("pickerNoProviders"),
+                              effort: t("reasoningEffort"),
+                              effortDefault: t("reasoningEffortNone"),
+                              effortDefaultHint: t("pickerEffortDefaultHint"),
+                              effortOutside: t("effortOutsideHint"),
+                              current: t("pickerCurrent"),
+                              vision: t("pickerVision"),
+                              levels: effortLevels,
+                            }}
+                          />
+                        </ModelPickerButton>
+                      </div>
                     </div>
                   }
                   labels={{
@@ -1840,36 +2259,44 @@ function Workbench({ settings, changeSetting }: {
 
         {/* The column stays mounted while it is closed, so a panel keeps what it loaded and the
             closing animation has something to show. */}
-        {sessionId && columnMounted && (launcher || panel) ? (
-            <RightColumn open={rightOpen} onClosed={() => setColumnClosing(false)}>
+        {columnMounted && (launcher || activePanel) ? (
+          <RightColumn open={rightOpen} onClosed={() => {
+            setColumnClosing(false);
+            // The column opens again on its launcher, which lists every panel: the panel that was
+            // showing is not what the person asked for when they pressed the sidebar's button again.
+            setLauncher(true);
+          }}>
             {launcher ? (
               <PanelLauncher
                 title={t("panels")}
                 panels={panels}
-                active={panel}
+                active={activePanel}
+                tabs={tabs}
                 onOpen={(id) => {
                   if (id === "terminal") {
+                    // The terminal is the dock at the bottom, not a column panel: it opens there,
+                    // and the column folds away.
                     setTerminalMounted(true);
                     setTerminalOpen(true);
-                    setLauncher(false);
+                    setLauncher(true);
                     closeColumn();
                     return;
                   }
-                  setPanel(id);
-                  setLauncher(false);
-                  setRightOpen(true);
+                  openPanel(id);
                 }}
                 onClose={closeColumn}
               />
-            ) : panel ? (
+            ) : activePanel ? (
               <SidePanel
-                panel={panel}
+                panel={activePanel}
                 sessionId={sessionId}
-                cwd={session?.cwd ?? ""}
+                cwd={columnCwd}
                 session={session}
                 overview={overview}
                 onOpenSession={(id) => void openSession(id)}
                 onClose={closeColumn}
+                tabs={tabs}
+                refreshKey={folderRefresh}
               />
             ) : null}
           </RightColumn>
@@ -1909,8 +2336,8 @@ function SplashGate({ onDone }: { onDone: () => void }) {
  * a claim and what it means in practice.
  */
 const PRINCIPLES = [
-  { title: "principleModel", body: "principleModelBody" },
-  { title: "principleContext", body: "principleContextBody" },
+  { title: "principleMinimal", body: "principleMinimalBody" },
+  { title: "principleResults", body: "principleResultsBody" },
   { title: "principleControl", body: "principleControlBody" },
 ] as const;
 
@@ -2088,20 +2515,22 @@ function ChangesCard({ files, cwd, sessionId, source }: {
   const added = files.reduce((n, f) => n + f.added, 0);
   const deleted = files.reduce((n, f) => n + f.deleted, 0);
   return (
-    <ToolResult
-      data-testid="changes-card"
-      tool="git"
-      kind="custom"
-      icon={<FolderGit2 className="size-icon-s" />}
-      title={t("filesChanged", { count: files.length })}
-      meta={`+${added} −${deleted}`}
-      status="success"
-      defaultOpen={false}
-    >
-      <div className="flex flex-col gap-2">
-        {files.map((file) => <ChangedFile key={file.path} file={file} cwd={cwd} sessionId={sessionId} source={source} />)}
-      </div>
-    </ToolResult>
+    // The library's row passes no test id through to the page, so the card carries its own wrapper.
+    <div data-testid="changes-card">
+      <ToolResult
+        tool="git"
+        kind="custom"
+        icon={<FolderGit2 className="size-icon-s" />}
+        title={t("filesChanged", { count: files.length })}
+        meta={`+${added} −${deleted}`}
+        status="success"
+        defaultOpen={false}
+      >
+        <div className="flex flex-col gap-2">
+          {files.map((file) => <ChangedFile key={file.path} file={file} cwd={cwd} sessionId={sessionId} source={source} />)}
+        </div>
+      </ToolResult>
+    </div>
   );
 }
 
@@ -2117,13 +2546,20 @@ function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
   const line = item.note === "stall-warning" ? t("stallWarning")
     : item.note === "stall-stop" ? t("stallStop")
       : item.note === "compacted" ? t("compacted")
-        : item.note === "context-edited" ? `${t("contextEdited")} ${t("tokensNow", { count: item.tokens ?? 0 })}`
-          : item.text;
+        : item.note === "auto-compacted"
+          ? t("autoCompacted", { percent: item.window ? Math.round(((item.usage ?? 0) / item.window) * 100) : 0 })
+          : item.note === "context-edited" ? `${t("contextEdited")} ${t("tokensNow", { count: item.tokens ?? 0 })}`
+            : item.note === "compact-failed" ? t("compactFailed", { error: item.text })
+              : item.text;
+  // A compaction that was refused is the one line here that is a failure, so it is the one that is
+  // not a quiet aside.
+  const failed = item.note === "compact-failed";
   const dataNote = item.note ?? undefined;
+  const folded = item.note === "compacted" || item.note === "auto-compacted";
   return (
-    <div data-testid="thread-note" data-note={dataNote} className="flex flex-col gap-1 text-caption text-tertiary">
-      <span className="italic">{line}</span>
-      {item.note === "compacted" && item.summary ? (
+    <div data-testid="thread-note" data-note={dataNote} className={cn("flex flex-col gap-1 text-caption", failed ? "text-pen-pink" : "text-tertiary")}>
+      <span className={cn(!failed && "italic")}>{line}</span>
+      {folded && item.summary ? (
         <>
           <button
             type="button"
@@ -2137,7 +2573,7 @@ function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
             {t("compactedShown")}
           </button>
           <AgentDisclosure open={open}>
-            <pre data-testid="thread-note-summary" className="max-h-64 overflow-auto whitespace-pre-wrap rounded-md border border-border bg-muted/40 p-2 font-sans text-caption text-muted-foreground">{item.summary}</pre>
+            <pre data-testid="thread-note-summary" className="scrollbar-visible max-h-64 overflow-auto whitespace-pre-wrap rounded-md border border-border bg-muted/40 p-2 font-sans text-caption text-muted-foreground">{item.summary}</pre>
           </AgentDisclosure>
         </>
       ) : null}
@@ -2148,36 +2584,85 @@ function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
 /**
  * One turn of the conversation, drawn the way the library's chat example draws one: the person's
  * message, then one message of the agent's holding everything the turn produced in the order it
- * happened — the plan, the calls, the approvals, the changes, the reply — with the activity card
- * last. Each row is drawn by `ThreadItem`.
+ * happened — the plan, the calls, the approvals, the changes, the reply. Each row is drawn by
+ * `ThreadItem`; tool calls that ran one after another are drawn together by `ToolGroup`.
  */
+/** The source of a fenced block, as Markdown hands it over: text, with the one newline it adds. */
+function codeText(children: unknown): string {
+  const flat = Array.isArray(children) ? children.map((part) => (typeof part === "string" ? part : "")).join("") : children;
+  return String(flat ?? "").replace(/\n$/, "");
+}
+
 /**
- * How the Markdown of a reply is drawn. A fenced block that names a language is the library's
- * code block, with the language and a copy button; a fenced block without one keeps its line
- * breaks; anything else is drawn as Markdown draws it.
+ * A block that grows into place. A code block that appeared at its full height in one frame would
+ * move everything under it, and with the end of the reply held at the bottom of the box that is a
+ * jump of the whole reply. The rows go from nothing to the block's own height, so a block that is
+ * still being written keeps growing after it has arrived.
  */
-const markdownCode: Components = {
-  pre: ({ children }) => {
-    const only = Array.isArray(children) ? children[0] : children;
-    // The code renderer below already drew the block; only a nameless block needs the element.
-    return isValidElement(only) && only.type === CodeBlock ? <>{children}</> : (
-      <pre className="w-full overflow-x-auto rounded-md border border-border bg-muted/40 p-2 font-mono text-caption">{children}</pre>
-    );
-  },
-  code: ({ className, children }) => {
-    const named = /language-([\w+#.-]+)/.exec(className ?? "")?.[1];
-    if (!named) return <code className={className}>{children}</code>;
-    const text = String(children ?? "").replace(/\n$/, "");
-    return (
-      <CodeBlock
-        className="my-1"
-        code={text}
-        language={codeLanguageOf(named)}
-        onCopy={() => bridge()?.clipboardWriteText?.(text) ?? Promise.reject(new Error("no clipboard"))}
-      />
-    );
-  },
+function GrowingBlock({ children }: { children: ReactNode }) {
+  const reduce = useReducedMotion() ?? false;
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    const frame = requestAnimationFrame(() => setOpen(true));
+    return () => cancelAnimationFrame(frame);
+  }, []);
+  if (reduce) return <>{children}</>;
+  return (
+    <div className={cn("grid transition-[grid-template-rows] duration-200 ease-out", open ? "grid-rows-[1fr]" : "grid-rows-[0fr]")}>
+      <div className="min-h-0 overflow-hidden">{children}</div>
+    </div>
+  );
+}
+
+/**
+ * How the Markdown of a reply is drawn. A fenced block is the library's code block, with the
+ * language and a copy button; anything else is drawn as Markdown draws it. While a reply is being
+ * written a block grows into place (`grow`), so that it does not move the reply in one frame.
+ */
+const markdownComponents = (grow: boolean): Components => {
+  const block = (node: ReactNode) => (grow ? <GrowingBlock>{node}</GrowingBlock> : <>{node}</>);
+  return {
+    pre: ({ children }) => {
+      const only = Array.isArray(children) ? children[0] : children;
+      // A fenced block is always the library's block, named or not, drawn by `code` below — with
+      // its growth wrapper around it while the reply is being written. Both are left as they are:
+      // reading a block's source out of an element that is itself a block is how it turned into
+      // "[object Object]".
+      if (isValidElement(only) && (only.type === CodeBlock || only.type === GrowingBlock)) return <>{children}</>;
+      // A fence whose language has not arrived yet is drawn as the block it is about to be: a bare
+      // <pre> that then became a block with a header and a gutter would move everything under it.
+      if (isValidElement(only)) {
+        const text = codeText((only.props as { children?: unknown }).children);
+        return block(
+          <CodeBlock
+            className="my-1"
+            code={text}
+            language="text"
+            onCopy={() => bridge()?.clipboardWriteText?.(text) ?? Promise.reject(new Error("no clipboard"))}
+          />,
+        );
+      }
+      return <pre className="scrollbar-visible w-full overflow-x-auto rounded-md border border-border bg-muted/40 p-2 font-mono text-caption">{children}</pre>;
+    },
+    code: ({ className, children }) => {
+      const named = /language-([\w+#.-]+)/.exec(className ?? "")?.[1];
+      if (!named) return <code className={className}>{children}</code>;
+      const text = codeText(children);
+      return block(
+        <CodeBlock
+          className="my-1"
+          code={text}
+          language={codeLanguageOf(named)}
+          onCopy={() => bridge()?.clipboardWriteText?.(text) ?? Promise.reject(new Error("no clipboard"))}
+        />,
+      );
+    },
+  };
 };
+
+/** The Markdown of a reply that is read back, and of one that is being written. */
+const markdownCode = markdownComponents(false);
+const markdownCodeLive = markdownComponents(true);
 
 /** The thought as the lines a person reads: one per sentence, the last still being written. */
 function thoughtLines(text: string): string[] {
@@ -2190,6 +2675,7 @@ function thoughtLines(text: string): string[] {
  * folds to "Thought for 9 s", to be opened when the person wants to read it.
  */
 function ReasoningBlock({ item, live }: { item: Extract<Item, { kind: "reasoning" }>; live: boolean }) {
+  const { t } = useI18n();
   // How long the model thought: counted while it thinks, fixed once it moves on.
   const [now, setNow] = useState(() => nowSeconds());
   useEffect(() => {
@@ -2199,62 +2685,313 @@ function ReasoningBlock({ item, live }: { item: Extract<Item, { kind: "reasoning
   }, [live]);
   const seconds = Math.max(0, Math.round((item.endedAt ?? (live ? now : item.at ?? now)) - (item.at ?? now)));
   const rows = useMemo<AgentActivityItem[]>(() => thoughtLines(item.text).map((content, at) => ({ id: `${item.id}:${at}`, type: "text", content })), [item.id, item.text]);
+  // Nexon: the block says how long the thought took in our own wording, so that it reads like
+  // every other length of time in the conversation.
+  const duration = durationText(seconds, t);
   return (
     <div data-testid="thread-reasoning" data-seconds={seconds}>
-      <AgentActivity items={rows} contentType="text" status={live ? "working" : "complete"} duration={seconds} />
+      <AgentActivity
+        items={rows}
+        contentType="text"
+        status={live ? "working" : "complete"}
+        duration={seconds}
+        maxHeight={320}
+        activeLabel={t("thinkingFor", { duration })}
+        summary={t("thoughtFor", { duration })}
+      />
     </div>
   );
 }
 
-function TurnBlock({ turn, cwd, sessionId, todo, busy, current, onApprove }: {
+/** A row of the turn that is a tool call. */
+type ToolRow = Extract<Item, { kind: "tool" }>;
+
+/**
+ * Tool calls that ran one after another, folded into one line once they are over: how many ran and
+ * how long they took together. It opens while a call is running and folds when the last one ends;
+ * either way the person can open and close it. A single call is drawn on its own (see `TurnBlock`),
+ * so a lone command is never hidden behind a summary.
+ */
+function ToolGroup({ rows, cwd, sessionId, onApprove }: {
+  rows: { item: ToolRow; live: boolean }[];
+  cwd: string;
+  sessionId: string | null;
+  onApprove: (id: string, allow: boolean) => Promise<void>;
+}) {
+  const { t } = useI18n();
+  const reduce = useReducedMotion() ?? false;
+  const running = rows.some((row) => row.item.status === "running");
+  // The first render counts as a change, so a group that is already running when it appears opens
+  // at once, and one that arrives finished stays folded.
+  const [open, setOpen] = useStatusOpen({
+    status: running ? "working" : "complete",
+    initialStatus: "complete",
+    defaultOpen: false,
+    decide: (previous, next) => (previous === "complete" && next === "working" ? true
+      : previous === "working" && next === "complete" ? false
+        : undefined),
+  });
+
+  // How long the group took: from the first call's start to the last one's end, counted while it runs.
+  const first = rows[0].item.startedAt;
+  const last = rows[rows.length - 1].item.endedAt;
+  const [now, setNow] = useState(() => nowSeconds());
+  useEffect(() => {
+    if (!running) return;
+    const timer = window.setInterval(() => setNow(nowSeconds()), 500);
+    return () => window.clearInterval(timer);
+  }, [running]);
+  const seconds = first !== undefined && (last !== undefined || running)
+    ? Math.max(0, Math.round((last ?? now) - first))
+    : null;
+
+  return (
+    <div data-testid="tool-group" data-open={open ? "true" : "false"} className="w-full">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+        className="group flex h-7 min-w-0 items-center gap-1.5 rounded-full text-left font-medium text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+      >
+        <span className="truncate">{t(rows.length === 1 ? "toolGroupOne" : "toolGroupOther", { count: rows.length })}</span>
+        {seconds !== null ? <span className="shrink-0 tabular-nums text-tertiary">{durationText(seconds, t)}</span> : null}
+        {/* The triangle points the way the panel opens: up while it is open. */}
+        <motion.span
+          aria-hidden="true"
+          animate={{ rotate: open ? 180 : 0 }}
+          transition={reduce ? { duration: 0 } : SPRING_SWAP}
+          className="inline-flex shrink-0 text-muted-foreground/70 group-hover:text-foreground"
+        >
+          <ChevronDown className="size-3.5" />
+        </motion.span>
+      </button>
+      <AgentDisclosure open={open} className="grid gap-1">
+        {rows.map(({ item, live }) => (
+          <ThreadItem key={item.id} item={item} cwd={cwd} sessionId={sessionId} live={live} onApprove={onApprove} />
+        ))}
+      </AgentDisclosure>
+    </div>
+  );
+}
+
+/**
+ * One turn of the conversation: the person's message, then one message of the agent's holding
+ * everything the turn produced in the order it happened — the calls, the approvals, the changes,
+ * the reply. Each row is drawn by `ThreadItem`; tool calls that ran one after another are drawn
+ * together by `ToolGroup`.
+ *
+ * It is memoized on its own props, and `threadTurns` hands back the same turn while nothing in it
+ * changed: a long conversation is not redrawn from the top because its last reply grew.
+ */
+const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current, attachments, onApprove }: {
   turn: ThreadTurn<Item>;
   cwd: string;
   sessionId: string | null;
-  /** The plan the turn is making; empty when there is none. */
-  todo: TodoRow[];
   /** Whether the conversation is running a turn. */
   busy: boolean;
   /** Whether this is the turn the running turn is: the last one. */
   current: boolean;
+  /** Every attachment of the conversation, for the pictures a message carried. */
+  attachments: Attachment[];
   onApprove: (id: string, allow: boolean) => Promise<void>;
 }) {
   const user = turn.user;
-  // A card with no tool call shows nothing, and leaves no empty row in the turn.
-  const shown = turn.rows.filter((row) => row.kind !== "activity" || row.entries.some((entry) => entry.kind === "tool"));
+  const shown = turn.rows;
+  // The pictures the person's message carried, looked up by the name the service kept.
+  const pictures = useMemo(() => {
+    if (user?.kind !== "user" || !user.attachments?.length || !sessionId) return [];
+    return user.attachments
+      .map((name) => attachments.find((row) => row.name === name && row.kind === "image"))
+      .filter((row): row is Attachment => row !== undefined);
+  }, [user, attachments, sessionId]);
+  // The line under the reply: what this turn's calls used. Only the turn's last reply carries it,
+  // and only once the turn is over.
+  const stats = shown.find((row): row is StatsRow => row.kind === "stats");
+  const lastReply = shown.reduce((last, row, index) => (row.kind === "assistant" ? index : last), -1);
+  const startedAt = user?.kind === "user" ? user.at : undefined;
+  // Tool calls that ran one after another are drawn as one group; anything else — a reply, an
+  // approval, a note, the changed files — ends the group and is drawn where it happened.
+  const blocks: { key: string; rows: { item: Item; index: number }[] }[] = [];
+  shown.forEach((item, index) => {
+    const previous = blocks[blocks.length - 1];
+    if (item.kind === "tool" && previous && previous.rows[0].item.kind === "tool") {
+      previous.rows.push({ item, index });
+      return;
+    }
+    blocks.push({ key: item.id, rows: [{ item, index }] });
+  });
   return (
     <>
       {user?.kind === "user" ? (
         <Message from="user" animateIn={user.fresh === true}>
           <MessageBubble variant="solid" animateIn={user.fresh === true}>
-            <MessageContent>{user.text}</MessageContent>
+            {/* The bubble's own surface and text colour come from its content: without it the
+                message is plain text on the page, with no bubble in either theme. */}
+            <MessageBubbleContent>
+              {pictures.length > 0 ? (
+                <div className="mb-1.5 flex flex-wrap gap-1.5">
+                  {pictures.map((row) => (
+                    <img
+                      key={row.id}
+                      src={`/api/sessions/${sessionId}/attachments/${encodeURIComponent(row.id)}`}
+                      alt={row.name}
+                      className="max-h-40 max-w-56 rounded-lg border border-border object-cover"
+                    />
+                  ))}
+                </div>
+              ) : null}
+              <MessageContent>{user.text}</MessageContent>
+            </MessageBubbleContent>
           </MessageBubble>
         </Message>
       ) : null}
       {shown.length > 0 ? (
-        <Message from="assistant" animateIn={shown.some((row) => "fresh" in row && row.fresh === true)}>
+        // The turn that is running does not pop in: its rows arrive one after another, and a reply
+        // that is still being written would be drawn under the entrance's scale and translate, which
+        // shows as a ghosted text. The person's own message keeps its pop.
+        <Message from="assistant" animateIn={!(busy && current) && shown.some((row) => "fresh" in row && row.fresh === true)}>
           <MessageContent className="w-full gap-2">
-            {todo.length > 0 ? <TodoList items={todo} /> : null}
-            {shown.map((item, row) => (
-              <div key={item.id} className="w-full">
-                <ThreadItem
-                  item={item}
-                  cwd={cwd}
-                  sessionId={sessionId}
-                  // The last row of the last turn is the one the turn is still producing.
-                  live={busy && current && row === shown.length - 1}
-                  onApprove={onApprove}
-                />
-              </div>
-            ))}
+            {blocks.map((block) => {
+              const live = (index: number) => busy && current && index === shown.length - 1;
+              if (block.rows.length > 1) {
+                const tools = block.rows as { item: ToolRow; index: number }[];
+                return (
+                  <ToolGroup
+                    key={block.key}
+                    rows={tools.map(({ item, index }) => ({ item, live: live(index) }))}
+                    cwd={cwd}
+                    sessionId={sessionId}
+                    onApprove={onApprove}
+                  />
+                );
+              }
+              const { item, index } = block.rows[0];
+              return (
+                <div key={block.key} className="w-full">
+                  <ThreadItem
+                    item={item}
+                    cwd={cwd}
+                    sessionId={sessionId}
+                    // The last row of the last turn is the one the turn is still producing.
+                    live={live(index)}
+                    onApprove={onApprove}
+                  />
+                  {/* The line under the turn's last reply, once the turn is over. It is drawn here
+                      rather than handed to the row, so that a row whose own content did not change
+                      is not drawn again when the line appears. */}
+                  {stats && stats.endedAt !== undefined && index === lastReply
+                    ? <TurnFooter stats={stats} startedAt={startedAt} />
+                    : null}
+                </div>
+              );
+            })}
           </MessageContent>
         </Message>
       ) : null}
     </>
   );
+});
+
+/** The totals of one turn's model calls, as the reducer keeps them. */
+type StatsRow = Extract<Item, { kind: "stats" }>;
+
+/**
+ * The quiet line under a reply: when the turn ended, how long it took, and what it produced. The
+ * speed is the model's own pace while it was writing — the tokens it wrote over the time between
+ * its first piece and its last, with the wait before the first piece and the tools' time left out
+ * — so a turn that thought for a long time first does not look like a slow model. A conversation
+ * read back from its journal has no such times, and then says no speed at all.
+ */
+function TurnFooter({ stats, startedAt }: { stats: StatsRow; startedAt?: number }) {
+  const { t } = useI18n();
+  const ended = stats.endedAt ?? 0;
+  const seconds = startedAt !== undefined ? Math.max(0, ended - startedAt) : null;
+  const rate = tokensPerSecond(stats.rateTokens, stats.streamMs);
+  const time = ended > 0
+    ? new Date(ended * 1000).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })
+    : null;
+  return (
+    <div data-testid="turn-footer" className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 px-1 text-caption text-tertiary">
+      {time ? <span>{time}</span> : null}
+      {seconds !== null ? <span>{t("turnTook", { duration: durationText(seconds, t) })}</span> : null}
+      {stats.outputTokens > 0 ? <span>{t("turnTokens", { count: stats.outputTokens })}</span> : null}
+      {rate !== null ? <span>{t("turnSpeed", { rate })}</span> : null}
+    </div>
+  );
 }
 
-/** One row of a turn. The turn's message wraps it (see `TurnBlock`); a row is only its own content. */
-function ThreadItem({ item, cwd, sessionId, live, onApprove }: {
+/**
+ * The text a streaming reply shows. What has arrived is shown a little at a time, at a pace that
+ * keeps up with what is waiting, so the text grows steadily and the tail keeps filling in after
+ * the last piece has arrived (see `nextReveal`). Nothing is held back when the person asked for
+ * less motion or the window is not in front.
+ *
+ * `live` only decides where the text starts: a reply that is being written starts empty and is
+ * filled in from its first character, while one read back from a conversation is shown whole.
+ */
+function useRevealed(text: string, live: boolean): string {
+  const reduce = useReducedMotion() ?? false;
+  const [shown, setShown] = useState(live ? "" : text);
+  const revealRef = useRef(startReveal(live ? 0 : text.length));
+  useEffect(() => {
+    const whole = () => { revealRef.current = startReveal(text.length); setShown(text); };
+    if (reduce || document.hidden || text.length <= revealRef.current.shown) { whole(); return; }
+    let frame = 0;
+    const tick = (now: number) => {
+      const next = nextReveal(revealRef.current, text.length, now);
+      revealRef.current = next;
+      setShown(text.slice(0, next.shown));
+      frame = next.shown < text.length ? requestAnimationFrame(tick) : 0;
+    };
+    frame = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frame);
+  }, [text, reduce]);
+  return shown;
+}
+
+/**
+ * A reply, with what its Markdown makes of it. Parsing the Markdown is the costly part of drawing
+ * a reply, so it is done once per text rather than once per render: while a reply streams, every
+ * frame re-parses only the reply that grew.
+ */
+function ReplyRow({ item }: { item: Extract<Item, { kind: "assistant" }> }) {
+  const text = useRevealed(item.text, item.live === true);
+  const { plain, citations } = useMemo(
+    () => ({ plain: withoutPlanFence(text, item.live === true), citations: answerCitations(text) }),
+    [text, item.live],
+  );
+  const body = useMemo(() => (
+    <div className="prose prose-sm max-w-none dark:prose-invert">
+      <ReactMarkdown remarkPlugins={[remarkGfm]} components={item.live ? markdownCodeLive : markdownCode}>{plain}</ReactMarkdown>
+    </div>
+  ), [plain, item.live]);
+  const onCopy = useCallback(
+    () => bridge()?.clipboardWriteText?.(plain) ?? Promise.reject(new Error("no clipboard")),
+    [plain],
+  );
+  return (
+    <div className="w-full">
+      {/* The library's reply container: the text while it streams, then a copy action and the
+          sources, so a reply can be kept without selecting it by hand. The container marks its
+          own state with `data-state`; it takes no other attribute. */}
+      <StreamingResponse
+        status={item.live ? "streaming" : "complete"}
+        copyText={plain}
+        onCopy={onCopy}
+        sources={citations}
+      >
+        {body}
+      </StreamingResponse>
+    </div>
+  );
+}
+
+/**
+ * One row of a turn. The turn's message wraps it (see `TurnBlock`); a row is only its own content.
+ * It is memoized on its own props, so a turn whose reply is still streaming does not redraw the
+ * rows above it.
+ */
+const ThreadItem = memo(function ThreadItem({ item, cwd, sessionId, live, onApprove }: {
   item: Item;
   /** The folder the conversation works in, where the changed files are. */
   cwd: string;
@@ -2266,43 +3003,36 @@ function ThreadItem({ item, cwd, sessionId, live, onApprove }: {
 }) {
   const { t } = useI18n();
   if (item.kind === "reasoning") return <ReasoningBlock item={item} live={live} />;
-  if (item.kind === "assistant") {
-    const citations = answerCitations(item.text);
-    const plain = withoutPlanFence(item.text);
-    return (
-      <div className="w-full">
-        {/* The library's reply container: the text while it streams, then a copy action and the
-            sources, so a reply can be kept without selecting it by hand. The container marks its
-            own state with `data-state`; it takes no other attribute. */}
-        <StreamingResponse
-          status={item.live ? "streaming" : "complete"}
-          copyText={plain}
-          onCopy={() => bridge()?.clipboardWriteText?.(plain) ?? Promise.reject(new Error("no clipboard"))}
-          sources={citations}
-        >
-          <div className="prose prose-sm max-w-none dark:prose-invert">
-            <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownCode}>{plain}</ReactMarkdown>
-          </div>
-        </StreamingResponse>
-        {item.live && <span className="ml-1 inline-block size-2 animate-pulse rounded-full bg-pen-blue" />}
-      </div>
-    );
-  }
-  if (item.kind === "activity") {
-    return <TurnActivity card={item} />;
-  }
+  if (item.kind === "assistant") return <ReplyRow item={item} />;
   if (item.kind === "tool") {
     // How long the command took, when both of its ends were seen.
     const seconds = item.startedAt !== undefined && item.endedAt !== undefined ? Math.max(0, Math.round(item.endedAt - item.startedAt)) : null;
+    // A built-in file tool is not a shell command: it has no `command`, and its output is not a shell
+    // transcript. Naming it `bash` made every read and search look like a terminal run.
+    const toolName = item.name ?? "bash";
+    // The row is named by the tool that ran, in the page's language. What the tool worked on is
+    // kept apart from that name: a shell command is the row's own text, while a tool that is not a
+    // shell command carries its arguments as the label the service sanitized ("read {\"path\":…}"),
+    // which would otherwise repeat the tool's name. The service's English description of such a tool
+    // ("Built-in tool read") says the same thing twice and is not shown at all.
+    const label = t("toolLabel", { tool: toolName });
+    const shell = toolName === "bash";
+    const described = /^(?:Built-in|MCP) tool \S+$/.test(item.description ?? "") ? "" : (item.description ?? "");
+    const command = item.command.split("\n")[0];
+    const callArguments = shell ? "" : command.replace(new RegExp(`^${toolName}\\s*`), "");
+    const detail = shell ? (described || command) : (item.target || "");
     return (
       <ToolResult
-        tool="bash"
-        title={item.description || item.command.split("\n")[0]}
+        tool={callArguments}
+        title={detail ? `${label} · ${detail}` : label}
         status={item.status === "running" ? "running" : item.status === "success" ? "success" : "error"}
-        meta={seconds === null ? undefined : t("tookSeconds", { seconds })}
+        // Open while the call runs, folded once it has ended — and a row that is already over when
+        // it appears (a conversation read back, a group opened later) starts folded too.
+        defaultOpen={item.status === "running"}
+        meta={seconds === null ? undefined : durationText(seconds, t)}
         copyText={item.output}
       >
-        <ToolResultOutput language="bash">
+        <ToolResultOutput language={toolName === "bash" ? "bash" : "text"}>
           {/* A denied call carries its own reason ("this folder is not trusted yet", "a hook blocked
               it"); the generic sentence would name the wrong cause. */}
           {item.status === "denied" ? (item.output?.trim() || t("commandBlocked"))
@@ -2322,6 +3052,30 @@ function ThreadItem({ item, cwd, sessionId, live, onApprove }: {
         tool={item.command}
         title={t("approvalTitle")}
         description={reason}
+        preview={item.preview ? (
+          <div className="grid gap-2" data-testid="approval-preview">
+            <div className="text-xs font-medium text-foreground">
+              {item.preview.kind === "write" ? t("approvalPreviewWrite") : t("approvalPreviewEdit")}
+            </div>
+            {item.preview.blocks.map((block, at) => (
+              <div key={at} className="grid gap-1">
+                {block.before !== undefined ? (
+                  <div className="grid gap-1">
+                    <span className="text-[11px] text-muted-foreground">{t("approvalPreviewBefore")}</span>
+                    <ToolApprovalCode code={block.before} language="text" />
+                  </div>
+                ) : null}
+                <div className="grid gap-1">
+                  <span className="text-[11px] text-muted-foreground">{t("approvalPreviewAfter")}</span>
+                  <ToolApprovalCode code={block.after} language="text" />
+                </div>
+              </div>
+            ))}
+            {item.preview.truncated ? (
+              <div className="text-[11px] text-muted-foreground">{t("approvalPreviewTruncated")}</div>
+            ) : null}
+          </div>
+        ) : undefined}
         status={item.status === "pending" ? "pending" : item.status === "approved" ? "approved" : "denied"}
         onApprove={() => void onApprove(item.approvalId, true)}
         onDeny={() => void onApprove(item.approvalId, false)}
@@ -2347,5 +3101,5 @@ function ThreadItem({ item, cwd, sessionId, live, onApprove }: {
       {item.detail && !item.stopped ? <span className="text-tertiary">{item.detail}</span> : null}
     </div>
   );
-}
+});
 

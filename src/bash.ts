@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { resolveTrustedBinary } from "./trusted-bin.js";
 
 export interface BashResult {
   output: string;
@@ -81,9 +82,24 @@ export function runBash(
   env: Record<string, string>,
   signal?: AbortSignal,
 ): Promise<BashResult> {
+  // A `bash.exe` dropped in the workdir must never be the one that runs. The
+  // absolute path is resolved from the process PATH, not from the model's cwd.
+  let shell: string;
+  try {
+    shell = resolveTrustedBinary("bash", workdir);
+  } catch (err) {
+    return Promise.resolve({
+      output: err instanceof Error ? err.message : String(err),
+      exitCode: 127,
+      truncated: false,
+      timedOut: false,
+      aborted: false,
+      durationMs: 0,
+    });
+  }
   const t0 = Date.now();
   return new Promise((resolve) => {
-    const child = spawn("bash", ["-lc", command], {
+    const child = spawn(shell, ["-lc", command], {
       cwd: workdir,
       env,
       detached: true,

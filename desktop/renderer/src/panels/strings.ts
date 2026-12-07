@@ -33,7 +33,13 @@ const en = {
   mcpDesc: "The MCP servers and their tools.",
   traceDesc: "Each model call, with its inputs and timings.",
   snapshotsDesc: "Checkpoints to roll the folder back to.",
-  openPanel: "Open",
+
+  // The column's tab strip, and what a panel says when it has nothing to show.
+  panelTabs: "Panels",
+  openPanelList: "Show all panels",
+  closeTab: "Close {title}",
+  panelNeedsSession: "Open a conversation to see this panel.",
+  panelNoFolder: "No folder is open.",
 
   // Shared
   closePanel: "Close panel",
@@ -76,6 +82,10 @@ const en = {
   gitWorktrees: "Worktrees",
   gitPullRequest: "Pull request",
   gitClean: "The working tree is clean.",
+  gitStaged: "Staged",
+  gitUnstaged: "Unstaged",
+  gitStagedEmpty: "Nothing is staged.",
+  gitUnstagedEmpty: "No unstaged changes.",
   gitFile: "File",
   gitActions: "Actions",
   gitStage: "Stage",
@@ -228,7 +238,13 @@ const zhCN: Record<PanelStringKey, string> = {
   mcpDesc: "MCP 服务器及其工具。",
   traceDesc: "每次模型调用的输入与耗时。",
   snapshotsDesc: "可把文件夹回滚到的检查点。",
-  openPanel: "打开",
+
+  // 列顶的标签条，以及面板没有内容时说的话。
+  panelTabs: "面板",
+  openPanelList: "显示全部面板",
+  closeTab: "关闭{title}",
+  panelNeedsSession: "打开一个会话后才能查看这个面板。",
+  panelNoFolder: "还没有打开文件夹。",
 
   closePanel: "关闭面板",
   refresh: "刷新",
@@ -268,6 +284,10 @@ const zhCN: Record<PanelStringKey, string> = {
   gitWorktrees: "工作树",
   gitPullRequest: "合并请求",
   gitClean: "工作区是干净的。",
+  gitStaged: "已暂存",
+  gitUnstaged: "未暂存",
+  gitStagedEmpty: "没有已暂存的改动。",
+  gitUnstagedEmpty: "没有未暂存的改动。",
   gitFile: "文件",
   gitActions: "操作",
   gitStage: "暂存",
@@ -413,7 +433,13 @@ const ja: Record<PanelStringKey, string> = {
   mcpDesc: "MCP サーバーとそのツール。",
   traceDesc: "各モデル呼び出しの入力と所要時間。",
   snapshotsDesc: "フォルダーを巻き戻せるチェックポイント。",
-  openPanel: "開く",
+
+  // カラム上部のタブと、パネルに表示するものが無いときの言葉。
+  panelTabs: "パネル",
+  openPanelList: "すべてのパネルを表示",
+  closeTab: "{title} を閉じる",
+  panelNeedsSession: "会話を開くとこのパネルが表示されます。",
+  panelNoFolder: "フォルダーが開かれていません。",
 
   closePanel: "パネルを閉じる",
   refresh: "更新",
@@ -453,6 +479,10 @@ const ja: Record<PanelStringKey, string> = {
   gitWorktrees: "ワークツリー",
   gitPullRequest: "プルリクエスト",
   gitClean: "作業ツリーはクリーンです。",
+  gitStaged: "ステージ済み",
+  gitUnstaged: "未ステージ",
+  gitStagedEmpty: "ステージされた変更はありません。",
+  gitUnstagedEmpty: "未ステージの変更はありません。",
   gitFile: "ファイル",
   gitActions: "操作",
   gitStage: "ステージ",
@@ -598,7 +628,13 @@ const ko: Record<PanelStringKey, string> = {
   mcpDesc: "MCP 서버와 그 도구.",
   traceDesc: "각 모델 호출의 입력과 소요 시간.",
   snapshotsDesc: "폴더를 되돌릴 수 있는 체크포인트.",
-  openPanel: "열기",
+
+  // 열 상단의 탭과, 패널에 보여 줄 것이 없을 때의 문구.
+  panelTabs: "패널",
+  openPanelList: "모든 패널 보기",
+  closeTab: "{title} 닫기",
+  panelNeedsSession: "대화를 열면 이 패널을 볼 수 있습니다.",
+  panelNoFolder: "열린 폴더가 없습니다.",
 
   closePanel: "패널 닫기",
   refresh: "새로 고침",
@@ -638,6 +674,10 @@ const ko: Record<PanelStringKey, string> = {
   gitWorktrees: "워크트리",
   gitPullRequest: "풀 리퀘스트",
   gitClean: "작업 트리가 깨끗합니다.",
+  gitStaged: "스테이징됨",
+  gitUnstaged: "스테이징 안 됨",
+  gitStagedEmpty: "스테이징된 변경 사항이 없습니다.",
+  gitUnstagedEmpty: "스테이징되지 않은 변경 사항이 없습니다.",
   gitFile: "파일",
   gitActions: "동작",
   gitStage: "스테이징",
@@ -783,7 +823,13 @@ const fr: Record<PanelStringKey, string> = {
   mcpDesc: "Les serveurs MCP et leurs outils.",
   traceDesc: "Chaque appel de modèle, avec ses entrées et sa durée.",
   snapshotsDesc: "Des points de reprise pour revenir en arrière.",
-  openPanel: "Ouvrir",
+
+  // La barre d'onglets de la colonne, et ce qu'un panneau dit quand il n'a rien à montrer.
+  panelTabs: "Panneaux",
+  openPanelList: "Afficher tous les panneaux",
+  closeTab: "Fermer {title}",
+  panelNeedsSession: "Ouvrez une conversation pour voir ce panneau.",
+  panelNoFolder: "Aucun dossier n'est ouvert.",
 
   closePanel: "Fermer le panneau",
   refresh: "Actualiser",
@@ -823,6 +869,10 @@ const fr: Record<PanelStringKey, string> = {
   gitWorktrees: "Arbres de travail",
   gitPullRequest: "Pull request",
   gitClean: "L'arbre de travail est propre.",
+  gitStaged: "Indexé",
+  gitUnstaged: "Non indexé",
+  gitStagedEmpty: "Rien n'est indexé.",
+  gitUnstagedEmpty: "Aucune modification non indexée.",
   gitFile: "Fichier",
   gitActions: "Actions",
   gitStage: "Indexer",
@@ -968,7 +1018,13 @@ const es: Record<PanelStringKey, string> = {
   mcpDesc: "Los servidores MCP y sus herramientas.",
   traceDesc: "Cada llamada al modelo, con sus entradas y tiempos.",
   snapshotsDesc: "Puntos de control para revertir la carpeta.",
-  openPanel: "Abrir",
+
+  // La barra de pestañas de la columna, y lo que dice un panel cuando no tiene nada que mostrar.
+  panelTabs: "Paneles",
+  openPanelList: "Mostrar todos los paneles",
+  closeTab: "Cerrar {title}",
+  panelNeedsSession: "Abre una conversación para ver este panel.",
+  panelNoFolder: "No hay ninguna carpeta abierta.",
 
   closePanel: "Cerrar panel",
   refresh: "Actualizar",
@@ -1008,6 +1064,10 @@ const es: Record<PanelStringKey, string> = {
   gitWorktrees: "Árboles de trabajo",
   gitPullRequest: "Pull request",
   gitClean: "El árbol de trabajo está limpio.",
+  gitStaged: "Preparado",
+  gitUnstaged: "Sin preparar",
+  gitStagedEmpty: "No hay nada preparado.",
+  gitUnstagedEmpty: "No hay cambios sin preparar.",
   gitFile: "Archivo",
   gitActions: "Acciones",
   gitStage: "Preparar",

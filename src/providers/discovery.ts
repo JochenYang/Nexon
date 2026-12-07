@@ -27,6 +27,7 @@ import {
   type ModelInput,
   type ProviderProtocol,
 } from "./store.js";
+import { anthropicBaseUrl } from "./url.js";
 
 export interface DiscoveryTarget {
   apiBase: string;
@@ -63,9 +64,8 @@ const MAX_BODY_BYTES = 512 * 1024;
  */
 export function modelsUrl(apiBase: string, protocol: ProviderProtocol): URL {
   const base = apiBase.replace(/\/+$/, "");
-  const suffix =
-    protocol === "anthropic" && !/\/v1$/.test(base) ? "/v1/models" : "/models";
-  return new URL(`${base}${suffix}`);
+  const root = protocol === "anthropic" ? anthropicBaseUrl(base) : base;
+  return new URL(`${root}/models`);
 }
 
 /** Drop the configured key before an error text can travel back to the page. */

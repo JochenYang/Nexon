@@ -3,7 +3,8 @@ import path from "node:path";
 import crypto from "node:crypto";
 import type { AgentHooks } from "./agent.js";
 import { runHooks, type HookSpec } from "./hooks.js";
-import { canonicalPath, isQuarantined, isScratch, isTrusted, trustFolder } from "./session.js";
+import { canonicalPath, isQuarantined, isScratch, isTrusted, isUnresolvableWorkdirPath, trustFolder } from "./session.js";
+import { oneLine } from "./text.js";
 
 /**
  * The guard an unattended run carries.
@@ -297,6 +298,31 @@ export function homeInsideWorkdir(home: string, cwd: string): boolean {
     return true;
   }
   return pathContains(h, c) || pathContains(c, h);
+}
+
+/**
+ * The overlap rule every entry point shares: the service's create route, the CLI and an open
+ * session. A scratch workspace sits inside NEXON_HOME by construction, so only the reverse
+ * direction can make it overlap; every other folder is checked in both directions.
+ *
+ * A path the service refuses to resolve counts as overlapping: it cannot be proven separate, and
+ * resolving it (a UNC name, a volume-GUID path) can block the process. The long-path spelling of an
+ * ordinary local drive resolves promptly and is compared like any other path.
+ */
+export function workdirOverlapsHome(home: string, cwd: string): boolean {
+  if (isUnresolvableWorkdirPath(cwd) || isUnresolvableWorkdirPath(home)) return true;
+  return isScratch(cwd, home) ? workdirContainsHome(home, cwd) : homeInsideWorkdir(home, cwd);
+}
+
+/** The reason shown to a person when a folder overlaps NEXON_HOME, truncated like any echoed path. */
+export function overlapMessage(home: string, cwd: string): string {
+  const short = (value: string): string => {
+    const line = oneLine(value);
+    return line.length > 200 ? `${line.slice(0, 197)}...` : line;
+  };
+  return `The folder "${short(cwd)}" overlaps NEXON_HOME ("${short(home)}"), so a model working there `
+    + `could rewrite the trust and settings files. Nexon cannot trust or run in this folder: move it `
+    + `outside NEXON_HOME, or set NEXON_HOME to a folder outside it.`;
 }
 
 export interface UnattendedHooksOptions {  cwd: string;

@@ -8,6 +8,7 @@ import { SessionController } from "../src/controller.js";
 import { SessionStore } from "../src/session.js";
 import type { Provider } from "../src/provider.js";
 import type { ChatMessage, ModelReply } from "../src/types.js";
+import { isNamingCall } from "./fixtures/naming.js";
 
 const usage = { promptTokens: 1, completionTokens: 1, cachedPromptTokens: 0 };
 
@@ -15,6 +16,8 @@ const usage = { promptTokens: 1, completionTokens: 1, cachedPromptTokens: 0 };
 function recordingProvider(seen: ChatMessage[][]): Provider {
   return {
     async chat(messages: ChatMessage[]): Promise<ModelReply> {
+      // Naming is the controller's own call, not a turn: it is neither kept nor answered.
+      if (isNamingCall(messages)) return { content: "", toolCalls: [], usage };
       seen.push(messages);
       return { content: "done", toolCalls: [], usage };
     },
@@ -61,7 +64,7 @@ test("a leading $skill is expanded before the model sees the message; an unknown
     // A name nobody defined must reach the model exactly as it was written.
     await send("$nope hello");
     assert.equal(lastUserText(seen[1] ?? []), "$nope hello");
-    assert.equal(store.get(record.id)?.title, "$nope hello", "an unknown $name is ordinary text");
+    assert.equal(store.get(record.id)?.title, "src/server.ts", "a later message leaves the session's name alone");
   } finally {
     controller.close();
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

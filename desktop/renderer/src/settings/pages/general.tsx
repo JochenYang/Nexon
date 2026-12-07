@@ -36,6 +36,15 @@ export function GeneralPage({ settings, change }: ChoicePageProps) {
             onCheckedChange={(on) => change("next_question", on)}
           />
         </Row>
+        {/* On unless it was turned off: a conversation that fills the context would otherwise fail
+            on the provider's own wording, which this kernel does not depend on. */}
+        <Row label={t("autoCompact")} hint={t("autoCompactHint")}>
+          <Switch
+            checked={settings.auto_compact !== false}
+            ariaLabel={t("autoCompact")}
+            onCheckedChange={(on) => change("auto_compact", on)}
+          />
+        </Row>
       </Card>
       <Card title={t("cardAttention")}>
         <Row label={t("notify")} hint={t("notifyHint")}>

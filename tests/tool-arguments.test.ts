@@ -7,7 +7,7 @@ import path from "node:path";
 import { Agent } from "../src/agent.js";
 import { OpenAIChatProvider, OpenAIJsonProvider } from "../src/provider.js";
 import { AnthropicProvider } from "../src/providers/anthropic.js";
-import type { Config } from "../src/types.js";
+import type { ChatMessage, Config } from "../src/types.js";
 
 /**
  * Regression: providers used to project tool arguments down to the bash fields
@@ -199,6 +199,109 @@ test("agent hands the model's full arguments to an MCP tool", async () => {
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(work, { recursive: true, force: true });
   }
+});
+
+test("Anthropic sends each non-bash tool's own arguments in its tool_use input", async () => {
+  const original = globalThis.fetch;
+  let captured: Record<string, unknown> | null = null;
+  globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    captured = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    return new Response(JSON.stringify({
+      content: [{ type: "text", text: "ok" }],
+      usage: {},
+    }), { status: 200, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    const provider = new AnthropicProvider({ apiKeyEnv: "", baseUrl: "http://x/v1" });
+    const messages: ChatMessage[] = [
+      { role: "user", content: "hi" },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          { id: "b1", name: "bash", arguments: { command: "pwd", timeout_s: 5, description: "where", extra: "drop" } },
+          { id: "r1", name: "read", arguments: { path: "src/a.ts", offset: 2 } },
+        ],
+      },
+      { role: "tool", tool_call_id: "b1", content: "ok" },
+      { role: "tool", tool_call_id: "r1", content: "ok" },
+    ];
+    await provider.chat(messages, [], cfg);
+  } finally {
+    globalThis.fetch = original;
+  }
+
+  assert.ok(captured, "the request body was captured");
+  const sent = captured as unknown as { messages: Array<{ role: string; content: Array<Record<string, unknown>> }> };
+  const assistant = sent.messages.find((message) => message.role === "assistant");
+  assert.ok(assistant, "the assistant message is sent");
+  const blocks = assistant.content.filter((block) => block.type === "tool_use");
+  const bash = blocks.find((block) => block.id === "b1");
+  const read = blocks.find((block) => block.id === "r1");
+  assert.deepEqual(bash?.input, { command: "pwd", timeout_s: 5, description: "where" });
+  assert.deepEqual(read?.input, { path: "src/a.ts", offset: 2 });
+});
+
+test("OpenAI Chat moves tool images into a following user message", async () => {
+  const messages: ChatMessage[] = [
+    { role: "user", content: "read it" },
+    {
+      role: "assistant",
+      content: null,
+      tool_calls: [{ id: "t1", name: "read", arguments: { path: "x.png" } }],
+    },
+    {
+      role: "tool",
+      tool_call_id: "t1",
+      content: [
+        { type: "text", text: "[read] x.png" },
+        { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } },
+      ],
+    },
+  ];
+  const encoder = new TextEncoder();
+  const bodies: Array<Record<string, unknown>> = [];
+  let calls = 0;
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+    calls += 1;
+    if (calls === 1) {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'));
+          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+          controller.close();
+        },
+      });
+      return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+    }
+    return new Response(
+      JSON.stringify({ choices: [{ message: { content: "ok" } }], usage: {} }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  }) as typeof fetch;
+  try {
+    await new OpenAIChatProvider().chat(messages, [], cfg, () => undefined);
+    await new OpenAIJsonProvider().chat(messages, [], cfg);
+  } finally {
+    globalThis.fetch = original;
+  }
+
+  assert.equal(bodies.length, 2);
+  for (const body of bodies) {
+    const wire = body.messages as ChatMessage[];
+    const tool = wire.find((message) => message.role === "tool");
+    assert.ok(tool, "the tool message is on the wire");
+    assert.equal(typeof tool.content, "string", "Chat tool content is text only");
+    assert.match(String(tool.content), /\[image\]/);
+    const following = wire[wire.indexOf(tool) + 1];
+    assert.equal(following?.role, "user");
+    assert.ok(Array.isArray(following.content));
+    const parts = following.content as Array<Record<string, unknown>>;
+    assert.ok(parts.some((part) => part.type === "image_url"));
+  }
+  assert.ok(Array.isArray(messages[2].content), "the transcript message is not rewritten");
 });
 
 test("bash with unusable arguments runs nothing and says so", async () => {

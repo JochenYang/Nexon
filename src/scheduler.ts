@@ -2,12 +2,12 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { Agent } from "./agent.js";
-import { atomicWriteJson, isTrusted, nexonHome, loadSettings, recordTamper, trustedFile } from "./session.js";
+import { atomicWriteJson, isTrusted, isUnresolvableWorkdirPath, nexonHome, loadSettings, recordTamper, trustedFile } from "./session.js";
 import { redactSecrets } from "./memory.js";
 import { loadHomeConfig } from "./config.js";
 import { listHooks } from "./hooks.js";
 import { homeInsideWorkdir, pinNexonDir, unattendedHooks } from "./unattended.js";
-import { decide, MODES, type PermissionMode } from "./policy.js";
+import { decide, decideBuiltinTool, MODES, type PermissionMode } from "./policy.js";
 import { getProvider, unreadableProviderIds } from "./providers/store.js";
 import { stripControls } from "./text.js";
 import type { Config } from "./types.js";
@@ -296,9 +296,46 @@ export function touchesNexonDir(text: string): boolean {
     .replace(/[()]/g, "");
   return normalized.split(/[\s;&|<>=]+/).some((token) =>
     token.split(/[\\/]+/).some((part) =>
-      part !== "" && componentMatches(".nexon", part.toLowerCase()),
+      part !== "" && (componentMatches(".nexon", part.toLowerCase())
+        || componentMatches(".nexon-session", part.toLowerCase())),
     ),
   );
+}
+
+/** Whether any component of an already-absolute path names Nexon's guard folders. */
+function touchesGuardPath(absolute: string): boolean {
+  return absolute.split(/[\\/]+/).some((part) =>
+    part !== "" && (componentMatches(".nexon", part.toLowerCase())
+      || componentMatches(".nexon-session", part.toLowerCase())),
+  );
+}
+
+/** Resolve the existing part of a path and join the missing tail; links are followed. */
+function canonicalizeForGuard(cwd: string, raw: string): string {
+  const absolute = path.resolve(cwd, raw);
+  let existing = absolute;
+  const rest: string[] = [];
+  for (;;) {
+    try {
+      const real = fs.realpathSync.native(existing);
+      return path.join(real, ...rest.reverse());
+    } catch {
+      const parent = path.dirname(existing);
+      if (parent === existing) return absolute;
+      rest.push(path.basename(existing));
+      existing = parent;
+    }
+  }
+}
+
+/** The path a built-in file tool would touch, or "" when the tool has none. */
+function toolPathOf(tool: { name: string; args: unknown }): string {
+  if (!["read", "write", "edit", "grep", "find"].includes(tool.name)) return "";
+  const args = tool.args && typeof tool.args === "object" && !Array.isArray(tool.args)
+    ? tool.args as Record<string, unknown>
+    : {};
+  if (typeof args.path === "string" && args.path.trim()) return args.path;
+  return tool.name === "grep" || tool.name === "find" ? "." : "";
 }
 
 /**
@@ -310,14 +347,21 @@ export function unattendedVerdict(
   command: string,
   mode: PermissionMode,
   cwd: string,
+  tool?: { name: string; args: unknown },
 ): "allow" | { deny: string } {
-  const verdict = decide(command, mode, cwd);
+  const verdict = tool
+    ? decideBuiltinTool(tool.name, tool.args, mode, cwd)
+    : decide(command, mode, cwd);
   if (verdict.reason === "credential") return { deny: "the unattended policy never reads credential files" };
-  // A scheduled run must not be able to edit its own guard. The hooks snapshot froze `hooks.json`,
-  // not the scripts a hook command calls, and both live under the project's `.nexon/`. A path into
-  // the home folder (`~/.nexon/…`, an absolute path) is not the project's, so it is left to the
-  // policy above; a relative `.nexon` segment in any form is refused.
-  if (touchesNexonDir(command)) {
+  // A scheduled run must not be able to edit its own guard. For a tool the
+  // path comes from the parsed argument, not from the display label: a JSON
+  // label starts with `{`, which the token scan cannot read as `.nexon`.
+  if (tool) {
+    const target = toolPathOf(tool);
+    if (target && touchesGuardPath(canonicalizeForGuard(cwd, target))) {
+      return { deny: "the unattended policy does not allow touching .nexon/" };
+    }
+  } else if (touchesNexonDir(command)) {
     return { deny: "the unattended policy does not allow touching .nexon/" };
   }
   if (verdict.action === "allow") return "allow";
@@ -332,6 +376,11 @@ async function runWithAgent(
   onTamper?: (reason: string, cwd: string) => void,
 ): Promise<string> {
   const cwd = job.cwd ?? process.cwd();
+  // Resolving a stored UNC or volume-GUID path can block the whole process, so it is refused
+  // before the overlap check (which would resolve it) and before anything is read.
+  if (isUnresolvableWorkdirPath(cwd)) {
+    throw new Error(`the working directory "${cwd}" cannot be resolved safely; refusing to run.`);
+  }
   // The same overlap check the CLI applies: a workdir that can reach NEXON_HOME lets the model
   // rewrite the trust list and the settings the run obeys.
   if (homeInsideWorkdir(home, cwd)) {
@@ -404,7 +453,7 @@ async function runWithAgent(
     // not stop applying the moment nobody is watching.
     hooks,
   });
-  agent.setGate(async (command) => unattendedVerdict(command, mode, cwd));
+  agent.setGate(async (command, tool) => unattendedVerdict(command, mode, cwd, tool));
   const result = await agent.run();
   if (tampered !== null) {
     const stopped = `Stopped: the project's .nexon/ changed during the run (${stripControls(tampered)}).`;
@@ -630,12 +679,15 @@ export class Scheduler {
     try {
       const cwd = job.cwd ?? process.cwd();
       // A folder that can reach NEXON_HOME can rewrite the trust list and the settings this job
-      // obeys, so it is refused with the same rule the CLI uses.
-      const outcome = homeInsideWorkdir(this.home, cwd)
-        ? `Not run: NEXON_HOME ("${this.home}") overlaps the working directory ("${cwd}").`
-        : isTrusted(cwd, this.home)
-          ? await this.execute(job)
-          : "Not run: the folder is not trusted.";
+      // obeys, so it is refused with the same rule the CLI uses. An unresolvable path is refused
+      // first: asking whether it overlaps would block the process.
+      const outcome = isUnresolvableWorkdirPath(cwd)
+        ? `Not run: the working directory "${cwd}" cannot be resolved safely.`
+        : homeInsideWorkdir(this.home, cwd)
+          ? `Not run: NEXON_HOME ("${this.home}") overlaps the working directory ("${cwd}").`
+          : isTrusted(cwd, this.home)
+            ? await this.execute(job)
+            : "Not run: the folder is not trusted.";
       const finished = this.clock();
       this.patch(job.id, {
         lastRun: finished,

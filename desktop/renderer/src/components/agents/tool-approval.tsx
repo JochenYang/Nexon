@@ -74,6 +74,12 @@ export interface ToolApprovalProps {
   title?: ReactNode;
   /** Short explanation of what the tool will do. */
   description?: ReactNode;
+  /**
+   * What the call is about to change, drawn full width under the description. Nexon adds this for
+   * `write` and `edit`: a label that only names the file and its size is an approval given blind.
+   * The card holds the text for as long as the request is pending and never stores it.
+   */
+  preview?: ReactNode;
   /** Arguments listed in the expandable details panel. */
   parameters?: ToolApprovalParameter[];
   /** Request state, which sets the icon, badge and action buttons. Default: "pending" */
@@ -132,6 +138,7 @@ export function ToolApproval({
   tool,
   title,
   description,
+  preview,
   parameters = [],
   status = "pending",
   open,
@@ -225,6 +232,12 @@ export function ToolApproval({
           </div>
           {description ? (
             <p className="mt-2 leading-5 text-muted-foreground">{description}</p>
+          ) : null}
+
+          {preview ? (
+            <div className="mt-3 grid gap-2 rounded-xl border border-border/50 bg-background/70 p-3">
+              {preview}
+            </div>
           ) : null}
 
           {parameters.length ? (

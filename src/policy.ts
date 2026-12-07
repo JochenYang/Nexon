@@ -648,3 +648,33 @@ export function decide(command: string, mode: PermissionMode, cwd?: string): Ver
   if (mode === "autonomous") return facts.outside ? { action: "ask", reason: "outside" } : { action: "allow" };
   return { action: "ask", reason: "confirm" };
 }
+
+/**
+ * What the mode does with one built-in tool call. The read-only three never
+ * change anything, so they run in every mode except when their `path` names a
+ * credential file; `write` and `edit` follow the mode's own rule for a change.
+ * An unknown name is refused: the caller only reaches this with a built-in, so
+ * a name outside the set is a bug or a hallucination, not something to allow.
+ */
+export function decideBuiltinTool(
+  name: string,
+  args: unknown,
+  mode: PermissionMode,
+  cwd?: string,
+): Verdict {
+  void cwd;
+  const row = args && typeof args === "object" && !Array.isArray(args)
+    ? args as Record<string, unknown>
+    : {};
+  if (name === "read" || name === "grep" || name === "find") {
+    const target = typeof row.path === "string" ? row.path : "";
+    if (target && isCredentialPath(target)) return { action: "deny", reason: "credential" };
+    return { action: "allow" };
+  }
+  if (name === "write" || name === "edit") {
+    if (mode === "plan") return { action: "deny", reason: "plan" };
+    if (mode === "confirm") return { action: "ask", reason: "confirm" };
+    return { action: "allow" };
+  }
+  return { action: "deny" };
+}

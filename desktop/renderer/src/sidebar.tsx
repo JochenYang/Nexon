@@ -192,13 +192,13 @@ export function Sidebar({
     );
   }, [onFlag, rows, t]);
 
-  /** A project row's own button, beside its menu: a new conversation in that project. */
+  /** A project row's own button, beside its menu: a new task in that project. */
   const renderAction = useCallback((item: SidebarResource) => {
     const cwd = folders.get(item.id);
     if (cwd === undefined) return null;
     return (
-      <TooltipButton label={t("newInProject")} variant="ghost" size="icon" side="top"
-        data-testid={`project-new-${item.id}`} aria-label={t("newInProject")}
+      <TooltipButton label={t("newTask")} variant="ghost" size="icon" side="top"
+        data-testid={`project-new-${item.id}`} aria-label={t("newTask")}
         onClick={(event) => { event.stopPropagation(); onCreateIn(cwd); }}
         className="size-7 text-muted-foreground opacity-0 hover:text-foreground focus-visible:opacity-100 group-hover/resource:opacity-100">
         <Plus className="size-4" aria-hidden="true" />
@@ -308,7 +308,7 @@ export function Sidebar({
         <AnimatedSidebarMenu>
           <AnimatedSidebarMenuItem data-testid="nav-new">
             <AnimatedSidebarMenuButton icon={<SquarePen className="size-icon-s" />} onSelect={onNew}>
-              {t("newConversation")}
+              {t("newTask")}
             </AnimatedSidebarMenuButton>
           </AnimatedSidebarMenuItem>
           <AnimatedSidebarMenuItem data-testid="nav-schedules">

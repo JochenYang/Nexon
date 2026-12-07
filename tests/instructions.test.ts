@@ -5,6 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 
 import { INSTRUCTION_FILES, instructionPrompt, listInstructions } from "../src/instructions.js";
+import { NAMING_PROMPT } from "./fixtures/naming.js";
 
 /**
  * The instruction files a project keeps are named in the model's prompt for it to read. Which ones
@@ -112,14 +113,20 @@ test("end to end: the model's prompt names the folder's instruction file once th
   const { startServer } = await import("../src/server.js");
   const { SessionStore } = await import("../src/session.js");
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-instr-e2e-"));
-  const work = path.join(home, "work");
+  // A folder of its own: the service refuses a working directory that overlaps its home.
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-instr-work-"));
   fs.mkdirSync(path.join(work, ".git"), { recursive: true });
   write(path.join(work, "AGENTS.md"), "# project rules\n");
   // What the model is given as its instructions, kept from each call.
   const prompts: string[] = [];
   const provider = {
     async chat(messages: Array<{ role: string; content: unknown }>) {
-      prompts.push(String(messages[0]?.content ?? ""));
+      const first = String(messages[0]?.content ?? "");
+      // Naming is the controller's own call, not a turn: it is not part of what the prompt shows.
+      if (messages.length === 1 && first.startsWith(NAMING_PROMPT)) {
+        return { content: "", toolCalls: [], usage: { promptTokens: 1, completionTokens: 1, cachedPromptTokens: 0 } };
+      }
+      prompts.push(first);
       return { content: "ok", toolCalls: [], usage: { promptTokens: 1, completionTokens: 1, cachedPromptTokens: 0 } };
     },
   };
@@ -146,5 +153,6 @@ test("end to end: the model's prompt names the folder's instruction file once th
     running.http.closeAllConnections?.();
     running.http.close();
     try { fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch { /* Windows may hold the folder briefly */ }
+    try { fs.rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch { /* Windows may hold the folder briefly */ }
   }
 });

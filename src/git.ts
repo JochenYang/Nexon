@@ -11,6 +11,7 @@
  */
 import { spawnSync } from "node:child_process";
 import path from "node:path";
+import { gitEnvironment, resolveTrustedBinary } from "./trusted-bin.js";
 
 export interface GitResult {
   ok: boolean;
@@ -69,24 +70,6 @@ function redact(text: string): string {
     .replace(/x-access-token(?::[^@\s]*)?/gi, "***");
 }
 
-/**
- * Location overrides inherited from the parent process. A Nexon started from a
- * git hook must not run panel actions against the caller's repository.
- */
-const INHERITED_GIT_LOCATION = [
-  "GIT_DIR",
-  "GIT_WORK_TREE",
-  "GIT_INDEX_FILE",
-  "GIT_COMMON_DIR",
-  "GIT_OBJECT_DIRECTORY",
-  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-  "GIT_NAMESPACE",
-  "GIT_CEILING_DIRECTORIES",
-  "GIT_CONFIG_COUNT",
-  "GIT_CONFIG_PARAMETERS",
-  "GIT_CONFIG_SYSTEM",
-];
-
 function tail(text: string, max: number): string {
   return text.length <= max ? text : text.slice(text.length - max);
 }
@@ -122,15 +105,25 @@ function execRaw(command: string, cwd: string, args: string[], opts?: RunOptions
     }
   }
 
-  const env: NodeJS.ProcessEnv = { ...process.env, ...(opts?.env ?? {}) };
+  // The program is resolved to an absolute path outside the workdir, so a
+  // `git.exe` or `gh.exe` dropped in the folder is never run. Git is given
+  // `-C` and a trusted cwd; gh keeps the folder's context.
+  let binary: string;
+  try {
+    binary = resolveTrustedBinary(command, cwd);
+  } catch (err) {
+    const result = fail(err instanceof Error ? err.message : String(err));
+    return { result, stdout: "", stderr: "" };
+  }
   // Applied after the caller's env so nothing can undo them: a process started
   // from a git hook must not act on the caller's repository, and a path from
   // the UI is one file, never a pattern (`*`, `?`, `[`, `:(top)` magic).
-  for (const key of INHERITED_GIT_LOCATION) delete env[key];
-  env.GIT_LITERAL_PATHSPECS = "1";
+  const env = gitEnvironment(opts?.env, cwd);
+  const runArgs = command === "git" ? ["-C", path.resolve(cwd), ...args] : args;
+  const runCwd = command === "git" ? process.cwd() : cwd;
 
-  const spawned = spawnSync(command, args, {
-    cwd,
+  const spawned = spawnSync(binary, runArgs, {
+    cwd: runCwd,
     encoding: "utf8",
     timeout: opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     input: opts?.input,

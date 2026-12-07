@@ -13,6 +13,7 @@ import { SessionStore, saveSettings } from "../src/session.js";
 import { FallbackProvider } from "../src/provider.js";
 import type { Provider } from "../src/provider.js";
 import type { ChatMessage, Config, ContentPart, ModelReply } from "../src/types.js";
+import { isNamingCall } from "./fixtures/naming.js";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const usage = { promptTokens: 10, completionTokens: 5, cachedPromptTokens: 0 };
@@ -31,6 +32,8 @@ class Scripted implements Provider {
   seen: ChatMessage[][] = [];
   constructor(private script: Array<(onEvent?: (e: unknown) => void) => ModelReply>) {}
   async chat(messages: ChatMessage[], _tools: unknown[], _cfg: unknown, onEvent?: (e: unknown) => void): Promise<ModelReply> {
+    // Naming is the controller's own call, not a scripted turn: it must not consume a reply.
+    if (isNamingCall(messages)) return { content: "", toolCalls: [], usage };
     this.seen.push(structuredClone(messages));
     const step = this.script[Math.min(this.calls, this.script.length - 1)];
     this.calls++;
@@ -45,6 +48,8 @@ const say = (text: string) => (onEvent?: (e: unknown) => void): ModelReply => {
 
 interface Harness {
   home: string;
+  /** A folder of its own for the session: the service refuses a working directory that overlaps its home. */
+  project: string;
   origin: string;
   token: string;
   headers: { Authorization: string; "Content-Type": string };
@@ -53,11 +58,13 @@ interface Harness {
 
 async function openServer(provider: Provider, configOverride?: Partial<Config>): Promise<Harness> {
   const home = tmpHome();
+  const project = tmpHome("nexon-wiring-project-");
   const store = new SessionStore(home);
   const running = await startServer({ store, provider, configOverride });
   const url = new URL(running.url);
   return {
     home,
+    project,
     origin: url.origin,
     token: url.searchParams.get("token")!,
     headers: { Authorization: `Bearer ${url.searchParams.get("token")!}`, "Content-Type": "application/json" },
@@ -66,13 +73,14 @@ async function openServer(provider: Provider, configOverride?: Partial<Config>):
       running.http.close();
       running.http.closeAllConnections?.();
       cleanup(home);
+      cleanup(project);
     },
   };
 }
 
 async function createSession(s: Harness): Promise<string> {
   const made = await (await fetch(`${s.origin}/api/sessions`, {
-    method: "POST", headers: s.headers, body: JSON.stringify({ cwd: s.home }),
+    method: "POST", headers: s.headers, body: JSON.stringify({ cwd: s.project }),
   })).json() as { id: string };
   assert.ok(made.id);
   return made.id;

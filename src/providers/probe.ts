@@ -23,6 +23,7 @@ import net from "node:net";
 
 import { sanitizeText } from "../trace.js";
 import type { ProviderProtocol } from "./store.js";
+import { anthropicBaseUrl } from "./url.js";
 
 export interface ProbeTarget {
   /** The profile's own base URL, e.g. `https://api.openai.com/v1`. */
@@ -330,7 +331,9 @@ export async function probeProvider(
   let url: URL;
   let resolved: ResolvedAddress;
   try {
-    url = new URL(`${target.apiBase.replace(/\/+$/, "")}/models`);
+    const base = target.apiBase.replace(/\/+$/, "");
+    // Anthropic lists models under /v1, like Messages; OpenAI-shaped bases keep their own version.
+    url = new URL(`${target.protocol === "anthropic" ? anthropicBaseUrl(base) : base}/models`);
     resolved = await resolveProbeTarget(url, { allowPrivate: opts.allowPrivate });
   } catch (err) {
     return { ok: false, status: 0, ms: Date.now() - started, error: safeError(err, target.apiKey) };

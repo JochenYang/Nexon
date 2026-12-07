@@ -60,6 +60,12 @@ export interface ContextMeterProps
   onCompact?: () => void;
   /** Shows the Compact button as busy and disables it while your compaction runs. Default: false */
   compacting?: boolean;
+  /**
+   * Disables the Compact button without the busy spinner, for when a turn is already running.
+   * Nexon adds this: the button stays in place between turns instead of disappearing, and a turn
+   * that is not a compaction must not look like one.
+   */
+  compactDisabled?: boolean;
   /** Formats a token count for display. Default: compact notation, e.g. 42.1k */
   formatTokens?: (tokens: number) => string;
   /** Which way the pill grows into the panel. Default: "top" */
@@ -229,6 +235,7 @@ export function ContextMeter({
   dangerAt = 0.95,
   onCompact,
   compacting = false,
+  compactDisabled = false,
   formatTokens = defaultFormat,
   side = "top",
   align = "start",
@@ -444,7 +451,7 @@ export function ContextMeter({
                       <Tooltip content={compacting ? t("compacting") : t("compact")} side="top">
                         <button
                           type="button"
-                          disabled={compacting}
+                          disabled={compacting || compactDisabled}
                           aria-busy={compacting}
                           aria-label={compacting ? t("compacting") : t("compact")}
                           onClick={onCompact}

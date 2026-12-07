@@ -14,7 +14,7 @@
  * beUI: buttons, inputs, tabs, tables, tooltips, the approval card.
  */
 
-import { useMemo, type JSX } from "react";
+import { useMemo, type JSX, type ReactNode } from "react";
 import {
   Activity,
   FileText,
@@ -32,7 +32,7 @@ import { ContextPanel } from "./context-panel";
 import { FilesPanel } from "./files-panel";
 import { GitPanel } from "./git-panel";
 import { McpPanel } from "./mcp-panel";
-import { PanelShell } from "./shared";
+import { PanelShell, PanelEmpty } from "./shared";
 import { SnapshotsPanel } from "./snapshots-panel";
 import { TracePanel } from "./trace-panel";
 import { usePanelStrings, type PanelTranslate } from "./use-panel-strings";
@@ -69,13 +69,23 @@ export const PANELS: PanelRow[] = [
 
 export interface SidePanelProps {
   panel: PanelId;
-  sessionId: string;
+  /** The open conversation, or null on the empty page: the panels that are about one say so. */
+  sessionId: string | null;
   cwd: string;
   session: SessionState | null;
   overview: Overview | null;
   onOpenSession: (id: string) => void;
   onClose: () => void;
+  /** The column's tab strip, when panels are open as tabs. */
+  tabs?: ReactNode;
+  /** Bumped by the app when the folder may have changed under the panel's feet. */
+  refreshKey?: number;
 }
+
+/** The panels that read one conversation; without one they have nothing to show. */
+const NEEDS_SESSION: ReadonlySet<PanelId> = new Set(["context", "mcp", "trace", "snapshots"]);
+/** The panels that read the open folder. */
+const NEEDS_FOLDER: ReadonlySet<PanelId> = new Set(["files", "git"]);
 
 export function SidePanel({
   panel,
@@ -85,23 +95,28 @@ export function SidePanel({
   overview,
   onOpenSession,
   onClose,
+  tabs,
+  refreshKey = 0,
 }: SidePanelProps): JSX.Element {
   const { t } = usePanelStrings();
   return (
-    <PanelShell title={t(panel)} onClose={onClose}>
-      {panel === "files" ? <FilesPanel cwd={cwd} /> : null}
-      {panel === "git" ? <GitPanel cwd={cwd} /> : null}
-      {panel === "context" ? <ContextPanel sessionId={sessionId} /> : null}
+    <PanelShell title={t(panel)} onClose={onClose} tabs={tabs}>
+      {/* What a panel needs it says in its own place, rather than opening and failing to load. */}
+      {NEEDS_FOLDER.has(panel) && !cwd ? <PanelEmpty>{t("panelNoFolder")}</PanelEmpty> : null}
+      {NEEDS_SESSION.has(panel) && !sessionId ? <PanelEmpty>{t("panelNeedsSession")}</PanelEmpty> : null}
+      {panel === "files" && cwd ? <FilesPanel cwd={cwd} /> : null}
+      {panel === "git" && cwd ? <GitPanel cwd={cwd} refreshKey={refreshKey} /> : null}
+      {panel === "context" && sessionId ? <ContextPanel sessionId={sessionId} /> : null}
       {panel === "activity" ? (
         <ActivityPanel
           overview={overview}
-          currentId={session?.id ?? sessionId}
+          currentId={session?.id ?? sessionId ?? undefined}
           onOpenSession={onOpenSession}
         />
       ) : null}
-      {panel === "mcp" ? <McpPanel sessionId={sessionId} /> : null}
-      {panel === "trace" ? <TracePanel sessionId={sessionId} /> : null}
-      {panel === "snapshots" ? <SnapshotsPanel sessionId={sessionId} /> : null}
+      {panel === "mcp" && sessionId ? <McpPanel sessionId={sessionId} /> : null}
+      {panel === "trace" && sessionId ? <TracePanel sessionId={sessionId} /> : null}
+      {panel === "snapshots" && sessionId ? <SnapshotsPanel sessionId={sessionId} /> : null}
     </PanelShell>
   );
 }

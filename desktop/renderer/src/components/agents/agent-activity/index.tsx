@@ -161,6 +161,11 @@ export function AgentActivity({
     ? Math.min(0, viewportHeight - contentHeight)
     : 0;
 
+  // Nexon: what is folded away is not drawn (see AgentDisclosure), so the measurement has to
+  // follow the content being put on screen. With an empty dependency list the effect ran while
+  // the node did not exist: nothing was measured and nothing was observed, and the box then opened
+  // at the height it had for nothing — zero, so an opened thought showed nothing at all. A registry
+  // sync would drop this; it is why the line is written out.
   useLayoutEffect(() => {
     const node = contentRef.current;
     if (!node) return;
@@ -172,7 +177,7 @@ export function AgentActivity({
     const observer = new ResizeObserver(measure);
     observer.observe(node);
     return () => observer.disconnect();
-  }, []);
+  }, [expanded]);
 
   const toggle = () => {
     const next = !currentOpen;
@@ -182,11 +187,11 @@ export function AgentActivity({
 
   const liveLabel = activeLabel ?? getActiveLabel(contentType, t);
   const completedSummary = summary ?? getSummary(contentType, items, duration, t);
-  const maskImage = capped
-    ? working
-      ? "linear-gradient(to bottom, transparent, black 12px)"
-      : "linear-gradient(to bottom, transparent, black 12px, black calc(100% - 12px), transparent)"
-    : undefined;
+  // Nexon: while the model is writing there is no scrollbar to scroll with, so the fading edge is
+  // what says there is more below. Once it is over, the box scrolls and its own bar says so; the
+  // mask would only fade the ends of that bar away. A registry sync would drop this; it is why the
+  // line is written out.
+  const maskImage = capped && working ? "linear-gradient(to bottom, transparent, black 12px)" : undefined;
 
   return (
     <div
@@ -240,7 +245,10 @@ export function AgentActivity({
         <div
           ref={viewportRef}
           className={cn(
-            "scrollbar-hide pr-1",
+            // Nexon: a thought that is longer than the box has to show that it scrolls, so the
+            // scrollbar is a visible one here instead of the library's hidden one. A registry sync
+            // would drop this; it is why the line is written out.
+            "scrollbar-visible pr-1",
             capped && expanded && !working ? "overflow-y-auto" : "overflow-y-hidden",
           )}
           style={{ height: viewportHeight, maskImage, WebkitMaskImage: maskImage }}

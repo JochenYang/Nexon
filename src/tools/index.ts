@@ -3,29 +3,70 @@
  *
  * They are plain OpenAI function definitions plus one runner, so the agent
  * reaches them through the same seam it uses for MCP tools: permissions,
- * hooks, approval and tracing all see them as ordinary tool calls. Both reach
- * the network, so the policy asks for approval in plan and confirm mode.
+ * hooks, approval and tracing all see them as ordinary tool calls. `fetch` and
+ * `websearch` reach the network; the five file tools stay inside the workdir.
  */
 
+import type { ContentPart } from "../types.js";
+import { sanitizeUrl } from "../trace.js";
 import { FETCH_TOOL, runFetch, type FetchOptions } from "./fetch.js";
 import { WEBSEARCH_TOOL, runWebsearch, type WebsearchOptions } from "./websearch.js";
-import { sanitizeUrl } from "../trace.js";
+import { READ_TOOL, runRead } from "./read.js";
+import { WRITE_TOOL, runWrite } from "./write.js";
+import { EDIT_TOOL, runEdit } from "./edit.js";
+import { GREP_TOOL, runGrep } from "./grep.js";
+import { FIND_TOOL, runFind } from "./find.js";
 
 export { FETCH_TOOL, runFetch } from "./fetch.js";
 export { WEBSEARCH_TOOL, runWebsearch } from "./websearch.js";
+export { READ_TOOL, runRead } from "./read.js";
+export { WRITE_TOOL, runWrite } from "./write.js";
+export { EDIT_TOOL, runEdit } from "./edit.js";
+export { GREP_TOOL, runGrep } from "./grep.js";
+export { FIND_TOOL, runFind } from "./find.js";
 export type { FetchOptions, FetchOutcome } from "./fetch.js";
 export type { WebsearchOptions, WebsearchOutcome } from "./websearch.js";
+export type { ReadOptions, ReadOutcome } from "./read.js";
+export type { WriteOptions, WriteOutcome } from "./write.js";
+export type { EditOptions, EditOutcome } from "./edit.js";
+export type { GrepOptions, GrepOutcome } from "./grep.js";
+export type { FindOptions, FindOutcome } from "./find.js";
 
-export const BUILTIN_TOOL_DEFINITIONS: readonly unknown[] = [FETCH_TOOL, WEBSEARCH_TOOL];
+const FILE_TOOLS = new Set(["read", "write", "edit", "grep", "find"]);
+
+/** Whether a name is one of the five file tools, which answer to `decideBuiltinTool`. */
+export function isFileTool(name: string): boolean {
+  return FILE_TOOLS.has(name);
+}
+
+export const BUILTIN_TOOL_DEFINITIONS: readonly unknown[] = [
+  READ_TOOL,
+  WRITE_TOOL,
+  EDIT_TOOL,
+  GREP_TOOL,
+  FIND_TOOL,
+  FETCH_TOOL,
+  WEBSEARCH_TOOL,
+];
 
 /** Whether a name belongs to a built-in tool. */
 export function isBuiltinTool(name: string): boolean {
-  return name === "fetch" || name === "websearch";
+  return isFileTool(name) || name === "fetch" || name === "websearch";
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function textBytes(value: unknown): number {
+  return typeof value === "string" ? Buffer.byteLength(value, "utf8") : 0;
 }
 
 /**
  * A display label for one tool call, safe to put in events, the journal and
- * traces: a fetch URL loses its userinfo and credential-looking query params.
+ * traces. A fetch URL loses its userinfo and credential-looking query params;
+ * write and edit never show the content being written, only the path, the
+ * number of edits and the number of bytes.
  */
 export function describeToolCall(name: string, args: unknown): string {
   const safe = redactArgs(name, args);
@@ -33,13 +74,38 @@ export function describeToolCall(name: string, args: unknown): string {
 }
 
 function redactArgs(name: string, args: unknown): unknown {
+  if (!isRecord(args)) return args;
+  if (name === "write") {
+    return { path: args.path, bytes: textBytes(args.content) };
+  }
+  if (name === "edit") {
+    const edits = Array.isArray(args.edits) ? args.edits : [];
+    const bytes = edits.reduce((sum, edit) => sum + (isRecord(edit) ? textBytes(edit.newText) : 0), 0);
+    return { path: args.path, edits: edits.length, bytes };
+  }
   if (name !== "fetch") return args;
-  if (!args || typeof args !== "object" || Array.isArray(args)) return args;
-  const row = args as Record<string, unknown>;
-  if (typeof row.url !== "string") return args;
+  if (typeof args.url !== "string") return args;
   // The card keeps the parameter's name: a fetch that carries data out under `?key=` has to be
   // visible to the person reading the card, even though the value itself never shows.
-  return { ...row, url: sanitizeUrl(row.url, { keepParams: true }) };
+  return { ...args, url: sanitizeUrl(args.url, { keepParams: true }) };
+}
+
+export interface BuiltinToolOptions {
+  fetch?: FetchOptions;
+  websearch?: WebsearchOptions;
+  /** The session workdir; required by the five file tools. */
+  workdir?: string;
+}
+
+export interface BuiltinToolOutcome {
+  ok: boolean;
+  text: string;
+  /** Image parts a tool returns next to its text (read of an image). */
+  parts?: ContentPart[];
+}
+
+function missingWorkdir(name: string): BuiltinToolOutcome {
+  return { ok: false, text: `[${name}] the working directory is not configured.` };
 }
 
 /** Execute one built-in tool. Unknown names are reported, never run. */
@@ -47,8 +113,28 @@ export async function runBuiltinTool(
   name: string,
   args: unknown,
   signal?: AbortSignal,
-  options: { fetch?: FetchOptions; websearch?: WebsearchOptions } = {},
-): Promise<{ ok: boolean; text: string }> {
+  options: BuiltinToolOptions = {},
+): Promise<BuiltinToolOutcome> {
+  if (name === "read") {
+    if (!options.workdir) return missingWorkdir(name);
+    return runRead(args, { workdir: options.workdir, signal });
+  }
+  if (name === "write") {
+    if (!options.workdir) return missingWorkdir(name);
+    return runWrite(args, { workdir: options.workdir, signal });
+  }
+  if (name === "edit") {
+    if (!options.workdir) return missingWorkdir(name);
+    return runEdit(args, { workdir: options.workdir, signal });
+  }
+  if (name === "grep") {
+    if (!options.workdir) return missingWorkdir(name);
+    return runGrep(args, { workdir: options.workdir, signal });
+  }
+  if (name === "find") {
+    if (!options.workdir) return missingWorkdir(name);
+    return runFind(args, { workdir: options.workdir, signal });
+  }
   if (name === "fetch") {
     const outcome = await runFetch(args, { signal, ...(options.fetch ?? {}) });
     return { ok: outcome.ok, text: outcome.text };

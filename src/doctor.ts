@@ -4,6 +4,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { loadConfig } from "./config.js";
 import { sanitizeUrl } from "./trace.js";
+import { resolveTrustedBinary } from "./trusted-bin.js";
 
 /**
  * Diagnostics for the pieces Nexon needs before a session can run: Node, the
@@ -150,8 +151,33 @@ function checkDataDir(root: string): Check {
   }
 }
 
-function checkGit(): Check {
-  const result = spawnSync("git", ["--version"], { encoding: "utf8", timeout: 5000, windowsHide: true });
+function checkGit(home: string): Check {
+  // The check itself must not run a `git.exe` that happens to sit in the folder it is run from. A
+  // folder that holds the only copy (the root of a drive, say) has no git the tools may use, and the
+  // answer says which of the two it is instead of sending the person to install what they have.
+  let binary: string;
+  try {
+    binary = resolveTrustedBinary("git", process.cwd());
+  } catch (error) {
+    let installed = false;
+    try {
+      resolveTrustedBinary("git", home);
+      installed = true;
+    } catch {
+      // No copy outside this folder either.
+    }
+    return {
+      name: "git",
+      ok: false,
+      detail: installed
+        ? `git is installed, but every copy on PATH is inside this folder (${process.cwd()}), which the tools refuse to run`
+        : `git cannot be run: ${messageOf(error)}`,
+      fix: installed
+        ? "Start Nexon from a folder outside the one that holds Git, or move Git out of it."
+        : "Install Git and put it on PATH.",
+    };
+  }
+  const result = spawnSync(binary, ["--version"], { encoding: "utf8", timeout: 5000, windowsHide: true });
   const output = String(result.stdout ?? "").split("\n")[0]?.trim() ?? "";
   if (result.status === 0 && output) {
     return { name: "git", ok: true, detail: output };
@@ -260,7 +286,7 @@ export async function runDoctor(opts: DoctorOptions = {}): Promise<Check[]> {
     checkConfig(configFile, settings),
     checkApiKey(envName),
     checkDataDir(root),
-    checkGit(),
+    checkGit(root),
     checkSessions(root),
   ];
   if (opts.network) checks.push(await checkNetwork(apiBase, envName, timeoutMs));

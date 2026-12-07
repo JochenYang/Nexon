@@ -29,14 +29,14 @@ function providerFor(command: string): Provider {
   };
 }
 
-async function open(home: string, command: string, mode: string) {
+async function open(home: string, project: string, command: string, mode: string) {
   const store = new SessionStore(home);
   const running = await startServer({ store, provider: providerFor(command) });
   const url = new URL(running.url);
   const origin = url.origin;
   const token = url.searchParams.get("token")!;
   const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
-  const made = await (await fetch(`${origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: home }) })).json() as { id: string };
+  const made = await (await fetch(`${origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: project }) })).json() as { id: string };
   await fetch(`${origin}/api/sessions/${made.id}/trust`, { method: "POST", headers, body: "{}" });
   await fetch(`${origin}/api/sessions/${made.id}/config`, { method: "POST", headers, body: JSON.stringify({ key: "mode", value: mode }) });
   return { running, origin, headers, id: made.id };
@@ -324,8 +324,9 @@ test("policy: a searcher pointed at a folder on disk is a broad read", () => {
 
 test("mode plan: a changing command is refused and nothing is written", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-plan-"));
-  const file = path.join(home, "plan.txt");
-  const { running, origin, headers, id } = await open(home, `echo x > "${file}"`, "plan");
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-project-"));
+  const file = path.join(project, "plan.txt");
+  const { running, origin, headers, id } = await open(home, project, `echo x > "${file}"`, "plan");
   try {
     const stream = until(origin, new URL(running.url).searchParams.get("token")!, id, (ev) => ev.type === "idle");
     await fetch(`${origin}/api/sessions/${id}/message`, { method: "POST", headers, body: JSON.stringify({ text: "go" }) });
@@ -341,8 +342,9 @@ test("mode plan: a changing command is refused and nothing is written", async ()
 
 test("mode confirm: the change waits for approval, then runs", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-confirm-"));
-  const file = path.join(home, "confirm.txt");
-  const { running, origin, headers, id } = await open(home, `echo x > "${file}"`, "confirm");
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-project-"));
+  const file = path.join(project, "confirm.txt");
+  const { running, origin, headers, id } = await open(home, project, `echo x > "${file}"`, "confirm");
   const token = new URL(running.url).searchParams.get("token")!;
   try {
     const asked = until(origin, token, id, (ev) => ev.type === "approval_request");
@@ -366,8 +368,9 @@ test("mode confirm: the change waits for approval, then runs", async () => {
 
 test("mode confirm: denying leaves the file alone", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-deny-"));
-  const file = path.join(home, "deny.txt");
-  const { running, origin, headers, id } = await open(home, `echo x > "${file}"`, "confirm");
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-project-"));
+  const file = path.join(project, "deny.txt");
+  const { running, origin, headers, id } = await open(home, project, `echo x > "${file}"`, "confirm");
   const token = new URL(running.url).searchParams.get("token")!;
   try {
     const asked = until(origin, token, id, (ev) => ev.type === "approval_request");
@@ -388,8 +391,9 @@ test("mode confirm: denying leaves the file alone", async () => {
 
 test("mode autonomous: a change inside the folder runs on its own", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-auto-"));
-  const file = path.join(home, "auto.txt");
-  const { running, origin, headers, id } = await open(home, `echo x > "${file}"`, "autonomous");
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-project-"));
+  const file = path.join(project, "auto.txt");
+  const { running, origin, headers, id } = await open(home, project, `echo x > "${file}"`, "autonomous");
   const token = new URL(running.url).searchParams.get("token")!;
   try {
     const finished = until(origin, token, id, (ev) => ev.type === "idle");
@@ -404,9 +408,10 @@ test("mode autonomous: a change inside the folder runs on its own", async () => 
 
 test("mode full: a change outside the folder runs", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-full-"));
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-project-"));
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-outside-"));
   const file = path.join(outside, "full.txt");
-  const { running, origin, headers, id } = await open(home, `echo x > "${file}"`, "full");
+  const { running, origin, headers, id } = await open(home, project, `echo x > "${file}"`, "full");
   const token = new URL(running.url).searchParams.get("token")!;
   try {
     const finished = until(origin, token, id, (ev) => ev.type === "idle");
@@ -421,8 +426,9 @@ test("mode full: a change outside the folder runs", async () => {
 
 test("mode confirm: interrupting while waiting ends the turn without running", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-wait-"));
-  const file = path.join(home, "wait.txt");
-  const { running, origin, headers, id } = await open(home, `echo x > "${file}"`, "confirm");
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-project-"));
+  const file = path.join(project, "wait.txt");
+  const { running, origin, headers, id } = await open(home, project, `echo x > "${file}"`, "confirm");
   const token = new URL(running.url).searchParams.get("token")!;
   try {
     const asked = until(origin, token, id, (ev) => ev.type === "approval_request");
@@ -442,7 +448,8 @@ test("mode confirm: interrupting while waiting ends the turn without running", a
 
 test("a turn stopped while the model is answering ends as interrupted, and runs nothing it asked for", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-stop-mid-"));
-  const file = path.join(home, "late.txt");
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-project-"));
+  const file = path.join(project, "late.txt");
   // The model answers slowly the second time. The person stops the turn during that answer, and
   // the answer then comes back whole, with a tool call in it: not as a failure.
   let call = 0;
@@ -472,7 +479,7 @@ test("a turn stopped while the model is answering ends as interrupted, and runs 
   const origin = url.origin;
   const token = url.searchParams.get("token")!;
   const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
-  const made = await (await fetch(`${origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: home }) })).json() as { id: string };
+  const made = await (await fetch(`${origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: project }) })).json() as { id: string };
   const id = made.id;
   try {
     await fetch(`${origin}/api/sessions/${id}/trust`, { method: "POST", headers, body: "{}" });
@@ -496,5 +503,91 @@ test("a turn stopped while the model is answering ends as interrupted, and runs 
     running.http.closeAllConnections?.();
     running.http.close();
     try { fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch { /* Windows may hold the folder briefly */ }
+  }
+});
+
+test("an approval preview is live-only: not journaled and not traced", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-preview-"));
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-project-"));
+  const secret = "SECRET-PREVIEW-CONTENT";
+  const provider: Provider = {
+    async chat(messages: ChatMessage[]): Promise<ModelReply> {
+      const answered = messages.some((message) => message.role === "tool");
+      if (answered) return { content: "done", toolCalls: [], usage };
+      return {
+        content: null,
+        toolCalls: [{ id: "w1", name: "write", arguments: { path: "preview.txt", content: secret } }],
+        usage,
+      };
+    },
+  };
+  const running = await startServer({ store: new SessionStore(home), provider });
+  const url = new URL(running.url);
+  const origin = url.origin;
+  const token = url.searchParams.get("token")!;
+  const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+  try {
+    const made = await (await fetch(`${origin}/api/sessions`, {
+      method: "POST", headers, body: JSON.stringify({ cwd: project }),
+    })).json() as { id: string };
+    await fetch(`${origin}/api/sessions/${made.id}/trust`, { method: "POST", headers, body: "{}" });
+    await fetch(`${origin}/api/sessions/${made.id}/config`, {
+      method: "POST", headers, body: JSON.stringify({ key: "mode", value: "confirm" }),
+    });
+
+    const eventResponse = await fetch(`${origin}/api/sessions/${made.id}/events`, {
+      headers,
+      signal: AbortSignal.timeout(15_000),
+    });
+    const reader = eventResponse.body!.getReader();
+    const decoder = new TextDecoder();
+    await fetch(`${origin}/api/sessions/${made.id}/message`, {
+      method: "POST", headers, body: JSON.stringify({ text: "write it" }),
+    });
+
+    let approval: Record<string, unknown> | null = null;
+    let turnEnded = false;
+    let buffer = "";
+    while (!turnEnded) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let at: number;
+      while ((at = buffer.indexOf("\n\n")) >= 0) {
+        const block = buffer.slice(0, at);
+        buffer = buffer.slice(at + 2);
+        const line = block.split("\n").find((row) => row.startsWith("data: "));
+        if (!line) continue;
+        const event = JSON.parse(line.slice(6)) as Record<string, unknown>;
+        if (event.type === "approval_request" && !approval) {
+          approval = event;
+          await fetch(`${origin}/api/sessions/${made.id}/approve`, {
+            method: "POST", headers, body: JSON.stringify({ id: event.id, allow: false }),
+          });
+        }
+        if (event.type === "turn_end") turnEnded = true;
+      }
+    }
+    await reader.cancel();
+
+    const preview = approval?.preview as {
+      kind?: string;
+      blocks?: Array<{ after?: string }>;
+    } | undefined;
+    assert.ok(preview, "the live event carries the preview");
+    assert.equal(preview.kind, "write");
+    assert.equal(preview.blocks?.[0]?.after, secret);
+    assert.ok(!String(approval?.command ?? "").includes(secret), "the label stays clean");
+    assert.equal(turnEnded, true, "the turn ended after the approval was refused");
+
+    const journal = fs.readFileSync(path.join(home, "sessions", made.id, "log", "journal.jsonl"), "utf8");
+    assert.ok(!journal.includes(secret), "the preview is not in the journal");
+    const trace = await (await fetch(`${origin}/api/sessions/${made.id}/trace`, { headers })).json();
+    assert.ok(!JSON.stringify(trace).includes(secret), "the preview is not in the trace");
+  } finally {
+    running.hub.close();
+    running.http.closeAllConnections?.();
+    running.http.close();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

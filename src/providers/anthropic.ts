@@ -1,6 +1,7 @@
 import type { ChatMessage, Config, ModelReply, ToolCall, Usage } from "../types.js";
 import { resolveReasoning, toolArguments, type ChatOpts, type Provider, type ReasoningEffort } from "../provider.js";
 import { sanitizeText, sanitizeUrl } from "../trace.js";
+import { anthropicBaseUrl } from "./url.js";
 
 export interface AnthropicOptions {
   /** Env var holding the API key (unset = no x-api-key header). */
@@ -11,7 +12,7 @@ export interface AnthropicOptions {
    * falls back to the environment.
    */
   apiKey?: string | null;
-  /** Base URL including the version segment, e.g. https://api.anthropic.com/v1/. */
+  /** Base URL, with or without the version segment; `/v1` is added when absent. */
   baseUrl?: string;
   /** Model from a resolved profile, else `cfg.model`. */
   model?: string;
@@ -92,6 +93,10 @@ function contentBlocks(content: ChatMessage["content"]): Block[] {
 }
 
 function toolInput(call: ToolCall): Block {
+  // bash keeps its historical three-field shape. Every other tool (MCP, the
+  // built-in file tools, fetch) must travel with its own arguments: projecting
+  // them to the bash fields handed the model's history an empty input object.
+  if (call.name !== "bash") return { ...call.arguments };
   const input: Block = { command: call.arguments.command };
   if (call.arguments.timeout_s !== undefined) input.timeout_s = call.arguments.timeout_s;
   if (call.arguments.description !== undefined) input.description = call.arguments.description;
@@ -191,10 +196,36 @@ function toolCallFrom(block: Record<string, unknown>, index: number): ToolCall {
   };
 }
 
+/**
+ * The reason a gateway put in a body that is not a Messages reply. Gateways name
+ * the field differently (`error.message`, `error`, `message`, `msg`, `code`), so
+ * every known shape is read and the first non-empty one wins. Only scalars are
+ * returned; a structured field would otherwise be serialized wholesale.
+ */
+function upstreamReason(payload: unknown): string | undefined {
+  const root = asRecord(payload);
+  if (!root) return undefined;
+  const err = asRecord(root.error);
+  const candidates: unknown[] = [
+    typeof root.error === "string" ? root.error : undefined,
+    err?.message,
+    err?.msg,
+    err?.detail,
+    root.message,
+    root.msg,
+    root.detail,
+    err?.code,
+    root.code,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.trim()) return candidate.trim();
+    if (typeof candidate === "number" && Number.isFinite(candidate)) return `code ${candidate}`;
+  }
+  return undefined;
+}
+
 function errorMessage(payload: unknown): string {
-  const root = asRecord(payload) ?? {};
-  const err = asRecord(root.error) ?? root;
-  return typeof err.message === "string" ? err.message : sanitizeText(payload);
+  return upstreamReason(payload) ?? "the request failed";
 }
 
 /** Redact the actual credential before any upstream text reaches a caller. */
@@ -209,7 +240,12 @@ function parseReply(payload: unknown, url: string, key?: string): ModelReply {
 
   const blocks = root.content;
   if (!Array.isArray(blocks)) {
-    throw new Error(`unexpected Anthropic response from ${sanitizeUrl(url)}: missing content[]`);
+    // A gateway can answer 200 with an error body instead of a Messages reply.
+    // Carry its reason (redacted and capped) so the caller sees why, not just
+    // that the shape was wrong.
+    const reason = upstreamReason(root);
+    const detail = reason ? ` (${redactKey(reason, key)})` : "";
+    throw new Error(`unexpected Anthropic response from ${sanitizeUrl(url)}: missing content[]${detail}`);
   }
 
   const texts: string[] = [];
@@ -268,7 +304,8 @@ export class AnthropicProvider implements Provider {
   constructor(opts: AnthropicOptions = {}) {
     this.apiKeyEnv = opts.apiKeyEnv ?? "ANTHROPIC_API_KEY";
     this.apiKey = opts.apiKey;
-    this.baseUrl = (opts.baseUrl ?? process.env.ANTHROPIC_BASE_URL ?? DEFAULT_BASE_URL).replace(/\/$/, "");
+    // Gateway presets store the base without `/v1`; the official base already has it.
+    this.baseUrl = anthropicBaseUrl(opts.baseUrl ?? process.env.ANTHROPIC_BASE_URL ?? DEFAULT_BASE_URL);
     this.model = opts.model;
     this.maxOutput = opts.maxOutput;
     this.version = opts.version ?? DEFAULT_VERSION;

@@ -77,6 +77,7 @@ interface Context {
 
 async function withServer(run: (ctx: Context) => Promise<void>): Promise<void> {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-stream-"));
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-project-"));
   const store = new SessionStore(home);
   const running = await startServer({ store, provider: new Idle() });
   const url = new URL(running.url);
@@ -85,7 +86,7 @@ async function withServer(run: (ctx: Context) => Promise<void>): Promise<void> {
   const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
   try {
     const made = await (await fetch(`${origin}/api/sessions`, {
-      method: "POST", headers, body: JSON.stringify({ cwd: home }),
+      method: "POST", headers, body: JSON.stringify({ cwd: project }),
     })).json() as { id: string };
     assert.ok(made.id, "a session to hang the terminal on");
     await run({ origin, token, headers, session: made.id, home, hub: running.hub });

@@ -3,14 +3,13 @@ import path from "node:path";
 import { Agent } from "./agent.js";
 import { loadConfig } from "./config.js";
 import { listHooks, type HookSpec } from "./hooks.js";
-import { isScratch, nexonHome, recordTamper, trustedFile } from "./session.js";
+import { nexonHome, recordTamper, trustedFile } from "./session.js";
 import { scheduledMode, unattendedVerdict } from "./scheduler.js";
 import {
-  homeInsideWorkdir,
   pinNexonDir,
   resolveUnattendedTrust,
   unattendedHooks,
-  workdirContainsHome,
+  workdirOverlapsHome,
   type NexonDirPin,
 } from "./unattended.js";
 import { oneLine } from "./text.js";
@@ -240,11 +239,9 @@ async function runTask(task: string): Promise<void> {
 
   // NEXON_HOME holds the trust list, the quarantine list and the user's hooks. If the model can reach
   // it from the working directory, it can re-trust its own folder or edit the guard it must obey.
-  // A scratch folder (`<home>/workspaces/...`) always sits inside NEXON_HOME by construction, so it
-  // is exempt from that reverse check; it is still refused when the workdir contains NEXON_HOME.
-  const overlaps = isScratch(cwd, home)
-    ? workdirContainsHome(home, cwd)
-    : homeInsideWorkdir(home, cwd);
+  // The rule is shared with the service's create route and its runtime check, so the three cannot
+  // drift; a scratch folder (`<home>/workspaces/...`) is exempt from the reverse direction only.
+  const overlaps = workdirOverlapsHome(home, cwd);
   if (overlaps) {
     console.error(
       `nexon: NEXON_HOME ("${oneLine(home)}") overlaps the working directory ("${oneLine(cwd)}"), so a model could `
@@ -338,7 +335,7 @@ async function runTask(task: string): Promise<void> {
   });
   // Nobody is at the screen: the scheduled permission mode decides, and anything it would ask
   // about is refused.
-  agent.setGate(async (command) => unattendedVerdict(command, scheduledMode(home), cwd));
+  agent.setGate(async (command, tool) => unattendedVerdict(command, scheduledMode(home), cwd, tool));
 
   const result = await agent.run();
   if (tampered !== null) {

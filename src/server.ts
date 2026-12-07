@@ -6,12 +6,13 @@ import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
-  SessionStore, atomicWriteJson, loadSettings, saveSettings, nexonHome, isQuarantined, isTrusted,
+  SessionStore, atomicWriteJson, checkWorkdirPath, loadSettings, saveSettings, nexonHome, isQuarantined, isTrusted,
   sameFolder, trustFolder, withFileLock,
 } from "./session.js";
+import { overlapMessage, workdirOverlapsHome } from "./unattended.js";
 import { MemoryStore, MemoryError } from "./memory.js";
 import { Scheduler, ScheduleError } from "./scheduler.js";
-import { SessionController, workingChanges, gitRoot } from "./controller.js";
+import { SessionController, gitRoot } from "./controller.js";
 import { Terminal } from "./terminal.js";
 import { PtyTerminal, listShells, ptyAvailable, type TerminalListener } from "./pty.js";
 import * as gitOps from "./git.js";
@@ -573,6 +574,8 @@ export class WebHub {
         // The terminal's own choices: the shell a new tab starts, and whether Nexon's prompt shows.
         terminal_shell: s.terminal_shell ?? "",
         terminal_prompt: s.terminal_prompt !== false,
+        // Fold the conversation early when a call fills most of the model's window; on by default.
+        auto_compact: s.auto_compact !== false,
       },
       mcp: [],
       skills: [],
@@ -587,12 +590,13 @@ export class WebHub {
   }
 
   create(cwd: string | null): { id: string } {
-    let workdir = cwd ?? "";
+    // The record keeps an absolute path; the routes validate it before this point.
+    let workdir = cwd === null ? "" : path.resolve(cwd);
     if (cwd === null) {
       workdir = path.join(this.store.home, "workspaces", `${Date.now().toString(36)}-${crypto.randomBytes(2).toString("hex")}`);
       fs.mkdirSync(workdir, { recursive: true });
     }
-    const record = this.store.create(workdir, cwd);
+    const record = this.store.create(workdir, cwd === null ? null : workdir);
     return { id: record.id };
   }
 
@@ -1022,7 +1026,10 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
 
   if (parts[0] === "api" && parts[1] === "sessions" && parts.length === 3) {
     const c = session(parts[2]);
-    return json(res, 200, { state: c.state(), history: c.history() });
+    // The read carries what a running turn has produced so far, and the number of the last event
+    // it covers, so the page can go on from it without losing or repeating a piece.
+    const read = c.conversation();
+    return json(res, 200, { state: c.state(), history: read.events, seq: read.seq });
   }
   if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "events" && parts.length === 4) {
     return sse(req, res, session(parts[2]));
@@ -1043,6 +1050,21 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   }
   if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "attachments" && parts.length === 4) {
     return json(res, 200, session(parts[2]).attachments());
+  }
+  // One attachment's bytes, for the page to show a picture the person attached. Only pictures are
+  // served, and never as a document of this app's origin: an SVG opens as an image and nothing else.
+  if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "attachments" && parts.length === 5) {
+    const found = session(parts[2]).attachmentBytes(decodeSegment(parts[4]) ?? "");
+    if (!found || found.item.kind !== "image") return text(res, 404, "Not found.");
+    res.writeHead(200, {
+      "Content-Type": found.item.mime || "application/octet-stream",
+      "Content-Length": found.bytes.length,
+      "Cache-Control": "private, max-age=3600",
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "sandbox; default-src 'none'",
+    });
+    res.end(found.bytes);
+    return;
   }
   if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "trace" && parts.length === 4) {
     return json(res, 200, { entries: session(parts[2]).traceEntries() });
@@ -1090,8 +1112,23 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
   };
 
   if (parts.join("/") === "api/sessions") {
-    const cwd = data.no_project === true ? null : typeof data.cwd === "string" ? data.cwd : null;
-    return json(res, 200, hub.create(cwd));
+    // A present `cwd` must be a usable path: a value of another type is a broken request, not a
+    // request for a scratch folder. The boundary check runs before any file system call, because
+    // resolving a UNC or volume-GUID path can block the whole service.
+    if (data.no_project !== true && Object.prototype.hasOwnProperty.call(data, "cwd")) {
+      const check = checkWorkdirPath(data.cwd);
+      if (!check.ok) return json(res, 400, { error: check.error });
+      const home = hub.store.home;
+      // The overlap rule the CLI and an open session apply: a folder that can reach NEXON_HOME lets
+      // the model rewrite `trusted.json`, `settings.json` and `hooks.json` — the gate it obeys.
+      // A scratch workspace is inside the home by construction, so only the reverse direction can
+      // make it overlap.
+      if (workdirOverlapsHome(home, check.cwd)) {
+        return json(res, 400, { error: overlapMessage(home, check.cwd) });
+      }
+      return json(res, 200, hub.create(check.cwd));
+    }
+    return json(res, 200, hub.create(null));
   }
   if (parts.join("/") === "api/projects") {
     const chosen = String(data.path ?? "");
@@ -1108,10 +1145,17 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     return json(res, 200, { path: chosen });
   }
   if (parts.join("/") === "api/trust") {
-    const target = String(data.path ?? "");
-    if (!target) return json(res, 400, { error: "Choose a folder to trust." });
-    const already = isTrusted(target, hub.store.home);
-    const folders = trustFolder(target, hub.store.home);
+    const check = checkWorkdirPath(data.path);
+    if (!check.ok) return json(res, 400, { error: check.error });
+    const home = hub.store.home;
+    // Trusting a folder that overlaps NEXON_HOME would let the model rewrite the list that records
+    // the trust, so it is refused for the same reason a run there is.
+    if (workdirOverlapsHome(home, check.cwd)) {
+      return json(res, 400, { error: overlapMessage(home, check.cwd) });
+    }
+    const target = check.cwd;
+    const already = isTrusted(target, home);
+    const folders = trustFolder(target, home);
     // Trusting the folder this hub serves lets its project MCP servers start.
     // A repeat call changes nothing, so it must not spawn another server set.
     if (!already && path.resolve(target) === path.resolve(hub.cwd)) await hub.startMcp();
@@ -1122,7 +1166,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     const value = data.value ?? null;
     const allowed = new Set([
       "notify", "web_theme", "show_thinking", "progress_updates", "next_question",
-      "model", "language", "reasoning_effort", "provider", "terminal_prompt",
+      "model", "language", "reasoning_effort", "provider", "terminal_prompt", "auto_compact",
     ]);
     // A shell is chosen from what this machine has: an id that is not one of them would leave
     // every new terminal with a tab that cannot open. Clearing the choice (null) is always allowed.
@@ -1163,6 +1207,17 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     }
   }
   if (parts.join("/") === "api/schedules") {
+    // A schedule names the folder its run works in. The value is checked here, before it is stored:
+    // a path the service cannot resolve would block the process when the job later runs.
+    let scheduleCwd: string | null | undefined;
+    if (data.cwd !== undefined) {
+      if (data.cwd === null) scheduleCwd = null;
+      else {
+        const check = checkWorkdirPath(data.cwd);
+        if (!check.ok) return json(res, 400, { error: check.error });
+        scheduleCwd = check.cwd;
+      }
+    }
     try {
       const schedule = hub.scheduler.save({
         prompt: typeof data.prompt === "string" ? data.prompt : "",
@@ -1171,7 +1226,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
         ...(data.everyMinutes !== undefined
           ? { everyMinutes: typeof data.everyMinutes === "number" ? data.everyMinutes : null }
           : {}),
-        ...(data.cwd !== undefined ? { cwd: typeof data.cwd === "string" ? data.cwd : null } : {}),
+        ...(scheduleCwd !== undefined ? { cwd: scheduleCwd } : {}),
         ...(data.enabled !== undefined ? { enabled: data.enabled === true } : {}),
       });
       return json(res, 200, { schedule });
@@ -1195,7 +1250,9 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     const action = parts[3];
     if (action === "message") {
       const mode = data.mode === "queue" ? "queue" : "steer";
-      return json(res, 200, c.send(String(data.text ?? ""), mode));
+      const answer = c.send(String(data.text ?? ""), mode);
+      // A folder that overlaps NEXON_HOME is refused rather than queued: nothing runs there.
+      return json(res, answer.result === "blocked" ? 400 : 200, answer);
     }
     if (action === "interrupt") {
       c.interrupt();
@@ -1204,12 +1261,23 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     if (action === "approve") {
       return json(res, 200, { ok: c.approve(String(data.id ?? ""), data.allow === true) });
     }
+    if (action === "compact") {
+      const result = await c.compact();
+      if (!result) return json(res, 409, { error: "the session is running; stop it before compacting" });
+      return json(res, 200, result);
+    }
     if (action === "unqueue") return json(res, 200, c.unqueue(String(data.text ?? ""), String(data.queue_id ?? "")));
-    if (action === "shell") return json(res, 200, await c.shell(String(data.command ?? ""), data.share !== false));
+    if (action === "shell") {
+      const result = await c.shell(String(data.command ?? ""), data.share !== false);
+      return json(res, result.ok ? 200 : 400, result);
+    }
     if (action === "title") {
       const title = oneLine(String(data.title ?? "")).slice(0, 200);
-      // A name the person typed stops the automatic title; clearing it gives the title back to the task.
-      hub.store.patch(parts[2], { title, titleLocked: title !== "" });
+      // A name the person typed stops automatic naming; clearing it lets the next message name
+      // the session again, so the model's earlier name and used-up tries are forgotten too.
+      hub.store.patch(parts[2], title !== ""
+        ? { title, titleLocked: true }
+        : { title, titleLocked: false, titleNamed: false, titleAttempts: 0 });
       return json(res, 200, { state: c.state() });
     }
     if (action === "flag") {
@@ -1438,16 +1506,24 @@ async function providersPost(
   if (parts.length === 4 && parts[3] === "probe") {
     const profile = getProvider(home, parts[2]);
     if (!profile) return json(res, 404, { error: "No such provider." });
+    // A conversation relies on a message, not on a model list: a gateway can answer the list while
+    // its Messages path is missing or wrong, which is what a green "connected" used to hide. So a
+    // profile with a model to ask is asked one shortest question — the same request the model test
+    // makes — and only a profile with no model falls back to reading the list. The answer says which
+    // of the two was checked.
+    const wanted = (profile.defaultModel ?? "").trim();
+    const model = wanted || (profile.models ?? []).find((row) => row.enabled !== false)?.id || "";
+    if (model) {
+      const answer = await probeModel(home, profile.id, model);
+      return json(res, 200, { ...answer, checked: "chat", model });
+    }
     // The URL is the profile's; a `url` in the body is ignored by design.
-    return json(
-      res,
-      200,
-      await probeProvider({
-        apiBase: profile.apiBase,
-        protocol: profile.protocol,
-        apiKey: readKey(home, profile.id),
-      }),
-    );
+    const reach = await probeProvider({
+      apiBase: profile.apiBase,
+      protocol: profile.protocol,
+      apiKey: readKey(home, profile.id),
+    });
+    return json(res, 200, { ...reach, checked: "models" });
   }
 
   if (parts.length === 4 && parts[3] === "model-probe") {

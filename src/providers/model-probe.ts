@@ -15,6 +15,7 @@ import { sanitizeText } from "../trace.js";
 import type { Config } from "../types.js";
 import type { Provider } from "../provider.js";
 import { providerForResolved } from "./factory.js";
+import { resolveProbeTarget } from "./probe.js";
 import { describeKey, getProvider, readKey } from "./store.js";
 
 export interface ModelProbe {
@@ -89,6 +90,14 @@ async function askModel(home: string, providerId: string, model: string): Promis
 
   const profile = getProvider(home, providerId);
   if (!profile) return failed(new Error("No such provider."));
+  // The profile is the same one the reachability probe guards, so this refuses the addresses that
+  // must never be reached from here — link-local and cloud metadata — while a local gateway stays
+  // allowed, as it is for model discovery.
+  try {
+    await resolveProbeTarget(new URL(profile.apiBase), { allowPrivate: true, forbidLinkLocal: true });
+  } catch (error) {
+    return failed(error);
+  }
   // The key is read here and not before: a file that cannot be read is one more way a model test
   // can fail, and it is reported as that, not as a broken request.
   let transport: Provider;

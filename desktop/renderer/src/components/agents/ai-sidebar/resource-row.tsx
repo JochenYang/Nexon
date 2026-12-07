@@ -293,8 +293,6 @@ export function ResourceRow({
         <MarqueeLabel active={hovered || menuOpen}>{row.item.label}</MarqueeLabel>
       )}
 
-      {!renaming && !row.item.disabled && renderAction ? renderAction(row.item) : null}
-
       {!renaming && !row.item.disabled ? (
         <MorphPopover
           open={menuOpen}
@@ -320,6 +318,11 @@ export function ResourceRow({
           </MorphPopoverContent>
         </MorphPopover>
       ) : null}
+
+      {/* Nexon: the row's own button comes after the actions menu, so the menu stays where it has
+          always been and the new button is the last thing on the row. A registry sync would drop
+          this; it is why the line is written out here. */}
+      {!renaming && !row.item.disabled && renderAction ? renderAction(row.item) : null}
     </motion.div>
   );
 }

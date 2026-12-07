@@ -1,12 +1,15 @@
 "use client";
 
 /**
- * The right-hand column the panels live in, with the motion the left sidebar already has: the
- * content slides in from the edge, so both columns open and close the same way.
+ * The right-hand column the panels live in, drawn as a card set into the window: a margin all
+ * round, its own border and a soft shadow, so it reads as a panel beside the conversation rather
+ * than as another column of the same page.
  *
- * Its width is the person's to set: the edge on the left is dragged, and what it comes to is kept
- * for the next start (see `lib/layout.ts`). It stays mounted while it is closed (width 0, inert) so
- * a panel keeps what it loaded; `PanelShell` inside brings its own border and surface.
+ * Its width is the person's to set: the card's left edge is dragged, and what it comes to is kept
+ * for the next start (see `lib/layout.ts`); a double click puts it back to the default. It stays
+ * mounted while it is closed (width 0, inert) so a panel keeps what it loaded. Closing narrows the
+ * outer box while the card inside keeps its width and is clipped, so nothing reflows on the way
+ * out; the card fades as it goes.
  */
 
 import { motion, useReducedMotion } from "motion/react";
@@ -16,9 +19,11 @@ import { ResizeHandle } from "@/components/motion/resize-handle";
 import { useLayoutSize } from "@/lib/layout";
 import { cn } from "@/lib/utils";
 
-/** The width when nothing has been set: the width `PanelShell` is drawn at. */
-export const DEFAULT_PANEL_WIDTH = 20 * 16;
-export const MIN_PANEL_WIDTH = 14 * 16;
+/** The width when nothing has been set: the width the card is drawn at. */
+export const DEFAULT_PANEL_WIDTH = 22 * 16;
+export const MIN_PANEL_WIDTH = 15 * 16;
+/** The margin the card keeps from the window's edge and from the conversation. */
+const CARD_MARGIN = 8;
 
 export interface RightColumnProps {
   open: boolean;
@@ -38,7 +43,7 @@ export function RightColumn({ open, children, className, onClosed }: RightColumn
   return (
     <motion.aside
       initial={false}
-      animate={{ width: open ? width : 0 }}
+      animate={{ width: open ? width + CARD_MARGIN : 0 }}
       transition={reduce ? { duration: 0 } : SIDEBAR_MORPH_TRANSITION}
       onAnimationComplete={() => { if (!open) onClosed?.(); }}
       data-testid="right-column"
@@ -47,23 +52,32 @@ export function RightColumn({ open, children, className, onClosed }: RightColumn
       aria-hidden={!open}
       className={cn("relative shrink-0 overflow-hidden will-change-[width]", className)}
     >
-      {/* The edge that sets the width: dragging it left makes the column wider. */}
+      {/* The card's left edge sets the width: dragging it left makes the column wider, a double
+          click puts it back. The handle is the 4px around the edge; its line shows on hover. */}
       {open ? (
-        <ResizeHandle
-          side="left"
-          onDragStart={() => { widthAtDragStart.current = width; }}
-          onDrag={(delta) => setWidth(limit(widthAtDragStart.current - delta))}
-        />
+        <div className="contents" onDoubleClick={() => setWidth(DEFAULT_PANEL_WIDTH)}>
+          <ResizeHandle
+            side="left"
+            className="left-[6px] w-1"
+            onDragStart={() => { widthAtDragStart.current = width; }}
+            onDrag={(delta) => setWidth(limit(widthAtDragStart.current - delta))}
+          />
+        </div>
       ) : null}
-      {/* The content is drawn at the column's own width, so a panel fills whatever the column is. */}
+      {/* The card is drawn at the column's own width, so a panel fills whatever the column is. */}
       <motion.div
         initial={false}
-        animate={{ opacity: open ? 1 : 0, x: open ? "0%" : "100%" }}
+        animate={{ opacity: open ? 1 : 0, x: open ? 0 : 12 }}
         transition={reduce ? REDUCED_TRANSITION : PANEL_TRANSITION}
-        style={{ width }}
-        className="flex h-full min-w-0 flex-col"
+        style={{ width: width + CARD_MARGIN }}
+        className="flex h-full min-w-0 flex-col p-2"
       >
-        {children}
+        <div
+          data-testid="right-card"
+          className="flex h-full min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-background shadow-sm"
+        >
+          {children}
+        </div>
       </motion.div>
     </motion.aside>
   );

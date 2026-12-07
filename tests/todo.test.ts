@@ -8,6 +8,7 @@ import { SessionController, type UiEvent } from "../src/controller.js";
 import { SessionStore } from "../src/session.js";
 import type { Provider } from "../src/provider.js";
 import type { ChatMessage, Config, ModelReply } from "../src/types.js";
+import { isNamingCall } from "./fixtures/naming.js";
 
 const usage = { promptTokens: 10, completionTokens: 5, cachedPromptTokens: 0 };
 
@@ -16,6 +17,8 @@ class ScriptProvider implements Provider {
   seen: ChatMessage[][] = [];
   constructor(private replies: string[]) {}
   async chat(messages: ChatMessage[], _tools: unknown[], _cfg: Config): Promise<ModelReply> {
+    // Naming is the controller's own call, not a scripted turn: it must not consume a reply.
+    if (isNamingCall(messages)) return { content: "", toolCalls: [], usage };
     this.seen.push(structuredClone(messages));
     return { content: this.replies.shift() ?? "done", toolCalls: [], usage };
   }

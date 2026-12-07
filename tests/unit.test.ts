@@ -31,11 +31,15 @@ class ScriptProvider implements Provider {
   }
 }
 
-test("runtime prompt is ~200 words and names the one tool", () => {
+test("runtime prompt stays concise and names the tools", () => {
   const p = RUNTIME_PROMPT("/x/transcript.json");
   const words = p.split(/\s+/).length;
-  assert.ok(words >= 150 && words <= 230, `prompt words=${words}`);
-  assert.match(p, /Tool: bash/);
+  // The bound is what the prompt is allowed to be, not what it was when it was first written: the
+  // Plan paragraph carries the rules of the todo list the page draws (one list per task, statuses
+  // that are true, an omitted block that keeps the list, an empty array that takes it off the
+  // screen, a fence that is always closed). Shortening it means dropping a rule the page depends on.
+  assert.ok(words >= 150 && words <= 400, `prompt words=${words}`);
+  assert.match(p, /Tools: bash, read, write, edit, grep, find, fetch, websearch/);
   assert.match(p, /transcript\.json/);
   assert.equal(BASH_TOOL.function.name, "bash");
 });

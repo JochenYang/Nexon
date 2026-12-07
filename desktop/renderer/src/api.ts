@@ -68,6 +68,8 @@ export interface SessionState {
   mode?: string;
   /** False until the person trusts this folder; nothing runs before that. */
   trusted?: boolean;
+  /** True when this folder overlaps NEXON_HOME: it is never trusted and offers no way to become one. */
+  overlap?: boolean;
   /** True once an unattended run found this folder's `.nexon/` changed: it stays refused until it is trusted again. */
   quarantined?: boolean;
   /** Whether project-level configuration here (hooks, MCP servers, memory) counts as the person's. A scratch folder runs commands without being one. */
@@ -289,7 +291,7 @@ export const api = {
   saveSetting: (key: string, value: unknown) => request<Settings>("/api/settings", { key, value }),
   createSession: (cwd?: string | null) =>
     request<{ id: string }>("/api/sessions", cwd === null ? { no_project: true } : cwd ? { cwd } : {}),
-  session: (id: string) => request<{ state: SessionState; history: UiEvent[] }>(`/api/sessions/${id}`),
+  session: (id: string) => request<{ state: SessionState; history: UiEvent[]; seq: number }>(`/api/sessions/${id}`),
   message: (id: string, text: string, mode: "steer" | "queue" = "steer") =>
     request<{ result: string }>(`/api/sessions/${id}/message`, { text, mode }),
   interrupt: (id: string) => request<{ ok: true }>(`/api/sessions/${id}/interrupt`, {}),
@@ -319,6 +321,14 @@ export const api = {
   context: (id: string) =>
     request<{ items: { kind: string; chars: number; tokens: number; text: string }[]; tokens: number; window: number }>(
       `/api/sessions/${id}/context`,
+    ),
+  /**
+   * Folds the older messages into a summary right now. The service does it on its own: no model
+   * call, no tools, no approval, and nothing is sent as a message.
+   */
+  compact: (id: string) =>
+    request<{ removed: number; summaryChars: number; tokens: number }>(
+      `/api/sessions/${encodeURIComponent(id)}/compact`, {},
     ),
   changes: (id: string) =>
     request<{ files: { path: string; added: number; deleted: number }[]; patch: string }>(
@@ -411,7 +421,16 @@ export const api = {
   clearProviderKey: (id: string) =>
     request<{ key: KeyDescription }>(`/api/providers/${encodeURIComponent(id)}/key`, {}, "DELETE"),
   probeProvider: (id: string) =>
-    request<{ ok: boolean; status: number | null; ms: number; error?: string }>(
+    request<{
+      ok: boolean;
+      status: number | null;
+      ms: number;
+      error?: string;
+      /** Which check was made: one shortest question to a model, or the model list. */
+      checked?: "chat" | "models";
+      /** The model that was asked, when the check was a question. */
+      model?: string;
+    }>(
       `/api/providers/${encodeURIComponent(id)}/probe`, {},
     ),
   /** Asks one model a shortest question through the transport a conversation uses. */

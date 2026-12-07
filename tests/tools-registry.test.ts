@@ -7,7 +7,8 @@ import { test } from "node:test";
 import { Agent } from "../src/agent.js";
 import type { Provider } from "../src/provider.js";
 import type { ChatMessage, Config } from "../src/types.js";
-import { describeToolCall, isBuiltinTool, runBuiltinTool } from "../src/tools/index.js";
+import { describeToolCall, isBuiltinTool, runBuiltinTool, BUILTIN_TOOL_DEFINITIONS } from "../src/tools/index.js";
+import { decideBuiltinTool } from "../src/policy.js";
 
 const SECRET_URL = "http://alice:supersecret@127.0.0.1:9/?token=tok_live_123456&api_key=key_live_abcdef&q=kept";
 
@@ -37,12 +38,40 @@ test("describeToolCall keeps the name of a credential-shaped parameter, so an ou
 });
 
 test("runBuiltinTool reports an unknown built-in instead of guessing", async () => {
-  assert.equal(isBuiltinTool("fetch"), true);
-  assert.equal(isBuiltinTool("websearch"), true);
+  for (const name of ["read", "write", "edit", "grep", "find", "fetch", "websearch"]) {
+    assert.equal(isBuiltinTool(name), true, name);
+  }
   assert.equal(isBuiltinTool("mcp__demo__x"), false);
+  const definitions = names([...BUILTIN_TOOL_DEFINITIONS]);
+  for (const name of ["read", "write", "edit", "grep", "find", "fetch", "websearch"]) {
+    assert.ok(definitions.includes(name), `${name} is offered`);
+  }
   const result = await runBuiltinTool("nope", {});
   assert.equal(result.ok, false);
   assert.match(result.text, /unknown tool/i);
+});
+
+test("describeToolCall never puts file content or edit text in the label", () => {
+  const write = describeToolCall("write", { path: "notes.txt", content: "SECRET-PAYLOAD" });
+  assert.ok(!write.includes("SECRET-PAYLOAD"), write);
+  assert.match(write, /notes\.txt/);
+  assert.match(write, /bytes/);
+
+  const edit = describeToolCall("edit", {
+    path: "src/a.ts",
+    edits: [
+      { oldText: "OLD-SECRET", newText: "NEW-SECRET" },
+      { oldText: "OLD-SECRET-2", newText: "NEW-SECRET-2" },
+    ],
+  });
+  assert.ok(!edit.includes("OLD-SECRET"), edit);
+  assert.ok(!edit.includes("NEW-SECRET"), edit);
+  assert.match(edit, /src\/a\.ts/);
+  assert.match(edit, /"edits":2/);
+
+  const read = describeToolCall("read", { path: "src/a.ts", offset: 3 });
+  assert.match(read, /src\/a\.ts/);
+  assert.match(read, /offset/);
 });
 
 test("the agent offers fetch and websearch next to bash and MCP tools, and the real call reaches the gate", async () => {
@@ -90,7 +119,10 @@ test("the agent offers fetch and websearch next to bash and MCP tools, and the r
 
     const result = await agent.run();
     assert.equal(result.reply, "done");
-    assert.deepEqual(offered.sort(), ["bash", "fetch", "mcp__demo__ping", "websearch"].sort());
+    assert.deepEqual(
+      offered.sort(),
+      ["bash", "read", "write", "edit", "grep", "find", "fetch", "websearch", "mcp__demo__ping"].sort(),
+    );
     assert.equal(gates.length, 1, "the built-in tool asks the gate once");
     assert.match(gates[0], /^fetch \{/, "the gate sees the real call, not a stand-in");
     assert.ok(!gates[0].includes("supersecret"), gates[0]);
@@ -100,6 +132,65 @@ test("the agent offers fetch and websearch next to bash and MCP tools, and the r
     for (const secret of ["alice", "supersecret", "tok_live_123456", "key_live_abcdef"]) {
       assert.ok(!serialized.includes(secret), `event stream leaked ${secret}`);
     }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("in confirm mode a write asks and a read does not", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-tools-confirm-"));
+  const work = path.join(root, "work");
+  fs.mkdirSync(work, { recursive: true });
+  const usage = { promptTokens: 1, completionTokens: 1 };
+  const seen: Array<{ name: string; action: string; command: string }> = [];
+  let calls = 0;
+
+  const provider: Provider = {
+    async chat(messages: ChatMessage[]) {
+      calls += 1;
+      if (calls === 1) {
+        return {
+          content: null,
+          toolCalls: [{ id: "w1", name: "write", arguments: { path: "out.txt", content: "SECRET-PAYLOAD" } }],
+          usage,
+        };
+      }
+      if (calls === 2) {
+        const result = messages.find((message) => message.role === "tool" && message.tool_call_id === "w1");
+        assert.match(String(result?.content), /not run/i);
+        return {
+          content: null,
+          toolCalls: [{ id: "r1", name: "read", arguments: { path: "out.txt" } }],
+          usage,
+        };
+      }
+      return { content: "done", toolCalls: [], usage };
+    },
+  };
+
+  try {
+    const agent = new Agent({
+      sessionDir: path.join(root, "session"),
+      task: "try a write and a read",
+      provider,
+      configOverride: { workdir: work, apiBase: "http://x/v1", maxTurns: 5 },
+    });
+    agent.setGate(async (command, tool) => {
+      assert.ok(tool, "the gate receives the built-in tool");
+      const verdict = decideBuiltinTool(tool.name, tool.args, "confirm", work);
+      seen.push({ name: tool.name, action: verdict.action, command });
+      return verdict.action === "allow" ? "allow" : "deny";
+    });
+
+    const result = await agent.run();
+    assert.equal(result.reply, "done");
+    assert.equal(seen.length, 2);
+    assert.equal(seen[0].name, "write");
+    assert.equal(seen[0].action, "ask", "confirm mode asks about a write");
+    assert.ok(!seen[0].command.includes("SECRET-PAYLOAD"), seen[0].command);
+    assert.equal(seen[1].name, "read");
+    assert.equal(seen[1].action, "allow", "a read does not ask");
+    assert.equal(fs.existsSync(path.join(work, "out.txt")), false, "the denied write wrote nothing");
   } finally {
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }

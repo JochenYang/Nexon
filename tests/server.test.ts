@@ -9,12 +9,15 @@ import { lookupModel } from "../src/providers/model-catalog.js";
 import { saveProvider } from "../src/providers/store.js";
 import type { Provider } from "../src/provider.js";
 import type { ChatMessage, ModelReply } from "../src/types.js";
+import { isNamingCall } from "./fixtures/naming.js";
 
 /** A provider whose replies are scripted, so the page's whole path runs without a network. */
 class Scripted implements Provider {
   calls = 0;
   constructor(private script: Array<(onEvent?: (e: unknown) => void) => ModelReply | Promise<ModelReply>>) {}
-  async chat(_messages: ChatMessage[], _tools: unknown[], _cfg: unknown, onEvent?: (e: unknown) => void): Promise<ModelReply> {
+  async chat(messages: ChatMessage[], _tools: unknown[], _cfg: unknown, onEvent?: (e: unknown) => void): Promise<ModelReply> {
+    // Naming is the controller's own call, not a scripted turn: it must not consume a reply.
+    if (isNamingCall(messages)) return { content: "", toolCalls: [], usage };
     const step = this.script[Math.min(this.calls, this.script.length - 1)];
     this.calls++;
     return step(onEvent);
@@ -67,6 +70,7 @@ async function sseUntil(url: string, token: string, done: (ev: Record<string, un
 
 test("server: a message streams text and ends the turn; history survives a reload", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-server-"));
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-project-"));
   const store = new SessionStore(home);
   const provider = new Scripted([(onEvent) => say("Hello from the model", onEvent)]);
   const running = await startServer({ store, provider });
@@ -76,7 +80,7 @@ test("server: a message streams text and ends the turn; history survives a reloa
   const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
 
   try {
-    const made = await (await fetch(`${origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: home }) })).json() as { id: string };
+    const made = await (await fetch(`${origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: project }) })).json() as { id: string };
     assert.ok(made.id);
 
     const events = sseUntil(`${origin}/api/sessions/${made.id}/events`, token, (ev) => ev.type === "idle");
@@ -105,6 +109,7 @@ test("server: a message streams text and ends the turn; history survives a reloa
 
 test("server: a tool call runs bash and its card is in the history", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-server-"));
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-project-"));
   const store = new SessionStore(home);
   const provider = new Scripted([
     () => ({ content: "running it", toolCalls: [{ id: "c1", name: "bash", arguments: { command: "echo tool-ran", description: "print a marker" } }], usage }),
@@ -116,7 +121,7 @@ test("server: a tool call runs bash and its card is in the history", async () =>
   const token = url.searchParams.get("token")!;
   const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
   try {
-    const made = await (await fetch(`${origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: home }) })).json() as { id: string };
+    const made = await (await fetch(`${origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: project }) })).json() as { id: string };
     await fetch(`${origin}/api/sessions/${made.id}/trust`, { method: "POST", headers, body: "{}" });
     const events = sseUntil(`${origin}/api/sessions/${made.id}/events`, token, (ev) => ev.type === "idle");
     await new Promise((r) => setTimeout(r, 150));
@@ -149,8 +154,9 @@ test("server: a tool call runs bash and its card is in the history", async () =>
 
 test("server: an untrusted folder runs no command until the person trusts it", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-trust-"));
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-project-"));
   const store = new SessionStore(home);
-  const file = path.join(home, "trusted.txt");
+  const file = path.join(project, "trusted.txt");
   const write = () => ({
     content: "writing",
     toolCalls: [{ id: `c${Math.random().toString(36).slice(2, 7)}`, name: "bash", arguments: { command: `echo x > "${file}"`, description: "write a file" } }],
@@ -163,7 +169,7 @@ test("server: an untrusted folder runs no command until the person trusts it", a
   const token = url.searchParams.get("token")!;
   const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
   try {
-    const made = await (await fetch(`${origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: home }) })).json() as { id: string };
+    const made = await (await fetch(`${origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: project }) })).json() as { id: string };
     await fetch(`${origin}/api/sessions/${made.id}/config`, { method: "POST", headers, body: JSON.stringify({ key: "mode", value: "autonomous" }) });
     const state = await (await fetch(`${origin}/api/sessions/${made.id}`, { headers })).json() as { state: { trusted: boolean } };
     assert.equal(state.state.trusted, false, "a folder nobody trusted starts untrusted");
@@ -190,6 +196,7 @@ test("server: an untrusted folder runs no command until the person trusts it", a
 
 test("server: a saved model setting is what a new session uses", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-settings-"));
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-project-"));
   const store = new SessionStore(home);
   const provider = new Scripted([(onEvent) => say("ok", onEvent)]);
   const running = await startServer({ store, provider });
@@ -202,7 +209,7 @@ test("server: a saved model setting is what a new session uses", async () => {
       method: "POST", headers, body: JSON.stringify({ key: "model", value: "test-model" }),
     })).json() as { values: { model: string } };
     assert.equal(saved.values.model, "test-model");
-    const made = await (await fetch(`${origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: home }) })).json() as { id: string };
+    const made = await (await fetch(`${origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: project }) })).json() as { id: string };
     const state = await (await fetch(`${origin}/api/sessions/${made.id}`, { headers })).json() as { state: { model: string } };
     assert.equal(state.state.model, "test-model");
   } finally {
@@ -213,6 +220,7 @@ test("server: a saved model setting is what a new session uses", async () => {
 
 test("server: interrupting a turn ends it as interrupted", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-server-"));
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-project-"));
   const store = new SessionStore(home);
   let release: (() => void) | null = null;
   const provider: Provider = {
@@ -230,7 +238,7 @@ test("server: interrupting a turn ends it as interrupted", async () => {
   const token = url.searchParams.get("token")!;
   const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
   try {
-    const made = await (await fetch(`${origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: home }) })).json() as { id: string };
+    const made = await (await fetch(`${origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: project }) })).json() as { id: string };
     const events = sseUntil(`${origin}/api/sessions/${made.id}/events`, token, (ev) => ev.type === "turn_end");
     await new Promise((r) => setTimeout(r, 150));
     await fetch(`${origin}/api/sessions/${made.id}/message`, { method: "POST", headers, body: JSON.stringify({ text: "wait" }) });
@@ -278,12 +286,13 @@ test("server: the boot script names the saved theme and language and nothing els
 
 test("server: what the model thought is streamed as it arrives, and kept whole with the reply for a reload", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-reasoning-"));
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-project-"));
   const provider = new Scripted([(onEvent) => thinkThenWrite("Let me check.", "Here it is for you", onEvent)]);
   const running = await startServer({ store: new SessionStore(home), provider });
   const url = new URL(running.url);
   const headers = { Authorization: `Bearer ${url.searchParams.get("token")}`, "Content-Type": "application/json" };
   try {
-    const made = await (await fetch(`${url.origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: home }) })).json() as { id: string };
+    const made = await (await fetch(`${url.origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: project }) })).json() as { id: string };
     const events = sseUntil(`${url.origin}/api/sessions/${made.id}/events`, url.searchParams.get("token")!, (ev) => ev.type === "turn_end");
     await new Promise((resolve) => setTimeout(resolve, 150));
     await fetch(`${url.origin}/api/sessions/${made.id}/message`, { method: "POST", headers, body: JSON.stringify({ text: "hi" }) });
@@ -316,6 +325,7 @@ test("server: what the model thought is streamed as it arrives, and kept whole w
 
 test("server: a key the model repeats in its thought is not kept in the conversation's record", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-thought-key-"));
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-project-"));
   // Shaped like a key, and made up here.
   const key = `sk-${"a1B2c3D4e5".repeat(3)}`;
   const provider = new Scripted([(onEvent) => {
@@ -326,7 +336,7 @@ test("server: a key the model repeats in its thought is not kept in the conversa
   const url = new URL(running.url);
   const headers = { Authorization: `Bearer ${url.searchParams.get("token")}`, "Content-Type": "application/json" };
   try {
-    const made = await (await fetch(`${url.origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: home }) })).json() as { id: string };
+    const made = await (await fetch(`${url.origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: project }) })).json() as { id: string };
     const events = sseUntil(`${url.origin}/api/sessions/${made.id}/events`, url.searchParams.get("token")!, (ev) => ev.type === "turn_end");
     await new Promise((resolve) => setTimeout(resolve, 150));
     await fetch(`${url.origin}/api/sessions/${made.id}/message`, { method: "POST", headers, body: JSON.stringify({ text: "hi" }) });
@@ -344,6 +354,7 @@ test("server: a key the model repeats in its thought is not kept in the conversa
 
 test("server: the conversations put away are listed for the settings page, and come back or go for good", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-archived-"));
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-project-"));
   const running = await startServer({ store: new SessionStore(home), provider: new Scripted([]) });
   const url = new URL(running.url);
   const headers = { Authorization: `Bearer ${url.searchParams.get("token")}`, "Content-Type": "application/json" };
@@ -352,8 +363,8 @@ test("server: the conversations put away are listed for the settings page, and c
     return { status: res.status, body: (await res.json()) as Record<string, unknown> };
   };
   try {
-    const made = await (await fetch(`${url.origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: home }) })).json() as { id: string };
-    const other = await (await fetch(`${url.origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: home }) })).json() as { id: string };
+    const made = await (await fetch(`${url.origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: project }) })).json() as { id: string };
+    const other = await (await fetch(`${url.origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: project }) })).json() as { id: string };
 
     assert.deepEqual((await call("GET", "/api/archived")).body, { sessions: [] }, "nothing is put away yet");
     assert.equal((await call("POST", `/api/sessions/${made.id}/flag`, { name: "archived", on: true })).status, 200);
@@ -373,12 +384,20 @@ test("server: the conversations put away are listed for the settings page, and c
   }
 });
 
-test("server: in a folder without Git, a conversation's changes are read against its first snapshot", async () => {
+test("server: a folder without Git reads each turn's changes against its own snapshot", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-changes-home-"));
   // A folder of its own, outside any repository.
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-changes-cwd-"));
   fs.writeFileSync(path.join(cwd, "a.txt"), "one\n");
-  const running = await startServer({ store: new SessionStore(home), provider: new Scripted([(onEvent) => say("done", onEvent)]) });
+  const writeCall = (): ModelReply => ({
+    content: null,
+    toolCalls: [{ id: "w1", name: "write", arguments: { path: "c.txt", content: "three\n" } }],
+    usage,
+  });
+  const running = await startServer({
+    store: new SessionStore(home),
+    provider: new Scripted([(onEvent) => say("done", onEvent), writeCall, (onEvent) => say("done", onEvent)]),
+  });
   const url = new URL(running.url);
   const headers = { Authorization: `Bearer ${url.searchParams.get("token")}`, "Content-Type": "application/json" };
   try {
@@ -407,13 +426,20 @@ test("server: in a folder without Git, a conversation's changes are read against
     assert.equal(await diff("../a.txt"), "", "a path that climbs out of the folder reads nothing");
     assert.equal(await diff(path.join(cwd, "a.txt")), "", "nor does an absolute one");
 
-    // The next turn's change event tells the page where the list came from, so it asks this
-    // conversation, and not Git, for each file's diff.
+    // The next turn writes one file: its event names the snapshot, and the card holds only that file.
+    await fetch(`${url.origin}/api/sessions/${made.id}/trust`, { method: "POST", headers, body: "{}" });
+    await fetch(`${url.origin}/api/sessions/${made.id}/config`, {
+      method: "POST", headers, body: JSON.stringify({ key: "mode", value: "autonomous" }),
+    });
     const next = sseUntil(`${url.origin}/api/sessions/${made.id}/events`, url.searchParams.get("token")!, (ev) => ev.type === "changes");
     await new Promise((resolve) => setTimeout(resolve, 150));
     await fetch(`${url.origin}/api/sessions/${made.id}/message`, { method: "POST", headers, body: JSON.stringify({ text: "again" }) });
     const changeEvents = (await next).filter((ev) => ev.type === "changes");
     assert.equal(changeEvents[changeEvents.length - 1]?.label, "snapshot");
+    const after = await (await fetch(`${url.origin}/api/sessions/${made.id}/changes`, { headers })).json() as {
+      files: { path: string }[];
+    };
+    assert.deepEqual(after.files.map((file) => file.path), ["c.txt"], "only the second turn's file");
   } finally {
     running.hub.close();
     running.http.close();

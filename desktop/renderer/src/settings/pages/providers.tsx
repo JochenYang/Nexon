@@ -11,6 +11,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/motion/button";
+import { Checkbox } from "@/components/motion/checkbox";
 import { CenterMorphModal, CenterMorphModalContent } from "@/components/motion/center-morph-modal";
 import {
   api,
@@ -65,6 +66,12 @@ export function ProvidersCard({ settings, change }: {
   const [error, setError] = useState("");
   /** A change the service will not make until the person says a key may be sent to another host. */
   const [redirect, setRedirect] = useState<{ id: string; changes: ProviderChanges; host: string } | null>(null);
+  /**
+   * What a fetch listed, waiting for the person to say which of them the profile gets. A fetch
+   * never adds models on its own: a provider that lists dozens of them would bury the ones in use,
+   * and which ones a profile offers is the person's to say.
+   */
+  const [pick, setPick] = useState<{ id: string; models: ProviderModelInfo[]; chosen: Set<string> } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const didInit = useRef(false);
   /** The list as the last reload saw it: a queued change reads the row from here, not from a render. */
@@ -248,11 +255,19 @@ export function ProvidersCard({ settings, change }: {
 
   const probe = (id: string) => void run(id, async () => {
     const answer = await api.probeProvider(id);
+    // Which check was made is part of the answer: reading the model list says nothing about whether
+    // a message can be sent.
+    if (answer.checked === "chat") {
+      return answer.ok
+        ? t("providersProbeOkChat", { model: answer.model ?? "", status: answer.status ?? 200, ms: answer.ms })
+        : t("providersTestModelFail", { status: answer.status ? ` ${answer.status}` : "", error: answer.error || "" });
+    }
     return answer.ok
-      ? t("providersProbeOk", { status: answer.status ?? 0, ms: answer.ms })
+      ? t("providersProbeOkModels", { status: answer.status ?? 0, ms: answer.ms })
       : (answer.error || `HTTP ${answer.status ?? "?"}`);
   });
 
+  /** Lists what the provider offers. Which of them the profile gets is asked, not assumed. */
   const fetchModels = (id: string) => {
     void run(id, async () => {
       const row = providersRef.current.find((item) => item.id === id);
@@ -260,27 +275,43 @@ export function ProvidersCard({ settings, change }: {
       const found = await api.providerModels(id);
       // What was just listed is what the dialog's lookups answer from now on.
       forgetModels(id);
-      const known = new Map((row.models ?? []).map((model) => [model.id, model]));
-      // What the provider lists comes first; a model added by hand that the list no longer has is
-      // kept, so fetching never deletes something the person typed. What the provider says about a
-      // model fills only the fields nobody has filled: a size or a level set by hand stays.
-      const merged: ProviderModel[] = found.models.map((info) => {
-        const existing = known.get(info.id);
-        const fills = {
-          ...((existing?.contextWindow ?? info.contextWindow) !== undefined ? { contextWindow: existing?.contextWindow ?? info.contextWindow } : {}),
-          ...((existing?.maxOutput ?? info.maxOutput) !== undefined ? { maxOutput: existing?.maxOutput ?? info.maxOutput } : {}),
-          ...((existing?.efforts ?? info.efforts) !== undefined ? { efforts: existing?.efforts ?? info.efforts } : {}),
-          ...((existing?.inputs ?? info.inputs) !== undefined
-            ? { inputs: existing?.inputs ?? info.inputs, vision: (existing?.inputs ?? info.inputs)?.includes("image") }
-            : {}),
-        };
-        return existing ? { ...existing, ...fills } : { id: info.id, enabled: true, ...fills };
-      });
-      for (const model of row.models ?? []) {
-        if (!merged.some((item) => item.id === model.id)) merged.push(model);
+      const known = new Set((row.models ?? []).map((model) => model.id));
+      // A model the profile already has is not offered again, and nothing is taken out of it:
+      // fetching never deletes something the person typed.
+      const fresh = found.models.filter((info) => !known.has(info.id));
+      if (!fresh.length) return t("providersModelsNoneNew", { count: found.models.length });
+      setPick({ id, models: fresh, chosen: new Set() });
+      return "";
+    });
+  };
+
+  /** Adds the chosen models to the profile, with what the provider said about each of them. */
+  const addChosen = () => {
+    const asked = pick;
+    if (!asked) return;
+    setPick(null);
+    void run(asked.id, async () => {
+      const row = providersRef.current.find((item) => item.id === asked.id);
+      if (!row) return "";
+      const known = new Set((row.models ?? []).map((model) => model.id));
+      const merged: ProviderModel[] = [...(row.models ?? [])];
+      let added = 0;
+      for (const info of asked.models) {
+        // One that was added by hand while the list was open is left as it is.
+        if (!asked.chosen.has(info.id) || known.has(info.id)) continue;
+        merged.push({
+          id: info.id,
+          enabled: true,
+          ...(info.contextWindow !== undefined ? { contextWindow: info.contextWindow } : {}),
+          ...(info.maxOutput !== undefined ? { maxOutput: info.maxOutput } : {}),
+          ...(info.efforts !== undefined ? { efforts: info.efforts } : {}),
+          ...(info.inputs !== undefined ? { inputs: info.inputs, vision: info.inputs.includes("image") } : {}),
+        });
+        added += 1;
       }
+      if (!added) return "";
       await api.saveProvider(draftOf(row, { models: merged }));
-      return t("providersModelsFound", { count: found.models.length });
+      return t("providersModelsAdded", { count: added });
     });
   };
 
@@ -395,6 +426,63 @@ export function ProvidersCard({ settings, change }: {
                     patch(asked.id, { ...asked.changes, confirmKeyRedirect: true });
                   }}>
                     {t("providersKeyRedirectConfirm")}
+                  </Button>
+                </div>
+              </div>
+            </CenterMorphModalContent>
+          </CenterMorphModal>
+        ) : null}
+        {pick ? (
+          <CenterMorphModal open onOpenChange={(next) => { if (!next) setPick(null); }}>
+            <CenterMorphModalContent
+              ariaLabel={t("providersPickTitle")}
+              className="w-full max-w-lg border border-border bg-card p-0 shadow-elevation-high"
+            >
+              <div className="p-5" data-testid="provider-model-pick">
+                <h3 className="text-subtitle font-medium text-foreground">{t("providersPickTitle")}</h3>
+                <p className="mt-2 text-body text-muted-foreground">{t("providersPickBody", { count: pick.models.length })}</p>
+                <div className="mt-3 flex items-center justify-between gap-2">
+                  <Checkbox
+                    checked={pick.chosen.size === pick.models.length}
+                    indeterminate={pick.chosen.size > 0 && pick.chosen.size < pick.models.length}
+                    onCheckedChange={(all) => setPick((current) => (current
+                      ? { ...current, chosen: all ? new Set(current.models.map((info) => info.id)) : new Set() }
+                      : current))}
+                    label={t("providersPickAll")}
+                  />
+                  <span className="text-caption text-tertiary">{t("providersPickChosen", { count: pick.chosen.size })}</span>
+                </div>
+                <ul
+                  className="mt-2 max-h-72 divide-y divide-border overflow-y-auto rounded-md border border-border"
+                  data-testid="provider-model-pick-list"
+                >
+                  {pick.models.map((info) => (
+                    <li key={info.id} className="px-3 py-2">
+                      <Checkbox
+                        checked={pick.chosen.has(info.id)}
+                        onCheckedChange={(on) => setPick((current) => {
+                          if (!current) return current;
+                          const chosen = new Set(current.chosen);
+                          if (on) chosen.add(info.id); else chosen.delete(info.id);
+                          return { ...current, chosen };
+                        })}
+                        label={info.id}
+                        className="w-full"
+                      />
+                    </li>
+                  ))}
+                </ul>
+                <div className="mt-5 flex justify-end gap-2">
+                  <Button variant="ghost" size="sm" data-testid="provider-model-pick-cancel" onClick={() => setPick(null)}>
+                    {t("providersCancel")}
+                  </Button>
+                  <Button
+                    size="sm"
+                    data-testid="provider-model-pick-confirm"
+                    disabled={pick.chosen.size === 0}
+                    onClick={addChosen}
+                  >
+                    {t("providersPickConfirm", { count: pick.chosen.size })}
                   </Button>
                 </div>
               </div>

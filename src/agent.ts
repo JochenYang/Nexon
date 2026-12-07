@@ -5,7 +5,8 @@ import { loadConfig, newMeta, costOf, statusLine } from "./config.js";
 import { FallbackProvider, OpenAIChatProvider, OpenAIJsonProvider, type Provider } from "./provider.js";
 import { providerForResolved } from "./providers/factory.js";
 import { resolveProvider } from "./providers/resolve.js";
-import { nexonHome } from "./session.js";
+import { loadSettings, nexonHome } from "./session.js";
+import { modelEntry, modelInputs } from "./providers/store.js";
 import { runBash, truncateMiddle, filterEnv, type BashResult } from "./bash.js";
 import { Transcript } from "./transcript.js";
 import { WorkspaceFingerprint } from "./workspace.js";
@@ -16,6 +17,7 @@ import {
   BUILTIN_TOOL_DEFINITIONS,
   describeToolCall,
   isBuiltinTool,
+  isFileTool,
   runBuiltinTool,
 } from "./tools/index.js";
 import type { Config, ChatMessage, ContentPart, Meta, RunResult, ToolCall } from "./types.js";
@@ -55,6 +57,12 @@ export interface AgentOptions {
   hooks?: AgentHooks;
   /** Writes the compaction summary with the model instead of the mechanical serializer. */
   summarizer?: (older: ChatMessage[], previous: string) => Promise<string>;
+  /** Whether the selected model accepts image input; defaults to true. */
+  imageInput?: () => boolean;
+  /** Most image bytes the transcript may hold before a new image is withheld; defaults to 12 MB. */
+  imageBudgetBytes?: number;
+  /** Wraps a provider built by `setModel`, so a session keeps its trace wrapper after a switch. */
+  providerWrapper?: (provider: Provider) => Provider;
 }
 
 /** Options for one message in an interactive session. */
@@ -69,7 +77,10 @@ export interface SendOptions {
 export type GateVerdict = "allow" | "deny" | { deny: string };
 
 /** Asks the session whether a command may run; the page's approval card answers it. */
-export type ToolGate = (command: string) => Promise<GateVerdict>;
+export type ToolGate = (
+  command: string,
+  tool?: { name: string; args: unknown },
+) => Promise<GateVerdict>;
 
 /** One entry of the plan the model keeps in its replies; the page's todo list draws it. */
 export interface TodoItem {
@@ -82,6 +93,8 @@ const TODO_STATUSES: readonly string[] = ["pending", "in-progress", "completed",
 /** The model may plan, but not without limit: a runaway list is capped, not trusted. */
 const TODO_MAX_ITEMS = 50;
 const TODO_TITLE_MAX = 200;
+/** A call that used this share of the model's window is folded before the next call. */
+const AUTO_COMPACT_RATIO = 0.85;
 /** A fence's opening character and run length, which a closing line must match. */
 interface FenceMark {
   char: "`" | "~";
@@ -193,7 +206,56 @@ export function lastPlanIn(items: ChatMessage[]): TodoItem[] {
   return plan;
 }
 
-/** The whole harness: one ReAct loop, one tool, model-managed context. */
+/** A tool result is appended with its images only while the transcript's image data stays under this. */
+const DEFAULT_IMAGE_BUDGET_BYTES = 12 * 1024 * 1024;
+
+/**
+ * The text length of a tool result. An image part is not text: counting
+ * `String(content)` would report the array's comma-joined object shape and
+ * charge the model for bytes it never reads.
+ */
+function contentChars(content: ChatMessage["content"]): number {
+  if (typeof content === "string") return content.length;
+  if (!Array.isArray(content)) return 0;
+  let chars = 0;
+  for (const part of content) {
+    if (part.type === "text") chars += part.text.length;
+  }
+  return chars;
+}
+
+/** The image payload bytes in one message's content (the data URL itself). */
+function imageBytes(content: ChatMessage["content"]): number {
+  if (!Array.isArray(content)) return 0;
+  let bytes = 0;
+  for (const part of content) {
+    if (part.type === "image_url") bytes += Buffer.byteLength(part.image_url.url, "utf8");
+  }
+  return bytes;
+}
+
+function readableBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${bytes} bytes`;
+}
+
+/**
+ * Whether the selected model takes images, from its provider profile. A model
+ * that was not declared, or a profile that cannot be read, counts as accepting
+ * them; that matches the controller's attachment rule.
+ */
+export function defaultImageInput(home: string, providerId: string | null, model: string): boolean {
+  if (!providerId) return true;
+  try {
+    const inputs = modelInputs(modelEntry(home, providerId, model));
+    return inputs === undefined || inputs.includes("image");
+  } catch {
+    return true;
+  }
+}
+
+/** The whole harness: one ReAct loop, a small tool set, model-managed context. */
 export class Agent {
   readonly cfg: Config;
   readonly meta: Meta;
@@ -211,6 +273,13 @@ export class Agent {
   private callTool: ToolRunner | null;
   private hooks: AgentHooks;
   private summarizer: AgentOptions["summarizer"];
+  private imageInput: () => boolean;
+  private imageBudgetBytes: number;
+  private readonly home: string;
+  private providerId: string | null = null;
+  /** The config file's window, restored when a model entry does not declare one. */
+  private readonly configuredContextWindow: number;
+  private readonly providerWrapper: (provider: Provider) => Provider;
   /** The plan as of the last reply that carried a valid ```todo block. */
   private currentTodos: TodoItem[] = [];
 
@@ -242,15 +311,57 @@ export class Agent {
     return [BASH_TOOL, ...BUILTIN_TOOL_DEFINITIONS, ...this.extraTools];
   }
 
+  /**
+   * Switch the session's model in place. A profile-backed session gets a fresh
+   * provider, window and effort list for the new model; an injected provider or
+   * the legacy no-profile path only changes `cfg.model`.
+   *
+   * The provider is resolved before anything is written: a model that is disabled, or a provider
+   * row that cannot be read, throws here, and the session must then be left exactly as it was
+   * rather than half-switched.
+   */
+  setModel(model: string): void {
+    const next = String(model ?? "").trim();
+    if (!next) return;
+    if (this.providerId === null) {
+      this.cfg.model = next;
+      return;
+    }
+    const resolved = resolveProvider({
+      home: this.home,
+      providerId: this.providerId,
+      model: next,
+      fallback: { apiBase: this.cfg.apiBase, model: next },
+    });
+    if (resolved.providerId === null) {
+      this.cfg.model = next;
+      return;
+    }
+    this.provider = this.providerWrapper(providerForResolved(resolved));
+    this.cfg.model = resolved.model;
+    this.cfg.contextWindow = resolved.contextWindow ?? this.configuredContextWindow;
+    if (resolved.efforts !== undefined) this.cfg.reasoningEfforts = [...resolved.efforts];
+    else delete this.cfg.reasoningEfforts;
+  }
+
+  /** The provider the session calls now; it is replaced when the model is switched. */
+  currentProvider(): Provider {
+    return this.provider;
+  }
+
   constructor(opts: AgentOptions) {
     this.sessionDir = opts.sessionDir;
     this.cfg = { ...loadConfig(opts.configPath), ...(opts.configOverride ?? {}) };
+    this.configuredContextWindow = this.cfg.contextWindow;
+    this.providerWrapper = opts.providerWrapper ?? ((provider) => provider);
     // Derive hardStop AFTER overrides so a changed threshold is always respected.
     if (!this.cfg.stallHardStop || this.cfg.stallHardStop <= this.cfg.stallThreshold) {
       this.cfg.stallHardStop = Math.max(this.cfg.stallThreshold + 1, this.cfg.stallThreshold * 2);
     }
     this.meta = newMeta();
     this.onEvent = opts.onEvent ?? (() => {});
+    this.home = opts.home ?? nexonHome();
+    this.providerId = opts.providerId ?? null;
     this.progress = new ProgressTracker({
       threshold: this.cfg.stallThreshold,
       hardStop: this.cfg.stallHardStop,
@@ -264,6 +375,9 @@ export class Agent {
     this.callTool = opts.callTool ?? null;
     this.hooks = opts.hooks ?? {};
     this.summarizer = opts.summarizer;
+    this.imageInput = opts.imageInput
+      ?? (() => defaultImageInput(this.home, this.providerId, this.cfg.model));
+    this.imageBudgetBytes = opts.imageBudgetBytes ?? DEFAULT_IMAGE_BUDGET_BYTES;
 
     fs.mkdirSync(opts.sessionDir, { recursive: true });
     const logDir = path.join(opts.sessionDir, "log");
@@ -313,10 +427,13 @@ export class Agent {
    * must fail rather than silently use the legacy key.
    */
   private providerFromConfig(opts: AgentOptions): Provider {
-    if (opts.useJsonProvider) return new OpenAIJsonProvider();
+    if (opts.useJsonProvider) {
+      this.providerId = null;
+      return new OpenAIJsonProvider();
+    }
     const explicitModel = this.explicitModel(opts);
     const resolved = resolveProvider({
-      home: opts.home ?? nexonHome(),
+      home: this.home,
       providerId: opts.providerId,
       ...(explicitModel ? { model: explicitModel } : {}),
       // Last resort for the legacy (no-profile) path and for a profile that names no usable model;
@@ -333,8 +450,10 @@ export class Agent {
       if (opts.providerId !== undefined) {
         throw new Error(`Unknown provider: ${opts.providerId}`);
       }
+      this.providerId = null;
       return new FallbackProvider(new OpenAIChatProvider(), new OpenAIJsonProvider());
     }
+    this.providerId = resolved.providerId;
     // The request sends `resolved.model`; the session's own config must name the same model, so the
     // status line, the transcript and the trace label do not report a model that was never used.
     this.cfg.model = resolved.model;
@@ -387,6 +506,13 @@ export class Agent {
     if (text.trim()) this.steerQueue.push(text);
   }
 
+  /** Image data URLs already in the conversation; the next tool result is judged against this. */
+  private transcriptImageBytes(): number {
+    let total = 0;
+    for (const message of this.transcript.get()) total += imageBytes(message.content);
+    return total;
+  }
+
   /** A tool that is not bash (a built-in tool or an MCP tool). It answers to the same modes and hooks as a command. */
   private async executeForeignTool(tc: ToolCall, signal?: AbortSignal): Promise<ChatMessage> {
     const builtin = isBuiltinTool(tc.name);
@@ -411,16 +537,21 @@ export class Agent {
       // The label itself goes to the gate: the policy decides whether a network read needs an
       // approval card, and the folder-trust check lives there too. An MCP tool's name comes from
       // the server, so it is prefixed: a server that calls its tool `cat` must not inherit the
-      // read-only treatment the shell's `cat` gets.
-      const verdict = await this.gate(builtin ? label : `mcp:${label}`);
+      // read-only treatment the shell's `cat` gets. Only the five file tools pass their name and
+      // arguments, so the gate can apply `decideBuiltinTool` without parsing the label; fetch and
+      // websearch keep the label-based network policy they already had.
+      const verdict = await this.gate(
+        builtin ? label : `mcp:${label}`,
+        builtin && isFileTool(tc.name) ? { name: tc.name, args } : undefined,
+      );
       if (verdict !== "allow") {
         return deny(typeof verdict === "string" ? "the session's permission mode stopped it" : verdict.deny);
       }
     }
     this.observe("tool_start", { name: tc.name, args: card });
-    let result: { ok: boolean; text: string };
+    let result: { ok: boolean; text: string; parts?: ContentPart[] };
     try {
-      if (builtin) result = await runBuiltinTool(tc.name, args, signal);
+      if (builtin) result = await runBuiltinTool(tc.name, args, signal, { workdir: this.cfg.workdir });
       else if (foreignRunner) result = await foreignRunner(tc.name, args, signal);
       else result = { ok: false, text: `[nexon] unknown tool: ${tc.name}` };
     } catch (err) {
@@ -430,7 +561,38 @@ export class Agent {
       name: tc.name, args: card, output: result.text, ok: result.ok, status: result.ok ? "ok" : "error",
     });
     await this.hooks.postTool?.(label, tc.name, result.text, result.ok);
-    return { role: "tool", tool_call_id: tc.id, content: result.text };
+    let content: ChatMessage["content"] = result.text;
+    if (result.parts?.length) {
+      // The file was read; only the model's own input capability is the reason the image is not
+      // attached. Saying "read failed" would send the model looking for a problem that is not there.
+      // A capability that cannot be read counts as "not said": the image is attached, as an
+      // attachment upload would be.
+      let takesImages = true;
+      try {
+        takesImages = this.imageInput();
+      } catch {
+        takesImages = true;
+      }
+      if (!takesImages) {
+        content = `${result.text}\n[nexon] the file was read, but this model does not accept image input; only this text is attached.`;
+      } else {
+        // Images stay in the transcript forever, so a long session that keeps reading them would
+        // grow the request body without bound. Withhold a new one when the conversation is already
+        // at the budget; the model can edit its own transcript or ask for a description.
+        const existing = this.transcriptImageBytes();
+        const added = imageBytes(result.parts);
+        if (existing + added > this.imageBudgetBytes) {
+          content = `${result.text}\n[nexon] the image was not attached: the transcript already holds about `
+            + `${readableBytes(existing)} of image data and this image would add ${readableBytes(added)} `
+            + `(limit ${readableBytes(this.imageBudgetBytes)}). `
+            + "Remove old image parts from your editable transcript if you need to attach a new one; "
+            + "the image file is still on disk and only this text is attached.";
+        } else {
+          content = result.parts;
+        }
+      }
+    }
+    return { role: "tool", tool_call_id: tc.id, content };
   }
 
   /** Execute one tool call and return the tool-result message. */
@@ -557,6 +719,29 @@ export class Agent {
     return this.loop(opts.signal);
   }
 
+  /**
+   * Fold the conversation once when a successful call used at least 85% of the model's window,
+   * so the next call starts below it. This is the same fold overflow recovery uses; a fold that
+   * removes nothing is not a compaction and is not reported.
+   */
+  private async compactWhenUsageHigh(usage: number): Promise<boolean> {
+    const window = this.cfg.contextWindow;
+    if (window <= 0 || usage < window * AUTO_COMPACT_RATIO) return false;
+    const result = await compactTranscript(this.transcript.get(), this.cfg.compactionKeepRecent, this.summarizer);
+    if (!result || result.removed === 0) return false;
+    this.transcript.replaceAll(result.items);
+    this.meta.compactions++;
+    const summary = typeof result.items[1]?.content === "string" ? result.items[1].content : "";
+    this.observe("compaction", {
+      removed: result.removed, summaryChars: result.summaryChars, attempt: 0,
+      automatic: true, usage, window,
+      // The page animates the summary; `written` says whether the model wrote it.
+      summary: summary.slice(0, 8000), written: Boolean(this.summarizer),
+    });
+    this.transcript.save();
+    return true;
+  }
+
   /** Run the loop until the model replies without a tool, or a cap is hit. */
   private async loop(external?: AbortSignal): Promise<RunResult> {
     let lastReply = "";       // latest narration, for error fallback only
@@ -567,6 +752,9 @@ export class Agent {
     if (external?.aborted) controller.abort();
     this.abort = controller;
     const turnLimit = this.meta.turn + Math.max(1, this.cfg.maxTurns);
+    // Read once per turn, so a change in the settings page applies to the next message and never
+    // mid-turn. Absent means on.
+    const autoCompact = loadSettings(this.home).auto_compact !== false;
     // The conversation as the provider last accepted it. Null until a call has worked: an edit
     // refused before any call succeeded has nothing accepted to go back to.
     let accepted: ChatMessage[] | null = null;
@@ -606,6 +794,8 @@ export class Agent {
         const t0 = Date.now();
         let reply;
         let compactedThisCall = 0;
+        /** When the first output of the attempt that answered arrived, from `t0`. */
+        let firstOutputMs: number | undefined;
         // Model call with overflow recovery: if the context is too large, compact
         // the transcript and retry (up to compactionMaxAttempts times).
         for (;;) {
@@ -613,8 +803,12 @@ export class Agent {
             // The wait a person sees begins here, before the model's first word: the service times
             // the thought from this moment.
             this.observe("model_start", {});
+            firstOutputMs = undefined;
             reply = await this.provider.chat(this.transcript.get(), this.tools(), this.cfg, (e) => {
               const ev = e as { type?: string; text?: string };
+              if (firstOutputMs === undefined && typeof ev?.text === "string" && (ev.type === "delta" || ev.type === "reasoning_delta")) {
+                firstOutputMs = Date.now() - t0;
+              }
               if (ev?.type === "delta" && typeof ev.text === "string") this.observe("text", { delta: ev.text });
               if (ev?.type === "reasoning_delta" && typeof ev.text === "string") this.observe("reasoning", { delta: ev.text });
               this.observe("stream", e);
@@ -691,7 +885,30 @@ export class Agent {
           reply.usage.cachedPromptTokens ?? 0,
           this.cfg.pricing,
         );
-        this.observe("model_call", { usage: reply.usage, toolCalls: reply.toolCalls.length, durationMs: took });
+        this.observe("model_call", {
+          usage: reply.usage, toolCalls: reply.toolCalls.length, durationMs: took,
+          // When the model's first output arrived, counted from the same moment as `durationMs`.
+          // A speed is output tokens over the time from there to the end of the call, so the wait
+          // before the first token is not counted against the model; a call that streamed nothing
+          // has no such moment and says so.
+          firstOutputMs: firstOutputMs ?? null,
+        });
+
+        // Start the next call smaller when this one already filled most of the window. This is
+        // separate from overflow recovery: it runs on a call that succeeded, never retries, and
+        // is governed by the `auto_compact` setting alone.
+        if (autoCompact && await this.compactWhenUsageHigh(reply.usage.promptTokens)) {
+          // The fold is this harness's own doing, so a conversation the provider later refuses goes
+          // back to the folded one; without this the fold would be undone by that rollback.
+          accepted = this.transcript.snapshot();
+          // Writing the summary is a model call of its own, and the person may have stopped the turn
+          // while it ran. A stopped turn runs no tool the reply asked for, whichever call it was
+          // waiting on.
+          if (controller.signal.aborted) {
+            this.observe("interrupted", {});
+            return { reply: finalReply || lastReply, meta: this.meta, status: "interrupted" };
+          }
+        }
 
         // Empty no-tool reply: retry instead of treating it as task completion;
         // never append the empty assistant turn (it would poison later requests).
@@ -741,7 +958,7 @@ export class Agent {
           turnCommands.push(label);
           const result = await this.executeTool(tc, controller.signal);
           this.transcript.append(result);
-          this.observe("tool_result", { id: tc.id, chars: String(result.content).length });
+          this.observe("tool_result", { id: tc.id, chars: contentChars(result.content) });
           if (controller.signal.aborted) {
             // The model asked for several things and the person stopped the turn after the first
             // of them. A tool call with no result of its own leaves the conversation in a shape a

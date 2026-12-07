@@ -17,8 +17,10 @@ import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { Agent } from "./agent.js";
-import { MODES, decide, type PermissionMode } from "./policy.js";
+import { MODES, decide, decideBuiltinTool, type PermissionMode } from "./policy.js";
+import { buildApprovalPreview, formatApprovalPreview, type ApprovalPreview } from "./approval-preview.js";
 import { commandShape } from "./progress.js";
+import { isFileTool } from "./tools/index.js";
 import type { Provider } from "./provider.js";
 import type { RunResult } from "./types.js";
 
@@ -105,7 +107,10 @@ type ApprovalAnswer = "allow" | "deny";
 
 interface PendingApproval {
   command: string;
+  preview?: ApprovalPreview;
   resolve: (answer: ApprovalAnswer) => void;
+  /** The built-in tool being asked about, when it is one; file tools are never allowed by shape. */
+  toolName?: string;
 }
 
 /** Width of one code point in terminal cells; rough on purpose (CJK/full-width only). */
@@ -278,7 +283,7 @@ class Tui {
         }
       },
     });
-    this.agent.setGate((command) => this.gate(command));
+    this.agent.setGate((command, tool) => this.gate(command, tool));
   }
 
   async start(): Promise<number> {
@@ -424,9 +429,11 @@ class Tui {
   // --- permission gate ---------------------------------------------------
 
   /** The permission mode decides; `ask` becomes a y/n prompt in the input row. */
-  private async gate(command: string): Promise<"allow" | "deny"> {
+  private async gate(command: string, tool?: { name: string; args: unknown }): Promise<"allow" | "deny"> {
     if (typeof command !== "string" || !command.trim()) return "allow";
-    const verdict = decide(command, this.mode, this.cwd);
+    const verdict = tool
+      ? decideBuiltinTool(tool.name, tool.args, this.mode, this.cwd)
+      : decide(command, this.mode, this.cwd);
     if (verdict.action === "allow") return "allow";
     if (verdict.action === "deny") {
       // A credential read is refused by policy in every mode; the mode's own name would mislead.
@@ -436,16 +443,18 @@ class Tui {
       this.renderNow();
       return "deny";
     }
-    // "Always allow this shape" must not carry over to a network call or a broad read: one fetch
-    // stands for every host and every payload, and one glob for every file it can match.
-    if (verdict.reason !== "network" && verdict.reason !== "broad"
+    // "Always allow this shape" must not carry over to a network call, a broad read or a file
+    // tool: one fetch stands for every host and every payload, one glob for every file it can
+    // match, and a shape for `write`/`edit` has no path left in it, so it would stand for every file.
+    if (verdict.reason !== "network" && verdict.reason !== "broad" && !isFileTool(tool?.name ?? "")
       && this.allowedShapes.has(commandShape(command))) return "allow";
-    return this.askApproval(command);
+    return this.askApproval(command, tool ? buildApprovalPreview(tool) : undefined, tool?.name);
   }
 
-  private askApproval(command: string): Promise<ApprovalAnswer> {
-    return new Promise<ApprovalAnswer>((resolve) => {
-      this.pendingApproval = { command, resolve };
+  private askApproval(command: string, preview?: ApprovalPreview, toolName?: string): Promise<ApprovalAnswer> {
+    return new Promise((resolve) => {
+      this.pendingApproval = { command, preview, resolve, toolName };
+      if (preview) this.info(formatApprovalPreview(preview));
       this.renderNow();
     });
   }
@@ -460,9 +469,13 @@ class Tui {
       pending.resolve("deny");
       return;
     }
-    if (answer === "a") {
+    if (answer === "a" && !isFileTool(pending.toolName ?? "")) {
       this.allowedShapes.add(commandShape(pending.command));
       this.info(`本会话放行同类命令: ${pending.command}`);
+    } else if (answer === "a") {
+      // A file tool's shape has no path in it: allowing it "for this session" would allow every
+      // path, so the answer is taken as this one call.
+      this.info(`已允许（文件工具不放行同类）: ${pending.command}`);
     } else {
       this.info(`已允许: ${pending.command}`);
     }
@@ -828,7 +841,7 @@ class Tui {
   private inputRow(width: number): string {
     if (this.pendingApproval) {
       const command = this.pendingApproval.command.replace(/\s+/g, " ").trim();
-      const head = "允许执行? y/n/a  $ ";
+      const head = isFileTool(this.pendingApproval.toolName ?? "") ? "允许执行? y/n  $ " : "允许执行? y/n/a  $ ";
       return this.paint("yellow", clipLine(head + command, width));
     }
     const prompt = this.busy ? "… " : "› ";

@@ -17,7 +17,7 @@ import {
   type DependencyList,
   type ReactNode,
 } from "react";
-import { AlertTriangle, Inbox, X } from "lucide-react";
+import { AlertTriangle, Inbox, PanelRightClose } from "lucide-react";
 import { ApprovalCard } from "@/components/agents/approval-card";
 import { Button, type ButtonSize, type ButtonVariant } from "@/components/motion/button";
 import { Loader } from "@/components/motion/loader";
@@ -41,6 +41,9 @@ export interface AsyncState<T> {
  * One load with its own loading / error / data, re-run when `deps` change.
  * A late answer from a superseded load is dropped, so switching folders or
  * sessions never lets an old response paint over the new one.
+ *
+ * A reload keeps what is on screen: only a run for something else starts empty. Clearing it made
+ * the panel collapse to a loading row and jump its scrollbar on every refresh.
  */
 export function useAsync<T>(run: () => Promise<T>, deps: DependencyList): AsyncState<T> {
   const [state, setState] = useState<{ data: T | null; error: string | null; loading: boolean }>({
@@ -54,10 +57,18 @@ export function useAsync<T>(run: () => Promise<T>, deps: DependencyList): AsyncS
   // The dependency list is a list of primitives in every caller, so a string
   // key is a faithful identity for it and keeps the effect dependency stable.
   const depKey = JSON.stringify(deps);
+  // What the last run was for: the same key means this run is a reload, not a different thing.
+  const lastKey = useRef(depKey);
 
   useEffect(() => {
     let alive = true;
-    setState({ data: null, error: null, loading: true });
+    const reload = lastKey.current === depKey;
+    lastKey.current = depKey;
+    setState((current) => ({
+      data: reload ? current.data : null,
+      error: null,
+      loading: reload ? current.data === null : true,
+    }));
     runRef.current().then(
       (data) => { if (alive) setState({ data, error: null, loading: false }); },
       (error: unknown) => { if (alive) setState({ data: null, error: errorText(error), loading: false }); },
@@ -87,25 +98,34 @@ export function formatTime(at: number): string {
   return new Date(at).toLocaleString();
 }
 
-/** The panel frame: a title (an `h2`, so the thread's `h1` keeps the top), the close action and the body. */
-export function PanelShell({ title, onClose, actions, children }: {
+/**
+ * The panel frame: a strip at the top — the column's tabs when panels are open, otherwise the
+ * panel's own name as an `h2`, so the thread's `h1` keeps the top — the actions, the control that
+ * folds the column away, and the body.
+ */
+export function PanelShell({ title, onClose, actions, tabs, children }: {
   title: string;
   onClose: () => void;
   actions?: ReactNode;
+  /** The column's tab strip, when panels are open as tabs; it takes the title's place in the header. */
+  tabs?: ReactNode;
   children: ReactNode;
 }) {
   const { t } = usePanelStrings();
   return (
     <aside
       aria-label={title}
-      // The column is as wide as the person dragged it to; the panel fills it.
-      className="flex h-full min-w-0 shrink-0 flex-col border-l border-border bg-sidebar"
+      // The column is as wide as the person dragged it to; the panel fills it. The card around it
+      // (`RightColumn`) brings the border and the surface, so the frame paints neither.
+      className="flex h-full min-w-0 shrink-0 flex-col"
     >
-      <header className="flex items-center gap-1 border-b border-border px-4 py-3">
-        <h2 className="min-w-0 flex-1 truncate text-subtitle font-medium text-foreground">{title}</h2>
+      <header className="flex h-11 shrink-0 items-center gap-1 border-b border-border px-2">
+        {tabs ?? (
+          <h2 className="min-w-0 flex-1 truncate px-2 text-body font-medium text-foreground">{title}</h2>
+        )}
         {actions}
-        <IconButton label={t("closePanel")} onClick={onClose}>
-          <X className="size-icon-s" aria-hidden="true" />
+        <IconButton label={t("closePanel")} onClick={onClose} testId="panel-close" className="size-7">
+          <PanelRightClose className="size-icon-s" aria-hidden="true" />
         </IconButton>
       </header>
       <div className="min-h-0 flex-1 overflow-y-auto p-3 text-body">{children}</div>
@@ -117,12 +137,16 @@ export function PanelShell({ title, onClose, actions, children }: {
  * An icon-only button. The label is the accessible name and the tooltip, so a
  * pointer user and a screen reader get the same words; `title` is never used.
  */
-export function IconButton({ label, onClick, disabled, className, children }: {
+export function IconButton({ label, onClick, disabled, className, children, testId, pressed }: {
   label: string;
   onClick: () => void;
   disabled?: boolean;
   className?: string;
   children: ReactNode;
+  /** How a test finds this control; it says nothing to a reader. */
+  testId?: string;
+  /** For a control that toggles: whether it is on. */
+  pressed?: boolean;
 }) {
   return (
     <TooltipButton
@@ -131,6 +155,8 @@ export function IconButton({ label, onClick, disabled, className, children }: {
       size="icon"
       onClick={onClick}
       disabled={disabled}
+      data-testid={testId}
+      aria-pressed={pressed}
       className={cn("text-muted-foreground", className)}
     >
       {children}

@@ -12,7 +12,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Check, ChevronDown, ChevronsUpDown, Cpu, Search } from "lucide-react";
+import { Check, ChevronDown, ChevronsUpDown, Search } from "lucide-react";
 import { AgentDisclosure } from "@/components/agents/agent-disclosure";
 import { Button } from "@/components/motion/button";
 import { Input } from "@/components/motion/input";
@@ -79,21 +79,23 @@ export interface ModelPickerProps {
 }
 
 /** The composer's button for the menu: the model in use, and the arrow that says it opens upward. */
-export function ModelPickerButton({ model, open, label, onClick, children }: {
+export function ModelPickerButton({ model, open, label, effort, onClick, children }: {
   model: string;
   open: boolean;
   label: string;
+  /** The reasoning level the request carries, shown after the model's name; none when it carries none. */
+  effort?: string;
   onClick: () => void;
   /** The panel that opens from the button; it places itself against this row. */
   children?: ReactNode;
 }) {
   return (
     <div className="relative">
-      <Button variant="ghost" size="sm" data-testid="model-picker" aria-label={`${label}: ${model}`} aria-expanded={open}
+      <Button variant="ghost" size="sm" data-testid="model-picker" aria-label={`${label}: ${model}${effort ? ` · ${effort}` : ""}`} aria-expanded={open}
         onClick={onClick}
-        className="h-8 min-w-0 max-w-[14rem] gap-1.5 rounded-full px-2.5 text-xs text-muted-foreground hover:text-foreground">
-        <Cpu className="size-icon-s shrink-0" aria-hidden="true" />
+        className="h-8 min-w-0 max-w-[18rem] gap-1.5 rounded-full px-2.5 text-xs text-muted-foreground hover:text-foreground">
         <span className="min-w-0 truncate font-mono">{model}</span>
+        {effort ? <span data-testid="model-picker-effort" className="shrink-0 text-tertiary">{effort}</span> : null}
         <ChevronDown className={cn("size-icon-s shrink-0 text-tertiary transition-transform duration-200", open && "rotate-180")} aria-hidden="true" />
       </Button>
       {children}
@@ -187,11 +189,16 @@ export function ModelPicker({ open, providers, defaultProviderId, saved, session
     <AgentDisclosure
       open={open}
       bleed
-      className="absolute bottom-full left-0 z-30 mb-2 w-80 max-w-[calc(100vw-3rem)] rounded-2xl border border-border bg-card shadow-elevation-high"
+      // The button sits at the right end of the composer's row, so the panel opens towards the
+      // left of it; anchored to its left edge it would run past the window.
+      className="absolute bottom-full right-0 z-30 mb-2 w-80 max-w-[calc(100vw-3rem)] rounded-2xl border border-border bg-card shadow-elevation-high"
     >
       <div
         ref={rootRef}
-        className="max-h-[min(26rem,calc(100dvh-14rem))] overflow-y-auto p-3"
+        // Vertically the menu scrolls; sideways it never does. The reasoning track's knob passes the
+        // end of its track for a moment when a level is chosen, and a scrollbar that appears and
+        // vanishes with it reads as a glitch.
+        className="max-h-[min(26rem,calc(100dvh-14rem))] overflow-x-hidden overflow-y-auto p-3"
         data-testid="model-picker-panel"
       >
         {providers.length === 0 || !shown ? (

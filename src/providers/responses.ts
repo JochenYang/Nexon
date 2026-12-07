@@ -57,10 +57,34 @@ function textOnly(content: ChatMessage["content"]): string {
   return content.filter((p) => p.type === "text").map((p) => p.text).join("");
 }
 
-function toolOutput(content: ChatMessage["content"]): string {
+/**
+ * A tool result on the wire. A text-only result stays a string, which every
+ * compatible gateway accepts; a result that carries an image becomes the
+ * `function_call_output` content array the Responses API defines for image and
+ * file objects. Flattening the image to `[image]` would lose it silently.
+ */
+function toolOutput(content: ChatMessage["content"]): string | Block[] {
   if (typeof content === "string") return content;
   if (content === null) return "";
-  return content.map((part) => (part.type === "text" ? part.text : "[image]")).join("");
+  const parts: Block[] = [];
+  let hasImage = false;
+  for (const part of content) {
+    if (part.type === "text") {
+      if (part.text) parts.push({ type: "input_text", text: part.text });
+      continue;
+    }
+    if (part.type === "image_url") {
+      const url = part.image_url?.url;
+      if (typeof url === "string" && url) {
+        const image: Block = { type: "input_image", image_url: url };
+        if (part.image_url.detail) image.detail = part.image_url.detail;
+        parts.push(image);
+        hasImage = true;
+      }
+    }
+  }
+  if (!hasImage) return content.map((part) => (part.type === "text" ? part.text : "[image]")).join("");
+  return parts;
 }
 
 /** Chat Completions content parts -> Responses input content parts. */

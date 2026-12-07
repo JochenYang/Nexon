@@ -32,6 +32,7 @@ export function AgentDisclosure({
   style,
   transition,
   onAnimationComplete,
+  children,
   ...props
 }: AgentDisclosureProps) {
   const reduce = useReducedMotion() ?? false;
@@ -51,7 +52,7 @@ export function AgentDisclosure({
               opacity: open ? 1 : 0,
               // The open clip reaches past the box when the box has a shadow to show. Both ends of
               // the move are written with the same units, so every frame between them is a valid
-              // inset and the reveal plays as one; a percentage beside a length would not be.
+              // inset and the reveal plays as one; a percentage beside a length would not.
               clipPath: open
                 ? (bleed ? "inset(-40px -40px -40px -40px)" : "inset(0 0 0% 0)")
                 : (bleed ? "inset(0px 0px 100% 0px)" : "inset(0 0 100% 0)"),
@@ -75,6 +76,13 @@ export function AgentDisclosure({
         pointerEvents: open ? undefined : "none",
         transformOrigin: "top",
       }}
-    />
+    >
+      {/* Nexon: what is folded away is not drawn. A long conversation has dozens of folded tool
+          groups and thoughts, each of them a tool output or a thought with its own rows and code
+          tokens; clipped to nothing they still cost every frame and every open of the
+          conversation. `collapsed` is set once the closing reveal has played, so the exit is still
+          seen, and a box that starts closed never draws its content at all. */}
+      {collapsed ? null : children}
+    </motion.div>
   );
 }

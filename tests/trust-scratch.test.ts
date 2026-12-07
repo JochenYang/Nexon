@@ -9,6 +9,7 @@ import type { Provider } from "../src/provider.js";
 import { startServer } from "../src/server.js";
 import { SessionStore, isScratch, isTrusted, trustFolder } from "../src/session.js";
 import type { ChatMessage, Config, ModelReply } from "../src/types.js";
+import { isNamingCall } from "./fixtures/naming.js";
 
 /**
  * A conversation that belongs to no project runs in one of Nexon's own scratch folders, so commands
@@ -47,7 +48,9 @@ const usage = { promptTokens: 1, completionTokens: 1, cachedPromptTokens: 0 };
 /** One turn that calls `bash` once, then finishes. */
 class ToolProvider implements Provider {
   private calls = 0;
-  async chat(_messages: ChatMessage[], _tools: unknown[], _cfg: Config): Promise<ModelReply> {
+  async chat(messages: ChatMessage[], _tools: unknown[], _cfg: Config): Promise<ModelReply> {
+    // Naming is the controller's own call, not a turn: it must not advance the turn's script.
+    if (isNamingCall(messages)) return { content: "", toolCalls: [], usage };
     this.calls += 1;
     return this.calls === 1
       ? { content: "", toolCalls: [{ id: "call_1", name: "bash", arguments: { command: "echo hi" } }], usage }

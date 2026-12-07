@@ -27,6 +27,15 @@ const CELL = 2;
 const PITCH = 5;
 /** The knob's diameter; it overhangs the fill by half of it at each end. */
 const KNOB = 22;
+/**
+ * How far past an end of the track the knob may travel, as a fraction of the track's travel. The
+ * spring passes its stop a little; more than this would carry the knob past the padding of the
+ * panel it sits in, where the panel's edge cuts it off.
+ */
+const OVERSHOOT = 0.03;
+/** The spring: its stiffness, and the damping that leaves one small pass beyond the stop. */
+const STIFFNESS = 620;
+const DAMPING = 36;
 
 /** A fixed number in [0, 1) for one place in the field. */
 function seedOf(index: number): number {
@@ -60,12 +69,21 @@ export function EffortSlider({ value, onChange, label, levels = EFFORT_LEVELS, d
   const trackRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const targetRef = useRef(0);
+  // The level the track shows. It follows a choice at once, so a tap moves the knob on the next
+  // frame instead of after the service has answered; the level it is given replaces it when that
+  // changes. A ref carries it as well, so moves within one frame see the choice already made.
+  const [shown, setShown] = useState(value);
+  const shownRef = useRef(value);
+  useEffect(() => {
+    shownRef.current = value;
+    setShown(value);
+  }, [value]);
   // Where the knob is on a track of this many stops; a track of one stop keeps it at its start.
   const placeOf = (level: EffortLevel): number => {
     const at = stops.indexOf(level);
     return at < 0 || stops.length === 1 ? 0 : at / (stops.length - 1);
   };
-  targetRef.current = placeOf(value);
+  targetRef.current = placeOf(shown);
   /** Puts the knob and the field at the chosen level without animation; set while the track is drawn. */
   const placeNow = useRef<() => void>(() => {});
   // Read from the system, and read again when the person changes the setting while the track is shown.
@@ -132,23 +150,34 @@ export function EffortSlider({ value, onChange, label, levels = EFFORT_LEVELS, d
       context.globalAlpha = 1;
     };
 
-    // Where the knob is, and how fast it is moving: a stiff, well-damped spring that settles in
-    // about 150 ms. The loop keeps its own state, so a new level moves from where the knob is.
+    // Where the knob is, and how fast it is moving: an under-damped spring, so the knob passes its
+    // stop a little and settles back. The loop keeps its own state, so a new level moves from where
+    // the knob is.
     let position = targetRef.current;
     let velocity = 0;
     let seconds = 0;
     let previous = performance.now();
     let frame = 0;
     const place = () => {
-      track.style.setProperty("--effort-x", position.toFixed(4));
+      // The fill stops at the track's ends; the knob itself may pass them for a moment, and only
+      // as far as the panel it sits in has room for.
+      const within = Math.min(1, Math.max(0, position));
+      const knob = Math.min(1 + OVERSHOOT, Math.max(-OVERSHOOT, position));
+      track.style.setProperty("--effort-x", within.toFixed(4));
+      track.style.setProperty("--effort-knob", knob.toFixed(4));
       track.style.setProperty("--effort-glow", String(Math.min(1, Math.abs(velocity) * 9 + position * 0.35)));
     };
     const tick = (now: number) => {
       const step = Math.min(0.032, Math.max(0, (now - previous) / 1000));
       previous = now;
-      const acceleration = 420 * (targetRef.current - position) - 32 * velocity;
+      const acceleration = STIFFNESS * (targetRef.current - position) - DAMPING * velocity;
       velocity += acceleration * step;
       position += velocity * step;
+      // Settled: land exactly on the stop, so no fraction of a pixel is left beyond the track.
+      if (Math.abs(targetRef.current - position) < 0.0005 && Math.abs(velocity) < 0.01) {
+        position = targetRef.current;
+        velocity = 0;
+      }
       seconds += step;
       place();
       draw(position, seconds);
@@ -190,22 +219,29 @@ export function EffortSlider({ value, onChange, label, levels = EFFORT_LEVELS, d
   // when the stops themselves change and the level stays.
   useEffect(() => {
     if (active && reduced) placeNow.current();
-  }, [value, active, reduced, levels]);
+  }, [shown, active, reduced, levels]);
 
+  /** Chooses a level: the track shows it at once, and a level it already shows is not a change. */
+  const choose = (next: EffortLevel) => {
+    if (next === shownRef.current) return;
+    shownRef.current = next;
+    setShown(next);
+    onChange(next);
+  };
   const pickFrom = (clientX: number) => {
     const track = trackRef.current;
     if (!track) return;
     const box = track.getBoundingClientRect();
     const across = (clientX - box.left - KNOB / 2) / Math.max(1, box.width - KNOB);
     const index = Math.round(Math.max(0, Math.min(1, across)) * (stops.length - 1));
-    onChange(stops[index]);
+    choose(stops[index]);
   };
   const step = (direction: number) => {
-    const index = Math.max(0, Math.min(stops.length - 1, stops.indexOf(value) + direction));
-    onChange(stops[index]);
+    const index = Math.max(0, Math.min(stops.length - 1, stops.indexOf(shownRef.current) + direction));
+    choose(stops[index]);
   };
 
-  const index = stops.indexOf(value);
+  const index = stops.indexOf(shown);
   return (
     <div
       ref={trackRef}
@@ -215,9 +251,9 @@ export function EffortSlider({ value, onChange, label, levels = EFFORT_LEVELS, d
       aria-valuemin={1}
       aria-valuemax={stops.length}
       aria-valuenow={index + 1}
-      aria-valuetext={value}
+      aria-valuetext={shown}
       data-testid="effort-slider"
-      data-level={value}
+      data-level={shown}
       data-levels={stops.join(" ")}
       onPointerDown={(event) => {
         event.currentTarget.setPointerCapture(event.pointerId);
@@ -227,8 +263,8 @@ export function EffortSlider({ value, onChange, label, levels = EFFORT_LEVELS, d
       onKeyDown={(event) => {
         if (event.key === "ArrowLeft" || event.key === "ArrowDown") { event.preventDefault(); step(-1); }
         else if (event.key === "ArrowRight" || event.key === "ArrowUp") { event.preventDefault(); step(1); }
-        else if (event.key === "Home") { event.preventDefault(); onChange(stops[0]); }
-        else if (event.key === "End") { event.preventDefault(); onChange(stops[stops.length - 1]); }
+        else if (event.key === "Home") { event.preventDefault(); choose(stops[0]); }
+        else if (event.key === "End") { event.preventDefault(); choose(stops[stops.length - 1]); }
       }}
       className={cn(
         "relative h-[26px] w-full cursor-pointer touch-none rounded-full border border-border bg-muted select-none",
@@ -236,8 +272,9 @@ export function EffortSlider({ value, onChange, label, levels = EFFORT_LEVELS, d
         // paper-coloured squares; light ink ending in the highlighter on the dark theme.
         "[--effort-a:#9aa1ab] [--effort-b:#555d6a] [--effort-c:#23262d] [--effort-dot:#fbfaf5]",
         "dark:[--effort-a:rgba(245,242,232,0.20)] dark:[--effort-b:rgba(245,242,232,0.42)] dark:[--effort-c:rgba(255,226,74,0.80)] dark:[--effort-dot:#f5f2e8]",
-        // --effort-x is the knob's place from 0 to 1; every layer below is placed from it.
-        "[--effort-x:0] [--effort-glow:0]",
+        // --effort-x is the fill's place from 0 to 1 and --effort-knob the knob's own, which the
+        // spring may carry a little past an end; every layer below is placed from one of them.
+        "[--effort-x:0] [--effort-knob:0] [--effort-glow:0]",
         dimmed && "opacity-60",
       )}
     >
@@ -266,13 +303,13 @@ export function EffortSlider({ value, onChange, label, levels = EFFORT_LEVELS, d
       <span
         aria-hidden="true"
         className="absolute inset-y-[3px] w-[22px] -translate-x-1/2 rounded-full bg-[radial-gradient(closest-side,rgba(255,226,74,0.85),rgba(255,226,74,0))] opacity-[var(--effort-glow)]"
-        style={{ left: `calc(${KNOB / 2}px + var(--effort-x) * (100% - ${KNOB}px))` }}
+        style={{ left: `calc(${KNOB / 2}px + var(--effort-knob) * (100% - ${KNOB}px))` }}
       />
       <span
         aria-hidden="true"
         data-testid="effort-knob"
         className="absolute top-1/2 size-[22px] -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-ink-900 bg-paper-200 shadow-elevation-low dark:border-night-ink dark:bg-night-800"
-        style={{ left: `calc(${KNOB / 2}px + var(--effort-x) * (100% - ${KNOB}px))` }}
+        style={{ left: `calc(${KNOB / 2}px + var(--effort-knob) * (100% - ${KNOB}px))` }}
       />
     </div>
   );

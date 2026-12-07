@@ -27,6 +27,8 @@ export interface DesktopBridge {
   clipboardReadText?: () => Promise<string>;
   clipboardWriteText?: (text: string) => Promise<void>;
   pickFolder?: () => Promise<string | null>;
+  /** The folder the service was started in: where a conversation from the empty page begins. */
+  lastFolder?: () => Promise<string | null>;
   onCommand?: (listener: (name: string, value?: unknown) => void) => void;
   notify?: (title: string, body: string, id: string, look?: { ok?: boolean; dark?: boolean; lang?: string }) => void;
   attention?: () => void;
@@ -123,7 +125,7 @@ export function TitleBar({ onCommand, sidebarOpen, panelOpen, terminalOpen }: {
   const menus = useMemo<Menu[]>(() => [
     {
       id: "file", label: t("menuFile"), items: [
-        { id: "new", label: t("newConversation"), accelerator: "Ctrl+N", run: () => onCommand("new") },
+        { id: "new", label: t("newTask"), accelerator: "Ctrl+N", run: () => onCommand("new") },
         { id: "open-folder", label: t("openFolder"), accelerator: "Ctrl+O", run: () => onCommand("open-folder") },
         { id: "settings", label: t("settingsTitle"), accelerator: "Ctrl+,", run: () => onCommand("settings"),
           separatorBefore: true },

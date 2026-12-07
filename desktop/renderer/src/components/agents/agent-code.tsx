@@ -80,6 +80,16 @@ function getAgentCodeHighlighter() {
   return agentCodeHighlighter;
 }
 
+/**
+ * Nexon addition: start loading the highlighter before the first code block asks for it. The
+ * grammars and the engine are fetched and compiled on first use, which stalls a frame in the
+ * middle of a streaming reply; the page calls this while it is idle. A registry sync would drop
+ * it, so it is kept here with the reason.
+ */
+export function warmAgentCode(): void {
+  void getAgentCodeHighlighter();
+}
+
 function tokenCacheKey(code: string, language: AgentCodeLanguage) {
   return `${language}\u0000${code}`;
 }
@@ -190,7 +200,7 @@ export function AgentCode({
   return (
     <pre
       className={cn(
-        "m-0 overflow-x-auto whitespace-pre font-mono text-xs leading-5 text-foreground/85",
+        "scrollbar-visible m-0 overflow-x-auto whitespace-pre font-mono text-xs leading-5 text-foreground/85",
         className,
       )}
     >

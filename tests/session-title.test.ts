@@ -3,73 +3,225 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { startServer } from "../src/server.js";
+import { WebHub } from "../src/server.js";
 import { SessionStore } from "../src/session.js";
+import type { SessionController, UiEvent } from "../src/controller.js";
 import type { Provider } from "../src/provider.js";
 import type { ChatMessage, ModelReply } from "../src/types.js";
 
-/** A provider that always says the same thing, so the title rule runs without a network. */
+/** The sentence the controller's own naming prompt starts with; a scripted provider keys on it. */
+const NAMING = "Give this conversation a short name.";
+
+const usage = { promptTokens: 1, completionTokens: 1, cachedPromptTokens: 0 };
+
+function answer(text: string): ModelReply {
+  return { content: text, toolCalls: [], usage };
+}
+
+/** A provider that answers every turn and names the conversation when the controller asks. */
 class Scripted implements Provider {
-  constructor(private text: string) {}
-  async chat(_messages: ChatMessage[], _tools: unknown[], _cfg: unknown, onEvent?: (e: unknown) => void): Promise<ModelReply> {
-    onEvent?.({ type: "delta", text: this.text });
-    return { content: this.text, toolCalls: [], usage: { promptTokens: 1, completionTokens: 1, cachedPromptTokens: 0 } };
+  readonly prompts: string[] = [];
+  readonly naming: string[] = [];
+  constructor(private name: string) {}
+  async chat(messages: ChatMessage[]): Promise<ModelReply> {
+    const prompt = messages.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n");
+    this.prompts.push(prompt);
+    if (prompt.includes(NAMING)) {
+      this.naming.push(prompt);
+      return answer(this.name);
+    }
+    return answer("Done.");
   }
 }
 
-test("server: the session title follows the task until the person names it", async () => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-title-"));
-  const store = new SessionStore(home);
-  const running = await startServer({ store, provider: new Scripted("ok") });
-  const url = new URL(running.url);
-  const origin = url.origin;
-  const token = url.searchParams.get("token")!;
-  const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
-
-  /** The session's state once its turn has ended. */
-  const settled = async (id: string): Promise<Record<string, unknown>> => {
-    for (let attempt = 0; attempt < 200; attempt++) {
-      const data = await (await fetch(`${origin}/api/sessions/${id}`, { headers })).json() as { state: Record<string, unknown> };
-      if (data.state.busy === false) return data.state;
-      await new Promise((resolve) => setTimeout(resolve, 50));
+/** A provider whose turns answer but whose naming call fails. */
+class BrokenNaming implements Provider {
+  naming = 0;
+  async chat(messages: ChatMessage[]): Promise<ModelReply> {
+    const prompt = messages.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n");
+    if (prompt.includes(NAMING)) {
+      this.naming += 1;
+      throw new Error("upstream is down");
     }
-    throw new Error("the turn never ended");
-  };
-  const send = (id: string, text: string) =>
-    fetch(`${origin}/api/sessions/${id}/message`, { method: "POST", headers, body: JSON.stringify({ text }) });
-  const name = (id: string, title: string) =>
-    fetch(`${origin}/api/sessions/${id}/title`, { method: "POST", headers, body: JSON.stringify({ title }) });
+    return answer("Done.");
+  }
+}
 
+interface Harness {
+  home: string;
+  cwd: string;
+  store: SessionStore;
+  hub: WebHub;
+  id: string;
+  controller: SessionController;
+  events: UiEvent[];
+}
+
+function installSkill(home: string, name: string): void {
+  const dir = path.join(home, "skills", name);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "SKILL.md"), `---\ndescription: ${name} helper\n---\nbody\n`, "utf8");
+}
+
+function open(provider: Provider, skills: string[] = []): Harness {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-title-"));
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-title-cwd-"));
+  for (const name of skills) installSkill(home, name);
+  const store = new SessionStore(home);
+  const hub = new WebHub({ store, provider });
+  const id = store.create(cwd).id;
+  const controller = hub.controller(id);
+  assert.ok(controller, "the hub opened the session");
+  const events: UiEvent[] = [];
+  controller.subscribe((ev) => events.push(ev));
+  return { home, cwd, store, hub, id, controller, events };
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function until(check: () => boolean, what: string): Promise<void> {
+  for (let attempt = 0; attempt < 600; attempt++) {
+    if (check()) return;
+    await delay(10);
+  }
+  assert.fail(`timed out waiting for ${what}`);
+}
+
+/** The private placeholder rule, reached the way a turn reaches it. */
+function titleFrom(controller: SessionController, text: string): string {
+  return (controller as unknown as { titleFrom(text: string): string }).titleFrom(text);
+}
+
+test("the placeholder is a cleaned name, not the prompt", () => {
+  const h = open(new Scripted("unused"), ["review"]);
   try {
-    const made = await (await fetch(`${origin}/api/sessions`, {
-      method: "POST", headers, body: JSON.stringify({ cwd: home }),
-    })).json() as { id: string };
-    assert.ok(made.id);
+    const at = (text: string) => titleFrom(h.controller, text);
 
-    await send(made.id, "first task");
-    assert.equal((await settled(made.id)).title, "first task", "the first message names the session");
+    // Code is code, not a name.
+    assert.equal(at("Fix the bug\n```ts\nconst x = 1;\n```\nThen ship"), "Fix the bug");
+    assert.equal(at("Fix the `login` bug"), "Fix the bug");
 
-    // Every later message re-titles it, so the header shows what the person is working on now.
-    await send(made.id, "second   task");
-    assert.equal((await settled(made.id)).title, "second task", "the title follows the task, whitespace collapsed");
+    // The first sentence only, in either punctuation style.
+    assert.equal(at("修复登录问题。然后写测试"), "修复登录问题");
+    assert.equal(at("Fix the login bug. Then test it"), "Fix the login bug");
 
-    // A name typed by the person is kept.
-    await name(made.id, "My session");
-    await send(made.id, "third task");
-    assert.equal((await settled(made.id)).title, "My session", "a name the person typed is not overwritten");
+    // A request phrase is how the person asked, not what the conversation is about.
+    assert.equal(at("请帮我修复登录问题"), "修复登录问题");
+    assert.equal(at("Please fix the login bug"), "fix the login bug");
 
-    // Clearing it hands the title back to the task.
-    await name(made.id, "");
-    await send(made.id, "fourth task");
-    assert.equal((await settled(made.id)).title, "fourth task", "an empty name returns the title to the task");
+    // Quotes and trailing punctuation do not reach the title.
+    assert.equal(at('  "“Fix the login bug.”"  '), "Fix the login bug");
 
-    // Control and bidi characters from the message must not reach the title (or a Markdown export).
-    await send(made.id, "fifth\u001b[31m \u202etask");
-    const title = String((await settled(made.id)).title ?? "");
-    assert.match(title, /fifth/);
-    assert.doesNotMatch(title, /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/);
+    // 30 characters, no ellipsis: the page truncates its own display.
+    assert.equal(at("a".repeat(80)), "a".repeat(30));
+
+    // The picker's skill syntax becomes the skill's name, or the text after it.
+    assert.equal(at("$review"), "review");
+    assert.equal(at("$review 请帮我检查这个改动"), "检查这个改动");
+
+    // A message that cleans down to nothing still leaves the session named.
+    assert.equal(at("```ts\nconst x = 1;\n```"), "```ts const x = 1; ```");
   } finally {
-    running.hub.close();
-    running.http.close();
+    h.hub.close();
+  }
+});
+
+test("the model names the conversation once, after the first done turn", async () => {
+  const provider = new Scripted("Login repair");
+  const h = open(provider);
+  try {
+    h.controller.send("请帮我修复登录问题");
+    await until(() => h.store.get(h.id)?.titleNamed === true, "the model's name");
+
+    assert.equal(h.store.get(h.id)?.title, "Login repair");
+    const titles = h.events.filter((ev) => ev.type === "title").map((ev) => String(ev.title));
+    assert.equal(titles[0], "修复登录问题", "the placeholder is shown before the model answers");
+    assert.equal(titles.at(-1), "Login repair", "the page is told the name the model chose");
+
+    assert.equal(provider.naming.length, 1, "the model is asked once");
+    assert.ok(provider.naming[0].includes("请帮我修复登录问题"), "the naming prompt carries the person's message");
+    assert.ok(provider.naming[0].includes("Done."), "and the assistant's reply");
+  } finally {
+    h.hub.close();
+  }
+});
+
+test("a name the person typed is never overwritten and no naming call is made", async () => {
+  const provider = new Scripted("Login repair");
+  const h = open(provider);
+  try {
+    h.store.patch(h.id, { title: "My session", titleLocked: true });
+    h.controller.send("请帮我修复登录问题");
+    await until(() => h.events.some((ev) => ev.type === "idle"), "the turn to end");
+    await delay(100);
+
+    assert.equal(h.store.get(h.id)?.title, "My session");
+    assert.equal(provider.naming.length, 0, "the model is not asked to rename a session the person named");
+  } finally {
+    h.hub.close();
+  }
+});
+
+test("a failing naming call leaves the placeholder and does not throw", async () => {
+  const provider = new BrokenNaming();
+  const h = open(provider);
+  try {
+    h.controller.send("请帮我修复登录问题");
+    await until(() => provider.naming >= 1, "the failing naming call");
+    await until(() => h.events.some((ev) => ev.type === "idle"), "the turn to end");
+    await delay(50);
+
+    const record = h.store.get(h.id);
+    assert.equal(record?.title, "修复登录问题", "the placeholder still names the session");
+    assert.notEqual(record?.titleNamed, true, "the session is not marked as named");
+    assert.equal(record?.titleAttempts, 1, "the failed try is counted for a later retry");
+  } finally {
+    h.hub.close();
+  }
+});
+
+test("a failing name is retried on later turns, at most three times", async () => {
+  const provider = new BrokenNaming();
+  const h = open(provider);
+  try {
+    for (let turn = 1; turn <= 4; turn++) {
+      h.controller.send(`task ${turn}`);
+      await until(
+        () => h.events.filter((ev) => ev.type === "idle").length >= turn,
+        `turn ${turn} to end`,
+      );
+      await until(
+        () => provider.naming >= Math.min(turn, 3),
+        `naming attempt ${Math.min(turn, 3)}`,
+      );
+      await delay(30);
+    }
+    assert.equal(provider.naming, 3, "three tries in total");
+    assert.equal(h.store.get(h.id)?.titleAttempts, 3);
+  } finally {
+    h.hub.close();
+  }
+});
+
+test("a later message leaves a named title alone", async () => {
+  const provider = new Scripted("Login repair");
+  const h = open(provider);
+  try {
+    h.controller.send("请帮我修复登录问题");
+    await until(() => h.store.get(h.id)?.titleNamed === true, "the model's name");
+
+    h.controller.send("second   task");
+    await until(
+      () => h.events.filter((ev) => ev.type === "idle").length >= 2,
+      "the second turn to end",
+    );
+    await delay(100);
+
+    assert.equal(h.store.get(h.id)?.title, "Login repair", "the name stays");
+    assert.equal(provider.naming.length, 1, "no second naming call");
+  } finally {
+    h.hub.close();
   }
 });

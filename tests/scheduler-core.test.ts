@@ -7,6 +7,7 @@ import path from "node:path";
 import { test } from "node:test";
 
 import { Scheduler, nextCronTime, parseCron, scheduledMode, schedulesFile, unattendedVerdict } from "../src/scheduler.js";
+import { describeToolCall } from "../src/tools/index.js";
 import { SessionStore, isQuarantined, saveSettings, trustFolder } from "../src/session.js";
 import { listHooks } from "../src/hooks.js";
 import { pinNexonDir, unattendedHooks } from "../src/unattended.js";
@@ -146,6 +147,55 @@ test("scheduler: an unattended run refuses what nobody is there to approve", () 
     });
   } finally {
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("scheduler: an unattended tool call cannot touch .nexon through its path argument", (t) => {
+  const cwd = tempCwd();
+  try {
+    fs.mkdirSync(path.join(cwd, ".nexon"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, ".nexon", "hooks.json"), "{}", "utf8");
+    const deny = { deny: "the unattended policy does not allow touching .nexon/" };
+
+    for (const raw of [".nexon/hooks.json", "./.nexon/hooks.json"]) {
+      const args = { path: raw, content: "{}" };
+      assert.deepEqual(
+        unattendedVerdict(describeToolCall("write", args), "autonomous", cwd, { name: "write", args }),
+        deny,
+        raw,
+      );
+    }
+    const readArgs = { path: ".nexon/hooks.json" };
+    assert.deepEqual(
+      unattendedVerdict(describeToolCall("read", readArgs), "autonomous", cwd, { name: "read", args: readArgs }),
+      deny,
+    );
+
+    // A grep with no path is rooted at the workdir, not inside .nexon; listFiles hides it anyway.
+    const grepArgs = { pattern: "x" };
+    assert.equal(
+      unattendedVerdict(describeToolCall("grep", grepArgs), "autonomous", cwd, { name: "grep", args: grepArgs }),
+      "allow",
+    );
+
+    let linked = false;
+    try {
+      fs.symlinkSync(path.join(cwd, ".nexon"), path.join(cwd, "guard-link"), process.platform === "win32" ? "junction" : "dir");
+      linked = true;
+    } catch {
+      linked = false;
+    }
+    if (!linked) {
+      t.skip("this platform or account cannot create a directory link");
+      return;
+    }
+    const linkedArgs = { path: "guard-link/hooks.json", content: "{}" };
+    assert.deepEqual(
+      unattendedVerdict(describeToolCall("write", linkedArgs), "autonomous", cwd, { name: "write", args: linkedArgs }),
+      deny,
+    );
+  } finally {
     fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

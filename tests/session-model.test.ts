@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -98,6 +100,97 @@ test("the levels a model was said to have travel with its session, and a saved l
       none.close();
     }
   } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("the context drawer labels the system prompt and skips image payloads when counting tokens", () => {
+  const home = tmpHome("nexon-session-summary-");
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-session-summary-cwd-"));
+  try {
+    const provider = saveProvider(home, {
+      name: "Summary",
+      protocol: "openai-chat",
+      apiBase: "https://summary.example.test/v1",
+      models: [{ id: "summary-model" }],
+    });
+    saveSettings({ provider: provider.id, model: "summary-model" }, home);
+    const session = sessionOn(home, cwd);
+    try {
+      const first = session.context().items[0];
+      assert.equal(first?.kind, "system", "the system prompt is not a note");
+
+      session.agent.transcript.append({
+        role: "user",
+        content: [
+          { type: "text", text: "with image" },
+          { type: "image_url", image_url: { url: "data:image/png;base64," + "A".repeat(20_000) } },
+        ],
+      });
+      const item = session.context().items.find((row) => row.text.includes("with image"));
+      assert.ok(item);
+      assert.ok(item.chars < 1000, "the base64 payload is not counted as text");
+      assert.ok(item.tokens < 250);
+    } finally {
+      session.close();
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("switching the model on an open session changes the request body and context window", async () => {
+  const home = tmpHome("nexon-session-switch-");
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-session-switch-cwd-"));
+  const requests: string[] = [];
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
+    req.on("end", () => {
+      requests.push(Buffer.concat(chunks).toString("utf8"));
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n');
+      res.write("data: [DONE]\n\n");
+      res.end();
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+  try {
+    const provider = saveProvider(home, {
+      name: "Switch",
+      protocol: "openai-chat",
+      apiBase: `http://127.0.0.1:${port}/v1`,
+      models: [
+        { id: "old", contextWindow: 1000 },
+        { id: "new", contextWindow: 2000 },
+        { id: "plain" },
+      ],
+    });
+    saveSettings({ provider: provider.id, model: "old" }, home);
+    const session = sessionOn(home, cwd);
+    try {
+      assert.equal(session.agent.cfg.contextWindow, 1000, "the session starts on the old model's window");
+      session.configure("model", "new");
+      assert.equal(session.agent.cfg.model, "new");
+      assert.equal(session.agent.cfg.contextWindow, 2000, "the window follows the new model");
+
+      await session.agent.send("hi");
+      assert.equal(requests.length, 1);
+      assert.equal(JSON.parse(requests[0]).model, "new", "the request carries the new model");
+
+      session.configure("model", "plain");
+      assert.notEqual(session.agent.cfg.contextWindow, 2000, "a model without a window restores the configured default");
+      assert.doesNotThrow(() => session.configure("model", "not-in-the-profile"));
+      assert.equal(session.agent.cfg.model, "not-in-the-profile");
+    } finally {
+      session.close();
+    }
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }

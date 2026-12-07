@@ -102,6 +102,12 @@ export interface MessageScrollerProps extends ComponentPropsWithRef<"div"> {
   followThreshold?: number;
   /** Smoothly follow growing content. */
   smooth?: boolean;
+  /**
+   * Nexon: changes when a different conversation's rows have just been put on screen. The
+   * transcript is then placed at its end at once, and following is switched back on: whether the
+   * reader was following belongs to the conversation that was left, not to this one.
+   */
+  placementKey?: string | number;
   /** Reports when the reader leaves or returns to the live edge. */
   onFollowChange?: (following: boolean) => void;
   /** Accessible label for the scrollable transcript. */
@@ -140,6 +146,7 @@ export function MessageScroller({
   followOutput = true,
   followThreshold = 56,
   smooth = true,
+  placementKey,
   onFollowChange,
   label,
   busy,
@@ -164,6 +171,9 @@ export function MessageScroller({
   const viewportRef = useRef<HTMLElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const followingRef = useRef(followOutput);
+  // Nexon: a conversation that has just been put on screen is held at its end until the reader
+  // does something about the position; see the placement effect and `handleScroll`.
+  const placingRef = useRef(false);
   const programmaticScrollRef = useRef(false);
   const scrollTimerRef = useRef<number | undefined>(undefined);
   const frameRef = useRef<number | undefined>(undefined);
@@ -181,6 +191,7 @@ export function MessageScroller({
     onWheel: onViewportWheel,
     onTouchStart: onViewportTouchStart,
     onKeyDown: onViewportKeyDown,
+    onPointerDown: onViewportPointerDown,
     ...restViewportProps
   } = viewportProps ?? {};
 
@@ -366,6 +377,16 @@ export function MessageScroller({
     const viewport = viewportRef.current;
     if (!viewport || programmaticScrollRef.current) return;
 
+    // Nexon: while a conversation that was just put on screen is still being held at its end, a
+    // scroll event says nothing about what the reader wants. The browser moves the box on its own
+    // when the content shrinks, when a picture finishes loading or when the viewport changes
+    // height, and each of those used to switch following off for good. A registry sync would drop
+    // this; it is why the lines are written out here.
+    if (placingRef.current) {
+      updateActiveRailItem();
+      return;
+    }
+
     const distance =
       viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight;
     setFollowing(distance <= followThreshold);
@@ -374,6 +395,8 @@ export function MessageScroller({
 
   const leaveLiveEdge = useCallback(() => {
     programmaticScrollRef.current = false;
+    // Nexon: the reader has done something about the position, so the hold ends here.
+    placingRef.current = false;
   }, []);
 
   useLayoutEffect(() => {
@@ -386,19 +409,63 @@ export function MessageScroller({
     };
   }, [followOutput, scrollToEnd]);
 
+  // Nexon: rows that have just been put on screen for another conversation are placed at the end
+  // here, in the same commit that drew them, and following is switched back on with them. Left to
+  // the resize observer the placement would wait for a frame and would not happen at all when the
+  // reader had scrolled up in the conversation before, or when the new rows came out as tall as
+  // the old ones. The hold lasts until the reader does something about the position. A registry
+  // sync would drop this; it is why the block is written out here.
+  useLayoutEffect(() => {
+    if (placementKey === undefined) return;
+    followingRef.current = true;
+    placingRef.current = true;
+    setAtLiveEdge(true);
+    scrollToEnd("auto");
+  }, [placementKey, scrollToEnd]);
+
   useEffect(() => {
     const content = contentRef.current;
+    const viewport = viewportRef.current;
     if (!content || typeof ResizeObserver === "undefined") return;
 
     const observer = new ResizeObserver(() => {
       scheduleRailSync();
-      if (!followOutput || !followingRef.current) return;
-      scrollToEnd(reduce || !smooth ? "auto" : "smooth");
+      if (!followOutput || (!followingRef.current && !placingRef.current)) return;
+      // Nexon: a conversation that is still being held at its end is placed at once. A smooth
+      // scroll from wherever the box happens to be is exactly the small flight the reader sees
+      // after switching back to a conversation.
+      scrollToEnd(reduce || !smooth || placingRef.current ? "auto" : "smooth");
     });
     observer.observe(content);
+    // Nexon: the viewport's own height is watched as well. The terminal dock, the right column and
+    // the window itself change it; the content does not grow, and the end used to be left behind.
+    if (viewport) observer.observe(viewport);
 
     return () => observer.disconnect();
   }, [followOutput, reduce, scheduleRailSync, scrollToEnd, smooth]);
+
+  // Nexon: while output is being written the content grows on every frame, and the resize
+  // observer's answer can land a frame after the growth: for that frame the box is taller while
+  // its top has not moved, so the scrollbar is seen going up and then back down. While the reader
+  // is at the end, the end is held on every frame instead. A registry sync would drop this; it is
+  // why the block is written out here.
+  useEffect(() => {
+    if (!busy || !followOutput) return;
+    let frame = 0;
+    const hold = () => {
+      const viewport = viewportRef.current;
+      if (
+        viewport &&
+        followingRef.current &&
+        viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight > 0
+      ) {
+        viewport.scrollTop = viewport.scrollHeight;
+      }
+      frame = requestAnimationFrame(hold);
+    };
+    frame = requestAnimationFrame(hold);
+    return () => cancelAnimationFrame(frame);
+  }, [busy, followOutput]);
 
   useEffect(() => {
     if (navigation !== "rail") {
@@ -502,6 +569,13 @@ export function MessageScroller({
           leaveLiveEdge();
         }
         onViewportKeyDown?.(event);
+      }}
+      // Nexon: grabbing the scrollbar is a pointer press on the box itself, not a wheel, and it is
+      // the one way to scroll away that no other handler sees. A press on the messages is not:
+      // reading or copying text must not end the hold.
+      onPointerDown={(event) => {
+        if (event.target === event.currentTarget) leaveLiveEdge();
+        onViewportPointerDown?.(event);
       }}
       className={cn(
         "h-full overflow-y-auto overscroll-contain outline-none [overflow-anchor:none] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",

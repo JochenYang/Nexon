@@ -4,8 +4,11 @@ import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { Agent, type GateVerdict } from "./agent.js";
 import { SessionStore, isQuarantined, isScratch, isTrusted, trustFolder, type SessionRecord } from "./session.js";
+import { overlapMessage, workdirOverlapsHome } from "./unattended.js";
 import { runBash, filterEnv } from "./bash.js";
-import { decide, type PermissionMode } from "./policy.js";
+import { gitEnvironment, resolveTrustedBinary } from "./trusted-bin.js";
+import { decide, decideBuiltinTool, type PermissionMode } from "./policy.js";
+import { buildApprovalPreview } from "./approval-preview.js";
 import { loadConfig } from "./config.js";
 import { listSkills, skillPrompt, expandSkill, type Skill } from "./skills.js";
 import { instructionPrompt, listInstructions, type InstructionFile } from "./instructions.js";
@@ -17,6 +20,7 @@ import { mcpToolDefinitions } from "./mcp.js";
 import { AttachmentStore, type Attachment } from "./attachments.js";
 import { suggestNext, type Suggestion } from "./suggestions.js";
 import { TraceCollector, withTrace, sanitizeUrl, type TraceEntry } from "./trace.js";
+import { compactTranscript } from "./compact.js";
 import { oneLine } from "./text.js";
 import { isReasoningEffort, type Provider } from "./provider.js";
 import { modelEntry, modelInputs } from "./providers/store.js";
@@ -78,7 +82,16 @@ export function homeInside(cwd: string, home: string): string {
 
 /** Run git in a folder; "" when it is not a repository or git is missing. */
 function git(cwd: string, args: string[]): string {
-  const r = spawnSync("git", args, { cwd, encoding: "utf8", timeout: 10_000, windowsHide: true });
+  // A bare name is looked up in the folder first on Windows, so a repository's own `git.exe` would
+  // run with the user's rights. The absolute path is resolved outside the folder; without one
+  // there is no git to ask, which is the same "" as any other failure.
+  let binary: string;
+  try {
+    binary = resolveTrustedBinary("git", cwd);
+  } catch {
+    return "";
+  }
+  const r = spawnSync(binary, args, { cwd, encoding: "utf8", timeout: 10_000, windowsHide: true, env: gitEnvironment(undefined, cwd) });
   return r.status === 0 ? String(r.stdout ?? "") : "";
 }
 
@@ -87,37 +100,24 @@ export function gitRoot(cwd: string): string | null {
   return out || null;
 }
 
-/**
- * The working directory's changes, as the page's "files changed" chip shows them. `root` is the
- * repository's root when the caller has already asked for it, so the question is asked once.
- */
-export function workingChanges(cwd: string, root: string | null = gitRoot(cwd)): { files: { path: string; added: number; deleted: number }[]; patch: string; label: string } {
-  if (!root) return { files: [], patch: "", label: "" };
-  const status = git(cwd, ["status", "--porcelain=v1", "-z", "--untracked-files=normal"]);
-  const fields = status.split("\0");
-  const rows: { path: string; added: number; deleted: number }[] = [];
-  while (fields.length) {
-    const row = fields.shift()!;
-    if (!row) continue;
-    if (row[0] === "R" || row[1] === "R" || row[0] === "C" || row[1] === "C") fields.shift();
-    const file = row.slice(3);
-    if (file) rows.push({ path: file, added: 0, deleted: 0 });
+/** Chars of a message, skipping image payloads the model does not spend tokens on. */
+function messageChars(value: unknown): number {
+  if (typeof value === "string") return value.length;
+  if (Array.isArray(value)) return value.reduce((sum, item) => sum + messageChars(item), 0);
+  if (value && typeof value === "object") {
+    let total = 0;
+    for (const [key, item] of Object.entries(value)) {
+      if (key === "image_url" || key === "image") continue;
+      total += messageChars(item);
+    }
+    return total;
   }
-  const numstat = git(cwd, ["diff", "--numstat", "HEAD"]);
-  for (const line of numstat.split("\n")) {
-    const [added, deleted, file] = line.split("\t");
-    const hit = rows.find((r) => r.path === file);
-    if (!hit || !/^\d+$/.test(added ?? "") || !/^\d+$/.test(deleted ?? "")) continue;
-    hit.added = Number(added);
-    hit.deleted = Number(deleted);
-  }
-  const patch = git(cwd, ["diff", "HEAD", "--", "."]).slice(0, 200_000);
-  return { files: rows.slice(0, 200), patch, label: "" };
+  return 0;
 }
 
 /** The transcript item by item, for the context drawer. */
 function itemSummary(item: ChatMessage): { kind: string; chars: number; tokens: number; text: string } {
-  const raw = JSON.stringify(item);
+  const chars = messageChars(item);
   const texts: string[] = [];
   if (typeof item.content === "string") texts.push(item.content);
   else if (Array.isArray(item.content)) {
@@ -130,8 +130,53 @@ function itemSummary(item: ChatMessage): { kind: string; chars: number; tokens: 
   }
   const kind = item.role === "tool" ? "result"
     : item.role === "assistant" && item.tool_calls?.length ? "call"
-      : item.role === "user" ? "user" : item.role === "assistant" ? "assistant" : "note";
-  return { kind, chars: raw.length, tokens: Math.round(raw.length / 4), text: texts.join("\n").slice(0, 400) };
+      : item.role === "user" ? "user"
+        : item.role === "assistant" ? "assistant"
+          : item.role === "system" ? "system" : "note";
+  return { kind, chars, tokens: Math.round(chars / 4), text: texts.join("\n").slice(0, 400) };
+}
+
+/** Fenced and inline code is code, not a name: a title drawn from a prompt drops it. */
+function withoutCode(text: string): string {
+  // An unclosed fence still counts: whatever follows it is code the person pasted, not a name.
+  return text
+    .replace(/(?:```|~~~)[\s\S]*?(?:```|~~~|$)/g, " ")
+    .replace(/`[^`\n]*`/g, " ");
+}
+
+/**
+ * The first sentence, ending before its punctuation: a title is a name, not a paragraph. A
+ * newline ends it even without punctuation, because the first line is what the person leads with.
+ */
+function firstSentence(text: string): string {
+  const newline = text.search(/\r?\n/);
+  // Chinese sentences end without a following space, so their punctuation cuts on its own; a Latin
+  // full stop only cuts before a space or the end, so "v1.0" and "3.5" stay whole.
+  const end = text.search(/[。！？]|[.!?](?=\s|$)/);
+  const stops = [newline, end].filter((at) => at >= 0);
+  return stops.length ? text.slice(0, Math.min(...stops)) : text;
+}
+
+/** How the person asked is not what the conversation is about. */
+const REQUEST_PREFIX = /^(?:请帮我|帮我|请|麻烦|please\b|can you\b|could you\b|help me\b)[\s,，:：]*/i;
+
+/** Quotes never belong in a title, whichever pair the person or the model used. */
+function trimQuotes(text: string): string {
+  const isQuote = (ch: string) => `"'“”‘’「」『』《》‹›«»`.includes(ch);
+  let out = text.trim();
+  while (out && isQuote(out[0])) out = out.slice(1).trimStart();
+  while (out && isQuote(out[out.length - 1])) out = out.slice(0, -1).trimEnd();
+  return out;
+}
+
+/** A display name: one line, no surrounding quotes, no trailing punctuation. */
+function cleanName(text: string): string {
+  let out = trimQuotes(oneLine(text));
+  for (;;) {
+    const next = out.replace(/[。．.!?！？,，;；:：]+$/, "").trimEnd();
+    if (next === out) return out;
+    out = trimQuotes(next);
+  }
 }
 
 /** A message waiting for the running turn to end. */
@@ -167,8 +212,12 @@ export class SessionController {
   private liveReasoningStarted = 0;
   /** When the thought was over: the moment the reply's first word arrived. What the reply then took is not the thought's time. */
   private liveReasoningEnded = 0;
+  /** True while the model is naming the conversation, so one turn cannot start a second call. */
+  private namingTitle = false;
   /** When the tool that is running began. */
   private liveToolStarted = 0;
+  /** The tool that is running right now, for a read taken while it runs. */
+  private liveTool: { name: string; args: unknown } | null = null;
   busy = false;
   stopping = false;
   since: number | null = null;
@@ -181,6 +230,12 @@ export class SessionController {
   private provider: Provider | undefined;
   /** The profile `provider` was built from; "" when there is none. */
   private readonly providerId: string;
+  /**
+   * Whether this session's folder overlaps NEXON_HOME. Fixed for the life of the controller: the
+   * folder and the home are both fixed, and the answer needs file system resolution, so it is
+   * computed once instead of on every state read.
+   */
+  private readonly overlap: boolean;
   private mcp: { registry: McpRegistry; tools: McpTool[] } | undefined;
   /** SessionStart fires once, before this session's first turn. */
   private started = false;
@@ -190,6 +245,10 @@ export class SessionController {
   private snapshots: SnapshotStore | null = null;
   /** The conversation's first snapshot once looked up; undefined until then. */
   private baselineSnapshot: Snapshot | null | undefined;
+  /** The checkpoint the current (or last) turn compares against. */
+  private turnSnapshot: Snapshot | null = null;
+  /** False only on a freshly opened controller, where the newest snapshot on disk is the baseline. */
+  private turnSnapshotKnown = false;
   /** Uploads kept under this session's folder, and the subset the next message carries. */
   private attachmentStore: AttachmentStore;
   private pendingAttachments = new Set<string>();
@@ -204,6 +263,7 @@ export class SessionController {
     this.mcp = opts.mcp;
     const dir = opts.store.dir(opts.id);
     const home = opts.store.home;
+    this.overlap = workdirOverlapsHome(home, opts.cwd);
     this.journal = path.join(dir, "log", "journal.jsonl");
     const record = opts.store.get(opts.id);
     this.providerId = opts.providerId ?? "";
@@ -230,6 +290,9 @@ export class SessionController {
       sessionDir: dir,
       configPath: opts.configPath,
       configOverride: { workdir: opts.cwd, ...(opts.configOverride ?? {}) },
+      home,
+      providerId: this.providerId || undefined,
+      providerWrapper: (provider) => this.tracedProvider(provider) ?? provider,
       // Every model call this session makes is recorded (sanitized) for the trace view.
       provider: this.tracedProvider(opts.provider),
       resume: hasTranscript,      onEvent: (kind, data) => this.onAgentEvent(kind, data),
@@ -251,8 +314,9 @@ export class SessionController {
         },
       },
       summarizer: (older, previous) => this.writeSummary(older, previous),
+      imageInput: () => this.modelTakesImages(),
     });
-    this.agent.setGate((command) => this.gate(command));
+    this.agent.setGate((command, tool) => this.gate(command, tool));
     this.agent.meta.turn = record?.turns ?? 0;
   }
 
@@ -347,8 +411,9 @@ export class SessionController {
   }
 
   /**
-   * A title from the message. A leading `$skill` is the picker's syntax, not part of what the person
-   * is working on; a skill chosen with no text falls back to its name.
+   * A placeholder name from the message, until the model has named the conversation. A leading
+   * `$skill` is the picker's syntax, not part of what the person is working on; a skill chosen
+   * with no text falls back to its name.
    */
   private titleFrom(text: string): string {
     let body = text;
@@ -356,7 +421,77 @@ export class SessionController {
     if (skill && this.skills.some((row) => row.name === skill[1])) {
       body = (skill[2] ?? "").trim() || skill[1];
     }
-    return oneLine(body).slice(0, 60);
+    let title = cleanName(firstSentence(withoutCode(body)));
+    // "请帮我 please" can stack, so the question of how they asked is peeled off until it is gone.
+    for (;;) {
+      const next = title.replace(REQUEST_PREFIX, "").trim();
+      if (next === title) break;
+      title = next;
+    }
+    title = cleanName(title);
+    // A message that cleans down to nothing still leaves the session named: the old rule keeps
+    // the first 60 characters so a session never shows up untitled.
+    if (!title) return oneLine(body).slice(0, 60);
+    return Array.from(title).slice(0, 30).join("");
+  }
+
+  /**
+   * Ask the model to name the conversation, once per session. Called without awaiting: the
+   * placeholder already names the session, and a slow or broken model must not hold the page or
+   * the next queued message.
+   */
+  private startNaming(first: string, reply: string): void {
+    if (this.namingTitle) return;
+    const info = this.info();
+    if (!info || info.titleLocked || info.titleNamed) return;
+    const attempts = info.titleAttempts ?? 0;
+    if (attempts >= 3) return;
+    try {
+      // Count the try before asking, so a crash between the call and its answer still uses one up.
+      this.patch({ titleAttempts: attempts + 1 });
+    } catch {
+      // A record that cannot be written is no reason to break the turn that just finished.
+      return;
+    }
+    this.namingTitle = true;
+    void this.nameSession(first, reply)
+      .catch(() => {
+        // A provider that cannot name the conversation must never break the turn that asked.
+      })
+      .finally(() => {
+        this.namingTitle = false;
+      });
+  }
+
+  /** One direct model call, outside the transcript: no tools, hooks or approvals. */
+  private async nameSession(first: string, reply: string): Promise<void> {
+    const provider = this.provider;
+    if (!provider) return;
+    const prompt = [
+      "Give this conversation a short name.",
+      "The person's first message:",
+      String(first).slice(0, 1200),
+      "The assistant's reply:",
+      String(reply).slice(0, 1200),
+      "Answer with a title of at most 8 words (or 20 Chinese characters), in the language of the person's message.",
+      "No quotes, no trailing punctuation, no explanation.",
+    ].join("\n");
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20_000);
+    try {
+      const answer = await provider.chat([{ role: "user", content: prompt }], [], this.agent.cfg, undefined,
+        { signal: controller.signal });
+      const title = Array.from(cleanName(String(answer.content ?? ""))).slice(0, 40).join("");
+      // An empty answer counts as a failure: a later turn may try again.
+      if (!title) return;
+      // The person may have named the session while the call ran; their name wins.
+      const info = this.info();
+      if (!info || info.titleLocked) return;
+      this.patch({ title, titleNamed: true });
+      this.emit({ type: "title", title });
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private patch(changes: Partial<SessionRecord>): void {
@@ -394,7 +529,17 @@ export class SessionController {
   private emit(event: UiEvent): void {
     this.seq += 1;
     event.seq = this.seq;
-    if (HISTORY_TYPES.has(event.type)) this.write(event);
+    if (HISTORY_TYPES.has(event.type)) {
+      if (event.type === "approval_request" && event.preview !== undefined) {
+        // The preview is for the person answering now; it is not part of the
+        // conversation record, the trace or any hook payload.
+        const { preview, ...record } = event;
+        void preview;
+        this.write(record);
+      } else {
+        this.write(event);
+      }
+    }
     for (const listener of [...this.listeners]) {
       try {
         listener(event);
@@ -439,16 +584,22 @@ export class SessionController {
         this.emit({
           type: "model_call", turn: this.agent.meta.turn, at: Date.now() / 1000,
           usage: d.usage ?? null, durationMs: Number(d.durationMs ?? 0), toolCalls: Number(d.toolCalls ?? 0),
+          // When the call's first output arrived; null when it streamed nothing. The page's speed is
+          // the output tokens over the time from there to the end of the call, and it shows none
+          // when this is not known.
+          firstOutputMs: typeof d.firstOutputMs === "number" && Number.isFinite(d.firstOutputMs) ? d.firstOutputMs : null,
         });
         this.patch({ turns: this.agent.meta.modelCalls });
         break;
       }
       case "tool_start":
         this.liveToolStarted = Date.now() / 1000;
+        this.liveTool = { name: String(d.name ?? "bash"), args: d.args ?? {} };
         this.emit({ type: "tool_start", name: String(d.name ?? "bash"), args: d.args ?? {} });
         break;
       case "tool_end": {
         const args = (d.args ?? {}) as Record<string, unknown>;
+        this.liveTool = null;
         this.emit({ type: "tool_end", name: String(d.name ?? "bash"), args, output: d.output ?? "",
           ok: d.ok !== false, status: String(d.status ?? "") });
         // The card a reload shows: the live card is drawn from tool_start/tool_end, the journal keeps the whole.
@@ -464,11 +615,23 @@ export class SessionController {
       case "context_edit":
         this.emit({ type: "context_edit", you: false, tokens: Number(d.tokens ?? 0) });
         break;
-      case "compaction":
+      case "compaction": {
         // The page says this in its own words and shows the summary; the service only says that it
         // happened and what was removed. `emit` keeps it in the journal, so a reload shows it too.
-        this.emit({ type: "compaction", removed: Number(d.removed ?? 0), summary: String(d.summary ?? ""), at: Date.now() / 1000 });
+        // Automatic folds also carry the usage and window that triggered them; manual compaction
+        // and overflow recovery do not, which is how the page tells them apart.
+        const event: UiEvent = {
+          type: "compaction", removed: Number(d.removed ?? 0), summary: String(d.summary ?? ""),
+          at: Date.now() / 1000,
+        };
+        if (d.automatic === true) {
+          event.automatic = true;
+          if (typeof d.usage === "number") event.usage = d.usage;
+          if (typeof d.window === "number") event.window = d.window;
+        }
+        this.emit(event);
         break;
+      }
       case "stall_warning":
       case "stall_stop":
         // The model has been going round in circles and the harness has said so to it. The person
@@ -493,6 +656,7 @@ export class SessionController {
     const m = this.agent.meta;
     const tokens = this.agent.transcript.estimateTokens();
     const window = cfg.contextWindow > 0 ? cfg.contextWindow : 0;
+    const overlap = this.overlapsHome();
     return {
       id: this.id,
       title: info?.title ?? "",
@@ -526,9 +690,14 @@ export class SessionController {
       steer: true,
       commands: m.bashCalls,
       items: this.agent.transcript.get().length,
-      trusted: this.mayRun(),
-      config_trusted: this.trusted(),
-      quarantined: isQuarantined(this.cwd, this.store.home),
+      trusted: overlap ? false : this.mayRun(),
+      config_trusted: overlap ? false : this.trusted(),
+      /**
+       * True when the folder overlaps NEXON_HOME. Nothing may run there, so the page must not offer
+       * a trust button that cannot help.
+       */
+      overlap,
+      quarantined: overlap ? false : isQuarantined(this.cwd, this.store.home),
       snapshots: this.snapshotList().length,
       mcp_tools: this.mcp?.tools.length ?? 0,
       skills: this.skills.length,
@@ -562,6 +731,33 @@ export class SessionController {
     return out;
   }
 
+  /**
+   * The conversation as it stands right now, and the number of the last event it covers.
+   *
+   * The journal alone is not the conversation while a turn runs: what the model is thinking and
+   * writing is streamed to the page piece by piece and kept in the journal only once its model
+   * call has ended. A page that read the journal in the middle of a turn would therefore be
+   * missing the thought and the reply it had already been shown, and nothing that arrives
+   * afterwards brings them back. So what is still being written is added here, in the shape the
+   * stream sends it, and the number of the last event goes with it: an event at or below that
+   * number is already in this read, and one above it is not.
+   *
+   * Everything is read in one synchronous step, so no event can fall between the parts.
+   */
+  conversation(): { events: UiEvent[]; seq: number } {
+    const events = this.history();
+    const at = Date.now() / 1000;
+    if (this.liveTool) {
+      events.push({ type: "tool_start", name: this.liveTool.name, args: this.liveTool.args, at: this.liveToolStarted || at });
+    }
+    if (this.liveReasoning.trim()) {
+      // A key the model repeats in its thought is not kept in the record of this conversation.
+      events.push({ type: "reasoning_delta", delta: redactSecrets(this.liveReasoning), at: this.liveReasoningStarted || at });
+    }
+    if (this.liveText.trim()) events.push({ type: "text", delta: this.liveText, at });
+    return { events, seq: this.seq };
+  }
+
   /** The transcript item by item, for looking at. */
   context(): { items: ReturnType<typeof itemSummary>[]; tokens: number; window: number; path: string } {
     const items = this.agent.transcript.get().map(itemSummary);
@@ -572,30 +768,36 @@ export class SessionController {
     };
   }
 
+  /** The checkpoint a change card compares against, or null when there is none. */
+  private changeBaseline(): Snapshot | null {
+    if (!this.snapshots) return null;
+    if (this.turnSnapshotKnown) return this.turnSnapshot;
+    // A page reload starts a new controller: the newest snapshot is the one taken before its last
+    // message, so the card it restores is the last turn's changes.
+    return this.snapshots.list().at(-1) ?? null;
+  }
+
   changes(): { files: { path: string; added: number; deleted: number }[]; patch: string; label: string } {
-    // A Git repository shows what differs from its last commit. A folder without Git has one
-    // "before" — the snapshot taken before this conversation's first message — so the change card
-    // compares the folder with that, and the page asks this session for each file's diff.
-    const root = gitRoot(this.cwd);
-    if (root) return workingChanges(this.cwd, root);
-    const baseline = this.baseline();
-    if (!this.snapshots || !baseline) return { files: [], patch: "", label: "" };
+    // The card shows what this turn changed: the checkpoint taken before the
+    // current message. A reloaded page has not recorded that checkpoint in
+    // memory, so it falls back to the newest one on disk.
+    const snapshot = this.changeBaseline();
+    if (!snapshot) return { files: [], patch: "", label: "snapshot" };
     try {
-      return { ...this.snapshots.changesSince(baseline.id), label: "snapshot" };
+      return { ...this.snapshots!.changesSince(snapshot.id), label: "snapshot" };
     } catch {
-      // The turn is over by the time this is read; a folder git cannot describe shows no card
-      // rather than an error for a turn that succeeded.
-      return { files: [], patch: "", label: "" };
+      // The turn is over by the time this is read; a folder the snapshots cannot
+      // describe shows no card rather than an error for a turn that succeeded.
+      return { files: [], patch: "", label: "snapshot" };
     }
   }
 
-  /** One file's diff against the snapshot `changes()` compares with; "" when Git answers instead. */
+  /** One file's diff against the same per-turn checkpoint `changes()` uses. */
   diffSinceBaseline(file: string): string {
-    if (gitRoot(this.cwd)) return "";
-    const baseline = this.baseline();
-    if (!this.snapshots || !baseline) return "";
+    const snapshot = this.changeBaseline();
+    if (!this.snapshots || !snapshot) return "";
     try {
-      return this.snapshots.diffSince(baseline.id, file);
+      return this.snapshots.diffSince(snapshot.id, file);
     } catch {
       return "";
     }
@@ -623,9 +825,12 @@ export class SessionController {
    * Send one message. While the model works, "steer" is read on its next call
    * and "queue" waits for the turn to end; the page shows both where they are.
    */
-  send(text: string, mode = "steer", parts?: ContentPart[]): { result: string } {
+  send(text: string, mode = "steer", parts?: ContentPart[]): { result: string; error?: string } {
     const clean = String(text ?? "");
     if (!clean.trim()) return { result: "empty" };
+    // Refused before checking whether a turn is running, queuing or steering: nothing in this
+    // folder may run, and the reason must reach the page without starting anything.
+    if (this.overlapsHome()) return { result: "blocked", error: this.overlapReason() };
     if (this.busy) {
       if (mode === "steer") {
         // Steering carries text only: attachments stay pending for the next message.
@@ -655,6 +860,17 @@ export class SessionController {
   /** The attachments saved for this session, and which ones the next message carries. */
   attachments(): { items: Attachment[]; pending: string[] } {
     return { items: this.attachmentStore.list(), pending: [...this.pendingAttachments] };
+  }
+
+  /** One stored attachment's bytes, for the page to show it as a picture; null when it is not there. */
+  attachmentBytes(id: string): { item: Attachment; bytes: Buffer } | null {
+    const item = this.attachmentStore.get(id);
+    if (!item) return null;
+    try {
+      return { item, bytes: fs.readFileSync(item.path) };
+    } catch {
+      return null;
+    }
   }
 
   /** Save one upload and mark it for the next message. */
@@ -781,16 +997,33 @@ export class SessionController {
    * enough, because a record can be old, hand-edited or missing the field altogether, and a hook the
    * model installed in a scratch workspace must never run.
    */
+  /**
+   * Whether this session's folder overlaps NEXON_HOME. A model working there could rewrite the
+   * trust list, the quarantine list and the settings the gate obeys, so the folder is refused for
+   * every action that would run something. The shared rule keeps this in step with the CLI and the
+   * service's create route.
+   */
+  private overlapsHome(): boolean {
+    return this.overlap;
+  }
+
+  private overlapReason(): string {
+    return overlapMessage(this.store.home, this.cwd);
+  }
+
   private trusted(): boolean {
+    if (this.overlapsHome()) return false;
     return isTrusted(this.cwd, this.store.home);
   }
 
   /**
    * Whether commands may run here at all. A scratch workspace is Nexon's own folder, so it needs no
    * trust and a conversation that belongs to no project never asks for one; every other folder
-   * waits for the person.
+   * waits for the person. A folder that overlaps NEXON_HOME never runs, and a scratch workspace
+   * cannot overlap it by construction.
    */
   private mayRun(): boolean {
+    if (this.overlapsHome()) return false;
     return this.trusted() || isScratch(this.cwd, this.store.home);
   }
 
@@ -837,6 +1070,11 @@ export class SessionController {
 
   /** The person trusts this folder: commands may run in it from now on, here and in later sessions. */
   trust(): { state: Record<string, unknown> } {
+    // Trust cannot make an overlapping folder safe: the model could rewrite the list being written.
+    // The error carries the HTTP status so the service answers 400 with the same readable reason.
+    if (this.overlapsHome()) {
+      throw Object.assign(new Error(this.overlapReason()), { status: 400 });
+    }
     trustFolder(this.cwd, this.store.home);
     this.patch({ trusted: true });
     // A folder's own skills are its configuration, so trusting it can bring new ones in. They were
@@ -907,14 +1145,20 @@ export class SessionController {
   }
 
   /** The permission mode decides; an unanswered change waits here for the page. */
-  private async gate(command: string): Promise<GateVerdict> {
+  private async gate(command: string, tool?: { name: string; args: unknown }): Promise<GateVerdict> {
     const info = this.info();
+    if (this.overlapsHome()) {
+      this.emit({ type: "trust_required", cwd: this.cwd, overlap: true, reason: this.overlapReason(), state: this.state() });
+      return { deny: this.overlapReason() };
+    }
     if (!this.mayRun()) {
       this.emit({ type: "trust_required", cwd: this.cwd, state: this.state() });
       return { deny: "this folder is not trusted yet" };
     }
     const mode = (info?.mode ?? "confirm") as PermissionMode;
-    const verdict = decide(command, mode, this.cwd);
+    const verdict = tool
+      ? decideBuiltinTool(tool.name, tool.args, mode, this.cwd)
+      : decide(command, mode, this.cwd);
     if (verdict.action === "allow") return "allow";
     if (verdict.action === "deny") {
       // Plan mode's refusal is the mode's own business; a credential read is refused by policy.
@@ -926,7 +1170,11 @@ export class SessionController {
     const answer = new Promise<boolean>((resolve) => {
       this.approvals.set(id, { command, resolve });
     });
-    this.emit({ type: "approval_request", id, command, reason: verdict.reason, mode });
+    const preview = tool ? buildApprovalPreview(tool) : undefined;
+    this.emit({
+      type: "approval_request", id, command, reason: verdict.reason, mode,
+      ...(preview ? { preview } : {}),
+    });
     const allowed = await answer;
     this.emit({ type: "approval_result", id, allow: allowed });
     return allowed ? "allow" : "deny";
@@ -941,6 +1189,27 @@ export class SessionController {
     return true;
   }
 
+  /**
+   * Fold the older conversation into one summary without a model call. Returns
+   * null while a turn is running (the HTTP route answers 409).
+   */
+  async compact(): Promise<{ removed: number; summaryChars: number; tokens: number } | null> {
+    if (this.busy) return null;
+    const result = await compactTranscript(this.agent.transcript.get(), this.agent.cfg.compactionKeepRecent);
+    if (!result) {
+      return { removed: 0, summaryChars: 0, tokens: this.agent.transcript.estimateTokens() };
+    }
+    this.agent.transcript.replaceAll(result.items);
+    this.agent.transcript.save();
+    this.agent.meta.compactions += 1;
+    this.emit({ type: "compaction", removed: result.removed, summaryChars: result.summaryChars, attempt: 0 });
+    return {
+      removed: result.removed,
+      summaryChars: result.summaryChars,
+      tokens: this.agent.transcript.estimateTokens(),
+    };
+  }
+
   /** Stop the turn that is running. */
   interrupt(): void {
     if (!this.busy) return;
@@ -953,7 +1222,17 @@ export class SessionController {
   }
 
   /** A command the person ran with `!`, in this session's folder. It answers to the same mode. */
-  async shell(command: string, share = true): Promise<{ ok: true }> {
+  async shell(command: string, share = true): Promise<{ ok: true } | { ok: false; error: string }> {
+    // Refused before the gate and before spawning anything: a gate denial would still let this
+    // method reach the shell runner once the policy allowed it, and this folder never may run.
+    if (this.overlapsHome()) {
+      const error = this.overlapReason();
+      this.emit({
+        type: "shell", command, rc: 1, shared: share,
+        output: `Not run: ${error}`,
+      });
+      return { ok: false, error };
+    }
     this.emit({ type: "shell_start", command });
     const verdict = await this.gate(command);
     if (verdict === "deny") {
@@ -977,6 +1256,12 @@ export class SessionController {
   }
 
   private async runTurn(text: string, parts?: ContentPart[], attachmentNames: string[] = []): Promise<void> {
+    // Before `busy`, before the checkpoint and before SessionStart: a queued turn can reach this
+    // method after a previous one, and an overlapping folder must never run a tool or a hook.
+    if (this.overlapsHome()) {
+      this.emit({ type: "error", message: this.overlapReason(), state: this.state() });
+      return;
+    }
     this.busy = true;
     this.stopping = false;
     this.since = Date.now() / 1000;
@@ -990,10 +1275,10 @@ export class SessionController {
         { cwd: this.cwd, home: this.store.home, trusted: this.trusted() });
     }
     const info = this.info();
-    // The title follows the task: every message re-titles an automatically named session, so the
-    // header and the list show what the person is working on now. A name they typed themselves is
-    // kept (`titleLocked`), and clearing it hands the title back to the task.
-    if (info && !info.titleLocked) this.patch({ title: this.titleFrom(text) });
+    // The first message gets a cleaned placeholder; the model then names the conversation once
+    // and later messages leave that name alone. A name the person typed is kept (`titleLocked`),
+    // and clearing it lets the next message name the session again.
+    if (info && !info.title && !info.titleLocked) this.patch({ title: this.titleFrom(text) });
     this.emit({
       type: "user", text, n: this.asked, at: this.since,
       ...(attachmentNames.length ? { attachments: attachmentNames } : {}),
@@ -1004,16 +1289,27 @@ export class SessionController {
     });
     this.emit({ type: "title", title: this.info()?.title ?? "" });
     // A checkpoint before the model may write anything, so this message can be undone.
+    this.turnSnapshotKnown = true;
+    let turnSnapshot: Snapshot | null = null;
     try {
-      const snapshot = this.snapshots?.create(`before message ${this.asked}`, { messageId: String(this.asked) });
-      if (snapshot) {
-        this.emit({ type: "snapshot", id: snapshot.id, label: snapshot.label, at: snapshot.at, files: snapshot.files });
-        // The first snapshot stays when the older ones are pruned: it is what a folder without Git
-        // is compared with.
-        this.snapshots?.prune(40, this.baseline()?.id);
-      }
+      turnSnapshot = this.snapshots?.create(`before message ${this.asked}`, { messageId: String(this.asked) }) ?? null;
     } catch {
+      turnSnapshot = null;
       // Checkpoints are best effort: a folder too large to snapshot must not stop the turn.
+    }
+    this.turnSnapshot = turnSnapshot;
+    if (turnSnapshot) {
+      this.emit({
+        type: "snapshot", id: turnSnapshot.id, label: turnSnapshot.label,
+        at: turnSnapshot.at, files: turnSnapshot.files,
+      });
+      try {
+        // The first snapshot stays when the older ones are pruned; the newest one is the current
+        // turn's baseline and is never the one pruned away.
+        this.snapshots?.prune(40, this.baseline()?.id);
+      } catch {
+        // Pruning is best effort too; the card still has its checkpoint.
+      }
     }
     let status = "error";
     try {
@@ -1024,6 +1320,9 @@ export class SessionController {
             : result.status === "max_cost" ? "stopped_max_cost" : "error";
       const summary = status === "error" ? result.reply : "";
       this.emit({ type: "turn_end", status, summary, at: Date.now() / 1000, state: this.state() });
+      // A finished turn is when the model has enough to name the conversation. The call is started
+      // without awaiting so the next queued message does not wait on it.
+      if (status === "done") this.startNaming(text, result.reply);
       // The label says where the list was read from, so the page knows where to ask for each
       // file's diff: the repository, or this conversation's first snapshot.
       const changes = this.changes();
@@ -1037,6 +1336,7 @@ export class SessionController {
       this.liveReasoningStarted = 0;
       this.liveReasoningEnded = 0;
       this.liveToolStarted = 0;
+      this.liveTool = null;
       this.patch({ turns: this.agent.meta.turn });
       // A trust granted during the turn could not touch the transcript; it can now.
       this.flushSkillBlock();
@@ -1055,14 +1355,11 @@ export class SessionController {
   /** The model, the effort or the permission mode, chosen while the model works: set when the turn is over. */
   configure(key: string, value: unknown): { state: Record<string, unknown> } {
     if (key === "model" && typeof value === "string" && value) {
-      this.agent.cfg.model = value;
+      this.agent.setModel(value);
+      // The summaries and suggestions this controller writes itself must go to the model the
+      // session uses now, not the one it started with.
+      this.provider = this.agent.currentProvider();
       this.patch({ model: value });
-      // The levels the model was said to have follow the model, so an effort the new one lacks is
-      // left out of its requests from now on, and one it has is sent again.
-      const efforts = this.providerId === null ? undefined : modelEntry(this.store.home, this.providerId, value)?.efforts;
-      const cfg = this.agent.cfg;
-      if (Array.isArray(efforts)) cfg.reasoningEfforts = [...efforts];
-      else delete cfg.reasoningEfforts;
     }
     if (key === "mode" && typeof value === "string" && ["plan", "confirm", "autonomous", "full"].includes(value)) {
       this.patch({ mode: value });

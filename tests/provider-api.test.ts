@@ -942,3 +942,45 @@ test("a model test that never reached the endpoint reports no HTTP status", asyn
     await h.close();
   }
 });
+
+test("the connection test asks a model when the profile has one, and says which check it made", async () => {
+  const stub = await startStub((req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    // A Messages reply for the question, a list for anything else.
+    res.end(req.method === "POST"
+      ? JSON.stringify({ content: [{ type: "text", text: "ok" }], usage: { input_tokens: 1, output_tokens: 1 } })
+      : JSON.stringify({ data: [{ id: "listed-model" }] }));
+  });
+  const h = await openHarness();
+  try {
+    // A base without /v1: Messages lives at /v1/messages, which is where a connection test that
+    // means something has to land.
+    const withModel = await createProvider(h, {
+      name: "Has A Model", protocol: "anthropic", apiBase: stub.url, models: ["ask-me"],
+    });
+    await h.call("POST", `/api/providers/${withModel.id}/key`, { key: SECRET });
+    const asked = await h.call("POST", `/api/providers/${withModel.id}/probe`, {});
+    assert.equal(asked.status, 200, asked.text);
+    assert.equal(asked.body.checked, "chat", "a profile with a model is asked a question, not for its list");
+    assert.equal(asked.body.model, "ask-me");
+    assert.equal(asked.body.ok, true, asked.text);
+    assertNoSecret(asked, "POST probe on a profile with a model");
+    assert.ok(
+      stub.hits.some((hit) => hit.url === "/v1/messages" && hit.body.includes("ask-me")),
+      `the Messages path was asked (${stub.hits.map((hit) => `${hit.url}`).join(", ")})`,
+    );
+
+    // No model to ask: only the list can be read, and the answer says so. A loopback list is
+    // refused before a socket is opened, so nothing reaches the stub.
+    const without = await createProvider(h, { name: "Has No Model", protocol: "anthropic", apiBase: stub.url });
+    const listed = await h.call("POST", `/api/providers/${without.id}/probe`, {});
+    assert.equal(listed.status, 200, listed.text);
+    assert.equal(listed.body.checked, "models", "a profile with no model can only be asked for its list");
+    assert.equal(listed.body.ok, false);
+    assert.match(listed.body.error, /loopback, private or link-local/);
+    assert.equal(stub.hits.some((hit) => hit.url === "/v1/models"), false, "the refused list probe opened no socket");
+  } finally {
+    await h.close();
+    await stub.close();
+  }
+});

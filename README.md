@@ -1,27 +1,26 @@
 # Nexon
 
-A minimal agent harness in TypeScript, with a desktop app around it. One loop, one `bash` tool,
-and a model that decides how to go about the task: Nexon gives the model a shell, its own context
-and a status line, and leaves the rest to it.
+A minimal agent harness in TypeScript, with a desktop app around it. One loop, a small fixed set
+of tools, and a model that decides how to go about the task: Nexon gives the model a shell, file
+tools, its own context and a status line, and leaves the rest to it.
 
-Nexon takes its starting point from the "Bitter Lesson" harness idea that
-[microsoft/FreeHand](https://github.com/microsoft/FreeHand) made popular, and is written from
-scratch: it shares no code with it. What it keeps is the design — a short descriptive prompt, one
-tool, a context the model manages itself — and what it adds is a workbench for the person at the
-keyboard: conversations grouped by project, providers and models picked in the composer, permission
-modes that stop before anything runs, and a record of what each turn changed.
+What it keeps is a short descriptive prompt and a context the model manages itself; what it adds is
+a workbench for the person at the keyboard: conversations grouped by project, providers and models
+picked in the composer, permission modes that stop before anything runs, and a record of what each
+turn changed.
 
 ## The idea
 
 Mainstream harnesses build in strategy rules, dozens of tools, fixed timeouts and automatic
 compaction. For a frontier model these become a cage. Nexon's rule:
 
-> give the model a shell, its own memory, and a meter, and let it decide everything else.
+> give the model a shell, a few sharp tools, its own memory, and a meter, and let it decide
+> everything else.
 
 | Decision | Nexon |
 |---|---|
 | How to approach the task | a purely descriptive prompt, **no rules** |
-| What tools to use | **one** `bash` tool, from which the model builds what it needs |
+| What tools to use | a small fixed set: `bash`, `read`, `write`, `edit`, `grep`, `find`, `fetch`, `websearch` |
 | How long a command runs | the model sets `timeout_s` per call |
 | What stays in context | the model edits `transcript.json` itself; the harness adopts the edit |
 | When the context is too long | the provider's error, then a deterministic compaction and a retry |
@@ -32,7 +31,12 @@ refused, reading a project's `AGENTS.md`, or handing a sub-task to a fresh conte
 
 ## The kernel
 
-- `src/prompt.ts` — the short model-facing description and the single `bash` tool spec.
+- `src/prompt.ts` — the short model-facing description and the tool specs.
+- `src/tools/` — the built-in tools next to `bash`: `read` (text and images), `write`, `edit`
+  (exact replacements, each old text unique in the file), `grep` and `find` (both honour
+  `.gitignore`; outside a repository they walk the tree and say so), plus `fetch` and
+  `websearch`. Every path is resolved inside the working
+  directory; `..`, absolute paths and links that leave the folder are refused.
 - `src/agent.ts` — the one ReAct loop: call model → run tool calls → append results → adopt any
   transcript edit → append the status line → repeat until the model replies without a tool. Also
   `send()` for interactive sessions, `interrupt()`, and mid-turn `steer()`.
@@ -153,6 +157,19 @@ dump (`git show`, `git log -p`) or `printenv` — asks as well, because what it 
 from the command. The credential and broad-read rules are judged on the command text: a path a
 glob or a variable builds at run time is not recognised, and `Full access` does not ask.
 
+The five file tools answer to the same modes. `read`, `grep` and `find` only read inside the
+working directory and never ask; `write` and `edit` count as a change — refused in Plan, asked in
+Confirm, run on their own in Autonomous and Full access. A credential file is refused for `read`
+in every mode, and `grep` and `find` skip such files and say how many they skipped. `write` and
+`edit` may still name a credential file directly, but a path that reaches one through a link is
+refused.
+
+Every program Nexon runs for a tool (`git`, `bash`, `gh`) is resolved to an absolute path outside
+the working directory first: on Windows a bare name is looked up in the current directory, so a
+repository's own `git.exe` would otherwise run with your rights. A working directory that contains
+the only copy of such a program — the root of a drive, for instance — therefore has no `bash`,
+`git` or `gh`.
+
 A scheduled run has nobody at the screen to answer a card: it runs under the same hooks and an
 unattended mode (`scheduled_mode` in `~/.nexon/settings.json`, `autonomous` by default) that
 refuses whatever would need an approval. The one-off CLI (`nexon "task"`) uses the same mode and
@@ -177,7 +194,7 @@ work in a container.
 
 - **Skills** are read from `~/.nexon/skills`, then `~/.agents/skills`, then `<project>/.nexon/skills`
   and `<project>/.agents/skills`; the first one wins when names collide. The system prompt lists
-  each skill's name, description and path — the model reads the file with `bash` when it needs it.
+  each skill's name, description and path — the model reads the file with `read` when it needs it.
 - **Hooks** (`~/.nexon/hooks.json`, `<project>/.nexon/hooks.json`) run on `SessionStart` (once,
   before the session's first turn), `PreToolUse`, `PostToolUse` and `TurnEnd` (after every turn);
   the payload arrives as JSON on stdin. A `PreToolUse` hook that exits non-zero, times out, fails
@@ -233,7 +250,8 @@ npx tsx --test tests/skills.test.ts tests/mcp.test.ts tests/git.test.ts tests/sn
   empty-reply detection, session resume/non-destructive reuse, and the stall guard.
 - **Feature tests** cover skills precedence and parsing, hooks (blocking, timeouts, payloads,
   the project-scope trust gate, bounded output), user commands, MCP (stdio and streamable HTTP,
-  failure isolation, timeouts, the trust gate and the child environment), tool-argument
+  failure isolation, timeouts, the trust gate and the child environment), the five file tools
+  (path confinement, truncation, unique-match edits, `.gitignore`, image reads), tool-argument
   passthrough on every provider path, Git writes and their input validation (literal pathspecs,
   inherited `GIT_*` isolation, credential redaction), snapshot rewind and snapshot-based changes,
   the pty terminal, attachments, session search, suggestions, the trace redaction, the provider
@@ -305,7 +323,7 @@ provider accepted — once per message — and the reply that follows says what 
 
 ## Sub-agents
 
-Nexon has one tool, and keeps it that way. Instead of a second first-class `task` tool (which
+Nexon keeps its tool set small and fixed. Instead of a first-class `task` tool (which
 would bake a summarisation policy into the harness and create a second copy of every failure
 mode), a model can spawn a fresh-context Nexon sub-agent **through bash**:
 
@@ -315,7 +333,7 @@ cat sub/s1/log/result.md
 ```
 
 `NEXON_SELF` (the CLI path) and `NEXON_DEPTH` are injected into every tool call's env; depth is
-capped by `recursionMaxDepth` (default 2). This keeps the one-loop, one-tool design intact while
+capped by `recursionMaxDepth` (default 2). This keeps the one-loop design intact while
 giving the model the context-isolation benefit of a task tool.
 
 ## Provider resilience & context management
@@ -337,8 +355,10 @@ do the same itself, in the way it manages its own context.
 
 **Image input.** `ChatMessage.content` accepts OpenAI-style parts arrays, so the model can add
 `{"type":"image_url","image_url":{"url":"data:... or http..."}}` to its transcript and see the
-image on the next turn. Image payloads are excluded from the context-token estimate, and
-transcript validation rejects malformed image parts before they can 400 the API.
+image on the next turn. The `read` tool attaches an image file the same way when the model takes
+images, and says so in words when it does not. Image payloads are excluded from the
+context-token estimate, and transcript validation rejects malformed image parts before they can
+400 the API.
 
 ## Security
 

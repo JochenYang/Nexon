@@ -1,66 +1,70 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { orderThreadRows, threadTurns } from "../desktop/renderer/src/lib/thread-rows.js";
+import { threadTurns } from "../desktop/renderer/src/lib/thread-rows.js";
 
 type Row = { kind: string; name: string };
 const row = (kind: string, name: string): Row => ({ kind, name });
 const names = (rows: Row[]) => rows.map((item) => item.name).join(" ");
 
-// The conversation shows a turn's activity card as the last row of its turn, in every state.
-test("a turn's activity card is the last row of its turn, while it runs and after it ends", () => {
-  const user = row("user", "u");
-  const reply = row("reply", "r");
-  const card = row("activity", "a");
-  const note = row("note", "n");
-  const receipt = row("receipt", "end");
-  const changes = row("changes", "files");
-
-  // While the turn runs the reply streams above the card.
-  assert.equal(names(orderThreadRows([user, card, reply])), "u r a");
-  // Once it is over, the card follows the reply and every note the turn ended with.
-  assert.equal(names(orderThreadRows([user, card, reply, receipt])), "u r end a");
-  assert.equal(names(orderThreadRows([user, card, reply, changes, note])), "u r files n a");
-  // A card that is already last is left where it is.
-  assert.equal(names(orderThreadRows([user, card])), "u a");
-});
-
-test("only the person's next message comes below a finished turn's card", () => {
-  const first = [row("user", "u1"), row("activity", "a1"), row("reply", "r1")];
-  const second = [row("user", "u2"), row("activity", "a2"), row("reply", "r2"), row("receipt", "end2")];
-  assert.equal(names(orderThreadRows([...first, ...second])), "u1 r1 a1 u2 r2 end2 a2");
-  // Three turns, the last one still running.
-  const third = [row("user", "u3"), row("activity", "a3")];
-  assert.equal(names(orderThreadRows([...first, ...second, ...third])), "u1 r1 a1 u2 r2 end2 a2 u3 a3");
-});
-
-test("two cards in one turn keep the order they arrived in", () => {
-  // A late event after the turn ended opens a second card for the same turn.
-  const rows = [row("user", "u"), row("activity", "a1"), row("reply", "r"), row("activity", "a2"), row("note", "n")];
-  assert.equal(names(orderThreadRows(rows)), "u r n a1 a2");
-});
-
-test("the rows given are not changed, and a card before the first message stays first", () => {
-  const rows = [row("activity", "a0"), row("user", "u"), row("activity", "a1"), row("reply", "r")];
+// A turn shows what happened in the order it happened; nothing is moved to the end of the turn.
+test("every row stays where it happened, whatever kind it is", () => {
+  const rows = [
+    row("user", "u"), row("tool", "t1"), row("activity", "a"), row("reply", "r"),
+    row("changes", "files"), row("note", "n"), row("receipt", "end"),
+  ];
   const copy = rows.slice();
-  assert.equal(names(orderThreadRows(rows)), "a0 u r a1");
+  const turns = threadTurns(rows);
+  assert.deepEqual(turns.map((turn) => [turn.user?.name ?? null, names(turn.rows)]), [
+    ["u", "t1 a r files n end"],
+  ]);
   assert.deepEqual(rows, copy, "the input keeps its order");
 });
 
 test("a turn is the person's message and the rows after it, up to the next message", () => {
   const rows = [
-    row("user", "u1"), row("activity", "a1"), row("reply", "r1"),
-    row("user", "u2"), row("activity", "a2"), row("receipt", "end2"),
+    row("user", "u1"), row("tool", "t1"), row("reply", "r1"),
+    row("user", "u2"), row("tool", "t2"), row("receipt", "end2"),
   ];
   const turns = threadTurns(rows);
   assert.deepEqual(turns.map((turn) => [turn.user?.name ?? null, names(turn.rows)]), [
-    ["u1", "r1 a1"],
-    ["u2", "end2 a2"],
-  ], "each turn holds its own rows only, with the activity card last");
+    ["u1", "t1 r1"],
+    ["u2", "t2 end2"],
+  ], "each turn holds its own rows only, in order");
 });
 
 test("rows before the first message form a turn of their own, with no message", () => {
-  const turns = threadTurns([row("activity", "a0"), row("user", "u"), row("reply", "r")]);
-  assert.deepEqual(turns.map((turn) => [turn.user?.name ?? null, names(turn.rows)]), [[null, "a0"], ["u", "r"]]);
+  const turns = threadTurns([row("tool", "t0"), row("user", "u"), row("reply", "r")]);
+  assert.deepEqual(turns.map((turn) => [turn.user?.name ?? null, names(turn.rows)]), [[null, "t0"], ["u", "r"]]);
   assert.deepEqual(threadTurns([]), []);
+});
+
+// The page memoizes a turn on its own identity, so a cut that only grew at the end has to hand
+// back the turns above it unchanged.
+test("a turn that did not change is the same object as in the cut before", () => {
+  const u1 = row("user", "u1");
+  const t1 = row("tool", "t1");
+  const r1 = row("reply", "r1");
+  const u2 = row("user", "u2");
+  const t2 = row("tool", "t2");
+  const first = threadTurns([u1, t1, r1, u2, t2]);
+  const second = threadTurns([u1, t1, r1, u2, t2, row("reply", "r2")], first);
+
+  assert.equal(second[0], first[0], "the finished turn is the same object");
+  assert.notEqual(second[1], first[1], "the turn that grew is a new object");
+  assert.equal(names(second[1].rows), "t2 r2", "and it holds the new row");
+  // Without the previous cut there is nothing to reuse, and every turn is new.
+  assert.notEqual(threadTurns([u1, t1, r1, u2, t2])[0], first[0]);
+});
+
+test("a turn whose row was replaced is a new object, and one with a new message is not matched", () => {
+  const u1 = row("user", "u1");
+  const t1 = row("tool", "t1");
+  const first = threadTurns([u1, t1]);
+  const replaced = threadTurns([u1, row("tool", "t1 again")], first);
+  assert.notEqual(replaced[0], first[0], "a row that changed makes a new turn");
+
+  const withMessage = threadTurns([u1, t1, row("user", "u2")], first);
+  assert.equal(withMessage[0], first[0], "the turn before the new message is unchanged");
+  assert.equal(withMessage.length, 2);
 });

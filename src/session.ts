@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
+import { oneLine } from "./text.js";
 
 /** Where Nexon keeps sessions and settings: `NEXON_HOME`, normally `~/.nexon`. */
 export function nexonHome(): string {
@@ -11,8 +12,12 @@ export function nexonHome(): string {
 export interface SessionRecord {
   id: string;
   title: string;
-  /** True once the person named the session themselves; an automatic title then stops following the task. */
+  /** True once the person named the session themselves; automatic naming never overwrites it. */
   titleLocked?: boolean;
+  /** True once the model has named the session; a later turn does not ask it again. */
+  titleNamed?: boolean;
+  /** Naming calls made so far, so a failed one is retried on a later turn but not forever. */
+  titleAttempts?: number;
   cwd: string;
   /** The project this session is listed under, or null for "No project". */
   project: string | null;
@@ -39,12 +44,88 @@ function fold(value: string): string {
   return process.platform === "win32" ? value.toLowerCase() : value;
 }
 
-/** Windows long-path prefixes name the same folder as the plain path; strip them before comparing. */
+/**
+ * Windows long-path prefixes name the same folder as the plain path; strip them before comparing.
+ * A volume-GUID path (`\\?\Volume{...}\...`) is left alone: stripping its prefix would leave a
+ * relative name, and it would no longer be absolute.
+ */
 function stripWinPrefix(value: string): string {
   if (process.platform !== "win32") return value;
   if (value.startsWith("\\\\?\\UNC\\")) return "\\\\" + value.slice(8);
-  if (value.startsWith("\\\\?\\")) return value.slice(4);
+  if (value.startsWith("\\\\?\\") && /^[A-Za-z]:[\\/]/.test(value.slice(4))) return value.slice(4);
   return value;
+}
+
+/**
+ * Why a path may not be used as a working directory, or null when it may. This check runs before
+ * any file system call: resolving a UNC name, a `\\.\` device name or a volume-GUID path through
+ * `realpathSync.native` can block the whole process for minutes, so such a path must be refused
+ * while it is still only a string. A last part ending in a dot or a space is refused too, because
+ * Windows silently trims it, which would let two spellings name the same folder.
+ */
+export function unsafeWorkdirReason(value: string): string | null {
+  if (process.platform !== "win32") return null;
+  // UNC (`\\server\share`), `\\?\`, `\\.\` and `\\?\Volume{...}` all begin with two separators.
+  if (/^[\\/]{2}/.test(value)) return "a network, device or volume path";
+  const last = path.win32.basename(value);
+  if (last.endsWith(".") || last.endsWith(" ")) return "a last part ending with a dot or a space";
+  return null;
+}
+
+/**
+ * Whether resolving this path with the OS can block: a remote UNC share, a device path, or a
+ * volume-GUID path. The long-path form of an ordinary local drive (`\\?\C:\...`) is excluded: it
+ * names the same folder as `C:\...` and resolves promptly, which is why existing trust records
+ * stored under that spelling must keep matching.
+ */
+export function isUnresolvableWorkdirPath(value: string): boolean {
+  if (process.platform !== "win32") return false;
+  if (/^[\\/]{2}\.[\\/]/.test(value)) return true;
+  if (/^[\\/]{2}\?[\\/]/.test(value)) {
+    if (/^UNC[\\/]/i.test(value.slice(4))) return true;
+    return !/^[A-Za-z]:[\\/]/.test(value.slice(4));
+  }
+  return /^[\\/]{2}/.test(value);
+}
+
+/** The path shown back in a refusal is bounded: a request cannot fill the error with a huge string. */
+function echoPath(value: unknown): string {
+  let raw: string;
+  if (typeof value === "string") raw = value;
+  else {
+    try {
+      raw = JSON.stringify(value) ?? String(value);
+    } catch {
+      raw = String(value);
+    }
+  }
+  const line = oneLine(raw);
+  return line.length > 200 ? `${line.slice(0, 197)}...` : line;
+}
+
+export type WorkdirPathCheck = { ok: true; cwd: string } | { ok: false; error: string };
+
+/**
+ * Validate a working directory named by an outside caller (the page, the CLI, a schedule) without
+ * touching the file system. A present value must be a non-empty absolute path; on Windows it must
+ * not be a path the OS resolves in a way that blocks. The accepted value is returned resolved, so
+ * the record keeps an absolute path instead of whatever spelling the caller sent.
+ */
+export function checkWorkdirPath(value: unknown): WorkdirPathCheck {
+  if (typeof value !== "string") {
+    return { ok: false, error: "The working directory must be a path string." };
+  }
+  if (value.trim() === "") {
+    return { ok: false, error: "The working directory must not be empty." };
+  }
+  if (!path.isAbsolute(value)) {
+    return { ok: false, error: `The working directory "${echoPath(value)}" must be an absolute path.` };
+  }
+  const unsafe = unsafeWorkdirReason(value);
+  if (unsafe !== null) {
+    return { ok: false, error: `The working directory "${echoPath(value)}" is ${unsafe}, which Nexon does not accept.` };
+  }
+  return { ok: true, cwd: path.resolve(value) };
 }
 
 /**
@@ -57,9 +138,12 @@ function stripWinPrefix(value: string): string {
  * person typed. A path that does not exist yet is resolved through its nearest existing ancestor,
  * so a folder can be trusted before it is created (the first session in a new project). Every other
  * failure is propagated: a path this function cannot resolve is never treated as trusted.
+ *
+ * The prefix is stripped only from the result: `\\?\Volume{...}` has to be resolved while it is
+ * still absolute, because stripping it first would turn it into a relative name.
  */
 export function canonicalPath(value: string): string {
-  const absolute = stripWinPrefix(path.resolve(value));
+  const absolute = path.resolve(value);
   let current = absolute;
   const tail: string[] = [];
   while (true) {
@@ -72,7 +156,7 @@ export function canonicalPath(value: string): string {
       const code = (err as NodeJS.ErrnoException).code;
       if (code !== "ENOENT" && code !== "ENOTDIR") throw err;
       const parent = path.dirname(current);
-      if (parent === current) return absolute;
+      if (parent === current) return stripWinPrefix(absolute);
       tail.unshift(path.basename(current));
       current = parent;
     }
@@ -246,6 +330,8 @@ export function quarantinedFolders(home = nexonHome()): QuarantineEntry[] {
 export function isQuarantined(cwd: string, home = nexonHome()): boolean {
   const table = readQuarantine(home);
   if (table.broken) return true;
+  // A path the service refuses to resolve cannot be matched against the table without blocking.
+  if (isUnresolvableWorkdirPath(cwd)) return false;
   let target: string;
   let literal: string;
   try {
@@ -308,20 +394,35 @@ export function clearQuarantine(cwd: string, home = nexonHome()): void {
  * why a new conversation never asks for one. What is in the folder is still not the person's
  * configuration: project-level hooks, MCP servers and memory there stay untrusted, or the model
  * could install its own and have them run.
+ *
+ * The comparison is by the real folder on both sides, so a junction under `workspaces` that names
+ * somewhere else is not a scratch folder. It also has to be under `workspaces` as typed: a link
+ * outside the tree that resolves into it is another folder, and commands there need trust. A path
+ * whose links cannot be resolved is never scratch (fail-closed).
  */
 export function isScratch(cwd: string, home = nexonHome()): boolean {
-  // Paths compare case-insensitively on Windows only; folding them on a case-sensitive system
-  // would trust a folder that merely differs in case.
+  if (isUnresolvableWorkdirPath(cwd) || isUnresolvableWorkdirPath(home)) return false;
   const fold = (value: string) => (process.platform === "win32" ? value.toLowerCase() : value);
-  const root = fold(path.resolve(home, "workspaces"));
-  const rel = path.relative(root, fold(path.resolve(cwd)));
-  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+  const contains = (parent: string, child: string): boolean => {
+    const rel = path.relative(parent, child);
+    return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+  };
+  try {
+    const root = fold(canonicalPath(path.resolve(home, "workspaces")));
+    const target = fold(canonicalPath(cwd));
+    if (!contains(root, target)) return false;
+    return contains(fold(path.resolve(home, "workspaces")), fold(path.resolve(cwd)));
+  } catch {
+    return false;
+  }
 }
 
 /** Whether the person has trusted this folder: its project-level configuration counts as theirs. */
 export function isTrusted(cwd: string, home = nexonHome()): boolean {
   // An unreadable quarantine table cannot prove the folder clean, so it is not trusted.
   if (readQuarantine(home).broken) return false;
+  // A path the service refuses to resolve is never trusted, and asking would block.
+  if (isUnresolvableWorkdirPath(cwd)) return false;
   let target: string;
   try {
     target = fold(canonicalPath(cwd));
@@ -591,12 +692,14 @@ export interface Settings {
   terminal_shell?: string | null;
   /** Whether Nexon's own coloured prompt is shown; absent or true means shown. */
   terminal_prompt?: boolean | null;
+  /** Fold the conversation early at 85% of the model's window; absent or true means on. */
+  auto_compact?: boolean | null;
 }
 
 const SETTINGS_KEYS = new Set([
   "notify", "web_theme", "show_thinking", "progress_updates", "next_question",
   "model", "provider", "language", "reasoning_effort", "scheduled_mode",
-  "terminal_shell", "terminal_prompt",
+  "terminal_shell", "terminal_prompt", "auto_compact",
 ]);
 
 export function settingsPath(home = nexonHome()): string {

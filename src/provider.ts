@@ -1,4 +1,4 @@
-import { REASONING_EFFORTS, type Config, type ChatMessage, type ModelReply, type ReasoningEffort, type ToolArguments, type ToolCall, type Usage } from "./types.js";
+import { REASONING_EFFORTS, type Config, type ChatMessage, type ContentPart, type ModelReply, type ReasoningEffort, type ToolArguments, type ToolCall, type Usage } from "./types.js";
 import { sanitizeText, sanitizeUrl } from "./trace.js";
 
 export interface ChatOpts {
@@ -8,7 +8,7 @@ export interface ChatOpts {
   streamMaxRetries?: number;
 }
 
-/** A provider that speaks OpenAI Chat Completions (the magpie/relay path). */
+/** A provider that speaks OpenAI Chat Completions. */
 export interface Provider {
   chat(messages: ChatMessage[], tools: unknown[], cfg: Config, onEvent?: (e: unknown) => void, opts?: ChatOpts): Promise<ModelReply>;
 }
@@ -293,6 +293,52 @@ function stateToReply(state: StreamState): ModelReply {
   return { content: state.content || null, toolCalls, usage: state.usage };
 }
 
+/**
+ * Chat Completions only accepts text in a `role:"tool"` message. A tool result
+ * that carries an image is sent as text plus a placeholder, and the images ride
+ * in one user message after the whole tool-result group. The transcript itself
+ * is never changed: this is a wire-only projection, rebuilt on every request.
+ */
+function chatWireMessages(messages: ChatMessage[]): ChatMessage[] {
+  const out: ChatMessage[] = [];
+  let pendingImages: ContentPart[] = [];
+  const flush = (): void => {
+    if (!pendingImages.length) return;
+    out.push({
+      role: "user",
+      content: [
+        { type: "text", text: "Images returned by the tool call above:" },
+        ...pendingImages,
+      ],
+    });
+    pendingImages = [];
+  };
+  for (const message of messages) {
+    if (message.role !== "tool") {
+      flush();
+      out.push(message);
+      continue;
+    }
+    if (!Array.isArray(message.content)) {
+      out.push(message);
+      continue;
+    }
+    const images = message.content.filter((part) => part.type === "image_url");
+    if (!images.length) {
+      out.push(message);
+      continue;
+    }
+    const text = message.content
+      .filter((part) => part.type === "text")
+      .map((part) => part.text)
+      .join("");
+    out.push({ ...message, content: text ? `${text}\n[image]` : "[image]" });
+    pendingImages.push(...images);
+  }
+  flush();
+  return out;
+}
+
 export class OpenAIChatProvider implements Provider {
   private readonly options: OpenAIProviderOptions;
 
@@ -309,7 +355,7 @@ export class OpenAIChatProvider implements Provider {
   ): Promise<ModelReply> {
     const url = `${requestBase(cfg, this.options.baseUrl)}/chat/completions`;
     const body = {
-      model: requestModel(cfg, this.options.model), messages, tools,
+      model: requestModel(cfg, this.options.model), messages: chatWireMessages(messages), tools,
       tool_choice: opts?.toolChoice ?? "auto",
       stream: true, temperature: 0,
       stream_options: { include_usage: true },
@@ -376,7 +422,7 @@ export class OpenAIJsonProvider implements Provider {
       method: "POST",
       headers: authHeader(cfg, this.options.apiKey),
       body: JSON.stringify({
-        model: requestModel(cfg, this.options.model), messages, tools, tool_choice: opts?.toolChoice ?? "auto", temperature: 0,
+        model: requestModel(cfg, this.options.model), messages: chatWireMessages(messages), tools, tool_choice: opts?.toolChoice ?? "auto", temperature: 0,
         ...reasoningField(cfg),
         ...maxTokensField(this.options.maxOutput),
       }),
