@@ -299,6 +299,15 @@ function stateToReply(state: StreamState): ModelReply {
  * in one user message after the whole tool-result group. The transcript itself
  * is never changed: this is a wire-only projection, rebuilt on every request.
  */
+/** Whether a message carries text this wire can send. */
+function hasWireText(content: ChatMessage["content"]): boolean {
+  if (typeof content === "string") return content.trim() !== "";
+  if (Array.isArray(content)) {
+    return content.some((part) => part.type === "text" && part.text.trim() !== "");
+  }
+  return false;
+}
+
 function chatWireMessages(messages: ChatMessage[]): ChatMessage[] {
   const out: ChatMessage[] = [];
   let pendingImages: ContentPart[] = [];
@@ -316,7 +325,17 @@ function chatWireMessages(messages: ChatMessage[]): ChatMessage[] {
   for (const message of messages) {
     if (message.role !== "tool") {
       flush();
-      out.push(message);
+      // `native` holds one provider's own blocks (a server-side search round). Chat Completions
+      // knows nothing of them, and a conversation switched to this wire from another provider
+      // would carry that provider's blocks into a request it cannot accept: the message goes out
+      // as its text and its tool calls, which every wire understands.
+      if (message.role === "assistant" && message.native
+        && !hasWireText(message.content) && !(message.tool_calls?.length)) {
+        // Nothing is left to send once the blocks are gone: an assistant message with no text and
+        // no tool calls is refused by strict endpoints, so it is dropped as the other two wires do.
+        continue;
+      }
+      out.push(message.native ? { ...message, native: undefined } : message);
       continue;
     }
     if (!Array.isArray(message.content)) {

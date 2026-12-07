@@ -32,15 +32,19 @@ import {
   deleteKey,
   deleteProvider,
   describeKey,
+  deleteSearchKey,
+  describeSearchKey,
   ensureCredentialsReadable,
   exportProviders,
   getProvider,
   importProviders,
   listProviders,
   readKey,
+  readSearchKey,
   saveProvider,
   setDefaultModel,
   setKey,
+  setSearchKey,
   unreadableProviderIds,
   type KeyDescription,
   type ProviderDraft,
@@ -68,6 +72,95 @@ interface ShellTerminal {
   close(): void;
   /** Subscribe to what the shell writes; the returned function unsubscribes. */
   onData(listener: TerminalListener): () => void;
+}
+
+/** A parameter name that would carry a credential, judged on its decoded form. */
+const CREDENTIAL_PARAM_NAME = /(?:token|key|auth|password|secret|sig|credential|jwt)/i;
+
+function isCredentialParam(name: string): boolean {
+  let decoded = name;
+  try {
+    decoded = decodeURIComponent(name);
+  } catch {
+    // Not decodable: the raw name is what we have, and a broken escape is no reason to trust it.
+  }
+  return CREDENTIAL_PARAM_NAME.test(decoded);
+}
+
+/**
+ * The parameter names a URL carries, in its query and in its fragment, each decoded. Reading the
+ * names from the parsed form is what makes `?api%6Bey=` the same thing as `?apikey=`.
+ */
+function searchParamNames(value: string): string[] {
+  const queryAt = value.indexOf("?");
+  const hashAt = value.indexOf("#");
+  const query = queryAt >= 0 ? value.slice(queryAt + 1, hashAt >= 0 ? hashAt : undefined) : "";
+  const hash = hashAt >= 0 ? value.slice(hashAt + 1) : "";
+  const names: string[] = [];
+  for (const part of [query, hash]) {
+    for (const pair of part.split("&")) {
+      const eq = pair.indexOf("=");
+      names.push(eq >= 0 ? pair.slice(0, eq) : pair);
+    }
+  }
+  return names;
+}
+
+/** Whether a search endpoint carries a credential in its own address. */
+function searchUrlHasCredential(value: string): boolean {
+  return searchParamNames(value).some(isCredentialParam);
+}
+
+/**
+ * A conversation's own provider was deleted: it cannot be opened until a model is picked again.
+ * It is a state the person can act on, so it answers 409 with a code rather than a bare 500.
+ */
+class PinnedProviderGoneError extends Error {
+  readonly status = 409;
+  readonly code = "provider-gone";
+  constructor(providerId: string) {
+    super(
+      `This conversation was switched to the provider "${providerId}", which no longer exists; pick a model again.`,
+    );
+    this.name = "PinnedProviderGoneError";
+  }
+}
+
+/**
+ * The search endpoint as the page may see it: a credential-shaped parameter's value is never
+ * echoed, whoever wrote it and however the name was encoded. The URL itself is left as it is,
+ * placeholders included, so the value is edited in place rather than rebuilt from a parsed URL.
+ */
+function echoSearchUrl(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  // Only the userinfo segment, which ends at the first `@` before any path, query or fragment.
+  const out = raw.replace(/(\/\/)[^/?#@\s]*@/g, "$1[redacted]@");
+  const redact = (segment: string): string => segment
+    .split("&")
+    .map((pair) => {
+      const eq = pair.indexOf("=");
+      if (eq < 0) return pair;
+      const name = pair.slice(0, eq);
+      return isCredentialParam(name) ? `${name}=[redacted]` : pair;
+    })
+    .join("&");
+  const hashAt = out.indexOf("#");
+  const head = hashAt >= 0 ? out.slice(0, hashAt) : out;
+  const hash = hashAt >= 0 ? out.slice(hashAt + 1) : "";
+  const queryAt = head.indexOf("?");
+  const base = queryAt >= 0 ? `${head.slice(0, queryAt + 1)}${redact(head.slice(queryAt + 1))}` : head;
+  return hashAt >= 0 ? `${base}#${redact(hash)}` : base;
+}
+
+/**
+ * What a conversation picked for itself in the composer, or undefined when it never did. Only a
+ * pick is pinned: a conversation that made none still follows the saved default, as before.
+ */
+function pinnedChoice(record: { provider_id?: string; model?: string }): { providerId?: string; model?: string } | undefined {
+  const providerId = typeof record.provider_id === "string" && record.provider_id ? record.provider_id : undefined;
+  const model = typeof record.model === "string" && record.model ? record.model : undefined;
+  if (!providerId && !model) return undefined;
+  return { ...(providerId ? { providerId } : {}), ...(model ? { model } : {}) };
 }
 
 /**
@@ -337,9 +430,11 @@ export class WebHub {
       }
       // Without an injected provider, the saved provider profile selects the
       // protocol; with no profiles at all the legacy fallback is unchanged.
+      // A conversation that made its own pick in the composer keeps it: the saved default is for
+      // new conversations, not for one that was switched to another provider's model.
       const selection: { provider: Provider; contextWindow?: number; model?: string; providerId?: string | null; efforts?: ReasoningEffort[] } = this.provider
         ? { provider: this.provider, providerId: null }
-        : this.sessionProvider(saved);
+        : this.sessionProvider(saved, pinnedChoice(record));
       // The model this session will actually request, so `cfg.model`, the page's composer and the
       // trace all agree. A provider profile's default model wins over the saved settings model.
       if (typeof selection.model === "string" && selection.model) {
@@ -354,7 +449,11 @@ export class WebHub {
         override.reasoningEfforts = selection.efforts;
       }
       c = new SessionController({ id, cwd: record.cwd, store: this.store, provider: selection.provider,
-        providerId: selection.providerId ?? null, configOverride: override, ...(this.mcp ? { mcp: this.mcp } : {}) });
+        providerId: selection.providerId ?? null, configOverride: override,
+        // The configured default, kept apart from the model's own window folded into `override`:
+        // that window must not become the fallback for a model switched to later.
+        configuredContextWindow: this.configOverride.contextWindow ?? 0,
+        ...(this.mcp ? { mcp: this.mcp } : {}) });
       this.controllers.set(id, c);
     }
     return c;
@@ -367,7 +466,10 @@ export class WebHub {
    * back to the structural default instead of resolving to a keyless legacy
    * endpoint while profiles exist.
    */
-  private sessionProvider(saved: ReturnType<typeof loadSettings>): {
+  private sessionProvider(
+    saved: ReturnType<typeof loadSettings>,
+    pinned?: { providerId?: string; model?: string },
+  ): {
     provider: Provider;
     contextWindow?: number;
     /** The model a new session actually requests; written into its config override. */
@@ -377,24 +479,35 @@ export class WebHub {
     /** The reasoning levels the model was said to have; absent when the profile said nothing. */
     efforts?: ReasoningEffort[];
   } {
-    const savedProvider = typeof saved.provider === "string" ? saved.provider : "";
-    if (savedProvider !== "" && !getProvider(this.store.home, savedProvider)
-      && unreadableProviderIds(this.store.home).includes(savedProvider)) {
-      // The settings name a provider whose row cannot be read: using another one would send the
-      // prompt, and that provider's key, to an endpoint the user did not choose.
-      throw new Error(`The selected provider "${savedProvider}" cannot be read; fix it in Settings.`);
+    const chosen = pinned?.providerId ?? (typeof saved.provider === "string" ? saved.provider : "");
+    if (chosen !== "" && !getProvider(this.store.home, chosen)
+      && unreadableProviderIds(this.store.home).includes(chosen)) {
+      // The settings, or the conversation's own pick, name a provider whose row cannot be read:
+      // using another one would send the prompt, and that provider's key, to an endpoint the
+      // user did not choose.
+      throw new Error(`The selected provider "${chosen}" cannot be read; fix it in Settings.`);
+    }
+    // A conversation that was switched to a provider which has since been deleted is refused as
+    // well, rather than sent to whatever provider is left: the prompt would reach an endpoint the
+    // person never chose for it. Picking a model again in the composer is the way forward, and the
+    // `config` route applies such a pick to the record before the controller is built.
+    if (pinned?.providerId && !getProvider(this.store.home, pinned.providerId)) {
+      throw new PinnedProviderGoneError(pinned.providerId);
     }
     const providerId =
-      savedProvider !== "" && getProvider(this.store.home, savedProvider)
-        ? savedProvider
-        : undefined;
+      chosen !== "" && getProvider(this.store.home, chosen) ? chosen : undefined;
+    const model = pinned?.model ?? (typeof saved.model === "string" && saved.model ? saved.model : undefined);
     const resolved = resolveProvider({
       home: this.store.home,
       providerId,
-      ...(typeof saved.model === "string" && saved.model ? { model: saved.model } : {}),
+      ...(model ? { model } : {}),
       // A new session starts with the provider's own default model; `settings.model` is the
-      // fallback when the profile names none.
-      preferDefaultModel: true,
+      // fallback when the profile names none. A conversation that picked its own model keeps
+      // exactly that one.
+      preferDefaultModel: pinned === undefined,
+      // The window this home configures, so that it outranks the catalog for a model whose entry
+      // names none.
+      fallback: { contextWindow: this.configOverride.contextWindow ?? 0 },
     });
     if (resolved.providerId === null) {
       return { provider: new FallbackProvider(new OpenAIChatProvider(), new OpenAIJsonProvider()), providerId: null };
@@ -576,6 +689,10 @@ export class WebHub {
         terminal_prompt: s.terminal_prompt !== false,
         // Fold the conversation early when a call fills most of the model's window; on by default.
         auto_compact: s.auto_compact !== false,
+        // The built-in search endpoint. The key is not here: it is in the credential store, and
+        // the page asks for its status separately. A value written into `settings.json` by hand
+        // is shown with any credential-shaped parameter's value hidden.
+        search_url: echoSearchUrl(s.search_url ?? ""),
       },
       mcp: [],
       skills: [],
@@ -694,8 +811,10 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
     void handle(req, res, hub).catch((err) => {
       if (res.headersSent) return res.end();
       const status = (err as { status?: unknown }).status;
+      const code = (err as { code?: unknown }).code;
       json(res, typeof status === "number" ? status : 500, {
         error: err instanceof Error ? err.message : String(err),
+        ...(typeof code === "string" ? { code } : {}),
       });
     });
   });
@@ -706,7 +825,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
 }
 
 /** The api routes through which a key can be read. */
-const READS_CREDENTIALS = new Set(["state", "settings", "models", "providers", "sessions"]);
+const READS_CREDENTIALS = new Set(["state", "settings", "models", "providers", "sessions", "search-key"]);
 /** The ones among them that cannot answer at all without a key. */
 const NEEDS_CREDENTIALS = new Set(["providers", "sessions"]);
 
@@ -996,6 +1115,14 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
     return json(res, 200, { schedules: hub.scheduler.list() });
   }
   if (parts[0] === "api" && parts[1] === "providers") return providersGet(res, hub, parts);
+  // The built-in search key's status, like a provider's: configured, and a mask, never the key.
+  if (parts.join("/") === "api/search-key") {
+    try {
+      return json(res, 200, { key: describeSearchKey(hub.store.home) });
+    } catch (error) {
+      return json(res, 500, { error: errorText(error) });
+    }
+  }
   if (parts.join("/") === "api/models") {
     const cfg: Config = { ...currentConfig(undefined, hub.store.home), ...hub.configOverride };
     return json(res, 200, await discoverModels(cfg));
@@ -1111,6 +1238,23 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     return c;
   };
 
+  // The built-in search key, stored beside the provider keys. `null` removes it; the answer is
+  // its status and a mask, never the key itself.
+  if (parts.join("/") === "api/search-key") {
+    try {
+      if (data.key === null) {
+        deleteSearchKey(hub.store.home);
+        return json(res, 200, { key: describeSearchKey(hub.store.home) });
+      }
+      if (typeof data.key !== "string") {
+        return json(res, 400, { error: "The API key must be a string, or null to remove it." });
+      }
+      return json(res, 200, { key: setSearchKey(hub.store.home, data.key) });
+    } catch (err) {
+      return json(res, 400, { error: errorText(err) });
+    }
+  }
+
   if (parts.join("/") === "api/sessions") {
     // A present `cwd` must be a usable path: a value of another type is a broken request, not a
     // request for a scratch folder. The boundary check runs before any file system call, because
@@ -1181,7 +1325,79 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       saveSettings({ terminal_shell: value }, hub.store.home);
       return json(res, 200, hub.settings());
     }
+    if (key === "search_url") {
+      // The built-in search endpoint. Clearing it (null or "") is always allowed; anything else
+      // must be an absolute https URL that carries no key of its own: the key travels in an
+      // Authorization header, so it must not go out in clear text or sit in the URL — `settings.json`
+      // is not a credential file and is not read as one.
+      const refused = "The search endpoint must be an absolute https URL without a key in it.";
+      if (value === null || value === "") {
+        saveSettings({ search_url: null }, hub.store.home);
+        return json(res, 200, hub.settings());
+      }
+      // A credential-shaped parameter in the query or the fragment (`?api_key=…`) is refused for
+      // the same reason: it would be stored, echoed to the page and logged by the endpoint. The
+      // name is judged decoded, so `?api%6Bey=` is refused as well.
+      if (typeof value !== "string" || value.length > 2048 || /\{key\}/i.test(value) || searchUrlHasCredential(value)) {
+        return json(res, 400, { error: refused });
+      }
+      let parsed: URL;
+      try {
+        parsed = new URL(value.trim());
+      } catch {
+        return json(res, 400, { error: refused });
+      }
+      if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+        return json(res, 400, { error: refused });
+      }
+      // A key is only ever sent to the endpoint it belongs to. Changing the host while a key would
+      // travel to the new one is asked about first, the way a provider's endpoint is. An endpoint
+      // named by the environment is not the one being changed, so nothing travels; with no previous
+      // endpoint (or one that cannot be parsed) the origin is unknown, and a key that would go to
+      // the new host is asked about rather than assumed — clearing the field first changes nothing.
+      if (data.confirm !== true) {
+        const previous = loadSettings(hub.store.home).search_url;
+        let before: URL | null = null;
+        if (typeof previous === "string" && previous) {
+          try {
+            before = new URL(previous);
+          } catch {
+            before = null;
+          }
+        }
+        if (before === null || before.origin !== parsed.origin) {
+          let stored = false;
+          try {
+            stored = readSearchKey(hub.store.home) !== null;
+          } catch (err) {
+            // The store cannot be read, so whether a key would travel is unknown: refuse the change.
+            return json(res, 400, { error: errorText(err) });
+          }
+          const envUrl = (process.env.NEXON_SEARCH_URL ?? "").trim();
+          const envKey = (process.env.NEXON_SEARCH_KEY ?? "").trim();
+          if (envUrl === "" && (stored || envKey !== "")) {
+            return json(res, 409, {
+              error: `The search key would be sent to ${parsed.host}.`,
+              code: "search-key-redirect",
+              host: parsed.host,
+            });
+          }
+        }
+      }
+      // The value as typed: `URL.toString()` would percent-encode the `{query}` and `{limit}`
+      // placeholders the tool fills in.
+      saveSettings({ search_url: value.trim() }, hub.store.home);
+      return json(res, 200, hub.settings());
+    }
     if (!allowed.has(key)) return json(res, 400, { error: `${key} cannot be set here.` });
+    // The saved defaults a new conversation starts from: bounded like a session's own pick, so an
+    // unbounded or non-string value cannot be written into `settings.json` and sent upstream.
+    if (key === "model" && value !== null && (typeof value !== "string" || !value.trim() || value.length > 200)) {
+      return json(res, 400, { error: "The default model must be a model id of at most 200 characters." });
+    }
+    if (key === "provider" && value !== null && typeof value !== "string") {
+      return json(res, 400, { error: "The default provider must be a provider id." });
+    }
     saveSettings({ [key]: value }, hub.store.home);
     return json(res, 200, hub.settings());
   }
@@ -1246,8 +1462,11 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
   }
 
   if (parts[0] === "api" && parts[1] === "sessions" && parts.length === 4) {
-    const c = session(parts[2]);
     const action = parts[3];
+    // A conversation whose provider was deleted cannot be opened at all. Picking a model again is
+    // the way back, so such a pick is written to the record before the controller is built.
+    if (action === "config" && String(data.key ?? "") === "model") repinDeletedProvider(hub, parts[2], data.value);
+    const c = session(parts[2]);
     if (action === "message") {
       const mode = data.mode === "queue" ? "queue" : "steer";
       const answer = c.send(String(data.text ?? ""), mode);
@@ -1288,7 +1507,36 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       hub.store.patch(parts[2], patch);
       return json(res, 200, { state: c.state() });
     }
-    if (action === "config") return json(res, 200, c.configure(String(data.key ?? ""), data.value));
+    if (action === "config") {
+      const key = String(data.key ?? "");
+      if (key === "model" && typeof data.value === "string") {
+        // The plain form names a model of the conversation's own provider. It is bounded like the
+        // object form: an unbounded id would be written into the session record and sent upstream.
+        if (!data.value.trim() || data.value.length > 200) {
+          return json(res, 400, { error: "A model pick needs a model id of at most 200 characters." });
+        }
+      }
+      if (key === "model" && typeof data.value === "object" && data.value !== null) {
+        // A pick is `{ providerId?, model }`. A malformed one is refused here rather than quietly
+        // read as "keep the provider, change the model": a model id is bounded the same way a
+        // profile's own model ids are.
+        const pick = data.value as Record<string, unknown>;
+        if (typeof pick.model !== "string" || !pick.model.trim() || pick.model.length > 200) {
+          return json(res, 400, { error: "A model pick needs a model id of at most 200 characters." });
+        }
+        if (pick.providerId !== undefined && typeof pick.providerId !== "string") {
+          return json(res, 400, { error: "A model pick's provider must be a string." });
+        }
+      }
+      try {
+        return json(res, 200, c.configure(key, data.value));
+      } catch (err) {
+        // A refused model pick (an unknown or a disabled profile) is the request's fault: the page
+        // shows the reason, and the session is left on the model it already had.
+        if (key === "model") return json(res, 400, { error: err instanceof Error ? err.message : String(err) });
+        throw err;
+      }
+    }
     if (action === "attachments") {
       const name = data.name;
       const payload = data.data;
@@ -1397,6 +1645,26 @@ async function del(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
 
 /** Fields that would smuggle a secret into a profile payload. */
 const PROVIDER_SECRET_FIELDS = ["key", "apiKey", "api_key", "secret"] as const;
+
+/**
+ * Apply a model pick to the record of a conversation whose own provider no longer exists, so that
+ * the conversation can be opened again. A pick that names no provider, or one that does not exist
+ * or is disabled, changes nothing: the refusal stands and the route answers 409.
+ */
+function repinDeletedProvider(hub: WebHub, id: string, value: unknown): void {
+  const record = hub.store.get(id);
+  if (!record) return;
+  const pinned = pinnedChoice(record);
+  if (!pinned?.providerId || getProvider(hub.store.home, pinned.providerId)) return;
+  if (typeof value !== "object" || value === null) return;
+  const pick = value as Record<string, unknown>;
+  if (typeof pick.providerId !== "string" || !pick.providerId.trim()) return;
+  if (typeof pick.model !== "string" || !pick.model.trim() || pick.model.length > 200) return;
+  const providerId = pick.providerId.trim();
+  const profile = getProvider(hub.store.home, providerId);
+  if (!profile || profile.enabled === false) return;
+  hub.store.patch(id, { model: pick.model.trim(), provider_id: providerId });
+}
 
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);

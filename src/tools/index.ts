@@ -18,7 +18,7 @@ import { GREP_TOOL, runGrep } from "./grep.js";
 import { FIND_TOOL, runFind } from "./find.js";
 
 export { FETCH_TOOL, runFetch } from "./fetch.js";
-export { WEBSEARCH_TOOL, runWebsearch } from "./websearch.js";
+export { WEBSEARCH_TOOL, runWebsearch, searchConfigured, searchEndpointOf } from "./websearch.js";
 export { READ_TOOL, runRead } from "./read.js";
 export { WRITE_TOOL, runWrite } from "./write.js";
 export { EDIT_TOOL, runEdit } from "./edit.js";
@@ -48,6 +48,20 @@ export const BUILTIN_TOOL_DEFINITIONS: readonly unknown[] = [
   FETCH_TOOL,
   WEBSEARCH_TOOL,
 ];
+
+/**
+ * The built-in definitions for one session. `websearch` is left out when it cannot work, so a
+ * model is never offered a tool that can only fail: it would spend a turn on it.
+ */
+export function builtinToolDefinitions(opts: { websearch?: boolean } = {}): unknown[] {
+  if (opts.websearch !== false) return [...BUILTIN_TOOL_DEFINITIONS];
+  return BUILTIN_TOOL_DEFINITIONS.filter((definition) => {
+    const fn = definition && typeof definition === "object"
+      ? (definition as { function?: { name?: unknown } }).function
+      : undefined;
+    return fn?.name !== "websearch";
+  });
+}
 
 /** Whether a name belongs to a built-in tool. */
 export function isBuiltinTool(name: string): boolean {

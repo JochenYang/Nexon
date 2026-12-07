@@ -9,3 +9,6 @@ desktop/dist/
 release/
 
 .devflow/
+
+# Layout prototypes for the person to look at (e.g. 原型/审查面板.html): not part of the app.
+原型/

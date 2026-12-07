@@ -29,6 +29,11 @@ export interface AgentProgressProps {
   initialSeconds?: number;
   /** Whether the internal timer should advance. Ignored when elapsedSeconds is provided. */
   running?: boolean;
+  /**
+   * Nexon: the elapsed time as the app words it. Every length of time in a conversation is
+   * written by the same function, so the line beside a thought reads the same as the thought.
+   */
+  elapsedText?: string;
   /** Override any built-in string. `{label}` fills `inProgress`. */
   labels?: Partial<LoadingStatesMessages>;
   /** Classes merged onto the root element. */
@@ -65,6 +70,7 @@ function formatElapsed(totalSeconds: number, locale?: string) {
 export function AgentProgress({
   label: labelProp,
   elapsedSeconds,
+  elapsedText,
   initialSeconds = 0,
   running = true,
   labels,
@@ -128,7 +134,7 @@ export function AgentProgress({
         aria-hidden="true"
         className="tabular-nums text-muted-foreground/70"
       >
-        {formatElapsed(elapsed, locale)}
+        {elapsedText ?? formatElapsed(elapsed, locale)}
       </span>
     </span>
   );

@@ -31,6 +31,11 @@ export interface SessionRecord {
   pinned: boolean;
   archived: boolean;
   model?: string;
+  /**
+   * The provider profile this conversation was switched to. Absent means it follows the saved
+   * settings, so a conversation opened before this field existed keeps its old behaviour.
+   */
+  provider_id?: string;
   /** plan | confirm | autonomous | full */
   mode?: string;
   /** Historical field: nothing reads it any more, authorization reads `trusted.json`. */
@@ -694,12 +699,17 @@ export interface Settings {
   terminal_prompt?: boolean | null;
   /** Fold the conversation early at 85% of the model's window; absent or true means on. */
   auto_compact?: boolean | null;
+  /**
+   * URL of the JSON search endpoint for the built-in `websearch` tool. It stands in for
+   * `NEXON_SEARCH_URL` when that is unset; the key lives in the credential store, never here.
+   */
+  search_url?: string | null;
 }
 
 const SETTINGS_KEYS = new Set([
   "notify", "web_theme", "show_thinking", "progress_updates", "next_question",
   "model", "provider", "language", "reasoning_effort", "scheduled_mode",
-  "terminal_shell", "terminal_prompt", "auto_compact",
+  "terminal_shell", "terminal_prompt", "auto_compact", "search_url",
 ]);
 
 export function settingsPath(home = nexonHome()): string {

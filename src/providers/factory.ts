@@ -33,6 +33,7 @@ export function providerForResolved(resolved: ResolvedProvider): Provider {
         baseUrl: resolved.apiBase,
         model: resolved.model,
         maxOutput: resolved.maxOutput,
+        nativeSearch: resolved.nativeSearch === true,
       });
     case "openai-responses":
       return new OpenAIResponsesProvider({
@@ -40,6 +41,7 @@ export function providerForResolved(resolved: ResolvedProvider): Provider {
         baseUrl: resolved.apiBase,
         model: resolved.model,
         maxOutput: resolved.maxOutput,
+        nativeSearch: resolved.nativeSearch === true,
       });
     default: {
       // The union is closed, so this is only reachable with data that bypassed

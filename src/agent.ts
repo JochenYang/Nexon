@@ -4,9 +4,10 @@ import { RUNTIME_PROMPT, BASH_TOOL } from "./prompt.js";
 import { loadConfig, newMeta, costOf, statusLine } from "./config.js";
 import { FallbackProvider, OpenAIChatProvider, OpenAIJsonProvider, type Provider } from "./provider.js";
 import { providerForResolved } from "./providers/factory.js";
-import { resolveProvider } from "./providers/resolve.js";
+import { resolveProvider, type ResolvedProvider } from "./providers/resolve.js";
+import { lookupModelCached } from "./providers/model-catalog.js";
 import { loadSettings, nexonHome } from "./session.js";
-import { modelEntry, modelInputs } from "./providers/store.js";
+import { modelEntry, modelInputs, readSearchKey } from "./providers/store.js";
 import { runBash, truncateMiddle, filterEnv, type BashResult } from "./bash.js";
 import { Transcript } from "./transcript.js";
 import { WorkspaceFingerprint } from "./workspace.js";
@@ -18,11 +19,13 @@ const RESTORE_HEADROOM = 0.6;
 import { resolvePath } from "./tools/paths.js";
 import { isMalformedConversation, isOverflow } from "./provider.js";
 import {
-  BUILTIN_TOOL_DEFINITIONS,
+  builtinToolDefinitions,
   describeToolCall,
   isBuiltinTool,
   isFileTool,
   runBuiltinTool,
+  searchConfigured,
+  searchEndpointOf,
 } from "./tools/index.js";
 import type { Config, ChatMessage, ContentPart, Meta, RunResult, ToolCall } from "./types.js";
 
@@ -42,6 +45,13 @@ export interface AgentOptions {
   task?: string;
   configPath?: string;
   configOverride?: Partial<Config>;
+  /**
+   * The window to fall back to when the model a session is switched to declares none. It is the
+   * configured default, which a caller that folds a model's own window into `configOverride`
+   * passes separately: otherwise that model's window would become the fallback for every later
+   * model. Defaults to the window the config resolves to.
+   */
+  configuredContextWindow?: number;
   provider?: Provider;
   /** Force the non-streaming Chat Completions transport (legacy `--json-provider`). */
   useJsonProvider?: boolean;
@@ -310,6 +320,8 @@ export class Agent {
   private imageBudgetBytes: number;
   private readonly home: string;
   private providerId: string | null = null;
+  /** What the built-in search needs, read once per turn; null until the turn asks. */
+  private search: { settingsUrl?: string; storedKey?: string } | null = null;
   /** The config file's window, restored when a model entry does not declare one. */
   private readonly configuredContextWindow: number;
   /** The resolved model's own output limit, when its entry sets one; the fold reserves for it. */
@@ -358,9 +370,52 @@ export class Agent {
     this.callTool = callTool;
   }
 
+  /** `search_url` from settings, when set; the built-in search URL falls back to it. */
+  private searchUrl(): string | undefined {
+    const url = loadSettings(this.home).search_url;
+    return typeof url === "string" && url.trim() !== "" ? url.trim() : undefined;
+  }
+
+  /**
+   * The key saved for the search endpoint in this home's credential store. A store that cannot
+   * be read safely leaves the tool unoffered: the settings page reports why, and a turn is not
+   * failed by an optional tool.
+   */
+  private searchKey(): string | undefined {
+    try {
+      return readSearchKey(this.home) ?? undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * What the built-in search needs for this turn, read once. The credential store is read only
+   * when the endpoint comes from the settings: reading it is not free the first time in a process
+   * (its permissions are verified before it is opened), and a key saved in the app is never sent to
+   * the endpoint the environment names.
+   */
+  private searchOptions(): { settingsUrl?: string; storedKey?: string } {
+    if (this.search === null) {
+      const settingsUrl = this.searchUrl();
+      // The environment's own endpoint wins, so the settings one is not in use; an empty endpoint
+      // at all leaves nothing to read a key for.
+      this.search = searchEndpointOf(process.env, settingsUrl) === ""
+        ? {}
+        : { ...(settingsUrl ? { settingsUrl } : {}), storedKey: this.searchKey() };
+    }
+    return this.search;
+  }
+
+  /** Whether the built-in `websearch` can work; when it cannot, it is not offered at all. */
+  private websearchConfigured(): boolean {
+    const { settingsUrl, storedKey } = this.searchOptions();
+    return searchConfigured(process.env, settingsUrl, storedKey);
+  }
+
   /** bash plus the built-in tools and whatever else this session offers (MCP tools). */
   private tools(): unknown[] {
-    return [BASH_TOOL, ...BUILTIN_TOOL_DEFINITIONS, ...this.extraTools];
+    return [BASH_TOOL, ...builtinToolDefinitions({ websearch: this.websearchConfigured() }), ...this.extraTools];
   }
 
   /**
@@ -383,18 +438,64 @@ export class Agent {
       home: this.home,
       providerId: this.providerId,
       model: next,
-      fallback: { apiBase: this.cfg.apiBase, model: next },
+      fallback: { apiBase: this.cfg.apiBase, model: next, contextWindow: this.configuredContextWindow },
     });
     if (resolved.providerId === null) {
       this.cfg.model = next;
       return;
     }
+    this.applyResolved(resolved);
+  }
+
+  /**
+   * Switch the session to another provider's model. The transport, the window, the output limit
+   * and the effort list all follow the new profile.
+   *
+   * A profile that does not exist is refused rather than resolved to some other one: sending the
+   * session's prompt, and a key, to an endpoint the person did not choose is worse than failing.
+   * The resolution happens before anything is written, so a refusal leaves the session as it was.
+   */
+  setProvider(providerId: string, model: string): void {
+    const id = String(providerId ?? "").trim();
+    const next = String(model ?? "").trim();
+    if (!id || !next) return;
+    const resolved = resolveProvider({
+      home: this.home,
+      providerId: id,
+      model: next,
+      fallback: { apiBase: this.cfg.apiBase, model: next, contextWindow: this.configuredContextWindow },
+    });
+    if (resolved.providerId === null) throw new Error(`Unknown provider: ${id}`);
+    this.applyResolved(resolved);
+  }
+
+  /** Adopt a resolved profile as the session's own: nothing is written until it resolved. */
+  private applyResolved(resolved: ResolvedProvider): void {
+    this.providerId = resolved.providerId;
     this.provider = this.providerWrapper(providerForResolved(resolved));
     this.cfg.model = resolved.model;
     this.cfg.contextWindow = resolved.contextWindow ?? this.configuredContextWindow;
     this.modelMaxOutput = resolved.maxOutput;
     if (resolved.efforts !== undefined) this.cfg.reasoningEfforts = [...resolved.efforts];
     else delete this.cfg.reasoningEfforts;
+  }
+
+  /** The profile the session sends to now; null on the legacy config path. */
+  currentProviderId(): string | null {
+    return this.providerId;
+  }
+
+  /**
+   * A session that still has no window takes the one the catalog copy on disk lists, so a
+   * conversation opened before that copy existed still measures its context. Nothing is
+   * downloaded here: a turn must not wait on, or start, a network call of its own.
+   */
+  private adoptCatalogWindow(): void {
+    if (this.cfg.contextWindow > 0) return;
+    const answer = lookupModelCached(this.home, this.cfg.model);
+    if (answer.found && answer.contextWindow !== undefined) {
+      this.cfg.contextWindow = answer.contextWindow;
+    }
   }
 
   /** The provider the session calls now; it is replaced when the model is switched. */
@@ -405,7 +506,7 @@ export class Agent {
   constructor(opts: AgentOptions) {
     this.sessionDir = opts.sessionDir;
     this.cfg = { ...loadConfig(opts.configPath), ...(opts.configOverride ?? {}) };
-    this.configuredContextWindow = this.cfg.contextWindow;
+    this.configuredContextWindow = opts.configuredContextWindow ?? this.cfg.contextWindow;
     this.providerWrapper = opts.providerWrapper ?? ((provider) => provider);
     // Derive hardStop AFTER overrides so a changed threshold is always respected.
     if (!this.cfg.stallHardStop || this.cfg.stallHardStop <= this.cfg.stallThreshold) {
@@ -491,7 +592,7 @@ export class Agent {
       ...(explicitModel ? { model: explicitModel } : {}),
       // Last resort for the legacy (no-profile) path and for a profile that names no usable model;
       // a model from the config file is treated as an explicit request above, not carried here.
-      fallback: { apiBase: this.cfg.apiBase, model: this.cfg.model },
+      fallback: { apiBase: this.cfg.apiBase, model: this.cfg.model, contextWindow: this.configuredContextWindow },
     });
     // A model entry's context window replaces the configured default for this
     // session. Without a value the existing config semantics are unchanged.
@@ -628,7 +729,10 @@ export class Agent {
     if (!builtin || !READ_ONLY_TOOLS.has(tc.name)) this.beforeWrite?.();
     let result: { ok: boolean; text: string; parts?: ContentPart[] };
     try {
-      if (builtin) result = await runBuiltinTool(tc.name, args, signal, { workdir: this.cfg.workdir });
+      if (builtin) result = await runBuiltinTool(tc.name, args, signal, {
+        workdir: this.cfg.workdir,
+        websearch: this.searchOptions(),
+      });
       else if (foreignRunner) result = await foreignRunner(tc.name, args, signal);
       else result = { ok: false, text: `[nexon] unknown tool: ${tc.name}` };
     } catch (err) {
@@ -782,6 +886,8 @@ export class Agent {
 
   /** Run the loop for the task given at construction. */
   async run(): Promise<RunResult> {
+    this.search = null;
+    this.adoptCatalogWindow();
     return this.loop();
   }
 
@@ -799,6 +905,8 @@ export class Agent {
       : text;
     this.transcript.append({ role: "user", content });
     this.transcript.save();
+    this.search = null;
+    this.adoptCatalogWindow();
     return this.loop(opts.signal);
   }
 
@@ -955,6 +1063,9 @@ export class Agent {
               }
               if (ev?.type === "delta" && typeof ev.text === "string") this.observe("text", { delta: ev.text });
               if (ev?.type === "reasoning_delta" && typeof ev.text === "string") this.observe("reasoning", { delta: ev.text });
+              // A server-side search is executed by the provider; it is reported through the same
+              // tool events a local tool uses, so the page draws one card for it either way.
+              if (ev?.type === "tool_start" || ev?.type === "tool_end") this.observe(ev.type, e);
               this.observe("stream", e);
             }, { signal: controller.signal });
             break;
@@ -1060,7 +1171,11 @@ export class Agent {
 
         // Empty no-tool reply: retry instead of treating it as task completion;
         // never append the empty assistant turn (it would poison later requests).
-        const isEmptyReply = reply.toolCalls.length === 0 && !String(reply.content ?? "").trim();
+        // A reply that carries a server-side tool round (`native`) is not empty even without text:
+        // the provider ran the search and the round has to reach the transcript.
+        const isEmptyReply = reply.toolCalls.length === 0
+          && !String(reply.content ?? "").trim()
+          && !reply.native?.length;
         if (isEmptyReply) {
           this.meta.emptyReplies++;
           this.observe("empty_reply", { count: this.meta.emptyReplies });
@@ -1080,6 +1195,9 @@ export class Agent {
           content: reply.content,
         };
         if (reply.toolCalls.length) assistant.tool_calls = reply.toolCalls;
+        // A server-side tool round must be echoed verbatim on the next call; ordinary replies keep
+        // to `content` and `tool_calls`, so a model's transcript edits still take effect.
+        if (reply.native?.length) assistant.native = reply.native;
         this.transcript.append(assistant);
         this.adoptTodos(reply.content);
 

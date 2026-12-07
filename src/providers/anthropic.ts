@@ -18,6 +18,8 @@ export interface AnthropicOptions {
   model?: string;
   /** Output limit from the resolved model entry; absent keeps the default limit. */
   maxOutput?: number;
+  /** Let the API run web search on its own side for this model. */
+  nativeSearch?: boolean;
   /** Value for the required anthropic-version header. */
   version?: string;
 }
@@ -28,6 +30,9 @@ interface AnthropicMessage { role: "user" | "assistant"; content: Block[] }
 const DEFAULT_BASE_URL = "https://api.anthropic.com/v1";
 const DEFAULT_VERSION = "2023-06-01";
 const DEFAULT_MAX_TOKENS = 8192;
+/** How many server-side searches one reply may make; the API requires a bound. */
+const NATIVE_SEARCH_MAX_USES = 5;
+const NATIVE_SEARCH_NAME = "web_search";
 /**
  * Anthropic's smallest extended-thinking budget. A budget below it is refused, so an output limit
  * that leaves no room for a valid budget omits thinking instead of sending a rejected request.
@@ -147,6 +152,18 @@ function convertMessages(messages: ChatMessage[]): { system: string; messages: A
       continue;
     }
     if (msg.role === "assistant") {
+      // A reply that used a server-side tool carries blocks the client cannot rebuild from
+      // `content` and `tool_calls`; they are echoed verbatim so the next request stays valid.
+      // Only this API's own blocks are echoed: a conversation switched here from another wire
+      // would otherwise send that wire's items as Messages content, and every later turn would be
+      // refused. Such a message is rebuilt from its text and tool calls instead.
+      if (Array.isArray(msg.native) && msg.native.length) {
+        const native = msg.native.map(asRecord).filter((block): block is Block => block !== undefined);
+        if (native.length && native.every(isAnthropicBlock)) {
+          out.push({ role: "assistant", content: native });
+          continue;
+        }
+      }
       const blocks = contentBlocks(msg.content);
       for (const call of msg.tool_calls ?? []) {
         blocks.push({ type: "tool_use", id: call.id, name: call.name, input: toolInput(call) });
@@ -177,6 +194,78 @@ function convertTools(tools: unknown[]): Block[] {
   }
   return out;
 }
+
+/** The API's server-side search tool; it is declared next to the client's own tools. */
+function nativeSearchTool(): Block {
+  return { type: "web_search_20250305", name: NATIVE_SEARCH_NAME, max_uses: NATIVE_SEARCH_MAX_USES };
+}
+
+/** The query a server_tool_use block asked for; empty when the input is not the expected shape. */
+function searchQuery(input: unknown): string {
+  const rec = asRecord(input);
+  return typeof rec?.query === "string" ? rec.query.trim() : "";
+}
+
+/** The query from accumulated `input_json_delta` fragments. */
+function searchQueryJson(json: string): string {
+  if (!json) return "";
+  try {
+    return searchQuery(JSON.parse(json));
+  } catch {
+    return "";
+  }
+}
+
+/** A tool input assembled from `input_json_delta` fragments. */
+function inputJson(json: string): Record<string, unknown> {
+  if (!json) return {};
+  try {
+    return asRecord(JSON.parse(json)) ?? {};
+  } catch {
+    return {};
+  }
+}
+
+/** One readable result list from a `web_search_tool_result` block. */
+function searchOutput(query: string, content: unknown): { ok: boolean; text: string } {
+  const heading = `[websearch] ${query ? `results for ${JSON.stringify(query)}` : "search results"}`;
+  if (Array.isArray(content)) {
+    const lines: string[] = [heading];
+    content.forEach((raw, index) => {
+      const hit = asRecord(raw);
+      if (!hit) return;
+      const title = typeof hit.title === "string" && hit.title.trim() ? hit.title.trim() : "(untitled)";
+      const url = typeof hit.url === "string" && hit.url.trim() ? sanitizeUrl(hit.url.trim()) : "";
+      lines.push("", `${index + 1}. ${title}`);
+      if (url) lines.push(`   ${url}`);
+    });
+    return { ok: true, text: lines.length > 1 ? lines.join("\n") : `${heading}\n(no results)` };
+  }
+  const error = asRecord(content);
+  if (error?.type === "web_search_tool_result_error") {
+    const code = typeof error.error_code === "string" && error.error_code ? error.error_code : "unknown error";
+    return { ok: false, text: `${heading}\n[websearch] the search failed: ${code}` };
+  }
+  return { ok: false, text: `${heading}\n[websearch] the search returned no usable result` };
+}
+
+/** Whether a block is one the server executed (and the client must never run). */
+function isServerSearchBlock(block: Block): boolean {
+  return block.type === "server_tool_use" || block.type === "web_search_tool_result";
+}
+
+/**
+ * Whether a block is one this API's Messages format has. A `native` list from another wire (a
+ * conversation switched here after a provider-side search) holds none of these, and is not echoed.
+ */
+function isAnthropicBlock(block: Block): boolean {
+  return typeof block.type === "string" && ANTHROPIC_BLOCK_TYPES.has(block.type);
+}
+
+const ANTHROPIC_BLOCK_TYPES = new Set([
+  "text", "thinking", "redacted_thinking", "tool_use", "server_tool_use", "web_search_tool_result",
+  "image", "document", "tool_result",
+]);
 
 function usageFrom(raw: unknown): Usage {
   const u = asRecord(raw) ?? {};
@@ -233,7 +322,12 @@ function redactKey(text: string, key: string | undefined): string {
   return sanitizeText(key ? text.split(key).join("[redacted]") : text);
 }
 
-function parseReply(payload: unknown, url: string, key?: string): ModelReply {
+function parseReply(
+  payload: unknown,
+  url: string,
+  key?: string,
+  onEvent?: (e: unknown) => void,
+): ModelReply {
   const root = asRecord(payload);
   if (!root) throw new Error(`unexpected Anthropic response from ${sanitizeUrl(url)}: expected an object`);
   if (root.type === "error") throw new Error(`Anthropic error: ${redactKey(errorMessage(root), key)}`);
@@ -250,17 +344,64 @@ function parseReply(payload: unknown, url: string, key?: string): ModelReply {
 
   const texts: string[] = [];
   const toolCalls: ToolCall[] = [];
+  const native: Block[] = [];
+  const queries = new Map<string, string>();
+  // A server_tool_use block is only valid to echo with its result; an unpaired one (a truncated
+  // response) is left out rather than stored in a shape the next request would refuse.
+  const paired = new Set<string>();
+  for (const raw of blocks) {
+    const block = asRecord(raw);
+    if (block?.type === "web_search_tool_result" && typeof block.tool_use_id === "string") {
+      paired.add(block.tool_use_id);
+    }
+  }
+  let usedServerTool = false;
   blocks.forEach((raw, index) => {
     const block = asRecord(raw);
     if (!block) return;
-    if (block.type === "text" && typeof block.text === "string") texts.push(block.text);
-    else if (block.type === "tool_use") toolCalls.push(toolCallFrom(block, index));
+    if (block.type === "text" && typeof block.text === "string") {
+      // An empty text block is not sent back: the API streams one at the start of a reply, and an
+      // empty block in the echoed turn is not a message it accepts. The streamed path drops it too.
+      if (block.text) native.push(block);
+      texts.push(block.text);
+      return;
+    }
+    if (block.type === "tool_use") {
+      native.push(block);
+      toolCalls.push(toolCallFrom(block, index));
+      return;
+    }
+    // A server-side search: the API ran it, the harness must not. Its two blocks are reported as
+    // ordinary tool events so the page can draw the card, and echoed back in `native`.
+    if (!isServerSearchBlock(block)) return;
+    if (block.type === "server_tool_use" && block.name === NATIVE_SEARCH_NAME) {
+      const id = typeof block.id === "string" ? block.id : `server_tool_${index}`;
+      if (!paired.has(id)) return;
+      native.push(block);
+      usedServerTool = true;
+      const query = searchQuery(block.input);
+      queries.set(id, query);
+      onEvent?.({ type: "tool_start", name: "websearch", args: { query } });
+      return;
+    }
+    if (block.type === "web_search_tool_result") {
+      native.push(block);
+      usedServerTool = true;
+      const id = typeof block.tool_use_id === "string" ? block.tool_use_id : "";
+      const query = queries.get(id) ?? "";
+      const result = searchOutput(query, block.content);
+      onEvent?.({
+        type: "tool_end", name: "websearch", args: { query },
+        output: result.text, ok: result.ok, status: result.ok ? "ok" : "error",
+      });
+    }
   });
 
   return {
     content: texts.length ? texts.join("") : null,
     toolCalls,
     usage: usageFrom(root.usage),
+    ...(usedServerTool ? { native } : {}),
   };
 }
 
@@ -281,10 +422,20 @@ function linkAbort(signal: AbortSignal | undefined): { signal: AbortSignal; canc
   };
 }
 
-interface StreamBlock { type: string; id: string; name: string; text: string; json: string }
+interface StreamBlock {
+  type: string;
+  id: string;
+  name: string;
+  text: string;
+  json: string;
+  /** The `content_block_start` payload; server tool results arrive whole there. */
+  start: Block;
+  /** Citations reported with a text block, kept so the echoed block stays faithful. */
+  citations: Block[];
+}
 
-function newStreamBlock(): StreamBlock {
-  return { type: "", id: "", name: "", text: "", json: "" };
+function newStreamBlock(start: Block): StreamBlock {
+  return { type: "", id: "", name: "", text: "", json: "", start, citations: [] };
 }
 
 /**
@@ -299,6 +450,7 @@ export class AnthropicProvider implements Provider {
   private readonly baseUrl: string;
   private readonly model: string | undefined;
   private readonly maxOutput: number | undefined;
+  private readonly nativeSearch: boolean;
   private readonly version: string;
 
   constructor(opts: AnthropicOptions = {}) {
@@ -308,6 +460,7 @@ export class AnthropicProvider implements Provider {
     this.baseUrl = anthropicBaseUrl(opts.baseUrl ?? process.env.ANTHROPIC_BASE_URL ?? DEFAULT_BASE_URL);
     this.model = opts.model;
     this.maxOutput = opts.maxOutput;
+    this.nativeSearch = opts.nativeSearch === true;
     this.version = opts.version ?? DEFAULT_VERSION;
   }
 
@@ -365,7 +518,7 @@ export class AnthropicProvider implements Provider {
       }
 
       if (stream) return await this.readStream(res, onEvent as (e: unknown) => void, key);
-      return await this.readJson(res, url, key);
+      return await this.readJson(res, url, key, onEvent);
     } finally {
       abort.cancel();
     }
@@ -388,6 +541,9 @@ export class AnthropicProvider implements Provider {
     if (converted.system) body.system = converted.system;
 
     const mappedTools = convertTools(tools);
+    // The server tool is declared next to the client's own; the API runs it itself, so it never
+    // reaches the harness's tool runner.
+    if (this.nativeSearch) mappedTools.push(nativeSearchTool());
     if (mappedTools.length) {
       body.tools = mappedTools;
       body.tool_choice = opts?.toolChoice === "none" ? { type: "none" } : { type: "auto" };
@@ -408,14 +564,19 @@ export class AnthropicProvider implements Provider {
     return body;
   }
 
-  private async readJson(res: Response, url: string, key?: string): Promise<ModelReply> {
+  private async readJson(
+    res: Response,
+    url: string,
+    key?: string,
+    onEvent?: (e: unknown) => void,
+  ): Promise<ModelReply> {
     let payload: unknown;
     try {
       payload = await res.json();
     } catch {
       throw new Error(`Anthropic returned invalid JSON from ${sanitizeUrl(url)}`);
     }
-    return parseReply(payload, url, key);
+    return parseReply(payload, url, key, onEvent);
   }
 
   /** Parse Anthropic SSE events; text and partial tool JSON are accumulated. */
@@ -429,6 +590,8 @@ export class AnthropicProvider implements Provider {
     const decoder = new TextDecoder();
     const blocks = new Map<number, StreamBlock>();
     const usage: Usage = { promptTokens: 0, completionTokens: 0, cachedPromptTokens: 0 };
+    /** Query by server_tool_use id, so its result block can be reported with it. */
+    const queries = new Map<string, string>();
     let buf = "";
 
     const handle = (line: string) => {
@@ -456,7 +619,7 @@ export class AnthropicProvider implements Provider {
       if (type === "content_block_start") {
         const index = num(event.index);
         const block = asRecord(event.content_block) ?? {};
-        const entry = newStreamBlock();
+        const entry = newStreamBlock(block);
         entry.type = typeof block.type === "string" ? block.type : "";
         if (typeof block.id === "string") entry.id = block.id;
         if (typeof block.name === "string") entry.name = block.name;
@@ -481,6 +644,29 @@ export class AnthropicProvider implements Provider {
         } else if (delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
           entry.json += delta.partial_json;
           onEvent({ type: "tool_delta", index });
+        } else if (delta.type === "citations_delta") {
+          const citation = asRecord(delta.citation);
+          if (citation) entry.citations.push(citation);
+        }
+        return;
+      }
+      if (type === "content_block_stop") {
+        const entry = blocks.get(num(event.index));
+        if (!entry) return;
+        // A server-side search: the API ran it, the harness must not. Report it as an ordinary
+        // tool card now that its input (or result) is complete.
+        if (entry.type === "server_tool_use" && entry.name === NATIVE_SEARCH_NAME) {
+          const query = searchQueryJson(entry.json);
+          queries.set(entry.id, query);
+          onEvent({ type: "tool_start", name: "websearch", args: { query } });
+        } else if (entry.type === "web_search_tool_result") {
+          const id = typeof entry.start.tool_use_id === "string" ? entry.start.tool_use_id : "";
+          const query = queries.get(id) ?? "";
+          const result = searchOutput(query, entry.start.content);
+          onEvent({
+            type: "tool_end", name: "websearch", args: { query },
+            output: result.text, ok: result.ok, status: result.ok ? "ok" : "error",
+          });
         }
         return;
       }
@@ -523,17 +709,38 @@ export class AnthropicProvider implements Provider {
     const ordered = [...blocks.entries()].sort((a, b) => a[0] - b[0]);
     const texts: string[] = [];
     const toolCalls: ToolCall[] = [];
+    // Only a reply that used the server-side tool needs its blocks echoed; ordinary replies keep
+    // being rebuilt from `content` and `tool_calls`, so a model's transcript edits still apply.
+    const native: Block[] = [];
+    // A server_tool_use block is only valid to echo with its result; a stream that dropped between
+    // the two must not put an unpaired block into the transcript.
+    const paired = new Set<string>();
+    for (const [, block] of ordered) {
+      const id = block.type === "web_search_tool_result" ? block.start.tool_use_id : undefined;
+      if (typeof id === "string") paired.add(id);
+    }
+    let usedServerTool = false;
     for (const [index, block] of ordered) {
-      if (block.type === "text") texts.push(block.text);
-      else if (block.type === "tool_use") {
-        let input: Record<string, unknown> = {};
-        try {
-          const parsed: unknown = JSON.parse(block.json || "{}");
-          input = asRecord(parsed) ?? {};
-        } catch {
-          input = {};
+      if (block.type === "text") {
+        texts.push(block.text);
+        // An empty text block is not sent back: the API streams one at start, and an empty block
+        // in the echoed turn is not a message it accepted.
+        if (block.text) {
+          const text: Block = { type: "text", text: block.text };
+          if (block.citations.length) text.citations = block.citations;
+          native.push(text);
         }
+      } else if (block.type === "tool_use") {
+        const input = inputJson(block.json);
         toolCalls.push(toolCallFrom({ id: block.id, name: block.name, input }, index));
+        native.push({ type: "tool_use", id: block.id, name: block.name, input });
+      } else if (block.type === "server_tool_use") {
+        if (!paired.has(block.id)) continue;
+        usedServerTool = true;
+        native.push({ type: "server_tool_use", id: block.id, name: block.name, input: inputJson(block.json) });
+      } else if (block.type === "web_search_tool_result") {
+        usedServerTool = true;
+        native.push({ ...block.start });
       }
     }
 
@@ -541,6 +748,7 @@ export class AnthropicProvider implements Provider {
       content: texts.length ? texts.join("") : null,
       toolCalls,
       usage,
+      ...(usedServerTool ? { native } : {}),
     };
   }
 }

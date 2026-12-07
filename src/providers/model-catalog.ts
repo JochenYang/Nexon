@@ -421,3 +421,21 @@ export async function lookupModel(
     return { found: false };
   }
 }
+
+/**
+ * What the copy already on disk says about `model`, without waiting for a download. A session
+ * needs its window at the moment it is opened, so it cannot wait for the network; the copy is
+ * normally there already, and a caller that wants a fresh one asks `lookupModel`. With no usable
+ * copy the answer is `{ found: false }`. This function never throws.
+ */
+export function lookupModelCached(home: string, model: string): ModelCatalogAnswer {
+  try {
+    const query = typeof model === "string" ? model.trim() : "";
+    if (!query || !home || query.length > MAX_MODEL_ID_CHARS) return { found: false };
+    const cache = cachedFor(home);
+    if (cache === null) return { found: false };
+    return answerFor(cache.models, query);
+  } catch {
+    return { found: false };
+  }
+}

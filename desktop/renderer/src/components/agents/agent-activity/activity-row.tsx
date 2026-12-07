@@ -73,7 +73,9 @@ function StepRow({ item }: { item: AgentActivityStep }) {
 
 function TextRow({ item }: { item: AgentActivityText }) {
   return (
-    <div className="rounded-md px-1.5 py-1 leading-5 text-muted-foreground">
+    // Nexon: a thought is prose, and prose wraps. A long address or an unbroken run of characters
+    // in it used to push the box sideways into a scrollbar of its own.
+    <div className="rounded-md px-1.5 py-1 leading-5 break-words text-muted-foreground [overflow-wrap:anywhere]">
       {item.content}
     </div>
   );

@@ -41,6 +41,8 @@ export interface ControllerOptions {
   store: SessionStore;
   configPath?: string;
   configOverride?: Partial<Config>;
+  /** The configured context window, kept apart from a model's own window folded into the override. */
+  configuredContextWindow?: number;
   provider?: Provider;
   /**
    * The provider profile this session was started on, so the page can tell whether a model
@@ -187,6 +189,19 @@ function cleanName(text: string): string {
   }
 }
 
+/**
+ * The page's model pick, `{ providerId, model }`. Anything that is not that shape is no pick at
+ * all, so a malformed request leaves the session on the model it already has.
+ */
+function modelPick(value: unknown): { providerId: string; model: string } {
+  if (typeof value !== "object" || value === null) return { providerId: "", model: "" };
+  const row = value as Record<string, unknown>;
+  return {
+    providerId: typeof row.providerId === "string" ? row.providerId.trim() : "",
+    model: typeof row.model === "string" ? row.model.trim() : "",
+  };
+}
+
 /** A message waiting for the running turn to end. */
 interface QueuedMessage {
   id: string;
@@ -236,8 +251,8 @@ export class SessionController {
   /** Commands waiting for the person's answer, by approval id. */
   private approvals = new Map<string, { command: string; resolve: (allow: boolean) => void }>();
   private provider: Provider | undefined;
-  /** The profile `provider` was built from; "" when there is none. */
-  private readonly providerId: string;
+  /** The profile `provider` was built from; "" when there is none. Follows a model switch. */
+  private providerId: string;
   /**
    * Whether this session's folder overlaps NEXON_HOME. Fixed for the life of the controller: the
    * folder and the home are both fixed, and the answer needs file system resolution, so it is
@@ -302,6 +317,7 @@ export class SessionController {
       sessionDir: dir,
       configPath: opts.configPath,
       configOverride: { workdir: opts.cwd, ...(opts.configOverride ?? {}) },
+      ...(opts.configuredContextWindow !== undefined ? { configuredContextWindow: opts.configuredContextWindow } : {}),
       home,
       providerId: this.providerId || undefined,
       providerWrapper: (provider) => this.tracedProvider(provider) ?? provider,
@@ -1701,12 +1717,24 @@ export class SessionController {
 
   /** The model, the effort or the permission mode, chosen while the model works: set when the turn is over. */
   configure(key: string, value: unknown): { state: Record<string, unknown> } {
-    if (key === "model" && typeof value === "string" && value) {
-      this.agent.setModel(value);
-      // The summaries and suggestions this controller writes itself must go to the model the
-      // session uses now, not the one it started with.
-      this.provider = this.agent.currentProvider();
-      this.patch({ model: value });
+    if (key === "model") {
+      // A string keeps the session's own provider; an object names another profile, so a
+      // conversation can move to another provider's model.
+      const pick = typeof value === "string" ? { model: value, providerId: "" } : modelPick(value);
+      if (pick.model) {
+        if (pick.providerId) this.agent.setProvider(pick.providerId, pick.model);
+        else this.agent.setModel(pick.model);
+        // The summaries and suggestions this controller writes itself must go to the model the
+        // session uses now, not the one it started with.
+        this.provider = this.agent.currentProvider();
+        this.providerId = this.agent.currentProviderId() ?? "";
+        // The record is what a reopened conversation is built from, so the switch survives the
+        // service restarting and the saved default moving on.
+        this.patch({
+          model: this.agent.cfg.model,
+          ...(this.providerId ? { provider_id: this.providerId } : {}),
+        });
+      }
     }
     if (key === "mode" && typeof value === "string" && ["plan", "confirm", "autonomous", "full"].includes(value)) {
       this.patch({ mode: value });

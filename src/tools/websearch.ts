@@ -31,9 +31,9 @@ export const WEBSEARCH_TOOL = {
   function: {
     name: "websearch",
     description:
-      "Search the web through the search endpoint the operator configured (NEXON_SEARCH_URL / NEXON_SEARCH_KEY). "
+      "Search the web through the search endpoint the operator configured (NEXON_SEARCH_URL, or search_url in settings.json, plus NEXON_SEARCH_KEY or the key saved for search in Settings). "
       + "Returns titles, URLs and short snippets. It never fetches the result pages: call fetch on a URL you decide to read. "
-      + "When the endpoint is not configured the tool explains how to set it up and sends no request.",
+      + "When the endpoint is not configured the tool is not offered to the model and no request is sent.",
     parameters: {
       type: "object",
       properties: {
@@ -52,10 +52,53 @@ export const WEBSEARCH_TOOL = {
 export interface WebsearchOptions {
   /** Environment to read the endpoint and key from; defaults to `process.env`. */
   env?: NodeJS.ProcessEnv;
+  /**
+   * `search_url` from `settings.json`. It stands in for `NEXON_SEARCH_URL` when that is unset.
+   */
+  settingsUrl?: string | null;
+  /**
+   * The key stored for the search endpoint in `credentials.json`, passed in by the caller that
+   * owns the home folder. It stands in for `NEXON_SEARCH_KEY` when that is unset; the tool itself
+   * never reads a key file.
+   */
+  storedKey?: string | null;
   /** Test seam: a fetch that is never called when the endpoint is unconfigured. */
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   signal?: AbortSignal;
+}
+
+/**
+ * The endpoint the tool would call: `NEXON_SEARCH_URL` wins, then `settings.json`'s `search_url`.
+ */
+export function searchEndpointOf(env: NodeJS.ProcessEnv, settingsUrl?: string | null): string {
+  const fromEnv = (env.NEXON_SEARCH_URL ?? "").trim();
+  return fromEnv !== "" ? fromEnv : (settingsUrl ?? "").trim();
+}
+
+/**
+ * The key the tool would send, from the same source as the endpoint it goes to. When the
+ * environment names an endpoint, only the environment's key may be sent there: a key saved in the
+ * app was saved for the address the person typed there, and must not reach another service. When
+ * the environment names none, the settings endpoint is the one in use, and the environment's key
+ * still wins over the saved one — changing that endpoint's host is what the service asks about
+ * before any key travels to it.
+ */
+export function searchKeyOf(env: NodeJS.ProcessEnv, storedKey?: string | null): string {
+  const fromEnv = (env.NEXON_SEARCH_KEY ?? "").trim();
+  if (fromEnv !== "") return fromEnv;
+  // The environment names an endpoint of its own: only its key may be sent there.
+  if ((env.NEXON_SEARCH_URL ?? "").trim() !== "") return "";
+  return (storedKey ?? "").trim();
+}
+
+/** Whether the built-in tool can work at all: an endpoint and the key that belongs to it. */
+export function searchConfigured(
+  env: NodeJS.ProcessEnv = process.env,
+  settingsUrl?: string | null,
+  storedKey?: string | null,
+): boolean {
+  return searchEndpointOf(env, settingsUrl) !== "" && searchKeyOf(env, storedKey) !== "";
 }
 
 export interface WebsearchOutcome {
@@ -144,19 +187,26 @@ function clip(value: string, max: number): string {
   return value.length > max ? `${value.slice(0, max)}…` : value;
 }
 
-function configHint(env: NodeJS.ProcessEnv): string {
-  const url = env.NEXON_SEARCH_URL?.trim() ?? "";
-  const key = env.NEXON_SEARCH_KEY?.trim() ?? "";
+function configHint(env: NodeJS.ProcessEnv, settingsUrl?: string | null, storedKey?: string | null): string {
+  const url = searchEndpointOf(env, settingsUrl);
+  const key = searchKeyOf(env, storedKey);
+  const envUrl = (env.NEXON_SEARCH_URL ?? "").trim() !== "";
   const missing: string[] = [];
-  if (!url) missing.push("NEXON_SEARCH_URL (an absolute http(s) URL of a JSON search API)");
-  if (!key) missing.push("NEXON_SEARCH_KEY (the API key for that endpoint)");
-  return [
+  if (!url) missing.push("NEXON_SEARCH_URL (or search_url in settings.json; an absolute http(s) URL of a JSON search API)");
+  // A key is only ever sent to the endpoint it belongs to, so the hint names the right one.
+  if (!key) {
+    missing.push(envUrl
+      ? "NEXON_SEARCH_KEY (the environment names the endpoint, so only the environment's key is sent there)"
+      : "NEXON_SEARCH_KEY (or the key saved for search in Settings)");
+  }
+  const lines = [
     `[websearch] not configured: set ${missing.join(" and ")}.`,
-    "The tool sends no request until both are set. Restart the service after changing the environment.",
+    "The tool sends no request until the endpoint and key are both set. Restart the service after changing the environment.",
     'Supported response shapes: {"results":[{"title","url","snippet"}]}, {"items":[...]}, {"webPages":{"value":[...]}}, {"organic_results":[...]}.',
     'The URL may contain {query} and {limit} placeholders; otherwise q and limit are appended as query params.',
     "The endpoint must use https, and the key is sent as an Authorization: Bearer header, never in the URL.",
-  ].join("\n");
+  ];
+  return lines.join("\n");
 }
 
 /** Remove the configured key from an error before it reaches the model. */
@@ -197,9 +247,9 @@ async function readCapped(response: Response, max: number): Promise<string> {
  */
 export async function runWebsearch(rawArgs: unknown, opts: WebsearchOptions = {}): Promise<WebsearchOutcome> {
   const env = opts.env ?? process.env;
-  const endpoint = (env.NEXON_SEARCH_URL ?? "").trim();
-  const key = (env.NEXON_SEARCH_KEY ?? "").trim();
-  if (!endpoint || !key) return { ok: false, text: configHint(env) };
+  const endpoint = searchEndpointOf(env, opts.settingsUrl);
+  const key = searchKeyOf(env, opts.storedKey);
+  if (!endpoint || !key) return { ok: false, text: configHint(env, opts.settingsUrl, opts.storedKey) };
   if (/\{key\}/i.test(endpoint)) {
     return {
       ok: false,

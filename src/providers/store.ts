@@ -43,6 +43,11 @@ export interface ProviderModel {
   inputs?: ModelInput[];
   /** Output limit in tokens for this model; absent means the request is sent without one. */
   maxOutput?: number;
+  /**
+   * Let the provider run web search on its own side for this model. Absent or false keeps the
+   * request unchanged; true adds the provider's server-side search tool.
+   */
+  nativeSearch?: boolean;
 }
 
 /** One provider profile. No secrets: `keyRef` names where the key lives. */
@@ -839,6 +844,10 @@ function normalizeModel(raw: unknown): ProviderModel {
     if (typeof row.enabled !== "boolean") throw new Error("enabled must be a boolean.");
     model.enabled = row.enabled;
   }
+  if (row.nativeSearch !== undefined && row.nativeSearch !== null) {
+    if (typeof row.nativeSearch !== "boolean") throw new Error("nativeSearch must be a boolean.");
+    model.nativeSearch = row.nativeSearch;
+  }
   return model;
 }
 
@@ -1309,11 +1318,7 @@ function maskKey(key: string): string {
 export function setKey(home: string, id: string, key: string): KeyDescription {
   const provider = getProvider(home, id);
   if (!provider) throw new Error(`Unknown provider: ${id}`);
-  if (typeof key !== "string" || key.trim() === "") throw new Error("The API key is empty.");
-  if (CONTROL_CHARS.test(key)) throw new Error("The API key contains control characters.");
-  if (Buffer.byteLength(key, "utf8") > MAX_KEY_BYTES) {
-    throw new Error(`The API key must be at most ${MAX_KEY_BYTES} bytes.`);
-  }
+  assertStorableKey(key);
 
   const ref = provider.keyRef === undefined ? null : parseKeyRef(provider.keyRef);
   if (ref?.kind === "env") {
@@ -1357,6 +1362,62 @@ export function deleteKey(home: string, id: string): boolean {
   delete entries[id];
   writeCredentials(home, entries);
   return true;
+}
+
+/**
+ * The credential entry the built-in web search key lives under. A provider id may not contain a
+ * colon, so this entry can never be a provider's own key, whichever way the ids are spelled.
+ */
+const SEARCH_KEY_ID = ":search";
+
+/** Refuse a key that could not be sent in a header, or that is absurdly long. */
+function assertStorableKey(key: string): void {
+  if (typeof key !== "string" || key.trim() === "") throw new Error("The API key is empty.");
+  if (CONTROL_CHARS.test(key)) throw new Error("The API key contains control characters.");
+  if (Buffer.byteLength(key, "utf8") > MAX_KEY_BYTES) {
+    throw new Error(`The API key must be at most ${MAX_KEY_BYTES} bytes.`);
+  }
+}
+
+/**
+ * Store the key for the built-in web search endpoint in `<home>/credentials.json`, beside the
+ * provider keys and under the same file permissions. It is never written to `settings.json` or to
+ * a provider profile.
+ */
+export function setSearchKey(home: string, key: string): KeyDescription {
+  assertStorableKey(key);
+  const entries = readCredentialsForWrite(home);
+  const previous = Object.hasOwn(entries, SEARCH_KEY_ID) ? { ...entries[SEARCH_KEY_ID] } : undefined;
+  entries[SEARCH_KEY_ID] = { key, createdAt: previous && previous.createdAt > 0 ? previous.createdAt : Date.now() };
+  writeCredentials(home, entries);
+  return describeSearchKey(home);
+}
+
+/** Remove the stored search key. Returns whether one existed. */
+export function deleteSearchKey(home: string): boolean {
+  const entries = readCredentialsForWrite(home);
+  if (!Object.hasOwn(entries, SEARCH_KEY_ID)) return false;
+  delete entries[SEARCH_KEY_ID];
+  writeCredentials(home, entries);
+  return true;
+}
+
+/**
+ * The stored search key, or null when none is stored. Throws when the credentials file exists but
+ * cannot be read safely, exactly like a provider key: a caller that must not fail treats that as
+ * "no key" rather than as a usable one.
+ */
+export function readSearchKey(home: string): string | null {
+  const entry = readCredentials(home).entries[SEARCH_KEY_ID];
+  return entry && entry.key !== "" ? entry.key : null;
+}
+
+/** Search key status without the key: whether one is stored, and a mask of it. */
+export function describeSearchKey(home: string): KeyDescription {
+  const key = readSearchKey(home);
+  return key === null
+    ? { configured: false, source: "none", writable: true }
+    : { configured: true, source: "store", writable: true, masked: maskKey(key) };
 }
 
 /**

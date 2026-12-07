@@ -18,6 +18,7 @@
 
 import { loadConfig } from "../config.js";
 import type { ReasoningEffort } from "../types.js";
+import { lookupModelCached } from "./model-catalog.js";
 import {
   getProvider,
   listProviders,
@@ -48,9 +49,10 @@ export interface ResolveProviderInput {
   /**
    * The caller's own configuration, used when no profile supplies a value.
    * A caller that loaded a custom config file passes its values here instead
-   * of relying on `loadConfig()`'s defaults.
+   * of relying on `loadConfig()`'s defaults. `contextWindow` is the window the
+   * person configured: it outranks the catalog, and is outranked by a model's own entry.
    */
-  fallback?: { apiBase?: string; model?: string };
+  fallback?: { apiBase?: string; model?: string; contextWindow?: number };
 }
 
 export interface ResolvedProvider {
@@ -62,8 +64,9 @@ export interface ResolvedProvider {
   model: string;
   keySource: KeySource;
   /**
-   * The resolved model's `contextWindow` from its profile entry, when it has a
-   * positive value. Absent means "keep the configured/session default".
+   * The resolved model's `contextWindow`: its profile entry when it has a positive value, else the
+   * window the caller configured, else what the catalog copy on disk lists. Absent means "keep the
+   * session's own default".
    */
   contextWindow?: number;
   /**
@@ -76,6 +79,11 @@ export interface ResolvedProvider {
    * request is sent without an output limit, exactly as before this setting existed.
    */
   maxOutput?: number;
+  /**
+   * Whether the model entry lets the provider search the web on its own side. Absent or false
+   * leaves the request unchanged.
+   */
+  nativeSearch?: boolean;
 }
 
 function nonEmpty(value: string | undefined): string | undefined {
@@ -125,6 +133,18 @@ function contextWindowOf(profile: ProviderProfile, model: string): number | unde
 }
 
 /**
+ * The window the public catalog already on disk lists for this model. A profile entry that names
+ * no window used to leave a session without one, so its context meter and its compaction had
+ * nothing to measure against, while the settings page showed a window from the same catalog.
+ * The copy is read once per process and then kept in memory; a model the catalog does not list
+ * still resolves without a window.
+ */
+function catalogWindowOf(home: string, model: string): number | undefined {
+  const answer = lookupModelCached(home, model);
+  return answer.found ? answer.contextWindow : undefined;
+}
+
+/**
  * The reasoning levels the resolved model was said to have. An empty array is a
  * real answer (the model has none); `undefined` means the profile said nothing.
  */
@@ -137,6 +157,12 @@ function effortsOf(profile: ProviderProfile, model: string): ReasoningEffort[] |
 function maxOutputOf(profile: ProviderProfile, model: string): number | undefined {
   const limit = profile.models?.find((row) => row.id === model)?.maxOutput;
   return typeof limit === "number" && limit > 0 ? limit : undefined;
+}
+
+/** The resolved model's native-search flag, when its own entry declares one. */
+function nativeSearchOf(profile: ProviderProfile, model: string): boolean | undefined {
+  const flag = profile.models?.find((row) => row.id === model)?.nativeSearch;
+  return typeof flag === "boolean" ? flag : undefined;
 }
 
 function keyOf(
@@ -166,6 +192,7 @@ function fromProfile(
   profile: ProviderProfile,
   env: NodeJS.ProcessEnv,
   fallbackModel: string,
+  configuredWindow: number,
 ): ResolvedProvider {
   const { apiKey, keySource } = keyOf(input.home, profile, env);
   const model = modelOf(profile, input.model, fallbackModel, input.preferDefaultModel === true);
@@ -177,12 +204,19 @@ function fromProfile(
     model,
     keySource,
   };
-  const contextWindow = contextWindowOf(profile, model);
+  // The model's own window, then the window the person configured, then what the catalog lists.
+  // A configured default is a deliberate choice and outranks a catalog entry; the catalog only
+  // answers for a model nothing else said anything about.
+  const contextWindow = contextWindowOf(profile, model)
+    ?? (configuredWindow > 0 ? configuredWindow : undefined)
+    ?? catalogWindowOf(input.home, model);
   if (contextWindow !== undefined) resolved.contextWindow = contextWindow;
   const efforts = effortsOf(profile, model);
   if (efforts !== undefined) resolved.efforts = efforts;
   const maxOutput = maxOutputOf(profile, model);
   if (maxOutput !== undefined) resolved.maxOutput = maxOutput;
+  const nativeSearch = nativeSearchOf(profile, model);
+  if (nativeSearch !== undefined) resolved.nativeSearch = nativeSearch;
   return resolved;
 }
 
@@ -224,7 +258,7 @@ export function resolveProvider(input: ResolveProviderInput): ResolvedProvider {
     if (explicit.enabled === false) {
       throw new Error(`Provider "${explicit.id}" is disabled; enable it or pick another provider.`);
     }
-    return fromProfile(input, explicit, env, nonEmpty(input.fallback?.model) ?? cfg.model);
+    return fromProfile(input, explicit, env, nonEmpty(input.fallback?.model) ?? cfg.model, input.fallback?.contextWindow ?? cfg.contextWindow);
   }
 
   const providers = listProviders(input.home);
@@ -246,5 +280,5 @@ export function resolveProvider(input: ResolveProviderInput): ResolvedProvider {
       `All providers in ${providersPath(input.home)} are disabled; enable one or add a provider.`,
     );
   }
-  return fromProfile(input, selected, env, nonEmpty(input.fallback?.model) ?? cfg.model);
+  return fromProfile(input, selected, env, nonEmpty(input.fallback?.model) ?? cfg.model, input.fallback?.contextWindow ?? cfg.contextWindow);
 }

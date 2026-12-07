@@ -1,4 +1,4 @@
-import { isValidElement, memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, isValidElement, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { motion, useReducedMotion } from "motion/react";
@@ -52,6 +52,7 @@ import { CodeBlock } from "@/components/agents/code-block";
 import { warmAgentCode } from "@/components/agents/agent-code";
 import { threadTurns, type ThreadTurn } from "@/lib/thread-rows";
 import { durationText } from "@/lib/duration";
+import { useNowSeconds } from "@/lib/clock";
 import { generationMs, tokensPerSecond } from "@/lib/rate";
 import { nextReveal, startReveal } from "@/lib/reveal";
 import { endsThought, newTrack, place, type Track } from "@/lib/conversation/adapter";
@@ -636,12 +637,61 @@ function turnPhase(rows: Item[]): TurnPhase {
   return "thinking";
 }
 
+/**
+ * When the phase the status line names began, so that it counts from the same moment as the row it
+ * is about: a thought counts from the moment the model was asked, a command from the moment it
+ * started, an answer from its first word. Undefined when nothing says yet.
+ */
+function phaseStart(rows: Item[], phase: TurnPhase): number | undefined {
+  const last = <T,>(pick: (row: Item) => T | undefined): T | undefined => {
+    for (let index = rows.length - 1; index >= 0; index -= 1) {
+      const value = pick(rows[index]);
+      if (value !== undefined) return value;
+    }
+    return undefined;
+  };
+  if (phase === "executing") {
+    return last((row) => (row.kind === "tool" && row.status === "running" ? row.startedAt : undefined));
+  }
+  if (phase === "writing") {
+    return last((row) => (row.kind === "assistant" && row.live === true ? row.streamStart ?? row.at : undefined));
+  }
+  if (phase === "approval") {
+    return last((row) => (row.kind === "reasoning" ? row.endedAt ?? row.at : undefined));
+  }
+  // Thinking: the moment the model was asked, which is what the thought block counts from too.
+  return last((row) => (row.kind === "reasoning" ? row.at : undefined))
+    ?? last((row) => (row.kind === "user" ? row.at : undefined));
+}
+
 const PHASE_LABEL = {
   thinking: "phaseThinking",
   executing: "phaseExecuting",
   approval: "phaseApproval",
   writing: "phaseWriting",
 } as const;
+
+/**
+ * The status line under a running turn: which of its states it is in — thinking, running a
+ * command, waiting for an answer, writing the reply — and how long it has been doing it. The count
+ * starts where the row it is about starts, and is worded by the same function as every other length
+ * of time in the conversation, so the two can never disagree.
+ *
+ * It keeps the clock to itself on purpose: only this line changes four times a second, and the
+ * whole workbench around it has no reason to repaint with it.
+ */
+function TurnProgress({ items }: { items: Item[] }) {
+  const { t } = useI18n();
+  const phase = turnPhase(items);
+  const from = phaseStart(items, phase);
+  const now = useNowSeconds(true);
+  const seconds = from === undefined ? 0 : Math.max(0, Math.round(now - from));
+  return (
+    <div className="flex h-7 items-center text-muted-foreground">
+      <AgentProgress label={t(PHASE_LABEL[phase])} elapsedText={durationText(seconds, t)} running={false} />
+    </div>
+  );
+}
 
 function useTheme(theme: string | undefined) {
   useEffect(() => {
@@ -702,20 +752,27 @@ export default function App() {
     }
   }, []);
 
+  /** The saved settings as the service holds them, for a page that saved one itself. */
+  const reloadSettings = useCallback(async () => {
+    const data = await api.settings();
+    setSettings({ ...data, ...data.values });
+  }, []);
+
   return (
     <I18nProvider locale={locale}>
       {!splashed && <SplashGate onDone={() => {
         sessionStorage.setItem("nexon.splashed", "1");
         setSplashed(true);
       }} />}
-      <Workbench settings={settings} changeSetting={changeSetting} />
+      <Workbench settings={settings} changeSetting={changeSetting} reloadSettings={reloadSettings} />
     </I18nProvider>
   );
 }
 
-function Workbench({ settings, changeSetting }: {
+function Workbench({ settings, changeSetting, reloadSettings }: {
   settings: Record<string, unknown>;
   changeSetting: (key: string, value: unknown) => void;
+  reloadSettings: () => Promise<void>;
 }) {
   const { t, locale } = useI18n();
   const [overview, setOverview] = useState<Overview | null>(null);
@@ -731,6 +788,10 @@ function Workbench({ settings, changeSetting }: {
   const [session, setSession] = useState<SessionState | null>(null);
   // Why the open conversation could not be read, while it cannot: it is said in the conversation.
   const [sessionFailure, setSessionFailure] = useState<string | null>(null);
+  // What kind of failure it was, when the service named one: `provider-gone` is the state a person
+  // can act on (pick a model again), and the conversation offers that right there.
+  const [sessionFailureCode, setSessionFailureCode] = useState<string | null>(null);
+  const [repairOpen, setRepairOpen] = useState(false);
   const [items, setItems] = useState<Item[]>([]);
   const [draft, setDraft] = useState("");
   const [mode, setMode] = useState<PermissionMode>("confirm");
@@ -760,6 +821,9 @@ function Workbench({ settings, changeSetting }: {
   }, []);
   /** Full access is asked for before it is turned on: it is the one mode that stops asking. */
   const [askFullAccess, setAskFullAccess] = useState(false);
+  /** The picture opened from the conversation, shown centred over the page. */
+  const [picture, setPicture] = useState<{ src: string; alt: string } | null>(null);
+  const openPicture = useCallback((src: string, alt: string) => setPicture({ src, alt }), []);
   /** The retraction being asked about: which message, and what the service says it would change. */
   const [retractAsk, setRetractAsk] = useState<{
     /** The conversation the action was pressed in: confirming acts on this one, whatever is open now. */
@@ -944,12 +1008,18 @@ function Workbench({ settings, changeSetting }: {
       const saved = data.state.mode as PermissionMode | undefined;
       if (saved && MODES.includes(saved)) setMode(saved);
       setSessionFailure(null);
+      setSessionFailureCode(null);
       return data;
     } catch (error) {
       // Why a conversation could not be opened is the service's to say: a folder that is gone, a
       // file it refuses to read, a conversation deleted elsewhere. It is kept where the
       // conversation would be, and stays until it can be read.
-      if (id === sessionIdRef.current) setSessionFailure(error instanceof Error ? error.message : String(error));
+      if (id === sessionIdRef.current) {
+        setSessionFailure(error instanceof Error ? error.message : String(error));
+        setSessionFailureCode((error as { code?: unknown } | null)?.code === "string"
+          ? (error as { code: string }).code
+          : null);
+      }
       throw error;
     }
   }, []);
@@ -1411,10 +1481,27 @@ function Workbench({ settings, changeSetting }: {
   const effortLabel = (pickerEfforts !== undefined && (pickerEfforts.length === 0 || (effortKnown && !pickerEfforts.includes(pickerEffort))))
     ? undefined
     : effortKnown ? effortLevels[pickerEffort as keyof typeof effortLevels] : t("reasoningEffortNone");
+  /** The words of the model menu: the composer's button and the repair button both open it. */
+  const pickerLabels = {
+    menu: t("modelMenu"),
+    provider: t("pickerProvider"),
+    search: t("pickerSearch"),
+    noMatches: t("pickerNoMatches"),
+    noModels: t("pickerNoModels"),
+    noProviders: t("pickerNoProviders"),
+    effort: t("reasoningEffort"),
+    effortDefault: t("reasoningEffortNone"),
+    effortDefaultHint: t("pickerEffortDefaultHint"),
+    effortOutside: t("effortOutsideHint"),
+    current: t("pickerCurrent"),
+    vision: t("pickerVision"),
+    levels: effortLevels,
+  };
 
   /**
-   * A model chosen in the menu is what new conversations start with. The open conversation follows
-   * only on its own provider: the same id on another profile is a different model.
+   * A model chosen in the menu is what new conversations start with, and the open conversation
+   * follows at once: the service switches its provider and its model together, so the composer
+   * never shows one model while the conversation sends to another.
    */
   const pickModel = useCallback(async (providerId: string, model: string) => {
     setPickerOpen(false);
@@ -1432,14 +1519,51 @@ function Workbench({ settings, changeSetting }: {
     }
     await Promise.all([changeSetting("provider", providerId), changeSetting("model", model)]);
     void loadOverview();
-    // Only the two fields the service was asked about are taken from its answer, so a turn event
-    // that arrives in between is not overwritten by a state that was a moment older.
-    if (sessionId && liveSession?.provider_id === providerId) {
-      void api.config(sessionId, "model", model)
-        .then((data) => setSession((current) => (current?.id === sessionId ? { ...current, model: data.state.model } : current)))
+    if (!sessionId) return;
+    try {
+      const data = await api.config(sessionId, "model", { providerId, model });
+      // Only the fields the pick decides are taken from the answer, so a turn event that arrives
+      // in between is not overwritten by a state that was a moment older.
+      setSession((current) => (current?.id === sessionId
+        ? {
+            ...current,
+            model: data.state.model,
+            provider_id: data.state.provider_id,
+            context_window: data.state.context_window,
+            context_share: data.state.context_share,
+          }
+        : current));
+    } catch (failure) {
+      // The service refused the pick, so the conversation still sends to what it had. The page
+      // says why and reads the conversation back, rather than showing a model it does not use.
+      showToast({
+        title: t("pickerSwitchFailed", { error: failure instanceof Error ? failure.message : String(failure) }),
+        status: "error",
+      });
+      void api.session(sessionId)
+        .then((data) => setSession((current) => (current?.id === sessionId ? data.state : current)))
         .catch(() => undefined);
     }
-  }, [changeSetting, loadOverview, sessionId, liveSession?.provider_id, showToast, t]);
+  }, [changeSetting, loadOverview, sessionId, showToast, t]);
+
+  /**
+   * A conversation whose own provider was deleted cannot be opened at all. Picking a model again is
+   * the way back: the service applies the pick to the conversation's record, and the conversation is
+   * then read again. The saved default is left alone — this repairs one conversation.
+   */
+  const repairModel = useCallback(async (providerId: string, model: string) => {
+    if (!sessionId) return;
+    setRepairOpen(false);
+    try {
+      await api.config(sessionId, "model", { providerId, model });
+      setReconnect((at) => at + 1);
+    } catch (failure) {
+      showToast({
+        title: t("pickerSwitchFailed", { error: failure instanceof Error ? failure.message : String(failure) }),
+        status: "error",
+      });
+    }
+  }, [sessionId, showToast, t]);
 
   /**
    * The reasoning effort is a default for new conversations, and the open one takes it at once.
@@ -1917,6 +2041,7 @@ function Workbench({ settings, changeSetting }: {
     // Text can be selected where there is something to copy from — the conversation and the
     // terminal — and nowhere else: a sidebar, a settings page or a title bar is not a document,
     // and a selection there is always an accident.
+    <ImagePreviewContext.Provider value={openPicture}>
     <div className="flex h-dvh select-none flex-col overflow-hidden bg-background text-foreground">
       <TitleBar onCommand={(name, value) => void runCommand(name, value)}
         sidebarOpen={sideOpen} panelOpen={rightOpen} terminalOpen={terminalOpen} />
@@ -2096,6 +2221,35 @@ function Workbench({ settings, changeSetting }: {
                     <AlertDescription>{sessionFailure}</AlertDescription>
                   )}
                   <AlertAction>
+                    {/* The provider this conversation was switched to no longer exists: the service
+                        repairs the conversation when a model is picked again, so the way forward is
+                        offered right here rather than only described. */}
+                    {sessionFailureCode === "provider-gone" && (
+                      <div className="relative">
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          data-testid="thread-failure-pick"
+                          aria-expanded={repairOpen}
+                          onClick={() => setRepairOpen((open) => !open)}
+                        >
+                          {t("pickerPickAgain")}
+                        </Button>
+                        <ModelPicker
+                          open={repairOpen}
+                          providers={providerRows}
+                          defaultProviderId={providerRows.find((row) => row.pinned)?.id ?? providerRows[0]?.id ?? ""}
+                          saved={{ providerId: savedProviderId, model: savedModel }}
+                          session={null}
+                          effort={pickerEffort}
+                          efforts={pickerEfforts}
+                          onPick={(providerId, model) => void repairModel(providerId, model)}
+                          onEffort={changeEffort}
+                          onClose={() => setRepairOpen(false)}
+                          labels={pickerLabels}
+                        />
+                      </div>
+                    )}
                     <Button
                       size="sm"
                       variant="secondary"
@@ -2127,11 +2281,7 @@ function Workbench({ settings, changeSetting }: {
             {/* What the agent is doing while the turn runs: one line that stays for the whole turn
                 and says which of its states it is in — thinking, running a command, waiting for an
                 answer, writing the reply. */}
-            {busy && (
-              <div className="flex h-7 items-center text-muted-foreground">
-                <AgentProgress label={t(PHASE_LABEL[turnPhase(items)])} />
-              </div>
-            )}
+            {busy && <TurnProgress items={items} />}
           </MessageScroller>
 
           <div className="border-t border-border px-5 py-3">
@@ -2318,7 +2468,9 @@ function Workbench({ settings, changeSetting }: {
                           model sits next to the send button in every state: with a conversation, and
                           on the empty page where there is no context to meter yet. */}
                       <div className="ml-auto flex min-w-0 items-center gap-1">
-                        {contextLimit > 0 && (
+                        {/* A model whose window size is not known still has a context to compact, so
+                            the meter is drawn for what has been used even without a limit. */}
+                        {(contextLimit > 0 || usedTokens > 0) && (
                           <ContextMeter
                             segments={contextSegments}
                             limit={contextLimit}
@@ -2363,21 +2515,7 @@ function Workbench({ settings, changeSetting }: {
                             onPick={(providerId, model) => void pickModel(providerId, model)}
                             onEffort={changeEffort}
                             onClose={() => setPickerOpen(false)}
-                            labels={{
-                              menu: t("modelMenu"),
-                              provider: t("pickerProvider"),
-                              search: t("pickerSearch"),
-                              noMatches: t("pickerNoMatches"),
-                              noModels: t("pickerNoModels"),
-                              noProviders: t("pickerNoProviders"),
-                              effort: t("reasoningEffort"),
-                              effortDefault: t("reasoningEffortNone"),
-                              effortDefaultHint: t("pickerEffortDefaultHint"),
-                              effortOutside: t("effortOutsideHint"),
-                              current: t("pickerCurrent"),
-                              vision: t("pickerVision"),
-                              levels: effortLevels,
-                            }}
+                            labels={pickerLabels}
                           />
                         </ModelPickerButton>
                       </div>
@@ -2467,6 +2605,7 @@ function Workbench({ settings, changeSetting }: {
         <SettingsWindow
           settings={settings}
           change={changeSetting}
+          reloadSettings={reloadSettings}
           session={session}
           overview={overview}
           onClose={closeSettings}
@@ -2495,8 +2634,10 @@ function Workbench({ settings, changeSetting }: {
         }}
       />
       <HelpModal open={helpOpen} onOpenChange={setHelpOpen} />
+      <ImageLightbox picture={picture} onClose={() => setPicture(null)} />
       <AnimatedToastStack toasts={toasts} onDismiss={dismissToast} position="bottom-right" fixed />
     </div>
+    </ImagePreviewContext.Provider>
   );
 }
 
@@ -2873,7 +3014,7 @@ function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
  * One turn of the conversation, drawn the way the library's chat example draws one: the person's
  * message, then one message of the agent's holding everything the turn produced in the order it
  * happened — the plan, the calls, the approvals, the changes, the reply. Each row is drawn by
- * `ThreadItem`; tool calls that ran one after another are drawn together by `ToolGroup`.
+ * `ThreadItem`; tool calls that ran one after another are drawn together by `TurnActivity`.
  */
 /** The source of a fenced block, as Markdown hands it over: text, with the one newline it adds. */
 function codeText(children: unknown): string {
@@ -2902,6 +3043,53 @@ function GrowingBlock({ children }: { children: ReactNode }) {
   );
 }
 
+/** Opens the picture preview; the lightbox itself is rendered once, by the page. */
+const ImagePreviewContext = createContext<(src: string, alt: string) => void>(() => {});
+
+/** A picture in the conversation: a press opens it centred, at its own size. */
+function PreviewImage({ src, alt, className }: { src: string; alt: string; className?: string }) {
+  const { t } = useI18n();
+  const open = useContext(ImagePreviewContext);
+  if (!src) return null;
+  return (
+    <button
+      type="button"
+      data-testid="conversation-image"
+      aria-label={t("imagePreviewOpen", { name: alt || t("imagePreview") })}
+      className="block cursor-zoom-in rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      onClick={() => open(src, alt)}
+    >
+      <img src={src} alt={alt} className={className} />
+    </button>
+  );
+}
+
+/** The picture, centred over the page; Escape, the backdrop or the close button puts it away. */
+function ImageLightbox({ picture, onClose }: {
+  picture: { src: string; alt: string } | null;
+  onClose: () => void;
+}) {
+  const { t } = useI18n();
+  return (
+    <CenterMorphModal open={Boolean(picture)} onOpenChange={(open) => { if (!open) onClose(); }}>
+      <CenterMorphModalContent
+        ariaLabel={picture?.alt || t("imagePreview")}
+        className="w-auto max-w-none border-0 bg-transparent p-0 shadow-none"
+        backdropClassName="bg-background/80"
+      >
+        {picture ? (
+          <img
+            data-testid="image-preview"
+            src={picture.src}
+            alt={picture.alt}
+            className="max-h-[80vh] max-w-[88vw] rounded-lg object-contain"
+          />
+        ) : null}
+      </CenterMorphModalContent>
+    </CenterMorphModal>
+  );
+}
+
 /**
  * How the Markdown of a reply is drawn. A fenced block is the library's code block, with the
  * language and a copy button; anything else is drawn as Markdown draws it. While a reply is being
@@ -2910,6 +3098,8 @@ function GrowingBlock({ children }: { children: ReactNode }) {
 const markdownComponents = (grow: boolean): Components => {
   const block = (node: ReactNode) => (grow ? <GrowingBlock>{node}</GrowingBlock> : <>{node}</>);
   return {
+    // A picture in a reply opens at its own size, like an attached one.
+    img: ({ src, alt }) => <PreviewImage src={String(src ?? "")} alt={alt ?? ""} className="max-h-80 max-w-full rounded-lg border border-border object-contain" />,
     pre: ({ children }) => {
       const only = Array.isArray(children) ? children[0] : children;
       // A fenced block is always the library's block, named or not, drawn by `code` below — with
@@ -2964,13 +3154,10 @@ function thoughtLines(text: string): string[] {
  */
 function ReasoningBlock({ item, live }: { item: Extract<Item, { kind: "reasoning" }>; live: boolean }) {
   const { t } = useI18n();
-  // How long the model thought: counted while it thinks, fixed once it moves on.
-  const [now, setNow] = useState(() => nowSeconds());
-  useEffect(() => {
-    if (!live) return;
-    const timer = window.setInterval(() => setNow(nowSeconds()), 500);
-    return () => window.clearInterval(timer);
-  }, [live]);
+  // How long the model thought: counted while it thinks, fixed once it moves on. The count comes
+  // from the clock every other timer on the page reads, so the status line beside it cannot show
+  // a different number.
+  const now = useNowSeconds(live);
   const seconds = Math.max(0, Math.round((item.endedAt ?? (live ? now : item.at ?? now)) - (item.at ?? now)));
   const rows = useMemo<AgentActivityItem[]>(() => thoughtLines(item.text).map((content, at) => ({ id: `${item.id}:${at}`, type: "text", content })), [item.id, item.text]);
   // Nexon: the block says how long the thought took in our own wording, so that it reads like
@@ -2999,24 +3186,25 @@ function ReasoningBlock({ item, live }: { item: Extract<Item, { kind: "reasoning
   );
 }
 
-/** A row of the turn that is a tool call. */
-type ToolRow = Extract<Item, { kind: "tool" }>;
-
 /**
- * Tool calls that ran one after another, folded into one line once they are over: how many ran and
- * how long they took together. It opens while a call is running and folds when the last one ends;
- * either way the person can open and close it. A single call is drawn on its own (see `TurnBlock`),
- * so a lone command is never hidden behind a summary.
+ * What one turn did, in one line: how many actions ran and how long they took together. It opens
+ * while an action is running or waiting for an answer, so each one is seen as it happens, and folds
+ * when the last one is over; either way the person can open and close it. The actions are listed in
+ * the order they happened.
  */
-function ToolGroup({ rows, cwd, sessionId, onApprove }: {
-  rows: { item: ToolRow; live: boolean }[];
+function TurnActivity({ rows, cwd, sessionId, onApprove }: {
+  rows: { item: Item; live: boolean }[];
   cwd: string;
   sessionId: string | null;
   onApprove: (id: string, allow: boolean) => Promise<void>;
 }) {
   const { t } = useI18n();
   const reduce = useReducedMotion() ?? false;
-  const running = rows.some((row) => row.item.status === "running");
+  // An approval the person has not answered yet is an open action too: folding it away would hide
+  // the question the turn is waiting on.
+  const running = rows.some((row) =>
+    (row.item.kind === "tool" && row.item.status === "running")
+    || (row.item.kind === "approval" && row.item.status === "pending"));
   // The first render counts as a change, so a group that is already running when it appears opens
   // at once, and one that arrives finished stays folded.
   const [open, setOpen] = useStatusOpen({
@@ -3028,28 +3216,26 @@ function ToolGroup({ rows, cwd, sessionId, onApprove }: {
         : undefined),
   });
 
-  // How long the group took: from the first call's start to the last one's end, counted while it runs.
-  const first = rows[0].item.startedAt;
-  const last = rows[rows.length - 1].item.endedAt;
-  const [now, setNow] = useState(() => nowSeconds());
-  useEffect(() => {
-    if (!running) return;
-    const timer = window.setInterval(() => setNow(nowSeconds()), 500);
-    return () => window.clearInterval(timer);
-  }, [running]);
+  // How long the actions took: from the first call's start to the last one's end, counted while one
+  // runs. The count comes from the clock every other timer on the page reads.
+  const starts = rows.flatMap((row) => (row.item.kind === "tool" ? [row.item.startedAt] : []));
+  const ends = rows.flatMap((row) => (row.item.kind === "tool" ? [row.item.endedAt] : []));
+  const first = starts.find((at) => at !== undefined);
+  const last = [...ends].reverse().find((at) => at !== undefined);
+  const now = useNowSeconds(running);
   const seconds = first !== undefined && (last !== undefined || running)
     ? Math.max(0, Math.round((last ?? now) - first))
     : null;
 
   return (
-    <div data-testid="tool-group" data-open={open ? "true" : "false"} className="w-full">
+    <div data-testid="turn-activity" data-open={open ? "true" : "false"} className="w-full">
       <button
         type="button"
         aria-expanded={open}
         onClick={() => setOpen(!open)}
         className="group flex h-7 min-w-0 items-center gap-1.5 rounded-full text-left font-medium text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
       >
-        <span className="truncate">{t(rows.length === 1 ? "toolGroupOne" : "toolGroupOther", { count: rows.length })}</span>
+        <span className="truncate">{t(rows.length === 1 ? "activityStepsOne" : "activityStepsOther", { count: rows.length })}</span>
         {seconds !== null ? <span className="shrink-0 tabular-nums text-tertiary">{durationText(seconds, t)}</span> : null}
         {/* The triangle points the way the panel opens: up while it is open. */}
         <motion.span
@@ -3074,7 +3260,7 @@ function ToolGroup({ rows, cwd, sessionId, onApprove }: {
  * One turn of the conversation: the person's message, then one message of the agent's holding
  * everything the turn produced in the order it happened — the calls, the approvals, the changes,
  * the reply. Each row is drawn by `ThreadItem`; tool calls that ran one after another are drawn
- * together by `ToolGroup`.
+ * together by `TurnActivity`.
  *
  * It is memoized on its own props, and `threadTurns` hands back the same turn while nothing in it
  * changed: a long conversation is not redrawn from the top because its last reply grew.
@@ -3114,17 +3300,15 @@ const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current,
   const stats = shown.find((row): row is StatsRow => row.kind === "stats");
   const lastReply = shown.reduce((last, row, index) => (row.kind === "assistant" ? index : last), -1);
   const startedAt = user?.kind === "user" ? user.at : undefined;
-  // Tool calls that ran one after another are drawn as one group; anything else — a reply, an
-  // approval, a note, the changed files — ends the group and is drawn where it happened.
-  const blocks: { key: string; rows: { item: Item; index: number }[] }[] = [];
-  shown.forEach((item, index) => {
-    const previous = blocks[blocks.length - 1];
-    if (item.kind === "tool" && previous && previous.rows[0].item.kind === "tool") {
-      previous.rows.push({ item, index });
-      return;
-    }
-    blocks.push({ key: item.id, rows: [{ item, index }] });
-  });
+  // The turn's own actions — the calls it made and the approvals it asked for — are drawn as one
+  // line that opens into the timeline of what happened, in order. A lone action is drawn on its own,
+  // so it is never hidden behind a summary. Everything else — the thoughts, the notes, the changed
+  // files, the reply — stays where it happened.
+  const actions = shown
+    .map((item, index) => ({ item, index }))
+    .filter(({ item }) => item.kind === "tool" || item.kind === "approval");
+  const timeline = actions.length >= 2 ? actions : null;
+  const timelineAt = timeline ? timeline[0].index : -1;
   return (
     <>
       {user?.kind === "user" ? (
@@ -3140,7 +3324,7 @@ const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current,
                 {pictures.length > 0 ? (
                   <div className="mb-1.5 flex flex-wrap gap-1.5">
                     {pictures.map((row) => (
-                      <img
+                      <PreviewImage
                         key={row.id}
                         src={`/api/sessions/${sessionId}/attachments/${encodeURIComponent(row.id)}`}
                         alt={row.name}
@@ -3183,31 +3367,32 @@ const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current,
         </div>
       ) : null}
       {shown.length > 0 ? (
-        // The turn that is running does not pop in: its rows arrive one after another, and a reply
-        // that is still being written would be drawn under the entrance's scale and translate, which
-        // shows as a ghosted text. The person's own message keeps its pop.
-        <Message from="assistant" animateIn={!(busy && current) && shown.some((row) => "fresh" in row && row.fresh === true)}>
+        // A turn's rows arrive one after another, each with its own entrance, and a reply that is
+        // still being written would be drawn under a block entrance's scale and translate, which
+        // shows as ghosted text. The block itself never pops: playing it when the turn ends — just
+        // as the person starts reading — made the whole answer grow from the corner at once.
+        <Message from="assistant" animateIn={false}>
           <MessageContent className="w-full gap-2">
-            {blocks.map((block) => {
+            {shown.map((item, index) => {
               // The last thought of the turn stays open while the turn runs, so a model that hands
               // its whole thought over at once does not have it fold the moment the answer starts.
-              const lastThought = shown.reduce((last, row, index) => (row.kind === "reasoning" ? index : last), -1);
+              const lastThought = shown.reduce((last, row, at) => (row.kind === "reasoning" ? at : last), -1);
               const live = (index: number) => busy && current && (index === shown.length - 1 || index === lastThought);
-              if (block.rows.length > 1) {
-                const tools = block.rows as { item: ToolRow; index: number }[];
+              if (timeline && (item.kind === "tool" || item.kind === "approval")) {
+                // The whole timeline is drawn once, where its first action happened.
+                if (index !== timelineAt) return null;
                 return (
-                  <ToolGroup
-                    key={block.key}
-                    rows={tools.map(({ item, index }) => ({ item, live: live(index) }))}
+                  <TurnActivity
+                    key={`activity-${item.id}`}
+                    rows={timeline.map((row) => ({ item: row.item, live: live(row.index) }))}
                     cwd={cwd}
                     sessionId={sessionId}
                     onApprove={onApprove}
                   />
                 );
               }
-              const { item, index } = block.rows[0];
               return (
-                <div key={block.key} className="w-full">
+                <div key={item.id} className="w-full">
                   <ThreadItem
                     item={item}
                     cwd={cwd}
@@ -3301,7 +3486,10 @@ function ReplyRow({ item }: { item: Extract<Item, { kind: "assistant" }> }) {
     [text, item.live],
   );
   const body = useMemo(() => (
-    <div className="prose prose-sm max-w-none dark:prose-invert">
+    // Nexon: a reply is prose, and prose wraps. An address, a path or an unbroken run of characters
+    // in it used to push the whole reply sideways into a scrollbar of its own; a fenced block keeps
+    // its own lines (`white-space: pre`), so it still scrolls inside its own box.
+    <div className="prose prose-sm max-w-none break-words [overflow-wrap:anywhere] dark:prose-invert">
       <ReactMarkdown remarkPlugins={[remarkGfm]} components={item.live ? markdownCodeLive : markdownCode}>{plain}</ReactMarkdown>
     </div>
   ), [plain, item.live]);

@@ -29,6 +29,8 @@ export interface ResponsesOptions {
   model?: string;
   /** Output limit from the resolved model entry; absent keeps the request body unchanged. */
   maxOutput?: number;
+  /** Let the API run web search on its own side for this model. */
+  nativeSearch?: boolean;
 }
 
 type Block = Record<string, unknown>;
@@ -134,6 +136,18 @@ function convertInput(messages: ChatMessage[]): { instructions: string; input: B
     }
     const content = inputContent(msg.content);
     if (msg.role === "assistant") {
+      // A reply that used a server-side tool carries output items the client cannot rebuild from
+      // `content` and `tool_calls`; they are echoed verbatim so the next request stays valid.
+      // Only this API's own items are echoed: a conversation switched here from another wire
+      // would otherwise send that wire's blocks as Responses input, and every later turn would be
+      // refused. Such a message is rebuilt from its text and tool calls instead.
+      if (Array.isArray(msg.native) && msg.native.length) {
+        const native = msg.native.map(asRecord).filter((item): item is Block => item !== undefined);
+        if (native.length && native.every(isResponsesItem)) {
+          input.push(...native);
+          continue;
+        }
+      }
       if (content.length) input.push({ role: "assistant", content });
       for (const call of msg.tool_calls ?? []) {
         input.push({
@@ -194,13 +208,104 @@ function toolCallFrom(item: Block, index: number): ToolCall {
   };
 }
 
+/** Whether an output item is a server-side search (which the harness must never run). */
+function isSearchItem(item: Block): boolean {
+  return item.type === "web_search_call";
+}
+
+/**
+ * Whether an item is one this API's Responses format has. A `native` list from another wire (a
+ * conversation switched here after a provider-side search) holds none of these, and is not echoed.
+ */
+function isResponsesItem(item: Block): boolean {
+  return typeof item.type === "string" && RESPONSES_ITEM_TYPES.has(item.type);
+}
+
+const RESPONSES_ITEM_TYPES = new Set([
+  "message", "function_call", "function_call_output", "reasoning", "web_search_call",
+  "file_search_call", "code_interpreter_call", "image_generation_call", "computer_call",
+  "computer_call_output", "local_shell_call", "local_shell_call_output", "custom_tool_call",
+  "custom_tool_call_output", "mcp_call", "mcp_list_tools", "mcp_approval_request", "item_reference",
+]);
+
+/**
+ * The query or queries one `web_search_call` asked for. The action is documented as
+ * `{ type: "search", query }`; a list is accepted defensively because the field has been
+ * widened over time, and an unknown action leaves the args empty rather than guessing one.
+ */
+function searchQueries(item: Block): string[] {
+  const action = asRecord(item.action);
+  if (!action) return [];
+  if (typeof action.query === "string" && action.query.trim()) return [action.query.trim()];
+  if (Array.isArray(action.queries)) {
+    return action.queries.filter((q): q is string => typeof q === "string" && q.trim() !== "").map((q) => q.trim());
+  }
+  return [];
+}
+
+function searchArgs(queries: string[]): Record<string, unknown> {
+  if (queries.length === 1) return { query: queries[0] };
+  return { queries };
+}
+
+interface Citation {
+  title: string;
+  url: string;
+}
+
+/** One URL citation attached to an output text part. */
+function citationOf(annotation: Block): Citation | undefined {
+  const detail = asRecord(annotation.url_citation) ?? annotation;
+  const url = typeof detail.url === "string" ? detail.url.trim() : "";
+  if (!url) return undefined;
+  const title = typeof detail.title === "string" && detail.title.trim() ? detail.title.trim() : "(untitled)";
+  return { title, url };
+}
+
+/** Every URL citation a message output item carries. */
+function citationsOf(item: Block): Citation[] {
+  if (item.type !== "message") return [];
+  const out: Citation[] = [];
+  const parts = Array.isArray(item.content) ? item.content : [];
+  for (const rawPart of parts) {
+    const part = asRecord(rawPart);
+    if (!part || !Array.isArray(part.annotations)) continue;
+    for (const rawAnnotation of part.annotations) {
+      const annotation = asRecord(rawAnnotation);
+      if (annotation?.type !== "url_citation") continue;
+      const citation = citationOf(annotation);
+      if (citation) out.push(citation);
+    }
+  }
+  return out;
+}
+
+/** The result text for one search card: what was searched and the sources the reply cited. */
+function searchOutput(queries: string[], citations: Citation[]): { ok: boolean; text: string } {
+  const queried = queries.length ? queries.map((q) => JSON.stringify(q)).join(", ") : "(unknown query)";
+  const lines = [`[websearch] server-side search for ${queried}`];
+  if (!citations.length) {
+    lines.push("(the model received no URL citation for this search)");
+    return { ok: true, text: lines.join("\n") };
+  }
+  citations.forEach((citation, index) => {
+    lines.push("", `${index + 1}. ${citation.title}`, `   ${sanitizeUrl(citation.url)}`);
+  });
+  return { ok: true, text: lines.join("\n") };
+}
+
 function errorMessageOf(payload: unknown): string {
   const root = asRecord(payload) ?? {};
   const err = asRecord(root.error) ?? root;
   return typeof err.message === "string" ? err.message : "the request failed";
 }
 
-function parseReply(payload: unknown, url: string, key: string | undefined): ModelReply {
+function parseReply(
+  payload: unknown,
+  url: string,
+  key: string | undefined,
+  onEvent?: (e: unknown) => void,
+): ModelReply {
   const root = asRecord(payload);
   if (!root) {
     throw new Error(`unexpected Responses payload from ${sanitizeUrl(url)}: expected an object`);
@@ -212,9 +317,14 @@ function parseReply(payload: unknown, url: string, key: string | undefined): Mod
   const output = Array.isArray(root.output) ? root.output : [];
   let content = "";
   const toolCalls: ToolCall[] = [];
+  const items: Block[] = [];
+  const searches: Array<{ queries: string[] }> = [];
+  const citations: Citation[] = [];
   output.forEach((raw, index) => {
     const item = asRecord(raw);
     if (!item) return;
+    items.push(item);
+    citations.push(...citationsOf(item));
     if (item.type === "message") {
       const parts = Array.isArray(item.content) ? item.content : [];
       for (const rawPart of parts) {
@@ -225,13 +335,27 @@ function parseReply(payload: unknown, url: string, key: string | undefined): Mod
       }
     } else if (item.type === "function_call") {
       toolCalls.push(toolCallFrom(item, index));
+    } else if (isSearchItem(item)) {
+      searches.push({ queries: searchQueries(item) });
     }
   });
+
+  // A server-side search is reported once, after the whole reply is read: the citations that make
+  // its card useful arrive in the message item, which may come after the search item itself.
+  for (const search of searches) {
+    const result = searchOutput(search.queries, citations);
+    onEvent?.({ type: "tool_start", name: "websearch", args: searchArgs(search.queries) });
+    onEvent?.({
+      type: "tool_end", name: "websearch", args: searchArgs(search.queries),
+      output: result.text, ok: result.ok, status: result.ok ? "ok" : "error",
+    });
+  }
 
   return {
     content: content || null,
     toolCalls,
     usage: usageOf(root.usage),
+    ...(searches.length ? { native: items } : {}),
   };
 }
 
@@ -257,6 +381,14 @@ interface StreamState {
   calls: Map<number, { id: string; name: string; args: string }>;
   usage: Usage;
   completed: boolean;
+  /** Output items by index, kept verbatim for a reply that used server-side search. */
+  items: Map<number, Block>;
+  /** The final output item list when the gateway sends one. */
+  finalItems?: Block[];
+  /** Searches seen, reported once each as tool events. */
+  searches: Array<{ id: string; queries: string[] }>;
+  started: Set<string>;
+  ended: Set<string>;
 }
 
 function newStreamState(): StreamState {
@@ -265,6 +397,10 @@ function newStreamState(): StreamState {
     calls: new Map(),
     usage: { promptTokens: 0, completionTokens: 0, cachedPromptTokens: 0 },
     completed: false,
+    items: new Map(),
+    searches: [],
+    started: new Set(),
+    ended: new Set(),
   };
 }
 
@@ -288,6 +424,73 @@ function absorbItem(state: StreamState, index: number, item: Block): void {
   if (typeof item.arguments === "string" && item.arguments) cur.args = item.arguments;
 }
 
+/** Remember one output item and the search it reports, if any. */
+function noteItem(state: StreamState, index: number, item: Block): void {
+  state.items.set(index, item);
+  if (!isSearchItem(item)) return;
+  const id = typeof item.id === "string" && item.id ? item.id : `search_${index}`;
+  const queries = searchQueries(item);
+  const known = state.searches.find((search) => search.id === id);
+  if (!known) state.searches.push({ id, queries });
+  else if (!known.queries.length && queries.length) known.queries = queries;
+}
+
+/** A search card starts as soon as its query is known, so the page can draw the wait. */
+function announceSearch(state: StreamState, onEvent: (e: unknown) => void): void {
+  for (const search of state.searches) {
+    if (state.started.has(search.id)) continue;
+    state.started.add(search.id);
+    onEvent({ type: "tool_start", name: "websearch", args: searchArgs(search.queries) });
+  }
+}
+
+/** The output items a reply should echo back; empty when no server-side search ran. */
+function nativeItems(state: StreamState): Block[] {
+  const final = state.finalItems;
+  if (final?.some(isSearchItem)) return final;
+  const collected = [...state.items.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, item]) => item);
+  return collected.some(isSearchItem) ? collected : [];
+}
+
+/** Citations across the message items, each kept once. */
+function collectCitations(items: Block[]): Citation[] {
+  const out: Citation[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    for (const citation of citationsOf(item)) {
+      const key = `${citation.url}\n${citation.title}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(citation);
+    }
+  }
+  return out;
+}
+
+/**
+ * Report the search cards a streamed reply made. The result text carries the citations, so it is
+ * only known once the reply is whole; the start was already sent when the query arrived.
+ */
+function finishSearchEvents(state: StreamState, onEvent: (e: unknown) => void): void {
+  const items = nativeItems(state);
+  const citations = collectCitations(items);
+  for (const search of state.searches) {
+    if (!state.started.has(search.id)) {
+      state.started.add(search.id);
+      onEvent({ type: "tool_start", name: "websearch", args: searchArgs(search.queries) });
+    }
+    if (state.ended.has(search.id)) continue;
+    state.ended.add(search.id);
+    const result = searchOutput(search.queries, citations);
+    onEvent({
+      type: "tool_end", name: "websearch", args: searchArgs(search.queries),
+      output: result.text, ok: result.ok, status: result.ok ? "ok" : "error",
+    });
+  }
+}
+
 function stateToReply(state: StreamState): ModelReply {
   const toolCalls: ToolCall[] = [...state.calls.entries()]
     .sort((a, b) => a[0] - b[0])
@@ -296,7 +499,13 @@ function stateToReply(state: StreamState): ModelReply {
       name: c.name || "bash",
       arguments: toolArguments(c.args || "{}"),
     }));
-  return { content: state.content || null, toolCalls, usage: state.usage };
+  const native = nativeItems(state);
+  return {
+    content: state.content || null,
+    toolCalls,
+    usage: state.usage,
+    ...(native.some(isSearchItem) ? { native } : {}),
+  };
 }
 
 export class OpenAIResponsesProvider implements Provider {
@@ -304,12 +513,14 @@ export class OpenAIResponsesProvider implements Provider {
   private readonly baseUrl: string | undefined;
   private readonly model: string | undefined;
   private readonly maxOutput: number | undefined;
+  private readonly nativeSearch: boolean;
 
   constructor(options: ResponsesOptions = {}) {
     this.apiKey = options.apiKey;
     this.baseUrl = options.baseUrl;
     this.model = options.model;
     this.maxOutput = options.maxOutput;
+    this.nativeSearch = options.nativeSearch === true;
   }
 
   private credential(cfg: Config): string | undefined {
@@ -332,6 +543,9 @@ export class OpenAIResponsesProvider implements Provider {
     if (converted.instructions) body.instructions = converted.instructions;
 
     const mappedTools = convertTools(tools);
+    // The server tool is declared next to the client's own; the API runs it itself, so it never
+    // reaches the harness's tool runner.
+    if (this.nativeSearch) mappedTools.push({ type: "web_search_preview" });
     if (mappedTools.length) {
       body.tools = mappedTools;
       body.tool_choice = opts?.toolChoice === "none" ? "none" : "auto";
@@ -389,20 +603,25 @@ export class OpenAIResponsesProvider implements Provider {
       }
 
       if (stream) return await this.readStream(res, onEvent as (e: unknown) => void, key);
-      return await this.readJson(res, url, key);
+      return await this.readJson(res, url, key, onEvent);
     } finally {
       abort.cancel();
     }
   }
 
-  private async readJson(res: Response, url: string, key: string | undefined): Promise<ModelReply> {
+  private async readJson(
+    res: Response,
+    url: string,
+    key: string | undefined,
+    onEvent?: (e: unknown) => void,
+  ): Promise<ModelReply> {
     let payload: unknown;
     try {
       payload = await res.json();
     } catch {
       throw new Error(`Responses returned invalid JSON from ${sanitizeUrl(url)}`);
     }
-    return parseReply(payload, url, key);
+    return parseReply(payload, url, key, onEvent);
   }
 
   private async readStream(
@@ -439,8 +658,13 @@ export class OpenAIResponsesProvider implements Provider {
       }
 
       if (type === "response.output_item.added" || type === "response.output_item.done") {
+        const index = num(event.output_index);
         const item = asRecord(event.item);
-        if (item) absorbItem(state, num(event.output_index), item);
+        if (item) {
+          absorbItem(state, index, item);
+          noteItem(state, index, item);
+          announceSearch(state, onEvent);
+        }
         return;
       }
 
@@ -485,11 +709,13 @@ export class OpenAIResponsesProvider implements Provider {
           // Some gateways only send the final item list; fill in anything the
           // incremental events did not carry.
           const output = Array.isArray(response.output) ? response.output : [];
+          if (output.length) state.finalItems = output.map((raw) => asRecord(raw)).filter((item): item is Block => item !== undefined);
           output.forEach((raw, index) => {
             const item = asRecord(raw);
             if (!item) return;
-            if (item.type === "function_call") absorbItem(state, index, item);
-            else if (item.type === "message" && !state.content) {
+            absorbItem(state, index, item);
+            noteItem(state, index, item);
+            if (item.type === "message" && !state.content) {
               const parts = Array.isArray(item.content) ? item.content : [];
               for (const rawPart of parts) {
                 const part = asRecord(rawPart);
@@ -497,6 +723,7 @@ export class OpenAIResponsesProvider implements Provider {
               }
             }
           });
+          announceSearch(state, onEvent);
         }
       }
     };
@@ -519,6 +746,10 @@ export class OpenAIResponsesProvider implements Provider {
       if (err instanceof Error && err.name === "AbortError") throw err;
       throw new Error(`Responses stream interrupted: ${redact(err, key)}`);
     }
+
+    // Close the search cards even when the stream ended badly: the page must not keep a pending
+    // card for a search that is over.
+    finishSearchEvents(state, onEvent);
 
     // A drop after useful output still returns what arrived; only an empty,
     // unfinished stream is an error.

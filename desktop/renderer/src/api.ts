@@ -288,7 +288,9 @@ export const api = {
   overview: (cwd?: string | null) =>
     request<Overview>(`/api/state${cwd === null ? "?no_project=1" : cwd ? `?cwd=${encodeURIComponent(cwd)}` : ""}`),
   settings: () => request<Settings>("/api/settings"),
-  saveSetting: (key: string, value: unknown) => request<Settings>("/api/settings", { key, value }),
+  /** `confirm` answers a refusal the service asks the person about; without it a refused save changes nothing. */
+  saveSetting: (key: string, value: unknown, confirm = false) =>
+    request<Settings>("/api/settings", confirm ? { key, value, confirm: true } : { key, value }),
   createSession: (cwd?: string | null) =>
     request<{ id: string }>("/api/sessions", cwd === null ? { no_project: true } : cwd ? { cwd } : {}),
   session: (id: string) => request<{ state: SessionState; history: UiEvent[]; seq: number }>(`/api/sessions/${id}`),
@@ -434,6 +436,10 @@ export const api = {
     request<{ key: KeyDescription }>(`/api/providers/${encodeURIComponent(id)}/key`, { key }),
   clearProviderKey: (id: string) =>
     request<{ key: KeyDescription }>(`/api/providers/${encodeURIComponent(id)}/key`, {}, "DELETE"),
+  /** The built-in search key's status and mask; the key itself is never sent to the page. */
+  searchKey: () => request<{ key: KeyDescription }>("/api/search-key"),
+  /** Stores the search key beside the provider keys; `null` removes it. */
+  saveSearchKey: (key: string | null) => request<{ key: KeyDescription }>("/api/search-key", { key }),
   probeProvider: (id: string) =>
     request<{
       ok: boolean;

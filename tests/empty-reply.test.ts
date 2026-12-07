@@ -41,6 +41,23 @@ test("empty reply: 3 consecutive empty replies stop with status=empty_replies", 
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test("empty reply: a reply that only ran a server-side search is NOT an empty reply", async () => {
+  const dir = tmp();
+  // The provider searched on its own side and wrote nothing: the round is real work, and it has to
+  // reach the transcript. Retrying it would run the same search again and drop what it found.
+  const native = [{ type: "server_tool_use", id: "s1", name: "web_search", input: { query: "nexon" } }];
+  const provider = new ScriptProvider([
+    { content: null, toolCalls: [], native, usage: { promptTokens: 10, completionTokens: 10, cachedPromptTokens: 0 } },
+  ]);
+  const agent = new Agent({ sessionDir: path.join(dir, "s"), task: "t", provider,
+    configOverride: { workdir: dir, stallThreshold: 0 } });
+  const result = await agent.run();
+  assert.equal(result.status, "done");
+  assert.equal(result.meta.emptyReplies, 0);
+  assert.equal(result.meta.modelCalls, 1, "the turn ended on that reply instead of asking again");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test("empty reply: an empty reply accompanied by a tool call is NOT an empty reply", async () => {
   const dir = tmp();
   const tc = { id: "c1", name: "bash", arguments: { command: "echo hi > f.txt", description: "Write a file" } };

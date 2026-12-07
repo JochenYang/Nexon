@@ -128,12 +128,21 @@ export interface ChatMessage {
   content: string | ContentPart[] | null;
   tool_calls?: ToolCall[];
   tool_call_id?: string;
+  /**
+   * Provider-native content blocks (Anthropic) or output items (Responses), kept verbatim so the
+   * next request can send a server-side tool round back exactly as the API expects. Only set when
+   * the reply used a server-side tool; ordinary turns stay reconstructed from `content` and
+   * `tool_calls`, so the model's own transcript edits keep working.
+   */
+  native?: unknown[];
 }
 
 export interface ModelReply {
   content: string | null;
   toolCalls: ToolCall[];
   usage: Usage;
+  /** See {@link ChatMessage.native}; absent for a reply that used no server-side tool. */
+  native?: unknown[];
 }
 
 export interface Meta {

@@ -60,6 +60,8 @@ const PAGES: { id: SettingsPageId; title: string; lede: string; icon: LucideIcon
 export interface SettingsWindowProps {
   settings: Record<string, unknown>;
   change: (key: string, value: unknown) => void;
+  /** Reads the saved settings again, for a page that saves one itself and must show what was kept. */
+  reloadSettings: () => Promise<void>;
   session: SessionState | null;
   overview: Overview | null;
   onClose: () => void;
@@ -68,6 +70,7 @@ export interface SettingsWindowProps {
 export function SettingsWindow({
   settings,
   change,
+  reloadSettings,
   session,
   overview,
   onClose,
@@ -145,7 +148,7 @@ export function SettingsWindow({
             {page === "memory" ? (
               <MemoryPage projects={overview?.projects ?? []} current={session?.cwd ?? overview?.cwd ?? ""} />
             ) : null}
-            {page === "tools" ? <ToolsPage session={session} /> : null}
+            {page === "tools" ? <ToolsPage session={session} settings={settings} reloadSettings={reloadSettings} /> : null}
             {page === "data" ? <DataPage overview={overview} settings={settings} /> : null}
           </div>
         </div>

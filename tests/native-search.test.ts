@@ -1,0 +1,609 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+
+import { Agent } from "../src/agent.js";
+import { OpenAIChatProvider } from "../src/provider.js";
+import { AnthropicProvider } from "../src/providers/anthropic.js";
+import { resolveProvider } from "../src/providers/resolve.js";
+import { saveProvider } from "../src/providers/store.js";
+import { OpenAIResponsesProvider } from "../src/providers/responses.js";
+import { saveSettings } from "../src/session.js";
+import { builtinToolDefinitions } from "../src/tools/index.js";
+import { runWebsearch } from "../src/tools/websearch.js";
+import type { Provider } from "../src/provider.js";
+import type { ChatMessage, Config, ModelReply } from "../src/types.js";
+
+const baseCfg: Config = {
+  model: "cfg-model",
+  apiBase: "http://127.0.0.1:1/v1",
+  apiKeyEnv: "NEXON_TEST_NATIVE_SEARCH_NO_KEY",
+  workdir: "/tmp",
+  bashTimeoutS: 5,
+  toolOutputMaxChars: 1000,
+  contextWindow: 0,
+  maxTurns: 5,
+  maxCostUsd: null,
+  stallThreshold: 0,
+  stallHardStop: 1,
+  stallForceFinal: false,
+  stallFinalTimeoutMs: 1000,
+  recursionMaxDepth: 0,
+  pricing: { input: 0, output: 0 },
+};
+
+function makeCfg(over: Partial<Config> = {}): Config {
+  return { ...baseCfg, ...over };
+}
+
+function tmpHome(prefix = "nexon-native-search-"): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function cleanup(dir: string): void {
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+}
+
+interface Recorded {
+  url: string;
+  body: string;
+}
+
+interface Stub {
+  url: string;
+  requests: Recorded[];
+  close(): Promise<void>;
+}
+
+async function stub(
+  handler: (req: http.IncomingMessage, res: http.ServerResponse, body: string) => void,
+): Promise<Stub> {
+  const requests: Recorded[] = [];
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
+    req.on("end", () => {
+      const body = Buffer.concat(chunks).toString("utf8");
+      requests.push({ url: req.url ?? "", body });
+      handler(req, res, body);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address() as AddressInfo;
+  return {
+    url: `http://127.0.0.1:${addr.port}`,
+    requests,
+    close: async () => {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+function sse(res: http.ServerResponse, events: unknown[]): void {
+  res.writeHead(200, { "content-type": "text/event-stream" });
+  for (const event of events) res.write(`data: ${JSON.stringify(event)}\n\n`);
+  res.end();
+}
+
+function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
+  res.writeHead(status, { "content-type": "application/json" });
+  res.end(JSON.stringify(body));
+}
+
+const tools = [{
+  type: "function",
+  function: {
+    name: "bash",
+    description: "run a command",
+    parameters: { type: "object", properties: { command: { type: "string" } } },
+  },
+}];
+
+const messages: ChatMessage[] = [
+  { role: "system", content: "sys" },
+  { role: "user", content: "hi" },
+];
+
+function bodyOf(request: Recorded): Record<string, unknown> {
+  return JSON.parse(request.body) as Record<string, unknown>;
+}
+
+const ANTHROPIC_SEARCH_TOOL = { type: "web_search_20250305", name: "web_search", max_uses: 5 };
+
+test("resolve carries a model's nativeSearch flag to the provider", () => {
+  const home = tmpHome();
+  try {
+    saveProvider(home, {
+      name: "Native",
+      protocol: "anthropic",
+      apiBase: "https://native.example.test/v1",
+      models: [{ id: "with-search", nativeSearch: true }],
+      defaultModel: "with-search",
+    });
+    const first = resolveProvider({ home, env: {} });
+    assert.equal(first.nativeSearch, true);
+    assert.ok(first.providerId);
+
+    const profile = saveProvider(home, {
+      name: "Native",
+      protocol: "anthropic",
+      apiBase: "https://native.example.test/v1",
+      id: first.providerId,
+      models: [{ id: "without-search" }],
+      defaultModel: "without-search",
+    });
+    const off = resolveProvider({ home, env: {}, providerId: profile.id });
+    assert.equal(off.nativeSearch, undefined, "an entry that declares nothing carries nothing");
+  } finally {
+    cleanup(home);
+  }
+});
+
+test("Anthropic sends the server search tool only when the model declares nativeSearch", async () => {
+  const server = await stub((_req, res) => {
+    sendJson(res, 200, { content: [{ type: "text", text: "ok" }], usage: { input_tokens: 1, output_tokens: 1 } });
+  });
+  try {
+    const withSearch = new AnthropicProvider({
+      apiKeyEnv: "", baseUrl: `${server.url}/v1`, model: "claude-test", nativeSearch: true,
+    });
+    await withSearch.chat(messages, tools, makeCfg());
+    const on = bodyOf(server.requests[0]);
+    assert.deepEqual((on.tools as unknown[])[1], ANTHROPIC_SEARCH_TOOL, "the server tool follows the client tools");
+    assert.deepEqual(on.tool_choice, { type: "auto" });
+
+    const without = new AnthropicProvider({
+      apiKeyEnv: "", baseUrl: `${server.url}/v1`, model: "claude-test",
+    });
+    await without.chat(messages, tools, makeCfg());
+    const off = bodyOf(server.requests[1]);
+    assert.deepEqual(off.tools, [{
+      name: "bash",
+      description: "run a command",
+      input_schema: { type: "object", properties: { command: { type: "string" } } },
+    }]);
+  } finally {
+    await server.close();
+  }
+});
+
+test("Anthropic reports a server search and echoes its blocks into the next request", async () => {
+  const server = await stub((_req, res) => {
+    if (server.requests.length > 1) {
+      return sse(res, [
+        { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+        { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "next" } },
+        { type: "content_block_stop", index: 0 },
+        { type: "message_stop" },
+      ]);
+    }
+    sse(res, [
+      { type: "message_start", message: { usage: { input_tokens: 4 } } },
+      {
+        type: "content_block_start", index: 0,
+        content_block: { type: "server_tool_use", id: "srvtoolu_1", name: "web_search", input: {} },
+      },
+      { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"query":"nexon native search"}' } },
+      { type: "content_block_stop", index: 0 },
+      {
+        type: "content_block_start", index: 1,
+        content_block: {
+          type: "web_search_tool_result", tool_use_id: "srvtoolu_1",
+          content: [{ type: "web_search_result", title: "Nexon", url: "https://example.com/nexon" }],
+        },
+      },
+      { type: "content_block_stop", index: 1 },
+      { type: "content_block_start", index: 2, content_block: { type: "text", text: "" } },
+      { type: "content_block_delta", index: 2, delta: { type: "text_delta", text: "Found it." } },
+      { type: "content_block_stop", index: 2 },
+      { type: "message_delta", usage: { output_tokens: 6 } },
+      { type: "message_stop" },
+    ]);
+  });
+  try {
+    const provider = new AnthropicProvider({
+      apiKeyEnv: "", baseUrl: `${server.url}/v1`, model: "claude-test", nativeSearch: true,
+    });
+    const events: Array<Record<string, unknown>> = [];
+    const reply = await provider.chat(messages, tools, makeCfg(), (event) => {
+      events.push(event as Record<string, unknown>);
+    });
+
+    assert.equal(reply.content, "Found it.");
+    assert.equal(reply.toolCalls.length, 0, "a server search is never handed to the tool runner");
+    assert.ok(Array.isArray(reply.native));
+    assert.deepEqual(reply.native?.[0], {
+      type: "server_tool_use", id: "srvtoolu_1", name: "web_search", input: { query: "nexon native search" },
+    });
+    assert.deepEqual(reply.native?.[1], {
+      type: "web_search_tool_result", tool_use_id: "srvtoolu_1",
+      content: [{ type: "web_search_result", title: "Nexon", url: "https://example.com/nexon" }],
+    });
+
+    const start = events.find((event) => event.type === "tool_start");
+    assert.deepEqual(start, { type: "tool_start", name: "websearch", args: { query: "nexon native search" } });
+    const end = events.find((event) => event.type === "tool_end");
+    assert.deepEqual(end?.args, { query: "nexon native search" });
+    assert.equal(end?.name, "websearch");
+    assert.equal(end?.ok, true);
+    assert.match(String(end?.output), /Nexon/);
+    assert.match(String(end?.output), /https:\/\/example\.com\/nexon/);
+
+    const transcript: ChatMessage[] = [
+      { role: "user", content: "find nexon" },
+      { role: "assistant", content: reply.content, native: reply.native },
+      { role: "user", content: "continue" },
+    ];
+    await provider.chat(transcript, tools, makeCfg(), () => undefined);
+
+    const next = bodyOf(server.requests[1]);
+    const sent = next.messages as Array<Record<string, unknown>>;
+    assert.deepEqual(sent[1], { role: "assistant", content: reply.native }, "the server blocks go back verbatim");
+    assert.deepEqual(sent[1].content, [...(reply.native ?? [])]);
+  } finally {
+    await server.close();
+  }
+});
+
+test("Responses sends the web search tool only when the model declares nativeSearch", async () => {
+  const server = await stub((_req, res) => {
+    sendJson(res, 200, {
+      status: "completed",
+      output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }],
+      usage: { input_tokens: 1, output_tokens: 1 },
+    });
+  });
+  try {
+    const withSearch = new OpenAIResponsesProvider({
+      baseUrl: `${server.url}/v1`, model: "responses-model", nativeSearch: true,
+    });
+    await withSearch.chat(messages, tools, makeCfg());
+    const on = bodyOf(server.requests[0]);
+    assert.deepEqual((on.tools as unknown[])[1], { type: "web_search_preview" });
+    assert.equal(on.tool_choice, "auto");
+
+    const without = new OpenAIResponsesProvider({
+      baseUrl: `${server.url}/v1`, model: "responses-model",
+    });
+    await without.chat(messages, tools, makeCfg());
+    const off = bodyOf(server.requests[1]);
+    assert.deepEqual(off.tools, [{
+      type: "function",
+      name: "bash",
+      description: "run a command",
+      parameters: { type: "object", properties: { command: { type: "string" } } },
+    }]);
+  } finally {
+    await server.close();
+  }
+});
+
+test("Responses reports a server search and echoes its output items into the next request", async () => {
+  const searchItem = {
+    type: "web_search_call", id: "ws_1", status: "completed",
+    action: { type: "search", query: "nexon native search" },
+  };
+  const messageItem = {
+    type: "message", id: "msg_1", role: "assistant", status: "completed",
+    content: [{
+      type: "output_text", text: "Found it.", annotations: [{
+        type: "url_citation", url: "https://example.com/nexon", title: "Nexon", start_index: 0, end_index: 8,
+      }],
+    }],
+  };
+
+  const server = await stub((_req, res) => {
+    if (server.requests.length > 1) {
+      return sse(res, [
+        { type: "response.output_text.delta", delta: "next" },
+        { type: "response.completed", response: { usage: { input_tokens: 2, output_tokens: 1 } } },
+      ]);
+    }
+    sse(res, [
+      { type: "response.output_item.added", output_index: 0, item: { ...searchItem, status: "in_progress" } },
+      { type: "response.output_item.done", output_index: 0, item: searchItem },
+      { type: "response.output_text.delta", delta: "Found it." },
+      { type: "response.output_item.done", output_index: 1, item: messageItem },
+      { type: "response.completed", response: { usage: { input_tokens: 4, output_tokens: 3 }, output: [searchItem, messageItem] } },
+    ]);
+  });
+  try {
+    const provider = new OpenAIResponsesProvider({
+      baseUrl: `${server.url}/v1`, model: "responses-model", nativeSearch: true,
+    });
+    const events: Array<Record<string, unknown>> = [];
+    const reply = await provider.chat(messages, tools, makeCfg(), (event) => {
+      events.push(event as Record<string, unknown>);
+    });
+
+    assert.equal(reply.content, "Found it.");
+    assert.equal(reply.toolCalls.length, 0, "a server search is never handed to the tool runner");
+    assert.deepEqual(reply.native, [searchItem, messageItem]);
+
+    const start = events.find((event) => event.type === "tool_start");
+    assert.deepEqual(start, { type: "tool_start", name: "websearch", args: { query: "nexon native search" } });
+    const end = events.find((event) => event.type === "tool_end");
+    assert.deepEqual(end?.args, { query: "nexon native search" });
+    assert.equal(end?.name, "websearch");
+    assert.equal(end?.ok, true);
+    assert.match(String(end?.output), /Nexon/);
+    assert.match(String(end?.output), /https:\/\/example\.com\/nexon/);
+
+    const transcript: ChatMessage[] = [
+      { role: "user", content: "find nexon" },
+      { role: "assistant", content: reply.content, native: reply.native },
+      { role: "user", content: "continue" },
+    ];
+    await provider.chat(transcript, tools, makeCfg(), () => undefined);
+
+    const next = bodyOf(server.requests[1]);
+    const input = next.input as Array<Record<string, unknown>>;
+    assert.deepEqual(input[1], searchItem, "the web_search_call item goes back verbatim");
+    assert.deepEqual(input[2], messageItem);
+    assert.deepEqual(input[3], { role: "user", content: [{ type: "input_text", text: "continue" }] });
+  } finally {
+    await server.close();
+  }
+});
+
+class CaptureProvider implements Provider {
+  tools: unknown[] = [];
+  async chat(_messages: ChatMessage[], offered: unknown[]): Promise<ModelReply> {
+    this.tools = offered;
+    return { content: "done", toolCalls: [], usage: { promptTokens: 1, completionTokens: 1 } };
+  }
+}
+
+function toolNames(offered: unknown[]): string[] {
+  return offered
+    .map((definition) => {
+      const fn = definition && typeof definition === "object"
+        ? (definition as { function?: { name?: unknown } }).function
+        : undefined;
+      return typeof fn?.name === "string" ? fn.name : "";
+    })
+    .filter((name) => name !== "");
+}
+
+function withEnv(changes: Record<string, string | undefined>): () => void {
+  const previous = new Map<string, string | undefined>();
+  for (const [name, value] of Object.entries(changes)) {
+    previous.set(name, process.env[name]);
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+  return () => {
+    for (const [name, value] of previous) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  };
+}
+
+test("the built-in websearch is offered only when an endpoint and key are both configured", async () => {
+  const restore = withEnv({ NEXON_SEARCH_URL: undefined, NEXON_SEARCH_KEY: undefined });
+  try {
+    // No environment values and no settings: the tool cannot work, so it is not offered.
+    const home = tmpHome();
+    const first = new CaptureProvider();
+    try {
+      const agent = new Agent({ sessionDir: path.join(home, "session-a"), task: "hi", home, provider: first });
+      await agent.run();
+      assert.equal(toolNames(first.tools).includes("websearch"), false, "unconfigured: absent");
+    } finally {
+      cleanup(home);
+    }
+
+    // The URL may come from settings.json, but the key still comes from the environment.
+    const configuredHome = tmpHome();
+    const second = new CaptureProvider();
+    const restoreKey = withEnv({ NEXON_SEARCH_KEY: "sk-search-test-key" });
+    try {
+      saveSettings({ search_url: "https://search.example/api" }, configuredHome);
+      const agent = new Agent({
+        sessionDir: path.join(configuredHome, "session-b"), task: "hi", home: configuredHome, provider: second,
+      });
+      await agent.run();
+      assert.equal(toolNames(second.tools).includes("websearch"), true, "settings search_url plus env key: present");
+    } finally {
+      restoreKey();
+      cleanup(configuredHome);
+    }
+  } finally {
+    restore();
+  }
+});
+
+test("without a URL or without a key the built-in tool is left out of the offered list", () => {
+  const off = toolNames(builtinToolDefinitions({ websearch: false }));
+  assert.equal(off.includes("websearch"), false);
+  assert.equal(off.includes("fetch"), true, "the other built-ins stay");
+  const on = toolNames(builtinToolDefinitions({ websearch: true }));
+  assert.equal(on.includes("websearch"), true);
+});
+
+test("the built-in search takes its endpoint from settings when the env URL is absent", async () => {
+  const seen: string[] = [];
+  const fetchImpl = (async (input: RequestInfo | URL) => {
+    seen.push(String(input));
+    return new Response(JSON.stringify({
+      results: [{ title: "Nexon", url: "https://example.com/nexon", snippet: "s" }],
+    }), { status: 200, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+
+  const fromSettings = await runWebsearch({ query: "nexon" }, {
+    env: { NEXON_SEARCH_KEY: "sk-settings-test" },
+    settingsUrl: "https://search.example/api",
+    fetchImpl,
+  });
+  assert.equal(fromSettings.ok, true, fromSettings.text);
+  assert.equal(new URL(seen[0]).origin, "https://search.example");
+  assert.equal(new URL(seen[0]).pathname, "/api");
+
+  // The environment still wins when both are present.
+  await runWebsearch({ query: "nexon" }, {
+    env: { NEXON_SEARCH_URL: "https://env.example/query", NEXON_SEARCH_KEY: "sk-settings-test" },
+    settingsUrl: "https://search.example/api",
+    fetchImpl,
+  });
+  assert.equal(new URL(seen[1]).origin, "https://env.example");
+});
+
+test("a conversation switched between wires never sends another provider's native blocks", async () => {
+  // A provider-side search leaves blocks only that provider's API understands. The conversation can
+  // be switched to another provider afterwards, and its next request must be one that wire accepts.
+  const anthropicBlocks = [
+    { type: "server_tool_use", id: "srvtoolu_1", name: "web_search", input: { query: "nexon" } },
+    { type: "web_search_tool_result", tool_use_id: "srvtoolu_1", content: [] },
+  ];
+  const responsesItems = [
+    { type: "web_search_call", id: "ws_1", status: "completed", action: { type: "search", query: "nexon" } },
+  ];
+
+  const chat = await stub((_req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n');
+    res.write("data: [DONE]\n\n");
+    res.end();
+  });
+  const messagesApi = await stub((_req, res) => {
+    sendJson(res, 200, { content: [{ type: "text", text: "ok" }], usage: { input_tokens: 1, output_tokens: 1 } });
+  });
+  const responsesApi = await stub((_req, res) => {
+    sendJson(res, 200, {
+      status: "completed",
+      output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }],
+      usage: { input_tokens: 1, output_tokens: 1 },
+    });
+  });
+  try {
+    const fromAnthropic: ChatMessage[] = [
+      { role: "user", content: "find it" },
+      { role: "assistant", content: "Found it.", native: anthropicBlocks },
+      { role: "user", content: "continue" },
+    ];
+    const fromResponses: ChatMessage[] = [
+      { role: "user", content: "find it" },
+      { role: "assistant", content: "Found it.", native: responsesItems },
+      { role: "user", content: "continue" },
+    ];
+
+    await new OpenAIChatProvider({ baseUrl: `${chat.url}/v1`, model: "chat-model" })
+      .chat(fromAnthropic, tools, makeCfg());
+    const chatSent = bodyOf(chat.requests[0]).messages as Array<Record<string, unknown>>;
+    assert.deepEqual(chatSent[1], { role: "assistant", content: "Found it." }, "chat completions gets the text only");
+    assert.equal(JSON.stringify(chatSent).includes("server_tool_use"), false);
+
+    await new AnthropicProvider({ apiKeyEnv: "", baseUrl: `${messagesApi.url}/v1`, model: "claude-test" })
+      .chat(fromResponses, tools, makeCfg());
+    const messagesSent = bodyOf(messagesApi.requests[0]).messages as Array<Record<string, unknown>>;
+    assert.deepEqual(
+      messagesSent[1],
+      { role: "assistant", content: [{ type: "text", text: "Found it." }] },
+      "Messages gets its own blocks, rebuilt from the text",
+    );
+    assert.equal(JSON.stringify(messagesSent).includes("web_search_call"), false);
+
+    await new OpenAIResponsesProvider({ baseUrl: `${responsesApi.url}/v1`, model: "responses-model" })
+      .chat(fromAnthropic, tools, makeCfg());
+    const input = bodyOf(responsesApi.requests[0]).input as Array<Record<string, unknown>>;
+    assert.deepEqual(
+      input[1],
+      { role: "assistant", content: [{ type: "input_text", text: "Found it." }] },
+      "Responses gets its own items, rebuilt from the text",
+    );
+    assert.equal(JSON.stringify(input).includes("server_tool_use"), false);
+  } finally {
+    await chat.close();
+    await messagesApi.close();
+    await responsesApi.close();
+  }
+});
+
+test("a non-streaming Anthropic reply echoes its search blocks without an empty text block", async () => {
+  const server = await stub((_req, res) => {
+    sendJson(res, 200, {
+      content: [
+        // The API opens a reply with an empty text block; echoed back as it is, the next request
+        // carries a block the API refuses.
+        { type: "text", text: "" },
+        { type: "server_tool_use", id: "srvtoolu_1", name: "web_search", input: { query: "nexon" } },
+        {
+          type: "web_search_tool_result", tool_use_id: "srvtoolu_1",
+          content: [{ type: "web_search_result", title: "Nexon", url: "https://example.com/nexon" }],
+        },
+        { type: "text", text: "Found it." },
+      ],
+      usage: { input_tokens: 3, output_tokens: 4 },
+    });
+  });
+  try {
+    const provider = new AnthropicProvider({
+      apiKeyEnv: "", baseUrl: `${server.url}/v1`, model: "claude-test", nativeSearch: true,
+    });
+    const reply = await provider.chat(messages, tools, makeCfg());
+    assert.equal(reply.content, "Found it.");
+    assert.deepEqual((reply.native ?? []).map((block) => (block as { type: string }).type), [
+      "server_tool_use", "web_search_tool_result", "text",
+    ]);
+    assert.equal(JSON.stringify(reply.native).includes('"text":""'), false);
+  } finally {
+    await server.close();
+  }
+});
+
+test("a reply that only carried another wire's blocks is not sent at all", async () => {
+  // A provider-side search round with no text and no tool calls: on the wire that produced it the
+  // blocks are the reply, on every other wire there is nothing left to send. An assistant message
+  // with `content: null` and no tool calls is refused by strict endpoints, so it is dropped.
+  const chat = await stub((_req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n');
+    res.write("data: [DONE]\n\n");
+    res.end();
+  });
+  const messagesApi = await stub((_req, res) => {
+    sendJson(res, 200, { content: [{ type: "text", text: "ok" }], usage: { input_tokens: 1, output_tokens: 1 } });
+  });
+  const responsesApi = await stub((_req, res) => {
+    sendJson(res, 200, {
+      status: "completed",
+      output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }],
+      usage: { input_tokens: 1, output_tokens: 1 },
+    });
+  });
+  try {
+    const anthropicBlocks = [{ type: "server_tool_use", id: "s1", name: "web_search", input: { query: "nexon" } }];
+    const responsesItems = [{ type: "web_search_call", id: "ws_1", status: "completed", action: { type: "search", query: "nexon" } }];
+    const withNative = (native: unknown[]): ChatMessage[] => [
+      { role: "user", content: "find it" },
+      { role: "assistant", content: null, native },
+      { role: "user", content: "continue" },
+    ];
+
+    await new OpenAIChatProvider({ baseUrl: `${chat.url}/v1`, model: "chat-model" })
+      .chat(withNative(anthropicBlocks), tools, makeCfg());
+    const chatSent = bodyOf(chat.requests[0]).messages as unknown[];
+    assert.equal(chatSent.length, 2, "chat completions gets the two user messages and nothing else");
+    assert.equal(JSON.stringify(chatSent).includes("assistant"), false);
+
+    await new AnthropicProvider({ apiKeyEnv: "", baseUrl: `${messagesApi.url}/v1`, model: "claude-test" })
+      .chat(withNative(responsesItems), tools, makeCfg());
+    const messagesSent = bodyOf(messagesApi.requests[0]).messages as unknown[];
+    assert.equal(messagesSent.length, 2);
+
+    await new OpenAIResponsesProvider({ baseUrl: `${responsesApi.url}/v1`, model: "responses-model" })
+      .chat(withNative(anthropicBlocks), tools, makeCfg());
+    const input = bodyOf(responsesApi.requests[0]).input as unknown[];
+    assert.equal(input.length, 2);
+  } finally {
+    await chat.close();
+    await messagesApi.close();
+    await responsesApi.close();
+  }
+});

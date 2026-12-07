@@ -9,6 +9,7 @@ import type { Provider } from "../src/provider.js";
 import type { ChatMessage, Config } from "../src/types.js";
 import { describeToolCall, isBuiltinTool, runBuiltinTool, BUILTIN_TOOL_DEFINITIONS } from "../src/tools/index.js";
 import { decideBuiltinTool } from "../src/policy.js";
+import { saveSettings } from "../src/session.js";
 
 const SECRET_URL = "http://alice:supersecret@127.0.0.1:9/?token=tok_live_123456&api_key=key_live_abcdef&q=kept";
 
@@ -78,6 +79,10 @@ test("the agent offers fetch and websearch next to bash and MCP tools, and the r
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-tools-agent-"));
   const work = path.join(root, "work");
   fs.mkdirSync(work, { recursive: true });
+  // The tool is offered only when it can work: an endpoint from settings, the key from the env.
+  const previousKey = process.env.NEXON_SEARCH_KEY;
+  process.env.NEXON_SEARCH_KEY = "sk-registry-test";
+  saveSettings({ search_url: "https://search.example/api" }, root);
   const gates: string[] = [];
   const events: unknown[] = [];
   let offered: string[] = [];
@@ -107,6 +112,7 @@ test("the agent offers fetch and websearch next to bash and MCP tools, and the r
       sessionDir: path.join(root, "session"),
       task: "read the page",
       provider,
+      home: root,
       configOverride: { workdir: work, apiBase: "http://x/v1", maxTurns: 4 },
       onEvent: (kind, data) => events.push({ kind, data }),
       extraTools: [{ type: "function", function: { name: "mcp__demo__ping", description: "p", parameters: { type: "object", properties: {} } } }],
@@ -133,6 +139,8 @@ test("the agent offers fetch and websearch next to bash and MCP tools, and the r
       assert.ok(!serialized.includes(secret), `event stream leaked ${secret}`);
     }
   } finally {
+    if (previousKey === undefined) delete process.env.NEXON_SEARCH_KEY;
+    else process.env.NEXON_SEARCH_KEY = previousKey;
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
