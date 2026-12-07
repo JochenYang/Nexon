@@ -1016,9 +1016,10 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
       // conversation would be, and stays until it can be read.
       if (id === sessionIdRef.current) {
         setSessionFailure(error instanceof Error ? error.message : String(error));
-        setSessionFailureCode((error as { code?: unknown } | null)?.code === "string"
-          ? (error as { code: string }).code
-          : null);
+        // The kind of refusal, when the service named one. `typeof` matters here: comparing the
+        // code itself with a string would never be true.
+        const code = (error as { code?: unknown } | null)?.code;
+        setSessionFailureCode(typeof code === "string" ? code : null);
       }
       throw error;
     }
@@ -2213,7 +2214,7 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
             {/* A conversation that cannot be read says so here, where it would be, with the reason
                 and the two ways on: reading it again, or starting another. */}
             {sessionFailure !== null && sessionId && (
-              <Alert data-testid="thread-failure" variant="destructive" className="mx-auto w-full max-w-2xl">
+              <Alert data-testid="thread-failure" data-failure-code={sessionFailureCode ?? ""} variant="destructive" className="mx-auto w-full max-w-2xl">
                 <AlertIcon />
                 <AlertContent>
                   <AlertTitle>{t("sessionMissing")}</AlertTitle>
