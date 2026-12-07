@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { Agent } from "../src/agent.js";
+import { Agent, autoCompactThreshold } from "../src/agent.js";
 import { startServer } from "../src/server.js";
 import { SessionStore } from "../src/session.js";
 import type { ChatMessage, ModelReply } from "../src/types.js";
@@ -41,7 +41,7 @@ function historyItems(count: number): ChatMessage[] {
 
 const baseCfg = {
   workdir: "/tmp", stallThreshold: 0, stallHardStop: 1, compactionEnabled: true,
-  compactionKeepRecent: 4, compactionMaxAttempts: 2, contextWindow: 100,
+  compactionKeepRecent: 4, compactionMaxAttempts: 2, contextWindow: 200_000,
 };
 
 interface Harness {
@@ -69,9 +69,9 @@ function makeAgent(opts: {
   return { agent, events, home };
 }
 
-test("agent: a call over 85% of the window compacts before the next call and marks it automatic", async () => {
+test("agent: a call over the fold threshold compacts before the next call and marks it automatic", async () => {
   const many = historyItems(20);
-  const h = makeAgent({ reply: usageReply(90), items: many });
+  const h = makeAgent({ reply: usageReply(170_000), items: many });
   const result = await h.agent.run();
   assert.equal(result.status, "done");
   assert.equal(result.meta.compactions, 1, "one automatic compaction");
@@ -80,8 +80,8 @@ test("agent: a call over 85% of the window compacts before the next call and mar
   const events = h.events.filter((e) => e.kind === "compaction");
   assert.equal(events.length, 1, "one compaction event");
   assert.equal(events[0].data.automatic, true);
-  assert.equal(events[0].data.usage, 90);
-  assert.equal(events[0].data.window, 100);
+  assert.equal(events[0].data.usage, 170_000);
+  assert.equal(events[0].data.window, 200_000);
   assert.ok(Number(events[0].data.removed) > 0);
   assert.ok(String(events[0].data.summary).includes("compacted"), "the summary is carried for the page");
   fs.rmSync(h.home, { recursive: true, force: true });
@@ -89,7 +89,7 @@ test("agent: a call over 85% of the window compacts before the next call and mar
 
 test("agent: a call below the threshold leaves the transcript alone", async () => {
   const many = historyItems(20);
-  const h = makeAgent({ reply: usageReply(84), items: many });
+  const h = makeAgent({ reply: usageReply(160_000), items: many });
   const result = await h.agent.run();
   assert.equal(result.status, "done");
   assert.equal(result.meta.compactions, 0);
@@ -101,7 +101,7 @@ test("agent: a call below the threshold leaves the transcript alone", async () =
 test("agent: auto_compact false in settings turns the early fold off", async () => {
   const many = historyItems(20);
   const home = freshHome({ auto_compact: false });
-  const h = makeAgent({ reply: usageReply(90), items: many, home });
+  const h = makeAgent({ reply: usageReply(170_000), items: many, home });
   const result = await h.agent.run();
   assert.equal(result.status, "done");
   assert.equal(result.meta.compactions, 0);
@@ -131,7 +131,7 @@ test("agent: a fold that removes nothing is not reported as a compaction", async
     { role: "assistant", content: "a1" },
     { role: "user", content: "u2" },
   ];
-  const h = makeAgent({ reply: usageReply(90), items });
+  const h = makeAgent({ reply: usageReply(170_000), items });
   const result = await h.agent.run();
   assert.equal(result.status, "done");
   assert.equal(result.meta.compactions, 0);
@@ -175,7 +175,7 @@ test("agent: a stop while the automatic fold writes its summary runs no tool the
       return {
         content: "running it",
         toolCalls: [{ id: "c1", name: "bash", arguments: { command: "echo should-not-run", description: "x" } }],
-        usage: { promptTokens: 90, completionTokens: 5, cachedPromptTokens: 0 },
+        usage: { promptTokens: 170_000, completionTokens: 5, cachedPromptTokens: 0 },
       };
     },
   };
@@ -214,7 +214,7 @@ test("agent: a turn with several tool rounds folds at most once per model call",
         return {
           content: "",
           toolCalls: [{ id: `tc${calls}`, name: "probe_tool", arguments: {} }],
-          usage: { promptTokens: 90, completionTokens: 5, cachedPromptTokens: 0 },
+          usage: { promptTokens: 170_000, completionTokens: 5, cachedPromptTokens: 0 },
         };
       }
       return usageReply(10);
@@ -250,7 +250,7 @@ test("agent: a context edit refused after an automatic fold goes back to the fol
         return {
           content: "",
           toolCalls: [{ id: "tc1", name: "edit_ctx", arguments: {} }],
-          usage: { promptTokens: 90, completionTokens: 5, cachedPromptTokens: 0 },
+          usage: { promptTokens: 170_000, completionTokens: 5, cachedPromptTokens: 0 },
         };
       }
       // The conversation the model wrote is one the provider refuses.
@@ -290,7 +290,7 @@ test("agent: a context edit refused after an automatic fold goes back to the fol
 test("controller: an automatic fold reaches the page with automatic, usage and window", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-autocompact-home-"));
   const project = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-autocompact-project-"));
-  const provider: Provider = { async chat() { return usageReply(90); } };
+  const provider: Provider = { async chat() { return usageReply(170_000); } };
   const running = await startServer({
     store: new SessionStore(home),
     provider,
@@ -314,10 +314,173 @@ test("controller: an automatic fold reaches the page with automatic, usage and w
     const compaction = controller.history().find((event) => event.type === "compaction");
     assert.ok(compaction, "the page was told");
     assert.equal(compaction!.automatic, true);
-    assert.equal(compaction!.usage, 90);
-    assert.equal(compaction!.window, 100);
+    assert.equal(compaction!.usage, 170_000);
+    assert.equal(compaction!.window, 200_000);
     assert.equal(compaction!.removed, 16, "17 older items became one summary");
     assert.ok(String(compaction!.summary).includes("compacted"), "the summary travels with it");
+  } finally {
+    running.hub.close();
+    running.http.closeAllConnections?.();
+    running.http.close();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(project, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("autoCompactThreshold: the window minus the answer's reserve and a buffer", () => {
+  assert.equal(autoCompactThreshold(0), 0, "an unknown window never folds");
+  assert.equal(autoCompactThreshold(200_000), 166_000, "21K reserved for the answer, 13K of buffer");
+  assert.equal(autoCompactThreshold(128_000), 94_000);
+  assert.equal(autoCompactThreshold(200_000, 8_000), 179_000, "a smaller output limit reserves less");
+  assert.equal(autoCompactThreshold(1_000_000), 955_000, "a window with no output limit reserves the default 32K");
+  assert.equal(autoCompactThreshold(20_000), 0, "a window smaller than the reserve never folds");
+});
+
+test("agent: the page is told when a fold starts and how it ended", async () => {
+  const many = historyItems(20);
+  const h = makeAgent({ reply: usageReply(170_000), items: many });
+  await h.agent.run();
+  const kinds = h.events.map((e) => e.kind).filter((kind) => kind.startsWith("compaction"));
+  assert.deepEqual(kinds, ["compaction_start", "compaction"]);
+  fs.rmSync(h.home, { recursive: true, force: true });
+});
+
+test("agent: a fold with nothing to remove says it was skipped", async () => {
+  const items: ChatMessage[] = [
+    sys,
+    { role: "user", content: "older" },
+    { role: "assistant", content: null, tool_calls: [{ id: "tc1", name: "bash", arguments: { command: "echo hi", description: "x" } }] },
+    { role: "tool", tool_call_id: "tc1", content: "hi" },
+    { role: "user", content: "u1" },
+    { role: "assistant", content: "a1" },
+    { role: "user", content: "u2" },
+  ];
+  const h = makeAgent({ reply: usageReply(170_000), items });
+  await h.agent.run();
+  const kinds = h.events.map((e) => e.kind).filter((kind) => kind.startsWith("compaction"));
+  assert.deepEqual(kinds, ["compaction_start", "compaction_skipped"]);
+  fs.rmSync(h.home, { recursive: true, force: true });
+});
+
+/** A controller whose provider answers the summary call with `summary`. */
+async function foldWithSummary(summary: string): Promise<{ items: ChatMessage[]; events: string[] }> {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-autocompact-home-"));
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-autocompact-project-"));
+  const events: string[] = [];
+  const provider: Provider = {
+    async chat(messages) {
+      const first = String(messages[0]?.content ?? "");
+      if (first.startsWith("Summarize the conversation below")) {
+        return { content: summary, toolCalls: [], usage: { promptTokens: 1, completionTokens: 1, cachedPromptTokens: 0 } };
+      }
+      return usageReply(170_000);
+    },
+  };
+  const running = await startServer({
+    store: new SessionStore(home), provider, configOverride: { ...baseCfg, workdir: project },
+  });
+  try {
+    const url = new URL(running.url);
+    const headers = { Authorization: `Bearer ${url.searchParams.get("token")}`, "Content-Type": "application/json" };
+    const made = await (await fetch(`${url.origin}/api/sessions`, {
+      method: "POST", headers, body: JSON.stringify({ cwd: project }),
+    })).json() as { id: string };
+    const controller = running.hub.controller(made.id);
+    assert.ok(controller, "the hub opened the session");
+    controller.subscribe((event) => events.push(String(event.type)));
+    controller.agent.transcript.replaceAll(historyItems(20));
+    await controller.agent.send("go");
+    return { items: controller.agent.transcript.get(), events };
+  } finally {
+    running.hub.close();
+    running.http.closeAllConnections?.();
+    running.http.close();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(project, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+}
+
+test("controller: a summary that is only a preamble falls back to the mechanical one", async () => {
+  const { items } = await foldWithSummary("Let me read the file first.");
+  const summary = String(items[1]?.content ?? "");
+  assert.ok(summary.includes("[user]:"), "the mechanical summary was used");
+  assert.ok(!summary.includes("Let me read the file first."), "the preamble did not replace the conversation");
+});
+
+test("controller: a written summary replaces the mechanical one", async () => {
+  const written = "1. Primary request and intent: keep the conversation's state.\n6. Current work: the fold itself.";
+  const { items, events } = await foldWithSummary(written);
+  const summary = String(items[1]?.content ?? "");
+  assert.ok(summary.includes("Primary request and intent"), "the model's summary is in the conversation");
+  assert.ok(!summary.includes("[user]:"), "the mechanical lines were not kept");
+  assert.ok(events.includes("compaction_start") && events.includes("compaction"), "the page saw the fold start and end");
+});
+
+test("controller: a model-written summary leaves the pending event well ahead of the finished one", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-autocompact-home-"));
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-autocompact-project-"));
+  const provider: Provider = {
+    async chat(messages) {
+      const first = String(messages[0]?.content ?? "");
+      if (first.startsWith("Summarize the conversation below")) {
+        // A model that takes its time: the wait the pending line exists for.
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        return {
+          content: "1. Primary request and intent: a written summary long enough to be used.",
+          toolCalls: [], usage: { promptTokens: 1, completionTokens: 1, cachedPromptTokens: 0 },
+        };
+      }
+      return usageReply(170_000);
+    },
+  };
+  const running = await startServer({
+    store: new SessionStore(home), provider, configOverride: { ...baseCfg, workdir: project },
+  });
+  try {
+    const url = new URL(running.url);
+    const headers = { Authorization: `Bearer ${url.searchParams.get("token")}`, "Content-Type": "application/json" };
+    const made = await (await fetch(`${url.origin}/api/sessions`, {
+      method: "POST", headers, body: JSON.stringify({ cwd: project }),
+    })).json() as { id: string };
+    const controller = running.hub.controller(made.id);
+    assert.ok(controller, "the hub opened the session");
+    controller.agent.transcript.replaceAll(historyItems(20));
+
+    // The stream the page reads, with the moment each fold event arrives.
+    const stream = await fetch(`${url.origin}/api/sessions/${made.id}/events`, { headers });
+    const reader = stream.body!.getReader();
+    const decoder = new TextDecoder();
+    const began = Date.now();
+    const seen: Array<{ type: string; ms: number }> = [];
+    const reading = (async () => {
+      let buffer = "";
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let at: number;
+        while ((at = buffer.indexOf("\n\n")) >= 0) {
+          const block = buffer.slice(0, at);
+          buffer = buffer.slice(at + 2);
+          const line = block.split("\n").find((row) => row.startsWith("data: "));
+          if (!line) continue;
+          const event = JSON.parse(line.slice(6)) as { type?: string };
+          if (event.type?.startsWith("compaction")) seen.push({ type: event.type, ms: Date.now() - began });
+        }
+      }
+    })();
+
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    await controller.agent.send("go");
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline && seen.length < 2) await new Promise((resolve) => setTimeout(resolve, 50));
+    await reader.cancel();
+    await reading.catch(() => undefined);
+
+    const pending = seen.find((row) => row.type === "compaction_start");
+    const finished = seen.find((row) => row.type === "compaction");
+    assert.ok(pending && finished, "the page was told the fold started and that it finished");
+    assert.ok(finished.ms - pending.ms >= 200, `the finished event came ${finished.ms - pending.ms}ms after the pending one`);
   } finally {
     running.hub.close();
     running.http.closeAllConnections?.();

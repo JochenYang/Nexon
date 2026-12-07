@@ -1,8 +1,8 @@
 "use client";
 
 import { motion, type HTMLMotionProps, useReducedMotion } from "motion/react";
-import { type CSSProperties, useState } from "react";
-import { EASE_OUT } from "@/lib/ease";
+import { type CSSProperties, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { EASE_OUT, EASE_OUT_CSS } from "@/lib/ease";
 import { cn } from "@/lib/utils";
 
 export interface AgentDisclosureProps
@@ -18,11 +18,18 @@ export interface AgentDisclosureProps
   bleed?: boolean;
 }
 
+/** How long the box takes to grow, and to shrink. */
+const GROW_MS = 240;
+const SHRINK_MS = 170;
+
 /**
- * Shared reveal for collapsible agent content: a clip, fade and short drop,
- * never an animated height. The box takes its height as soon as it opens and
- * gives it up only once the closing reveal has played, so the exit is seen
- * and mirrors the entrance.
+ * Shared reveal for collapsible agent content: a clip, fade and short drop, and a height that
+ * moves with the content.
+ *
+ * Nexon: the box grows from nothing to its content and shrinks back, instead of taking its height
+ * the moment it opens. A box that takes its height at once moves everything below it in one frame,
+ * which in a conversation reads as the whole thread jumping; moving the height lets the rows below
+ * travel with it.
  */
 export function AgentDisclosure({
   open,
@@ -38,6 +45,45 @@ export function AgentDisclosure({
   const reduce = useReducedMotion() ?? false;
   const [collapsed, setCollapsed] = useState(!open);
   if (open && collapsed) setCollapsed(false);
+  const inner = useRef<HTMLDivElement>(null);
+  /** What the content measures; null until it has been on screen and measured. */
+  const [measured, setMeasured] = useState<number | null>(null);
+
+  // The measurement follows the content being put on screen: what is folded away is not drawn
+  // (below), so an effect that ran while the node did not exist would measure nothing and the box
+  // would open at zero.
+  useLayoutEffect(() => {
+    if (collapsed) return;
+    const node = inner.current;
+    if (!node) return;
+    const read = () => setMeasured(node.offsetHeight);
+    read();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(read);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [collapsed, open]);
+
+  // Once the closing move has played, what is folded away is not drawn. A long conversation has
+  // dozens of folded tool groups and thoughts, each of them a tool output or a thought with its
+  // own rows and code tokens; clipped to nothing they still cost every frame and every open of the
+  // conversation.
+  useEffect(() => {
+    if (open) return;
+    if (reduce) {
+      setCollapsed(true);
+      return;
+    }
+    const timer = window.setTimeout(() => setCollapsed(true), SHRINK_MS + 60);
+    return () => window.clearTimeout(timer);
+  }, [open, reduce]);
+
+  const cap = typeof openHeight === "number" ? openHeight : Number.POSITIVE_INFINITY;
+  const height: CSSProperties["height"] = !open || collapsed
+    ? 0
+    : measured === null
+      ? openHeight
+      : Math.min(measured, cap);
 
   return (
     <motion.div
@@ -65,24 +111,23 @@ export function AgentDisclosure({
           ease: EASE_OUT,
         }
       }
-      onAnimationComplete={(definition) => {
-        if (!open) setCollapsed(true);
-        onAnimationComplete?.(definition);
-      }}
+      onAnimationComplete={onAnimationComplete}
       className={cn("overflow-hidden", className)}
       style={{
         ...style,
-        height: collapsed ? 0 : openHeight,
+        height,
+        // The height is the one thing that moves on its own: opacity, clip and drop are animated
+        // by motion, and a CSS transition on `height` alone does not touch them.
+        transitionProperty: "height",
+        transitionDuration: `${open ? GROW_MS : SHRINK_MS}ms`,
+        transitionTimingFunction: EASE_OUT_CSS,
         pointerEvents: open ? undefined : "none",
         transformOrigin: "top",
       }}
     >
-      {/* Nexon: what is folded away is not drawn. A long conversation has dozens of folded tool
-          groups and thoughts, each of them a tool output or a thought with its own rows and code
-          tokens; clipped to nothing they still cost every frame and every open of the
-          conversation. `collapsed` is set once the closing reveal has played, so the exit is still
-          seen, and a box that starts closed never draws its content at all. */}
-      {collapsed ? null : children}
+      <div ref={inner}>
+        {collapsed ? null : (children as ReactNode)}
+      </div>
     </motion.div>
   );
 }

@@ -372,6 +372,20 @@ export const api = {
   rewind: (id: string, snapshotId: string) =>
     request<{ ok: boolean; restored: string[]; removed: string[]; error?: string }>(
       `/api/sessions/${id}/rewind`, { id: snapshotId }),
+  /**
+   * Takes back one of the person's own messages, by the number the service gave it: the
+   * conversation goes back to before it, and so do the files it led to. `files` says whether a
+   * checkpoint could put the files back. `expect` is the list the person was shown; when the
+   * folder has changed since, the service refuses with `retract-changed` instead of deleting
+   * something that was never named.
+   */
+  retract: (id: string, n: number, expect?: { restored: string[]; removed: string[] }) =>
+    request<{ ok: boolean; n: number; restored: string[]; removed: string[]; files: string; note?: string }>(
+      `/api/sessions/${encodeURIComponent(id)}/retract`, { n, ...(expect ? { expect } : {}) }),
+  /** What taking that message back would do to the folder, without doing it. */
+  retractPreview: (id: string, n: number) =>
+    request<{ ok: boolean; n: number; restored: string[]; removed: string[]; files: string }>(
+      `/api/sessions/${encodeURIComponent(id)}/retract-preview`, { n }),
   trust: (id: string) => request<{ state: SessionState }>(`/api/sessions/${id}/trust`, {}),
   mcp: (id: string) =>
     request<{ servers: { name: string; type: string; scope?: string; state: string; error?: string; blocked?: string; tools: number }[];

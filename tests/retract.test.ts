@@ -1,0 +1,574 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { SessionController, type UiEvent } from "../src/controller.js";
+import { SessionStore } from "../src/session.js";
+import { startServer } from "../src/server.js";
+import type { Provider } from "../src/provider.js";
+import type { ChatMessage, Config, ModelReply } from "../src/types.js";
+import { isNamingCall } from "./fixtures/naming.js";
+
+const usage = { promptTokens: 10, completionTokens: 5, cachedPromptTokens: 0 };
+
+/** A scripted provider: one canned reply per call, in order. */
+class ScriptProvider implements Provider {
+  seen: ChatMessage[][] = [];
+  constructor(private replies: string[]) {}
+  async chat(messages: ChatMessage[], _tools: unknown[], _cfg: Config): Promise<ModelReply> {
+    // Naming is the controller's own call, not a scripted turn: it must not consume a reply.
+    if (isNamingCall(messages)) return { content: "", toolCalls: [], usage };
+    this.seen.push(structuredClone(messages));
+    return { content: this.replies.shift() ?? "done", toolCalls: [], usage };
+  }
+}
+
+/** A provider whose first turn stays open until the test lets it finish. */
+class BlockingProvider implements Provider {
+  private open!: () => void;
+  private readonly gate = new Promise<void>((resolve) => { this.open = resolve; });
+  release(): void { this.open(); }
+  async chat(messages: ChatMessage[]): Promise<ModelReply> {
+    if (isNamingCall(messages)) return { content: "", toolCalls: [], usage };
+    await this.gate;
+    return { content: "ok", toolCalls: [], usage };
+  }
+}
+
+/** A turn that really reaches for the folder: one tool call, then the next canned reply. */
+class WritingProvider implements Provider {
+  seen: ChatMessage[][] = [];
+  private calls = 0;
+  constructor(
+    private replies: string[],
+    private tools: { name: string; arguments: Record<string, unknown> }[],
+  ) {}
+  async chat(messages: ChatMessage[]): Promise<ModelReply> {
+    // Naming is the controller's own call, not a scripted turn: it must not consume a reply.
+    if (isNamingCall(messages)) return { content: "", toolCalls: [], usage };
+    this.seen.push(structuredClone(messages));
+    const index = this.calls++;
+    // Every turn asks for a tool first and answers after its result, so each turn has a
+    // checkpoint of its own — which is what taking a message back needs.
+    if (index % 2 === 0) {
+      const tool = this.tools[Math.floor(index / 2) % this.tools.length];
+      return { content: null, toolCalls: [{ id: `call-${index + 1}`, name: tool.name, arguments: tool.arguments }], usage };
+    }
+    return { content: this.replies.shift() ?? "done", toolCalls: [], usage };
+  }
+}
+
+interface Fixture {
+  controller: SessionController;
+  provider: ScriptProvider;
+  store: SessionStore;
+  id: string;
+  dir: string;
+  work: string;
+}
+
+/** A session in a throwaway home, in a working folder of its own. */
+function fixture(replies: string[]): Fixture {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-retract-"));
+  const store = new SessionStore(path.join(dir, "home"));
+  const work = path.join(dir, "work");
+  fs.mkdirSync(work, { recursive: true });
+  const record = store.create(work);
+  const provider = new ScriptProvider(replies);
+  const controller = new SessionController({ id: record.id, cwd: record.cwd, store, provider });
+  return { controller, provider, store, id: record.id, dir, work };
+}
+
+/**
+ * The same, with a model that writes: a turn takes its checkpoint only when it reaches for the
+ * folder, so a test about files has to have the turn really write. The folder is the person's and
+ * the mode is full access, so a write needs no answer from anyone.
+ */
+function writingFixture(
+  replies: string[],
+  tools: { name: string; arguments: Record<string, unknown> }[],
+): Fixture {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-retract-write-"));
+  const store = new SessionStore(path.join(dir, "home"));
+  const work = path.join(dir, "work");
+  fs.mkdirSync(work, { recursive: true });
+  const record = store.create(work);
+  const provider = new WritingProvider(replies, tools) as unknown as ScriptProvider;
+  const controller = new SessionController({ id: record.id, cwd: record.cwd, store, provider });
+  controller.trust();
+  controller.configure("mode", "full");
+  return { controller, provider, store, id: record.id, dir, work };
+}
+
+/** Send one message and collect the events until the turn is idle again. */
+async function turn(f: Fixture, text: string): Promise<UiEvent[]> {
+  const events: UiEvent[] = [];
+  const idle = new Promise<void>((resolve) => {
+    const off = f.controller.subscribe((ev) => {
+      events.push(ev);
+      if (ev.type === "idle") {
+        off();
+        resolve();
+      }
+    });
+  });
+  assert.equal(f.controller.send(text).result, "sent");
+  await idle;
+  return events;
+}
+
+/** The number the service gave the message a turn started with. */
+function askedIn(events: UiEvent[]): number {
+  const user = events.find((ev) => ev.type === "user");
+  assert.ok(user, "the turn wrote a user event");
+  return user.n as number;
+}
+
+const texts = (f: Fixture, type: string): unknown[] =>
+  f.controller.history().filter((ev) => ev.type === type).map((ev) => ev.text);
+
+/** What the model's context holds, by role. */
+const inContext = (f: Fixture, role: string): string[] =>
+  f.controller.agent.transcript.get().filter((m) => m.role === role).map((m) => String(m.content ?? ""));
+
+function cleanup(f: Fixture): void {
+  f.controller.close();
+  fs.rmSync(f.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+}
+
+test("retract: the message and its answer leave the conversation", async () => {
+  const f = fixture(["first answer", "second answer"]);
+  await turn(f, "one");
+  const n = askedIn(await turn(f, "two"));
+
+  const result = f.controller.retract(n);
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(texts(f, "user"), ["one"], "the taken-back message is gone from the record");
+  assert.deepEqual(inContext(f, "user"), ["one"], "and from the model's context");
+  assert.deepEqual(inContext(f, "assistant"), ["first answer"], "so is the answer it got");
+  assert.equal(f.controller.history().filter((ev) => ev.type === "retract").length, 1, "one line says it happened");
+  cleanup(f);
+});
+
+test("retract: everything sent after the message goes with it", async () => {
+  const f = fixture(["a1", "a2", "a3"]);
+  const n = askedIn(await turn(f, "one"));
+  await turn(f, "two");
+  await turn(f, "three");
+
+  const result = f.controller.retract(n);
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(texts(f, "user"), [], "the first message and both later ones are gone");
+  assert.deepEqual(inContext(f, "assistant"), [], "and so are their answers");
+  const items = f.controller.agent.transcript.get();
+  assert.equal(items.length, 1, "only the system prompt is left");
+  assert.equal(items[0].role, "system");
+  cleanup(f);
+});
+
+test("retract: the next message does not see what was taken back", async () => {
+  const f = fixture(["a1", "a2", "a3"]);
+  const n = askedIn(await turn(f, "one"));
+  await turn(f, "two");
+
+  assert.equal(f.controller.retract(n).ok, true);
+  const events = await turn(f, "three");
+  const last = f.provider.seen.at(-1) ?? [];
+  assert.deepEqual(last.filter((m) => m.role === "user").map((m) => String(m.content ?? "")), ["three"],
+    "the taken-back messages are not in the next call");
+  assert.ok(askedIn(events) > n, "the next message gets a number of its own");
+  cleanup(f);
+});
+
+test("retract: the files the message changed are put back", async () => {
+  const f = writingFixture(["ok"], [{ name: "edit", arguments: { path: "a.txt", edits: [{ oldText: "one", newText: "two" }] } }]);
+  const file = path.join(f.work, "a.txt");
+  fs.writeFileSync(file, "one\n");
+  const n = askedIn(await turn(f, "change it"));
+  assert.equal(fs.readFileSync(file, "utf8"), "two\n", "the turn really changed the file");
+
+  const result = f.controller.retract(n);
+  assert.equal(result.ok, true, result.error);
+  assert.equal(result.files, "restored");
+  assert.equal(fs.readFileSync(file, "utf8"), "one\n", "the file is as it was before the message");
+  cleanup(f);
+});
+
+test("retract: a file the message created is removed again", async () => {
+  const f = writingFixture(["ok"], [{ name: "write", arguments: { path: "new.txt", content: "made by the turn\n" } }]);
+  const n = askedIn(await turn(f, "add a file"));
+  const file = path.join(f.work, "new.txt");
+  assert.equal(fs.existsSync(file), true, "the turn really created the file");
+
+  const result = f.controller.retract(n);
+  assert.equal(result.ok, true, result.error);
+  assert.equal(fs.existsSync(file), false, "the file the turn created is gone");
+  cleanup(f);
+});
+
+test("retract: a message whose turn wrote nothing leaves the folder alone", async () => {
+  const f = fixture(["ok"]);
+  const file = path.join(f.work, "a.txt");
+  fs.writeFileSync(file, "one\n");
+  const n = askedIn(await turn(f, "just talk"));
+  fs.writeFileSync(file, "two\n"); // what the person did afterwards
+
+  const result = f.controller.retract(n);
+  assert.equal(result.ok, true, result.error);
+  assert.equal(result.files, "none", "a turn that never reached for the folder has nothing to put back");
+  assert.equal(result.wrote, false, "and the record says the turn wrote nothing");
+  assert.equal(fs.readFileSync(file, "utf8"), "two\n", "and the person's own edit stays");
+  cleanup(f);
+});
+
+test("retract: nothing happens while a turn is working", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-retract-busy-"));
+  const store = new SessionStore(path.join(dir, "home"));
+  const work = path.join(dir, "work");
+  fs.mkdirSync(work, { recursive: true });
+  const record = store.create(work);
+  const provider = new BlockingProvider();
+  const controller = new SessionController({ id: record.id, cwd: record.cwd, store, provider });
+  const events: UiEvent[] = [];
+  const idle = new Promise<void>((resolve) => {
+    const off = controller.subscribe((ev) => {
+      events.push(ev);
+      if (ev.type === "idle") { off(); resolve(); }
+    });
+  });
+  assert.equal(controller.send("one").result, "sent");
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(controller.state().busy, true);
+
+  const result = controller.retract(1);
+  assert.equal(result.ok, false);
+  assert.match(String(result.error), /Stop the turn first/);
+  assert.equal(controller.agent.transcript.get().length, 2, "the running turn's message is still there");
+
+  provider.release();
+  await idle;
+  controller.close();
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});
+
+test("retract: a message added while the model worked cannot be taken back on its own", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-retract-steer-"));
+  const store = new SessionStore(path.join(dir, "home"));
+  const work = path.join(dir, "work");
+  fs.mkdirSync(work, { recursive: true });
+  const record = store.create(work);
+  const provider = new BlockingProvider();
+  const controller = new SessionController({ id: record.id, cwd: record.cwd, store, provider });
+  const events: UiEvent[] = [];
+  const idle = new Promise<void>((resolve) => {
+    const off = controller.subscribe((ev) => {
+      events.push(ev);
+      if (ev.type === "idle") { off(); resolve(); }
+    });
+  });
+  assert.equal(controller.send("one").result, "sent");
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(controller.send("also this", "steer").result, "steered");
+  provider.release();
+  await idle;
+
+  const steered = events.find((ev) => ev.type === "user" && ev.steer === true);
+  assert.ok(steered, "the added message is in the record");
+  const result = controller.retract(steered.n as number);
+  assert.equal(result.ok, false);
+  assert.match(String(result.error), /while the model was working/);
+  controller.close();
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});
+
+test("retract: a number that is not a message of this conversation is refused", async () => {
+  const f = fixture(["a1"]);
+  await turn(f, "one");
+
+  for (const n of [0, -1, 1.5, 99, Number.NaN]) {
+    const result = f.controller.retract(n);
+    assert.equal(result.ok, false, `n=${n} is refused`);
+    assert.match(String(result.error), /message number|not in this conversation/);
+  }
+  assert.deepEqual(texts(f, "user"), ["one"], "nothing was taken back");
+  cleanup(f);
+});
+
+test("retract: a message the model's context no longer holds cannot be taken back", async () => {
+  const f = fixture(["a1"]);
+  const n = askedIn(await turn(f, "one"));
+  // What a fold or the model's own edit leaves behind: the message is not in the context any more.
+  const items = f.controller.agent.transcript.get();
+  f.controller.agent.transcript.replaceAll([items[0], { role: "assistant", content: "summary" }]);
+
+  const result = f.controller.retract(n);
+  assert.equal(result.ok, false);
+  assert.match(String(result.error), /no longer in the model's context/);
+  assert.deepEqual(texts(f, "user"), ["one"], "the record is left alone");
+  cleanup(f);
+});
+
+test("retractPreview: says what the folder would lose, and changes nothing", async () => {
+  const f = writingFixture(["ok"], [{ name: "edit", arguments: { path: "a.txt", edits: [{ oldText: "one", newText: "two" }] } }]);
+  const file = path.join(f.work, "a.txt");
+  const made = path.join(f.work, "new.txt");
+  fs.writeFileSync(file, "one\n");
+  const n = askedIn(await turn(f, "change it"));
+  fs.writeFileSync(made, "made after the message\n");
+
+  const preview = f.controller.retractPreview(n);
+  assert.equal(preview.ok, true);
+  assert.equal(preview.files, "restored");
+  assert.deepEqual(preview.restored, ["a.txt"], "the file that changed would be written back");
+  assert.deepEqual(preview.removed, ["new.txt"], "the file that was created would be deleted");
+  assert.equal(fs.readFileSync(file, "utf8"), "two\n", "the preview wrote nothing");
+  assert.equal(fs.existsSync(made), true, "and deleted nothing");
+  assert.deepEqual(texts(f, "user"), ["change it"], "the conversation is untouched");
+
+  const result = f.controller.retract(n);
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.restored, preview.restored, "the retraction does what the preview said");
+  assert.deepEqual(result.removed, preview.removed);
+  cleanup(f);
+});
+
+test("retract: a folder that changed since the list was shown is refused until the list is seen again", async () => {
+  const f = writingFixture(["ok"], [{ name: "edit", arguments: { path: "a.txt", edits: [{ oldText: "one", newText: "two" }] } }]);
+  const file = path.join(f.work, "a.txt");
+  const late = path.join(f.work, "late.txt");
+  fs.writeFileSync(file, "one\n");
+  const n = askedIn(await turn(f, "change it"));
+  const shown = f.controller.retractPreview(n);
+  assert.equal(shown.ok, true);
+
+  // A file made after the list was shown would be deleted without ever having been named.
+  fs.writeFileSync(late, "made later\n");
+  const refused = f.controller.retract(n, { restored: shown.restored, removed: shown.removed });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.code, "retract-changed");
+  assert.equal(fs.existsSync(late), true, "nothing was deleted");
+  assert.deepEqual(texts(f, "user"), ["change it"], "and the conversation is untouched");
+
+  // The list as it stands now is what happens.
+  const again = f.controller.retractPreview(n);
+  assert.deepEqual(again.removed, ["late.txt"], "the new file is in the list the second time");
+  const done = f.controller.retract(n, { restored: again.restored, removed: again.removed });
+  assert.equal(done.ok, true, done.error);
+  assert.equal(fs.existsSync(late), false);
+  assert.equal(fs.readFileSync(file, "utf8"), "one\n");
+  cleanup(f);
+});
+
+test("retractPreview: refuses what a retraction would refuse", async () => {
+  const f = fixture(["a1"]);
+  await turn(f, "one");
+  const missing = f.controller.retractPreview(99);
+  assert.equal(missing.ok, false);
+  assert.equal(missing.code, "retract-not-found");
+  cleanup(f);
+});
+
+test("retract: the checkpoints of the messages that are gone go with them", async () => {
+  const f = writingFixture(["a1", "a2"], [{ name: "write", arguments: { path: "note.txt", content: "made\n" } }]);
+  const n = askedIn(await turn(f, "one"));
+  await turn(f, "two");
+  assert.ok(f.controller.snapshotList().some((row) => Number(row.messageId) > n), "the later message has a checkpoint");
+
+  assert.equal(f.controller.retract(n).ok, true);
+  const left = f.controller.snapshotList();
+  assert.ok(!left.some((row) => Number(row.messageId) > n), "no checkpoint is left for a message that is gone");
+  assert.ok(left.some((row) => row.messageId === String(n)), "the one the conversation went back to stays");
+  assert.ok(!left.some((row) => row.label.startsWith("before taking back")), "the checkpoint taken for the retraction itself is gone");
+  cleanup(f);
+});
+
+test("retract: a message sent before a fold cannot be taken back, one sent after it can", async () => {
+  const f = fixture(["a1", "a2"]);
+  const first = askedIn(await turn(f, "one"));
+  // A fold of the conversation, as the service records it.
+  const items = f.controller.agent.transcript.get();
+  const filler: ChatMessage[] = Array.from({ length: 24 }, (_, i) => ({ role: i % 2 ? "assistant" : "user", content: `m${i}` }));
+  f.controller.agent.transcript.replaceAll([items[0], ...filler, ...items.slice(1)]);
+  assert.ok(await f.controller.compact(), "the conversation folded");
+  const later = askedIn(await turn(f, "two"));
+
+  const refused = f.controller.retract(first);
+  assert.equal(refused.ok, false, "what a fold moved cannot be taken back");
+  assert.equal(refused.code, "retract-folded");
+
+  // A new controller over the same session: the record says what was folded, not a counter in
+  // memory, so the message sent after the fold can still be taken back.
+  f.controller.close();
+  const reopened = new SessionController({ id: f.id, cwd: f.work, store: f.store, provider: new ScriptProvider([]) });
+  try {
+    const result = reopened.retract(later);
+    assert.equal(result.ok, true, result.error);
+    assert.deepEqual(reopened.history().filter((ev) => ev.type === "user").map((ev) => ev.text), ["one"]);
+  } finally {
+    reopened.close();
+    fs.rmSync(f.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("retract: the same words sent twice are told apart by their order", async () => {
+  const f = fixture(["a1", "a2", "a3"]);
+  const first = askedIn(await turn(f, "same words"));
+  const second = askedIn(await turn(f, "same words"));
+
+  const result = f.controller.retract(second);
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(texts(f, "user"), ["same words"], "the first one is still there");
+  assert.deepEqual(inContext(f, "user"), ["same words"]);
+  assert.equal(first < second, true);
+  cleanup(f);
+});
+
+test("retract: taking the first of two identical messages back takes the second with it", async () => {
+  const f = fixture(["a1", "a2"]);
+  const first = askedIn(await turn(f, "same words"));
+  await turn(f, "same words");
+
+  const result = f.controller.retract(first);
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(texts(f, "user"), [], "both are gone, as everything after the first one is");
+  cleanup(f);
+});
+
+test("retract: identical words the context no longer matches cannot be told apart", async () => {
+  const f = fixture(["a1", "a2"]);
+  await turn(f, "same words");
+  const second = askedIn(await turn(f, "same words"));
+  // The model's own edit took one of them out of its context.
+  const items = f.controller.agent.transcript.get();
+  const at = items.findIndex((m) => m.role === "user" && m.content === "same words");
+  f.controller.agent.transcript.replaceAll([...items.slice(0, at), ...items.slice(at + 1)]);
+
+  const result = f.controller.retract(second);
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "retract-ambiguous");
+  assert.deepEqual(texts(f, "user"), ["same words", "same words"], "the record is left alone");
+  cleanup(f);
+});
+
+test("retract: a folder that overlaps Nexon's own home is refused", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-retract-overlap-"));
+  const home = path.join(dir, "home");
+  fs.mkdirSync(home, { recursive: true });
+  const store = new SessionStore(home);
+  const record = store.create(home); // the working folder is Nexon's home itself
+  const controller = new SessionController({ id: record.id, cwd: record.cwd, store, provider: new ScriptProvider([]) });
+  try {
+    const result = controller.retract(1);
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "retract-overlap");
+  } finally {
+    controller.close();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("retract: what was said while the model worked does not steer the turn after it", async () => {
+  const f = fixture(["a1", "a2"]);
+  const n = askedIn(await turn(f, "one"));
+  // Said during a turn that was stopped before the model read it: it belongs to the turn going back.
+  f.controller.agent.steer("also this");
+
+  assert.equal(f.controller.retract(n).ok, true);
+  await turn(f, "three");
+  const last = f.provider.seen.at(-1) ?? [];
+  assert.ok(!last.some((m) => String(m.content ?? "").includes("also this")), "the taken-back turn's steering is gone");
+  cleanup(f);
+});
+
+test("retract over HTTP: a message number is a number, and a message can be taken back", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-retract-http-"));
+  const home = path.join(dir, "home");
+  const work = path.join(dir, "work");
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(work, { recursive: true });
+  const running = await startServer({
+    store: new SessionStore(home),
+    mcp: false,
+    provider: new WritingProvider(["a1"], [{ name: "write", arguments: { path: "note.txt", content: "made\n" } }]),
+  });
+  try {
+    const url = new URL(running.url);
+    const headers = { Authorization: `Bearer ${url.searchParams.get("token")}`, "Content-Type": "application/json" };
+    const made = await (await fetch(`${url.origin}/api/sessions`, {
+      method: "POST", headers, body: JSON.stringify({ cwd: work }),
+    })).json() as { id: string };
+    const controller = running.hub.controller(made.id);
+    assert.ok(controller, "the hub opened the session");
+    controller.trust();
+    controller.configure("mode", "full");
+    const idle = new Promise<void>((resolve) => {
+      const off = controller.subscribe((ev) => {
+        if (ev.type === "idle") { off(); resolve(); }
+      });
+    });
+    assert.equal(controller.send("one").result, "sent");
+    await idle;
+
+    // Nothing but a whole number is a message number: no strings, arrays, booleans or fractions.
+    for (const body of [{ n: [1] }, { n: "1" }, { n: true }, { n: 1.5 }, {}]) {
+      const answer = await fetch(`${url.origin}/api/sessions/${made.id}/retract`, {
+        method: "POST", headers, body: JSON.stringify(body),
+      });
+      assert.equal(answer.status, 400, `${JSON.stringify(body)} is refused`);
+      const result = await answer.json() as { ok?: boolean; code?: string };
+      assert.equal(result.ok, false);
+      assert.equal(result.code, "retract-invalid");
+    }
+    assert.equal(controller.history().filter((ev) => ev.type === "user").length, 1, "nothing was taken back");
+
+    // The list the person was shown is two lists of names: anything else is refused, not read as empty.
+    for (const expect of [{ restored: "a.txt" }, { restored: [1] }, { removed: null }, null, "a.txt"]) {
+      const answer = await fetch(`${url.origin}/api/sessions/${made.id}/retract`, {
+        method: "POST", headers, body: JSON.stringify({ n: 1, expect }),
+      });
+      assert.equal(answer.status, 400, `${JSON.stringify(expect)} is refused`);
+      const result = await answer.json() as { code?: string };
+      assert.equal(result.code, "retract-invalid");
+    }
+    assert.equal(controller.history().filter((ev) => ev.type === "user").length, 1, "still nothing was taken back");
+
+    // What it would do comes first, and does nothing.
+    const preview = await fetch(`${url.origin}/api/sessions/${made.id}/retract-preview`, {
+      method: "POST", headers, body: JSON.stringify({ n: 1 }),
+    });
+    assert.equal(preview.status, 200);
+    const looked = await preview.json() as { ok: boolean; files: string; restored: string[]; removed: string[] };
+    assert.equal(looked.ok, true);
+    assert.equal(looked.files, "restored", "the message has a checkpoint to go back to");
+    assert.deepEqual(looked.restored, [], "nothing that was there before changed, so nothing would be written back");
+    assert.deepEqual(looked.removed, ["note.txt"], "and the file the turn created would be deleted");
+    assert.equal(controller.history().filter((ev) => ev.type === "user").length, 1, "the preview changed nothing");
+
+    const ok = await fetch(`${url.origin}/api/sessions/${made.id}/retract`, {
+      method: "POST", headers, body: JSON.stringify({ n: 1 }),
+    });
+    assert.equal(ok.status, 200);
+    const result = await ok.json() as { ok: boolean; files: string };
+    assert.equal(result.ok, true);
+    assert.equal(fs.existsSync(path.join(work, "note.txt")), false, "the file the turn created is gone");
+    assert.deepEqual(controller.history().filter((ev) => ev.type === "user"), [], "the message is gone from the record");
+  } finally {
+    running.hub.close();
+    running.http.close();
+    running.http.closeAllConnections?.();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("retract: the plan a taken-back turn left does not outlive it", async () => {
+  const f = fixture(["```todo\n[{\"title\":\"Step one\",\"status\":\"in-progress\"}]\n```", "done"]);
+  const n = askedIn(await turn(f, "one"));
+  assert.equal((f.controller.state().todos as unknown[]).length, 1, "the turn left a plan");
+  await turn(f, "two");
+
+  assert.equal(f.controller.retract(n).ok, true);
+  assert.deepEqual(f.controller.state().todos, [], "the plan of the removed turn is gone");
+  cleanup(f);
+});

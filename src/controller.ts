@@ -53,7 +53,7 @@ export interface ControllerOptions {
 }
 
 const HISTORY_TYPES = new Set([
-  "user", "assistant", "reasoning", "model_call", "tool", "finish", "compaction", "interrupt", "turn_end", "changes", "context_edit", "shared",
+  "user", "assistant", "reasoning", "model_call", "tool", "finish", "compaction", "interrupt", "turn_end", "changes", "context_edit", "shared", "retract",
   "approval_request", "approval_result", "stall_warning", "stall_stop",
 ]);
 
@@ -142,6 +142,14 @@ function withoutCode(text: string): string {
   return text
     .replace(/(?:```|~~~)[\s\S]*?(?:```|~~~|$)/g, " ")
     .replace(/`[^`\n]*`/g, " ");
+}
+
+/** Whether two lists of file names hold the same names, in whatever order. */
+function sameNames(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  const left = [...a].sort();
+  const right = [...b].sort();
+  return left.every((name, index) => name === right[index]);
 }
 
 /**
@@ -247,6 +255,10 @@ export class SessionController {
   private baselineSnapshot: Snapshot | null | undefined;
   /** The checkpoint the current (or last) turn compares against. */
   private turnSnapshot: Snapshot | null = null;
+  /** Whether this turn has already tried to take its checkpoint, successfully or not. */
+  private turnCheckpointTried = false;
+  /** The number of the message this turn started with: what its checkpoint belongs to. */
+  private turnMessage = 0;
   /** False only on a freshly opened controller, where the newest snapshot on disk is the baseline. */
   private turnSnapshotKnown = false;
   /** Uploads kept under this session's folder, and the subset the next message carries. */
@@ -362,7 +374,19 @@ export class SessionController {
     const prompt = [
       "Summarize the conversation below so it can replace those messages in the context.",
       "Keep the task, the decisions, the files and commands that matter, the state of the work, and anything that must not be forgotten.",
-      "Answer with the summary only, in plain prose, under 600 words.",
+      "Write the summary only: no tools, no preamble, no questions, no offer to help.",
+      "Use these sections, in this order; when a section has nothing to say, write `(none)`:",
+      "1. Primary request and intent",
+      "2. Key technical concepts",
+      "3. Files and code sections (the paths, and what matters in each)",
+      "4. Errors and fixes",
+      "5. Pending tasks",
+      "6. Current work",
+      "7. Next step",
+      "Keep every constraint the person stated, and every command, path and decision the work depends on.",
+      "If the messages already contain an earlier summary of this conversation, merge it: keep what is still true, drop what is stale, and do not copy it as it is.",
+      "Do not mention that the conversation was compacted or summarized.",
+      "Stay under 700 words.",
       previous ? `Fold in this earlier summary:\n${previous}` : "",
       "Messages:",
       ...lines,
@@ -372,7 +396,12 @@ export class SessionController {
     try {
       const reply = await provider.chat([{ role: "user", content: prompt }], [], this.agent.cfg, undefined,
         { signal: controller.signal });
-      return String(reply.content ?? "");
+      // A reply that asked for a tool, or that is only a sentence of preamble, is not a summary.
+      // Returning nothing makes the fold fall back to the mechanical one, rather than replacing the
+      // conversation with "Let me read the file first."
+      if (reply.toolCalls?.length) return "";
+      const text = String(reply.content ?? "").trim();
+      return text.length >= 40 ? text : "";
     } finally {
       clearTimeout(timer);
     }
@@ -562,6 +591,9 @@ export class SessionController {
         // still thinking for as long as the person is waiting.
         this.liveReasoningStarted = Date.now() / 1000;
         this.liveReasoningEnded = 0;
+        // The page shows the wait where the answer will be, from this moment: a model that says
+        // nothing for a while is still being waited on, and the conversation says so.
+        this.emit({ type: "thinking", at: this.liveReasoningStarted });
         break;
       case "text":
         // The reply's first word is where the thought ends.
@@ -622,6 +654,8 @@ export class SessionController {
         // and overflow recovery do not, which is how the page tells them apart.
         const event: UiEvent = {
           type: "compaction", removed: Number(d.removed ?? 0), summary: String(d.summary ?? ""),
+          // Files re-read from disk after the fold and put back; `summary` is still the summary.
+          restored: Number(d.restored ?? 0),
           at: Date.now() / 1000,
         };
         if (d.automatic === true) {
@@ -632,6 +666,19 @@ export class SessionController {
         this.emit(event);
         break;
       }
+      case "compaction_start":
+      case "compaction_skipped":
+      case "compaction_failed":
+        // How a fold is going while it is going. These are not kept in the journal: a reload in
+        // the middle of a fold shows no pending line rather than one that never ends.
+        this.emit({
+          type: kind, automatic: d.automatic === true,
+          ...(typeof d.usage === "number" ? { usage: d.usage } : {}),
+          ...(typeof d.window === "number" ? { window: d.window } : {}),
+          ...(typeof d.error === "string" ? { error: d.error.slice(0, 300) } : {}),
+          at: Date.now() / 1000,
+        });
+        break;
       case "stall_warning":
       case "stall_stop":
         // The model has been going round in circles and the harness has said so to it. The person
@@ -708,6 +755,42 @@ export class SessionController {
       pending: this.pending,
       trace: this.trace.list().length,
     };
+  }
+
+  /**
+   * The checkpoint for the running turn, taken the first time the turn reaches for the folder. A
+   * turn that already has one is left alone, and so is a turn whose first attempt failed: a folder
+   * too large to snapshot must not be tried again on every tool, and must not stop the turn.
+   */
+  private takeTurnCheckpoint(): void {
+    if (this.turnSnapshot || this.turnCheckpointTried || !this.snapshots) return;
+    this.turnCheckpointTried = true;
+    // The message the turn started with, not whatever was sent last: a message added while the
+    // model works belongs to this turn, and taking this turn's message back must find this
+    // checkpoint.
+    const message = this.turnMessage;
+    let snapshot: Snapshot | null = null;
+    try {
+      snapshot = this.snapshots.create(`before message ${message}`, { messageId: String(message) });
+    } catch {
+      // Checkpoints are best effort: the turn goes on, and nothing it writes can be undone.
+    }
+    // The record says that this turn reached for the folder, whether or not the checkpoint could
+    // be taken: taking a message back later tells a turn that wrote from one that only talked.
+    this.write({ type: "checkpoint", n: message, ok: snapshot !== null, at: Date.now() / 1000 });
+    if (!snapshot) return;
+    this.turnSnapshot = snapshot;
+    this.emit({
+      type: "snapshot", id: snapshot.id, label: snapshot.label,
+      at: snapshot.at, files: snapshot.files,
+    });
+    try {
+      // The first snapshot stays when the older ones are pruned; the newest one is the current
+      // turn's baseline and is never the one pruned away.
+      this.snapshots.prune(40, this.baseline()?.id);
+    } catch {
+      // Pruning is best effort too; the card still has its checkpoint.
+    }
   }
 
   /** The conversation so far, from the journal. */
@@ -1068,6 +1151,276 @@ export class SessionController {
     return result;
   }
 
+  /**
+   * Where a message to take back sits: its line in the record and its place in the model's
+   * context. Everything that can refuse a retraction is decided here, so the preview and the
+   * retraction itself can never disagree about whether it may happen.
+   */
+  private locateRetract(n: number):
+    | { ok: true; lines: string[]; at: number; cut: number; items: ChatMessage[] }
+    | { ok: false; code: string; error: string } {
+    if (!Number.isInteger(n) || n <= 0) return { ok: false, code: "retract-invalid", error: "A message number is required." };
+    if (this.busy) return { ok: false, code: "retract-busy", error: "Stop the turn first." };
+    // Nothing may touch a folder that overlaps Nexon's home, a restore included.
+    if (this.overlapsHome()) return { ok: false, code: "retract-overlap", error: this.overlapReason() };
+    let raw = "";
+    try {
+      raw = fs.readFileSync(this.journal, "utf8");
+    } catch {
+      return { ok: false, code: "retract-no-record", error: "This conversation has no record to take back." };
+    }
+    const lines = raw.split("\n");
+    // Every message of the person's, in the order they were sent, and whether the conversation was
+    // folded after it. The record is what says so: it survives a restart, and a counter in memory
+    // does not.
+    const sent: { line: number; text: string; steer: boolean; foldedAfter: boolean }[] = [];
+    let target: { line: number; text: string; steer: boolean; foldedAfter: boolean } | null = null;
+    for (let i = 0; i < lines.length; i += 1) {
+      if (!lines[i].trim()) continue;
+      let ev: UiEvent;
+      try {
+        ev = JSON.parse(lines[i]) as UiEvent;
+      } catch {
+        continue; // a half-written line from a turn that was running
+      }
+      if (ev.type === "user") {
+        const row = { line: i, text: String(ev.text ?? ""), steer: ev.steer === true, foldedAfter: false };
+        sent.push(row);
+        if (ev.n === n) target = row;
+      } else if (ev.type === "compaction") {
+        // A fold moved everything before it: what was folded away cannot be taken out of the
+        // summary, and where a message sits is no longer what it was.
+        for (const row of sent) row.foldedAfter = true;
+      }
+    }
+    if (!target) return { ok: false, code: "retract-not-found", error: "That message is not in this conversation." };
+    if (target.steer) {
+      return { ok: false, code: "retract-steer", error: "That message was added while the model was working; take back the message it was sent during." };
+    }
+    if (target.foldedAfter) {
+      return { ok: false, code: "retract-folded", error: "That message was sent before the conversation was folded, so it cannot be taken back." };
+    }
+
+    // Where the message sits in the model's context. The same words may have been sent more than
+    // once, so it is the order that says which one: how many of them came before this message and
+    // how many after it, and the context must hold exactly that many. Anything else — a fold or
+    // the model's own edit that removed or added one — and nothing is cut on a guess.
+    const expected = this.expand(target.text);
+    const items = this.agent.transcript.get();
+    const found: number[] = [];
+    items.forEach((item, index) => {
+      if (item.role !== "user" || index === 0) return;
+      const content = item.content;
+      let text = "";
+      if (typeof content === "string") text = content;
+      else if (Array.isArray(content)) {
+        const first = content.find((part) => part.type === "text");
+        text = first && first.type === "text" ? first.text : "";
+      }
+      if (text === expected) found.push(index);
+    });
+    const before = sent.filter((row) => row.line < target.line && this.expand(row.text) === expected).length;
+    const after = sent.filter((row) => row.line > target.line && this.expand(row.text) === expected).length;
+    if (found.length !== before + 1 + after) {
+      return {
+        ok: false,
+        code: found.length ? "retract-ambiguous" : "retract-not-in-context",
+        error: found.length
+          ? "That message cannot be told apart from the others like it in the model's context."
+          : "That message is no longer in the model's context (it was compacted or edited), so it cannot be taken back.",
+      };
+    }
+    return { ok: true, lines, at: target.line, cut: found[before], items };
+  }
+
+  /**
+   * What taking a message back would do to the folder, without doing it: the files a checkpoint
+   * would write back and the untracked files it would delete. `files` is "restored" when there is
+   * a checkpoint for that message, "none" when the conversation would go back and the folder stay
+   * as it is.
+   */
+  retractPreview(n: number): { ok: boolean; n: number; restored: string[]; removed: string[]; files: string; code?: string; error?: string } {
+    const found = this.locateRetract(n);
+    if (!found.ok) return { ok: false, n, restored: [], removed: [], files: "none", code: found.code, error: found.error };
+    const store = this.snapshots;
+    const snapshot = store?.list().find((row) => row.messageId === String(n)) ?? null;
+    if (!snapshot || !store) return { ok: true, n, restored: [], removed: [], files: "none" };
+    try {
+      const result = store.preview(snapshot.id);
+      if (!result.ok) {
+        return { ok: false, n, restored: [], removed: [], files: "none", code: "retract-files", error: result.error ?? "The files could not be looked at." };
+      }
+      return { ok: true, n, restored: result.restored, removed: result.removed, files: "restored" };
+    } catch (failure) {
+      return {
+        ok: false, n, restored: [], removed: [], files: "none", code: "retract-files",
+        error: failure instanceof Error ? failure.message : String(failure),
+      };
+    }
+  }
+
+  /**
+   * Take back one of the person's own messages: the conversation goes back to just before it, and
+   * the files it led to are put back as they were. Everything sent or answered after it goes with
+   * it. Nothing happens while a turn is working, and nothing changes when the files cannot be put
+   * back. A message that was added while the model was working belongs to its turn and cannot be
+   * taken back on its own.
+   */
+  retract(
+    n: number,
+    expected?: { restored: string[]; removed: string[] },
+  ): { ok: boolean; n: number; restored: string[]; removed: string[]; files: string; wrote?: boolean; code?: string; note?: string; error?: string } {
+    // `code` says which refusal it was, so an interface can say it in its own words; `error` is the
+    // service's own English, for anyone reading the record or an unknown code.
+    const refuse = (code: string, error: string) => ({ ok: false, n, restored: [] as string[], removed: [] as string[], files: "none", code, error });
+    const found = this.locateRetract(n);
+    if (!found.ok) return refuse(found.code, found.error);
+    const { lines, at, cut, items } = found;
+
+    // Whether the turn this message started ever reached for the folder. The record says, so a
+    // message whose turn only talked is not reported afterwards as one whose files could not be
+    // put back.
+    const wrote = lines.slice(at + 1).some((line) => {
+      if (!line.trim()) return false;
+      try {
+        const ev = JSON.parse(line) as { type?: string; n?: number };
+        return ev.type === "checkpoint" && ev.n === n;
+      } catch {
+        return false; // a half-written line from a turn that was running
+      }
+    });
+
+    // The person was shown a list of what would be written back and deleted. If the folder changed
+    // since then, that list is no longer what would happen — a file made in between would be
+    // deleted without ever having been named. Nothing is done until the list has been seen again.
+    const store = this.snapshots;
+    const snapshot = store?.list().find((row) => row.messageId === String(n)) ?? null;
+    if (expected && snapshot && store) {
+      let now: { ok: boolean; restored: string[]; removed: string[]; error?: string };
+      try {
+        now = store.preview(snapshot.id);
+      } catch (failure) {
+        now = { ok: false, restored: [], removed: [], error: failure instanceof Error ? failure.message : String(failure) };
+      }
+      if (!now.ok) return refuse("retract-files", now.error ?? "The files could not be looked at.");
+      if (!sameNames(now.restored, expected.restored) || !sameNames(now.removed, expected.removed)) {
+        return refuse("retract-changed", "The folder changed since the list was shown; look at the list again.");
+      }
+    }
+
+    // The record is rewritten last, so a failure before that changes nothing. Its new content is
+    // written beside it first, under a name nothing else can guess and that must not exist yet.
+    const head = lines.slice(0, at).filter((line) => line.trim()).join("\n");
+    const tmp = `${this.journal}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+    try {
+      fs.writeFileSync(tmp, head ? `${head}\n` : "", { encoding: "utf8", flag: "wx" });
+    } catch (failure) {
+      return refuse("retract-record", failure instanceof Error ? failure.message : String(failure));
+    }
+
+    // The files next: when they cannot be put back, nothing at all changes. The folder as it is
+    // now is kept first, so that a failure further on can put it back.
+    let restored: string[] = [];
+    let removed: string[] = [];
+    let safety: Snapshot | null = null;
+    if (snapshot && store) {
+      try {
+        safety = store.create(`before taking back message ${n}`);
+      } catch {
+        safety = null; // A folder too large to snapshot still gets its files put back.
+      }
+      let result: { ok: boolean; restored: string[]; removed: string[]; error?: string };
+      try {
+        result = store.restore(snapshot.id);
+      } catch (failure) {
+        result = { ok: false, restored: [], removed: [], error: failure instanceof Error ? failure.message : String(failure) };
+      }
+      if (!result.ok) {
+        try { fs.rmSync(tmp, { force: true }); } catch { /* left for the next sweep */ }
+        // A restore that wrote something and then failed left the folder half-way. The checkpoint
+        // taken a moment ago puts it back; when that does not work either, the reason says so and
+        // the lists say what is half-way.
+        if (result.restored.length || result.removed.length) {
+          const undone: string[] = [];
+          if (safety) {
+            try {
+              const back = store.restore(safety.id);
+              if (!back.ok) undone.push(back.error ?? "the folder could not be put back");
+            } catch (problem) {
+              undone.push(problem instanceof Error ? problem.message : String(problem));
+            }
+          } else {
+            undone.push("no checkpoint of the folder as it was could be taken");
+          }
+          const why = result.error ?? "The files could not be put back.";
+          return {
+            ok: false, n, restored: result.restored, removed: result.removed,
+            files: undone.length ? "partially-restored" : "none",
+            code: undone.length ? "retract-files-partial" : "retract-files",
+            error: undone.length ? `${why} (and could not be undone: ${undone.join("; ")})` : why,
+          };
+        }
+        return refuse("retract-files", result.error ?? "The files could not be put back.");
+      }
+      restored = result.restored;
+      removed = result.removed;
+    }
+
+    try {
+      this.agent.transcript.replaceAll(items.slice(0, cut));
+      this.agent.transcript.save();
+      fs.renameSync(tmp, this.journal);
+    } catch (failure) {
+      // Put back what was changed: the conversation's own record first, then the folder. What
+      // could not be put back is in the reason.
+      const undone: string[] = [];
+      try { this.agent.transcript.restore(items); } catch (problem) { undone.push(problem instanceof Error ? problem.message : String(problem)); }
+      if (safety && store) {
+        try {
+          const back = store.restore(safety.id);
+          if (!back.ok) undone.push(back.error ?? "the folder could not be put back");
+        } catch (problem) {
+          undone.push(problem instanceof Error ? problem.message : String(problem));
+        }
+      }
+      try { fs.rmSync(tmp, { force: true }); } catch { /* left for the next sweep */ }
+      const error = failure instanceof Error ? failure.message : String(failure);
+      const reason = undone.length ? `${error} (and could not be undone: ${undone.join("; ")})` : error;
+      this.emit({ type: "retract", n, ok: false, error: reason, state: this.state() });
+      return { ok: false, n, restored, removed, files: undone.length ? "partially-restored" : "none", code: "retract-record", error: reason };
+    }
+    // What was said while the model worked and has not been read yet belongs to the turn that is
+    // gone, and the plan a removed turn left must not outlive it.
+    this.agent.clearSteer();
+    this.agent.syncTodos();
+    // The checkpoints taken for the messages that no longer exist would put back what was just
+    // taken away, and a change card would compare against a turn that is gone. The one taken a
+    // moment ago is no longer needed either: nothing was undone.
+    if (store) {
+      if (safety) {
+        try { store.drop(safety.id); } catch { /* a checkpoint that stays is only stale, not wrong */ }
+      }
+      for (const row of store.list()) {
+        const message = Number(row.messageId);
+        if (Number.isInteger(message) && message > n) {
+          try { store.drop(row.id); } catch { /* a checkpoint that stays is only stale, not wrong */ }
+        }
+      }
+    }
+    this.turnSnapshot = snapshot;
+    this.turnSnapshotKnown = true;
+    const note = snapshot ? undefined
+      : store
+        ? "No checkpoint is kept for that message, so the files it changed were not put back."
+        : "This session keeps no file checkpoints, so the files it changed were not put back.";
+    const files = snapshot ? "restored" : "none";
+    this.emit({
+      type: "retract", n, ok: true, restored, removed, files, wrote,
+      ...(note ? { note } : {}), at: Date.now() / 1000, state: this.state(),
+    });
+    return { ok: true, n, restored, removed, files, wrote, ...(note ? { note } : {}) };
+  }
+
   /** The person trusts this folder: commands may run in it from now on, here and in later sessions. */
   trust(): { state: Record<string, unknown> } {
     // Trust cannot make an overlapping folder safe: the model could rewrite the list being written.
@@ -1195,14 +1548,21 @@ export class SessionController {
    */
   async compact(): Promise<{ removed: number; summaryChars: number; tokens: number } | null> {
     if (this.busy) return null;
+    // The page shows the same pending line it shows for an automatic fold.
+    this.emit({ type: "compaction_start", at: Date.now() / 1000 });
     const result = await compactTranscript(this.agent.transcript.get(), this.agent.cfg.compactionKeepRecent);
     if (!result) {
+      this.emit({ type: "compaction_skipped", at: Date.now() / 1000 });
       return { removed: 0, summaryChars: 0, tokens: this.agent.transcript.estimateTokens() };
     }
-    this.agent.transcript.replaceAll(result.items);
+    const folded = this.agent.restoreAfterFold(result.items);
+    this.agent.transcript.replaceAll(folded.items);
     this.agent.transcript.save();
     this.agent.meta.compactions += 1;
-    this.emit({ type: "compaction", removed: result.removed, summaryChars: result.summaryChars, attempt: 0 });
+    this.emit({
+      type: "compaction", removed: result.removed, summaryChars: result.summaryChars, attempt: 0,
+      restored: folded.restored,
+    });
     return {
       removed: result.removed,
       summaryChars: result.summaryChars,
@@ -1267,13 +1627,6 @@ export class SessionController {
     this.since = Date.now() / 1000;
     this.asked += 1;
     this.patch({ asked: this.asked });
-    if (!this.started) {
-      // SessionStart runs once, before this session's first turn. Hooks never
-      // throw, and project hooks only run in a trusted folder.
-      this.started = true;
-      await runHooks("SessionStart", { session: this.id, cwd: this.cwd },
-        { cwd: this.cwd, home: this.store.home, trusted: this.trusted() });
-    }
     const info = this.info();
     // The first message gets a cleaned placeholder; the model then names the conversation once
     // and later messages leave that name alone. A name the person typed is kept (`titleLocked`),
@@ -1288,29 +1641,22 @@ export class SessionController {
       state: this.state(),
     });
     this.emit({ type: "title", title: this.info()?.title ?? "" });
-    // A checkpoint before the model may write anything, so this message can be undone.
+    if (!this.started) {
+      // SessionStart runs once, before this session's first turn, and after the message is on
+      // screen: a hook that takes its time must not hold back the turn's first sign of life.
+      // Hooks never throw, and project hooks only run in a trusted folder.
+      this.started = true;
+      await runHooks("SessionStart", { session: this.id, cwd: this.cwd },
+        { cwd: this.cwd, home: this.store.home, trusted: this.trusted() });
+    }
+    // A checkpoint before the model may write anything, so this message can be undone. It is
+    // taken when the turn first reaches for the folder, not here: a turn that only talks costs no
+    // snapshot, and the model is not kept waiting while one is taken.
     this.turnSnapshotKnown = true;
-    let turnSnapshot: Snapshot | null = null;
-    try {
-      turnSnapshot = this.snapshots?.create(`before message ${this.asked}`, { messageId: String(this.asked) }) ?? null;
-    } catch {
-      turnSnapshot = null;
-      // Checkpoints are best effort: a folder too large to snapshot must not stop the turn.
-    }
-    this.turnSnapshot = turnSnapshot;
-    if (turnSnapshot) {
-      this.emit({
-        type: "snapshot", id: turnSnapshot.id, label: turnSnapshot.label,
-        at: turnSnapshot.at, files: turnSnapshot.files,
-      });
-      try {
-        // The first snapshot stays when the older ones are pruned; the newest one is the current
-        // turn's baseline and is never the one pruned away.
-        this.snapshots?.prune(40, this.baseline()?.id);
-      } catch {
-        // Pruning is best effort too; the card still has its checkpoint.
-      }
-    }
+    this.turnSnapshot = null;
+    this.turnCheckpointTried = false;
+    this.turnMessage = this.asked;
+    this.agent.setBeforeWrite(() => this.takeTurnCheckpoint());
     let status = "error";
     try {
       const result = await this.agent.send(this.expand(text), { parts });
@@ -1331,6 +1677,7 @@ export class SessionController {
       this.busy = false;
       this.stopping = false;
       this.since = null;
+      this.agent.setBeforeWrite(null);
       this.liveText = "";
       this.liveReasoning = "";
       this.liveReasoningStarted = 0;

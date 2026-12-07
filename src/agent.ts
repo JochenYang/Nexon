@@ -11,7 +11,11 @@ import { runBash, truncateMiddle, filterEnv, type BashResult } from "./bash.js";
 import { Transcript } from "./transcript.js";
 import { WorkspaceFingerprint } from "./workspace.js";
 import { ProgressTracker, STALL_NUDGE, WRAP_UP_INSTRUCTION, commandShape } from "./progress.js";
-import { compactTranscript } from "./compact.js";
+import { compactTranscript, insertRestoredMessage, isRestoredMessage, recentFilesMessage, recordRecentFile, RESTORE_OVERHEAD_CHARS, RESTORE_TOTAL_CHARS, type RecentFile } from "./compact.js";
+
+/** How far up the fold threshold the conversation may be taken by the files a fold puts back. */
+const RESTORE_HEADROOM = 0.6;
+import { resolvePath } from "./tools/paths.js";
 import { isMalformedConversation, isOverflow } from "./provider.js";
 import {
   BUILTIN_TOOL_DEFINITIONS,
@@ -93,8 +97,37 @@ const TODO_STATUSES: readonly string[] = ["pending", "in-progress", "completed",
 /** The model may plan, but not without limit: a runaway list is capped, not trusted. */
 const TODO_MAX_ITEMS = 50;
 const TODO_TITLE_MAX = 200;
-/** A call that used this share of the model's window is folded before the next call. */
-const AUTO_COMPACT_RATIO = 0.85;
+/**
+ * An automatic fold starts at the window minus what the model's own answer may take and minus a
+ * buffer, so neither the next call nor the summary call is cut off by the output limit. A share of
+ * the window (85%) would fold too late on a small window and too early on a large one.
+ */
+const AUTO_COMPACT_BUFFER_TOKENS = 13_000;
+const AUTO_COMPACT_MIN_OUTPUT_RESERVE = 21_000;
+const AUTO_COMPACT_OUTPUT_RESERVE_RATIO = 0.08;
+const AUTO_COMPACT_DEFAULT_OUTPUT_RESERVE = 32_000;
+
+/**
+ * The built-in tools that only read. Everything else — a command, `write`, `edit`, and any tool an
+ * MCP server offers — is taken as able to change the folder, and the session is asked for its
+ * checkpoint before the first of them runs.
+ */
+const READ_ONLY_TOOLS: ReadonlySet<string> = new Set(["read", "grep", "find", "fetch", "websearch"]);
+
+/**
+ * The usage an automatic fold starts at. `0` means never: an unknown window is not guessed.
+ * The reserve is what the answer may take: the model's own output limit when it has one, never
+ * less than 21K, and 8% of the window for a model with a very large one.
+ */
+export function autoCompactThreshold(contextWindow: number, maxOutput?: number): number {
+  if (!(contextWindow > 0)) return 0;
+  const reserve = Math.min(
+    maxOutput ?? AUTO_COMPACT_DEFAULT_OUTPUT_RESERVE,
+    Math.max(AUTO_COMPACT_MIN_OUTPUT_RESERVE, Math.floor(contextWindow * AUTO_COMPACT_OUTPUT_RESERVE_RATIO)),
+    contextWindow,
+  );
+  return Math.max(0, contextWindow - reserve - AUTO_COMPACT_BUFFER_TOKENS);
+}
 /** A fence's opening character and run length, which a closing line must match. */
 interface FenceMark {
   char: "`" | "~";
@@ -279,9 +312,20 @@ export class Agent {
   private providerId: string | null = null;
   /** The config file's window, restored when a model entry does not declare one. */
   private readonly configuredContextWindow: number;
+  /** The resolved model's own output limit, when its entry sets one; the fold reserves for it. */
+  private modelMaxOutput: number | undefined;
   private readonly providerWrapper: (provider: Provider) => Provider;
   /** The plan as of the last reply that carried a valid ```todo block. */
   private currentTodos: TodoItem[] = [];
+  /** Files this session successfully read or changed, newest first; restored after a fold. */
+  private recentFiles: RecentFile[] = [];
+  /**
+   * Asked once, right before the first tool of a turn that can change the folder. The session
+   * takes its checkpoint there rather than before the model is called, so a turn that only talks
+   * costs no snapshot at all — and a turn that writes still has the folder as it was before its
+   * first write.
+   */
+  private beforeWrite: (() => void) | null = null;
 
   /**
    * The model's plan. It is replaced wholesale by a valid block, so a reply
@@ -294,6 +338,14 @@ export class Agent {
   /** The page's permission modes answer here before a command runs. */
   setGate(gate: ToolGate | null): void {
     this.gate = gate;
+  }
+
+  /**
+   * Who is asked before the first tool of a turn that can change the folder. The session uses it
+   * for the checkpoint that makes a turn's writes undoable; null turns it off.
+   */
+  setBeforeWrite(ask: (() => void) | null): void {
+    this.beforeWrite = ask;
   }
 
   /**
@@ -340,6 +392,7 @@ export class Agent {
     this.provider = this.providerWrapper(providerForResolved(resolved));
     this.cfg.model = resolved.model;
     this.cfg.contextWindow = resolved.contextWindow ?? this.configuredContextWindow;
+    this.modelMaxOutput = resolved.maxOutput;
     if (resolved.efforts !== undefined) this.cfg.reasoningEfforts = [...resolved.efforts];
     else delete this.cfg.reasoningEfforts;
   }
@@ -443,6 +496,7 @@ export class Agent {
     // A model entry's context window replaces the configured default for this
     // session. Without a value the existing config semantics are unchanged.
     if (resolved.contextWindow !== undefined) this.cfg.contextWindow = resolved.contextWindow;
+    this.modelMaxOutput = resolved.maxOutput;
     // The model's own levels travel with the session, so a configured effort the
     // model does not have is left out of the request instead of being refused.
     if (resolved.efforts !== undefined) this.cfg.reasoningEfforts = [...resolved.efforts];
@@ -496,6 +550,17 @@ export class Agent {
     this.observe("todo", { todos });
   }
 
+  /**
+   * Put the plan back to what the conversation still carries. Used when messages are taken back:
+   * the plan a removed turn left must not outlive it.
+   */
+  syncTodos(): void {
+    const plan = lastPlanIn(this.transcript.get());
+    if (JSON.stringify(plan) === JSON.stringify(this.currentTodos)) return;
+    this.currentTodos = plan;
+    this.observe("todo", { todos: plan });
+  }
+
   /** Stop the turn that is running, if any. The next message starts a fresh turn. */
   interrupt(): void {
     this.abort?.abort();
@@ -504,6 +569,14 @@ export class Agent {
   /** A message sent while the model works: it is read on the model's next call. */
   steer(text: string): void {
     if (text.trim()) this.steerQueue.push(text);
+  }
+
+  /**
+   * Drop what was said while the model worked and has not been read yet. A turn that was taken
+   * back must not be steered by a message that no longer exists.
+   */
+  clearSteer(): void {
+    this.steerQueue.length = 0;
   }
 
   /** Image data URLs already in the conversation; the next tool result is judged against this. */
@@ -549,6 +622,10 @@ export class Agent {
       }
     }
     this.observe("tool_start", { name: tc.name, args: card });
+    // The checkpoint that makes this turn's writes undoable is taken here: a file write or edit
+    // changes the folder, and so can anything an MCP server offers — only the built-in tools that
+    // read are known not to.
+    if (!builtin || !READ_ONLY_TOOLS.has(tc.name)) this.beforeWrite?.();
     let result: { ok: boolean; text: string; parts?: ContentPart[] };
     try {
       if (builtin) result = await runBuiltinTool(tc.name, args, signal, { workdir: this.cfg.workdir });
@@ -557,6 +634,9 @@ export class Agent {
     } catch (err) {
       result = { ok: false, text: `[nexon] tool failed: ${err instanceof Error ? err.message : String(err)}` };
     }
+    // A file the model just read or changed is one it may still be reasoning about; a later fold
+    // puts its current contents back. A failed call changed nothing, so it is not remembered.
+    if (builtin && result.ok) this.rememberFile(tc.name, args);
     this.observe("tool_end", {
       name: tc.name, args: card, output: result.text, ok: result.ok, status: result.ok ? "ok" : "error",
     });
@@ -646,6 +726,9 @@ export class Agent {
         return { role: "tool", tool_call_id: tc.id, content: `[nexon] command not run: ${why}.` };
       }
     }
+    // The checkpoint that makes this turn's writes undoable is taken here: a command can change
+    // anything, and it is about to run.
+    this.beforeWrite?.();
     this.observe("tool_start", { name: "bash", args: { command: cmd, description: tc.arguments.description } });
     const res: BashResult = await runBash(cmd, this.cfg.workdir, timeout, env, signal);
     this.meta.bashCalls++;
@@ -719,22 +802,83 @@ export class Agent {
     return this.loop(opts.signal);
   }
 
+  /** Remember a successful file-tool call by the absolute path its argument resolved to. */
+  private rememberFile(name: string, args: unknown): void {
+    if (name !== "read" && name !== "write" && name !== "edit") return;
+    const raw = args && typeof args === "object" && !Array.isArray(args)
+      ? (args as Record<string, unknown>).path
+      : undefined;
+    try {
+      this.recentFiles = recordRecentFile(this.recentFiles, resolvePath(this.cfg.workdir, raw).absolute);
+    } catch {
+      // The tool accepted it, but a path that no longer resolves is not worth restoring.
+    }
+  }
+
   /**
-   * Fold the conversation once when a successful call used at least 85% of the model's window,
-   * so the next call starts below it. This is the same fold overflow recovery uses; a fold that
-   * removes nothing is not a compaction and is not reported.
+   * Put the current contents of the most recently touched files after a fold's summary, before
+   * the kept tail. One message, or nothing when no file is still readable. `restored` is how many
+   * files were re-read; `summary` / `summaryChars` still describe the summary itself.
+   *
+   * The files are re-read only as far as the fold leaves room under the threshold (`roomChars`;
+   * 0 puts nothing back, which is what overflow recovery wants), and a copy an earlier fold put
+   * back is dropped: the conversation is folded again, so the files are read again.
+   */
+  restoreAfterFold(items: ChatMessage[], roomChars?: number): { items: ChatMessage[]; restored: number } {
+    const withoutOld = items.filter((item) => !isRestoredMessage(item));
+    const room = roomChars ?? Math.max(0, this.roomUnder(withoutOld) - RESTORE_OVERHEAD_CHARS);
+    const fresh = recentFilesMessage(this.recentFiles, this.cfg.workdir, room);
+    if (!fresh) return { items: withoutOld, restored: 0 };
+    const next = insertRestoredMessage(withoutOld, fresh.text);
+    // The message's own words are sent as well: if they still do not fit, nothing is put back.
+    if (roomChars === undefined && this.roomUnder(next) < 0) return { items: withoutOld, restored: 0 };
+    return { items: next, restored: fresh.restored };
+  }
+
+  /**
+   * How many characters may still be added before the conversation is back over the fold threshold;
+   * negative when it already is. A fold that leaves no room would only fold again on the next
+   * call, so the files are re-read only as far as they fit — and only to 60% of the threshold, so
+   * that the next reply has room too. Without a known window there is no room to judge, and
+   * nothing is put back: a fold must make the conversation smaller, never larger.
+   */
+  private roomUnder(items: ChatMessage[]): number {
+    const threshold = autoCompactThreshold(this.cfg.contextWindow, this.modelMaxOutput);
+    if (!(threshold > 0)) return 0;
+    const used = Math.round(JSON.stringify(items).length / 4);
+    const cap = Math.floor(threshold * RESTORE_HEADROOM);
+    return Math.min(RESTORE_TOTAL_CHARS, (cap - used) * 4);
+  }
+
+  /**
+   * Fold the conversation once when a successful call reached the fold threshold, so the next call
+   * starts below it. This is the same fold overflow recovery uses. The page is told when the fold
+   * starts and how it ended — done, nothing to fold, or failed — so its line never stays pending.
    */
   private async compactWhenUsageHigh(usage: number): Promise<boolean> {
     const window = this.cfg.contextWindow;
-    if (window <= 0 || usage < window * AUTO_COMPACT_RATIO) return false;
-    const result = await compactTranscript(this.transcript.get(), this.cfg.compactionKeepRecent, this.summarizer);
-    if (!result || result.removed === 0) return false;
-    this.transcript.replaceAll(result.items);
+    const threshold = autoCompactThreshold(window, this.modelMaxOutput);
+    if (threshold <= 0 || usage < threshold) return false;
+    this.observe("compaction_start", { automatic: true, usage, window, threshold });
+    let result: Awaited<ReturnType<typeof compactTranscript>>;
+    try {
+      result = await compactTranscript(this.transcript.get(), this.cfg.compactionKeepRecent, this.summarizer);
+    } catch (err) {
+      // The turn goes on with the longer conversation rather than failing over a summary.
+      this.observe("compaction_failed", { automatic: true, error: err instanceof Error ? err.message : String(err) });
+      return false;
+    }
+    if (!result || result.removed === 0) {
+      this.observe("compaction_skipped", { automatic: true });
+      return false;
+    }
+    const folded = this.restoreAfterFold(result.items);
+    this.transcript.replaceAll(folded.items);
     this.meta.compactions++;
     const summary = typeof result.items[1]?.content === "string" ? result.items[1].content : "";
     this.observe("compaction", {
       removed: result.removed, summaryChars: result.summaryChars, attempt: 0,
-      automatic: true, usage, window,
+      automatic: true, usage, window, restored: folded.restored,
       // The page animates the summary; `written` says whether the model wrote it.
       summary: summary.slice(0, 8000), written: Boolean(this.summarizer),
     });
@@ -838,7 +982,10 @@ export class Agent {
             if (this.cfg.compactionEnabled && isOverflow(err) && compactedThisCall < this.cfg.compactionMaxAttempts) {
               const result = await compactTranscript(this.transcript.get(), this.cfg.compactionKeepRecent, this.summarizer);
               if (result) {
-                this.transcript.replaceAll(result.items);
+                // Overflow recovery is the one fold that must make the conversation smaller, not
+                // keep it where it was: nothing is put back, and an earlier copy is dropped.
+                const folded = this.restoreAfterFold(result.items, 0);
+                this.transcript.replaceAll(folded.items);
                 this.meta.compactions++;
                 compactedThisCall++;
                 const summary = typeof result.items[1]?.content === "string" ? result.items[1].content : "";
@@ -846,6 +993,7 @@ export class Agent {
                   removed: result.removed, summaryChars: result.summaryChars, attempt: compactedThisCall,
                   // The page animates the summary; `written` says whether the model wrote it.
                   summary: summary.slice(0, 8000), written: Boolean(this.summarizer),
+                  restored: folded.restored,
                 });
                 this.transcript.save();
                 continue; // retry the model call with a smaller context

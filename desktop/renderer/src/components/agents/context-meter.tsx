@@ -24,9 +24,11 @@ import { cn } from "@/lib/utils";
 
 /** English defaults. Override per instance with `labels`, or app-wide with `LocaleProvider`. */
 export const contextMeterMessages = {
-  trigger: "Context window: {percent}% used, {used} of {limit} tokens",
+  trigger: "Context window: {percent}% used, {used}/{limit} Tokens",
   collapse: "Hide context breakdown",
-  tokens: "/ {limit} tokens",
+  /** What the panel's first line is about, in front of the numbers. */
+  label: "Context",
+  tokens: "/{limit} Tokens",
   free: "Free",
   warning: "Nearing the limit. Compact to free up space.",
   danger: "Almost full. Older messages may be dropped.",
@@ -435,16 +437,20 @@ export function ContextMeter({
                     className="px-3 pt-1 pb-3"
                   >
                     <motion.div variants={ITEM} className="flex items-center gap-2">
+                    {/* What the numbers are about, then the numbers: "Context 9k/128k Tokens". */}
                     <p className="flex min-w-0 flex-1 items-baseline gap-1.5 tabular-nums">
-                      <AnimatedNumber
-                        value={used}
-                        format={(tokens) => formatTokens(Math.round(tokens))}
-                        duration={reduce || instant ? 0 : 0.6}
-                        startOnView={false}
-                        className="text-xl font-semibold tracking-tight"
-                      />
-                      <span className="text-xs text-muted-foreground">
-                        {t("tokens", { limit: limitText })}
+                      <span className="text-xs text-muted-foreground">{t("label")}</span>
+                      <span className="flex items-baseline">
+                        <AnimatedNumber
+                          value={used}
+                          format={(tokens) => formatTokens(Math.round(tokens))}
+                          duration={reduce || instant ? 0 : 0.6}
+                          startOnView={false}
+                          className="text-xl font-semibold tracking-tight"
+                        />
+                        <span className="text-xs text-muted-foreground">
+                          {t("tokens", { limit: limitText })}
+                        </span>
                       </span>
                     </p>
                     {onCompact && (

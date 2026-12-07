@@ -578,7 +578,12 @@ export function MessageScroller({
         onViewportPointerDown?.(event);
       }}
       className={cn(
-        "h-full overflow-y-auto overscroll-contain outline-none [overflow-anchor:none] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+        // Nexon: the browser's own scroll anchoring is left on. A thought or a tool group opened
+        // above the part on screen grows the content there, and with anchoring off everything the
+        // person was reading moved down by that height. Following the output is ours to do (see
+        // the effects above), and it does not need anchoring switched off. A registry sync would
+        // drop this; it is why the line is written out.
+        "h-full overflow-y-auto overscroll-contain outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
         navigation === "rail"
           ? "[-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
           : "[scrollbar-gutter:stable]",

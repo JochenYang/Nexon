@@ -1,3 +1,8 @@
+import fs from "node:fs";
+import path from "node:path";
+import { isUtf8 } from "node:buffer";
+import { findSecret } from "./memory.js";
+import { isCredentialTarget, resolvePath } from "./tools/paths.js";
 import type { ChatMessage } from "./types.js";
 
 /**
@@ -10,6 +15,169 @@ import type { ChatMessage } from "./types.js";
 
 const SUM_PREFIX = "[nexon] earlier conversation (compacted):\n";
 
+/** How many touched files the agent remembers; the oldest falls off first. */
+export const RECENT_FILES_MAX = 20;
+/** How many of those files a fold re-reads into the conversation. */
+export const RESTORE_MAX_FILES = 5;
+/** Characters per restored file: about 4,000 tokens at 4 characters per token. */
+export const RESTORE_FILE_CHARS = 16_000;
+/** Characters across all restored files: about 20,000 tokens. */
+export const RESTORE_TOTAL_CHARS = 80_000;
+
+/** How a restored-files message begins; an older one in the conversation is stale and is replaced. */
+export const RESTORE_PREFIX = "[nexon] the current contents of the files this session read or changed most recently,";
+
+/** What a restored message costs besides the files themselves: its own words, their names, the cuts. */
+export const RESTORE_OVERHEAD_CHARS = 1_000;
+
+/** Whether an item is a message a fold put back for the files it re-read. */
+export function isRestoredMessage(item: ChatMessage): boolean {
+  return typeof item.content === "string" && item.content.startsWith(RESTORE_PREFIX);
+}
+
+/** A file the session successfully read or changed, with the time of the newest touch. */
+export interface RecentFile {
+  /** The absolute path, after the workdir-relative argument was resolved. */
+  path: string;
+  at: number;
+}
+
+function samePath(one: string, other: string): boolean {
+  return process.platform === "win32" ? one.toLowerCase() === other.toLowerCase() : one === other;
+}
+
+/**
+ * Remember one touched file: newest first, one entry per path, at most `RECENT_FILES_MAX`.
+ * A path touched again moves to the front rather than being added twice.
+ */
+export function recordRecentFile(
+  files: readonly RecentFile[],
+  absolute: string,
+  at = Date.now(),
+): RecentFile[] {
+  const rest = files.filter((file) => !samePath(file.path, absolute));
+  return [{ path: absolute, at }, ...rest].slice(0, RECENT_FILES_MAX);
+}
+
+interface HeadText {
+  text: string;
+  /** The file is longer than what was read. */
+  truncated: boolean;
+}
+
+/**
+ * Read the head of one text file, at most `maxChars` characters. A binary file, a directory and
+ * a file that cannot be read are refused (null) rather than injected as gibberish. Only the head
+ * is read, so a very large file does not cost a full read on every fold.
+ */
+function readCurrentText(absolute: string, maxChars: number): HeadText | null {
+  let fd: number | null = null;
+  try {
+    const stat = fs.statSync(absolute);
+    if (!stat.isFile()) return null;
+    fd = fs.openSync(absolute, "r");
+    // UTF-8 uses at most 4 bytes per character; a few spare bytes keep the last one whole.
+    const room = maxChars * 4 + 4;
+    const buffer = Buffer.allocUnsafe(room);
+    const read = fs.readSync(fd, buffer, 0, room, 0);
+    let bytes = buffer.subarray(0, read);
+    // The cut can land inside a multi-byte character; drop the incomplete tail until it decodes.
+    let valid = isUtf8(bytes);
+    let trimmed = 0;
+    while (!valid && trimmed < 4 && bytes.length > 0) {
+      bytes = bytes.subarray(0, bytes.length - 1);
+      trimmed += 1;
+      valid = isUtf8(bytes);
+    }
+    if (!valid || bytes.includes(0)) return null;
+    let text = bytes.toString("utf8");
+    let truncated = read < stat.size;
+    if (text.length > maxChars) {
+      text = text.slice(0, maxChars);
+      truncated = true;
+    }
+    return { text, truncated };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch { /* the open failed; nothing to close */ }
+    }
+  }
+}
+
+/** The files a fold put back, and how many they are. */
+export interface RestoredFiles {
+  text: string;
+  restored: number;
+}
+
+/**
+ * The current contents of the most recently touched files, freshly read from disk, as one user
+ * message. The message says these replace the earlier versions — including any the summary kept.
+ * Files that are gone, unreadable, binary, credential targets, that a link now takes outside the
+ * working folder, or that hold something shaped like a credential are skipped; null when none is
+ * left. Each file is cut to about 4,000 tokens and all of them together to `totalChars`.
+ */
+export function recentFilesMessage(
+  files: readonly RecentFile[],
+  workdir: string,
+  totalChars = RESTORE_TOTAL_CHARS,
+): RestoredFiles | null {
+  const sections: string[] = [];
+  let restored = 0;
+  let used = 0;
+  for (const file of files) {
+    if (restored >= RESTORE_MAX_FILES || used >= totalChars) break;
+    // The path was inside the folder when the tool read it. A link may stand there now, so the
+    // path is resolved again the way a tool would: a fold must not carry anything from outside
+    // the working folder into the model's context.
+    let absolute: string;
+    try {
+      absolute = resolvePath(workdir, path.relative(workdir, file.path)).absolute;
+    } catch {
+      continue;
+    }
+    if (isCredentialTarget(absolute)) continue;
+    const allowed = Math.min(RESTORE_FILE_CHARS, totalChars - used);
+    if (allowed <= 0) break;
+    const head = readCurrentText(absolute, allowed);
+    if (!head) continue;
+    // A file that was ordinary when it was read can hold a key by now; such a file is left out
+    // rather than put into a message the model will send to its provider.
+    if (findSecret(head.text)) continue;
+    let body = head.text;
+    if (head.truncated) {
+      body += `\n[nexon] truncated: only the first ${body.length} characters are shown.`;
+    }
+    const relative = workdir.trim() ? path.relative(workdir, absolute) : "";
+    const shown = relative && !relative.startsWith("..") ? relative.split(path.sep).join("/") : absolute;
+    sections.push(`[nexon] file: ${shown}\n${body}`);
+    used += body.length;
+    restored += 1;
+  }
+  if (!sections.length) return null;
+  return {
+    text: [
+      `${RESTORE_PREFIX} re-read from disk after compacting the conversation. They replace earlier `
+        + "versions, including any the summary above kept.",
+      "",
+      sections.join("\n\n"),
+    ].join("\n"),
+    restored,
+  };
+}
+
+/**
+ * Insert the restored-files message right after the summary, before the kept tail of the folded
+ * conversation. The summary is at index 1 and the tail starts at index 2, so this cannot split a
+ * tool call from its result.
+ */
+export function insertRestoredMessage(items: ChatMessage[], text: string): ChatMessage[] {
+  const at = Math.min(2, items.length);
+  return [...items.slice(0, at), { role: "user", content: text }, ...items.slice(at)];
+}
+
 function textOf(m: ChatMessage): string {
   if (typeof m.content === "string") return m.content;
   if (Array.isArray(m.content)) {
@@ -21,6 +189,9 @@ function textOf(m: ChatMessage): string {
 function summarize(items: ChatMessage[]): string {
   const lines: string[] = [];
   for (const m of items) {
+    // What an earlier fold put back for the files it re-read is not history: the files are read
+    // again, and the summary would otherwise carry a copy of them.
+    if (isRestoredMessage(m)) continue;
     const t = textOf(m).replace(/\s+/g, " ").slice(0, 500);
     if (m.role === "assistant" && m.tool_calls?.length) {
       lines.push(`[assistant called ${m.tool_calls.map((c) => c.name).join(",")}]: ${t}`.trim());
@@ -78,22 +249,32 @@ export function compactTranscript(
   const kept = items.slice(cut);
   if (older.length === 0) return Promise.resolve(null);
 
-  const previous = (items[0] && typeof items[0].content === "string" && items[0].content.startsWith(SUM_PREFIX))
-    ? items[0].content.slice(SUM_PREFIX.length) : "";
+  // What an earlier fold left behind, for a model-written summary to fold in. It sits at index 1,
+  // right after the system prompt, and it is part of `older` as well: the mechanical summary
+  // already carries it, so it is passed on rather than prepended.
+  const previous = (items[1] && typeof items[1].content === "string" && items[1].content.startsWith(SUM_PREFIX))
+    ? items[1].content.slice(SUM_PREFIX.length) : "";
   const build = async (): Promise<string> => {
     const base = summarize(older);
-    if (!summarizer) return SUM_PREFIX + (previous ? `${previous}\n\n` : "") + base;
+    if (!summarizer) return SUM_PREFIX + base;
     try {
       const llm = await summarizer(older, previous);
       return SUM_PREFIX + (llm && llm.trim() ? llm.trim() : base);
     } catch {
-      return SUM_PREFIX + (previous ? `${previous}\n\n` : "") + base; // fall back to mechanical
+      return SUM_PREFIX + base; // fall back to mechanical
     }
   };
 
-  return build().then((summary) => ({
-    items: [items[0], { role: "user", content: summary }, ...kept],
-    removed: older.length - 1,
-    summaryChars: summary.length,
-  }));
+  return build().then((summary) => {
+    // A summary that is not smaller than what it replaced has lost the point of folding: return
+    // nothing, so the caller leaves the conversation alone rather than swapping it for something
+    // as long. What it replaced is measured as the request would carry it, tool calls included.
+    const replaced = JSON.stringify(older).length;
+    if (summary.length >= replaced) return null;
+    return {
+      items: [items[0], { role: "user", content: summary }, ...kept],
+      removed: older.length - 1,
+      summaryChars: summary.length,
+    };
+  });
 }

@@ -388,11 +388,17 @@ export class OpenAIChatProvider implements Provider {
         if (!res.body) throw new Error("empty response body");
         const complete = await feedSSE(res.body, state, attempt > 0, onEvent);
         if (complete || state.sawFinish) return stateToReply(state);
+        // The person stopped the turn: the stream closing is that, not a drop worth reconnecting
+        // to. Reconnecting would ask the model again after they said to stop.
+        if (opts?.signal?.aborted) throw new Error("the turn was stopped");
         // Stream closed without [DONE]/finish: a mid-stream drop. Reconnect,
         // keeping the accumulated state; emit a retry event for observability.
         onEvent?.({ type: "retry", reason: "stream_dropped", attempt: attempt + 1, maxRetries });
       } catch (e) {
         lastErr = e;
+        // A stop is not a failure to retry: the backoff below would only make the person wait
+        // seconds for a turn they already ended, and the retries cannot succeed.
+        if (opts?.signal?.aborted) throw e;
         const status = (e as { status?: number }).status;
         if (status && status < 500 && status !== 429) break; // non-retryable
         if (attempt >= maxRetries) break;

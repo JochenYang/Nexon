@@ -5,11 +5,14 @@ import { motion, useReducedMotion } from "motion/react";
 import {
   Archive,
   Bot,
+  Check,
   ChevronDown,
   ClipboardList,
+  Copy,
   Download,
   FileCode2,
   FolderGit2,
+  LoaderCircle,
   MoreHorizontal,
   PanelLeftClose,
   Paperclip,
@@ -21,6 +24,7 @@ import {
   ShieldCheck,
   Sparkles,
   Trash2,
+  Undo2,
   Unlock,
   X,
   type LucideIcon,
@@ -42,6 +46,7 @@ import { AnimatedSidebarProvider } from "@/components/motion/animated-sidebar";
 import { Alert, AlertAction, AlertContent, AlertDescription, AlertIcon, AlertTitle } from "@/components/motion/alert";
 import { escapeClaimed } from "@/lib/layers";
 import { useLayoutSize } from "@/lib/layout";
+import { useCopy } from "@/lib/hooks/use-copy";
 import { codeLanguageOf, languageOf, patchToLines } from "@/lib/patch";
 import { CodeBlock } from "@/components/agents/code-block";
 import { warmAgentCode } from "@/components/agents/agent-code";
@@ -54,6 +59,7 @@ import { useAsync } from "./panels/shared";
 import { Button } from "@/components/motion/button";
 import { CenterMorphModal, CenterMorphModalContent } from "@/components/motion/center-morph-modal";
 import { Input } from "@/components/motion/input";
+import { Loader } from "@/components/motion/loader";
 import { CommandPalette, type CommandItem } from "@/components/motion/command-palette";
 import { AnimatedToastStack, useAnimatedToastStack } from "@/components/motion/animated-toast-stack";
 import {
@@ -108,6 +114,8 @@ type ToolStatus = "running" | "success" | "error" | "denied" | "stopped";
 
 type Item =
   | { id: string; kind: "user"; text: string; at?: number; fresh?: boolean;
+      /** The number the service gave this message: what taking it back is asked by. */
+      n?: number;
       /** The names of the files that went with the message, as the service kept them. */
       attachments?: string[];
       /** Drawn the moment it was sent, before the service echoed it back. */
@@ -142,7 +150,7 @@ type Item =
       rateTokens: number; calls: number; endedAt?: number }
   // A line the page adds between the messages, saying what happened around them. Which kind it is
   // decides its words: the page translates them, so they are not the service's own English.
-  | { id: string; kind: "note"; text: string; note?: "stall-warning" | "stall-stop" | "compacted" | "auto-compacted" | "context-edited" | "compact-failed"; tokens?: number; summary?: string; usage?: number; window?: number }
+  | { id: string; kind: "note"; text: string; note?: "stall-warning" | "stall-stop" | "compacting" | "compacted" | "auto-compacted" | "context-edited" | "compact-failed" | "retracted" | "retract-failed" | "retract-no-files"; tokens?: number; summary?: string; usage?: number; window?: number }
   // A line the harness adds when a turn ends some way other than with a reply. `stopped` marks the
   // ones the person ended; `detail` is the harness's own reason, for anyone who wants it.
   | { id: string; kind: "receipt"; text: string; error?: boolean; stopped?: boolean; detail?: string }
@@ -186,6 +194,8 @@ const APPENDS: ReadonlySet<string> = new Set(["text", "reasoning_delta", "tool_o
 function endThought(items: Item[], at: number): Item[] {
   const last = items[items.length - 1];
   if (!last || last.kind !== "reasoning" || last.endedAt !== undefined) return items;
+  // A wait the model never filled with a thought leaves nothing to read, so it leaves no block.
+  if (!last.text.trim()) return items.slice(0, -1);
   return [...items.slice(0, -1), { ...last, endedAt: at }];
 }
 
@@ -264,17 +274,32 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
           optimistic: false,
           // The pop has already played on the row that was there.
           fresh: false,
+          ...(typeof ev.n === "number" ? { n: ev.n } : {}),
           ...(names && names.length ? { attachments: names } : {}),
         };
         return copy;
       }
       return [...items, {
         id: nextId("u"), kind: "user", text, at: ev.at, fresh: live,
+        ...(typeof ev.n === "number" ? { n: ev.n } : {}),
         ...(names && names.length ? { attachments: names } : {}),
       }];
     }
     case "assistant":
       return [...items, { id: nextId("a"), kind: "assistant", text: String(ev.text ?? ""), at: ev.at, fresh: live }];
+    case "thinking": {
+      // The model has been asked and has not said anything yet. The wait is shown where the answer
+      // will be, so the conversation says what the status line says; what the model thinks then
+      // streams into this block. A thought from the call before is over once the model is asked
+      // again, so it ends here and a new one starts.
+      const last = items[items.length - 1];
+      if (last && last.kind === "reasoning" && last.endedAt === undefined) {
+        if (!last.text) return items;
+        return [...items.slice(0, -1), { ...last, endedAt: at },
+          { id: nextId("th"), kind: "reasoning", text: "", at, streamStart: at, streamEnd: at }];
+      }
+      return [...items, { id: nextId("th"), kind: "reasoning", text: "", at, streamStart: at, streamEnd: at }];
+    }
     case "reasoning_delta": {
       // The thought arrives in pieces; they make one block where the thought happened.
       const delta = String(ev.delta ?? "");
@@ -408,8 +433,18 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       return [...items, {
         id: nextId("n"), kind: "note", text: "", note: ev.type === "stall_warning" ? "stall-warning" : "stall-stop",
       }];
+    case "compaction_start":
+      // The fold is running: the model may be writing the summary, which takes a while.
+      return [...items, { id: nextId("n"), kind: "note", text: "", note: "compacting" }];
+    case "compaction_skipped":
+      // Nothing was old enough to fold; the pending line goes without leaving a trace.
+      return items.filter((item) => !(item.kind === "note" && item.note === "compacting"));
+    case "compaction_failed":
+      return [...items.filter((item) => !(item.kind === "note" && item.note === "compacting")), {
+        id: nextId("n"), kind: "note", note: "compact-failed", text: String(ev.error ?? ""),
+      }];
     case "compaction":
-      return [...items, {
+      return [...items.filter((item) => !(item.kind === "note" && item.note === "compacting")), {
         id: nextId("n"), kind: "note", text: "",
         // The kernel folds the conversation for two reasons: the provider said the context was too
         // large, or the usage reached the limit it compacts at beforehand. The line says which.
@@ -418,6 +453,17 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
         // An automatic fold only happens when the window is known, so these two are always there.
         ...(ev.automatic === true ? { usage: Number(ev.usage ?? 0), window: Number(ev.window ?? 0) } : {}),
       }];
+    case "retract": {
+      // The service has already cut the conversation and the page reads what is left, so these
+      // lines are drawn only when the record is replayed: after a reload, or after the re-read a
+      // live retraction triggers. A retraction that changed nothing leaves nothing to say.
+      if (live || ev.ok === false) return items;
+      const rows: Item[] = [...items, { id: nextId("n"), kind: "note", text: "", note: "retracted" }];
+      // The conversation went back, but the files did not: say so where the messages are. A turn
+      // that never reached for the folder has no files to put back, so there is nothing to say.
+      if (ev.files !== "restored" && ev.wrote !== false) rows.push({ id: nextId("n"), kind: "note", text: "", note: "retract-no-files" });
+      return rows;
+    }
     case "turn_end": {
       const status = String(ev.status ?? "");
       // A question that was never answered cannot be answered now that the turn is over, so it does
@@ -472,6 +518,31 @@ function readTodos(state: unknown): TodoRow[] | null {
       status: status === "in-progress" || status === "completed" || status === "cancelled" ? status : "pending",
     };
   });
+}
+
+/**
+ * Why a message could not be taken back, in the page's own words. The service says which refusal
+ * it was; anything it does not name is shown as the service wrote it.
+ */
+function retractReason(failure: unknown, t: Translate): string {
+  const code = (failure as { code?: string } | null | undefined)?.code;
+  const text = failure instanceof Error ? failure.message : String(failure);
+  switch (code) {
+    case "retract-invalid": return t("retractFailedInvalid");
+    case "retract-busy": return t("retractFailedBusy");
+    case "retract-no-record": return t("retractFailedNoRecord");
+    case "retract-not-found": return t("retractFailedNotFound");
+    case "retract-steer": return t("retractFailedSteer");
+    case "retract-ambiguous": return t("retractFailedAmbiguous");
+    case "retract-not-in-context": return t("retractFailedNotInContext");
+    case "retract-folded": return t("retractFailedFolded");
+    case "retract-overlap": return t("retractFailedOverlap");
+    case "retract-files": return t("retractFailedFiles", { error: text });
+    case "retract-files-partial": return t("retractFailedFilesPartial", { error: text });
+    case "retract-record": return t("retractFailedRecord", { error: text });
+    case "retract-changed": return t("retractFailedChanged");
+    default: return text;
+  }
 }
 
 /** The transcript's own role names, as the context meter's segments show them. */
@@ -689,9 +760,25 @@ function Workbench({ settings, changeSetting }: {
   }, []);
   /** Full access is asked for before it is turned on: it is the one mode that stops asking. */
   const [askFullAccess, setAskFullAccess] = useState(false);
+  /** The retraction being asked about: which message, and what the service says it would change. */
+  const [retractAsk, setRetractAsk] = useState<{
+    /** The conversation the action was pressed in: confirming acts on this one, whatever is open now. */
+    id: string;
+    n: number;
+    /** "loading" until the service has said what the folder would lose; nothing can be confirmed before. */
+    phase: "loading" | "ready" | "working";
+    restored: string[];
+    removed: string[];
+    files: string;
+    /** The folder changed after a list was shown, so this one is new. */
+    changed?: boolean;
+  } | null>(null);
   // The question is about the conversation that was open when it was asked: opening another one
   // withdraws it, so a confirmation cannot land on a conversation the person did not choose it for.
   useEffect(() => { setAskFullAccess(false); }, [sessionId]);
+  // The same for taking a message back: the confirmation names the conversation it was opened for,
+  // and a conversation the person has left is not one they are confirming anything about.
+  useEffect(() => { setRetractAsk(null); }, [sessionId]);
   const applyMode = useCallback((next: PermissionMode) => {
     setMode(next);
     if (sessionId) void api.config(sessionId, "mode", next);
@@ -920,6 +1007,10 @@ function Workbench({ settings, changeSetting }: {
       const applied: { event: UiEvent; callId?: string; live: boolean }[] = [];
       let missed = false;
       for (const event of batch) {
+        // A retraction rewrote the record, so what is on screen is no longer what the service
+        // holds: the conversation is read again rather than patched, whoever took the message back.
+        // One that changed nothing needs no read.
+        if (event.type === "retract" && event.ok !== false) { missed = true; break; }
         const placed = place(event, trackRef.current);
         trackRef.current = placed.next;
         if (placed.gap) { missed = true; break; }
@@ -1738,6 +1829,74 @@ function Workbench({ settings, changeSetting }: {
     await api.approve(sessionId, id, allow);
   }, [sessionId]);
 
+  /**
+   * Fills the open confirmation with what the service says a retraction would write back and
+   * delete. The confirmation is on screen from the moment the action is pressed; this is what puts
+   * the list in it, so a folder that takes a while to look at does not hold the dialog back.
+   */
+  const fillRetract = useCallback(async (id: string, n: number, changed = false) => {
+    try {
+      const preview = await api.retractPreview(id, n);
+      setRetractAsk((current) => (current && current.id === id && current.n === n
+        ? { id, n, phase: "ready", restored: preview.restored, removed: preview.removed, files: preview.files, changed }
+        : current));
+    } catch (failure) {
+      setRetractAsk((current) => (current && current.id === id && current.n === n ? null : current));
+      setItems((current) => [...current, {
+        id: nextId("n"), kind: "note", note: "retract-failed", text: retractReason(failure, t),
+      }]);
+    }
+  }, [t]);
+
+  /**
+   * Takes back one of the person's own messages: the conversation goes back to before it, and so do
+   * the files it led to. The service has already cut its record when it answers, so the page reads
+   * the conversation again rather than removing rows itself. A refusal is about this conversation,
+   * so it is shown in it.
+   *
+   * `id` is the conversation the confirmation was opened for, not whichever one is open now.
+   */
+  const retract = useCallback(async (
+    id: string,
+    n: number,
+    expect?: { restored: string[]; removed: string[] },
+  ): Promise<"done" | "changed" | "failed"> => {
+    try {
+      await api.retract(id, n, expect);
+      // The lines that say what happened are in the record the service rewrote, so the read is
+      // what draws them; the meter follows the context that is left. The thread is put at its end
+      // again: everything after the message is gone, and the message and the line that says so are
+      // what the person was looking at.
+      await loadSession(id);
+      setPlacement((count) => count + 1);
+      void api.context(id).then(setBreakdown, () => undefined);
+      return "done";
+    } catch (failure) {
+      // The folder changed after the list was shown: the list is made again, and nothing is done
+      // until the new one has been seen.
+      if ((failure as { code?: string } | null)?.code === "retract-changed") {
+        setRetractAsk({ id, n, phase: "loading", restored: [], removed: [], files: "none", changed: true });
+        void fillRetract(id, n, true);
+        return "changed";
+      }
+      setItems((current) => [...current, {
+        id: nextId("n"), kind: "note", note: "retract-failed", text: retractReason(failure, t),
+      }]);
+      return "failed";
+    }
+  }, [loadSession, t, fillRetract]);
+
+  /**
+   * Taking a message back changes the folder, so it is asked about first: what the service says a
+   * retraction would write back and delete is shown, and nothing happens until it is confirmed.
+   */
+  const askRetract = useCallback((n: number) => {
+    const id = sessionIdRef.current;
+    if (!id) return;
+    setRetractAsk({ id, n, phase: "loading", restored: [], removed: [], files: "none" });
+    void fillRetract(id, n);
+  }, [fillRetract]);
+
   // The meter's own numbers: the transcript's per-item token counts when the session has any, and the
   // session's totals when it does not (a brand new session, or a request that failed).
   const contextLimit = breakdown?.window || session?.context_window || 0;
@@ -1962,6 +2121,7 @@ function Workbench({ settings, changeSetting }: {
                 current={at === turns.length - 1}
                 attachments={attachmentItems}
                 onApprove={approve}
+                onRetract={(n) => void askRetract(n)}
               />
             ))}
             {/* What the agent is doing while the turn runs: one line that stays for the whole turn
@@ -2318,6 +2478,22 @@ function Workbench({ settings, changeSetting }: {
         setAskFullAccess(false);
         applyMode("full");
       }} />
+      <RetractDialog
+        ask={retractAsk}
+        onCancel={() => setRetractAsk(null)}
+        onConfirm={() => {
+          const ask = retractAsk;
+          if (!ask || ask.phase !== "ready") return;
+          // The confirmation stays up while the service works: a refusal that opens a new list
+          // needs it, and any other outcome closes it here.
+          setRetractAsk((current) => (current && current.id === ask.id && current.n === ask.n
+            ? { ...current, phase: "working" } : current));
+          void retract(ask.id, ask.n, { restored: ask.restored, removed: ask.removed }).then((outcome) => {
+            if (outcome === "changed") return;
+            setRetractAsk((current) => (current && current.id === ask.id && current.n === ask.n ? null : current));
+          });
+        }}
+      />
       <HelpModal open={helpOpen} onOpenChange={setHelpOpen} />
       <AnimatedToastStack toasts={toasts} onDismiss={dismissToast} position="bottom-right" fixed />
     </div>
@@ -2422,6 +2598,104 @@ function ModeSelect({ value, onChange }: { value: PermissionMode; onChange: (mod
  * The one step before full access: what stops being asked, and a choice between keeping the current
  * mode and going ahead. It opens for a change to full access only; the other modes change at once.
  */
+/** The files one part of a retraction would touch: a few names, and how many more there are. */
+function RetractFileList({ label, files, testid }: { label: string; files: string[]; testid: string }) {
+  const { t } = useI18n();
+  const shown = files.slice(0, 8);
+  return (
+    <div className="mt-3">
+      <p className="text-caption text-muted-foreground">{label}</p>
+      <ul
+        data-testid={testid}
+        className="scrollbar-visible mt-1 max-h-32 overflow-auto rounded-md border border-border bg-muted/40 px-2 py-1 font-mono text-caption text-foreground"
+      >
+        {shown.map((file) => <li key={file} className="truncate">{file}</li>)}
+        {files.length > shown.length ? (
+          <li className="text-tertiary">{t("retractConfirmMore", { count: files.length - shown.length })}</li>
+        ) : null}
+      </ul>
+    </div>
+  );
+}
+
+/**
+ * What taking a message back would do, before it does it. The folder is about to change — files
+ * written back, files deleted — so the person sees the list and says go. Keeping the message is
+ * the safe answer, so it is the first control reached.
+ */
+function RetractDialog({ ask, onCancel, onConfirm }: {
+  ask: {
+    id: string;
+    n: number;
+    phase: "loading" | "ready" | "working";
+    restored: string[];
+    removed: string[];
+    files: string;
+    changed?: boolean;
+  } | null;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const { t } = useI18n();
+  const restored = ask?.restored ?? [];
+  const removed = ask?.removed ?? [];
+  const waiting = ask?.phase === "loading";
+  return (
+    <CenterMorphModal open={Boolean(ask)} onOpenChange={(open) => { if (!open) onCancel(); }}>
+      <CenterMorphModalContent
+        ariaLabel={t("retractConfirmTitle")}
+        showCloseButton={false}
+        className="w-full max-w-md border border-border bg-card p-6 shadow-elevation-high"
+      >
+        <div data-testid="retract-dialog" className="flex items-start gap-3">
+          <span aria-hidden="true" className="grid size-9 shrink-0 place-items-center rounded-full bg-pen-orange/15 text-pen-orange">
+            <Undo2 className="size-icon-m" />
+          </span>
+          <div className="min-w-0">
+            <h2 className="font-serif text-subtitle text-foreground">{t("retractConfirmTitle")}</h2>
+            <p className="mt-2 text-body text-muted-foreground">{t("retractConfirmBody")}</p>
+            {ask?.changed ? (
+              <p data-testid="retract-dialog-changed" className="mt-3 text-caption text-pen-orange">
+                {t("retractConfirmChanged")}
+              </p>
+            ) : null}
+            {waiting ? (
+              // The dialog is here at once; the folder is being looked at. Nothing can be
+              // confirmed before the list is in, so a file is never deleted unseen.
+              <p data-testid="retract-dialog-loading" className="mt-3 flex items-center gap-2 text-caption text-tertiary">
+                <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" />
+                {t("retractConfirmLoading")}
+              </p>
+            ) : null}
+            {!waiting && !restored.length && !removed.length ? (
+              <p data-testid="retract-dialog-none" className="mt-3 text-caption text-tertiary">
+                {ask?.files === "restored" ? t("retractConfirmNoFiles") : t("retractConfirmNoCheckpoint")}
+              </p>
+            ) : null}
+            {restored.length ? (
+              <RetractFileList label={t("retractConfirmRestored", { count: restored.length })} files={restored} testid="retract-dialog-restored" />
+            ) : null}
+            {removed.length ? (
+              <RetractFileList label={t("retractConfirmRemoved", { count: removed.length })} files={removed} testid="retract-dialog-removed" />
+            ) : null}
+          </div>
+        </div>
+        <div className="mt-5 flex justify-end gap-2">
+          <Button variant="outline" size="sm" data-testid="retract-cancel" onClick={onCancel}>
+            {t("retractConfirmCancel")}
+          </Button>
+          <Button variant="outline" size="sm" data-testid="retract-confirm"
+            disabled={ask?.phase !== "ready"}
+            className="border-pen-orange text-pen-orange hover:bg-pen-orange/10 hover:text-pen-orange"
+            onClick={onConfirm}>
+            {t("retractConfirmGo")}
+          </Button>
+        </div>
+      </CenterMorphModalContent>
+    </CenterMorphModal>
+  );
+}
+
 function FullAccessDialog({ open, onOpenChange, onConfirm }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -2545,20 +2819,34 @@ function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
   const [open, setOpen] = useState(false);
   const line = item.note === "stall-warning" ? t("stallWarning")
     : item.note === "stall-stop" ? t("stallStop")
-      : item.note === "compacted" ? t("compacted")
-        : item.note === "auto-compacted"
-          ? t("autoCompacted", { percent: item.window ? Math.round(((item.usage ?? 0) / item.window) * 100) : 0 })
-          : item.note === "context-edited" ? `${t("contextEdited")} ${t("tokensNow", { count: item.tokens ?? 0 })}`
-            : item.note === "compact-failed" ? t("compactFailed", { error: item.text })
-              : item.text;
-  // A compaction that was refused is the one line here that is a failure, so it is the one that is
-  // not a quiet aside.
-  const failed = item.note === "compact-failed";
+      : item.note === "compacting" ? t("compacting")
+        : item.note === "compacted" ? t("compacted")
+          : item.note === "auto-compacted"
+            ? t("autoCompacted", { percent: item.window ? Math.round(((item.usage ?? 0) / item.window) * 100) : 0 })
+            : item.note === "context-edited" ? `${t("contextEdited")} ${t("tokensNow", { count: item.tokens ?? 0 })}`
+              : item.note === "compact-failed" ? t("compactFailed", { error: item.text })
+                : item.note === "retracted" ? t("messageRetracted")
+                  : item.note === "retract-failed" ? t("retractFailed", { error: item.text })
+                    : item.note === "retract-no-files" ? t("retractNoFiles")
+                      : item.text;
+  // A compaction or a retraction that was refused, or one whose files stayed as they were, is a
+  // line here that is not a quiet aside.
+  const failed = item.note === "compact-failed" || item.note === "retract-failed" || item.note === "retract-no-files";
   const dataNote = item.note ?? undefined;
   const folded = item.note === "compacted" || item.note === "auto-compacted";
+  // A fold that is running is the only line here that is still working: it says so with the loader
+  // every other waiting state in the app uses.
+  const pending = item.note === "compacting";
   return (
     <div data-testid="thread-note" data-note={dataNote} className={cn("flex flex-col gap-1 text-caption", failed ? "text-pen-pink" : "text-tertiary")}>
-      <span className={cn(!failed && "italic")}>{line}</span>
+      {pending ? (
+        <span className="flex items-center gap-2 italic">
+          <Loader variant="dots" size={14} label={line} />
+          {line}
+        </span>
+      ) : (
+        <span className={cn(!failed && "italic")}>{line}</span>
+      )}
       {folded && item.summary ? (
         <>
           <button
@@ -2688,14 +2976,22 @@ function ReasoningBlock({ item, live }: { item: Extract<Item, { kind: "reasoning
   // Nexon: the block says how long the thought took in our own wording, so that it reads like
   // every other length of time in the conversation.
   const duration = durationText(seconds, t);
+  // The thought is still being written while the turn runs and nothing has ended it. A model that
+  // hands its whole thought over at once would otherwise have it fold the moment the answer
+  // starts, before it could be read: it stays open until the turn is over.
+  const streaming = live && item.endedAt === undefined;
   return (
     <div data-testid="thread-reasoning" data-seconds={seconds}>
       <AgentActivity
+        // A fresh block when the turn ends, so the thought folds then rather than at its last word.
+        key={live ? "running" : "done"}
         items={rows}
         contentType="text"
-        status={live ? "working" : "complete"}
+        status={streaming ? "working" : "complete"}
         duration={seconds}
         maxHeight={320}
+        defaultOpen={false}
+        collapseOnComplete={!live}
         activeLabel={t("thinkingFor", { duration })}
         summary={t("thoughtFor", { duration })}
       />
@@ -2783,7 +3079,7 @@ function ToolGroup({ rows, cwd, sessionId, onApprove }: {
  * It is memoized on its own props, and `threadTurns` hands back the same turn while nothing in it
  * changed: a long conversation is not redrawn from the top because its last reply grew.
  */
-const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current, attachments, onApprove }: {
+const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current, attachments, onApprove, onRetract }: {
   turn: ThreadTurn<Item>;
   cwd: string;
   sessionId: string | null;
@@ -2794,8 +3090,17 @@ const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current,
   /** Every attachment of the conversation, for the pictures a message carried. */
   attachments: Attachment[];
   onApprove: (id: string, allow: boolean) => Promise<void>;
+  /** Takes the person's own message back, by the number the service gave it. */
+  onRetract?: (n: number) => void;
 }) {
+  const { t } = useI18n();
   const user = turn.user;
+  // The person's own message can be kept as text, the way a reply can.
+  const messageText = user?.kind === "user" ? user.text : "";
+  const { copied, copy: copyMessage } = useCopy({
+    text: messageText,
+    onCopy: () => bridge()?.clipboardWriteText?.(messageText) ?? Promise.reject(new Error("no clipboard")),
+  });
   const shown = turn.rows;
   // The pictures the person's message carried, looked up by the name the service kept.
   const pictures = useMemo(() => {
@@ -2823,27 +3128,59 @@ const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current,
   return (
     <>
       {user?.kind === "user" ? (
-        <Message from="user" animateIn={user.fresh === true}>
-          <MessageBubble variant="solid" animateIn={user.fresh === true}>
-            {/* The bubble's own surface and text colour come from its content: without it the
-                message is plain text on the page, with no bubble in either theme. */}
-            <MessageBubbleContent>
-              {pictures.length > 0 ? (
-                <div className="mb-1.5 flex flex-wrap gap-1.5">
-                  {pictures.map((row) => (
-                    <img
-                      key={row.id}
-                      src={`/api/sessions/${sessionId}/attachments/${encodeURIComponent(row.id)}`}
-                      alt={row.name}
-                      className="max-h-40 max-w-56 rounded-lg border border-border object-cover"
-                    />
-                  ))}
-                </div>
-              ) : null}
-              <MessageContent>{user.text}</MessageContent>
-            </MessageBubbleContent>
-          </MessageBubble>
-        </Message>
+        // The message and its own actions under it, flush with the bubble's right edge. The
+        // wrapper is what the hover is on: the actions show while the pointer is on the bubble or
+        // in the row right under it, which is where it has to be to press one.
+        <div className="group/msg flex w-full flex-col items-end">
+          <Message from="user" animateIn={user.fresh === true}>
+            <MessageBubble variant="solid" animateIn={user.fresh === true}>
+              {/* The bubble's own surface and text colour come from its content: without it the
+                  message is plain text on the page, with no bubble in either theme. */}
+              <MessageBubbleContent>
+                {pictures.length > 0 ? (
+                  <div className="mb-1.5 flex flex-wrap gap-1.5">
+                    {pictures.map((row) => (
+                      <img
+                        key={row.id}
+                        src={`/api/sessions/${sessionId}/attachments/${encodeURIComponent(row.id)}`}
+                        alt={row.name}
+                        className="max-h-40 max-w-56 rounded-lg border border-border object-cover"
+                      />
+                    ))}
+                  </div>
+                ) : null}
+                <MessageContent>{user.text}</MessageContent>
+              </MessageBubbleContent>
+            </MessageBubble>
+          </Message>
+          {/* What a person can do to their own message: keep its words, or take it back. Both are
+              the message's own, so they appear with it and nowhere else; the row keeps its height
+              while hidden, so nothing moves when the pointer arrives. A turn that is running must
+              be stopped before a message can be taken back, so that one is not offered then. */}
+          <div className="flex items-center gap-0.5 opacity-0 transition-opacity focus-within:opacity-100 group-hover/msg:opacity-100">
+            <TooltipButton
+              label={copied ? t("copiedMessage") : t("copyMessage")}
+              variant="ghost"
+              size="icon"
+              data-testid="message-copy"
+              onClick={() => void copyMessage()}
+            >
+              {copied ? <Check className="size-icon-xs" aria-hidden="true" /> : <Copy className="size-icon-xs" aria-hidden="true" />}
+            </TooltipButton>
+            {onRetract && typeof user.n === "number" ? (
+              <TooltipButton
+                label={t("retractMessage")}
+                variant="ghost"
+                size="icon"
+                data-testid="message-retract"
+                disabled={busy}
+                onClick={() => onRetract(user.n as number)}
+              >
+                <Undo2 className="size-icon-xs" aria-hidden="true" />
+              </TooltipButton>
+            ) : null}
+          </div>
+        </div>
       ) : null}
       {shown.length > 0 ? (
         // The turn that is running does not pop in: its rows arrive one after another, and a reply
@@ -2852,7 +3189,10 @@ const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current,
         <Message from="assistant" animateIn={!(busy && current) && shown.some((row) => "fresh" in row && row.fresh === true)}>
           <MessageContent className="w-full gap-2">
             {blocks.map((block) => {
-              const live = (index: number) => busy && current && index === shown.length - 1;
+              // The last thought of the turn stays open while the turn runs, so a model that hands
+              // its whole thought over at once does not have it fold the moment the answer starts.
+              const lastThought = shown.reduce((last, row, index) => (row.kind === "reasoning" ? index : last), -1);
+              const live = (index: number) => busy && current && (index === shown.length - 1 || index === lastThought);
               if (block.rows.length > 1) {
                 const tools = block.rows as { item: ToolRow; index: number }[];
                 return (

@@ -389,25 +389,34 @@ test("server: a folder without Git reads each turn's changes against its own sna
   // A folder of its own, outside any repository.
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-changes-cwd-"));
   fs.writeFileSync(path.join(cwd, "a.txt"), "one\n");
-  const writeCall = (): ModelReply => ({
+  const writeCall = (file: string, id: string): ModelReply => ({
     content: null,
-    toolCalls: [{ id: "w1", name: "write", arguments: { path: "c.txt", content: "three\n" } }],
+    toolCalls: [{ id, name: "write", arguments: { path: file, content: "three\n" } }],
     usage,
   });
   const running = await startServer({
     store: new SessionStore(home),
-    provider: new Scripted([(onEvent) => say("done", onEvent), writeCall, (onEvent) => say("done", onEvent)]),
+    // Every turn reaches for the folder, which is when a turn takes the checkpoint its changes
+    // are read against.
+    provider: new Scripted([
+      () => writeCall("c.txt", "w1"), (onEvent) => say("done", onEvent),
+      () => writeCall("d.txt", "w2"), (onEvent) => say("done", onEvent),
+    ]),
   });
   const url = new URL(running.url);
   const headers = { Authorization: `Bearer ${url.searchParams.get("token")}`, "Content-Type": "application/json" };
   try {
     const made = await (await fetch(`${url.origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd }) })).json() as { id: string };
+    await fetch(`${url.origin}/api/sessions/${made.id}/trust`, { method: "POST", headers, body: "{}" });
+    await fetch(`${url.origin}/api/sessions/${made.id}/config`, {
+      method: "POST", headers, body: JSON.stringify({ key: "mode", value: "autonomous" }),
+    });
     const events = sseUntil(`${url.origin}/api/sessions/${made.id}/events`, url.searchParams.get("token")!, (ev) => ev.type === "turn_end");
     await new Promise((resolve) => setTimeout(resolve, 150));
     await fetch(`${url.origin}/api/sessions/${made.id}/message`, { method: "POST", headers, body: JSON.stringify({ text: "hi" }) });
     await events;
 
-    // What the conversation changed: one file edited, one added.
+    // What the conversation changed: one file edited, one added, and the one the turn wrote.
     fs.writeFileSync(path.join(cwd, "a.txt"), "one\ntwo\n");
     fs.writeFileSync(path.join(cwd, "b.txt"), "new\n");
     const changes = await (await fetch(`${url.origin}/api/sessions/${made.id}/changes`, { headers })).json() as {
@@ -416,7 +425,11 @@ test("server: a folder without Git reads each turn's changes against its own sna
     assert.equal(changes.label, "snapshot", "the page is told where the comparison comes from");
     assert.deepEqual(
       [...changes.files].sort((a, b) => a.path.localeCompare(b.path)),
-      [{ path: "a.txt", added: 1, deleted: 0 }, { path: "b.txt", added: 1, deleted: 0 }],
+      [
+        { path: "a.txt", added: 1, deleted: 0 },
+        { path: "b.txt", added: 1, deleted: 0 },
+        { path: "c.txt", added: 1, deleted: 0 },
+      ],
     );
 
     const diff = async (file: string) =>
@@ -427,10 +440,6 @@ test("server: a folder without Git reads each turn's changes against its own sna
     assert.equal(await diff(path.join(cwd, "a.txt")), "", "nor does an absolute one");
 
     // The next turn writes one file: its event names the snapshot, and the card holds only that file.
-    await fetch(`${url.origin}/api/sessions/${made.id}/trust`, { method: "POST", headers, body: "{}" });
-    await fetch(`${url.origin}/api/sessions/${made.id}/config`, {
-      method: "POST", headers, body: JSON.stringify({ key: "mode", value: "autonomous" }),
-    });
     const next = sseUntil(`${url.origin}/api/sessions/${made.id}/events`, url.searchParams.get("token")!, (ev) => ev.type === "changes");
     await new Promise((resolve) => setTimeout(resolve, 150));
     await fetch(`${url.origin}/api/sessions/${made.id}/message`, { method: "POST", headers, body: JSON.stringify({ text: "again" }) });
@@ -439,7 +448,7 @@ test("server: a folder without Git reads each turn's changes against its own sna
     const after = await (await fetch(`${url.origin}/api/sessions/${made.id}/changes`, { headers })).json() as {
       files: { path: string }[];
     };
-    assert.deepEqual(after.files.map((file) => file.path), ["c.txt"], "only the second turn's file");
+    assert.deepEqual(after.files.map((file) => file.path), ["d.txt"], "only the second turn's file");
   } finally {
     running.hub.close();
     running.http.close();

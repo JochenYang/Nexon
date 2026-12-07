@@ -1314,6 +1314,30 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       const result = c.rewind(String(data.id ?? ""));
       return json(res, result.ok ? 200 : 400, result);
     }
+    if (action === "retract" || action === "retract-preview") {
+      // A message number, and nothing else: no coercion of strings, arrays or booleans.
+      const n = data.n;
+      if (typeof n !== "number" || !Number.isSafeInteger(n)) {
+        return json(res, 400, { ok: false, n: 0, restored: [], removed: [], files: "none", code: "retract-invalid", error: "A message number is required." });
+      }
+      // The list the person was shown, when they confirm one: two lists of file names, and nothing
+      // else. A list of another shape is refused rather than read as an empty one, which would
+      // compare a real folder against nothing.
+      let expected: { restored: string[]; removed: string[] } | undefined;
+      if (action === "retract" && data.expect !== undefined) {
+        const names = (value: unknown): string[] | null =>
+          Array.isArray(value) && value.every((row) => typeof row === "string") ? value as string[] : null;
+        const shape = data.expect as { restored?: unknown; removed?: unknown } | null;
+        const restored = shape && typeof shape === "object" ? names(shape.restored) : null;
+        const removed = shape && typeof shape === "object" ? names(shape.removed) : null;
+        if (!restored || !removed) {
+          return json(res, 400, { ok: false, n, restored: [], removed: [], files: "none", code: "retract-invalid", error: "The list of files must be two lists of names." });
+        }
+        expected = { restored, removed };
+      }
+      const result = action === "retract" ? c.retract(n, expected) : c.retractPreview(n);
+      return json(res, result.ok ? 200 : 400, result);
+    }
     if (action === "delete") {
       c.close();
       hub.store.remove(parts[2]);

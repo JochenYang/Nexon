@@ -626,6 +626,35 @@ export class SnapshotStore {
     }
   }
 
+  /**
+   * What `restore(id)` would do, without doing it: the files it would write back and the untracked
+   * files it would delete. The work tree is not touched, so a person can be shown the list first.
+   */
+  preview(id: string): RestoreResult {
+    validateRefName(id, "snapshot id");
+    const ref = REF_PREFIX + id;
+    if (!this.repoExists() || !this.refExists(ref)) {
+      return { ok: false, restored: [], removed: [], error: `Snapshot not found: ${id}` };
+    }
+    const tempIndex = path.join(this.dir, `preview-${crypto.randomBytes(6).toString("hex")}.index`);
+    try {
+      // The same read-only steps `restore` takes before it writes anything.
+      this.git(["read-tree", ref], tempIndex);
+      const targets = parseNul(this.git(["ls-tree", "-r", "-z", "--name-only", ref]));
+      this.validateCheckoutTargets(targets);
+      this.refreshIndex(tempIndex);
+      const restored = parseNul(this.git(["diff-files", "-z", "--name-only"], tempIndex));
+      const removed = parseNul(
+        this.git(["ls-files", "--others", "--exclude-standard", "-z", "--", "."], tempIndex),
+      );
+      return { ok: true, restored, removed };
+    } catch (error) {
+      return { ok: false, restored: [], removed: [], error: `Failed to preview snapshot ${id}: ${errorMessage(error)}` };
+    } finally {
+      fs.rmSync(tempIndex, { force: true });
+    }
+  }
+
   /** Delete a snapshot ref. Returns false when it does not exist. */
   drop(id: string): boolean {
     validateRefName(id, "snapshot id");

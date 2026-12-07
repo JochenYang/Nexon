@@ -155,7 +155,11 @@ export function AgentActivity({
     ? getContentType(items)
     : (initialContentType ?? "mixed");
   const cappedHeight = Math.min(contentHeight, Math.max(0, maxHeight));
-  const viewportHeight = working ? Math.max(0, maxHeight) : cappedHeight;
+  // Nexon: the box is as tall as what is in it, while it is being written as well as after. The
+  // library kept the full height from the first moment, so a model that says nothing for a while
+  // left an empty box as tall as a screen's worth of thought; and a box that grows with its
+  // content moves what is below it smoothly, which the disclosure now animates.
+  const viewportHeight = cappedHeight;
   const capped = contentHeight > maxHeight;
   const streamOffset = working
     ? Math.min(0, viewportHeight - contentHeight)

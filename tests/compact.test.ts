@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { compactTranscript } from "../src/compact.js";
+import { compactTranscript, RESTORE_PREFIX } from "../src/compact.js";
 import { isOverflow } from "../src/provider.js";
 import { Agent } from "../src/agent.js";
 import type { ChatMessage } from "../src/types.js";
@@ -37,9 +37,33 @@ test("compactTranscript: never splits an assistant tool_call from its tool resul
   if (s.includes('"id":"tc1"')) assert.ok(s.includes("result"), "tool call and result stay together");
 });
 
+test("compactTranscript: the mechanical summary leaves out what an earlier fold put back", async () => {
+  const items: ChatMessage[] = [
+    sys,
+    { role: "user", content: `${RESTORE_PREFIX} re-read from disk after compacting the conversation. They replace earlier versions, including any the summary above kept.\n\n[nexon] file: a.txt\nold body` },
+  ];
+  for (let i = 0; i < 20; i += 1) items.push({ role: i % 2 ? "assistant" : "user", content: `m${i}` });
+  const r = await compactTranscript(items, 4);
+  assert.ok(r, "the conversation folded");
+  const summary = String(r!.items[1].content);
+  assert.ok(summary.includes("m0"), "what was said is in the summary");
+  assert.ok(!summary.includes("old body"), "the old copy of the files is not");
+  assert.ok(!summary.includes("re-read from disk"), "and neither is its wording");
+});
+
 test("compactTranscript: returns null when nothing to compact", async () => {
   const items: ChatMessage[] = [sys, { role: "user", content: "hi" }];
   assert.equal(await compactTranscript(items, 12), null);
+});
+
+test("compactTranscript: a summary that is not smaller than what it replaced folds nothing", async () => {
+  const items: ChatMessage[] = [sys];
+  for (let i = 0; i < 20; i++) items.push({ role: "user", content: `m${i}` });
+  // A model that writes more than it was given has not summarized anything.
+  const r = await compactTranscript(items, 4, async () => "x".repeat(50_000));
+  assert.equal(r, null, "the conversation is left alone");
+  const short = await compactTranscript(items, 4, async () => "A short, real summary of the work.");
+  assert.ok(short, "a shorter summary still folds");
 });
 
 test("compactTranscript: a summarizer hook can replace the mechanical summary", async () => {
