@@ -141,7 +141,7 @@ test("lookupModel: exact, case-insensitive, vendor prefix, trailing tag, and unk
   assert.deepEqual(
     await lookupModel(home, "shared-model", deps),
     { found: true, contextWindow: 3000, maxOutput: 300 },
-    "the provider with the larger context window wins",
+    "two entries that disagree: the larger value wins the tie",
   );
   assert.deepEqual(
     await lookupModel(home, "SHARED-MODEL", deps),
@@ -178,7 +178,7 @@ test("lookupModel: exact, case-insensitive, vendor prefix, trailing tag, and unk
   assert.equal(source.calls(), 1, "all lookups share the one cached download");
 });
 
-test("lookupModel: duplicate ids use the largest context and then the smallest provider id", async () => {
+test("lookupModel: duplicate ids answer the larger value when the entries tie", async () => {
   const home = makeHome();
   const source = catalogFetch();
   const deps = { fetch: source.fetch, now: () => 1_000_000 };
@@ -191,7 +191,121 @@ test("lookupModel: duplicate ids use the largest context and then the smallest p
   assert.deepEqual(
     await lookupModel(home, "tie-model", deps),
     { found: true, contextWindow: 5000, maxOutput: 500 },
-    "equal windows are settled by the provider id, smallest first (alpha over beta)",
+    "one entry each: the larger output limit wins the tie, whichever provider listed it",
+  );
+});
+
+test("lookupModel: each field is the one most entries state, not the largest one", async () => {
+  const catalog = {
+    maker: { models: { "wide-model": { limit: { context: 1_000_000, output: 131_072 } } } },
+    relayA: { models: { "wide-model": { limit: { context: 1_000_000, output: 131_072 } } } },
+    relayB: { models: { "wide-model": { limit: { context: 1_000_000, output: 131_072 } } } },
+    // One entry that copied the context window into the output limit, and a wider window with it.
+    outlier: { models: { "wide-model": { limit: { context: 1_048_576, output: 1_048_576 } } } },
+    // One entry that says nothing about the output limit; its window still counts.
+    quiet: { models: { "wide-model": { limit: { context: 1_000_000 } } } },
+  };
+  const home = makeHome();
+  const deps = { fetch: (async () => jsonResponse(catalog)) as typeof fetch, now: () => 1_000_000, log: silentLog };
+
+  assert.deepEqual(
+    await lookupModel(home, "wide-model", deps),
+    { found: true, contextWindow: 1_000_000, maxOutput: 131_072 },
+    "the outlier's window and its copied output limit are both outvoted",
+  );
+});
+
+test("lookupModel: input kinds come from the catalog's modalities", async () => {
+  const catalog = {
+    alpha: {
+      models: {
+        "sees-images": { limit: { context: 1000 }, modalities: { input: ["text", "image", "pdf"], output: ["text"] } },
+        "odd-kinds": { limit: { context: 1000 }, modalities: { input: ["text", "hologram", 7], output: ["text"] } },
+        "says-nothing": { limit: { context: 1000 } },
+        "says-empty": { limit: { context: 1000 }, modalities: { input: [], output: ["text"] } },
+        "not-a-list": { limit: { context: 1000 }, modalities: { input: "text" } },
+        "disagrees": { limit: { context: 1000 }, modalities: { input: ["text", "image"] } },
+        "audio-video": { limit: { context: 1000 }, modalities: { input: ["video", "audio", "TEXT"] } },
+      },
+    },
+    beta: {
+      models: {
+        "disagrees": { limit: { context: 1000 }, modalities: { input: ["text"] } },
+      },
+    },
+    gamma: {
+      models: {
+        "disagrees": { limit: { context: 1000 }, modalities: { input: ["text"] } },
+      },
+    },
+  };
+  const home = makeHome();
+  const deps = { fetch: (async () => jsonResponse(catalog)) as typeof fetch, now: () => 1_000_000, log: silentLog };
+
+  assert.deepEqual(
+    await lookupModel(home, "sees-images", deps),
+    { found: true, contextWindow: 1000, inputs: ["text", "image", "file"] },
+    "a document is what the page calls a file, and the kinds keep the page's order",
+  );
+  assert.deepEqual(
+    await lookupModel(home, "odd-kinds", deps),
+    { found: true, contextWindow: 1000, inputs: ["text"] },
+    "a kind the page cannot show is dropped, and so is an entry that is not a word",
+  );
+  assert.deepEqual(await lookupModel(home, "says-nothing", deps), { found: true, contextWindow: 1000 });
+  assert.deepEqual(await lookupModel(home, "says-empty", deps), { found: true, contextWindow: 1000 });
+  assert.deepEqual(await lookupModel(home, "not-a-list", deps), { found: true, contextWindow: 1000 });
+  assert.deepEqual(
+    await lookupModel(home, "disagrees", deps),
+    { found: true, contextWindow: 1000, inputs: ["text"] },
+    "the kinds most entries state win",
+  );
+  assert.deepEqual(
+    await lookupModel(home, "audio-video", deps),
+    { found: true, contextWindow: 1000, inputs: ["text", "audio", "video"] },
+    "the catalog's word is matched whatever its case, and the order is the page's",
+  );
+
+  // The kinds survive the cache file, not only the index built from the download.
+  const coldHome = makeHome();
+  fs.mkdirSync(path.join(coldHome, "cache"), { recursive: true });
+  fs.writeFileSync(path.join(coldHome, "cache", "models-dev.json"), fs.readFileSync(cacheFile(home)));
+  const offline = (async () => { throw new Error("offline"); }) as typeof fetch;
+  assert.deepEqual(
+    await lookupModel(coldHome, "sees-images", { fetch: offline, now: () => 1_000_000, log: silentLog }),
+    { found: true, contextWindow: 1000, inputs: ["text", "image", "file"] },
+    "a cold start reads the kinds back from the cache",
+  );
+});
+
+test("lookupModel: a copy an older build wrote is downloaded again", async () => {
+  const old = (home: string) => {
+    fs.mkdirSync(path.join(home, "cache"), { recursive: true });
+    fs.writeFileSync(
+      path.join(home, "cache", "models-dev.json"),
+      JSON.stringify({
+        fetchedAt: 1_000_000,
+        models: { "old-model": [{ provider: "alpha", contextWindow: 4096, maxOutput: 512 }] },
+      }),
+    );
+  };
+
+  // A copy that names no version is older than this build, however young it is.
+  const home = makeHome();
+  old(home);
+  const source = catalogFetch();
+  const answer = await lookupModel(home, "shared-model", { fetch: source.fetch, now: () => 1_000_000, log: silentLog });
+  assert.equal(source.calls(), 1, "the copy is downloaded again");
+  assert.deepEqual(answer, { found: true, contextWindow: 3000, maxOutput: 300 }, "the fresh copy answers");
+
+  // When that download fails, the old copy still answers what it knows.
+  const offlineHome = makeHome();
+  old(offlineHome);
+  const offline = (async () => { throw new Error("offline"); }) as typeof fetch;
+  assert.deepEqual(
+    await lookupModel(offlineHome, "old-model", { fetch: offline, now: () => 1_000_000, log: silentLog }),
+    { found: true, contextWindow: 4096, maxOutput: 512 },
+    "the previous copy answers after the download fails",
   );
 });
 

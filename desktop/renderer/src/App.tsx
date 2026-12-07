@@ -1,17 +1,22 @@
-import { createContext, isValidElement, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, isValidElement, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { motion, useReducedMotion } from "motion/react";
 import {
   Archive,
-  Bot,
+  Ban,
   Check,
   ChevronDown,
+  ChevronRight,
+  CircleCheck,
+  CircleX,
   ClipboardList,
   Copy,
   Download,
   FileCode2,
+  FileSearch,
   FolderGit2,
+  GitBranch,
   LoaderCircle,
   MoreHorizontal,
   PanelLeftClose,
@@ -27,20 +32,20 @@ import {
   Undo2,
   Unlock,
   X,
+  Zap,
   type LucideIcon,
 } from "lucide-react";
-import { AgentActivity, type AgentActivityItem } from "@/components/agents/agent-activity";
 import { AgentDisclosure } from "@/components/agents/agent-disclosure";
 import { type CitationItem } from "@/components/agents/citations";
 import { ContextMeter, type ContextSegment } from "@/components/agents/context-meter";
 import { AgentProgress } from "@/components/agents/loading-states/agent-progress";
-import { StreamingResponse } from "@/components/agents/streaming-response";
+import { ResponseAction, StreamingResponse } from "@/components/agents/streaming-response";
 import { Message, MessageBubble, MessageBubbleContent, MessageContent } from "@/components/agents/message";
 import { MessageScroller } from "@/components/agents/message-scroller";
 import { PromptInput } from "@/components/agents/prompt-input";
 import { TodoList, type TodoItem as TodoRow } from "@/components/agents/todo-list";
 import { ToolApproval, ToolApprovalCode } from "@/components/agents/tool-approval";
-import { ToolResult, ToolResultOutput } from "@/components/agents/tool-result";
+import { ToolResultOutput } from "@/components/agents/tool-result";
 import { FileDiff } from "@/components/agents/file-diff";
 import { AnimatedSidebarProvider } from "@/components/motion/animated-sidebar";
 import { Alert, AlertAction, AlertContent, AlertDescription, AlertIcon, AlertTitle } from "@/components/motion/alert";
@@ -75,7 +80,7 @@ import {
 import { SPRING_SWAP } from "@/lib/ease";
 import { useStatusOpen } from "@/lib/hooks/use-status-open";
 import { cn } from "@/lib/utils";
-import { api, eventSource, type Attachment, type Overview, type ProviderRow, type SessionRow, type SessionState, type UiEvent } from "./api";
+import { api, eventSource, type Attachment, type Overview, type ProviderRow, type ReviewSource, type SessionRow, type SessionState, type UiEvent } from "./api";
 import { I18nProvider, resolveLocale, useI18n, type Locale } from "./i18n";
 import { BrandMark, Splash } from "./Brand";
 import { TitleBar, bridge } from "./TitleBar";
@@ -91,6 +96,7 @@ import { ModelPicker, ModelPickerButton } from "./components/model-picker";
 import { SlashPanel, slashMatches } from "./components/slash-panel";
 import { HelpModal } from "./components/help-modal";
 import { TooltipButton } from "./components/tooltip-button";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/motion/tooltip";
 import { SettingsWindow } from "./settings";
 import { normalizeBase } from "./settings/pages/providers";
 import { SchedulesView } from "./views/schedules";
@@ -102,7 +108,7 @@ const MAX_ATTACHMENTS = 8;
 const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 /** What each mode looks like in the composer: an icon, its name and the one line that says what it does. */
 const MODE_ICONS: Record<PermissionMode, LucideIcon> = {
-  plan: ClipboardList, confirm: ShieldCheck, autonomous: Bot, full: Unlock,
+  plan: ClipboardList, confirm: ShieldCheck, autonomous: Zap, full: Unlock,
 };
 const MODE_NAMES = {
   plan: "modePlan", confirm: "modeConfirm", autonomous: "modeAutonomous", full: "modeFull",
@@ -686,6 +692,9 @@ function TurnProgress({ items }: { items: Item[] }) {
   const from = phaseStart(items, phase);
   const now = useNowSeconds(true);
   const seconds = from === undefined ? 0 : Math.max(0, Math.round(now - from));
+  // A question that waits for the person is its own status: the card says what is asked, and a
+  // line under it repeating that the turn is waiting adds nothing.
+  if (phase === "approval") return null;
   return (
     <div className="flex h-7 items-center text-muted-foreground">
       <AgentProgress label={t(PHASE_LABEL[phase])} elapsedText={durationText(seconds, t)} running={false} />
@@ -741,14 +750,25 @@ export default function App() {
 
   useTheme(settings.web_theme as string | undefined);
 
-  const changeSetting = useCallback(async (key: string, value: unknown) => {
+  const changeSetting = useCallback(async (key: string, value: unknown): Promise<string | null> => {
     setSettings((current) => ({ ...current, [key]: value }));
     if (key === "language") setLocale(resolveLocale(value as string | undefined));
     try {
       const data = await api.saveSetting(key, value);
       setSettings({ ...data, ...data.values });
-    } catch {
-      // The page keeps the choice for this window; the next start reads the saved one.
+      return null;
+    } catch (failure) {
+      // A refused save must not look like a saved one: the control goes back to what the service
+      // holds, and the caller is given the reason to show. When the service cannot be read either,
+      // the choice this window made stays as it was made.
+      try {
+        const data = await api.settings();
+        setSettings({ ...data, ...data.values });
+        setLocale(resolveLocale(data.values.language as string | undefined));
+      } catch {
+        // Nothing more can be done here; the reason below is what the person is told.
+      }
+      return failure instanceof Error ? failure.message : String(failure);
     }
   }, []);
 
@@ -771,7 +791,8 @@ export default function App() {
 
 function Workbench({ settings, changeSetting, reloadSettings }: {
   settings: Record<string, unknown>;
-  changeSetting: (key: string, value: unknown) => void;
+  /** Saves one setting; the reason the service refused it, or null when it was saved. */
+  changeSetting: (key: string, value: unknown) => Promise<string | null>;
   reloadSettings: () => Promise<void>;
 }) {
   const { t, locale } = useI18n();
@@ -871,6 +892,12 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
     setLauncher(false);
     setRightOpen(true);
   }, []);
+  /** Which changes the review panel shows; the thread's change card opens it on this turn's. */
+  const [reviewSource, setReviewSource] = useState<ReviewSource>("unstaged");
+  const openReview = useCallback((source: ReviewSource) => {
+    setReviewSource(source);
+    openPanel("review");
+  }, [openPanel]);
   /** Close one tab: its neighbour takes over, and the column folds once the last one is gone. */
   const closeTab = useCallback((id: PanelId) => {
     const index = openPanels.indexOf(id);
@@ -943,6 +970,11 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
   /** Where the event stream is: the last number applied and the turn and tool call it is on. */
   const trackRef = useRef<Track>(newTrack());
   const { toasts, showToast, dismissToast } = useAnimatedToastStack();
+  /** Saving a setting, with the refusal said: a save that did not happen must not pass in silence. */
+  const change = useCallback(async (key: string, value: unknown) => {
+    const reason = await changeSetting(key, value);
+    if (reason) showToast({ title: t("settingNotSaved"), description: reason, status: "error" });
+  }, [changeSetting, showToast, t]);
   const notifyRef = useRef<unknown>(settings.notify);
   // The plan the model keeps; `null` until a session state or a `todo` event carries one.
   const [todos, setTodos] = useState<TodoRow[] | null>(null);
@@ -1518,7 +1550,7 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
         status: "error",
       });
     }
-    await Promise.all([changeSetting("provider", providerId), changeSetting("model", model)]);
+    await Promise.all([change("provider", providerId), change("model", model)]);
     void loadOverview();
     if (!sessionId) return;
     try {
@@ -1545,7 +1577,7 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
         .then((data) => setSession((current) => (current?.id === sessionId ? data.state : current)))
         .catch(() => undefined);
     }
-  }, [changeSetting, loadOverview, sessionId, showToast, t]);
+  }, [change, loadOverview, sessionId, showToast, t]);
 
   /**
    * A conversation whose own provider was deleted cannot be opened at all. Picking a model again is
@@ -1572,7 +1604,7 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
    * would otherwise keep showing the old one until the next event of the conversation.
    */
   const changeEffort = useCallback((level: string) => {
-    void changeSetting("reasoning_effort", level || null);
+    void change("reasoning_effort", level || null);
     if (!sessionId) return;
     // The track already shows the choice, so the session's own state follows it at once; when the
     // service refuses, the state is read back, so nothing is left showing a level that was not saved.
@@ -1582,7 +1614,7 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
       .catch(() => void api.session(sessionId)
         .then((data) => setSession((current) => (current?.id === sessionId ? data.state : current)))
         .catch(() => undefined));
-  }, [changeSetting, sessionId]);
+  }, [change, sessionId]);
 
   /**
    * The `/` panel is open while the prompt is a slash and the start of one word. What follows the
@@ -1649,6 +1681,26 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
     location.hash = id;
     setSessionId(id);
   }, []);
+
+  /**
+   * A new conversation that starts from this one: everything before the `n`-th message the person
+   * sent, or the whole conversation when no message is named. The reason a fork is refused comes
+   * back as text, so the row that asked for it can show it where the press was made.
+   */
+  const forkSession = useCallback(async (n?: number): Promise<string | null> => {
+    if (!sessionId) return null;
+    try {
+      const made = await api.fork(sessionId, n);
+      await loadOverview();
+      await openSession(made.id);
+      return null;
+    } catch (failure) {
+      return failure instanceof Error ? failure.message : String(failure);
+    }
+  }, [sessionId, loadOverview, openSession]);
+  /** Why a fork asked for from the conversation's menu was refused; shown in the conversation. */
+  const [forkNote, setForkNote] = useState<string | null>(null);
+  useEffect(() => { setForkNote(null); }, [sessionId]);
 
   /** A conversation's own flags, from the sidebar as well as from the thread's menu. */
   const flagSession = useCallback(async (id: string, name: "pinned" | "archived", on: boolean) => {
@@ -1748,8 +1800,15 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
     if (!sessionId) return;
     const data = await api.trust(sessionId);
     setSession(data.state);
-    showToast({ title: t("trustAction"), status: "success" });
-  }, [sessionId, showToast, t]);
+    // The dialog closes by itself once the folder is trusted; a toast would only repeat it.
+  }, [sessionId]);
+  /**
+   * Whether the trust dialog has been put off for this conversation. It is a decision the page
+   * asks about in a dialog, not a banner: putting it off leaves a quiet chip in the header that
+   * brings the dialog back.
+   */
+  const [trustLater, setTrustLater] = useState(false);
+  useEffect(() => { setTrustLater(false); }, [sessionId]);
 
   /** One entry point for the native menu, the page's own menu bar and the keyboard shortcuts. */
   const runCommand = useCallback(async (name: string, value?: unknown) => {
@@ -1947,6 +2006,11 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
     previousTurns.current = next;
     return next;
   }, [items]);
+  /** The number of the last message the person sent: what a fork from the end of a turn leaves out. */
+  const lastUserMessage = useMemo(
+    () => turns.reduce((last, turn) => (turn.user?.kind === "user" && typeof turn.user.n === "number" && turn.user.n > last ? turn.user.n : last), 0),
+    [turns],
+  );
   // The rows of a turn keep their own identity, so a row that did not change is not drawn again
   // when the turn's reply grows: this has to be one function for every row to see.
   const approve = useCallback(async (id: string, allow: boolean) => {
@@ -2043,6 +2107,7 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
     // terminal — and nowhere else: a sidebar, a settings page or a title bar is not a document,
     // and a selection there is always an accident.
     <ImagePreviewContext.Provider value={openPicture}>
+    <OpenReviewContext.Provider value={openReview}>
     <div className="flex h-dvh select-none flex-col overflow-hidden bg-background text-foreground">
       <TitleBar onCommand={(name, value) => void runCommand(name, value)}
         sidebarOpen={sideOpen} panelOpen={rightOpen} terminalOpen={terminalOpen} />
@@ -2109,9 +2174,24 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
                   }}
                 />
               ) : (
-                <h1 className="truncate font-serif text-subtitle">{session?.title || t("newConversation")}</h1>
+                <h1 className="truncate font-serif text-body">{session?.title || t("newConversation")}</h1>
               )}
             </div>
+            {/* The way back to the trust dialog once it has been put off: a quiet chip, not a banner.
+                A folder that overlaps Nexon's own home can never be trusted, so its chip only says
+                that something is wrong and opens the explanation. */}
+            {session && session.trusted === false && trustLater ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setTrustLater(false)}
+                data-testid="trust-chip"
+                className="h-7 gap-1.5 px-2 text-caption text-pen-orange"
+              >
+                <ShieldAlert className="size-icon-xs" aria-hidden="true" />
+                {session.overlap ? t("trustOverlapTitle") : t("trustAction")}
+              </Button>
+            ) : null}
             {session && (
               <div className="flex items-center gap-1">
                 {/* The session's own actions stay out of the way until asked for. */}
@@ -2141,6 +2221,12 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
                       <Download className="size-icon-s" />
                       {t("exportMarkdown")}
                     </DropdownMenuItem>
+                    <DropdownMenuItem className="gap-2" data-testid="session-fork" onSelect={() => {
+                      void forkSession().then((reason) => setForkNote(reason ? t("forkFailed", { error: reason }) : null));
+                    }}>
+                      <GitBranch className="size-icon-s" />
+                      {t("forkConversation")}
+                    </DropdownMenuItem>
                     <DropdownMenuSeparator />
                     <DropdownMenuItem className="gap-2" tone="destructive" onSelect={() => void remove()}>
                       <Trash2 className="size-icon-s" />
@@ -2152,28 +2238,14 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
             )}
           </header>
 
-          {session && session.trusted === false && (
-            // A folder that was isolated after an unattended run found its `.nexon/` changed says so:
-            // trusting it again lifts the isolation, which is not a decision to make without knowing.
-            // A folder that overlaps NEXON_HOME is never trusted, so it offers no button at all.
-            <div
-              data-testid="trust-banner"
-              data-quarantined={session.quarantined === true ? "true" : undefined}
-              data-overlap={session.overlap === true ? "true" : undefined}
-              className="flex items-center gap-3 border-b border-border bg-accent/40 px-5 py-2 text-body dark:bg-accent/15"
-            >
-              <ShieldAlert className="size-icon-m shrink-0" />
-              <div className="min-w-0 flex-1">
-                <p className="font-medium">
-                  {session.overlap ? t("trustOverlapTitle") : session.quarantined ? t("trustQuarantinedTitle") : t("trustTitle")}
-                </p>
-                <p className="text-caption text-muted-foreground">
-                  {session.overlap ? t("trustOverlapBody") : session.quarantined ? t("trustQuarantinedBody") : t("trustBody")}
-                </p>
-              </div>
-              {session.overlap ? null : <Button size="sm" onClick={() => void trust()}>{t("trustAction")}</Button>}
+          {/* Why a fork asked for from the conversation's own menu was refused: it is about this
+              conversation, so it is said here and not in a toast. */}
+          {forkNote ? (
+            <div className="flex items-center gap-2 border-b border-border px-5 py-2" data-testid="fork-failed">
+              <span className="min-w-0 flex-1 text-caption text-pen-pink">{forkNote}</span>
+              <Button size="sm" variant="ghost" className="text-caption" onClick={() => setForkNote(null)}>{t("close")}</Button>
             </div>
-          )}
+          ) : null}
 
           <MessageScroller
             data-testid="thread"
@@ -2277,6 +2349,9 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
                 attachments={attachmentItems}
                 onApprove={approve}
                 onRetract={(n) => void askRetract(n)}
+                onFork={forkSession}
+                lastUserMessage={lastUserMessage}
+                showThinking={settings.show_thinking === true}
               />
             ))}
             {/* What the agent is doing while the turn runs: one line that stays for the whole turn
@@ -2596,6 +2671,9 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
                 onClose={closeColumn}
                 tabs={tabs}
                 refreshKey={folderRefresh}
+                reviewSource={reviewSource}
+                onReviewSourceChange={setReviewSource}
+                onOpenPanel={openPanel}
               />
             ) : null}
           </RightColumn>
@@ -2605,7 +2683,7 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
       {settingsOpen && (
         <SettingsWindow
           settings={settings}
-          change={changeSetting}
+          change={change}
           reloadSettings={reloadSettings}
           session={session}
           overview={overview}
@@ -2614,6 +2692,12 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
       )}
       </div>
       <AboutModal open={aboutOpen} onOpenChange={setAboutOpen} version={overview?.version} />
+      <TrustDialog
+        session={session}
+        open={Boolean(session) && session?.trusted === false && !trustLater}
+        onLater={() => setTrustLater(true)}
+        onTrust={() => void trust()}
+      />
       <FullAccessDialog open={askFullAccess} onOpenChange={setAskFullAccess} onConfirm={() => {
         setAskFullAccess(false);
         applyMode("full");
@@ -2636,8 +2720,9 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
       />
       <HelpModal open={helpOpen} onOpenChange={setHelpOpen} />
       <ImageLightbox picture={picture} onClose={() => setPicture(null)} />
-      <AnimatedToastStack toasts={toasts} onDismiss={dismissToast} position="bottom-right" fixed />
+      <AnimatedToastStack toasts={toasts} onDismiss={dismissToast} position="top-center" fixed />
     </div>
+    </OpenReviewContext.Provider>
     </ImagePreviewContext.Provider>
   );
 }
@@ -2757,6 +2842,59 @@ function RetractFileList({ label, files, testid }: { label: string; files: strin
         ) : null}
       </ul>
     </div>
+  );
+}
+
+/**
+ * Trusting the folder a conversation runs in. It is a decision the page asks about in a dialog:
+ * nothing runs until it is answered, so it is not a strip under the header that a person can read
+ * past. A folder that was isolated after an unattended run found its `.nexon/` changed says so
+ * here too, because trusting it again lifts that isolation. A folder that overlaps Nexon's own
+ * home is never trusted, so it offers no button at all — only the way out.
+ */
+function TrustDialog({ session, open, onLater, onTrust }: {
+  session: SessionState | null;
+  open: boolean;
+  onLater: () => void;
+  onTrust: () => void;
+}) {
+  const { t } = useI18n();
+  if (!session) return null;
+  const title = session.overlap ? t("trustOverlapTitle") : session.quarantined ? t("trustQuarantinedTitle") : t("trustTitle");
+  const body = session.overlap ? t("trustOverlapBody") : session.quarantined ? t("trustQuarantinedBody") : t("trustBody");
+  return (
+    <CenterMorphModal open={open} onOpenChange={(next) => { if (!next) onLater(); }}>
+      <CenterMorphModalContent
+        ariaLabel={title}
+        showCloseButton={false}
+        className="w-full max-w-md border border-border bg-card p-6 shadow-elevation-high"
+      >
+        <div
+          data-testid="trust-dialog"
+          data-quarantined={session.quarantined === true ? "true" : undefined}
+          data-overlap={session.overlap === true ? "true" : undefined}
+          className="flex items-start gap-3"
+        >
+          <span aria-hidden="true" className="grid size-9 shrink-0 place-items-center rounded-full bg-pen-orange/15 text-pen-orange">
+            <ShieldAlert className="size-icon-m" />
+          </span>
+          <div className="min-w-0">
+            <h2 className="font-serif text-subtitle text-foreground">{title}</h2>
+            <p className="mt-2 text-body text-muted-foreground">{body}</p>
+          </div>
+        </div>
+        <div className="mt-5 flex justify-end gap-2">
+          <Button variant="outline" size="sm" data-testid="trust-later" onClick={onLater}>
+            {t("trustLater")}
+          </Button>
+          {session.overlap ? null : (
+            <Button size="sm" data-testid="trust-confirm" onClick={onTrust}>
+              {t("trustAction")}
+            </Button>
+          )}
+        </div>
+      </CenterMorphModalContent>
+    </CenterMorphModal>
   );
 }
 
@@ -2928,24 +3066,38 @@ function ChangesCard({ files, cwd, sessionId, source }: {
   source?: "snapshot";
 }) {
   const { t } = useI18n();
+  const openReview = useContext(OpenReviewContext);
   const added = files.reduce((n, f) => n + f.added, 0);
   const deleted = files.reduce((n, f) => n + f.deleted, 0);
+  const [open, setOpen] = useState(false);
+  // One file is one file: the plural form with a 1 in it reads as a mistake in every language
+  // that has a singular.
+  const title = files.length === 1 ? t("filesChangedOne") : t("filesChanged", { count: files.length });
   return (
-    // The library's row passes no test id through to the page, so the card carries its own wrapper.
-    <div data-testid="changes-card">
-      <ToolResult
-        tool="git"
-        kind="custom"
-        icon={<FolderGit2 className="size-icon-s" />}
-        title={t("filesChanged", { count: files.length })}
-        meta={`+${added} −${deleted}`}
-        status="success"
-        defaultOpen={false}
-      >
-        <div className="flex flex-col gap-2">
-          {files.map((file) => <ChangedFile key={file.path} file={file} cwd={cwd} sessionId={sessionId} source={source} />)}
-        </div>
-      </ToolResult>
+    <div data-testid="changes-card" className="w-full">
+      <div className="flex items-center gap-1.5">
+        <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className={cn(STEP_LINE, "min-w-0 flex-1")}>
+          <span className="grid size-3.5 shrink-0 place-items-center"><FolderGit2 className="size-3" aria-hidden="true" /></span>
+          <span data-line className="min-w-0 truncate text-caption">{title}</span>
+          <RowTriangle open={open} />
+          <span className="shrink-0 text-caption tabular-nums text-tertiary">+{added} −{deleted}</span>
+        </button>
+        {/* The way into the review panel, on this turn's own changes. The one place the page
+            uses the highlighter colour: the entry is meant to be found. */}
+        <Button
+          variant="ghost"
+          size="sm"
+          onClick={() => openReview("turn")}
+          data-testid="changes-review"
+          className="h-7 shrink-0 gap-1.5 rounded-md bg-highlighter px-3 text-foreground"
+        >
+          <FileSearch className="size-icon-s" aria-hidden="true" />
+          {t("reviewChanges")}
+        </Button>
+      </div>
+      <AgentDisclosure open={open} className="grid gap-0.5 pl-3">
+        {files.map((file) => <ChangedFile key={file.path} file={file} cwd={cwd} sessionId={sessionId} source={source} />)}
+      </AgentDisclosure>
     </div>
   );
 }
@@ -2998,8 +3150,8 @@ function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
             onClick={() => setOpen((value) => !value)}
             className="flex w-fit items-center gap-1 rounded outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
           >
-            {/* An open panel shows its chevron turned round: the way this app's other panels read. */}
-            <ChevronDown className={cn("size-icon-xs transition-transform", open && "rotate-180")} aria-hidden="true" />
+            {/* A closed panel's chevron points along the row and turns down when the panel opens. */}
+            <ChevronRight className={cn("size-icon-xs transition-transform", open && "rotate-90")} aria-hidden="true" />
             {t("compactedShown")}
           </button>
           <AgentDisclosure open={open}>
@@ -3046,6 +3198,13 @@ function GrowingBlock({ children }: { children: ReactNode }) {
 
 /** Opens the picture preview; the lightbox itself is rendered once, by the page. */
 const ImagePreviewContext = createContext<(src: string, alt: string) => void>(() => {});
+
+/**
+ * Opens the review panel on a source, from anywhere in the thread. A context rather than a
+ * callback passed down: the change card is drawn several rows deep inside memoized turns, and the
+ * one thing it needs from the page is this.
+ */
+const OpenReviewContext = createContext<(source: ReviewSource) => void>(() => {});
 
 /** A picture in the conversation: a press opens it centred, at its own size. */
 function PreviewImage({ src, alt, className }: { src: string; alt: string; className?: string }) {
@@ -3143,69 +3302,258 @@ const markdownComponents = (grow: boolean): Components => {
 const markdownCode = markdownComponents(false);
 const markdownCodeLive = markdownComponents(true);
 
-/** The thought as the lines a person reads: one per sentence, the last still being written. */
-function thoughtLines(text: string): string[] {
-  return text.split(/\n+|(?<=[.!?。！？])\s+/).map((line) => line.trim()).filter((line) => line !== "");
+type ToolRow = Extract<Item, { kind: "tool" }>;
+type ReasoningRow = Extract<Item, { kind: "reasoning" }>;
+
+/** What kind of step a call is, from the tool's name. */
+type StepKind = "read" | "write" | "edit" | "command" | "search" | "fetch" | "web" | "mcp" | "other";
+
+function stepKind(name: string): StepKind {
+  if (name === "read") return "read";
+  if (name === "write") return "write";
+  if (name === "edit") return "edit";
+  if (name === "bash") return "command";
+  if (name === "grep" || name === "find") return "search";
+  if (name === "fetch") return "fetch";
+  if (name === "websearch") return "web";
+  if (name.startsWith("mcp__")) return "mcp";
+  return "other";
+}
+
+/** The thing a call worked on, in one line: a path, a pattern, a query, an address or a command. */
+function stepTarget(item: ToolRow): string {
+  const name = item.name ?? "bash";
+  const kind = stepKind(name);
+  if (kind === "command") return item.command.split("\n")[0].trim();
+  // A built-in tool's row keeps its arguments as the service wrote them (`read {"path":"…"}`).
+  const match = /^\S+\s+(\{[\s\S]*\})$/.exec(item.command.trim());
+  let args: Record<string, unknown> | null = null;
+  if (match) {
+    try {
+      args = JSON.parse(match[1]) as Record<string, unknown>;
+    } catch {
+      // Not arguments after all; the label itself is what is left to show.
+    }
+  }
+  const fromArgs = (keys: string[]): string => {
+    for (const key of keys) {
+      const value = args?.[key];
+      if (typeof value === "string" && value.trim()) return value.trim();
+    }
+    return "";
+  };
+  // What a search looked for is the term, not the folder it looked in: the term comes first, even
+  // when the service's own target for the call is the folder.
+  if (kind === "search" || kind === "web") {
+    const term = fromArgs(["pattern", "query"]);
+    if (term) return term;
+  }
+  if (item.target) return item.target;
+  const value = fromArgs(["path", "pattern", "query", "url"]);
+  if (value) return value;
+  return item.command.split("\n")[0].trim() || name;
+}
+
+/** What a call says in one line: the verb for what it did, in the tense of its state, and its object. */
+function stepPhrase(item: ToolRow, t: Translate, running: boolean): string {
+  const name = item.name ?? "bash";
+  const kind = stepKind(name);
+  if (kind === "mcp") {
+    const [, server = "", tool = name] = name.split("__");
+    return t(running ? "stepMcpRunning" : "stepMcp", { server, tool });
+  }
+  if (kind === "other") return t(running ? "stepOtherRunning" : "stepOther", { tool: name });
+  const suffix = running ? "Running" : "";
+  const key = { read: "Read", write: "Write", edit: "Edit", command: "Command", search: "Search", fetch: "Fetch", web: "Web" }[kind];
+  return t(`step${key}${suffix}`, { target: stepTarget(item) });
+}
+
+/** The line a call's row shows: its phrase, or that phrase said to have failed, been refused or stopped. */
+function stepLine(item: ToolRow, t: Translate): string {
+  const phrase = stepPhrase(item, t, item.status === "running");
+  if (item.status === "error") return t("stepFailed", { step: phrase });
+  if (item.status === "denied") return t("stepDenied", { step: phrase });
+  if (item.status === "stopped") return t("stepStopped", { step: phrase });
+  return phrase;
+}
+
+/** Up to two names, and how many more there are: `a.ts, b.ts +3`. */
+function fileList(names: string[], t: Translate): string {
+  const unique = [...new Set(names)];
+  const shown = unique.slice(0, 2).join(", ");
+  const rest = unique.length - 2;
+  return rest > 0 ? t("groupFilesMore", { files: shown, count: rest }) : shown;
+}
+
+/** What a finished group of calls did, in one line: explored these, searched for those, ran that many, edited those. */
+function groupSummary(tools: ToolRow[], t: Translate): string {
+  const explored: string[] = [];
+  const searched: string[] = [];
+  const edited: string[] = [];
+  let commands = 0;
+  let other = 0;
+  for (const tool of tools) {
+    const kind = stepKind(tool.name ?? "bash");
+    const target = stepTarget(tool);
+    // A search names a pattern, not a file: it has a line of its own rather than a place among the
+    // files that were read.
+    if (kind === "read") { if (!explored.includes(target)) explored.push(target); }
+    else if (kind === "search") { if (!searched.includes(target)) searched.push(target); }
+    else if (kind === "write" || kind === "edit") { if (!edited.includes(target)) edited.push(target); }
+    else if (kind === "command") commands += 1;
+    else other += 1;
+  }
+  const parts: string[] = [];
+  // A file is named by its last part: the row above still shows where it is.
+  const short = (name: string) => name.split(/[\\/]/).pop() || name;
+  if (explored.length > 0) parts.push(t("groupExplored", { files: fileList(explored.map(short), t) }));
+  if (searched.length > 0) parts.push(t("groupSearched", { queries: fileList(searched, t) }));
+  if (commands > 0) parts.push(commands === 1 ? t("groupRanOne") : t("groupRanMany", { count: commands }));
+  if (edited.length > 0) parts.push(t("groupEdited", { files: fileList(edited.map(short), t) }));
+  if (other > 0) parts.push(t("groupSteps", { count: other }));
+  return parts.length > 0 ? parts.join(" · ") : t("groupDone");
+}
+
+function StepIcon({ status }: { status: ToolStatus }) {
+  const reduce = useReducedMotion() ?? false;
+  if (status === "running") return <LoaderCircle className={cn("size-3", !reduce && "animate-spin")} aria-hidden="true" />;
+  if (status === "success") return <CircleCheck className="size-3" aria-hidden="true" />;
+  if (status === "stopped") return <Ban className="size-3" aria-hidden="true" />;
+  return <CircleX className="size-3 text-pen-pink" aria-hidden="true" />;
+}
+
+/** The triangle of a row that opens downward: it points along the row while it is closed, and down while it is open. */
+function RowTriangle({ open }: { open: boolean }) {
+  const reduce = useReducedMotion() ?? false;
+  return (
+    <motion.span
+      aria-hidden="true"
+      animate={{ rotate: open ? 90 : 0 }}
+      transition={reduce ? { duration: 0 } : SPRING_SWAP}
+      className="inline-flex shrink-0 text-muted-foreground/70 group-hover:text-foreground"
+    >
+      <ChevronRight className="size-3" />
+    </motion.span>
+  );
+}
+
+/** The classes every step's line shares: one row high, quiet until the pointer is on it. */
+const STEP_LINE = "group flex h-7 min-w-0 w-full items-center gap-1.5 rounded-full px-1 text-left text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring";
+
+/**
+ * A step's line with its whole sentence in a tooltip, shown while the row is too narrow to carry
+ * it. The tooltip is the component library's own: a native `title` is slow, unstyled and out of
+ * reach of the keyboard. The child is the row's button, and the part that can be cut short is
+ * marked `data-line`.
+ */
+function LineTooltip({ text, children }: { text: string; children: ReactElement }) {
+  const ref = useRef<HTMLButtonElement | null>(null);
+  const [cut, setCut] = useState(false);
+  useLayoutEffect(() => {
+    const line = ref.current?.querySelector("[data-line]");
+    if (!line) return;
+    const measure = () => setCut(line.scrollWidth > line.clientWidth + 1);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(line);
+    return () => observer.disconnect();
+  }, [text]);
+  return (
+    <Tooltip disabled={!cut}>
+      <TooltipTrigger asChild ref={ref}>{children}</TooltipTrigger>
+      {/* Words over a column of rows must not take the press meant for the row under them. */}
+      <TooltipContent side="top" align="start" interactive={false}>{text}</TooltipContent>
+    </Tooltip>
+  );
 }
 
 /**
- * What the model thought before an answer, where it happened in the turn — the library's activity
- * with text rows: the sentences stream in while the model thinks, and once it moves on the block
- * folds to "Thought for 9 s", to be opened when the person wants to read it.
+ * One call, as one line: what it did and what it worked on, with its output folded under it. A row
+ * with nothing to open is the line alone.
  */
-function ReasoningBlock({ item, live }: { item: Extract<Item, { kind: "reasoning" }>; live: boolean }) {
+function StepRow({ item }: { item: ToolRow }) {
   const { t } = useI18n();
-  // How long the model thought: counted while it thinks, fixed once it moves on. The count comes
-  // from the clock every other timer on the page reads, so the status line beside it cannot show
-  // a different number.
-  const now = useNowSeconds(live);
-  const seconds = Math.max(0, Math.round((item.endedAt ?? (live ? now : item.at ?? now)) - (item.at ?? now)));
-  const rows = useMemo<AgentActivityItem[]>(() => thoughtLines(item.text).map((content, at) => ({ id: `${item.id}:${at}`, type: "text", content })), [item.id, item.text]);
-  // Nexon: the block says how long the thought took in our own wording, so that it reads like
-  // every other length of time in the conversation.
-  const duration = durationText(seconds, t);
-  // The thought is still being written while the turn runs and nothing has ended it. A model that
-  // hands its whole thought over at once would otherwise have it fold the moment the answer
-  // starts, before it could be read: it stays open until the turn is over.
-  const streaming = live && item.endedAt === undefined;
+  const running = item.status === "running";
+  const seconds = item.startedAt !== undefined && item.endedAt !== undefined
+    ? Math.max(0, Math.round(item.endedAt - item.startedAt))
+    : null;
+  const line = stepLine(item, t);
+  // A call that was over at once says nothing about how long it took: "0s" on every quick step is
+  // noise, and the group's own line still carries the time of the whole run.
+  const elapsed = seconds !== null && seconds > 0 ? durationText(seconds, t) : null;
+  // A denied call carries its own reason ("this folder is not trusted yet", "a hook blocked it");
+  // the generic sentence would name the wrong cause.
+  const output = item.status === "denied" ? (item.output?.trim() || t("commandBlocked"))
+    : item.status === "stopped" ? t("stopped")
+      : item.output || (running ? "…" : "");
+  const hasOutput = output !== "";
+  const [open, setOpen] = useStatusOpen({
+    status: running ? "running" : "done",
+    initialStatus: "done",
+    defaultOpen: false,
+    decide: (previous, next) => (previous === "done" && next === "running" ? true
+      : previous === "running" && next === "done" ? false
+        : undefined),
+  });
   return (
-    <div data-testid="thread-reasoning" data-seconds={seconds}>
-      <AgentActivity
-        // A fresh block when the turn ends, so the thought folds then rather than at its last word.
-        key={live ? "running" : "done"}
-        items={rows}
-        contentType="text"
-        status={streaming ? "working" : "complete"}
-        duration={seconds}
-        maxHeight={320}
-        defaultOpen={false}
-        collapseOnComplete={!live}
-        activeLabel={t("thinkingFor", { duration })}
-        summary={t("thoughtFor", { duration })}
-      />
+    <div data-testid="step-row" data-state={item.status} className="w-full">
+      <LineTooltip text={line}>
+        <button
+          type="button"
+          aria-expanded={hasOutput ? open : undefined}
+          disabled={!hasOutput}
+          onClick={() => setOpen(!open)}
+          className={cn(STEP_LINE, "disabled:cursor-default disabled:hover:text-muted-foreground")}
+        >
+          <span className="grid size-3.5 shrink-0 place-items-center"><StepIcon status={item.status} /></span>
+          <span data-line className="min-w-0 truncate text-caption">{line}</span>
+          {hasOutput ? <RowTriangle open={open} /> : null}
+          {/* The triangle and the time both belong to the name: nothing of a step sits at the far end. */}
+          {elapsed !== null ? <span className="shrink-0 text-caption tabular-nums text-tertiary">{elapsed}</span> : null}
+        </button>
+      </LineTooltip>
+      {hasOutput ? (
+        <AgentDisclosure open={open} className="px-1">
+          <div className="max-h-56 overflow-auto pb-1">
+            <ToolResultOutput language={(item.name ?? "bash") === "bash" ? "bash" : "text"}>{output}</ToolResultOutput>
+          </div>
+        </AgentDisclosure>
+      ) : null}
     </div>
   );
 }
 
 /**
- * What one turn did, in one line: how many actions ran and how long they took together. It opens
- * while an action is running or waiting for an answer, so each one is seen as it happens, and folds
- * when the last one is over; either way the person can open and close it. The actions are listed in
- * the order they happened.
+ * Calls that ran one after another, as one line that opens into them. While one is running the line
+ * says what it is doing and how long the group has taken; when the last one is over it says what
+ * the group did, and folds. An approval the person has not answered keeps the group open: folding
+ * it away would hide the question the turn is waiting on.
  */
-function TurnActivity({ rows, cwd, sessionId, onApprove }: {
-  rows: { item: Item; live: boolean }[];
+function StepGroup({ rows, cwd, sessionId, onApprove }: {
+  rows: { item: Item }[];
   cwd: string;
   sessionId: string | null;
   onApprove: (id: string, allow: boolean) => Promise<void>;
 }) {
   const { t } = useI18n();
   const reduce = useReducedMotion() ?? false;
-  // An approval the person has not answered yet is an open action too: folding it away would hide
-  // the question the turn is waiting on.
-  const running = rows.some((row) =>
-    (row.item.kind === "tool" && row.item.status === "running")
-    || (row.item.kind === "approval" && row.item.status === "pending"));
+  const tools = rows.flatMap(({ item }) => (item.kind === "tool" ? [item] : []));
+  const waiting = rows.some(({ item }) => item.kind === "approval" && item.status === "pending");
+  const running = waiting || tools.some((tool) => tool.status === "running");
+  const current = [...tools].reverse().find((tool) => tool.status === "running");
+  const label = waiting ? t("groupWaiting") : current ? stepPhrase(current, t, true) : groupSummary(tools, t);
+  // How long the group took: from the first call's start to the last one's end, counted while one
+  // runs. The count comes from the clock every other timer on the page reads. While something is
+  // still running it is the clock that ends the span, not the last finished call: otherwise the
+  // count would stop the moment a second call began.
+  const first = tools.find((tool) => tool.startedAt !== undefined)?.startedAt;
+  const last = [...tools].reverse().find((tool) => tool.endedAt !== undefined)?.endedAt;
+  const now = useNowSeconds(running);
+  const seconds = first !== undefined && (last !== undefined || running)
+    ? Math.max(0, Math.round((running ? now : (last ?? now)) - first))
+    : null;
+  // What the line shows for the time: nothing for a run that was over at once.
+  const elapsed = seconds !== null && seconds > 0 ? durationText(seconds, t) : null;
   // The first render counts as a change, so a group that is already running when it appears opens
   // at once, and one that arrives finished stays folded.
   const [open, setOpen] = useStatusOpen({
@@ -3216,42 +3564,75 @@ function TurnActivity({ rows, cwd, sessionId, onApprove }: {
       : previous === "working" && next === "complete" ? false
         : undefined),
   });
-
-  // How long the actions took: from the first call's start to the last one's end, counted while one
-  // runs. The count comes from the clock every other timer on the page reads.
-  const starts = rows.flatMap((row) => (row.item.kind === "tool" ? [row.item.startedAt] : []));
-  const ends = rows.flatMap((row) => (row.item.kind === "tool" ? [row.item.endedAt] : []));
-  const first = starts.find((at) => at !== undefined);
-  const last = [...ends].reverse().find((at) => at !== undefined);
-  const now = useNowSeconds(running);
-  const seconds = first !== undefined && (last !== undefined || running)
-    ? Math.max(0, Math.round((last ?? now) - first))
-    : null;
-
   return (
-    <div data-testid="turn-activity" data-open={open ? "true" : "false"} className="w-full">
-      <button
-        type="button"
-        aria-expanded={open}
-        onClick={() => setOpen(!open)}
-        className="group flex h-7 min-w-0 items-center gap-1.5 rounded-full text-left font-medium text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
-      >
-        <span className="truncate">{t(rows.length === 1 ? "activityStepsOne" : "activityStepsOther", { count: rows.length })}</span>
-        {seconds !== null ? <span className="shrink-0 tabular-nums text-tertiary">{durationText(seconds, t)}</span> : null}
-        {/* The triangle points the way the panel opens: up while it is open. */}
-        <motion.span
-          aria-hidden="true"
-          animate={{ rotate: open ? 180 : 0 }}
-          transition={reduce ? { duration: 0 } : SPRING_SWAP}
-          className="inline-flex shrink-0 text-muted-foreground/70 group-hover:text-foreground"
-        >
-          <ChevronDown className="size-3.5" />
-        </motion.span>
-      </button>
-      <AgentDisclosure open={open} className="grid gap-1">
-        {rows.map(({ item, live }) => (
-          <ThreadItem key={item.id} item={item} cwd={cwd} sessionId={sessionId} live={live} onApprove={onApprove} />
-        ))}
+    <div data-testid="step-group" data-open={open ? "true" : "false"} className="w-full">
+      <LineTooltip text={label}>
+        <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className={STEP_LINE}>
+          <span className="grid size-3.5 shrink-0 place-items-center">
+            {running
+              ? <LoaderCircle className={cn("size-3", !reduce && "animate-spin")} aria-hidden="true" />
+              : <Check className="size-3" aria-hidden="true" />}
+          </span>
+          <span data-line className={cn("min-w-0 truncate text-caption", running && !reduce && "animate-pulse")}>{label}</span>
+          <RowTriangle open={open} />
+          {/* The triangle and the time both belong to the name: nothing of a step sits at the far end. */}
+          {elapsed !== null ? <span className="shrink-0 text-caption tabular-nums text-tertiary">{elapsed}</span> : null}
+        </button>
+      </LineTooltip>
+      <AgentDisclosure open={open} className="grid gap-0.5 pl-3">
+        {rows.map(({ item }) => (item.kind === "tool"
+          ? <StepRow key={item.id} item={item} />
+          : <ThreadItem key={item.id} item={item} cwd={cwd} sessionId={sessionId} live={false} onApprove={onApprove} />))}
+      </AgentDisclosure>
+    </div>
+  );
+}
+
+/** A line that says what the turn is doing now, with nothing to open. */
+function StatusLine({ text }: { text: string }) {
+  return (
+    <div data-testid="thought-status" className="flex h-7 items-center gap-1.5 px-1 text-caption text-muted-foreground">
+      <Sparkles className="size-3 shrink-0" aria-hidden="true" />
+      <span className="truncate">{text}</span>
+    </div>
+  );
+}
+
+/**
+ * What the model thought before an answer. It is a line while it is the thing the turn is doing —
+ * "Thinking for 3 s" — and nothing once the model has moved on, unless the person asked to keep
+ * thoughts: then it stays as a line that opens into what was thought.
+ */
+function ThoughtRow({ item, current, show }: { item: ReasoningRow; current: boolean; show: boolean }) {
+  const { t } = useI18n();
+  const thinking = current && item.endedAt === undefined;
+  const now = useNowSeconds(thinking);
+  const seconds = Math.max(0, Math.round((item.endedAt ?? (thinking ? now : item.at ?? now)) - (item.at ?? now)));
+  const [open, setOpen] = useStatusOpen({
+    status: thinking ? "working" : "complete",
+    initialStatus: "complete",
+    defaultOpen: false,
+    decide: (previous, next) => (previous === "complete" && next === "working" ? true
+      : previous === "working" && next === "complete" ? false
+        : undefined),
+  });
+  if (!show) return thinking ? <StatusLine text={t("thinkingFor", { duration: durationText(seconds, t) })} /> : null;
+  const label = thinking
+    ? t("thinkingFor", { duration: durationText(seconds, t) })
+    : t("thoughtFor", { duration: durationText(seconds, t) });
+  return (
+    <div data-testid="thread-reasoning" data-seconds={seconds} data-open={open ? "true" : "false"} className="w-full">
+      <LineTooltip text={label}>
+        <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className={STEP_LINE}>
+          <span className="grid size-3.5 shrink-0 place-items-center"><Sparkles className="size-3" aria-hidden="true" /></span>
+          <span data-line className="min-w-0 truncate text-caption">{label}</span>
+          <RowTriangle open={open} />
+        </button>
+      </LineTooltip>
+      <AgentDisclosure open={open} className="px-1">
+        <p className="max-h-52 overflow-auto whitespace-pre-wrap break-words border-l border-border pl-2 text-caption text-muted-foreground">
+          {item.text}
+        </p>
       </AgentDisclosure>
     </div>
   );
@@ -3260,13 +3641,13 @@ function TurnActivity({ rows, cwd, sessionId, onApprove }: {
 /**
  * One turn of the conversation: the person's message, then one message of the agent's holding
  * everything the turn produced in the order it happened — the calls, the approvals, the changes,
- * the reply. Each row is drawn by `ThreadItem`; tool calls that ran one after another are drawn
- * together by `TurnActivity`.
+ * the reply. Each row is drawn by `ThreadItem`; calls that ran one after another are drawn
+ * together by `StepGroup`.
  *
  * It is memoized on its own props, and `threadTurns` hands back the same turn while nothing in it
  * changed: a long conversation is not redrawn from the top because its last reply grew.
  */
-const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current, attachments, onApprove, onRetract }: {
+const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current, attachments, onApprove, onRetract, onFork, lastUserMessage, showThinking }: {
   turn: ThreadTurn<Item>;
   cwd: string;
   sessionId: string | null;
@@ -3279,6 +3660,12 @@ const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current,
   onApprove: (id: string, allow: boolean) => Promise<void>;
   /** Takes the person's own message back, by the number the service gave it. */
   onRetract?: (n: number) => void;
+  /** Starts a new conversation from the end of this turn; the reason it was refused, if it was. */
+  onFork?: (before?: number) => Promise<string | null>;
+  /** The number of the last message the person sent, for what the end of a turn leaves out. */
+  lastUserMessage: number;
+  /** Whether a finished thought stays in the conversation as a line that opens. */
+  showThinking: boolean;
 }) {
   const { t } = useI18n();
   const user = turn.user;
@@ -3301,15 +3688,21 @@ const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current,
   const stats = shown.find((row): row is StatsRow => row.kind === "stats");
   const lastReply = shown.reduce((last, row, index) => (row.kind === "assistant" ? index : last), -1);
   const startedAt = user?.kind === "user" ? user.at : undefined;
-  // The turn's own actions — the calls it made and the approvals it asked for — are drawn as one
-  // line that opens into the timeline of what happened, in order. A lone action is drawn on its own,
-  // so it is never hidden behind a summary. Everything else — the thoughts, the notes, the changed
-  // files, the reply — stays where it happened.
-  const actions = shown
-    .map((item, index) => ({ item, index }))
-    .filter(({ item }) => item.kind === "tool" || item.kind === "approval");
-  const timeline = actions.length >= 2 ? actions : null;
-  const timelineAt = timeline ? timeline[0].index : -1;
+  // What the turn did, as steps: calls that ran one after another are one group; a thought or a
+  // reply between two calls ends the group. A group of one is drawn on its own, so a lone call is
+  // never hidden behind a summary. Everything else — the thoughts, the notes, the changed files,
+  // the reply — stays where it happened.
+  const runs: { at: number; rows: { item: Item; index: number }[] }[] = [];
+  shown.forEach((item, index) => {
+    if (item.kind !== "tool" && item.kind !== "approval") return;
+    const open = runs[runs.length - 1];
+    if (open && open.at + open.rows.length === index) {
+      open.rows.push({ item, index });
+      return;
+    }
+    runs.push({ at: index, rows: [{ item, index }] });
+  });
+  const runAt = new Map(runs.flatMap((run) => run.rows.map((row) => [row.index, run] as const)));
   return (
     <>
       {user?.kind === "user" ? (
@@ -3341,7 +3734,8 @@ const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current,
           {/* What a person can do to their own message: keep its words, or take it back. Both are
               the message's own, so they appear with it and nowhere else; the row keeps its height
               while hidden, so nothing moves when the pointer arrives. A turn that is running must
-              be stopped before a message can be taken back, so that one is not offered then. */}
+              be stopped before a message can be taken back, so that one is not offered then.
+              Starting again is not here: it belongs to the end of the turn, under its reply. */}
           <div className="flex items-center gap-0.5 opacity-0 transition-opacity focus-within:opacity-100 group-hover/msg:opacity-100">
             <TooltipButton
               label={copied ? t("copiedMessage") : t("copyMessage")}
@@ -3375,21 +3769,23 @@ const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current,
         <Message from="assistant" animateIn={false}>
           <MessageContent className="w-full gap-2">
             {shown.map((item, index) => {
-              // The last thought of the turn stays open while the turn runs, so a model that hands
-              // its whole thought over at once does not have it fold the moment the answer starts.
-              const lastThought = shown.reduce((last, row, at) => (row.kind === "reasoning" ? at : last), -1);
-              const live = (index: number) => busy && current && (index === shown.length - 1 || index === lastThought);
-              if (timeline && (item.kind === "tool" || item.kind === "approval")) {
-                // The whole timeline is drawn once, where its first action happened.
-                if (index !== timelineAt) return null;
+              // The last row of the last turn is the one the turn is still producing.
+              const live = busy && current && index === shown.length - 1;
+              const run = runAt.get(index);
+              if (run) {
+                // A group is drawn once, where its first call happened.
+                if (index !== run.at) return null;
+                if (run.rows.length > 1) {
+                  return (
+                    <StepGroup key={`group-${item.id}`} rows={run.rows} cwd={cwd} sessionId={sessionId} onApprove={onApprove} />
+                  );
+                }
                 return (
-                  <TurnActivity
-                    key={`activity-${item.id}`}
-                    rows={timeline.map((row) => ({ item: row.item, live: live(row.index) }))}
-                    cwd={cwd}
-                    sessionId={sessionId}
-                    onApprove={onApprove}
-                  />
+                  <div key={item.id} className="w-full">
+                    {item.kind === "tool"
+                      ? <StepRow item={item} />
+                      : <ThreadItem item={item} cwd={cwd} sessionId={sessionId} live={live} onApprove={onApprove} />}
+                  </div>
                 );
               }
               return (
@@ -3399,8 +3795,18 @@ const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current,
                     cwd={cwd}
                     sessionId={sessionId}
                     // The last row of the last turn is the one the turn is still producing.
-                    live={live(index)}
+                    live={live}
                     onApprove={onApprove}
+                    showThinking={showThinking}
+                    // Starting again belongs to the end of the turn, so only its last reply offers
+                    // it. What the fork keeps is everything up to and including this turn: the next
+                    // message the person sent is the first thing left out, and the last turn has
+                    // none, so nothing is named.
+                    fork={onFork && index === lastReply && user?.kind === "user" && typeof user.n === "number" ? {
+                      before: user.n < lastUserMessage ? user.n + 1 : undefined,
+                      disabled: busy,
+                      onFork,
+                    } : undefined}
                   />
                   {/* The line under the turn's last reply, once the turn is over. It is drawn here
                       rather than handed to the row, so that a row whose own content did not change
@@ -3480,7 +3886,12 @@ function useRevealed(text: string, live: boolean): string {
  * a reply, so it is done once per text rather than once per render: while a reply streams, every
  * frame re-parses only the reply that grew.
  */
-function ReplyRow({ item }: { item: Extract<Item, { kind: "assistant" }> }) {
+function ReplyRow({ item, fork }: {
+  item: Extract<Item, { kind: "assistant" }>;
+  /** What starting again from the end of this turn takes: only the last reply of a turn carries it. */
+  fork?: { before: number | undefined; disabled: boolean; onFork: (before?: number) => Promise<string | null> };
+}) {
+  const { t } = useI18n();
   const text = useRevealed(item.text, item.live === true);
   const { plain, citations } = useMemo(
     () => ({ plain: withoutPlanFence(text, item.live === true), citations: answerCitations(text) }),
@@ -3498,8 +3909,10 @@ function ReplyRow({ item }: { item: Extract<Item, { kind: "assistant" }> }) {
     () => bridge()?.clipboardWriteText?.(plain) ?? Promise.reject(new Error("no clipboard")),
     [plain],
   );
+  /** Why starting again from here was refused; said under the reply the press was made on. */
+  const [forkReason, setForkReason] = useState<string | null>(null);
   return (
-    <div className="w-full">
+    <div className="group/reply w-full" data-testid="reply-row">
       {/* The library's reply container: the text while it streams, then a copy action and the
           sources, so a reply can be kept without selecting it by hand. The container marks its
           own state with `data-state`; it takes no other attribute. */}
@@ -3508,9 +3921,29 @@ function ReplyRow({ item }: { item: Extract<Item, { kind: "assistant" }> }) {
         copyText={plain}
         onCopy={onCopy}
         sources={citations}
+        // Starting again belongs to the end of a turn: a new conversation that keeps everything up
+        // to and including this reply. It sits with the reply's other actions, and a turn that is
+        // running cannot be branched from.
+        extraActions={fork ? (
+          <ResponseAction
+            label={t("forkMessage")}
+            testId="reply-fork"
+            disabled={fork.disabled}
+            onClick={() => { void fork.onFork(fork.before).then((reason) => setForkReason(reason)); }}
+          >
+            <GitBranch className="size-3.5" aria-hidden="true" />
+          </ResponseAction>
+        ) : null}
+        // What can be done to a reply belongs to that reply: the actions show while the pointer is
+        // on it or a keyboard reaches them, and the row keeps its height while hidden, so nothing
+        // moves when they appear.
+        actionsClassName="opacity-0 transition-opacity focus-within:opacity-100 group-hover/reply:opacity-100"
       >
         {body}
       </StreamingResponse>
+      {forkReason ? (
+        <p data-testid="reply-fork-failed" className="mt-1 text-caption text-pen-pink">{t("forkFailed", { error: forkReason })}</p>
+      ) : null}
     </div>
   );
 }
@@ -3520,7 +3953,7 @@ function ReplyRow({ item }: { item: Extract<Item, { kind: "assistant" }> }) {
  * It is memoized on its own props, so a turn whose reply is still streaming does not redraw the
  * rows above it.
  */
-const ThreadItem = memo(function ThreadItem({ item, cwd, sessionId, live, onApprove }: {
+const ThreadItem = memo(function ThreadItem({ item, cwd, sessionId, live, onApprove, fork, showThinking = false }: {
   item: Item;
   /** The folder the conversation works in, where the changed files are. */
   cwd: string;
@@ -3529,48 +3962,15 @@ const ThreadItem = memo(function ThreadItem({ item, cwd, sessionId, live, onAppr
   /** Whether this is the row the running turn is producing right now. */
   live: boolean;
   onApprove: (id: string, allow: boolean) => Promise<void>;
+  /** What starting again from the end of this turn takes; only the turn's last reply carries it. */
+  fork?: { before: number | undefined; disabled: boolean; onFork: (before?: number) => Promise<string | null> };
+  /** Whether a finished thought stays in the conversation as a line that opens. */
+  showThinking?: boolean;
 }) {
   const { t } = useI18n();
-  if (item.kind === "reasoning") return <ReasoningBlock item={item} live={live} />;
-  if (item.kind === "assistant") return <ReplyRow item={item} />;
-  if (item.kind === "tool") {
-    // How long the command took, when both of its ends were seen.
-    const seconds = item.startedAt !== undefined && item.endedAt !== undefined ? Math.max(0, Math.round(item.endedAt - item.startedAt)) : null;
-    // A built-in file tool is not a shell command: it has no `command`, and its output is not a shell
-    // transcript. Naming it `bash` made every read and search look like a terminal run.
-    const toolName = item.name ?? "bash";
-    // The row is named by the tool that ran, in the page's language. What the tool worked on is
-    // kept apart from that name: a shell command is the row's own text, while a tool that is not a
-    // shell command carries its arguments as the label the service sanitized ("read {\"path\":…}"),
-    // which would otherwise repeat the tool's name. The service's English description of such a tool
-    // ("Built-in tool read") says the same thing twice and is not shown at all.
-    const label = t("toolLabel", { tool: toolName });
-    const shell = toolName === "bash";
-    const described = /^(?:Built-in|MCP) tool \S+$/.test(item.description ?? "") ? "" : (item.description ?? "");
-    const command = item.command.split("\n")[0];
-    const callArguments = shell ? "" : command.replace(new RegExp(`^${toolName}\\s*`), "");
-    const detail = shell ? (described || command) : (item.target || "");
-    return (
-      <ToolResult
-        tool={callArguments}
-        title={detail ? `${label} · ${detail}` : label}
-        status={item.status === "running" ? "running" : item.status === "success" ? "success" : "error"}
-        // Open while the call runs, folded once it has ended — and a row that is already over when
-        // it appears (a conversation read back, a group opened later) starts folded too.
-        defaultOpen={item.status === "running"}
-        meta={seconds === null ? undefined : durationText(seconds, t)}
-        copyText={item.output}
-      >
-        <ToolResultOutput language={toolName === "bash" ? "bash" : "text"}>
-          {/* A denied call carries its own reason ("this folder is not trusted yet", "a hook blocked
-              it"); the generic sentence would name the wrong cause. */}
-          {item.status === "denied" ? (item.output?.trim() || t("commandBlocked"))
-            : item.status === "stopped" ? t("stopped")
-              : item.output || (item.status === "running" ? "…" : "")}
-        </ToolResultOutput>
-      </ToolResult>
-    );
-  }
+  if (item.kind === "reasoning") return <ThoughtRow item={item} current={live} show={showThinking} />;
+  if (item.kind === "assistant") return <ReplyRow item={item} fork={fork} />;
+  if (item.kind === "tool") return <StepRow item={item} />;
   if (item.kind === "approval") {
     const reason = item.reason === "plan" ? t("approvalReasonPlan")
       : item.reason === "outside" ? t("approvalReasonOutside")
@@ -3578,6 +3978,9 @@ const ThreadItem = memo(function ThreadItem({ item, cwd, sessionId, live, onAppr
           : item.reason === "broad" ? t("approvalReasonBroad") : t("approvalReasonConfirm");
     return (
       <ToolApproval
+        // A question as short as its command: the card is as wide as what it asks, up to a cap
+        // that keeps a long command readable.
+        className="w-fit max-w-[min(36rem,100%)]"
         tool={item.command}
         title={t("approvalTitle")}
         description={reason}

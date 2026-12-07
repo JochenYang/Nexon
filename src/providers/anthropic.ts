@@ -464,6 +464,11 @@ export class AnthropicProvider implements Provider {
     this.version = opts.version ?? DEFAULT_VERSION;
   }
 
+  /** Whether this model searches on Anthropic's side; the agent then leaves the built-in search out. */
+  get searchesItself(): boolean {
+    return this.nativeSearch;
+  }
+
   /** The explicit profile key wins; `undefined` keeps the environment path. */
   private credential(): string | undefined {
     if (this.apiKey !== undefined) return this.apiKey ?? undefined;

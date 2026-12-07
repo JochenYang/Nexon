@@ -90,6 +90,61 @@ export interface Settings {
   version: string;
 }
 
+/** One MCP server as the settings page lists it. */
+export interface McpServerRow {
+  name: string;
+  type: string;
+  /** Whose server it is: the person's own (`user`) is editable, this folder's (`project`) is not. */
+  scope?: "user" | "project";
+  /** Whether the person has the server switched on. */
+  enabled?: boolean;
+  state: string;
+  error?: string;
+  blocked?: string;
+  tools: number;
+  /**
+   * The server's configuration as it can be shown: values of `env` and `headers` come back as
+   * masks, and a mask sent back means "keep what is stored".
+   */
+  config?: Record<string, unknown>;
+}
+
+/** One hook of the person's own `hooks.json`, as the settings page edits it. */
+export interface HookRow {
+  /** `SessionStart`, `PreToolUse`, `PostToolUse` or `TurnEnd`. */
+  event: string;
+  /** Tool name a tool hook applies to; absent means every tool. */
+  matcher?: string;
+  command: string;
+  timeoutMs?: number;
+}
+
+/** What a plugin says about itself, as `plugin.json` holds it. */
+export interface PluginManifest {
+  name: string;
+  version: string;
+  description?: string;
+  /** MCP servers the plugin brings, by name; each has the shape of an `mcp.json` entry. */
+  mcpServers?: Record<string, unknown>;
+  /** Folders with skills, commands and hooks, relative to the plugin. */
+  skills?: string[];
+  commands?: string[];
+  hooks?: string[];
+}
+
+export interface PluginRow {
+  name: string;
+  version: string;
+  description?: string;
+  enabled: boolean;
+  scope: "user" | "project";
+  /** Where it was installed from: a folder or a git address. */
+  source: string;
+  /** Why it contributes nothing although it is here; a plugin of an untrusted folder says so. */
+  blocked?: string;
+  contributes: { mcpServers: string[]; skills: string[]; commands: string[]; hooks: string[] };
+}
+
 export interface FileEntry {
   name: string;
   path: string;
@@ -107,6 +162,34 @@ export interface GitStatus {
   upstream: string;
   ahead: number;
   behind: number;
+}
+
+/** Which list of changes the review panel is showing; `turn` is the conversation's own, not Git's. */
+export type ReviewSource = "unstaged" | "staged" | "turn" | "branch";
+/** The Git-side sources the service answers for. */
+export type GitReviewSource = "unstaged" | "staged" | "branch";
+
+export interface GitReviewFile {
+  path: string;
+  from: string;
+  index: string;
+  worktree: string;
+  patch: string;
+  added: number;
+  removed: number;
+  binary: boolean;
+  untracked: boolean;
+}
+
+export interface GitReviewListing {
+  /** "" when the folder is not a repository. */
+  root: string;
+  branch: string;
+  /** The base the branch was compared with, null when there is none. */
+  base: string | null;
+  files: GitReviewFile[];
+  /** The folder holds more changed files than the listing carries. */
+  truncated: boolean;
 }
 
 export interface Attachment {
@@ -160,6 +243,8 @@ export interface ProviderModel {
   inputs?: string[];
   /** The most tokens the model may answer with; absent means the request carries no limit of its own. */
   maxOutput?: number;
+  /** The provider runs web search on its own side for this model; the built-in search is then left out. */
+  nativeSearch?: boolean;
 }
 
 /** One model a provider lists, with what the provider itself says about it. */
@@ -306,6 +391,12 @@ export const api = {
     request<{ state: SessionState }>(`/api/sessions/${id}/flag`, { name, on }),
   /** The conversations put away, for the settings page to restore or delete. */
   archived: () => request<{ sessions: SessionRow[] }>("/api/archived"),
+  /**
+   * A new conversation that starts from this one: everything before the `beforeUserMessage`-th
+   * message the person sent, or the whole conversation when that is left out.
+   */
+  fork: (id: string, beforeUserMessage?: number) =>
+    request<{ id: string }>(`/api/sessions/${encodeURIComponent(id)}/fork`, beforeUserMessage === undefined ? {} : { beforeUserMessage }),
   remove: (id: string) => request<{ ok: true }>(`/api/sessions/${id}/delete`, {}),
   files: (cwd: string, path = ".") =>
     request<{ root: string; folder: string; items: FileEntry[] }>(
@@ -369,6 +460,10 @@ export const api = {
   hooks: (id: string) =>
     request<{ specs: { event: string; matcher?: string; command: string; source: string }[]; error?: string }>(
       `/api/sessions/${id}/hooks`),
+  /** The person's own hooks file: the part of the settings page that can be edited. */
+  hooksFile: () => request<{ hooks: HookRow[]; error?: string }>("/api/hooks"),
+  /** Replaces the person's own hooks file with these hooks; the service answers with what it kept. */
+  saveHooks: (hooks: HookRow[]) => request<{ hooks: HookRow[] }>("/api/hooks", { hooks }, "PUT"),
   snapshots: (id: string) =>
     request<{ snapshots: { id: string; label: string; at: number; files: number }[] }>(`/api/sessions/${id}/snapshots`),
   rewind: (id: string, snapshotId: string) =>
@@ -390,18 +485,51 @@ export const api = {
       `/api/sessions/${encodeURIComponent(id)}/retract-preview`, { n }),
   trust: (id: string) => request<{ state: SessionState }>(`/api/sessions/${id}/trust`, {}),
   mcp: (id: string) =>
-    request<{ servers: { name: string; type: string; scope?: string; state: string; error?: string; blocked?: string; tools: number }[];
-      tools: { server: string; name: string; description: string; qualified: string }[] }>(`/api/sessions/${id}/mcp`),
+    request<{ servers: McpServerRow[];
+      tools: { server: string; name: string; description: string; qualified: string; disabled?: boolean }[];
+      /** The tools Nexon itself provides, with whether the person has switched each one off. */
+      builtin?: { name: string; description: string; disabled: boolean }[];
+      /** Why the configuration could not be read at all; the list is empty then, and that is not the same as none configured. */
+      error?: string }>(`/api/sessions/${id}/mcp`),
+  /** Starts every server again from the files as they are now; the page reads the list again after it. */
+  reloadMcp: (id: string) => request<{ ok: true }>(`/api/sessions/${encodeURIComponent(id)}/mcp/reload`, {}),
+  // The user's own MCP servers, written to `~/.nexon/mcp.json` only. A server this folder brings
+  // stays read-only here, and the service says so instead of writing it.
+  addMcpServer: (name: string, config: Record<string, unknown>) =>
+    request<{ name: string }>("/api/mcp/servers", { name, config }),
+  updateMcpServer: (name: string, changes: { config?: Record<string, unknown>; enabled?: boolean }) =>
+    request<{ name: string }>(`/api/mcp/servers/${encodeURIComponent(name)}`, changes, "PATCH"),
+  deleteMcpServer: (name: string) =>
+    request<{ ok: true }>(`/api/mcp/servers/${encodeURIComponent(name)}`, {}, "DELETE"),
+  /** What is installed: the user's own plugins and the ones this folder brings. */
+  plugins: () => request<{ plugins: PluginRow[] }>("/api/plugins"),
+  /** Reads a source without installing it: the manifest, the files, what of it would really load, and the digest of those bytes. */
+  previewPlugin: (source: string) =>
+    request<{ manifest: PluginManifest; files: string[]; contributes: PluginRow["contributes"]; digest: string; installed: false }>("/api/plugins/install", { source }),
+  /** Installs what the preview showed: the digest makes the service refuse a source that changed since. */
+  installPlugin: (source: string, digest: string) =>
+    request<{ name: string; installed: true }>("/api/plugins/install", { source, confirm: true, digest }),
+  setPluginEnabled: (name: string, enabled: boolean) =>
+    request<{ ok: true }>(`/api/plugins/${encodeURIComponent(name)}/${enabled ? "enable" : "disable"}`, {}),
+  removePlugin: (name: string) =>
+    request<{ ok: true }>(`/api/plugins/${encodeURIComponent(name)}`, {}, "DELETE"),
   search: (q: string, archived = false) =>
     request<{ hits: { sessionId: string; title: string; at: number; kind: string; snippet: string }[] }>(
       `/api/search?q=${encodeURIComponent(q)}${archived ? "&archived=1" : ""}`),
   // The Git panel's writes; the server answers with the new status so the list redraws once.
+  // The folder travels in the query, as it does for every read: the write route takes its folder
+  // from there, and a folder sent only in the body would be ignored — the write would land in
+  // whatever folder the service was started in.
   gitOp: (cwd: string, action: string, body: Record<string, unknown> = {}) =>
     request<{ ok: boolean; output?: string; error?: string; status?: GitStatus }>(
-      "/api/workbench/git", { action, cwd, ...body }),
+      `/api/workbench/git?cwd=${encodeURIComponent(cwd)}`, { action, ...body }),
   gitDiff: (cwd: string, path: string, staged = false) =>
     request<{ patch: string }>(
       `/api/workbench/git-diff?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(path)}${staged ? "&staged=1" : ""}`),
+  /** Every file of one Git source with its own patch: what the review panel lists and acts on. */
+  gitReview: (cwd: string, source: GitReviewSource) =>
+    request<GitReviewListing>(
+      `/api/workbench/git-review?cwd=${encodeURIComponent(cwd)}&source=${encodeURIComponent(source)}`),
   /** A file's diff for a folder without Git, read against the conversation's first snapshot. */
   sessionDiff: (id: string, path: string) =>
     request<{ patch: string }>(`/api/sessions/${id}/changes/diff?path=${encodeURIComponent(path)}`),
@@ -458,7 +586,7 @@ export const api = {
     request<ModelProbe>(`/api/providers/${encodeURIComponent(id)}/model-probe`, { model }),
   /** What the model catalogue knows about one model id; `found` is false when it knows nothing about it. */
   modelCatalog: (model: string) =>
-    request<{ found: boolean; contextWindow?: number; maxOutput?: number; efforts?: string[] }>(`/api/model-catalog?model=${encodeURIComponent(model)}`),
+    request<{ found: boolean; contextWindow?: number; maxOutput?: number; efforts?: string[]; inputs?: string[] }>(`/api/model-catalog?model=${encodeURIComponent(model)}`),
   /** What the provider itself lists, with the levels, sizes and inputs it says each model has. */
   providerModels: (id: string) =>
     request<{ models: ProviderModelInfo[] }>(`/api/providers/${encodeURIComponent(id)}/models`),

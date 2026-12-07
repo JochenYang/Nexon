@@ -1,13 +1,20 @@
 "use client";
 
-/** Tools and Data: what this folder offers the model, and what Nexon keeps on this machine. */
+/**
+ * Tools: what this folder offers the model, and what Nexon keeps on this machine. The page is a
+ * strip of cards that each name one part — web search, MCP servers, tools, skills, hooks — and
+ * show that part alone, so nothing has to be scrolled past to reach a setting.
+ */
 
-import { useEffect, useState } from "react";
-import { api, type KeyDescription, type Overview, type SessionRow, type SessionState } from "../../api";
+import { useEffect, useRef, useState } from "react";
+import { BookOpen, Globe, Server, Webhook, Wrench, type LucideIcon } from "lucide-react";
+import { api, type HookRow, type KeyDescription, type McpServerRow, type Overview, type SessionRow, type SessionState } from "../../api";
 import { Button } from "@/components/motion/button";
 import { Alert, AlertContent, AlertDescription, AlertIcon, AlertTitle } from "@/components/motion/alert";
-import { Input } from "@/components/motion/input";
-import { Card, Empty, Row, Value } from "../shared";
+import { Switch } from "@/components/motion/switch";
+import { Textarea } from "@/components/motion/textarea";
+import { cn } from "@/lib/utils";
+import { Card, ConfirmSlot, Empty, Field, Input, Row, Value } from "../shared";
 import { useSettingsStrings, type SettingsTranslate } from "../use-settings-strings";
 
 type McpData = Awaited<ReturnType<typeof api.mcp>>;
@@ -21,9 +28,78 @@ const STATE_LABELS: Record<string, string> = {
   stopped: "stateStopped",
 };
 
+/** The events a hook can run on; the service ignores any other name. */
+const HOOK_EVENTS = ["SessionStart", "PreToolUse", "PostToolUse", "TurnEnd"] as const;
+
+/** The reason a request gave, as one line for a card to show. */
+function why(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 /** The name of a source as the page shows it: the user's own, or this folder's. */
 function sourceLabel(source: string, t: SettingsTranslate): string {
   return source === "project" ? t("sourceProject") : t("sourceUser");
+}
+
+/** What a card shows when its read failed: the reason, in place of an empty list. */
+function ReadFailed({ reason }: { reason: string }) {
+  const { t } = useSettingsStrings();
+  return (
+    <Alert data-testid="tools-failure" variant="destructive">
+      <AlertIcon />
+      <AlertContent>
+        <AlertTitle>{t("toolsReadFailed")}</AlertTitle>
+        <AlertDescription>{reason}</AlertDescription>
+      </AlertContent>
+    </Alert>
+  );
+}
+
+/** The failure of an action the page tried, under the card it belongs to. */
+function Problem({ reason, title, testId }: { reason: string; title: string; testId: string }) {
+  return (
+    <Alert data-testid={testId} variant="destructive">
+      <AlertIcon />
+      <AlertContent>
+        <AlertTitle>{title}</AlertTitle>
+        <AlertDescription>{reason}</AlertDescription>
+      </AlertContent>
+    </Alert>
+  );
+}
+
+/** A file input no one sees; a button with the given text presses it. */
+function FilePicker({ label, testId, disabled, onPick }: {
+  label: string;
+  testId: string;
+  disabled?: boolean;
+  onPick: (file: File) => void;
+}) {
+  const input = useRef<HTMLInputElement>(null);
+  return (
+    <>
+      <input
+        ref={input}
+        type="file"
+        data-testid={testId}
+        accept=".json,application/json"
+        className="hidden"
+        onChange={(event) => {
+          const picked = event.target.files?.[0];
+          // The same file can be chosen again after it was removed, so the field starts empty.
+          event.target.value = "";
+          if (picked) onPick(picked);
+        }}
+      />
+      <Button variant="outline" size="sm" disabled={disabled} onClick={() => input.current?.click()}>
+        {label}
+      </Button>
+    </>
+  );
 }
 
 /**
@@ -173,68 +249,930 @@ function SearchCard({ settings, reloadSettings }: {
   );
 }
 
-export function ToolsPage({ session, settings, reloadSettings }: {
+// ---------------------------------------------------------------------------
+// MCP servers
+// ---------------------------------------------------------------------------
+
+/** The form's fields, as text; what a server is made of is built from them on save. */
+type McpForm = {
+  type: "stdio" | "http";
+  command: string;
+  args: string;
+  env: string;
+  cwd: string;
+  url: string;
+  headers: string;
+};
+
+/** A server being added or edited: `original` is null for a new one. */
+type McpEditor = {
+  name: string;
+  original: string | null;
+  mode: "form" | "json";
+  /** The configuration as it was read, with whatever keys the form does not know. */
+  base: Record<string, unknown>;
+  form: McpForm;
+  text: string;
+};
+
+const MCP_KEYS = ["type", "command", "args", "env", "cwd", "url", "headers"] as const;
+
+function textOf(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+function linesOf(map: unknown, separator: string): string {
+  if (!isRecord(map)) return "";
+  return Object.entries(map).map(([key, value]) => `${key}${separator}${String(value)}`).join("\n");
+}
+
+/** `KEY=value` or `Name: value` lines, one entry per line; a line without the separator is a mistake. */
+function pairsOf(text: string, separator: string, t: SettingsTranslate): Record<string, string> | undefined {
+  const out: Record<string, string> = {};
+  for (const line of text.split("\n")) {
+    const trimmed = line.trim();
+    if (trimmed === "") continue;
+    const at = trimmed.indexOf(separator);
+    if (at <= 0) throw new Error(t("mcpBadLine", { line: trimmed }));
+    out[trimmed.slice(0, at).trim()] = trimmed.slice(at + 1).trim();
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function formOf(config: Record<string, unknown>): McpForm {
+  const http = config.type === "http" || (config.type === undefined && typeof config.url === "string");
+  return {
+    type: http ? "http" : "stdio",
+    command: textOf(config.command),
+    args: Array.isArray(config.args) ? config.args.map((arg) => String(arg)).join("\n") : "",
+    env: linesOf(config.env, "="),
+    cwd: textOf(config.cwd),
+    url: textOf(config.url),
+    headers: linesOf(config.headers, ": "),
+  };
+}
+
+function configOf(form: McpForm, base: Record<string, unknown>, t: SettingsTranslate): Record<string, unknown> {
+  const next: Record<string, unknown> = { ...base };
+  for (const key of MCP_KEYS) delete next[key];
+  next.type = form.type;
+  if (form.type === "stdio") {
+    next.command = form.command.trim();
+    const args = form.args.split("\n").map((line) => line.trim()).filter((line) => line !== "");
+    if (args.length > 0) next.args = args;
+    const env = pairsOf(form.env, "=", t);
+    if (env) next.env = env;
+    if (form.cwd.trim() !== "") next.cwd = form.cwd.trim();
+  } else {
+    next.url = form.url.trim();
+    const headers = pairsOf(form.headers, ":", t);
+    if (headers) next.headers = headers;
+  }
+  return next;
+}
+
+function parseConfig(text: string, t: SettingsTranslate): Record<string, unknown> {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw new Error(t("mcpInvalidJson"));
+  }
+  if (!isRecord(value)) throw new Error(t("mcpInvalidJson"));
+  return value;
+}
+
+/**
+ * The MCP servers this conversation uses, with the person's own ones editable. A server this
+ * folder brings is shown with its source and stays as it is: the page never writes a project's
+ * `.nexon/mcp.json`. Adding and editing go through a form or through the same configuration as
+ * JSON, and a JSON file can be read into the editor before anything is saved.
+ */
+function McpCard({ sessionId, servers, failure, reload }: {
+  sessionId: string;
+  servers: McpServerRow[];
+  failure: string | null;
+  /** Reads the list again after a change the service has accepted. */
+  reload: () => void;
+}) {
+  const { t } = useSettingsStrings();
+  const [editor, setEditor] = useState<McpEditor | null>(null);
+  /** The server whose removal is being confirmed; one at a time. */
+  const [asking, setAsking] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+
+  const run = async (action: () => Promise<void>) => {
+    setBusy(true);
+    setProblem(null);
+    try {
+      await action();
+    } catch (error: unknown) {
+      setProblem(why(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const open = (server: McpServerRow | null) => {
+    setAsking(null);
+    setProblem(null);
+    const base = server?.config ?? {};
+    setEditor({
+      name: server?.name ?? "",
+      original: server?.name ?? null,
+      mode: "form",
+      base,
+      form: formOf(base),
+      text: JSON.stringify(base, null, 2),
+    });
+  };
+  const toJson = () => {
+    if (!editor) return;
+    setProblem(null);
+    try {
+      const config = configOf(editor.form, editor.base, t);
+      setEditor({ ...editor, mode: "json", base: config, text: JSON.stringify(config, null, 2) });
+    } catch (error: unknown) {
+      setProblem(why(error));
+    }
+  };
+  const toForm = () => {
+    if (!editor) return;
+    try {
+      const base = parseConfig(editor.text, t);
+      setProblem(null);
+      setEditor({ ...editor, mode: "form", base, form: formOf(base) });
+    } catch (error: unknown) {
+      // The text is not a configuration yet; it stays as it is, in the mode that can fix it.
+      setProblem(why(error));
+    }
+  };
+  const importFile = (file: File) => {
+    setProblem(null);
+    void file.text()
+      .then((text) => {
+        // What was read goes into the editor; the person sees it before anything is written.
+        setEditor((current) => ({
+          ...(current ?? { name: "", original: null, base: {}, form: formOf({}) }),
+          mode: "json",
+          text,
+        }));
+      })
+      .catch((error: unknown) => setProblem(why(error)));
+  };
+  const save = () => run(async () => {
+    if (!editor) return;
+    const name = editor.name.trim();
+    if (name === "") throw new Error(t("mcpNameRequired"));
+    let config: Record<string, unknown>;
+    if (editor.mode === "json") {
+      config = parseConfig(editor.text, t);
+    } else {
+      if (editor.form.type === "stdio" && editor.form.command.trim() === "") throw new Error(t("mcpCommandRequired"));
+      if (editor.form.type === "http" && editor.form.url.trim() === "") throw new Error(t("mcpUrlRequired"));
+      config = configOf(editor.form, editor.base, t);
+    }
+    if (editor.original === null) await api.addMcpServer(name, config);
+    else await api.updateMcpServer(editor.original, { config });
+    setEditor(null);
+    reload();
+  });
+
+  return (
+    <Card
+      title={t("cardMcp")}
+      actions={(
+        <>
+          <Button
+            variant="outline"
+            size="sm"
+            data-testid="mcp-reload"
+            disabled={busy}
+            onClick={() => run(async () => { await api.reloadMcp(sessionId); reload(); })}
+          >
+            {t("mcpReload")}
+          </Button>
+          <FilePicker label={t("mcpImport")} testId="mcp-file" onPick={importFile} />
+          <Button size="sm" data-testid="mcp-add" disabled={busy} onClick={() => open(null)}>
+            {t("mcpAdd")}
+          </Button>
+        </>
+      )}
+    >
+      {editor && (
+        <div className="space-y-3 px-4 py-3" data-testid="mcp-editor">
+          <div className="flex items-center gap-2">
+            <Button
+              variant={editor.mode === "form" ? "secondary" : "ghost"}
+              size="sm"
+              data-testid="mcp-mode-form"
+              onClick={toForm}
+            >
+              {t("mcpModeForm")}
+            </Button>
+            <Button
+              variant={editor.mode === "json" ? "secondary" : "ghost"}
+              size="sm"
+              data-testid="mcp-mode-json"
+              onClick={toJson}
+            >
+              {t("mcpModeJson")}
+            </Button>
+          </div>
+          <Field label={t("mcpName")}>
+            <Input
+              data-testid="mcp-name"
+              className="w-72"
+              value={editor.name}
+              // A server is known by its name: changing it would be a removal and an addition.
+              disabled={editor.original !== null}
+              onChange={(name) => setEditor({ ...editor, name })}
+            />
+          </Field>
+          {editor.mode === "json" ? (
+            <Field label={t("mcpConfig")} hint={t("mcpConfigHint")}>
+              <Textarea
+                data-testid="mcp-config"
+                className="[&_textarea]:min-h-16 [&_textarea]:font-mono [&_textarea]:text-caption"
+                value={editor.text}
+                onChange={(text) => setEditor({ ...editor, text })}
+              />
+            </Field>
+          ) : (
+            <>
+              <Field label={t("mcpType")}>
+                <div className="flex gap-2">
+                  <Button
+                    variant={editor.form.type === "stdio" ? "secondary" : "ghost"}
+                    size="sm"
+                    data-testid="mcp-type-stdio"
+                    onClick={() => setEditor({ ...editor, form: { ...editor.form, type: "stdio" } })}
+                  >
+                    {t("mcpTypeStdio")}
+                  </Button>
+                  <Button
+                    variant={editor.form.type === "http" ? "secondary" : "ghost"}
+                    size="sm"
+                    data-testid="mcp-type-http"
+                    onClick={() => setEditor({ ...editor, form: { ...editor.form, type: "http" } })}
+                  >
+                    {t("mcpTypeHttp")}
+                  </Button>
+                </div>
+              </Field>
+              {editor.form.type === "stdio" ? (
+                <>
+                  <Field label={t("mcpCommand")}>
+                    <Input
+                      data-testid="mcp-command"
+                      className="w-72"
+                      value={editor.form.command}
+                      onChange={(command) => setEditor({ ...editor, form: { ...editor.form, command } })}
+                    />
+                  </Field>
+                  <Field label={t("mcpArgs")} hint={t("mcpArgsHint")}>
+                    <Textarea
+                      data-testid="mcp-args"
+                      className="[&_textarea]:min-h-16 [&_textarea]:font-mono [&_textarea]:text-caption"
+                      value={editor.form.args}
+                      onChange={(args) => setEditor({ ...editor, form: { ...editor.form, args } })}
+                    />
+                  </Field>
+                  <Field label={t("mcpEnv")} hint={t("mcpEnvHint")}>
+                    <Textarea
+                      data-testid="mcp-env"
+                      className="[&_textarea]:min-h-16 [&_textarea]:font-mono [&_textarea]:text-caption"
+                      value={editor.form.env}
+                      onChange={(env) => setEditor({ ...editor, form: { ...editor.form, env } })}
+                    />
+                  </Field>
+                  <Field label={t("mcpCwd")}>
+                    <Input
+                      data-testid="mcp-cwd"
+                      className="w-72"
+                      value={editor.form.cwd}
+                      onChange={(cwd) => setEditor({ ...editor, form: { ...editor.form, cwd } })}
+                    />
+                  </Field>
+                </>
+              ) : (
+                <>
+                  <Field label={t("mcpUrl")}>
+                    <Input
+                      data-testid="mcp-url"
+                      className="w-72"
+                      value={editor.form.url}
+                      onChange={(url) => setEditor({ ...editor, form: { ...editor.form, url } })}
+                    />
+                  </Field>
+                  <Field label={t("mcpHeaders")} hint={t("mcpHeadersHint")}>
+                    <Textarea
+                      data-testid="mcp-headers"
+                      className="[&_textarea]:min-h-16 [&_textarea]:font-mono [&_textarea]:text-caption"
+                      value={editor.form.headers}
+                      onChange={(headers) => setEditor({ ...editor, form: { ...editor.form, headers } })}
+                    />
+                  </Field>
+                </>
+              )}
+            </>
+          )}
+          <div className="flex gap-2">
+            <Button size="sm" data-testid="mcp-save" disabled={busy} onClick={() => void save()}>
+              {t("mcpSave")}
+            </Button>
+            <Button variant="outline" size="sm" data-testid="mcp-cancel" disabled={busy} onClick={() => setEditor(null)}>
+              {t("mcpCancel")}
+            </Button>
+          </div>
+        </div>
+      )}
+      {failure ? <ReadFailed reason={failure} /> : servers.length === 0 ? <Empty>{t("mcpEmpty")}</Empty> : servers.map((server) => {
+        const own = server.scope !== "project";
+        return (
+          <Row
+            key={server.name}
+            label={server.name}
+            hint={server.blocked || server.error || (own ? server.type : `${server.type} · ${t("mcpReadOnly")}`)}
+          >
+            <div className="flex items-center gap-2">
+              <Value>
+                {server.blocked ? t("stateBlocked") : t(STATE_LABELS[server.state] ?? server.state)}
+                {" · "}
+                {t("toolsCount", { count: server.tools })}
+              </Value>
+              {own && (
+                <>
+                  <Switch
+                    checked={server.enabled !== false}
+                    disabled={busy}
+                    ariaLabel={t("mcpEnabled", { name: server.name })}
+                    onCheckedChange={(on) => run(async () => {
+                      await api.updateMcpServer(server.name, { enabled: on });
+                      reload();
+                    })}
+                  />
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    data-testid={`mcp-edit-${server.name}`}
+                    disabled={busy}
+                    onClick={() => open(server)}
+                  >
+                    {t("mcpEdit")}
+                  </Button>
+                  <ConfirmSlot
+                    asking={asking === server.name}
+                    plain={(
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        data-testid={`mcp-delete-${server.name}`}
+                        disabled={busy}
+                        onClick={() => setAsking(server.name)}
+                      >
+                        {t("mcpDelete")}
+                      </Button>
+                    )}
+                    confirm={(
+                      <>
+                        <Button
+                          size="sm"
+                          data-testid={`mcp-delete-confirm-${server.name}`}
+                          disabled={busy}
+                          onClick={() => run(async () => {
+                            await api.deleteMcpServer(server.name);
+                            setAsking(null);
+                            reload();
+                          })}
+                        >
+                          {t("mcpDeleteAsk")}
+                        </Button>
+                        <Button variant="outline" size="sm" disabled={busy} onClick={() => setAsking(null)}>
+                          {t("mcpCancel")}
+                        </Button>
+                      </>
+                    )}
+                  />
+                </>
+              )}
+            </div>
+          </Row>
+        );
+      })}
+      {problem && <Problem reason={problem} title={t("mcpActionFailed")} testId="mcp-problem" />}
+    </Card>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Tools
+// ---------------------------------------------------------------------------
+
+/**
+ * Every tool this conversation offers the model, with a switch for each. The switches show what
+ * the service applies, so a save it refused leaves the tool as it was.
+ */
+function ToolsCard({ mcp, change }: {
+  mcp: McpData;
+  change: (key: string, value: unknown) => void;
+}) {
+  const { t } = useSettingsStrings();
+  const rows = [
+    ...(mcp.builtin ?? []).map((tool) => ({ name: tool.name, description: tool.description, disabled: tool.disabled })),
+    ...mcp.tools.map((tool) => ({
+      name: tool.qualified,
+      description: tool.description,
+      disabled: tool.disabled === true,
+    })),
+  ];
+  /**
+   * What was asked for while the service has not answered yet. Two switches clicked in quick
+   * succession would otherwise each save from the rows the other has not changed, and the second
+   * save would undo the first.
+   */
+  const pending = useRef(new Map<string, boolean>());
+  useEffect(() => {
+    // The rows now come from the service, so what was pending has either landed or was refused.
+    pending.current.clear();
+  }, [mcp]);
+  const switchTool = (name: string, on: boolean) => {
+    // The names come from what the service says is off now, not from the saved setting: a name
+    // that no longer belongs to any tool must not be carried along.
+    const off = new Set(rows.filter((row) => row.disabled).map((row) => row.name));
+    pending.current.set(name, !on);
+    for (const [pendingName, disabled] of pending.current) {
+      if (disabled) off.add(pendingName);
+      else off.delete(pendingName);
+    }
+    change("disabled_tools", [...off]);
+  };
+  return (
+    <Card title={t("cardTools")}>
+      {rows.length === 0 ? <Empty>{t("toolsNone")}</Empty> : rows.map((row) => (
+        <Row key={row.name} label={row.name} hint={row.description}>
+          <Switch
+            checked={!row.disabled}
+            ariaLabel={t("toolsUse", { name: row.name })}
+            onCheckedChange={(on) => switchTool(row.name, on)}
+          />
+        </Row>
+      ))}
+    </Card>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Hooks
+// ---------------------------------------------------------------------------
+
+/** A hook being added or edited; `index` is null for a new one. */
+type HookEditor = { index: number | null; event: string; matcher: string; command: string; timeout: string };
+
+/**
+ * Rows from a hooks file's text. Both forms the app itself writes are read: the array of rows
+ * under `hooks`, and the older object keyed by event, so a file exported from here can be imported
+ * again. Anything else is refused with the reason, never half-read.
+ */
+function hooksFromJson(value: unknown, t: SettingsTranslate): HookRow[] {
+  if (!isRecord(value)) throw new Error(t("hooksInvalidJson"));
+  const rows: HookRow[] = [];
+  const push = (event: unknown, entry: unknown) => {
+    if (typeof event !== "string" || !(HOOK_EVENTS as readonly string[]).includes(event)) {
+      throw new Error(t("hooksUnknownEvent", { event: String(event) }));
+    }
+    if (!isRecord(entry) || typeof entry.command !== "string" || entry.command.trim() === "") {
+      throw new Error(t("hooksInvalidJson"));
+    }
+    rows.push({
+      event,
+      command: entry.command,
+      ...(typeof entry.matcher === "string" ? { matcher: entry.matcher } : {}),
+      ...(typeof entry.timeoutMs === "number" ? { timeoutMs: entry.timeoutMs } : {}),
+    });
+  };
+  if (Array.isArray(value.hooks)) {
+    for (const entry of value.hooks) push(isRecord(entry) ? entry.event : undefined, entry);
+    return rows;
+  }
+  if (!isRecord(value.hooks)) throw new Error(t("hooksInvalidJson"));
+  for (const [event, list] of Object.entries(value.hooks)) {
+    if (!Array.isArray(list)) throw new Error(t("hooksInvalidJson"));
+    for (const entry of list) push(event, entry);
+  }
+  return rows;
+}
+
+function hooksToJson(rows: HookRow[]): string {
+  const hooks: Record<string, HookRow[]> = {};
+  for (const row of rows) {
+    const { event, ...rest } = row;
+    (hooks[event] ??= []).push(rest as HookRow);
+  }
+  return JSON.stringify({ hooks }, null, 2);
+}
+
+/**
+ * The person's own hooks, editable, and what this folder and its plugins bring, read-only. Hooks
+ * are shell commands and a failed `PreToolUse` hook stops a tool call, so the page writes the
+ * user's own `hooks.json` only, and a file read in from disk goes through the editor first.
+ */
+function HooksCard({ others, othersFailed, reload }: {
+  others: HooksData | null;
+  othersFailed: string | null;
+  reload: () => void;
+}) {
+  const { t } = useSettingsStrings();
+  const [rows, setRows] = useState<HookRow[] | null>(null);
+  const [readError, setReadError] = useState<string | null>(null);
+  const [editor, setEditor] = useState<HookEditor | null>(null);
+  /** The whole file as text while it is being edited as JSON; null otherwise. */
+  const [text, setText] = useState<string | null>(null);
+  const [asking, setAsking] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [again, setAgain] = useState(0);
+
+  useEffect(() => {
+    let alive = true;
+    void api.hooksFile()
+      .then((data) => { if (alive) { setRows(data.hooks); setReadError(data.error ?? null); } })
+      .catch((error: unknown) => { if (alive) setReadError(why(error)); });
+    return () => { alive = false; };
+  }, [again]);
+
+  const run = async (action: () => Promise<void>) => {
+    setBusy(true);
+    setProblem(null);
+    try {
+      await action();
+    } catch (error: unknown) {
+      setProblem(why(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const saveRows = (next: HookRow[]) => run(async () => {
+    const data = await api.saveHooks(next);
+    setRows(data.hooks);
+    setEditor(null);
+    setText(null);
+    setAsking(null);
+    setAgain((count) => count + 1);
+    reload();
+  });
+  const saveEditor = () => {
+    if (!editor) return;
+    const command = editor.command.trim();
+    if (command === "") { setProblem(t("hooksCommandRequired")); return; }
+    const timeout = editor.timeout.trim() === "" ? undefined : Number(editor.timeout);
+    if (timeout !== undefined && (!Number.isFinite(timeout) || timeout <= 0)) {
+      setProblem(t("hooksTimeoutInvalid"));
+      return;
+    }
+    const row: HookRow = {
+      event: editor.event,
+      command,
+      ...(editor.matcher.trim() === "" ? {} : { matcher: editor.matcher.trim() }),
+      ...(timeout === undefined ? {} : { timeoutMs: timeout }),
+    };
+    const next = [...(rows ?? [])];
+    if (editor.index === null) next.push(row);
+    else next[editor.index] = row;
+    void saveRows(next);
+  };
+  const open = (index: number | null) => {
+    const row = index === null ? null : rows?.[index];
+    setAsking(null);
+    setProblem(null);
+    setText(null);
+    setEditor({
+      index,
+      event: row?.event ?? HOOK_EVENTS[0],
+      matcher: row?.matcher ?? "",
+      command: row?.command ?? "",
+      timeout: row?.timeoutMs === undefined ? "" : String(row.timeoutMs),
+    });
+  };
+  const importFile = (file: File) => {
+    setProblem(null);
+    void file.text()
+      .then((raw) => {
+        // Read it once here, so a file that is not a hooks file says so before it is edited.
+        hooksFromJson(JSON.parse(raw) as unknown, t);
+        setEditor(null);
+        setText(raw);
+      })
+      .catch((error: unknown) => setProblem(error instanceof SyntaxError ? t("hooksImportNotJson") : why(error)));
+  };
+
+  // What this folder and its plugins bring: everything the conversation lists that the person's
+  // own file does not hold.
+  const mine = new Set((rows ?? []).map((row) => `${row.event}\u0000${row.matcher ?? ""}\u0000${row.command}`));
+  const readOnly = (others?.specs ?? []).filter(
+    (spec) => !mine.has(`${spec.event}\u0000${spec.matcher ?? ""}\u0000${spec.command}`),
+  );
+  // A file that could not be read is not an empty file: saving would write over rows this page
+  // never saw. Every action that saves stays off until the file reads.
+  const locked = busy || rows === null || readError !== null;
+
+  return (
+    <>
+      <Card
+        title={t("hooksMine")}
+        actions={(
+          <>
+            <FilePicker label={t("hooksImport")} testId="hooks-file" disabled={locked} onPick={importFile} />
+            <Button
+              variant="outline"
+              size="sm"
+              data-testid="hooks-json"
+              disabled={locked}
+              onClick={() => { setEditor(null); setText((current) => current ?? hooksToJson(rows ?? [])); }}
+            >
+              {t("mcpModeJson")}
+            </Button>
+            <Button size="sm" data-testid="hooks-add" disabled={locked} onClick={() => open(null)}>
+              {t("hooksAdd")}
+            </Button>
+          </>
+        )}
+      >
+        {readError ? (
+          <>
+            <ReadFailed reason={readError} />
+            <p className="px-4 pb-3 text-caption text-tertiary" data-testid="hooks-locked">{t("hooksLockedByReadError")}</p>
+          </>
+        ) : rows === null ? null : text !== null ? (
+          <div className="space-y-3 px-4 py-3" data-testid="hooks-editor">
+            <Field label={t("hooksJson")} hint={t("hooksJsonHint")}>
+              <Textarea
+                data-testid="hooks-text"
+                className="[&_textarea]:min-h-16 [&_textarea]:font-mono [&_textarea]:text-caption"
+                value={text}
+                onChange={setText}
+              />
+            </Field>
+            <div className="flex gap-2">
+              <Button
+                size="sm"
+                data-testid="hooks-save"
+                disabled={locked}
+                onClick={() => {
+                  let next: HookRow[];
+                  try {
+                    next = hooksFromJson(JSON.parse(text) as unknown, t);
+                  } catch (error: unknown) {
+                    setProblem(error instanceof SyntaxError ? t("hooksImportNotJson") : why(error));
+                    return;
+                  }
+                  void saveRows(next);
+                }}
+              >
+                {t("hooksSave")}
+              </Button>
+              <Button variant="outline" size="sm" disabled={busy} onClick={() => setText(null)}>
+                {t("hooksCancel")}
+              </Button>
+            </div>
+          </div>
+        ) : rows.length === 0 ? <Empty>{t("hooksNone")}</Empty> : rows.map((row, index) => (
+          <Row
+            key={`${row.event}:${row.matcher ?? ""}:${row.command}:${index}`}
+            label={row.event}
+            hint={row.matcher ? `${t("hookMatcher")}: ${row.matcher}` : undefined}
+          >
+            <div className="flex items-center gap-2">
+              <Value>{row.command}</Value>
+              <Button variant="outline" size="sm" data-testid={`hooks-edit-${index}`} disabled={busy} onClick={() => open(index)}>
+                {t("mcpEdit")}
+              </Button>
+              <ConfirmSlot
+                asking={asking === index}
+                plain={(
+                  <Button variant="outline" size="sm" data-testid={`hooks-delete-${index}`} disabled={busy} onClick={() => setAsking(index)}>
+                    {t("mcpDelete")}
+                  </Button>
+                )}
+                confirm={(
+                  <>
+                    <Button
+                      size="sm"
+                      data-testid={`hooks-delete-confirm-${index}`}
+                      disabled={busy}
+                      onClick={() => void saveRows(rows.filter((_, at) => at !== index))}
+                    >
+                      {t("mcpDeleteAsk")}
+                    </Button>
+                    <Button variant="outline" size="sm" disabled={busy} onClick={() => setAsking(null)}>
+                      {t("hooksCancel")}
+                    </Button>
+                  </>
+                )}
+              />
+            </div>
+          </Row>
+        ))}
+        {!readError && editor && (
+          <div className="space-y-3 px-4 py-3" data-testid="hooks-form">
+            <Field label={t("hooksEvent")}>
+              <div className="flex flex-wrap gap-2">
+                {HOOK_EVENTS.map((event) => (
+                  <Button
+                    key={event}
+                    variant={editor.event === event ? "secondary" : "ghost"}
+                    size="sm"
+                    data-testid={`hooks-event-${event}`}
+                    onClick={() => setEditor({ ...editor, event })}
+                  >
+                    {event}
+                  </Button>
+                ))}
+              </div>
+            </Field>
+            <Field label={t("hookMatcher")} hint={t("hooksMatcherHint")}>
+              <Input
+                data-testid="hooks-matcher"
+                className="w-72"
+                value={editor.matcher}
+                onChange={(matcher) => setEditor({ ...editor, matcher })}
+              />
+            </Field>
+            <Field label={t("hooksCommand")}>
+              <Input
+                data-testid="hooks-command"
+                className="w-72"
+                value={editor.command}
+                onChange={(command) => setEditor({ ...editor, command })}
+              />
+            </Field>
+            <Field label={t("hooksTimeout")} hint={t("hooksTimeoutHint")}>
+              <Input
+                data-testid="hooks-timeout"
+                className="w-72"
+                value={editor.timeout}
+                onChange={(timeout) => setEditor({ ...editor, timeout })}
+              />
+            </Field>
+            <div className="flex gap-2">
+              <Button size="sm" data-testid="hooks-form-save" disabled={busy} onClick={saveEditor}>
+                {t("hooksSave")}
+              </Button>
+              <Button variant="outline" size="sm" disabled={busy} onClick={() => setEditor(null)}>
+                {t("hooksCancel")}
+              </Button>
+            </div>
+          </div>
+        )}
+        {problem && <Problem reason={problem} title={t("hooksActionFailed")} testId="hooks-problem" />}
+      </Card>
+
+      <Card title={t("hooksOthers")}>
+        {othersFailed || others?.error ? (
+          <ReadFailed reason={(othersFailed ?? others?.error) as string} />
+        ) : readOnly.length === 0 ? <Empty>{t("hooksOthersNone")}</Empty> : readOnly.map((spec) => (
+          <Row
+            key={`${spec.event}:${spec.matcher ?? ""}:${spec.command}`}
+            label={spec.event}
+            hint={spec.matcher ? `${t("hookMatcher")}: ${spec.matcher}` : undefined}
+          >
+            <Value>{spec.command}</Value>
+          </Row>
+        ))}
+      </Card>
+    </>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// The page
+// ---------------------------------------------------------------------------
+
+type ToolTab = "search" | "mcp" | "tools" | "skills" | "hooks";
+
+/** One card of the strip: what the part is called and how many things it holds. */
+function TabCard({ icon: Icon, label, count, active, onClick, testId }: {
+  icon: LucideIcon;
+  label: string;
+  count: number | null;
+  active: boolean;
+  onClick: () => void;
+  testId: string;
+}) {
+  return (
+    <button
+      type="button"
+      role="tab"
+      aria-selected={active}
+      data-testid={testId}
+      onClick={onClick}
+      className={cn(
+        "flex min-w-0 items-center gap-2 rounded-lg border border-border px-3 py-2 text-left outline-none transition-colors",
+        "focus-visible:ring-2 focus-visible:ring-ring",
+        active ? "bg-muted text-foreground" : "bg-background text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+      )}
+    >
+      <Icon className="size-icon-s shrink-0" aria-hidden="true" />
+      <span className="min-w-0 flex-1 truncate text-caption">{label}</span>
+      {count === null ? null : <span className="shrink-0 text-caption text-tertiary">{count}</span>}
+    </button>
+  );
+}
+
+export function ToolsPage({ session, settings, change, reloadSettings }: {
   session: SessionState | null;
   settings: Record<string, unknown>;
+  change: (key: string, value: unknown) => void;
   reloadSettings: () => Promise<void>;
 }) {
   const { t } = useSettingsStrings();
+  const [tab, setTab] = useState<ToolTab>("mcp");
   const [data, setData] = useState<{ mcp: McpData | null; skills: SkillsData | null; hooks: HooksData | null } | null>(null);
+  /** Why one of the three reads failed; a card whose read failed says so instead of showing nothing. */
+  const [failures, setFailures] = useState<{ mcp: string | null; skills: string | null; hooks: string | null }>({ mcp: null, skills: null, hooks: null });
+  /** Bumped to read the three again, after a change to a server. */
+  const [again, setAgain] = useState(0);
+  const reload = () => setAgain((count) => count + 1);
+  // The list of tools follows the saved setting: when it changes the page asks the service what
+  // it applies now, and a refused save shows up as the tools it kept.
+  const off = Array.isArray(settings.disabled_tools) ? (settings.disabled_tools as unknown[]).join("\n") : "";
 
   useEffect(() => {
     if (!session) return;
     let alive = true;
+    const read = async <T,>(ask: () => Promise<T>): Promise<{ value: T | null; error: string | null }> => {
+      try {
+        return { value: await ask(), error: null };
+      } catch (error: unknown) {
+        return { value: null, error: why(error) };
+      }
+    };
     void (async () => {
       const [mcp, skills, hooks] = await Promise.all([
-        api.mcp(session.id).catch(() => null),
-        api.skills(session.id).catch(() => null),
-        api.hooks(session.id).catch(() => null),
+        read(() => api.mcp(session.id)),
+        read(() => api.skills(session.id)),
+        read(() => api.hooks(session.id)),
       ]);
-      if (alive) setData({ mcp, skills, hooks });
+      if (!alive) return;
+      setData({ mcp: mcp.value, skills: skills.value, hooks: hooks.value });
+      setFailures({ mcp: mcp.error, skills: skills.error, hooks: hooks.error });
     })();
     return () => { alive = false; };
-  }, [session?.id]);
+  }, [session?.id, again, off]);
 
   const servers = data?.mcp?.servers ?? [];
   const skills = data?.skills?.skills ?? [];
   const hooks = data?.hooks?.specs ?? [];
+  const toolCount = (data?.mcp?.builtin?.length ?? 0) + (data?.mcp?.tools.length ?? 0);
+  // Without a conversation there is nothing to read for these parts; the strip still shows them,
+  // because the parts exist and the count is simply unknown.
+  const count = (value: number) => (session ? value : null);
+  const tabs: { id: ToolTab; label: string; icon: LucideIcon; count: number | null }[] = [
+    { id: "search", label: t("cardSearch"), icon: Globe, count: null },
+    { id: "mcp", label: t("cardMcp"), icon: Server, count: count(servers.length) },
+    { id: "tools", label: t("cardTools"), icon: Wrench, count: count(toolCount) },
+    { id: "skills", label: t("cardSkills"), icon: BookOpen, count: count(skills.length) },
+    { id: "hooks", label: t("cardHooks"), icon: Webhook, count: count(hooks.length) },
+  ];
+  /** A part that is read through a conversation, when there is none. */
+  const noSession = (title: string) => (
+    <Card title={title}><Empty>{t("toolsNoSession")}</Empty></Card>
+  );
 
   return (
     <>
-      <SearchCard settings={settings} reloadSettings={reloadSettings} />
-      <Card title={t("cardMcp")}>
-        {servers.length === 0 ? <Empty>{t("mcpEmpty")}</Empty> : servers.map((server) => (
-          <Row
-            key={server.name}
-            label={server.name}
-            hint={server.blocked || server.error || sourceLabel(server.scope ?? "user", t)}
-          >
-            <Value>
-              {server.blocked ? t("stateBlocked") : t(STATE_LABELS[server.state] ?? server.state)}
-              {" · "}
-              {t("toolsCount", { count: server.tools })}
-            </Value>
-          </Row>
+      <div role="tablist" aria-label={t("pageTools")} className="grid grid-cols-5 gap-2">
+        {tabs.map((row) => (
+          <TabCard
+            key={row.id}
+            icon={row.icon}
+            label={row.label}
+            count={row.count}
+            active={tab === row.id}
+            onClick={() => setTab(row.id)}
+            testId={`tools-tab-${row.id}`}
+          />
         ))}
-      </Card>
-      <Card title={t("cardSkills")}>
-        {skills.length === 0 ? <Empty>{t("skillsEmpty")}</Empty> : skills.map((skill) => (
-          <Row key={skill.path} label={skill.name} hint={skill.description || skill.error}>
-            <Value>{sourceLabel(skill.source, t)}</Value>
-          </Row>
-        ))}
-      </Card>
-      <Card title={t("cardHooks")}>
-        {hooks.length === 0 ? <Empty>{t("hooksEmpty")}</Empty> : hooks.map((hook) => (
-          <Row
-            key={`${hook.event}:${hook.matcher ?? ""}:${hook.command}`}
-            label={hook.event}
-            hint={hook.matcher ? `${t("hookMatcher")}: ${hook.matcher}` : hook.command}
-          >
-            <Value>{sourceLabel(hook.source, t)}</Value>
-          </Row>
-        ))}
-      </Card>
+      </div>
+      {tab === "search" ? <SearchCard settings={settings} reloadSettings={reloadSettings} /> : null}
+      {tab === "mcp" ? (session
+        ? <McpCard sessionId={session.id} servers={servers} failure={failures.mcp ?? data?.mcp?.error ?? null} reload={reload} />
+        : noSession(t("cardMcp"))) : null}
+      {tab === "tools" ? (session
+        ? (data?.mcp ? <ToolsCard mcp={data.mcp} change={change} /> : noSession(t("cardTools")))
+        : noSession(t("cardTools"))) : null}
+      {tab === "skills" ? (session ? (
+        <Card title={t("cardSkills")}>
+          {failures.skills ? <ReadFailed reason={failures.skills} /> : skills.length === 0 ? <Empty>{t("skillsEmpty")}</Empty> : skills.map((skill) => (
+            <Row key={skill.path} label={skill.name} hint={skill.description || skill.error}>
+              <Value>{sourceLabel(skill.source, t)}</Value>
+            </Row>
+          ))}
+        </Card>
+      ) : noSession(t("cardSkills"))) : null}
+      {tab === "hooks" ? (session
+        ? <HooksCard others={data?.hooks ?? null} othersFailed={failures.hooks} reload={reload} />
+        : noSession(t("cardHooks"))) : null}
     </>
   );
 }
@@ -315,4 +1253,3 @@ export function DataPage({ overview, settings }: {
     </>
   );
 }
-

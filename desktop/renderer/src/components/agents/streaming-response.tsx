@@ -3,7 +3,7 @@
 
 import {
   Check,
-  ChevronDown,
+  ChevronRight,
   Copy,
   RotateCcw,
   ThumbsDown,
@@ -85,17 +85,32 @@ export interface StreamingResponseProps {
   contentClassName?: string;
   /** Classes merged onto the row of completion actions. */
   actionsClassName?: string;
+  /**
+   * Nexon addition: what the app offers for a reply beyond the library's own actions. It is drawn
+   * in the same row, so a reply's actions stay together and appear together.
+   */
+  extraActions?: ReactNode;
 }
 
-function ResponseAction({
+/**
+ * Nexon addition: exported, and it takes `disabled` and `testId`. An action the app adds to the
+ * row (fork) is then the very button the library's own actions use — same size, glyph weight,
+ * hover tint and tooltip side — instead of a lookalike that is a pixel or two off.
+ */
+export function ResponseAction({
   label,
   active,
+  disabled,
+  testId,
   onClick,
   children,
 }: {
   label: string;
   /** Set for toggle actions; exposed as `aria-pressed`. */
   active?: boolean;
+  /** Nothing happens when pressed, and the hover tint stays off. */
+  disabled?: boolean;
+  testId?: string;
   onClick: () => void;
   children: ReactNode;
 }) {
@@ -107,14 +122,17 @@ function ResponseAction({
         type="button"
         aria-label={label}
         aria-pressed={active}
+        data-testid={testId}
+        disabled={disabled}
         onClick={onClick}
-        whileTap={reduce ? undefined : { scale: 0.95 }}
+        whileTap={reduce || disabled ? undefined : { scale: 0.95 }}
         transition={SPRING_PRESS}
         className={cn(
           // A foreground tint, not bg-muted: muted is the bubble colour, so a
           // muted hover would vanish inside a soft bubble.
           "grid size-7 place-items-center rounded-full text-muted-foreground outline-none transition-colors hover:bg-foreground/[0.06] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
           active && "bg-foreground/[0.06] text-foreground",
+          disabled && "cursor-not-allowed opacity-40 hover:bg-transparent hover:text-muted-foreground",
         )}
       >
         {children}
@@ -144,6 +162,7 @@ export function StreamingResponse({
   className,
   contentClassName,
   actionsClassName,
+  extraActions,
 }: StreamingResponseProps) {
   const t = useMessages("streamingResponse", streamingResponseMessages, labels);
   const reduce = useReducedMotion() ?? false;
@@ -253,6 +272,7 @@ export function StreamingResponse({
                   </ResponseAction>
                 </>
               ) : null}
+              {extraActions}
               {hasSources ? (
                 <button
                   type="button"
@@ -267,13 +287,15 @@ export function StreamingResponse({
                       count: sources.length,
                     })}
                   </span>
+                  {/* Local patch: every disclosure in Nexon points along its row when closed and
+                      down when open. The library turns a closed one down and an open one up. */}
                   <motion.span
                     aria-hidden="true"
-                    animate={{ rotate: currentSourcesOpen ? 180 : 0 }}
+                    animate={{ rotate: currentSourcesOpen ? 90 : 0 }}
                     transition={reduce ? { duration: 0 } : SPRING_SWAP}
                     className="text-muted-foreground/50 group-hover:text-muted-foreground"
                   >
-                    <ChevronDown className="size-3" />
+                    <ChevronRight className="size-3" />
                   </motion.span>
                 </button>
               ) : null}

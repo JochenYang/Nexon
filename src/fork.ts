@@ -1,0 +1,256 @@
+import fs from "node:fs";
+import path from "node:path";
+import { atomicWriteJson, checkWorkdirPath, SessionStore, type SessionRecord } from "./session.js";
+import { overlapMessage, workdirOverlapsHome } from "./unattended.js";
+import type { ChatMessage } from "./types.js";
+
+/** A fork request that cannot be honoured, with the HTTP status the page expects. */
+export class ForkError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+interface JournalUser {
+  /** Zero-based line in `log/journal.jsonl`. */
+  line: number;
+  text: string;
+}
+
+interface PersonMessage {
+  /** Index in the transcript array. */
+  index: number;
+  text: string;
+}
+
+/**
+ * User-role messages the harness writes into the transcript on its own. They are part of the
+ * model's context but not messages the person sent, so they do not count as a conversation's
+ * user messages when a fork picks one out.
+ */
+const HARNESS_USER_PREFIXES = [
+  "[nexon] turn ",
+  "[nexon] earlier conversation (compacted):",
+  "[nexon] the current contents of the files this session read or changed most recently,",
+  "[nexon] You have repeated",
+  "[harness] You have repeated",
+];
+
+function textOf(message: ChatMessage): string {
+  const content = message.content;
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    for (const part of content) {
+      if (part && part.type === "text") return part.text;
+    }
+  }
+  return "";
+}
+
+function personMessages(messages: ChatMessage[]): PersonMessage[] {
+  const rows: PersonMessage[] = [];
+  messages.forEach((message, index) => {
+    if (message.role !== "user") return;
+    const text = textOf(message);
+    if (HARNESS_USER_PREFIXES.some((prefix) => text.startsWith(prefix))) return;
+    rows.push({ index, text });
+  });
+  return rows;
+}
+
+/** The journal's user entries, in the order the page draws them. */
+function journalUsers(lines: string[]): JournalUser[] {
+  const rows: JournalUser[] = [];
+  lines.forEach((line, index) => {
+    if (!line.trim()) return;
+    let event: unknown;
+    try {
+      event = JSON.parse(line);
+    } catch {
+      // A half-written last line from a turn that stopped mid-write is not an entry.
+      return;
+    }
+    if (!event || typeof event !== "object" || Array.isArray(event)) return;
+    if ((event as { type?: unknown }).type !== "user") return;
+    const text = (event as { text?: unknown }).text;
+    if (typeof text !== "string") return;
+    rows.push({ line: index, text });
+  });
+  return rows;
+}
+
+/** The same repair `Transcript.load` applies: an assistant tool call without its result gets one. */
+function repaired(messages: ChatMessage[]): ChatMessage[] {
+  const items = messages.map((message) => ({ ...message }));
+  const answered = new Set(items.filter((m) => m.role === "tool" && m.tool_call_id).map((m) => m.tool_call_id));
+  for (const message of items) {
+    if (message.role !== "assistant" || !message.tool_calls) continue;
+    for (const call of message.tool_calls) {
+      if (answered.has(call.id)) continue;
+      items.push({ role: "tool", tool_call_id: call.id, content: "[nexon] no result: agent stopped before returning" });
+      answered.add(call.id);
+    }
+  }
+  return items;
+}
+
+function readTranscript(dir: string): ChatMessage[] | null {
+  const file = path.join(dir, "transcript.json");
+  let raw: string;
+  try {
+    raw = fs.readFileSync(file, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw err;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error("The conversation transcript is not readable.");
+  }
+  if (!Array.isArray(parsed)) throw new Error("The conversation transcript is not readable.");
+  return parsed as ChatMessage[];
+}
+
+function readJournal(dir: string): { raw: string; lines: string[] } {
+  const file = path.join(dir, "log", "journal.jsonl");
+  let raw = "";
+  try {
+    raw = fs.readFileSync(file, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  return { raw, lines: raw.split("\n") };
+}
+
+/**
+ * Where the transcript must be cut so that the nth user entry in the journal is left out.
+ * Ordinary messages match by their text; when a message was expanded (`/command`, `$skill`) or
+ * an older one was folded away, the same ordinal is the fallback. A message no longer in the
+ * context keeps the whole transcript: there is nothing there to cut.
+ */
+function transcriptCut(
+  messages: ChatMessage[],
+  people: PersonMessage[],
+  users: JournalUser[],
+  ordinal: number,
+): number {
+  const target = users[ordinal - 1];
+  if (target) {
+    const sameBefore = users.slice(0, ordinal - 1).filter((row) => row.text === target.text).length;
+    const matches = people.filter((row) => row.text === target.text);
+    if (matches[sameBefore]) return matches[sameBefore].index;
+  }
+  return people[ordinal - 1]?.index ?? messages.length;
+}
+
+function copyAttachments(sourceDir: string, targetDir: string): void {
+  const from = path.join(sourceDir, "attachments");
+  if (!fs.existsSync(from)) return;
+  const to = path.join(targetDir, "attachments");
+  fs.cpSync(from, to, { recursive: true });
+  const index = path.join(to, ".index.json");
+  if (!fs.existsSync(index)) return;
+  let rows: unknown;
+  try {
+    rows = JSON.parse(fs.readFileSync(index, "utf8"));
+  } catch {
+    // An unreadable index is copied as it came; the new session then lists no attachments.
+    return;
+  }
+  if (!Array.isArray(rows)) return;
+  for (const row of rows) {
+    if (!row || typeof row !== "object" || Array.isArray(row)) continue;
+    const entry = row as { path?: unknown };
+    if (typeof entry.path !== "string") continue;
+    const copied = path.join(to, path.basename(entry.path));
+    // Only a file that was actually copied is pointed at: a corrupt row stays ignored by the store.
+    if (fs.existsSync(copied)) entry.path = copied;
+  }
+  fs.writeFileSync(index, JSON.stringify(rows, null, 1) + "\n", "utf8");
+}
+
+/**
+ * Branch a conversation at a point in its history. The source is only read; the new session gets
+ * the kept transcript and journal, the same attachments and configuration, and nothing else.
+ *
+ * `beforeUserMessage` is the 1-based ordinal of a user message in the journal. Absent keeps the
+ * whole conversation. The caller decides whether a turn is running: a half-finished turn is never
+ * forked.
+ */
+export function forkSession(
+  store: SessionStore,
+  id: string,
+  beforeUserMessage: unknown,
+  reasoningEffort?: string,
+): { id: string } {
+  const record = store.get(id);
+  if (!record) throw new ForkError(404, "No such session.");
+  const sourceDir = store.dir(id);
+
+  // The same working-directory rule `POST /api/sessions` applies, so a fork cannot be made in a
+  // folder the create route would refuse.
+  const check = checkWorkdirPath(record.cwd);
+  if (!check.ok) throw new ForkError(400, check.error);
+  if (workdirOverlapsHome(store.home, check.cwd)) {
+    throw new ForkError(400, overlapMessage(store.home, check.cwd));
+  }
+
+  const whole = beforeUserMessage === undefined;
+  if (!whole) {
+    if (typeof beforeUserMessage !== "number" || !Number.isSafeInteger(beforeUserMessage) || beforeUserMessage <= 0) {
+      throw new ForkError(400, "beforeUserMessage must be a positive integer.");
+    }
+  }
+
+  const messages = readTranscript(sourceDir) ?? [];
+  const people = personMessages(messages);
+  const { raw: journalRaw, lines: journalLines } = readJournal(sourceDir);
+  const users = journalUsers(journalLines);
+  if (!whole && beforeUserMessage > Math.max(users.length, people.length)) {
+    throw new ForkError(400, "beforeUserMessage is larger than the conversation's user messages.");
+  }
+
+  const target = whole ? null : users[beforeUserMessage - 1];
+  const cut = whole ? messages.length : transcriptCut(messages, people, users, beforeUserMessage);
+  const keptPeople = people.filter((row) => row.index < cut);
+  const keptMessages = repaired(messages.slice(0, cut));
+  const keptTurns = keptPeople.length;
+  const keptJournal = whole
+    ? journalRaw
+    : journalLines.slice(0, target ? target.line : journalLines.length).join("\n") + (target && target.line > 0 ? "\n" : "");
+
+  const created = store.create(record.cwd, record.project);
+  const targetDir = store.dir(created.id);
+  try {
+    copyAttachments(sourceDir, targetDir);
+    if (keptMessages.length) atomicWriteJson(path.join(targetDir, "transcript.json"), keptMessages);
+    fs.mkdirSync(path.join(targetDir, "log"), { recursive: true });
+    fs.writeFileSync(path.join(targetDir, "log", "journal.jsonl"), keptJournal, "utf8");
+    const changes: Partial<SessionRecord> = {
+      title: String(record.title ?? ""),
+      turns: keptTurns,
+      asked: 0,
+      pinned: false,
+      archived: false,
+    };
+    if (typeof record.model === "string" && record.model) changes.model = record.model;
+    if (typeof record.provider_id === "string" && record.provider_id) changes.provider_id = record.provider_id;
+    if (typeof record.mode === "string" && record.mode) changes.mode = record.mode;
+    // An open source keeps its effort in memory; a later fork of this fork still finds it here.
+    const effort = reasoningEffort ?? record.reasoning_effort;
+    if (typeof effort === "string" && effort) changes.reasoning_effort = effort;
+    if (!store.patch(created.id, changes)) throw new Error("The new session record could not be written.");
+  } catch (err) {
+    try {
+      fs.rmSync(targetDir, { recursive: true, force: true });
+    } catch {
+      // The half-made fork stays on disk; the request still fails and nothing of the source changed.
+    }
+    throw err;
+  }
+  return { id: created.id };
+}

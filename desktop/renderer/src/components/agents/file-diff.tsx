@@ -3,7 +3,7 @@
 
 import {
   Check,
-  ChevronDown,
+  ChevronRight,
   Copy,
   FileCode2,
   LoaderCircle,
@@ -225,13 +225,15 @@ export function FileDiff({
             )}
           </IconSwap>
         </span>
+        {/* Local patch: every disclosure in Nexon points along its row when closed and down when
+            open. The library turns a closed one down and an open one up. */}
         <motion.span
           aria-hidden="true"
-          animate={{ rotate: currentOpen ? 180 : 0 }}
+          animate={{ rotate: currentOpen ? 90 : 0 }}
           transition={reduce ? { duration: 0 } : SPRING_SWAP}
           className="shrink-0 text-muted-foreground/45 transition-colors group-hover:text-muted-foreground"
         >
-          <ChevronDown className="size-3.5" />
+          <ChevronRight className="size-3.5" />
         </motion.span>
       </button>
 

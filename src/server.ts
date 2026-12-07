@@ -7,8 +7,9 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
   SessionStore, atomicWriteJson, checkWorkdirPath, loadSettings, saveSettings, nexonHome, isQuarantined, isTrusted,
-  sameFolder, trustFolder, withFileLock,
+  sameFolder, trustFolder, withFileLock, disabledTools,
 } from "./session.js";
+import { forkSession, ForkError } from "./fork.js";
 import { overlapMessage, workdirOverlapsHome } from "./unattended.js";
 import { MemoryStore, MemoryError } from "./memory.js";
 import { Scheduler, ScheduleError } from "./scheduler.js";
@@ -16,12 +17,23 @@ import { SessionController, gitRoot } from "./controller.js";
 import { Terminal } from "./terminal.js";
 import { PtyTerminal, listShells, ptyAvailable, type TerminalListener } from "./pty.js";
 import * as gitOps from "./git.js";
-import { McpRegistry, readMcpConfig, type McpTool } from "./mcp.js";
+import { insideRoot } from "./boundary.js";
+import { McpRegistry, readMcpConfig, mergeServerConfig, parseServerConfig, readMcpConfigFile, serverConfigEntry, updateUserMcpConfig, userMcpFile, type McpTool } from "./mcp.js";
 import { searchSessions } from "./search.js";
 import { listSkills } from "./skills.js";
 import { listCommands } from "./commands.js";
+import { readHookSpecs, readUserHookRows, validateHookRows, writeUserHookRows } from "./hooks.js";
+import {
+  installPlugin,
+  listPlugins,
+  pluginContributions,
+  previewPlugin,
+  removePlugin,
+  setPluginEnabled,
+  PluginError,
+} from "./plugins.js";
+import { builtinToolSummaries } from "./tools/index.js";
 import { loadConfig, loadHomeConfig } from "./config.js";
-import { sanitizeUrl } from "./trace.js";
 import { oneLine } from "./text.js";
 import { listModels } from "./providers/models.js";
 import { discoverProviderModels } from "./providers/discovery.js";
@@ -198,6 +210,9 @@ function currentConfig(cwd?: string, home = nexonHome()): Config {
   const effort = saved.reasoning_effort;
   if (isReasoningEffort(effort)) {
     cfg.reasoningEffort = effort;
+  } else if (effort === "") {
+    // "Model default" was saved as an empty value: it overrides the config file's own level.
+    delete cfg.reasoningEffort;
   }
   return cfg;
 }
@@ -371,6 +386,8 @@ export class WebHub {
   readonly configOverride: Partial<Config>;
   /** The MCP servers this process started, and the tools they offer right now. */
   mcp: { registry: McpRegistry; tools: McpTool[] } | null = null;
+  /** Why `mcp.json` could not be read at all; null when it could (or is absent). */
+  mcpError: string | null = null;
   /** Registries replaced while a turn was still using them; closed with the hub. */
   private retired: McpRegistry[] = [];
   /** Serializes `startMcp()` so overlapping restarts cannot close each other's registry. */
@@ -411,8 +428,27 @@ export class WebHub {
     return new MemoryStore({ home: this.store.home, cwd });
   }
 
+  /**
+   * A plugin was installed, switched or removed: every open session reads its skills and commands
+   * again, so what the plugin brings in is offered without reopening the conversation.
+   */
+  refreshExtensions(): void {
+    for (const controller of this.controllers.values()) controller.refreshExtensions();
+  }
+
   busy(): boolean {
     return [...this.controllers.values()].some((c) => c.busy);
+  }
+
+  /** Whether this one session has a turn running; a conversation never opened is not busy. */
+  isBusy(id: string): boolean {
+    return this.controllers.get(id)?.busy === true;
+  }
+
+  /** The effort an open session uses; absent when it never picked one beyond the saved setting. */
+  reasoningEffort(id: string): string | undefined {
+    const value = this.controllers.get(id)?.agent.cfg.reasoningEffort;
+    return typeof value === "string" ? value : undefined;
   }
 
   /** The controller of a session, made on first use. Null when there is no such session. */
@@ -427,6 +463,14 @@ export class WebHub {
       const effort = saved.reasoning_effort;
       if (isReasoningEffort(effort)) {
         override.reasoningEffort = effort;
+      } else if (effort === "") {
+        // A saved "model default" must not fall back to the level `config.json` names.
+        delete override.reasoningEffort;
+      }
+      // A forked conversation carries the effort its source used; when the source had none, the
+      // saved setting above is what it used as well.
+      if (isReasoningEffort(record.reasoning_effort)) {
+        override.reasoningEffort = record.reasoning_effort;
       }
       // Without an injected provider, the saved provider profile selects the
       // protocol; with no profiles at all the legacy fallback is unchanged.
@@ -543,14 +587,27 @@ export class WebHub {
         home: this.store.home,
         trusted: isTrusted(this.cwd, this.store.home),
       });
-    } catch {
-      return; // a broken mcp.json must not stop the page from opening
+      this.mcpError = null;
+    } catch (err) {
+      // A broken mcp.json must not stop the page from opening, but it must say why it shows no
+      // servers: an empty list would read as "none configured".
+      this.mcpError = errorText(err);
+      return;
     }
-    const enabled = configs.filter((row) => row.enabled);
-    // A registry with nothing to start is still worth keeping when entries are
-    // blocked: the page can then show why a project server is not running.
-    if (!enabled.length && !configs.some((row) => row.blocked)) return;
+    // Entries that exist but cannot or should not start (disabled, blocked) are worth a registry:
+    // the page then shows each one with its reason instead of an empty list.
     const previous = this.mcp;
+    if (!configs.length) {
+      // Zero servers is a state, not "keep the last set": a reload that removed the last entry
+      // must clear the registry the open conversations are still holding.
+      this.mcp = null;
+      for (const controller of this.controllers.values()) controller.setMcp(undefined);
+      if (previous) {
+        if (this.busy()) this.retired.push(previous.registry);
+        else await previous.registry.close().catch(() => undefined);
+      }
+      return;
+    }
     const registry = new McpRegistry(configs);
     await registry.start();
     let tools: McpTool[] = [];
@@ -636,7 +693,6 @@ export class WebHub {
       project: cwd,
       efforts: [],
       theme: settings.web_theme || "light",
-      show_thinking: settings.show_thinking || "full",
       ready: true,
       git: Boolean(cwd && gitRoot(cwd)),
     };
@@ -669,21 +725,17 @@ export class WebHub {
       model: cfg.model,
       current: "config",
       gateway: false,
-      api_base: sanitizeUrl(cfg.apiBase),
       connection_name: null,
       connection_credential: null,
       values: {
         notify: s.notify ?? "system",
         web_theme: s.web_theme ?? "light",
-        show_thinking: s.show_thinking ?? "full",
         progress_updates: s.progress_updates ?? true,
         next_question: s.next_question ?? false,
         language: s.language ?? "system",
         reasoning_effort: s.reasoning_effort ?? cfg.reasoningEffort ?? "",
         model: cfg.model,
         provider: defaultProvider,
-        api_base: sanitizeUrl(cfg.apiBase),
-        api_key_env: cfg.apiKeyEnv,
         // The terminal's own choices: the shell a new tab starts, and whether Nexon's prompt shows.
         terminal_shell: s.terminal_shell ?? "",
         terminal_prompt: s.terminal_prompt !== false,
@@ -693,6 +745,12 @@ export class WebHub {
         // the page asks for its status separately. A value written into `settings.json` by hand
         // is shown with any credential-shaped parameter's value hidden.
         search_url: echoSearchUrl(s.search_url ?? ""),
+        // The tools the person switched off; a saved value of the wrong shape reads as none.
+        disabled_tools: Array.isArray(s.disabled_tools)
+          ? s.disabled_tools.filter((name): name is string => typeof name === "string")
+          : [],
+        // A page-only preference: absent means off, and nothing in the kernel reads it.
+        show_thinking: s.show_thinking === true,
       },
       mcp: [],
       skills: [],
@@ -700,7 +758,8 @@ export class WebHub {
       home: this.store.home,
       version: VERSION,
       paths: {
-        config: path.join(this.store.home, "settings.json"),
+        // The kernel's real configuration file is `config.json`, not the page's `settings.json`.
+        config: path.join(this.store.home, "config.json"),
         sessions: this.store.sessionsDir,
       },
     };
@@ -894,6 +953,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, hub: 
 
   if (req.method === "GET") return get(req, res, hub, url, parts);
   if (req.method === "POST") return post(req, res, hub, url, parts);
+  if (req.method === "PUT") return put(req, res, hub, url, parts);
+  if (req.method === "PATCH") return patch(req, res, hub, url, parts);
   if (req.method === "DELETE") return del(req, res, hub, url, parts);
   json(res, 405, { error: "Method not allowed." });
 }
@@ -1095,6 +1156,10 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   }
   if (parts.join("/") === "api/archived") return json(res, 200, { sessions: hub.archived() });
   if (parts.join("/") === "api/settings") return json(res, 200, hub.settings());
+  // The person's own hooks file, no session needed: the settings page edits exactly this file.
+  if (parts.join("/") === "api/hooks") return json(res, 200, readUserHookRows({ home: hub.store.home }));
+  // Installed plugins, and what each one actually contributes in this folder.
+  if (parts.join("/") === "api/plugins") return json(res, 200, { plugins: pluginRows(hub) });
   if (parts.join("/") === "api/memory") {
     // The index is the same text RUNTIME_PROMPT appends, so the page and the
     // model cannot drift apart. `cwd` names the project whose memory is shown;
@@ -1112,6 +1177,8 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
     });
   }
   if (parts.join("/") === "api/schedules") {
+    // A file that could not be read is not "no scheduled tasks": the page shows the reason.
+    if (hub.scheduler.loadError !== null) return json(res, 500, { error: hub.scheduler.loadError });
     return json(res, 200, { schedules: hub.scheduler.list() });
   }
   if (parts[0] === "api" && parts[1] === "providers") return providersGet(res, hub, parts);
@@ -1136,7 +1203,7 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   }
   if (parts.join("/") === "api/commands") {
     const cwd = q.get("cwd") ?? hub.cwd;
-    return json(res, 200, { commands: listCommands({ cwd, home: hub.store.home }) });
+    return json(res, 200, { commands: listCommands({ cwd, home: hub.store.home, trusted: isTrusted(cwd, hub.store.home) }) });
   }
   if (parts.join("/") === "api/files") {
     const cwd = q.get("cwd") ?? hub.cwd;
@@ -1214,7 +1281,7 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
     if (action === "commands") return json(res, 200, { commands: c.commandList() });
     if (action === "hooks") return json(res, 200, c.hookList());
     if (action === "snapshots") return json(res, 200, { snapshots: c.snapshotList() });
-    if (action === "mcp") return json(res, 200, { servers: c.mcpStatus(), tools: hub.mcp?.tools ?? [] });
+    if (action === "mcp") return json(res, 200, mcpPayload(hub, c));
   }
 
   if (parts[0] === "api" && parts[1] === "workbench" && parts[2] === "terminals" && parts[3] === "stream" && parts.length === 4) {
@@ -1309,7 +1376,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     const key = String(data.key ?? "");
     const value = data.value ?? null;
     const allowed = new Set([
-      "notify", "web_theme", "show_thinking", "progress_updates", "next_question",
+      "notify", "web_theme", "progress_updates", "next_question",
       "model", "language", "reasoning_effort", "provider", "terminal_prompt", "auto_compact",
     ]);
     // A shell is chosen from what this machine has: an id that is not one of them would leave
@@ -1389,6 +1456,25 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       saveSettings({ search_url: value.trim() }, hub.store.home);
       return json(res, 200, hub.settings());
     }
+    if (key === "show_thinking") {
+      // A page-only preference, stored as given; anything but a boolean would make the page's
+      // switch read a value it cannot show.
+      if (typeof value !== "boolean") {
+        return json(res, 400, { error: "show_thinking must be a boolean." });
+      }
+      saveSettings({ show_thinking: value }, hub.store.home);
+      return json(res, 200, hub.settings());
+    }
+    if (key === "disabled_tools") {
+      let names: string[] | null;
+      try {
+        names = validateDisabledTools(value);
+      } catch (err) {
+        return json(res, 400, { error: errorText(err) });
+      }
+      saveSettings({ disabled_tools: names }, hub.store.home);
+      return json(res, 200, hub.settings());
+    }
     if (!allowed.has(key)) return json(res, 400, { error: `${key} cannot be set here.` });
     // The saved defaults a new conversation starts from: bounded like a session's own pick, so an
     // unbounded or non-string value cannot be written into `settings.json` and sent upstream.
@@ -1398,7 +1484,9 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     if (key === "provider" && value !== null && typeof value !== "string") {
       return json(res, 400, { error: "The default provider must be a provider id." });
     }
-    saveSettings({ [key]: value }, hub.store.home);
+    // "Model default" is a choice, not "no choice": for the reasoning effort it is stored as an
+    // empty value so a new conversation does not fall back to the level `config.json` names.
+    saveSettings({ [key]: key === "reasoning_effort" && value === null ? "" : value }, hub.store.home);
     return json(res, 200, hub.settings());
   }
   if (parts.join("/") === "api/shutdown") {
@@ -1457,12 +1545,43 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     if (!result.ok) return json(res, 404, { error: result.error ?? "No such schedule." });
     return json(res, 200, result);
   }
+  if (parts.join("/") === "api/mcp/servers") {
+    return json(res, 200, await addMcpServer(hub, data));
+  }
+  if (parts.join("/") === "api/plugins/install") {
+    return json(res, 200, await installPluginRoute(hub, data));
+  }
+  if (
+    parts[0] === "api" && parts[1] === "plugins" && parts.length === 4 &&
+    (parts[3] === "enable" || parts[3] === "disable")
+  ) {
+    return json(res, 200, await pluginToggle(hub, parts[2], parts[3] === "enable"));
+  }
   if (parts[0] === "api" && parts[1] === "providers") {
     return providersPost(res, hub, parts, data);
   }
 
+  // Reload the MCP configuration after `mcp.json` changed: the page answers with the same shape
+  // a read does, so it can redraw the list without restarting the app.
+  if (parts[0] === "api" && parts[1] === "sessions" && parts.length === 5 && parts[3] === "mcp" && parts[4] === "reload") {
+    const c = session(parts[2]);
+    await hub.startMcp();
+    return json(res, 200, mcpPayload(hub, c));
+  }
+
   if (parts[0] === "api" && parts[1] === "sessions" && parts.length === 4) {
     const action = parts[3];
+    // A fork reads the source's files and must not copy a turn that is still writing them. The
+    // controller is not built here: doing so could rewrite the source's transcript.
+    if (action === "fork") {
+      if (hub.isBusy(parts[2])) return json(res, 400, { error: "The conversation is running; stop it before forking." });
+      try {
+        return json(res, 200, forkSession(hub.store, parts[2], data.beforeUserMessage, hub.reasoningEffort(parts[2])));
+      } catch (err) {
+        if (err instanceof ForkError) return json(res, err.status, { error: err.message });
+        throw err;
+      }
+    }
     // A conversation whose provider was deleted cannot be opened at all. Picking a model again is
     // the way back, so such a pick is written to the record before the controller is built.
     if (action === "config" && String(data.key ?? "") === "model") repinDeletedProvider(hub, parts[2], data.value);
@@ -1599,8 +1718,33 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
   json(res, 404, { error: "Not found." });
 }
 
+async function patch(req: http.IncomingMessage, res: http.ServerResponse, hub: WebHub, _url: URL, parts: string[]): Promise<void> {
+  const data = await bodyOf(req);
+  if (parts[0] === "api" && parts[1] === "mcp" && parts[2] === "servers" && parts.length === 4) {
+    return json(res, 200, await updateMcpServer(hub, parts[3], data));
+  }
+  json(res, 404, { error: "Not found." });
+}
+
+async function put(req: http.IncomingMessage, res: http.ServerResponse, hub: WebHub, _url: URL, parts: string[]): Promise<void> {
+  const data = await bodyOf(req);
+  if (parts.join("/") === "api/hooks") {
+    return json(res, 200, putUserHooks(hub, data));
+  }
+  json(res, 404, { error: "Not found." });
+}
+
 /** DELETE carries its target in the JSON body, like POST does. */
 async function del(req: http.IncomingMessage, res: http.ServerResponse, hub: WebHub, url: URL, parts: string[]): Promise<void> {
+  if (parts[0] === "api" && parts[1] === "mcp" && parts[2] === "servers" && parts.length === 4) {
+    // The page sends an empty object; draining it keeps the connection reusable.
+    await bodyOf(req).catch(() => undefined);
+    return json(res, 200, await deleteMcpServer(hub, parts[3]));
+  }
+  if (parts[0] === "api" && parts[1] === "plugins" && parts.length === 3) {
+    await bodyOf(req).catch(() => undefined);
+    return json(res, 200, await pluginRemove(hub, parts[2]));
+  }
   if (parts[0] === "api" && parts[1] === "memory" && parts.length === 3) {
     const name = decodeSegment(parts[2]);
     if (name === null) return json(res, 400, { error: "A memory name is required." });
@@ -1664,6 +1808,346 @@ function repinDeletedProvider(hub: WebHub, id: string, value: unknown): void {
   const profile = getProvider(hub.store.home, providerId);
   if (!profile || profile.enabled === false) return;
   hub.store.patch(id, { model: pick.model.trim(), provider_id: providerId });
+}
+
+/* -------------------------------------------------------------------------- */
+/* tools, MCP server writes, hooks and plugins                                 */
+/* -------------------------------------------------------------------------- */
+
+function plainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function httpError(status: 400 | 404 | 409 | 413 | 500, message: string): Error {
+  return Object.assign(new Error(message), { status });
+}
+
+/** The one shape both the MCP read route and the manual reload answer with. */
+function mcpPayload(hub: WebHub, c: SessionController): Record<string, unknown> {
+  const off = new Set(disabledTools(hub.store.home));
+  const builtin = builtinToolSummaries().map((tool) => ({ ...tool, disabled: off.has(tool.name) }));
+  if (hub.mcpError) {
+    // A read that failed is not "none configured", and the old list must not sit beside the
+    // reason: all three lists are empty and `error` says why.
+    return { servers: [], tools: [], builtin: [], error: hub.mcpError };
+  }
+  return {
+    servers: c.mcpStatus(),
+    tools: (hub.mcp?.tools ?? []).map((tool) => ({
+      ...tool,
+      ...(off.has(tool.qualified) ? { disabled: true } : {}),
+    })),
+    builtin,
+  };
+}
+
+const MCP_SERVER_NAME_MAX = 200;
+
+/** A server name must also be addressable as one URL path segment. */
+function mcpServerName(value: unknown): string {
+  if (
+    typeof value !== "string" || value.trim() === "" || value.length > MCP_SERVER_NAME_MAX ||
+    value === "." || value === ".." || /[\/\\\u0000-\u001f]/.test(value)
+  ) {
+    throw httpError(
+      400,
+      "name must be a non-empty string of at most 200 characters, not \".\" or \"..\", and without \"/\" or \"\\\".",
+    );
+  }
+  return value;
+}
+
+function projectServerNames(hub: WebHub): Set<string> {
+  try {
+    const root = readMcpConfigFile(path.join(hub.cwd, ".nexon", "mcp.json"));
+    const servers = root?.mcpServers;
+    return plainObject(servers) ? new Set(Object.keys(servers)) : new Set();
+  } catch {
+    // A project file that does not parse cannot name a server; the loader reports it separately.
+    return new Set();
+  }
+}
+
+function pluginOptions(hub: WebHub): { cwd: string; home: string; trusted: boolean } {
+  const home = hub.store.home;
+  const cwd = path.resolve(hub.cwd);
+  return { cwd, home, trusted: isTrusted(cwd, home) };
+}
+
+/** The plugin whose manifest names this server, if any: such a name is read-only here. */
+function pluginServerOwner(hub: WebHub, name: string): string | null {
+  try {
+    for (const plugin of listPlugins(pluginOptions(hub))) {
+      // Only a plugin that is switched on and loads at all owns its names. A disabled or blocked
+      // one contributes no server, so the same name may be added and edited as a user server.
+      if (!plugin.enabled || plugin.blocked !== undefined) continue;
+      if (plugin.manifest.mcpServers && Object.hasOwn(plugin.manifest.mcpServers, name)) {
+        return plugin.name;
+      }
+    }
+  } catch {
+    // A broken plugin store is reported by the extensions page; a write behaves as no plugin.
+  }
+  return null;
+}
+
+/** True when `target` is `root` itself or lies below it (both already resolved). */
+function inside(root: string, target: string): boolean {
+  const rel = path.relative(path.resolve(root), path.resolve(target));
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+/** Installed plugins as the extensions page lists them, with what each one actually loads here. */
+function pluginRows(hub: WebHub): Array<Record<string, unknown>> {
+  const opts = pluginOptions(hub);
+  const plugins = listPlugins(opts);
+  let loaded: ReturnType<typeof readMcpConfig> = [];
+  try {
+    loaded = readMcpConfig(opts);
+  } catch {
+    // MCP config that cannot be read loads nothing; the extensions page still lists the plugins.
+    loaded = [];
+  }
+  const skills = listSkills(opts);
+  const commands = listCommands(opts);
+
+  return plugins.map((plugin) => {
+    const contributions = pluginContributions([plugin]);
+    const manifestSource = path.join(plugin.dir, "plugin.json");
+    const mcpServers = loaded
+      .filter((server) => server.source === manifestSource && server.blocked === undefined)
+      .map((server) => server.name);
+    const skillNames = skills
+      .filter((skill) => skill.error === undefined && contributions.skillRoots.some((root) => inside(root, skill.dir)))
+      .map((skill) => skill.name);
+    const commandNames = commands
+      .filter((command) => command.path !== "" && contributions.commandRoots.some((root) => inside(root, command.path)))
+      .map((command) => command.name);
+    const hooks: string[] = [];
+    for (const file of contributions.hookFiles) {
+      try {
+        readHookSpecs(file, "user");
+        hooks.push(path.relative(plugin.dir, file).split(path.sep).join("/"));
+      } catch {
+        // A file that does not parse contributes no hook; `listHooks` shows the reason.
+      }
+    }
+    return {
+      name: plugin.name,
+      version: plugin.version,
+      ...(plugin.description !== undefined ? { description: plugin.description } : {}),
+      enabled: plugin.enabled,
+      scope: plugin.scope,
+      source: plugin.source,
+      ...(plugin.blocked !== undefined ? { blocked: plugin.blocked } : {}),
+      contributes: { mcpServers, skills: skillNames, commands: commandNames, hooks },
+    };
+  });
+}
+
+/** A handler's own refusals keep their status; anything from the file read/write is a 400. */
+function writeFailure(err: unknown): Error {
+  const status = (err as { status?: unknown }).status;
+  return typeof status === "number" ? (err as Error) : httpError(400, errorText(err));
+}
+
+async function addMcpServer(hub: WebHub, data: Record<string, unknown>): Promise<{ name: string }> {
+  const name = mcpServerName(data.name);
+  if (!plainObject(data.config)) throw httpError(400, "config must be a JSON object.");
+  const home = hub.store.home;
+  const file = userMcpFile(home);
+  let config;
+  try {
+    // Validate before touching the file: the parser names the offending field and never echoes an
+    // `env` / `headers` value.
+    config = parseServerConfig(file, name, data.config, "user");
+  } catch (err) {
+    throw httpError(400, errorText(err));
+  }
+  try {
+    updateUserMcpConfig(home, (servers) => {
+      if (Object.hasOwn(servers, name)) {
+        throw httpError(409, `${name}: a user-level MCP server with this name already exists.`);
+      }
+      if (projectServerNames(hub).has(name)) {
+        throw httpError(409, `${name}: a project-level server of this folder provides this name; it is read-only here.`);
+      }
+      const owner = pluginServerOwner(hub, name);
+      if (owner !== null) {
+        throw httpError(409, `${name}: the plugin "${owner}" provides this name; it is read-only here.`);
+      }
+      servers[name] = serverConfigEntry(config);
+    });
+  } catch (err) {
+    throw writeFailure(err);
+  }
+  await hub.startMcp();
+  return { name };
+}
+
+async function updateMcpServer(
+  hub: WebHub,
+  rawName: string,
+  data: Record<string, unknown>,
+): Promise<{ name: string }> {
+  const decoded = decodeSegment(rawName);
+  if (decoded === null) throw httpError(400, "The server name is not a valid path segment.");
+  const name = mcpServerName(decoded);
+  if (data.config !== undefined && !plainObject(data.config)) throw httpError(400, "config must be a JSON object.");
+  if (data.enabled !== undefined && typeof data.enabled !== "boolean") {
+    throw httpError(400, "enabled must be a boolean.");
+  }
+  const topEnabled = data.enabled as boolean | undefined;
+  const incoming = data.config as Record<string, unknown> | undefined;
+  const home = hub.store.home;
+  const file = userMcpFile(home);
+
+  try {
+    updateUserMcpConfig(home, (servers) => {
+      if (!Object.hasOwn(servers, name)) {
+        if (projectServerNames(hub).has(name)) {
+          throw httpError(409, `${name}: a project-level server of this folder provides this name; it is read-only here.`);
+        }
+        const owner = pluginServerOwner(hub, name);
+        if (owner !== null) {
+          throw httpError(409, `${name}: the plugin "${owner}" provides this name; it is read-only here.`);
+        }
+        throw httpError(404, `${name}: no such user-level MCP server.`);
+      }
+      const storedRaw = servers[name];
+      if (!plainObject(storedRaw)) {
+        throw httpError(400, `${name}: the stored configuration is not an object.`);
+      }
+      const stored = parseServerConfig(file, name, storedRaw, "user");
+      if (incoming === undefined) {
+        // A switch is not a config edit: keep every stored key, including ones the form omits.
+        const enabled = topEnabled === undefined ? stored.enabled : topEnabled;
+        servers[name] = { ...storedRaw, enabled };
+        return;
+      }
+      const merged = mergeServerConfig(stored, incoming);
+      const parsed = parseServerConfig(file, name, merged, "user");
+      // The top-level switch wins; a config without `enabled` keeps what was stored, and the
+      // other keys were merged by `mergeServerConfig`.
+      const enabled = topEnabled !== undefined
+        ? topEnabled
+        : Object.hasOwn(merged, "enabled")
+          ? parsed.enabled
+          : stored.enabled;
+      parsed.enabled = enabled;
+      servers[name] = serverConfigEntry(parsed);
+    });
+  } catch (err) {
+    throw writeFailure(err);
+  }
+  await hub.startMcp();
+  return { name };
+}
+
+async function deleteMcpServer(hub: WebHub, rawName: string): Promise<{ ok: true }> {
+  const decoded = decodeSegment(rawName);
+  if (decoded === null) throw httpError(400, "The server name is not a valid path segment.");
+  const name = mcpServerName(decoded);
+  const home = hub.store.home;
+  try {
+    updateUserMcpConfig(home, (servers) => {
+      if (!Object.hasOwn(servers, name)) {
+        if (projectServerNames(hub).has(name)) {
+          throw httpError(409, `${name}: a project-level server of this folder provides this name; it is read-only here.`);
+        }
+        const owner = pluginServerOwner(hub, name);
+        if (owner !== null) {
+          throw httpError(409, `${name}: the plugin "${owner}" provides this name; it is read-only here.`);
+        }
+        throw httpError(404, `${name}: no such user-level MCP server.`);
+      }
+      delete servers[name];
+    });
+  } catch (err) {
+    throw writeFailure(err);
+  }
+  await hub.startMcp();
+  return { ok: true };
+}
+
+const MAX_DISABLED_TOOLS = 500;
+const MAX_DISABLED_TOOL_CHARS = 200;
+
+/** The `disabled_tools` setting: null clears it; each name is bounded like any other id. */
+function validateDisabledTools(value: unknown): string[] | null {
+  if (value === null) return null;
+  if (!Array.isArray(value)) throw httpError(400, "disabled_tools must be an array of tool names.");
+  if (value.length > MAX_DISABLED_TOOLS) {
+    throw httpError(400, `At most ${MAX_DISABLED_TOOLS} tools can be disabled.`);
+  }
+  return value.map((entry) => {
+    if (typeof entry !== "string") throw httpError(400, "Each disabled tool name must be a string.");
+    if (entry.length > MAX_DISABLED_TOOL_CHARS) {
+      throw httpError(400, `A disabled tool name must be at most ${MAX_DISABLED_TOOL_CHARS} characters.`);
+    }
+    return entry;
+  });
+}
+
+function putUserHooks(hub: WebHub, data: Record<string, unknown>): { hooks: unknown[] } {
+  let rows;
+  try {
+    rows = validateHookRows(data.hooks);
+  } catch (err) {
+    throw httpError(400, errorText(err));
+  }
+  try {
+    writeUserHookRows(rows, { home: hub.store.home });
+  } catch (err) {
+    throw writeFailure(err);
+  }
+  return { hooks: rows };
+}
+
+async function installPluginRoute(hub: WebHub, data: Record<string, unknown>): Promise<Record<string, unknown>> {
+  if (typeof data.source !== "string" || data.source.trim() === "") {
+    throw httpError(400, "source must be a non-empty string.");
+  }
+  const opts = pluginOptions(hub);
+  if (data.confirm === true) {
+    // The name comes from the manifest; the folder is written only now. The digest is the one the
+    // preview handed the page: a source that changed since then is refused, so what is installed
+    // is what was read.
+    const digest = data.digest;
+    if (digest !== undefined && typeof digest !== "string") {
+      throw httpError(400, "digest must be a string.");
+    }
+    const { name } = await installPlugin(data.source, { ...opts, ...(digest ? { expectDigest: digest } : {}) });
+    await hub.startMcp();
+    hub.refreshExtensions();
+    return { name, installed: true };
+  }
+  const preview = await previewPlugin(data.source, opts);
+  return {
+    manifest: preview.manifest,
+    files: preview.files,
+    contributes: preview.contributes,
+    digest: preview.digest,
+    installed: false,
+  };
+}
+
+async function pluginToggle(hub: WebHub, rawName: string, enabled: boolean): Promise<{ ok: true }> {
+  const name = decodeSegment(rawName);
+  if (name === null) throw httpError(400, "The plugin name is not a valid path segment.");
+  setPluginEnabled(name, enabled, pluginOptions(hub));
+  await hub.startMcp();
+  hub.refreshExtensions();
+  return { ok: true };
+}
+
+async function pluginRemove(hub: WebHub, rawName: string): Promise<{ ok: true }> {
+  const name = decodeSegment(rawName);
+  if (name === null) throw httpError(400, "The plugin name is not a valid path segment.");
+  removePlugin(name, pluginOptions(hub));
+  await hub.startMcp();
+  hub.refreshExtensions();
+  return { ok: true };
 }
 
 function errorText(err: unknown): string {
@@ -1942,19 +2426,32 @@ async function workbenchGet(res: http.ServerResponse, hub: WebHub, action: strin
   if (action === "state") return json(res, 200, readUiState(hub.store.home));
   if (action === "files") {
     const base = q.get("root") === "session" && sid && hub.store.get(sid) ? hub.store.dir(sid) : cwd;
-    const folder = path.resolve(base, q.get("path") || ".");
+    const asked = q.get("path") || ".";
+    const folder = path.resolve(base, asked);
     if (!folder.startsWith(path.resolve(base))) return json(res, 400, { error: "Select a directory." });
+    // A folder that leads out through a link or a Windows junction would name what lies beyond.
+    if (!insideRoot(base, asked)) return json(res, 400, { error: "Select a directory." });
     return json(res, 200, listFolder(base, folder));
   }
   if (action === "file") {
     const base = q.get("root") === "session" && sid && hub.store.get(sid) ? hub.store.dir(sid) : cwd;
-    const file = path.resolve(base, q.get("path") || ".");
+    const asked = q.get("path") || ".";
+    const file = path.resolve(base, asked);
     if (file !== path.resolve(base) && !file.startsWith(path.resolve(base) + path.sep)) {
       return json(res, 400, { error: "Select a file in this folder." });
     }
+    // A path can stay inside on paper and still lead out through a link or a Windows junction.
+    if (!insideRoot(base, asked)) return json(res, 400, { error: "Select a file in this folder." });
     return json(res, 200, readPreview(file));
   }
   if (action === "git") return json(res, 200, gitStatus(cwd));
+  if (action === "git-review") {
+    const source = q.get("source");
+    if (source !== "unstaged" && source !== "staged" && source !== "branch") {
+      return json(res, 400, { error: "Choose a review source: unstaged, staged or branch." });
+    }
+    return json(res, 200, gitOps.review(cwd, source));
+  }
   if (action === "git-diff") {
     const target = q.get("path");
     return json(res, 200, {
@@ -1963,10 +2460,13 @@ async function workbenchGet(res: http.ServerResponse, hub: WebHub, action: strin
   }
   if (action === "download") {
     const base = q.get("root") === "session" && sid && hub.store.get(sid) ? hub.store.dir(sid) : cwd;
-    const file = path.resolve(base, q.get("path") || ".");
+    const asked = q.get("path") || ".";
+    const file = path.resolve(base, asked);
     if (file !== path.resolve(base) && !file.startsWith(path.resolve(base) + path.sep)) {
       return json(res, 400, { error: "Select a file in this folder." });
     }
+    // A path can stay inside on paper and still lead out through a link or a Windows junction.
+    if (!insideRoot(base, asked)) return json(res, 400, { error: "Select a file in this folder." });
     let body: Buffer;
     try {
       body = fs.readFileSync(file);
@@ -2196,6 +2696,13 @@ async function workbenchPost(res: http.ServerResponse, hub: WebHub, action: stri
       case "stage": return done(gitOps.stage(cwd, paths));
       case "unstage": return done(gitOps.unstage(cwd, paths));
       case "discard": return done(gitOps.discard(cwd, paths));
+      case "apply-hunk": {
+        const mode = String(data.mode ?? "");
+        if (mode !== "stage" && mode !== "unstage" && mode !== "discard") {
+          return json(res, 400, { error: "Unknown apply mode." });
+        }
+        return done(gitOps.applyHunk(cwd, typeof data.patch === "string" ? data.patch : "", mode));
+      }
       case "commit":
         return done(gitOps.commit(cwd, String(data.message ?? ""), {
           amend: data.amend === true, signoff: data.signoff === true,

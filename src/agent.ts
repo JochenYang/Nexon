@@ -6,7 +6,7 @@ import { FallbackProvider, OpenAIChatProvider, OpenAIJsonProvider, type Provider
 import { providerForResolved } from "./providers/factory.js";
 import { resolveProvider, type ResolvedProvider } from "./providers/resolve.js";
 import { lookupModelCached } from "./providers/model-catalog.js";
-import { loadSettings, nexonHome } from "./session.js";
+import { loadSettings, disabledTools, nexonHome } from "./session.js";
 import { modelEntry, modelInputs, readSearchKey } from "./providers/store.js";
 import { runBash, truncateMiddle, filterEnv, type BashResult } from "./bash.js";
 import { Transcript } from "./transcript.js";
@@ -26,6 +26,7 @@ import {
   runBuiltinTool,
   searchConfigured,
   searchEndpointOf,
+  toolDefinitionName,
 } from "./tools/index.js";
 import type { Config, ChatMessage, ContentPart, Meta, RunResult, ToolCall } from "./types.js";
 
@@ -77,6 +78,11 @@ export interface AgentOptions {
   imageBudgetBytes?: number;
   /** Wraps a provider built by `setModel`, so a session keeps its trace wrapper after a switch. */
   providerWrapper?: (provider: Provider) => Provider;
+  /**
+   * Show a long command's output while it runs (`tool_output` events). Off by default: without the
+   * setting not one such event is emitted, and the tool's end still carries the whole output.
+   */
+  progressUpdates?: boolean;
 }
 
 /** Options for one message in an interactive session. */
@@ -116,6 +122,15 @@ const AUTO_COMPACT_BUFFER_TOKENS = 13_000;
 const AUTO_COMPACT_MIN_OUTPUT_RESERVE = 21_000;
 const AUTO_COMPACT_OUTPUT_RESERVE_RATIO = 0.08;
 const AUTO_COMPACT_DEFAULT_OUTPUT_RESERVE = 32_000;
+
+/**
+ * When a running command's output starts being streamed: not at all for the first second, so a
+ * short command (the common case) adds no traffic, and then no more often than the interval or the
+ * byte count below. One event per burst, not one per read.
+ */
+const PROGRESS_START_DELAY_MS = 1_000;
+const PROGRESS_MIN_INTERVAL_MS = 300;
+const PROGRESS_MIN_BYTES = 256;
 
 /**
  * The built-in tools that only read. Everything else — a command, `write`, `edit`, and any tool an
@@ -318,6 +333,7 @@ export class Agent {
   private summarizer: AgentOptions["summarizer"];
   private imageInput: () => boolean;
   private imageBudgetBytes: number;
+  private readonly progressUpdates: boolean;
   private readonly home: string;
   private providerId: string | null = null;
   /** What the built-in search needs, read once per turn; null until the turn asks. */
@@ -407,15 +423,30 @@ export class Agent {
     return this.search;
   }
 
-  /** Whether the built-in `websearch` can work; when it cannot, it is not offered at all. */
+  /**
+   * Whether the built-in `websearch` is offered: it needs an endpoint and a key, and the model
+   * must not already search on its provider's side — two searches for one job, where the model's
+   * own is the one that sees the results.
+   */
   private websearchConfigured(): boolean {
+    if (this.provider?.searchesItself === true) return false;
     const { settingsUrl, storedKey } = this.searchOptions();
     return searchConfigured(process.env, settingsUrl, storedKey);
   }
 
+  /** The names `settings.json` disables right now; read per call so a save applies to the next one. */
+  private disabledToolNames(): Set<string> {
+    return new Set(disabledTools(this.home));
+  }
+
   /** bash plus the built-in tools and whatever else this session offers (MCP tools). */
   private tools(): unknown[] {
-    return [BASH_TOOL, ...builtinToolDefinitions({ websearch: this.websearchConfigured() }), ...this.extraTools];
+    const off = this.disabledToolNames();
+    return [BASH_TOOL, ...builtinToolDefinitions({ websearch: this.websearchConfigured() }), ...this.extraTools]
+      .filter((definition) => {
+        const name = toolDefinitionName(definition);
+        return name === null || !off.has(name);
+      });
   }
 
   /**
@@ -514,6 +545,7 @@ export class Agent {
     }
     this.meta = newMeta();
     this.onEvent = opts.onEvent ?? (() => {});
+    this.progressUpdates = opts.progressUpdates === true;
     this.home = opts.home ?? nexonHome();
     this.providerId = opts.providerId ?? null;
     this.progress = new ProgressTracker({
@@ -782,6 +814,15 @@ export class Agent {
   /** Execute one tool call and return the tool-result message. */
   private async executeTool(tc: ToolCall, signal?: AbortSignal): Promise<ChatMessage> {
     this.meta.toolCalls++;
+    // A disabled tool is refused here as well as left out of the definitions: a model can still
+    // name a tool it remembers from an earlier call, and that must not run.
+    if (this.disabledToolNames().has(tc.name)) {
+      const why = `"${tc.name}" is disabled in settings (disabled_tools)`;
+      const card = { command: describeToolCall(tc.name, tc.arguments), description: `tool ${tc.name}` };
+      this.observe("tool_start", { name: tc.name, args: card });
+      this.observe("tool_end", { name: tc.name, args: card, output: `Not run: ${why}.`, ok: false, status: "denied" });
+      return { role: "tool", tool_call_id: tc.id, content: `[nexon] tool not run: ${why}.` };
+    }
     if (tc.name !== "bash") return this.executeForeignTool(tc, signal);
     const cmd = typeof tc.arguments.command === "string" ? tc.arguments.command : "";
     const asked = tc.arguments.timeout_s;
@@ -834,7 +875,31 @@ export class Agent {
     // anything, and it is about to run.
     this.beforeWrite?.();
     this.observe("tool_start", { name: "bash", args: { command: cmd, description: tc.arguments.description } });
-    const res: BashResult = await runBash(cmd, this.cfg.workdir, timeout, env, signal);
+    // What the page is shown while the command runs: only with the setting on, only after the
+    // command has been running a moment, and then in throttled bursts instead of per read.
+    const startedAt = Date.now();
+    let pending = "";
+    let sentAt = 0;
+    let sentChars = 0;
+    const outputLimit = this.cfg.toolOutputMaxChars;
+    const onOutput = this.progressUpdates
+      ? (delta: string) => {
+          // The page keeps every delta it is sent, so a command that prints for minutes would grow
+          // the conversation without bound. It stops at the size the result itself is cut to; the
+          // full output is still in the log file the truncated result names.
+          if (sentChars >= outputLimit) return;
+          pending += delta;
+          const now = Date.now();
+          if (now - startedAt < PROGRESS_START_DELAY_MS) return;
+          if (pending.length < PROGRESS_MIN_BYTES && now - sentAt < PROGRESS_MIN_INTERVAL_MS) return;
+          if (sentChars + pending.length > outputLimit) pending = pending.slice(0, outputLimit - sentChars);
+          this.observe("tool_output", { delta: pending });
+          sentChars += pending.length;
+          pending = "";
+          sentAt = now;
+        }
+      : undefined;
+    const res: BashResult = await runBash(cmd, this.cfg.workdir, timeout, env, signal, onOutput);
     this.meta.bashCalls++;
 
     let body = res.output;

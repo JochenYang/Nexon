@@ -117,7 +117,7 @@ export function PanelTabs({
                 onCloseTab(row.id);
               }}
               className={cn(
-                "group relative flex h-7 min-w-[4.5rem] max-w-[9.75rem] flex-1 basis-[9.75rem] shrink-0 cursor-pointer items-center gap-1.5 rounded-lg px-1.5 text-body outline-none transition-colors",
+                "group relative flex h-7 min-w-[4.5rem] max-w-[9.75rem] flex-1 basis-[9.75rem] shrink-0 cursor-pointer items-center gap-1.5 rounded-lg px-1.5 outline-none transition-colors",
                 "focus-visible:ring-2 focus-visible:ring-ring",
                 selected
                   ? "bg-sidebar-accent text-foreground shadow-sm"
@@ -125,7 +125,9 @@ export function PanelTabs({
               )}
             >
               <row.icon className="size-icon-s shrink-0" aria-hidden="true" />
-              <span className={cn("min-w-0 flex-1 truncate", selected && "pr-5")}>{row.label}</span>
+              {/* The size sits here, not on the pill: the pill's own classes carry a text colour, and
+                  merging the two would drop one of them. */}
+              <span className={cn("min-w-0 flex-1 truncate text-caption", selected && "pr-5")}>{row.label}</span>
               <button
                 type="button"
                 aria-label={t("closeTab", { title: row.label })}

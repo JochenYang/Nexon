@@ -25,6 +25,9 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
+import { withFileLock } from "./session.js";
+import { atomicWriteJson, restrictFileToCurrentUser } from "./providers/store.js";
+import { listPluginsSafe, pluginContributions, type Plugin } from "./plugins.js";
 
 /** Where a server entry came from; project entries are a trust boundary. */
 export type McpScope = "user" | "project";
@@ -67,11 +70,15 @@ export interface McpServerStatus {
   name: string;
   type: "stdio" | "http";
   scope: McpScope;
+  /** Whether this server is switched on; a blocked project/plugin entry is off. */
+  enabled: boolean;
   state: "starting" | "ready" | "failed" | "stopped";
   error?: string;
   /** Why this server is not running although it is configured. */
   blocked?: string;
   tools: number;
+  /** The entry as the page may edit it; `env` / `headers` values are masked. */
+  config: Record<string, unknown>;
 }
 
 export interface McpToolDefinition {
@@ -169,13 +176,20 @@ function readConfigFile(file: string): Record<string, unknown> | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
-  } catch (err) {
-    throw new Error(`MCP 配置不是合法的 JSON ${file}: ${errorMessage(err)}`, { cause: err });
+  } catch {
+    // The parser's own message can quote the file around the fault; an `env` value there may be a
+    // token, and this text reaches the page as `mcpError`. The reason stays: it is not valid JSON.
+    throw new Error(`MCP 配置不是合法的 JSON ${file}`);
   }
   if (!isRecord(parsed)) {
     throw new Error(`${file}: MCP 配置顶层必须是对象，例如 { "mcpServers": { ... } }`);
   }
   return parsed;
+}
+
+/** One MCP config file's raw root, or null when it is absent. Throws when it cannot be read. */
+export function readMcpConfigFile(file: string): Record<string, unknown> | null {
+  return readConfigFile(file);
 }
 
 function requireString(
@@ -220,7 +234,7 @@ const PROJECT_ENV_REASON = "项目级配置的 env 不能引用 $VAR（需要时
 /** A config file bigger than this is a mistake or an attack, never a server list. */
 const MAX_CONFIG_BYTES = 1 * 1024 * 1024;
 
-function parseServerConfig(file: string, name: string, raw: unknown, scope: McpScope): McpServerConfig {
+export function parseServerConfig(file: string, name: string, raw: unknown, scope: McpScope): McpServerConfig {
   if (!isRecord(raw)) {
     throw new Error(`${file}: mcpServers.${name} 必须是对象`);
   }
@@ -287,64 +301,426 @@ function parseServerConfig(file: string, name: string, raw: unknown, scope: McpS
 }
 
 /**
- * Read `~/.nexon/mcp.json` and `<cwd>/.nexon/mcp.json`.
- * Project-level entries override user-level ones with the same name; disabled
- * entries stay in the list (so callers can show them) but are never started.
+ * Read `~/.nexon/mcp.json`, the servers enabled plugins bring, and `<cwd>/.nexon/mcp.json`.
+ * Project-level entries override the others with the same name; a plugin never shadows the
+ * person's own file, and the earlier plugin name wins between plugins. Disabled entries stay in
+ * the list (so callers can show them) but are never started.
  *
- * `trusted` gates the project file: until the folder is trusted its entries are
- * reported as blocked, and they can neither start nor replace a user-level
- * server. Callers pass the folder's trust state; omitting it means untrusted.
+ * `trusted` gates the project file: until the folder is trusted its entries are reported as
+ * blocked, and they can neither start nor replace a user-level server. Plugin servers are
+ * user-level for loading (parent environment, `$VAR` allowed) but the settings routes keep them
+ * read-only.
  */
-export function readMcpConfig(opts?: { cwd?: string; home?: string; trusted?: boolean }): McpServerConfig[] {
+export function readMcpConfig(opts?: {
+  cwd?: string;
+  home?: string;
+  trusted?: boolean;
+  /** A snapshot to use instead of reading the plugins again. */
+  plugins?: Plugin[];
+}): McpServerConfig[] {
   const home = configHome(opts);
   const cwd = path.resolve(opts?.cwd ?? process.cwd());
   const trusted = opts?.trusted === true;
-  const files: Array<{ file: string; scope: McpScope }> = [
-    { file: path.join(home, "mcp.json"), scope: "user" },
-    { file: path.join(cwd, ".nexon", "mcp.json"), scope: "project" },
-  ];
   const order: string[] = [];
   const byName = new Map<string, McpServerConfig>();
 
-  for (const { file, scope } of files) {
-    // An untrusted folder must not be able to break the user's own servers: a
-    // project file that does not parse is skipped instead of failing the load.
-    // Once the folder is trusted its config is validated strictly again.
-    const strict = scope === "user" || trusted;
-    let root: Record<string, unknown> | null;
-    try {
-      root = readConfigFile(file);
-    } catch (err) {
-      if (strict) throw err;
-      continue;
-    }
-    if (!root) continue;
+  /** Parse one file's entries; a non-strict file drops an entry that does not parse. */
+  const entriesOf = (
+    root: Record<string, unknown> | null,
+    file: string,
+    scope: McpScope,
+    strict: boolean,
+  ): Array<[string, McpServerConfig]> => {
+    if (!root) return [];
     const servers = root.mcpServers;
-    if (servers === undefined) continue;
+    if (servers === undefined) return [];
     if (!isRecord(servers)) {
-      if (!strict) continue;
+      if (!strict) return [];
       throw new Error(`${file}: "mcpServers" 必须是对象`);
     }
+    const out: Array<[string, McpServerConfig]> = [];
     for (const [name, raw] of Object.entries(servers)) {
-      let config: McpServerConfig;
       try {
-        config = parseServerConfig(file, name, raw, scope);
+        out.push([name, parseServerConfig(file, name, raw, scope)]);
       } catch (err) {
         if (strict) throw err;
-        continue;
       }
-      if (scope === "project" && !trusted) {
-        // An untrusted folder must not start anything, and must not be able to
-        // swap out or switch off a server the user configured themselves.
-        if (byName.has(name)) continue;
-        config.enabled = false;
-        config.blocked = UNTRUSTED_REASON;
-      }
-      if (!byName.has(name)) order.push(name);
-      byName.set(name, config);
+    }
+    return out;
+  };
+
+  const userFile = path.join(home, "mcp.json");
+  for (const [name, config] of entriesOf(readConfigFile(userFile), userFile, "user", true)) {
+    order.push(name);
+    byName.set(name, config);
+  }
+
+  // Plugin servers come after the person's own file: a name in `mcp.json` always wins. A
+  // manifest's config is the same shape as an `mcp.json` entry and is validated by the same parser.
+  const plugins = opts?.plugins ?? listPluginsSafe({ cwd, home, trusted });
+  for (const entry of pluginContributions(plugins).mcpServers) {
+    if (byName.has(entry.name)) continue;
+    const owner = plugins.find((plugin) => plugin.name === entry.plugin);
+    const source = path.join(owner?.dir ?? path.join(home, "plugins", entry.plugin), "plugin.json");
+    try {
+      // A plugin's server follows the rules of the scope the plugin came from: a folder's own
+      // plugin is repository-controlled like the folder's `mcp.json`, so it gets the project's
+      // safe environment and no `$VAR` — not the person's whole environment.
+      const config = parseServerConfig(source, entry.name, entry.config, owner?.scope ?? "user");
+      order.push(entry.name);
+      byName.set(entry.name, config);
+    } catch (err) {
+      // One broken plugin must not take the person's own servers down; it is listed as blocked
+      // with the reason, which names the field and never echoes an env/header value.
+      order.push(entry.name);
+      byName.set(entry.name, {
+        name: entry.name,
+        type: "stdio",
+        enabled: false,
+        scope: owner?.scope ?? "user",
+        source,
+        blocked: `插件 "${entry.plugin}" 的服务器配置不合法: ${errorMessage(err)}`,
+      });
     }
   }
+
+  const projectFile = path.join(cwd, ".nexon", "mcp.json");
+  let projectRoot: Record<string, unknown> | null = null;
+  try {
+    // An untrusted folder must not be able to break the user's own servers: a project file that
+    // does not parse is skipped instead of failing the load. Once the folder is trusted its config
+    // is validated strictly again.
+    projectRoot = readConfigFile(projectFile);
+  } catch (err) {
+    if (trusted) throw err;
+  }
+  for (const [name, config] of entriesOf(projectRoot, projectFile, "project", trusted)) {
+    if (!trusted) {
+      // An untrusted folder must not start anything, and must not be able to swap out or switch
+      // off a server someone already configured.
+      if (byName.has(name)) continue;
+      config.enabled = false;
+      config.blocked = UNTRUSTED_REASON;
+    }
+    if (!byName.has(name)) order.push(name);
+    byName.set(name, config);
+  }
+
   return order.map((name) => byName.get(name) as McpServerConfig);
+}
+
+// ---------------------------------------------------------------------------
+// User-level file writes (the settings page)
+// ---------------------------------------------------------------------------
+
+/** What the page receives in place of an `env` or `headers` value. */
+export const MCP_SECRET_MASK = "***";
+const CONFIG_FILE_MODE = 0o600;
+
+/**
+ * A flag whose next `args` element is a credential (`--api-key <key>`). The flag itself stays
+ * visible so the person can see what the argument is for; only the value is replaced.
+ */
+const SECRET_ARG_FLAG = /^--?(api[-_]?key|key|token|secret|password|auth)$/i;
+/** The same names in one element (`--api-key=<key>`, `token=<key>`); the group keeps the `=`. */
+const SECRET_ARG_INLINE = /^((?:--?(?:api[-_]?key|key|token|secret|password|auth)|api[-_]?key|token|secret|password)=)(.+)$/i;
+/** An argument written as a header (`Authorization: Bearer …`); the group keeps the name and colon. */
+const SECRET_ARG_HEADER = /^((?:authorization|proxy-authorization|x-api-key|x-auth-token)\s*:\s*)(.+)$/i;
+/** An argument that is a scheme and its credential (`Bearer …`). */
+const SECRET_ARG_SCHEME = /^((?:bearer|basic)\s+)(.+)$/i;
+/** A URL query parameter that carries a credential. */
+const SECRET_QUERY_NAME = new RegExp(
+  "^(api[-_]?key|key|token|secret|password|auth|access[-_]?token|refresh[-_]?token|id[-_]?token|"
+  + "private[-_]?token|client[-_]?secret|session[-_]?token|access[-_]?key|secret[-_]?key|credential|credentials|"
+  + "jwt|sig|signature|code|x-amz-signature|x-amz-security-token|x-goog-signature|x-goog-credential)$",
+  "i",
+);
+
+/** One place in `args` where a credential sits, and what names it. */
+interface SecretSlot {
+  /** The text that names the secret and stays visible: `--api-key`, `--api-key=`, `Authorization: `. */
+  prefix: string;
+  /** Which occurrence of that prefix it is, so two `--api-key`s keep their own values. */
+  occurrence: number;
+  /** The element that holds the value: the one after a flag, or the element itself. */
+  index: number;
+  /** True when the value is written inside the element (`--api-key=value`). */
+  inline: boolean;
+}
+
+/**
+ * Every credential in an argument list, in order. A slot is named by its prefix and by which
+ * occurrence of that prefix it is — never by position — so a list that had a line added or removed
+ * above a secret still matches what is stored.
+ */
+function secretSlots(args: readonly unknown[]): SecretSlot[] {
+  const seen = new Map<string, number>();
+  const slots: SecretSlot[] = [];
+  const add = (prefix: string, index: number, inline: boolean) => {
+    const occurrence = seen.get(prefix) ?? 0;
+    seen.set(prefix, occurrence + 1);
+    slots.push({ prefix, occurrence, index, inline });
+  };
+  args.forEach((arg, index) => {
+    if (typeof arg !== "string") return;
+    const inline = SECRET_ARG_INLINE.exec(arg) ?? SECRET_ARG_HEADER.exec(arg) ?? SECRET_ARG_SCHEME.exec(arg);
+    if (inline) {
+      add(inline[1], index, true);
+      return;
+    }
+    if (index + 1 < args.length && SECRET_ARG_FLAG.test(arg)) add(arg, index + 1, false);
+  });
+  return slots;
+}
+
+const slotKey = (slot: SecretSlot) => `${slot.prefix}#${slot.occurrence}`;
+
+function maskedArgs(args: readonly string[]): string[] {
+  const out = [...args];
+  for (const slot of secretSlots(args)) {
+    if (slot.index >= out.length) continue;
+    out[slot.index] = slot.inline ? `${slot.prefix}${MCP_SECRET_MASK}` : MCP_SECRET_MASK;
+  }
+  return out;
+}
+
+/**
+ * Mask a URL's userinfo and the values of credential-shaped query parameters, keeping its scheme,
+ * host, path and every other parameter. A string that does not parse is masked whole rather than
+ * shown as it is: it is no longer possible to tell which part is the secret.
+ */
+function maskedUrl(raw: string): string {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return MCP_SECRET_MASK;
+  }
+  if (url.username !== "") url.username = MCP_SECRET_MASK;
+  if (url.password !== "") url.password = MCP_SECRET_MASK;
+  if (url.search !== "") {
+    const params = [...url.searchParams.entries()].map(([name, value]): [string, string] =>
+      SECRET_QUERY_NAME.test(name) ? [name, MCP_SECRET_MASK] : [name, value],
+    );
+    url.search = new URLSearchParams(params).toString();
+  }
+  return url.toString();
+}
+
+export function userMcpFile(home: string): string {
+  return path.join(home, "mcp.json");
+}
+
+/**
+ * The person's own file for a read-modify-write. A file that does not parse throws instead of
+ * being replaced: its other keys are the person's too, and their content is not echoed.
+ */
+export function readUserMcpConfig(home: string): Record<string, unknown> {
+  return readConfigFile(userMcpFile(home)) ?? {};
+}
+
+/**
+ * Read-modify-write the person's own file under the cross-process lock, with credentials-level
+ * permissions. Only `mcpServers` is changed; every other top-level key is kept. A file that does
+ * not parse throws instead of being replaced.
+ */
+export function updateUserMcpConfig(
+  home: string,
+  mutate: (servers: Record<string, unknown>) => void,
+): void {
+  const file = userMcpFile(home);
+  withFileLock(file, () => {
+    const root = readConfigFile(file) ?? {};
+    const current = root.mcpServers;
+    if (current !== undefined && !isRecord(current)) {
+      throw new Error(`${file}: "mcpServers" 必须是对象`);
+    }
+    const servers: Record<string, unknown> = current === undefined ? {} : { ...current };
+    mutate(servers);
+    root.mcpServers = servers;
+    atomicWriteJson(file, root, CONFIG_FILE_MODE, { secureWindows: true });
+    restrictFileToCurrentUser(file, CONFIG_FILE_MODE);
+  });
+}
+
+function maskedMap(value: Record<string, string> | undefined): Record<string, string> | undefined {
+  if (value === undefined) return undefined;
+  return Object.fromEntries(Object.keys(value).map((key) => [key, MCP_SECRET_MASK]));
+}
+
+/** The entry as `mcp.json` stores it, real values included; never send this to the page. */
+export function serverConfigEntry(config: McpServerConfig): Record<string, unknown> {
+  return {
+    type: config.type,
+    ...(config.command !== undefined ? { command: config.command } : {}),
+    ...(config.args !== undefined ? { args: [...config.args] } : {}),
+    ...(config.env !== undefined ? { env: { ...config.env } } : {}),
+    ...(config.cwd !== undefined ? { cwd: config.cwd } : {}),
+    ...(config.url !== undefined ? { url: config.url } : {}),
+    ...(config.headers !== undefined ? { headers: { ...config.headers } } : {}),
+    enabled: config.enabled,
+  };
+}
+
+/** The entry as the page may see it: secrets in `env`, `headers`, `args` and `url` are masked. */
+export function maskedServerConfig(config: McpServerConfig): Record<string, unknown> {
+  const env = maskedMap(config.env);
+  const headers = maskedMap(config.headers);
+  return {
+    type: config.type,
+    ...(config.command !== undefined ? { command: config.command } : {}),
+    ...(config.args !== undefined ? { args: maskedArgs(config.args) } : {}),
+    ...(env !== undefined ? { env } : {}),
+    ...(config.cwd !== undefined ? { cwd: config.cwd } : {}),
+    ...(config.url !== undefined ? { url: maskedUrl(config.url) } : {}),
+    ...(headers !== undefined ? { headers } : {}),
+    enabled: config.enabled,
+  };
+}
+
+/** A masked userinfo or query value keeps the stored component; a missing one is removed. */
+function mergeUrlSecrets(stored: string | undefined, incoming: string): string {
+  let next: URL;
+  try {
+    next = new URL(incoming);
+  } catch {
+    // Not a URL: the parser refuses it for an http server, and nothing was read out of it here.
+    return incoming;
+  }
+  let previous: URL | null = null;
+  if (stored !== undefined) {
+    try {
+      previous = new URL(stored);
+    } catch {
+      previous = null;
+    }
+  }
+  if (next.username === MCP_SECRET_MASK) next.username = previous?.username ?? "";
+  if (next.password === MCP_SECRET_MASK) next.password = previous?.password ?? "";
+  if (next.search !== "") {
+    const storedParams = previous ? [...previous.searchParams.entries()] : [];
+    const kept: Array<[string, string]> = [];
+    for (const [name, value] of next.searchParams.entries()) {
+      if (value === MCP_SECRET_MASK && SECRET_QUERY_NAME.test(name)) {
+        const storedValue = storedParams.find(([storedName]) => storedName === name)?.[1];
+        if (storedValue !== undefined) kept.push([name, storedValue]);
+        continue;
+      }
+      kept.push([name, value]);
+    }
+    next.search = new URLSearchParams(kept).toString();
+  }
+  return next.toString();
+}
+
+/** The scheme, host and port of a URL, or "" when it does not parse. */
+function originOf(raw: string): string {
+  try {
+    return new URL(raw).origin;
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Whether the request still sends the server's secrets where they were stored for: the same kind
+ * of server, started by the same command in the same folder, or reached at the same origin. A mask
+ * is a stand-in for a secret that was stored for one of those; restoring it into another one would
+ * hand the secret to a program or a host the person never gave it to.
+ */
+function sameTarget(stored: McpServerConfig, incoming: Record<string, unknown>): boolean {
+  // The kind of server the request describes: its own `type`, else what its fields say.
+  const type = typeof incoming.type === "string" ? incoming.type : incoming.url !== undefined ? "http" : "stdio";
+  if (type !== stored.type) return false;
+  if (stored.type === "stdio") {
+    if (incoming.command !== undefined && incoming.command !== stored.command) return false;
+    if (incoming.cwd !== undefined && incoming.cwd !== stored.cwd) return false;
+    return true;
+  }
+  if (typeof incoming.url !== "string" || stored.url === undefined) return false;
+  const before = originOf(stored.url);
+  return before !== "" && before === originOf(incoming.url);
+}
+
+/** Whether a request carries a mask anywhere a secret can sit. */
+function carriesMask(incoming: Record<string, unknown>): boolean {
+  const text = JSON.stringify(incoming);
+  return typeof text === "string" && text.includes(MCP_SECRET_MASK);
+}
+
+/**
+ * Merge a request's config over what is stored. In `env` / `headers`, a value of `"***"` keeps the
+ * stored value for that key, any other value replaces it, and a key the request no longer has is
+ * removed. The same rule applies to a credential argument — matched by the flag that names it, not
+ * by its position — and to a URL's userinfo and credential-shaped query values.
+ *
+ * A mask is only ever restored into the server it was stored for. When the request starts another
+ * command, runs in another folder, or points at another origin, the saved secrets are refused
+ * rather than carried over: the person must type them again for the new target.
+ *
+ * The merged object is validated by `parseServerConfig` afterwards.
+ */
+export function mergeServerConfig(
+  stored: McpServerConfig,
+  incoming: Record<string, unknown>,
+): Record<string, unknown> {
+  if (carriesMask(incoming) && !sameTarget(stored, incoming)) {
+    throw new Error(
+      "the server's command, folder or address changed, so its saved secrets cannot be kept: enter them again for the new target",
+    );
+  }
+  const merged: Record<string, unknown> = { ...incoming };
+
+  const args = incoming.args;
+  if (args === undefined) {
+    delete merged.args;
+  } else if (Array.isArray(args)) {
+    const storedArgs = stored.args ?? [];
+    const storedValues = new Map(secretSlots(storedArgs).map((slot) => [slotKey(slot), storedArgs[slot.index]]));
+    const out: unknown[] = [...args];
+    const drop = new Set<number>();
+    for (const slot of secretSlots(args)) {
+      const value = out[slot.index];
+      const masked = slot.inline ? value === `${slot.prefix}${MCP_SECRET_MASK}` : value === MCP_SECRET_MASK;
+      if (!masked) continue;
+      const previous = storedValues.get(slotKey(slot));
+      // With nothing stored for this flag the placeholder is dropped rather than saved as a value.
+      if (previous === undefined) {
+        drop.add(slot.index);
+        continue;
+      }
+      out[slot.index] = slot.inline ? `${slot.prefix}${String(previous).slice(slot.prefix.length)}` : previous;
+    }
+    merged.args = out.filter((_, index) => !drop.has(index));
+  }
+
+  const url = incoming.url;
+  if (url === undefined) {
+    delete merged.url;
+  } else if (typeof url === "string") {
+    merged.url = mergeUrlSecrets(stored.url, url);
+  }
+
+  for (const field of ["env", "headers"] as const) {
+    const next = incoming[field];
+    if (next === undefined) {
+      delete merged[field];
+      continue;
+    }
+    if (!isRecord(next)) continue; // The parser names the field for a value of the wrong shape.
+    const storedMap = stored[field] ?? {};
+    const out: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(next)) {
+      if (value === MCP_SECRET_MASK) {
+        if (Object.hasOwn(storedMap, key)) out[key] = storedMap[key];
+        continue;
+      }
+      // Any other value (including one of the wrong type) is kept for the parser to judge.
+      out[key] = value;
+    }
+    merged[field] = out;
+  }
+  return merged;
 }
 
 // ---------------------------------------------------------------------------
@@ -610,11 +986,16 @@ export class McpRegistry {
         name: r.config.name,
         type: r.config.type,
         scope: r.config.scope,
+        enabled: r.config.enabled,
         state: r.state,
         tools: r.state === "ready" ? r.tools.length : 0,
+        config: maskedServerConfig(r.config),
       };
       if (r.error !== undefined) status.error = r.error;
       if (r.config.blocked !== undefined) status.blocked = r.config.blocked;
+      // A server the config disables is listed with the reason too: dropping it would read as
+      // "none configured" instead of "this one was switched off".
+      else if (!r.config.enabled) status.blocked = "该服务器在配置中被禁用（enabled: false）";
       return status;
     });
   }

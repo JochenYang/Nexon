@@ -39,7 +39,9 @@
 | W7 | P0 | 验证：渲染层 tsc/lint/build、页面文件硬编码 0 命中、i18n 测试、巡检（设置页步骤） | 主智能体 | [x] 渲染层 tsc 0 / oxlint 0 / build OK；字符串测试 13/13；页面文件硬编码 0 命中（187 文件 / 122 命中全在 `index.css` 与 beUI 组件）；功能巡检 **31/31** |
 
 ## 契约
-- 页面 id：`general | appearance | shortcuts | models | context | tools | data | nexon`。
+- 页面 id（2026-12-07 与实现对齐）：`general | appearance | shortcuts | terminal | models | memory | tools | extensions | data`，另有供应商页 `providers`（它是一块自己的工作区，铺满面板并在内部滚动）。
+  计划里的 `context` 与 `nexon` 两页没有落地：上下文用量在会话页的计量条里，版本与更新在 General 的「更新」卡片、关于弹窗里，高级路径在 Data 页。
+- `extensions` 页在 2026-12-07 随 MCP 与插件一批加入（`docs/plans/mcp-and-plugins.md`）。
 - 导航按钮：`data-testid="settings-page-<id>"`，当前页 `aria-current="page"`。
 - 每页：`<h2>` 标题 + 一句说明；内容是若干 `Card`，`Card` 内是 `Row`（左：名称 + 可选说明；右：控件）。
 - 所有文案走 `useSettingsStrings().t`；页面文件不允许硬编码颜色/尺寸（Tailwind 语义类 + 设计令牌）。

@@ -1193,9 +1193,9 @@ async function runTour(win, context = {}) {
 
   await step("trust", async () => {
     // The conversation here belongs to no project, so it runs in Nexon's own scratch folder: it
-    // asks for no trust. Only a folder the person opened does.
-    const banner = await js(`Boolean(document.querySelector('[data-testid=trust-banner]'))`);
-    return { ok: banner === false, banner };
+    // asks for no trust. Only a folder the person opened does, and it asks in a dialog.
+    const dialog = await js(`Boolean(document.querySelector('[data-testid=trust-dialog]'))`);
+    return { ok: dialog === false, dialog };
   });
 
   await step("window", async () => {
@@ -1560,13 +1560,13 @@ async function runTour(win, context = {}) {
     };
   });
 
-  // A folder the person opened is asked about: the banner shows until they trust it. This is the
+  // A folder the person opened is asked about: the dialog stays until they trust it. This is the
   // other half of the `trust` step, which only proves that a conversation with no project is not.
   await step("projectTrust", async () => {
     const folder = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-tour-untrusted-"));
     const name = path.basename(folder);
     // A folder isolated after an unattended run found its `.nexon/` changed must not read as one that
-    // was never trusted: its banner says it was isolated. The record is written the way the service
+    // was never trusted: its dialog says it was isolated. The record is written the way the service
     // writes it, so the conversation is opened already isolated; trusting the folder lifts it.
     const quarantineFile = tourHome ? path.join(tourHome, "quarantine.json") : "";
     const isolatedNow = () => {
@@ -1608,17 +1608,17 @@ async function runTour(win, context = {}) {
       await js(`(() => { const row = ${folderRow}; if (row && row.getAttribute('aria-expanded') !== 'true') row.click(); })()`);
       const nested = await wait(`${inFolder(name)}.length > 0`, 4000);
       const opened = await js(`(() => { const row = ${inFolder(name)}[0]; if (!row) return false; row.click(); return true; })()`);
-      const asked = await wait(`document.querySelector('[data-testid=trust-banner]')`, 6000);
-      // The isolated banner is told apart by what it says, not only by its mark.
+      const asked = await wait(`document.querySelector('[data-testid=trust-dialog]')`, 6000);
+      // The isolated folder is told apart by what the dialog says, not only by its mark.
       const quarantineShown = await js(
-        `document.querySelector('[data-testid=trust-banner]')?.dataset.quarantined === 'true'`,
+        `document.querySelector('[data-testid=trust-dialog]')?.dataset.quarantined === 'true'`,
       );
-      const bannerTitle = await js(
-        `(document.querySelector('[data-testid=trust-banner] p')?.textContent || '').trim()`,
+      const dialogTitle = await js(
+        `(document.querySelector('[data-testid=trust-dialog] h2')?.textContent || '').trim()`,
       );
       const clicked = (await clickText("Trust this folder")) || (await clickText("信任此文件夹"));
-      // The toast that confirms the trust carries the same words, so the banner itself is what counts.
-      const gone = await wait(`!document.querySelector('[data-testid=trust-banner]')`, 6000);
+      // The dialog closes once the folder is trusted; nothing else carries those words.
+      const gone = await wait(`!document.querySelector('[data-testid=trust-dialog]')`, 6000);
       const lifted = !isolatedNow();
       // Diagnostics: a shell left in this folder would keep the step's own temporary directory locked.
       const dock = await js(
@@ -1629,7 +1629,7 @@ async function runTour(win, context = {}) {
         ok: added && Boolean(made) && listed && nested && opened && asked && clicked && gone
           && (!isolated || (quarantineShown && lifted)),
         added, made: Boolean(made), listed, nested, opened, asked, clicked, gone, dock,
-        isolated, quarantineShown, bannerTitle, lifted,
+        isolated, quarantineShown, dialogTitle, lifted,
       };
     } finally {
       // The folder is the walkthrough's own; a lock Windows still holds must not fail the step, so it is

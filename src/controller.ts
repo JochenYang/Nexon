@@ -3,7 +3,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { Agent, type GateVerdict } from "./agent.js";
-import { SessionStore, isQuarantined, isScratch, isTrusted, trustFolder, type SessionRecord } from "./session.js";
+import { SessionStore, isQuarantined, isScratch, isTrusted, loadSettings, trustFolder, type SessionRecord } from "./session.js";
 import { overlapMessage, workdirOverlapsHome } from "./unattended.js";
 import { runBash, filterEnv } from "./bash.js";
 import { gitEnvironment, resolveTrustedBinary } from "./trusted-bin.js";
@@ -304,7 +304,7 @@ export class SessionController {
     // The instruction files that apply in this folder, named in the prompt for the model to read
     // when it needs them; the project's own only once the folder is trusted.
     this.instructions = this.trusted() ? listInstructions(opts.cwd, { trustedRoot: opts.cwd, home }) : [];
-    this.userCommands = listCommands({ cwd: opts.cwd, home });
+    this.userCommands = listCommands({ cwd: opts.cwd, home, trusted: this.trusted() });
     try {
       // The change card never names Nexon's own home when the working folder contains it: its
       // files can hold a key. They are still snapshotted, so a rewind puts them back like any other.
@@ -324,6 +324,8 @@ export class SessionController {
       // Every model call this session makes is recorded (sanitized) for the trace view.
       provider: this.tracedProvider(opts.provider),
       resume: hasTranscript,      onEvent: (kind, data) => this.onAgentEvent(kind, data),
+      // A long command's output while it runs, when the page asked for progress updates (on by default).
+      progressUpdates: loadSettings(home).progress_updates !== false,
       promptSuffix: [skillPrompt(this.skills), instructionPrompt(this.instructions)].filter(Boolean).join("\n\n"),
       extraTools: opts.mcp ? mcpToolDefinitions(opts.mcp.tools) : [],
       callTool: opts.mcp
@@ -358,6 +360,9 @@ export class SessionController {
     const name = raw.constructor?.name;
     const label = name && name !== "Object" ? name : "provider";
     return {
+      // What the wrapper wraps decides what the agent may ask of it: a provider that searches on
+      // its own side must still say so, or the built-in search would be offered beside its own.
+      ...(raw.searchesItself === true ? { searchesItself: true } : {}),
       chat: (messages, tools, cfg, onEvent, opts) => withTrace(
         this.trace,
         {
@@ -644,6 +649,11 @@ export class SessionController {
         this.liveToolStarted = Date.now() / 1000;
         this.liveTool = { name: String(d.name ?? "bash"), args: d.args ?? {} };
         this.emit({ type: "tool_start", name: String(d.name ?? "bash"), args: d.args ?? {} });
+        break;
+      case "tool_output":
+        // The live card only: the journal keeps the whole output in `tool_end`, so a reload shows
+        // the finished text once rather than its pieces.
+        this.emit({ type: "tool_output", delta: String(d.delta ?? "") });
         break;
       case "tool_end": {
         const args = (d.args ?? {}) as Record<string, unknown>;
@@ -1477,6 +1487,30 @@ export class SessionController {
   }
 
   /**
+   * The plugins changed (installed, switched on or off, removed): read the skills and the commands
+   * again, so a session that is already open offers what a plugin brought in without being
+   * reopened. Skills that are new go into the system prompt the way trusting a folder adds its
+   * own; a turn that is running owns the transcript, so their block waits for it to end.
+   */
+  refreshExtensions(): void {
+    const known = new Set(this.skills.map((skill) => `${skill.name}\u0000${skill.description}\u0000${skill.path}`));
+    try {
+      this.skills = listSkills({ cwd: this.cwd, home: this.store.home, trusted: this.trusted() });
+      this.userCommands = listCommands({ cwd: this.cwd, home: this.store.home, trusted: this.trusted() });
+    } catch {
+      // A plugin store that cannot be read must not take an open session down; the extensions page
+      // reports the reason, and the session keeps the skills and commands it already had.
+      return;
+    }
+    const block = skillPrompt(this.skills.filter(
+      (skill) => !known.has(`${skill.name}\u0000${skill.description}\u0000${skill.path}`),
+    ));
+    if (block) this.pendingSkillBlock = block;
+    this.flushSkillBlock();
+    this.emit({ type: "state", state: this.state() });
+  }
+
+  /**
    * Add what a mid-session trust brought in, once no turn is writing the transcript: the skills
    * and the instruction files that were left out while the folder was untrusted.
    */
@@ -1739,10 +1773,12 @@ export class SessionController {
     if (key === "mode" && typeof value === "string" && ["plan", "confirm", "autonomous", "full"].includes(value)) {
       this.patch({ mode: value });
     }
-    if (key === "reasoning_effort" && isReasoningEffort(value)) {
+    if (key === "reasoning_effort") {
       // Session-scoped: `session.ts` owns the persisted settings keys, so this
-      // stays on the live config rather than in settings.json.
-      this.agent.cfg.reasoningEffort = value;
+      // stays on the live config rather than in settings.json. "Model default"
+      // (an empty value) must clear what the session had, or the old level stays.
+      if (value === "" || value === null) delete this.agent.cfg.reasoningEffort;
+      else if (isReasoningEffort(value)) this.agent.cfg.reasoningEffort = value;
     }
     return { state: this.state() };
   }

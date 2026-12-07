@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
+import { listPluginsSafe, pluginContributions, type Plugin } from "./plugins.js";
 
 /**
  * Skills are prompt-time instructions discovered on disk. They are deliberately
@@ -11,7 +12,7 @@ import { parse as parseYaml } from "yaml";
  * A project's own skills are its configuration, like its hooks: their names and descriptions reach
  * the model's context, so an untrusted folder's skills are not read at all.
  */
-export type SkillSource = "nexon" | "agents" | "project";
+export type SkillSource = "nexon" | "agents" | "plugin" | "project";
 
 export interface Skill {
   /** Directory name or file basename; on conflicts the higher-priority root wins. */
@@ -35,6 +36,8 @@ export interface SkillOptions {
   home?: string;
   /** Only a trusted folder's `.nexon/skills` and `.agents/skills` are read. */
   trusted?: boolean;
+  /** A snapshot to use instead of reading the plugins again. */
+  plugins?: Plugin[];
 }
 
 interface ScanRoot {
@@ -62,6 +65,16 @@ export function skillRoots(opts?: SkillOptions): ScanRoot[] {
     { path: path.join(nexonHome(opts), "skills"), source: "nexon" },
     { path: path.join(os.homedir(), ".agents", "skills"), source: "agents" },
   ];
+  // A plugin's roots sit between the person's own skills and the folder's: installed plugins are
+  // the person's configuration, the repository's own files are not until the folder is trusted.
+  const plugins = opts?.plugins ?? listPluginsSafe({
+    cwd,
+    home: nexonHome(opts),
+    trusted: opts?.trusted === true,
+  });
+  for (const root of pluginContributions(plugins).skillRoots) {
+    roots.push({ path: root, source: "plugin" });
+  }
   // Fail closed: a folder whose configuration is not the person's contributes nothing.
   if (opts?.trusted === true) {
     roots.push({ path: path.join(cwd, ".nexon", "skills"), source: "project" });

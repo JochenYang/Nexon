@@ -1,7 +1,7 @@
 "use client";
 // beui.dev/components/agents/chat-app
 
-import { ChevronDown } from "lucide-react";
+import { ChevronRight } from "lucide-react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { type ReactNode, useId, useLayoutEffect, useRef, useState } from "react";
 import { AgentDisclosure } from "@/components/agents/agent-disclosure";
@@ -228,13 +228,15 @@ export function AgentActivity({
               ? renderCompletedStatus({ summary: completedSummary, duration })
               : completedSummary}
           </span>
+          {/* Local patch: every disclosure in Nexon points along its row when closed and down when
+              open. The library turns a closed one down and an open one up. */}
           <motion.span
             aria-hidden="true"
-            animate={{ rotate: expanded ? 180 : 0 }}
-            transition={reduce ? { duration: 0 } : SPRING_SWAP}
+            animate={{ rotate: expanded ? 90 : 0 }}
+            transition={reduce ? { duration: 0 } : SPRING_SWAP }
             className="inline-flex shrink-0 text-muted-foreground/70 group-hover:text-foreground"
           >
-            <ChevronDown className="size-3.5" />
+            <ChevronRight className="size-3.5" />
           </motion.span>
         </button>
       )}

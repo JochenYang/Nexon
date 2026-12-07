@@ -1,6 +1,6 @@
 "use client";
 
-import { BookOpenText, ChevronDown, ExternalLink, Globe2 } from "lucide-react";
+import { BookOpenText, ChevronRight, ExternalLink, Globe2 } from "lucide-react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
   type ReactNode,
@@ -375,13 +375,15 @@ export function Citations({
         <span className="rounded-full bg-foreground/[0.06] px-1.5 py-0.5 text-[11px] font-medium tabular-nums">
           {citations.length}
         </span>
+        {/* Local patch: every disclosure in Nexon points along its row when closed and down when
+            open. The library turns a closed one down and an open one up. */}
         <motion.span
           aria-hidden="true"
-          animate={{ rotate: currentOpen ? 180 : 0 }}
+          animate={{ rotate: currentOpen ? 90 : 0 }}
           transition={reduce ? { duration: 0 } : SPRING_SWAP}
           className="text-muted-foreground/60"
         >
-          <ChevronDown className="size-3.5" />
+          <ChevronRight className="size-3.5" />
         </motion.span>
       </button>
 

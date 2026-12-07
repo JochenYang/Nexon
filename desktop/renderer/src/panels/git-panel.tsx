@@ -45,6 +45,7 @@ import {
   SectionTitle,
   errorText,
   useAsync,
+  useFilledHeight,
 } from "./shared";
 import { usePanelStrings } from "./use-panel-strings";
 
@@ -62,7 +63,6 @@ type Confirm =
 
 /** How many diff lines the panel draws; a huge patch scrolls instead of mounting. */
 const MAX_DIFF_LINES = 2000;
-const FILE_TABLE_HEIGHT = 320;
 const FILE_ROW_HEIGHT = 32;
 
 /** What each status letter is painted in: a list of one colour says nothing about what changed. */
@@ -230,8 +230,8 @@ export function GitPanel({ cwd, refreshKey = 0 }: { cwd: string; refreshKey?: nu
   const unstaged = status.files.filter(isUnstaged);
 
   return (
-    <div className="flex flex-col gap-3">
-      <div className="flex items-center gap-2">
+    <div className="flex h-full min-h-0 flex-col gap-3">
+      <div className="flex shrink-0 items-center gap-2">
         <div className="min-w-0 flex-1">
           <Tooltip>
             <TooltipTrigger asChild>
@@ -253,6 +253,41 @@ export function GitPanel({ cwd, refreshKey = 0 }: { cwd: string; refreshKey?: nu
         </IconButton>
       </div>
 
+      {/* Syncing with the remote belongs to the branch, not to one list of files, so it sits under
+          the branch and above the tabs: it is reachable from every tab and leaves the lists the
+          height that is left. Only what can work is shown: without a remote there is nothing to
+          pull from or push to, and without an upstream branch git refuses both. Setting an
+          upstream needs the remote and branch named, which the service does not pass yet. */}
+      {hasRemote && status.upstream ? (
+        <div className="flex shrink-0 flex-wrap items-center gap-1" data-testid="git-sync">
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={working}
+            onClick={() => void run(t("gitPull"), "pull")}
+          >
+            {t("gitPull")}
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={working}
+            onClick={() => void run(t("gitPush"), "push", {})}
+          >
+            {t("gitPush")}
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={working}
+            onClick={() => setConfirm({ kind: "force-push" })}
+            className="text-destructive"
+          >
+            {t("gitForcePush")}
+          </Button>
+        </div>
+      ) : null}
+
       {failure ? <PanelError message={failure} /> : null}
       {confirm ? (
         <ConfirmCard
@@ -268,7 +303,7 @@ export function GitPanel({ cwd, refreshKey = 0 }: { cwd: string; refreshKey?: nu
         />
       ) : null}
 
-      <Tabs<GitTab> value={tab} onValueChange={setTab} variant="underline">
+      <Tabs<GitTab> value={tab} onValueChange={setTab} variant="underline" className="flex min-h-0 flex-1 flex-col">
         <TabsList>
           <TabsTrigger value="changes">{t("gitChanges")}</TabsTrigger>
           <TabsTrigger value="branches">{t("gitBranches")}</TabsTrigger>
@@ -278,7 +313,36 @@ export function GitPanel({ cwd, refreshKey = 0 }: { cwd: string; refreshKey?: nu
           {hasRemote ? <TabsTrigger value="pr">{t("gitPullRequest")}</TabsTrigger> : null}
         </TabsList>
 
-        <TabsContent value="changes" className="flex flex-col gap-4">
+        <TabsContent value="changes" className="flex min-h-0 flex-1 flex-col gap-4">
+          {/* The commit is the reason the lists exist, so it is the first thing on the tab: write
+              the message, press the button, then look at what the lists say. */}
+          <div className="flex shrink-0 items-end gap-2" data-testid="git-commit">
+            <Input
+              label={t("gitCommitMessage")}
+              value={message}
+              onChange={(value) => {
+                setMessage(value);
+                if (messageError && value.trim()) setMessageError(false);
+              }}
+              error={messageError ? t("gitCommitRequired") : undefined}
+              disabled={working}
+              onKeyDown={(event) => {
+                if (event.key !== "Enter") return;
+                event.preventDefault();
+                void commit();
+              }}
+              classNames={{ root: "min-w-0 flex-1", field: "h-8 rounded-md", input: "text-body" }}
+            />
+            <Button
+              size="sm"
+              disabled={working}
+              onClick={() => void commit()}
+              className="h-8 shrink-0"
+            >
+              {t("gitCommit")}
+            </Button>
+          </div>
+
           {status.files.length === 0 ? (
             <PanelEmpty>{t("gitClean")}</PanelEmpty>
           ) : (
@@ -350,66 +414,6 @@ export function GitPanel({ cwd, refreshKey = 0 }: { cwd: string; refreshKey?: nu
               staged={diff.staged}
               onClose={() => setDiff(null)}
             />
-          ) : null}
-
-          <div className="flex flex-col gap-2">
-            <Input
-              label={t("gitCommitMessage")}
-              value={message}
-              onChange={(value) => {
-                setMessage(value);
-                if (messageError && value.trim()) setMessageError(false);
-              }}
-              error={messageError ? t("gitCommitRequired") : undefined}
-              disabled={working}
-              onKeyDown={(event) => {
-                if (event.key !== "Enter") return;
-                event.preventDefault();
-                void commit();
-              }}
-              classNames={{ field: "h-8 rounded-md", input: "text-body" }}
-            />
-            <Button
-              size="sm"
-              disabled={working}
-              onClick={() => void commit()}
-              className="self-start"
-            >
-              {t("gitCommit")}
-            </Button>
-          </div>
-
-          {/* Only what can work is shown: without a remote there is nothing to pull from or push
-              to, and without an upstream branch git refuses both. Setting an upstream needs the
-              remote and branch named, which the service does not pass yet. */}
-          {hasRemote && status.upstream ? (
-            <div className="flex flex-wrap items-center gap-1">
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={working}
-                onClick={() => void run(t("gitPull"), "pull")}
-              >
-                {t("gitPull")}
-              </Button>
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={working}
-                onClick={() => void run(t("gitPush"), "push", {})}
-              >
-                {t("gitPush")}
-              </Button>
-              <Button
-                variant="ghost"
-                size="sm"
-                disabled={working}
-                onClick={() => setConfirm({ kind: "force-push" })}
-                className="text-destructive"
-              >
-                {t("gitForcePush")}
-              </Button>
-            </div>
           ) : null}
         </TabsContent>
 
@@ -648,8 +652,10 @@ function FileGroup({ title, count, empty, actions, children }: {
   children: ReactNode;
 }) {
   return (
-    <section className="flex flex-col gap-2">
-      <div className="flex flex-wrap items-center gap-1">
+    // A group with files takes a share of the height the tab has left; an empty one only takes
+    // its own line, so the list that has files gets the room.
+    <section className={cn("flex flex-col gap-2", count > 0 && "min-h-0 flex-1")}>
+      <div className="flex shrink-0 flex-wrap items-center gap-1">
         <SectionTitle className="min-w-0 flex-1">{title} · {count}</SectionTitle>
         {actions}
       </div>
@@ -720,15 +726,19 @@ function FileTable({ files, kind, busy, onStage, onUnstage, onDiscard, onDiff }:
     },
   ], [busy, kind, onDiff, onDiscard, onStage, onUnstage, t]);
 
+  // The table takes the height its group was given, down to a header and three rows.
+  const { ref, height } = useFilledHeight(FILE_ROW_HEIGHT * 4);
   return (
-    <Table
-      data={files}
-      columns={columns}
-      getRowId={(file) => file.path}
-      rowHeight={FILE_ROW_HEIGHT}
-      height={FILE_TABLE_HEIGHT}
-      className="rounded-md"
-    />
+    <div ref={ref} className="min-h-0 flex-1">
+      <Table
+        data={files}
+        columns={columns}
+        getRowId={(file) => file.path}
+        rowHeight={FILE_ROW_HEIGHT}
+        height={height}
+        className="rounded-md"
+      />
+    </div>
   );
 }
 
@@ -785,7 +795,7 @@ function DiffView({ cwd, path, staged, onClose }: {
   const state = useAsync(() => api.gitDiff(cwd, path, staged), [cwd, path, staged]);
   const lines = useMemo(() => patchToLines(state.data?.patch ?? ""), [state.data]);
   return (
-    <div className="flex flex-col gap-1">
+    <div className="flex shrink-0 flex-col gap-1">
       <div className="flex items-center gap-1">
         <SectionTitle className="min-w-0 flex-1 truncate">{path}</SectionTitle>
         <Button variant="ghost" size="sm" onClick={onClose}>{t("cancel")}</Button>

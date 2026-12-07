@@ -7,12 +7,13 @@ import path from "node:path";
 import { test } from "node:test";
 
 import { Agent } from "../src/agent.js";
+import { SessionController } from "../src/controller.js";
 import { OpenAIChatProvider } from "../src/provider.js";
 import { AnthropicProvider } from "../src/providers/anthropic.js";
 import { resolveProvider } from "../src/providers/resolve.js";
 import { saveProvider } from "../src/providers/store.js";
 import { OpenAIResponsesProvider } from "../src/providers/responses.js";
-import { saveSettings } from "../src/session.js";
+import { saveSettings, SessionStore } from "../src/session.js";
 import { builtinToolDefinitions } from "../src/tools/index.js";
 import { runWebsearch } from "../src/tools/websearch.js";
 import type { Provider } from "../src/provider.js";
@@ -353,6 +354,8 @@ test("Responses reports a server search and echoes its output items into the nex
 
 class CaptureProvider implements Provider {
   tools: unknown[] = [];
+  /** Set by a test that needs a model searching on the provider's own side. */
+  searchesItself = false;
   async chat(_messages: ChatMessage[], offered: unknown[]): Promise<ModelReply> {
     this.tools = offered;
     return { content: "done", toolCalls: [], usage: { promptTokens: 1, completionTokens: 1 } };
@@ -415,6 +418,84 @@ test("the built-in websearch is offered only when an endpoint and key are both c
       cleanup(configuredHome);
     }
   } finally {
+    restore();
+  }
+});
+
+test("a model that searches on the provider's own side is not offered the built-in websearch too", async () => {
+  const restore = withEnv({ NEXON_SEARCH_URL: "https://search.example/api", NEXON_SEARCH_KEY: "sk-search-test-key" });
+  try {
+    // The built-in search is fully configured here, so the only reason to leave it out is that
+    // the model already searches by itself: two tools for one job, and the model's own is the one
+    // that sees the results.
+    const home = tmpHome();
+    const native = new CaptureProvider();
+    native.searchesItself = true;
+    try {
+      const agent = new Agent({ sessionDir: path.join(home, "session-native"), task: "hi", home, provider: native });
+      await agent.run();
+      const offered = toolNames(native.tools);
+      assert.equal(offered.includes("websearch"), false, "the built-in search is not offered beside the provider's own");
+      assert.equal(offered.includes("fetch"), true, "the other built-ins stay");
+    } finally {
+      cleanup(home);
+    }
+
+    const plainHome = tmpHome();
+    const plain = new CaptureProvider();
+    try {
+      const agent = new Agent({ sessionDir: path.join(plainHome, "session-plain"), task: "hi", home: plainHome, provider: plain });
+      await agent.run();
+      assert.equal(toolNames(plain.tools).includes("websearch"), true, "a model that does not search by itself still gets it");
+    } finally {
+      cleanup(plainHome);
+    }
+  } finally {
+    restore();
+  }
+});
+
+test("a session wraps its provider for the trace and still leaves the built-in websearch out", async () => {
+  const restore = withEnv({ NEXON_SEARCH_URL: "https://search.example/api", NEXON_SEARCH_KEY: "sk-search-test-key" });
+  const root = tmpHome();
+  const home = path.join(root, "home");
+  // Beside the home, not inside it: a working folder that contains the home is refused.
+  const work = path.join(root, "work");
+  fs.mkdirSync(work, { recursive: true });
+
+  class RecordingProvider extends CaptureProvider {
+    every: unknown[][] = [];
+    override async chat(messages: ChatMessage[], offered: unknown[]): Promise<ModelReply> {
+      this.every.push(offered);
+      return super.chat(messages, offered);
+    }
+  }
+
+  const provider = new RecordingProvider();
+  provider.searchesItself = true;
+  const store = new SessionStore(home);
+  const record = store.create(work);
+  // The controller records every model call, so the provider it hands the agent is a wrapper: the
+  // flag that says the model searches by itself has to survive that wrapper.
+  const controller = new SessionController({ id: record.id, cwd: record.cwd, store, provider });
+  try {
+    const idle = new Promise<void>((resolve) => {
+      const off = controller.subscribe((ev) => {
+        if (ev.type === "idle") {
+          off();
+          resolve();
+        }
+      });
+    });
+    assert.equal(controller.send("hi").result, "sent");
+    await idle;
+    assert.ok(provider.every.length > 0, "the turn reached the provider");
+    const offered = toolNames(provider.every[0]);
+    assert.equal(offered.includes("websearch"), false, "the built-in search is not offered beside the provider's own");
+    assert.equal(offered.includes("fetch"), true, "the other built-ins stay");
+  } finally {
+    controller.close();
+    cleanup(root);
     restore();
   }
 });

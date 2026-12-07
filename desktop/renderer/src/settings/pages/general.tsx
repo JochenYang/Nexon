@@ -45,6 +45,15 @@ export function GeneralPage({ settings, change }: ChoicePageProps) {
             onCheckedChange={(on) => change("auto_compact", on)}
           />
         </Row>
+        {/* Off unless it was turned on: a thought is a line while the model is thinking, and the
+            line stays only when the person asked to keep thoughts. */}
+        <Row label={t("showThinking")} hint={t("showThinkingHint")}>
+          <Switch
+            checked={settings.show_thinking === true}
+            ariaLabel={t("showThinking")}
+            onCheckedChange={(on) => change("show_thinking", on)}
+          />
+        </Row>
       </Card>
       <Card title={t("cardAttention")}>
         <Row label={t("notify")} hint={t("notifyHint")}>
@@ -71,8 +80,14 @@ export function GeneralPage({ settings, change }: ChoicePageProps) {
       <Card title={t("cardUpdates")}>
         <Row label={t("checkUpdates")} hint={note || undefined}>
           <Button variant="secondary" size="sm" data-testid="check-updates" onClick={async () => {
-            const answer = await bridge()?.checkUpdates?.();
-            setNote(String((answer as { message?: string } | undefined)?.message ?? ""));
+            try {
+              const answer = await bridge()?.checkUpdates?.();
+              setNote(String((answer as { message?: string } | undefined)?.message ?? ""));
+            } catch (failure) {
+              // The check itself failed: the reason is shown, and the last note does not stay as
+              // though it were this one's answer.
+              setNote(failure instanceof Error ? failure.message : String(failure));
+            }
           }}>{t("checkUpdates")}</Button>
         </Row>
       </Card>

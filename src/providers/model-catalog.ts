@@ -1,16 +1,21 @@
 /**
- * Context window, output limit and reasoning levels for a model id, from the public models.dev catalog.
+ * Context window, output limit, reasoning levels and input kinds for a model id, from the public
+ * models.dev catalog.
  *
  * The catalog is downloaded once and kept under `<home>/cache/`; a download that fails
  * leaves the previous copy in place, and the caller never sees an error. Matching happens
  * locally against the cached ids: no model id or other user data is sent anywhere.
+ *
+ * Many providers list the same model, and they do not agree: a few copy the context window into
+ * the output limit, and some cap a window lower than the rest. Each field is therefore the one
+ * most of the entries state, not the largest one anyone states.
  */
 
 import fs from "node:fs";
 import path from "node:path";
 import { atomicWriteJson } from "../session.js";
 import { oneLine } from "../text.js";
-import { normalizeReasoningLevels, declaredReasoningLevels, type ReasoningEffort } from "../types.js";
+import { REASONING_EFFORTS, normalizeReasoningLevels, declaredReasoningLevels, type ReasoningEffort } from "../types.js";
 import { MAX_OUTPUT_TOKENS } from "./store.js";
 
 /** The only source this module ever requests. It is not a parameter. */
@@ -22,6 +27,11 @@ const MAX_MODEL_ID_CHARS = 200;
 /** A failed download is not retried for this long, so an offline service is not asked on every click. */
 const FAILURE_COOLDOWN_MS = 60_000;
 const CACHE_FILE = "models-dev.json";
+/**
+ * Bumped whenever the indexed fields change, so a copy an older build wrote is downloaded again
+ * instead of answering with what that build happened to keep.
+ */
+const CACHE_VERSION = 2;
 
 export interface ModelCatalogAnswer {
   found: boolean;
@@ -35,6 +45,12 @@ export interface ModelCatalogAnswer {
    * budget is not a level).
    */
   efforts?: ReasoningEffort[];
+  /**
+   * What the model takes as input, in the words the page shows (`pdf` reads as `file`).
+   * Absent when no entry says; an empty list is never answered, because a model that takes
+   * nothing is not a thing the catalog states.
+   */
+  inputs?: string[];
 }
 
 export interface ModelCatalogDeps {
@@ -47,18 +63,20 @@ export interface ModelCatalogDeps {
 }
 
 interface CatalogEntry {
-  /** The provider's id, kept as the catalog spells it: ties are broken by this, lexicographically. */
-  provider: string;
   contextWindow?: number;
   maxOutput?: number;
   /** Absent on entries written before levels were indexed; an empty list is a real answer. */
   efforts?: ReasoningEffort[];
+  /** Absent on entries written before the input kinds were indexed. */
+  inputs?: string[];
 }
 
 /** Lower-cased model id to every provider that lists it. */
 type CatalogIndex = Record<string, CatalogEntry[]>;
 
 interface CatalogCache {
+  /** Which build wrote this copy; see `CACHE_VERSION`. */
+  version: number;
   /** Milliseconds since the epoch, when this copy was downloaded. */
   fetchedAt: number;
   models: CatalogIndex;
@@ -94,7 +112,8 @@ function cachePath(home: string): string {
 
 /**
  * The copy on disk, or null when there is none this build can use. A corrupt file is treated
- * like a missing one: the next download replaces it.
+ * like a missing one: the next download replaces it. A copy an older build wrote is still read —
+ * it answers until a fresh one arrives — and carries the version it was written with.
  */
 function readCacheFile(home: string): CatalogCache | null {
   try {
@@ -103,7 +122,8 @@ function readCacheFile(home: string): CatalogCache | null {
     if (typeof raw.fetchedAt !== "number" || !Number.isFinite(raw.fetchedAt)) return null;
     const models = parseIndex(raw.models);
     if (!models) return null;
-    return { fetchedAt: raw.fetchedAt, models };
+    const version = typeof raw.version === "number" && Number.isInteger(raw.version) ? raw.version : 1;
+    return { version, fetchedAt: raw.fetchedAt, models };
   } catch {
     return null;
   }
@@ -129,21 +149,61 @@ function parseIndex(value: unknown): CatalogIndex | null {
     const entries: CatalogEntry[] = [];
     for (const entryValue of entriesValue) {
       const entry = asRecord(entryValue);
-      if (!entry || typeof entry.provider !== "string" || entry.provider === "") continue;
+      if (!entry) continue;
       const contextWindow = positiveInteger(entry.contextWindow);
       const maxOutput = outputLimit(entry.maxOutput);
-      // A cache written before levels were indexed has no `efforts`: it stays unknown.
+      // A cache written before levels or input kinds were indexed has neither: they stay unknown.
       const efforts = normalizeReasoningLevels(entry.efforts);
+      const inputs = storedInputs(entry.inputs);
       entries.push({
-        provider: entry.provider,
         ...(contextWindow !== undefined ? { contextWindow } : {}),
         ...(maxOutput !== undefined ? { maxOutput } : {}),
         ...(efforts !== undefined ? { efforts } : {}),
+        ...(inputs !== undefined ? { inputs } : {}),
       });
     }
     index[id.toLowerCase()] = entries;
   }
   return Object.keys(index).length > 0 ? index : null;
+}
+
+/**
+ * What the page can show as an input, in the order it shows them, with the catalog's word for each.
+ * `pdf` is how the catalog names a document, which the page calls a file.
+ */
+const INPUT_KINDS: Array<[string, string]> = [
+  ["text", "text"],
+  ["image", "image"],
+  ["pdf", "file"],
+  ["audio", "audio"],
+  ["video", "video"],
+];
+
+/**
+ * The input kinds an entry says the model takes, in the page's words and order. A kind the page
+ * cannot show is dropped, and an entry that names none of them says nothing rather than nothing
+ * at all: the difference is "we do not know" against "it takes no input".
+ */
+function catalogInputs(model: Record<string, unknown>): string[] | undefined {
+  const input = asRecord(model.modalities)?.input;
+  if (!Array.isArray(input)) return undefined;
+  const said = new Set<string>();
+  for (const value of input) {
+    if (typeof value === "string") said.add(value.trim().toLowerCase());
+  }
+  const kinds = INPUT_KINDS.filter(([word]) => said.has(word)).map(([, kind]) => kind);
+  return kinds.length > 0 ? kinds : undefined;
+}
+
+/** The input kinds a cached entry carries, read back in the page's words and order. */
+function storedInputs(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const said = new Set<string>();
+  for (const kind of value) {
+    if (typeof kind === "string") said.add(kind);
+  }
+  const kinds = INPUT_KINDS.filter(([, kind]) => said.has(kind)).map(([, kind]) => kind);
+  return kinds.length > 0 ? kinds : undefined;
 }
 
 /**
@@ -168,7 +228,7 @@ function catalogEfforts(model: Record<string, unknown>): ReasoningEffort[] | und
 }
 
 /**
- * The catalog as seen on 2026-12-06: `{ [providerId]: { models: { [modelId]: { limit: { context, output }, reasoning, reasoning_options } } } }`.
+ * The catalog as seen on 2026-12-06: `{ [providerId]: { models: { [modelId]: { limit: { context, output }, modalities: { input, output }, reasoning, reasoning_options } } } }`.
  * Model ids are keys and may contain `/` or `:`; only the capability fields are read.
  */
 function indexCatalog(value: unknown): CatalogIndex | null {
@@ -188,11 +248,12 @@ function indexCatalog(value: unknown): CatalogIndex | null {
       const contextWindow = positiveInteger(limit?.context);
       const maxOutput = outputLimit(limit?.output);
       const efforts = model ? catalogEfforts(model) : undefined;
+      const inputs = model ? catalogInputs(model) : undefined;
       (index[id] ??= []).push({
-        provider: providerId,
         ...(contextWindow !== undefined ? { contextWindow } : {}),
         ...(maxOutput !== undefined ? { maxOutput } : {}),
         ...(efforts !== undefined ? { efforts } : {}),
+        ...(inputs !== undefined ? { inputs } : {}),
       });
     }
   }
@@ -282,7 +343,7 @@ async function download(deps: ModelCatalogDeps, now: () => number): Promise<Cata
     }
     const models = indexCatalog(parsed);
     if (!models) throw new Error("The model catalog was not a provider object.");
-    return { fetchedAt: now(), models };
+    return { version: CACHE_VERSION, fetchedAt: now(), models };
   } finally {
     clearTimeout(timer);
   }
@@ -366,27 +427,70 @@ function stripTag(id: string): string {
   return at > 0 ? id.slice(0, at) : "";
 }
 
-/** The largest context window wins; equal windows are settled by the provider id, smallest first. */
-function prefer(entry: CatalogEntry, current: CatalogEntry): boolean {
-  const entryWindow = entry.contextWindow ?? Number.NEGATIVE_INFINITY;
-  const currentWindow = current.contextWindow ?? Number.NEGATIVE_INFINITY;
-  if (entryWindow !== currentWindow) return entryWindow > currentWindow;
-  return entry.provider < current.provider;
+/**
+ * The number the most entries state. A tie keeps the larger one, so the answer does not depend on
+ * the order the catalog happened to list the providers in.
+ */
+function mostCommonNumber(values: number[]): number | undefined {
+  const counts = new Map<number, number>();
+  for (const value of values) counts.set(value, (counts.get(value) ?? 0) + 1);
+  let best: number | undefined;
+  let bestCount = 0;
+  for (const [value, count] of counts) {
+    if (best === undefined || count > bestCount || (count === bestCount && value > best)) {
+      best = value;
+      bestCount = count;
+    }
+  }
+  return best;
+}
+
+/**
+ * The list the most entries state, in the order this build keeps them. Two entries that state the
+ * same levels in a different order are the same answer, so they are counted together; a tie keeps
+ * the one whose text sorts first.
+ */
+function mostCommonList(values: string[][]): string[] | undefined {
+  const counts = new Map<string, { list: string[]; count: number }>();
+  for (const list of values) {
+    const key = [...list].sort().join(",");
+    const seen = counts.get(key);
+    if (seen) seen.count += 1;
+    else counts.set(key, { list, count: 1 });
+  }
+  let bestKey: string | undefined;
+  let best: { list: string[]; count: number } | undefined;
+  for (const [key, entry] of counts) {
+    if (best === undefined || entry.count > best.count || (entry.count === best.count && key < bestKey!)) {
+      bestKey = key;
+      best = entry;
+    }
+  }
+  return best?.list;
+}
+
+/** The levels in the order Nexon names them, whatever order the entry listed them in. */
+function orderedLevels(levels: ReasoningEffort[]): ReasoningEffort[] {
+  return REASONING_EFFORTS.filter((level) => levels.includes(level));
 }
 
 function answerFor(index: CatalogIndex, raw: string): ModelCatalogAnswer {
   for (const id of candidateIds(raw)) {
     const entries = index[id];
     if (!entries || entries.length === 0) continue;
-    let selected = entries[0];
-    for (const entry of entries.slice(1)) {
-      if (prefer(entry, selected)) selected = entry;
-    }
+    // Each field is the one most of the entries agree on: the providers that list a model do not
+    // agree, and the largest value anyone states is as often a copy of the context window as it is
+    // the real limit.
+    const contextWindow = mostCommonNumber(entries.flatMap((entry) => (entry.contextWindow !== undefined ? [entry.contextWindow] : [])));
+    const maxOutput = mostCommonNumber(entries.flatMap((entry) => (entry.maxOutput !== undefined ? [entry.maxOutput] : [])));
+    const efforts = mostCommonList(entries.flatMap((entry) => (entry.efforts !== undefined ? [entry.efforts] : [])));
+    const inputs = mostCommonList(entries.flatMap((entry) => (entry.inputs !== undefined ? [entry.inputs] : [])));
     return {
       found: true,
-      ...(selected.contextWindow !== undefined ? { contextWindow: selected.contextWindow } : {}),
-      ...(selected.maxOutput !== undefined ? { maxOutput: selected.maxOutput } : {}),
-      ...(selected.efforts !== undefined ? { efforts: selected.efforts } : {}),
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
+      ...(maxOutput !== undefined ? { maxOutput } : {}),
+      ...(efforts !== undefined ? { efforts: orderedLevels(efforts as ReasoningEffort[]) } : {}),
+      ...(inputs !== undefined ? { inputs } : {}),
     };
   }
   return { found: false };
@@ -394,9 +498,10 @@ function answerFor(index: CatalogIndex, raw: string): ModelCatalogAnswer {
 
 /**
  * Answer what the public catalog says about `model`. The parsed copy kept in memory is used
- * first; a copy younger than 24 hours is used as is. Older than that, the catalog is downloaded
- * again, a failed download is not retried for a minute and falls back to the previous copy.
- * With no usable copy at all the answer is `{ found: false }`. This function never throws.
+ * first; a copy younger than 24 hours is used as is. Older than that, or written by a build that
+ * indexed less, the catalog is downloaded again, a failed download is not retried for a minute
+ * and falls back to the previous copy. With no usable copy at all the answer is `{ found: false }`.
+ * This function never throws.
  */
 export async function lookupModel(
   home: string,
@@ -411,7 +516,7 @@ export async function lookupModel(
     let cache = cachedFor(home);
 
     const age = cache === null ? Number.POSITIVE_INFINITY : now() - cache.fetchedAt;
-    if (cache === null || age < 0 || age >= CACHE_TTL_MS) {
+    if (cache === null || cache.version !== CACHE_VERSION || age < 0 || age >= CACHE_TTL_MS) {
       const fresh = await refresh(home, deps, now);
       if (fresh !== null) cache = fresh;
     }

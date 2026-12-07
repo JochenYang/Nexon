@@ -38,6 +38,11 @@ export interface SessionRecord {
   provider_id?: string;
   /** plan | confirm | autonomous | full */
   mode?: string;
+  /**
+   * The effort this conversation last used when it is carried into a fork. A session's own pick
+   * lives in memory; this field records it only where a new session must start with the same one.
+   */
+  reasoning_effort?: string;
   /** Historical field: nothing reads it any more, authorization reads `trusted.json`. */
   trusted?: boolean;
 }
@@ -679,14 +684,11 @@ export class SessionStore {
 export interface Settings {
   notify?: string | null;
   web_theme?: string | null;
-  show_thinking?: string | null;
   progress_updates?: boolean | null;
   next_question?: boolean | null;
   model?: string | null;
   /** Default provider profile id, as listed by `GET /api/providers`. */
   provider?: string | null;
-  api_base?: string | null;
-  api_key_env?: string | null;
   /** `system` or a BCP 47 tag the page knows. */
   language?: string | null;
   /** minimal | low | medium | high; absent means the request carries no reasoning parameter. */
@@ -704,12 +706,20 @@ export interface Settings {
    * `NEXON_SEARCH_URL` when that is unset; the key lives in the credential store, never here.
    */
   search_url?: string | null;
+  /**
+   * Tool names the model must not be offered or run: a built-in name, or an MCP tool's
+   * `mcp__<server>__<tool>`. Persisted so one choice survives a restart.
+   */
+  disabled_tools?: string[] | null;
+  /** Whether the page shows the model's reasoning text. The kernel never reads it. */
+  show_thinking?: boolean | null;
 }
 
 const SETTINGS_KEYS = new Set([
-  "notify", "web_theme", "show_thinking", "progress_updates", "next_question",
+  "notify", "web_theme", "progress_updates", "next_question",
   "model", "provider", "language", "reasoning_effort", "scheduled_mode",
-  "terminal_shell", "terminal_prompt", "auto_compact", "search_url",
+  "terminal_shell", "terminal_prompt", "auto_compact", "search_url", "disabled_tools",
+  "show_thinking",
 ]);
 
 export function settingsPath(home = nexonHome()): string {
@@ -727,6 +737,12 @@ export function loadSettings(home = nexonHome()): Settings {
   } catch {
     return {};
   }
+}
+
+/** The tool names the person switched off, ignoring a hand-edited value of the wrong shape. */
+export function disabledTools(home = nexonHome()): string[] {
+  const value = loadSettings(home).disabled_tools;
+  return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
 }
 
 export function saveSettings(changes: Record<string, unknown>, home = nexonHome()): Settings {

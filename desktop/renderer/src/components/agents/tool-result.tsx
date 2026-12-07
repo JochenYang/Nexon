@@ -5,7 +5,7 @@ import {
   Ban,
   Braces,
   Check,
-  ChevronDown,
+  ChevronRight,
   CircleCheck,
   CircleX,
   Copy,
@@ -267,6 +267,17 @@ export function ToolResult({
               {title}
             </ActionSwapRollText>
           </span>
+          {/* Local patch: every disclosure in Nexon sits right after the name it opens, points
+              along its row when closed and down when open. The library puts it at the far end and
+              turns a closed one down and an open one up. */}
+          <motion.span
+            aria-hidden="true"
+            animate={{ rotate: currentOpen ? 90 : 0 }}
+            transition={reduce ? { duration: 0 } : SPRING_SWAP}
+            className="shrink-0 self-center text-muted-foreground/50 transition-colors group-hover:text-muted-foreground"
+          >
+            <ChevronRight className="size-3.5" />
+          </motion.span>
           {meta ? (
             <span className="shrink-0 text-xs text-muted-foreground/60">
               <ActionSwapRollText value={metaKey}>
@@ -291,14 +302,6 @@ export function ToolResult({
           </IconSwap>
           <ActionSwapRollText value={status}>{statusLabel}</ActionSwapRollText>
         </span>
-        <motion.span
-          aria-hidden="true"
-          animate={{ rotate: currentOpen ? 180 : 0 }}
-          transition={reduce ? { duration: 0 } : SPRING_SWAP}
-          className="shrink-0 text-muted-foreground/50 transition-colors group-hover:text-muted-foreground"
-        >
-          <ChevronDown className="size-3.5" />
-        </motion.span>
       </button>
 
       <AgentDisclosure

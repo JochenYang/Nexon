@@ -328,8 +328,8 @@ export function Sidebar({
           onChange={onSearch}
           placeholder={t("searchPlaceholder")}
           aria-label={t("searchSessions")}
-          leftIcon={<Search className="size-icon-s" />}
-          classNames={{ field: "h-8" }}
+          leftIcon={<Search className="size-icon-xs" />}
+          classNames={{ field: "h-7", input: "text-caption" }}
         />
       </AnimatedSidebarHeader>
       <AnimatedSidebarContent>

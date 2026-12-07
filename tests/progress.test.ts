@@ -39,6 +39,18 @@ test("commandShape: normalizes line numbers and search terms but keeps file name
   assert.equal(commandSig("sed -n '1,10p' f"), "sed -n '1,10p' f"); // verbatim sig unchanged
 });
 
+test("commandShape: a built-in tool's arguments keep their paths, so reading different files is progress", () => {
+  // The label of a built-in call is `name {json}`; folding its quoted strings away would make
+  // every read of a different file the same step, and the guard would call it a stall.
+  assert.notEqual(commandShape('read {"path":"a.ts"}'), commandShape('read {"path":"b.ts"}'));
+  assert.notEqual(commandShape('grep {"pattern":"alpha","path":"src"}'), commandShape('grep {"pattern":"beta","path":"src"}'));
+  const t = new ProgressTracker({ threshold: 2, hardStop: 4 });
+  for (const file of ["a.ts", "b.ts", "c.ts", "d.ts"]) {
+    assert.equal(t.observe({ commands: [`read {"path":"${file}"}`], transcriptShrank: false, workspaceChanged: false }), "ok");
+  }
+  assert.equal(t.streak, 0, "four different files read is progress");
+});
+
 test("progress tracker: NOVEL reads are progress (no stall), repeated reads stall", () => {
   const t = new ProgressTracker({ threshold: 3, hardStop: 6 });
   // 20 genuinely different files — all novel → never stalls.

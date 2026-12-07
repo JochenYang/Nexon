@@ -44,8 +44,15 @@ export interface CodeBlockProps {
   showLineNumbers?: boolean;
   /** 1-based line numbers to tint. */
   highlightLines?: number[];
-  /** Height in px before the code scrolls. Default: 280 */
+  /** Height in px before the code scrolls. Default: 280. Ignored when `fill` is set. */
   maxHeight?: number;
+  /**
+   * Grows to the height of the parent instead of stopping at `maxHeight`, and
+   * scrolls inside. Local addition to this vendored component (a panel preview
+   * has to reach the bottom of its panel): the parent must be a flex column
+   * that leaves the height, e.g. `min-h-0 flex-1`.
+   */
+  fill?: boolean;
   /** Wraps long lines instead of scrolling sideways. Default: false */
   wrap?: boolean;
   /** Shows the copy button. Default: true */
@@ -66,6 +73,7 @@ export function CodeBlock({
   showLineNumbers = true,
   highlightLines = NO_LINES,
   maxHeight = 280,
+  fill = false,
   wrap = false,
   copyable = true,
   onCopy,
@@ -113,10 +121,11 @@ export function CodeBlock({
       aria-busy={streaming}
       className={cn(
         "w-full overflow-hidden rounded-2xl bg-muted/80 text-sm",
+        fill && "flex h-full min-h-0 flex-col",
         className,
       )}
     >
-      <div className="flex h-10 items-center gap-2.5 px-3">
+      <div className="flex h-10 shrink-0 items-center gap-2.5 px-3">
         <FileCode2
           aria-hidden="true"
           className="size-3.5 shrink-0 text-muted-foreground/70"
@@ -174,8 +183,11 @@ export function CodeBlock({
         ref={viewportRef}
         role={streaming ? "log" : undefined}
         aria-live={streaming ? "polite" : undefined}
-        className="scrollbar-hide overflow-auto border-t border-foreground/[0.06] py-2"
-        style={{ maxHeight }}
+        className={cn(
+          "scrollbar-hide overflow-auto border-t border-foreground/[0.06] py-2",
+          fill && "min-h-0 flex-1",
+        )}
+        style={fill ? undefined : { maxHeight }}
       >
         <pre className="m-0 min-w-max font-mono text-xs leading-5 text-foreground/85">
           <code>

@@ -8,11 +8,10 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/motion/button";
-import { Input } from "@/components/motion/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/motion/select";
 import { Switch } from "@/components/motion/switch";
 import { api, type ScheduleRow } from "../../api";
-import { Card, Empty, Field, Row } from "../shared";
+import { Card, Empty, Field, Input, Row } from "../shared";
 import { useSettingsStrings } from "../use-settings-strings";
 
 type Mode = "cron" | "every";

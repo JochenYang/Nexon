@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { loadConfig } from "./config.js";
+import { loadConfig, loadHomeConfig } from "./config.js";
 import { sanitizeUrl } from "./trace.js";
 import { resolveTrustedBinary } from "./trusted-bin.js";
 
@@ -41,10 +41,6 @@ function nexonHome(home?: string): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function asText(value: unknown): string {
-  return typeof value === "string" ? value.trim() : "";
 }
 
 function messageOf(err: unknown): string {
@@ -93,7 +89,7 @@ function checkConfig(file: string, settings: SettingsRead): Check {
       name: "config",
       ok: false,
       detail: `no settings file at ${file}`,
-      fix: `Create ${file} with at least {"model": "...", "apiBase": "...", "apiKeyEnv": "..."}.`,
+      fix: `Create ${file} with at least {"model": "..."}.`,
     };
   }
   if (settings.state === "invalid") {
@@ -274,9 +270,11 @@ export async function runDoctor(opts: DoctorOptions = {}): Promise<Check[]> {
   const configFile = path.join(root, "settings.json");
   const settings = readSettings(configFile);
   const defaults = loadConfig();
-  const values = settings.state === "valid" ? settings.value : {};
-  const envName = asText(values.api_key_env) || defaults.apiKeyEnv;
-  const apiBase = asText(values.api_base) || defaults.apiBase;
+  // The endpoint and key variable are the kernel configuration's, in `<home>/config.json`; the
+  // page's `settings.json` never carried them.
+  const homeConfig = loadHomeConfig(root);
+  const envName = homeConfig.apiKeyEnv ?? defaults.apiKeyEnv;
+  const apiBase = homeConfig.apiBase ?? defaults.apiBase;
   const timeoutMs = typeof opts.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
     ? opts.timeoutMs
     : DEFAULT_TIMEOUT_MS;

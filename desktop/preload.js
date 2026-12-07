@@ -6,7 +6,6 @@ const { contextBridge, ipcRenderer, webUtils } = require("electron");
 contextBridge.exposeInMainWorld("nexonDesktop", {
   platform: process.platform,
   pickFolder: () => ipcRenderer.invoke("pick-folder"),
-  setShortcuts: (keys) => ipcRenderer.invoke("set-shortcuts", keys),
   saveAs: (name) => ipcRenderer.invoke("save-as", String(name)),
   restartService: () => ipcRenderer.invoke("restart-service"),
   checkUpdates: () => ipcRenderer.invoke("check-updates"),

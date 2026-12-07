@@ -227,14 +227,14 @@ export function ProvidersCard({ settings, change }: {
   const lookupModel = useCallback(async (model: string, providerId: string): Promise<ModelCatalogueEntry | null> => {
     const [own, catalogue] = await Promise.all([
       listedBy(providerId),
-      api.modelCatalog(model).catch((): { found: boolean; contextWindow?: number; maxOutput?: number; efforts?: string[] } => ({ found: false })),
+      api.modelCatalog(model).catch((): { found: boolean; contextWindow?: number; maxOutput?: number; efforts?: string[]; inputs?: string[] } => ({ found: false })),
     ]);
     const mine = own.find((row) => row.id === model);
     const answer: ModelCatalogueEntry = {
       contextWindow: mine?.contextWindow ?? catalogue.contextWindow,
       maxOutput: mine?.maxOutput ?? catalogue.maxOutput,
       efforts: mine?.efforts ?? catalogue.efforts,
-      inputs: mine?.inputs,
+      inputs: mine?.inputs ?? catalogue.inputs,
     };
     const known = answer.contextWindow !== undefined || answer.maxOutput !== undefined
       || answer.efforts !== undefined || answer.inputs !== undefined;

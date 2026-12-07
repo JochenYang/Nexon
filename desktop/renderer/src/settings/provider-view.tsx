@@ -11,7 +11,8 @@
  */
 
 import { useEffect, useRef, useState } from "react";
-import { Activity, ChevronRight, Eye, EyeOff, Loader2, MoreHorizontal, Pencil, Plus, Search, Trash2 } from "lucide-react";
+import { motion, useReducedMotion } from "motion/react";
+import { Activity, ChevronRight, Eye, EyeOff, GripVertical, Loader2, MoreHorizontal, Pencil, Plus, Search, Trash2 } from "lucide-react";
 import { Button } from "@/components/motion/button";
 import {
   DropdownMenu,
@@ -20,15 +21,16 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/motion/dropdown-menu";
-import { Input } from "@/components/motion/input";
 import { CenterMorphModal, CenterMorphModalContent } from "@/components/motion/center-morph-modal";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/motion/select";
 import { Switch } from "@/components/motion/switch";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/motion/tooltip";
 import { TooltipButton } from "@/components/tooltip-button";
 import { cn } from "@/lib/utils";
+import { EASE_OUT } from "@/lib/ease";
 import type { KeyDescription, ModelProbe, ProviderProtocol } from "../api";
 import { ProviderLogo } from "./provider-logo";
-import { Field } from "./shared";
+import { Field, Input } from "./shared";
 import { useSettingsStrings } from "./use-settings-strings";
 
 /** The API formats a profile can speak, with the path each one posts to. */
@@ -38,8 +40,17 @@ const PROTOCOLS: Array<{ value: ProviderProtocol; label: string; path: string }>
   { value: "openai-responses", label: "Responses", path: "/responses" },
 ];
 
+/**
+ * The two API formats whose models can run a search on the provider's own side. The switch that
+ * says so is offered for these only: on Chat Completions nothing would read it.
+ */
+const SEARCHES_ITSELF_PROTOCOLS = new Set<ProviderProtocol>(["anthropic", "openai-responses"]);
+
+/** How a model row slides to where the dragged row leaves room for it. */
+const ROW_MOVE = { duration: 0.18, ease: EASE_OUT } as const;
+
 /** A list row: a button that reads as a row of the list it is in, with the library's press and focus. */
-const ROW = "h-auto w-full justify-start rounded-md px-2 py-2 text-left font-normal";
+const ROW = "h-auto w-full justify-start rounded-md px-2 py-1.5 text-left font-normal";
 
 /** One model of a profile, as the page shows it. */
 export interface ProviderModelView {
@@ -56,6 +67,8 @@ export interface ProviderModelView {
   inputs?: string[];
   /** The most tokens the model may answer with; absent means the request carries no limit. */
   maxOutput?: number;
+  /** The provider runs web search on its own side for this model; the built-in search is then left out. */
+  nativeSearch?: boolean;
 }
 
 /** What is known about one model id: what the provider itself says, else what the catalogue knows. */
@@ -210,8 +223,8 @@ export function ProviderView({
                   row.id === selectedId && !creating && "bg-muted",
                 )}
               >
-                <ProviderLogo logoKey={row.logoKey} />
-                <span className="min-w-0 flex-1 truncate text-body">{row.name}</span>
+                <ProviderLogo logoKey={row.logoKey} name={row.name} />
+                <span className="min-w-0 flex-1 truncate text-caption">{row.name}</span>
                 {row.id === defaultId ? (
                   <span className="shrink-0 text-caption text-tertiary">{t("providersDefaultTag")}</span>
                 ) : null}
@@ -231,10 +244,10 @@ export function ProviderView({
               onClick={() => { setCreating(false); onSelect(null); }}
               className={cn(ROW, "gap-2 text-foreground", !selected && !creating && "bg-muted")}
             >
-              <span className="grid size-7 shrink-0 place-items-center rounded-md border border-border text-tertiary">
-                <Plus className="size-icon-s" aria-hidden="true" />
+              <span className="grid size-6 shrink-0 place-items-center rounded-md border border-border text-tertiary">
+                <Plus className="size-icon-xs" aria-hidden="true" />
               </span>
-              <span className="min-w-0 flex-1 truncate text-body">{t("providersAdd")}</span>
+              <span className="min-w-0 flex-1 truncate text-caption">{t("providersAdd")}</span>
             </Button>
           </li>
         </ul>
@@ -298,8 +311,8 @@ function ProviderCatalog({ presets, onPick, onCustom }: {
         onChange={setNeedle}
         placeholder={t("providersSearch")}
         aria-label={t("providersSearch")}
-        leftIcon={<Search className="size-icon-s" />}
-        classNames={{ field: "h-8" }}
+        leftIcon={<Search className="size-icon-xs" />}
+        classNames={{ field: "h-7", input: "text-caption" }}
       />
       <div className="grid gap-2 sm:grid-cols-2">
         <Button variant="outline" data-testid="provider-preset-custom" onClick={onCustom} className={card}>
@@ -317,8 +330,8 @@ function ProviderCatalog({ presets, onPick, onCustom }: {
             onClick={() => onPick(preset)}
             className={card}
           >
-            <ProviderLogo logoKey={preset.logoKey} />
-            <span className="min-w-0 flex-1 truncate text-body">{preset.name}</span>
+            <ProviderLogo logoKey={preset.logoKey} name={preset.name} />
+            <span className="min-w-0 flex-1 truncate text-caption">{preset.name}</span>
             <ChevronRight className="size-icon-s shrink-0 text-tertiary" aria-hidden="true" />
           </Button>
         ))}
@@ -412,11 +425,14 @@ function ProviderDetail({
   onDelete: (withKey: boolean) => void;
 }) {
   const { t } = useSettingsStrings();
+  const reduce = useReducedMotion();
   const [apiBase, setApiBase] = useState(row.apiBase);
   const [keyText, setKeyText] = useState("");
   const [showKey, setShowKey] = useState(false);
   const [editing, setEditing] = useState<string | "new" | null>(null);
   const [askDelete, setAskDelete] = useState(false);
+  /** The row being dragged and the order the rows are shown in meanwhile; null when none is. */
+  const [drag, setDrag] = useState<{ from: string; order: string[] } | null>(null);
   /** What the last test of each model said, by model id; another profile clears it. */
   const [tests, setTests] = useState<Record<string, ModelTest>>({});
   /** The key write that may still be in flight when a button is pressed. */
@@ -432,6 +448,7 @@ function ProviderDetail({
     setShowKey(false);
     setEditing(null);
     setAskDelete(false);
+    setDrag(null);
     setTests({});
   }, [row.id, row.apiBase]);
 
@@ -444,10 +461,19 @@ function ProviderDetail({
   const afterKey = (work: () => void) => () => { void keySave.current.then(work); };
   /** The run of a test each model's answer belongs to; editing or removing the model makes its run stale. */
   const testRuns = useRef<Record<string, number>>({});
+  /** The timer that takes a successful answer away; a new test for the model replaces it. */
+  const successTimers = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const runCount = useRef(0);
+  useEffect(() => () => {
+    for (const timer of Object.values(successTimers.current)) clearTimeout(timer);
+  }, []);
   /** Forgets what a test said about a model: it was edited or removed, so the answer is not about what is saved. */
   const forgetTests = (ids: string[]) => {
-    for (const id of ids) delete testRuns.current[id];
+    for (const id of ids) {
+      delete testRuns.current[id];
+      clearTimeout(successTimers.current[id]);
+      delete successTimers.current[id];
+    }
     setTests((current) => {
       const rest = { ...current };
       for (const id of ids) delete rest[id];
@@ -484,6 +510,20 @@ function ProviderDetail({
       // The model was edited or removed while it was being asked: the answer is not about what is saved.
       if (testRuns.current[model] !== run) return;
       setTests((current) => ({ ...current, [model]: result }));
+      // A success is a passing glance, not a line to keep: it leaves after a few seconds. A failure
+      // stays until the next test or an edit, because its reason has to be read.
+      if (result.ok) {
+        clearTimeout(successTimers.current[model]);
+        successTimers.current[model] = setTimeout(() => {
+          if (testRuns.current[model] !== run) return;
+          delete successTimers.current[model];
+          setTests((current) => {
+            const rest = { ...current };
+            delete rest[model];
+            return rest;
+          });
+        }, 4000);
+      }
     });
   };
   const models = row.models ?? [];
@@ -505,12 +545,44 @@ function ProviderDetail({
     forgetTests(previous !== undefined && previous !== model.id ? [model.id, previous] : [model.id]);
     setEditing(null);
   };
+  /** The ids with `id` put where `target` is; the order as it is when either is not in the list. */
+  const movedOrder = (id: string, target: string): string[] => {
+    const ids = models.map((model) => model.id);
+    const from = ids.indexOf(id);
+    const to = ids.indexOf(target);
+    if (from < 0 || to < 0) return ids;
+    ids.splice(from, 1);
+    ids.splice(to, 0, id);
+    return ids;
+  };
+  /** Save the list in a new order; nothing is written when the order did not change. */
+  const saveOrder = (order: string[]) => {
+    const byId = new Map(models.map((model) => [model.id, model]));
+    const next = order.map((id) => byId.get(id)).filter((model): model is ProviderModelView => model !== undefined);
+    if (next.length !== models.length || next.every((model, at) => model.id === models[at].id)) return;
+    onChange({ models: next });
+  };
+  const moveModel = (id: string, target: string) => saveOrder(movedOrder(id, target));
+  /** One step up or down, for the handle's arrow keys. */
+  const moveModelBy = (id: string, step: number) => {
+    const at = models.findIndex((model) => model.id === id);
+    const to = at + step;
+    if (at < 0 || to < 0 || to >= models.length) return;
+    moveModel(id, models[to].id);
+  };
+  // While a row is dragged the list shows the order it is being dragged into, so the other rows
+  // move aside at once; the saved order is the one in force when the handle is let go.
+  const shown = drag
+    ? drag.order
+      .map((id) => models.find((model) => model.id === id))
+      .filter((model): model is ProviderModelView => model !== undefined)
+    : models;
 
   return (
     <div className="space-y-4">
       <header className="flex items-center gap-3">
-        <ProviderLogo logoKey={row.logoKey} />
-        <h3 className="min-w-0 flex-1 truncate text-subtitle font-medium text-foreground">{row.name}</h3>
+        <ProviderLogo logoKey={row.logoKey} name={row.name} />
+        <h3 className="min-w-0 flex-1 truncate text-body font-medium text-foreground">{row.name}</h3>
         <Switch
           checked={row.enabled !== false}
           onCheckedChange={(enabled) => onChange({ enabled })}
@@ -650,12 +722,89 @@ function ProviderDetail({
           <p className="text-caption text-tertiary">{t("providersModelsEmpty")}</p>
         ) : null}
         <ul className="divide-y divide-border rounded-md border border-border" data-testid="provider-model-list">
-          {models.map((model) => {
+          {shown.map((model) => {
             const test = tests[model.id];
             const off = model.enabled === false;
+            const handle = (
+              <span
+                role="button"
+                tabIndex={0}
+                draggable
+                // While the tooltip is there it names the handle; during a drag, when it is not,
+                // the handle keeps a name of its own.
+                aria-label={drag === null ? undefined : t("providersModelDrag")}
+                data-testid="provider-model-drag"
+                className={cn(
+                  "grid size-6 shrink-0 cursor-grab place-items-center rounded-full text-tertiary active:cursor-grabbing",
+                  drag === null && "hover:bg-muted/60 hover:text-foreground",
+                )}
+                onDragStart={(event) => {
+                  setDrag({ from: model.id, order: models.map((item) => item.id) });
+                  event.dataTransfer.effectAllowed = "move";
+                  event.dataTransfer.setData("text/plain", model.id);
+                  // Nothing follows the pointer: the row itself moves to where it would land, and a
+                  // copy of it floating over the list would be a second row on screen. A one-pixel
+                  // blank canvas is what the browser drags instead.
+                  const blank = document.createElement("canvas");
+                  blank.width = 1;
+                  blank.height = 1;
+                  event.dataTransfer.setDragImage(blank, 0, 0);
+                }}
+                onDragEnd={() => setDrag(null)}
+                onKeyDown={(event) => {
+                  if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+                  event.preventDefault();
+                  moveModelBy(model.id, event.key === "ArrowUp" ? -1 : 1);
+                }}
+              >
+                <GripVertical className="size-icon-s" aria-hidden="true" />
+              </span>
+            );
             return (
-              <li key={model.id} className="px-3 py-2">
+              <motion.li
+                key={model.id}
+                layout={!reduce}
+                transition={ROW_MOVE}
+                className={cn("px-3 py-2", drag?.from === model.id && "opacity-50")}
+                onDragOver={(event) => {
+                  if (!drag) return;
+                  event.preventDefault();
+                  event.dataTransfer.dropEffect = "move";
+                  // The rows make room as the handle passes over them: the dragged row takes the
+                  // place it would land in, and the rest slide to where that leaves them. It moves
+                  // only once the pointer is past the middle of the row it is over, in the direction
+                  // it is travelling: moving as soon as the pointer touches a row makes the rows
+                  // trade places under the pointer, over and over.
+                  const at = drag.order.indexOf(model.id);
+                  const from = drag.order.indexOf(drag.from);
+                  if (at < 0 || from < 0 || at === from) return;
+                  const box = event.currentTarget.getBoundingClientRect();
+                  const middle = box.top + box.height / 2;
+                  if (at > from ? event.clientY <= middle : event.clientY >= middle) return;
+                  const next = [...drag.order];
+                  next.splice(from, 1);
+                  next.splice(at, 0, drag.from);
+                  setDrag({ ...drag, order: next });
+                }}
+                onDrop={(event) => {
+                  event.preventDefault();
+                  const id = drag?.from ?? event.dataTransfer.getData("text/plain");
+                  saveOrder(drag ? drag.order : movedOrder(id, model.id));
+                  setDrag(null);
+                }}
+              >
                 <div className="flex items-center gap-2" data-testid="provider-model-row">
+                  {/* The handle is the drag source: dragging the row itself would take the model's
+                      name and its buttons along with it. The arrow keys move the row for a keyboard.
+                      It is a plain element rather than the library's button, whose `onDragStart`
+                      is its own pan gesture and never reaches the browser's drag. The tooltip's
+                      wrapper stays mounted for the whole drag — swapping the handle for another
+                      element would end the drag the browser is running — and only its label is
+                      left out while the rows move under the pointer. */}
+                  <Tooltip asLabel>
+                    <TooltipTrigger asChild>{handle}</TooltipTrigger>
+                    {drag === null ? <TooltipContent side="bottom" interactive={false}>{t("providersModelDrag")}</TooltipContent> : null}
+                  </Tooltip>
                   <span className={cn("min-w-0 flex-1 truncate font-mono text-caption", off ? "text-tertiary" : "text-foreground")}>{model.id}</span>
                   <span className="flex shrink-0 items-center gap-1">
                     {off ? (
@@ -720,11 +869,13 @@ function ProviderDetail({
                 </div>
                 {test && !test.running ? (
                   <p data-testid="provider-model-test-result" data-state={test.ok ? "ok" : "failed"}
-                    className={cn("mt-1 break-words text-caption", test.ok ? "text-tertiary" : "text-pen-pink")}>
-                    {test.text}
+                    // The size sits on the text itself: a size class and a colour class given to one
+                    // `cn` are merged as the same kind, and the size is the one that goes.
+                    className={cn("mt-1 break-words", test.ok ? "text-pen-green" : "text-pen-pink")}>
+                    <span className="text-caption">{test.text}</span>
                   </p>
                 ) : null}
-              </li>
+              </motion.li>
             );
           })}
         </ul>
@@ -733,6 +884,7 @@ function ProviderDetail({
             key={editing}
             initial={editing === "new" ? undefined : models.find((model) => model.id === editing)}
             listed={models.map((model) => model.id)}
+            protocol={row.protocol}
             onLookup={(model) => onLookupModel(model, row.id)}
             onCancel={() => setEditing(null)}
             onSave={(model) => saveModel(model, editing === "new" ? undefined : editing)}
@@ -770,10 +922,12 @@ function Choice({ pressed, name, onClick, children }: { pressed: boolean; name: 
  * and the catalogue know as the id is typed — only into fields that are still empty, so what the
  * person wrote is never replaced.
  */
-function ModelDialog({ initial, listed, onLookup, onSave, onCancel }: {
+function ModelDialog({ initial, listed, protocol, onLookup, onSave, onCancel }: {
   initial?: ProviderModelView;
   /** The ids the profile already lists; a model cannot be listed twice. */
   listed: string[];
+  /** The API format the profile speaks: only two of them can search on the provider's own side. */
+  protocol: ProviderProtocol;
   onLookup: (model: string) => Promise<ModelCatalogueEntry | null>;
   onSave: (model: ProviderModelView) => void;
   onCancel: () => void;
@@ -790,6 +944,9 @@ function ModelDialog({ initial, listed, onLookup, onSave, onCancel }: {
   const [efforts, setEfforts] = useState<string[] | undefined>(initial?.efforts);
   const [none, setNone] = useState(initial?.efforts !== undefined && initial.efforts.length === 0);
   const [enabled, setEnabled] = useState(initial?.enabled ?? true);
+  // A model that searches on its provider's own side needs no third-party search key, and the
+  // built-in search is then not offered beside it.
+  const [nativeSearch, setNativeSearch] = useState(initial?.nativeSearch ?? false);
   const [filled, setFilled] = useState(false);
   /** What the person has already decided: an answer that arrives late never replaces it. */
   const touched = useRef({ efforts: false, inputs: false });
@@ -924,6 +1081,16 @@ function ModelDialog({ initial, listed, onLookup, onSave, onCancel }: {
             <Switch checked={enabled} onCheckedChange={setEnabled} ariaLabel={t("providersModelEnabledLabel")} />
           </div>
 
+          {SEARCHES_ITSELF_PROTOCOLS.has(protocol) ? (
+            <div className="mt-2 flex items-center justify-between gap-2" data-testid="provider-model-native-search">
+              <span className="text-caption text-muted-foreground">
+                {t("providersModelNativeSearch")}
+                <span className="block text-tertiary">{t("providersModelNativeSearchHint")}</span>
+              </span>
+              <Switch checked={nativeSearch} onCheckedChange={setNativeSearch} ariaLabel={t("providersModelNativeSearch")} />
+            </div>
+          ) : null}
+
           <div className="mt-5 flex justify-end gap-2">
             <Button variant="ghost" size="sm" onClick={onCancel}>{t("providersCancel")}</Button>
             <Button size="sm" data-testid="provider-model-save" disabled={!ready}
@@ -939,6 +1106,9 @@ function ModelDialog({ initial, listed, onLookup, onSave, onCancel }: {
                 // to have no levels saves an empty list, which is not the same as nothing said.
                 efforts: none ? [] : efforts && efforts.length > 0 ? MODEL_EFFORTS.filter((level) => efforts.includes(level)) : undefined,
                 enabled,
+                // Saved as said only where it means something; elsewhere it stays off, so a profile
+                // that changes format does not carry a switch nothing reads.
+                nativeSearch: SEARCHES_ITSELF_PROTOCOLS.has(protocol) && nativeSearch,
               })}>
               {t("providersSave")}
             </Button>

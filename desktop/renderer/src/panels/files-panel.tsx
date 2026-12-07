@@ -29,6 +29,7 @@ import {
   PanelError,
   PanelLoading,
   useAsync,
+  useFilledHeight,
 } from "./shared";
 import { usePanelStrings } from "./use-panel-strings";
 
@@ -37,7 +38,6 @@ const MAX_TEXT_CHARS = 20_000;
 /** How much of a delimited file the table draws. */
 const MAX_ROWS = 500;
 const MAX_COLUMNS = 40;
-const TABLE_HEIGHT = 360;
 const ROW_HEIGHT = 32;
 
 type Preview = {
@@ -264,8 +264,8 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
   }, [file]);
 
   return (
-    <div className="flex flex-col gap-2">
-      <div className="flex items-center gap-1">
+    <div className="flex h-full min-h-0 flex-col gap-2">
+      <div className="flex shrink-0 items-center gap-1">
         <Button variant="ghost" size="sm" onClick={onBack} className="gap-1 rounded-md px-2">
           <ArrowLeft className="size-icon-s" aria-hidden="true" />
           {t("filesBack")}
@@ -289,45 +289,51 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
         <>
           <Tooltip>
             <TooltipTrigger asChild>
-              <p className="truncate font-medium text-foreground">{file.name}</p>
+              <p className="shrink-0 truncate font-medium text-foreground">{file.name}</p>
             </TooltipTrigger>
             <TooltipContent side="top">{file.name}</TooltipContent>
           </Tooltip>
+          {/* The picture is shown as large as the panel's remaining height allows and never
+              stretched past its own size; the area itself reaches the bottom of the panel. */}
           {file.kind === "image" && file.dataUrl ? (
-            <img
-              src={file.dataUrl}
-              alt={file.name}
-              className="max-w-full rounded-md border border-border bg-card"
-            />
+            <div className="flex min-h-0 flex-1 items-center justify-center">
+              <img
+                src={file.dataUrl}
+                alt={file.name}
+                className="max-h-full max-w-full rounded-md border border-border bg-card object-contain"
+              />
+            </div>
           ) : null}
 
           {file.kind === "text" && delimited ? (
-            <>
+            <div className="flex min-h-0 flex-1 flex-col gap-2">
               {delimited.header.length === 0 ? (
                 <PanelEmpty>{t("filesEmpty")}</PanelEmpty>
               ) : (
                 <DelimitedTable header={delimited.header} rows={delimited.rows} />
               )}
               {delimited.cut ? (
-                <p className="text-caption text-tertiary">
+                <p className="shrink-0 text-caption text-tertiary">
                   {t("filesRowsCut", { rows: MAX_ROWS, cols: MAX_COLUMNS })}
                 </p>
               ) : null}
-            </>
+            </div>
           ) : null}
 
           {file.kind === "text" && !delimited ? (
             <>
-              <CodeBlock
-                code={truncateText(file.text ?? "")}
-                language="text"
-                filename={file.name}
-                showLineNumbers={false}
-                wrap
-                maxHeight={420}
-              />
+              <div className="min-h-0 flex-1">
+                <CodeBlock
+                  code={truncateText(file.text ?? "")}
+                  language="text"
+                  filename={file.name}
+                  showLineNumbers={false}
+                  wrap
+                  fill
+                />
+              </div>
               {(file.text ?? "").length > MAX_TEXT_CHARS ? (
-                <p className="text-caption text-tertiary">
+                <p className="shrink-0 text-caption text-tertiary">
                   {t("filesTruncated", { count: MAX_TEXT_CHARS })}
                 </p>
               ) : null}
@@ -358,14 +364,18 @@ function DelimitedTable({ header, rows }: { header: string[]; rows: DelimitedRow
     cell: (row) => row.cells[at] ?? "",
     sortValue: (row) => row.cells[at] ?? "",
   }));
+  // The table takes the height the panel has left, down to a header and three rows.
+  const { ref, height } = useFilledHeight(ROW_HEIGHT * 4);
   return (
-    <Table
-      data={rows}
-      columns={columns}
-      getRowId={(row) => row.id}
-      rowHeight={ROW_HEIGHT}
-      height={TABLE_HEIGHT}
-      className="rounded-md"
-    />
+    <div ref={ref} className="min-h-0 flex-1">
+      <Table
+        data={rows}
+        columns={columns}
+        getRowId={(row) => row.id}
+        rowHeight={ROW_HEIGHT}
+        height={height}
+        className="rounded-md"
+      />
+    </div>
   );
 }

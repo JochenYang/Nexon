@@ -750,7 +750,3 @@ ipcMain.handle("install-update", (event) => {
   updater.quitAndInstall();
   return { ok: true };
 });
-ipcMain.handle("set-shortcuts", (event, keys) => {
-  if (!trusted(event) || !keys || typeof keys !== "object") throw new Error("Untrusted shortcut request");
-  remember({ shortcuts: keys });
-});

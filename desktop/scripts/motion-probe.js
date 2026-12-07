@@ -306,24 +306,29 @@ async function runMotionProbe(win) {
     out.headerMoved = out.todoUnfolded && header ? header.top !== out.todoUnfolded.before.header : null;
     out.composerMoved = out.todoUnfolded && out.todoAfter?.composer ? out.todoAfter.composer.top !== out.todoUnfolded.before.composer : null;
     return {
-      // Every triangle that is open points up, and the plan unfolds above its header without
-      // moving it or the composer. The meter has to have opened for its triangle to count.
+      // A menu's mark shows where the menu opens and keeps the library's way; a disclosure's
+      // triangle points along its row while it is closed and down while it is open. The plan
+      // unfolds above its header without moving it or the composer. The meter has to have opened
+      // for its triangle to count.
       ok: out.modeMenu?.side === "above"
         && out.modeChevron?.expanded === "true" && out.modeChevron?.points === "up"
         && out.meterOpened === true && out.meterChevrons.some((row) => row.expanded === "true")
         && out.meterChevrons.every((row) => row.expanded !== "true" || row.points === "up")
-        && out.todoChevronUnfolded?.points === "up"
+        && out.todoChevronUnfolded?.points === "down"
         && out.listSide === "above" && out.headerMoved === false && out.composerMoved === false,
       ...out,
     };
   });
 
-  // The transcript's own disclosures: tool cards and activity rows open downward.
+  // The transcript's own disclosures: a closed row's triangle points along the row, an open one's
+  // points down at the panel below it.
   await step("transcript", async () => {
+    const before = await js(AUDIT);
     const targets = await js(`(() => [...document.querySelectorAll('button[aria-expanded="false"]')]
       .filter((n) => n.querySelector('svg[class*="chevron"]') && !n.closest('form') && !n.dataset.testid)
       .slice(0, 3)
       .map((n) => (n.getAttribute('aria-label') || n.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 48)))()`);
+    const closedPoints = before.filter((row) => targets.includes(row.label)).map((row) => row.points);
     const opened = await js(`(() => {
       const triggers = [...document.querySelectorAll('button[aria-expanded="false"]')]
         .filter((n) => n.querySelector('svg[class*="chevron"]') && !n.closest('form') && !n.dataset.testid);
@@ -335,8 +340,9 @@ async function runMotionProbe(win) {
     const rows = after.filter((row) => targets.includes(row.label));
     return {
       ok: opened > 0 && rows.length > 0
-        && rows.every((row) => row.expanded === "true" && row.points === "up" && row.panelSide === "below"),
-      opened, targets, rows,
+        && closedPoints.every((points) => points === "right")
+        && rows.every((row) => row.expanded === "true" && row.points === "down" && row.panelSide === "below"),
+      opened, targets, closedPoints, rows,
     };
   });
 

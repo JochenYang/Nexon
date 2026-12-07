@@ -11,6 +11,11 @@ export interface ChatOpts {
 /** A provider that speaks OpenAI Chat Completions. */
 export interface Provider {
   chat(messages: ChatMessage[], tools: unknown[], cfg: Config, onEvent?: (e: unknown) => void, opts?: ChatOpts): Promise<ModelReply>;
+  /**
+   * True when this provider runs web search on its own side for the model in use. The built-in
+   * `websearch` is then not offered: the model already has a search, and its own sees the results.
+   */
+  readonly searchesItself?: boolean;
 }
 
 function credentialOf(cfg: Config, explicitKey?: string | null): string | undefined {

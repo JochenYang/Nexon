@@ -6,8 +6,8 @@
  * so they are shown as images in a square box and never tinted. Two of them ship a dark variant;
  * the rest are the same picture in both themes.
  *
- * A key with no asset — a custom provider, or a preset the service does not carry — falls back to
- * a neutral package icon.
+ * A key with no asset — a custom provider, or a preset the service does not carry — shows the
+ * provider's first letter in the same box as the marks.
  */
 
 import { Package } from "lucide-react";
@@ -56,12 +56,26 @@ const ASSETS: Record<string, ProviderLogoAsset> = {
   zai: { light: zai },
 };
 
-export function ProviderLogo({ logoKey, className }: { logoKey?: string; className?: string }) {
+export function ProviderLogo({ logoKey, name, className }: { logoKey?: string; name?: string; className?: string }) {
   const asset = logoKey ? ASSETS[logoKey] : undefined;
   if (!asset) {
-    return <Package className={cn("size-icon-s shrink-0 text-muted-foreground", className)} aria-hidden="true" />;
+    // A provider the catalogue does not carry: its first letter, in the same box as the marks, so
+    // a row of providers reads as one list. No name at all falls back to the neutral package icon.
+    // `Array.from` keeps a name that starts with an emoji whole instead of half a surrogate pair.
+    const letter = (Array.from((name ?? "").trim())[0] ?? "").toUpperCase();
+    return (
+      <span
+        aria-hidden="true"
+        className={cn(
+          "grid size-6 shrink-0 place-items-center rounded-md bg-muted text-caption font-medium uppercase text-muted-foreground",
+          className,
+        )}
+      >
+        {letter || <Package className="size-icon-xs" />}
+      </span>
+    );
   }
-  const box = cn("size-8 shrink-0 rounded-md object-contain", className);
+  const box = cn("size-6 shrink-0 rounded-md object-contain", className);
   return (
     <>
       <img src={asset.light} alt="" aria-hidden="true" className={cn(box, asset.dark && "dark:hidden")} />

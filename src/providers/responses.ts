@@ -523,6 +523,11 @@ export class OpenAIResponsesProvider implements Provider {
     this.nativeSearch = options.nativeSearch === true;
   }
 
+  /** Whether this model searches on the provider's side; the agent then leaves the built-in search out. */
+  get searchesItself(): boolean {
+    return this.nativeSearch;
+  }
+
   private credential(cfg: Config): string | undefined {
     if (this.apiKey !== undefined) return this.apiKey ?? undefined;
     return cfg.apiKeyEnv ? process.env[cfg.apiKeyEnv] : undefined;

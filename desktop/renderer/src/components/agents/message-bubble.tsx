@@ -1,7 +1,7 @@
 "use client";
 // beui.dev/components/agents/chat-app
 
-import { ChevronDown } from "lucide-react";
+import { ChevronRight } from "lucide-react";
 import {
   animate,
   type HTMLMotionProps,
@@ -415,12 +415,14 @@ export function MessageBubbleCollapsible({
         <span>{currentOpen
             ? (lessLabel ?? t("showLess"))
             : (moreLabel ?? t("showMore"))}</span>
+        {/* Local patch: every disclosure in Nexon points along its row when closed and down when
+            open. The library turns a closed one down and an open one up. */}
         <motion.span
           aria-hidden="true"
-          animate={{ rotate: currentOpen ? 180 : 0 }}
+          animate={{ rotate: currentOpen ? 90 : 0 }}
           transition={reduce ? { duration: 0 } : SPRING_SWAP}
         >
-          <ChevronDown className="size-3.5" />
+          <ChevronRight className="size-3.5" />
         </motion.span>
       </button>
     </div>

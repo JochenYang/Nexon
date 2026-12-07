@@ -7,10 +7,31 @@
  */
 
 import type { ReactNode } from "react";
+import { Input as LibraryInput, type InputProps } from "@/components/motion/input";
 import { cn } from "@/lib/utils";
 
-export function Card({ title, children, className, fill = false }: {
+/**
+ * The library's input at the settings' own size. Its default is a composer's field — 44px tall,
+ * 16px text, a two-pixel focus ring — which is out of scale beside a settings row; here a field
+ * is as tall as the row's other controls, holds 14px text and its ring is one pixel wide.
+ */
+export function Input({ classNames, ...props }: InputProps) {
+  return (
+    <LibraryInput
+      classNames={{
+        ...classNames,
+        field: cn("h-8 rounded-lg ring-0 data-[state=focused]:ring-1 data-[state=focused]:ring-ring/30", classNames?.field),
+        input: cn("text-body", classNames?.input),
+      }}
+      {...props}
+    />
+  );
+}
+
+export function Card({ title, actions, children, className, fill = false }: {
   title?: string;
+  /** What the card can do as a whole, shown at the right of its title. */
+  actions?: ReactNode;
   children: ReactNode;
   className?: string;
   /** The card takes the height its page has left, and its body stretches with it. */
@@ -19,9 +40,10 @@ export function Card({ title, children, className, fill = false }: {
   return (
     <section className={cn("rounded-lg border border-border bg-background", fill && "flex min-h-0 flex-1 flex-col", className)}>
       {title ? (
-        <h3 className="border-b border-border px-4 py-2 text-caption font-medium text-muted-foreground">
-          {title}
-        </h3>
+        <div className="flex items-center gap-2 border-b border-border px-4 py-2">
+          <h3 className="min-w-0 flex-1 text-caption font-medium text-muted-foreground">{title}</h3>
+          {actions ? <div className="flex shrink-0 items-center gap-2">{actions}</div> : null}
+        </div>
       ) : null}
       <div className={cn("divide-y divide-border", fill && "flex min-h-0 flex-1 flex-col")}>{children}</div>
     </section>
@@ -41,6 +63,25 @@ export function Row({ label, hint, children }: {
       </div>
       {children ? <div className="shrink-0">{children}</div> : null}
     </div>
+  );
+}
+
+/**
+ * A row's last action when it asks before it acts. The plain button and the confirmation pair are
+ * stacked in one grid cell and the one not in use stays laid out but unseen, so the slot is as wide
+ * as the wider of the two in every state. Swapping one button for two in place would move every
+ * button beside it, and the row would jump under the pointer that just clicked.
+ */
+export function ConfirmSlot({ asking, plain, confirm }: {
+  asking: boolean;
+  plain: ReactNode;
+  confirm: ReactNode;
+}) {
+  return (
+    <span className="grid justify-items-end">
+      <span className={cn("col-start-1 row-start-1 flex items-center gap-2", asking && "invisible")}>{plain}</span>
+      <span className={cn("col-start-1 row-start-1 flex items-center gap-2", !asking && "invisible")}>{confirm}</span>
+    </span>
   );
 }
 

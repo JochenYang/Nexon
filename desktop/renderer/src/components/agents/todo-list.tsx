@@ -1,7 +1,7 @@
 "use client";
 // beui.dev/components/agents/chat-app
 
-import { ChevronDown, ListTodo } from "lucide-react";
+import { ChevronRight, ListTodo } from "lucide-react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { type ReactNode, useId, useLayoutEffect, useRef } from "react";
 import { ClipResizeFrame } from "@/components/agents/clip-resize-frame";
@@ -321,13 +321,15 @@ export function TodoList({
             <span>{formatNumber(items.length, locale)}</span>
           </span>
         </span>
+        {/* Local patch: every disclosure in Nexon points along its row when closed and down when
+            open. The library turns a closed one down and an open one up. */}
         <motion.span
           aria-hidden="true"
-          animate={{ rotate: currentOpen ? 180 : 0 }}
+          animate={{ rotate: currentOpen ? 90 : 0 }}
           transition={reduce ? { duration: 0 } : SPRING_SWAP}
           className="text-muted-foreground/50 transition-colors group-hover:text-muted-foreground"
         >
-          <ChevronDown className="size-3.5" />
+          <ChevronRight className="size-3.5" />
         </motion.span>
       </button>
 

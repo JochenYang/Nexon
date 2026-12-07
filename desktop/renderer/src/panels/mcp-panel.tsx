@@ -14,7 +14,7 @@ import { api } from "../api";
 import { PanelEmpty, PanelError, PanelLoading, SectionTitle, useAsync } from "./shared";
 import { usePanelStrings } from "./use-panel-strings";
 
-type McpServer = { name: string; type: string; state: string; error?: string; tools: number };
+type McpServer = { name: string; type: string; scope?: string; state: string; error?: string; blocked?: string; tools: number };
 type McpTool = { server: string; name: string; description: string; qualified: string };
 
 const ROW_HEIGHT = 48;
@@ -60,7 +60,15 @@ export function McpPanel({ sessionId }: { sessionId: string }) {
   if (servers.length === 0) {
     return (
       <div className="flex flex-col gap-2">
-        <PanelEmpty>{t("mcpEmpty")}</PanelEmpty>
+        {/* A configuration that could not be read is not a folder without servers: the reason is
+            shown in place of the empty list. */}
+        {state.data?.error ? (
+          <p className="break-words rounded-md border border-border bg-card px-2 py-1 text-caption text-destructive">
+            {t("mcpError")}: {state.data.error}
+          </p>
+        ) : (
+          <PanelEmpty>{t("mcpEmpty")}</PanelEmpty>
+        )}
         <p className="rounded-md border border-border bg-card px-2 py-1 font-mono text-caption text-muted-foreground">
           ~/.nexon/mcp.json
         </p>
@@ -94,13 +102,17 @@ export function McpPanel({ sessionId }: { sessionId: string }) {
               </div>
               <div className="mt-1 flex items-center gap-2 text-caption">
                 <span className={ready ? "text-success" : "text-warning"}>
-                  {ready ? t("mcpReady") : server.state}
+                  {server.blocked ? t("mcpBlocked") : ready ? t("mcpReady") : server.state}
                 </span>
                 <span className="text-tertiary">{t("mcpToolCount", { count: server.tools })}</span>
+                {/* Whose server it is: the person's own, or this folder's. */}
+                <span className="text-tertiary">
+                  {server.scope === "project" ? t("mcpScopeProject") : t("mcpScopeUser")}
+                </span>
               </div>
-              {server.error ? (
+              {server.blocked || server.error ? (
                 <p className="mt-1 break-words text-caption text-destructive">
-                  {t("mcpError")}: {server.error}
+                  {t("mcpError")}: {server.blocked || server.error}
                 </p>
               ) : null}
             </li>

@@ -101,9 +101,10 @@ const PROMPT_DIR_PREFIX = "nexon-prompt-rc-";
 /**
  * Removes the start-up files earlier runs left behind. The desktop stops the service with a kill
  * that runs no exit handlers, so a run that used a bash terminal leaves its folder in the temp
- * directory; the next run that needs one takes them away first. A folder still in use by another
- * running service is left alone: its file cannot be removed while bash has it open, and a failure
- * to remove is not an error here.
+ * directory; the next run that needs one takes them away first. A folder whose owner is still
+ * running is left alone: its shell may not have read the file yet, and bash holds no claim on the
+ * file once it has, so "in use" cannot be told from the file itself — only from who owns the
+ * folder. A failure to remove is not an error here.
  */
 function sweepOldPromptDirs(keep: string): void {
   const root = os.tmpdir();
@@ -117,6 +118,7 @@ function sweepOldPromptDirs(keep: string): void {
     if (!name.startsWith(PROMPT_DIR_PREFIX)) continue;
     const folder = path.join(root, name);
     if (path.resolve(folder) === path.resolve(keep)) continue;
+    if (ownerIsRunning(name)) continue;
     try {
       fs.rmSync(folder, { recursive: true, force: true });
     } catch {
@@ -125,12 +127,31 @@ function sweepOldPromptDirs(keep: string): void {
   }
 }
 
+/**
+ * Whether the folder's name names a process that is still running. A folder of the older shape
+ * (the six random characters alone) names nobody, so it counts as left behind.
+ */
+function ownerIsRunning(name: string): boolean {
+  const owner = Number.parseInt(name.slice(PROMPT_DIR_PREFIX.length), 10);
+  if (!Number.isInteger(owner) || owner <= 0) return false;
+  if (owner === process.pid) return true;
+  try {
+    process.kill(owner, 0);
+    return true;
+  } catch (error) {
+    // EPERM: the process exists and belongs to another account.
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
 /** The folder for the file bash reads at start-up; one per process, removed when it ends. */
 let rcFile: string | null = null;
 
 function bashRc(): string {
   if (rcFile) return rcFile;
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), PROMPT_DIR_PREFIX));
+  // The folder carries this process's id, so another Nexon can tell a file still in use from one
+  // an earlier run left behind.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `${PROMPT_DIR_PREFIX}${process.pid}-`));
   rcFile = path.join(dir, "prompt.sh");
   fs.writeFileSync(rcFile, BASH_PROMPT, { encoding: "utf8", mode: 0o600 });
   sweepOldPromptDirs(dir);

@@ -189,8 +189,10 @@ test("doctor: an unset key variable fails the api-key check with a fix naming th
   try {
     fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify({
       model: "test-model",
-      api_base: "http://127.0.0.1:1/v1",
-      api_key_env: envName,
+    }), "utf8");
+    fs.writeFileSync(path.join(home, "config.json"), JSON.stringify({
+      apiBase: "http://127.0.0.1:1/v1",
+      apiKeyEnv: envName,
     }), "utf8");
 
     const checks = await runDoctor({ home });
@@ -212,8 +214,10 @@ test("doctor: a configured key passes and its value never reaches the report", a
   try {
     fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify({
       model: "test-model",
-      api_base: "http://127.0.0.1:1/v1",
-      api_key_env: envName,
+    }), "utf8");
+    fs.writeFileSync(path.join(home, "config.json"), JSON.stringify({
+      apiBase: "http://127.0.0.1:1/v1",
+      apiKeyEnv: envName,
     }), "utf8");
 
     const checks = await runDoctor({ home });
@@ -246,8 +250,10 @@ test("doctor: the optional network check reports only the status code", async ()
   try {
     fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify({
       model: "test-model",
-      api_base: `http://127.0.0.1:${port}/v1`,
-      api_key_env: envName,
+    }), "utf8");
+    fs.writeFileSync(path.join(home, "config.json"), JSON.stringify({
+      apiBase: `http://127.0.0.1:${port}/v1`,
+      apiKeyEnv: envName,
     }), "utf8");
 
     const checks = await runDoctor({ home, network: true, timeoutMs: 2000 });
@@ -278,8 +284,10 @@ test("doctor: a URL with userinfo or a token never reaches the network detail", 
     // echoes the raw URL, so both the URL and the message must be sanitized.
     fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify({
       model: "test-model",
-      api_base: `http://user:sup3rsecret@127.0.0.1:${port}/v1`,
-      api_key_env: envName,
+    }), "utf8");
+    fs.writeFileSync(path.join(home, "config.json"), JSON.stringify({
+      apiBase: `http://user:sup3rsecret@127.0.0.1:${port}/v1`,
+      apiKeyEnv: envName,
     }), "utf8");
 
     const failed = checkNamed(await runDoctor({ home, network: true, timeoutMs: 2000 }), "network");
@@ -291,10 +299,9 @@ test("doctor: a URL with userinfo or a token never reaches the network detail", 
     assert.match(failed.detail, /127\.0\.0\.1/, "the host is still reported");
 
     // A token in the query string must not survive the HTTP-status detail either.
-    fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify({
-      model: "test-model",
-      api_base: `http://127.0.0.1:${port}/v1?api_key=query-secret-token`,
-      api_key_env: envName,
+    fs.writeFileSync(path.join(home, "config.json"), JSON.stringify({
+      apiBase: `http://127.0.0.1:${port}/v1?api_key=query-secret-token`,
+      apiKeyEnv: envName,
     }), "utf8");
 
     const ok = checkNamed(await runDoctor({ home, network: true, timeoutMs: 2000 }), "network");

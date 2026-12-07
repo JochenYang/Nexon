@@ -17,6 +17,7 @@
 import { useMemo, type JSX, type ReactNode } from "react";
 import {
   Activity,
+  FileSearch,
   FileText,
   GitBranch,
   History,
@@ -26,18 +27,20 @@ import {
   SquareTerminal,
   type LucideIcon,
 } from "lucide-react";
-import type { Overview, SessionState } from "../api";
+import type { Overview, ReviewSource, SessionState } from "../api";
 import { ActivityPanel } from "./activity-panel";
 import { ContextPanel } from "./context-panel";
 import { FilesPanel } from "./files-panel";
 import { GitPanel } from "./git-panel";
 import { McpPanel } from "./mcp-panel";
+import { ReviewPanel } from "./review-panel";
 import { PanelShell, PanelEmpty } from "./shared";
 import { SnapshotsPanel } from "./snapshots-panel";
 import { TracePanel } from "./trace-panel";
 import { usePanelStrings, type PanelTranslate } from "./use-panel-strings";
 
 export type PanelId =
+  | "review"
   | "files"
   | "git"
   | "terminal"
@@ -55,8 +58,9 @@ export interface PanelRow {
   icon: LucideIcon;
 }
 
-/** The panels, in the order the launcher lists them and Alt+1..8 open them. `terminal` opens the bottom dock, not this column. */
+/** The panels, in the order the launcher lists them and Alt+1..9 open them. `terminal` opens the bottom dock, not this column. */
 export const PANELS: PanelRow[] = [
+  { id: "review", label: "review", description: "reviewDesc", icon: FileSearch },
   { id: "files", label: "files", description: "filesDesc", icon: FileText },
   { id: "git", label: "git", description: "gitDesc", icon: GitBranch },
   { id: "terminal", label: "terminal", description: "terminalDesc", icon: SquareTerminal },
@@ -80,6 +84,11 @@ export interface SidePanelProps {
   tabs?: ReactNode;
   /** Bumped by the app when the folder may have changed under the panel's feet. */
   refreshKey?: number;
+  /** Which list of changes the review panel shows; the thread's entry picks it. */
+  reviewSource: ReviewSource;
+  onReviewSourceChange: (next: ReviewSource) => void;
+  /** Opens another panel from inside one, as the review panel's commit entry opens Git. */
+  onOpenPanel: (id: PanelId) => void;
 }
 
 /** The panels that read one conversation; without one they have nothing to show. */
@@ -97,6 +106,9 @@ export function SidePanel({
   onClose,
   tabs,
   refreshKey = 0,
+  reviewSource,
+  onReviewSourceChange,
+  onOpenPanel,
 }: SidePanelProps): JSX.Element {
   const { t } = usePanelStrings();
   return (
@@ -104,6 +116,19 @@ export function SidePanel({
       {/* What a panel needs it says in its own place, rather than opening and failing to load. */}
       {NEEDS_FOLDER.has(panel) && !cwd ? <PanelEmpty>{t("panelNoFolder")}</PanelEmpty> : null}
       {NEEDS_SESSION.has(panel) && !sessionId ? <PanelEmpty>{t("panelNeedsSession")}</PanelEmpty> : null}
+      {/* Review reads the folder, the conversation, or both: it says in its own place when it has
+          neither, because its sources differ in what they need. */}
+      {panel === "review" && (cwd || sessionId) ? (
+        <ReviewPanel
+          cwd={cwd}
+          sessionId={sessionId}
+          source={reviewSource}
+          onSourceChange={onReviewSourceChange}
+          onOpenGit={() => onOpenPanel("git")}
+          refreshKey={refreshKey}
+        />
+      ) : null}
+      {panel === "review" && !cwd && !sessionId ? <PanelEmpty>{t("panelNeedsSession")}</PanelEmpty> : null}
       {panel === "files" && cwd ? <FilesPanel cwd={cwd} /> : null}
       {panel === "git" && cwd ? <GitPanel cwd={cwd} refreshKey={refreshKey} /> : null}
       {panel === "context" && sessionId ? <ContextPanel sessionId={sessionId} /> : null}

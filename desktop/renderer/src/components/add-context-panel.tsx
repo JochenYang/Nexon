@@ -81,8 +81,8 @@ export function AddContextPanel({ open, skills, labels, onAttach, onPickSkill }:
           onChange={setNeedle}
           placeholder={labels.search}
           aria-label={labels.search}
-          leftIcon={<Search className="size-icon-s" />}
-          classNames={{ field: "h-8" }}
+          leftIcon={<Search className="size-icon-xs" />}
+          classNames={{ field: "h-7", input: "text-caption" }}
           className="mt-1"
           onKeyDown={(event) => {
             // The footer says Enter picks: it picks the first row the search left.

@@ -203,6 +203,13 @@ work in a container.
   own in the composer's `/` panel; `$ARGUMENTS` and `$1..$9` expand into the prompt. A file with
   the name of a built-in command replaces it.
 
+### Plugins
+
+A **plugin** (`plugin.json`) packages MCP servers, skills, commands and hooks so they install,
+switch off and uninstall as one; Settings → Extensions installs one from a local folder or an
+`https` git address, after showing what it would bring. A plugin adds no new way to run code: its
+only program is an MCP server. Writing one is described in [docs/plugins.md](docs/plugins.md).
+
 ## Install & run
 
 ```bash

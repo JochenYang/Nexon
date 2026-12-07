@@ -37,11 +37,16 @@ export function commandShape(cmd: string): string {
   // bare search words so `grep -n term1 f` and `grep -n term2 f` look alike.
   return parts.map((tok, i) => {
     if (i === 0 || tok.startsWith("-")) return tok;
+    // A built-in tool's label carries its arguments as JSON (`read {"path":"a.ts"}`). Its quoted
+    // strings are the paths and names the call is about, not the search terms the rule below
+    // folds away: folding them would make reading twenty different files one step twenty times.
+    if (tok.startsWith("{") || tok.startsWith("[")) return tok;
     if (tok.includes(".") || tok.includes("/")) return tok; // file path
     if (/^[A-Za-z][A-Za-z0-9]*$/.test(tok)) return "W";       // bare word
     return tok.replace(/\b\d+\b/g, "#");
   }).join(" ")
-    .replace(/'[^']*'|"[^"]*"/g, "Q")   // quoted literals
+    // A JSON argument object is kept as it is; any other quoted literal becomes Q.
+    .replace(/\{[^{}]*\}|\[[^[\]]*\]|'[^']*'|"[^"]*"/g, (match) => (match.startsWith("{") || match.startsWith("[") ? match : "Q"))
     .replace(/\b\d+\b/g, "#");          // any remaining integer
 }
 

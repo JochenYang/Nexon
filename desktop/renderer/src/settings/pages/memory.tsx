@@ -8,11 +8,10 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { Button } from "@/components/motion/button";
-import { Input } from "@/components/motion/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/motion/select";
 import { Textarea } from "@/components/motion/textarea";
 import { api, type MemoryEntry, type MemoryKind, type ProjectGroup } from "../../api";
-import { Card, Empty, Field, Row } from "../shared";
+import { Card, Empty, Field, Input, Row } from "../shared";
 import { useSettingsStrings } from "../use-settings-strings";
 
 const KINDS: MemoryKind[] = ["user", "feedback", "project", "reference"];
@@ -39,6 +38,13 @@ export function MemoryPage({ projects, current }: { projects: ProjectGroup[]; cu
   const [askDelete, setAskDelete] = useState<string | null>(null);
   const [error, setError] = useState("");
   const missing = folders.find((row) => row.path === folder)?.missing === true;
+
+  // The projects can arrive after this page is drawn (the overview is still being read): a page
+  // that chose nothing because there was nothing to choose from takes the first project then.
+  useEffect(() => {
+    if (folder || projects.length === 0) return;
+    setFolder(folders.find((row) => row.path === current)?.path ?? folders[0]?.path ?? "");
+  }, [folder, projects, current]);
 
   const messageOf = (failure: unknown) => (failure instanceof Error ? failure.message : String(failure));
 

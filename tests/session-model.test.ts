@@ -105,6 +105,33 @@ test("the levels a model was said to have travel with its session, and a saved l
   }
 });
 
+test("model default clears the session's effort and does not fall back to config.json for a new session", () => {
+  const home = tmpHome();
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-session-effort-cwd-"));
+  try {
+    fs.writeFileSync(path.join(home, "config.json"), JSON.stringify({ reasoningEffort: "high" }), "utf8");
+    // The page's "model default" choice, saved as an empty value: it overrides the config file.
+    saveSettings({ reasoning_effort: "" }, home);
+    const session = sessionOn(home, cwd);
+    assert.ok(session);
+    try {
+      assert.equal(session.agent.cfg.reasoningEffort, undefined, "an empty saved value does not inherit config.json's level");
+      assert.equal(resolveReasoning(session.agent.cfg), undefined, "so the request carries no reasoning parameter");
+
+      session.configure("reasoning_effort", "high");
+      assert.equal(resolveReasoning(session.agent.cfg), "high");
+      session.configure("reasoning_effort", "");
+      assert.equal(session.agent.cfg.reasoningEffort, undefined, "model default clears the open session's level");
+      assert.equal(resolveReasoning(session.agent.cfg), undefined);
+    } finally {
+      session.close();
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
 test("the context drawer labels the system prompt and skips image payloads when counting tokens", () => {
   const home = tmpHome("nexon-session-summary-");
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-session-summary-cwd-"));

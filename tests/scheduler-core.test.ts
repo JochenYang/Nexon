@@ -533,6 +533,23 @@ interface ScheduleRow {
   lastError: string | null;
 }
 
+test("schedules API: a file that cannot be read answers with the reason, not an empty list", async () => {
+  const home = tempHome();
+  fs.writeFileSync(schedulesFile(home), "{ not json", "utf8");
+  const running = await startServer({ store: new SessionStore(home), mcp: false });
+  const url = new URL(running.url);
+  const headers = { Authorization: `Bearer ${url.searchParams.get("token")}` };
+  try {
+    const answer = await fetch(`${url.origin}/api/schedules`, { headers });
+    assert.equal(answer.status, 500, "the page shows an error instead of 'nothing scheduled'");
+    const body = await answer.json() as { error?: string };
+    assert.match(body.error ?? "", /schedules/, "the reason is carried");
+  } finally {
+    running.hub.close();
+    running.http.close();
+  }
+});
+
 test("schedules API: auth, envelope, validation, run and delete", async () => {
   const home = tempHome();
   const cwd = tempCwd(); // deliberately untrusted: /run never reaches a provider

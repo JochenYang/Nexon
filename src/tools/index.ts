@@ -9,6 +9,7 @@
 
 import type { ContentPart } from "../types.js";
 import { sanitizeUrl } from "../trace.js";
+import { BASH_TOOL } from "../prompt.js";
 import { FETCH_TOOL, runFetch, type FetchOptions } from "./fetch.js";
 import { WEBSEARCH_TOOL, runWebsearch, type WebsearchOptions } from "./websearch.js";
 import { READ_TOOL, runRead } from "./read.js";
@@ -66,6 +67,32 @@ export function builtinToolDefinitions(opts: { websearch?: boolean } = {}): unkn
 /** Whether a name belongs to a built-in tool. */
 export function isBuiltinTool(name: string): boolean {
   return isFileTool(name) || name === "fetch" || name === "websearch";
+}
+
+/** The model-facing name of one tool definition, or null for a shape we do not recognize. */
+export function toolDefinitionName(definition: unknown): string | null {
+  const fn = definition && typeof definition === "object"
+    ? (definition as { function?: { name?: unknown } }).function
+    : undefined;
+  return typeof fn?.name === "string" ? fn.name : null;
+}
+
+export interface BuiltinToolSummary {
+  name: string;
+  description: string;
+}
+
+/**
+ * Every tool Nexon itself provides, in the order the model is offered them. `websearch` is
+ * always listed, even when it cannot work in this folder: the settings page still needs its row.
+ */
+export function builtinToolSummaries(): BuiltinToolSummary[] {
+  return [BASH_TOOL, ...BUILTIN_TOOL_DEFINITIONS].flatMap((definition) => {
+    const name = toolDefinitionName(definition);
+    if (name === null) return [];
+    const description = (definition as { function?: { description?: unknown } }).function?.description;
+    return [{ name, description: typeof description === "string" ? description : "" }];
+  });
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

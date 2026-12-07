@@ -11,6 +11,7 @@
  */
 import { spawnSync } from "node:child_process";
 import path from "node:path";
+import { insideRoot } from "./boundary.js";
 import { gitEnvironment, resolveTrustedBinary } from "./trusted-bin.js";
 
 export interface GitResult {
@@ -44,6 +45,39 @@ export interface GitWorktree {
   head: string;
 }
 
+export type ReviewSource = "unstaged" | "staged" | "branch";
+
+export interface ReviewFile {
+  /** Repository-relative, forward slashes as git prints them. */
+  path: string;
+  /** Rename source, "" when not a rename. */
+  from: string;
+  /** git status index column, "" when the source does not have one. */
+  index: string;
+  /** git status worktree column, "" when the source does not have one. */
+  worktree: string;
+  /** The file's own patch text (may be "" for a binary file). */
+  patch: string;
+  /** Added lines, counted inside hunks only. */
+  added: number;
+  /** Removed lines, counted inside hunks only. */
+  removed: number;
+  /** True when git reports a binary change. */
+  binary: boolean;
+  /** True for a file git lists as untracked (unstaged source only). */
+  untracked: boolean;
+}
+
+export interface ReviewListing {
+  root: string;
+  branch: string;
+  /** The base ref used for source "branch", null when none exists. */
+  base: string | null;
+  files: ReviewFile[];
+  /** The folder holds more changed files than the listing carries. */
+  truncated: boolean;
+}
+
 interface RunOptions {
   input?: string;
   timeoutMs?: number;
@@ -60,6 +94,9 @@ interface RawRun {
 const DEFAULT_TIMEOUT_MS = 20_000;
 const MAX_ERROR_CHARS = 4_000;
 const MAX_MESSAGE_CHARS = 5_000;
+const MAX_PATCH_CHARS = 1_000_000;
+/** How many files one review listing carries; a folder with more changes than this is cut, not hung on. */
+const MAX_REVIEW_FILES = 500;
 const MAX_BUFFER = 32 * 1024 * 1024;
 
 /** Credentials embedded in remote URLs must never reach logs or the UI. */
@@ -254,6 +291,8 @@ function relativeRepoPath(root: string, candidate: unknown): string | null {
 function invalidPath(root: string, paths: string[]): string | null {
   for (const candidate of paths) {
     if (relativeRepoPath(root, candidate) === null) return candidate;
+    // A path can stay inside on paper and still lead out through a link or a Windows junction.
+    if (!insideRoot(root, candidate)) return candidate;
   }
   return null;
 }
@@ -266,7 +305,8 @@ export function diff(cwd: string, opts?: { path?: string; staged?: boolean; stat
   if (opts?.stat) args.push("--stat");
   if (opts?.path !== undefined) {
     const rel = relativeRepoPath(root, opts.path);
-    if (rel === null) return "";
+    // A path that leads out through a link or a junction is not this folder's diff.
+    if (rel === null || !insideRoot(root, rel)) return "";
     args.push("--", rel);
   }
   return execRaw("git", root, args).result.output;
@@ -276,11 +316,396 @@ export function fileDiff(cwd: string, filePath: string, opts?: { staged?: boolea
   const root = repoRoot(cwd);
   if (!root) return "";
   const rel = relativeRepoPath(root, filePath);
-  if (rel === null) return "";
+  if (rel === null || !insideRoot(root, rel)) return "";
   const args = ["diff"];
   if (opts?.staged) args.push("--cached");
   args.push("--", rel);
   return execRaw("git", root, args).result.output;
+}
+
+/* -------------------------------------------------------------------------- */
+/* review: per-file listing and single-hunk application                        */
+/* -------------------------------------------------------------------------- */
+
+/** C-style escapes git uses when it quotes a path; octal byte runs carry UTF-8. */
+const PATCH_ESCAPES: Record<string, string> = {
+  a: "\x07", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v", "\\": "\\", "\"": "\"",
+};
+
+/**
+ * Decode a path as git wrote it in a patch header. A quoted name is unquoted so
+ * the result names a real file; nothing is resolved against the filesystem and
+ * forward slashes stay as git printed them.
+ */
+function unquoteGitPath(raw: string): string {
+  if (!raw.startsWith("\"")) return raw;
+  const bytes: number[] = [];
+  for (let i = 1; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === "\"") return Buffer.from(bytes).toString("utf8");
+    if (ch !== "\\") {
+      bytes.push(...Buffer.from(ch, "utf8"));
+      continue;
+    }
+    const next = raw[i + 1] ?? "";
+    if (/[0-7]/.test(next)) {
+      let digits = "";
+      let at = i + 1;
+      while (at < raw.length && digits.length < 3 && /[0-7]/.test(raw[at])) digits += raw[at++];
+      bytes.push(Number.parseInt(digits, 8));
+      i = at - 1;
+      continue;
+    }
+    bytes.push(...Buffer.from(PATCH_ESCAPES[next] ?? next, "utf8"));
+    i++;
+  }
+  return Buffer.from(bytes).toString("utf8");
+}
+
+/** The path after `a/` or `b/` on a `---`/`+++` line; null when the side is `/dev/null`. */
+function diffSidePath(raw: string, prefix: "a/" | "b/"): string | null {
+  // A name with a space is followed by a TAB and a timestamp; a CRLF patch ends the line with \r.
+  const value = unquoteGitPath(raw.replace(/[\r\t]+$/, ""));
+  return value.startsWith(prefix) ? value.slice(prefix.length) : null;
+}
+
+/** The end index of a quoted token that starts at `start`. */
+function quotedEnd(text: string, start: number): number {
+  for (let i = start + 1; i < text.length; i++) {
+    if (text[i] === "\\") {
+      i++;
+      continue;
+    }
+    if (text[i] === "\"") return i + 1;
+  }
+  return text.length;
+}
+
+/** The two sides of a `diff --git a/<a> b/<b>` line, still carrying their prefixes. */
+function headerSides(line: string): [string, string] | null {
+  const rest = line.slice("diff --git ".length);
+  const sides: string[] = [];
+  let index = 0;
+  while (sides.length < 2 && index < rest.length) {
+    if (rest[index] === "\"") {
+      const end = quotedEnd(rest, index);
+      sides.push(rest.slice(index, end));
+      index = end;
+    } else if (sides.length === 0) {
+      // Unquoted names cannot contain a space followed by "b/" without git quoting, so the
+      // first " b/" is the separator between the two sides.
+      const split = rest.indexOf(" b/");
+      if (split < 0) return null;
+      sides.push(rest.slice(0, split));
+      index = split + 1;
+    } else {
+      sides.push(rest.slice(index));
+      index = rest.length;
+    }
+    while (rest[index] === " ") index++;
+  }
+  return sides.length === 2 ? [sides[0], sides[1]] : null;
+}
+
+/** Split a multi-file patch on its `diff --git ` lines. Text before the first one is dropped. */
+function splitPatch(patch: string): string[] {
+  const sections: string[] = [];
+  let lines: string[] | null = null;
+  for (const line of patch.split("\n")) {
+    if (line.startsWith("diff --git ")) {
+      if (lines) sections.push(lines.join("\n"));
+      lines = [line];
+    } else if (lines) {
+      lines.push(line);
+    }
+  }
+  if (lines) sections.push(lines.join("\n"));
+  return sections;
+}
+
+interface ParsedPatch {
+  path: string;
+  from: string;
+  patch: string;
+  added: number;
+  removed: number;
+  binary: boolean;
+}
+
+/** One file's patch section: its paths, its own text, and line counts from its hunks. */
+function parsePatchSection(section: string): ParsedPatch | null {
+  let oldPath: string | null = null;
+  let newPath: string | null = null;
+  let renameFrom = "";
+  let renameTo = "";
+  let header: [string, string] | null = null;
+  let added = 0;
+  let removed = 0;
+  let binary = false;
+  let inHunk = false;
+
+  for (const raw of section.split("\n")) {
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    if (line.startsWith("@@")) {
+      inHunk = true;
+      continue;
+    }
+    if (inHunk) {
+      // Hunk content is prefixed with exactly one space, "+" or "-"; header lines are behind us.
+      if (line.startsWith("+")) added++;
+      else if (line.startsWith("-")) removed++;
+      continue;
+    }
+    if (line.startsWith("diff --git ")) header = headerSides(line);
+    else if (line.startsWith("--- ")) oldPath = diffSidePath(line.slice(4), "a/");
+    else if (line.startsWith("+++ ")) newPath = diffSidePath(line.slice(4), "b/");
+    else if (line.startsWith("rename from ")) renameFrom = unquoteGitPath(line.slice("rename from ".length));
+    else if (line.startsWith("rename to ")) renameTo = unquoteGitPath(line.slice("rename to ".length));
+    else if (line.startsWith("GIT binary patch") || (line.startsWith("Binary files ") && line.endsWith(" differ"))) binary = true;
+  }
+
+  let filePath = "";
+  if (renameTo) filePath = renameTo;
+  else if (newPath) filePath = newPath;
+  else if (oldPath) filePath = oldPath;
+  else if (header) filePath = diffSidePath(header[1], "b/") ?? diffSidePath(header[0], "a/") ?? "";
+  if (!filePath) return null;
+
+  return {
+    path: filePath,
+    from: renameTo ? renameFrom : "",
+    patch: section,
+    added,
+    removed,
+    binary,
+  };
+}
+
+function patchFiles(sections: string[]): ReviewFile[] {
+  const files: ReviewFile[] = [];
+  for (const section of sections) {
+    if (files.length >= MAX_REVIEW_FILES) break;
+    const parsed = parsePatchSection(section);
+    if (!parsed) continue;
+    files.push({
+      ...parsed,
+      patch: parsed.patch.length > MAX_PATCH_CHARS ? "" : parsed.patch,
+      index: "",
+      worktree: "",
+      untracked: false,
+    });
+  }
+  return files;
+}
+
+/** An untracked file has no index entry, so it is diffed against `/dev/null`. */
+function untrackedFilePatch(root: string, rel: string): string {
+  // --no-index exits 1 when the inputs differ, which is the normal case here.
+  const run = execRaw("git", root, ["diff", "--no-index", "--", "/dev/null", rel]);
+  return run.stdout.includes("diff --git ") ? run.stdout : "";
+}
+
+function patchDetails(patch: string): { patch: string; from: string; added: number; removed: number; binary: boolean } {
+  const section = splitPatch(patch)[0];
+  const parsed = section ? parsePatchSection(section) : null;
+  if (!parsed) return { patch: "", from: "", added: 0, removed: 0, binary: false };
+  return { patch: parsed.patch, from: parsed.from, added: parsed.added, removed: parsed.removed, binary: parsed.binary };
+}
+
+/** The upstream, or the first conventional remote/local trunk that exists. */
+function reviewBase(root: string): string | null {
+  const upstream = execRaw("git", root, ["rev-parse", "--abbrev-ref", "@{upstream}"]);
+  if (upstream.result.ok) {
+    const value = upstream.stdout.trim();
+    if (value) return value;
+  }
+  for (const candidate of ["origin/main", "origin/master", "main", "master"]) {
+    if (execRaw("git", root, ["rev-parse", "--verify", "--quiet", `${candidate}^{commit}`]).result.ok) return candidate;
+  }
+  return null;
+}
+
+/** Per-file review of one of the three sources the panel shows. Never throws. */
+export function review(cwd: string, source: ReviewSource): ReviewListing {
+  const empty: ReviewListing = { root: "", branch: "", base: null, files: [], truncated: false };
+  if (source !== "unstaged" && source !== "staged" && source !== "branch") return empty;
+  const root = repoRoot(cwd);
+  if (!root) return empty;
+
+  const branch = gitText(root, ["branch", "--show-current"]).trim();
+  if (source === "branch") {
+    const base = reviewBase(root);
+    if (!base) return { root, branch, base: null, files: [], truncated: false };
+    const sections = splitPatch(gitText(root, ["diff", `${base}...HEAD`]));
+    return { root, branch, base, files: patchFiles(sections), truncated: sections.length > MAX_REVIEW_FILES };
+  }
+
+  const staged = source === "staged";
+  // Every untracked file is listed on its own: with the default, git names a whole new folder as
+  // one entry, which has no diff of its own and cannot be staged or restored by path.
+  const rows = parseStatusFiles(gitText(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]));
+  const wanted = rows.filter((row) => (staged
+    ? !(row.index === "" || row.index === " " || row.index === "?")
+    : !(row.worktree === "" || row.worktree === " ")));
+  // One diff for every tracked file, split here: a diff per file would spawn git once per row and
+  // hold the whole service while it runs.
+  const tracked = new Map<string, ParsedPatch>();
+  for (const section of splitPatch(execRaw("git", root, staged ? ["diff", "--cached", "--"] : ["diff", "--"]).stdout)) {
+    const parsed = parsePatchSection(section);
+    if (parsed) tracked.set(parsed.path, parsed);
+  }
+  // A diff that came back empty while tracked files changed — output past git's buffer, or a
+  // command that failed — would leave every row without a patch; ask for those files one by one.
+  if (tracked.size === 0 && wanted.some((row) => !(row.index === "?" && row.worktree === "?"))) {
+    for (const row of wanted) {
+      if (row.index === "?" && row.worktree === "?") continue;
+      const args = ["diff"];
+      if (staged) args.push("--cached");
+      args.push("--", row.path);
+      const parsed = parsePatchSection(splitPatch(execRaw("git", root, args).stdout)[0] ?? "");
+      if (parsed) tracked.set(row.path, parsed);
+    }
+  }
+
+  const files: ReviewFile[] = [];
+  let truncated = false;
+  for (const row of wanted) {
+    if (files.length >= MAX_REVIEW_FILES) {
+      truncated = true;
+      break;
+    }
+    const untracked = row.index === "?" && row.worktree === "?";
+    // A path that leads out through a link or a Windows junction is not this folder's file: its
+    // patch would carry what lies beyond, and acting on it would write there.
+    if (!insideRoot(root, row.path)) continue;
+    // An untracked file has no entry in the diff of the tracked ones, so it is diffed on its own.
+    const details = untracked
+      ? patchDetails(untrackedFilePatch(root, row.path))
+      : tracked.get(row.path) ?? { patch: "", from: "", added: 0, removed: 0, binary: false };
+    files.push({
+      path: row.path,
+      from: row.from || details.from,
+      index: row.index,
+      worktree: row.worktree,
+      patch: details.patch.length > MAX_PATCH_CHARS ? "" : details.patch,
+      added: details.added,
+      removed: details.removed,
+      binary: details.binary,
+      untracked,
+    });
+  }
+  return { root, branch, base: null, files, truncated };
+}
+
+/** A patch path that is absolute, drive-rooted or climbs out with a `..` segment. */
+function unsafePatchPath(value: string): boolean {
+  if (value === "") return true;
+  if (value.startsWith("/") || value.startsWith("\\")) return true;
+  if (/^[A-Za-z]:/.test(value)) return true;
+  return value.split(/[\\/]/).includes("..");
+}
+
+/**
+ * Refuse the whole patch when any path it names could land outside the repository: a path that is
+ * absolute, drive-rooted or climbs out with `..`, and a path that stays inside on paper but leads
+ * through a link or a Windows junction to somewhere else.
+ *
+ * A hunk is read as far as its header says it goes — old lines plus new lines — and a path line
+ * after that is a header again. Without the count, a file header placed behind a hunk would be
+ * taken for hunk text and never checked, while git reads it as the next file of the patch.
+ */
+function patchPathProblem(root: string, patch: string): string | null {
+  const outside = "patch touches a path outside the repository";
+  /** Hunk body lines still to come: one per old line, one per new line. */
+  let remaining = 0;
+  const named = (value: string | null): string | null => {
+    if (value === null) return null;
+    if (unsafePatchPath(value) || !insideRoot(root, value)) return outside;
+    return null;
+  };
+  for (const raw of patch.split("\n")) {
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    if (line.startsWith("diff --git ")) {
+      remaining = 0;
+      const sides = headerSides(line);
+      if (!sides) continue;
+      for (const [side, prefix] of [[sides[0], "a/"], [sides[1], "b/"]] as const) {
+        const problem = named(diffSidePath(side, prefix));
+        if (problem) return problem;
+      }
+      continue;
+    }
+    if (line.startsWith("@@")) {
+      const counts = /@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
+      // A header this build cannot read leaves the hunk's end unknown, so the patch is refused.
+      if (!counts) return "patch has a hunk header this build cannot read";
+      const oldLines = counts[1] !== undefined ? Number(counts[1]) : 1;
+      const newLines = counts[2] !== undefined ? Number(counts[2]) : 1;
+      remaining = oldLines + newLines;
+      continue;
+    }
+    if (remaining > 0) {
+      // A hunk body line: a context line is one old and one new line, the others are one of either.
+      // A removed line whose content starts with "-- " looks like a header and is not one.
+      if (line.startsWith("\\")) continue;
+      if (line.startsWith("+") || line.startsWith("-")) remaining -= 1;
+      else remaining -= 2;
+      if (remaining < 0) remaining = 0;
+      continue;
+    }
+    // A rename or a copy names its source and its target in the header, without the a/ b/ prefixes.
+    const metadata = /^(?:rename|copy) (?:from|to) (.*)$/.exec(line);
+    if (metadata) {
+      const problem = named(unquoteGitPath(metadata[1].trim()));
+      if (problem) return problem;
+      continue;
+    }
+    const prefix = line.startsWith("+++ ") ? "b/" : line.startsWith("--- ") ? "a/" : null;
+    if (!prefix) continue;
+    const problem = named(diffSidePath(line.slice(4), prefix));
+    if (problem) return problem;
+  }
+  return null;
+}
+
+/**
+ * Apply one file's patch to the index or the work tree. The patch is read from
+ * stdin and never touches a shell; a patch git refuses comes back as ok:false
+ * with git's own (redacted) message. Refusals run no command at all.
+ */
+export function applyHunk(cwd: string, patch: string, mode: "stage" | "unstage" | "discard"): GitResult {
+  if (mode !== "stage" && mode !== "unstage" && mode !== "discard") {
+    return fail(`unknown apply mode: ${String(mode)}`);
+  }
+  const root = repoRoot(cwd);
+  if (!root) return fail(`not a git repository: ${cwd}`);
+  if (typeof patch !== "string" || patch === "") return fail("patch must be a non-empty string");
+  if (patch.length > MAX_PATCH_CHARS) return fail(`patch must be at most ${MAX_PATCH_CHARS} characters`);
+  if (patch.includes("\0")) return fail("patch must not contain NUL bytes");
+  if (!/^(?:diff --git |--- )/m.test(patch)) return fail("patch must be a git diff");
+  const problem = patchPathProblem(root, patch);
+  if (problem) return fail(problem);
+
+  const args = mode === "stage"
+    ? ["apply", "--cached", "--whitespace=nowarn", "-"]
+    : mode === "unstage"
+      ? ["apply", "--cached", "-R", "--whitespace=nowarn", "-"]
+      : ["apply", "-R", "--whitespace=nowarn", "-"];
+  return execRaw("git", root, args, { input: patch }).result;
+}
+
+/**
+ * The first changed path in the folder that leads out through a link or a junction, or null.
+ * A whole-folder write (`git add -A`, `git clean -fd`) walks such a link like an ordinary
+ * directory, so it is refused while one exists; the files themselves can still be acted on by
+ * name.
+ */
+function pathLeadingOutside(root: string): string | null {
+  const rows = parseStatusFiles(gitText(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]));
+  for (const row of rows) {
+    if (!insideRoot(root, row.path)) return row.path;
+  }
+  return null;
 }
 
 export function stage(cwd: string, paths: string[]): GitResult {
@@ -291,6 +716,10 @@ export function stage(cwd: string, paths: string[]): GitResult {
   if (!root) return fail(`not a git repository: ${cwd}`);
   const bad = invalidPath(root, paths);
   if (bad !== null) return fail(`path escapes repository root: ${bad}`);
+  if (paths.length === 0) {
+    const outside = pathLeadingOutside(root);
+    if (outside !== null) return fail(`path escapes repository root: ${outside}`);
+  }
   const args = paths.length === 0 ? ["add", "-A"] : ["add", "--", ...paths];
   return execRaw("git", root, args).result;
 }
@@ -322,6 +751,10 @@ export function discard(cwd: string, paths: string[]): GitResult {
   if (bad !== null) return fail(`path escapes repository root: ${bad}`);
 
   if (paths.length === 0) {
+    // A whole-folder restore walks a link or a junction like an ordinary directory; while one
+    // leads outside, the folder-wide form is refused and the files can be restored by name.
+    const outside = pathLeadingOutside(root);
+    if (outside !== null) return fail(`path escapes repository root: ${outside}`);
     const reset = execRaw("git", root, ["reset"]);
     if (!reset.result.ok) return reset.result;
     const checkout = execRaw("git", root, ["checkout", "--", "."]);

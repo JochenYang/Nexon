@@ -12,10 +12,12 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type DependencyList,
   type ReactNode,
+  type RefObject,
 } from "react";
 import { AlertTriangle, Inbox, PanelRightClose } from "lucide-react";
 import { ApprovalCard } from "@/components/agents/approval-card";
@@ -325,4 +327,33 @@ export function SectionTitle({ children, className }: { children: ReactNode; cla
       {children}
     </h3>
   );
+}
+
+/**
+ * The height of a box that grows to fill what the panel has left, for the
+ * virtualized `Table`, which needs a number rather than "however tall this is".
+ *
+ * The box itself is a flex child (`min-h-0 flex-1`), so its height comes from
+ * the panel's layout and never from what is drawn inside it — the observer
+ * follows a drag of the column or a resize of the window, and there is no
+ * feedback loop. `minimum` is what a short list still gets, so a group with two
+ * files keeps its rows instead of collapsing.
+ */
+export function useFilledHeight(minimum: number): { ref: RefObject<HTMLDivElement | null>; height: number } {
+  const ref = useRef<HTMLDivElement | null>(null);
+  const [height, setHeight] = useState(minimum);
+  useLayoutEffect(() => {
+    const node = ref.current;
+    if (!node) return;
+    const measure = () => {
+      const next = Math.round(node.getBoundingClientRect().height);
+      // A box that is not laid out yet measures 0; the minimum is a better guess than that.
+      if (next > 0) setHeight(Math.max(minimum, next));
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [minimum]);
+  return { ref, height };
 }

@@ -18,6 +18,7 @@ import {
   Database,
   Keyboard,
   Palette,
+  Puzzle,
   Settings2,
   SquareTerminal,
   Wrench,
@@ -29,6 +30,7 @@ import { useFocusReturn } from "@/lib/hooks/use-focus-return";
 import { cn } from "@/lib/utils";
 import type { Overview, SessionState } from "../api";
 import { GeneralPage, AppearancePage, ShortcutsPage } from "./pages/general";
+import { ExtensionsPage } from "./pages/extensions";
 import { MemoryPage } from "./pages/memory";
 import { ModelsPage } from "./pages/models";
 import { TerminalPage } from "./pages/terminal";
@@ -43,6 +45,7 @@ export type SettingsPageId =
   | "models"
   | "memory"
   | "tools"
+  | "extensions"
   | "data";
 
 /** The pages, in the order the sidebar shows them. */
@@ -54,6 +57,7 @@ const PAGES: { id: SettingsPageId; title: string; lede: string; icon: LucideIcon
   { id: "models", title: "pageModels", lede: "pageModelsLede", icon: Cpu },
   { id: "memory", title: "pageMemory", lede: "pageMemoryLede", icon: Brain },
   { id: "tools", title: "pageTools", lede: "pageToolsLede", icon: Wrench },
+  { id: "extensions", title: "pageExtensions", lede: "pageExtensionsLede", icon: Puzzle },
   { id: "data", title: "pageData", lede: "pageDataLede", icon: Database },
 ];
 
@@ -148,7 +152,8 @@ export function SettingsWindow({
             {page === "memory" ? (
               <MemoryPage projects={overview?.projects ?? []} current={session?.cwd ?? overview?.cwd ?? ""} />
             ) : null}
-            {page === "tools" ? <ToolsPage session={session} settings={settings} reloadSettings={reloadSettings} /> : null}
+            {page === "tools" ? <ToolsPage session={session} settings={settings} change={change} reloadSettings={reloadSettings} /> : null}
+            {page === "extensions" ? <ExtensionsPage /> : null}
             {page === "data" ? <DataPage overview={overview} settings={settings} /> : null}
           </div>
         </div>

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { startServer } from "../src/server.js";
-import { saveSettings, SessionStore } from "../src/session.js";
+import { saveSettings, loadSettings, SessionStore } from "../src/session.js";
 import { lookupModel } from "../src/providers/model-catalog.js";
 import { saveProvider } from "../src/providers/store.js";
 import type { Provider } from "../src/provider.js";
@@ -40,32 +40,46 @@ async function thinkThenWrite(thought: string, answer: string, onEvent?: (e: unk
   return { content: answer, toolCalls: [], usage };
 }
 
-async function sseUntil(url: string, token: string, done: (ev: Record<string, unknown>) => boolean) {
+/**
+ * Read an event stream until `done` says the one waited for arrived. The wait is bounded: a turn
+ * that never ends must fail its test instead of hanging the runner with no CPU.
+ */
+async function sseUntil(
+  url: string,
+  token: string,
+  done: (ev: Record<string, unknown>) => boolean,
+  timeoutMs = 30_000,
+) {
   const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
   assert.equal(res.status, 200);
   const reader = res.body!.getReader();
   const decoder = new TextDecoder();
   const events: Record<string, unknown>[] = [];
+  const timer = setTimeout(() => { void reader.cancel().catch(() => undefined); }, timeoutMs);
   let buf = "";
-  for (;;) {
-    const { value, done: ended } = await reader.read();
-    if (ended) break;
-    buf += decoder.decode(value, { stream: true });
-    let at: number;
-    while ((at = buf.indexOf("\n\n")) >= 0) {
-      const block = buf.slice(0, at);
-      buf = buf.slice(at + 2);
-      const line = block.split("\n").find((l) => l.startsWith("data: "));
-      if (!line) continue;
-      const ev = JSON.parse(line.slice(6)) as Record<string, unknown>;
-      events.push(ev);
-      if (done(ev)) {
-        await reader.cancel();
-        return events;
+  try {
+    for (;;) {
+      const { value, done: ended } = await reader.read();
+      if (ended) break;
+      buf += decoder.decode(value, { stream: true });
+      let at: number;
+      while ((at = buf.indexOf("\n\n")) >= 0) {
+        const block = buf.slice(0, at);
+        buf = buf.slice(at + 2);
+        const line = block.split("\n").find((l) => l.startsWith("data: "));
+        if (!line) continue;
+        const ev = JSON.parse(line.slice(6)) as Record<string, unknown>;
+        events.push(ev);
+        if (done(ev)) {
+          await reader.cancel();
+          return events;
+        }
       }
     }
+    return events;
+  } finally {
+    clearTimeout(timer);
   }
-  return events;
 }
 
 test("server: a message streams text and ends the turn; history survives a reload", async () => {
@@ -191,6 +205,195 @@ test("server: an untrusted folder runs no command until the person trusts it", a
   } finally {
     running.hub.close();
     running.http.close();
+  }
+});
+
+test("server: a long command streams progress updates only when the setting is on", async () => {
+  const command = 'for i in 1 2 3 4 5 6; do echo "line-$i"; sleep 0.3; done';
+  for (const enabled of [true, false]) {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-progress-"));
+    const project = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-project-"));
+    saveSettings({ progress_updates: enabled }, home);
+    const store = new SessionStore(home);
+    const provider = new Scripted([
+      () => ({ content: "running it", toolCalls: [{ id: "p1", name: "bash", arguments: { command, description: "print slowly" } }], usage }),
+      (onEvent) => say("all done", onEvent),
+    ]);
+    const running = await startServer({ store, provider });
+    const url = new URL(running.url);
+    const origin = url.origin;
+    const token = url.searchParams.get("token")!;
+    const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+    try {
+      const made = await (await fetch(`${origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: project }) })).json() as { id: string };
+      await fetch(`${origin}/api/sessions/${made.id}/trust`, { method: "POST", headers, body: "{}" });
+      // A loop with a sleep is not read-only: without a permissive mode the turn would wait for approval.
+      await fetch(`${origin}/api/sessions/${made.id}/config`, { method: "POST", headers, body: JSON.stringify({ key: "mode", value: "full" }) });
+      const events = sseUntil(`${origin}/api/sessions/${made.id}/events`, token, (ev) => ev.type === "turn_end");
+      await new Promise((r) => setTimeout(r, 150));
+      await fetch(`${origin}/api/sessions/${made.id}/message`, { method: "POST", headers, body: JSON.stringify({ text: "run it" }) });
+      const got = await events;
+      const end = got.find((e) => e.type === "tool_end") as Record<string, unknown>;
+      for (let i = 1; i <= 6; i++) assert.match(String(end.output), new RegExp(`line-${i}`), "the final output is unchanged");
+      const deltas = got.filter((e) => e.type === "tool_output").map((e) => String(e.delta ?? ""));
+      if (!enabled) {
+        assert.equal(deltas.length, 0, "the switch being off emits not one progress event");
+      } else {
+        assert.ok(deltas.length > 0, `a command that runs for seconds streams (${enabled})`);
+        assert.ok(String(end.output).includes(deltas.join("")), "the streamed pieces are the command's own output");
+      }
+    } finally {
+      running.hub.close();
+      running.http.close();
+      fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      fs.rmSync(project, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  }
+});
+
+test("server: an unreadable mcp.json is reported instead of an empty server list", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-mcp-broken-"));
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-project-"));
+  fs.writeFileSync(path.join(home, "mcp.json"), "{ not json", "utf8");
+  const running = await startServer({ store: new SessionStore(home), provider: new Scripted([]), cwd: project });
+  const url = new URL(running.url);
+  const headers = { Authorization: `Bearer ${url.searchParams.get("token")}`, "Content-Type": "application/json" };
+  try {
+    const made = await (await fetch(`${url.origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: project }) })).json() as { id: string };
+    const body = await (await fetch(`${url.origin}/api/sessions/${made.id}/mcp`, { headers })).json() as {
+      servers: unknown[]; error?: string;
+    };
+    assert.equal(body.servers.length, 0);
+    assert.match(body.error ?? "", /MCP 配置/, "the reason is carried, not swallowed");
+  } finally {
+    running.hub.close();
+    running.http.close();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(project, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("server: an MCP entry that is disabled is listed with its reason and scope", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-mcp-off-"));
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-project-"));
+  fs.writeFileSync(path.join(home, "mcp.json"), JSON.stringify({
+    mcpServers: { off: { command: process.execPath, args: [], enabled: false } },
+  }), "utf8");
+  const running = await startServer({ store: new SessionStore(home), provider: new Scripted([]), cwd: project });
+  const url = new URL(running.url);
+  const headers = { Authorization: `Bearer ${url.searchParams.get("token")}`, "Content-Type": "application/json" };
+  try {
+    const made = await (await fetch(`${url.origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: project }) })).json() as { id: string };
+    const body = await (await fetch(`${url.origin}/api/sessions/${made.id}/mcp`, { headers })).json() as {
+      servers: Array<{ name: string; scope?: string; state: string; blocked?: string; tools: number }>;
+      error?: string;
+    };
+    const row = body.servers.find((server) => server.name === "off");
+    assert.ok(row, "a disabled entry is not dropped");
+    assert.equal(row.scope, "user");
+    assert.equal(row.state, "stopped");
+    assert.equal(row.tools, 0);
+    assert.match(row.blocked ?? "", /禁用/, "the page can say why it is not running");
+    assert.equal(body.error, undefined, "a readable configuration is not an error");
+  } finally {
+    running.hub.close();
+    running.http.close();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(project, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("server: reloading MCP answers with the new list, and 404s for an unknown session", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-mcp-reload-"));
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-project-"));
+  fs.writeFileSync(path.join(home, "mcp.json"), "{ not json", "utf8");
+  const running = await startServer({ store: new SessionStore(home), provider: new Scripted([]), cwd: project });
+  const url = new URL(running.url);
+  const origin = url.origin;
+  const headers = { Authorization: `Bearer ${url.searchParams.get("token")}`, "Content-Type": "application/json" };
+  try {
+    const made = await (await fetch(`${origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: project }) })).json() as { id: string };
+    const broken = await (await fetch(`${origin}/api/sessions/${made.id}/mcp`, { headers })).json() as { error?: string };
+    assert.ok(broken.error, "the broken file starts out reported");
+
+    // The person fixes the file, then reloads: the same shape a read answers with, no restart.
+    fs.writeFileSync(path.join(home, "mcp.json"), JSON.stringify({
+      mcpServers: { off: { command: process.execPath, args: [], enabled: false } },
+    }), "utf8");
+    const reload = await fetch(`${origin}/api/sessions/${made.id}/mcp/reload`, { method: "POST", headers, body: "{}" });
+    assert.equal(reload.status, 200);
+    const body = await reload.json() as { servers: Array<{ name: string; blocked?: string }>; tools: unknown[]; error?: string };
+    assert.equal(body.error, undefined, "the fixed file reads cleanly");
+    assert.ok(body.servers.some((server) => server.name === "off"), "the reloaded list is the new one");
+    assert.ok(Array.isArray(body.tools));
+    const read = await (await fetch(`${origin}/api/sessions/${made.id}/mcp`, { headers })).json() as typeof body;
+    assert.deepEqual(read, body, "the reload answers with the same shape a read does");
+
+    const missing = await fetch(`${origin}/api/sessions/no-such-session/mcp/reload`, { method: "POST", headers, body: "{}" });
+    assert.equal(missing.status, 404);
+  } finally {
+    running.hub.close();
+    running.http.close();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(project, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("server: the settings page is told the real config path and the dead keys are gone", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-settings-paths-"));
+  const running = await startServer({ store: new SessionStore(home), provider: new Scripted([]), mcp: false });
+  const url = new URL(running.url);
+  const headers = { Authorization: `Bearer ${url.searchParams.get("token")}`, "Content-Type": "application/json" };
+  try {
+    const settings = await (await fetch(`${url.origin}/api/settings`, { headers })).json() as {
+      values: Record<string, unknown>;
+      paths: { config: string };
+    };
+    assert.equal(settings.paths.config, path.join(home, "config.json"), "the kernel's configuration file, not settings.json");
+    for (const dead of ["api_base", "api_key_env"]) {
+      assert.equal(dead in settings.values, false, `${dead} is not a setting key any more`);
+    }
+    assert.equal(settings.values.show_thinking, false, "show_thinking is a page setting, off when absent");
+    const refused = await fetch(`${url.origin}/api/settings`, {
+      method: "POST", headers, body: JSON.stringify({ key: "show_thinking", value: "full" }),
+    });
+    assert.equal(refused.status, 400, "show_thinking accepts only a boolean");
+    const accepted = await fetch(`${url.origin}/api/settings`, {
+      method: "POST", headers, body: JSON.stringify({ key: "show_thinking", value: true }),
+    });
+    assert.equal(accepted.status, 200, "a boolean is stored");
+    assert.equal(((await accepted.json()) as { values: Record<string, unknown> }).values.show_thinking, true);
+  } finally {
+    running.hub.close();
+    running.http.close();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("server: choosing model default for new conversations overrides config.json", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-effort-default-"));
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-project-"));
+  fs.writeFileSync(path.join(home, "config.json"), JSON.stringify({ reasoningEffort: "high" }), "utf8");
+  const running = await startServer({ store: new SessionStore(home), provider: new Scripted([]), cwd: project });
+  const url = new URL(running.url);
+  const headers = { Authorization: `Bearer ${url.searchParams.get("token")}`, "Content-Type": "application/json" };
+  try {
+    const before = await (await fetch(`${url.origin}/api/settings`, { headers })).json() as { values: { reasoning_effort: string } };
+    assert.equal(before.values.reasoning_effort, "high", "with no choice saved, the config file's level shows");
+    const saved = await (await fetch(`${url.origin}/api/settings`, {
+      method: "POST", headers, body: JSON.stringify({ key: "reasoning_effort", value: null }),
+    })).json() as { values: { reasoning_effort: string } };
+    assert.equal(saved.values.reasoning_effort, "", "model default is a saved choice, not a deletion");
+    assert.equal(loadSettings(home).reasoning_effort, "", "the empty value is what a new conversation reads");
+
+    const made = await (await fetch(`${url.origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: project }) })).json() as { id: string };
+    const state = await (await fetch(`${url.origin}/api/sessions/${made.id}`, { headers })).json() as { state: { reasoning_effort: string } };
+    assert.equal(state.state.reasoning_effort, "", "the new conversation does not fall back to config.json's level");
+  } finally {
+    running.hub.close();
+    running.http.close();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(project, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 

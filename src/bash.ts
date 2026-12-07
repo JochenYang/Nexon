@@ -74,13 +74,18 @@ export function truncateMiddle(text: string, limit: number, fullPath?: string): 
   return { text: `${text.slice(0, head)}${realMarker}${text.slice(-tail)}`, truncated: true };
 }
 
-/** Run one bash command detached in its own process group, with a hard timeout. */
+/**
+ * Run one bash command detached in its own process group, with a hard timeout.
+ * `onOutput` receives each stdout/stderr chunk as it arrives, for a page that shows a long command
+ * while it runs; the returned `output` is the whole text either way.
+ */
 export function runBash(
   command: string,
   workdir: string,
   timeoutS: number,
   env: Record<string, string>,
   signal?: AbortSignal,
+  onOutput?: (delta: string) => void,
 ): Promise<BashResult> {
   // A `bash.exe` dropped in the workdir must never be the one that runs. The
   // absolute path is resolved from the process PATH, not from the model's cwd.
@@ -108,8 +113,16 @@ export function runBash(
     let out = "";
     let timedOut = false;
     let aborted = false;
-    child.stdout?.on("data", (d) => (out += d.toString()));
-    child.stderr?.on("data", (d) => (out += d.toString()));
+    child.stdout?.on("data", (d) => {
+      const text = d.toString();
+      out += text;
+      onOutput?.(text);
+    });
+    child.stderr?.on("data", (d) => {
+      const text = d.toString();
+      out += text;
+      onOutput?.(text);
+    });
 
     const killGroup = () => {
       try { process.kill(-child.pid!, "SIGKILL"); } catch { child.kill("SIGKILL"); }

@@ -3,6 +3,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { resolveTrustedBinary } from "./trusted-bin.js";
+import { listPluginsSafe, pluginContributions, type Plugin } from "./plugins.js";
+import { withFileLock } from "./session.js";
+import { atomicWriteJson, restrictFileToCurrentUser } from "./providers/store.js";
 
 /**
  * Hooks are user/project shell commands around lifecycle and tool events.
@@ -29,6 +32,16 @@ export interface HookSpec {
   /** Absolute path of the config file the hook came from. */
   source: string;
   scope: HookScope;
+  /** Why this entry is listed but not run (a plugin hook file that does not parse, for instance). */
+  error?: string;
+}
+
+/** One hook as the settings page edits it; the file holds these in an array under `hooks`. */
+export interface HookRow {
+  event: HookEvent;
+  matcher?: string;
+  command: string;
+  timeoutMs?: number;
 }
 
 export interface HookResult {
@@ -46,6 +59,8 @@ export interface HookResult {
 
 const HOOK_EVENTS: readonly HookEvent[] = ["SessionStart", "PreToolUse", "PostToolUse", "TurnEnd"];
 const DEFAULT_TIMEOUT_MS = 10_000;
+/** The longest a hook may hold a turn; a larger value in a config is refused, not clamped. */
+const MAX_TIMEOUT_MS = 10 * 60_000;
 const MAX_OUTPUT_CHARS = 4000;
 /** A hook that writes more than this is killed: it is not a guard, it is a flood. */
 const HARD_OUTPUT_CHARS = 1_000_000;
@@ -86,28 +101,14 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-/** Hook config files, user scope first. Deduplicated when both paths are the same. */
-function hookConfigFiles(opts?: { cwd?: string; home?: string }): Array<{ file: string; scope: HookScope }> {
-  const cwd = path.resolve(opts?.cwd ?? process.cwd());
-  const files = [
-    { file: path.join(nexonHome(opts), "hooks.json"), scope: "user" as const },
-    { file: path.join(cwd, ".nexon", "hooks.json"), scope: "project" as const },
-  ];
-  const seen = new Set<string>();
-  return files.filter(({ file }) => {
-    const key = path.resolve(file);
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
-}
+/** Bounds the settings route enforces; the runtime loader does not cap a hand-written command. */
+export const HOOK_LIMITS = Object.freeze({ maxEntries: 200, maxCommandChars: 2_000 });
 
 /**
- * Validates a hooks.json file strictly. A malformed file is a configuration
- * bug that must surface with the offending key path; silently ignoring it
- * would hide a guard the user believes is active.
+ * A hook file's raw root, or null when it does not exist. The JSON parser's own message is not
+ * passed on: it can quote the file's content, and a hook command may carry a credential.
  */
-function loadHookSpecs(file: string, scope: HookScope): HookSpec[] {
+function readHookRoot(file: string): Record<string, unknown> | null {
   let text: string;
   try {
     // Read on every tool call, so a repository-provided file gets a size cap
@@ -120,82 +121,228 @@ function loadHookSpecs(file: string, scope: HookScope): HookSpec[] {
     }
     text = fs.readFileSync(file, "utf8");
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw new Error(`cannot read hook config ${file}: ${errorMessage(err)}`);
   }
 
   let root: unknown;
   try {
     root = JSON.parse(text);
-  } catch (err) {
-    throw new Error(`invalid JSON in hook config ${file}: ${errorMessage(err)}`);
+  } catch {
+    throw new Error(`invalid JSON in hook config ${file}`);
   }
   if (!isRecord(root)) {
     throw new Error(`invalid hook config ${file}: expected a JSON object`);
   }
-  const rawHooks = root.hooks;
-  if (rawHooks === undefined) return [];
-  if (!isRecord(rawHooks)) {
-    throw new Error(`invalid hook config ${file}: "hooks" must be an object keyed by event`);
-  }
+  return root;
+}
 
-  const specs: HookSpec[] = [];
+function hookRow(
+  file: string,
+  where: string,
+  event: unknown,
+  entry: unknown,
+  maxCommandChars: number | undefined,
+): HookRow {
+  if (!isRecord(entry)) {
+    throw new Error(`invalid hook config ${file}: ${where} must be an object`);
+  }
+  if (typeof event !== "string" || !isHookEvent(event)) {
+    throw new Error(`invalid hook config ${file}: ${where}.event must be one of ${HOOK_EVENTS.join(", ")}`);
+  }
+  if (typeof entry.command !== "string" || entry.command.trim() === "") {
+    throw new Error(`invalid hook config ${file}: ${where}.command must be a non-empty string`);
+  }
+  if (maxCommandChars !== undefined && entry.command.length > maxCommandChars) {
+    throw new Error(
+      `invalid hook config ${file}: ${where}.command must be at most ${maxCommandChars} characters`,
+    );
+  }
+  if (entry.matcher !== undefined && typeof entry.matcher !== "string") {
+    throw new Error(`invalid hook config ${file}: ${where}.matcher must be a string`);
+  }
+  if (
+    entry.timeoutMs !== undefined &&
+    (typeof entry.timeoutMs !== "number" || !Number.isFinite(entry.timeoutMs) || entry.timeoutMs <= 0)
+  ) {
+    throw new Error(`invalid hook config ${file}: ${where}.timeoutMs must be a positive number`);
+  }
+  if (typeof entry.timeoutMs === "number" && entry.timeoutMs > MAX_TIMEOUT_MS) {
+    // A hook runs inside a turn: an unbounded timeout would hold the tool call, and with it the
+    // session, for as long as the command lives.
+    throw new Error(
+      `invalid hook config ${file}: ${where}.timeoutMs must be at most ${MAX_TIMEOUT_MS} (10 minutes)`,
+    );
+  }
+  return {
+    event,
+    ...(typeof entry.matcher === "string" ? { matcher: entry.matcher } : {}),
+    command: entry.command,
+    ...(typeof entry.timeoutMs === "number" ? { timeoutMs: entry.timeoutMs } : {}),
+  };
+}
+
+/**
+ * Flattens the `hooks` value in file order. The file's own form is an array of rows; the object
+ * keyed by event is the older form, still read so an installation written before this change keeps
+ * working. `strictEvents` turns an unknown event into an error for the settings page; the runtime
+ * loader skips it so a newer config stays loadable.
+ */
+function rowsFromFileValue(
+  file: string,
+  rawHooks: unknown,
+  opts?: { strictEvents?: boolean; maxCommandChars?: number },
+): HookRow[] {
+  if (rawHooks === undefined) return [];
+  if (Array.isArray(rawHooks)) {
+    const rows: HookRow[] = [];
+    rawHooks.forEach((entry, index) => {
+      const event = isRecord(entry) ? entry.event : undefined;
+      if (!opts?.strictEvents && (typeof event !== "string" || !isHookEvent(event))) return;
+      rows.push(hookRow(file, `hooks[${index}]`, event, entry, opts?.maxCommandChars));
+    });
+    return rows;
+  }
+  if (!isRecord(rawHooks)) {
+    throw new Error(`invalid hook config ${file}: "hooks" must be an array or an object keyed by event`);
+  }
+  const rows: HookRow[] = [];
   for (const [event, value] of Object.entries(rawHooks)) {
     // Unknown event names are ignored so a newer config stays loadable.
-    if (!isHookEvent(event)) continue;
+    if (!isHookEvent(event)) {
+      if (opts?.strictEvents) {
+        throw new Error(
+          `invalid hook config ${file}: hooks.${event}: event must be one of ${HOOK_EVENTS.join(", ")}`,
+        );
+      }
+      continue;
+    }
     if (!Array.isArray(value)) {
       throw new Error(`invalid hook config ${file}: hooks.${event} must be an array`);
     }
     value.forEach((entry, index) => {
-      const where = `hooks.${event}[${index}]`;
-      if (!isRecord(entry)) {
-        throw new Error(`invalid hook config ${file}: ${where} must be an object`);
-      }
-      if (typeof entry.command !== "string" || entry.command.trim() === "") {
-        throw new Error(`invalid hook config ${file}: ${where}.command must be a non-empty string`);
-      }
-      if (entry.matcher !== undefined && typeof entry.matcher !== "string") {
-        throw new Error(`invalid hook config ${file}: ${where}.matcher must be a string`);
-      }
-      if (
-        entry.timeoutMs !== undefined &&
-        (typeof entry.timeoutMs !== "number" || !Number.isFinite(entry.timeoutMs) || entry.timeoutMs <= 0)
-      ) {
-        throw new Error(`invalid hook config ${file}: ${where}.timeoutMs must be a positive number`);
-      }
-      specs.push({
-        event,
-        ...(typeof entry.matcher === "string" ? { matcher: entry.matcher } : {}),
-        command: entry.command,
-        ...(typeof entry.timeoutMs === "number" ? { timeoutMs: entry.timeoutMs } : {}),
-        source: file,
-        scope,
-      });
+      rows.push(hookRow(file, `hooks.${event}[${index}]`, event, entry, opts?.maxCommandChars));
     });
   }
-  return specs;
+  return rows;
 }
 
-/** Merged hooks grouped by event: user config first, project config after. */
-export function listHooks(opts?: { cwd?: string; home?: string; trusted?: boolean }): HookSpec[] {
+/** Validates the PUT body: the array form, with the settings route's bounds. */
+export function validateHookRows(value: unknown, limits = HOOK_LIMITS): HookRow[] {
+  if (!Array.isArray(value)) throw new Error('"hooks" must be an array');
+  if (value.length > limits.maxEntries) {
+    throw new Error(`"hooks" must have at most ${limits.maxEntries} entries`);
+  }
+  return value.map((entry, index) => {
+    const event = isRecord(entry) ? entry.event : undefined;
+    return hookRow("request", `hooks[${index}]`, event, entry, limits.maxCommandChars);
+  });
+}
+
+/** One hook file's specs, strictly. Exported for the settings page's plugin contribution list. */
+export function readHookSpecs(file: string, scope: HookScope): HookSpec[] {
+  const root = readHookRoot(file);
+  if (!root) return [];
+  return rowsFromFileValue(file, root.hooks).map((row) => ({ ...row, source: file, scope }));
+}
+
+/** The person's own file, read for the settings page: every row in file order, or the reason. */
+export function readUserHookRows(opts?: { home?: string }): { hooks: HookRow[]; error?: string } {
+  const file = path.join(nexonHome(opts), "hooks.json");
+  try {
+    const root = readHookRoot(file);
+    if (!root) return { hooks: [] };
+    return { hooks: rowsFromFileValue(file, root.hooks, { strictEvents: true }) };
+  } catch (err) {
+    return { hooks: [], error: errorMessage(err) };
+  }
+}
+
+function hookRowJson(row: HookRow): Record<string, unknown> {
+  return {
+    event: row.event,
+    ...(row.matcher !== undefined ? { matcher: row.matcher } : {}),
+    command: row.command,
+    ...(row.timeoutMs !== undefined ? { timeoutMs: row.timeoutMs } : {}),
+  };
+}
+
+/**
+ * Replace the `hooks` key of the person's own file, keeping every other key. A file that does not
+ * parse is refused rather than overwritten: its other keys are the person's too.
+ */
+export function writeUserHookRows(rows: HookRow[], opts?: { home?: string }): void {
+  const file = path.join(nexonHome(opts), "hooks.json");
+  withFileLock(file, () => {
+    const root = readHookRoot(file) ?? {};
+    root.hooks = rows.map(hookRowJson);
+    atomicWriteJson(file, root, 0o600, { secureWindows: true });
+    restrictFileToCurrentUser(file, 0o600);
+  });
+}
+
+/** Where a plugin file's parse error is reported without taking the user's own hooks down. */
+interface HookSource {
+  file: string;
+  scope: HookScope;
+  /** Plugin files never throw: a broken one is skipped and its reason is listed. */
+  plugin?: boolean;
+}
+
+/**
+ * Merged hooks grouped by event: the person's file first, then plugins by name, then the project's
+ * file. Plugins contribute all their hook files; a file that does not parse is skipped with a
+ * reason shown as a non-runnable entry, so it cannot hide or stop the user's own hooks.
+ */
+export function listHooks(opts?: {
+  cwd?: string;
+  home?: string;
+  trusted?: boolean;
+  /** A snapshot to use instead of reading the plugins again. */
+  plugins?: Plugin[];
+}): HookSpec[] {
+  const cwd = path.resolve(opts?.cwd ?? process.cwd());
+  const home = nexonHome(opts);
+  const plugins = opts?.plugins ?? listPluginsSafe({ cwd, home, trusted: opts?.trusted === true });
+  const sources: HookSource[] = [
+    { file: path.join(home, "hooks.json"), scope: "user" },
+    ...pluginContributions(plugins).hookFiles.map((file) => ({ file, scope: "user" as const, plugin: true })),
+    { file: path.join(cwd, ".nexon", "hooks.json"), scope: "project" },
+  ];
+  const seen = new Set<string>();
   const merged = new Map<HookEvent, HookSpec[]>(HOOK_EVENTS.map((event) => [event, []]));
-  for (const { file, scope } of hookConfigFiles(opts)) {
-    // A project file that does not parse must not take the user's own hooks
-    // down with it: in an untrusted folder it is skipped, and once the folder
-    // is trusted the error surfaces as before.
-    const strict = scope === "user" || opts?.trusted === true;
+  const skipped: Array<{ file: string; reason: string }> = [];
+
+  for (const source of sources) {
+    const key = path.resolve(source.file);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    // A project file that does not parse must not take the user's own hooks down with it: in an
+    // untrusted folder it is skipped, and once the folder is trusted the error surfaces as before.
+    const strict = source.plugin !== true && (source.scope === "user" || opts?.trusted === true);
     let specs: HookSpec[];
     try {
-      specs = loadHookSpecs(file, scope);
+      specs = readHookSpecs(source.file, source.scope);
     } catch (err) {
       if (strict) throw err;
+      if (source.plugin === true) skipped.push({ file: source.file, reason: errorMessage(err) });
       continue;
     }
-    for (const spec of specs) {
-      merged.get(spec.event)?.push(spec);
-    }
+    for (const spec of specs) merged.get(spec.event)?.push(spec);
   }
-  return HOOK_EVENTS.flatMap((event) => merged.get(event) ?? []);
+
+  const ordered = HOOK_EVENTS.flatMap((event) => merged.get(event) ?? []);
+  for (const { file, reason } of skipped) {
+    // Listed next to the others so the reason is visible, but `runHooks` never runs an errored row.
+    ordered.push({
+      event: "SessionStart",
+      command: `[not loaded] ${file}: ${reason}`,
+      source: file,
+      scope: "user",
+      error: reason,
+    });
+  }
+  return ordered;
 }
 
 function shellCandidates(command: string): Shell[] {
@@ -472,6 +619,8 @@ export async function runHooks(
     matcher?: string;
     signal?: AbortSignal;
     trusted?: boolean;
+    /** A snapshot to use instead of reading the plugins again. */
+    plugins?: Plugin[];
     /** A list the caller already loaded; an unattended run passes one so it cannot change its own guard. */
     specs?: HookSpec[];
   },
@@ -486,7 +635,10 @@ export async function runHooks(
   const safePayload = isRecord(payload) ? payload : {};
   const toolName = opts?.matcher ?? payloadTool(safePayload);
   const selected = specs.filter(
-    (spec) => matchesTool(spec.matcher, toolName) && (spec.scope === "user" || opts?.trusted === true),
+    (spec) =>
+      spec.error === undefined &&
+      matchesTool(spec.matcher, toolName) &&
+      (spec.scope === "user" || opts?.trusted === true),
   );
   const results: HookResult[] = [];
   for (const spec of selected) {

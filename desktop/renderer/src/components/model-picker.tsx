@@ -206,7 +206,7 @@ export function ModelPicker({ open, providers, defaultProviderId, saved, session
         ) : (
           <>
             <div className="flex items-center gap-2">
-              <ProviderLogo logoKey={shown.logoKey} />
+              <ProviderLogo logoKey={shown.logoKey} name={shown.name} />
               <ProviderHead
                 row={shown}
                 switchable={providers.length > 1}
@@ -226,7 +226,7 @@ export function ModelPicker({ open, providers, defaultProviderId, saved, session
                       onClick={() => { setViewing(row.id); setSwitching(false); }}
                       className="h-8 w-full justify-start gap-2 rounded-lg px-2 text-left font-normal text-foreground"
                     >
-                      <ProviderLogo logoKey={row.logoKey} />
+                      <ProviderLogo logoKey={row.logoKey} name={row.name} />
                       <span className="min-w-0 flex-1 truncate text-caption">{row.name}</span>
                       {row.id === shown.id ? <Check className="size-icon-xs shrink-0" aria-hidden="true" /> : null}
                     </Button>
@@ -242,8 +242,12 @@ export function ModelPicker({ open, providers, defaultProviderId, saved, session
               placeholder={labels.search}
               aria-label={labels.search}
               leftIcon={<Search className="size-icon-s" />}
-              classNames={{ field: "h-8" }}
-              className="mt-1"
+              // The library's focus ring is two pixels wide on top of the border; in this small
+              // panel it reads as a heavy outline. It is one pixel and fainter here, keyed to the
+              // field's own focused state, and the box keeps only its border while nothing is
+              // typed into it.
+              classNames={{ field: "h-7 ring-0 data-[state=focused]:ring-1 data-[state=focused]:ring-ring/30", input: "text-caption" }}
+              className="mt-1.5"
               data-testid="model-picker-search"
             />
             {models.length === 0 ? (

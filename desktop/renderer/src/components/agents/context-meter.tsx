@@ -460,9 +460,9 @@ export function ContextMeter({
       <span className="min-w-[4ch] text-right tabular-nums">{known ? `${percent}%` : usedText}</span>
     </>
   );
-  // Points up while the panel is open, whichever side it opened on: every disclosure in Nexon
-  // turns its triangle up when it is open. (beUI points it the way the panel folds back, which for
-  // a panel above its pill means down.)
+  // A fixed mark of where the panel opens, not a disclosure that turns: it points up because the
+  // panel rises above its pill whichever end the pill sits at. (The rows that fold in the
+  // conversation turn their own triangle; this one has no closed and open states to show.)
   const chevron = (
     <ChevronDown
       aria-hidden="true"

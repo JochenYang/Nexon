@@ -25,6 +25,13 @@ export function BrandMark({ className }: { className?: string }) {
  * The opening animation, as `desktop/build/nexon-animated.svg` draws it: the stroke is written in
  * one pass, the dot pops in, then the wordmark and its tagline appear. Reduced motion shows the
  * finished lockup at once.
+ *
+ * The stroke is one round-capped path whose dash length is normalized with `pathLength`, so the
+ * pen's tip is round from the first frame and nothing is swapped in when it stops. The earlier
+ * version drew a flat-capped dash and replaced it with a round-capped copy at the end, after an
+ * easing that wrote the last 200 ms at under a fifth of a pixel per frame: the pen crawled and
+ * then the tip popped. The easing here still moves when the pen stops; the round dot a dash leaves
+ * at its first point fades in over the first frames.
  */
 export function Splash({ tagline, onDone }: { tagline: string; onDone: () => void }) {
   const [gone, setGone] = useState(false);
@@ -53,22 +60,22 @@ export function Splash({ tagline, onDone }: { tagline: string; onDone: () => voi
     >
       <svg viewBox="0 0 440 120" fill="none" className="h-24 w-auto text-ink dark:text-paper" role="img" aria-label="Nexon">
         <style>{`
-          .nexon-draw { stroke-dasharray: 229.562; stroke-dashoffset: 229.562; animation: nexon-draw 2s cubic-bezier(.65,0,.35,1) 120ms forwards; }
-          .nexon-complete { opacity: 0; animation: nexon-finish 1ms linear 2.13s forwards; }
+          .nexon-draw { stroke-dasharray: 1; stroke-dashoffset: 1; opacity: 0; animation: nexon-draw 2s cubic-bezier(.4,0,.6,.9) 120ms forwards; }
           .nexon-accent { opacity: 0; transform-box: fill-box; transform-origin: center; transform: scale(.72); animation: nexon-accent-in 260ms cubic-bezier(.2,.8,.2,1) 2.2s forwards; }
           .nexon-wordmark { opacity: 0; animation: nexon-appear 420ms ease-out 2.42s forwards; }
-          @keyframes nexon-draw { to { stroke-dashoffset: 0 } }
-          @keyframes nexon-finish { to { opacity: 1 } }
+          @keyframes nexon-draw {
+            0% { stroke-dashoffset: 1; opacity: 0 }
+            4% { opacity: 1 }
+            100% { stroke-dashoffset: 0; opacity: 1 }
+          }
           @keyframes nexon-accent-in { to { opacity: 1; transform: scale(1) } }
           @keyframes nexon-appear { to { opacity: 1 } }
           @media (prefers-reduced-motion: reduce) {
-            .nexon-draw { animation: none; stroke-dashoffset: 0; opacity: 0 }
-            .nexon-complete { animation: none; opacity: 1 }
+            .nexon-draw { animation: none; stroke-dashoffset: 0; opacity: 1 }
             .nexon-accent, .nexon-wordmark { animation: none; opacity: 1; transform: none }
           }
         `}</style>
-        <path className="nexon-draw" d={STROKE} stroke="currentColor" strokeWidth="8.5" strokeLinecap="butt" strokeLinejoin="round" />
-        <path className="nexon-complete" d={STROKE} stroke="currentColor" strokeWidth="8.5" strokeLinecap="round" strokeLinejoin="round" />
+        <path className="nexon-draw" pathLength={1} d={STROKE} stroke="currentColor" strokeWidth="8.5" strokeLinecap="round" strokeLinejoin="round" />
         {/* This single coral dot is an intentional brand accent, not a stroke endpoint. */}
         <circle className="nexon-accent" cx="108" cy="94" r="3.5" fill={ACCENT} />
         <g className="nexon-wordmark">

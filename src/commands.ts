@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
+import { listPluginsSafe, pluginContributions, type Plugin } from "./plugins.js";
 
 /**
  * User commands are prompt templates expanded by the CLI/web composer when the
@@ -14,7 +15,7 @@ export interface UserCommand {
   argumentHint?: string;
   /** Absolute path to the command's .md file; empty for one Nexon itself offers. */
   path: string;
-  source: "builtin" | "nexon" | "project";
+  source: "builtin" | "nexon" | "plugin" | "project";
   body: string;
   error?: string;
 }
@@ -173,12 +174,29 @@ function scanRoot(root: string, source: UserCommand["source"]): UserCommand[] {
 }
 
 /** Discovered commands, sorted by name. Later roots (project) override earlier ones, and every folder overrides what Nexon offers. */
-export function listCommands(opts?: { cwd?: string; home?: string }): UserCommand[] {
+export function listCommands(opts?: {
+  cwd?: string;
+  home?: string;
+  /** Only a trusted folder's project plugins contribute; project command folders themselves are unchanged. */
+  trusted?: boolean;
+  /** A snapshot to use instead of reading the plugins again. */
+  plugins?: Plugin[];
+}): UserCommand[] {
   const cwd = path.resolve(opts?.cwd ?? process.cwd());
   const roots: CommandRoot[] = [
     { path: path.join(nexonHome(opts), "commands"), source: "nexon" },
-    { path: path.join(cwd, ".nexon", "commands"), source: "project" },
   ];
+  // A plugin's commands override the person's own file of the same name, as a folder's would;
+  // the project's own folder still overrides both, which is the rule every root below keeps.
+  const plugins = opts?.plugins ?? listPluginsSafe({
+    cwd,
+    home: nexonHome(opts),
+    trusted: opts?.trusted === true,
+  });
+  for (const root of pluginContributions(plugins).commandRoots) {
+    roots.push({ path: root, source: "plugin" });
+  }
+  roots.push({ path: path.join(cwd, ".nexon", "commands"), source: "project" });
 
   const byName = new Map<string, UserCommand>();
   for (const command of BUILTIN_COMMANDS) byName.set(command.name, command);
