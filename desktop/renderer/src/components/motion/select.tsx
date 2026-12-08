@@ -97,6 +97,11 @@ interface SelectContextValue {
   close: (quiet?: boolean, instant?: boolean) => void;
   /** Whether the latest open or close skips its animation. */
   instant: boolean;
+  /**
+   * Set while a pick of this select's own is being drawn. A value that arrives from outside (a
+   * parent loading, another profile selected) draws in place; only the person's own pick rolls.
+   */
+  picked: { current: boolean };
   reduce: boolean;
   progress: MotionValue<number>;
   triggerId: string;
@@ -179,6 +184,7 @@ export function Select({
   >(new Map());
   const [placement, setPlacement] = useState<Placement>("bottom");
   const [instant, setInstant] = useState(false);
+  const picked = useRef(false);
 
   const controlled = value !== undefined;
   const current = controlled ? value : internal;
@@ -224,6 +230,7 @@ export function Select({
   const select = useCallback(
     (next: string, now = false) => {
       playSelect();
+      picked.current = true;
       if (!controlled) setInternal(next);
       onValueChange?.(next);
       close(true, now);
@@ -287,6 +294,7 @@ export function Select({
       rows,
       close,
       instant,
+      picked,
       reduce,
       progress,
       triggerId: `${baseId}-trigger`,
@@ -306,6 +314,7 @@ export function Select({
       rows,
       close,
       instant,
+      picked,
       reduce,
       progress,
       baseId,
@@ -405,17 +414,27 @@ export function SelectValue({ placeholder, className }: SelectValueProps) {
   const ctx = useSelectContext("SelectValue");
   const label = ctx.labelFor(ctx.value);
   const text = label ?? placeholder ?? "Select";
+  // The key decides whether the label rolls: a new key makes the old label leave and the new one
+  // rise in. Only the person's own pick takes one; a value that arrives from outside (the list
+  // loading, another profile selected, a page restoring its state) keeps the key it had, so its
+  // text is drawn in place, the way a switch is.
+  const own = ctx.picked.current;
+  const rolled = useRef({ text, id: 0 });
+  if (own && rolled.current.text !== text) rolled.current = { text, id: rolled.current.id + 1 };
+  useEffect(() => {
+    ctx.picked.current = false;
+  });
   // A pick from the keyboard swaps the label at once; reduced motion keeps a
   // short crossfade without the travel.
   const still = ctx.instant || ctx.reduce;
   const swap = ctx.instant ? INSTANT : ctx.reduce ? { duration: 0.12 } : LABEL_IN;
+  // Both labels share one grid cell, so the outgoing one never takes space
+  // or moves the chevron, and both truncate the same way.
   return (
-    // Both labels share one grid cell, so the outgoing one never takes space
-    // or moves the chevron, and both truncate the same way.
     <span className={cn("grid min-w-0 flex-1 overflow-hidden text-left", className)}>
       <AnimatePresence initial={false}>
         <motion.span
-          key={text}
+          key={rolled.current.id}
           initial={still ? { opacity: 0 } : { opacity: 0, y: "70%", filter: "blur(2px)" }}
           animate={{ opacity: 1, y: "0%", filter: "blur(0px)" }}
           exit={

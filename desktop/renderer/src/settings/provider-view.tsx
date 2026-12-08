@@ -10,7 +10,7 @@
  * service says only whether one exists.
  */
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { motion, useReducedMotion } from "motion/react";
 import { Activity, ChevronRight, Eye, EyeOff, GripVertical, Loader2, MoreHorizontal, Pencil, Plus, Search, Trash2 } from "lucide-react";
 import { Button } from "@/components/motion/button";
@@ -431,8 +431,21 @@ function ProviderDetail({
   const [showKey, setShowKey] = useState(false);
   const [editing, setEditing] = useState<string | "new" | null>(null);
   const [askDelete, setAskDelete] = useState(false);
-  /** The row being dragged and the order the rows are shown in meanwhile; null when none is. */
-  const [drag, setDrag] = useState<{ from: string; order: string[] } | null>(null);
+  /**
+   * The row being dragged: the index it started at, the index it would land at, and how far the
+   * pointer has moved it. The list keeps its saved order while this is set — the rows are moved
+   * with transforms, so the dragged element is never taken out of the document mid-drag.
+   */
+  const [drag, setDrag] = useState<{ from: number; to: number; dy: number } | null>(null);
+  /** The same, for the pointer handlers that end the drag and need what the last move left. */
+  const dragRef = useRef<{ from: number; to: number; dy: number } | null>(null);
+  /** Where each row stood when the drag began: its top and its height, by index. */
+  const boxes = useRef<{ top: number; height: number }[]>([]);
+  const listRef = useRef<HTMLUListElement | null>(null);
+  const setDragState = (next: { from: number; to: number; dy: number } | null) => {
+    dragRef.current = next;
+    setDrag(next);
+  };
   /** What the last test of each model said, by model id; another profile clears it. */
   const [tests, setTests] = useState<Record<string, ModelTest>>({});
   /** The key write that may still be in flight when a button is pressed. */
@@ -452,19 +465,21 @@ function ProviderDetail({
     setTests({});
   }, [row.id, row.apiBase]);
 
-  // While a row is dragged, everything in the window accepts the drag. The browser draws its
-  // "no drop" cursor wherever a drag is not accepted, and the rows move under the pointer as it
-  // drags: the list's edges, the gaps between rows and the page around the list would each flash
-  // that cursor for a frame. Nothing follows the pointer, so there is nothing to refuse.
+  // While a row is dragged the pointer keeps the grabbing cursor wherever it goes, and nothing
+  // can be selected under it. A browser drag is not involved at all: it draws a "no drop" cursor
+  // over everything that does not accept a drop, and nothing here should refuse the pointer.
   const dragging = drag !== null;
   useEffect(() => {
     if (!dragging) return;
-    const over = (event: DragEvent) => {
-      event.preventDefault();
-      if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+    const body = document.body.style;
+    const cursor = body.cursor;
+    const select = body.userSelect;
+    body.cursor = "grabbing";
+    body.userSelect = "none";
+    return () => {
+      body.cursor = cursor;
+      body.userSelect = select;
     };
-    window.addEventListener("dragover", over);
-    return () => window.removeEventListener("dragover", over);
   }, [dragging]);
 
   const commitKey = () => {
@@ -585,13 +600,88 @@ function ProviderDetail({
     if (at < 0 || to < 0 || to >= models.length) return;
     moveModel(id, models[to].id);
   };
-  // While a row is dragged the list shows the order it is being dragged into, so the other rows
-  // move aside at once; the saved order is the one in force when the handle is let go.
-  const shown = drag
-    ? drag.order
-      .map((id) => models.find((model) => model.id === id))
-      .filter((model): model is ProviderModelView => model !== undefined)
-    : models;
+  /**
+   * Press on a row and move: the row itself lifts and follows the pointer, and the rows it passes
+   * make room. A press on one of the row's own buttons is left to that button, and a press that
+   * never moves is a click. The handlers live on the window so the row may be re-rendered, moved
+   * by a transform or scrolled without the drag losing the pointer.
+   */
+  const startRowDrag = (index: number) => (event: ReactPointerEvent<HTMLLIElement>) => {
+    if (event.button !== 0) return;
+    const target = event.target as HTMLElement;
+    if (target.closest("button, a, input, textarea, select, [data-no-drag]")) return;
+    const startY = event.clientY;
+    let started = false;
+    const move = (ev: PointerEvent) => {
+      const dy = ev.clientY - startY;
+      if (!started) {
+        if (Math.abs(dy) < 4) return;
+        const list = listRef.current;
+        if (!list) return;
+        boxes.current = Array.from(list.querySelectorAll<HTMLLIElement>(":scope > li")).map((li) => {
+          const box = li.getBoundingClientRect();
+          return { top: box.top, height: box.height };
+        });
+        started = true;
+        setDragState({ from: index, to: index, dy });
+        return;
+      }
+      const current = dragRef.current;
+      if (!current) return;
+      // Where the dragged row's middle is decides where it would land: a row is passed once its
+      // middle is behind the pointer, so the rows do not trade places under it over and over.
+      const rows = boxes.current;
+      const middle = rows[current.from].top + rows[current.from].height / 2 + dy;
+      let to = 0;
+      for (let at = 0; at < rows.length; at += 1) if (middle >= rows[at].top) to = at;
+      setDragState({ from: current.from, to, dy });
+    };
+    // Escape ends the drag and nothing else: the page behind it must not close on the same key,
+    // on the way down or on the way up.
+    const swallowEscapeKeyup = (ev: KeyboardEvent) => {
+      if (ev.key !== "Escape") return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      window.removeEventListener("keyup", swallowEscapeKeyup, true);
+    };
+    const finish = (commit: boolean) => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", cancel);
+      window.removeEventListener("keydown", key, true);
+      window.removeEventListener("keyup", swallowEscapeKeyup, true);
+      const current = dragRef.current;
+      setDragState(null);
+      if (!commit || !current || current.from === current.to) return;
+      const order = models.map((model) => model.id);
+      const [moved] = order.splice(current.from, 1);
+      order.splice(current.to, 0, moved);
+      saveOrder(order);
+    };
+    const up = () => finish(true);
+    const cancel = () => finish(false);
+    const key = (ev: KeyboardEvent) => {
+      if (ev.key !== "Escape") return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      finish(false);
+      window.addEventListener("keyup", swallowEscapeKeyup, true);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", cancel);
+    window.addEventListener("keydown", key, true);
+  };
+  /** How far a row is moved out of its place while one is dragged. */
+  const rowShift = (index: number): number => {
+    if (!drag) return 0;
+    if (index === drag.from) return drag.dy;
+    const height = boxes.current[drag.from]?.height ?? 0;
+    if (drag.from < drag.to && index > drag.from && index <= drag.to) return -height;
+    if (drag.to < drag.from && index >= drag.to && index < drag.from) return height;
+    return 0;
+  };
+  const shown = models;
 
   return (
     <div className="space-y-4">
@@ -736,15 +826,15 @@ function ProviderDetail({
         {models.length === 0 ? (
           <p className="text-caption text-tertiary">{t("providersModelsEmpty")}</p>
         ) : null}
-        <ul className="divide-y divide-border rounded-md border border-border" data-testid="provider-model-list">
-          {shown.map((model) => {
+        <ul ref={listRef} className="divide-y divide-border rounded-md border border-border" data-testid="provider-model-list">
+          {shown.map((model, index) => {
             const test = tests[model.id];
             const off = model.enabled === false;
+            const lifted = drag?.from === index;
             const handle = (
               <span
                 role="button"
                 tabIndex={0}
-                draggable
                 // While the tooltip is there it names the handle; during a drag, when it is not,
                 // the handle keeps a name of its own.
                 aria-label={drag === null ? undefined : t("providersModelDrag")}
@@ -753,19 +843,6 @@ function ProviderDetail({
                   "grid size-6 shrink-0 cursor-grab place-items-center rounded-full text-tertiary active:cursor-grabbing",
                   drag === null && "hover:bg-muted/60 hover:text-foreground",
                 )}
-                onDragStart={(event) => {
-                  setDrag({ from: model.id, order: models.map((item) => item.id) });
-                  event.dataTransfer.effectAllowed = "move";
-                  event.dataTransfer.setData("text/plain", model.id);
-                  // Nothing follows the pointer: the row itself moves to where it would land, and a
-                  // copy of it floating over the list would be a second row on screen. A one-pixel
-                  // blank canvas is what the browser drags instead.
-                  const blank = document.createElement("canvas");
-                  blank.width = 1;
-                  blank.height = 1;
-                  event.dataTransfer.setDragImage(blank, 0, 0);
-                }}
-                onDragEnd={() => setDrag(null)}
                 onKeyDown={(event) => {
                   if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
                   event.preventDefault();
@@ -778,44 +855,26 @@ function ProviderDetail({
             return (
               <motion.li
                 key={model.id}
-                layout={!reduce}
+                layout={!reduce && drag === null}
                 transition={ROW_MOVE}
-                className={cn("px-3 py-2", drag?.from === model.id && "opacity-50")}
-                onDragOver={(event) => {
-                  if (!drag) return;
-                  event.preventDefault();
-                  event.dataTransfer.dropEffect = "move";
-                  // The rows make room as the handle passes over them: the dragged row takes the
-                  // place it would land in, and the rest slide to where that leaves them. It moves
-                  // only once the pointer is past the middle of the row it is over, in the direction
-                  // it is travelling: moving as soon as the pointer touches a row makes the rows
-                  // trade places under the pointer, over and over.
-                  const at = drag.order.indexOf(model.id);
-                  const from = drag.order.indexOf(drag.from);
-                  if (at < 0 || from < 0 || at === from) return;
-                  const box = event.currentTarget.getBoundingClientRect();
-                  const middle = box.top + box.height / 2;
-                  if (at > from ? event.clientY <= middle : event.clientY >= middle) return;
-                  const next = [...drag.order];
-                  next.splice(from, 1);
-                  next.splice(at, 0, drag.from);
-                  setDrag({ ...drag, order: next });
-                }}
-                onDrop={(event) => {
-                  event.preventDefault();
-                  const id = drag?.from ?? event.dataTransfer.getData("text/plain");
-                  saveOrder(drag ? drag.order : movedOrder(id, model.id));
-                  setDrag(null);
-                }}
+                data-model-id={model.id}
+                className={cn(
+                  // A row is dragged by pressing on it, so its text must not turn into a selection
+                  // that follows the pointer instead.
+                  "select-none px-3 py-2",
+                  // The whole row is the drag source; its own buttons keep their clicks. A row
+                  // that is dragged follows the pointer at once, the others slide aside.
+                  lifted ? "relative z-10 cursor-grabbing bg-card shadow-elevation-high" : "cursor-grab",
+                  dragging && !reduce && !lifted && "transition-transform duration-150 ease-out",
+                )}
+                style={drag ? { transform: `translateY(${rowShift(index)}px)` } : undefined}
+                onPointerDown={startRowDrag(index)}
               >
                 <div className="flex items-center gap-2" data-testid="provider-model-row">
-                  {/* The handle is the drag source: dragging the row itself would take the model's
-                      name and its buttons along with it. The arrow keys move the row for a keyboard.
-                      It is a plain element rather than the library's button, whose `onDragStart`
-                      is its own pan gesture and never reaches the browser's drag. The tooltip's
-                      wrapper stays mounted for the whole drag — swapping the handle for another
-                      element would end the drag the browser is running — and only its label is
-                      left out while the rows move under the pointer. */}
+                  {/* The grip is the handle for the keyboard: the arrow keys move the row. The
+                      pointer drags the row itself, which the grip only marks. The tooltip's
+                      wrapper stays mounted for the whole drag, and only its label is left out
+                      while the rows move under the pointer. */}
                   <Tooltip asLabel>
                     <TooltipTrigger asChild>{handle}</TooltipTrigger>
                     {drag === null ? <TooltipContent side="bottom" interactive={false}>{t("providersModelDrag")}</TooltipContent> : null}

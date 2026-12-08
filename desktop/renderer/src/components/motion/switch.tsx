@@ -44,6 +44,25 @@ export function Switch({
   const thumbRef = useRef<HTMLDivElement>(null);
   const reduce = useReducedMotion();
   const [isPressed, setIsPressed] = useState(false);
+  /**
+   * Nexon addition: only the person's own click travels. A `checked` that changes any other way —
+   * the page mounting, the saved value arriving from the service, another control setting it —
+   * puts the thumb and the track where they belong at once. Otherwise every settings page that
+   * loads what was saved showed each of its switches sliding in from the left.
+   *
+   * `ownClick` says the change being rendered came from this switch. `animated` is set in the same
+   * render in which `checked` changed, so the colour's transition class and the thumb's spring are
+   * both in place when the change is committed, and it stays as it is until the next change: a
+   * render that has nothing to do with `checked` cannot cut an animation short.
+   */
+  const ownClick = useRef(false);
+  const [seen, setSeen] = useState(checked);
+  const [animated, setAnimated] = useState(false);
+  if (seen !== checked) {
+    setSeen(checked);
+    setAnimated(ownClick.current);
+    ownClick.current = false;
+  }
 
   // Disabled shake feedback when pressed. The shake is an offset from where the thumb rests, so it
   // ends where it began whatever the switch's state.
@@ -75,6 +94,7 @@ export function Switch({
             if (disabled) return;
             if (checked) playOff();
             else playOn();
+            ownClick.current = true;
             onCheckedChange(!checked);
           }}
           onPointerDown={() => setIsPressed(true)}
@@ -83,7 +103,8 @@ export function Switch({
           initial={false}
           data-state={checked ? "checked" : "unchecked"}
           className={cn(
-            "group peer inline-flex h-7 w-12 shrink-0 cursor-pointer items-center justify-start px-1 rounded-full outline-none transition-colors duration-200",
+            "group peer inline-flex h-7 w-12 shrink-0 cursor-pointer items-center justify-start px-1 rounded-full outline-none",
+            animated && "transition-colors duration-200",
             "focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",
             "disabled:cursor-not-allowed disabled:opacity-60",
             checked ? "bg-primary" : "bg-muted-foreground/60",
@@ -96,7 +117,13 @@ export function Switch({
               business; the page moving is not. */}
           <motion.div
             ref={thumbRef}
-            animate={{ x: checked ? THUMB_TRAVEL : 0, scale: squish ? 0.9 : 1 }}
+            initial={false}
+            animate={{
+              x: checked ? THUMB_TRAVEL : 0,
+              scale: squish ? 0.9 : 1,
+              // A value that arrived rather than being clicked is drawn where it belongs at once.
+              ...(animated ? {} : { transition: { duration: 0 } }),
+            }}
             className="pointer-events-none block h-5 w-5 rounded-full bg-background shadow-md"
           >
             {/* Stretch toward the destination while active. */}

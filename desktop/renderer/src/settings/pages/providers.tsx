@@ -62,6 +62,8 @@ export function ProvidersCard({ settings, change }: {
   const [providers, setProviders] = useState<ProviderRow[]>([]);
   const [templates, setTemplates] = useState<ProviderTemplate[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
+  /** The catalogue is showing instead of a profile: the person asked for it, so no profile falls back into its place. */
+  const [catalogue, setCatalogue] = useState(false);
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [error, setError] = useState("");
   /** A change the service will not make until the person says a key may be sent to another host. */
@@ -103,14 +105,13 @@ export function ProvidersCard({ settings, change }: {
     void api.providerTemplates().then((data) => setTemplates(data.templates)).catch(() => setTemplates([]));
   }, [reload]);
 
-  // The first list decides what the right pane shows: the profile new conversations use, so the
-  // page opens on settings rather than on the catalogue. After that the selection is the person's.
+  // The first list decides what the right pane shows: the profile at the top of the list, so the
+  // page opens on a profile rather than on the catalogue. After that the selection is the person's.
   useEffect(() => {
     if (didInit.current || providers.length === 0) return;
     didInit.current = true;
-    const wanted = String(settings.provider ?? "");
-    setSelected(providers.some((row) => row.id === wanted) ? wanted : providers[0].id);
-  }, [providers, settings.provider]);
+    setSelected(providers[0].id);
+  }, [providers]);
 
   const messageOf = (failure: unknown) => (failure instanceof Error ? failure.message : String(failure));
   /** Set by the service when the providers file exists but cannot be read; empty while it is healthy. */
@@ -332,7 +333,10 @@ export function ProvidersCard({ settings, change }: {
       }
       if (await reload()) setError(failure === null ? "" : messageOf(failure));
       // A profile that was made is the one to show: the person came here to set it up.
-      if (made) setSelected(made.id);
+      if (made) {
+        setSelected(made.id);
+        setCatalogue(false);
+      }
     });
     saves.current = next.catch(() => undefined);
     return next;
@@ -387,8 +391,17 @@ export function ProvidersCard({ settings, change }: {
         <ProviderView
           providers={rows}
           presets={presets}
-          selectedId={selected}
-          onSelect={setSelected}
+          selectedId={catalogue ? null : (rows.find((row) => row.id === selected)?.id ?? rows[0]?.id ?? null)}
+          onSelect={(id) => {
+            // Nothing selected is the catalogue: the person asked for it and it stays until a
+            // profile is picked or made, so a reload cannot drop them back onto a profile.
+            if (id === null) {
+              setCatalogue(true);
+              return;
+            }
+            setCatalogue(false);
+            setSelected(id);
+          }}
           onCreateFromPreset={createFromPreset}
           onCreateCustom={createCustom}
           onChange={patch}
