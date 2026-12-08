@@ -60,6 +60,8 @@ export interface SessionState {
   context_tokens: number;
   context_window: number;
   context_share: number | null;
+  /** What the last call's request really weighed; null until a call has been answered. */
+  context_actual?: number | null;
   cost: string;
   model_calls: number;
   commands: number;

@@ -13,7 +13,7 @@ import {
   type Transition,
   type Variants,
 } from "motion/react";
-import { type ComponentProps, type ReactNode, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { type ComponentProps, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { AnimatedNumber } from "@/components/motion/animated-number";
 import { Tooltip } from "@/components/motion/tooltip";
 import { EASE_OUT } from "@/lib/ease";
@@ -82,12 +82,6 @@ export interface ContextMeterProps
   align?: "start" | "end";
   /** Override any built-in string, e.g. for translation. */
   labels?: Partial<ContextMeterMessages>;
-  /**
-   * Nexon addition: drawn under the breakdown, for what the window cannot show. The meter measures
-   * what fills the context now; a conversation also spends tokens that never enter it (a model's
-   * reasoning above all), and that figure belongs beside the breakdown rather than in place of it.
-   */
-  footer?: ReactNode;
 }
 
 type Level = "normal" | "warning" | "danger";
@@ -257,7 +251,6 @@ export function ContextMeter({
   side = "top",
   align = "start",
   labels,
-  footer,
   className,
   ...props
 }: ContextMeterProps) {
@@ -446,12 +439,6 @@ export function ContextMeter({
           </motion.li>
         )}
       </ul>
-
-      {footer ? (
-        <motion.div variants={ITEM} className="mt-3">
-          {footer}
-        </motion.div>
-      ) : null}
 
       {level !== "normal" && (
         <motion.p

@@ -2131,26 +2131,23 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
     if (rows.length === 0) return [{ key: "used", label: t("contextUsed"), tokens: usedTokens }];
     const totals = new Map<string, number>();
     for (const row of rows) totals.set(row.kind, (totals.get(row.kind) ?? 0) + Math.max(0, row.tokens));
-    return [...totals.entries()].map(([kind, tokens]) => ({ key: kind, label: contextKindLabel(kind, t), tokens }));
+    // Each row is an estimate of what its kind weighs; the number shown is the size of the whole
+    // request, calibrated by what the last call really weighed. They are scaled to it, so the
+    // breakdown adds up to the figure in the header instead of telling a different story.
+    const sum = [...totals.values()].reduce((all, tokens) => all + tokens, 0);
+    const scale = sum > 0 ? usedTokens / sum : 1;
+    const scaled = [...totals.entries()].map(([kind, tokens]) => ({
+      key: kind,
+      label: contextKindLabel(kind, t),
+      tokens: Math.round(tokens * scale),
+    }));
+    // Rounding each row on its own can leave the rows a token or two short of the whole; the
+    // largest row takes the difference, so the rows sum to exactly what the header shows.
+    const largest = scaled.reduce((at, row, index) => (row.tokens > scaled[at].tokens ? index : at), 0);
+    const shown = scaled.reduce((all, row) => all + row.tokens, 0);
+    if (scaled.length > 0) scaled[largest] = { ...scaled[largest], tokens: Math.max(0, scaled[largest].tokens + usedTokens - shown) };
+    return scaled;
   }, [breakdown, usedTokens, t]);
-  // What the conversation has spent, across every call of every turn. The meter above measures
-  // what fills the window now; a model that thinks at length spends far more than the window ever
-  // holds, because its reasoning is written out and never sent back in.
-  const spent = useMemo(() => {
-    let input = 0;
-    let output = 0;
-    let cached = 0;
-    let calls = 0;
-    for (const item of items) {
-      if (item.kind !== "stats") continue;
-      input += item.inputTokens;
-      output += item.outputTokens;
-      cached += item.cachedTokens;
-      calls += item.calls;
-    }
-    return { input, output, cached, calls };
-  }, [items]);
-  const spentText = (tokens: number) => new Intl.NumberFormat(locale, { notation: "compact" }).format(tokens);
 
   const todoItems = todos ?? [];
 
@@ -2627,22 +2624,6 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
                             } : undefined}
                             compacting={compacting}
                             compactDisabled={busy && !compacting}
-                            footer={spent.calls > 0 ? (
-                              <div className="border-t border-border pt-2 text-xs text-muted-foreground" data-testid="context-spent">
-                                <div className="flex items-center gap-2">
-                                  <span className="min-w-0 flex-1 truncate">{t("contextSpent")}</span>
-                                  <span className="tabular-nums">{spentText(spent.input + spent.output)}</span>
-                                </div>
-                                <p className="mt-1">
-                                  {t("contextSpentDetail", {
-                                    input: spentText(spent.input),
-                                    output: spentText(spent.output),
-                                    calls: spent.calls,
-                                  })}
-                                </p>
-                                <p className="mt-1">{t("contextSpentNote")}</p>
-                              </div>
-                            ) : undefined}
                             className="shrink-0 @max-[420px]:hidden"
                           />
                         )}
