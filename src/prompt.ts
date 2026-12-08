@@ -22,6 +22,42 @@ function sessionFolder(transcriptPath: string): string | undefined {
 }
 
 /**
+ * What this session's limits are, as the model is told. They are stated as fact and nothing more:
+ * the framework decides nothing about how the model works, but a limit it does not know is one it
+ * has to guess, and a guess about how much fits in one reply shapes the whole plan.
+ */
+export interface PromptLimits {
+  /** The model's output limit for one reply, when anything states one. */
+  maxOutput?: number;
+  /** How many characters a tool result may carry before it is cut in the middle. */
+  toolOutputMaxChars: number;
+}
+
+const LIMITS_OPEN = "<nexon:limits>";
+const LIMITS_CLOSE = "</nexon:limits>";
+
+/** The block that states the limits; it is rewritten in place when the model changes. */
+export function limitsBlock(limits: PromptLimits): string {
+  const reply = limits.maxOutput !== undefined
+    ? `One reply may be at most ${limits.maxOutput} tokens, and what you think, what you write and what you pass to a tool in that reply all come out of that one allowance.`
+    : "The length of one reply is limited by the gateway this model is reached through; this framework states no figure.";
+  return `${LIMITS_OPEN}\n${reply} A tool result longer than ${limits.toolOutputMaxChars} characters is cut in the middle.\n${LIMITS_CLOSE}`;
+}
+
+/**
+ * A system message whose limits block is current. Everything else in it is left as it is, the
+ * model's own edits included: only the block between the markers is replaced, and a message
+ * without one gets the block at its end.
+ */
+export function withLimits(system: string, limits: PromptLimits): string {
+  const block = limitsBlock(limits);
+  const open = system.indexOf(LIMITS_OPEN);
+  const close = open < 0 ? -1 : system.indexOf(LIMITS_CLOSE, open);
+  if (open >= 0 && close >= 0) return system.slice(0, open) + block + system.slice(close + LIMITS_CLOSE.length);
+  return `${system.trimEnd()}\n\n${block}`;
+}
+
+/**
  * The entire model-facing description. It deliberately gives the model no
  * strategy rules — only a description of the loop, the tool list and its one
  * guideline, its editable context, and the status line it sees after every
@@ -31,7 +67,7 @@ function sessionFolder(transcriptPath: string): string | undefined {
  * is appended when the folder is trusted and has entries; bodies stay on disk
  * and the model reads them with its existing file access.
  */
-export const RUNTIME_PROMPT = (transcriptPath: string, memory: MemoryOptions = {}): string => {
+export const RUNTIME_PROMPT = (transcriptPath: string, memory: MemoryOptions = {}, limits?: PromptLimits): string => {
   const base = `You are a coding agent inside a minimal framework: one loop sends this conversation to you, executes the tools you call, and appends their results. Nothing else is decided for you; how you approach the task and use your context is yours. Complete it as efficiently and accurately as possible.
 
 Tools: bash, read, write, edit, grep, find, fetch, websearch.
@@ -44,7 +80,8 @@ Your editable context is in ${transcriptPath}, rewritten after every turn. Edit 
 
 After each turn the framework appends one line with the turn number, context size, tokens, cost and elapsed time. Do not stop to ask whether to go on: keep working until the task is done. A tool that failed is not a reason to stop — read what it said and try another way. When the task is done, reply without calling a tool: that reply ends the task, so say what was produced and where.`;
   const index = memoryIndexText({ ...memory, cwd: memory.cwd ?? sessionFolder(transcriptPath) });
-  return index.text ? `${base}\n\n${index.text}` : base;
+  const withIndex = index.text ? `${base}\n\n${index.text}` : base;
+  return limits ? withLimits(withIndex, limits) : withIndex;
 };
 
 /** The bash tool, in OpenAI Chat Completions function-calling shape. */

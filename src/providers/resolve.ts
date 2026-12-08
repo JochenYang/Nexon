@@ -159,6 +159,16 @@ function maxOutputOf(profile: ProviderProfile, model: string): number | undefine
   return typeof limit === "number" && limit > 0 ? limit : undefined;
 }
 
+/**
+ * The output limit the public catalog already on disk lists for this model. A profile entry that
+ * names none used to leave the Anthropic wire to send a small fixed default, which capped a reply
+ * at a few hundred lines of code without saying so; the catalog's figure is the model's own.
+ */
+function catalogOutputOf(home: string, model: string): number | undefined {
+  const answer = lookupModelCached(home, model);
+  return answer.found ? answer.maxOutput : undefined;
+}
+
 /** The resolved model's native-search flag, when its own entry declares one. */
 function nativeSearchOf(profile: ProviderProfile, model: string): boolean | undefined {
   const flag = profile.models?.find((row) => row.id === model)?.nativeSearch;
@@ -213,7 +223,9 @@ function fromProfile(
   if (contextWindow !== undefined) resolved.contextWindow = contextWindow;
   const efforts = effortsOf(profile, model);
   if (efforts !== undefined) resolved.efforts = efforts;
-  const maxOutput = maxOutputOf(profile, model);
+  // The model's own limit, then what the catalog lists: a profile entry that names none must not
+  // leave the wire to guess a small one.
+  const maxOutput = maxOutputOf(profile, model) ?? catalogOutputOf(input.home, model);
   if (maxOutput !== undefined) resolved.maxOutput = maxOutput;
   const nativeSearch = nativeSearchOf(profile, model);
   if (nativeSearch !== undefined) resolved.nativeSearch = nativeSearch;

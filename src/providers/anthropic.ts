@@ -29,7 +29,13 @@ interface AnthropicMessage { role: "user" | "assistant"; content: Block[] }
 
 const DEFAULT_BASE_URL = "https://api.anthropic.com/v1";
 const DEFAULT_VERSION = "2023-06-01";
-const DEFAULT_MAX_TOKENS = 8192;
+/**
+ * `max_tokens` when nothing states the model's own output limit. The API requires the field, so
+ * something has to be sent: this is a figure every current model accepts, not a cap on the reply.
+ * It used to be 8192, which quietly limited a reply to a few hundred lines of code; the model's
+ * own limit now comes from its profile entry or the catalog (see `resolveProvider`).
+ */
+export const DEFAULT_MAX_TOKENS = 32_000;
 /** How many server-side searches one reply may make; the API requires a bound. */
 const NATIVE_SEARCH_MAX_USES = 5;
 const NATIVE_SEARCH_NAME = "web_search";
@@ -405,22 +411,117 @@ function parseReply(
   };
 }
 
-function linkAbort(signal: AbortSignal | undefined): { signal: AbortSignal; cancel: () => void } {
+function linkAbort(signal: AbortSignal | undefined): { signal: AbortSignal; cancel: () => void; touch: () => void } {
   const ctl = new AbortController();
   const forward = () => ctl.abort(signal?.reason);
   if (signal) {
     if (signal.aborted) ctl.abort(signal.reason);
     else signal.addEventListener("abort", forward, { once: true });
   }
-  const timer = setTimeout(() => ctl.abort(new Error("request timed out")), REQUEST_TIMEOUT_MS);
+  // The limit is on silence, not on the whole call: a long answer is still arriving after five
+  // minutes, and cutting it off mid-sentence loses the turn. Every chunk that arrives re-arms it.
+  // The reason is marked `idle`: five minutes of nothing is not worth a further attempt.
+  const reason = Object.assign(new Error(timeoutText()), { idle: true });
+  let timer = setTimeout(() => ctl.abort(reason), REQUEST_TIMEOUT_MS);
   return {
     signal: ctl.signal,
+    touch: () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => ctl.abort(reason), REQUEST_TIMEOUT_MS);
+    },
     cancel: () => {
       clearTimeout(timer);
       signal?.removeEventListener("abort", forward);
     },
   };
 }
+
+/** What an aborted request says: it went this long without a byte, not that it took too long. */
+function timeoutText(): string {
+  return `request timed out after ${Math.round(REQUEST_TIMEOUT_MS / 1000)}s without data`;
+}
+
+/**
+ * How long to wait before each further attempt at a call that failed before the model said
+ * anything. The first failure is usually an upstream that is briefly unwell, not a request that
+ * will never work, and the wait keeps a retry from arriving in the middle of the same trouble.
+ */
+const RETRY_DELAYS_MS = [1_000, 3_000];
+
+/**
+ * Whether a failed call is worth trying again: the caller did not stop it, and the upstream did
+ * not refuse the request for its shape. A refusal with a status is judged by it; a stream that
+ * broke, or an error the upstream sent inside the stream, carries none and is tried again.
+ */
+function worthRetrying(err: unknown): boolean {
+  if (err instanceof Error && err.name === "AbortError") return false;
+  // Five minutes without a byte is not a blip to try again: the person has already waited.
+  if ((err as { idle?: unknown } | null)?.idle === true) return false;
+  // Something stopped this call on purpose; trying again would only fight it.
+  if ((err as { stopped?: unknown } | null)?.stopped === true) return false;
+  const status = (err as { status?: unknown }).status;
+  if (typeof status === "number") return status === 429 || status >= 500;
+  return true;
+}
+
+/**
+ * Keeps on an error that is given a new message the marks that decide whether the call is worth
+ * trying again: our own idle timeout, the status of a refusal, and an abort. Without this a
+ * refusal for the request's shape, wrapped as a broken stream, would be tried again and refused
+ * again.
+ */
+function keepMarks<T extends Error>(err: T, source: unknown): T {
+  const from = source as { idle?: unknown; status?: unknown; name?: unknown } | null;
+  if (from?.idle === true) (err as { idle?: boolean }).idle = true;
+  if (typeof from?.status === "number") (err as { status?: number }).status = from.status;
+  if (from?.name === "AbortError") (err as { stopped?: boolean }).stopped = true;
+  return err;
+}
+
+/** Waits, or returns at once when the caller stops the call. */
+function wait(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener("abort", done, { once: true });
+  });
+}
+
+/**
+ * What an upstream error says, field by field: its reason is often split across `type`, `code`
+ * and a request id that the provider's own log is keyed by — and the id is as often beside the
+ * error as inside it. Only these fields are read, so nothing else an error carries is echoed.
+ */
+function upstreamErrorText(payload: unknown): string {
+  const root = asRecord(payload);
+  // Some upstreams send the reason as a plain string where others send an object.
+  if (typeof root?.error === "string" && root.error.trim()) return root.error.trim();
+  const err = asRecord(root?.error) ?? root;
+  const parts: string[] = [];
+  for (const name of ["type", "code", "message", "msg", "detail", "request_id", "trace_id"]) {
+    const value = err?.[name] ?? root?.[name];
+    if (typeof value === "string" && value.trim()) parts.push(`${name}=${value.trim()}`);
+    else if (typeof value === "number" && Number.isFinite(value)) parts.push(`${name}=${value}`);
+  }
+  if (parts.length > 0) return parts.join(" ");
+  return "the request failed";
+}
+
+/**
+ * Upstream error types that mean the request itself is wrong: it would be refused the same way
+ * again, so it is not tried again. Everything else an upstream reports inside a stream is.
+ */
+const REQUEST_SHAPE_ERRORS = new Set([
+  "invalid_request_error",
+  "not_found_error",
+  "authentication_error",
+  "permission_error",
+  "request_too_large",
+]);
 
 interface StreamBlock {
   type: string;
@@ -482,6 +583,30 @@ export class AnthropicProvider implements Provider {
     onEvent?: (e: unknown) => void,
     opts?: ChatOpts,
   ): Promise<ModelReply> {
+    // Nothing the model says may reach the caller twice, so a call is tried again only while it
+    // has said nothing: a stream that drops, or an upstream that answers with an error, before the
+    // first token costs a retry. A failure half way through an answer ends the turn as it always
+    // did, with what was said kept in the message.
+    let emitted = false;
+    const report = onEvent ? (event: unknown) => { emitted = true; onEvent(event); } : undefined;
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await this.request(messages, tools, cfg, report, opts);
+      } catch (err) {
+        if (emitted || attempt >= RETRY_DELAYS_MS.length || opts?.signal?.aborted || !worthRetrying(err)) throw err;
+        await wait(RETRY_DELAYS_MS[attempt], opts?.signal);
+        if (opts?.signal?.aborted) throw err;
+      }
+    }
+  }
+
+  private async request(
+    messages: ChatMessage[],
+    tools: unknown[],
+    cfg: Config,
+    onEvent?: (e: unknown) => void,
+    opts?: ChatOpts,
+  ): Promise<ModelReply> {
     const url = `${this.baseUrl}/messages`;
     const stream = Boolean(onEvent);
     const body = this.buildBody(messages, tools, cfg, opts, stream);
@@ -507,11 +632,14 @@ export class AnthropicProvider implements Provider {
         });
       } catch (err) {
         if (err instanceof Error && err.name === "AbortError" && opts?.signal?.aborted) throw err;
-        throw new Error(
-          `Anthropic request failed for ${sanitizeUrl(url)}: ${redactKey(
-            err instanceof Error ? err.message : String(err),
-            key,
-          )}`,
+        throw keepMarks(
+          new Error(
+            `Anthropic request failed for ${sanitizeUrl(url)}: ${redactKey(
+              err instanceof Error ? err.message : String(err),
+              key,
+            )}`,
+          ),
+          err,
         );
       }
 
@@ -522,7 +650,7 @@ export class AnthropicProvider implements Provider {
         throw err;
       }
 
-      if (stream) return await this.readStream(res, onEvent as (e: unknown) => void, key);
+      if (stream) return await this.readStream(res, onEvent as (e: unknown) => void, key, abort.touch);
       return await this.readJson(res, url, key, onEvent);
     } finally {
       abort.cancel();
@@ -589,6 +717,7 @@ export class AnthropicProvider implements Provider {
     res: Response,
     onEvent: (e: unknown) => void,
     key?: string,
+    touch?: () => void,
   ): Promise<ModelReply> {
     if (!res.body) throw new Error("Anthropic stream returned no body");
     const reader = res.body.getReader();
@@ -613,7 +742,12 @@ export class AnthropicProvider implements Provider {
       }
       const type = typeof event.type === "string" ? event.type : "";
       if (type === "error") {
-        throw new Error(`Anthropic stream error: ${redactKey(errorMessage(event), key)}`);
+        const err = new Error(`Anthropic stream error: ${redactKey(upstreamErrorText(event), key)}`);
+        // A refusal for the request's own shape would come again: it is marked like a 4xx so the
+        // call is not tried again.
+        const shape = asRecord(event.error)?.type;
+        if (typeof shape === "string" && REQUEST_SHAPE_ERRORS.has(shape)) (err as { status?: number }).status = 400;
+        throw err;
       }
       if (type === "message_start") {
         const startUsage = usageFrom(asRecord(event.message)?.usage);
@@ -691,6 +825,8 @@ export class AnthropicProvider implements Provider {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
+        // Bytes arrived: the request is alive, whatever the clock says about the whole call.
+        touch?.();
         buf += decoder.decode(value, { stream: true });
         let nl: number;
         while ((nl = buf.indexOf("\n")) >= 0) {
@@ -703,11 +839,14 @@ export class AnthropicProvider implements Provider {
     } catch (err) {
       await reader.cancel().catch(() => undefined);
       if (err instanceof Error && err.name === "AbortError") throw err;
-      throw new Error(
-        `Anthropic stream interrupted: ${redactKey(
-          err instanceof Error ? err.message : String(err),
-          key,
-        )}`,
+      throw keepMarks(
+        new Error(
+          `Anthropic stream interrupted: ${redactKey(
+            err instanceof Error ? err.message : String(err),
+            key,
+          )}`,
+        ),
+        err,
       );
     }
 

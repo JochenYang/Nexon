@@ -91,6 +91,8 @@ export interface McpToolDefinition {
 }
 
 const CLIENT_INFO = { name: "nexon", version: "0.1.0" } as const;
+/** Why a configured server is listed but not run: the one reason both the page's rows and the registry's status give. */
+export const DISABLED_SERVER_REASON = "该服务器在配置中被禁用（enabled: false）";
 const DEFAULT_CALL_TIMEOUT_MS = 60_000;
 const CONNECT_TIMEOUT_MS = 20_000;
 const LIST_TOOLS_TIMEOUT_MS = 30_000;
@@ -119,12 +121,9 @@ function errorMessage(err: unknown): string {
   }
 }
 
-/** URL without userinfo, safe to embed in error messages. */
+/** URL without userinfo or a credential in its query, safe to embed in error messages. */
 function safeUrl(url: URL): string {
-  const copy = new URL(url.toString());
-  copy.username = "";
-  copy.password = "";
-  return copy.toString();
+  return maskedUrl(url.toString());
 }
 
 function tail(text: string, max: number): string {
@@ -234,17 +233,41 @@ const PROJECT_ENV_REASON = "项目级配置的 env 不能引用 $VAR（需要时
 /** A config file bigger than this is a mistake or an attack, never a server list. */
 const MAX_CONFIG_BYTES = 1 * 1024 * 1024;
 
+/**
+ * The `type` names other clients write for the same two kinds of server. A configuration that
+ * works in another tool must work here: `remote` and `streamable-http` are the same HTTP server
+ * this app writes as `http`.
+ */
+const STDIO_TYPE_NAMES = ["stdio", "local"] as const;
+const HTTP_TYPE_NAMES = ["http", "https", "remote", "streamable-http", "streamableHttp", "sse"] as const;
+
+/** What a `type` value means, or undefined when it is not a name this app knows. */
+function transportOf(value: unknown): "stdio" | "http" | undefined {
+  if (typeof value !== "string") return undefined;
+  if ((STDIO_TYPE_NAMES as readonly string[]).includes(value)) return "stdio";
+  if ((HTTP_TYPE_NAMES as readonly string[]).includes(value)) return "http";
+  return undefined;
+}
+
 export function parseServerConfig(file: string, name: string, raw: unknown, scope: McpScope): McpServerConfig {
   if (!isRecord(raw)) {
     throw new Error(`${file}: mcpServers.${name} 必须是对象`);
   }
-  if (raw.type !== undefined && raw.type !== "stdio" && raw.type !== "http") {
-    throw new Error(`${file}: mcpServers.${name}.type 必须是 "stdio" 或 "http"`);
+  if (raw.type !== undefined && transportOf(raw.type) === undefined) {
+    const names = [...STDIO_TYPE_NAMES, ...HTTP_TYPE_NAMES].map((value) => `"${value}"`).join("、");
+    throw new Error(`${file}: mcpServers.${name}.type 必须是 ${names} 之一`);
   }
-  const explicitType = raw.type as "stdio" | "http" | undefined;
+  const explicitType = transportOf(raw.type);
   const url = requireString(file, name, "url", raw.url, false);
   const type = explicitType ?? (url !== undefined ? "http" : "stdio");
 
+  // The commonest thing to get wrong is a remote server written the way another client writes it.
+  // Say what such an entry needs, instead of only naming the field that is missing.
+  if (type === "stdio" && raw.command === undefined) {
+    throw new Error(
+      `${file}: mcpServers.${name}.command 必填（本地服务器要写 command；如果是远程服务器，请写 url，或把 type 设为 "http"）`,
+    );
+  }
   const command = requireString(file, name, "command", raw.command, type === "stdio");
   if (type === "http") requireString(file, name, "url", raw.url, true);
 
@@ -629,8 +652,12 @@ function originOf(raw: string): string {
  * hand the secret to a program or a host the person never gave it to.
  */
 function sameTarget(stored: McpServerConfig, incoming: Record<string, unknown>): boolean {
-  // The kind of server the request describes: its own `type`, else what its fields say.
-  const type = typeof incoming.type === "string" ? incoming.type : incoming.url !== undefined ? "http" : "stdio";
+  // The kind of server the request describes: its own `type`, else what its fields say. A `type`
+  // this application does not know is not a target it can vouch for: the mask goes back only to
+  // the server it came from, whatever the parser makes of the request afterwards.
+  const named = transportOf(incoming.type);
+  if (incoming.type !== undefined && named === undefined) return false;
+  const type = named ?? (incoming.url !== undefined ? "http" : "stdio");
   if (type !== stored.type) return false;
   if (stored.type === "stdio") {
     if (incoming.command !== undefined && incoming.command !== stored.command) return false;
@@ -876,6 +903,9 @@ function renderContent(content: unknown): string {
 export class McpRegistry {
   private readonly runtimes: Runtime[];
   private readonly toolTargets = new Map<string, ToolTarget>();
+  /** Transports whose handshake is still in flight, so closing stops their child at once. */
+  private readonly connecting = new Set<{ close: () => Promise<void> }>();
+  private closed = false;
 
   constructor(configs: McpServerConfig[]) {
     this.runtimes = configs.map((config) => ({
@@ -995,13 +1025,19 @@ export class McpRegistry {
       if (r.config.blocked !== undefined) status.blocked = r.config.blocked;
       // A server the config disables is listed with the reason too: dropping it would read as
       // "none configured" instead of "this one was switched off".
-      else if (!r.config.enabled) status.blocked = "该服务器在配置中被禁用（enabled: false）";
+      else if (!r.config.enabled) status.blocked = DISABLED_SERVER_REASON;
       return status;
     });
   }
 
   /** Close every connection; stdio transports terminate their own child process. */
   async close(): Promise<void> {
+    this.closed = true;
+    // A server that is still shaking hands is stopped here too: its child would otherwise keep
+    // running until the connect timeout, long after whoever started it has gone.
+    const pending = [...this.connecting];
+    this.connecting.clear();
+    await Promise.all(pending.map((transport) => transport.close().catch(() => undefined)));
     await Promise.all(
       this.runtimes.map(async (runtime) => {
         const client = runtime.client;
@@ -1037,12 +1073,18 @@ export class McpRegistry {
     });
 
     const client = new Client(CLIENT_INFO, { capabilities: {} });
+    this.connecting.add(transport);
     try {
       await withTimeout(
         client.connect(transport),
         CONNECT_TIMEOUT_MS,
         `启动 MCP 服务器 "${config.name}" 超时`,
       );
+      // Closed while it was shaking hands: nothing keeps this connection, so it is not handed out.
+      if (this.closed) {
+        await client.close().catch(() => undefined);
+        throw new Error(`MCP 服务器 "${config.name}" 已停止`);
+      }
       return { client };
     } catch (err) {
       await client.close().catch(() => undefined);
@@ -1052,6 +1094,8 @@ export class McpRegistry {
           (details ? `\n子进程 stderr（末尾）:\n${details}` : ""),
         { cause: err },
       );
+    } finally {
+      this.connecting.delete(transport);
     }
   }
 
@@ -1072,17 +1116,27 @@ export class McpRegistry {
     ];
     const failures: string[] = [];
     for (const attempt of attempts) {
+      // Closed while an earlier attempt was failing: no further attempt goes out to the address.
+      if (this.closed) break;
       const client = new Client(CLIENT_INFO, { capabilities: {} });
+      const transport = attempt.make();
+      this.connecting.add(transport);
       try {
         await withTimeout(
-          client.connect(attempt.make()),
+          client.connect(transport),
           CONNECT_TIMEOUT_MS,
           `${attempt.label} 连接超时`,
         );
+        if (this.closed) {
+          await client.close().catch(() => undefined);
+          throw new Error("已停止");
+        }
         return { client };
       } catch (err) {
         failures.push(`${attempt.label}: ${errorMessage(err)}`);
         await client.close().catch(() => undefined);
+      } finally {
+        this.connecting.delete(transport);
       }
     }
     // Never echo request headers here: they may carry credentials.

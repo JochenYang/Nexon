@@ -359,22 +359,119 @@ function parseReply(
   };
 }
 
-function linkAbort(signal: AbortSignal | undefined): { signal: AbortSignal; cancel: () => void } {
+function linkAbort(signal: AbortSignal | undefined): { signal: AbortSignal; cancel: () => void; touch: () => void } {
   const ctl = new AbortController();
   const forward = () => ctl.abort(signal?.reason);
   if (signal) {
     if (signal.aborted) ctl.abort(signal.reason);
     else signal.addEventListener("abort", forward, { once: true });
   }
-  const timer = setTimeout(() => ctl.abort(new Error("request timed out")), REQUEST_TIMEOUT_MS);
+  // The limit is on silence, not on the whole call: a long answer is still arriving after five
+  // minutes, and cutting it off mid-sentence loses the turn. Every chunk that arrives re-arms it.
+  // The reason is marked `idle`: five minutes of nothing is not worth a further attempt.
+  const reason = Object.assign(new Error(timeoutText()), { idle: true });
+  let timer = setTimeout(() => ctl.abort(reason), REQUEST_TIMEOUT_MS);
   return {
     signal: ctl.signal,
+    touch: () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => ctl.abort(reason), REQUEST_TIMEOUT_MS);
+    },
     cancel: () => {
       clearTimeout(timer);
       signal?.removeEventListener("abort", forward);
     },
   };
 }
+
+/** What an aborted request says: it went this long without a byte, not that it took too long. */
+function timeoutText(): string {
+  return `request timed out after ${Math.round(REQUEST_TIMEOUT_MS / 1000)}s without data`;
+}
+
+/**
+ * How long to wait before each further attempt at a call that failed before the model said
+ * anything. The first failure is usually an upstream that is briefly unwell, not a request that
+ * will never work, and the wait keeps a retry from arriving in the middle of the same trouble.
+ */
+const RETRY_DELAYS_MS = [1_000, 3_000];
+
+/**
+ * Whether a failed call is worth trying again: the caller did not stop it, and the upstream did
+ * not refuse the request for its shape. A refusal with a status is judged by it; a stream that
+ * broke, or an error the upstream sent inside the stream, carries none and is tried again.
+ */
+function worthRetrying(err: unknown): boolean {
+  if (err instanceof Error && err.name === "AbortError") return false;
+  // Five minutes without a byte is not a blip to try again: the person has already waited.
+  if ((err as { idle?: unknown } | null)?.idle === true) return false;
+  // Something stopped this call on purpose; trying again would only fight it.
+  if ((err as { stopped?: unknown } | null)?.stopped === true) return false;
+  const status = (err as { status?: unknown }).status;
+  if (typeof status === "number") return status === 429 || status >= 500;
+  return true;
+}
+
+/**
+ * Keeps on an error that is given a new message the marks that decide whether the call is worth
+ * trying again: our own idle timeout, the status of a refusal, and an abort. Without this a
+ * refusal for the request's shape, wrapped as a broken stream, would be tried again and refused
+ * again.
+ */
+function keepMarks<T extends Error>(err: T, source: unknown): T {
+  const from = source as { idle?: unknown; status?: unknown; name?: unknown } | null;
+  if (from?.idle === true) (err as { idle?: boolean }).idle = true;
+  if (typeof from?.status === "number") (err as { status?: number }).status = from.status;
+  if (from?.name === "AbortError") (err as { stopped?: boolean }).stopped = true;
+  return err;
+}
+
+/** Waits, or returns at once when the caller stops the call. */
+function wait(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener("abort", done, { once: true });
+  });
+}
+
+/**
+ * What an upstream error says, field by field: its reason is often split across `type`, `code`
+ * and a request id that the provider's own log is keyed by — and the id is as often beside the
+ * error as inside it. Only these fields are read, so nothing else an error carries is echoed.
+ */
+function upstreamErrorText(payload: unknown): string {
+  const root = asRecord(payload);
+  // Some upstreams send the reason as a plain string where others send an object.
+  if (typeof root?.error === "string" && root.error.trim()) return root.error.trim();
+  const err = asRecord(root?.error) ?? root;
+  const parts: string[] = [];
+  for (const name of ["type", "code", "message", "msg", "detail", "request_id", "trace_id"]) {
+    const value = err?.[name] ?? root?.[name];
+    if (typeof value === "string" && value.trim()) parts.push(`${name}=${value.trim()}`);
+    else if (typeof value === "number" && Number.isFinite(value)) parts.push(`${name}=${value}`);
+  }
+  if (parts.length > 0) return parts.join(" ");
+  return "the request failed";
+}
+
+/**
+ * Upstream error kinds that mean the request itself is wrong: it would be refused the same way
+ * again, so it is not tried again. Everything else an upstream reports inside a stream is.
+ */
+const REQUEST_SHAPE_ERRORS = new Set([
+  "invalid_request",
+  "invalid_request_error",
+  "not_found",
+  "not_found_error",
+  "authentication_error",
+  "permission_error",
+  "request_too_large",
+]);
 
 interface StreamState {
   content: string;
@@ -575,6 +672,30 @@ export class OpenAIResponsesProvider implements Provider {
     onEvent?: (e: unknown) => void,
     opts?: ChatOpts,
   ): Promise<ModelReply> {
+    // Nothing the model says may reach the caller twice, so a call is tried again only while it
+    // has said nothing: a stream that drops, or an upstream that answers with an error, before the
+    // first token costs a retry. A failure half way through an answer ends the turn as it always
+    // did, with what was said kept in the message.
+    let emitted = false;
+    const report = onEvent ? (event: unknown) => { emitted = true; onEvent(event); } : undefined;
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await this.request(messages, tools, cfg, report, opts);
+      } catch (err) {
+        if (emitted || attempt >= RETRY_DELAYS_MS.length || opts?.signal?.aborted || !worthRetrying(err)) throw err;
+        await wait(RETRY_DELAYS_MS[attempt], opts?.signal);
+        if (opts?.signal?.aborted) throw err;
+      }
+    }
+  }
+
+  private async request(
+    messages: ChatMessage[],
+    tools: unknown[],
+    cfg: Config,
+    onEvent?: (e: unknown) => void,
+    opts?: ChatOpts,
+  ): Promise<ModelReply> {
     const base = (this.baseUrl ?? cfg.apiBase).replace(/\/$/, "");
     const url = `${base}/responses`;
     const stream = Boolean(onEvent);
@@ -597,7 +718,7 @@ export class OpenAIResponsesProvider implements Provider {
         });
       } catch (err) {
         if (err instanceof Error && err.name === "AbortError" && opts?.signal?.aborted) throw err;
-        throw new Error(`Responses request failed for ${sanitizeUrl(url)}: ${redact(err, key)}`);
+        throw keepMarks(new Error(`Responses request failed for ${sanitizeUrl(url)}: ${redact(err, key)}`), err);
       }
 
       if (!res.ok) {
@@ -607,7 +728,7 @@ export class OpenAIResponsesProvider implements Provider {
         throw err;
       }
 
-      if (stream) return await this.readStream(res, onEvent as (e: unknown) => void, key);
+      if (stream) return await this.readStream(res, onEvent as (e: unknown) => void, key, abort.touch);
       return await this.readJson(res, url, key, onEvent);
     } finally {
       abort.cancel();
@@ -633,6 +754,7 @@ export class OpenAIResponsesProvider implements Provider {
     res: Response,
     onEvent: (e: unknown) => void,
     key: string | undefined,
+    touch?: () => void,
   ): Promise<ModelReply> {
     if (!res.body) throw new Error("Responses stream returned no body");
     const reader = res.body.getReader();
@@ -659,7 +781,12 @@ export class OpenAIResponsesProvider implements Provider {
       const type = typeof event.type === "string" ? event.type : "";
       if (type === "error" || type === "response.failed") {
         const failed = asRecord(event.response);
-        throw new Error(`Responses stream error: ${redact(errorMessageOf(failed ?? event), key)}`);
+        const err = new Error(`Responses stream error: ${redact(upstreamErrorText(failed ?? event), key)}`);
+        // A refusal for the request's own shape would come again: it is marked like a 4xx so the
+        // call is not tried again.
+        const shape = asRecord((failed ?? event).error)?.code ?? asRecord((failed ?? event).error)?.type;
+        if (typeof shape === "string" && REQUEST_SHAPE_ERRORS.has(shape)) (err as { status?: number }).status = 400;
+        throw err;
       }
 
       if (type === "response.output_item.added" || type === "response.output_item.done") {
@@ -737,6 +864,8 @@ export class OpenAIResponsesProvider implements Provider {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
+        // Bytes arrived: the request is alive, whatever the clock says about the whole call.
+        touch?.();
         buf += decoder.decode(value, { stream: true });
         let nl: number;
         while ((nl = buf.indexOf("\n")) >= 0) {
@@ -749,7 +878,7 @@ export class OpenAIResponsesProvider implements Provider {
     } catch (err) {
       await reader.cancel().catch(() => undefined);
       if (err instanceof Error && err.name === "AbortError") throw err;
-      throw new Error(`Responses stream interrupted: ${redact(err, key)}`);
+      throw keepMarks(new Error(`Responses stream interrupted: ${redact(err, key)}`), err);
     }
 
     // Close the search cards even when the stream ended badly: the page must not keep a pending

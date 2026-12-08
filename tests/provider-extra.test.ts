@@ -596,7 +596,7 @@ test("Anthropic uses the output limit and keeps thinking strictly below it", asy
       1536,
       "a quarter of the limit is kept for the answer, not a single token",
     );
-    assert.equal(unchanged.max_tokens, 8192, "no limit keeps the previous default");
+    assert.equal(unchanged.max_tokens, 32_000, "no limit sends a figure every model accepts, not a small cap");
     assert.deepEqual(unchanged.thinking, { type: "enabled", budget_tokens: 4096 });
     assert.equal(tooSmall.max_tokens, 1024);
     assert.equal(tooSmall.thinking, undefined, "a limit that cannot fit a valid budget sends no thinking at all");

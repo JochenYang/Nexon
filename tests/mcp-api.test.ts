@@ -446,6 +446,48 @@ test("mcp api: a plugin that is switched off does not own its server names", asy
   }
 });
 
+test("mcp api: the settings page works with no conversation open", async () => {
+  const { home, cwd } = sandbox();
+  writeJson(path.join(home, "mcp.json"), {
+    mcpServers: { mine: { command: "node", enabled: false } },
+  });
+  const env = await start(home, cwd);
+  try {
+    // What the files configure is listed, each as stopped: nothing is started for a conversation
+    // that does not exist. The built-in tools are the ones a conversation would be offered.
+    const mcp = await env.call("GET", "/api/mcp");
+    assert.equal(mcp.status, 200);
+    const servers = mcp.body.servers as Array<Record<string, unknown>>;
+    assert.deepEqual(servers.map((row) => row.name), ["mine"]);
+    assert.equal(servers[0].state, "stopped");
+    assert.equal(servers[0].enabled, false);
+    assert.ok((mcp.body.builtin as unknown[]).length > 0, "the built-in tools are listed");
+    assert.deepEqual(mcp.body.tools, []);
+
+    // Adding a server needs no conversation either.
+    const added = await env.call("POST", "/api/mcp/servers", {
+      name: "second",
+      config: { command: "node", enabled: false },
+    });
+    assert.equal(added.status, 200, String(added.body.error ?? ""));
+    const again = await env.call("GET", "/api/mcp");
+    assert.deepEqual(
+      (again.body.servers as Array<Record<string, unknown>>).map((row) => row.name).sort(),
+      ["mine", "second"],
+    );
+
+    const skills = await env.call("GET", "/api/skills");
+    assert.equal(skills.status, 200);
+    assert.ok(Array.isArray(skills.body.skills));
+
+    const hooks = await env.call("GET", "/api/hooks/specs");
+    assert.equal(hooks.status, 200);
+    assert.ok(Array.isArray(hooks.body.specs));
+  } finally {
+    env.close();
+  }
+});
+
 test("mcp api: an unreadable config answers empty lists with its error, and a reload with zero servers clears the registry", async () => {
   const { home, cwd } = sandbox();
   const file = path.join(home, "mcp.json");
@@ -555,6 +597,100 @@ test("mcp api: builtin and tools rows carry the disabled state; disabled_tools i
     );
     const tooMany = Array.from({ length: 501 }, (_v, index) => `tool-${index}`);
     assert.equal((await env.call("POST", "/api/settings", { key: "disabled_tools", value: tooMany })).status, 400);
+  } finally {
+    env.close();
+  }
+});
+
+test("mcp api: closing while a server is still starting stops it and hands out no registry", async () => {
+  const { home, cwd } = sandbox();
+  const beat = path.join(home, "beat.txt");
+  const env = await start(home, cwd);
+  // A program that starts, writes a beat and never answers the handshake.
+  const script = `require("fs").appendFileSync(${JSON.stringify(beat)}, "x"); setInterval(() => require("fs").appendFileSync(${JSON.stringify(beat)}, "x"), 50);`;
+  const added = await env.call("POST", "/api/mcp/servers", {
+    name: "slow",
+    config: { command: process.execPath, args: ["-e", script], enabled: true },
+  });
+  assert.equal(added.status, 200, String(added.body.error ?? ""));
+  assert.equal(env.running.hub.mcpStarting, true, "the save left a start under way");
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.ok(fs.existsSync(beat) && fs.statSync(beat).size > 0, "the server's own program is running");
+  env.close();
+  // The start that was under way is stopped by the close: its program would otherwise keep running
+  // until the connect timeout, and the registry it builds would be handed to a hub nobody holds.
+  // Closing a child gives it a moment to end on its own before it is killed, so this waits for the
+  // beats to stop rather than for a fixed time.
+  const stopped = await (async () => {
+    let last = -1;
+    for (let at = 0; at < 24; at += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      const size = fs.statSync(beat).size;
+      if (size === last) return true;
+      last = size;
+    }
+    return false;
+  })();
+  assert.equal(stopped, true, "the program was stopped when the hub closed");
+  assert.equal(env.running.hub.mcp, null, "no registry is handed to a closed hub");
+});
+
+test("mcp api: removing a server stops the start that began before the removal", async () => {
+  const { home, cwd } = sandbox();
+  const beat = path.join(home, "beat.txt");
+  const env = await start(home, cwd);
+  try {
+    const script = `require("fs").appendFileSync(${JSON.stringify(beat)}, "x"); setInterval(() => require("fs").appendFileSync(${JSON.stringify(beat)}, "x"), 50);`;
+    const added = await env.call("POST", "/api/mcp/servers", {
+      name: "slow",
+      config: { command: process.execPath, args: ["-e", script], enabled: true },
+    });
+    assert.equal(added.status, 200, String(added.body.error ?? ""));
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    assert.ok(fs.existsSync(beat) && fs.statSync(beat).size > 0, "the server's own program is running");
+
+    const removed = await env.call("DELETE", "/api/mcp/servers/slow");
+    assert.equal(removed.status, 200, String(removed.body.error ?? ""));
+    // The start that read the file before the removal is stopped and its result thrown away: it
+    // would otherwise hand the removed server back when it finished, behind the removal's own
+    // restart. Closing a child takes a moment, so this waits for the beats to stop.
+    const stopped = await (async () => {
+      let last = -1;
+      for (let at = 0; at < 24; at += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        const size = fs.existsSync(beat) ? fs.statSync(beat).size : 0;
+        if (size === last) return true;
+        last = size;
+      }
+      return false;
+    })();
+    assert.equal(stopped, true, "the program of the removed server was stopped");
+    assert.equal(env.running.hub.mcp, null, "no registry holds the removed server");
+  } finally {
+    env.close();
+  }
+});
+
+test("mcp api: saving a server answers before it has started, and the row says it is starting", async () => {
+  const { home, cwd } = sandbox();
+  const env = await start(home, cwd);
+  try {
+    // A program that starts and never answers the handshake: bringing it up takes the whole connect
+    // timeout, and the page must not wait for that.
+    const began = Date.now();
+    const added = await env.call("POST", "/api/mcp/servers", {
+      name: "slow",
+      config: { command: process.execPath, args: ["-e", "setInterval(() => {}, 1000)"], enabled: true },
+    });
+    const took = Date.now() - began;
+    assert.equal(added.status, 200, String(added.body.error ?? ""));
+    assert.ok(took < 5_000, `the save answered in ${took}ms; it must not wait for the server to come up`);
+
+    const listed = await env.call("GET", "/api/mcp");
+    const row = (listed.body.servers as Array<Record<string, unknown>>).find((entry) => entry.name === "slow");
+    assert.equal(row?.state, "starting", "the row of a server that is still coming up says so");
+    const onDisk = readJson(path.join(home, "mcp.json")) as { mcpServers?: Record<string, unknown> };
+    assert.ok(onDisk.mcpServers?.slow, "the file is already written");
   } finally {
     env.close();
   }

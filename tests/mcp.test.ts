@@ -310,6 +310,40 @@ test("配置: 非法 JSON 与非法字段给出可读错误", (t) => {
   );
 });
 
+test("配置: 其它客户端写的 type 名称按同一种服务器读取", (t) => {
+  const root = makeTmp(t);
+  const home = path.join(root, "home");
+  const cwd = path.join(root, "project");
+  fs.mkdirSync(cwd, { recursive: true });
+  fs.mkdirSync(home, { recursive: true });
+  const userFile = path.join(home, "mcp.json");
+
+  // `remote`, `streamable-http` and `sse` are names other tools give an HTTP server; `local` is one
+  // they give a program started on this machine. A configuration that works there works here.
+  writeJson(userFile, {
+    mcpServers: {
+      remote: { type: "remote", url: "https://example.invalid/mcp" },
+      streamable: { type: "streamable-http", url: "https://example.invalid/mcp" },
+      sse: { type: "sse", url: "https://example.invalid/mcp" },
+      local: { type: "local", command: "node" },
+    },
+  });
+  const byName = new Map(readMcpConfig({ cwd, home }).map((server) => [server.name, server]));
+  assert.equal(byName.get("remote")?.type, "http");
+  assert.equal(byName.get("streamable")?.type, "http");
+  assert.equal(byName.get("sse")?.type, "http");
+  assert.equal(byName.get("local")?.type, "stdio");
+  assert.equal(byName.get("local")?.command, "node");
+
+  // An entry with neither a command nor a url says what a remote server needs, not only what is missing.
+  writeJson(userFile, { mcpServers: { bare: { args: ["-y", "something"] } } });
+  assert.throws(
+    () => readMcpConfig({ cwd, home }),
+    (err: unknown) =>
+      err instanceof Error && err.message.includes("command") && err.message.includes("url"),
+  );
+});
+
 test("配置: enabled:false 保留但不启动", async (t) => {
   const root = makeTmp(t);
   const home = path.join(root, "home");

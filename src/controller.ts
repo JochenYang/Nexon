@@ -44,6 +44,8 @@ export interface ControllerOptions {
   /** The configured context window, kept apart from a model's own window folded into the override. */
   configuredContextWindow?: number;
   provider?: Provider;
+  /** The output limit of the model the injected provider was built for, so the session can state it. */
+  maxOutput?: number;
   /**
    * The provider profile this session was started on, so the page can tell whether a model
    * belongs to it: the same model id can mean something else on another profile. Null for the
@@ -323,6 +325,7 @@ export class SessionController {
       providerWrapper: (provider) => this.tracedProvider(provider) ?? provider,
       // Every model call this session makes is recorded (sanitized) for the trace view.
       provider: this.tracedProvider(opts.provider),
+      ...(opts.maxOutput !== undefined ? { maxOutput: opts.maxOutput } : {}),
       resume: hasTranscript,      onEvent: (kind, data) => this.onAgentEvent(kind, data),
       // A long command's output while it runs, when the page asked for progress updates (on by default).
       progressUpdates: loadSettings(home).progress_updates !== false,

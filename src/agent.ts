@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { RUNTIME_PROMPT, BASH_TOOL } from "./prompt.js";
+import { RUNTIME_PROMPT, BASH_TOOL, withLimits, type PromptLimits } from "./prompt.js";
 import { loadConfig, newMeta, costOf, statusLine } from "./config.js";
 import { FallbackProvider, OpenAIChatProvider, OpenAIJsonProvider, type Provider } from "./provider.js";
 import { providerForResolved } from "./providers/factory.js";
@@ -54,6 +54,12 @@ export interface AgentOptions {
    */
   configuredContextWindow?: number;
   provider?: Provider;
+  /**
+   * The output limit of the model the injected `provider` was built for. A caller that resolved
+   * the provider itself knows it; without it the session cannot tell the model what one reply may
+   * carry.
+   */
+  maxOutput?: number;
   /** Force the non-streaming Chat Completions transport (legacy `--json-provider`). */
   useJsonProvider?: boolean;
   /** Home folder holding `providers.json`; defaults to `NEXON_HOME` / `~/.nexon`. */
@@ -509,6 +515,27 @@ export class Agent {
     this.modelMaxOutput = resolved.maxOutput;
     if (resolved.efforts !== undefined) this.cfg.reasoningEfforts = [...resolved.efforts];
     else delete this.cfg.reasoningEfforts;
+    // The model the session sends to has just changed, and its output limit with it.
+    this.refreshLimits();
+  }
+
+  /** What this session's limits are, as the model is told them. */
+  private promptLimits(): PromptLimits {
+    return { maxOutput: this.modelMaxOutput, toolOutputMaxChars: this.cfg.toolOutputMaxChars };
+  }
+
+  /**
+   * The system message's limits block follows the model. Only that block is rewritten: the rest of
+   * the message, the model's own edits included, is left as it is.
+   */
+  private refreshLimits(): void {
+    const items = this.transcript?.get() ?? [];
+    const first = items[0];
+    if (!first || first.role !== "system" || typeof first.content !== "string") return;
+    const next = withLimits(first.content, this.promptLimits());
+    if (next === first.content) return;
+    this.transcript.replaceAll([{ ...first, content: next }, ...items.slice(1)]);
+    this.transcript.save();
   }
 
   /** The profile the session sends to now; null on the legacy config path. */
@@ -557,6 +584,9 @@ export class Agent {
     // Without an injected provider, a stored profile selects the protocol; with
     // no profiles at all the legacy config path is kept byte-for-byte.
     this.provider = opts.provider ?? this.providerFromConfig(opts);
+    // A caller that built the provider itself states its model's output limit; one that did not
+    // leaves it to `providerFromConfig` above.
+    if (opts.maxOutput !== undefined) this.modelMaxOutput = opts.maxOutput;
     this.extraTools = opts.extraTools ?? [];
     this.callTool = opts.callTool ?? null;
     this.hooks = opts.hooks ?? {};
@@ -579,11 +609,17 @@ export class Agent {
     if (opts.resume && fs.existsSync(transcriptPath)) {
       // Resume: load the existing transcript rather than clobbering it.
       this.transcript = Transcript.load(transcriptPath);
-      // A session resumed with new skills (or new tools) still gets them in its system prompt.
+      // A session resumed with new skills (or new tools) still gets them in its system prompt, and
+      // one that was started on another model gets that model's limits: the block between the
+      // markers is replaced, everything else the message carries stays as it is.
       const first = this.transcript.get()[0];
-      if (suffix && first?.role === "system" && typeof first.content === "string" && !first.content.includes(suffix.trim())) {
-        this.transcript.replaceAll([{ ...first, content: first.content + suffix }, ...this.transcript.get().slice(1)]);
-        this.transcript.save();
+      if (first?.role === "system" && typeof first.content === "string") {
+        const withSuffix = suffix && !first.content.includes(suffix.trim()) ? first.content + suffix : first.content;
+        const refreshed = withLimits(withSuffix, this.promptLimits());
+        if (refreshed !== first.content) {
+          this.transcript.replaceAll([{ ...first, content: refreshed }, ...this.transcript.get().slice(1)]);
+          this.transcript.save();
+        }
       }
     } else {
       if (fs.existsSync(transcriptPath)) {
@@ -592,7 +628,7 @@ export class Agent {
           `[nexon] session already exists at ${transcriptPath}; pass resume:true (or --resume) to continue`,
         );
       }
-      const system: ChatMessage = { role: "system", content: RUNTIME_PROMPT(transcriptPath) + suffix };
+      const system: ChatMessage = { role: "system", content: RUNTIME_PROMPT(transcriptPath, {}, this.promptLimits()) + suffix };
       const items: ChatMessage[] = [system];
       if (opts.task) items.push({ role: "user", content: opts.task });
       this.transcript = new Transcript(transcriptPath, items);

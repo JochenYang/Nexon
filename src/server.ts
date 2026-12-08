@@ -18,11 +18,11 @@ import { Terminal } from "./terminal.js";
 import { PtyTerminal, listShells, ptyAvailable, type TerminalListener } from "./pty.js";
 import * as gitOps from "./git.js";
 import { insideRoot } from "./boundary.js";
-import { McpRegistry, readMcpConfig, mergeServerConfig, parseServerConfig, readMcpConfigFile, serverConfigEntry, updateUserMcpConfig, userMcpFile, type McpTool } from "./mcp.js";
+import { McpRegistry, maskedServerConfig, readMcpConfig, mergeServerConfig, parseServerConfig, readMcpConfigFile, serverConfigEntry, updateUserMcpConfig, userMcpFile, DISABLED_SERVER_REASON, type McpTool } from "./mcp.js";
 import { searchSessions } from "./search.js";
 import { listSkills } from "./skills.js";
 import { listCommands } from "./commands.js";
-import { readHookSpecs, readUserHookRows, validateHookRows, writeUserHookRows } from "./hooks.js";
+import { listHooks, readHookSpecs, readUserHookRows, validateHookRows, writeUserHookRows } from "./hooks.js";
 import {
   installPlugin,
   listPlugins,
@@ -388,8 +388,28 @@ export class WebHub {
   mcp: { registry: McpRegistry; tools: McpTool[] } | null = null;
   /** Why `mcp.json` could not be read at all; null when it could (or is absent). */
   mcpError: string | null = null;
+  /**
+   * How many restarts of the servers are queued or running. A configured row that is not in `mcp`
+   * yet is starting while this is above zero — counted, not flagged, because a restart queued
+   * behind another must keep the rows saying so, and the count is taken the moment a restart is
+   * asked for, before the promise chain it runs on has had its turn.
+   */
+  private mcpPending = 0;
+  get mcpStarting(): boolean {
+    return this.mcpPending > 0;
+  }
   /** Registries replaced while a turn was still using them; closed with the hub. */
   private retired: McpRegistry[] = [];
+  /** The registry whose servers are being started right now, so closing the hub can stop it. */
+  private mcpBooting: McpRegistry | null = null;
+  /**
+   * Bumped whenever the running servers are dropped at once. A start reads the files when it
+   * begins, so one that began before a removal would otherwise hand the removed server back when
+   * it finishes; it is discarded instead.
+   */
+  private mcpGeneration = 0;
+  /** Whether the hub has been closed: a start still under way must not hand out what it builds. */
+  private closed = false;
   /** Serializes `startMcp()` so overlapping restarts cannot close each other's registry. */
   private mcpStart: Promise<void> = Promise.resolve();
   readonly cwd: string;
@@ -476,7 +496,7 @@ export class WebHub {
       // protocol; with no profiles at all the legacy fallback is unchanged.
       // A conversation that made its own pick in the composer keeps it: the saved default is for
       // new conversations, not for one that was switched to another provider's model.
-      const selection: { provider: Provider; contextWindow?: number; model?: string; providerId?: string | null; efforts?: ReasoningEffort[] } = this.provider
+      const selection: { provider: Provider; contextWindow?: number; model?: string; providerId?: string | null; efforts?: ReasoningEffort[]; maxOutput?: number } = this.provider
         ? { provider: this.provider, providerId: null }
         : this.sessionProvider(saved, pinnedChoice(record));
       // The model this session will actually request, so `cfg.model`, the page's composer and the
@@ -494,6 +514,8 @@ export class WebHub {
       }
       c = new SessionController({ id, cwd: record.cwd, store: this.store, provider: selection.provider,
         providerId: selection.providerId ?? null, configOverride: override,
+        // The model's own output limit, so the session can tell the model what one reply may carry.
+        ...(selection.maxOutput !== undefined ? { maxOutput: selection.maxOutput } : {}),
         // The configured default, kept apart from the model's own window folded into `override`:
         // that window must not become the fallback for a model switched to later.
         configuredContextWindow: this.configOverride.contextWindow ?? 0,
@@ -562,6 +584,7 @@ export class WebHub {
       providerId: resolved.providerId,
       ...(resolved.contextWindow !== undefined ? { contextWindow: resolved.contextWindow } : {}),
       ...(resolved.efforts !== undefined ? { efforts: resolved.efforts } : {}),
+      ...(resolved.maxOutput !== undefined ? { maxOutput: resolved.maxOutput } : {}),
     };
   }
 
@@ -574,12 +597,49 @@ export class WebHub {
    * registry while a session is still using it.
    */
   startMcp(): Promise<void> {
-    const run = this.mcpStart.then(() => this.startMcpNow());
+    this.mcpPending += 1;
+    const run = this.mcpStart.then(() => this.startMcpInner());
     this.mcpStart = run.catch(() => undefined);
-    return run;
+    return run.finally(() => {
+      this.mcpPending -= 1;
+    });
   }
 
-  private async startMcpNow(): Promise<void> {
+  /**
+   * The same restart without holding the caller. A write to the configuration answers as soon as
+   * the file is written: a server that takes a minute to come up — one that downloads itself on
+   * first run, or one that never answers — must not hold the page's save for that minute.
+   */
+  startMcpInBackground(): void {
+    void this.startMcp().catch(() => undefined);
+  }
+
+  /**
+   * Hands the open conversations no servers and closes the running ones, so a server that was
+   * removed stops at once. The restart that follows rebuilds from the file; until it has had its
+   * turn — behind one that is slow to come up — the removed server would otherwise stay connected
+   * and callable.
+   */
+  async stopMcp(): Promise<void> {
+    this.mcpGeneration += 1;
+    // A start that is under way is stopped here too, and its result is discarded by the generation
+    // it began with: it read the files before this removal.
+    const booting = this.mcpBooting;
+    this.mcpBooting = null;
+    void booting?.close().catch(() => {});
+    const previous = this.mcp;
+    this.mcp = null;
+    for (const controller of this.controllers.values()) controller.setMcp(undefined);
+    if (!previous) return;
+    // A turn may still be calling the old servers; they stay up until it is over and are closed
+    // with the hub.
+    if (this.busy()) this.retired.push(previous.registry);
+    else await previous.registry.close().catch(() => undefined);
+  }
+
+  private async startMcpInner(): Promise<void> {
+    if (this.closed) return;
+    const generation = this.mcpGeneration;
     let configs;
     try {
       configs = readMcpConfig({
@@ -609,12 +669,24 @@ export class WebHub {
       return;
     }
     const registry = new McpRegistry(configs);
-    await registry.start();
+    this.mcpBooting = registry;
+    try {
+      await registry.start();
+    } finally {
+      if (this.mcpBooting === registry) this.mcpBooting = null;
+    }
     let tools: McpTool[] = [];
     try {
       tools = await registry.listTools();
     } catch {
       tools = [];
+    }
+    // The hub was closed, or a removal dropped the running servers, while these were coming up:
+    // what they were started from is no longer what the files hold, and nobody would close this
+    // registry again.
+    if (this.closed || generation !== this.mcpGeneration) {
+      await registry.close().catch(() => undefined);
+      return;
     }
     this.mcp = { registry, tools };
     // Sessions already open were built with the previous set: hand them the new one.
@@ -777,9 +849,13 @@ export class WebHub {
   }
 
   close(): void {
+    this.closed = true;
     this.scheduler.stop();
     for (const c of this.controllers.values()) c.close();
     for (const t of this.terminals.values()) t.close();
+    // A start that is still under way stops here too: its servers' children would otherwise keep
+    // running until their connect timeout, after the app they belong to has gone.
+    void this.mcpBooting?.close().catch(() => {});
     void this.mcp?.registry.close().catch(() => {});
     for (const registry of this.retired) void registry.close().catch(() => {});
     this.retired = [];
@@ -1158,6 +1234,20 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   if (parts.join("/") === "api/settings") return json(res, 200, hub.settings());
   // The person's own hooks file, no session needed: the settings page edits exactly this file.
   if (parts.join("/") === "api/hooks") return json(res, 200, readUserHookRows({ home: hub.store.home }));
+  // What this folder's configuration holds, for the settings page when no conversation is open:
+  // the servers, the skills and the hooks are read from the files, and nothing is started.
+  if (parts.join("/") === "api/mcp") return json(res, 200, mcpPayloadWithoutSession(hub));
+  if (parts.join("/") === "api/skills") {
+    const opts = pluginOptions(hub);
+    return json(res, 200, { skills: listSkills(opts) });
+  }
+  if (parts.join("/") === "api/hooks/specs") {
+    try {
+      return json(res, 200, { specs: listHooks(pluginOptions(hub)) });
+    } catch (err) {
+      return json(res, 200, { specs: [], error: errorText(err) });
+    }
+  }
   // Installed plugins, and what each one actually contributes in this folder.
   if (parts.join("/") === "api/plugins") return json(res, 200, { plugins: pluginRows(hub) });
   if (parts.join("/") === "api/memory") {
@@ -1548,6 +1638,11 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
   if (parts.join("/") === "api/mcp/servers") {
     return json(res, 200, await addMcpServer(hub, data));
   }
+  // Starts the servers again from the files as they are now, for a page with no conversation open.
+  if (parts.join("/") === "api/mcp/reload") {
+    await hub.startMcp();
+    return json(res, 200, { ok: true });
+  }
   if (parts.join("/") === "api/plugins/install") {
     return json(res, 200, await installPluginRoute(hub, data));
   }
@@ -1822,6 +1917,24 @@ function httpError(status: 400 | 404 | 409 | 413 | 500, message: string): Error 
   return Object.assign(new Error(message), { status });
 }
 
+/** One server as the files configure it, for a row the running registry does not have yet. */
+function configuredServerRow(config: ReturnType<typeof readMcpConfig>[number], state: string): Record<string, unknown> {
+  return {
+    name: config.name,
+    type: config.type,
+    scope: config.scope,
+    enabled: config.enabled,
+    state,
+    tools: 0,
+    config: maskedServerConfig(config),
+    ...(config.blocked !== undefined
+      ? { blocked: config.blocked }
+      : !config.enabled
+        ? { blocked: DISABLED_SERVER_REASON }
+        : {}),
+  };
+}
+
 /** The one shape both the MCP read route and the manual reload answer with. */
 function mcpPayload(hub: WebHub, c: SessionController): Record<string, unknown> {
   const off = new Set(disabledTools(hub.store.home));
@@ -1831,12 +1944,59 @@ function mcpPayload(hub: WebHub, c: SessionController): Record<string, unknown> 
     // reason: all three lists are empty and `error` says why.
     return { servers: [], tools: [], builtin: [], error: hub.mcpError };
   }
+  // The rows come from the files, so a server that was just written shows at once. What a row
+  // shows of its configuration is always what the file holds now — the registry was started from
+  // an older copy of it, and a save answers before the restart that would catch up. The running
+  // registry only says what each server is doing; while a restart is on its way every row that
+  // would start says it is starting.
+  let configured: ReturnType<typeof readMcpConfig>;
+  try {
+    configured = readMcpConfig(pluginOptions(hub));
+  } catch (err) {
+    return { servers: [], tools: [], builtin: [], error: errorText(err) };
+  }
+  const live = new Map(c.mcpStatus().map((row) => [row.name, row]));
   return {
-    servers: c.mcpStatus(),
+    servers: configured.map((config) => {
+      const row = configuredServerRow(config, hub.mcpStarting ? "starting" : "stopped");
+      const running = live.get(config.name);
+      if (!running || hub.mcpStarting) return row;
+      return {
+        ...row,
+        state: running.state,
+        tools: running.tools,
+        ...(running.error !== undefined ? { error: running.error } : {}),
+      };
+    }),
     tools: (hub.mcp?.tools ?? []).map((tool) => ({
       ...tool,
       ...(off.has(tool.qualified) ? { disabled: true } : {}),
     })),
+    builtin,
+  };
+}
+
+/**
+ * The same lists for a settings page with no conversation open. Each server is listed as the files
+ * configure it, with no tools, because no conversation is there to be offered any; the built-in
+ * tools are the same ones a conversation would be offered. Adding, editing and removing a server
+ * works here exactly as it does with a conversation: those routes never needed one — and, as with
+ * a conversation, they restart the hub's servers behind the answer, so a row can say it is starting.
+ */
+function mcpPayloadWithoutSession(hub: WebHub): Record<string, unknown> {
+  const off = new Set(disabledTools(hub.store.home));
+  const builtin = builtinToolSummaries().map((tool) => ({ ...tool, disabled: off.has(tool.name) }));
+  let servers: ReturnType<typeof readMcpConfig>;
+  try {
+    servers = readMcpConfig(pluginOptions(hub));
+  } catch (err) {
+    // A configuration that cannot be read is not "none configured": the lists are empty and the
+    // reason says why, as they are when a conversation's read fails.
+    return { servers: [], tools: [], builtin: [], error: errorText(err) };
+  }
+  return {
+    servers: servers.map((server) => configuredServerRow(server, hub.mcpStarting ? "starting" : "stopped")),
+    tools: [],
     builtin,
   };
 }
@@ -1981,7 +2141,9 @@ async function addMcpServer(hub: WebHub, data: Record<string, unknown>): Promise
   } catch (err) {
     throw writeFailure(err);
   }
-  await hub.startMcp();
+  // The file is written; the servers start behind the answer. The page shows the new row at once,
+  // as starting, and reads again when it has come up.
+  hub.startMcpInBackground();
   return { name };
 }
 
@@ -2040,7 +2202,7 @@ async function updateMcpServer(
   } catch (err) {
     throw writeFailure(err);
   }
-  await hub.startMcp();
+  hub.startMcpInBackground();
   return { name };
 }
 
@@ -2066,7 +2228,10 @@ async function deleteMcpServer(hub: WebHub, rawName: string): Promise<{ ok: true
   } catch (err) {
     throw writeFailure(err);
   }
-  await hub.startMcp();
+  // The server that was removed stops now, not when a restart queued behind a slow one gets to it:
+  // until then its tools would still be offered to the open conversations.
+  await hub.stopMcp();
+  hub.startMcpInBackground();
   return { ok: true };
 }
 
