@@ -6,9 +6,36 @@
  * control on the right, so a page reads as a list of choices rather than a form.
  */
 
-import type { ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
+import { Button } from "@/components/motion/button";
 import { Input as LibraryInput, type InputProps } from "@/components/motion/input";
 import { cn } from "@/lib/utils";
+
+/**
+ * Puts the page's scroll back where it was when an editor opened, when that editor closes again.
+ *
+ * An editor opens at one end of its card while the row a person pressed Edit on may be at the
+ * other: they scroll to it, and leaving the editor then leaves the row somewhere else — the switch
+ * and the buttons they were about to use are no longer under the pointer. The position is taken
+ * when `open` turns true and put back when it turns false; `marker` selects the editor, whose
+ * nearest scrolling ancestor is the page.
+ */
+export function useScrollRestore(open: boolean, marker: string): void {
+  const scroller = useRef<HTMLElement | null>(null);
+  const before = useRef<number | null>(null);
+  useEffect(() => {
+    if (open) {
+      const node = document.querySelector(marker)?.closest("[data-settings-scroll]");
+      scroller.current = node instanceof HTMLElement ? node : null;
+      before.current = scroller.current ? scroller.current.scrollTop : null;
+      return;
+    }
+    const node = scroller.current;
+    if (node && before.current !== null) node.scrollTop = before.current;
+    scroller.current = null;
+    before.current = null;
+  }, [open, marker]);
+}
 
 /**
  * The library's input at the settings' own size. Its default is a composer's field — 44px tall,
@@ -67,21 +94,48 @@ export function Row({ label, hint, children }: {
 }
 
 /**
- * A row's last action when it asks before it acts. The plain button and the confirmation pair are
- * stacked in one grid cell and the one not in use stays laid out but unseen, so the slot is as wide
- * as the wider of the two in every state. Swapping one button for two in place would move every
- * button beside it, and the row would jump under the pointer that just clicked.
+ * A row's last action when it asks before it acts: one button that arms on the first press and
+ * confirms on the second. Two buttons are wider than one, and a row whose last slot changes width
+ * moves every button beside it — under the pointer that just clicked, and again when the question
+ * is dismissed. A label that changes inside a button of one width moves nothing. Moving the
+ * pointer off the button, or Escape, puts the first label back.
  */
-export function ConfirmSlot({ asking, plain, confirm }: {
-  asking: boolean;
-  plain: ReactNode;
-  confirm: ReactNode;
+export function ConfirmButton({ armed, label, confirmLabel, onArm, onConfirm, onDisarm, testId, confirmTestId, disabled }: {
+  armed: boolean;
+  label: string;
+  confirmLabel: string;
+  onArm: () => void;
+  onConfirm: () => void;
+  onDisarm: () => void;
+  testId: string;
+  confirmTestId: string;
+  disabled?: boolean;
 }) {
   return (
-    <span className="grid justify-items-end">
-      <span className={cn("col-start-1 row-start-1 flex items-center gap-2", asking && "invisible")}>{plain}</span>
-      <span className={cn("col-start-1 row-start-1 flex items-center gap-2", !asking && "invisible")}>{confirm}</span>
-    </span>
+    <Button
+      // One variant in both states: the armed state is a colour, not another variant. A variant
+      // without a border is two pixels narrower, and the row's buttons would move by that.
+      variant="outline"
+      size="sm"
+      className={cn("justify-center", armed && "border-pen-pink text-pen-pink hover:text-pen-pink")}
+      data-testid={armed ? confirmTestId : testId}
+      disabled={disabled}
+      onClick={() => (armed ? onConfirm() : onArm())}
+      onPointerLeave={() => { if (armed) onDisarm(); }}
+      onKeyDown={(event) => {
+        if (armed && event.key === "Escape") {
+          event.stopPropagation();
+          onDisarm();
+        }
+      }}
+    >
+      {/* Both labels share one cell, so the button is as wide as the longer of the two in any
+          language: arming changes the label and nothing else, and no fixed width has to guess it. */}
+      <span className="grid">
+        <span className={cn("col-start-1 row-start-1", !armed && "invisible")}>{confirmLabel}</span>
+        <span className={cn("col-start-1 row-start-1", armed && "invisible")}>{label}</span>
+      </span>
+    </Button>
   );
 }
 

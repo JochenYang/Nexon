@@ -141,8 +141,16 @@ export function SettingsWindow({
         </header>
 
         {/* The providers page is a workspace of its own: it fills the panel and scrolls inside it.
-            A window too small for that, narrow or short, scrolls the page as the others do. */}
-        <div className={cn("min-h-0 flex-1 px-5 py-4", page === "models" ? "flex overflow-y-auto" : "overflow-y-auto")}>
+            A window too small for that, narrow or short, scrolls the page as the others do. The
+            gutter is kept whether or not the page overflows: a scrollbar that comes and goes with
+            the content's height would move every row's right-hand buttons sideways each time an
+            editor opens or closes. */}
+        <div
+          className={cn("min-h-0 flex-1 px-5 py-4", page === "models" ? "flex overflow-y-auto" : "overflow-y-auto")}
+          // The page's own scroller: an editor that opens or closes puts its position back here.
+          data-settings-scroll
+          style={{ scrollbarGutter: "stable" }}
+        >
           <div className={cn("mx-auto flex w-full flex-col gap-4", page === "models" ? "md:min-h-[32rem] md:min-w-0 md:flex-1" : "max-w-3xl")}>
             {page === "general" ? <GeneralPage settings={settings} change={change} /> : null}
             {page === "appearance" ? <AppearancePage settings={settings} change={change} /> : null}

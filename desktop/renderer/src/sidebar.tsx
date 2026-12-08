@@ -2,15 +2,20 @@
 
 /**
  * The app's sidebar, put together from beUI's agent sidebar (beui.dev/components/agents/ai-sidebar):
- * the actions on top, then one tree in which a folder row is a project and a file row a conversation.
+ * the actions on top, then two categories — the projects, each a folder row holding its
+ * conversations, and under them the tasks that belong to no project, each a row of its own.
  */
 
 import {
   Archive,
   CalendarClock,
+  Check,
+  ChevronRight,
+  Circle,
   Download,
   FolderMinus,
   FolderOpen,
+  FolderPlus,
   MessageSquare,
   Pencil,
   Pin,
@@ -31,6 +36,13 @@ import { ResourceMenuAction } from "@/components/agents/ai-sidebar/resource-menu
 import { CitationList } from "@/components/agents/citations";
 import { TooltipButton } from "@/components/tooltip-button";
 import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/motion/dropdown-menu";
+import {
   AnimatedSidebar,
   AnimatedSidebarContent,
   AnimatedSidebarFooter,
@@ -45,6 +57,7 @@ import {
 import { ResizeHandle } from "@/components/motion/resize-handle";
 import { Button } from "@/components/motion/button";
 import { Input } from "@/components/motion/input";
+import { cn } from "@/lib/utils";
 import { type Overview, type ProjectGroup, type SessionRow } from "./api";
 import { useI18n } from "./i18n";
 
@@ -61,7 +74,13 @@ export interface SidebarProps {
   /** The width the sidebar was last dragged to, and where a new one goes. */
   width: number;
   onWidth: (next: number) => void;
-  onNew: () => void;
+  /** A new task in a project, or in no project when `cwd` is null: the picker chooses. */
+  onNew: (cwd: string | null) => void;
+  /** Whether the project picker is open; the shortcut opens it as well. */
+  newTaskOpen: boolean;
+  onNewTaskOpen: (open: boolean) => void;
+  /** The folder a new task would start in now, marked in the picker. */
+  currentCwd: string;
   onSchedules: () => void;
   onAddProject: () => void;
   onOpen: (id: string) => void;
@@ -87,6 +106,31 @@ const MIN_SIDEBAR_WIDTH = 12 * 16;
 /** A project's row id, from the path the project is. */
 const projectKey = (group: ProjectGroup) => `project:${group.path ?? ""}`;
 
+/**
+ * A category's heading: its name, and the triangle that folds everything under it. The triangle
+ * follows the name, the way the conversation's own rows do, and points along the row while the
+ * category is folded and down while it is open.
+ */
+function CategoryHeading({ label, open, onToggle, testId }: {
+  label: string;
+  open: boolean;
+  onToggle: () => void;
+  testId: string;
+}) {
+  return (
+    <button
+      type="button"
+      data-testid={testId}
+      aria-expanded={open}
+      onClick={onToggle}
+      className="mb-1 flex h-7 w-full items-center gap-1 px-2 text-[11px] font-medium uppercase tracking-[0.14em] text-tertiary outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      <span className="min-w-0 truncate">{label}</span>
+      <ChevronRight className={cn("size-3 shrink-0 transition-transform", open && "rotate-90")} aria-hidden="true" />
+    </button>
+  );
+}
+
 export function Sidebar({
   overview,
   sessionId,
@@ -97,6 +141,9 @@ export function Sidebar({
   width,
   onWidth,
   onNew,
+  newTaskOpen,
+  onNewTaskOpen,
+  currentCwd,
   onSchedules,
   onAddProject,
   onOpen,
@@ -110,36 +157,51 @@ export function Sidebar({
 }: SidebarProps) {
   const { t } = useI18n();
   const needle = search.trim().toLowerCase();
+  /** What the new-task picker filters its projects by; cleared whenever the picker opens. */
+  const [newTaskFilter, setNewTaskFilter] = useState("");
+  const pickerProjects = (overview?.projects ?? [])
+    .filter((project) => project.path !== null && !project.missing)
+    .filter((project) => {
+      const wanted = newTaskFilter.trim().toLowerCase();
+      return wanted === "" || project.name.toLowerCase().includes(wanted);
+    });
 
-  const { tree, rows, folders, parentOf } = useMemo(() => {
+  const { tree, tasks, rows, folders, parentOf } = useMemo(() => {
     const rows = new Map<string, SessionRow>();
     const folders = new Map<string, string | null>();
     const parentOf = new Map<string, string>();
     const tree: SidebarResource[] = [];
+    const tasks: SidebarResource[] = [];
     if (overview) {
-      // The conversations that belong to no project come first: that is the folder a new
-      // conversation starts in. A project stays listed while it has no conversation, so one can be
-      // started in it from its row; a search hides every folder without a hit.
-      // A project with a pinned conversation moves to the front: pinning is the one way to keep
-      // something at hand, and it lifts the whole project with it.
-      const groups = [overview.no_project, ...overview.projects].sort((a, b) =>
+      // Two categories, not one tree. A project is a folder row holding its conversations; a task
+      // that belongs to no project is a row of its own, listed under the tasks heading below the
+      // projects, so it is plain at a glance which is which. A project with a pinned conversation
+      // moves to the front, since pinning is the one way to keep something at hand and it lifts
+      // the whole project with it. A project stays listed while it has no conversation, so one can
+      // be started in it from its row; a search hides every folder without a hit.
+      const groups = [...overview.projects].sort((a, b) =>
         Number(b.sessions.some((row) => row.pinned)) - Number(a.sessions.some((row) => row.pinned)));
       for (const group of groups) {
-        const name = group.path === null ? t("noProject") : group.name;
         const id = projectKey(group);
         for (const row of group.sessions) {
           rows.set(row.id, row);
           parentOf.set(row.id, id);
         }
         const children = group.sessions
-          .filter((row) => !needle || row.title.toLowerCase().includes(needle) || name.toLowerCase().includes(needle))
+          .filter((row) => !needle || row.title.toLowerCase().includes(needle) || group.name.toLowerCase().includes(needle))
           .map((row): SidebarResource => ({ id: row.id, label: row.title || t("newConversation"), kind: "file" }));
-        if (children.length === 0 && (needle || group.path === null)) continue;
+        if (children.length === 0 && needle) continue;
         folders.set(id, group.path);
-        tree.push({ id, label: name, kind: "project", children });
+        tree.push({ id, label: group.name, kind: "project", children });
+      }
+      const heading = t("tasksGroup").toLowerCase();
+      for (const row of overview.no_project.sessions) {
+        rows.set(row.id, row);
+        if (needle && !row.title.toLowerCase().includes(needle) && !heading.includes(needle)) continue;
+        tasks.push({ id: row.id, label: row.title || t("newConversation"), kind: "file" });
       }
     }
-    return { tree, rows, folders, parentOf };
+    return { tree, tasks, rows, folders, parentOf };
   }, [overview, needle, t]);
 
   // Which folders are open is the user's choice, kept across searches. The folder of the
@@ -161,6 +223,12 @@ export function Sidebar({
     (ids: string[]) => { if (!searching) setOpened(ids); },
     [searching],
   );
+
+  // Which of the two categories are folded is the person's choice too. A search opens both: a hit
+  // hidden in a folded category would read as no hit at all.
+  const [openCategories, setOpenCategories] = useState({ projects: true, tasks: true });
+  const projectsOpen = openCategories.projects || searching;
+  const tasksOpen = openCategories.tasks || searching;
 
   const renderIcon = useCallback((item: SidebarResource) => {
     // Folders keep the library's own icon, closed or open.
@@ -232,7 +300,8 @@ export function Sidebar({
             <ResourceMenuAction icon={SquarePen} onSelect={act(() => onCreateIn(cwd))}>
               {t("newInProject")}
             </ResourceMenuAction>
-            {/* The conversations are not listed without a project, so leaving is offered apart. */}
+            {/* A task outside a project has no folder row to hold a menu, so leaving a project is
+                offered here and nowhere else. */}
             {cwd !== null ? (
               <ResourceMenuAction icon={FolderMinus} onSelect={act(() => onRemoveProject(cwd))}>
                 {t("removeProject")}
@@ -306,11 +375,68 @@ export function Sidebar({
       <AnimatedSidebarHeader className="gap-2 px-3 pb-2 pt-3">
         {/* No brand here: the title bar already carries the logo, and two of them in one window read as a mistake. */}
         <AnimatedSidebarMenu>
-          <AnimatedSidebarMenuItem data-testid="nav-new">
-            <AnimatedSidebarMenuButton icon={<SquarePen className="size-icon-s" />} onSelect={onNew}>
-              {t("newTask")}
-            </AnimatedSidebarMenuButton>
-          </AnimatedSidebarMenuItem>
+          {/* A new task asks where it runs: one of the projects, or no project at all. The list is
+              the picker, so the button itself only opens it. */}
+          <DropdownMenu
+            open={newTaskOpen}
+            onOpenChange={(open) => {
+              // The list starts whole each time it opens, whatever was typed into it before.
+              if (open) setNewTaskFilter("");
+              onNewTaskOpen(open);
+            }}
+          >
+            {/* The whole item opens the picker: the button inside it does not take the trigger's own
+                props, and a press anywhere on the row should open it. */}
+            <DropdownMenuTrigger>
+              <AnimatedSidebarMenuItem data-testid="nav-new">
+                <AnimatedSidebarMenuButton icon={<SquarePen className="size-icon-s" />}>
+                  {t("newTask")}
+                </AnimatedSidebarMenuButton>
+              </AnimatedSidebarMenuItem>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="start" className="w-64">
+              <div className="px-1 pb-1">
+                <Input
+                  data-testid="new-task-filter"
+                  value={newTaskFilter}
+                  onChange={setNewTaskFilter}
+                  placeholder={t("searchProjects")}
+                  aria-label={t("searchProjects")}
+                  leftIcon={<Search className="size-icon-xs" />}
+                  // A field in a menu is a row's height, not a composer's: the library's own field
+                  // is 44px tall and 16px, which is out of scale beside the rows under it.
+                  classNames={{ field: "h-7", input: "text-caption" }}
+                  // The menu's own keys would take the letters and the arrows away from the field.
+                  onKeyDown={(event) => event.stopPropagation()}
+                />
+              </div>
+              <div className="max-h-64 overflow-y-auto" data-testid="new-task-projects">
+                {pickerProjects.map((project) => (
+                  <DropdownMenuItem
+                    key={project.path}
+                    data-testid={`new-task-project-${project.name}`}
+                    onSelect={() => onNew(project.path)}
+                  >
+                    <FolderOpen className="size-icon-s shrink-0" aria-hidden="true" />
+                    <span className="min-w-0 flex-1 truncate">{project.name}</span>
+                    {project.path === currentCwd ? <Check className="size-icon-s shrink-0" aria-hidden="true" /> : null}
+                  </DropdownMenuItem>
+                ))}
+                {pickerProjects.length === 0 ? (
+                  <p className="px-2 py-1.5 text-caption text-tertiary">{t("projectsNone")}</p>
+                ) : null}
+              </div>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem data-testid="new-task-create-project" onSelect={onAddProject}>
+                <FolderPlus className="size-icon-s shrink-0" aria-hidden="true" />
+                <span className="min-w-0 flex-1 truncate">{t("createProject")}</span>
+              </DropdownMenuItem>
+              <DropdownMenuItem data-testid="new-task-no-project" onSelect={() => onNew(null)}>
+                <Circle className="size-icon-s shrink-0" aria-hidden="true" />
+                <span className="min-w-0 flex-1 truncate">{t("workWithoutProject")}</span>
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
           <AnimatedSidebarMenuItem data-testid="nav-schedules">
             <AnimatedSidebarMenuButton icon={<CalendarClock className="size-icon-s" />} isActive={schedulesOpen} onSelect={onSchedules}>
               {t("scheduledTasks")}
@@ -334,10 +460,17 @@ export function Sidebar({
       </AnimatedSidebarHeader>
       <AnimatedSidebarContent>
         <AnimatedSidebarGroup>
-          <AnimatedSidebarGroupLabel className="text-tertiary">{t("projects")}</AnimatedSidebarGroupLabel>
+          <CategoryHeading
+            label={t("projects")}
+            open={projectsOpen}
+            onToggle={() => setOpenCategories((current) => ({ ...current, projects: !current.projects }))}
+            testId="sidebar-category-projects"
+          />
           <AnimatedSidebarGroupContent>
-            {tree.length === 0 ? (
-              <p className="px-3 py-2 text-body text-tertiary">{searching ? t("searchNoResults") : t("noSessions")}</p>
+            {!projectsOpen ? null : tree.length === 0 ? (
+              tasks.length === 0 ? (
+                <p className="px-3 py-2 text-body text-tertiary">{searching ? t("searchNoResults") : t("noSessions")}</p>
+              ) : null
             ) : (
               <AISidebar
                 items={tree}
@@ -356,6 +489,36 @@ export function Sidebar({
             )}
           </AnimatedSidebarGroupContent>
         </AnimatedSidebarGroup>
+        {/* The tasks that belong to no project: their own category under the projects, each a row of
+            its own rather than a folder's child, so they read as a category below the projects. */}
+        {tasks.length > 0 && (
+          <AnimatedSidebarGroup data-testid="sidebar-tasks">
+            <CategoryHeading
+              label={t("tasksGroup")}
+              open={tasksOpen}
+              onToggle={() => setOpenCategories((current) => ({ ...current, tasks: !current.tasks }))}
+              testId="sidebar-category-tasks"
+            />
+            <AnimatedSidebarGroupContent>
+              {tasksOpen ? (
+                <AISidebar
+                  items={tasks}
+                  expandedIds={[]}
+                  onExpandedChange={() => undefined}
+                  movable={false}
+                  renamable={renamable}
+                  activeId={sessionId}
+                  onActiveChange={onOpen}
+                  onRename={(item, title) => onRename(item.id, title)}
+                  renderIcon={renderIcon}
+                  renderAction={renderAction}
+                  renderMenu={renderMenu}
+                  ariaLabel={t("tasksGroup")}
+                />
+              ) : null}
+            </AnimatedSidebarGroupContent>
+          </AnimatedSidebarGroup>
+        )}
         {hits.length > 0 && (
           <AnimatedSidebarGroup>
             <AnimatedSidebarGroupLabel className="text-tertiary">{t("searchSessions")}</AnimatedSidebarGroupLabel>

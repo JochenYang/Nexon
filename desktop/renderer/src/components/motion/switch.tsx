@@ -9,6 +9,8 @@ import { cn } from "@/lib/utils";
 
 // Heavy, deliberate thumb - high mass keeps the travel weighty without wobble.
 const THUMB_SPRING = { type: "spring", stiffness: 800, damping: 80, mass: 4 } as const;
+// How far the thumb travels: the track is `w-12 px-1` and the thumb `w-5`, so 48 - 8 - 20.
+const THUMB_TRAVEL = 20;
 
 export interface SwitchProps {
   /** Whether the switch is on. */
@@ -43,17 +45,19 @@ export function Switch({
   const reduce = useReducedMotion();
   const [isPressed, setIsPressed] = useState(false);
 
-  // Disabled shake feedback when pressed.
+  // Disabled shake feedback when pressed. The shake is an offset from where the thumb rests, so it
+  // ends where it began whatever the switch's state.
   useEffect(() => {
     if (!thumbRef.current || reduce) return;
     if (disabled && isPressed) {
+      const rest = checked ? THUMB_TRAVEL : 0;
       animate(
         thumbRef.current,
-        { x: [0, -2, 2, -1, 0] },
+        { x: [rest, rest - 2, rest + 2, rest - 1, rest] },
         { delay: 0.2, duration: 0.6 },
       );
     }
-  }, [disabled, isPressed, reduce]);
+  }, [disabled, isPressed, reduce, checked]);
 
   const squish = !disabled && isPressed && !reduce;
 
@@ -79,16 +83,20 @@ export function Switch({
           initial={false}
           data-state={checked ? "checked" : "unchecked"}
           className={cn(
-            "group peer inline-flex h-7 w-12 shrink-0 cursor-pointer items-center px-1 rounded-full outline-none transition-colors duration-200",
+            "group peer inline-flex h-7 w-12 shrink-0 cursor-pointer items-center justify-start px-1 rounded-full outline-none transition-colors duration-200",
             "focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",
             "disabled:cursor-not-allowed disabled:opacity-60",
-            checked ? "justify-end bg-primary" : "justify-start bg-muted-foreground/60",
+            checked ? "bg-primary" : "bg-muted-foreground/60",
           )}
         >
+          {/* Nexon addition: the thumb travels by its own `x`, not by `layout`. With `layout`, every
+              reflow of the page around the switch — an editor opening above the row, a row added or
+              removed — made Motion animate the thumb from where the row used to be, so each switch
+              in a list dropped in from above on the heavy spring. The travel is the switch's own
+              business; the page moving is not. */}
           <motion.div
             ref={thumbRef}
-            layout
-            animate={{ scale: squish ? 0.9 : 1 }}
+            animate={{ x: checked ? THUMB_TRAVEL : 0, scale: squish ? 0.9 : 1 }}
             className="pointer-events-none block h-5 w-5 rounded-full bg-background shadow-md"
           >
             {/* Stretch toward the destination while active. */}

@@ -15,7 +15,7 @@ import { api, type PluginManifest, type PluginRow } from "../../api";
 import { Button } from "@/components/motion/button";
 import { Alert, AlertContent, AlertDescription, AlertIcon, AlertTitle } from "@/components/motion/alert";
 import { Switch } from "@/components/motion/switch";
-import { Card, ConfirmSlot, Empty, Input, Row, Value } from "../shared";
+import { Card, ConfirmButton, Empty, Input, Row, Value } from "../shared";
 import { useSettingsStrings, type SettingsTranslate } from "../use-settings-strings";
 
 type Contributes = { mcpServers: string[]; skills: string[]; commands: string[]; hooks: string[] };
@@ -152,38 +152,20 @@ export function ExtensionsPage() {
                         setAgain((count) => count + 1);
                       })}
                     />
-                    <ConfirmSlot
-                      asking={asking === row.name}
-                      plain={(
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          data-testid={`plugin-uninstall-${row.name}`}
-                          disabled={busy}
-                          onClick={() => setAsking(row.name)}
-                        >
-                          {t("pluginsUninstall")}
-                        </Button>
-                      )}
-                      confirm={(
-                        <>
-                          <Button
-                            size="sm"
-                            data-testid={`plugin-uninstall-confirm-${row.name}`}
-                            disabled={busy}
-                            onClick={() => run(async () => {
-                              await api.removePlugin(row.name);
-                              setAsking(null);
-                              setAgain((count) => count + 1);
-                            })}
-                          >
-                            {t("pluginsUninstallAsk")}
-                          </Button>
-                          <Button variant="outline" size="sm" disabled={busy} onClick={() => setAsking(null)}>
-                            {t("pluginsCancel")}
-                          </Button>
-                        </>
-                      )}
+                    <ConfirmButton
+                      armed={asking === row.name}
+                      label={t("pluginsUninstall")}
+                      confirmLabel={t("pluginsUninstallAsk")}
+                      testId={`plugin-uninstall-${row.name}`}
+                      confirmTestId={`plugin-uninstall-confirm-${row.name}`}
+                      disabled={busy}
+                      onArm={() => setAsking(row.name)}
+                      onDisarm={() => setAsking(null)}
+                      onConfirm={() => run(async () => {
+                        await api.removePlugin(row.name);
+                        setAsking(null);
+                        setAgain((count) => count + 1);
+                      })}
                     />
                   </>
                 )}

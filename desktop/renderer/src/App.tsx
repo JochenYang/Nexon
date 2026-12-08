@@ -1,4 +1,4 @@
-import { createContext, isValidElement, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from "react";
+import { createContext, isValidElement, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { motion, useReducedMotion } from "motion/react";
@@ -96,7 +96,6 @@ import { ModelPicker, ModelPickerButton } from "./components/model-picker";
 import { SlashPanel, slashMatches } from "./components/slash-panel";
 import { HelpModal } from "./components/help-modal";
 import { TooltipButton } from "./components/tooltip-button";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/motion/tooltip";
 import { SettingsWindow } from "./settings";
 import { normalizeBase } from "./settings/pages/providers";
 import { SchedulesView } from "./views/schedules";
@@ -1307,17 +1306,37 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
     return () => clearTimeout(timer);
   }, [search]);
 
+  /**
+   * The folder a task belongs to when it starts from the blank page: the project the picker chose
+   * (`string`), nothing at all when the person chose to work without one (`null`), or nothing
+   * chosen yet (`undefined`), which continues where the last conversation was. Kept while the blank
+   * page is shown, and used once, when the first words are sent.
+   */
+  const [nextCwd, setNextCwd] = useState<string | null | undefined>(undefined);
+  /** The folder of the conversation last opened or started: what an unchosen task continues in. */
+  const [lastCwd, setLastCwd] = useState("");
+  /** Whether the sidebar's project picker is open; the shortcut and the menu open it too. */
+  const [newTaskOpen, setNewTaskOpen] = useState(false);
+  useEffect(() => {
+    if (session?.id === sessionId && session.cwd) setLastCwd(session.cwd);
+  }, [session, sessionId]);
+
   const create = useCallback(async (): Promise<string | null> => {
     setView("chat");
-    // A task started while a project is open belongs to that project, not to the blank workspace.
-    const here = session?.id === sessionId ? session.cwd : "";
-    const inProject = here && (overview?.projects ?? []).some(
-      (project) => project.path === here || (project.path ?? "").toLowerCase() === here.toLowerCase(),
-    );
+    // A task started while a conversation is open belongs to that conversation's folder. One started
+    // from the blank page belongs to the folder chosen for it; with nothing chosen it continues in
+    // the folder the last conversation was in, or the folder the app was opened on. `null` is the
+    // choice to work without a project: the service then makes an isolated workspace.
+    const here = session?.id === sessionId
+      ? session.cwd
+      : nextCwd === undefined
+        ? (lastCwd || appFolder || overview?.cwd || null)
+        : nextCwd;
     try {
-      const made = await api.createSession(inProject ? here : overview?.cwd);
+      const made = await api.createSession(here);
       location.hash = made.id;
       setSessionId(made.id);
+      setNextCwd(undefined);
       await loadOverview();
       return made.id;
     } catch (failure) {
@@ -1330,7 +1349,26 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
       });
       return null;
     }
-  }, [overview?.cwd, overview?.projects, session, sessionId, loadOverview, showToast, t]);
+  }, [overview?.cwd, appFolder, session, sessionId, nextCwd, lastCwd, loadOverview, showToast, t]);
+
+  /**
+   * A new task starts on the blank page with the logo, as the app does when it opens, in the folder
+   * that was chosen for it. The conversation is made when the first words are sent, so nothing
+   * empty is left behind when the person changes their mind.
+   */
+  const newTask = useCallback((cwd?: string | null) => {
+    setNextCwd(cwd === undefined ? undefined : cwd);
+    setNewTaskOpen(false);
+    setView("chat");
+    location.hash = "";
+    setSessionId(null);
+  }, []);
+
+  /** The shortcut and the native menu's entry ask where the task runs, like the sidebar's button. */
+  const askNewTask = useCallback(() => {
+    setSideOpen(true);
+    setNewTaskOpen(true);
+  }, []);
 
   const send = useCallback(async (text: string, sendMode: "steer" | "queue" = "steer") => {
     const clean = text.trim();
@@ -1723,23 +1761,23 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
 
   /** A conversation inside a project, started from that project's row; `null` is the default folder. */
   const createIn = useCallback(async (cwd: string | null): Promise<boolean> => {
-    setView("chat");
+    // A project the person just opened is where they want to work: it joins the list, and the new
+    // task starts there on the blank page.
     try {
-      const made = await api.createSession(cwd);
-      location.hash = made.id;
-      setSessionId(made.id);
-      await loadOverview();
-      return true;
+      await api.addProject(cwd ?? "");
     } catch (failure) {
-      // The service refuses a folder that overlaps its own home; the reason is the way forward.
+      // The service refuses a folder it cannot use; the reason is the way forward.
       showToast({
-        title: t("newTask"),
+        title: t("projects"),
         description: failure instanceof Error ? failure.message : String(failure),
         status: "error",
       });
       return false;
     }
-  }, [loadOverview, showToast, t]);
+    newTask(cwd);
+    await loadOverview();
+    return true;
+  }, [newTask, loadOverview, showToast, t]);
 
   /** A conversation renamed from the sidebar's tree; the tree puts the old name back if this fails. */
   const renameFromTree = useCallback(async (id: string, name: string) => {
@@ -1789,12 +1827,10 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
     const shell = bridge();
     const picked = shell?.pickFolder ? await shell.pickFolder() : window.prompt(t("projects")) ?? null;
     if (!picked) return;
-    // A folder the person just opened is where they want to work, so the conversation starts there.
-    // A folder the service refuses is not kept in the list either: nothing could ever start in it.
-    if (!(await createIn(picked))) return;
-    await api.addProject(picked);
-    await loadOverview();
-  }, [t, createIn, loadOverview]);
+    // A folder the person just opened is where they want to work, so the new task starts there. A
+    // folder the service refuses is not kept in the list either: nothing could ever start in it.
+    await createIn(picked);
+  }, [t, createIn]);
 
   const trust = useCallback(async () => {
     if (!sessionId) return;
@@ -1814,7 +1850,7 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
   const runCommand = useCallback(async (name: string, value?: unknown) => {
     switch (name) {
       case "new":
-        await create();
+        askNewTask();
         return;
       case "settings":
         setSettingsOpen(true);
@@ -1835,10 +1871,8 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
         const picked = String(value ?? "");
         if (!picked) return;
         // The native menu's entry behaves like the page's own: a folder the person opened is where
-        // they want to work, so the conversation starts there, and a refused folder is not kept.
-        if (!(await createIn(picked))) return;
-        await api.addProject(picked);
-        await loadOverview();
+        // they want to work, so the new task starts there, and a refused folder is not kept.
+        await createIn(picked);
         return;
       }
       case "find":
@@ -1899,7 +1933,7 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
       default:
         return;
     }
-  }, [create, addProject, createIn, openSession, sessionId, showToast, t, launcher, activePanel, rightOpen, closeColumn, openPanel, loadOverview]);
+  }, [create, newTask, addProject, createIn, openSession, sessionId, showToast, t, launcher, activePanel, rightOpen, closeColumn, openPanel, loadOverview]);
 
   // The shell's menu and the page's own menu bar both end here; the listener is registered once and
   // reads the newest handler, so a changing session never stacks duplicate listeners.
@@ -1916,7 +1950,7 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
       if (mod) {
         // Ctrl/Cmd+K belongs to the command palette, which listens for it itself, and Ctrl/Cmd+B to the
         // sidebar provider, which owns the collapse: a second listener here would toggle it twice.
-        if (key === "n") { event.preventDefault(); void create(); }
+        if (key === "n") { event.preventDefault(); askNewTask(); }
         // Settings is a page, so its shortcut is a toggle and Escape is the way back from it.
         else if (key === ",") { event.preventDefault(); setSettingsOpen((open) => !open); }
         else if (key === "o") { event.preventDefault(); void addProject(); }
@@ -1940,7 +1974,7 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [create, addProject, runCommand, settingsOpen, closeSettings]);
+  }, [newTask, addProject, runCommand, settingsOpen, closeSettings]);
 
   // Everything the command palette lists: every project's conversations, and the ones that belong
   // to no project — the default working directory.
@@ -1967,7 +2001,7 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
     />
   ) : undefined;
   /** The folder the column's panels read: the open conversation's, or the app's when none is open. */
-  const columnCwd = (session?.id === sessionId ? session.cwd : "") || overview?.cwd || appFolder || "";
+  const columnCwd = (session?.id === sessionId ? session.cwd : "") || (nextCwd ?? "") || lastCwd || overview?.cwd || appFolder || "";
 
   const paletteItems = useMemo<CommandItem[]>(() => {
     const actions: CommandItem[] = [
@@ -1988,10 +2022,10 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
     const projects: CommandItem[] = (overview?.projects ?? []).map((project) => ({
       id: `project-${project.path ?? ""}`, label: project.name, group: t("projects"),
       keywords: [project.path ?? ""], icon: FolderGit2,
-      onSelect: () => { if (project.path) void createIn(project.path); },
+      onSelect: () => { if (project.path) newTask(project.path); },
     }));
     return [...actions, ...sessions, ...projects];
-  }, [t, overview, panels, runCommand, openSession, allSessions, createIn]);
+  }, [t, overview, panels, runCommand, openSession, allSessions, newTask]);
 
   // What the thread shows while a turn runs.
   const busy = Boolean(session?.busy);
@@ -2099,6 +2133,24 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
     for (const row of rows) totals.set(row.kind, (totals.get(row.kind) ?? 0) + Math.max(0, row.tokens));
     return [...totals.entries()].map(([kind, tokens]) => ({ key: kind, label: contextKindLabel(kind, t), tokens }));
   }, [breakdown, usedTokens, t]);
+  // What the conversation has spent, across every call of every turn. The meter above measures
+  // what fills the window now; a model that thinks at length spends far more than the window ever
+  // holds, because its reasoning is written out and never sent back in.
+  const spent = useMemo(() => {
+    let input = 0;
+    let output = 0;
+    let cached = 0;
+    let calls = 0;
+    for (const item of items) {
+      if (item.kind !== "stats") continue;
+      input += item.inputTokens;
+      output += item.outputTokens;
+      cached += item.cachedTokens;
+      calls += item.calls;
+    }
+    return { input, output, cached, calls };
+  }, [items]);
+  const spentText = (tokens: number) => new Intl.NumberFormat(locale, { notation: "compact" }).format(tokens);
 
   const todoItems = todos ?? [];
 
@@ -2140,11 +2192,14 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
           hits={hits}
           width={sidebarWidth}
           onWidth={setSidebarWidth}
-          onNew={() => void create()}
+          onNew={newTask}
+          newTaskOpen={newTaskOpen}
+          onNewTaskOpen={setNewTaskOpen}
+          currentCwd={(session?.id === sessionId ? session.cwd : "") || (nextCwd ?? "") || lastCwd || appFolder || ""}
           onSchedules={() => setView("schedules")}
           onAddProject={() => void addProject()}
           onOpen={(id) => void openSession(id)}
-          onCreateIn={(cwd) => void createIn(cwd)}
+          onCreateIn={(cwd) => newTask(cwd)}
           onFlag={(id, name, on) => void flagSession(id, name, on)}
           onDelete={(id) => void deleteSession(id)}
           onExport={(id) => { location.href = `/api/sessions/${id}/export?format=md`; }}
@@ -2167,6 +2222,8 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
                   onChange={setRenameText}
                   autoFocus
                   aria-label={t("rename")}
+                  // The title it replaces is one line of body text; the field takes that line's size.
+                  classNames={{ field: "h-7", input: "text-body" }}
                   onBlur={() => void commitRename()}
                   onKeyDown={(event) => {
                     if (event.key === "Enter") void commitRename();
@@ -2570,6 +2627,22 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
                             } : undefined}
                             compacting={compacting}
                             compactDisabled={busy && !compacting}
+                            footer={spent.calls > 0 ? (
+                              <div className="border-t border-border pt-2 text-xs text-muted-foreground" data-testid="context-spent">
+                                <div className="flex items-center gap-2">
+                                  <span className="min-w-0 flex-1 truncate">{t("contextSpent")}</span>
+                                  <span className="tabular-nums">{spentText(spent.input + spent.output)}</span>
+                                </div>
+                                <p className="mt-1">
+                                  {t("contextSpentDetail", {
+                                    input: spentText(spent.input),
+                                    output: spentText(spent.output),
+                                    calls: spent.calls,
+                                  })}
+                                </p>
+                                <p className="mt-1">{t("contextSpentNote")}</p>
+                              </div>
+                            ) : undefined}
                             className="shrink-0 @max-[420px]:hidden"
                           />
                         )}
@@ -3441,35 +3514,12 @@ function RowTriangle({ open }: { open: boolean }) {
 const STEP_LINE = "group flex h-7 min-w-0 w-full items-center gap-1.5 rounded-full px-1 text-left text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring";
 
 /**
- * A step's line with its whole sentence in a tooltip, shown while the row is too narrow to carry
- * it. The tooltip is the component library's own: a native `title` is slow, unstyled and out of
- * reach of the keyboard. The child is the row's button, and the part that can be cut short is
- * marked `data-line`.
- */
-function LineTooltip({ text, children }: { text: string; children: ReactElement }) {
-  const ref = useRef<HTMLButtonElement | null>(null);
-  const [cut, setCut] = useState(false);
-  useLayoutEffect(() => {
-    const line = ref.current?.querySelector("[data-line]");
-    if (!line) return;
-    const measure = () => setCut(line.scrollWidth > line.clientWidth + 1);
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(line);
-    return () => observer.disconnect();
-  }, [text]);
-  return (
-    <Tooltip disabled={!cut}>
-      <TooltipTrigger asChild ref={ref}>{children}</TooltipTrigger>
-      {/* Words over a column of rows must not take the press meant for the row under them. */}
-      <TooltipContent side="top" align="start" interactive={false}>{text}</TooltipContent>
-    </Tooltip>
-  );
-}
-
-/**
  * One call, as one line: what it did and what it worked on, with its output folded under it. A row
  * with nothing to open is the line alone.
+ *
+ * A line that does not fit is cut short, and nothing floats over the conversation to say the rest:
+ * the row opens instead, and what the line could not carry is the first thing in its panel — the
+ * command itself for a command, the whole sentence for anything else.
  */
 function StepRow({ item }: { item: ToolRow }) {
   const { t } = useI18n();
@@ -3487,6 +3537,24 @@ function StepRow({ item }: { item: ToolRow }) {
     : item.status === "stopped" ? t("stopped")
       : item.output || (running ? "…" : "");
   const hasOutput = output !== "";
+  // Whether the row is too narrow for its line. A cut line with nothing else to open still opens,
+  // so that nothing a row says is out of reach.
+  const ref = useRef<HTMLButtonElement | null>(null);
+  const [cut, setCut] = useState(false);
+  useLayoutEffect(() => {
+    const node = ref.current?.querySelector("[data-line]");
+    if (!node) return;
+    const measure = () => setCut(node.scrollWidth > node.clientWidth + 1);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [line]);
+  // A command is shown whole in the panel when its line is cut or when it has more than one line:
+  // the row carries its first line, and the rest would otherwise be unread.
+  const command = stepKind(item.name ?? "bash") === "command" ? item.command : "";
+  const wholeCommand = command !== "" && (cut || command.includes("\n"));
+  const canOpen = hasOutput || cut || wholeCommand;
   const [open, setOpen] = useStatusOpen({
     status: running ? "running" : "done",
     initialStatus: "done",
@@ -3497,25 +3565,30 @@ function StepRow({ item }: { item: ToolRow }) {
   });
   return (
     <div data-testid="step-row" data-state={item.status} className="w-full">
-      <LineTooltip text={line}>
-        <button
-          type="button"
-          aria-expanded={hasOutput ? open : undefined}
-          disabled={!hasOutput}
-          onClick={() => setOpen(!open)}
-          className={cn(STEP_LINE, "disabled:cursor-default disabled:hover:text-muted-foreground")}
-        >
-          <span className="grid size-3.5 shrink-0 place-items-center"><StepIcon status={item.status} /></span>
-          <span data-line className="min-w-0 truncate text-caption">{line}</span>
-          {hasOutput ? <RowTriangle open={open} /> : null}
-          {/* The triangle and the time both belong to the name: nothing of a step sits at the far end. */}
-          {elapsed !== null ? <span className="shrink-0 text-caption tabular-nums text-tertiary">{elapsed}</span> : null}
-        </button>
-      </LineTooltip>
-      {hasOutput ? (
+      <button
+        ref={ref}
+        type="button"
+        aria-expanded={canOpen ? open : undefined}
+        disabled={!canOpen}
+        onClick={() => setOpen(!open)}
+        className={cn(STEP_LINE, "disabled:cursor-default disabled:hover:text-muted-foreground")}
+      >
+        <span className="grid size-3.5 shrink-0 place-items-center"><StepIcon status={item.status} /></span>
+        <span data-line className="min-w-0 truncate text-caption">{line}</span>
+        {canOpen ? <RowTriangle open={open} /> : null}
+        {/* The triangle and the time both belong to the name: nothing of a step sits at the far end. */}
+        {elapsed !== null ? <span className="shrink-0 text-caption tabular-nums text-tertiary">{elapsed}</span> : null}
+      </button>
+      {canOpen ? (
         <AgentDisclosure open={open} className="px-1">
           <div className="max-h-56 overflow-auto pb-1">
-            <ToolResultOutput language={(item.name ?? "bash") === "bash" ? "bash" : "text"}>{output}</ToolResultOutput>
+            {wholeCommand ? <ToolResultOutput language="bash">{command}</ToolResultOutput> : null}
+            {cut && !wholeCommand ? (
+              <p className="break-all px-2 pb-1 text-caption text-tertiary">{line}</p>
+            ) : null}
+            {hasOutput ? (
+              <ToolResultOutput language={(item.name ?? "bash") === "bash" ? "bash" : "text"}>{output}</ToolResultOutput>
+            ) : null}
           </div>
         </AgentDisclosure>
       ) : null}
@@ -3566,19 +3639,17 @@ function StepGroup({ rows, cwd, sessionId, onApprove }: {
   });
   return (
     <div data-testid="step-group" data-open={open ? "true" : "false"} className="w-full">
-      <LineTooltip text={label}>
-        <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className={STEP_LINE}>
-          <span className="grid size-3.5 shrink-0 place-items-center">
-            {running
-              ? <LoaderCircle className={cn("size-3", !reduce && "animate-spin")} aria-hidden="true" />
-              : <Check className="size-3" aria-hidden="true" />}
-          </span>
-          <span data-line className={cn("min-w-0 truncate text-caption", running && !reduce && "animate-pulse")}>{label}</span>
-          <RowTriangle open={open} />
-          {/* The triangle and the time both belong to the name: nothing of a step sits at the far end. */}
-          {elapsed !== null ? <span className="shrink-0 text-caption tabular-nums text-tertiary">{elapsed}</span> : null}
-        </button>
-      </LineTooltip>
+      <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className={STEP_LINE}>
+        <span className="grid size-3.5 shrink-0 place-items-center">
+          {running
+            ? <LoaderCircle className={cn("size-3", !reduce && "animate-spin")} aria-hidden="true" />
+            : <Check className="size-3" aria-hidden="true" />}
+        </span>
+        <span data-line className={cn("min-w-0 truncate text-caption", running && !reduce && "animate-pulse")}>{label}</span>
+        <RowTriangle open={open} />
+        {/* The triangle and the time both belong to the name: nothing of a step sits at the far end. */}
+        {elapsed !== null ? <span className="shrink-0 text-caption tabular-nums text-tertiary">{elapsed}</span> : null}
+      </button>
       <AgentDisclosure open={open} className="grid gap-0.5 pl-3">
         {rows.map(({ item }) => (item.kind === "tool"
           ? <StepRow key={item.id} item={item} />
@@ -3616,21 +3687,54 @@ function ThoughtRow({ item, current, show }: { item: ReasoningRow; current: bool
       : previous === "working" && next === "complete" ? false
         : undefined),
   });
+  const panel = useRef<HTMLParagraphElement>(null);
+  /** Whether the panel keeps to the newest text; the reader scrolling up turns it off. */
+  const following = useRef(true);
+  /** The position we put the panel at ourselves, so our own scroll is not read as the reader's. */
+  const placed = useRef<number | null>(null);
+  const toNewest = useCallback(() => {
+    const node = panel.current;
+    if (!node) return;
+    placed.current = node.scrollHeight - node.clientHeight;
+    node.scrollTop = placed.current;
+  }, []);
+  // A thought is read from its newest end: opening one shows what the model is thinking now, not
+  // what it thought first. The box grows into its height after it opens, so the newest text is
+  // placed again on the next frame.
+  useLayoutEffect(() => {
+    if (!open) return;
+    following.current = true;
+    toNewest();
+    const frame = requestAnimationFrame(toNewest);
+    return () => cancelAnimationFrame(frame);
+  }, [open, toNewest]);
+  // While it streams, the panel keeps to the newest text unless the reader has scrolled back.
+  useLayoutEffect(() => {
+    if (!open || !following.current) return;
+    toNewest();
+  }, [item.text, open, toNewest]);
   if (!show) return thinking ? <StatusLine text={t("thinkingFor", { duration: durationText(seconds, t) })} /> : null;
   const label = thinking
     ? t("thinkingFor", { duration: durationText(seconds, t) })
     : t("thoughtFor", { duration: durationText(seconds, t) });
   return (
     <div data-testid="thread-reasoning" data-seconds={seconds} data-open={open ? "true" : "false"} className="w-full">
-      <LineTooltip text={label}>
-        <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className={STEP_LINE}>
-          <span className="grid size-3.5 shrink-0 place-items-center"><Sparkles className="size-3" aria-hidden="true" /></span>
-          <span data-line className="min-w-0 truncate text-caption">{label}</span>
-          <RowTriangle open={open} />
-        </button>
-      </LineTooltip>
+      <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className={STEP_LINE}>
+        <span className="grid size-3.5 shrink-0 place-items-center"><Sparkles className="size-3" aria-hidden="true" /></span>
+        <span data-line className="min-w-0 truncate text-caption">{label}</span>
+        <RowTriangle open={open} />
+      </button>
       <AgentDisclosure open={open} className="px-1">
-        <p className="max-h-52 overflow-auto whitespace-pre-wrap break-words border-l border-border pl-2 text-caption text-muted-foreground">
+        <p
+          ref={panel}
+          data-testid="thought-text"
+          onScroll={(event) => {
+            const node = event.currentTarget;
+            if (placed.current !== null && Math.abs(node.scrollTop - placed.current) < 1) return;
+            following.current = node.scrollHeight - node.scrollTop - node.clientHeight <= 4;
+          }}
+          className="max-h-52 overflow-auto whitespace-pre-wrap break-words border-l border-border pl-2 text-caption text-muted-foreground"
+        >
           {item.text}
         </p>
       </AgentDisclosure>
@@ -3687,6 +3791,12 @@ const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current,
   // and only once the turn is over.
   const stats = shown.find((row): row is StatsRow => row.kind === "stats");
   const lastReply = shown.reduce((last, row, index) => (row.kind === "assistant" ? index : last), -1);
+  // The last row that is content: a turn's totals are a row of their own and end nothing.
+  const lastRow = shown.reduce((last, row, index) => (row.kind === "stats" ? last : index), -1);
+  // What can be done to a reply belongs to the end of a turn: while the turn is running its newest
+  // reply is not the end of it, and a row of actions under it would stand between that message and
+  // whatever the turn does next.
+  const turnOver = !(busy && current);
   const startedAt = user?.kind === "user" ? user.at : undefined;
   // What the turn did, as steps: calls that ran one after another are one group; a thought or a
   // reply between two calls ends the group. A group of one is drawn on its own, so a lone call is
@@ -3798,11 +3908,14 @@ const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current,
                     live={live}
                     onApprove={onApprove}
                     showThinking={showThinking}
+                    // A reply is the end of its turn only when nothing follows it and the turn is
+                    // over; then, and only then, are its actions offered.
+                    final={turnOver && index === lastReply && index === lastRow}
                     // Starting again belongs to the end of the turn, so only its last reply offers
                     // it. What the fork keeps is everything up to and including this turn: the next
                     // message the person sent is the first thing left out, and the last turn has
                     // none, so nothing is named.
-                    fork={onFork && index === lastReply && user?.kind === "user" && typeof user.n === "number" ? {
+                    fork={onFork && turnOver && index === lastReply && index === lastRow && user?.kind === "user" && typeof user.n === "number" ? {
                       before: user.n < lastUserMessage ? user.n + 1 : undefined,
                       disabled: busy,
                       onFork,
@@ -3886,10 +3999,14 @@ function useRevealed(text: string, live: boolean): string {
  * a reply, so it is done once per text rather than once per render: while a reply streams, every
  * frame re-parses only the reply that grew.
  */
-function ReplyRow({ item, fork }: {
+function ReplyRow({ item, fork, final = false }: {
   item: Extract<Item, { kind: "assistant" }>;
   /** What starting again from the end of this turn takes: only the last reply of a turn carries it. */
   fork?: { before: number | undefined; disabled: boolean; onFork: (before?: number) => Promise<string | null> };
+  /** Whether this reply ends its turn. What can be done to a reply belongs to the end of a turn: a
+   *  reply that more of the turn follows carries no row of actions, which would stand between the
+   *  message and what came after it. */
+  final?: boolean;
 }) {
   const { t } = useI18n();
   const text = useRevealed(item.text, item.live === true);
@@ -3917,14 +4034,18 @@ function ReplyRow({ item, fork }: {
           sources, so a reply can be kept without selecting it by hand. The container marks its
           own state with `data-state`; it takes no other attribute. */}
       <StreamingResponse
-        status={item.live ? "streaming" : "complete"}
-        copyText={plain}
-        onCopy={onCopy}
+        status={item.live === true ? "streaming" : "complete"}
+        // Only the reply that ends the turn can be kept or branched from; a reply in the middle of
+        // a turn has neither, and no row is drawn for it. Its sources stay: they are part of what
+        // it says, so a reply that cites something keeps its row for them alone.
+        copyText={final ? plain : undefined}
+        onCopy={final ? onCopy : undefined}
         sources={citations}
+        showActions={final || citations.length > 0}
         // Starting again belongs to the end of a turn: a new conversation that keeps everything up
         // to and including this reply. It sits with the reply's other actions, and a turn that is
         // running cannot be branched from.
-        extraActions={fork ? (
+        extraActions={final && fork ? (
           <ResponseAction
             label={t("forkMessage")}
             testId="reply-fork"
@@ -3953,7 +4074,7 @@ function ReplyRow({ item, fork }: {
  * It is memoized on its own props, so a turn whose reply is still streaming does not redraw the
  * rows above it.
  */
-const ThreadItem = memo(function ThreadItem({ item, cwd, sessionId, live, onApprove, fork, showThinking = false }: {
+const ThreadItem = memo(function ThreadItem({ item, cwd, sessionId, live, onApprove, fork, final = false, showThinking = false }: {
   item: Item;
   /** The folder the conversation works in, where the changed files are. */
   cwd: string;
@@ -3964,12 +4085,14 @@ const ThreadItem = memo(function ThreadItem({ item, cwd, sessionId, live, onAppr
   onApprove: (id: string, allow: boolean) => Promise<void>;
   /** What starting again from the end of this turn takes; only the turn's last reply carries it. */
   fork?: { before: number | undefined; disabled: boolean; onFork: (before?: number) => Promise<string | null> };
+  /** Whether this reply ends its turn, and so is the one whose actions are offered. */
+  final?: boolean;
   /** Whether a finished thought stays in the conversation as a line that opens. */
   showThinking?: boolean;
 }) {
   const { t } = useI18n();
   if (item.kind === "reasoning") return <ThoughtRow item={item} current={live} show={showThinking} />;
-  if (item.kind === "assistant") return <ReplyRow item={item} fork={fork} />;
+  if (item.kind === "assistant") return <ReplyRow item={item} fork={fork} final={final} />;
   if (item.kind === "tool") return <StepRow item={item} />;
   if (item.kind === "approval") {
     const reason = item.reason === "plan" ? t("approvalReasonPlan")

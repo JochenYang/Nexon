@@ -493,6 +493,17 @@ export const api = {
       error?: string }>(`/api/sessions/${id}/mcp`),
   /** Starts every server again from the files as they are now; the page reads the list again after it. */
   reloadMcp: (id: string) => request<{ ok: true }>(`/api/sessions/${encodeURIComponent(id)}/mcp/reload`, {}),
+  /** The same lists with no conversation open: what the files configure, nothing started. */
+  mcpWithoutSession: () =>
+    request<{ servers: McpServerRow[];
+      tools: { server: string; name: string; description: string; qualified: string; disabled?: boolean }[];
+      builtin?: { name: string; description: string; disabled: boolean }[];
+      error?: string }>("/api/mcp"),
+  reloadMcpWithoutSession: () => request<{ ok: true }>("/api/mcp/reload", {}),
+  skillsWithoutSession: () =>
+    request<{ skills: { name: string; description: string; path: string; source: string; error?: string }[] }>("/api/skills"),
+  hooksWithoutSession: () =>
+    request<{ specs: { event: string; matcher?: string; command: string; source: string }[]; error?: string }>("/api/hooks/specs"),
   // The user's own MCP servers, written to `~/.nexon/mcp.json` only. A server this folder brings
   // stays read-only here, and the service says so instead of writing it.
   addMcpServer: (name: string, config: Record<string, unknown>) =>

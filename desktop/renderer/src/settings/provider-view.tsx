@@ -452,6 +452,21 @@ function ProviderDetail({
     setTests({});
   }, [row.id, row.apiBase]);
 
+  // While a row is dragged, everything in the window accepts the drag. The browser draws its
+  // "no drop" cursor wherever a drag is not accepted, and the rows move under the pointer as it
+  // drags: the list's edges, the gaps between rows and the page around the list would each flash
+  // that cursor for a frame. Nothing follows the pointer, so there is nothing to refuse.
+  const dragging = drag !== null;
+  useEffect(() => {
+    if (!dragging) return;
+    const over = (event: DragEvent) => {
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+    };
+    window.addEventListener("dragover", over);
+    return () => window.removeEventListener("dragover", over);
+  }, [dragging]);
+
   const commitKey = () => {
     if (!keyText.trim()) return;
     keySave.current = Promise.resolve(onSetKey(keyText.trim())).catch(() => undefined);
