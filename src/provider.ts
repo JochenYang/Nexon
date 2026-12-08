@@ -101,7 +101,10 @@ function usageOf(raw: unknown): Usage {
   const prompt = u.prompt_tokens ?? u.input_tokens ?? 0;
   const completion = u.completion_tokens ?? u.output_tokens ?? 0;
   const details = (u.prompt_tokens_details ?? {}) as Record<string, unknown>;
-  const cached = details.cached_tokens ?? u.cached_prompt_tokens ?? 0;
+  // `prompt_tokens` is the whole request on this wire, cache reads inside it. Where the cached
+  // part is reported differs: OpenAI and OpenRouter use `prompt_tokens_details.cached_tokens`,
+  // DeepSeek `prompt_cache_hit_tokens`, and Kimi a top-level `cached_tokens`.
+  const cached = details.cached_tokens ?? u.prompt_cache_hit_tokens ?? u.cached_tokens ?? u.cached_prompt_tokens ?? 0;
   return {
     promptTokens: Number(prompt) || 0,
     completionTokens: Number(completion) || 0,

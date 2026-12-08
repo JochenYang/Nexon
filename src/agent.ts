@@ -270,6 +270,40 @@ export function lastPlanIn(items: ChatMessage[]): TodoItem[] {
   return plan;
 }
 
+/** How a status line begins; the framework's own, so it can find its last one. */
+const STATUS_PREFIX = "[nexon] turn ";
+/** How a note about a call that ended badly begins; the framework's own, so it can replace it. */
+const FAILURE_PREFIX = "[nexon] the last call ended before it finished:";
+/** How much of a lost thought the note keeps: its end, which is where the plan was heading. */
+const FAILURE_THOUGHT_CHARS = 1_500;
+
+/** The last index of an item that passes `test`, or -1. */
+function lastIndexWhere(items: readonly ChatMessage[], test: (item: ChatMessage) => boolean): number {
+  for (let at = items.length - 1; at >= 0; at -= 1) {
+    if (test(items[at])) return at;
+  }
+  return -1;
+}
+
+/** Whether an item is a line this framework wrote after a turn. */
+function isStatusLine(item: ChatMessage): boolean {
+  return item.role === "user" && typeof item.content === "string" && item.content.startsWith(STATUS_PREFIX);
+}
+
+/** Whether an item is the note this framework wrote about a call that ended badly. */
+function isFailureNote(item: ChatMessage): boolean {
+  return item.role === "user" && typeof item.content === "string" && item.content.startsWith(FAILURE_PREFIX);
+}
+
+/** The plan as one line under the status: what is done, what is being worked on, what is left. */
+function planLine(todos: readonly TodoItem[]): string {
+  if (todos.length === 0) return "";
+  const mark = (todo: TodoItem): string =>
+    todo.status === "completed" ? "[x]" : todo.status === "in-progress" ? "[~]" : todo.status === "cancelled" ? "[-]" : "[ ]";
+  const line = `[nexon] plan: ${todos.map((todo) => `${mark(todo)} ${todo.title}`).join(" · ")}`;
+  return line.length > 800 ? `${line.slice(0, 800)}…` : line;
+}
+
 /** A tool result is appended with its images only while the transcript's image data stays under this. */
 const DEFAULT_IMAGE_BUDGET_BYTES = 12 * 1024 * 1024;
 
@@ -348,9 +382,14 @@ export class Agent {
   private readonly configuredContextWindow: number;
   /** The resolved model's own output limit, when its entry sets one; the fold reserves for it. */
   private modelMaxOutput: number | undefined;
+  /**
+   * What the last call's request really weighed, beside what this harness estimated for the same
+   * conversation. Their ratio calibrates the estimate, so the size shown between calls tracks the
+   * real one as the conversation grows.
+   */
+  private lastRequest: { tokens: number; estimate: number } | null = null;
   private readonly providerWrapper: (provider: Provider) => Provider;
-  /** The plan as of the last reply that carried a valid ```todo block. */
-  private currentTodos: TodoItem[] = [];
+  /** The plan as of the last reply that carried a valid ```todo block. */  private currentTodos: TodoItem[] = [];
   /** Files this session successfully read or changed, newest first; restored after a fold. */
   private recentFiles: RecentFile[] = [];
   /**
@@ -525,6 +564,67 @@ export class Agent {
   }
 
   /**
+   * The size of the context to show: the transcript's own estimate, scaled by what the last call's
+   * request really weighed. A transcript of characters can only be estimated, and the estimate is
+   * off by whatever the provider counts that characters do not — tool schemas, the wire's own
+   * framing, a tokenizer that is not four characters per token. One real measurement corrects it.
+   */
+  contextTokens(): number {
+    const estimate = this.transcript.estimateTokens();
+    const last = this.lastRequest;
+    if (!last || last.estimate <= 0) return estimate;
+    const factor = Math.min(100, Math.max(0.1, last.tokens / last.estimate));
+    return Math.round(estimate * factor);
+  }
+
+  /** What the last call's request really weighed; null until a call has been answered. */
+  lastRequestTokens(): number | null {
+    return this.lastRequest?.tokens ?? null;
+  }
+
+  /**
+   * The line the framework adds after a turn. It replaces the one before it instead of piling up
+   * beside it: it is the same kind of note every time, and a long task should not spend its
+   * context on a hundred copies of it. The plan goes with it, so what was decided survives a fold,
+   * a call that failed and a restart — the model's own replies may be folded away, this line is not.
+   */
+  private appendStatus(): void {
+    const line = statusLine(this.meta, this.contextTokens(), this.cfg);
+    const plan = planLine(this.currentTodos);
+    const content = plan ? `${line}\n${plan}` : line;
+    const items = this.transcript.get();
+    const at = lastIndexWhere(items, isStatusLine);
+    if (at < 0) {
+      this.transcript.append({ role: "user", content });
+      return;
+    }
+    this.transcript.replaceAll([...items.slice(0, at), { ...items[at], content }, ...items.slice(at + 1)]);
+  }
+
+  /**
+   * What a call that ended badly leaves behind, so the next turn starts from the conversation
+   * rather than from nothing: the model is told that the call failed, that everything above is
+   * still its context, and — when it had been thinking — the last words of that thought, which
+   * are otherwise lost with the call. Without it a model that had thought for minutes picks the
+   * task up again as if it had never started.
+   */
+  private appendFailureNote(reason: string, thought = ""): void {
+    const items = this.transcript.get();
+    // Nothing to resume from when no call ever answered.
+    if (items.length <= 1) return;
+    const tail = thought.trim().slice(-FAILURE_THOUGHT_CHARS);
+    const text = `[nexon] the last call ended before it finished: ${reason.slice(0, 300)}\n`
+      + "Everything above is still the conversation. Continue from it: do not start the task again."
+      + (tail ? `\nThe last words you had been thinking, cut to their end:\n${tail}` : "");
+    const at = lastIndexWhere(items, isFailureNote);
+    if (at < 0) {
+      this.transcript.append({ role: "user", content: text });
+      return;
+    }
+    this.transcript.replaceAll([...items.slice(0, at), { ...items[at], content: text }, ...items.slice(at + 1)]);
+  }
+
+  /**
    * The system message's limits block follows the model. Only that block is rewritten: the rest of
    * the message, the model's own edits included, is left as it is.
    */
@@ -536,6 +636,14 @@ export class Agent {
     if (next === first.content) return;
     this.transcript.replaceAll([{ ...first, content: next }, ...items.slice(1)]);
     this.transcript.save();
+  }
+
+  /**
+   * Adopt a measurement an earlier run of this session left in its journal, so a reopened session
+   * still shows a calibrated context size instead of falling back to the raw estimate.
+   */
+  adoptMeasurement(tokens: number, estimate: number): void {
+    if (tokens > 0 && estimate > 0) this.lastRequest = { tokens, estimate };
   }
 
   /** The profile the session sends to now; null on the legacy config path. */
@@ -1083,6 +1191,9 @@ export class Agent {
     }
     const folded = this.restoreAfterFold(result.items);
     this.transcript.replaceAll(folded.items);
+    // A fold keeps the newest items and summarizes the rest; the plan goes back in with the status
+    // line, so what was decided is not something the model has to rediscover.
+    this.appendStatus();
     this.meta.compactions++;
     const summary = typeof result.items[1]?.content === "string" ? result.items[1].content : "";
     this.observe("compaction", {
@@ -1149,6 +1260,10 @@ export class Agent {
         let compactedThisCall = 0;
         /** When the first output of the attempt that answered arrived, from `t0`. */
         let firstOutputMs: number | undefined;
+        /** What the attempt in flight has thought so far; only a call that dies leaves it behind. */
+        let thought = "";
+        /** What the conversation was estimated to weigh when the attempt in flight was sent. */
+        let estimateAtCall = 0;
         // Model call with overflow recovery: if the context is too large, compact
         // the transcript and retry (up to compactionMaxAttempts times).
         for (;;) {
@@ -1157,18 +1272,28 @@ export class Agent {
             // the thought from this moment.
             this.observe("model_start", {});
             firstOutputMs = undefined;
+            estimateAtCall = this.transcript.estimateTokens();
+            thought = "";
             reply = await this.provider.chat(this.transcript.get(), this.tools(), this.cfg, (e) => {
               const ev = e as { type?: string; text?: string };
               if (firstOutputMs === undefined && typeof ev?.text === "string" && (ev.type === "delta" || ev.type === "reasoning_delta")) {
                 firstOutputMs = Date.now() - t0;
               }
               if (ev?.type === "delta" && typeof ev.text === "string") this.observe("text", { delta: ev.text });
-              if (ev?.type === "reasoning_delta" && typeof ev.text === "string") this.observe("reasoning", { delta: ev.text });
+              if (ev?.type === "reasoning_delta" && typeof ev.text === "string") {
+                thought = (thought + ev.text).slice(-FAILURE_THOUGHT_CHARS);
+                this.observe("reasoning", { delta: ev.text });
+              }
               // A server-side search is executed by the provider; it is reported through the same
               // tool events a local tool uses, so the page draws one card for it either way.
               if (ev?.type === "tool_start" || ev?.type === "tool_end") this.observe(ev.type, e);
               this.observe("stream", e);
             }, { signal: controller.signal });
+            // What this request really weighed, against what was estimated for the same
+            // conversation: the next size shown between calls is scaled by it.
+            if (reply.usage.promptTokens > 0 && estimateAtCall > 0) {
+              this.lastRequest = { tokens: reply.usage.promptTokens, estimate: estimateAtCall };
+            }
             break;
           } catch (err) {
             if (controller.signal.aborted) {
@@ -1198,6 +1323,7 @@ export class Agent {
                 // keep it where it was: nothing is put back, and an earlier copy is dropped.
                 const folded = this.restoreAfterFold(result.items, 0);
                 this.transcript.replaceAll(folded.items);
+                this.appendStatus();
                 this.meta.compactions++;
                 compactedThisCall++;
                 const summary = typeof result.items[1]?.content === "string" ? result.items[1].content : "";
@@ -1213,6 +1339,10 @@ export class Agent {
             }
             this.observe("error", { message: msg });
             this.observe("turn_end", { status: "error" });
+            // The next turn must not start from nothing: say what ended this call, and that the
+            // conversation above is still its context.
+            this.appendFailureNote(msg, thought);
+            this.transcript.save();
             // The failure is the reply's first line, whatever the model said before it: a turn that
             // ended on an error and reads only "Working." tells the person nothing about why.
             const said = finalReply || lastReply;
@@ -1228,6 +1358,8 @@ export class Agent {
         // would report the turn as finished when it was cut short.
         if (controller.signal.aborted) {
           this.observe("interrupted", {});
+          this.appendFailureNote("the turn was stopped", thought);
+          this.transcript.save();
           return { reply: finalReply || lastReply, meta: this.meta, status: "interrupted" };
         }
         const took = Date.now() - t0;
@@ -1247,6 +1379,9 @@ export class Agent {
         );
         this.observe("model_call", {
           usage: reply.usage, toolCalls: reply.toolCalls.length, durationMs: took,
+          // What the conversation was estimated to weigh when it was sent. Kept beside the real
+          // figure so a session that is reopened can calibrate its context size again.
+          estimateTokens: estimateAtCall,
           // When the model's first output arrived, counted from the same moment as `durationMs`.
           // A speed is output tokens over the time from there to the end of the call, so the wait
           // before the first token is not counted against the model; a call that streamed nothing
@@ -1364,10 +1499,7 @@ export class Agent {
         }
 
         this.meta.turn++;
-        this.transcript.append({
-          role: "user",
-          content: statusLine(this.meta, this.transcript.estimateTokens(), this.cfg),
-        });
+        this.appendStatus();
         this.transcript.save();
         if (reply.content) lastReply = reply.content;
 

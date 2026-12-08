@@ -372,7 +372,8 @@ test("Anthropic: non-streaming text reply, system split out, usage mapped", asyn
     const result = await provider.chat(messages, [], makeCfg({ model: "claude-test" }));
 
     assert.equal(result.content, "pong");
-    assert.deepEqual(result.usage, { promptTokens: 10, completionTokens: 4, cachedPromptTokens: 2 });
+    // 10 fresh tokens and 2 read from cache: the request weighed 12, and 2 of them were cached.
+    assert.deepEqual(result.usage, { promptTokens: 12, completionTokens: 4, cachedPromptTokens: 2 });
 
     const req = server.requests[0];
     assert.equal(req.url, "/v1/messages");
@@ -487,7 +488,8 @@ test("Anthropic: streaming assembles text and partial tool JSON", async () => {
     assert.equal(result.toolCalls.length, 1);
     assert.equal(result.toolCalls[0].id, "tu2");
     assert.equal(result.toolCalls[0].arguments.command, "echo hi");
-    assert.deepEqual(result.usage, { promptTokens: 7, completionTokens: 9, cachedPromptTokens: 2 });
+    // 7 fresh tokens and 2 read from cache: the request weighed 9, and 2 of them were cached.
+    assert.deepEqual(result.usage, { promptTokens: 9, completionTokens: 9, cachedPromptTokens: 2 });
     assert.ok(events.some((e) => e.type === "delta" && e.text === "Hel"));
     assert.ok(events.some((e) => e.type === "tool_delta"));
   } finally {

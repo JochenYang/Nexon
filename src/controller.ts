@@ -351,6 +351,28 @@ export class SessionController {
     });
     this.agent.setGate((command, tool) => this.gate(command, tool));
     this.agent.meta.turn = record?.turns ?? 0;
+    this.adoptLastMeasurement();
+  }
+
+  /**
+   * What the last call of an earlier run really weighed. The measurement lives in the agent's
+   * memory, so without this a session that is reopened would fall back to the raw estimate and
+   * say that nothing had ever been answered.
+   */
+  private adoptLastMeasurement(): void {
+    try {
+      const lines = fs.readFileSync(this.journal, "utf8").split("\n");
+      for (let at = lines.length - 1; at >= 0; at -= 1) {
+        const line = lines[at].trim();
+        if (!line) continue;
+        const entry = JSON.parse(line) as { type?: string; usage?: { promptTokens?: number }; estimateTokens?: number };
+        if (entry.type !== "model_call") continue;
+        this.agent.adoptMeasurement(Number(entry.usage?.promptTokens ?? 0), Number(entry.estimateTokens ?? 0));
+        return;
+      }
+    } catch {
+      // No journal, or one that cannot be read: the session simply has no measurement to adopt.
+    }
   }
 
   /**
@@ -730,7 +752,7 @@ export class SessionController {
     const info = this.info();
     const cfg = this.agent.cfg;
     const m = this.agent.meta;
-    const tokens = this.agent.transcript.estimateTokens();
+    const tokens = this.agent.contextTokens();
     const window = cfg.contextWindow > 0 ? cfg.contextWindow : 0;
     const overlap = this.overlapsHome();
     return {
@@ -760,6 +782,8 @@ export class SessionController {
       context_tokens: tokens,
       context_window: window,
       context_share: window ? Math.min(1, tokens / window) : null,
+      /** What the last call's request really weighed; null until a call has been answered. */
+      context_actual: this.agent.lastRequestTokens(),
       cost: m.inputTokens ? `$${m.costUsd.toFixed(2)}` : "",
       model_calls: m.modelCalls,
       since: this.since,
@@ -871,11 +895,15 @@ export class SessionController {
   }
 
   /** The transcript item by item, for looking at. */
-  context(): { items: ReturnType<typeof itemSummary>[]; tokens: number; window: number; path: string } {
+  context(): { items: ReturnType<typeof itemSummary>[]; tokens: number; shown: number; actual: number | null; window: number; path: string } {
     const items = this.agent.transcript.get().map(itemSummary);
     const tokens = this.agent.transcript.estimateTokens();
     return {
-      items, tokens, window: this.agent.cfg.contextWindow,
+      items, tokens,
+      // The size to show: the estimate, calibrated by the last real measurement.
+      shown: this.agent.contextTokens(),
+      actual: this.agent.lastRequestTokens(),
+      window: this.agent.cfg.contextWindow,
       path: path.join(this.store.dir(this.id), "transcript.json"),
     };
   }

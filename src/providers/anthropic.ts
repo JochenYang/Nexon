@@ -273,12 +273,21 @@ const ANTHROPIC_BLOCK_TYPES = new Set([
   "image", "document", "tool_result",
 ]);
 
+/**
+ * Anthropic reports the cached part of a request beside `input_tokens`, where the other two wires
+ * count it inside the prompt. `promptTokens` here is the whole request — what fills the context
+ * window — and `cachedPromptTokens` the part of it that was read from cache, so that the context
+ * size and the cost of a call mean the same thing whichever wire answered.
+ */
 function usageFrom(raw: unknown): Usage {
   const u = asRecord(raw) ?? {};
+  const fresh = num(u.input_tokens);
+  const cacheRead = num(u.cache_read_input_tokens);
+  const cacheWritten = num(u.cache_creation_input_tokens);
   return {
-    promptTokens: num(u.input_tokens),
+    promptTokens: fresh + cacheRead + cacheWritten,
     completionTokens: num(u.output_tokens),
-    cachedPromptTokens: num(u.cache_read_input_tokens),
+    cachedPromptTokens: cacheRead,
   };
 }
 
@@ -336,7 +345,14 @@ function parseReply(
 ): ModelReply {
   const root = asRecord(payload);
   if (!root) throw new Error(`unexpected Anthropic response from ${sanitizeUrl(url)}: expected an object`);
-  if (root.type === "error") throw new Error(`Anthropic error: ${redactKey(errorMessage(root), key)}`);
+  if (root.type === "error") {
+    const err = new Error(`Anthropic error: ${redactKey(errorMessage(root), key)}`);
+    // A refusal for the request's own shape would come again: it is marked like a 4xx so the call
+    // is not tried again. The streamed path marks the same errors.
+    const shape = asRecord(root.error)?.type;
+    if (typeof shape === "string" && REQUEST_SHAPE_ERRORS.has(shape)) (err as { status?: number }).status = 400;
+    throw err;
+  }
 
   const blocks = root.content;
   if (!Array.isArray(blocks)) {
@@ -498,8 +514,15 @@ function wait(ms: number, signal: AbortSignal | undefined): Promise<void> {
  */
 function upstreamErrorText(payload: unknown): string {
   const root = asRecord(payload);
-  // Some upstreams send the reason as a plain string where others send an object.
-  if (typeof root?.error === "string" && root.error.trim()) return root.error.trim();
+  // Some upstreams send the reason as a plain string where others send an object. The id the
+  // provider's own log is keyed by is often beside the error, and is kept either way.
+  if (typeof root?.error === "string" && root.error.trim()) {
+    const ids = ["request_id", "trace_id"]
+      .map((name) => [name, root[name]] as const)
+      .filter(([, value]) => typeof value === "string" && value.trim() !== "")
+      .map(([name, value]) => `${name}=${String(value).trim()}`);
+    return [root.error.trim(), ...ids].join(" ");
+  }
   const err = asRecord(root?.error) ?? root;
   const parts: string[] = [];
   for (const name of ["type", "code", "message", "msg", "detail", "request_id", "trace_id"]) {
@@ -813,7 +836,13 @@ export class AnthropicProvider implements Provider {
         const deltaUsage = asRecord(event.usage);
         if (deltaUsage) {
           if (typeof deltaUsage.output_tokens === "number") usage.completionTokens = deltaUsage.output_tokens;
-          if (typeof deltaUsage.input_tokens === "number") usage.promptTokens = deltaUsage.input_tokens;
+          // A delta that restates the input side replaces what `message_start` said, the same way
+          // the whole request is counted there: cached reads and writes beside the fresh tokens.
+          if (typeof deltaUsage.input_tokens === "number") {
+            usage.promptTokens = deltaUsage.input_tokens
+              + num(deltaUsage.cache_read_input_tokens)
+              + num(deltaUsage.cache_creation_input_tokens);
+          }
           if (typeof deltaUsage.cache_read_input_tokens === "number") {
             usage.cachedPromptTokens = deltaUsage.cache_read_input_tokens;
           }

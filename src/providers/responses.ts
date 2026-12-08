@@ -311,7 +311,12 @@ function parseReply(
     throw new Error(`unexpected Responses payload from ${sanitizeUrl(url)}: expected an object`);
   }
   if (root.error !== undefined || root.status === "failed") {
-    throw new Error(`Responses error: ${redact(errorMessageOf(root), key)}`);
+    const err = new Error(`Responses error: ${redact(errorMessageOf(root), key)}`);
+    // A refusal for the request's own shape would come again: it is marked like a 4xx so the call
+    // is not tried again. The streamed path marks the same errors.
+    const shape = asRecord(root.error)?.code ?? asRecord(root.error)?.type;
+    if (typeof shape === "string" && REQUEST_SHAPE_ERRORS.has(shape)) (err as { status?: number }).status = 400;
+    throw err;
   }
 
   const output = Array.isArray(root.output) ? root.output : [];
@@ -446,8 +451,15 @@ function wait(ms: number, signal: AbortSignal | undefined): Promise<void> {
  */
 function upstreamErrorText(payload: unknown): string {
   const root = asRecord(payload);
-  // Some upstreams send the reason as a plain string where others send an object.
-  if (typeof root?.error === "string" && root.error.trim()) return root.error.trim();
+  // Some upstreams send the reason as a plain string where others send an object. The id the
+  // provider's own log is keyed by is often beside the error, and is kept either way.
+  if (typeof root?.error === "string" && root.error.trim()) {
+    const ids = ["request_id", "trace_id"]
+      .map((name) => [name, root[name]] as const)
+      .filter(([, value]) => typeof value === "string" && value.trim() !== "")
+      .map(([name, value]) => `${name}=${String(value).trim()}`);
+    return [root.error.trim(), ...ids].join(" ");
+  }
   const err = asRecord(root?.error) ?? root;
   const parts: string[] = [];
   for (const name of ["type", "code", "message", "msg", "detail", "request_id", "trace_id"]) {
@@ -471,6 +483,8 @@ const REQUEST_SHAPE_ERRORS = new Set([
   "authentication_error",
   "permission_error",
   "request_too_large",
+  // The conversation no longer fits the window: the same request would be refused the same way.
+  "context_length_exceeded",
 ]);
 
 interface StreamState {
