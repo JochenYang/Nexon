@@ -9,9 +9,11 @@ import { isTrusted, nexonHome } from "./session.js";
  * `<home>/memory/`, with `MEMORY.md` as the index the system prompt receives.
  *
  * Design constraints:
- *  - Only explicitly saved entries exist. Nothing summarizes a conversation.
- *  - The model reads the index (name, description, file), never the bodies; it
- *    opens a file with bash when a hook actually applies.
+ *  - An entry exists because the model chose to save it (or the person did, from the settings
+ *    page). Nothing here summarizes a conversation on its own: what is worth keeping is the
+ *    model's judgement, and the harness only validates the file it writes.
+ *  - The model reads the index (name, description, file) and opens an entry through the memory
+ *    tool when it applies; bodies are never pushed into the prompt.
  *  - Memory is gated by folder trust: an untrusted folder neither injects nor
  *    writes (the same `isTrusted` semantics skills and MCP use).
  *  - A write is scanned for credential-shaped text and refused, because a
@@ -61,6 +63,10 @@ export interface MemoryIndex {
   truncated: boolean;
   /** How many entries exist (not how many are listed). */
   count: number;
+  /** The folder the entries live in. */
+  dir: string;
+  /** Whether this folder's memory may be read and written at all. */
+  trusted: boolean;
 }
 
 export interface MemoryOptions {
@@ -307,9 +313,9 @@ export class MemoryStore {
    */
   index(): MemoryIndex {
     const entries = this.list();
-    if (entries.length === 0) return { text: "", truncated: false, count: 0 };
+    if (entries.length === 0) return { text: "", truncated: false, count: 0, dir: this.dir, trusted: this.trusted };
     const header = [
-      "Memory: entries the person asked you to keep across sessions. Read a file with bash when its hook applies; do not assume its contents.",
+      "Entries saved in earlier sessions, one line each. Read an entry with the memory tool before relying on what it says.",
       `Memory folder: ${this.dir}`,
     ];
     const selected = entries.slice(0, MAX_PROMPT_ENTRIES);
@@ -320,7 +326,7 @@ export class MemoryStore {
       text = text.slice(0, Math.max(0, MAX_PROMPT_CHARS - marker.length)) + marker;
       truncated = true;
     }
-    return { text, truncated, count: entries.length };
+    return { text, truncated, count: entries.length, dir: this.dir, trusted: this.trusted };
   }
 
   /**
@@ -411,6 +417,6 @@ export function memoryIndexText(opts: MemoryOptions = {}): MemoryIndex {
     return new MemoryStore(opts).index();
   } catch {
     // Memory must never stop a session from starting.
-    return { text: "", truncated: false, count: 0 };
+    return { text: "", truncated: false, count: 0, dir: "", trusted: false };
   }
 }

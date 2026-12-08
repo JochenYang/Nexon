@@ -32,14 +32,17 @@ class ScriptProvider implements Provider {
 }
 
 test("runtime prompt stays concise and names the tools", () => {
-  const p = RUNTIME_PROMPT("/x/transcript.json");
+  // A home and a folder that are not trusted, so what is measured is the prompt itself and not
+  // whatever memory this machine's own home happens to hold for the folder the tests run in.
+  const p = RUNTIME_PROMPT("/x/transcript.json", { home: "/nonexistent-nexon-home", cwd: "/nonexistent-nexon-cwd" });
   const words = p.split(/\s+/).length;
   // The bound is what the prompt is allowed to be, not what it was when it was first written: the
   // Plan paragraph carries the rules of the todo list the page draws (one list per task, statuses
   // that are true, an omitted block that keeps the list, an empty array that takes it off the
   // screen, a fence that is always closed). Shortening it means dropping a rule the page depends on.
   assert.ok(words >= 150 && words <= 400, `prompt words=${words}`);
-  assert.match(p, /Tools: bash, read, write, edit, grep, find, fetch, websearch/);
+  assert.match(p, /Tools: bash, read, write, edit, grep, find, fetch, websearch\./);
+  assert.ok(!p.includes("Memory:"), "a folder that is not trusted is told nothing about memory");
   assert.match(p, /transcript\.json/);
   assert.equal(BASH_TOOL.function.name, "bash");
 });

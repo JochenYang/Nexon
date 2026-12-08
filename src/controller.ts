@@ -24,7 +24,7 @@ import { compactTranscript } from "./compact.js";
 import { oneLine } from "./text.js";
 import { isReasoningEffort, type Provider } from "./provider.js";
 import { modelEntry, modelInputs } from "./providers/store.js";
-import { redactSecrets } from "./memory.js";
+import { MemoryStore, redactSecrets } from "./memory.js";
 import type { Config, ChatMessage, ContentPart } from "./types.js";
 
 /** One event of the page's protocol. `seq` is set when it is emitted. */
@@ -216,6 +216,61 @@ interface QueuedMessage {
 }
 
 
+/** How many of the newest messages one memory extraction reads. */
+const MEMORY_EXTRACTION_MESSAGES = 40;
+/** The first line of the extraction prompt: a direct call that is not part of a turn. */
+export const MEMORY_EXTRACTION_PROMPT = "You are deciding what to keep in your own memory of this project, from the part of a conversation shown below.";
+/** How much of each of them it is shown. */
+const MEMORY_EXTRACTION_MESSAGE_CHARS = 1_500;
+/** How long the extraction call may take before it is given up on. */
+const MEMORY_EXTRACTION_TIMEOUT_MS = 60_000;
+/** How many entries one answer may name, saved or removed. */
+const MEMORY_EXTRACTION_MAX_ENTRIES = 5;
+
+/** What an extraction answer may name; anything else in the answer is ignored. */
+interface MemoryExtraction {
+  save: { name: string; description: string; type: string; body: string }[];
+  remove: string[];
+}
+
+/**
+ * The entries an extraction answer names. The answer is asked to be JSON and nothing else; a model
+ * that wrapped it in prose or a fence still gets its object read, and one that answered with
+ * something else gets nothing kept rather than a guess.
+ */
+function parseMemoryExtraction(text: string): MemoryExtraction {
+  const nothing: MemoryExtraction = { save: [], remove: [] };
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start < 0 || end <= start) return nothing;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text.slice(start, end + 1));
+  } catch {
+    return nothing;
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return nothing;
+  const record = raw as Record<string, unknown>;
+  const save = Array.isArray(record.save) ? record.save : [];
+  const remove = Array.isArray(record.remove) ? record.remove : [];
+  const entries = save.slice(0, MEMORY_EXTRACTION_MAX_ENTRIES).flatMap((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return [];
+    const row = item as Record<string, unknown>;
+    if (typeof row.name !== "string" || typeof row.body !== "string") return [];
+    return [{
+      name: row.name,
+      description: typeof row.description === "string" ? row.description : "",
+      type: typeof row.type === "string" ? row.type : "user",
+      body: row.body,
+    }];
+  });
+  return {
+    save: entries,
+    remove: remove.filter((name): name is string => typeof name === "string").slice(0, MEMORY_EXTRACTION_MAX_ENTRIES),
+  };
+}
+
+
 /**
  * One interactive session: the page's messages go in, the model's work comes
  * back as the events the page draws. The transcript on disk is the same one the
@@ -228,6 +283,9 @@ export class SessionController {
   private store: SessionStore;
   private listeners = new Set<(ev: UiEvent) => void>();
   private journal: string;
+  /** The memory extraction that is running, and the messages a later turn left for the next one. */
+  private extracting: Promise<void> | null = null;
+  private extractionPending: ChatMessage[] | null = null;
   private seq = 0;
   private asked = 0;
   private liveText = "";
@@ -415,6 +473,11 @@ export class SessionController {
         : Array.isArray(m.content) ? m.content.map((p) => (p.type === "text" ? p.text : "[image]")).join("") : "";
       const calls = m.role === "assistant" && m.tool_calls?.length
         ? ` (called ${m.tool_calls.map((c) => c.name).join(", ")})` : "";
+      // The person's own messages are given whole, up to a point, so a constraint can be carried
+      // over in the words it was stated in; everything else is cut to what a summary needs.
+      if (m.role === "user" && !text.startsWith("[nexon]")) {
+        return `[user] ${text.length > 6_000 ? `${text.slice(0, 4_000)}\n…[${text.length - 5_000} characters not repeated]…\n${text.slice(-1_000)}` : text}`;
+      }
       return `[${m.role}${calls}] ${text.replace(/\s+/g, " ").slice(0, 1500)}`;
     });
     const prompt = [
@@ -425,13 +488,16 @@ export class SessionController {
       "1. Primary request and intent",
       "2. Key technical concepts",
       "3. Files and code sections (the paths, and what matters in each)",
-      "4. Errors and fixes",
-      "5. Pending tasks",
-      "6. Current work",
-      "7. Next step",
-      "Keep every constraint the person stated, and every command, path and decision the work depends on.",
+      "4. Decisions settled, and questions still open",
+      "5. Errors and fixes",
+      "6. Pending tasks",
+      "7. Current work",
+      "8. Next step",
+      "Keep every constraint the person stated, and every command, path and decision the work depends on; carry a constraint in the words the person used.",
+      "Keep a decision and an open question apart: an open question is not a decision, and must not be written as one.",
+      "Anything the conversation says is finished but that was never run or checked goes under an explicit `unverified` mark, not among the things that are done.",
+      "The plan of record is put back from its live source after this summary, so do not copy a task list into it.",
       "If the messages already contain an earlier summary of this conversation, merge it: keep what is still true, drop what is stale, and do not copy it as it is.",
-      "Do not mention that the conversation was compacted or summarized.",
       "Stay under 700 words.",
       previous ? `Fold in this earlier summary:\n${previous}` : "",
       "Messages:",
@@ -578,6 +644,93 @@ export class SessionController {
       fs.appendFileSync(this.journal, JSON.stringify(entry) + "\n", "utf8");
     } catch {
       // The journal is a convenience for reloads; the transcript is the record.
+    }
+  }
+
+  /**
+   * After a finished turn, ask the model what is worth keeping in memory. It runs beside the
+   * conversation: the turn is over and the page has its answer before this call is made, nothing
+   * here touches the transcript, and a failure is a line in the journal and nothing more. One
+   * extraction runs at a time; a turn that ends while one runs leaves the newer messages to be
+   * read next, so the latest turn is never dropped and old ones are never queued up.
+   */
+  private scheduleMemoryExtraction(): void {
+    if (!this.provider || !this.trusted()) return;
+    const messages = this.agent.transcript.get().filter((item) => item.role !== "system").slice(-MEMORY_EXTRACTION_MESSAGES);
+    if (!messages.some((item) => item.role === "user")) return;
+    if (this.extracting) {
+      this.extractionPending = messages;
+      return;
+    }
+    this.extracting = this.extractMemory(messages).catch(() => undefined).finally(() => {
+      this.extracting = null;
+      const pending = this.extractionPending;
+      this.extractionPending = null;
+      if (pending) {
+        this.extracting = this.extractMemory(pending).catch(() => undefined).finally(() => { this.extracting = null; });
+      }
+    });
+  }
+
+  /** One call that answers with JSON; the entries it names go through the store's own validation. */
+  private async extractMemory(messages: ChatMessage[]): Promise<void> {
+    const provider = this.provider;
+    if (!provider) return;
+    const store = new MemoryStore({ home: this.store.home, cwd: this.cwd });
+    if (!store.trusted) return;
+    const existing = store.list();
+    const lines = messages.map((m) => {
+      const text = typeof m.content === "string" ? m.content
+        : Array.isArray(m.content) ? m.content.map((p) => (p.type === "text" ? p.text : "[image]")).join("") : "";
+      const calls = m.role === "assistant" && m.tool_calls?.length
+        ? ` (called ${m.tool_calls.map((c) => c.name).join(", ")})` : "";
+      return `[${m.role}${calls}] ${text.replace(/\s+/g, " ").slice(0, MEMORY_EXTRACTION_MESSAGE_CHARS)}`;
+    });
+    const prompt = [
+      MEMORY_EXTRACTION_PROMPT,
+      "Later sessions read this memory before they start.",
+      "Answer with JSON only: no prose, no code fence, no tool call. The shape is",
+      '{"save": [{"name": "...", "description": "...", "type": "user|feedback|project|reference", "body": "..."}], "remove": ["name"]}.',
+      "Keep only what will still matter in another session: who the person is and how they want to work, a correction they gave you, a fact about the project that the code does not record, where something lives outside this folder.",
+      "Do not keep what the repository already records (its structure, a past fix, its history), what only matters to this conversation, or a record of work that was merely finished. If you are not sure it will matter later, leave it out.",
+      "When the person asked you to remember something, keep it.",
+      "When an entry below already covers it, save under that entry's name so it is updated rather than added twice. When an entry has turned out to be wrong, put its name in \"remove\".",
+      "Never keep a credential, a key or a token.",
+      "If nothing is worth keeping, answer {\"save\": [], \"remove\": []}.",
+      existing.length ? `Entries already saved:\n${existing.map((entry) => `- ${entry.name} (${entry.type}): ${entry.description}`).join("\n")}` : "No entries are saved yet.",
+      "Conversation:",
+      ...lines,
+    ].join("\n");
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), MEMORY_EXTRACTION_TIMEOUT_MS);
+    const saved: string[] = [];
+    const removed: string[] = [];
+    try {
+      const reply = await provider.chat([{ role: "user", content: prompt }], [], this.agent.cfg, undefined,
+        { signal: controller.signal });
+      const answer = parseMemoryExtraction(String(reply.content ?? ""));
+      for (const entry of answer.save) {
+        try {
+          store.write(entry);
+          saved.push(entry.name);
+        } catch {
+          // An entry that fails the store's validation is not kept; the rest still is.
+        }
+      }
+      for (const name of answer.remove) {
+        try {
+          if (store.remove(name)) removed.push(name);
+        } catch {
+          // Nothing to remove, or the folder stopped being trusted.
+        }
+      }
+    } finally {
+      clearTimeout(timer);
+      try {
+        fs.appendFileSync(this.journal, `${JSON.stringify({ type: "memory_extraction", saved, removed, at: Date.now() / 1000 })}\n`, "utf8");
+      } catch {
+        // The journal is a convenience; what was kept is on disk in the memory folder.
+      }
     }
   }
 
@@ -1637,7 +1790,7 @@ export class SessionController {
       return { removed: 0, summaryChars: 0, tokens: this.agent.transcript.estimateTokens() };
     }
     const folded = this.agent.restoreAfterFold(result.items);
-    this.agent.transcript.replaceAll(folded.items);
+    this.agent.transcript.replaceAll(this.agent.withJournalPointer(folded.items));
     this.agent.transcript.save();
     this.agent.meta.compactions += 1;
     this.emit({
@@ -1749,7 +1902,10 @@ export class SessionController {
       this.emit({ type: "turn_end", status, summary, at: Date.now() / 1000, state: this.state() });
       // A finished turn is when the model has enough to name the conversation. The call is started
       // without awaiting so the next queued message does not wait on it.
-      if (status === "done") this.startNaming(text, result.reply);
+      if (status === "done") {
+        this.startNaming(text, result.reply);
+        this.scheduleMemoryExtraction();
+      }
       // The label says where the list was read from, so the page knows where to ask for each
       // file's diff: the repository, or this conversation's first snapshot.
       const changes = this.changes();

@@ -5,7 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 
 import { INSTRUCTION_FILES, instructionPrompt, listInstructions } from "../src/instructions.js";
-import { NAMING_PROMPT } from "./fixtures/naming.js";
+import { NAMING_PROMPT, MEMORY_EXTRACTION_PROMPT } from "./fixtures/naming.js";
 
 /**
  * The instruction files a project keeps are named in the model's prompt for it to read. Which ones
@@ -122,8 +122,9 @@ test("end to end: the model's prompt names the folder's instruction file once th
   const provider = {
     async chat(messages: Array<{ role: string; content: unknown }>) {
       const first = String(messages[0]?.content ?? "");
-      // Naming is the controller's own call, not a turn: it is not part of what the prompt shows.
-      if (messages.length === 1 && first.startsWith(NAMING_PROMPT)) {
+      // Naming and the memory extraction are the controller's own calls, not turns: they are not
+      // part of what the prompt shows.
+      if (messages.length === 1 && (first.startsWith(NAMING_PROMPT) || first.startsWith(MEMORY_EXTRACTION_PROMPT))) {
         return { content: "", toolCalls: [], usage: { promptTokens: 1, completionTokens: 1, cachedPromptTokens: 0 } };
       }
       prompts.push(first);

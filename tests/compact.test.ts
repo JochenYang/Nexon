@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { compactTranscript, RESTORE_PREFIX } from "../src/compact.js";
+import { compactTranscript, RESTORE_PREFIX, SUM_PREFIX } from "../src/compact.js";
 import { isOverflow } from "../src/provider.js";
 import { Agent } from "../src/agent.js";
 import type { ChatMessage } from "../src/types.js";
@@ -19,7 +19,7 @@ test("compactTranscript: keeps system + recent, summarizes the middle", async ()
   assert.ok(r, "compaction happened");
   assert.equal(r!.items[0].role, "system");
   assert.equal(r!.items[1].role, "user");
-  assert.ok(String(r!.items[1].content).includes("compacted"));
+  assert.ok(String(r!.items[1].content).startsWith(SUM_PREFIX), "the summary is the model's own working notes");
   assert.ok(String(r!.items[1].content).includes("message 0"));
   assert.equal(r!.items.length, 8); // system + summary + 6 recent
   assert.ok(r!.removed > 0);

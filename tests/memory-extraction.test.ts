@@ -1,0 +1,247 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+
+import { SessionController } from "../src/controller.js";
+import { MemoryStore } from "../src/memory.js";
+import type { Provider } from "../src/provider.js";
+import { RUNTIME_PROMPT } from "../src/prompt.js";
+import { SessionStore, trustFolder } from "../src/session.js";
+import type { ChatMessage, ModelReply } from "../src/types.js";
+
+/**
+ * What happens after a finished turn: one call asks the model what is worth keeping, and what it
+ * names goes through the memory store. It runs beside the conversation — the turn is over before
+ * the call is made, the transcript is not touched, and a bad answer keeps nothing.
+ */
+
+const EXTRACTION_PREFIX = "You are deciding what to keep";
+
+function temp(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function usage(): ModelReply["usage"] {
+  return { promptTokens: 10, completionTokens: 10, cachedPromptTokens: 0 };
+}
+
+/** Answers the turn with `turn`, and the extraction with whatever `extraction` returns. */
+class TurnProvider implements Provider {
+  prompts: string[] = [];
+  extractionCalls = 0;
+  constructor(private turn: () => ModelReply, private extraction: () => Promise<ModelReply> | ModelReply) {}
+  async chat(messages: ChatMessage[]): Promise<ModelReply> {
+    const text = messages.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n");
+    this.prompts.push(text);
+    if (text.startsWith(EXTRACTION_PREFIX)) {
+      this.extractionCalls += 1;
+      return this.extraction();
+    }
+    return this.turn();
+  }
+}
+
+function json(value: unknown): ModelReply {
+  return { content: JSON.stringify(value), toolCalls: [], usage: usage() };
+}
+
+function fixture(trusted: boolean, provider: Provider): {
+  controller: SessionController;
+  home: string;
+  cwd: string;
+  store: MemoryStore;
+  cleanup: () => void;
+} {
+  const dir = temp("nexon-memext-");
+  const home = path.join(dir, "home");
+  const cwd = path.join(dir, "work");
+  fs.mkdirSync(cwd, { recursive: true });
+  if (trusted) trustFolder(cwd, home);
+  const session = new SessionStore(home);
+  const record = session.create(cwd);
+  const controller = new SessionController({ id: record.id, cwd: record.cwd, store: session, provider });
+  return {
+    controller,
+    home,
+    cwd,
+    store: new MemoryStore({ home, cwd }),
+    cleanup: () => {
+      controller.close();
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    },
+  };
+}
+
+/** Send one message and wait until the turn is over. */
+async function turn(controller: SessionController, text: string): Promise<void> {
+  const idle = new Promise<void>((resolve) => {
+    const off = controller.subscribe((event) => { if (event.type === "idle") { off(); resolve(); } });
+  });
+  assert.equal(controller.send(text).result, "sent");
+  await idle;
+}
+
+async function untilSaved(store: MemoryStore, name: string, ms = 8_000): Promise<boolean> {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    if (store.list().some((entry) => entry.name === name)) return true;
+    if (Date.now() > deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
+test("a finished turn is followed by one extraction, and what it names is kept for the next session", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const provider = new TurnProvider(
+    () => ({ content: "好的，我记住了。", toolCalls: [], usage: usage() }),
+    async () => { await gate; return json({ save: [{ name: "commit-verified-line", description: "how a commit message ends", type: "feedback", body: "The last body line must be `Verified: …`." }], remove: [] }); },
+  );
+  const f = fixture(true, provider);
+  try {
+    await turn(f.controller, "记住：提交信息最后一行必须是 Verified: …");
+    const lengthAtIdle = f.controller.agent.transcript.get().length;
+    assert.equal(f.controller.busy, false, "the turn is over");
+    assert.equal(provider.extractionCalls, 1, "the extraction was started");
+    assert.equal(f.store.list().length, 0, "and the turn did not wait for it");
+
+    release();
+    assert.ok(await untilSaved(f.store, "commit-verified-line"), "the entry is written once the call answers");
+    assert.equal(f.controller.agent.transcript.get().length, lengthAtIdle, "the transcript was not touched");
+    assert.match(String(f.store.read("commit-verified-line")?.body), /Verified:/);
+
+    // The next session in this folder is told about it.
+    const prompt = RUNTIME_PROMPT(path.join(f.cwd, "next", "transcript.json"), { home: f.home, cwd: f.cwd });
+    assert.match(prompt, /commit-verified-line/);
+    assert.match(prompt, /how a commit message ends/);
+
+    const extraction = provider.prompts.find((p) => p.startsWith(EXTRACTION_PREFIX)) ?? "";
+    assert.match(extraction, /When the person asked you to remember something, keep it/);
+    assert.match(extraction, /If you are not sure it will matter later, leave it out/);
+    assert.match(extraction, /Never keep a credential, a key or a token/);
+    assert.match(extraction, /No entries are saved yet/);
+    assert.match(extraction, /\[user\] 记住：提交信息最后一行必须是 Verified: …/);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("the extraction sees the entries already saved, and may update or remove one", async () => {
+  const provider = new TurnProvider(
+    () => ({ content: "好。", toolCalls: [], usage: usage() }),
+    () => json({
+      save: [{ name: "user-role", description: "who the person is", type: "user", body: "They write in Chinese and read diffs." }],
+      remove: ["stale-note"],
+    }),
+  );
+  const f = fixture(true, provider);
+  try {
+    f.store.write({ name: "user-role", description: "who the person is", type: "user", body: "They write in Chinese." });
+    f.store.write({ name: "stale-note", description: "an old note", type: "project", body: "It was wrong." });
+    await turn(f.controller, "顺便说一下，我也会看 diff");
+    assert.ok(await untilSaved(f.store, "user-role"));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.match(String(f.store.read("user-role")?.body), /read diffs/, "the existing entry was updated, not doubled");
+    assert.equal(f.store.list().length, 1, "the wrong entry was removed");
+    const extraction = provider.prompts.find((p) => p.startsWith(EXTRACTION_PREFIX)) ?? "";
+    assert.match(extraction, /- user-role \(user\): who the person is/);
+    assert.match(extraction, /- stale-note \(project\): an old note/);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("a turn that did not finish schedules nothing", async () => {
+  const provider = new TurnProvider(
+    () => { throw new Error("upstream is unwell"); },
+    () => json({ save: [{ name: "x", description: "d", type: "user", body: "b" }], remove: [] }),
+  );
+  const f = fixture(true, provider);
+  try {
+    await turn(f.controller, "做点事");
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(provider.extractionCalls, 0, "nothing is kept from a turn that failed");
+    assert.equal(f.store.list().length, 0);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("an answer that is not JSON keeps nothing, and a bad entry does not stop the good one", async () => {
+  const provider = new TurnProvider(
+    () => ({ content: "好。", toolCalls: [], usage: usage() }),
+    () => ({
+      content: "I think the person prefers Chinese, but I am not sure.\n```json\n{\"save\": [{\"name\": \"Bad Name!\", \"body\": \"x\"}, {\"name\": \"user-language\", \"description\": \"the language they write in\", \"type\": \"user\", \"body\": \"They write in Chinese.\"}], \"remove\": []}\n```",
+      toolCalls: [],
+      usage: usage(),
+    }),
+  );
+  const f = fixture(true, provider);
+  try {
+    await turn(f.controller, "我一般用中文");
+    assert.ok(await untilSaved(f.store, "user-language"), "the valid entry behind the prose and the fence is kept");
+    assert.equal(f.store.list().length, 1, "the entry the store refuses is not");
+    assert.equal(f.controller.busy, false, "and the session is as it was");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("an entry that carries a credential is refused by the store", async () => {
+  const provider = new TurnProvider(
+    () => ({ content: "好。", toolCalls: [], usage: usage() }),
+    () => json({
+      save: [{ name: "api-access", description: "how to reach the service", type: "reference", body: "Authorization: Bearer sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }],
+      remove: [],
+    }),
+  );
+  const f = fixture(true, provider);
+  try {
+    await turn(f.controller, "这是访问方式");
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    assert.equal(f.store.list().length, 0);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("a folder that is not trusted is asked nothing", async () => {
+  const provider = new TurnProvider(
+    () => ({ content: "好。", toolCalls: [], usage: usage() }),
+    () => json({ save: [{ name: "x", description: "d", type: "user", body: "b" }], remove: [] }),
+  );
+  const f = fixture(false, provider);
+  try {
+    await turn(f.controller, "记住这个");
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(provider.extractionCalls, 0);
+    assert.equal(f.store.list().length, 0);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("a turn that ends while an extraction runs leaves the newer turn to the next one", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let first = true;
+  const provider = new TurnProvider(
+    () => ({ content: "好。", toolCalls: [], usage: usage() }),
+    async () => {
+      if (first) { first = false; await gate; }
+      return json({ save: [{ name: "second-turn", description: "from the newer turn", type: "project", body: "The newer turn said this." }], remove: [] });
+    },
+  );
+  const f = fixture(true, provider);
+  try {
+    await turn(f.controller, "第一件事");
+    await turn(f.controller, "第二件事");
+    assert.equal(provider.extractionCalls, 1, "one extraction at a time");
+    release();
+    assert.ok(await untilSaved(f.store, "second-turn"), "the newer turn was not dropped");
+  } finally {
+    f.cleanup();
+  }
+});

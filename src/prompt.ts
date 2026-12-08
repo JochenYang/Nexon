@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { memoryIndexText, type MemoryOptions } from "./memory.js";
+import { memoryIndexText, type MemoryIndex, type MemoryOptions } from "./memory.js";
 
 /**
  * The folder a session belongs to. Session folders carry `info.json` with the
@@ -67,10 +67,27 @@ export function withLimits(system: string, limits: PromptLimits): string {
  * is appended when the folder is trusted and has entries; bodies stay on disk
  * and the model reads them with its existing file access.
  */
+/**
+ * What the model is told about its memory. It says what kind of thing lasts and leaves the
+ * judgement to the model: nothing here decides when something is remembered, and nothing
+ * summarizes a conversation on the model's behalf.
+ */
+function memorySection(index: MemoryIndex): string {
+  const rules = [
+    `Memory: you keep notes about this project across sessions in ${index.dir}, one file per entry.`,
+    "Use the memory tool while you work to read an entry or to list them; read an entry before relying on what it says.",
+    "Writing is not something you do during a turn. When the turn is over, a separate pass reads it and writes what is worth keeping: say in your reply what should be kept, and it is saved then.",
+    "What lasts is what will still matter in another session: who the person is and how they want to work, a correction they gave you, a fact about the project that the code does not record, where something lives outside this folder. What the repository already records (its structure, a past fix, its history), what only matters to this conversation, and a mere record of finished work do not last.",
+    "Never put a credential, a key or a token in an entry.",
+  ].join("\n");
+  return index.text ? `${rules}\n\n${index.text}` : rules;
+}
+
 export const RUNTIME_PROMPT = (transcriptPath: string, memory: MemoryOptions = {}, limits?: PromptLimits): string => {
+  const index = memoryIndexText({ ...memory, cwd: memory.cwd ?? sessionFolder(transcriptPath) });
   const base = `You are a coding agent inside a minimal framework: one loop sends this conversation to you, executes the tools you call, and appends their results. Nothing else is decided for you; how you approach the task and use your context is yours. Complete it as efficiently and accurately as possible.
 
-Tools: bash, read, write, edit, grep, find, fetch, websearch.
+Tools: bash, read, write, edit, grep, find, fetch, websearch${index.trusted ? ", memory" : ""}.
 
 Use read for files (it returns an image, or a text description when the current model does not accept images), grep/find for search, and edit/write for changes instead of cat, sed, shell search or redirection.
 
@@ -79,9 +96,8 @@ Plan: when you and the user agree on a plan, or you make one for a multi-step ta
 Your editable context is in ${transcriptPath}, rewritten after every turn. Edit it to remove, shorten or reorganize anything; your version is what gets sent next. Trim what no longer matters. To view an image, edit a message's "content" there into an array of parts and add {"type":"image_url","image_url":{"url":"<data-uri-or-http-url>"}}; you will see it next turn.
 
 After each turn the framework appends one line with the turn number, context size, tokens, cost and elapsed time. Do not stop to ask whether to go on: keep working until the task is done. A tool that failed is not a reason to stop — read what it said and try another way. When the task is done, reply without calling a tool: that reply ends the task, so say what was produced and where.`;
-  const index = memoryIndexText({ ...memory, cwd: memory.cwd ?? sessionFolder(transcriptPath) });
-  const withIndex = index.text ? `${base}\n\n${index.text}` : base;
-  return limits ? withLimits(withIndex, limits) : withIndex;
+  const withMemory = index.trusted ? `${base}\n\n${memorySection(index)}` : base;
+  return limits ? withLimits(withMemory, limits) : withMemory;
 };
 
 /** The bash tool, in OpenAI Chat Completions function-calling shape. */

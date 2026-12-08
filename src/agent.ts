@@ -6,13 +6,13 @@ import { FallbackProvider, OpenAIChatProvider, OpenAIJsonProvider, type Provider
 import { providerForResolved } from "./providers/factory.js";
 import { resolveProvider, type ResolvedProvider } from "./providers/resolve.js";
 import { lookupModelCached } from "./providers/model-catalog.js";
-import { loadSettings, disabledTools, nexonHome } from "./session.js";
+import { loadSettings, disabledTools, isTrusted, nexonHome } from "./session.js";
 import { modelEntry, modelInputs, readSearchKey } from "./providers/store.js";
 import { runBash, truncateMiddle, filterEnv, type BashResult } from "./bash.js";
 import { Transcript } from "./transcript.js";
 import { WorkspaceFingerprint } from "./workspace.js";
 import { ProgressTracker, STALL_NUDGE, WRAP_UP_INSTRUCTION, commandShape } from "./progress.js";
-import { compactTranscript, insertRestoredMessage, isRestoredMessage, recentFilesMessage, recordRecentFile, RESTORE_OVERHEAD_CHARS, RESTORE_TOTAL_CHARS, type RecentFile } from "./compact.js";
+import { compactTranscript, insertRestoredMessage, isRestoredMessage, isSummaryMessage, recentFilesMessage, recordRecentFile, stripJournalPointer, JOURNAL_POINTER_PREFIX, RESTORE_OVERHEAD_CHARS, RESTORE_TOTAL_CHARS, type RecentFile } from "./compact.js";
 
 /** How far up the fold threshold the conversation may be taken by the files a fold puts back. */
 const RESTORE_HEADROOM = 0.6;
@@ -484,10 +484,19 @@ export class Agent {
     return new Set(disabledTools(this.home));
   }
 
+  /** Whether this folder's memory may be read and written: the same trust the store itself checks. */
+  private memoryTrusted(): boolean {
+    try {
+      return isTrusted(this.cfg.workdir, this.home);
+    } catch {
+      return false;
+    }
+  }
+
   /** bash plus the built-in tools and whatever else this session offers (MCP tools). */
   private tools(): unknown[] {
     const off = this.disabledToolNames();
-    return [BASH_TOOL, ...builtinToolDefinitions({ websearch: this.websearchConfigured() }), ...this.extraTools]
+    return [BASH_TOOL, ...builtinToolDefinitions({ websearch: this.websearchConfigured(), memory: this.memoryTrusted() }), ...this.extraTools]
       .filter((definition) => {
         const name = toolDefinitionName(definition);
         return name === null || !off.has(name);
@@ -736,7 +745,12 @@ export class Agent {
           `[nexon] session already exists at ${transcriptPath}; pass resume:true (or --resume) to continue`,
         );
       }
-      const system: ChatMessage = { role: "system", content: RUNTIME_PROMPT(transcriptPath, {}, this.promptLimits()) + suffix };
+      const system: ChatMessage = {
+        role: "system",
+        // The session's own home and folder: memory is the folder's, and a caller that gave this
+        // session another home must not be shown the memory of the process's.
+        content: RUNTIME_PROMPT(transcriptPath, { home: this.home, cwd: this.cfg.workdir }, this.promptLimits()) + suffix,
+      };
       const items: ChatMessage[] = [system];
       if (opts.task) items.push({ role: "user", content: opts.task });
       this.transcript = new Transcript(transcriptPath, items);
@@ -908,6 +922,7 @@ export class Agent {
       if (builtin) result = await runBuiltinTool(tc.name, args, signal, {
         workdir: this.cfg.workdir,
         websearch: this.searchOptions(),
+        memory: { home: this.home, cwd: this.cfg.workdir },
       });
       else if (foreignRunner) result = await foreignRunner(tc.name, args, signal);
       else result = { ok: false, text: `[nexon] unknown tool: ${tc.name}` };
@@ -917,6 +932,10 @@ export class Agent {
     // A file the model just read or changed is one it may still be reasoning about; a later fold
     // puts its current contents back. A failed call changed nothing, so it is not remembered.
     if (builtin && result.ok) this.rememberFile(tc.name, args);
+    // bash cuts its own output; every other tool's result is cut the same way here, with the whole
+    // of it written to disk. An MCP server can return anything, and one unbounded result would
+    // take the rest of the conversation's room with it.
+    result = { ...result, text: this.cutToolOutput(result.text, tc.id) };
     this.observe("tool_end", {
       name: tc.name, args: card, output: result.text, ok: result.ok, status: result.ok ? "ok" : "error",
     });
@@ -1133,6 +1152,44 @@ export class Agent {
   }
 
   /**
+   * Cut a tool's output to what the conversation can carry, with the whole of it written to
+   * `log/outputs/<call id>.txt` and the path named in the cut. Nothing is cut when it already fits.
+   */
+  private cutToolOutput(text: string, callId: string): string {
+    if (text.length <= this.cfg.toolOutputMaxChars) return text;
+    const fullPath = path.join(this.sessionDir, "log", "outputs", `${callId}.txt`);
+    const cut = truncateMiddle(text, this.cfg.toolOutputMaxChars, fullPath);
+    if (!cut.truncated) return text;
+    try {
+      fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+      fs.writeFileSync(fullPath, text, "utf8");
+    } catch {
+      // The cut itself is still worth making; without the file the marker names a path that is
+      // not there, so the text says so instead.
+      return truncateMiddle(text, this.cfg.toolOutputMaxChars).text;
+    }
+    return cut.text;
+  }
+
+  /**
+   * After a fold the summary is a map; the journal on disk is the ground it was drawn from. Say
+   * where that is, so the model reads the record instead of asking for the conversation back. An
+   * older pointer inside a summary is replaced, never stacked.
+   */
+  withJournalPointer(items: ChatMessage[]): ChatMessage[] {
+    if (!isSummaryMessage(items[1])) return items;
+    const journal = path.join(this.sessionDir, "log", "journal.jsonl");
+    const note = [
+      "",
+      JOURNAL_POINTER_PREFIX,
+      `${journal} — one JSON object per line: every model call and every tool call with its whole output.`,
+      "The summary above is a map of it. When you need something it does not carry, grep this file for it and read the matching line.",
+    ].join("\n");
+    const content = stripJournalPointer(items[1].content as string) + "\n" + note;
+    return [{ ...items[0] }, { ...items[1], content }, ...items.slice(2)];
+  }
+
+  /**
    * Put the current contents of the most recently touched files after a fold's summary, before
    * the kept tail. One message, or nothing when no file is still readable. `restored` is how many
    * files were re-read; `summary` / `summaryChars` still describe the summary itself.
@@ -1190,7 +1247,7 @@ export class Agent {
       return false;
     }
     const folded = this.restoreAfterFold(result.items);
-    this.transcript.replaceAll(folded.items);
+    this.transcript.replaceAll(this.withJournalPointer(folded.items));
     // A fold keeps the newest items and summarizes the rest; the plan goes back in with the status
     // line, so what was decided is not something the model has to rediscover.
     this.appendStatus();
@@ -1322,7 +1379,7 @@ export class Agent {
                 // Overflow recovery is the one fold that must make the conversation smaller, not
                 // keep it where it was: nothing is put back, and an earlier copy is dropped.
                 const folded = this.restoreAfterFold(result.items, 0);
-                this.transcript.replaceAll(folded.items);
+                this.transcript.replaceAll(this.withJournalPointer(folded.items));
                 this.appendStatus();
                 this.meta.compactions++;
                 compactedThisCall++;

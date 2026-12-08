@@ -9,7 +9,7 @@ import { WebHub } from "../src/server.js";
 import { SessionStore, trustFolder } from "../src/session.js";
 import type { Provider } from "../src/provider.js";
 import type { ChatMessage, ModelReply } from "../src/types.js";
-import { isNamingCall } from "./fixtures/naming.js";
+import { isControllerCall } from "./fixtures/naming.js";
 
 const usage = { promptTokens: 1, completionTokens: 1 };
 
@@ -18,8 +18,9 @@ function toolPerTurn(): Provider {
   let calls = 0;
   return {
     async chat(messages: ChatMessage[]): Promise<ModelReply> {
-      // Naming is the controller's own call, not a turn: it must not shift the turn's parity.
-      if (isNamingCall(messages)) return { content: "", toolCalls: [], usage };
+      // Naming and the memory extraction are the controller's own calls, not turns: they must not
+      // shift the turn's parity.
+      if (isControllerCall(messages)) return { content: "", toolCalls: [], usage };
       calls += 1;
       // Even calls are the answer after the turn's tool result; odd calls start a turn.
       if (calls % 2 === 0) return { content: "done", toolCalls: [], usage };

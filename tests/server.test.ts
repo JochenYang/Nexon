@@ -9,15 +9,16 @@ import { lookupModel } from "../src/providers/model-catalog.js";
 import { saveProvider } from "../src/providers/store.js";
 import type { Provider } from "../src/provider.js";
 import type { ChatMessage, ModelReply } from "../src/types.js";
-import { isNamingCall } from "./fixtures/naming.js";
+import { isControllerCall } from "./fixtures/naming.js";
 
 /** A provider whose replies are scripted, so the page's whole path runs without a network. */
 class Scripted implements Provider {
   calls = 0;
   constructor(private script: Array<(onEvent?: (e: unknown) => void) => ModelReply | Promise<ModelReply>>) {}
   async chat(messages: ChatMessage[], _tools: unknown[], _cfg: unknown, onEvent?: (e: unknown) => void): Promise<ModelReply> {
-    // Naming is the controller's own call, not a scripted turn: it must not consume a reply.
-    if (isNamingCall(messages)) return { content: "", toolCalls: [], usage };
+    // Naming and the memory extraction are the controller's own calls, not scripted turns: they
+    // must not consume a reply.
+    if (isControllerCall(messages)) return { content: "", toolCalls: [], usage };
     const step = this.script[Math.min(this.calls, this.script.length - 1)];
     this.calls++;
     return step(onEvent);

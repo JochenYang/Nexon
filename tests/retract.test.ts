@@ -9,7 +9,7 @@ import { SessionStore } from "../src/session.js";
 import { startServer } from "../src/server.js";
 import type { Provider } from "../src/provider.js";
 import type { ChatMessage, Config, ModelReply } from "../src/types.js";
-import { isNamingCall } from "./fixtures/naming.js";
+import { isControllerCall } from "./fixtures/naming.js";
 
 const usage = { promptTokens: 10, completionTokens: 5, cachedPromptTokens: 0 };
 
@@ -18,8 +18,9 @@ class ScriptProvider implements Provider {
   seen: ChatMessage[][] = [];
   constructor(private replies: string[]) {}
   async chat(messages: ChatMessage[], _tools: unknown[], _cfg: Config): Promise<ModelReply> {
-    // Naming is the controller's own call, not a scripted turn: it must not consume a reply.
-    if (isNamingCall(messages)) return { content: "", toolCalls: [], usage };
+    // Naming and the memory extraction are the controller's own calls, not scripted turns: they
+    // must not consume a reply.
+    if (isControllerCall(messages)) return { content: "", toolCalls: [], usage };
     this.seen.push(structuredClone(messages));
     return { content: this.replies.shift() ?? "done", toolCalls: [], usage };
   }
@@ -31,7 +32,7 @@ class BlockingProvider implements Provider {
   private readonly gate = new Promise<void>((resolve) => { this.open = resolve; });
   release(): void { this.open(); }
   async chat(messages: ChatMessage[]): Promise<ModelReply> {
-    if (isNamingCall(messages)) return { content: "", toolCalls: [], usage };
+    if (isControllerCall(messages)) return { content: "", toolCalls: [], usage };
     await this.gate;
     return { content: "ok", toolCalls: [], usage };
   }
@@ -46,8 +47,9 @@ class WritingProvider implements Provider {
     private tools: { name: string; arguments: Record<string, unknown> }[],
   ) {}
   async chat(messages: ChatMessage[]): Promise<ModelReply> {
-    // Naming is the controller's own call, not a scripted turn: it must not consume a reply.
-    if (isNamingCall(messages)) return { content: "", toolCalls: [], usage };
+    // Naming and the memory extraction are the controller's own calls, not scripted turns: they
+    // must not consume a reply.
+    if (isControllerCall(messages)) return { content: "", toolCalls: [], usage };
     this.seen.push(structuredClone(messages));
     const index = this.calls++;
     // Every turn asks for a tool first and answers after its result, so each turn has a

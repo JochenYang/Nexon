@@ -13,7 +13,57 @@ import type { ChatMessage } from "./types.js";
  * instead, without changing the harness.
  */
 
-const SUM_PREFIX = "[nexon] earlier conversation (compacted):\n";
+/**
+ * How a fold's summary begins. It is written as the model's own working notes rather than as
+ * something that happened to it: what it says is done must not be done again.
+ */
+export const SUM_PREFIX = "[nexon] your own working summary so far. Continue from it: "
+  + "do not redo what it says is done; check what it marks unverified.\n";
+
+/** The marker sessions on disk already carry; a resumed session's older summary is still recognized. */
+const LEGACY_SUM_PREFIX = "[nexon] earlier conversation (compacted):\n";
+
+/** Whether an item is the summary a fold left at index 1. */
+export function isSummaryMessage(item: ChatMessage): boolean {
+  if (typeof item.content !== "string") return false;
+  return item.content.startsWith(SUM_PREFIX) || item.content.startsWith(LEGACY_SUM_PREFIX);
+}
+
+/**
+ * Where a fold says the whole record of the conversation is. It belongs to the newest summary
+ * only; an older copy inside a summary being folded in must not stack up.
+ */
+export const JOURNAL_POINTER_PREFIX = "[nexon] the full record of this conversation is on disk:";
+
+/** The text before a journal pointer a summary may already carry. */
+export function stripJournalPointer(text: string): string {
+  const at = text.indexOf(JOURNAL_POINTER_PREFIX);
+  return at < 0 ? text : text.slice(0, at).trimEnd();
+}
+
+/** How much of one of the person's messages a mechanical summary keeps word for word: its start and its end. */
+export const USER_WORDS_HEAD = 2_000;
+export const USER_WORDS_TAIL = 1_000;
+/** The same, across all of the person's messages in one summary. */
+export const USER_WORDS_TOTAL = 12_000;
+/** Below this many characters a message is kept whole rather than cut with a note. */
+const ELISION_MIN = 120;
+
+/**
+ * A person's message as a summary carries it: their own words, not a paraphrase, with the middle
+ * left out and the amount named. A constraint phrased one way must not come back phrased another.
+ */
+function userWords(text: string, budget: number): { text: string; spent: number } {
+  const room = Math.min(budget, USER_WORDS_HEAD + USER_WORDS_TAIL);
+  if (text.length <= room + ELISION_MIN) return { text, spent: text.length };
+  const head = Math.min(USER_WORDS_HEAD, Math.floor(room / 2));
+  const tail = Math.min(USER_WORDS_TAIL, room - head);
+  const omitted = text.length - head - tail;
+  return {
+    text: `${text.slice(0, head)}\n…[${omitted} characters of this message are not repeated here]…\n${text.slice(-tail)}`,
+    spent: head + tail,
+  };
+}
 
 /** How many touched files the agent remembers; the oldest falls off first. */
 export const RECENT_FILES_MAX = 20;
@@ -186,8 +236,9 @@ function textOf(m: ChatMessage): string {
   return "";
 }
 
-function summarize(items: ChatMessage[]): string {
+function summarize(items: ChatMessage[], verbatim = true): string {
   const lines: string[] = [];
+  let userBudget = verbatim ? USER_WORDS_TOTAL : 0;
   for (const m of items) {
     // What an earlier fold put back for the files it re-read is not history: the files are read
     // again, and the summary would otherwise carry a copy of them.
@@ -201,6 +252,12 @@ function summarize(items: ChatMessage[]): string {
       }
     } else if (m.role === "tool") {
       continue; // already emitted with its call, or orphan
+    } else if (m.role === "user" && userBudget > 0 && !textOf(m).startsWith("[nexon]")) {
+      // The person's own words, kept as they were said while the budget lasts. A pointer to the
+      // journal belongs to the newest summary alone, so an older one is not carried along.
+      const kept = userWords(stripJournalPointer(textOf(m)), userBudget);
+      userBudget -= kept.spent;
+      lines.push(`[user]: ${kept.text}`);
     } else {
       lines.push(`[${m.role}]: ${t}`);
     }
@@ -251,11 +308,15 @@ export function compactTranscript(
 
   // What an earlier fold left behind, for a model-written summary to fold in. It sits at index 1,
   // right after the system prompt, and it is part of `older` as well: the mechanical summary
-  // already carries it, so it is passed on rather than prepended.
-  const previous = (items[1] && typeof items[1].content === "string" && items[1].content.startsWith(SUM_PREFIX))
-    ? items[1].content.slice(SUM_PREFIX.length) : "";
-  const build = async (): Promise<string> => {
-    const base = summarize(older);
+  // already carries it, so it is passed on rather than prepended. A pointer to the journal belongs
+  // to the newest summary alone, so it is not carried into the next one.
+  const previousText = typeof items[1]?.content === "string" ? items[1].content : "";
+  const previous = !isSummaryMessage(items[1]) ? ""
+    : stripJournalPointer(previousText.startsWith(SUM_PREFIX)
+      ? previousText.slice(SUM_PREFIX.length)
+      : previousText.slice(LEGACY_SUM_PREFIX.length));
+  const build = async (verbatim: boolean): Promise<string> => {
+    const base = summarize(older, verbatim);
     if (!summarizer) return SUM_PREFIX + base;
     try {
       const llm = await summarizer(older, previous);
@@ -265,16 +326,23 @@ export function compactTranscript(
     }
   };
 
-  return build().then((summary) => {
-    // A summary that is not smaller than what it replaced has lost the point of folding: return
-    // nothing, so the caller leaves the conversation alone rather than swapping it for something
-    // as long. What it replaced is measured as the request would carry it, tool calls included.
-    const replaced = JSON.stringify(older).length;
+  // A summary that is not smaller than what it replaced has lost the point of folding: return
+  // nothing, so the caller leaves the conversation alone rather than swapping it for something
+  // as long. What it replaced is measured as the request would carry it, tool calls included.
+  const replaced = JSON.stringify(older).length;
+  const finish = (summary: string): CompactResult | null => {
     if (summary.length >= replaced) return null;
     return {
       items: [items[0], { role: "user", content: summary }, ...kept],
       removed: older.length - 1,
       summaryChars: summary.length,
     };
+  };
+
+  return build(true).then(async (summary) => {
+    // Keeping the person's words made the summary as long as what it replaced: a fold has to make
+    // the conversation smaller, so the short form of their messages is used instead.
+    if (summary.length < replaced) return finish(summary);
+    return finish(await build(false));
   });
 }

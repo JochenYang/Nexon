@@ -1994,8 +1994,28 @@ function mcpPayloadWithoutSession(hub: WebHub): Record<string, unknown> {
     // reason says why, as they are when a conversation's read fails.
     return { servers: [], tools: [], builtin: [], error: errorText(err) };
   }
+  // The hub's own registry runs whether or not a conversation is open, so a row says what its
+  // server is really doing. Listing every server as "stopped" here read as a server that had
+  // failed to start, and hid the reason when it had.
+  let live = new Map<string, { state: string; tools: number; error?: string }>();
+  try {
+    live = new Map((hub.mcp?.registry.status() ?? []).map((row) => [row.name, row]));
+  } catch {
+    // A registry that cannot be asked is not a reason to fail the read: the rows still list what
+    // the files configure.
+  }
   return {
-    servers: servers.map((server) => configuredServerRow(server, hub.mcpStarting ? "starting" : "stopped")),
+    servers: servers.map((server) => {
+      const row = configuredServerRow(server, hub.mcpStarting ? "starting" : "stopped");
+      const running = live.get(server.name);
+      if (!running || hub.mcpStarting) return row;
+      return {
+        ...row,
+        state: running.state,
+        tools: running.tools,
+        ...(running.error !== undefined ? { error: running.error } : {}),
+      };
+    }),
     tools: [],
     builtin,
   };

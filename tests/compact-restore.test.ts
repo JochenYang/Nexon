@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   RECENT_FILES_MAX,
+  SUM_PREFIX,
   compactTranscript,
   insertRestoredMessage,
   isRestoredMessage,
@@ -307,7 +308,7 @@ test("agent: an automatic fold restores recently read and written files", async 
     assert.equal(folded[0].data.restored, 2, "both files were re-read");
 
     const items = agent.transcript.get();
-    assert.ok(String(items[1]?.content ?? "").includes("compacted"), "the summary is first");
+    assert.ok(String(items[1]?.content ?? "").startsWith(SUM_PREFIX), "the summary is first");
     assert.equal(items[2]?.role, "user", "the restored files are a user message");
     const restored = String(items[2]?.content ?? "");
     assert.ok(restored.includes("alpha content"), "the read file's current content is back");
@@ -367,7 +368,7 @@ test("agent: a failed file tool is not restored and adds no message", async () =
     assert.equal(folded.length, 1);
     assert.equal(folded[0].data.restored, 0, "the failed read was not remembered");
     const items = agent.transcript.get();
-    assert.ok(String(items[1]?.content ?? "").includes("compacted"));
+    assert.ok(String(items[1]?.content ?? "").startsWith(SUM_PREFIX));
     assert.ok(!items.some((m) => String(m.content ?? "").includes("[nexon] file:")), "no restored-files message");
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
@@ -422,7 +423,7 @@ test("controller: a manual fold restores the files and reports how many", async 
     const folded = await controller.compact();
     assert.ok(folded, "the manual fold happened");
     const items = controller.agent.transcript.get();
-    assert.ok(String(items[1]?.content ?? "").includes("compacted"), "the summary is first");
+    assert.ok(String(items[1]?.content ?? "").startsWith(SUM_PREFIX), "the summary is first");
     const restored = String(items[2]?.content ?? "");
     assert.ok(restored.includes("note body"), "the manual fold restored the file");
     assert.deepEqual(items.slice(3), before.slice(before.length - 4), "the kept tail is unchanged and follows the restore");

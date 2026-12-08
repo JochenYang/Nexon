@@ -193,6 +193,25 @@ test("mcp api: add, edit and delete a user-level server; the file keeps its othe
   }
 });
 
+test("mcp api: a settings page with no conversation shows what the hub's servers are doing", async () => {
+  const { home, cwd } = sandbox();
+  writeJson(path.join(home, "mcp.json"), {
+    mcpServers: { broken: { type: "stdio", command: "node", args: ["-e", "process.exit(1)"], enabled: true } },
+  });
+  const env = await start(home, cwd);
+  try {
+    const listed = await env.call("GET", "/api/mcp");
+    assert.equal(listed.status, 200);
+    const row = (listed.body.servers as Array<Record<string, unknown>>).find((server) => server.name === "broken");
+    assert.ok(row, "the server the file configures is listed");
+    // The hub's registry has started it by now: the row says what happened, not "stopped".
+    assert.equal(row.state, "failed", "the row says what the server is doing");
+    assert.ok(typeof row.error === "string" && row.error.length > 0, "and why");
+  } finally {
+    env.close();
+  }
+});
+
 test("mcp api: secrets in args and in a url are masked and a mask keeps the stored value", async () => {
   const { home, cwd } = sandbox();
   const file = path.join(home, "mcp.json");

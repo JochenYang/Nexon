@@ -17,6 +17,8 @@ import { WRITE_TOOL, runWrite } from "./write.js";
 import { EDIT_TOOL, runEdit } from "./edit.js";
 import { GREP_TOOL, runGrep } from "./grep.js";
 import { FIND_TOOL, runFind } from "./find.js";
+import { MEMORY_TOOL, runMemory, type MemoryToolOutcome } from "./memory.js";
+import type { MemoryOptions } from "../memory.js";
 
 export { FETCH_TOOL, runFetch } from "./fetch.js";
 export { WEBSEARCH_TOOL, runWebsearch, searchConfigured, searchEndpointOf } from "./websearch.js";
@@ -25,6 +27,8 @@ export { WRITE_TOOL, runWrite } from "./write.js";
 export { EDIT_TOOL, runEdit } from "./edit.js";
 export { GREP_TOOL, runGrep } from "./grep.js";
 export { FIND_TOOL, runFind } from "./find.js";
+export { MEMORY_TOOL, runMemory } from "./memory.js";
+export type { MemoryToolOutcome } from "./memory.js";
 export type { FetchOptions, FetchOutcome } from "./fetch.js";
 export type { WebsearchOptions, WebsearchOutcome } from "./websearch.js";
 export type { ReadOptions, ReadOutcome } from "./read.js";
@@ -48,25 +52,28 @@ export const BUILTIN_TOOL_DEFINITIONS: readonly unknown[] = [
   FIND_TOOL,
   FETCH_TOOL,
   WEBSEARCH_TOOL,
+  MEMORY_TOOL,
 ];
 
 /**
- * The built-in definitions for one session. `websearch` is left out when it cannot work, so a
- * model is never offered a tool that can only fail: it would spend a turn on it.
+ * The built-in definitions for one session. `websearch` is left out when it cannot work, and
+ * `memory` when the folder is not trusted, so a model is never offered a tool that can only fail:
+ * it would spend a turn on it.
  */
-export function builtinToolDefinitions(opts: { websearch?: boolean } = {}): unknown[] {
-  if (opts.websearch !== false) return [...BUILTIN_TOOL_DEFINITIONS];
+export function builtinToolDefinitions(opts: { websearch?: boolean; memory?: boolean } = {}): unknown[] {
   return BUILTIN_TOOL_DEFINITIONS.filter((definition) => {
     const fn = definition && typeof definition === "object"
       ? (definition as { function?: { name?: unknown } }).function
       : undefined;
-    return fn?.name !== "websearch";
+    if (fn?.name === "websearch") return opts.websearch !== false;
+    if (fn?.name === "memory") return opts.memory !== false;
+    return true;
   });
 }
 
 /** Whether a name belongs to a built-in tool. */
 export function isBuiltinTool(name: string): boolean {
-  return isFileTool(name) || name === "fetch" || name === "websearch";
+  return isFileTool(name) || name === "fetch" || name === "websearch" || name === "memory";
 }
 
 /** The model-facing name of one tool definition, or null for a shape we do not recognize. */
@@ -124,6 +131,11 @@ function redactArgs(name: string, args: unknown): unknown {
     const bytes = edits.reduce((sum, edit) => sum + (isRecord(edit) ? textBytes(edit.newText) : 0), 0);
     return { path: args.path, edits: edits.length, bytes };
   }
+  // A memory entry's body is what the model wrote for itself; the card and the journal carry the
+  // call, not a second copy of the text.
+  if (name === "memory") {
+    return { action: args.action, name: args.name, type: args.type, bytes: textBytes(args.body) };
+  }
   if (name !== "fetch") return args;
   if (typeof args.url !== "string") return args;
   // The card keeps the parameter's name: a fetch that carries data out under `?key=` has to be
@@ -136,6 +148,8 @@ export interface BuiltinToolOptions {
   websearch?: WebsearchOptions;
   /** The session workdir; required by the five file tools. */
   workdir?: string;
+  /** Which home and folder the memory tool works in; trust is resolved from them. */
+  memory?: MemoryOptions;
 }
 
 export interface BuiltinToolOutcome {
@@ -182,6 +196,10 @@ export async function runBuiltinTool(
   }
   if (name === "websearch") {
     const outcome = await runWebsearch(args, { signal, ...(options.websearch ?? {}) });
+    return { ok: outcome.ok, text: outcome.text };
+  }
+  if (name === "memory") {
+    const outcome: MemoryToolOutcome = runMemory(args, options.memory ?? {});
     return { ok: outcome.ok, text: outcome.text };
   }
   return { ok: false, text: `[nexon] unknown tool: ${name}` };

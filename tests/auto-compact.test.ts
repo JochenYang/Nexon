@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Agent, autoCompactThreshold } from "../src/agent.js";
+import { SUM_PREFIX } from "../src/compact.js";
 import { startServer } from "../src/server.js";
 import { SessionStore } from "../src/session.js";
 import type { ChatMessage, ModelReply } from "../src/types.js";
@@ -83,7 +84,7 @@ test("agent: a call over the fold threshold compacts before the next call and ma
   assert.equal(events[0].data.usage, 170_000);
   assert.equal(events[0].data.window, 200_000);
   assert.ok(Number(events[0].data.removed) > 0);
-  assert.ok(String(events[0].data.summary).includes("compacted"), "the summary is carried for the page");
+  assert.ok(String(events[0].data.summary).startsWith(SUM_PREFIX), "the summary is carried for the page");
   fs.rmSync(h.home, { recursive: true, force: true });
 });
 
@@ -281,7 +282,7 @@ test("agent: a context edit refused after an automatic fold goes back to the fol
   assert.ok(events.some((e) => e.kind === "context_edit_undone"), "the refused edit was undone");
   const items = agent.transcript.get();
   assert.ok(
-    String(items[1]?.content ?? "").startsWith("[nexon] earlier conversation (compacted)"),
+    String(items[1]?.content ?? "").startsWith(SUM_PREFIX),
     "the conversation is still folded after the rollback",
   );
   fs.rmSync(home, { recursive: true, force: true });
@@ -317,7 +318,7 @@ test("controller: an automatic fold reaches the page with automatic, usage and w
     assert.equal(compaction!.usage, 170_000);
     assert.equal(compaction!.window, 200_000);
     assert.equal(compaction!.removed, 16, "17 older items became one summary");
-    assert.ok(String(compaction!.summary).includes("compacted"), "the summary travels with it");
+    assert.ok(String(compaction!.summary).startsWith(SUM_PREFIX), "the summary travels with it");
   } finally {
     running.hub.close();
     running.http.closeAllConnections?.();
