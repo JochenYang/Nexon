@@ -93,7 +93,7 @@ test("gitRoot, snapshots, hooks and doctor never run a git.exe or bash.exe from 
     assert.equal(gitRoot(work), null);
 
     const store = new SnapshotStore(session, work);
-    assert.throws(() => store.create("first"), /was not found in PATH outside the working directory/);
+    await assert.rejects(store.create("first"), /was not found in PATH outside the working directory/);
 
     const hooks = await runHooks("PreToolUse", { tool: "bash" }, {
       cwd: work,

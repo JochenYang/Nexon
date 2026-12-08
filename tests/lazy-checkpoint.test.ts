@@ -36,16 +36,16 @@ interface Fixture {
   work: string;
 }
 
-function fixture(steps: Step[]): Fixture {
+function fixture(steps: Step[], mode = "full"): Fixture {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-lazy-"));
   const store = new SessionStore(path.join(dir, "home"));
   const work = path.join(dir, "work");
   fs.mkdirSync(work, { recursive: true });
   const record = store.create(work);
   const controller = new SessionController({ id: record.id, cwd: record.cwd, store, provider: new ToolProvider(steps) });
-  // The folder is the person's and the mode is full access, so a write needs no answer.
+  // The folder is the person's; in full access a write needs no answer, in confirm it is asked about.
   controller.trust();
-  controller.configure("mode", "full");
+  controller.configure("mode", mode);
   return { controller, dir, work };
 }
 
@@ -90,7 +90,7 @@ test("a turn that writes takes its checkpoint before the first write, and the wr
   assert.deepEqual(f.controller.changes().files.map((row) => row.path), ["note.txt"], "the change card shows what the turn wrote");
 
   const user = events.find((ev) => ev.type === "user");
-  const result = f.controller.retract(user!.n as number);
+  const result = await f.controller.retract(user!.n as number);
   assert.equal(result.ok, true, result.error);
   assert.equal(result.files, "restored");
   assert.equal(fs.existsSync(file), false, "the file the turn created is gone again: the checkpoint was taken before the write");
@@ -170,7 +170,7 @@ test("a checkpoint belongs to the message the turn started with, even when more 
     assert.equal(fs.existsSync(path.join(work, "note.txt")), true, "the turn wrote the file");
 
     // Taking the message the turn started with back must find the turn's checkpoint.
-    const result = controller.retract(1);
+    const result = await controller.retract(1);
     assert.equal(result.ok, true, result.error);
     assert.equal(result.files, "restored", "the checkpoint is the one this message's turn took");
     assert.equal(fs.existsSync(path.join(work, "note.txt")), false);
@@ -189,5 +189,77 @@ test("a turn that writes twice still takes one checkpoint", async () => {
   const events = await turn(f, "写两个文件");
   assert.equal(snapshotsIn(events).length, 1, "the folder is checkpointed once, before the first write");
   assert.deepEqual(f.controller.changes().files.map((row) => row.path).sort(), ["one.txt", "two.txt"]);
+  cleanup(f);
+});
+
+test("a call that is asked about starts the checkpoint while the card is up", async () => {
+  const f = fixture([
+    { tool: { name: "write", arguments: { path: "note.txt", content: "made by the turn\n" } } },
+    { content: "写好了" },
+  ], "confirm");
+  const events: UiEvent[] = [];
+  let asked: UiEvent | null = null;
+  const idle = new Promise<void>((resolve) => {
+    const off = f.controller.subscribe((ev) => {
+      events.push(ev);
+      if (ev.type === "approval_request" && !asked) asked = ev;
+      if (ev.type === "idle") { off(); resolve(); }
+    });
+  });
+  assert.equal(f.controller.send("写一个文件").result, "sent");
+  // The card is up and nothing has been written. The folder has been checkpointed all the same: the
+  // snapshot belongs to the call that arrived, not to the answer.
+  const deadline = Date.now() + 10_000;
+  while ((!asked || f.controller.snapshotList().length === 0) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  const file = path.join(f.work, "note.txt");
+  assert.equal(fs.existsSync(file), false, "nothing is written while the card is up");
+  assert.equal(f.controller.snapshotList().length, 1, "the folder was checkpointed before the card was answered");
+  assert.equal(snapshotsIn(events).length, 0, "and nothing says yet that the turn reached for the folder");
+  const request = asked as UiEvent | null;
+  assert.ok(request, "the write was asked about");
+  assert.equal(f.controller.approve(String(request.id), true), true);
+  await idle;
+  assert.equal(fs.readFileSync(file, "utf8"), "made by the turn\n");
+  assert.equal(snapshotsIn(events).length, 1, "the answer is what records it");
+  const user = events.find((ev) => ev.type === "user");
+  const result = await f.controller.retract(user!.n as number);
+  assert.equal(result.ok, true, result.error);
+  assert.equal(fs.existsSync(file), false, "the write can still be undone");
+  cleanup(f);
+});
+
+test("a call that is refused leaves no checkpoint in the record", async () => {
+  const f = fixture([
+    { tool: { name: "write", arguments: { path: "note.txt", content: "made by the turn\n" } } },
+    { content: "没写" },
+  ], "confirm");
+  const events: UiEvent[] = [];
+  let asked: UiEvent | null = null;
+  const idle = new Promise<void>((resolve) => {
+    const off = f.controller.subscribe((ev) => {
+      events.push(ev);
+      if (ev.type === "approval_request" && !asked) asked = ev;
+      if (ev.type === "idle") { off(); resolve(); }
+    });
+  });
+  assert.equal(f.controller.send("写一个文件").result, "sent");
+  const deadline = Date.now() + 10_000;
+  while (!asked && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  const request = asked as UiEvent | null;
+  assert.ok(request, "the write was asked about");
+  assert.equal(f.controller.approve(String(request.id), false), true);
+  await idle;
+  assert.equal(fs.existsSync(path.join(f.work, "note.txt")), false, "nothing was written");
+  // The folder was looked at while the card was up, but the turn never reached for it: nothing
+  // says it did, so taking the message back will not report files that were never changed.
+  assert.equal(snapshotsIn(events).length, 0, "a refused call records no checkpoint");
+  const user = events.find((ev) => ev.type === "user");
+  const result = await f.controller.retract(user!.n as number);
+  assert.equal(result.ok, true, result.error);
+  assert.equal(result.wrote, false, "and the record does not say the turn reached for the folder");
   cleanup(f);
 });

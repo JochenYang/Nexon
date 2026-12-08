@@ -1773,7 +1773,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       return json(res, 200, { state: c.state() });
     }
     if (action === "rewind") {
-      const result = c.rewind(String(data.id ?? ""));
+      const result = await c.rewind(String(data.id ?? ""));
       return json(res, result.ok ? 200 : 400, result);
     }
     if (action === "retract" || action === "retract-preview") {
@@ -1797,7 +1797,18 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
         }
         expected = { restored, removed };
       }
-      const result = action === "retract" ? c.retract(n, expected) : c.retractPreview(n);
+      // Whether the files that turn changed are put back. Only a boolean says so; anything else
+      // would silently mean "files" or "conversation only" depending on coercion.
+      const rawFiles = data.files;
+      let keepFiles: boolean | undefined;
+      if (rawFiles === undefined) keepFiles = undefined;
+      else if (typeof rawFiles === "boolean") keepFiles = rawFiles;
+      else if (action === "retract") {
+        return json(res, 400, { ok: false, n, restored: [], removed: [], files: "none", code: "retract-invalid", error: "Whether to put the files back must be true or false." });
+      } else keepFiles = undefined;
+      const result = action === "retract"
+        ? await c.retract(n, expected, keepFiles === undefined ? {} : { files: keepFiles })
+        : await c.retractPreview(n);
       return json(res, result.ok ? 200 : 400, result);
     }
     if (action === "delete") {

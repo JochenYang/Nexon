@@ -47,6 +47,7 @@ import { TodoList, type TodoItem as TodoRow } from "@/components/agents/todo-lis
 import { ToolApproval, ToolApprovalCode } from "@/components/agents/tool-approval";
 import { ToolResultOutput } from "@/components/agents/tool-result";
 import { FileDiff } from "@/components/agents/file-diff";
+import { RetractDialog, type RetractAsk } from "@/components/retract-dialog";
 import { AnimatedSidebarProvider } from "@/components/motion/animated-sidebar";
 import { Alert, AlertAction, AlertContent, AlertDescription, AlertIcon, AlertTitle } from "@/components/motion/alert";
 import { escapeClaimed } from "@/lib/layers";
@@ -156,7 +157,7 @@ type Item =
       rateTokens: number; calls: number; endedAt?: number }
   // A line the page adds between the messages, saying what happened around them. Which kind it is
   // decides its words: the page translates them, so they are not the service's own English.
-  | { id: string; kind: "note"; text: string; note?: "stall-warning" | "stall-stop" | "compacting" | "compacted" | "auto-compacted" | "context-edited" | "compact-failed" | "retracted" | "retract-failed" | "retract-no-files"; tokens?: number; summary?: string; usage?: number; window?: number }
+  | { id: string; kind: "note"; text: string; note?: "stall-warning" | "stall-stop" | "compacting" | "compacted" | "auto-compacted" | "context-edited" | "compact-failed" | "retracted" | "retract-failed" | "retract-no-files" | "retract-kept-files"; tokens?: number; summary?: string; usage?: number; window?: number }
   // A line the harness adds when a turn ends some way other than with a reply. `stopped` marks the
   // ones the person ended; `detail` is the harness's own reason, for anyone who wants it.
   | { id: string; kind: "receipt"; text: string; error?: boolean; stopped?: boolean; detail?: string }
@@ -243,6 +244,18 @@ function closeStats(items: Item[], endedAt: number): Item[] {
   const stats = index < 0 ? null : source[index];
   if (!stats || stats.kind !== "stats" || stats.endedAt !== undefined) return source;
   return [...source.slice(0, index), { ...stats, endedAt }, ...source.slice(index + 1)];
+}
+
+/**
+ * What the thread looks like once message `n` has been taken back: that message and everything
+ * after it are gone. The lines that say what happened are added when the service has answered.
+ */
+function cutAt(items: Item[], n: number): Item[] {
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const item = items[index];
+    if (item.kind === "user" && item.n === n) return items.slice(0, index);
+  }
+  return items;
 }
 
 /**
@@ -468,6 +481,8 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       // The conversation went back, but the files did not: say so where the messages are. A turn
       // that never reached for the folder has no files to put back, so there is nothing to say.
       if (ev.files !== "restored" && ev.wrote !== false) rows.push({ id: nextId("n"), kind: "note", text: "", note: "retract-no-files" });
+      // The folder was kept on purpose: what the message changed is still there.
+      if (ev.keptFiles === true) rows.push({ id: nextId("n"), kind: "note", text: "", note: "retract-kept-files" });
       return rows;
     }
     case "turn_end": {
@@ -813,6 +828,9 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
   const [sessionFailureCode, setSessionFailureCode] = useState<string | null>(null);
   const [repairOpen, setRepairOpen] = useState(false);
   const [items, setItems] = useState<Item[]>([]);
+  /** What the thread holds, for an action that has to put it back. */
+  const itemsRef = useRef<Item[]>([]);
+  useEffect(() => { itemsRef.current = items; }, [items]);
   const [draft, setDraft] = useState("");
   const [mode, setMode] = useState<PermissionMode>("confirm");
   /**
@@ -845,18 +863,7 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
   const [picture, setPicture] = useState<{ src: string; alt: string } | null>(null);
   const openPicture = useCallback((src: string, alt: string) => setPicture({ src, alt }), []);
   /** The retraction being asked about: which message, and what the service says it would change. */
-  const [retractAsk, setRetractAsk] = useState<{
-    /** The conversation the action was pressed in: confirming acts on this one, whatever is open now. */
-    id: string;
-    n: number;
-    /** "loading" until the service has said what the folder would lose; nothing can be confirmed before. */
-    phase: "loading" | "ready" | "working";
-    restored: string[];
-    removed: string[];
-    files: string;
-    /** The folder changed after a list was shown, so this one is new. */
-    changed?: boolean;
-  } | null>(null);
+  const [retractAsk, setRetractAsk] = useState<RetractAsk | null>(null);
   // The question is about the conversation that was open when it was asked: opening another one
   // withdraws it, so a confirmation cannot land on a conversation the person did not choose it for.
   useEffect(() => { setAskFullAccess(false); }, [sessionId]);
@@ -968,6 +975,8 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
   const skillsTicket = useRef(0);
   /** Where the event stream is: the last number applied and the turn and tool call it is on. */
   const trackRef = useRef<Track>(newTrack());
+  /** The message this page took back itself, so its own event does not send the thread through a full read. */
+  const selfRetract = useRef<number | null>(null);
   const { toasts, showToast, dismissToast } = useAnimatedToastStack();
   /** Saving a setting, with the refusal said: a save that did not happen must not pass in silence. */
   const change = useCallback(async (key: string, value: unknown) => {
@@ -1112,7 +1121,17 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
         // A retraction rewrote the record, so what is on screen is no longer what the service
         // holds: the conversation is read again rather than patched, whoever took the message back.
         // One that changed nothing needs no read.
-        if (event.type === "retract" && event.ok !== false) { missed = true; break; }
+        if (event.type === "retract" && event.ok !== false) {
+          // This page took that message back itself: the thread was cut when it was confirmed, and
+          // the events after it are counted from there. Any other retraction — another window — is
+          // a record this page does not hold, so it is read again.
+          if (selfRetract.current !== null && Number(event.n) === selfRetract.current) {
+            selfRetract.current = null;
+            continue;
+          }
+          missed = true;
+          break;
+        }
         const placed = place(event, trackRef.current);
         trackRef.current = placed.next;
         if (placed.gap) { missed = true; break; }
@@ -2061,7 +2080,7 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
     try {
       const preview = await api.retractPreview(id, n);
       setRetractAsk((current) => (current && current.id === id && current.n === n
-        ? { id, n, phase: "ready", restored: preview.restored, removed: preview.removed, files: preview.files, changed }
+        ? { id, n, phase: "ready", changes: preview.changes ?? [], files: preview.files, changed }
         : current));
     } catch (failure) {
       setRetractAsk((current) => (current && current.id === id && current.n === n ? null : current));
@@ -2073,9 +2092,9 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
 
   /**
    * Takes back one of the person's own messages: the conversation goes back to before it, and so do
-   * the files it led to. The service has already cut its record when it answers, so the page reads
-   * the conversation again rather than removing rows itself. A refusal is about this conversation,
-   * so it is shown in it.
+   * the files it led to. The thread is cut here the moment it is confirmed, so the page answers at
+   * once; what the service says happened is drawn from its answer, and a refusal puts the thread
+   * back exactly as it was. A refusal is about this conversation, so it is shown in it.
    *
    * `id` is the conversation the confirmation was opened for, not whichever one is open now.
    */
@@ -2083,22 +2102,52 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
     id: string,
     n: number,
     expect?: { restored: string[]; removed: string[] },
+    keepFiles = false,
   ): Promise<"done" | "changed" | "failed"> => {
+    // What is on screen, and how the events were being counted: a refusal puts both back.
+    const before = itemsRef.current;
+    const track = trackRef.current;
+    const cut = cutAt(before, n);
+    selfRetract.current = n;
+    setItems(cut);
+    // The record was rewritten, so its numbers start again from here: the next event is taken as
+    // the first of the new record rather than compared with numbers that no longer exist.
+    trackRef.current = { sequence: null, turn: cut.filter((item) => item.kind === "user").length, tool: null, calls: 0 };
     try {
-      await api.retract(id, n, expect);
-      // The lines that say what happened are in the record the service rewrote, so the read is
-      // what draws them; the meter follows the context that is left. The thread is put at its end
-      // again: everything after the message is gone, and the message and the line that says so are
-      // what the person was looking at.
-      await loadSession(id);
+      const answer = await api.retract(id, n, expect, keepFiles);
+      // The lines that say what happened belong to the record the service rewrote; they are drawn
+      // from its answer instead of reading the whole conversation back for two lines.
+      const rows: Item[] = [{ id: nextId("n"), kind: "note", text: "", note: "retracted" }];
+      // The conversation went back, but the files did not: say so where the messages are. A turn
+      // that never reached for the folder has no files to put back, so there is nothing to say.
+      if (answer.files !== "restored" && answer.wrote !== false) {
+        rows.push({ id: nextId("n"), kind: "note", text: "", note: "retract-no-files" });
+      }
+      // The folder was kept on purpose: what the message changed is still there.
+      if (answer.keptFiles === true) {
+        rows.push({ id: nextId("n"), kind: "note", text: "", note: "retract-kept-files" });
+      }
+      setItems((current) => [...current, ...rows]);
+      // Everything after the message is gone, and the line that says so is what the person was
+      // looking at: the thread is put at its end again. The meter follows the context that is left.
       setPlacement((count) => count + 1);
       void api.context(id).then(setBreakdown, () => undefined);
+      // The plan and the session's own state follow the record the service rewrote. The rows are
+      // already what it holds, so only the state is read back — not the whole conversation again.
+      void api.session(id).then((data) => {
+        if (id !== sessionIdRef.current) return;
+        setSession(data.state);
+        setTodos(readTodos(data.state));
+      }, () => undefined);
       return "done";
     } catch (failure) {
+      setItems(before);
+      trackRef.current = track;
+      selfRetract.current = null;
       // The folder changed after the list was shown: the list is made again, and nothing is done
       // until the new one has been seen.
       if ((failure as { code?: string } | null)?.code === "retract-changed") {
-        setRetractAsk({ id, n, phase: "loading", restored: [], removed: [], files: "none", changed: true });
+        setRetractAsk({ id, n, phase: "loading", changes: [], files: "none", changed: true });
         void fillRetract(id, n, true);
         return "changed";
       }
@@ -2107,7 +2156,7 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
       }]);
       return "failed";
     }
-  }, [loadSession, t, fillRetract]);
+  }, [fillRetract, t]);
 
   /**
    * Taking a message back changes the folder, so it is asked about first: what the service says a
@@ -2116,7 +2165,7 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
   const askRetract = useCallback((n: number) => {
     const id = sessionIdRef.current;
     if (!id) return;
-    setRetractAsk({ id, n, phase: "loading", restored: [], removed: [], files: "none" });
+    setRetractAsk({ id, n, phase: "loading", changes: [], files: "none" });
     void fillRetract(id, n);
   }, [fillRetract]);
 
@@ -2759,14 +2808,22 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
       <RetractDialog
         ask={retractAsk}
         onCancel={() => setRetractAsk(null)}
-        onConfirm={() => {
+        onConfirm={(files) => {
           const ask = retractAsk;
           if (!ask || ask.phase !== "ready") return;
           // The confirmation stays up while the service works: a refusal that opens a new list
           // needs it, and any other outcome closes it here.
           setRetractAsk((current) => (current && current.id === ask.id && current.n === ask.n
             ? { ...current, phase: "working" } : current));
-          void retract(ask.id, ask.n, { restored: ask.restored, removed: ask.removed }).then((outcome) => {
+          // The list the person was shown, as the two lists of names the service checks the folder
+          // against. A retraction that keeps the files has nothing to check.
+          const expect = files && ask.files === "restored"
+            ? {
+              restored: ask.changes.filter((row) => row.action !== "delete").map((row) => row.path),
+              removed: ask.changes.filter((row) => row.action === "delete").map((row) => row.path),
+            }
+            : undefined;
+          void retract(ask.id, ask.n, expect, !files).then((outcome) => {
             if (outcome === "changed") return;
             setRetractAsk((current) => (current && current.id === ask.id && current.n === ask.n ? null : current));
           });
@@ -2876,30 +2933,6 @@ function ModeSelect({ value, onChange }: { value: PermissionMode; onChange: (mod
 }
 
 /**
- * The one step before full access: what stops being asked, and a choice between keeping the current
- * mode and going ahead. It opens for a change to full access only; the other modes change at once.
- */
-/** The files one part of a retraction would touch: a few names, and how many more there are. */
-function RetractFileList({ label, files, testid }: { label: string; files: string[]; testid: string }) {
-  const { t } = useI18n();
-  const shown = files.slice(0, 8);
-  return (
-    <div className="mt-3">
-      <p className="text-caption text-muted-foreground">{label}</p>
-      <ul
-        data-testid={testid}
-        className="scrollbar-visible mt-1 max-h-32 overflow-auto rounded-md border border-border bg-muted/40 px-2 py-1 font-mono text-caption text-foreground"
-      >
-        {shown.map((file) => <li key={file} className="truncate">{file}</li>)}
-        {files.length > shown.length ? (
-          <li className="text-tertiary">{t("retractConfirmMore", { count: files.length - shown.length })}</li>
-        ) : null}
-      </ul>
-    </div>
-  );
-}
-
-/**
  * Trusting the folder a conversation runs in. It is a decision the page asks about in a dialog:
  * nothing runs until it is answered, so it is not a strip under the header that a person can read
  * past. A folder that was isolated after an unattended run found its `.nexon/` changed says so
@@ -2953,83 +2986,9 @@ function TrustDialog({ session, open, onLater, onTrust }: {
 }
 
 /**
- * What taking a message back would do, before it does it. The folder is about to change — files
- * written back, files deleted — so the person sees the list and says go. Keeping the message is
- * the safe answer, so it is the first control reached.
+ * The one step before full access: what stops being asked, and a choice between keeping the current
+ * mode and going ahead. It opens for a change to full access only; the other modes change at once.
  */
-function RetractDialog({ ask, onCancel, onConfirm }: {
-  ask: {
-    id: string;
-    n: number;
-    phase: "loading" | "ready" | "working";
-    restored: string[];
-    removed: string[];
-    files: string;
-    changed?: boolean;
-  } | null;
-  onCancel: () => void;
-  onConfirm: () => void;
-}) {
-  const { t } = useI18n();
-  const restored = ask?.restored ?? [];
-  const removed = ask?.removed ?? [];
-  const waiting = ask?.phase === "loading";
-  return (
-    <CenterMorphModal open={Boolean(ask)} onOpenChange={(open) => { if (!open) onCancel(); }}>
-      <CenterMorphModalContent
-        ariaLabel={t("retractConfirmTitle")}
-        showCloseButton={false}
-        className="w-full max-w-md border border-border bg-card p-6 shadow-elevation-high"
-      >
-        <div data-testid="retract-dialog" className="flex items-start gap-3">
-          <span aria-hidden="true" className="grid size-9 shrink-0 place-items-center rounded-full bg-pen-orange/15 text-pen-orange">
-            <Undo2 className="size-icon-m" />
-          </span>
-          <div className="min-w-0">
-            <h2 className="font-serif text-subtitle text-foreground">{t("retractConfirmTitle")}</h2>
-            <p className="mt-2 text-body text-muted-foreground">{t("retractConfirmBody")}</p>
-            {ask?.changed ? (
-              <p data-testid="retract-dialog-changed" className="mt-3 text-caption text-pen-orange">
-                {t("retractConfirmChanged")}
-              </p>
-            ) : null}
-            {waiting ? (
-              // The dialog is here at once; the folder is being looked at. Nothing can be
-              // confirmed before the list is in, so a file is never deleted unseen.
-              <p data-testid="retract-dialog-loading" className="mt-3 flex items-center gap-2 text-caption text-tertiary">
-                <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" />
-                {t("retractConfirmLoading")}
-              </p>
-            ) : null}
-            {!waiting && !restored.length && !removed.length ? (
-              <p data-testid="retract-dialog-none" className="mt-3 text-caption text-tertiary">
-                {ask?.files === "restored" ? t("retractConfirmNoFiles") : t("retractConfirmNoCheckpoint")}
-              </p>
-            ) : null}
-            {restored.length ? (
-              <RetractFileList label={t("retractConfirmRestored", { count: restored.length })} files={restored} testid="retract-dialog-restored" />
-            ) : null}
-            {removed.length ? (
-              <RetractFileList label={t("retractConfirmRemoved", { count: removed.length })} files={removed} testid="retract-dialog-removed" />
-            ) : null}
-          </div>
-        </div>
-        <div className="mt-5 flex justify-end gap-2">
-          <Button variant="outline" size="sm" data-testid="retract-cancel" onClick={onCancel}>
-            {t("retractConfirmCancel")}
-          </Button>
-          <Button variant="outline" size="sm" data-testid="retract-confirm"
-            disabled={ask?.phase !== "ready"}
-            className="border-pen-orange text-pen-orange hover:bg-pen-orange/10 hover:text-pen-orange"
-            onClick={onConfirm}>
-            {t("retractConfirmGo")}
-          </Button>
-        </div>
-      </CenterMorphModalContent>
-    </CenterMorphModal>
-  );
-}
-
 function FullAccessDialog({ open, onOpenChange, onConfirm }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -3176,7 +3135,8 @@ function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
                 : item.note === "retracted" ? t("messageRetracted")
                   : item.note === "retract-failed" ? t("retractFailed", { error: item.text })
                     : item.note === "retract-no-files" ? t("retractNoFiles")
-                      : item.text;
+                      : item.note === "retract-kept-files" ? t("retractKeptFiles")
+                        : item.text;
   // A compaction or a retraction that was refused, or one whose files stayed as they were, is a
   // line here that is not a quiet aside.
   const failed = item.note === "compact-failed" || item.note === "retract-failed" || item.note === "retract-no-files";

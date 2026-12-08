@@ -14,7 +14,7 @@ import { listSkills, skillPrompt, expandSkill, type Skill } from "./skills.js";
 import { instructionPrompt, listInstructions, type InstructionFile } from "./instructions.js";
 import { listHooks, runHooks, type HookSpec } from "./hooks.js";
 import { listCommands, expandCommand, type UserCommand } from "./commands.js";
-import { SnapshotStore, type Snapshot } from "./snapshots.js";
+import { SnapshotStore, type RetractChange, type Snapshot } from "./snapshots.js";
 import type { McpRegistry, McpServerStatus, McpTool } from "./mcp.js";
 import { mcpToolDefinitions } from "./mcp.js";
 import { AttachmentStore, type Attachment } from "./attachments.js";
@@ -330,8 +330,8 @@ export class SessionController {
   private baselineSnapshot: Snapshot | null | undefined;
   /** The checkpoint the current (or last) turn compares against. */
   private turnSnapshot: Snapshot | null = null;
-  /** Whether this turn has already tried to take its checkpoint, successfully or not. */
-  private turnCheckpointTried = false;
+  /** This turn's checkpoint once it has been started: by the call that asked for it, or by the write. */
+  private turnCheckpoint: Promise<Snapshot | null> | null = null;
   /** The number of the message this turn started with: what its checkpoint belongs to. */
   private turnMessage = 0;
   /** False only on a freshly opened controller, where the newest snapshot on disk is the baseline. */
@@ -964,23 +964,45 @@ export class SessionController {
   }
 
   /**
-   * The checkpoint for the running turn, taken the first time the turn reaches for the folder. A
-   * turn that already has one is left alone, and so is a turn whose first attempt failed: a folder
-   * too large to snapshot must not be tried again on every tool, and must not stop the turn.
+   * Begins the turn's checkpoint without waiting for it: a call that can change the folder has
+   * arrived and is about to be asked about, so the folder is looked at while the person reads the
+   * card. `takeTurnCheckpoint` waits for it before anything is written, and it is that wait which
+   * records the checkpoint — a call that is then refused leaves no record and no event behind.
    */
-  private takeTurnCheckpoint(): void {
-    if (this.turnSnapshot || this.turnCheckpointTried || !this.snapshots) return;
-    this.turnCheckpointTried = true;
+  private startTurnCheckpoint(): void {
+    if (this.turnCheckpoint || this.turnSnapshot || !this.snapshots) return;
+    const started = this.createTurnSnapshot();
+    // A call that is then refused never waits for it, so a failure must not become an unhandled
+    // rejection; the same promise is still awaited when the call does run.
+    started.catch(() => undefined);
+    this.turnCheckpoint = started;
+  }
+
+  /** This turn's snapshot, or null when the folder could not be snapshotted. */
+  private async createTurnSnapshot(): Promise<Snapshot | null> {
     // The message the turn started with, not whatever was sent last: a message added while the
     // model works belongs to this turn, and taking this turn's message back must find this
     // checkpoint.
     const message = this.turnMessage;
-    let snapshot: Snapshot | null = null;
     try {
-      snapshot = this.snapshots.create(`before message ${message}`, { messageId: String(message) });
+      return await this.snapshots!.create(`before message ${message}`, { messageId: String(message) });
     } catch {
       // Checkpoints are best effort: the turn goes on, and nothing it writes can be undone.
+      return null;
     }
+  }
+
+  /**
+   * The checkpoint for the running turn, taken the first time the turn reaches for the folder. A
+   * turn that already has one is left alone, and so is a turn whose attempt has already been made:
+   * a folder too large to snapshot must not be tried again on every tool, and must not stop the turn.
+   */
+  private async takeTurnCheckpoint(): Promise<void> {
+    if (this.turnSnapshot || !this.snapshots) return;
+    if (!this.turnCheckpoint) this.turnCheckpoint = this.createTurnSnapshot();
+    // It was started when the call arrived, while the person was reading the card, or just now.
+    const message = this.turnMessage;
+    const snapshot = await this.turnCheckpoint;
     // The record says that this turn reached for the folder, whether or not the checkpoint could
     // be taken: taking a message back later tells a turn that wrote from one that only talked.
     this.write({ type: "checkpoint", n: message, ok: snapshot !== null, at: Date.now() / 1000 });
@@ -1343,7 +1365,7 @@ export class SessionController {
   }
 
   /** Put the working folder back to a checkpoint. Nothing runs while a turn is working. */
-  rewind(id: string): { ok: boolean; restored: string[]; removed: string[]; error?: string } {
+  async rewind(id: string): Promise<{ ok: boolean; restored: string[]; removed: string[]; error?: string }> {
     if (!this.snapshots) {
       return { ok: false, restored: [], removed: [], error: "This session keeps no file checkpoints." };
     }
@@ -1352,7 +1374,7 @@ export class SessionController {
     }
     let result: { ok: boolean; restored: string[]; removed: string[]; error?: string };
     try {
-      result = this.snapshots.restore(id);
+      result = await this.snapshots.restore(id);
     } catch (failure) {
       result = { ok: false, restored: [], removed: [], error: failure instanceof Error ? failure.message : String(failure) };
     }
@@ -1449,21 +1471,30 @@ export class SessionController {
    * a checkpoint for that message, "none" when the conversation would go back and the folder stay
    * as it is.
    */
-  retractPreview(n: number): { ok: boolean; n: number; restored: string[]; removed: string[]; files: string; code?: string; error?: string } {
+  async retractPreview(n: number): Promise<{
+    ok: boolean; n: number; restored: string[]; removed: string[]; files: string;
+    changes: RetractChange[]; code?: string; error?: string;
+  }> {
     const found = this.locateRetract(n);
-    if (!found.ok) return { ok: false, n, restored: [], removed: [], files: "none", code: found.code, error: found.error };
+    if (!found.ok) return { ok: false, n, restored: [], removed: [], files: "none", changes: [], code: found.code, error: found.error };
     const store = this.snapshots;
     const snapshot = store?.list().find((row) => row.messageId === String(n)) ?? null;
-    if (!snapshot || !store) return { ok: true, n, restored: [], removed: [], files: "none" };
+    if (!snapshot || !store) return { ok: true, n, restored: [], removed: [], files: "none", changes: [] };
     try {
-      const result = store.preview(snapshot.id);
+      const result = await store.preview(snapshot.id);
       if (!result.ok) {
-        return { ok: false, n, restored: [], removed: [], files: "none", code: "retract-files", error: result.error ?? "The files could not be looked at." };
+        return {
+          ok: false, n, restored: [], removed: [], files: "none", changes: [],
+          code: "retract-files", error: result.error ?? "The files could not be looked at.",
+        };
       }
-      return { ok: true, n, restored: result.restored, removed: result.removed, files: "restored" };
+      return {
+        ok: true, n, restored: result.restored, removed: result.removed, files: "restored",
+        changes: result.changes ?? [],
+      };
     } catch (failure) {
       return {
-        ok: false, n, restored: [], removed: [], files: "none", code: "retract-files",
+        ok: false, n, restored: [], removed: [], files: "none", changes: [], code: "retract-files",
         error: failure instanceof Error ? failure.message : String(failure),
       };
     }
@@ -1475,11 +1506,15 @@ export class SessionController {
    * it. Nothing happens while a turn is working, and nothing changes when the files cannot be put
    * back. A message that was added while the model was working belongs to its turn and cannot be
    * taken back on its own.
+   *
+   * `files: false` takes back the conversation alone: the folder is not looked at and not touched,
+   * and the answer says so with `keptFiles`.
    */
-  retract(
+  async retract(
     n: number,
     expected?: { restored: string[]; removed: string[] },
-  ): { ok: boolean; n: number; restored: string[]; removed: string[]; files: string; wrote?: boolean; code?: string; note?: string; error?: string } {
+    opts: { files?: boolean } = {},
+  ): Promise<{ ok: boolean; n: number; restored: string[]; removed: string[]; files: string; wrote?: boolean; keptFiles?: boolean; code?: string; note?: string; error?: string }> {
     // `code` says which refusal it was, so an interface can say it in its own words; `error` is the
     // service's own English, for anyone reading the record or an unknown code.
     const refuse = (code: string, error: string) => ({ ok: false, n, restored: [] as string[], removed: [] as string[], files: "none", code, error });
@@ -1487,10 +1522,14 @@ export class SessionController {
     if (!found.ok) return refuse(found.code, found.error);
     const { lines, at, cut, items } = found;
 
+    // `files: false` takes the conversation back and leaves the folder exactly as it is. Nothing
+    // below may look at, name or write a file in that case.
+    const takeFiles = opts.files !== false;
+
     // Whether the turn this message started ever reached for the folder. The record says, so a
     // message whose turn only talked is not reported afterwards as one whose files could not be
-    // put back.
-    const wrote = lines.slice(at + 1).some((line) => {
+    // put back. A retraction that keeps the files reports that it wrote nothing.
+    const wrote = takeFiles && lines.slice(at + 1).some((line) => {
       if (!line.trim()) return false;
       try {
         const ev = JSON.parse(line) as { type?: string; n?: number };
@@ -1503,18 +1542,22 @@ export class SessionController {
     // The person was shown a list of what would be written back and deleted. If the folder changed
     // since then, that list is no longer what would happen — a file made in between would be
     // deleted without ever having been named. Nothing is done until the list has been seen again.
+    // The same preview, read even when no list was shown, tells whether there is anything to
+    // write back at all: an unchanged folder needs no safety snapshot and no restore.
     const store = this.snapshots;
     const snapshot = store?.list().find((row) => row.messageId === String(n)) ?? null;
-    if (expected && snapshot && store) {
-      let now: { ok: boolean; restored: string[]; removed: string[]; error?: string };
+    let preview: { ok: boolean; restored: string[]; removed: string[]; error?: string } | null = null;
+    if (takeFiles && snapshot && store) {
       try {
-        now = store.preview(snapshot.id);
+        preview = await store.preview(snapshot.id);
       } catch (failure) {
-        now = { ok: false, restored: [], removed: [], error: failure instanceof Error ? failure.message : String(failure) };
+        preview = { ok: false, restored: [], removed: [], error: failure instanceof Error ? failure.message : String(failure) };
       }
-      if (!now.ok) return refuse("retract-files", now.error ?? "The files could not be looked at.");
-      if (!sameNames(now.restored, expected.restored) || !sameNames(now.removed, expected.removed)) {
-        return refuse("retract-changed", "The folder changed since the list was shown; look at the list again.");
+      if (expected) {
+        if (!preview.ok) return refuse("retract-files", preview.error ?? "The files could not be looked at.");
+        if (!sameNames(preview.restored, expected.restored) || !sameNames(preview.removed, expected.removed)) {
+          return refuse("retract-changed", "The folder changed since the list was shown; look at the list again.");
+        }
       }
     }
 
@@ -1529,19 +1572,22 @@ export class SessionController {
     }
 
     // The files next: when they cannot be put back, nothing at all changes. The folder as it is
-    // now is kept first, so that a failure further on can put it back.
+    // now is kept first, so that a failure further on can put it back. A preview that showed
+    // nothing to write back and nothing to delete means the folder already matches the checkpoint:
+    // it is left alone rather than snapshotted and restored for no change.
     let restored: string[] = [];
     let removed: string[] = [];
     let safety: Snapshot | null = null;
-    if (snapshot && store) {
+    const nothingToChange = preview?.ok === true && preview.restored.length === 0 && preview.removed.length === 0;
+    if (takeFiles && snapshot && store && !nothingToChange) {
       try {
-        safety = store.create(`before taking back message ${n}`);
+        safety = await store.create(`before taking back message ${n}`);
       } catch {
         safety = null; // A folder too large to snapshot still gets its files put back.
       }
       let result: { ok: boolean; restored: string[]; removed: string[]; error?: string };
       try {
-        result = store.restore(snapshot.id);
+        result = await store.restore(snapshot.id);
       } catch (failure) {
         result = { ok: false, restored: [], removed: [], error: failure instanceof Error ? failure.message : String(failure) };
       }
@@ -1554,7 +1600,7 @@ export class SessionController {
           const undone: string[] = [];
           if (safety) {
             try {
-              const back = store.restore(safety.id);
+              const back = await store.restore(safety.id);
               if (!back.ok) undone.push(back.error ?? "the folder could not be put back");
             } catch (problem) {
               undone.push(problem instanceof Error ? problem.message : String(problem));
@@ -1587,7 +1633,7 @@ export class SessionController {
       try { this.agent.transcript.restore(items); } catch (problem) { undone.push(problem instanceof Error ? problem.message : String(problem)); }
       if (safety && store) {
         try {
-          const back = store.restore(safety.id);
+          const back = await store.restore(safety.id);
           if (!back.ok) undone.push(back.error ?? "the folder could not be put back");
         } catch (problem) {
           undone.push(problem instanceof Error ? problem.message : String(problem));
@@ -1617,18 +1663,33 @@ export class SessionController {
         }
       }
     }
-    this.turnSnapshot = snapshot;
-    this.turnSnapshotKnown = true;
-    const note = snapshot ? undefined
-      : store
-        ? "No checkpoint is kept for that message, so the files it changed were not put back."
-        : "This session keeps no file checkpoints, so the files it changed were not put back.";
-    const files = snapshot ? "restored" : "none";
+    if (takeFiles) {
+      this.turnSnapshot = snapshot;
+      this.turnSnapshotKnown = true;
+    } else {
+      // The folder was not touched, so no checkpoint describes it now; a change card must not
+      // compare it against a checkpoint it no longer matches.
+      this.turnSnapshot = null;
+      this.turnSnapshotKnown = true;
+    }
+    const note = !takeFiles
+      ? "The folder was left as it is; only the conversation was taken back."
+      : snapshot
+        ? undefined
+        : store
+          ? "No checkpoint is kept for that message, so the files it changed were not put back."
+          : "This session keeps no file checkpoints, so the files it changed were not put back.";
+    const files = takeFiles && snapshot ? "restored" : "none";
     this.emit({
       type: "retract", n, ok: true, restored, removed, files, wrote,
+      ...(takeFiles ? {} : { keptFiles: true }),
       ...(note ? { note } : {}), at: Date.now() / 1000, state: this.state(),
     });
-    return { ok: true, n, restored, removed, files, wrote, ...(note ? { note } : {}) };
+    return {
+      ok: true, n, restored, removed, files, wrote,
+      ...(takeFiles ? {} : { keptFiles: true }),
+      ...(note ? { note } : {}),
+    };
   }
 
   /** The person trusts this folder: commands may run in it from now on, here and in later sessions. */
@@ -1885,12 +1946,14 @@ export class SessionController {
     }
     // A checkpoint before the model may write anything, so this message can be undone. It is
     // taken when the turn first reaches for the folder, not here: a turn that only talks costs no
-    // snapshot, and the model is not kept waiting while one is taken.
+    // snapshot, and the model is not kept waiting while one is taken. A call that can write starts
+    // it as it arrives, so the person is not kept waiting either when they answer its card.
     this.turnSnapshotKnown = true;
     this.turnSnapshot = null;
-    this.turnCheckpointTried = false;
+    this.turnCheckpoint = null;
     this.turnMessage = this.asked;
     this.agent.setBeforeWrite(() => this.takeTurnCheckpoint());
+    this.agent.setBeforeCall(() => this.startTurnCheckpoint());
     let status = "error";
     try {
       const result = await this.agent.send(this.expand(text), { parts });

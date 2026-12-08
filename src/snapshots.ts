@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { resolveTrustedBinary } from "./trusted-bin.js";
 import { isCredentialPath } from "./policy.js";
 
@@ -44,6 +44,23 @@ export interface RestoreResult {
   restored: string[];
   removed: string[];
   error?: string;
+  /** What the restore (or a preview of it) would do to each file, when it was asked for. */
+  changes?: RetractChange[];
+}
+
+/** What taking a checkpoint back does to one file, and the diff that would be undone. */
+export interface RetractChange {
+  /** Workspace-relative path as git reports it (forward slashes). */
+  path: string;
+  /** What the retraction does to the file. */
+  action: "create" | "modify" | "delete";
+  /** Lines the diff shows as added / removed, the same way round as `diff`; only with a diff. */
+  added?: number;
+  removed?: number;
+  /** Unified diff of the checkpoint against the folder as it is now, i.e. what would be undone. */
+  diff?: string;
+  /** The diff was cut at the limit. */
+  truncated?: boolean;
 }
 
 /** Refuse to snapshot directories above this file count by default. */
@@ -62,6 +79,12 @@ const DEFAULT_TIMEOUT_MS = 60_000;
 
 /** Large enough for `ls-files -z` / `ls-tree` on a max-size snapshot. */
 const MAX_GIT_BUFFER = 64 * 1024 * 1024;
+
+/** A preview carries at most this many file diffs; the rest are named without one. */
+const MAX_PREVIEW_DIFFS = 20;
+/** A single file's preview diff is cut to this many lines or bytes, whichever comes first. */
+const MAX_PREVIEW_DIFF_LINES = 400;
+const MAX_PREVIEW_DIFF_BYTES = 24_000;
 
 const ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const REF_PREFIX = "refs/nexon-snapshots/";
@@ -187,6 +210,30 @@ function countNul(output: string, limit: number): number {
   return count;
 }
 
+/**
+ * Cut one file's diff to the preview's bounds. Whole lines are kept, so the byte limit is never
+ * exceeded and a cut never lands in the middle of a multi-byte character.
+ */
+function clipDiff(diff: string): { diff: string; truncated: boolean } {
+  if (diff === "") return { diff, truncated: false };
+  const source = diff.endsWith("\n") ? diff.slice(0, -1) : diff;
+  const lines = source.split("\n");
+  if (lines.length <= MAX_PREVIEW_DIFF_LINES && Buffer.byteLength(diff, "utf8") <= MAX_PREVIEW_DIFF_BYTES) {
+    return { diff, truncated: false };
+  }
+  const kept: string[] = [];
+  let bytes = 0;
+  for (const line of lines) {
+    if (kept.length >= MAX_PREVIEW_DIFF_LINES) break;
+    const piece = kept.length === 0 ? line : `\n${line}`;
+    const size = Buffer.byteLength(piece, "utf8");
+    if (bytes + size > MAX_PREVIEW_DIFF_BYTES) break;
+    kept.push(line);
+    bytes += size;
+  }
+  return { diff: kept.length ? `${kept.join("\n")}\n` : "", truncated: true };
+}
+
 function parseMeta(message: string): SnapshotMeta | null {
   const lines = message.split(/\r?\n/);
   // Read backwards so a label that happens to contain the trailer cannot spoof it.
@@ -229,6 +276,8 @@ export class SnapshotStore {
   private readonly sessionRel: string | null;
   private lastAt = 0;
   private initialized = false;
+  /** The snapshots still being taken, one after another; see `create`. */
+  private creating: Promise<void> = Promise.resolve();
 
   constructor(dir: string, cwd: string, opts: SnapshotStoreOptions = {}) {
     let workStat: fs.Stats;
@@ -284,8 +333,23 @@ export class SnapshotStore {
     this.sessionRel = rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel) ? toPosix(rel) : null;
   }
 
-  /** Create a snapshot; an unchanged or empty work tree is allowed. Throws readable errors. */
-  create(label: string, opts: { messageId?: string } = {}): Snapshot {
+  /**
+   * Create a snapshot; an unchanged or empty work tree is allowed. Throws readable errors.
+   *
+   * Snapshots are taken one at a time. Two at once would fight over the shadow repository's index
+   * file, and the second would fail with a lock error — or, worse, stage a folder nobody asked
+   * about. A caller that starts one while another is under way simply waits for it.
+   */
+  create(label: string, opts: { messageId?: string } = {}): Promise<Snapshot> {
+    const next = this.creating.then(
+      () => this.createNow(label, opts),
+      () => this.createNow(label, opts),
+    );
+    this.creating = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
+  private async createNow(label: string, opts: { messageId?: string } = {}): Promise<Snapshot> {
     if (typeof label !== "string") throw new Error("Snapshot label must be a string.");
     const messageId = opts.messageId;
     if (messageId !== undefined && typeof messageId !== "string") {
@@ -296,8 +360,8 @@ export class SnapshotStore {
     // info/exclude to exist. ensureInit() only writes scaffolding under the
     // session directory: no index, no work-tree writes, so nothing is staged
     // before the guard has passed.
-    this.ensureInit();
-    this.assertFileCount();
+    await this.ensureInit();
+    await this.assertFileCount();
 
     // Always start from an empty index so deleted files cannot linger as stale
     // entries from a previous snapshot.
@@ -305,13 +369,13 @@ export class SnapshotStore {
     // The shadow repo's info/exclude (written by ensureInit) keeps `.git` and the
     // session directory out. Do not pass them as explicit pathspecs: git add then
     // treats the named ignored path as an error instead of silently skipping it.
-    this.git(["add", "-A", "--", "."]);
+    await this.gitAsync(["add", "-A", "--", "."]);
 
-    const tree = this.git(["write-tree"]).trim();
+    const tree = (await this.gitAsync(["write-tree"])).trim();
     if (!/^[0-9a-f]{40,64}$/.test(tree)) {
       throw new Error(`git write-tree returned an unexpected tree id: ${JSON.stringify(tree)}`);
     }
-    const files = parseNul(this.git(["ls-files", "-z"])).length;
+    const files = parseNul(await this.gitAsync(["ls-files", "-z"])).length;
 
     // Keep `at` strictly increasing within this store instance so list() order
     // matches creation order even when two snapshots share a millisecond.
@@ -322,18 +386,18 @@ export class SnapshotStore {
 
     const meta: SnapshotMeta = { at, label, files };
     if (messageId !== undefined) meta.messageId = messageId;
-    const commit = this.git([
+    const commit = (await this.gitAsync([
       "commit-tree",
       tree,
       "-m",
       `${label}\n\n${META_PREFIX}${JSON.stringify(meta)}\n`,
-    ]).trim();
+    ])).trim();
     if (!/^[0-9a-f]{40,64}$/.test(commit)) {
       throw new Error(`git commit-tree returned an unexpected commit id: ${JSON.stringify(commit)}`);
     }
 
     const ref = REF_PREFIX + id;
-    this.git(["update-ref", ref, commit]);
+    await this.gitAsync(["update-ref", ref, commit]);
 
     return { id, ref, at, label, files, ...(messageId !== undefined ? { messageId } : {}) };
   }
@@ -556,7 +620,7 @@ export class SnapshotStore {
    * read-only validation happens before any write, so a missing snapshot or a
    * path conflict leaves the work tree untouched.
    */
-  restore(id: string): RestoreResult {
+  async restore(id: string): Promise<RestoreResult> {
     validateRefName(id, "snapshot id");
     const ref = REF_PREFIX + id;
     if (!this.repoExists() || !this.refExists(ref)) {
@@ -569,19 +633,19 @@ export class SnapshotStore {
     let phase = "prepare";
     try {
       // Stage the snapshot in a scratch index. Nothing in the work tree changes yet.
-      this.git(["read-tree", ref], tempIndex);
+      await this.gitAsync(["read-tree", ref], tempIndex);
 
-      const targets = parseNul(this.git(["ls-tree", "-r", "-z", "--name-only", ref]));
+      const targets = parseNul(await this.gitAsync(["ls-tree", "-r", "-z", "--name-only", ref]));
       this.validateCheckoutTargets(targets);
 
       // A fresh index has no stat cache, so diff-files would report every entry.
       // Refresh the scratch index (hashes only what stat cannot prove clean) so
       // the diff below reflects real content changes.
-      this.refreshIndex(tempIndex);
+      await this.refreshIndex(tempIndex);
 
       // Deleted/modified files will be written by checkout-index; list them first
       // because after the checkout there is no longer any difference to observe.
-      restored.push(...parseNul(this.git(["diff-files", "-z", "--name-only"], tempIndex)));
+      restored.push(...parseNul(await this.gitAsync(["diff-files", "-z", "--name-only"], tempIndex)));
 
       // Untracked files that are not ignored are the ones a rewind removes.
       // `--exclude-standard` honors the work tree's .gitignore plus our
@@ -589,12 +653,15 @@ export class SnapshotStore {
       // and harness state survive.
       removed.push(
         ...parseNul(
-          this.git(["ls-files", "--others", "--exclude-standard", "-z", "--", "."], tempIndex),
+          await this.gitAsync(
+            ["ls-files", "--others", "--exclude-standard", "-z", "--", "."],
+            tempIndex,
+          ),
         ),
       );
 
       phase = "apply";
-      this.git(["checkout-index", "-a", "-f"], tempIndex);
+      await this.gitAsync(["checkout-index", "-a", "-f"], tempIndex);
 
       for (const rel of removed) {
         fs.rmSync(this.resolveInside(rel), { force: true });
@@ -602,8 +669,8 @@ export class SnapshotStore {
 
       // If checkout semantics (attributes/line-ending filters) prevent a byte
       // exact restore, report it instead of silently claiming success.
-      this.refreshIndex(tempIndex);
-      const dirty = parseNul(this.git(["diff-files", "-z", "--name-only"], tempIndex));
+      await this.refreshIndex(tempIndex);
+      const dirty = parseNul(await this.gitAsync(["diff-files", "-z", "--name-only"], tempIndex));
       if (dirty.length > 0) {
         return {
           ok: false,
@@ -627,10 +694,11 @@ export class SnapshotStore {
   }
 
   /**
-   * What `restore(id)` would do, without doing it: the files it would write back and the untracked
-   * files it would delete. The work tree is not touched, so a person can be shown the list first.
+   * What `restore(id)` would do, without doing it: the files it would write back, the untracked
+   * files it would delete, and a per-file diff of what would be undone. The work tree is not
+   * touched, so a person can be shown the list first.
    */
-  preview(id: string): RestoreResult {
+  async preview(id: string): Promise<RestoreResult> {
     validateRefName(id, "snapshot id");
     const ref = REF_PREFIX + id;
     if (!this.repoExists() || !this.refExists(ref)) {
@@ -639,20 +707,79 @@ export class SnapshotStore {
     const tempIndex = path.join(this.dir, `preview-${crypto.randomBytes(6).toString("hex")}.index`);
     try {
       // The same read-only steps `restore` takes before it writes anything.
-      this.git(["read-tree", ref], tempIndex);
-      const targets = parseNul(this.git(["ls-tree", "-r", "-z", "--name-only", ref]));
+      await this.gitAsync(["read-tree", ref], tempIndex);
+      const targets = parseNul(await this.gitAsync(["ls-tree", "-r", "-z", "--name-only", ref]));
       this.validateCheckoutTargets(targets);
-      this.refreshIndex(tempIndex);
-      const restored = parseNul(this.git(["diff-files", "-z", "--name-only"], tempIndex));
+      await this.refreshIndex(tempIndex);
+      const restored = parseNul(await this.gitAsync(["diff-files", "-z", "--name-only"], tempIndex));
       const removed = parseNul(
-        this.git(["ls-files", "--others", "--exclude-standard", "-z", "--", "."], tempIndex),
+        await this.gitAsync(["ls-files", "--others", "--exclude-standard", "-z", "--", "."], tempIndex),
       );
-      return { ok: true, restored, removed };
+      const changes = await this.previewChanges(tempIndex, restored, removed);
+      return { ok: true, restored, removed, changes };
     } catch (error) {
       return { ok: false, restored: [], removed: [], error: `Failed to preview snapshot ${id}: ${errorMessage(error)}` };
     } finally {
       fs.rmSync(tempIndex, { force: true });
     }
+  }
+
+  /**
+   * The per-file part of a preview, read from the scratch index that already holds the checkpoint:
+   * every restored file (created or changed) then every removed one, each with the diff that a
+   * restore would undo. The diffs are bounded because a preview is shown before a person decides.
+   */
+  private async previewChanges(index: string, restored: string[], removed: string[]): Promise<RetractChange[]> {
+    const restoredPaths = [...restored].sort();
+    const removedPaths = [...removed].sort();
+    // One numstat call counts every text file; a binary file reports dashes instead of counts.
+    const stats = new Map<string, { added: number; removed: number } | "binary">();
+    if (restoredPaths.length > 0) {
+      const out = await this.gitAsync(["diff", "--numstat", "-z", "--no-color", "--no-renames"], index);
+      for (const entry of parseNul(out)) {
+        const first = entry.indexOf("\t");
+        const second = first === -1 ? -1 : entry.indexOf("\t", first + 1);
+        if (first < 0 || second < 0) continue;
+        const added = entry.slice(0, first);
+        const deleted = entry.slice(first + 1, second);
+        const file = entry.slice(second + 1);
+        if (!file) continue;
+        // The counts read the same way round as the diff below: what it shows as added, and what
+        // it shows as removed.
+        stats.set(
+          file,
+          /^\d+$/.test(added) && /^\d+$/.test(deleted)
+            ? { added: Number(added), removed: Number(deleted) }
+            : "binary",
+        );
+      }
+    }
+
+    const changes: RetractChange[] = [];
+    let diffs = 0;
+    for (const file of restoredPaths) {
+      const present = this.isPresent(path.join(this.cwd, ...file.split("/")));
+      const change: RetractChange = { path: file, action: present ? "modify" : "create" };
+      // A file that holds a credential is named — it must be, since it would be written back — but
+      // never shown: no diff, no counts, as on the change card.
+      const stat = this.withheld(file) ? "binary" : stats.get(file);
+      if (stat !== "binary" && diffs < MAX_PREVIEW_DIFFS) {
+        const raw = await this.gitAsync(["diff", "--no-color", "--", file], index, { literal: true });
+        if (raw !== "") {
+          const clip = clipDiff(raw);
+          change.diff = clip.diff;
+          if (clip.truncated) change.truncated = true;
+          if (stat) {
+            change.added = stat.added;
+            change.removed = stat.removed;
+          }
+          diffs += 1;
+        }
+      }
+      changes.push(change);
+    }
+    for (const file of removedPaths) changes.push({ path: file, action: "delete" });
+    return changes;
   }
 
   /** Delete a snapshot ref. Returns false when it does not exist. */
@@ -741,12 +868,12 @@ export class SnapshotStore {
     };
   }
 
-  private ensureInit(): void {
+  private async ensureInit(): Promise<void> {
     if (this.initialized) return;
 
     fs.writeFileSync(this.emptyConfig, "");
     if (!this.repoExists()) {
-      const run = this.run(["init", "--bare", "-q", this.gitDir], { init: true });
+      const run = await this.runAsync(["init", "--bare", "-q", this.gitDir], { init: true });
       if (run.status !== 0) throw this.gitFailure(["init", "--bare", this.gitDir], run);
     }
 
@@ -772,7 +899,7 @@ export class SnapshotStore {
       ["gc.auto", "0"],
     ];
     for (const [key, value] of config) {
-      const run = this.run(["config", "--local", key, value]);
+      const run = await this.runAsync(["config", "--local", key, value]);
       if (run.status !== 0) throw this.gitFailure(["config", "--local", key, value], run);
     }
 
@@ -793,11 +920,11 @@ export class SnapshotStore {
    * some entries still need updating (the real modifications), which is fine:
    * callers run diff-files afterwards and interpret the result themselves.
    */
-  private refreshIndex(index: string): void {
-    this.run(["update-index", "--refresh", "-q"], { index });
+  private async refreshIndex(index: string): Promise<void> {
+    await this.runAsync(["update-index", "--refresh", "-q"], { index });
   }
 
-  private assertFileCount(): void {
+  private async assertFileCount(): Promise<void> {
     // Count exactly what `git add -A` would stage: the entries already in the
     // shadow index plus untracked files that the work tree's .gitignore and the
     // shadow repo's info/exclude do not hide. A plain fs walk counted
@@ -807,11 +934,11 @@ export class SnapshotStore {
     // Tracked entries are cheap to list, so they are counted first: an oversized
     // index bails out before the untracked walk runs. `--others` only reports
     // files that are not in the index, so the two counts never overlap.
-    let count = countNul(this.git(["ls-files", "-z", "--cached", "--", "."]), this.maxFiles);
+    let count = countNul(await this.gitAsync(["ls-files", "-z", "--cached", "--", "."]), this.maxFiles);
     if (count <= this.maxFiles) {
       const room = this.maxFiles - count;
       count += countNul(
-        this.git(["ls-files", "-z", "--others", "--exclude-standard", "--", "."]),
+        await this.gitAsync(["ls-files", "-z", "--others", "--exclude-standard", "--", "."]),
         room,
       );
     }
@@ -887,10 +1014,102 @@ export class SnapshotStore {
     args: string[],
     opts: { index?: string; init?: boolean; cwd?: string; literal?: boolean } = {},
   ): GitRun {
-    // Isolate from the user's/system git config. Without this, aliases, commit
-    // templates, signing, hooks and line-ending defaults could change the result.
-    // Also drop inherited GIT_* location overrides: a Nexus process launched from
-    // a git hook must not accidentally snapshot through the caller's repository.
+    const env = this.runEnv(opts);
+
+    // The folder being snapshotted may be a repository someone cloned: a `git.exe` inside it must
+    // never be the program that runs. A git that cannot be found outside the folder is a failed
+    // run, reported like any other.
+    let binary: string;
+    try {
+      binary = resolveTrustedBinary("git", opts.cwd ?? this.cwd);
+    } catch (error) {
+      return { status: -1, stdout: "", stderr: error instanceof Error ? error.message : String(error) };
+    }
+
+    try {
+      const stdout = execFileSync(binary, args, {
+        cwd: opts.cwd ?? this.cwd,
+        env,
+        timeout: this.timeoutMs,
+        maxBuffer: MAX_GIT_BUFFER,
+        encoding: "utf8",
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      return { status: 0, stdout, stderr: "" };
+    } catch (error) {
+      return this.failureOf(error);
+    }
+  }
+
+  /** The same run as `run()`, without holding the event loop while git works. */
+  private runAsync(
+    args: string[],
+    opts: { index?: string; init?: boolean; cwd?: string; literal?: boolean } = {},
+  ): Promise<GitRun> {
+    const env = this.runEnv(opts);
+
+    let binary: string;
+    try {
+      binary = resolveTrustedBinary("git", opts.cwd ?? this.cwd);
+    } catch (error) {
+      return Promise.resolve({ status: -1, stdout: "", stderr: error instanceof Error ? error.message : String(error) });
+    }
+
+    return new Promise((resolve) => {
+      execFile(
+        binary,
+        args,
+        {
+          cwd: opts.cwd ?? this.cwd,
+          env,
+          timeout: this.timeoutMs,
+          maxBuffer: MAX_GIT_BUFFER,
+          encoding: "utf8",
+          windowsHide: true,
+        },
+        (error, stdout, stderr) => {
+          if (!error) {
+            resolve({ status: 0, stdout: String(stdout ?? ""), stderr: "" });
+            return;
+          }
+          const failure = error as GitFailure & { stdout?: unknown; stderr?: unknown };
+          // execFile reports the child's own stderr on the error; the wrapping text is only used
+          // when the child wrote none, exactly as the synchronous path does.
+          resolve(this.failureOf(error, textOf(stdout) || textOf(failure.stdout), textOf(stderr) || textOf(failure.stderr)));
+        },
+      );
+    });
+  }
+
+  /** The failure shape shared by `run()` and `runAsync()`. */
+  private failureOf(error: unknown, stdout?: string, stderr?: string): GitRun {
+    const failure = error as GitFailure;
+    const timedOut =
+      failure.code === "ETIMEDOUT" || failure.signal === "SIGTERM" || failure.signal === "SIGKILL";
+    const detail = (stderr ?? textOf(failure.stderr)).trim();
+    // The async runner reports the child's exit code as `code`; the synchronous one as `status`.
+    const status = typeof failure.status === "number"
+      ? failure.status
+      : typeof failure.code === "number" ? failure.code : -1;
+    return {
+      status,
+      stdout: stdout ?? textOf(failure.stdout),
+      stderr:
+        detail ||
+        (timedOut
+          ? `timed out after ${this.timeoutMs}ms`
+          : failure.message ?? `git exited with status ${status}`),
+    };
+  }
+
+  /**
+   * Isolate from the user's/system git config. Without this, aliases, commit templates, signing,
+   * hooks and line-ending defaults could change the result. Also drop inherited GIT_* location
+   * overrides: a Nexus process launched from a git hook must not accidentally snapshot through the
+   * caller's repository.
+   */
+  private runEnv(opts: { index?: string; init?: boolean; literal?: boolean }): NodeJS.ProcessEnv {
     const env: NodeJS.ProcessEnv = { ...process.env };
     for (const key of [
       "GIT_DIR",
@@ -929,44 +1148,17 @@ export class SnapshotStore {
       // otherwise name every file the folder holds.
       if (opts.literal) env.GIT_LITERAL_PATHSPECS = "1";
     }
+    return env;
+  }
 
-    // The folder being snapshotted may be a repository someone cloned: a `git.exe` inside it must
-    // never be the program that runs. A git that cannot be found outside the folder is a failed
-    // run, reported like any other.
-    let binary: string;
-    try {
-      binary = resolveTrustedBinary("git", opts.cwd ?? this.cwd);
-    } catch (error) {
-      return { status: -1, stdout: "", stderr: error instanceof Error ? error.message : String(error) };
-    }
-
-    try {
-      const stdout = execFileSync(binary, args, {
-        cwd: opts.cwd ?? this.cwd,
-        env,
-        timeout: this.timeoutMs,
-        maxBuffer: MAX_GIT_BUFFER,
-        encoding: "utf8",
-        windowsHide: true,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      return { status: 0, stdout, stderr: "" };
-    } catch (error) {
-      const failure = error as GitFailure;
-      const timedOut =
-        failure.code === "ETIMEDOUT" || failure.signal === "SIGTERM" || failure.signal === "SIGKILL";
-      const stderr = textOf(failure.stderr).trim();
-      const status = typeof failure.status === "number" ? failure.status : -1;
-      return {
-        status,
-        stdout: textOf(failure.stdout),
-        stderr:
-          stderr ||
-          (timedOut
-            ? `timed out after ${this.timeoutMs}ms`
-            : failure.message ?? `git exited with status ${status}`),
-      };
-    }
+  private async gitAsync(
+    args: string[],
+    index = this.indexPath,
+    opts: { literal?: boolean } = {},
+  ): Promise<string> {
+    const run = await this.runAsync(args, { index, literal: opts.literal });
+    if (run.status !== 0) throw this.gitFailure(args, run);
+    return run.stdout;
   }
 
   private gitFailure(args: string[], run: GitRun): Error {

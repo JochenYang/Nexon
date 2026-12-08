@@ -87,6 +87,24 @@ export interface SessionState {
 
 export type UiEvent = { type: string; seq?: number; at?: number } & Record<string, unknown>;
 
+/**
+ * One file a retraction would touch: what it would do to it, and the change it would undo. The
+ * diff is the checkpoint against the folder as it is now, bounded by the service; a file with no
+ * diff is still listed, so nothing is ever deleted or written back without being named.
+ */
+export interface RetractChange {
+  /** Workspace-relative path, as the service reports it. */
+  path: string;
+  /** Written back because it is missing now, written back because it differs, or deleted. */
+  action: "create" | "modify" | "delete";
+  /** Lines the file gains and loses when it is put back; only with a diff. */
+  added?: number;
+  removed?: number;
+  diff?: string;
+  /** The diff was cut at the service's limit. */
+  truncated?: boolean;
+}
+
 export interface Settings {
   values: Record<string, unknown>;
   version: string;
@@ -476,14 +494,16 @@ export const api = {
    * conversation goes back to before it, and so do the files it led to. `files` says whether a
    * checkpoint could put the files back. `expect` is the list the person was shown; when the
    * folder has changed since, the service refuses with `retract-changed` instead of deleting
-   * something that was never named.
+   * something that was never named. `keepFiles` leaves the folder as it is and takes back the
+   * conversation alone, so there is no list to check.
    */
-  retract: (id: string, n: number, expect?: { restored: string[]; removed: string[] }) =>
-    request<{ ok: boolean; n: number; restored: string[]; removed: string[]; files: string; note?: string }>(
-      `/api/sessions/${encodeURIComponent(id)}/retract`, { n, ...(expect ? { expect } : {}) }),
+  retract: (id: string, n: number, expect?: { restored: string[]; removed: string[] }, keepFiles = false) =>
+    request<{ ok: boolean; n: number; restored: string[]; removed: string[]; files: string; wrote?: boolean; keptFiles?: boolean; note?: string }>(
+      `/api/sessions/${encodeURIComponent(id)}/retract`,
+      { n, files: !keepFiles, ...(expect && !keepFiles ? { expect } : {}) }),
   /** What taking that message back would do to the folder, without doing it. */
   retractPreview: (id: string, n: number) =>
-    request<{ ok: boolean; n: number; restored: string[]; removed: string[]; files: string }>(
+    request<{ ok: boolean; n: number; restored: string[]; removed: string[]; files: string; changes: RetractChange[] }>(
       `/api/sessions/${encodeURIComponent(id)}/retract-preview`, { n }),
   trust: (id: string) => request<{ state: SessionState }>(`/api/sessions/${id}/trust`, {}),
   mcp: (id: string) =>

@@ -395,10 +395,16 @@ export class Agent {
   /**
    * Asked once, right before the first tool of a turn that can change the folder. The session
    * takes its checkpoint there rather than before the model is called, so a turn that only talks
-   * costs no snapshot at all — and a turn that writes still has the folder as it was before its
-   * first write.
+   * costs no snapshot at all — and a turn that writes still has the folder as it was when the
+   * model first asked to change it (see `beforeCall`).
    */
-  private beforeWrite: (() => void) | null = null;
+  private beforeWrite: (() => void | Promise<void>) | null = null;
+  /**
+   * Started, not waited for, when a call that can change the folder arrives. The session begins the
+   * turn's checkpoint there, so the folder is looked at while the person reads the approval card;
+   * `beforeWrite` waits for it before anything is written.
+   */
+  private beforeCall: (() => void) | null = null;
 
   /**
    * The model's plan. It is replaced wholesale by a valid block, so a reply
@@ -417,8 +423,16 @@ export class Agent {
    * Who is asked before the first tool of a turn that can change the folder. The session uses it
    * for the checkpoint that makes a turn's writes undoable; null turns it off.
    */
-  setBeforeWrite(ask: (() => void) | null): void {
+  setBeforeWrite(ask: (() => void | Promise<void>) | null): void {
     this.beforeWrite = ask;
+  }
+
+  /**
+   * Who is told, without being waited for, when a call that can change the folder arrives. The
+   * session starts the turn's checkpoint there; null turns it off.
+   */
+  setBeforeCall(start: (() => void) | null): void {
+    this.beforeCall = start;
   }
 
   /**
@@ -897,6 +911,9 @@ export class Agent {
       const verdict = await this.hooks.preTool(label, tc.name);
       if (verdict.blocked) return deny(`a hook blocked it${verdict.reason ? `: ${verdict.reason}` : ""}`);
     }
+    // The checkpoint that makes this turn's writes undoable starts as the call arrives, while the
+    // person reads the approval card; it is awaited before anything is written.
+    if (!builtin || !READ_ONLY_TOOLS.has(tc.name)) this.beforeCall?.();
     if (this.gate) {
       // The label itself goes to the gate: the policy decides whether a network read needs an
       // approval card, and the folder-trust check lives there too. An MCP tool's name comes from
@@ -916,7 +933,7 @@ export class Agent {
     // The checkpoint that makes this turn's writes undoable is taken here: a file write or edit
     // changes the folder, and so can anything an MCP server offers — only the built-in tools that
     // read are known not to.
-    if (!builtin || !READ_ONLY_TOOLS.has(tc.name)) this.beforeWrite?.();
+    if (!builtin || !READ_ONLY_TOOLS.has(tc.name)) await this.beforeWrite?.();
     let result: { ok: boolean; text: string; parts?: ContentPart[] };
     try {
       if (builtin) result = await runBuiltinTool(tc.name, args, signal, {
@@ -1024,6 +1041,9 @@ export class Agent {
         return { role: "tool", tool_call_id: tc.id, content: `[nexon] command not run: ${why}.` };
       }
     }
+    // The checkpoint that makes this turn's writes undoable starts as the command arrives, while
+    // the person reads the approval card; it is awaited before the command runs.
+    this.beforeCall?.();
     if (this.gate) {
       const verdict = await this.gate(cmd);
       if (verdict !== "allow") {
@@ -1036,7 +1056,7 @@ export class Agent {
     }
     // The checkpoint that makes this turn's writes undoable is taken here: a command can change
     // anything, and it is about to run.
-    this.beforeWrite?.();
+    await this.beforeWrite?.();
     this.observe("tool_start", { name: "bash", args: { command: cmd, description: tc.arguments.description } });
     // What the page is shown while the command runs: only with the setting on, only after the
     // command has been running a moment, and then in throttled bursts instead of per read.

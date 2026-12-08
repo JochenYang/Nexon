@@ -54,7 +54,7 @@ function shadowGit(session: string, work: string, ...args: string[]): string {
   });
 }
 
-test("create/list/get: ordering, fields, messageId and invalid ids", (t) => {
+test("create/list/get: ordering, fields, messageId and invalid ids", async (t) => {
   const root = makeRoot(t);
   const work = makeWork(root);
   const session = path.join(root, "session");
@@ -62,8 +62,8 @@ test("create/list/get: ordering, fields, messageId and invalid ids", (t) => {
   write(work, "sub/b.txt", "two");
 
   const store = new SnapshotStore(session, work);
-  const first = store.create("one", { messageId: "msg-1" });
-  const second = store.create("two");
+  const first = await store.create("one", { messageId: "msg-1" });
+  const second = await store.create("two");
 
   assert.match(first.id, /^[A-Za-z0-9._-]{1,64}$/);
   assert.equal(first.ref, `refs/nexon-snapshots/${first.id}`);
@@ -80,10 +80,10 @@ test("create/list/get: ordering, fields, messageId and invalid ids", (t) => {
   assert.deepEqual(store.get(first.id), first);
   assert.equal(store.get("does-not-exist"), null);
   assert.throws(() => store.get("bad id"), /Invalid snapshot id/);
-  assert.throws(() => store.restore("bad/id"), /Invalid snapshot id/);
+  await assert.rejects(store.restore("bad/id"), /Invalid snapshot id/);
   assert.throws(() => store.drop(""), /Invalid snapshot id/);
-  assert.throws(
-    () => store.create("bad-option", { messageId: 7 as unknown as string }),
+  await assert.rejects(
+    store.create("bad-option", { messageId: 7 as unknown as string }),
     /messageId must be a string/,
   );
 
@@ -93,36 +93,36 @@ test("create/list/get: ordering, fields, messageId and invalid ids", (t) => {
   assert.deepEqual(reopened.get(first.id), first);
 });
 
-test("restore brings a modified file back to its snapshot content", (t) => {
+test("restore brings a modified file back to its snapshot content", async (t) => {
   const root = makeRoot(t);
   const work = makeWork(root);
   const session = path.join(root, "session");
   write(work, "file.txt", "v1");
 
   const store = new SnapshotStore(session, work);
-  const snapshot = store.create("base");
+  const snapshot = await store.create("base");
   write(work, "file.txt", "v2");
 
-  const result = store.restore(snapshot.id);
+  const result = await store.restore(snapshot.id);
   assert.equal(result.ok, true);
   assert.deepEqual(result.restored, ["file.txt"]);
   assert.deepEqual(result.removed, []);
   assert.equal(read(work, "file.txt"), "v1");
 });
 
-test("restore removes files added after the snapshot, including spaces and CJK names", (t) => {
+test("restore removes files added after the snapshot, including spaces and CJK names", async (t) => {
   const root = makeRoot(t);
   const work = makeWork(root);
   const session = path.join(root, "session");
   write(work, "keep.txt", "keep");
 
   const store = new SnapshotStore(session, work);
-  const snapshot = store.create("base");
+  const snapshot = await store.create("base");
   write(work, "new.txt", "new");
   write(work, "sub dir/中文 名.txt", "cjk");
   write(work, "nested/deeper/extra.txt", "deep");
 
-  const result = store.restore(snapshot.id);
+  const result = await store.restore(snapshot.id);
   assert.equal(result.ok, true);
   assert.equal(exists(work, "new.txt"), false);
   assert.equal(exists(work, "sub dir/中文 名.txt"), false);
@@ -134,7 +134,7 @@ test("restore removes files added after the snapshot, including spaces and CJK n
   assert.equal(read(work, "keep.txt"), "keep");
 });
 
-test("restore recreates files deleted after the snapshot", (t) => {
+test("restore recreates files deleted after the snapshot", async (t) => {
   const root = makeRoot(t);
   const work = makeWork(root);
   const session = path.join(root, "session");
@@ -142,27 +142,27 @@ test("restore recreates files deleted after the snapshot", (t) => {
   write(work, "dir/inner.txt", "inner");
 
   const store = new SnapshotStore(session, work);
-  const snapshot = store.create("base");
+  const snapshot = await store.create("base");
   fs.rmSync(path.join(work, "gone.txt"));
   fs.rmSync(path.join(work, "dir"), { recursive: true, force: true });
 
-  const result = store.restore(snapshot.id);
+  const result = await store.restore(snapshot.id);
   assert.equal(result.ok, true);
   assert.deepEqual(result.restored.slice().sort(), ["dir/inner.txt", "gone.txt"].sort());
   assert.equal(read(work, "gone.txt"), "remember me");
   assert.equal(read(work, "dir/inner.txt"), "inner");
 });
 
-test("empty directories are not tracked and symlinks round-trip when permitted", (t) => {
+test("empty directories are not tracked and symlinks round-trip when permitted", async (t) => {
   const root = makeRoot(t);
   const work = makeWork(root);
   const session = path.join(root, "session");
   fs.mkdirSync(path.join(work, "empty-dir"), { recursive: true });
 
   const store = new SnapshotStore(session, work);
-  const empty = store.create("empty");
+  const empty = await store.create("empty");
   assert.equal(empty.files, 0, "git tracks files, not empty directories");
-  assert.equal(store.restore(empty.id).ok, true);
+  assert.equal((await store.restore(empty.id)).ok, true);
   assert.equal(fs.statSync(path.join(work, "empty-dir")).isDirectory(), true);
 
   write(work, "target.txt", "target");
@@ -177,19 +177,19 @@ test("empty directories are not tracked and symlinks round-trip when permitted",
     return;
   }
 
-  const withLink = store.create("with-symlink");
+  const withLink = await store.create("with-symlink");
   assert.equal(withLink.files, 2);
   fs.rmSync(path.join(work, "link.txt"));
   write(work, "target.txt", "changed");
 
-  const result = store.restore(withLink.id);
+  const result = await store.restore(withLink.id);
   assert.equal(result.ok, true);
   assert.equal(fs.lstatSync(path.join(work, "link.txt")).isSymbolicLink(), true);
   assert.equal(fs.readlinkSync(path.join(work, "link.txt")), "target.txt");
   assert.equal(read(work, "target.txt"), "target");
 });
 
-test("session directory and the user's .git are excluded and untouched", (t) => {
+test("session directory and the user's .git are excluded and untouched", async (t) => {
   const root = makeRoot(t);
   const work = makeWork(root);
   // Put the session directory *inside* the work tree, the hard case.
@@ -209,14 +209,14 @@ test("session directory and the user's .git are excluded and untouched", (t) => 
   const headBefore = gitIn(work, "rev-parse", "HEAD");
   const headStatBefore = fs.statSync(path.join(work, ".git", "HEAD"));
 
-  const snapshot = store.create("base");
+  const snapshot = await store.create("base");
   assert.equal(snapshot.files, 1, "only app.txt is snapshotted; .git and the session dir are excluded");
 
   write(work, "app.txt", "v2");
   write(work, "extra.txt", "added after snapshot");
   write(session, "log.json", "changed session state");
 
-  const result = store.restore(snapshot.id);
+  const result = await store.restore(snapshot.id);
   assert.equal(result.ok, true);
   assert.equal(read(work, "app.txt"), "v1");
   assert.equal(exists(work, "extra.txt"), false);
@@ -230,39 +230,39 @@ test("session directory and the user's .git are excluded and untouched", (t) => 
   assert.equal(headStatAfter.mtimeMs, headStatBefore.mtimeMs, "restore never rewrites the user's .git/HEAD");
 });
 
-test("restore is idempotent: the second call changes nothing", (t) => {
+test("restore is idempotent: the second call changes nothing", async (t) => {
   const root = makeRoot(t);
   const work = makeWork(root);
   const session = path.join(root, "session");
   write(work, "mod.txt", "a");
 
   const store = new SnapshotStore(session, work);
-  const snapshot = store.create("base");
+  const snapshot = await store.create("base");
   write(work, "mod.txt", "b");
   write(work, "added.txt", "c");
 
-  const first = store.restore(snapshot.id);
+  const first = await store.restore(snapshot.id);
   assert.equal(first.ok, true);
   assert.deepEqual(first.restored, ["mod.txt"]);
   assert.deepEqual(first.removed, ["added.txt"]);
   const content = read(work, "mod.txt");
 
-  const second = store.restore(snapshot.id);
+  const second = await store.restore(snapshot.id);
   assert.equal(second.ok, true);
   assert.deepEqual(second.restored, []);
   assert.deepEqual(second.removed, []);
   assert.equal(read(work, "mod.txt"), content);
 });
 
-test("fork copies a ref without touching the work tree; prune and drop remove refs", (t) => {
+test("fork copies a ref without touching the work tree; prune and drop remove refs", async (t) => {
   const root = makeRoot(t);
   const work = makeWork(root);
   const session = path.join(root, "session");
   write(work, "file.txt", "value");
 
   const store = new SnapshotStore(session, work);
-  const first = store.create("one");
-  const second = store.create("two");
+  const first = await store.create("one");
+  const second = await store.create("two");
 
   const forkRef = store.fork(first.id, "branch-a");
   assert.equal(forkRef, "refs/nexon-snapshots/branch-a");
@@ -290,7 +290,7 @@ test("fork copies a ref without touching the work tree; prune and drop remove re
   assert.equal(store.drop(second.id), false);
 });
 
-test("failure paths leave the work tree untouched", (t) => {
+test("failure paths leave the work tree untouched", async (t) => {
   const root = makeRoot(t);
   const work = makeWork(root);
   const session = path.join(root, "session");
@@ -298,7 +298,7 @@ test("failure paths leave the work tree untouched", (t) => {
   write(work, "extra.txt", "still here");
 
   const store = new SnapshotStore(session, work);
-  const missing = store.restore("no-such-snapshot");
+  const missing = await store.restore("no-such-snapshot");
   assert.equal(missing.ok, false);
   assert.match(missing.error ?? "", /not found/i);
   assert.deepEqual(missing.restored, []);
@@ -313,17 +313,17 @@ test("failure paths leave the work tree untouched", (t) => {
 
   // A path conflict is detected before checkout-index writes anything.
   write(work, "blocked.txt", "was a file");
-  const conflictSnapshot = store.create("before-conflict");
+  const conflictSnapshot = await store.create("before-conflict");
   fs.rmSync(path.join(work, "blocked.txt"));
   write(work, "blocked.txt/child.txt", "child");
-  const conflict = store.restore(conflictSnapshot.id);
+  const conflict = await store.restore(conflictSnapshot.id);
   assert.equal(conflict.ok, false);
   assert.match(conflict.error ?? "", /directory is in the way/i);
   assert.equal(fs.statSync(path.join(work, "blocked.txt")).isDirectory(), true);
   assert.equal(read(work, "blocked.txt/child.txt"), "child");
 });
 
-test("the file-count guard counts what git add would stage, not ignored files", (t) => {
+test("the file-count guard counts what git add would stage, not ignored files", async (t) => {
   const root = makeRoot(t);
   const work = makeWork(root);
   // The session directory lives inside the work tree, so info/exclude has to
@@ -340,17 +340,17 @@ test("the file-count guard counts what git add would stage, not ignored files", 
 
   // .gitignore, a.txt and b.txt are the only files `git add -A` would stage.
   const store = new SnapshotStore(session, work, { maxFiles: 3 });
-  const snapshot = store.create("ignored files do not count");
+  const snapshot = await store.create("ignored files do not count");
   assert.equal(snapshot.files, 3);
   assert.equal(exists(work, "node_modules/pkg/index.js"), true, "ignored files are never removed");
   assert.equal(read(session, "log.json"), "session state");
 
   // The guard still trips on files git would actually add.
   write(work, "c.txt", "c");
-  assert.throws(() => store.create("too-many"), /too large for snapshots/i);
+  await assert.rejects(store.create("too-many"), /too large for snapshots/i);
 });
 
-test("the file-count guard rejects oversized directories and honors the configured limit", (t) => {
+test("the file-count guard rejects oversized directories and honors the configured limit", async (t) => {
   const root = makeRoot(t);
   const work = makeWork(root);
   const session = path.join(root, "session");
@@ -360,21 +360,21 @@ test("the file-count guard rejects oversized directories and honors the configur
 
   assert.equal(MAX_SNAPSHOT_FILES, 20_000);
   const tiny = new SnapshotStore(session, work, { maxFiles: 2 });
-  assert.throws(() => tiny.create("too-many"), /too large for snapshots/i);
+  await assert.rejects(tiny.create("too-many"), /too large for snapshots/i);
 
   fs.rmSync(path.join(work, "c.txt"));
-  const snapshot = tiny.create("at-limit");
+  const snapshot = await tiny.create("at-limit");
   assert.equal(snapshot.files, 2);
 });
 
-test("a folder without Git shows its changes against a snapshot, and a diff stays inside the folder", (t) => {
+test("a folder without Git shows its changes against a snapshot, and a diff stays inside the folder", async (t) => {
   const root = makeRoot(t);
   const session = path.join(root, "session");
   const work = makeWork(root);
   write(work, "keep.txt", "same\n");
   write(work, "edit.txt", "one\ntwo\n");
   const store = new SnapshotStore(session, work);
-  const before = store.create("before message 1");
+  const before = await store.create("before message 1");
 
   write(work, "edit.txt", "one\nTWO\nthree\n");
   write(work, "new.txt", "added\n");
@@ -407,7 +407,7 @@ test("a folder without Git shows its changes against a snapshot, and a diff stay
   // A file the snapshot has and nobody touched has no diff: it is not shown as added. One that
   // appears after the snapshot still is.
   write(work, "untouched.txt", "same\n");
-  const second = store.create("before message 2");
+  const second = await store.create("before message 2");
   write(work, "later.txt", "later\n");
   assert.equal(store.diffSince(second.id, "untouched.txt"), "", "an unchanged file has an empty diff");
   assert.match(store.diffSince(second.id, "later.txt"), /\+later/, "a file the snapshot never had still shows as added");
@@ -418,14 +418,14 @@ test("a folder without Git shows its changes against a snapshot, and a diff stay
   assert.equal(store.diffSince(second.id, ".env"), "");
 });
 
-test("the change card leaves out a hidden folder and does not follow a link out of the folder", (t) => {
+test("the change card leaves out a hidden folder and does not follow a link out of the folder", async (t) => {
   const root = makeRoot(t);
   const session = path.join(root, "session");
   const work = makeWork(root);
   const store = new SnapshotStore(session, work, { hide: ["nexon-home"] });
   write(work, "shown.txt", "one\n");
   write(work, "nexon-home/settings.json", "{}\n");
-  store.create("before message 1");
+  await store.create("before message 1");
 
   write(work, "shown.txt", "one\ntwo\n");
   write(work, "nexon-home/credentials.json", "{\"key\":\"sk-not-for-the-card\"}\n");
@@ -449,7 +449,7 @@ test("the change card leaves out a hidden folder and does not follow a link out 
   }
 });
 
-test("a diff is asked for by one file's own name: a pattern, a folder, or another spelling gets nothing", (t) => {
+test("a diff is asked for by one file's own name: a pattern, a folder, or another spelling gets nothing", async (t) => {
   const root = makeRoot(t);
   const session = path.join(root, "session");
   const work = makeRoot(t);
@@ -457,7 +457,7 @@ test("a diff is asked for by one file's own name: a pattern, a folder, or anothe
   write(work, "shown.txt", "one\n");
   write(work, "secrets/keep.txt", "kept\n");
   write(work, "vendor/nexon-home/mcp.json", "{}\n");
-  store.create("before message 1");
+  await store.create("before message 1");
   write(work, "shown.txt", "one\ntwo\n");
   write(work, "secrets/credentials.json", "{\"key\":\"sk-not-for-the-card\"}\n");
   write(work, ".env", "TOKEN=not-for-the-card\n");
@@ -481,12 +481,12 @@ test("a diff is asked for by one file's own name: a pattern, a folder, or anothe
   assert.deepEqual(listed, ["shown.txt"]);
 });
 
-test("when the working folder is Nexon's home, the change card names nothing", (t) => {
+test("when the working folder is Nexon's home, the change card names nothing", async (t) => {
   const root = makeRoot(t);
   const work = makeWork(root);
   const store = new SnapshotStore(path.join(root, "session"), work, { hide: ["."] });
   write(work, "mcp.json", "{}\n");
-  store.create("before message 1");
+  await store.create("before message 1");
   write(work, "mcp.json", "{\"env\":{\"TOKEN\":\"x\"}}\n");
   write(work, "notes.txt", "new\n");
   assert.deepEqual(store.changesSince(store.list()[0].id).files, []);
@@ -494,12 +494,12 @@ test("when the working folder is Nexon's home, the change card names nothing", (
   assert.equal(store.diffSince(store.list()[0].id, "notes.txt"), "");
 });
 
-test("a junction added after the snapshot is not walked: what lies beyond it is not the folder's", (t) => {
+test("a junction added after the snapshot is not walked: what lies beyond it is not the folder's", async (t) => {
   const root = makeRoot(t);
   const work = makeWork(root);
   const store = new SnapshotStore(path.join(root, "session"), work);
   write(work, "own.txt", "one\n");
-  store.create("before message 1");
+  await store.create("before message 1");
   const outside = path.join(root, "outside");
   fs.mkdirSync(outside);
   fs.writeFileSync(path.join(outside, "secret.txt"), "not the folder's\n");
@@ -510,13 +510,13 @@ test("a junction added after the snapshot is not walked: what lies beyond it is 
   assert.equal(store.diffSince(store.list()[0].id, "jlink/secret.txt"), "");
 });
 
-test("a deleted file keeps its diff, and a name with brackets is still a name", (t) => {
+test("a deleted file keeps its diff, and a name with brackets is still a name", async (t) => {
   const root = makeRoot(t);
   const work = makeWork(root);
   const store = new SnapshotStore(path.join(root, "session"), work);
   write(work, "gone.txt", "one\ntwo\n");
   write(work, "notes[1].txt", "old\n");
-  store.create("before message 1");
+  await store.create("before message 1");
 
   fs.rmSync(path.join(work, "gone.txt"));
   write(work, "notes[1].txt", "old\nnew\n");
@@ -534,13 +534,13 @@ test("a deleted file keeps its diff, and a name with brackets is still a name", 
   assert.match(store.diffSince(first, "draft[2].txt"), /\+added/);
 });
 
-test("a hidden folder renamed to another case after the session began stays hidden", { skip: process.platform !== "win32" }, (t) => {
+test("a hidden folder renamed to another case after the session began stays hidden", { skip: process.platform !== "win32" }, async (t) => {
   const root = makeRoot(t);
   const work = makeWork(root);
   const store = new SnapshotStore(path.join(root, "session"), work, { hide: ["nexon-home"] });
   write(work, "shown.txt", "one\n");
   write(work, "nexon-home/keep.txt", "kept\n");
-  store.create("before message 1");
+  await store.create("before message 1");
 
   // Only the case of the folder's name changes; it is the same folder.
   fs.renameSync(path.join(work, "nexon-home"), path.join(root, "moved-aside"));
@@ -553,7 +553,7 @@ test("a hidden folder renamed to another case after the session began stays hidd
   assert.equal(store.diffSince(first, "NEXON-HOME/notes.txt"), "");
 });
 
-test("prune keeps the snapshot it is told to keep, and listing costs one git call", (t) => {
+test("prune keeps the snapshot it is told to keep, and listing costs one git call", async (t) => {
   const root = makeRoot(t);
   const session = path.join(root, "session");
   const work = makeWork(root);
@@ -561,7 +561,7 @@ test("prune keeps the snapshot it is told to keep, and listing costs one git cal
   const ids: string[] = [];
   for (let n = 1; n <= 4; n += 1) {
     write(work, `f${n}.txt`, `${n}\n`);
-    ids.push(store.create(`before message ${n}`).id);
+    ids.push((await store.create(`before message ${n}`)).id);
   }
 
   // Without a name to keep, the oldest ones go, as before.
@@ -570,9 +570,119 @@ test("prune keeps the snapshot it is told to keep, and listing costs one git cal
 
   // With one, it stays although it is the oldest: a folder without Git reads its changes
   // against the first snapshot of a conversation. The two kept from before go with the rest.
-  const kept = store.create("the one to keep");
-  store.create("newer");
-  store.create("newest");
+  const kept = await store.create("the one to keep");
+  await store.create("newer");
+  await store.create("newest");
   assert.equal(store.prune(1, kept.id), 3);
   assert.deepEqual(store.list().map((snapshot) => snapshot.label), ["the one to keep", "newest"]);
 });
+
+test("preview names every file with its action, counts the lines its diff shows, and bounds the diff", async (t) => {
+  const root = makeRoot(t);
+  const work = makeWork(root);
+  const session = path.join(root, "session");
+  const store = new SnapshotStore(session, work);
+  write(work, "big.txt", Array.from({ length: 600 }, (_, i) => `old ${i}`).join("\n") + "\n");
+  write(work, "bin.dat", "text first");
+  write(work, "gone.txt", "remember me\n");
+  const snapshot = await store.create("base");
+
+  write(work, "big.txt", "kept line\n");
+  // Binary content is named but never shown.
+  fs.writeFileSync(path.join(work, "bin.dat"), Buffer.from([0, 1, 2, 3, 0, 255]));
+  fs.rmSync(path.join(work, "gone.txt"));
+  write(work, "untracked.txt", "made later\n");
+
+  const preview = await store.preview(snapshot.id);
+  assert.equal(preview.ok, true);
+  const changes = preview.changes ?? [];
+  // Every restored file then every removed one, each group ordered by path.
+  const order = (rows: string[]) => rows.slice().sort();
+  assert.deepEqual(
+    changes.map((row) => row.path),
+    [...order(preview.restored), ...order(preview.removed)],
+    "every file is listed once, restored first",
+  );
+  const byPath = new Map(changes.map((row) => [row.path, row]));
+  assert.equal(byPath.get("big.txt")?.action, "modify");
+  assert.equal(byPath.get("bin.dat")?.action, "modify");
+  assert.equal(byPath.get("gone.txt")?.action, "create", "a file missing from disk is created by the restore");
+  assert.equal(byPath.get("untracked.txt")?.action, "delete");
+
+  const big = byPath.get("big.txt")!;
+  assert.equal(big.truncated, true, "a 600-line change is cut at the limit");
+  assert.ok((big.diff ?? "").split("\n").filter((line) => line !== "").length <= 400, "at most 400 lines");
+  assert.ok(Buffer.byteLength(big.diff ?? "", "utf8") <= 24_000, "at most 24,000 bytes");
+  // The diff reads from the checkpoint to the folder as it is now: the one line it holds now is
+  // added, the 600 lines the checkpoint holds are removed.
+  assert.equal(big.added, 1);
+  assert.equal(big.removed, 600);
+
+  assert.equal(byPath.get("bin.dat")?.diff, undefined, "a binary file has no diff");
+  assert.equal(byPath.get("bin.dat")?.added, undefined, "and no line counts");
+  assert.equal(byPath.get("untracked.txt")?.diff, undefined, "a deleted file has no diff");
+});
+
+test("preview carries diffs for at most the first 20 files", async (t) => {
+  const root = makeRoot(t);
+  const work = makeWork(root);
+  const store = new SnapshotStore(path.join(root, "session"), work);
+  for (let i = 1; i <= 25; i += 1) write(work, `f${String(i).padStart(2, "0")}.txt`, `old ${i}\n`);
+  const snapshot = await store.create("base");
+  for (let i = 1; i <= 25; i += 1) write(work, `f${String(i).padStart(2, "0")}.txt`, `new ${i}\n`);
+
+  const preview = await store.preview(snapshot.id);
+  assert.equal(preview.ok, true);
+  const withDiff = (preview.changes ?? []).filter((row) => row.diff !== undefined);
+  assert.equal(withDiff.length, 20, "the rest are named without one");
+});
+
+test("preview names a file that holds a credential but never shows it", async (t) => {
+  const root = makeRoot(t);
+  const work = makeWork(root);
+  const store = new SnapshotStore(path.join(root, "session"), work);
+  write(work, ".env", "TOKEN=old-value\n");
+  write(work, "shown.txt", "one\n");
+  const snapshot = await store.create("base");
+  write(work, ".env", "TOKEN=sk-live-secret-value\n");
+  write(work, "shown.txt", "two\n");
+
+  const preview = await store.preview(snapshot.id);
+  assert.equal(preview.ok, true);
+  const byPath = new Map((preview.changes ?? []).map((row) => [row.path, row]));
+  // It would be written back, so it must be named; what it holds is not shown.
+  assert.equal(byPath.get(".env")?.action, "modify");
+  assert.equal(byPath.get(".env")?.diff, undefined, "a credential file has no diff in the confirmation");
+  assert.equal(byPath.get(".env")?.added, undefined, "and no line counts");
+  assert.match(String(byPath.get("shown.txt")?.diff), /\+two/, "another file is shown as usual");
+});
+
+test("snapshots asked for at once are taken one after another", async (t) => {
+  const root = makeRoot(t);
+  const work = makeWork(root);
+  const store = new SnapshotStore(path.join(root, "session"), work);
+  // Enough files that staging them takes a while: two snapshots that start together then really do
+  // meet on the index file.
+  for (let i = 0; i < 400; i += 1) write(work, `f${String(i).padStart(3, "0")}.txt`, `${i}\n`);
+
+  // Two callers that both start a snapshot — a checkpoint begun while a card was up and the safety
+  // snapshot of a retraction — must not fight over the index: each gets its own, whole. The store
+  // is already in use, as it is when a turn has taken a checkpoint before.
+  await store.create("warm");
+  const [first, second, third] = await Promise.all([
+    store.create("first"),
+    store.create("second"),
+    store.create("third"),
+  ]);
+  for (const snapshot of [first, second, third]) {
+    assert.equal(snapshot.files, 400, "every snapshot holds the whole folder");
+  }
+  assert.equal(store.list().length, 4);
+  // And each one describes the folder as it was, so each can be restored to.
+  write(work, "later.txt", "made after\n");
+  const restored = await store.restore(first.id);
+  assert.equal(restored.ok, true, restored.error);
+  assert.equal(exists(work, "later.txt"), false);
+  assert.equal(read(work, "f000.txt"), "0\n");
+});
+
