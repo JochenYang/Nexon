@@ -4,7 +4,7 @@ import { Agent } from "./agent.js";
 import { loadConfig } from "./config.js";
 import { listHooks, type HookSpec } from "./hooks.js";
 import { nexonHome, recordTamper, trustedFile } from "./session.js";
-import { scheduledMode, unattendedVerdict } from "./scheduler.js";
+import { scheduledMode, unattendedGate } from "./scheduler.js";
 import {
   pinNexonDir,
   resolveUnattendedTrust,
@@ -335,7 +335,7 @@ async function runTask(task: string): Promise<void> {
   });
   // Nobody is at the screen: the scheduled permission mode decides, and anything it would ask
   // about is refused.
-  agent.setGate(async (command, tool) => unattendedVerdict(command, scheduledMode(home), cwd, tool));
+  agent.setGate(async (command, tool) => unattendedGate(command, scheduledMode(home), cwd, home, tool));
 
   const result = await agent.run();
   if (tampered !== null) {

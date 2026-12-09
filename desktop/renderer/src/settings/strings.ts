@@ -340,8 +340,9 @@ const en = {
   memoryKindProject: "Project",
   memoryKindReference: "Reference",
   memorySize: "{bytes} B",
-  memoryProject: "Project",
-  memoryNoProject: "Add a project folder to keep notes for it.",
+  memoryScope: "Scope",
+  memoryGlobal: "Global (assistant)",
+  memoryGlobalHint: "The assistant reads this set in every project; it belongs to no folder.",
   memoryMissing: "This folder is no longer on disk, so there is nothing to show.",
 
   // Schedules
@@ -680,8 +681,9 @@ const zhCN: Record<SettingsStringKey, string> = {
   memoryKindProject: "项目",
   memoryKindReference: "参考",
   memorySize: "{bytes} 字节",
-  memoryProject: "项目",
-  memoryNoProject: "先添加一个项目目录，才能为它保存记忆。",
+  memoryScope: "范围",
+  memoryGlobal: "全局（助手）",
+  memoryGlobalHint: "助手在每个项目里都读这一份记忆，它不属于任何目录。",
   memoryMissing: "这个目录已不在磁盘上，没有可显示的内容。",
 
   // Schedules
@@ -1018,8 +1020,9 @@ const ja: Record<SettingsStringKey, string> = {
   memoryKindProject: "プロジェクト",
   memoryKindReference: "参照",
   memorySize: "{bytes} バイト",
-  memoryProject: "プロジェクト",
-  memoryNoProject: "プロジェクトフォルダを追加すると、そのためのメモリを保存できます。",
+  memoryScope: "範囲",
+  memoryGlobal: "グローバル（アシスタント）",
+  memoryGlobalHint: "アシスタントはどのプロジェクトでもこのメモリを読みます。フォルダには紐づきません。",
   memoryMissing: "このフォルダーはディスクに存在しないため、表示する内容がありません。",
 
   // Schedules
@@ -1356,8 +1359,9 @@ const ko: Record<SettingsStringKey, string> = {
   memoryKindProject: "프로젝트",
   memoryKindReference: "참고",
   memorySize: "{bytes}바이트",
-  memoryProject: "프로젝트",
-  memoryNoProject: "프로젝트 폴더를 추가하면 그 폴더의 메모리를 저장할 수 있습니다.",
+  memoryScope: "범위",
+  memoryGlobal: "전역(어시스턴트)",
+  memoryGlobalHint: "어시스턴트는 모든 프로젝트에서 이 메모리를 읽습니다. 폴더에 묶이지 않습니다.",
   memoryMissing: "이 폴더는 디스크에 없어서 표시할 내용이 없습니다.",
 
   // Schedules
@@ -1694,8 +1698,9 @@ const fr: Record<SettingsStringKey, string> = {
   memoryKindProject: "Projet",
   memoryKindReference: "Référence",
   memorySize: "{bytes} o",
-  memoryProject: "Projet",
-  memoryNoProject: "Ajoutez un dossier de projet pour y conserver des notes.",
+  memoryScope: "Portée",
+  memoryGlobal: "Global (assistant)",
+  memoryGlobalHint: "L'assistant lit cet ensemble dans tous les projets ; il n'appartient à aucun dossier.",
   memoryMissing: "Ce dossier n'est plus sur le disque, il n'y a rien à afficher.",
 
   // Schedules
@@ -2032,8 +2037,9 @@ const es: Record<SettingsStringKey, string> = {
   memoryKindProject: "Proyecto",
   memoryKindReference: "Referencia",
   memorySize: "{bytes} B",
-  memoryProject: "Proyecto",
-  memoryNoProject: "Añade una carpeta de proyecto para guardar notas en ella.",
+  memoryScope: "Ámbito",
+  memoryGlobal: "Global (asistente)",
+  memoryGlobalHint: "El asistente lee este conjunto en todos los proyectos; no pertenece a ninguna carpeta.",
   memoryMissing: "Esta carpeta ya no está en el disco, no hay nada que mostrar.",
 
   // Schedules

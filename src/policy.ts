@@ -666,12 +666,12 @@ export function decideBuiltinTool(
   const row = args && typeof args === "object" && !Array.isArray(args)
     ? args as Record<string, unknown>
     : {};
-  if (name === "read" || name === "grep" || name === "find") {
+  if (name === "read" || name === "grep" || name === "find" || name === "session_search") {
     const target = typeof row.path === "string" ? row.path : "";
     if (target && isCredentialPath(target)) return { action: "deny", reason: "credential" };
     return { action: "allow" };
   }
-  if (name === "write" || name === "edit") {
+  if (name === "write" || name === "edit" || name === "schedule") {
     if (mode === "plan") return { action: "deny", reason: "plan" };
     if (mode === "confirm") return { action: "ask", reason: "confirm" };
     return { action: "allow" };

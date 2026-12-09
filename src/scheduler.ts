@@ -2,11 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { Agent } from "./agent.js";
-import { atomicWriteJson, isTrusted, isUnresolvableWorkdirPath, nexonHome, loadSettings, recordTamper, trustedFile } from "./session.js";
-import { redactSecrets } from "./memory.js";
+import { atomicWriteJson, isQuarantined, isScratch, isTrusted, isUnresolvableWorkdirPath, nexonHome, loadSettings, recordTamper, trustedFile } from "./session.js";
+import { redactSecretsWithCount } from "./memory.js";
 import { loadHomeConfig } from "./config.js";
 import { listHooks } from "./hooks.js";
-import { homeInsideWorkdir, pinNexonDir, unattendedHooks } from "./unattended.js";
+import { pinNexonDir, unattendedHooks, wordReachingHome, workdirOverlapsHome } from "./unattended.js";
 import { decide, decideBuiltinTool, MODES, type PermissionMode } from "./policy.js";
 import { getProvider, unreadableProviderIds } from "./providers/store.js";
 import { stripControls } from "./text.js";
@@ -32,11 +32,50 @@ import type { Config } from "./types.js";
  */
 
 export const MAX_SCHEDULE_PROMPT_CHARS = 8_000;
+/** How many schedules may be kept at once; every one of them is a run that costs a model call. */
+export const MAX_SCHEDULES = 50;
 const ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const DEFAULT_TICK_MS = 30_000;
 /** A cron search looks at most one year ahead; beyond that it is treated as unmatched. */
 const MAX_CRON_SEARCH_MINUTES = 366 * 24 * 60;
 const ERROR_SUMMARY_CHARS = 500;
+/** A run with no event for this long is stopped: inactivity, not wall-clock. */
+export const SCHEDULE_WATCHDOG_MS = 600_000;
+
+/** What one attempt is recorded as in the ledger. */
+export type ScheduleOutcome = "done" | "error" | "skipped" | "stopped";
+
+/** What an executor reports back: the error summary ("" on success) and the run's final reply. */
+export interface ScheduleRunTelemetry {
+  error: string;
+  reply?: string;
+}
+
+/** How the scheduler keeps a run alive and lets the watchdog stop it. */
+export interface ScheduleControl {
+  /** Called on every event the run produces; it postpones the inactivity watchdog. */
+  alive(): void;
+  signal: AbortSignal;
+}
+
+/** One line of `<home>/schedules.log.jsonl`. */
+export interface ScheduleLedgerRow {
+  id: string;
+  at: number;
+  outcome: ScheduleOutcome;
+  ms: number;
+  error?: string;
+}
+
+/** What a completed run delivers into the assistant conversation. */
+export interface ScheduledRunDelivery {
+  scheduleId: string;
+  prompt: string;
+  reply: string;
+  ok: boolean;
+  error?: string;
+  at: number;
+}
 
 export class ScheduleError extends Error {
   readonly status: number;
@@ -62,6 +101,8 @@ export interface Schedule {
   everyMinutes: number | null;
   cwd: string | null;
   enabled: boolean;
+  /** `assistant` appends the prompt and the final reply to the assistant conversation. */
+  deliver: "assistant" | null;
   /** Epoch milliseconds of the last completed run, or null. */
   lastRun: number | null;
   /** Epoch milliseconds of the next planned run, or null. */
@@ -76,17 +117,22 @@ export interface ScheduleInput {
   everyMinutes?: number | null;
   cwd?: string | null;
   enabled?: boolean;
+  deliver?: "assistant" | null;
 }
 
 export interface SchedulerOptions {
   home?: string;
-  /** Runs one job, resolving to an error summary or "" on success. */
-  execute?: (job: Schedule) => Promise<string>;
+  /** Runs one job, resolving to a short error summary ("" on success) or a telemetry object. */
+  execute?: (job: Schedule, control: ScheduleControl) => Promise<string | ScheduleRunTelemetry>;
   /** Clock override for tests. */
   now?: () => number;
   tickMs?: number;
+  /** How long a run may produce no event before it is stopped; defaults to SCHEDULE_WATCHDOG_MS. */
+  watchdogMs?: number;
   /** Called once when a run stops because its `.nexon/` changed, so the page can refresh trust. */
   onTamper?: (reason: string, cwd: string) => void;
+  /** Receives a completed run whose job carries `deliver: "assistant"`. */
+  deliver?: (event: ScheduledRunDelivery) => void;
 }
 
 export interface RunResult {
@@ -98,6 +144,11 @@ export interface RunResult {
 
 export function schedulesFile(home = nexonHome()): string {
   return path.join(home, "schedules.json");
+}
+
+/** The append-only record of every scheduled attempt. */
+export function scheduleLogFile(home = nexonHome()): string {
+  return path.join(home, "schedules.log.jsonl");
 }
 
 /* -------------------------------------------------------------------------- */
@@ -210,7 +261,9 @@ function errorMessage(err: unknown): string {
 }
 
 function summary(text: string): string {
-  return stripControls(redactSecrets(text)).slice(0, ERROR_SUMMARY_CHARS);
+  // An error is command-shaped text — a failed command line, a tool's complaint — so every shape
+  // the redactor knows is hidden here, the ones that follow a space included.
+  return stripControls(redactSecretsWithCount(text).text).slice(0, ERROR_SUMMARY_CHARS);
 }
 
 function cloneSchedule(job: Schedule): Schedule {
@@ -235,6 +288,7 @@ function normalize(raw: unknown): Schedule | null {
     everyMinutes,
     cwd: typeof raw.cwd === "string" && raw.cwd.trim() ? raw.cwd : null,
     enabled: raw.enabled !== false,
+    deliver: raw.deliver === "assistant" ? "assistant" : null,
     lastRun: asTime(raw.lastRun),
     nextRun: asTime(raw.nextRun),
     lastError: typeof raw.lastError === "string" && raw.lastError.trim() ? raw.lastError : null,
@@ -369,12 +423,30 @@ export function unattendedVerdict(
   return { deny: `the unattended policy (${mode}) does not allow this without an approval` };
 }
 
+/**
+ * The gate an unattended run's agent gets: the unattended policy, and the one thing it cannot see
+ * — a word that names a folder inside Nexon's own home once its links are followed.
+ */
+export function unattendedGate(
+  command: string,
+  mode: PermissionMode,
+  cwd: string,
+  home: string,
+  tool?: { name: string; args: unknown },
+): "allow" | { deny: string } {
+  const verdict = unattendedVerdict(command, mode, cwd, tool);
+  if (verdict !== "allow" || tool) return verdict;
+  const word = wordReachingHome(command, cwd, home);
+  return word ? { deny: `the unattended policy does not allow reaching Nexon's own home through "${word}"` } : "allow";
+}
+
 /** Runs a scheduled prompt through the same Agent entry point the CLI uses. */
 async function runWithAgent(
   job: Schedule,
   home: string,
   onTamper?: (reason: string, cwd: string) => void,
-): Promise<string> {
+  control?: ScheduleControl,
+): Promise<ScheduleRunTelemetry> {
   const cwd = job.cwd ?? process.cwd();
   // Resolving a stored UNC or volume-GUID path can block the whole process, so it is refused
   // before the overlap check (which would resolve it) and before anything is read.
@@ -383,7 +455,7 @@ async function runWithAgent(
   }
   // The same overlap check the CLI applies: a workdir that can reach NEXON_HOME lets the model
   // rewrite the trust list and the settings the run obeys.
-  if (homeInsideWorkdir(home, cwd)) {
+  if (workdirOverlapsHome(home, cwd)) {
     throw new Error(
       `NEXON_HOME ("${home}") overlaps the working directory ("${cwd}"), so a model could rewrite the trust and settings files there; refusing to run.`,
     );
@@ -407,8 +479,12 @@ async function runWithAgent(
   }
   const mode = scheduledMode(home);
   // The hooks a run is guarded by are fixed when it starts: a job that rewrites the project's
-  // hooks.json must not be able to switch its own guard off half way through.
-  const hookSpecs = listHooks({ cwd, home, trusted: true });
+  // hooks.json must not be able to switch its own guard off half way through. A scratch workspace
+  // is Nexon's own folder, not the person's configuration, so only a trusted folder's project hooks
+  // run; the home's own hooks always do.
+  const folderTrusted = isTrusted(cwd, home);
+  const hookSpecs = listHooks({ cwd, home, trusted: folderTrusted })
+    .filter((spec) => folderTrusted || spec.scope === "user");
   // A scheduled run must reach the provider the settings name, in this scheduler's home: without
   // both, the agent would resolve profiles from the process's default home.
   const savedProvider = typeof saved.provider === "string" ? saved.provider : "";
@@ -452,8 +528,14 @@ async function runWithAgent(
     // The user's hooks guard scheduled work too: a PreToolUse hook written to stop a command must
     // not stop applying the moment nobody is watching.
     hooks,
+    // Every event is what tells the watchdog that the run is still working. A long but busy run is
+    // left alone; only silence stops it.
+    onEvent: () => control?.alive(),
   });
-  agent.setGate(async (command, tool) => unattendedVerdict(command, mode, cwd, tool));
+  agent.setGate(async (command, tool) => unattendedGate(command, mode, cwd, home, tool));
+  // The watchdog stops the run through the same interrupt a person would use.
+  control?.signal.addEventListener("abort", () => agent?.interrupt(), { once: true });
+  if (control?.signal.aborted) agent.interrupt();
   const result = await agent.run();
   if (tampered !== null) {
     const stopped = `Stopped: the project's .nexon/ changed during the run (${stripControls(tampered)}).`;
@@ -466,19 +548,22 @@ async function runWithAgent(
     }
     throw new ScheduleTamperError(stopped);
   }
-  if (result.status === "done") return "";
-  const detail = String(result.reply ?? "").trim();
-  return detail ? `${result.status}: ${detail}` : result.status;
+  const reply = String(result.reply ?? "").trim();
+  if (result.status === "done") return { error: "", reply };
+  return { error: reply ? `${result.status}: ${reply}` : result.status, reply };
 }
 
 export class Scheduler {
   readonly home: string;
   readonly file: string;
+  readonly ledgerFile: string;
   private jobs: Schedule[] = [];
-  private readonly execute: (job: Schedule) => Promise<string>;
+  private readonly execute: (job: Schedule, control: ScheduleControl) => Promise<string | ScheduleRunTelemetry>;
   private readonly clock: () => number;
   private readonly tickMs: number;
+  private readonly watchdogMs: number;
   private readonly onTamper: ((reason: string, cwd: string) => void) | undefined;
+  private readonly deliver: ((event: ScheduledRunDelivery) => void) | undefined;
   private readonly running = new Set<string>();
   private timer: NodeJS.Timeout | null = null;
   /** Read errors are kept for callers that want to explain an empty list. */
@@ -487,10 +572,13 @@ export class Scheduler {
   constructor(opts: SchedulerOptions = {}) {
     this.home = opts.home ?? nexonHome();
     this.file = schedulesFile(this.home);
+    this.ledgerFile = scheduleLogFile(this.home);
     this.onTamper = opts.onTamper;
-    this.execute = opts.execute ?? ((job) => runWithAgent(job, this.home, this.onTamper));
+    this.deliver = opts.deliver;
+    this.execute = opts.execute ?? ((job, control) => runWithAgent(job, this.home, this.onTamper, control));
     this.clock = opts.now ?? Date.now;
     this.tickMs = Math.max(1_000, opts.tickMs ?? DEFAULT_TICK_MS);
+    this.watchdogMs = Math.max(1, opts.watchdogMs ?? SCHEDULE_WATCHDOG_MS);
     let raw: unknown = [];
     let loadError: string | null = null;
     try {
@@ -558,6 +646,9 @@ export class Scheduler {
       if (!ID_RE.test(existingId)) throw new ScheduleError("A schedule id may only use lowercase letters, digits and dashes.");
       existing = this.jobs.find((row) => row.id === existingId);
       if (!existing) throw new ScheduleError("No such schedule.", 404);
+    } else if (this.jobs.length >= MAX_SCHEDULES) {
+      // A new one, not an edit: the list is bounded so that nothing can pile up runs.
+      throw new ScheduleError(`At most ${MAX_SCHEDULES} schedules can be kept; delete one first.`);
     }
     const id = existing?.id ?? `${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
 
@@ -565,6 +656,9 @@ export class Scheduler {
       ? path.resolve(input.cwd)
       : existing?.cwd ?? path.resolve(process.cwd());
     const enabled = input.enabled === undefined ? existing?.enabled ?? true : input.enabled === true;
+    const deliver = input.deliver === undefined
+      ? existing?.deliver ?? null
+      : input.deliver === "assistant" ? "assistant" : null;
     const now = this.clock();
     const draft: Schedule = {
       id,
@@ -573,6 +667,7 @@ export class Scheduler {
       everyMinutes,
       cwd,
       enabled,
+      deliver,
       lastRun: existing?.lastRun ?? null,
       nextRun: this.nextAfter(cronText, everyMinutes, now),
       lastError: existing?.lastError ?? null,
@@ -676,36 +771,114 @@ export class Scheduler {
   private async trigger(job: Schedule): Promise<void> {
     if (this.running.has(job.id)) return;
     this.running.add(job.id);
+    const started = this.clock();
+    // At most once: the next occurrence is planned and written down before the run is dispatched,
+    // so a process that crashes mid-run cannot start the same occurrence again after a restart.
+    this.patch(job.id, { nextRun: this.nextAfter(job.cron, job.everyMinutes, started) });
+    let outcome: ScheduleOutcome = "error";
+    let detail = "";
+    let ms = 0;
     try {
       const cwd = job.cwd ?? process.cwd();
       // A folder that can reach NEXON_HOME can rewrite the trust list and the settings this job
       // obeys, so it is refused with the same rule the CLI uses. An unresolvable path is refused
-      // first: asking whether it overlaps would block the process.
-      const outcome = isUnresolvableWorkdirPath(cwd)
+      // first: asking whether it overlaps would block the process. A scratch workspace needs no
+      // trust: it holds nothing of the person's.
+      const refusal = isUnresolvableWorkdirPath(cwd)
         ? `Not run: the working directory "${cwd}" cannot be resolved safely.`
-        : homeInsideWorkdir(this.home, cwd)
+        : workdirOverlapsHome(this.home, cwd)
           ? `Not run: NEXON_HOME ("${this.home}") overlaps the working directory ("${cwd}").`
-          : isTrusted(cwd, this.home)
-            ? await this.execute(job)
-            : "Not run: the folder is not trusted.";
+          : isQuarantined(cwd, this.home)
+            // A folder whose .nexon/ changed under an earlier unattended run is refused until the
+            // person trusts it again, a scratch workspace included.
+            ? `Not run: the folder "${cwd}" is quarantined after an earlier unattended run changed its .nexon/.`
+            : isTrusted(cwd, this.home) || isScratch(cwd, this.home)
+              ? ""
+              : "Not run: the folder is not trusted.";
+      if (refusal) {
+        detail = refusal;
+        outcome = "skipped";
+      } else {
+        const watchdog = this.startWatchdog();
+        let result: string | ScheduleRunTelemetry;
+        try {
+          result = await this.execute(job, watchdog.control);
+        } finally {
+          watchdog.stop();
+        }
+        const telemetry = typeof result === "string" ? { error: result } : result;
+        detail = watchdog.stopped()
+          ? telemetry.error || `Stopped: no activity for ${Math.round(this.watchdogMs / 1000)} seconds.`
+          : telemetry.error;
+        if (watchdog.stopped()) outcome = "stopped";
+        else if (detail) outcome = "error";
+        else outcome = "done";
+        if (job.deliver === "assistant" && this.deliver) {
+          this.deliver({
+            scheduleId: job.id,
+            // What the run was asked and what it answered are command-shaped text that never went
+            // through a card: they are redacted before they become part of the conversation.
+            prompt: redactSecretsWithCount(job.prompt).text,
+            reply: redactSecretsWithCount(telemetry.reply ?? "").text,
+            ok: outcome === "done",
+            ...(detail ? { error: summary(detail) } : {}),
+            at: this.clock(),
+          });
+        }
+      }
       const finished = this.clock();
-      this.patch(job.id, {
-        lastRun: finished,
-        nextRun: this.nextAfter(job.cron, job.everyMinutes, finished),
-        lastError: outcome ? summary(outcome) : null,
-      });
+      ms = finished - started;
+      this.patch(job.id, { lastRun: finished, lastError: detail ? summary(detail) : null });
     } catch (err) {
       const finished = this.clock();
+      ms = finished - started;
       const tampered = err instanceof ScheduleTamperError;
+      detail = errorMessage(err);
+      outcome = "error";
       this.patch(job.id, {
         lastRun: finished,
         // A tampered run stops the job: it must not re-pin the changed tree on its next occurrence.
         nextRun: tampered ? null : this.nextAfter(job.cron, job.everyMinutes, finished),
-        lastError: summary(errorMessage(err)),
+        lastError: summary(detail),
         ...(tampered ? { enabled: false } : {}),
       });
     } finally {
+      this.appendLedger({ id: job.id, at: this.clock(), outcome, ms, ...(detail ? { error: summary(detail) } : {}) });
       this.running.delete(job.id);
+    }
+  }
+
+  /**
+   * The inactivity watchdog: a timer rearmed by every event the run produces. It stops the run
+   * through the same signal a person's interrupt uses, and says afterwards whether it fired. A
+   * long but busy run never reaches the timeout; only silence does.
+   */
+  private startWatchdog(): { control: ScheduleControl; stop: () => void; stopped: () => boolean } {
+    const controller = new AbortController();
+    let timer: NodeJS.Timeout | null = null;
+    let fired = false;
+    const arm = (): void => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        fired = true;
+        controller.abort();
+      }, this.watchdogMs);
+    };
+    arm();
+    return {
+      control: { alive: arm, signal: controller.signal },
+      stop: () => { if (timer) { clearTimeout(timer); timer = null; } },
+      stopped: () => fired,
+    };
+  }
+
+  /** Append one attempt to `<home>/schedules.log.jsonl`; a failure here never fails the run. */
+  private appendLedger(row: ScheduleLedgerRow): void {
+    try {
+      fs.mkdirSync(path.dirname(this.ledgerFile), { recursive: true });
+      fs.appendFileSync(this.ledgerFile, `${JSON.stringify(row)}\n`, "utf8");
+    } catch {
+      // The ledger is a diagnostic record; the schedule itself was already updated.
     }
   }
 
@@ -720,8 +893,10 @@ export class Scheduler {
   private noteSkip(id: string, at: number): void {
     const job = this.jobs.find((row) => row.id === id);
     if (!job) return;
-    job.lastError = summary(`Skipped at ${new Date(at).toISOString()}: the previous run was still in progress.`);
+    const reason = `Skipped at ${new Date(at).toISOString()}: the previous run was still in progress.`;
+    job.lastError = summary(reason);
     this.persist();
+    this.appendLedger({ id, at, outcome: "skipped", ms: 0, error: summary(reason) });
   }
 
   private nextAfter(cron: string | null, everyMinutes: number | null, from: number): number | null {

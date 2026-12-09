@@ -241,7 +241,8 @@ test("isScratch: only a folder that really sits inside <home>/workspaces is scra
     fs.mkdirSync(nested, { recursive: true });
     assert.equal(isScratch(real, home), true, "a real workspace is scratch");
     assert.equal(isScratch(nested, home), true, "a folder inside a workspace is scratch");
-    assert.equal(isScratch(path.join(home, "workspaces"), home), true, "the workspaces root is scratch");
+    // The root holds every conversation's own scratch folder, so a run there would see them all.
+    assert.equal(isScratch(path.join(home, "workspaces"), home), false, "the workspaces root is not a scratch folder");
 
     // A junction that sits under workspaces but names a folder elsewhere is not a scratch folder.
     const outLink = path.join(workspaces, "out");

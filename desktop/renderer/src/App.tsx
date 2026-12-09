@@ -5,9 +5,12 @@ import { motion, useReducedMotion } from "motion/react";
 import {
   Archive,
   Ban,
+  Bot,
+  CalendarClock,
   Check,
   ChevronDown,
   ChevronRight,
+  CircleAlert,
   CircleCheck,
   CircleX,
   ClipboardList,
@@ -162,7 +165,13 @@ type Item =
   // ones the person ended; `detail` is the harness's own reason, for anyone who wants it.
   | { id: string; kind: "receipt"; text: string; error?: boolean; stopped?: boolean; detail?: string }
   | { id: string; kind: "approval"; approvalId: string; command: string; description?: string;
-      reason?: string; status: "pending" | "approved" | "denied"; preview?: ApprovalPreview };
+      reason?: string; status: "pending" | "approved" | "denied"; preview?: ApprovalPreview;
+      /** How many values the service hid from this card; the command it runs is the whole one. */
+      redacted?: number }
+  // What a scheduled task left in the assistant's conversation when it ran: the prompt it was
+  // given, and the reply it came back with. Nothing here was said by the person in this turn.
+  | { id: string; kind: "scheduled"; scheduleId: string; prompt: string; reply: string;
+      ok: boolean; error?: string; at?: number };
 
 /** What a `write` or an `edit` is about to change: shown on the approval card, never stored. */
 interface ApprovalPreview {
@@ -509,6 +518,15 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
         id: nextId("p"), kind: "approval", approvalId: String(ev.id ?? ""),
         command: String(ev.command ?? ""), description: String(ev.description ?? ""),
         reason: String(ev.reason ?? "confirm"), status: "pending", preview: approvalPreview(ev.preview),
+        ...(typeof ev.redacted === "number" && ev.redacted > 0 ? { redacted: ev.redacted } : {}),
+      }];
+    case "scheduled_run":
+      // A task that ran on its own: it is drawn where it happened, with the prompt it was given
+      // and whatever came back, so the assistant's conversation reads as the record of what it did.
+      return [...items, {
+        id: nextId("sc"), kind: "scheduled", scheduleId: String(ev.scheduleId ?? ""),
+        prompt: String(ev.prompt ?? ""), reply: String(ev.reply ?? ""), ok: ev.ok !== false,
+        ...(typeof ev.error === "string" && ev.error ? { error: ev.error } : {}), at,
       }];
     case "approval_result": {
       const id = String(ev.id ?? "");
@@ -821,6 +839,32 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
   const sessionIdRef = useRef(sessionId);
   sessionIdRef.current = sessionId;
   const [session, setSession] = useState<SessionState | null>(null);
+  /**
+   * The assistant's own conversation: it belongs to no project, keeps what it did across every
+   * other conversation, and is never put away. The service makes it the first time it is asked
+   * for, so the sidebar's entry is there from the start; `null` while that answer is on its way.
+   */
+  const [assistantId, setAssistantId] = useState<string | null>(null);
+  /**
+   * Whether the open conversation is the assistant's. The id from `/api/assistant` is the usual
+   * answer; before it arrives the overview already says which row is the assistant's, so a page
+   * reloaded straight into the assistant does not draw its rename and delete actions meanwhile.
+   */
+  const assistantOpen = sessionId !== null && (
+    sessionId === assistantId
+    || (overview?.sessions ?? []).some((row) => row.id === sessionId && row.kind === "assistant")
+    || (overview?.no_project.sessions ?? []).some((row) => row.id === sessionId && row.kind === "assistant")
+    || (overview?.projects ?? []).some((project) => project.sessions.some((row) => row.id === sessionId && row.kind === "assistant"))
+  );
+  useEffect(() => {
+    let alive = true;
+    void api.assistant().then(
+      (made) => { if (alive) setAssistantId(made.id); },
+      // The entry stays; pressing it asks again, and the failure is then said where it happened.
+      () => undefined,
+    );
+    return () => { alive = false; };
+  }, []);
   // Why the open conversation could not be read, while it cannot: it is said in the conversation.
   const [sessionFailure, setSessionFailure] = useState<string | null>(null);
   // What kind of failure it was, when the service named one: `provider-gone` is the state a person
@@ -1740,6 +1784,24 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
   }, []);
 
   /**
+   * Opens the assistant's conversation. The service is asked for it again here, so a press works
+   * even when the answer the page started with never came; a refusal is said where it happened.
+   */
+  const openAssistant = useCallback(async () => {
+    try {
+      const made = await api.assistant();
+      setAssistantId(made.id);
+      await openSession(made.id);
+    } catch (failure) {
+      showToast({
+        title: t("assistantTitle"),
+        description: failure instanceof Error ? failure.message : String(failure),
+        status: "error",
+      });
+    }
+  }, [openSession, showToast, t]);
+
+  /**
    * A new conversation that starts from this one: everything before the `n`-th message the person
    * sent, or the whole conversation when no message is named. The reason a fork is refused comes
    * back as text, so the row that asked for it can show it where the press was made.
@@ -1996,11 +2058,12 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
   }, [newTask, addProject, runCommand, settingsOpen, closeSettings]);
 
   // Everything the command palette lists: every project's conversations, and the ones that belong
-  // to no project — the default working directory.
+  // to no project — the default working directory. The assistant is an action of its own, as it is
+  // in the sidebar, rather than one conversation among the others.
   const allSessions = useMemo<SessionRow[]>(() => [
     ...(overview?.no_project.sessions ?? []),
     ...(overview?.projects ?? []).flatMap((project) => project.sessions),
-  ], [overview]);
+  ].filter((row) => row.kind !== "assistant"), [overview]);
 
   const panels = usePanels();
   /** The open panels as launcher rows, in the order they were opened, and the strip that shows them. */
@@ -2025,6 +2088,7 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
   const paletteItems = useMemo<CommandItem[]>(() => {
     const actions: CommandItem[] = [
       { id: "new", label: t("newTask"), group: t("menuFile"), hint: "Ctrl+N", icon: Plus, onSelect: () => void runCommand("new") },
+      { id: "assistant", label: t("assistantTitle"), group: t("menuFile"), icon: Bot, onSelect: () => void openAssistant() },
       { id: "settings", label: t("settingsTitle"), group: t("menuFile"), hint: "Ctrl+,", icon: SettingsIcon, onSelect: () => setSettingsOpen(true) },
       { id: "folder", label: t("openFolder"), group: t("menuFile"), hint: "Ctrl+O", icon: FolderGit2, onSelect: () => void runCommand("open-folder") },
       { id: "sidebar", label: t("toggleSidebar"), group: t("menuView"), hint: "Ctrl+B", icon: PanelLeftClose, onSelect: () => setSideOpen((open) => !open) },
@@ -2044,7 +2108,7 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
       onSelect: () => { if (project.path) newTask(project.path); },
     }));
     return [...actions, ...sessions, ...projects];
-  }, [t, overview, panels, runCommand, openSession, allSessions, newTask]);
+  }, [t, overview, panels, runCommand, openSession, openAssistant, allSessions, newTask]);
 
   // What the thread shows while a turn runs.
   const busy = Boolean(session?.busy);
@@ -2233,6 +2297,8 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
           overview={overview}
           sessionId={sessionId}
           schedulesOpen={view === "schedules"}
+          assistantOpen={assistantOpen}
+          onAssistant={() => void openAssistant()}
           search={search}
           onSearch={setSearch}
           hits={hits}
@@ -2277,7 +2343,9 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
                   }}
                 />
               ) : (
-                <h1 className="truncate font-serif text-body">{session?.title || t("newConversation")}</h1>
+                <h1 className="truncate font-serif text-body">
+                  {assistantOpen ? t("assistantTitle") : session?.title || t("newConversation")}
+                </h1>
               )}
             </div>
             {/* The way back to the trust dialog once it has been put off: a quiet chip, not a banner.
@@ -2305,36 +2373,46 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
                     </TooltipButton>
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="end" className="w-52">
-                    <DropdownMenuItem className="gap-2" onSelect={() => {
-                      setRenameText(session.title ?? "");
-                      setRenaming(true);
-                    }}>
-                      <PenLine className="size-icon-s" />
-                      {t("rename")}
-                    </DropdownMenuItem>
-                    <DropdownMenuItem className="gap-2" onSelect={() => void togglePin()}>
-                      <Pin className="size-icon-s" />
-                      {session.pinned ? t("unpin") : t("pin")}
-                    </DropdownMenuItem>
-                    <DropdownMenuItem className="gap-2" onSelect={() => void archive()}>
-                      <Archive className="size-icon-s" />
-                      {t("archive")}
-                    </DropdownMenuItem>
+                    {/* The assistant's conversation is kept as it is: it is not renamed, pinned,
+                        put away, branched from or deleted. What it did can still be exported. */}
+                    {assistantOpen ? null : (
+                      <>
+                        <DropdownMenuItem className="gap-2" onSelect={() => {
+                          setRenameText(session.title ?? "");
+                          setRenaming(true);
+                        }}>
+                          <PenLine className="size-icon-s" />
+                          {t("rename")}
+                        </DropdownMenuItem>
+                        <DropdownMenuItem className="gap-2" onSelect={() => void togglePin()}>
+                          <Pin className="size-icon-s" />
+                          {session.pinned ? t("unpin") : t("pin")}
+                        </DropdownMenuItem>
+                        <DropdownMenuItem className="gap-2" onSelect={() => void archive()}>
+                          <Archive className="size-icon-s" />
+                          {t("archive")}
+                        </DropdownMenuItem>
+                      </>
+                    )}
                     <DropdownMenuItem className="gap-2" onSelect={exportMarkdown}>
                       <Download className="size-icon-s" />
                       {t("exportMarkdown")}
                     </DropdownMenuItem>
-                    <DropdownMenuItem className="gap-2" data-testid="session-fork" onSelect={() => {
-                      void forkSession().then((reason) => setForkNote(reason ? t("forkFailed", { error: reason }) : null));
-                    }}>
-                      <GitBranch className="size-icon-s" />
-                      {t("forkConversation")}
-                    </DropdownMenuItem>
-                    <DropdownMenuSeparator />
-                    <DropdownMenuItem className="gap-2" tone="destructive" onSelect={() => void remove()}>
-                      <Trash2 className="size-icon-s" />
-                      {t("delete")}
-                    </DropdownMenuItem>
+                    {assistantOpen ? null : (
+                      <>
+                        <DropdownMenuItem className="gap-2" data-testid="session-fork" onSelect={() => {
+                          void forkSession().then((reason) => setForkNote(reason ? t("forkFailed", { error: reason }) : null));
+                        }}>
+                          <GitBranch className="size-icon-s" />
+                          {t("forkConversation")}
+                        </DropdownMenuItem>
+                        <DropdownMenuSeparator />
+                        <DropdownMenuItem className="gap-2" tone="destructive" onSelect={() => void remove()}>
+                          <Trash2 className="size-icon-s" />
+                          {t("delete")}
+                        </DropdownMenuItem>
+                      </>
+                    )}
                   </DropdownMenuContent>
                 </DropdownMenu>
               </div>
@@ -3684,6 +3762,45 @@ function ThoughtRow({ item, current, show }: { item: ReasoningRow; current: bool
 }
 
 /**
+ * What a scheduled task left in the assistant's conversation: the prompt it was given on the line,
+ * and what came back folded under it. A run that failed says why where the reply would be. The
+ * panel starts with the whole prompt, since the line carries only as much of it as fits.
+ */
+function ScheduledRow({ item }: { item: Extract<Item, { kind: "scheduled" }> }) {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  return (
+    <div data-testid="scheduled-run" data-ok={item.ok ? "true" : "false"} data-open={open ? "true" : "false"} className="w-full">
+      <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className={STEP_LINE}>
+        <span className="grid size-3.5 shrink-0 place-items-center">
+          {item.ok
+            ? <CalendarClock className="size-3" aria-hidden="true" />
+            : <CircleAlert className="size-3 text-pen-pink" aria-hidden="true" />}
+        </span>
+        <span data-line className="min-w-0 shrink-0 text-caption">
+          {item.ok ? t("scheduledRun") : t("scheduledRunFailed")}
+        </span>
+        <RowTriangle open={open} />
+        <span className="min-w-0 truncate text-caption text-tertiary">{item.prompt}</span>
+      </button>
+      <AgentDisclosure open={open} className="grid gap-1 px-1">
+        <p data-testid="scheduled-prompt" className="whitespace-pre-wrap break-words border-l border-border pl-2 text-caption text-muted-foreground">
+          {item.prompt}
+        </p>
+        {item.error ? (
+          <p data-testid="scheduled-error" className="border-l border-border pl-2 text-caption text-pen-pink">{item.error}</p>
+        ) : null}
+        {item.reply ? (
+          <div data-testid="scheduled-reply" className="prose prose-sm max-w-none break-words [overflow-wrap:anywhere] border-l border-border pl-2 dark:prose-invert">
+            <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownCode}>{item.reply}</ReactMarkdown>
+          </div>
+        ) : null}
+      </AgentDisclosure>
+    </div>
+  );
+}
+
+/**
  * One turn of the conversation: the person's message, then one message of the agent's holding
  * everything the turn produced in the order it happened — the calls, the approvals, the changes,
  * the reply. Each row is drawn by `ThreadItem`; calls that ran one after another are drawn
@@ -4035,6 +4152,7 @@ const ThreadItem = memo(function ThreadItem({ item, cwd, sessionId, live, onAppr
   if (item.kind === "reasoning") return <ThoughtRow item={item} current={live} show={showThinking} />;
   if (item.kind === "assistant") return <ReplyRow item={item} fork={fork} final={final} />;
   if (item.kind === "tool") return <StepRow item={item} />;
+  if (item.kind === "scheduled") return <ScheduledRow item={item} />;
   if (item.kind === "approval") {
     const reason = item.reason === "plan" ? t("approvalReasonPlan")
       : item.reason === "outside" ? t("approvalReasonOutside")
@@ -4047,7 +4165,18 @@ const ThreadItem = memo(function ThreadItem({ item, cwd, sessionId, live, onAppr
         className="w-fit max-w-[min(36rem,100%)]"
         tool={item.command}
         title={t("approvalTitle")}
-        description={reason}
+        description={
+          <div className="grid gap-0.5">
+            <span>{reason}</span>
+            {/* The card shows the command with the secrets taken out; what runs is the whole one,
+                so the card says how much it left out rather than letting it pass as the command. */}
+            {item.redacted ? (
+              <span data-testid="approval-redacted" className="text-[11px] text-muted-foreground">
+                {t("approvalRedacted", { count: item.redacted })}
+              </span>
+            ) : null}
+          </div>
+        }
         preview={item.preview ? (
           <div className="grid gap-2" data-testid="approval-preview">
             <div className="text-xs font-medium text-foreground">

@@ -21,6 +21,11 @@ export interface SessionRecord {
   cwd: string;
   /** The project this session is listed under, or null for "No project". */
   project: string | null;
+  /**
+   * `assistant` marks the one long-lived session that belongs to no project. A record without it is
+   * an ordinary conversation; the field is never written as anything else.
+   */
+  kind?: "assistant";
   /** Milliseconds since the epoch. */
   created: number;
   updated: number;
@@ -408,20 +413,21 @@ export function clearQuarantine(cwd: string, home = nexonHome()): void {
  * The comparison is by the real folder on both sides, so a junction under `workspaces` that names
  * somewhere else is not a scratch folder. It also has to be under `workspaces` as typed: a link
  * outside the tree that resolves into it is another folder, and commands there need trust. A path
- * whose links cannot be resolved is never scratch (fail-closed).
+ * whose links cannot be resolved is never scratch (fail-closed). The root itself is not a scratch
+ * folder either: it holds every conversation's own one, and a run there would see them all.
  */
 export function isScratch(cwd: string, home = nexonHome()): boolean {
   if (isUnresolvableWorkdirPath(cwd) || isUnresolvableWorkdirPath(home)) return false;
   const fold = (value: string) => (process.platform === "win32" ? value.toLowerCase() : value);
-  const contains = (parent: string, child: string): boolean => {
+  const under = (parent: string, child: string): boolean => {
     const rel = path.relative(parent, child);
-    return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+    return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
   };
   try {
     const root = fold(canonicalPath(path.resolve(home, "workspaces")));
     const target = fold(canonicalPath(cwd));
-    if (!contains(root, target)) return false;
-    return contains(fold(path.resolve(home, "workspaces")), fold(path.resolve(cwd)));
+    if (!under(root, target)) return false;
+    return under(fold(path.resolve(home, "workspaces")), fold(path.resolve(cwd)));
   } catch {
     return false;
   }
@@ -613,12 +619,15 @@ export class SessionStore {
     return path.join(this.dir(id), "info.json");
   }
 
-  create(cwd: string, project: string | null = cwd): SessionRecord {
+  create(cwd: string, project: string | null = cwd, extra: { kind?: "assistant"; title?: string; titleLocked?: boolean } = {}): SessionRecord {
     const id = `${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
     const now = Date.now();
     const record: SessionRecord = {
-      id, title: "", cwd, project, created: now, updated: now, asked: 0, turns: 0,
+      id, title: extra.title ?? "", cwd, project, created: now, updated: now, asked: 0, turns: 0,
       pinned: false, archived: false, trusted: isTrusted(cwd, this.home),
+      ...(extra.kind ? { kind: extra.kind } : {}),
+      // A name that is part of the record rather than a guess: nothing may rename it later.
+      ...(extra.titleLocked ? { titleLocked: true } : {}),
     };
     const dir = this.dir(id);
     fs.mkdirSync(path.join(dir, "log", "outputs"), { recursive: true });

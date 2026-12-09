@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { redactSecretsWithCount } from "./memory.js";
 
 /**
  * Full-text search over saved sessions. There is no index on purpose: session
@@ -20,6 +21,8 @@ export interface SearchHit {
 export interface SearchOptions {
   limit?: number;
   includeArchived?: boolean;
+  /** Restrict the scan to one session, for the assistant's session-in-session search. */
+  sessionId?: string;
   signal?: AbortSignal;
 }
 
@@ -149,16 +152,20 @@ function journalEntry(ev: JsonObject, fallbackAt: number): { kind: SearchHit["ki
   const add = (value: unknown): void => {
     if (typeof value === "string" && value.trim()) pieces.push(value);
   };
+  /** What a card hid from the page stays hidden in the snippet: the record keeps the command as written. */
+  const addCommand = (value: unknown): void => {
+    if (typeof value === "string" && value.trim()) pieces.push(redactSecretsWithCount(value).text);
+  };
   add(ev.text);
   add(ev.summary);
   add(ev.note);
   add(ev.name);
-  add(ev.command);
+  addCommand(ev.command);
   if (isObject(ev.args)) {
-    add(ev.args.command);
-    add(ev.args.description);
+    addCommand(ev.args.command);
+    addCommand(ev.args.description);
   }
-  add(ev.output);
+  addCommand(ev.output);
   if (pieces.length === 0) return null;
   const kind: SearchHit["kind"] =
     type === "user" ? "user" : type === "assistant" ? "assistant" : type === "tool" ? "tool" : "note";
@@ -189,13 +196,14 @@ function transcriptEntries(messages: unknown, fallbackAt: number): { kind: Searc
       role === "user" ? "user" : role === "assistant" ? "assistant" : role === "tool" ? "tool" : "note";
     const pieces: string[] = [];
     const body = transcriptText(item.content);
-    if (body) pieces.push(body);
+    // A tool result is command-shaped text, whatever the words in it: it goes in redacted.
+    if (body) pieces.push(role === "tool" ? redactSecretsWithCount(body).text : body);
     if (Array.isArray(item.tool_calls)) {
       for (const call of item.tool_calls) {
         if (!isObject(call)) continue;
         if (isObject(call.arguments)) {
-          if (typeof call.arguments.command === "string") pieces.push(call.arguments.command);
-          if (typeof call.arguments.description === "string") pieces.push(call.arguments.description);
+          if (typeof call.arguments.command === "string") pieces.push(redactSecretsWithCount(call.arguments.command).text);
+          if (typeof call.arguments.description === "string") pieces.push(redactSecretsWithCount(call.arguments.description).text);
         }
       }
     }
@@ -220,6 +228,7 @@ export function searchSessionsDetailed(home: string, query: string, opts: Search
   const requestedLimit = typeof opts.limit === "number" && Number.isFinite(opts.limit) ? Math.floor(opts.limit) : DEFAULT_LIMIT;
   const limit = Math.min(Math.max(requestedLimit, 1), MAX_LIMIT);
   const includeArchived = opts.includeArchived === true;
+  const onlySession = typeof opts.sessionId === "string" && opts.sessionId.trim() ? opts.sessionId.trim() : "";
   const result = emptyResult();
   const sessionsDir = path.join(home, "sessions");
 
@@ -234,6 +243,7 @@ export function searchSessionsDetailed(home: string, query: string, opts: Search
     if (!entry.isDirectory()) continue;
     if (opts.signal?.aborted) throw abortError();
     const id = entry.name;
+    if (onlySession && id !== onlySession) continue;
     const dir = path.join(sessionsDir, id);
     let info: JsonObject;
     try {

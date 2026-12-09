@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
-import { Scheduler, nextCronTime, parseCron, scheduledMode, schedulesFile, unattendedVerdict } from "../src/scheduler.js";
+import { Scheduler, nextCronTime, parseCron, scheduledMode, schedulesFile, unattendedGate, unattendedVerdict } from "../src/scheduler.js";
 import { describeToolCall } from "../src/tools/index.js";
 import { SessionStore, isQuarantined, saveSettings, trustFolder } from "../src/session.js";
 import { listHooks } from "../src/hooks.js";
@@ -151,6 +151,43 @@ test("scheduler: an unattended run refuses what nobody is there to approve", () 
   }
 });
 
+test("scheduler: an unattended run cannot reach Nexon's home through a junction inside its folder", (t) => {
+  const root = tempHome("nexon-scheduler-home-link-");
+  const home = path.join(root, "home");
+  const cwd = path.join(home, "workspaces", "job");
+  fs.mkdirSync(cwd, { recursive: true });
+  fs.writeFileSync(path.join(home, "settings.json"), "{}", "utf8");
+  fs.writeFileSync(path.join(cwd, "notes.txt"), "hello\n", "utf8");
+  const link = path.join(cwd, "home-link");
+  try {
+    try {
+      fs.symlinkSync(home, link, process.platform === "win32" ? "junction" : "dir");
+    } catch {
+      t.skip("this environment cannot create a directory link");
+      return;
+    }
+    // The words say "inside the folder"; the folder they name is Nexon's home, where the trust
+    // list, the settings and the hooks this run obeys live.
+    for (const command of [
+      "cat home-link/settings.json",
+      "printf x > home-link/settings.json",
+      "rm -f home-link/trusted.json",
+      "cat --file=home-link/settings.json",
+    ]) {
+      const verdict = unattendedGate(command, "autonomous", cwd, home);
+      assert.notEqual(verdict, "allow", command);
+      assert.match(typeof verdict === "string" ? "" : verdict.deny, /Nexon's own home/, command);
+    }
+    // A glob that walks the link is refused as well — by the older rule that refuses any glob
+    // which could name the guard folder, which is reason enough.
+    assert.notEqual(unattendedGate("cat home-link/*", "autonomous", cwd, home), "allow");
+    // A file of the run's own folder is untouched by the rule.
+    assert.equal(unattendedGate("cat notes.txt", "autonomous", cwd, home), "allow");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
 test("scheduler: an unattended tool call cannot touch .nexon through its path argument", (t) => {
   const cwd = tempCwd();
   try {
@@ -276,7 +313,7 @@ test("scheduler: a tampered run disables the job, and the next trigger refuses",
       scheduler.runNow(job.id);
       await waitFor(() => !scheduler.isRunning(job.id), "the refused trigger to end");
       assert.equal(server.requests.length, 1, "no provider request after the quarantine");
-      assert.match(scheduler.get(job.id)?.lastError ?? "", /not trusted/);
+      assert.match(scheduler.get(job.id)?.lastError ?? "", /quarantined/);
     } finally {
       await server.close();
     }
@@ -341,7 +378,7 @@ test("scheduler: a read-only trusted.json does not let a tampered job run again"
       scheduler.runNow(job.id);
       await waitFor(() => !scheduler.isRunning(job.id), "the refused trigger to end");
       assert.equal(server.requests.length, 1, "no provider request after the quarantine");
-      assert.match(scheduler.get(job.id)?.lastError ?? "", /not trusted/);
+      assert.match(scheduler.get(job.id)?.lastError ?? "", /quarantined/);
     } finally {
       await server.close();
     }
@@ -593,7 +630,7 @@ test("schedules API: auth, envelope, validation, run and delete", async () => {
     assert.equal(list.schedules.length, 2);
     const row = list.schedules.find((entry) => entry.id === madeBody.schedule.id)!;
     assert.deepEqual(Object.keys(row).sort(), [
-      "cron", "cwd", "enabled", "everyMinutes", "id", "lastError", "lastRun", "nextRun", "prompt",
+      "cron", "cwd", "deliver", "enabled", "everyMinutes", "id", "lastError", "lastRun", "nextRun", "prompt",
     ].sort());
 
     const run = await fetch(`${origin}/api/schedules/${row.id}/run`, { method: "POST", headers, body: "{}" });

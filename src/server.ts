@@ -12,7 +12,7 @@ import {
 import { forkSession, ForkError } from "./fork.js";
 import { overlapMessage, workdirOverlapsHome } from "./unattended.js";
 import { MemoryStore, MemoryError } from "./memory.js";
-import { Scheduler, ScheduleError } from "./scheduler.js";
+import { Scheduler, ScheduleError, type ScheduledRunDelivery } from "./scheduler.js";
 import { SessionController, gitRoot } from "./controller.js";
 import { Terminal } from "./terminal.js";
 import { PtyTerminal, listShells, ptyAvailable, type TerminalListener } from "./pty.js";
@@ -269,6 +269,8 @@ interface SessionRow {
   busy: boolean;
   pinned: boolean;
   archived: boolean;
+  /** Present only on the assistant session, so a page can tell it apart. */
+  kind?: "assistant";
 }
 
 function projectsFile(home: string): string {
@@ -430,6 +432,8 @@ export class WebHub {
       // A scheduled run that found its `.nexon/` changed quarantined the folder: tell an open
       // session in that folder, so its trust banner can switch to the quarantine wording.
       onTamper: (reason, cwd) => this.notifyTamper(cwd, reason),
+      // A job that asks for it leaves its prompt and final reply in the assistant conversation.
+      deliver: (event) => this.deliverScheduledRun(event),
     });
   }
 
@@ -446,6 +450,81 @@ export class WebHub {
   /** Memory for one project folder, or the served folder when none is named. */
   memory(cwd = this.cwd): MemoryStore {
     return new MemoryStore({ home: this.store.home, cwd });
+  }
+
+  /** The one store shared by every folder; the assistant reads and writes this one. */
+  globalMemory(): MemoryStore {
+    return new MemoryStore({ home: this.store.home, scope: "global" });
+  }
+
+  /**
+   * The one assistant session, created on first use. It lives in Nexon's own scratch workspace,
+   * belongs to no project, and is idempotent: every page load may ask for it. The read and the
+   * create happen under one lock, so two windows opening at once cannot make two of them.
+   */
+  assistant(): { id: string } {
+    const lock = path.join(this.store.home, "assistant.json");
+    return withFileLock(lock, () => {
+      const existing = this.store.list().find((record) => record.kind === "assistant");
+      if (existing) return { id: existing.id };
+      const cwd = path.join(this.store.home, "workspaces", "assistant");
+      fs.mkdirSync(cwd, { recursive: true });
+      const record = this.store.create(cwd, null, { kind: "assistant", title: "Assistant", titleLocked: true });
+      return { id: record.id };
+    });
+  }
+
+  /**
+   * Delete one session. The assistant session is part of the app, not a conversation the person
+   * opened, so it is refused with a code the page can translate.
+   */
+  deleteSession(id: string): { ok: true } | { ok: false; code: string; error: string } {
+    const record = this.store.get(id);
+    if (!record) return { ok: false, code: "not-found", error: "No such session." };
+    if (record.kind === "assistant") {
+      return { ok: false, code: "assistant-immutable", error: "The assistant session cannot be deleted." };
+    }
+    this.controllers.get(id)?.close();
+    this.controllers.delete(id);
+    this.store.remove(id);
+    return { ok: true };
+  }
+
+  /**
+   * Append a completed scheduled run to the assistant conversation and stream it to an open page.
+   * The event is written whether or not a controller is open, so a reload still shows it. Called by
+   * the scheduler, and by tests that exercise the delivery path without a model.
+   */
+  deliverScheduledRun(run: ScheduledRunDelivery): void {
+    let id: string;
+    try {
+      id = this.assistant().id;
+    } catch {
+      // There is no place to deliver it; the ledger and the schedule record still say it ran.
+      return;
+    }
+    const event = {
+      type: "scheduled_run",
+      id: crypto.randomUUID(),
+      scheduleId: run.scheduleId,
+      prompt: run.prompt,
+      reply: run.reply,
+      ok: run.ok,
+      ...(run.error ? { error: run.error } : {}),
+      at: run.at,
+    };
+    const controller = this.controllers.get(id);
+    if (controller) {
+      controller.recordEvent(event);
+      return;
+    }
+    try {
+      const journal = path.join(this.store.dir(id), "log", "journal.jsonl");
+      fs.mkdirSync(path.dirname(journal), { recursive: true });
+      fs.appendFileSync(journal, `${JSON.stringify(event)}\n`, "utf8");
+    } catch {
+      // The run itself already happened; the record is best effort.
+    }
   }
 
   /**
@@ -519,7 +598,8 @@ export class WebHub {
         // The configured default, kept apart from the model's own window folded into `override`:
         // that window must not become the fallback for a model switched to later.
         configuredContextWindow: this.configOverride.contextWindow ?? 0,
-        ...(this.mcp ? { mcp: this.mcp } : {}) });
+        ...(this.mcp ? { mcp: this.mcp } : {}),
+        scheduler: this.scheduler });
       this.controllers.set(id, c);
     }
     return c;
@@ -711,6 +791,7 @@ export class WebHub {
       busy: Boolean(c && c.busy),
       pinned: Boolean(record.pinned),
       archived: Boolean(record.archived),
+      ...(record.kind === "assistant" ? { kind: "assistant" as const } : {}),
     };
   }
 
@@ -1231,6 +1312,8 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
     return json(res, 200, hub.overview(cwd));
   }
   if (parts.join("/") === "api/archived") return json(res, 200, { sessions: hub.archived() });
+  // The assistant's fixed entry point: the one session, created on first use. Safe on every load.
+  if (parts.join("/") === "api/assistant") return json(res, 200, hub.assistant());
   if (parts.join("/") === "api/settings") return json(res, 200, hub.settings());
   // The person's own hooks file, no session needed: the settings page edits exactly this file.
   if (parts.join("/") === "api/hooks") return json(res, 200, readUserHookRows({ home: hub.store.home }));
@@ -1253,10 +1336,20 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   if (parts.join("/") === "api/memory") {
     // The index is the same text RUNTIME_PROMPT appends, so the page and the
     // model cannot drift apart. `cwd` names the project whose memory is shown;
-    // an untrusted project reads as empty rather than as an error.
-    const folder = memoryFolder(hub, q.get("cwd"));
-    if ("error" in folder) return json(res, 400, { error: folder.error });
-    const store = hub.memory(folder.cwd);
+    // `scope=global` names the one store the assistant uses instead. An untrusted
+    // project reads as empty rather than as an error.
+    const scope = q.get("scope");
+    if (scope !== null && scope !== "project" && scope !== "global") {
+      return json(res, 400, { error: "The memory scope must be project or global." });
+    }
+    let store: MemoryStore;
+    if (scope === "global") {
+      store = hub.globalMemory();
+    } else {
+      const folder = memoryFolder(hub, q.get("cwd"));
+      if ("error" in folder) return json(res, 400, { error: folder.error });
+      store = hub.memory(folder.cwd);
+    }
     const index = store.index();
     return json(res, 200, {
       cwd: store.cwd,
@@ -1585,9 +1678,19 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     return;
   }
   if (parts.join("/") === "api/memory") {
-    const folder = memoryFolder(hub, typeof data.cwd === "string" ? data.cwd : null);
-    if ("error" in folder) return json(res, 400, { error: folder.error });
-    const store = hub.memory(folder.cwd);
+    // `scope: "global"` is the assistant's store; otherwise the project named by `cwd`.
+    const scope = data.scope;
+    if (scope !== undefined && scope !== "project" && scope !== "global") {
+      return json(res, 400, { error: "The memory scope must be project or global." });
+    }
+    let store: MemoryStore;
+    if (scope === "global") {
+      store = hub.globalMemory();
+    } else {
+      const folder = memoryFolder(hub, typeof data.cwd === "string" ? data.cwd : null);
+      if ("error" in folder) return json(res, 400, { error: folder.error });
+      store = hub.memory(folder.cwd);
+    }
     try {
       const entry = store.write({
         name: String(data.name ?? ""),
@@ -1622,6 +1725,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
           : {}),
         ...(scheduleCwd !== undefined ? { cwd: scheduleCwd } : {}),
         ...(data.enabled !== undefined ? { enabled: data.enabled === true } : {}),
+        ...(data.deliver !== undefined ? { deliver: data.deliver === "assistant" ? "assistant" as const : null } : {}),
       });
       return json(res, 200, { schedule });
     } catch (err) {
@@ -1670,6 +1774,11 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     // controller is not built here: doing so could rewrite the source's transcript.
     if (action === "fork") {
       if (hub.isBusy(parts[2])) return json(res, 400, { error: "The conversation is running; stop it before forking." });
+      // The assistant is one conversation, not a starting point: a copy of it would be an ordinary
+      // session sharing its folder, carrying its record, and deletable.
+      if (hub.store.get(parts[2])?.kind === "assistant") {
+        return json(res, 400, { ok: false, code: "assistant-immutable", error: "The assistant session cannot be forked." });
+      }
       try {
         return json(res, 200, forkSession(hub.store, parts[2], data.beforeUserMessage, hub.reasoningEffort(parts[2])));
       } catch (err) {
@@ -1705,6 +1814,9 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       return json(res, result.ok ? 200 : 400, result);
     }
     if (action === "title") {
+      if (hub.store.get(parts[2])?.kind === "assistant") {
+        return json(res, 400, { ok: false, code: "assistant-immutable", error: "The assistant session cannot be renamed." });
+      }
       const title = oneLine(String(data.title ?? "")).slice(0, 200);
       // A name the person typed stops automatic naming; clearing it lets the next message name
       // the session again, so the model's earlier name and used-up tries are forgotten too.
@@ -1716,6 +1828,15 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     if (action === "flag") {
       const name = String(data.name ?? "");
       if (!["pinned", "archived"].includes(name)) return json(res, 400, { error: "A session is pinned or archived." });
+      // The assistant session is a fixed part of the app: it cannot be put away or pinned like a
+      // conversation the person opened.
+      if (hub.store.get(parts[2])?.kind === "assistant") {
+        return json(res, 400, {
+          ok: false,
+          code: "assistant-immutable",
+          error: "The assistant session cannot be pinned or archived.",
+        });
+      }
       const patch: Record<string, unknown> = { [name]: data.on === true };
       if (name === "archived" && data.on === true) patch.pinned = false;
       hub.store.patch(parts[2], patch);
@@ -1812,9 +1933,9 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       return json(res, result.ok ? 200 : 400, result);
     }
     if (action === "delete") {
-      c.close();
-      hub.store.remove(parts[2]);
-      return json(res, 200, { ok: true });
+      const removed = hub.deleteSession(parts[2]);
+      if (!removed.ok) return json(res, removed.code === "not-found" ? 404 : 400, removed);
+      return json(res, 200, removed);
     }
   }
 
@@ -1851,13 +1972,31 @@ async function del(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
     await bodyOf(req).catch(() => undefined);
     return json(res, 200, await pluginRemove(hub, parts[2]));
   }
+  if (parts[0] === "api" && parts[1] === "sessions" && parts.length === 3 && parts[2]) {
+    // The page deletes a conversation with DELETE; the assistant session refuses with a code the
+    // page can translate. The request carries no body, but drain it to keep the connection reusable.
+    await bodyOf(req).catch(() => undefined);
+    const removed = hub.deleteSession(decodeSegment(parts[2]) ?? "");
+    if (!removed.ok) return json(res, removed.code === "not-found" ? 404 : 400, removed);
+    return json(res, 200, removed);
+  }
   if (parts[0] === "api" && parts[1] === "memory" && parts.length === 3) {
     const name = decodeSegment(parts[2]);
     if (name === null) return json(res, 400, { error: "A memory name is required." });
-    const folder = memoryFolder(hub, url.searchParams.get("cwd"));
-    if ("error" in folder) return json(res, 400, { error: folder.error });
+    const scope = url.searchParams.get("scope");
+    if (scope !== null && scope !== "project" && scope !== "global") {
+      return json(res, 400, { error: "The memory scope must be project or global." });
+    }
+    let store: MemoryStore;
+    if (scope === "global") {
+      store = hub.globalMemory();
+    } else {
+      const folder = memoryFolder(hub, url.searchParams.get("cwd"));
+      if ("error" in folder) return json(res, 400, { error: folder.error });
+      store = hub.memory(folder.cwd);
+    }
     try {
-      const removed = hub.memory(folder.cwd).remove(name);
+      const removed = store.remove(name);
       return removed ? json(res, 200, { ok: true }) : json(res, 404, { error: "No such memory entry." });
     } catch (err) {
       return json(res, err instanceof MemoryError ? err.status : 500, { error: errorText(err) });

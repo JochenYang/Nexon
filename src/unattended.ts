@@ -4,6 +4,7 @@ import crypto from "node:crypto";
 import type { AgentHooks } from "./agent.js";
 import { runHooks, type HookSpec } from "./hooks.js";
 import { canonicalPath, isQuarantined, isScratch, isTrusted, isUnresolvableWorkdirPath, trustFolder } from "./session.js";
+import { insideRoot } from "./boundary.js";
 import { oneLine } from "./text.js";
 
 /**
@@ -23,6 +24,39 @@ import { oneLine } from "./text.js";
 const MAX_ENTRIES = 2_000;
 const MAX_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 16 * 1024 * 1024;
+
+/**
+ * The word in a command that names something inside Nexon's own home once its links are followed,
+ * or null when none does.
+ *
+ * The permission policy reads the words of a command, not the folders they name, so a junction
+ * inside the working folder that points at the home passes it — and an unattended run that can
+ * write `trusted.json`, `settings.json` or `hooks.json` there has rewritten its own guard. A
+ * working folder that is itself inside the home (a scratch workspace) keeps its own files: only
+ * what lies in the home outside the folder counts.
+ */
+export function wordReachingHome(command: string, cwd: string, home: string): string | null {
+  for (const word of command.split(/[\s;|&<>()"']+/)) {
+    if (!word) continue;
+    let target = word;
+    const at = word.indexOf("=");
+    if (at > 0) {
+      target = word.slice(at + 1); // NAME=value, --flag=value
+    } else {
+      const attached = /^-[A-Za-z]+(.+)$/.exec(word);
+      if (attached && /[\\/]/.test(attached[1])) target = attached[1]; // -ofile/path
+    }
+    // A word this cannot resolve is the policy's own business: it refuses `~`, `$` and backticks.
+    if (!target || /[$`~]/.test(target)) continue;
+    const glob = target.search(/[*?[]/);
+    if (glob >= 0) target = target.slice(0, glob); // the folder a glob walks
+    target = target.replace(/[\\/]+$/, "");
+    if (!target) continue;
+    const resolved = path.resolve(cwd, target);
+    if (insideRoot(home, resolved) && !insideRoot(cwd, resolved)) return word;
+  }
+  return null;
+}
 
 export interface NexonDirEntry {
   type: "file" | "dir";

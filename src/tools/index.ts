@@ -18,6 +18,8 @@ import { EDIT_TOOL, runEdit } from "./edit.js";
 import { GREP_TOOL, runGrep } from "./grep.js";
 import { FIND_TOOL, runFind } from "./find.js";
 import { MEMORY_TOOL, runMemory, type MemoryToolOutcome } from "./memory.js";
+import { SESSION_SEARCH_TOOL, runSessionSearch, type SessionSearchOptions, type SessionSearchOutcome } from "./session-search.js";
+import { SCHEDULE_TOOL, runScheduleTool, type ScheduleToolOptions, type ScheduleToolOutcome } from "./schedule.js";
 import type { MemoryOptions } from "../memory.js";
 
 export { FETCH_TOOL, runFetch } from "./fetch.js";
@@ -28,7 +30,11 @@ export { EDIT_TOOL, runEdit } from "./edit.js";
 export { GREP_TOOL, runGrep } from "./grep.js";
 export { FIND_TOOL, runFind } from "./find.js";
 export { MEMORY_TOOL, runMemory } from "./memory.js";
+export { SESSION_SEARCH_TOOL, runSessionSearch } from "./session-search.js";
+export { SCHEDULE_TOOL, runScheduleTool } from "./schedule.js";
 export type { MemoryToolOutcome } from "./memory.js";
+export type { SessionSearchOptions, SessionSearchOutcome } from "./session-search.js";
+export type { ScheduleToolOptions, ScheduleToolOutcome } from "./schedule.js";
 export type { FetchOptions, FetchOutcome } from "./fetch.js";
 export type { WebsearchOptions, WebsearchOutcome } from "./websearch.js";
 export type { ReadOptions, ReadOutcome } from "./read.js";
@@ -53,27 +59,38 @@ export const BUILTIN_TOOL_DEFINITIONS: readonly unknown[] = [
   FETCH_TOOL,
   WEBSEARCH_TOOL,
   MEMORY_TOOL,
+  SESSION_SEARCH_TOOL,
+  SCHEDULE_TOOL,
 ];
 
 /**
  * The built-in definitions for one session. `websearch` is left out when it cannot work, and
  * `memory` when the folder is not trusted, so a model is never offered a tool that can only fail:
- * it would spend a turn on it.
+ * it would spend a turn on it. `sessionSearch` and `schedule` are off unless the caller asks for
+ * them: only the assistant session carries them, so every other conversation keeps its tool list.
  */
-export function builtinToolDefinitions(opts: { websearch?: boolean; memory?: boolean } = {}): unknown[] {
+export function builtinToolDefinitions(opts: {
+  websearch?: boolean;
+  memory?: boolean;
+  sessionSearch?: boolean;
+  schedule?: boolean;
+} = {}): unknown[] {
   return BUILTIN_TOOL_DEFINITIONS.filter((definition) => {
     const fn = definition && typeof definition === "object"
       ? (definition as { function?: { name?: unknown } }).function
       : undefined;
     if (fn?.name === "websearch") return opts.websearch !== false;
     if (fn?.name === "memory") return opts.memory !== false;
+    if (fn?.name === "session_search") return opts.sessionSearch === true;
+    if (fn?.name === "schedule") return opts.schedule === true;
     return true;
   });
 }
 
 /** Whether a name belongs to a built-in tool. */
 export function isBuiltinTool(name: string): boolean {
-  return isFileTool(name) || name === "fetch" || name === "websearch" || name === "memory";
+  return isFileTool(name) || name === "fetch" || name === "websearch" || name === "memory"
+    || name === "session_search" || name === "schedule";
 }
 
 /** The model-facing name of one tool definition, or null for a shape we do not recognize. */
@@ -150,6 +167,10 @@ export interface BuiltinToolOptions {
   workdir?: string;
   /** Which home and folder the memory tool works in; trust is resolved from them. */
   memory?: MemoryOptions;
+  /** Where `session_search` reads saved sessions from. */
+  sessionSearch?: SessionSearchOptions;
+  /** The scheduler `schedule` drives, when this session has one. */
+  schedule?: ScheduleToolOptions;
 }
 
 export interface BuiltinToolOutcome {
@@ -200,6 +221,16 @@ export async function runBuiltinTool(
   }
   if (name === "memory") {
     const outcome: MemoryToolOutcome = runMemory(args, options.memory ?? {});
+    return { ok: outcome.ok, text: outcome.text };
+  }
+  if (name === "session_search") {
+    if (!options.sessionSearch) return { ok: false, text: "[session_search] the session store is not configured." };
+    const outcome: SessionSearchOutcome = runSessionSearch(args, options.sessionSearch);
+    return { ok: outcome.ok, text: outcome.text };
+  }
+  if (name === "schedule") {
+    if (!options.schedule) return { ok: false, text: "[schedule] scheduling is not configured." };
+    const outcome: ScheduleToolOutcome = runScheduleTool(args, options.schedule);
     return { ok: outcome.ok, text: outcome.text };
   }
   return { ok: false, text: `[nexon] unknown tool: ${name}` };

@@ -23,7 +23,9 @@ export function ActivityPanel({ overview, currentId, onOpenSession }: {
   // A spinning icon is the one motion here; with reduced motion it stands still
   // and the word beside it carries the state.
   const reduce = useReducedMotion() ?? false;
-  const rows = (overview?.sessions ?? []).filter((row) => row.busy || row.pinned);
+  // The assistant has its own entry in the sidebar; it is not one of the conversations this panel
+  // lists, however busy it is.
+  const rows = (overview?.sessions ?? []).filter((row) => (row.busy || row.pinned) && row.kind !== "assistant");
 
   if (rows.length === 0) return <PanelEmpty>{t("activityEmpty")}</PanelEmpty>;
 

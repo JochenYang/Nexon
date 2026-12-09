@@ -1,9 +1,10 @@
 "use client";
 
 /**
- * What the service remembers for a project between conversations. The model only ever reads the
- * index; entries are written here, by the user, so nothing a prompt says can persist itself. Each
- * project keeps its own set, so the page names the folder before it lists anything.
+ * What the service remembers between conversations. The model only ever reads the index; entries
+ * are written here, by the user, so nothing a prompt says can persist itself. Each project keeps
+ * its own set, and one set belongs to no project at all: what the assistant remembers across all
+ * of them.
  */
 
 import { useCallback, useEffect, useState } from "react";
@@ -22,14 +23,22 @@ const KIND_LABELS: Record<MemoryKind, string> = {
   reference: "memoryKindReference",
 };
 
+/** The scope that is not a folder: the one set the assistant reads in every project. */
+const GLOBAL = "__global__";
+
 export function MemoryPage({ projects, current }: { projects: ProjectGroup[]; current: string }) {
   const { t } = useSettingsStrings();
   const folders = projects.filter((row) => row.path);
   // The open folder when it is one of the projects; otherwise the first project, since memory is
-  // kept per project and a folder nobody added has nothing to show.
-  const [folder, setFolder] = useState(
-    () => folders.find((row) => row.path === current)?.path ?? folders[0]?.path ?? "",
+  // kept per project and a folder nobody added has nothing to show. With no project at all the
+  // page starts on the global set, which is there whatever the projects are.
+  const [scope, setScope] = useState(
+    () => folders.find((row) => row.path === current)?.path ?? folders[0]?.path ?? GLOBAL,
   );
+  /** Whether the person picked the scope; until then a project that arrives late is taken. */
+  const [chosen, setChosen] = useState(false);
+  const global = scope === GLOBAL;
+  const folder = global ? "" : scope;
   const [entries, setEntries] = useState<MemoryEntry[]>([]);
   const [trusted, setTrusted] = useState(true);
   const [truncated, setTruncated] = useState(false);
@@ -37,27 +46,29 @@ export function MemoryPage({ projects, current }: { projects: ProjectGroup[]; cu
   const [form, setForm] = useState({ name: "", description: "", type: "project" as MemoryKind, body: "" });
   const [askDelete, setAskDelete] = useState<string | null>(null);
   const [error, setError] = useState("");
-  const missing = folders.find((row) => row.path === folder)?.missing === true;
+  const missing = !global && folders.find((row) => row.path === folder)?.missing === true;
 
   // The projects can arrive after this page is drawn (the overview is still being read): a page
-  // that chose nothing because there was nothing to choose from takes the first project then.
+  // that started on the global set because there was nothing else to show takes the open project
+  // then — unless the person has already chosen a scope for themselves.
   useEffect(() => {
-    if (folder || projects.length === 0) return;
-    setFolder(folders.find((row) => row.path === current)?.path ?? folders[0]?.path ?? "");
-  }, [folder, projects, current]);
+    if (chosen || !global || projects.length === 0) return;
+    const next = folders.find((row) => row.path === current)?.path ?? folders[0]?.path ?? GLOBAL;
+    if (next !== scope) setScope(next);
+  }, [chosen, global, projects, folders, current, scope]);
 
   const messageOf = (failure: unknown) => (failure instanceof Error ? failure.message : String(failure));
 
   /** Re-read the list. A load failure is reported; a success leaves the last action's message alone. */
   const reload = useCallback(async (): Promise<boolean> => {
     setAskDelete(null);
-    if (!folder || missing) {
+    if (!global && (!folder || missing)) {
       setEntries([]);
       setTruncated(false);
       return true;
     }
     try {
-      const data = await api.memory(folder);
+      const data = global ? await api.memory(undefined, "global") : await api.memory(folder);
       setEntries(data.entries);
       setTrusted(data.trusted);
       setTruncated(data.truncated);
@@ -66,7 +77,7 @@ export function MemoryPage({ projects, current }: { projects: ProjectGroup[]; cu
       setError(messageOf(failure));
       return false;
     }
-  }, [folder, missing]);
+  }, [global, folder, missing]);
 
   useEffect(() => {
     setError("");
@@ -82,7 +93,7 @@ export function MemoryPage({ projects, current }: { projects: ProjectGroup[]; cu
         description: form.description.trim(),
         type: form.type,
         body: form.body,
-        cwd: folder,
+        ...(global ? { scope: "global" as const } : { cwd: folder }),
       });
       setAdding(false);
       setForm({ name: "", description: "", type: "project", body: "" });
@@ -95,36 +106,39 @@ export function MemoryPage({ projects, current }: { projects: ProjectGroup[]; cu
   const remove = async (name: string) => {
     let failure: unknown = null;
     try {
-      await api.deleteMemory(name, folder);
+      await api.deleteMemory(name, global ? undefined : folder, global ? "global" : undefined);
     } catch (error) {
       failure = error;
     }
     if (await reload()) setError(failure === null ? "" : messageOf(failure));
   };
 
-  const writable = folders.length > 0 && !missing && trusted;
+  const writable = global || (folders.length > 0 && !missing && trusted);
 
   return (
     <Card title={t("cardMemory")}>
-      {folders.length === 0 ? (
-        <Empty>{t("memoryNoProject")}</Empty>
-      ) : (
-        <Row label={t("memoryProject")} hint={folder}>
-          <Select value={folder} onValueChange={setFolder}>
-            <SelectTrigger className="w-64" aria-label={t("memoryProject")} data-testid="memory-project">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {folders.map((row) => (
-                <SelectItem key={row.path ?? row.name} value={row.path ?? ""}>{row.name}</SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </Row>
-      )}
+      <Row label={t("memoryScope")} hint={global ? t("memoryGlobalHint") : folder}>
+        <Select
+          value={scope}
+          onValueChange={(value) => {
+            setChosen(true);
+            setScope(value);
+          }}
+        >
+          <SelectTrigger className="w-64" aria-label={t("memoryScope")} data-testid="memory-scope">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value={GLOBAL}>{t("memoryGlobal")}</SelectItem>
+            {folders.map((row) => (
+              <SelectItem key={row.path ?? row.name} value={row.path ?? ""}>{row.name}</SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </Row>
 
       {missing ? <Empty>{t("memoryMissing")}</Empty> : null}
-      {folders.length > 0 && !missing && entries.length === 0 ? (
+      {!missing && entries.length === 0 ? (
         <Empty>{trusted ? t("memoryEmpty") : t("memoryUntrusted")}</Empty>
       ) : null}
 

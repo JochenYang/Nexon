@@ -20,6 +20,8 @@ export interface SessionRow {
   busy: boolean;
   pinned: boolean;
   archived: boolean;
+  /** Only the assistant's own conversation carries this: it is the sidebar's fixed entry, not a row of the list. */
+  kind?: "assistant";
 }
 
 export interface ProjectGroup {
@@ -347,6 +349,8 @@ export interface MemoryDraft {
   body: string;
   /** The project the note belongs to; omitted, the service uses the folder it serves. */
   cwd?: string;
+  /** The one set that belongs to no project: what the assistant remembers across all of them. */
+  scope?: "global";
 }
 
 /** A task the service runs on a timer. `cron` and `everyMinutes` are exclusive. */
@@ -398,6 +402,8 @@ export const api = {
     request<Settings>("/api/settings", confirm ? { key, value, confirm: true } : { key, value }),
   createSession: (cwd?: string | null) =>
     request<{ id: string }>("/api/sessions", cwd === null ? { no_project: true } : cwd ? { cwd } : {}),
+  /** The fixed assistant conversation: made the first time it is asked for, never archived or deleted. */
+  assistant: () => request<{ id: string }>("/api/assistant"),
   session: (id: string) => request<{ state: SessionState; history: UiEvent[]; seq: number }>(`/api/sessions/${id}`),
   message: (id: string, text: string, mode: "steer" | "queue" = "steer") =>
     request<{ result: string }>(`/api/sessions/${id}/message`, { text, mode }),
@@ -627,12 +633,15 @@ export const api = {
   exportProviders: () => request<ProvidersExport>("/api/providers/export"),
   importProviders: (data: unknown) => request<{ providers: ProviderRow[] }>("/api/providers/import", { data }),
 
-  // Memory: the user writes it, the model only reads the index the service injects.
-  memory: (cwd?: string) => request<MemoryPayload>(`/api/memory${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ""}`),
+  // Memory: the user writes it, the model only reads the index the service injects. `scope:
+  // "global"` is the one set that belongs to no project: what the assistant remembers across all
+  // of them.
+  memory: (cwd?: string, scope?: "global") =>
+    request<MemoryPayload>(`/api/memory${scope === "global" ? "?scope=global" : cwd ? `?cwd=${encodeURIComponent(cwd)}` : ""}`),
   saveMemory: (draft: MemoryDraft) => request<{ entry: MemoryEntry }>("/api/memory", draft),
-  deleteMemory: (name: string, cwd?: string) =>
+  deleteMemory: (name: string, cwd?: string, scope?: "global") =>
     request<{ ok: true }>(
-      `/api/memory/${encodeURIComponent(name)}${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ""}`, {}, "DELETE",
+      `/api/memory/${encodeURIComponent(name)}${scope === "global" ? "?scope=global" : cwd ? `?cwd=${encodeURIComponent(cwd)}` : ""}`, {}, "DELETE",
     ),
 
   // Schedules: the service runs them in its own process and never catches up after a restart.

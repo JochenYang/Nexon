@@ -8,6 +8,7 @@
 
 import {
   Archive,
+  Bot,
   CalendarClock,
   Check,
   ChevronRight,
@@ -67,6 +68,10 @@ export interface SidebarProps {
   sessionId: string | null;
   /** Whether the scheduled tasks page is showing, so its row reads as the current one. */
   schedulesOpen: boolean;
+  /** Whether the assistant's own conversation is the one open, so its fixed entry reads as current. */
+  assistantOpen: boolean;
+  /** Opens the assistant: the one conversation that belongs to no project and is never put away. */
+  onAssistant: () => void;
   search: string;
   onSearch: (value: string) => void;
   /** Full-text hits for the search, listed under the tree. */
@@ -135,6 +140,8 @@ export function Sidebar({
   overview,
   sessionId,
   schedulesOpen,
+  assistantOpen,
+  onAssistant,
   search,
   onSearch,
   hits,
@@ -178,16 +185,20 @@ export function Sidebar({
       // projects, so it is plain at a glance which is which. A project with a pinned conversation
       // moves to the front, since pinning is the one way to keep something at hand and it lifts
       // the whole project with it. A project stays listed while it has no conversation, so one can
-      // be started in it from its row; a search hides every folder without a hit.
+      // be started in it from its row; a search hides every folder without a hit. The assistant is
+      // in none of them: it has its own fixed entry above, and is never a row that could be
+      // renamed, pinned, archived or deleted.
+      const listed = (list: SessionRow[]) => list.filter((row) => row.kind !== "assistant");
       const groups = [...overview.projects].sort((a, b) =>
         Number(b.sessions.some((row) => row.pinned)) - Number(a.sessions.some((row) => row.pinned)));
       for (const group of groups) {
         const id = projectKey(group);
-        for (const row of group.sessions) {
+        const sessions = listed(group.sessions);
+        for (const row of sessions) {
           rows.set(row.id, row);
           parentOf.set(row.id, id);
         }
-        const children = group.sessions
+        const children = sessions
           .filter((row) => !needle || row.title.toLowerCase().includes(needle) || group.name.toLowerCase().includes(needle))
           .map((row): SidebarResource => ({ id: row.id, label: row.title || t("newConversation"), kind: "file" }));
         if (children.length === 0 && needle) continue;
@@ -195,7 +206,7 @@ export function Sidebar({
         tree.push({ id, label: group.name, kind: "project", children });
       }
       const heading = t("tasksGroup").toLowerCase();
-      for (const row of overview.no_project.sessions) {
+      for (const row of listed(overview.no_project.sessions)) {
         rows.set(row.id, row);
         if (needle && !row.title.toLowerCase().includes(needle) && !heading.includes(needle)) continue;
         tasks.push({ id: row.id, label: row.title || t("newConversation"), kind: "file" });
@@ -375,6 +386,13 @@ export function Sidebar({
       <AnimatedSidebarHeader className="gap-2 px-3 pb-2 pt-3">
         {/* No brand here: the title bar already carries the logo, and two of them in one window read as a mistake. */}
         <AnimatedSidebarMenu>
+          {/* The assistant is the one entry that is always there: it belongs to no project, keeps
+              its conversation across everything else, and is never put away. */}
+          <AnimatedSidebarMenuItem data-testid="nav-assistant">
+            <AnimatedSidebarMenuButton icon={<Bot className="size-icon-s" />} isActive={assistantOpen} onSelect={onAssistant}>
+              {t("assistantTitle")}
+            </AnimatedSidebarMenuButton>
+          </AnimatedSidebarMenuItem>
           {/* A new task asks where it runs: one of the projects, or no project at all. The list is
               the picker, so the button itself only opens it. */}
           <DropdownMenu

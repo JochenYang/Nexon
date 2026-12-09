@@ -12,6 +12,8 @@ import { isTrusted, nexonHome } from "./session.js";
  *  - An entry exists because the model chose to save it (or the person did, from the settings
  *    page). Nothing here summarizes a conversation on its own: what is worth keeping is the
  *    model's judgement, and the harness only validates the file it writes.
+ *  - Entries are per project, except for one explicit global store (`<home>/memory/global`) that
+ *    belongs to no folder and is what the assistant session reads and writes.
  *  - The model reads the index (name, description, file) and opens an entry through the memory
  *    tool when it applies; bodies are never pushed into the prompt.
  *  - Memory is gated by folder trust: an untrusted folder neither injects nor
@@ -69,8 +71,15 @@ export interface MemoryIndex {
   trusted: boolean;
 }
 
+export type MemoryScope = "project" | "global";
+
 export interface MemoryOptions {
   home?: string;
+  /**
+   * `project` (the default) keys entries by `cwd`; `global` is the one store shared by every
+   * folder. A global store is not a project's memory, so the folder trust gate does not apply.
+   */
+  scope?: MemoryScope;
   /** The folder whose trust decides whether memory is visible. Default: process.cwd(). */
   cwd?: string;
   /** Overrides the trust lookup (tests, callers that already know). */
@@ -159,13 +168,224 @@ export function findSecret(text: string): string | null {
   return null;
 }
 
-/** Replace credential-shaped runs with `[redacted]`; used for error summaries. */
-export function redactSecrets(text: string): string {
-  let out = text;
-  for (const pattern of SECRET_PATTERNS) {
-    out = out.replace(new RegExp(pattern.re.source, `${pattern.re.flags.replace(/g/g, "")}g`), "[redacted]");
+/** One value replaced with `[redacted]`, and how many replacements a pass made. */
+export interface RedactionResult {
+  text: string;
+  /** How many credential-shaped values were hidden. */
+  count: number;
+}
+
+/** A value in quotes — escaped quotes included — or a bare run that ends at a quote, a space or a shell separator. */
+const QUOTED = `"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|\`[^\`]*\``;
+const BARE = `[^\\s"'&;|]+`;
+const VALUE = `(?:${QUOTED}|${BARE})`;
+/** The same for a value that follows a space: a token that starts with `-` is another flag, not a value. */
+const SPACE_VALUE = `(?:"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|[^\\s"'-][^\\s"']*)`;
+/** What a credential is passed as: a flag, an environment variable, a JSON key or a header name. */
+const CREDENTIAL = `(?:api[_-]?key|token|secret|password|passwd|pwd|access[_-]?key|client[_-]?secret|authorization|cookie|session[_-]?id)`;
+const FLAG = `--[A-Za-z0-9-]*${CREDENTIAL}[A-Za-z0-9-]*`;
+const NAME = `[A-Za-z0-9_.-]*${CREDENTIAL}[A-Za-z0-9_.-]*`;
+// The header rule above already reads `Authorization: …` with its scheme; a second rule that also
+// matched the name would hide the scheme word as well, and count one value twice.
+const COLON_NAME = `[A-Za-z0-9_.-]*(?:api[_-]?key|token|secret|password|passwd|pwd|access[_-]?key|client[_-]?secret|cookie|session[_-]?id)[A-Za-z0-9_.-]*`;
+/** A name is only a name when nothing that could be part of one stands right before it. */
+const BEFORE_NAME = `(?<![A-Za-z0-9_.-])`;
+
+interface ValueRedaction {
+  /**
+   * True when the rule reads a value that follows a space. Prose has such gaps too — "the basic
+   * idea", "the --token flag" — so a caller that redacts prose leaves these out.
+   */
+  space: boolean;
+  run: (text: string, hidden: () => void) => string;
+}
+
+/** Whether text reads as a credential by the plain patterns or by naming one. */
+function looksSecret(text: string): boolean {
+  if (SECRET_PATTERNS.some((pattern) => pattern.re.test(text))) return true;
+  return new RegExp(`${BEFORE_NAME}${NAME}["']?\\s*[:=]`, "i").test(text);
+}
+
+/**
+ * The shapes a command carries a credential in beside the plain patterns above: a flag
+ * (`--api-key=…`, `--token …`), an environment assignment (`GITHUB_TOKEN=…`), a JSON key or header
+ * (`"password": …`, `Authorization: token …`), a client's own arguments (`-u user:pass`,
+ * `mysql -p…`), an authorization scheme (`Bearer …`), URL userinfo (`https://user:pass@host`) and a
+ * credential inside a base64 blob. Each keeps the part that names the value and hides only the
+ * value itself, so the person can still see what the card is about.
+ */
+const VALUE_REDACTIONS: ValueRedaction[] = [
+  {
+    // URL userinfo: the names may be percent-encoded, so anything before `@` is matched as one run.
+    space: false,
+    run: (text, hidden) => text.replace(
+      /\b([A-Za-z][A-Za-z0-9+.-]*:\/\/)([^\s/?#@]+)@/g,
+      (_match, scheme: string) => {
+        hidden();
+        return `${scheme}[redacted]@`;
+      },
+    ),
+  },
+  {
+    // An authorization header, with or without a scheme word: `Authorization: token …`.
+    space: false,
+    run: (text, hidden) => text.replace(
+      new RegExp(`(\\bauthorization\\b["']?\\s*[:=]\\s*)(?:(bearer|basic|token|digest|negotiate|apikey)\\s+)?(${VALUE})`, "gi"),
+      (_match, head: string, scheme: string | undefined) => {
+        hidden();
+        return `${head}${scheme ? `${scheme} ` : ""}[redacted]`;
+      },
+    ),
+  },
+  {
+    space: true,
+    run: (text, hidden) => text.replace(
+      /\b(Bearer|Basic)(\s+)[A-Za-z0-9._~+/=-]+/gi,
+      (_match, scheme: string, gap: string) => {
+        hidden();
+        return `${scheme}${gap}[redacted]`;
+      },
+    ),
+  },
+  {
+    // `--flag=value`; the flag name stays so the card still says which credential was passed.
+    space: false,
+    run: (text, hidden) => text.replace(
+      new RegExp(`(${FLAG})(=)(${VALUE})`, "gi"),
+      (_match, flag: string, equals: string) => {
+        hidden();
+        return `${flag}${equals}[redacted]`;
+      },
+    ),
+  },
+  {
+    // The space-separated form.
+    space: true,
+    run: (text, hidden) => text.replace(
+      new RegExp(`(${FLAG})(\\s+)(${SPACE_VALUE})`, "gi"),
+      (_match, flag: string, gap: string) => {
+        hidden();
+        return `${flag}${gap}[redacted]`;
+      },
+    ),
+  },
+  {
+    // A credential-shaped assignment, anywhere in the command: `GITHUB_TOKEN=…`, `api_key=…`.
+    space: false,
+    run: (text, hidden) => text.replace(
+      new RegExp(`(${BEFORE_NAME}${NAME})(=)(${VALUE})`, "gi"),
+      (_match, name: string, equals: string) => {
+        hidden();
+        return `${name}${equals}[redacted]`;
+      },
+    ),
+  },
+  {
+    // The same as a JSON key or a header: `"password": "…"`, `token: …`.
+    space: false,
+    run: (text, hidden) => text.replace(
+      new RegExp(`(${BEFORE_NAME}${COLON_NAME}["']?\\s*:\\s*)(${VALUE})`, "gi"),
+      (_match, head: string) => {
+        hidden();
+        return `${head}[redacted]`;
+      },
+    ),
+  },
+  {
+    // `-u user:pass`, `--user=user:pass`: the user stays, the password goes.
+    space: false,
+    run: (text, hidden) => text.replace(
+      /((?:-u|--user)(?:\s+|=))([^\s:="'&;|]+):("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"'&;|]+)/g,
+      (_match, head: string, user: string) => {
+        hidden();
+        return `${head}${user}:[redacted]`;
+      },
+    ),
+  },
+  {
+    // `-pSECRET`, only where a client takes one: a database client, or a command that also passes
+    // a user. `-p` on its own means something else to most commands (`mkdir -p`, `cp -p`).
+    space: false,
+    run: (text, hidden) => {
+      const client = /(?:-u|--user)(?:\s|=)/.test(text)
+        || /\b(?:mysql|mysqldump|mariadb|psql|pg_dump|mongo|mongosh|redis-cli|sqlcmd)\b/i.test(text);
+      if (!client) return text;
+      return text.replace(/(^|\s)(-p)([^\s"'-][^\s"']*)/g, (_match, gap: string, flag: string) => {
+        hidden();
+        return `${gap}${flag}[redacted]`;
+      });
+    },
+  },
+  {
+    // A credential inside a base64 blob is the same credential.
+    space: false,
+    run: (text, hidden) => {
+      let seen = 0;
+      return text.replace(/[A-Za-z0-9+/]{20,}={0,2}/g, (blob) => {
+        if (seen >= 64) return blob;
+        seen += 1;
+        let decoded = "";
+        try {
+          decoded = Buffer.from(blob, "base64").toString("utf8");
+        } catch {
+          return blob;
+        }
+        // Only text that reads as text: a blob that decodes to binary is not a credential to hide.
+        if (!/^[\x09\x0a\x0d\x20-\x7e]+$/.test(decoded) || !looksSecret(decoded)) return blob;
+        hidden();
+        return "[redacted]";
+      });
+    },
+  },
+];
+
+/**
+ * Replace credential-shaped runs with `[redacted]` and say how many values were hidden. The
+ * original string is never changed in place: a caller that needs the value for execution keeps its
+ * own copy.
+ */
+function redact(text: string, spaceForms: boolean): RedactionResult {
+  let out = String(text ?? "");
+  let count = 0;
+  const hidden = () => { count += 1; };
+  for (const step of VALUE_REDACTIONS) {
+    if (!spaceForms && step.space) continue;
+    out = step.run(out, hidden);
   }
-  return out;
+  for (const pattern of SECRET_PATTERNS) {
+    const global = new RegExp(pattern.re.source, `${pattern.re.flags.replace(/g/g, "")}g`);
+    out = out.replace(global, () => {
+      hidden();
+      return "[redacted]";
+    });
+  }
+  return { text: out, count };
+}
+
+/**
+ * Every shape, for text that is command-shaped: an approval card, a tool output, an error summary.
+ * A caller that needs the value for execution keeps its own copy.
+ */
+export function redactSecretsWithCount(text: string): RedactionResult {
+  return redact(text, true);
+}
+
+/**
+ * The same for prose — what the model is thinking, which may say "the basic idea" or "the --token
+ * flag". The two rules that read a value after a space are left out, because a sentence has such
+ * gaps as well; everything else still applies.
+ */
+export function redactSecrets(text: string): string {
+  return redact(text, false).text;
+}
+
+/**
+ * Whether text holds something that must not be kept: what `findSecret` names, or any value the
+ * redactor would hide — a JSON key, `-u user:pass`, a base64 blob. Used where refusing is the
+ * point (a memory entry), not where a false positive would cost something.
+ */
+export function looksLikeCredential(text: string): string | null {
+  return findSecret(text) ?? (redact(text, true).count > 0 ? "credential value" : null);
 }
 
 /**
@@ -191,6 +411,11 @@ export function memoryDir(home = nexonHome()): string {
 /** One project's entries, always under `<home>/memory/`. */
 export function projectMemoryDir(home: string, cwd: string): string {
   return path.join(memoryDir(home), "projects", projectMemoryKey(cwd));
+}
+
+/** The one store shared by every folder, used by the assistant session. */
+export function globalMemoryDir(home = nexonHome()): string {
+  return path.join(memoryDir(home), "global");
 }
 
 /** A memory name that is safe as a file name: lowercase letters, digits, dashes. */
@@ -250,10 +475,20 @@ export class MemoryStore {
   readonly home: string;
   readonly dir: string;
   readonly cwd: string;
+  readonly scope: MemoryScope;
   readonly trusted: boolean;
 
   constructor(opts: MemoryOptions = {}) {
     this.home = opts.home ?? nexonHome();
+    this.scope = opts.scope === "global" ? "global" : "project";
+    if (this.scope === "global") {
+      // The global store belongs to no folder, so no folder's trust decides whether it is read.
+      // Its cwd is empty: there is no project to report.
+      this.cwd = "";
+      this.dir = globalMemoryDir(this.home);
+      this.trusted = opts.trusted ?? true;
+      return;
+    }
     this.cwd = path.resolve(opts.cwd ?? process.cwd());
     this.dir = projectMemoryDir(this.home, this.cwd);
     this.trusted = opts.trusted ?? isTrusted(this.cwd, this.home);
@@ -366,7 +601,7 @@ export class MemoryStore {
       throw new MemoryError(`A memory entry may be at most ${MAX_ENTRY_BYTES} bytes (this one is ${bytes}).`);
     }
 
-    const secret = findSecret(`${description}\n${body}`);
+    const secret = looksLikeCredential(`${description}\n${body}`);
     if (secret) {
       throw new MemoryError(
         `This entry looks like it contains a ${secret}. Memory must not store credentials; remove it and try again.`,

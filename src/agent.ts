@@ -29,6 +29,8 @@ import {
   toolDefinitionName,
 } from "./tools/index.js";
 import type { Config, ChatMessage, ContentPart, Meta, RunResult, ToolCall } from "./types.js";
+import type { MemoryScope } from "./memory.js";
+import type { Scheduler } from "./scheduler.js";
 
 /** Runs a tool that is not bash (an MCP tool, by its qualified name). */
 export type ToolRunner = (name: string, args: unknown, signal?: AbortSignal) => Promise<{ ok: boolean; text: string }>;
@@ -84,6 +86,15 @@ export interface AgentOptions {
   imageBudgetBytes?: number;
   /** Wraps a provider built by `setModel`, so a session keeps its trace wrapper after a switch. */
   providerWrapper?: (provider: Provider) => Provider;
+  /**
+   * Which memory this session reads and writes: its folder's (the default), or the one global
+   * store the assistant session uses.
+   */
+  memoryScope?: MemoryScope;
+  /** `assistant` adds the assistant's own tools; absent is an ordinary conversation. */
+  sessionKind?: "assistant";
+  /** The scheduler behind the assistant's `schedule` tool. */
+  scheduler?: Scheduler;
   /**
    * Show a long command's output while it runs (`tool_output` events). Off by default: without the
    * setting not one such event is emitted, and the tool's end still carries the whole output.
@@ -143,7 +154,7 @@ const PROGRESS_MIN_BYTES = 256;
  * MCP server offers — is taken as able to change the folder, and the session is asked for its
  * checkpoint before the first of them runs.
  */
-const READ_ONLY_TOOLS: ReadonlySet<string> = new Set(["read", "grep", "find", "fetch", "websearch"]);
+const READ_ONLY_TOOLS: ReadonlySet<string> = new Set(["read", "grep", "find", "fetch", "websearch", "session_search", "schedule"]);
 
 /**
  * The usage an automatic fold starts at. `0` means never: an unknown window is not guessed.
@@ -375,6 +386,9 @@ export class Agent {
   private imageBudgetBytes: number;
   private readonly progressUpdates: boolean;
   private readonly home: string;
+  private readonly memoryScope: MemoryScope;
+  private readonly sessionKind: "assistant" | undefined;
+  private readonly scheduler: Scheduler | undefined;
   private providerId: string | null = null;
   /** What the built-in search needs, read once per turn; null until the turn asks. */
   private search: { settingsUrl?: string; storedKey?: string } | null = null;
@@ -500,6 +514,8 @@ export class Agent {
 
   /** Whether this folder's memory may be read and written: the same trust the store itself checks. */
   private memoryTrusted(): boolean {
+    // The global store belongs to no folder, so no folder's trust gate applies to it.
+    if (this.memoryScope === "global") return true;
     try {
       return isTrusted(this.cfg.workdir, this.home);
     } catch {
@@ -510,11 +526,23 @@ export class Agent {
   /** bash plus the built-in tools and whatever else this session offers (MCP tools). */
   private tools(): unknown[] {
     const off = this.disabledToolNames();
-    return [BASH_TOOL, ...builtinToolDefinitions({ websearch: this.websearchConfigured(), memory: this.memoryTrusted() }), ...this.extraTools]
+    const assistant = this.sessionKind === "assistant";
+    return [BASH_TOOL, ...builtinToolDefinitions({
+      websearch: this.websearchConfigured(),
+      memory: this.memoryTrusted(),
+      // Only the assistant carries these; an ordinary conversation keeps today's list.
+      sessionSearch: assistant,
+      schedule: assistant,
+    }), ...this.extraTools]
       .filter((definition) => {
         const name = toolDefinitionName(definition);
         return name === null || !off.has(name);
       });
+  }
+
+  /** Whether this session offers the model a built-in tool by this name. */
+  private offers(name: string): boolean {
+    return this.tools().some((definition) => toolDefinitionName(definition) === name);
   }
 
   /**
@@ -705,6 +733,9 @@ export class Agent {
     this.onEvent = opts.onEvent ?? (() => {});
     this.progressUpdates = opts.progressUpdates === true;
     this.home = opts.home ?? nexonHome();
+    this.memoryScope = opts.memoryScope ?? "project";
+    this.sessionKind = opts.sessionKind;
+    this.scheduler = opts.scheduler;
     this.providerId = opts.providerId ?? null;
     this.progress = new ProgressTracker({
       threshold: this.cfg.stallThreshold,
@@ -762,8 +793,13 @@ export class Agent {
       const system: ChatMessage = {
         role: "system",
         // The session's own home and folder: memory is the folder's, and a caller that gave this
-        // session another home must not be shown the memory of the process's.
-        content: RUNTIME_PROMPT(transcriptPath, { home: this.home, cwd: this.cfg.workdir }, this.promptLimits()) + suffix,
+        // session another home must not be shown the memory of the process's. The assistant reads
+        // the one global store instead of its scratch folder's.
+        content: RUNTIME_PROMPT(
+          transcriptPath,
+          { home: this.home, cwd: this.cfg.workdir, ...(this.memoryScope === "global" ? { scope: "global" as const } : {}) },
+          this.promptLimits(),
+        ) + suffix,
       };
       const items: ChatMessage[] = [system];
       if (opts.task) items.push({ role: "user", content: opts.task });
@@ -899,6 +935,12 @@ export class Agent {
     if (!builtin && !foreignRunner) {
       return { role: "tool", tool_call_id: tc.id, content: `[nexon] unknown tool: ${tc.name}` };
     }
+    // A built-in the model was not offered is not a tool of this session, whatever it is called:
+    // the list the model is given is the list that may run. The assistant's two tools are on no
+    // ordinary conversation's list, and a tool switched off in settings is on nobody's.
+    if (builtin && !this.offers(tc.name)) {
+      return { role: "tool", tool_call_id: tc.id, content: `[nexon] unknown tool: ${tc.name}` };
+    }
     const args = (tc.arguments ?? {}) as unknown;
     const label = describeToolCall(tc.name, args);
     const card = { command: label, description: `${builtin ? "Built-in" : "MCP"} tool ${tc.name}` };
@@ -923,7 +965,9 @@ export class Agent {
       // websearch keep the label-based network policy they already had.
       const verdict = await this.gate(
         builtin ? label : `mcp:${label}`,
-        builtin && isFileTool(tc.name) ? { name: tc.name, args } : undefined,
+        builtin && (isFileTool(tc.name) || tc.name === "session_search" || tc.name === "schedule")
+          ? { name: tc.name, args }
+          : undefined,
       );
       if (verdict !== "allow") {
         return deny(typeof verdict === "string" ? "the session's permission mode stopped it" : verdict.deny);
@@ -939,7 +983,15 @@ export class Agent {
       if (builtin) result = await runBuiltinTool(tc.name, args, signal, {
         workdir: this.cfg.workdir,
         websearch: this.searchOptions(),
-        memory: { home: this.home, cwd: this.cfg.workdir },
+        memory: {
+          home: this.home,
+          cwd: this.cfg.workdir,
+          ...(this.memoryScope === "global" ? { scope: "global" as const } : {}),
+        },
+        sessionSearch: this.sessionKind === "assistant" ? { home: this.home } : undefined,
+        schedule: this.sessionKind === "assistant"
+          ? { scheduler: this.scheduler, home: this.home, defaultWorkdir: this.cfg.workdir }
+          : undefined,
       });
       else if (foreignRunner) result = await foreignRunner(tc.name, args, signal);
       else result = { ok: false, text: `[nexon] unknown tool: ${tc.name}` };

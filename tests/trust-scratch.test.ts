@@ -24,7 +24,8 @@ test("a scratch workspace may run commands but is never a trusted project", () =
     const scratch = path.join(home, "workspaces", "abc123");
     assert.equal(isScratch(scratch, home), true);
     assert.equal(isTrusted(scratch, home), false, "project-level configuration in a scratch folder is not the person's");
-    assert.equal(isScratch(path.join(home, "workspaces"), home), true);
+    // The root itself is not one: it holds every conversation's own scratch folder.
+    assert.equal(isScratch(path.join(home, "workspaces"), home), false);
 
     // A folder whose name only starts like the scratch root is not inside it.
     assert.equal(isScratch(path.join(home, "workspaces-old", "abc"), home), false);
