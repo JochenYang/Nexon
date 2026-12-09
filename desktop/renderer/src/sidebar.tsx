@@ -8,7 +8,6 @@
 
 import {
   Archive,
-  Bot,
   CalendarClock,
   Check,
   ChevronRight,
@@ -26,6 +25,7 @@ import {
   Settings,
   SquarePen,
   Trash2,
+  WandSparkles,
 } from "lucide-react";
 import { useCallback, useMemo, useRef, useState } from "react";
 import {
@@ -389,7 +389,7 @@ export function Sidebar({
           {/* The assistant is the one entry that is always there: it belongs to no project, keeps
               its conversation across everything else, and is never put away. */}
           <AnimatedSidebarMenuItem data-testid="nav-assistant">
-            <AnimatedSidebarMenuButton icon={<Bot className="size-icon-s" />} isActive={assistantOpen} onSelect={onAssistant}>
+            <AnimatedSidebarMenuButton icon={<WandSparkles className="size-icon-s" />} isActive={assistantOpen} onSelect={onAssistant}>
               {t("assistantTitle")}
             </AnimatedSidebarMenuButton>
           </AnimatedSidebarMenuItem>

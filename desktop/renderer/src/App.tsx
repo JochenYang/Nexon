@@ -5,7 +5,6 @@ import { motion, useReducedMotion } from "motion/react";
 import {
   Archive,
   Ban,
-  Bot,
   CalendarClock,
   Check,
   ChevronDown,
@@ -34,6 +33,7 @@ import {
   Trash2,
   Undo2,
   Unlock,
+  WandSparkles,
   X,
   Zap,
   type LucideIcon,
@@ -1364,10 +1364,14 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
       return;
     }
     const timer = setTimeout(() => {
-      void api.search(needle).then((data) => setHits(data.hits.slice(0, 20))).catch(() => setHits([]));
+      void api.search(needle).then((data) => setHits(data.hits.slice(0, 20).map((hit) => (
+        // The assistant's record carries the name it is given where no language is in play; a hit
+        // in its conversation is shown under the name the person reads.
+        hit.sessionId === assistantId ? { ...hit, title: t("assistantTitle") } : hit
+      )))).catch(() => setHits([]));
     }, 250);
     return () => clearTimeout(timer);
-  }, [search]);
+  }, [search, assistantId, t]);
 
   /**
    * The folder a task belongs to when it starts from the blank page: the project the picker chose
@@ -2088,7 +2092,7 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
   const paletteItems = useMemo<CommandItem[]>(() => {
     const actions: CommandItem[] = [
       { id: "new", label: t("newTask"), group: t("menuFile"), hint: "Ctrl+N", icon: Plus, onSelect: () => void runCommand("new") },
-      { id: "assistant", label: t("assistantTitle"), group: t("menuFile"), icon: Bot, onSelect: () => void openAssistant() },
+      { id: "assistant", label: t("assistantTitle"), group: t("menuFile"), icon: WandSparkles, onSelect: () => void openAssistant() },
       { id: "settings", label: t("settingsTitle"), group: t("menuFile"), hint: "Ctrl+,", icon: SettingsIcon, onSelect: () => setSettingsOpen(true) },
       { id: "folder", label: t("openFolder"), group: t("menuFile"), hint: "Ctrl+O", icon: FolderGit2, onSelect: () => void runCommand("open-folder") },
       { id: "sidebar", label: t("toggleSidebar"), group: t("menuView"), hint: "Ctrl+B", icon: PanelLeftClose, onSelect: () => setSideOpen((open) => !open) },

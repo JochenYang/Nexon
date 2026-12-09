@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { startServer } from "../src/server.js";
 import { SessionStore, isScratch, trustFolder } from "../src/session.js";
 import { MemoryStore, globalMemoryDir, memoryIndexText, redactSecrets, redactSecretsWithCount } from "../src/memory.js";
-import { RUNTIME_PROMPT } from "../src/prompt.js";
+import { RUNTIME_PROMPT, ASSISTANT_NAME } from "../src/prompt.js";
 import { Agent } from "../src/agent.js";
 import type { Provider } from "../src/provider.js";
 import type { Scheduler } from "../src/scheduler.js";
@@ -71,7 +71,7 @@ test("assistant: GET creates one session once, in a scratch folder, and the list
     assert.equal(record.project, null);
     assert.equal(record.archived, false);
     assert.equal(record.pinned, false);
-    assert.equal(record.title, "Assistant");
+    assert.equal(record.title, ASSISTANT_NAME);
     assert.equal(record.cwd, path.join(home, "workspaces", "assistant"));
     assert.equal(isScratch(record.cwd, home), true, "the assistant works in Nexon's own scratch folder");
 
@@ -124,7 +124,7 @@ test("assistant: it cannot be archived, pinned or deleted", async () => {
     assert.equal(forked.status, 400, "it cannot be forked");
     assert.equal((await forked.json() as { code?: string }).code, "assistant-immutable");
     assert.equal(new SessionStore(home).list().filter((row) => row.kind === "assistant").length, 1);
-    assert.equal(new SessionStore(home).get(id)?.title, "Assistant", "the record still carries its own name");
+    assert.equal(new SessionStore(home).get(id)?.title, ASSISTANT_NAME, "the record still carries its own name");
     assert.equal(new SessionStore(home).get(id)?.titleLocked, true, "and nothing may name it later");
     assert.ok(new SessionStore(home).get(id), "the session is still there");
   } finally {
@@ -286,6 +286,14 @@ test("tools: the assistant is offered session_search and schedule; an ordinary c
   assert.ok(offered.assistant.includes("memory"), "the global memory tool is offered");
   assert.ok(!offered.project.includes("session_search"));
   assert.ok(!offered.project.includes("schedule"));
+
+  // The assistant is told what it is; an ordinary conversation is not.
+  const assistantSystem = String(assistant.transcript.get()[0]?.content ?? "");
+  assert.match(assistantSystem, new RegExp(ASSISTANT_NAME), "the assistant's prompt names it");
+  assert.match(assistantSystem, /always-on desktop assistant/, "and says what it is for");
+  assert.match(assistantSystem, /scratch folder/, "and where it works");
+  const projectSystem = String(project.transcript.get()[0]?.content ?? "");
+  assert.ok(!projectSystem.includes("always-on desktop assistant"), "an ordinary conversation's prompt does not");
 });
 
 test("tools: an ordinary conversation cannot run the assistant's tools even when the model reports their names", async () => {

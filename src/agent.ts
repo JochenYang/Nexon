@@ -799,6 +799,7 @@ export class Agent {
           transcriptPath,
           { home: this.home, cwd: this.cfg.workdir, ...(this.memoryScope === "global" ? { scope: "global" as const } : {}) },
           this.promptLimits(),
+          ...(this.sessionKind === "assistant" ? [{ assistant: true }] : []),
         ) + suffix,
       };
       const items: ChatMessage[] = [system];

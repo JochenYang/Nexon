@@ -12,6 +12,7 @@ import {
 import { forkSession, ForkError } from "./fork.js";
 import { overlapMessage, workdirOverlapsHome } from "./unattended.js";
 import { MemoryStore, MemoryError } from "./memory.js";
+import { ASSISTANT_NAME } from "./prompt.js";
 import { Scheduler, ScheduleError, type ScheduledRunDelivery } from "./scheduler.js";
 import { SessionController, gitRoot } from "./controller.js";
 import { Terminal } from "./terminal.js";
@@ -469,7 +470,7 @@ export class WebHub {
       if (existing) return { id: existing.id };
       const cwd = path.join(this.store.home, "workspaces", "assistant");
       fs.mkdirSync(cwd, { recursive: true });
-      const record = this.store.create(cwd, null, { kind: "assistant", title: "Assistant", titleLocked: true });
+      const record = this.store.create(cwd, null, { kind: "assistant", title: ASSISTANT_NAME, titleLocked: true });
       return { id: record.id };
     });
   }

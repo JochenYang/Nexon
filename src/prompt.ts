@@ -98,13 +98,35 @@ function memorySection(index: MemoryIndex, global: boolean): string {
   ].join("\n\n");
 }
 
-export const RUNTIME_PROMPT = (transcriptPath: string, memory: MemoryOptions = {}, limits?: PromptLimits): string => {
+/** What the assistant is called where no language is in play: the record's title and its own prompt. */
+export const ASSISTANT_NAME = "Nex Buddy";
+
+/** Which kind of session this prompt is for; an ordinary conversation in a folder is the default. */
+export interface PromptRole {
+  /** The always-on desktop assistant: one conversation that belongs to no project. */
+  assistant?: boolean;
+}
+
+/**
+ * What the assistant is, and what it has that an ordinary conversation does not. Stated as facts
+ * about the session — what it is for, where it works, which tools do what — and nothing about how
+ * to do the work.
+ */
+function assistantSection(): string {
+  return [
+    `This session is ${ASSISTANT_NAME}, the person's always-on desktop assistant: one conversation that belongs to no project, keeps what it did across every other conversation, and handles the chores on this machine — tidying files, running a script, checking how the system is doing, repeating a task on a timer.`,
+    "By default you work in your own scratch folder, so what you do there touches nothing of theirs. When a task belongs to a project, name the folder you would work in and ask before leaving your own.",
+    "`schedule` repeats a task, `session_search` finds what was said in an earlier conversation, and the memory tool reads what you kept about the person. Nobody is watching a terminal while you work: say plainly what you did, what you found and what is left.",
+  ].join("\n");
+}
+
+export const RUNTIME_PROMPT = (transcriptPath: string, memory: MemoryOptions = {}, limits?: PromptLimits, role: PromptRole = {}): string => {
   const index = memoryIndexText({ ...memory, cwd: memory.cwd ?? sessionFolder(transcriptPath) });
   const global = memory.scope === "global";
   const tools = `bash, read, write, edit, grep, find, fetch, websearch${index.trusted ? ", memory" : ""}${global ? ", session_search, schedule" : ""}`;
   const base = `You are a coding agent inside a minimal framework: one loop sends this conversation to you, executes the tools you call, and appends their results. Nothing else is decided for you; how you approach the task and use your context is yours. Complete it as efficiently and accurately as possible.
 
-Tools: ${tools}.
+${role.assistant ? `${assistantSection()}\n\n` : ""}Tools: ${tools}.
 
 Use read for files (it returns an image, or a text description when the current model does not accept images), grep/find for search, and edit/write for changes instead of cat, sed, shell search or redirection.
 
