@@ -249,7 +249,7 @@ test("memory: the assistant controller reads and extracts into the global store"
   }
 });
 
-test("tools: the assistant is offered session_search and schedule; an ordinary conversation is not", async () => {
+test("tools: every conversation is offered session_search; only the assistant is offered schedule", async () => {
   const home = tempHome();
   const scratch = path.join(home, "workspaces", "a");
   fs.mkdirSync(scratch, { recursive: true });
@@ -284,7 +284,7 @@ test("tools: the assistant is offered session_search and schedule; an ordinary c
   assert.ok(offered.assistant.includes("session_search"));
   assert.ok(offered.assistant.includes("schedule"));
   assert.ok(offered.assistant.includes("memory"), "the global memory tool is offered");
-  assert.ok(!offered.project.includes("session_search"));
+  assert.ok(offered.project.includes("session_search"), "an ordinary conversation can read a session the person named");
   assert.ok(!offered.project.includes("schedule"));
 
   // The assistant is told what it is; an ordinary conversation is not.
@@ -296,7 +296,7 @@ test("tools: the assistant is offered session_search and schedule; an ordinary c
   assert.ok(!projectSystem.includes("always-on desktop assistant"), "an ordinary conversation's prompt does not");
 });
 
-test("tools: an ordinary conversation cannot run the assistant's tools even when the model reports their names", async () => {
+test("tools: an ordinary conversation reads only a session the person named, and never runs the assistant's schedule", async () => {
   const home = tempHome();
   const scratch = path.join(home, "workspaces", "a");
   fs.mkdirSync(scratch, { recursive: true });
@@ -307,30 +307,41 @@ test("tools: an ordinary conversation cannot run the assistant's tools even when
     list: () => [],
     runNow: () => ({ ok: false, started: false, skipped: false }),
   } as unknown as Scheduler;
-  const provider: Provider = {
-    async chat(): Promise<ModelReply> {
-      return {
-        content: null,
-        toolCalls: [
-          { id: "c1", name: "session_search", arguments: { query: "anything" } },
-          { id: "c2", name: "schedule", arguments: { action: "create", prompt: "p", everyMinutes: 60 } },
-        ],
-        usage,
-      };
-    },
-  };
+  // The conversation the person would have named, with one message in its record.
+  const store = new SessionStore(home);
+  const other = store.create(path.join(home, "workspaces", "b"), null, {});
+  store.patch(other.id, { title: "Earlier work" });
+  fs.writeFileSync(
+    path.join(store.dir(other.id), "log", "journal.jsonl"),
+    JSON.stringify({ type: "user", text: "the earlier question", at: 1_700_000_000 }) + "\n",
+    "utf8",
+  );
+  const provider = new Scripted([
+    () => ({
+      content: null,
+      toolCalls: [
+        { id: "c1", name: "session_search", arguments: { query: "anything" } },
+        { id: "c2", name: "schedule", arguments: { action: "create", prompt: "p", everyMinutes: 60 } },
+      ],
+      usage,
+    }),
+    () => ({ content: null, toolCalls: [{ id: "c3", name: "session_search", arguments: { sessionId: other.id } }], usage }),
+    () => ({ content: "done", toolCalls: [], usage }),
+  ]);
   const agent = new Agent({
     sessionDir: path.join(home, "session-plain"),
     task: "hello",
     provider,
     home,
     scheduler,
-    configOverride: { workdir: scratch, apiBase: "http://x/v1", maxTurns: 2 } as Partial<Config>,
+    configOverride: { workdir: scratch, apiBase: "http://x/v1", maxTurns: 3 } as Partial<Config>,
   });
   await agent.run();
   const results = agent.transcript.get().filter((message) => message.role === "tool").map((message) => String(message.content));
-  assert.ok(results.length >= 2, `both calls were answered: ${JSON.stringify(results)}`);
-  for (const text of results) assert.match(text, /unknown tool/i);
+  assert.ok(results.length >= 3, `every call was answered: ${JSON.stringify(results)}`);
+  assert.match(results[0], /one session at a time/, `a call that names no session is refused: ${results[0]}`);
+  assert.match(results[1], /unknown tool/i, "the assistant's schedule is still not an ordinary conversation's tool");
+  assert.ok(results[2].includes("the earlier question"), `the session the person named is read: ${results[2]}`);
   assert.equal(saved, 0, "no schedule was created");
 });
 

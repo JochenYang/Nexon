@@ -163,3 +163,89 @@ test("session_search: a lookup is a question — an over-long one is refused, an
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
+
+test("session_search: a conversation that must name a session is refused without one", () => {
+  const home = tempHome();
+  try {
+    const id = makeSession(home, "Earlier work", [
+      { type: "user", text: "the earlier question", at: 1_700_000_000 },
+      { type: "assistant", text: "the earlier answer", at: 1_700_000_010 },
+    ]);
+    const options = { home, requireSessionId: true };
+
+    const nothing = runSessionSearch({}, options);
+    assert.equal(nothing.ok, false);
+    assert.match(nothing.text, /one session at a time/, nothing.text);
+    assert.match(nothing.text, /sessionId/, "the refusal says what to pass");
+
+    const discover = runSessionSearch({ query: "earlier" }, options);
+    assert.equal(discover.ok, false, "searching every conversation is not this conversation's job");
+    assert.match(discover.text, /one session at a time/, discover.text);
+
+    const read = runSessionSearch({ sessionId: id }, options);
+    assert.equal(read.ok, true);
+    assert.ok(read.text.includes("the earlier question"), read.text);
+
+    const inside = runSessionSearch({ sessionId: id, query: "answer" }, options);
+    assert.equal(inside.ok, true);
+    assert.ok(inside.text.includes("answer"), inside.text);
+
+    const around = runSessionSearch({ sessionId: id, aroundMessageId: "m1" }, options);
+    assert.equal(around.ok, true);
+    assert.ok(around.text.includes("m1"), around.text);
+
+    // The assistant keeps the whole tool.
+    const browse = runSessionSearch({}, { home });
+    assert.equal(browse.ok, true);
+    assert.ok(browse.text.includes(id), browse.text);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("session_search: a credential a person or the model wrote is hidden in the rows", () => {
+  const home = tempHome();
+  try {
+    const secret = "hunter2secret";
+    const id = makeSession(home, "With keys in the text", [
+      { type: "user", text: `export GITHUB_TOKEN=${secret} && run it`, at: 1_700_000_000 },
+      { type: "assistant", text: `I would run it with --token=${secret}`, at: 1_700_000_010 },
+    ]);
+    for (const args of [{ sessionId: id }, { sessionId: id, aroundMessageId: "m1" }, { sessionId: id, query: "token" }]) {
+      const result = runSessionSearch(args, { home });
+      assert.equal(result.ok, true);
+      assert.ok(!result.text.includes(secret), `${JSON.stringify(args)} -> ${result.text}`);
+      assert.ok(result.text.includes("[redacted]"), `${JSON.stringify(args)} -> ${result.text}`);
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("session_search: a credential in a session title is hidden in every shape", () => {
+  const home = tempHome();
+  try {
+    // A session's title is the first user message's first line or the model's own name, so a first
+    // message that starts with `GITHUB_TOKEN=…` puts the credential in the title verbatim.
+    const secret = "hunter2secret";
+    const id = makeSession(home, `GITHUB_TOKEN=${secret}`, [
+      { type: "user", text: "alpha titled question", at: 1_700_000_000 },
+      { type: "assistant", text: "alpha titled answer", at: 1_700_000_010 },
+    ]);
+    const shapes: Array<{ name: string; args: unknown }> = [
+      { name: "browse", args: {} },
+      { name: "discover", args: { query: "alpha" } },
+      { name: "read", args: { sessionId: id } },
+      { name: "search-in-session", args: { sessionId: id, query: "alpha" } },
+    ];
+    for (const shape of shapes) {
+      const result = runSessionSearch(shape.args, { home });
+      assert.equal(result.ok, true, shape.name);
+      assert.equal(result.text.includes(secret), false, `${shape.name}: ${result.text}`);
+    }
+    const browse = runSessionSearch({}, { home });
+    assert.ok(browse.text.includes("GITHUB_TOKEN=[redacted]"), browse.text);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});

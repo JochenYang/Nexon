@@ -23,7 +23,7 @@ import { SCHEDULE_TOOL, runScheduleTool, type ScheduleToolOptions, type Schedule
 import type { MemoryOptions } from "../memory.js";
 
 export { FETCH_TOOL, runFetch } from "./fetch.js";
-export { WEBSEARCH_TOOL, runWebsearch, searchConfigured, searchEndpointOf } from "./websearch.js";
+export { WEBSEARCH_TOOL, runWebsearch, searchEndpointOf } from "./websearch.js";
 export { READ_TOOL, runRead } from "./read.js";
 export { WRITE_TOOL, runWrite } from "./write.js";
 export { EDIT_TOOL, runEdit } from "./edit.js";

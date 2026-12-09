@@ -888,10 +888,13 @@ export class SessionController {
         this.emit({
           type: "model_call", turn: this.agent.meta.turn, at: Date.now() / 1000,
           usage: d.usage ?? null, durationMs: Number(d.durationMs ?? 0), toolCalls: Number(d.toolCalls ?? 0),
-          // When the call's first output arrived; null when it streamed nothing. The page's speed is
-          // the output tokens over the time from there to the end of the call, and it shows none
-          // when this is not known.
-          firstOutputMs: typeof d.firstOutputMs === "number" && Number.isFinite(d.firstOutputMs) ? d.firstOutputMs : null,
+          // When the call's answer began and ended, and how much of its output was answer and how
+          // much was thought; null when it wrote no answer. The page's speed is the answer's tokens
+          // over the time between those two moments, and it shows none when they are not known.
+          answerStartMs: typeof d.answerStartMs === "number" && Number.isFinite(d.answerStartMs) ? d.answerStartMs : null,
+          answerEndMs: typeof d.answerEndMs === "number" && Number.isFinite(d.answerEndMs) ? d.answerEndMs : null,
+          answerChars: typeof d.answerChars === "number" && Number.isFinite(d.answerChars) ? d.answerChars : 0,
+          thinkingChars: typeof d.thinkingChars === "number" && Number.isFinite(d.thinkingChars) ? d.thinkingChars : 0,
         });
         this.patch({ turns: this.agent.meta.modelCalls });
         break;

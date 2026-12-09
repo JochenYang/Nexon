@@ -99,7 +99,7 @@ function memorySection(index: MemoryIndex, global: boolean): string {
 }
 
 /** What the assistant is called where no language is in play: the record's title and its own prompt. */
-export const ASSISTANT_NAME = "Nex Buddy";
+export const ASSISTANT_NAME = "Nex Sprite";
 
 /** Which kind of session this prompt is for; an ordinary conversation in a folder is the default. */
 export interface PromptRole {
@@ -123,7 +123,7 @@ function assistantSection(): string {
 export const RUNTIME_PROMPT = (transcriptPath: string, memory: MemoryOptions = {}, limits?: PromptLimits, role: PromptRole = {}): string => {
   const index = memoryIndexText({ ...memory, cwd: memory.cwd ?? sessionFolder(transcriptPath) });
   const global = memory.scope === "global";
-  const tools = `bash, read, write, edit, grep, find, fetch, websearch${index.trusted ? ", memory" : ""}${global ? ", session_search, schedule" : ""}`;
+  const tools = `bash, read, write, edit, grep, find, fetch, websearch${index.trusted ? ", memory" : ""}, session_search${global ? ", schedule" : ""}`;
   const base = `You are a coding agent inside a minimal framework: one loop sends this conversation to you, executes the tools you call, and appends their results. Nothing else is decided for you; how you approach the task and use your context is yours. Complete it as efficiently and accurately as possible.
 
 ${role.assistant ? `${assistantSection()}\n\n` : ""}Tools: ${tools}.

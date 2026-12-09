@@ -33,7 +33,11 @@ import {
   setPluginEnabled,
   PluginError,
 } from "./plugins.js";
-import { builtinToolSummaries } from "./tools/index.js";
+import { builtinToolSummaries, runWebsearch, searchEndpointOf } from "./tools/index.js";
+import { lastQuotaFailure } from "./tools/search/quota.js";
+import { searchKeyOf, websearchEnabled } from "./tools/search/config.js";
+import { credentialName } from "./tools/search/endpoint.js";
+import { lastSearchFailure } from "./tools/search/outcome.js";
 import { loadConfig, loadHomeConfig } from "./config.js";
 import { oneLine } from "./text.js";
 import { listModels } from "./providers/models.js";
@@ -42,18 +46,24 @@ import { lookupModel } from "./providers/model-catalog.js";
 import { probeModel } from "./providers/model-probe.js";
 import { probeProvider } from "./providers/probe.js";
 import {
+  addSearchEngineKey,
   deleteKey,
   deleteProvider,
+  deleteSearchEngineKey,
   describeKey,
   deleteSearchKey,
+  describeSearchEngineKeys,
   describeSearchKey,
   ensureCredentialsReadable,
   exportProviders,
   getProvider,
   importProviders,
+  isSearchEngineId,
   listProviders,
+  maskKey,
   readKey,
   readSearchKey,
+  SEARCH_ENGINE_IDS,
   saveProvider,
   setDefaultModel,
   setKey,
@@ -63,6 +73,7 @@ import {
   type ProviderDraft,
   type ProviderModel,
   type ProviderProfile,
+  type SearchEngineId,
 } from "./providers/store.js";
 import { PROVIDER_TEMPLATES } from "./providers/templates.js";
 import { providerForResolved } from "./providers/factory.js";
@@ -88,8 +99,6 @@ interface ShellTerminal {
 }
 
 /** A parameter name that would carry a credential, judged on its decoded form. */
-const CREDENTIAL_PARAM_NAME = /(?:token|key|auth|password|secret|sig|credential|jwt)/i;
-
 function isCredentialParam(name: string): boolean {
   let decoded = name;
   try {
@@ -97,7 +106,9 @@ function isCredentialParam(name: string): boolean {
   } catch {
     // Not decodable: the raw name is what we have, and a broken escape is no reason to trust it.
   }
-  return CREDENTIAL_PARAM_NAME.test(decoded);
+  // The same rule the tool applies to an endpoint it is about to call: what is refused here is
+  // refused there, and what is allowed here is allowed there.
+  return credentialName(decoded);
 }
 
 /**
@@ -122,6 +133,19 @@ function searchParamNames(value: string): string[] {
 /** Whether a search endpoint carries a credential in its own address. */
 function searchUrlHasCredential(value: string): boolean {
   return searchParamNames(value).some(isCredentialParam);
+}
+
+/**
+ * Whether the endpoint's authority (the host between `://` and the first `/`, `?` or `#`) holds a
+ * placeholder. The tool fills `{query}` and `{limit}` into the URL it builds, so a placeholder in
+ * the host would send the key to a host the query itself chose.
+ */
+function searchAuthorityHasPlaceholder(value: string): boolean {
+  const schemeAt = value.indexOf("://");
+  const afterScheme = schemeAt >= 0 ? value.slice(schemeAt + 3) : value;
+  const end = afterScheme.search(/[/?#]/);
+  const authority = end >= 0 ? afterScheme.slice(0, end) : afterScheme;
+  return /[{}]/.test(authority);
 }
 
 /**
@@ -163,6 +187,49 @@ function echoSearchUrl(raw: unknown): string {
   const queryAt = head.indexOf("?");
   const base = queryAt >= 0 ? `${head.slice(0, queryAt + 1)}${redact(head.slice(queryAt + 1))}` : head;
   return hashAt >= 0 ? `${base}#${redact(hash)}` : base;
+}
+
+/**
+ * The built-in search as the settings page sees it: the switch, the endpoint (masked, never its
+ * key), every engine's keys as ids and masks, and the last quota failure this process saw. No
+ * plaintext key is reachable from here.
+ */
+function searchStatusFor(home: string): {
+  enabled: boolean;
+  endpoint: { url: string | null; keyConfigured: boolean; keyMasked: string | null };
+  engines: Array<{ id: SearchEngineId; keys: Array<{ id: string; masked: string }> }>;
+  quota: { engine: string; at: number } | null;
+  failure: { source: string; reason: string; at: number } | null;
+} {
+  const settings = loadSettings(home);
+  const endpoint = searchEndpointOf(process.env, settings.search_url);
+  // The same resolution the chain uses: an environment endpoint and key win over the store, and
+  // a stored key is not sent to an endpoint the environment named. Reporting the store alone would
+  // tell the page "no key" while a search is in fact configured (or the reverse). The store is
+  // read only when its key is the one a search could send, and a store that cannot be read leaves
+  // the page usable with no keys shown: the card must not go blank because one file is unreadable.
+  const storeMatters = (process.env.NEXON_SEARCH_URL ?? "").trim() === ""
+    && (process.env.NEXON_SEARCH_KEY ?? "").trim() === "";
+  let storedKey: string | null = null;
+  let engineKeys: Array<{ id: SearchEngineId; keys: Array<{ id: string; masked: string }> }> = [];
+  try {
+    if (storeMatters) storedKey = readSearchKey(home);
+    engineKeys = SEARCH_ENGINE_IDS.map((id) => ({ id, keys: describeSearchEngineKeys(home, id) }));
+  } catch {
+    engineKeys = SEARCH_ENGINE_IDS.map((id) => ({ id, keys: [] }));
+  }
+  const key = searchKeyOf(process.env, storedKey);
+  return {
+    enabled: websearchEnabled(settings.websearch_enabled),
+    endpoint: {
+      url: endpoint === "" ? null : echoSearchUrl(endpoint),
+      keyConfigured: key !== "",
+      keyMasked: key === "" ? null : maskKey(key),
+    },
+    engines: engineKeys,
+    quota: lastQuotaFailure(),
+    failure: lastSearchFailure(),
+  };
 }
 
 /**
@@ -899,6 +966,9 @@ export class WebHub {
         // the page asks for its status separately. A value written into `settings.json` by hand
         // is shown with any credential-shaped parameter's value hidden.
         search_url: echoSearchUrl(s.search_url ?? ""),
+        // The built-in search switch, read the way every other reader reads it: absent or true
+        // means on, and a hand-edited value of another shape reads as off.
+        websearch_enabled: websearchEnabled(s.websearch_enabled),
         // The tools the person switched off; a saved value of the wrong shape reads as none.
         disabled_tools: Array.isArray(s.disabled_tools)
           ? s.disabled_tools.filter((name): name is string => typeof name === "string")
@@ -1042,12 +1112,18 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
 }
 
 /** The api routes through which a key can be read. */
-const READS_CREDENTIALS = new Set(["state", "settings", "models", "providers", "sessions", "search-key"]);
+const READS_CREDENTIALS = new Set([
+  "state", "settings", "models", "providers", "sessions", "search-key",
+  "search-status", "search-engine-key", "search-test",
+]);
 /** The ones among them that cannot answer at all without a key. */
 const NEEDS_CREDENTIALS = new Set(["providers", "sessions"]);
 
 /** The languages the page has; a saved setting naming anything else follows the system. */
 const PAGE_LANGUAGES = new Set(["en", "zh-CN", "ja", "ko", "fr", "es"]);
+
+/** The one query the settings page's "test" button sends, so a result is comparable over time. */
+const SEARCH_TEST_QUERY = "what is the Model Context Protocol";
 
 /**
  * What the page needs before its first frame: the saved theme and the saved language. The
@@ -1374,6 +1450,16 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
       return json(res, 500, { error: errorText(error) });
     }
   }
+  // The built-in search as a whole: the switch, the endpoint, every engine's key masks, and the
+  // last quota failure this process saw. Reading it verifies the credential file first, like the
+  // other routes that may read a key.
+  if (parts.join("/") === "api/search-status") {
+    try {
+      return json(res, 200, searchStatusFor(hub.store.home));
+    } catch (error) {
+      return json(res, 500, { error: errorText(error) });
+    }
+  }
   if (parts.join("/") === "api/models") {
     const cfg: Config = { ...currentConfig(undefined, hub.store.home), ...hub.configOverride };
     return json(res, 200, await discoverModels(cfg));
@@ -1506,6 +1592,75 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     }
   }
 
+  // Append one key to a built-in engine's list. A duplicate, an eleventh key or a malformed key
+  // is refused with a sentence the page can show; the answer is the whole status, masks only.
+  if (parts.join("/") === "api/search-engine-key") {
+    const engine = data.engine;
+    if (!isSearchEngineId(engine)) return json(res, 400, { error: "Unknown search engine." });
+    if (typeof data.key !== "string") return json(res, 400, { error: "The API key must be a string." });
+    try {
+      addSearchEngineKey(hub.store.home, engine, data.key);
+    } catch (err) {
+      return json(res, 400, { error: errorText(err) });
+    }
+    try {
+      return json(res, 200, searchStatusFor(hub.store.home));
+    } catch (err) {
+      return json(res, 500, { error: errorText(err) });
+    }
+  }
+
+  // One real query through the chain, or through one named engine. The settings page shows the
+  // outcome and never a key: the message is the tool's own key-free failure text.
+  if (parts.join("/") === "api/search-test") {
+    const engine = data.engine;
+    if (engine !== undefined && !isSearchEngineId(engine)) {
+      return json(res, 400, { error: "Unknown search engine." });
+    }
+    if (!websearchEnabled(loadSettings(hub.store.home).websearch_enabled)) {
+      const turnedOff = "The built-in web search is turned off. Turn it on in the extensions page before testing.";
+      // The page's request helper shows `error`; the result shape still carries the sentence as
+      // `message` so a caller that reads the four result fields sees the same words.
+      return json(res, 409, {
+        ok: false,
+        engine: engine ?? null,
+        ms: 0,
+        results: 0,
+        message: turnedOff,
+        error: turnedOff,
+      });
+    }
+    const started = Date.now();
+    try {
+      const outcome = await runWebsearch({ query: SEARCH_TEST_QUERY, limit: 5 }, {
+        home: hub.store.home,
+        env: process.env,
+        useCache: false,
+        ...(engine !== undefined ? { engines: [engine] } : {}),
+      });
+      const results = outcome.count ?? 0;
+      const answered = outcome.engine ?? (engine ?? null);
+      return json(res, 200, {
+        // `ok` is the search's own verdict: a clean zero is a healthy answer, not a broken chain.
+        ok: outcome.ok,
+        engine: answered,
+        ms: outcome.ms ?? Date.now() - started,
+        results,
+        message: outcome.ok && results > 0
+          ? `${results} result(s) from ${answered ?? "the built-in chain"}.`
+          : outcome.text,
+      });
+    } catch (err) {
+      return json(res, 200, {
+        ok: false,
+        engine: engine ?? null,
+        ms: Date.now() - started,
+        results: 0,
+        message: errorText(err),
+      });
+    }
+  }
+
   if (parts.join("/") === "api/sessions") {
     // A present `cwd` must be a usable path: a value of another type is a broken request, not a
     // request for a scratch folder. The boundary check runs before any file system call, because
@@ -1588,9 +1743,22 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       }
       // A credential-shaped parameter in the query or the fragment (`?api_key=…`) is refused for
       // the same reason: it would be stored, echoed to the page and logged by the endpoint. The
-      // name is judged decoded, so `?api%6Bey=` is refused as well.
-      if (typeof value !== "string" || value.length > 2048 || /\{key\}/i.test(value) || searchUrlHasCredential(value)) {
-        return json(res, 400, { error: refused });
+      // name is judged decoded, so `?api%6Bey=` is refused as well. A placeholder in the host is
+      // refused too: the tool fills `{query}`/`{limit}` into the URL, and a key would then travel
+      // to a host the query chose. Placeholders in the path are the supported form.
+      const hostPlaceholder = typeof value === "string" && searchAuthorityHasPlaceholder(value);
+      if (
+        typeof value !== "string"
+        || value.length > 2048
+        || /\{key\}/i.test(value)
+        || searchUrlHasCredential(value)
+        || hostPlaceholder
+      ) {
+        return json(res, 400, {
+          error: hostPlaceholder
+            ? "The search endpoint's host cannot contain {…} placeholders: the key would be sent to a host the query builds."
+            : refused,
+        });
       }
       let parsed: URL;
       try {
@@ -1638,6 +1806,15 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       // The value as typed: `URL.toString()` would percent-encode the `{query}` and `{limit}`
       // placeholders the tool fills in.
       saveSettings({ search_url: value.trim() }, hub.store.home);
+      return json(res, 200, hub.settings());
+    }
+    if (key === "websearch_enabled") {
+      // The built-in search switch. A value of another type would make the page's switch read
+      // something it cannot show; `null` clears it, which means on.
+      if (value !== null && typeof value !== "boolean") {
+        return json(res, 400, { error: "websearch_enabled must be a boolean." });
+      }
+      saveSettings({ websearch_enabled: value }, hub.store.home);
       return json(res, 200, hub.settings());
     }
     if (key === "show_thinking") {
@@ -1964,6 +2141,24 @@ async function put(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
 
 /** DELETE carries its target in the JSON body, like POST does. */
 async function del(req: http.IncomingMessage, res: http.ServerResponse, hub: WebHub, url: URL, parts: string[]): Promise<void> {
+  // Remove exactly one key from a built-in engine's list. The id came from the status read, so
+  // the page can delete a specific key without ever having seen it.
+  if (parts.join("/") === "api/search-engine-key") {
+    const data = await bodyOf(req);
+    const engine = data.engine;
+    if (!isSearchEngineId(engine)) return json(res, 400, { error: "Unknown search engine." });
+    if (typeof data.keyId !== "string" || data.keyId === "") {
+      return json(res, 400, { error: "A key id is required." });
+    }
+    try {
+      if (!deleteSearchEngineKey(hub.store.home, engine, data.keyId)) {
+        return json(res, 404, { error: "No such key." });
+      }
+      return json(res, 200, searchStatusFor(hub.store.home));
+    } catch (err) {
+      return json(res, 400, { error: errorText(err) });
+    }
+  }
   if (parts[0] === "api" && parts[1] === "mcp" && parts[2] === "servers" && parts.length === 4) {
     // The page sends an empty object; draining it keeps the connection reusable.
     await bodyOf(req).catch(() => undefined);

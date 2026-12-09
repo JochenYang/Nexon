@@ -21,6 +21,7 @@ import {
   GitBranch,
   LoaderCircle,
   MoreHorizontal,
+  Origami,
   PanelLeftClose,
   Paperclip,
   PenLine,
@@ -33,7 +34,6 @@ import {
   Trash2,
   Undo2,
   Unlock,
-  WandSparkles,
   X,
   Zap,
   type LucideIcon,
@@ -62,7 +62,7 @@ import { warmAgentCode } from "@/components/agents/agent-code";
 import { threadTurns, type ThreadTurn } from "@/lib/thread-rows";
 import { durationText } from "@/lib/duration";
 import { useNowSeconds } from "@/lib/clock";
-import { generationMs, tokensPerSecond } from "@/lib/rate";
+import { answerTokens, generationMs, tokensPerSecond } from "@/lib/rate";
 import { nextReveal, startReveal } from "@/lib/reveal";
 import { endsThought, newTrack, place, type Track } from "@/lib/conversation/adapter";
 import { useAsync } from "./panels/shared";
@@ -153,10 +153,10 @@ type Item =
   | { id: string; kind: "changes"; files: { path: string; added: number; deleted: number }[]; source?: "snapshot" }
   // What one turn's model calls used and how long they took, for the line under its reply. It is
   // the turn's own total: every call since the person's last message belongs to it. `modelMs` is
-  // what the calls took altogether; `streamMs` is the part of that in which the model was writing,
-  // which is what a speed is measured against.
+  // what the calls took altogether; `streamMs` is the part of that in which the model was writing
+  // its answer, which is what a speed is measured against.
   | { id: string; kind: "stats"; outputTokens: number; inputTokens: number; cachedTokens: number;
-      modelMs: number; streamMs: number; /** The output tokens of the calls that have a writing window. */
+      modelMs: number; streamMs: number; /** The answer's tokens in the calls that have a writing window. */
       rateTokens: number; calls: number; endedAt?: number }
   // A line the page adds between the messages, saying what happened around them. Which kind it is
   // decides its words: the page translates them, so they are not the service's own English.
@@ -359,19 +359,22 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       // What the call used belongs to the turn the person's last message started.
       const usage = (ev.usage ?? {}) as { promptTokens?: unknown; completionTokens?: unknown; cachedPromptTokens?: unknown };
       const count = (value: unknown) => (typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0);
+      // The time this call spent writing its answer, and the tokens it wrote in that time. A call
+      // that wrote no answer has no window, and its own duration is not a stand-in for one — the
+      // wait before the model says anything is not time it spent writing. The tokens of a call with
+      // no window are left out of the speed as well, so that the speed is always tokens over the
+      // time those tokens were written in.
+      const streamMs = generationMs(
+        typeof ev.answerStartMs === "number" ? ev.answerStartMs : null,
+        typeof ev.answerEndMs === "number" ? ev.answerEndMs : null,
+      );
       const added = {
         outputTokens: count(usage.completionTokens),
         inputTokens: count(usage.promptTokens),
         cachedTokens: count(usage.cachedPromptTokens),
         modelMs: count(ev.durationMs),
-        // The time this call spent writing: from its first output to its end. A call whose first
-        // output is not known has no window, and its own duration is not a stand-in for one — the
-        // wait before the model says anything is not time it spent writing. The tokens of a call
-        // with no window are left out of the speed as well, so that the speed is always tokens
-        // over the time those tokens were written in.
-        streamMs: generationMs(count(ev.durationMs), typeof ev.firstOutputMs === "number" ? ev.firstOutputMs : null),
-        rateTokens: generationMs(count(ev.durationMs), typeof ev.firstOutputMs === "number" ? ev.firstOutputMs : null) > 0
-          ? count(usage.completionTokens) : 0,
+        streamMs,
+        rateTokens: streamMs > 0 ? answerTokens(count(usage.completionTokens), count(ev.answerChars), count(ev.thinkingChars)) : 0,
         calls: 1,
       };
       const since = lastIndexOfKind(settled, "user");
@@ -804,28 +807,21 @@ export default function App() {
     }
   }, []);
 
-  /** The saved settings as the service holds them, for a page that saved one itself. */
-  const reloadSettings = useCallback(async () => {
-    const data = await api.settings();
-    setSettings({ ...data, ...data.values });
-  }, []);
-
   return (
     <I18nProvider locale={locale}>
       {!splashed && <SplashGate onDone={() => {
         sessionStorage.setItem("nexon.splashed", "1");
         setSplashed(true);
       }} />}
-      <Workbench settings={settings} changeSetting={changeSetting} reloadSettings={reloadSettings} />
+      <Workbench settings={settings} changeSetting={changeSetting} />
     </I18nProvider>
   );
 }
 
-function Workbench({ settings, changeSetting, reloadSettings }: {
+function Workbench({ settings, changeSetting }: {
   settings: Record<string, unknown>;
   /** Saves one setting; the reason the service refused it, or null when it was saved. */
   changeSetting: (key: string, value: unknown) => Promise<string | null>;
-  reloadSettings: () => Promise<void>;
 }) {
   const { t, locale } = useI18n();
   const [overview, setOverview] = useState<Overview | null>(null);
@@ -984,6 +980,10 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
   const [helpOpen, setHelpOpen] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [renameText, setRenameText] = useState("");
+  // The conversation's id, for pasting into another conversation so that one can be read there.
+  const { copied: idCopied, copy: copySessionId } = useCopy({
+    onCopy: () => bridge()?.clipboardWriteText?.(sessionId ?? "") ?? Promise.reject(new Error("no clipboard")),
+  });
   const [commands, setCommands] = useState<{ value: string; label: string; description?: string; source?: string }[]>([]);
   const [suggestions, setSuggestions] = useState<string[]>([]);
   // The files waiting to go out with the next message; the service owns that list and this mirrors it.
@@ -2092,7 +2092,7 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
   const paletteItems = useMemo<CommandItem[]>(() => {
     const actions: CommandItem[] = [
       { id: "new", label: t("newTask"), group: t("menuFile"), hint: "Ctrl+N", icon: Plus, onSelect: () => void runCommand("new") },
-      { id: "assistant", label: t("assistantTitle"), group: t("menuFile"), icon: WandSparkles, onSelect: () => void openAssistant() },
+      { id: "assistant", label: t("assistantTitle"), group: t("menuFile"), icon: Origami, onSelect: () => void openAssistant() },
       { id: "settings", label: t("settingsTitle"), group: t("menuFile"), hint: "Ctrl+,", icon: SettingsIcon, onSelect: () => setSettingsOpen(true) },
       { id: "folder", label: t("openFolder"), group: t("menuFile"), hint: "Ctrl+O", icon: FolderGit2, onSelect: () => void runCommand("open-folder") },
       { id: "sidebar", label: t("toggleSidebar"), group: t("menuView"), hint: "Ctrl+B", icon: PanelLeftClose, onSelect: () => setSideOpen((open) => !open) },
@@ -2401,6 +2401,13 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
                     <DropdownMenuItem className="gap-2" onSelect={exportMarkdown}>
                       <Download className="size-icon-s" />
                       {t("exportMarkdown")}
+                    </DropdownMenuItem>
+                    {/* Kept open on purpose: the label says whether the id is on the clipboard.
+                        With no conversation open there is no id: copying "" and saying "copied"
+                        would be a lie. */}
+                    <DropdownMenuItem className="gap-2" data-testid="session-copy-id" closeOnSelect={false} disabled={!sessionId} onSelect={() => void copySessionId()}>
+                      {idCopied ? <Check className="size-icon-s" /> : <Copy className="size-icon-s" />}
+                      {idCopied ? t("copiedMessage") : t("copySessionId")}
                     </DropdownMenuItem>
                     {assistantOpen ? null : (
                       <>
@@ -2869,7 +2876,6 @@ function Workbench({ settings, changeSetting, reloadSettings }: {
         <SettingsWindow
           settings={settings}
           change={change}
-          reloadSettings={reloadSettings}
           session={session}
           overview={overview}
           onClose={closeSettings}
@@ -4004,10 +4010,10 @@ type StatsRow = Extract<Item, { kind: "stats" }>;
 
 /**
  * The quiet line under a reply: when the turn ended, how long it took, and what it produced. The
- * speed is the model's own pace while it was writing — the tokens it wrote over the time between
- * its first piece and its last, with the wait before the first piece and the tools' time left out
- * — so a turn that thought for a long time first does not look like a slow model. A conversation
- * read back from its journal has no such times, and then says no speed at all.
+ * speed is the pace of the answer itself — the tokens of the words and tool arguments the model
+ * wrote over the time between the first and the last of them, with the wait before it said anything,
+ * the thought it did not show and the tools' own time left out. A conversation read back from its
+ * journal has no such times, and then says no speed at all.
  */
 function TurnFooter({ stats, startedAt }: { stats: StatsRow; startedAt?: number }) {
   const { t } = useI18n();

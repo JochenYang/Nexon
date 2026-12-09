@@ -337,3 +337,42 @@ test("bash with unusable arguments runs nothing and says so", async () => {
     fs.rmSync(work, { recursive: true, force: true });
   }
 });
+
+test("a tool call already in the conversation goes out in the shape Chat Completions expects", async () => {
+  const history: ChatMessage[] = [
+    { role: "user", content: "list what you keep" },
+    { role: "assistant", content: null, tool_calls: [{ id: "c1", name: "mcp__demo__search", arguments: MCP_ARGS }] },
+    { role: "tool", tool_call_id: "c1", content: "three entries" },
+    { role: "user", content: "and now?" },
+  ];
+  const providers = [
+    { name: "streaming", make: () => new OpenAIChatProvider(), reply: () => sseResponse([
+      data({ choices: [{ delta: { content: "ok" } }] }),
+      data({ choices: [{ delta: {}, finish_reason: "stop" }] }),
+      "data: [DONE]",
+    ])() },
+    { name: "non-streaming", make: () => new OpenAIJsonProvider(), reply: () => jsonResponse({ choices: [{ message: { content: "ok" } }], usage: {} })() },
+  ];
+  for (const provider of providers) {
+    const original = globalThis.fetch;
+    let sent = "";
+    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      sent = String(init?.body ?? "");
+      return provider.reply();
+    }) as typeof fetch;
+    try {
+      await provider.make().chat(history, [], cfg);
+    } finally {
+      globalThis.fetch = original;
+    }
+    const body = JSON.parse(sent) as {
+      messages: { role: string; tool_calls?: { id: string; type?: string; function?: { name?: string; arguments?: unknown } }[] }[];
+    };
+    const call = body.messages.find((message) => message.role === "assistant")?.tool_calls?.[0];
+    assert.ok(call, `${provider.name}: the call is in the request`);
+    assert.equal(call.type, "function", `${provider.name}: the call says what kind it is`);
+    assert.equal(call.function?.name, "mcp__demo__search", `${provider.name}: the name is where this wire looks for it`);
+    assert.equal(typeof call.function?.arguments, "string", `${provider.name}: the arguments are a JSON string`);
+    assert.deepEqual(JSON.parse(String(call.function?.arguments)), MCP_ARGS, `${provider.name}: the arguments survive whole`);
+  }
+});

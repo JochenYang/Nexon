@@ -234,6 +234,27 @@ export interface KeyDescription {
   masked?: string;
 }
 
+/** One built-in search engine, and the keys of the person's own that are stored for it. */
+export interface SearchEngineStatus {
+  id: "anysearch" | "exa" | "parallel";
+  /** One entry per stored key; `id` names it so that it can be removed, `masked` is all the page sees. */
+  keys: { id: string; masked: string }[];
+}
+
+/** What the built-in search would use right now: the switch, the first source, and the engines. */
+export interface SearchStatus {
+  enabled: boolean;
+  endpoint: { url: string | null; keyConfigured: boolean; keyMasked: string | null };
+  engines: SearchEngineStatus[];
+  /** The last engine whose free quota ran out in this run, if any. */
+  quota: { engine: string; at: number } | null;
+  /**
+   * The last search that ended with no source answering, if any; a later search that answers
+   * clears it. `reason` is what that source said about itself, never a key.
+   */
+  failure: { source: string; reason: string; at: number } | null;
+}
+
 export interface ProviderRow {
   id: string;
   name: string;
@@ -603,10 +624,19 @@ export const api = {
     request<{ key: KeyDescription }>(`/api/providers/${encodeURIComponent(id)}/key`, { key }),
   clearProviderKey: (id: string) =>
     request<{ key: KeyDescription }>(`/api/providers/${encodeURIComponent(id)}/key`, {}, "DELETE"),
-  /** The built-in search key's status and mask; the key itself is never sent to the page. */
-  searchKey: () => request<{ key: KeyDescription }>("/api/search-key"),
-  /** Stores the search key beside the provider keys; `null` removes it. */
-  saveSearchKey: (key: string | null) => request<{ key: KeyDescription }>("/api/search-key", { key }),
+  /** Whether the built-in search is on, which source answers first, and which engines hold a key. */
+  searchStatus: () => request<SearchStatus>("/api/search-status"),
+  /** Stores one more key for an engine beside the provider keys; the engine's keys are used in turn. */
+  saveSearchEngineKey: (engine: string, key: string) =>
+    request<SearchStatus>("/api/search-engine-key", { engine, key }),
+  /** Removes one stored key, named by the id the status gave it. */
+  removeSearchEngineKey: (engine: string, keyId: string) =>
+    request<SearchStatus>("/api/search-engine-key", { engine, keyId }, "DELETE"),
+  /** One real query through the chain, or through one engine when it is named. */
+  testSearch: (engine?: string) =>
+    request<{ ok: boolean; engine: string | null; ms: number; results: number; message: string }>(
+      "/api/search-test", engine === undefined ? {} : { engine },
+    ),
   probeProvider: (id: string) =>
     request<{
       ok: boolean;

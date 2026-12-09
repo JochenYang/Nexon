@@ -7,7 +7,7 @@ import { providerForResolved } from "./providers/factory.js";
 import { resolveProvider, type ResolvedProvider } from "./providers/resolve.js";
 import { lookupModelCached } from "./providers/model-catalog.js";
 import { loadSettings, disabledTools, isTrusted, nexonHome } from "./session.js";
-import { modelEntry, modelInputs, readSearchKey } from "./providers/store.js";
+import { modelEntry, modelInputs } from "./providers/store.js";
 import { runBash, truncateMiddle, filterEnv, type BashResult } from "./bash.js";
 import { Transcript } from "./transcript.js";
 import { WorkspaceFingerprint } from "./workspace.js";
@@ -24,10 +24,10 @@ import {
   isBuiltinTool,
   isFileTool,
   runBuiltinTool,
-  searchConfigured,
-  searchEndpointOf,
   toolDefinitionName,
 } from "./tools/index.js";
+import type { WebsearchOptions } from "./tools/index.js";
+import { websearchEnabled } from "./tools/search/config.js";
 import type { Config, ChatMessage, ContentPart, Meta, RunResult, ToolCall } from "./types.js";
 import type { MemoryScope } from "./memory.js";
 import type { Scheduler } from "./scheduler.js";
@@ -390,8 +390,6 @@ export class Agent {
   private readonly sessionKind: "assistant" | undefined;
   private readonly scheduler: Scheduler | undefined;
   private providerId: string | null = null;
-  /** What the built-in search needs, read once per turn; null until the turn asks. */
-  private search: { settingsUrl?: string; storedKey?: string } | null = null;
   /** The config file's window, restored when a model entry does not declare one. */
   private readonly configuredContextWindow: number;
   /** The resolved model's own output limit, when its entry sets one; the fold reserves for it. */
@@ -459,52 +457,23 @@ export class Agent {
     this.callTool = callTool;
   }
 
-  /** `search_url` from settings, when set; the built-in search URL falls back to it. */
-  private searchUrl(): string | undefined {
-    const url = loadSettings(this.home).search_url;
-    return typeof url === "string" && url.trim() !== "" ? url.trim() : undefined;
-  }
-
   /**
-   * The key saved for the search endpoint in this home's credential store. A store that cannot
-   * be read safely leaves the tool unoffered: the settings page reports why, and a turn is not
-   * failed by an optional tool.
+   * What the built-in search needs for this turn. The endpoint and every key are resolved from the
+   * home on each call, so a key saved in the app applies to the next search without a restart.
    */
-  private searchKey(): string | undefined {
-    try {
-      return readSearchKey(this.home) ?? undefined;
-    } catch {
-      return undefined;
-    }
+  private searchOptions(): WebsearchOptions {
+    return { home: this.home, env: process.env };
   }
 
   /**
-   * What the built-in search needs for this turn, read once. The credential store is read only
-   * when the endpoint comes from the settings: reading it is not free the first time in a process
-   * (its permissions are verified before it is opened), and a key saved in the app is never sent to
-   * the endpoint the environment names.
-   */
-  private searchOptions(): { settingsUrl?: string; storedKey?: string } {
-    if (this.search === null) {
-      const settingsUrl = this.searchUrl();
-      // The environment's own endpoint wins, so the settings one is not in use; an empty endpoint
-      // at all leaves nothing to read a key for.
-      this.search = searchEndpointOf(process.env, settingsUrl) === ""
-        ? {}
-        : { ...(settingsUrl ? { settingsUrl } : {}), storedKey: this.searchKey() };
-    }
-    return this.search;
-  }
-
-  /**
-   * Whether the built-in `websearch` is offered: it needs an endpoint and a key, and the model
-   * must not already search on its provider's side — two searches for one job, where the model's
-   * own is the one that sees the results.
+   * Whether the built-in `websearch` is offered. The built-in sources work anonymously, so no
+   * endpoint or key is needed; only the person's switch and the model's own search can remove it.
    */
   private websearchConfigured(): boolean {
     if (this.provider?.searchesItself === true) return false;
-    const { settingsUrl, storedKey } = this.searchOptions();
-    return searchConfigured(process.env, settingsUrl, storedKey);
+    // One rule for every reader of the switch (the page, the service routes and the model): only
+    // a boolean `true` or no value turns it on.
+    return websearchEnabled(loadSettings(this.home).websearch_enabled);
   }
 
   /** The names `settings.json` disables right now; read per call so a save applies to the next one. */
@@ -530,8 +499,9 @@ export class Agent {
     return [BASH_TOOL, ...builtinToolDefinitions({
       websearch: this.websearchConfigured(),
       memory: this.memoryTrusted(),
-      // Only the assistant carries these; an ordinary conversation keeps today's list.
-      sessionSearch: assistant,
+      // Every conversation can read a session the person named; only the assistant also browses
+      // and searches across all of them, and only the assistant repeats a task on a timer.
+      sessionSearch: true,
       schedule: assistant,
     }), ...this.extraTools]
       .filter((definition) => {
@@ -989,7 +959,7 @@ export class Agent {
           cwd: this.cfg.workdir,
           ...(this.memoryScope === "global" ? { scope: "global" as const } : {}),
         },
-        sessionSearch: this.sessionKind === "assistant" ? { home: this.home } : undefined,
+        sessionSearch: { home: this.home, requireSessionId: this.sessionKind !== "assistant" },
         schedule: this.sessionKind === "assistant"
           ? { scheduler: this.scheduler, home: this.home, defaultWorkdir: this.cfg.workdir }
           : undefined,
@@ -1187,7 +1157,6 @@ export class Agent {
 
   /** Run the loop for the task given at construction. */
   async run(): Promise<RunResult> {
-    this.search = null;
     this.adoptCatalogWindow();
     return this.loop();
   }
@@ -1206,7 +1175,6 @@ export class Agent {
       : text;
     this.transcript.append({ role: "user", content });
     this.transcript.save();
-    this.search = null;
     this.adoptCatalogWindow();
     return this.loop(opts.signal);
   }
@@ -1388,8 +1356,12 @@ export class Agent {
         const t0 = Date.now();
         let reply;
         let compactedThisCall = 0;
-        /** When the first output of the attempt that answered arrived, from `t0`. */
-        let firstOutputMs: number | undefined;
+        /** When the answer of the attempt that answered began and ended, from `t0`. */
+        let answerStartMs: number | undefined;
+        let answerEndMs: number | undefined;
+        /** How much the attempt in flight wrote as thought and as answer, in characters. */
+        let thinkingChars = 0;
+        let answerChars = 0;
         /** What the attempt in flight has thought so far; only a call that dies leaves it behind. */
         let thought = "";
         /** What the conversation was estimated to weigh when the attempt in flight was sent. */
@@ -1401,13 +1373,26 @@ export class Agent {
             // The wait a person sees begins here, before the model's first word: the service times
             // the thought from this moment.
             this.observe("model_start", {});
-            firstOutputMs = undefined;
+            answerStartMs = undefined;
+            answerEndMs = undefined;
+            thinkingChars = 0;
+            answerChars = 0;
             estimateAtCall = this.transcript.estimateTokens();
             thought = "";
             reply = await this.provider.chat(this.transcript.get(), this.tools(), this.cfg, (e) => {
               const ev = e as { type?: string; text?: string };
-              if (firstOutputMs === undefined && typeof ev?.text === "string" && (ev.type === "delta" || ev.type === "reasoning_delta")) {
-                firstOutputMs = Date.now() - t0;
+              const text = typeof ev?.text === "string" ? ev.text : "";
+              if (ev?.type === "reasoning_delta") {
+                thinkingChars += text.length;
+              } else if (ev?.type === "delta" || ev?.type === "tool_delta") {
+                // The answer is what the person sees: the words, and the arguments of the tools it
+                // calls. An empty piece wrote nothing and does not open the window.
+                if (ev.type === "delta") answerChars += text.length;
+                if (ev.type === "tool_delta" || text.length > 0) {
+                  const at = Date.now() - t0;
+                  if (answerStartMs === undefined) answerStartMs = at;
+                  answerEndMs = at;
+                }
               }
               if (ev?.type === "delta" && typeof ev.text === "string") this.observe("text", { delta: ev.text });
               if (ev?.type === "reasoning_delta" && typeof ev.text === "string") {
@@ -1512,11 +1497,17 @@ export class Agent {
           // What the conversation was estimated to weigh when it was sent. Kept beside the real
           // figure so a session that is reopened can calibrate its context size again.
           estimateTokens: estimateAtCall,
-          // When the model's first output arrived, counted from the same moment as `durationMs`.
-          // A speed is output tokens over the time from there to the end of the call, so the wait
-          // before the first token is not counted against the model; a call that streamed nothing
-          // has no such moment and says so.
-          firstOutputMs: firstOutputMs ?? null,
+          // When the model's answer began and ended, both counted from the same moment as
+          // `durationMs`, and how much of the call's output was answer and how much was thought.
+          // A speed is the answer's tokens over the time between those two moments, so neither the
+          // wait before the model says anything nor the closing of the call is counted against it,
+          // and the thought is left out of both sides: a gateway that hands the whole thought over
+          // at once would otherwise have its tokens counted against a window that starts after they
+          // were written. A call that wrote no answer has no such moments and says so.
+          answerStartMs: answerStartMs ?? null,
+          answerEndMs: answerEndMs ?? null,
+          answerChars: answerChars + reply.toolCalls.reduce((sum, call) => sum + JSON.stringify(call.arguments ?? {}).length, 0),
+          thinkingChars,
         });
 
         // Start the next call smaller when this one already filled most of the window. This is

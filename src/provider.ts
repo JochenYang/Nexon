@@ -316,8 +316,23 @@ function hasWireText(content: ChatMessage["content"]): boolean {
   return false;
 }
 
-function chatWireMessages(messages: ChatMessage[]): ChatMessage[] {
-  const out: ChatMessage[] = [];
+/**
+ * One tool call in the shape Chat Completions expects. The conversation keeps a call as an id, a
+ * name and parsed arguments; this wire wants the name and the arguments inside a `function` object,
+ * and the arguments as a JSON string. A call sent as it is stored is refused by every endpoint that
+ * validates its request.
+ */
+function wireToolCall(call: ToolCall): Record<string, unknown> {
+  const args: unknown = call.arguments;
+  return {
+    id: call.id,
+    type: "function",
+    function: { name: call.name, arguments: typeof args === "string" ? args : JSON.stringify(args ?? {}) },
+  };
+}
+
+function chatWireMessages(messages: ChatMessage[]): unknown[] {
+  const out: unknown[] = [];
   let pendingImages: ContentPart[] = [];
   const flush = (): void => {
     if (!pendingImages.length) return;
@@ -343,7 +358,8 @@ function chatWireMessages(messages: ChatMessage[]): ChatMessage[] {
         // no tool calls is refused by strict endpoints, so it is dropped as the other two wires do.
         continue;
       }
-      out.push(message.native ? { ...message, native: undefined } : message);
+      const wire = message.native ? { ...message, native: undefined } : message;
+      out.push(wire.tool_calls?.length ? { ...wire, tool_calls: wire.tool_calls.map(wireToolCall) } : wire);
       continue;
     }
     if (!Array.isArray(message.content)) {

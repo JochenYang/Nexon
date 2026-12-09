@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { redactSecretsWithCount } from "./memory.js";
+import { redactSecrets, redactSecretsWithCount } from "./memory.js";
 
 /**
  * Full-text search over saved sessions. There is no index on purpose: session
@@ -156,9 +156,13 @@ function journalEntry(ev: JsonObject, fallbackAt: number): { kind: SearchHit["ki
   const addCommand = (value: unknown): void => {
     if (typeof value === "string" && value.trim()) pieces.push(redactSecretsWithCount(value).text);
   };
-  add(ev.text);
-  add(ev.summary);
-  add(ev.note);
+  /** What a person or the model wrote is prose: the prose rules hide a credential in it and leave the sentences around it. */
+  const addProse = (value: unknown): void => {
+    if (typeof value === "string" && value.trim()) pieces.push(redactSecrets(value));
+  };
+  addProse(ev.text);
+  addProse(ev.summary);
+  addProse(ev.note);
   add(ev.name);
   addCommand(ev.command);
   if (isObject(ev.args)) {
@@ -196,8 +200,9 @@ function transcriptEntries(messages: unknown, fallbackAt: number): { kind: Searc
       role === "user" ? "user" : role === "assistant" ? "assistant" : role === "tool" ? "tool" : "note";
     const pieces: string[] = [];
     const body = transcriptText(item.content);
-    // A tool result is command-shaped text, whatever the words in it: it goes in redacted.
-    if (body) pieces.push(role === "tool" ? redactSecretsWithCount(body).text : body);
+    // A tool result is command-shaped text, whatever the words in it: it goes in redacted. What a
+    // person or the model wrote is prose, and a credential in it is hidden the same way.
+    if (body) pieces.push(role === "tool" ? redactSecretsWithCount(body).text : redactSecrets(body));
     if (Array.isArray(item.tool_calls)) {
       for (const call of item.tool_calls) {
         if (!isObject(call)) continue;

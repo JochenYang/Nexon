@@ -47,6 +47,18 @@ test("image input: estimateTokens ignores the image payload", () => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test("estimateTokens counts a Chinese character as a token, not as a quarter of one", () => {
+  const dir = tmp();
+  const ascii = new Transcript(path.join(dir, "a.json"), [{ role: "user", content: "a".repeat(400) }]);
+  const chinese = new Transcript(path.join(dir, "c.json"), [{ role: "user", content: "字".repeat(400) }]);
+  const asciiTokens = ascii.estimateTokens();
+  const chineseTokens = chinese.estimateTokens();
+  // Both carry the same role value; the 400 characters of content differ only in script.
+  assert.equal(asciiTokens, 101, "ASCII text keeps the quarter-token count");
+  assert.equal(chineseTokens - asciiTokens, 300, "chars/4 would have counted the Chinese text as nothing extra");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test("image input: prompt teaches the model how to attach an image", () => {
   const p = RUNTIME_PROMPT("/x/t.json");
   assert.match(p, /image_url/);

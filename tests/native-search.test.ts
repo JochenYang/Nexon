@@ -388,31 +388,47 @@ function withEnv(changes: Record<string, string | undefined>): () => void {
   };
 }
 
-test("the built-in websearch is offered only when an endpoint and key are both configured", async () => {
+test("the built-in websearch is offered unless the person turned it off", async () => {
   const restore = withEnv({ NEXON_SEARCH_URL: undefined, NEXON_SEARCH_KEY: undefined });
   try {
-    // No environment values and no settings: the tool cannot work, so it is not offered.
+    // No environment values and no settings: the built-in engines answer anonymously, so the
+    // tool works and is offered.
     const home = tmpHome();
     const first = new CaptureProvider();
     try {
       const agent = new Agent({ sessionDir: path.join(home, "session-a"), task: "hi", home, provider: first });
       await agent.run();
-      assert.equal(toolNames(first.tools).includes("websearch"), false, "unconfigured: absent");
+      assert.equal(toolNames(first.tools).includes("websearch"), true, "built-in sources: present");
     } finally {
       cleanup(home);
     }
 
-    // The URL may come from settings.json, but the key still comes from the environment.
-    const configuredHome = tmpHome();
+    // The switch is the only thing that removes it when the model does not search by itself.
+    const offHome = tmpHome();
     const second = new CaptureProvider();
+    try {
+      saveSettings({ websearch_enabled: false }, offHome);
+      const agent = new Agent({
+        sessionDir: path.join(offHome, "session-b"), task: "hi", home: offHome, provider: second,
+      });
+      await agent.run();
+      assert.equal(toolNames(second.tools).includes("websearch"), false, "switched off: absent");
+      assert.equal(toolNames(second.tools).includes("fetch"), true, "the other built-ins stay");
+    } finally {
+      cleanup(offHome);
+    }
+
+    // A configured endpoint does not change the switch's default.
+    const configuredHome = tmpHome();
+    const third = new CaptureProvider();
     const restoreKey = withEnv({ NEXON_SEARCH_KEY: "sk-search-test-key" });
     try {
       saveSettings({ search_url: "https://search.example/api" }, configuredHome);
       const agent = new Agent({
-        sessionDir: path.join(configuredHome, "session-b"), task: "hi", home: configuredHome, provider: second,
+        sessionDir: path.join(configuredHome, "session-c"), task: "hi", home: configuredHome, provider: third,
       });
       await agent.run();
-      assert.equal(toolNames(second.tools).includes("websearch"), true, "settings search_url plus env key: present");
+      assert.equal(toolNames(third.tools).includes("websearch"), true, "settings search_url plus env key: present");
     } finally {
       restoreKey();
       cleanup(configuredHome);
@@ -526,8 +542,9 @@ test("the built-in search takes its endpoint from settings when the env URL is a
   assert.equal(new URL(seen[0]).origin, "https://search.example");
   assert.equal(new URL(seen[0]).pathname, "/api");
 
-  // The environment still wins when both are present.
-  await runWebsearch({ query: "nexon" }, {
+  // The environment still wins when both are present. A different query keeps this a real call
+  // rather than a cache hit from the first one.
+  await runWebsearch({ query: "nexon env" }, {
     env: { NEXON_SEARCH_URL: "https://env.example/query", NEXON_SEARCH_KEY: "sk-settings-test" },
     settingsUrl: "https://search.example/api",
     fetchImpl,

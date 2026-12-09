@@ -8,9 +8,10 @@
  * Windows (inheritance removed; only the current account, SYSTEM and
  * Administrators). An over-permissive credentials file is refused on read.
  *
- * `readKey` is the ONLY function in this module that returns a secret. Every
- * other surface (list/get/export/describe) is key-free by construction, and no
- * error message ever echoes a key.
+ * The functions that return a secret are `readKey`, `readSearchKey`, and
+ * `readSearchEngineKeys`. Every other surface (list/get/export/describe, and
+ * what `addSearchEngineKey` returns) is key-free by construction, and no error
+ * message ever echoes a key.
  */
 
 import { execFile, spawnSync } from "node:child_process";
@@ -1305,7 +1306,7 @@ function hasStoredCredential(home: string, id: string): boolean {
 }
 
 /** First 4 + ellipsis + last 4 for 20+ chars; shorter keys are fully masked. */
-function maskKey(key: string): string {
+export function maskKey(key: string): string {
   if (key.length < MASK_REVEAL_MIN) return "*".repeat(12);
   return `${key.slice(0, 4)}…${key.slice(-4)}`;
 }
@@ -1418,6 +1419,109 @@ export function describeSearchKey(home: string): KeyDescription {
   return key === null
     ? { configured: false, source: "none", writable: true }
     : { configured: true, source: "store", writable: true, masked: maskKey(key) };
+}
+
+/**
+ * The built-in search engines, in the order the fallback chain tries them. The order is a
+ * product decision (measured latency on 2026-12-09), not a capability of the engine.
+ */
+export const SEARCH_ENGINE_IDS = ["anysearch", "exa", "parallel"] as const;
+export type SearchEngineId = (typeof SEARCH_ENGINE_IDS)[number];
+/** How many keys one engine may hold. Beyond this the page would list more than it can manage. */
+export const MAX_SEARCH_ENGINE_KEYS = 10;
+
+/** Whether a string names one of the built-in engines. */
+export function isSearchEngineId(value: unknown): value is SearchEngineId {
+  return typeof value === "string" && (SEARCH_ENGINE_IDS as readonly string[]).includes(value);
+}
+
+/** One stored key of one engine. `id` is what the page sends to delete exactly this key. */
+export interface SearchEngineKey {
+  id: string;
+  key: string;
+  createdAt: number;
+}
+
+/**
+ * The credential entries one engine's keys live under.
+ *
+ * A single entry `:search:<engine>` is the legacy shape (one key). New keys use
+ * `:search:<engine>:<keyId>` so each can be removed on its own. Both keep the same
+ * `{ key, createdAt }` value shape as every other credential, so the file's reader and its
+ * permission checks need no special case. A provider id may not contain a colon, so these can
+ * never be a provider's own key.
+ */
+function legacyEngineKeyEntry(engine: SearchEngineId): string {
+  return `:search:${engine}`;
+}
+
+function engineKeyEntry(engine: SearchEngineId, keyId: string): string {
+  return `:search:${engine}:${keyId}`;
+}
+
+const ENGINE_KEY_ID = /^[A-Za-z0-9_.-]{1,64}$/;
+
+/** Every key stored for one engine, oldest first. The legacy single entry has id `default`. */
+export function readSearchEngineKeys(home: string, engine: SearchEngineId): SearchEngineKey[] {
+  if (!isSearchEngineId(engine)) throw new Error(`Unknown search engine: ${String(engine)}`);
+  const { entries } = readCredentials(home);
+  const keys: SearchEngineKey[] = [];
+  const legacy = entries[legacyEngineKeyEntry(engine)];
+  if (legacy && legacy.key !== "") {
+    keys.push({ id: "default", key: legacy.key, createdAt: legacy.createdAt });
+  }
+  const prefix = `${legacyEngineKeyEntry(engine)}:`;
+  for (const [entryId, entry] of Object.entries(entries)) {
+    if (!entryId.startsWith(prefix) || entry.key === "") continue;
+    const keyId = entryId.slice(prefix.length);
+    if (!ENGINE_KEY_ID.test(keyId)) continue;
+    keys.push({ id: keyId, key: entry.key, createdAt: entry.createdAt });
+  }
+  keys.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+  return keys;
+}
+
+/** Key statuses without any key: the stable id and a mask, in the order the page lists them. */
+export function describeSearchEngineKeys(
+  home: string,
+  engine: SearchEngineId,
+): Array<{ id: string; masked: string }> {
+  return readSearchEngineKeys(home, engine).map((entry) => ({ id: entry.id, masked: maskKey(entry.key) }));
+}
+
+/**
+ * Append one key to an engine's list. A duplicate or an eleventh key is refused with a sentence
+ * the page can show; a malformed key is refused by the same validation every other key gets. The
+ * answer names the new entry and never carries the key back.
+ */
+export function addSearchEngineKey(home: string, engine: SearchEngineId, key: string): { id: string; createdAt: number } {
+  if (!isSearchEngineId(engine)) throw new Error(`Unknown search engine: ${String(engine)}`);
+  assertStorableKey(key);
+  const current = readSearchEngineKeys(home, engine);
+  if (current.some((entry) => entry.key === key)) {
+    throw new Error("That key is already stored for this search engine.");
+  }
+  if (current.length >= MAX_SEARCH_ENGINE_KEYS) {
+    throw new Error(`This search engine already has ${MAX_SEARCH_ENGINE_KEYS} keys; remove one before adding another.`);
+  }
+  const keyId = crypto.randomBytes(8).toString("hex");
+  const entries = readCredentialsForWrite(home);
+  const createdAt = Date.now();
+  entries[engineKeyEntry(engine, keyId)] = { key, createdAt };
+  writeCredentials(home, entries);
+  return { id: keyId, createdAt };
+}
+
+/** Remove exactly one key from an engine. Returns whether it existed. */
+export function deleteSearchEngineKey(home: string, engine: SearchEngineId, keyId: string): boolean {
+  if (!isSearchEngineId(engine)) throw new Error(`Unknown search engine: ${String(engine)}`);
+  if (!ENGINE_KEY_ID.test(keyId)) throw new Error("The key id is not valid.");
+  const entryId = keyId === "default" ? legacyEngineKeyEntry(engine) : engineKeyEntry(engine, keyId);
+  const entries = readCredentialsForWrite(home);
+  if (!Object.hasOwn(entries, entryId)) return false;
+  delete entries[entryId];
+  writeCredentials(home, entries);
+  return true;
 }
 
 /**

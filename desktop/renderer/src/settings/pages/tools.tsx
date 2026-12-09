@@ -7,8 +7,8 @@
  */
 
 import { Fragment, useEffect, useRef, useState } from "react";
-import { BookOpen, Globe, Server, Webhook, Wrench, type LucideIcon } from "lucide-react";
-import { api, type HookRow, type KeyDescription, type McpServerRow, type Overview, type SessionRow, type SessionState } from "../../api";
+import { BookOpen, Server, Webhook, Wrench, type LucideIcon } from "lucide-react";
+import { api, type HookRow, type McpServerRow, type Overview, type SessionRow, type SessionState } from "../../api";
 import { Button } from "@/components/motion/button";
 import { Alert, AlertContent, AlertDescription, AlertIcon, AlertTitle } from "@/components/motion/alert";
 import { Switch } from "@/components/motion/switch";
@@ -99,153 +99,6 @@ function FilePicker({ label, testId, disabled, onPick }: {
         {label}
       </Button>
     </>
-  );
-}
-
-/**
- * The built-in web search: the endpoint it calls and the key it sends. The key is kept with the
- * provider keys, so this card only ever sees its status and a mask.
- */
-function SearchCard({ settings, reloadSettings }: {
-  settings: Record<string, unknown>;
-  reloadSettings: () => Promise<void>;
-}) {
-  const { t } = useSettingsStrings();
-  const saved = String(settings.search_url ?? "");
-  const [url, setUrl] = useState(saved);
-  const [key, setKey] = useState("");
-  const [status, setStatus] = useState<KeyDescription | null>(null);
-  const [failure, setFailure] = useState<string | null>(null);
-  // A change of host the service refused because the saved key would travel there. The card keeps
-  // the typed address and offers the one way forward: say that it is what the person means.
-  const [redirect, setRedirect] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-
-  // The field follows what the service holds, so a refused save never leaves a value the service
-  // does not have on screen.
-  useEffect(() => { setUrl(saved); }, [saved]);
-  useEffect(() => {
-    let alive = true;
-    void api.searchKey()
-      .then((data) => { if (alive) setStatus(data.key); })
-      .catch((error: unknown) => { if (alive) setFailure(error instanceof Error ? error.message : String(error)); });
-    return () => { alive = false; };
-  }, []);
-
-  const run = async (action: () => Promise<void>) => {
-    setBusy(true);
-    setFailure(null);
-    try {
-      await action();
-    } catch (error: unknown) {
-      setFailure(error instanceof Error ? error.message : String(error));
-    } finally {
-      setBusy(false);
-    }
-  };
-  const saveUrl = (confirm = false) => run(async () => {
-    if (!confirm) setRedirect(null);
-    try {
-      await api.saveSetting("search_url", url.trim() === "" ? null : url.trim(), confirm);
-      setRedirect(null);
-      await reloadSettings();
-    } catch (error: unknown) {
-      const refusal = error as { code?: string; host?: string } | null;
-      if (refusal?.code !== "search-key-redirect") throw error;
-      setRedirect(refusal.host ?? "");
-    }
-  });
-  const saveKey = () => run(async () => {
-    const data = await api.saveSearchKey(key.trim());
-    setStatus(data.key);
-    setKey("");
-  });
-  const clearKey = () => run(async () => {
-    const data = await api.saveSearchKey(null);
-    setStatus(data.key);
-    setKey("");
-  });
-
-  return (
-    <Card title={t("cardSearch")}>
-      <Row label={t("searchEndpoint")} hint={t("searchEndpointHint")}>
-        <div className="flex items-center gap-2">
-          <Input
-            data-testid="search-url"
-            className="w-72"
-            value={url}
-            onChange={setUrl}
-            // While the service is asking about a new host, the field holds exactly the address the
-            // question is about: editing it would make the answer apply to something else.
-            disabled={redirect !== null}
-            placeholder="https://api.search.example/search"
-          />
-          <Button size="sm" data-testid="search-url-save" disabled={busy || redirect !== null} onClick={() => void saveUrl()}>
-            {t("searchSave")}
-          </Button>
-        </div>
-      </Row>
-      <Row
-        label={t("searchKey")}
-        hint={status?.configured ? `${t("searchKeySaved")} ${status.masked ?? ""}` : t("searchKeyHint")}
-      >
-        <div className="flex items-center gap-2">
-          <Input
-            type="password"
-            data-testid="search-key"
-            className="w-72"
-            value={key}
-            onChange={setKey}
-          />
-          <Button size="sm" data-testid="search-key-save" disabled={busy || key.trim() === ""} onClick={() => void saveKey()}>
-            {t("searchSave")}
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            data-testid="search-key-clear"
-            disabled={busy || !status?.configured}
-            onClick={() => void clearKey()}
-          >
-            {t("searchKeyClear")}
-          </Button>
-        </div>
-      </Row>
-      {redirect !== null && (
-        <Alert data-testid="search-redirect" variant="warning">
-          <AlertIcon />
-          <AlertContent>
-            <AlertTitle>{t("searchRedirectTitle")}</AlertTitle>
-            <AlertDescription>
-              {t("searchRedirectBody", { host: redirect })}
-              <div className="mt-2 flex gap-2">
-                <Button size="sm" data-testid="search-redirect-confirm" disabled={busy} onClick={() => void saveUrl(true)}>
-                  {t("searchRedirectConfirm")}
-                </Button>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  data-testid="search-redirect-cancel"
-                  disabled={busy}
-                  onClick={() => { setRedirect(null); setUrl(saved); }}
-                >
-                  {t("searchRedirectCancel")}
-                </Button>
-              </div>
-            </AlertDescription>
-          </AlertContent>
-        </Alert>
-      )}
-      {failure && (
-        <Alert data-testid="search-failure" variant="destructive">
-          <AlertIcon />
-          <AlertContent>
-            <AlertTitle>{t("searchFailed")}</AlertTitle>
-            <AlertDescription>{failure}</AlertDescription>
-          </AlertContent>
-        </Alert>
-      )}
-    </Card>
   );
 }
 
@@ -1084,7 +937,7 @@ function HooksCard({ others, othersFailed, reload }: {
 // The page
 // ---------------------------------------------------------------------------
 
-type ToolTab = "search" | "mcp" | "tools" | "skills" | "hooks";
+type ToolTab = "mcp" | "tools" | "skills" | "hooks";
 
 /** One card of the strip: what the part is called and how many things it holds. */
 function TabCard({ icon: Icon, label, count, active, onClick, testId }: {
@@ -1115,11 +968,10 @@ function TabCard({ icon: Icon, label, count, active, onClick, testId }: {
   );
 }
 
-export function ToolsPage({ session, settings, change, reloadSettings }: {
+export function ToolsPage({ session, settings, change }: {
   session: SessionState | null;
   settings: Record<string, unknown>;
   change: (key: string, value: unknown) => void;
-  reloadSettings: () => Promise<void>;
 }) {
   const { t } = useSettingsStrings();
   const [tab, setTab] = useState<ToolTab>("mcp");
@@ -1173,7 +1025,6 @@ export function ToolsPage({ session, settings, change, reloadSettings }: {
   // A part whose read failed has no count to show: the strip leaves it out rather than saying zero.
   const count = (value: number, failed: boolean) => (failed ? null : value);
   const tabs: { id: ToolTab; label: string; icon: LucideIcon; count: number | null }[] = [
-    { id: "search", label: t("cardSearch"), icon: Globe, count: null },
     { id: "mcp", label: t("cardMcp"), icon: Server, count: count(servers.length, failures.mcp !== null) },
     { id: "tools", label: t("cardTools"), icon: Wrench, count: count(toolCount, failures.mcp !== null) },
     { id: "skills", label: t("cardSkills"), icon: BookOpen, count: count(skills.length, failures.skills !== null) },
@@ -1182,7 +1033,7 @@ export function ToolsPage({ session, settings, change, reloadSettings }: {
 
   return (
     <>
-      <div role="tablist" aria-label={t("pageTools")} className="grid grid-cols-5 gap-2">
+      <div role="tablist" aria-label={t("pageTools")} className="grid grid-cols-4 gap-2">
         {tabs.map((row) => (
           <TabCard
             key={row.id}
@@ -1195,7 +1046,6 @@ export function ToolsPage({ session, settings, change, reloadSettings }: {
           />
         ))}
       </div>
-      {tab === "search" ? <SearchCard settings={settings} reloadSettings={reloadSettings} /> : null}
       {tab === "mcp" ? (
         <McpCard sessionId={session?.id ?? null} servers={servers} failure={failures.mcp ?? data?.mcp?.error ?? null} reload={reload} />
       ) : null}

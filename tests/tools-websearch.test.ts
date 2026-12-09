@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { parseSearchResults, runWebsearch } from "../src/tools/websearch.js";
+import { assertEndpoint } from "../src/tools/search/endpoint.js";
+import { MAX_QUERY_CHARS, parseSearchResults, runWebsearch } from "../src/tools/websearch.js";
 
 interface Seen {
   url: string;
@@ -22,21 +23,31 @@ function jsonFetch(payload: unknown, status = 200): { impl: typeof fetch; seen: 
 
 const ENV = { NEXON_SEARCH_URL: "https://search.example/api", NEXON_SEARCH_KEY: "sk-search-secret-0123456789" };
 
-test("websearch is not configured: no request is made and the hint names the variables", async () => {
-  for (const env of [{}, { NEXON_SEARCH_URL: ENV.NEXON_SEARCH_URL }, { NEXON_SEARCH_KEY: ENV.NEXON_SEARCH_KEY }]) {
+test("with the built-ins off, no endpoint means no request and a hint; an endpoint works without a key", async () => {
+  for (const env of [{}, { NEXON_SEARCH_KEY: ENV.NEXON_SEARCH_KEY }]) {
     let called = 0;
     const fetchImpl = (async () => {
       called += 1;
-      throw new Error("the network must not be used when unconfigured");
+      throw new Error("the network must not be used when there is no source");
     }) as typeof fetch;
-    const result = await runWebsearch({ query: "typescript" }, { env, fetchImpl });
+    const result = await runWebsearch({ query: "typescript" }, { env, fetchImpl, builtin: false });
     assert.equal(result.ok, false);
     assert.equal(called, 0, "no request is sent");
     assert.match(result.text, /NEXON_SEARCH_(URL|KEY)/);
     assert.match(result.text, /no request/i);
     if (!env.NEXON_SEARCH_URL) assert.match(result.text, /NEXON_SEARCH_URL/);
-    if (!env.NEXON_SEARCH_KEY) assert.match(result.text, /NEXON_SEARCH_KEY/);
   }
+
+  // A self-hosted search service often needs no key: the endpoint alone is a usable source.
+  const { impl, seen } = jsonFetch({ results: [{ title: "TS", url: "https://example.com/ts", snippet: "s" }] });
+  const result = await runWebsearch({ query: "typescript" }, {
+    env: { NEXON_SEARCH_URL: ENV.NEXON_SEARCH_URL },
+    fetchImpl: impl,
+    builtin: false,
+  });
+  assert.equal(result.ok, true, result.text);
+  assert.equal(seen.length, 1);
+  assert.equal(new Headers(seen[0].init?.headers).get("authorization"), null, "no key is invented");
 });
 
 test("websearch parses the {results:[...]} shape and sends the key as a header", async () => {
@@ -181,4 +192,66 @@ test("websearch refuses a {key} placeholder and a clear-text endpoint, and sanit
   assert.equal(new URL(seen[0].url).searchParams.get("limit"), "3");
   assert.ok(!result.text.includes("user:pass@"), result.text);
   assert.ok(!result.text.includes("token=abc"), result.text);
+});
+
+test("a placeholder in the host part is refused before anything is sent", async () => {
+  assert.throws(() => assertEndpoint("https://{query}/search"), /host/i);
+
+  let called = 0;
+  const refusing = (async () => {
+    called += 1;
+    throw new Error("a refused configuration must not reach the network");
+  }) as typeof fetch;
+  const result = await runWebsearch({ query: "the query must not choose the host" }, {
+    env: { NEXON_SEARCH_URL: "https://{query}/search", NEXON_SEARCH_KEY: "sk-self-0123456789" },
+    fetchImpl: refusing,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(called, 0, "the model-controlled query never becomes a host");
+  assert.match(result.text, /host/i);
+  assert.match(result.text, /nothing was searched/i);
+  assert.ok(!result.text.includes("sk-self-0123456789"), result.text);
+});
+
+test("a query over the limit is refused before any source is tried", async () => {
+  let called = 0;
+  const refusing = (async () => {
+    called += 1;
+    throw new Error("an over-long query must not reach the network");
+  }) as typeof fetch;
+  const result = await runWebsearch({ query: "q".repeat(MAX_QUERY_CHARS + 1) }, { env: ENV, fetchImpl: refusing });
+  assert.equal(result.ok, false);
+  assert.equal(called, 0, "nothing was sent");
+  assert.match(result.text, new RegExp(String(MAX_QUERY_CHARS)));
+  assert.match(result.text, /shorten/i);
+  assert.match(result.text, /nothing was searched/i);
+});
+
+test("a rejected own endpoint is worded as the endpoint's problem, not the free quota", async () => {
+  const { impl } = jsonFetch({ error: "no" }, 401);
+  const result = await runWebsearch({ query: "own endpoint rejected" }, { env: ENV, fetchImpl: impl, builtin: false });
+  assert.equal(result.ok, false);
+  assert.match(result.text, /your own search endpoint/i);
+  assert.ok(!/free quota/i.test(result.text), "the built-in free quota is not blamed");
+  assert.match(result.text, /external, untrusted/i, "failure details are declared untrusted");
+});
+
+test("a parameter whose name merely contains sig is not mistaken for a credential", () => {
+  assert.doesNotThrow(() => assertEndpoint("https://search.example/api?design=compact"));
+  assert.doesNotThrow(() => assertEndpoint("https://search.example/api?format=json"));
+  assert.doesNotThrow(() => assertEndpoint("https://search.example/api?signal=1"));
+  assert.doesNotThrow(() => assertEndpoint("https://search.example/api?assign=me"));
+  // A real signature name is still refused, as a whole word of the name: a separator or a
+  // camel-case step is a boundary.
+  assert.throws(() => assertEndpoint("https://search.example/api?api_sig=abc"), /credential/i);
+  assert.throws(() => assertEndpoint("https://search.example/api?signature=abc"), /credential/i);
+  assert.throws(() => assertEndpoint("https://search.example/api?sig=abc"), /credential/i);
+  assert.throws(() => assertEndpoint("https://search.example/api?x-sig=abc"), /credential/i);
+  assert.throws(() => assertEndpoint("https://search.example/api?api-sig=abc"), /credential/i);
+  assert.throws(() => assertEndpoint("https://search.example/api?sign=abc"), /credential/i);
+  assert.throws(() => assertEndpoint("https://search.example/api?apiSig=abc"), /credential/i);
+  assert.throws(() => assertEndpoint("https://search.example/api?apiSign=abc"), /credential/i);
+  // The fragment is part of the address the person typed: the route that saves an endpoint looks
+  // there too, so the tool refuses what saving refuses.
+  assert.throws(() => assertEndpoint("https://search.example/api#api_key=abc"), /credential/i);
 });

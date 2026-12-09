@@ -127,7 +127,7 @@ test("the agent offers fetch and websearch next to bash and MCP tools, and the r
     assert.equal(result.reply, "done");
     assert.deepEqual(
       offered.sort(),
-      ["bash", "read", "write", "edit", "grep", "find", "fetch", "websearch", "mcp__demo__ping"].sort(),
+      ["bash", "read", "write", "edit", "grep", "find", "fetch", "websearch", "session_search", "mcp__demo__ping"].sort(),
     );
     assert.equal(gates.length, 1, "the built-in tool asks the gate once");
     assert.match(gates[0], /^fetch \{/, "the gate sees the real call, not a stand-in");

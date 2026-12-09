@@ -716,6 +716,11 @@ export interface Settings {
    */
   search_url?: string | null;
   /**
+   * Whether the built-in web search is offered to models. Absent or true means on; false removes
+   * `websearch` from the model-visible tool list rather than failing the call later.
+   */
+  websearch_enabled?: boolean | null;
+  /**
    * Tool names the model must not be offered or run: a built-in name, or an MCP tool's
    * `mcp__<server>__<tool>`. Persisted so one choice survives a restart.
    */
@@ -727,7 +732,7 @@ export interface Settings {
 const SETTINGS_KEYS = new Set([
   "notify", "web_theme", "progress_updates", "next_question",
   "model", "provider", "language", "reasoning_effort", "scheduled_mode",
-  "terminal_shell", "terminal_prompt", "auto_compact", "search_url", "disabled_tools",
+  "terminal_shell", "terminal_prompt", "auto_compact", "search_url", "websearch_enabled", "disabled_tools",
   "show_thinking",
 ]);
 

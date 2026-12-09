@@ -19,7 +19,8 @@ import {
   setKey,
   setSearchKey,
 } from "../src/providers/store.js";
-import { runWebsearch, searchConfigured } from "../src/tools/websearch.js";
+import { SearchCache } from "../src/tools/search/cache.js";
+import { runWebsearch, searchEndpointOf, searchKeyOf } from "../src/tools/websearch.js";
 
 /**
  * The built-in search tool's endpoint and key can be set from the app: the URL in `settings.json`,
@@ -81,16 +82,6 @@ test("a key that could not be sent in a header is refused before anything is wri
 
 test("the stored key stands in for the environment variable, which still wins", async () => {
   const envKey = "sk-env-0123456789abcdefghij";
-  assert.equal(searchConfigured({}, "https://search.example/api", null), false, "an endpoint alone is not enough");
-  assert.equal(searchConfigured({}, "https://search.example/api", KEY), true);
-  assert.equal(searchConfigured({ NEXON_SEARCH_KEY: envKey }, null, null), false, "a key alone is not enough");
-  // A key belongs to the endpoint it was saved for: the environment's endpoint takes only the
-  // environment's key, never one saved in the app for an address of the person's own.
-  assert.equal(searchConfigured({ NEXON_SEARCH_URL: "https://env.example/api" }, null, KEY), false);
-  assert.equal(
-    searchConfigured({ NEXON_SEARCH_URL: "https://env.example/api", NEXON_SEARCH_KEY: envKey }, "https://search.example/api", KEY),
-    true,
-  );
 
   const seen: RequestInit[] = [];
   const fetchImpl = (async (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
@@ -100,32 +91,76 @@ test("the stored key stands in for the environment variable, which still wins", 
     });
   }) as typeof fetch;
 
+  // One query for every call: the cache is off here, so the calls differ only in the key source.
   const stored = await runWebsearch(
     { query: "typescript" },
-    { env: {}, settingsUrl: "https://search.example/api", storedKey: KEY, fetchImpl },
+    { env: {}, settingsUrl: "https://search.example/api", storedKey: KEY, fetchImpl, useCache: false },
   );
   assert.equal(stored.ok, true, stored.text);
   assert.equal(new Headers(seen[0].headers).get("authorization"), `Bearer ${KEY}`);
 
   await runWebsearch(
     { query: "typescript" },
-    { env: { NEXON_SEARCH_KEY: envKey }, settingsUrl: "https://search.example/api", storedKey: KEY, fetchImpl },
+    { env: { NEXON_SEARCH_KEY: envKey }, settingsUrl: "https://search.example/api", storedKey: KEY, fetchImpl, useCache: false },
   );
   assert.equal(new Headers(seen[1].headers).get("authorization"), `Bearer ${envKey}`, "the environment wins");
 
-  // The environment names an endpoint of its own and has no key: nothing is sent at all, and the
-  // key saved for another endpoint stays here.
+  // The environment names an endpoint of its own and has no key: the saved key stays here and is
+  // never sent to the environment's host. The endpoint itself is still used, without a key.
   const crossed = await runWebsearch(
     { query: "typescript" },
-    { env: { NEXON_SEARCH_URL: "https://env.example/api" }, settingsUrl: "https://search.example/api", storedKey: KEY, fetchImpl },
+    { env: { NEXON_SEARCH_URL: "https://env.example/api" }, settingsUrl: "https://search.example/api", storedKey: KEY, fetchImpl, useCache: false },
   );
-  assert.equal(crossed.ok, false);
-  assert.equal(seen.length, 2, "no request went out");
-  assert.match(crossed.text, /NEXON_SEARCH_KEY/);
+  assert.equal(crossed.ok, true, crossed.text);
+  assert.equal(seen.length, 3, "the environment's endpoint is used");
+  assert.equal(new Headers(seen[2].headers).get("authorization"), null, "the saved key does not travel to another host");
   assert.equal(crossed.text.includes(KEY), false, "the answer never carries the key");
 });
 
-test("a session offers websearch once the endpoint and the key are set in the app", async () => {
+test("two endpoints do not share a cached answer for the same query", async () => {
+  const cache = new SearchCache();
+  const seen: string[] = [];
+  const fetchImpl = (async (input: RequestInfo | URL): Promise<Response> => {
+    const host = new URL(String(input)).host;
+    seen.push(host);
+    return new Response(JSON.stringify({ results: [{ title: host, url: `https://${host}/hit`, snippet: "S" }] }), {
+      headers: { "content-type": "application/json" },
+    });
+  }) as typeof fetch;
+
+  const call = (endpoint: string) => runWebsearch({ query: "shared query" }, {
+    env: { NEXON_SEARCH_URL: endpoint },
+    fetchImpl,
+    cache,
+    useCache: true,
+    builtin: false,
+  });
+
+  const first = await call("https://a.example/api");
+  const second = await call("https://b.example/api");
+  assert.equal(first.ok, true, first.text);
+  assert.equal(second.ok, true, second.text);
+  assert.equal(seen.length, 2, "the second endpoint is asked, not answered from the first one's cache");
+  assert.match(second.text, /b\.example/);
+  assert.ok(!second.text.includes("a.example"), "the first endpoint's results are not reused");
+
+  // The same endpoint does share the cache: the identity, not the query alone, is the key.
+  const again = await call("https://b.example/api");
+  assert.equal(again.ok, true, again.text);
+  assert.equal(seen.length, 2, "the same endpoint is answered from memory");
+  assert.match(again.text, /cached/i);
+});
+
+test("a non-string endpoint or key value is treated as absent instead of throwing", () => {
+  const number = 42 as unknown as string;
+  assert.equal(searchEndpointOf({}, number), "", "a settings value of the wrong type means no endpoint");
+  assert.equal(searchEndpointOf({ NEXON_SEARCH_URL: number }, null), "", "so does an environment value");
+  assert.equal(searchKeyOf({}, number), "", "a stored key of the wrong type means no key");
+  assert.equal(searchKeyOf({ NEXON_SEARCH_KEY: number }, null), "");
+  assert.equal(searchEndpointOf({}, "https://search.example/api"), "https://search.example/api");
+});
+
+test("a session offers websearch by default, and the switch removes it", async () => {
   const root = tmpHome("nexon-search-agent-");
   const work = path.join(root, "work");
   fs.mkdirSync(work, { recursive: true });
@@ -150,11 +185,15 @@ test("a session offers websearch once the endpoint and the key are set in the ap
       configOverride: { workdir: work, maxTurns: 2 },
     });
     await session("without").run();
-    assert.equal(offered[0].includes("websearch"), false, "an endpoint without a key offers no tool that can only fail");
+    assert.equal(offered[0].includes("websearch"), true, "the built-in sources need no key");
 
     setSearchKey(root, KEY);
     await session("with").run();
-    assert.equal(offered[1].includes("websearch"), true, "the key saved in the app is enough");
+    assert.equal(offered[1].includes("websearch"), true, "a key of the person's own does not remove it either");
+
+    saveSettings({ websearch_enabled: false }, root);
+    await session("off").run();
+    assert.equal(offered[2].includes("websearch"), false, "the switch removes it from the offered list");
   } finally {
     if (previous === undefined) delete process.env.NEXON_SEARCH_KEY;
     else process.env.NEXON_SEARCH_KEY = previous;

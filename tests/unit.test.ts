@@ -41,7 +41,7 @@ test("runtime prompt stays concise and names the tools", () => {
   // that are true, an omitted block that keeps the list, an empty array that takes it off the
   // screen, a fence that is always closed). Shortening it means dropping a rule the page depends on.
   assert.ok(words >= 150 && words <= 400, `prompt words=${words}`);
-  assert.match(p, /Tools: bash, read, write, edit, grep, find, fetch, websearch\./);
+  assert.match(p, /Tools: bash, read, write, edit, grep, find, fetch, websearch, session_search\./);
   assert.ok(!p.includes("Memory:"), "a folder that is not trusted is told nothing about memory");
   assert.match(p, /transcript\.json/);
   assert.equal(BASH_TOOL.function.name, "bash");

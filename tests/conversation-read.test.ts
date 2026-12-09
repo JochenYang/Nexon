@@ -89,37 +89,97 @@ test("a read taken while the model is writing holds the thought and the reply so
   }
 });
 
-test("a model call says when its first output arrived, and the journal keeps it", async () => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-first-output-"));
+test("a model call says when its answer began and ended, and the journal keeps both", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-answer-window-"));
   const provider: Provider = {
     async chat(_messages, _tools, _cfg, onEvent): Promise<ModelReply> {
-      // The wait before the first output is what a speed must not count.
+      // The wait before the answer is what a speed must not count.
       await new Promise((resolve) => setTimeout(resolve, 120));
-      onEvent?.({ type: "delta", text: "the answer is 42" });
+      onEvent?.({ type: "delta", text: "the answer is" });
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      onEvent?.({ type: "delta", text: " 42" });
       await new Promise((resolve) => setTimeout(resolve, 60));
       return { content: "the answer is 42", toolCalls: [], usage };
     },
   };
   const { running, controller, read } = await open(home, provider);
   try {
-    const calls: { type: string; durationMs?: unknown; firstOutputMs?: unknown }[] = [];
+    type Call = { type: string; durationMs?: unknown; answerStartMs?: unknown; answerEndMs?: unknown; answerChars?: unknown; thinkingChars?: unknown };
+    const calls: Call[] = [];
     let ended = false;
     controller.subscribe((event) => {
-      if (event.type === "model_call") calls.push(event as { type: string; durationMs?: unknown; firstOutputMs?: unknown });
+      if (event.type === "model_call") calls.push(event as Call);
       if (event.type === "turn_end") ended = true;
     });
     controller.send("what is the answer?");
     await until(() => ended, "the turn ended");
     assert.equal(calls.length, 1, "one model call");
     const call = calls[0];
-    assert.equal(typeof call.firstOutputMs, "number", "the call says when its first output arrived");
-    assert.ok((call.firstOutputMs as number) >= 100, `the wait before the first output is counted from the call's start (${call.firstOutputMs})`);
-    assert.ok((call.durationMs as number) > (call.firstOutputMs as number), "the call took longer than its wait for the first output");
+    assert.ok((call.answerStartMs as number) >= 100, `the wait before the answer is counted from the call's start (${call.answerStartMs})`);
+    assert.ok((call.answerEndMs as number) >= (call.answerStartMs as number) + 40, "the window runs to the answer's last piece");
+    assert.ok((call.durationMs as number) >= (call.answerEndMs as number) + 40, "the call ends after its answer");
+    assert.equal(call.answerChars, 16, "the answer's characters are counted");
+    assert.equal(call.thinkingChars, 0, "this call thought nothing");
 
     const after = await read();
-    const kept = after.history.find((event) => event.type === "model_call") as { firstOutputMs?: unknown } | undefined;
+    const kept = after.history.find((event) => event.type === "model_call") as Call | undefined;
     assert.ok(kept, "the call is in the journal");
-    assert.equal(kept.firstOutputMs, call.firstOutputMs, "a reload still knows the window");
+    assert.equal(kept.answerStartMs, call.answerStartMs, "a reload still knows where the window starts");
+    assert.equal(kept.answerEndMs, call.answerEndMs, "a reload still knows where it ends");
+    assert.equal(kept.answerChars, 16, "a reload still knows how much of it was answer");
+  } finally {
+    controller.interrupt();
+    running.hub.close();
+    running.http.closeAllConnections?.();
+    running.http.close();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("an empty piece writes nothing, a tool's arguments are answer, and the thought is counted apart", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-answer-parts-"));
+  const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const arguments_ = { path: "notes.txt" };
+  let calls = 0;
+  const provider: Provider = {
+    async chat(_messages, _tools, _cfg, onEvent): Promise<ModelReply> {
+      calls += 1;
+      // The tool this call asked for has run by the time the second call is made.
+      if (calls > 1) return { content: "done", toolCalls: [], usage };
+      onEvent?.({ type: "delta", text: "" });
+      onEvent?.({ type: "reasoning_delta", text: "thinking" });
+      await wait(120);
+      onEvent?.({ type: "tool_delta", index: 0 });
+      await wait(60);
+      onEvent?.({ type: "delta", text: "done" });
+      await wait(60);
+      return { content: "done", toolCalls: [{ id: "call-1", name: "read", arguments: arguments_ }], usage };
+    },
+  };
+  const { running, controller, read } = await open(home, provider);
+  try {
+    type Call = { type: string; durationMs?: unknown; answerStartMs?: unknown; answerEndMs?: unknown; answerChars?: unknown; thinkingChars?: unknown };
+    const seen: Call[] = [];
+    let ended = false;
+    controller.subscribe((event) => {
+      if (event.type === "model_call") seen.push(event as Call);
+      if (event.type === "turn_end") ended = true;
+    });
+    controller.send("what is the answer?");
+    await until(() => ended, "the turn ended");
+    const call = seen[0];
+    assert.ok(call, "the first call is seen");
+    assert.ok((call.answerStartMs as number) >= 100, `the empty piece wrote nothing, so the window opens at the tool's arguments (${call.answerStartMs})`);
+    assert.ok((call.answerEndMs as number) >= (call.answerStartMs as number) + 50, `the window runs to the answer's last piece (${call.answerEndMs})`);
+    assert.ok((call.durationMs as number) >= (call.answerEndMs as number) + 50, "the call ends after its answer");
+    assert.equal(call.thinkingChars, 8, "the thought is counted on its own");
+    assert.equal(call.answerChars, 4 + JSON.stringify(arguments_).length, "the answer is the words and the tool's arguments");
+
+    const after = await read();
+    const kept = after.history.find((event) => event.type === "model_call") as Call | undefined;
+    assert.ok(kept, "the call is in the journal");
+    assert.equal(kept.thinkingChars, 8, "a reload still knows how much of it was thought");
+    assert.equal(kept.answerChars, call.answerChars, "a reload still knows how much of it was answer");
   } finally {
     controller.interrupt();
     running.hub.close();

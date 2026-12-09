@@ -160,12 +160,19 @@ export class Transcript {
     this.items = [...items];
   }
 
-  /** Approximate context size in tokens (chars/4), excluding image payloads. */
+  /**
+   * Approximate context size in tokens, excluding image payloads. An ASCII character counts a
+   * quarter of a token; any other code point counts a whole one. `chars / 4` under-counts Chinese,
+   * Japanese and Korean text several times over (one character is one to two tokens there), which
+   * would show a context that is far smaller than the one the provider bills, and a fold decided
+   * on this number would come too late. Over-counting a little is the safe direction.
+   */
   estimateTokens(): number {
-    let chars = 0;
+    let tokens = 0;
     const walk = (v: unknown): void => {
-      if (typeof v === "string") chars += v.length;
-      else if (Array.isArray(v)) v.forEach(walk);
+      if (typeof v === "string") {
+        for (const character of v) tokens += (character.codePointAt(0) ?? 0) < 0x80 ? 0.25 : 1;
+      } else if (Array.isArray(v)) v.forEach(walk);
       else if (v && typeof v === "object") {
         for (const [k, val] of Object.entries(v)) {
           if (k === "image_url" || k === "image") continue;
@@ -174,6 +181,6 @@ export class Transcript {
       }
     };
     walk(this.items);
-    return Math.round(chars / 4);
+    return Math.round(tokens);
   }
 }
