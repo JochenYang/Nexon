@@ -365,7 +365,7 @@ function CustomProviderForm({ onCreate, onCancel }: {
       </Field>
       <Field label={t("providersProtocol")}>
         <Select value={protocol} onValueChange={(value) => setProtocol(value as ProviderProtocol)}>
-          <SelectTrigger className="w-full" data-testid="provider-new-protocol" aria-label={t("providersProtocol")}><SelectValue /></SelectTrigger>
+          <SelectTrigger compact className="w-full" data-testid="provider-new-protocol" aria-label={t("providersProtocol")}><SelectValue /></SelectTrigger>
           <SelectContent>
             {PROTOCOLS.map((row) => (
               <SelectItem key={row.value} value={row.value} label={row.label}>
@@ -742,7 +742,7 @@ function ProviderDetail({
           onValueChange={(value) => onChange({ defaultModel: value === FIRST_LISTED ? null : value })}
           disabled={offered.length === 0}
         >
-          <SelectTrigger className="w-full" data-testid="provider-default-model" aria-label={t("providersDefaultModel")}>
+          <SelectTrigger compact className="w-full" data-testid="provider-default-model" aria-label={t("providersDefaultModel")}>
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -767,7 +767,7 @@ function ProviderDetail({
 
       <Field label={t("providersProtocol")}>
         <Select value={row.protocol} onValueChange={(value) => onChange({ protocol: value as ProviderProtocol })}>
-          <SelectTrigger className="w-full" data-testid="provider-protocol" aria-label={t("providersProtocol")}><SelectValue /></SelectTrigger>
+          <SelectTrigger compact className="w-full" data-testid="provider-protocol" aria-label={t("providersProtocol")}><SelectValue /></SelectTrigger>
           <SelectContent>
             {PROTOCOLS.map((option) => (
               <SelectItem key={option.value} value={option.value} label={option.label}>

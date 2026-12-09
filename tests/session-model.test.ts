@@ -7,7 +7,7 @@ import path from "node:path";
 import { test } from "node:test";
 
 import { WebHub } from "../src/server.js";
-import { SessionStore, saveSettings } from "../src/session.js";
+import { SessionStore, loadSettings, saveSettings } from "../src/session.js";
 import { resolveReasoning } from "../src/provider.js";
 import { saveProvider } from "../src/providers/store.js";
 import type { Config } from "../src/types.js";
@@ -373,5 +373,22 @@ test("a session names the provider profile it sends to, and keeps it when the de
   } finally {
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("the worker model and provider settings are saved and can be cleared", () => {
+  const home = tmpHome();
+  try {
+    saveSettings({ worker_model: "cheap/model", worker_provider: "worker-profile" }, home);
+    const saved = loadSettings(home);
+    assert.equal(saved.worker_model, "cheap/model");
+    assert.equal(saved.worker_provider, "worker-profile");
+
+    saveSettings({ worker_model: null, worker_provider: null }, home);
+    const cleared = loadSettings(home);
+    assert.equal(cleared.worker_model, undefined);
+    assert.equal(cleared.worker_provider, undefined);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

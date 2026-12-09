@@ -48,7 +48,7 @@ export function TerminalPage({ settings, change }: ChoicePageProps) {
             value={chosen}
             onValueChange={(value) => change("terminal_shell", value)}
           >
-            <SelectTrigger className="w-56" aria-label={t("terminalShell")} data-testid="terminal-shell"><SelectValue /></SelectTrigger>
+            <SelectTrigger compact className="w-56" aria-label={t("terminalShell")} data-testid="terminal-shell"><SelectValue /></SelectTrigger>
             <SelectContent>
               {shells.map((option) => (
                 <SelectItem key={option.id} value={option.id}>{option.label}</SelectItem>

@@ -291,14 +291,57 @@ export interface CompactResult {
 }
 
 /**
+ * What a fold's shared-prefix request asks, appended after the conversation as its last user
+ * message. It repeats what a stand-alone summary prompt asks for, so the reply has the same shape
+ * whichever path wrote it — and it lives in the user message only: the system prompt and the tool
+ * list must stay byte-for-byte what the main request sent, or the provider cannot reuse their
+ * prefix. The last `keepRecent` messages are not summarized: they stay in the conversation as they
+ * are, so naming them keeps the summary from repeating what the fold keeps anyway.
+ */
+export function foldInstruction(keepRecent: number): string {
+  return [
+    "The conversation above is being folded: its older part will be replaced by a summary. Write that summary now.",
+    `The last ${keepRecent} messages are kept exactly as they are; summarize only what came before them.`,
+    "Keep the task, the decisions, the files and commands that matter, the state of the work, and anything that must not be forgotten.",
+    "Write the summary only: no tools, no preamble, no questions, no offer to help.",
+    "Use these sections, in this order; when a section has nothing to say, write `(none)`:",
+    "1. Primary request and intent",
+    "2. Key technical concepts",
+    "3. Files and code sections (the paths, and what matters in each)",
+    "4. Decisions settled, and questions still open",
+    "5. Errors and fixes",
+    "6. Pending tasks",
+    "7. Current work",
+    "8. Next step",
+    "Keep every constraint the person stated, and every command, path and decision the work depends on; carry a constraint in the words the person used.",
+    "Keep a decision and an open question apart: an open question is not a decision, and must not be written as one.",
+    "Anything the conversation says is finished but that was never run or checked goes under an explicit `unverified` mark, not among the things that are done.",
+    "If the conversation already contains an earlier summary, merge it: keep what is still true, drop what is stale, and do not copy it as it is.",
+    "Stay under 700 words.",
+  ].join("\n");
+}
+
+/**
+ * Writes a summary with the conversation already in hand: the caller sends the whole current
+ * conversation as the main request does, adds `instruction` after it, and returns the model's
+ * text. A failure, an empty answer or a tool call returns `""`, which lets the caller fall back.
+ */
+export type FoldPrefixSummarizer = (instruction: string) => Promise<string>;
+
+/**
  * Compact `items`: keep item 0 (system) + the last `keepRecent` items, and
  * replace the middle with a single user message. Returns null when there is
  * nothing worth compacting.
+ *
+ * `prefixSummarizer` is tried first: it asks for the summary on the main request's own prefix, so
+ * the provider can reuse the cache that request left. When it cannot answer, `summarizer` writes
+ * the summary from the older messages alone, and the mechanical serializer is the last resort.
  */
 export function compactTranscript(
   items: ChatMessage[],
   keepRecent = 12,
   summarizer?: (older: ChatMessage[], previous: string) => Promise<string>,
+  prefixSummarizer?: FoldPrefixSummarizer,
 ): Promise<CompactResult | null> {
   if (items.length <= keepRecent + 2) return Promise.resolve(null);
   const cut = safeCut(items, keepRecent);
@@ -317,6 +360,18 @@ export function compactTranscript(
       : previousText.slice(LEGACY_SUM_PREFIX.length));
   const build = async (verbatim: boolean): Promise<string> => {
     const base = summarize(older, verbatim);
+    // The shared-prefix request comes first: it is the one the provider can answer from the cache
+    // the main request just left. A refusal, an empty answer or a tool call is not a summary, and
+    // the older-message path below still has its chance. The short-form fallback is a second ask
+    // with the messages shortened, so it cannot reuse that request's prefix and skips this path.
+    if (prefixSummarizer && verbatim) {
+      try {
+        const shared = (await prefixSummarizer(foldInstruction(keepRecent))).trim();
+        if (shared) return SUM_PREFIX + shared;
+      } catch {
+        // Fall through to the stand-alone summary, then to the mechanical one.
+      }
+    }
     if (!summarizer) return SUM_PREFIX + base;
     try {
       const llm = await summarizer(older, previous);

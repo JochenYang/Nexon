@@ -81,6 +81,30 @@ test("isOverflow: recognizes context-limit errors only", () => {
   assert.equal(isOverflow(new Error("rate limit")), false);
 });
 
+test("compactTranscript: the short-form fallback does not reuse the shared-prefix request", async () => {
+  const items: ChatMessage[] = [sys];
+  for (let i = 0; i < 20; i++) items.push({ role: "user", content: `m${i}` });
+  let prefixCalls = 0;
+  let summarizerCalls = 0;
+  const r = await compactTranscript(
+    items,
+    4,
+    async () => {
+      summarizerCalls += 1;
+      return "A short summary of the work.";
+    },
+    async () => {
+      prefixCalls += 1;
+      // Longer than what it replaces on the first, verbatim pass: it cannot fold. A second call
+      // would answer something short — which is exactly what the short-form path must not do.
+      return prefixCalls === 1 ? "x".repeat(50_000) : "A shared-prefix summary.";
+    },
+  );
+  assert.ok(r, "the short form still folded the conversation");
+  assert.equal(prefixCalls, 1, "only the verbatim pass asks on the shared prefix");
+  assert.equal(summarizerCalls, 1, "the short form asks the older-message summarizer");
+});
+
 function rep(content: string | null): ModelReply {
   return { content, toolCalls: [], usage: { promptTokens: 10, completionTokens: 10, cachedPromptTokens: 0 } };
 }
@@ -112,8 +136,11 @@ test("agent: a context-overflow error compacts the transcript and retries succes
   assert.equal(result.status, "done");
   assert.equal(result.reply, "Recovered after compaction.");
   assert.equal(result.meta.compactions, 1, "one compaction happened");
-  assert.equal(p.calls, 2, "model was called twice (overflow, then success)");
-  assert.ok(p.seenLengths[1] < p.seenLengths[0], "second call had a smaller transcript");
+  // The overflow error, then the retry. Overflow recovery uses no shared-prefix request: that
+  // would send the same oversized conversation again. With no summarizer configured here the
+  // mechanical summary is used, so the fold asks the model nothing.
+  assert.equal(p.calls, 2, "the failed call and its retry; the fold did not call the model");
+  assert.ok(p.seenLengths.at(-1)! < p.seenLengths[0], "the retried call had a smaller transcript");
   fs.rmSync(dir, { recursive: true, force: true });
 });
 

@@ -557,10 +557,10 @@ export class SessionController {
     try {
       const reply = await provider.chat([{ role: "user", content: prompt }], [], this.agent.cfg, undefined,
         { signal: controller.signal });
-      // A reply that asked for a tool, or that is only a sentence of preamble, is not a summary.
-      // Returning nothing makes the fold fall back to the mechanical one, rather than replacing the
-      // conversation with "Let me read the file first."
-      if (reply.toolCalls?.length) return "";
+      // A reply that asked for a tool, that was cut at the output limit, or that is only a sentence
+      // of preamble, is not a summary. Returning nothing makes the fold fall back to the mechanical
+      // one, rather than replacing the conversation with "Let me read the file first."
+      if (reply.toolCalls?.length || reply.cut) return "";
       const text = String(reply.content ?? "").trim();
       return text.length >= 40 ? text : "";
     } finally {
@@ -888,6 +888,10 @@ export class SessionController {
         this.emit({
           type: "model_call", turn: this.agent.meta.turn, at: Date.now() / 1000,
           usage: d.usage ?? null, durationMs: Number(d.durationMs ?? 0), toolCalls: Number(d.toolCalls ?? 0),
+          // How this request's prefix related to the previous one, and the first difference when it
+          // diverged: a caller reading the record can tell a cache hit from a request that changed.
+          prefix: typeof d.prefix === "string" ? d.prefix : "first",
+          prefixDiff: typeof d.prefixDiff === "string" ? d.prefixDiff : null,
           // When the call's answer began and ended, and how much of its output was answer and how
           // much was thought; null when it wrote no answer. The page's speed is the answer's tokens
           // over the time between those two moments, and it shows none when they are not known.
@@ -2060,6 +2064,14 @@ export class SessionController {
     let status = "error";
     try {
       const result = await this.agent.send(this.expand(text), { parts });
+      // The service keeps running when a session's report cannot be written, but the failure must
+      // not disappear: one line on the service's stderr names the record and why it is missing.
+      if (this.agent.reportFailure !== null) {
+        console.error(
+          `nexon: the run report at ${oneLine(path.join(this.agent.sessionDir, "log", "result.md"))} could not be written: `
+          + oneLine(this.agent.reportFailure),
+        );
+      }
       status = result.status === "done" ? "done"
         : result.status === "interrupted" ? "interrupted"
           : result.status === "max_turns" ? "stopped_max_turns"

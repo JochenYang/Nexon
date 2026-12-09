@@ -25,7 +25,10 @@ function globMatch(name: string, pattern: string): boolean {
 
 /** Keep secrets out of command output by default: the shell a command runs in is given a filtered environment. */
 export function filterEnv(base: NodeJS.ProcessEnv = process.env, policy?: {
-  inherit?: string; ignoreDefaultExcludes?: boolean; exclude?: string[]; includeOnly?: string[]; set?: Record<string, string>;
+  inherit?: string; ignoreDefaultExcludes?: boolean; exclude?: string[]; includeOnly?: string[];
+  /** Exact variable names to put back after the exclusions; a value only travels when `base` has it. */
+  keep?: string[];
+  set?: Record<string, string>;
 }): Record<string, string> {
   let out: Record<string, string> = {};
   const inherit = policy?.inherit ?? "all";
@@ -41,6 +44,14 @@ export function filterEnv(base: NodeJS.ProcessEnv = process.env, policy?: {
   } else if (policy?.exclude?.length) {
     out = Object.fromEntries(Object.entries(out).filter(([k]) => !policy.exclude!.some((p) => globMatch(k, p))));
   }
+  // A delegated run may need its own provider's `env:` key: those names are let through by exact
+  // name only (never as a glob). A keep entry is put back after the caller's own `exclude`, so it
+  // overrides that list; everything else the exclusions dropped stays dropped, and a name with no
+  // value in `base` is not invented. `includeOnly` still has the last word.
+  for (const name of policy?.keep ?? []) {
+    const value = base[name];
+    if (value !== undefined) out[name] = value;
+  }
   if (policy?.includeOnly?.length) {
     out = Object.fromEntries(Object.entries(out).filter(([k]) => policy.includeOnly!.some((p) => globMatch(k, p))));
   }
@@ -53,13 +64,17 @@ export function truncateMiddle(text: string, limit: number, fullPath?: string): 
   if (limit <= 0 || text.length <= limit) return { text, truncated: false };
   const digits = String(text.length).length;
   // Choose the most informative marker that still leaves room for head+tail.
-  // Candidates from most to least verbose; pick the first that fits.
+  // Candidates from most to least verbose; pick the first that fits. The path alone is worth
+  // keeping even when the advice that comes with it does not fit: the whole output is there.
   const candidates = [
-    `\n…[${"N".repeat(digits)} chars truncated${fullPath ? "; full output: " + fullPath : ""}]…\n`,
+    fullPath
+      ? `\n…[${"N".repeat(digits)} chars truncated; full output: ${fullPath}; grep that file first, then read the range you need — do not print the whole file]…\n`
+      : "",
+    fullPath ? `\n…[${"N".repeat(digits)} chars truncated; full output: ${fullPath}]…\n` : "",
     `\n…[${"N".repeat(digits)} chars truncated]…\n`,
     `…[${"N".repeat(digits)}]…`,
     "…",
-  ];
+  ].filter(Boolean);
   let marker = candidates[candidates.length - 1];
   for (const c of candidates) {
     if (c.length + 2 <= limit) { marker = c; break; }

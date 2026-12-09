@@ -208,8 +208,13 @@ test("agent: a turn with several tool rounds folds at most once per model call",
   const home = freshHome();
   const events: Array<{ kind: string; data: Record<string, unknown> }> = [];
   let calls = 0;
+  let toolRuns = 0;
   const provider: Provider = {
-    async chat(): Promise<ModelReply> {
+    async chat(messages): Promise<ModelReply> {
+      // The fold's own summary call shares the main prefix but adds the control instruction; it is
+      // not one of the turn's calls and must not consume the script.
+      const last = String(messages[messages.length - 1]?.content ?? "");
+      if (last.startsWith("The conversation above is being folded")) return usageReply(10);
       calls += 1;
       if (calls <= 2) {
         return {
@@ -227,13 +232,17 @@ test("agent: a turn with several tool rounds folds at most once per model call",
     home,
     configOverride: { ...baseCfg },
     onEvent: (kind, data) => events.push({ kind, data: (data ?? {}) as Record<string, unknown> }),
-    callTool: async () => ({ ok: true, text: "ok" }),
+    callTool: async () => {
+      toolRuns += 1;
+      return { ok: true, text: "ok" };
+    },
   });
   agent.transcript.replaceAll(historyItems(20));
   const result = await agent.run();
   assert.equal(result.status, "done");
   const folds = events.filter((e) => e.kind === "compaction").length;
   assert.equal(calls, 3, "the turn ended instead of looping");
+  assert.equal(toolRuns, 2, "both scripted tool rounds really ran; the fold's call did not eat one");
   assert.ok(folds >= 1, "the first call crossed the threshold");
   assert.ok(folds <= calls, `at most one fold per model call (${folds} folds, ${calls} calls)`);
   fs.rmSync(home, { recursive: true, force: true });
@@ -245,7 +254,11 @@ test("agent: a context edit refused after an automatic fold goes back to the fol
   let calls = 0;
   let file = "";
   const provider: Provider = {
-    async chat(): Promise<ModelReply> {
+    async chat(messages): Promise<ModelReply> {
+      // The fold's own summary call shares the main prefix but adds the control instruction; it is
+      // not one of the turn's calls and must not consume the script.
+      const last = String(messages[messages.length - 1]?.content ?? "");
+      if (last.startsWith("The conversation above is being folded")) return usageReply(10);
       calls += 1;
       if (calls === 1) {
         return {

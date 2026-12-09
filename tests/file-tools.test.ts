@@ -12,6 +12,7 @@ import { saveProvider } from "../src/providers/store.js";
 import { decideBuiltinTool } from "../src/policy.js";
 import { runBuiltinTool } from "../src/tools/index.js";
 import { runGrep } from "../src/tools/grep.js";
+import { READ_TOOL } from "../src/tools/read.js";
 import { globMatcher } from "../src/tools/paths.js";
 import type { ChatMessage, Config, ContentPart } from "../src/types.js";
 
@@ -113,7 +114,7 @@ test("read returns a bounded range, a header with the total, and where to contin
     assert.equal(rows[0], "[read] big.txt (lines 1-1000 of 2500)");
     assert.equal(rows[1], "line 1");
     assert.equal(rows[1000], "line 1000");
-    assert.match(first.text, /next read starts at line 1001/);
+    assert.match(first.text, /next_offset 1001, offset_unit "line"/);
 
     const slice = await call("read", { path: "big.txt", offset: 100, limit: 10 }, work);
     assert.equal(slice.ok, true, slice.text);
@@ -121,11 +122,13 @@ test("read returns a bounded range, a header with the total, and where to contin
     assert.equal(sliceRows[0], "[read] big.txt (lines 100-109 of 2500)");
     assert.equal(sliceRows[1], "line 100");
     assert.equal(sliceRows[10], "line 109");
-    assert.match(slice.text, /next read starts at line 110/);
+    assert.match(slice.text, /next_offset 110, offset_unit "line"/);
 
     const capped = await call("read", { path: "big.txt", limit: 5000 }, work);
     assert.match(capped.text, /lines 1-2000 of 2500/);
-    assert.match(capped.text, /next read starts at line 2001/);
+    assert.match(capped.text, /next_offset 2001, offset_unit "line"/);
+    // The description tells the model to reuse what it already read instead of re-reading.
+    assert.match(String(READ_TOOL.function.description), /do not re-read a file only to confirm/);
   } finally {
     cleanup(root);
   }
@@ -167,7 +170,8 @@ test("read truncates by the 100 KB output budget, including a single huge line",
     writeFile(work, "wide.txt", many);
     const result = await call("read", { path: "wide.txt" }, work);
     assert.equal(result.ok, true, result.text);
-    assert.match(result.text, /next read starts at line/);
+    assert.match(result.text, /next_offset \d+, offset_unit "line"/);
+    assert.match(result.text, /same path and this exact offset/);
     const body = result.text.split("\n").slice(1).join("\n");
     assert.ok(Buffer.byteLength(body, "utf8") <= 100 * 1024 + 512, "the body stays near the budget");
 
@@ -176,7 +180,7 @@ test("read truncates by the 100 KB output budget, including a single huge line",
     assert.equal(long.ok, true, long.text);
     assert.match(long.text, /too long to show in one piece/);
     assert.match(long.text, /cut -c/);
-    assert.ok(!long.text.includes("next read starts at line 1"), long.text);
+    assert.ok(!long.text.includes("next_offset"), long.text);
   } finally {
     cleanup(root);
   }
@@ -459,10 +463,15 @@ test("grep applies glob, limit and the output cap", async () => {
     const limited = await call("grep", { pattern: "needle", path: "many.txt", limit: 3 }, work);
     assert.equal((limited.text.match(/many\.txt:\d+:/g) ?? []).length, 3);
     assert.match(limited.text, /3-match limit/);
+    assert.match(limited.text, /no offset to resume matches/);
+    assert.match(limited.text, /raise limit/);
+    assert.ok(!limited.text.includes("next_offset"), "grep has no offset parameter, so none is invented");
 
     writeFile(work, "wide.txt", Array.from({ length: 1000 }, () => `needle ${"x".repeat(100)}`).join("\n") + "\n");
     const capped = await call("grep", { pattern: "needle", path: "wide.txt", limit: 1000 }, work);
     assert.match(capped.text, /60 KB limit/);
+    assert.match(capped.text, /no offset to resume matches/);
+    assert.match(capped.text, /narrow the pattern or path/);
   } finally {
     cleanup(root);
   }
@@ -652,11 +661,11 @@ test("find matches nested globs, reports the total and truncates by limit", asyn
     assert.match(all.text, /3 file\(s\) matched; showing 3/);
 
     const limited = await call("find", { pattern: "**/*.ts", limit: 2 }, work);
-    assert.match(limited.text, /3 file\(s\) matched; showing 2 \(next offset 2\)/);
+    assert.match(limited.text, /3 file\(s\) matched; showing 2; next_offset 2, offset_unit "file"/);
 
     const offset = await call("find", { pattern: "**/*.ts", limit: 1, offset: 1 }, work);
     assert.match(offset.text, /src\/b\.ts/);
-    assert.match(offset.text, /3 file\(s\) matched; showing 1 \(next offset 2\)/);
+    assert.match(offset.text, /3 file\(s\) matched; showing 1; next_offset 2, offset_unit "file"/);
 
     writeFile(work, ".env", "secret");
     const credentials = await call("find", { pattern: "**/*" }, work);
@@ -1305,7 +1314,7 @@ test("a glob longer than the limit is refused, and find's output is capped", asy
     assert.match(find.text, /500 file\(s\) matched; showing \d+/);
     // The next offset is where the listed lines ended, so nothing shown is skipped by paging on.
     const shown = Number(/showing (\d+)/.exec(find.text)?.[1] ?? "0");
-    assert.match(find.text, new RegExp(`next offset ${shown}\\b`));
+    assert.match(find.text, new RegExp(`next_offset ${shown}, offset_unit "file"`));
     assert.match(find.text, /output stopped at the 60 KB limit/);
     assert.ok(Buffer.byteLength(find.text, "utf8") < 70 * 1024, `output was ${Buffer.byteLength(find.text, "utf8")} bytes`);
   } finally {

@@ -6,7 +6,7 @@ import { useState } from "react";
 import { Button } from "@/components/motion/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/motion/select";
 import { Switch } from "@/components/motion/switch";
-import { LOCALES } from "../../i18n";
+import { LOCALES, LOCALE_NAMES } from "../../i18n";
 import { bridge } from "../../TitleBar";
 import { Card, Keys, Row } from "../shared";
 import { useSettingsStrings } from "../use-settings-strings";
@@ -58,7 +58,7 @@ export function GeneralPage({ settings, change }: ChoicePageProps) {
       <Card title={t("cardAttention")}>
         <Row label={t("notify")} hint={t("notifyHint")}>
           <Select value={String(settings.notify ?? "system")} onValueChange={(value) => change("notify", value)}>
-            <SelectTrigger className="w-44" aria-label={t("notify")}><SelectValue /></SelectTrigger>
+            <SelectTrigger compact className="w-44" aria-label={t("notify")}><SelectValue /></SelectTrigger>
             <SelectContent>
               <SelectItem value="system">{t("notifySystem")}</SelectItem>
               <SelectItem value="off">{t("notifyOff")}</SelectItem>
@@ -69,10 +69,10 @@ export function GeneralPage({ settings, change }: ChoicePageProps) {
       <Card title={t("cardLanguage")}>
         <Row label={t("language")} hint={t("languageHint")}>
           <Select value={String(settings.language ?? "system")} onValueChange={(value) => change("language", value)}>
-            <SelectTrigger className="w-44" aria-label={t("language")} data-testid="language-select"><SelectValue /></SelectTrigger>
+            <SelectTrigger compact className="w-44" aria-label={t("language")} data-testid="language-select"><SelectValue /></SelectTrigger>
             <SelectContent>
               <SelectItem value="system">{t("languageSystem")}</SelectItem>
-              {LOCALES.map((code) => <SelectItem key={code} value={code}>{code}</SelectItem>)}
+              {LOCALES.map((code) => <SelectItem key={code} value={code}>{LOCALE_NAMES[code]}</SelectItem>)}
             </SelectContent>
           </Select>
         </Row>
@@ -101,7 +101,7 @@ export function AppearancePage({ settings, change }: ChoicePageProps) {
     <Card title={t("cardTheme")}>
       <Row label={t("theme")} hint={t("themeHint")}>
         <Select value={String(settings.web_theme ?? "system")} onValueChange={(value) => change("web_theme", value)}>
-          <SelectTrigger className="w-44" aria-label={t("theme")}><SelectValue /></SelectTrigger>
+          <SelectTrigger compact className="w-44" aria-label={t("theme")}><SelectValue /></SelectTrigger>
           <SelectContent>
             <SelectItem value="system">{t("themeSystem")}</SelectItem>
             <SelectItem value="light">{t("themeLight")}</SelectItem>

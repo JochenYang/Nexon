@@ -6,6 +6,70 @@ export interface ChatOpts {
   signal?: AbortSignal;
   /** Max stream reconnections on a mid-stream drop (default 3). */
   streamMaxRetries?: number;
+  /**
+   * How long one call may run, in ms, measured from the first attempt's start. When the next wait
+   * would take it past this, the last error is thrown instead of retried. Defaults to five minutes.
+   */
+  retryBudgetMs?: number;
+}
+
+/** How long one call may spend retrying by default: a person waiting on it should not wait forever. */
+export const DEFAULT_RETRY_BUDGET_MS = 300_000;
+/** The longest `Retry-After` this harness will honour; a longer one is treated as this. */
+export const RETRY_AFTER_MAX_MS = 60_000;
+
+/**
+ * The wait a response asks for, from its `Retry-After` header. Both forms are accepted: a number of
+ * seconds, or an HTTP date. Anything else is no instruction at all and yields `undefined`, and the
+ * value is capped so a hostile or mistaken header cannot park a call for hours.
+ */
+export function parseRetryAfter(headers: { get(name: string): string | null }): number | undefined {
+  const raw = headers.get("retry-after");
+  if (!raw) return undefined;
+  const text = raw.trim();
+  if (!text) return undefined;
+  if (/^\d+(?:\.\d+)?$/.test(text)) {
+    const seconds = Number(text);
+    if (!Number.isFinite(seconds) || seconds < 0) return undefined;
+    return Math.min(RETRY_AFTER_MAX_MS, Math.round(seconds * 1000));
+  }
+  const at = Date.parse(text);
+  if (!Number.isFinite(at)) return undefined;
+  const ms = at - Date.now();
+  return ms <= 0 ? 0 : Math.min(RETRY_AFTER_MAX_MS, ms);
+}
+
+/** The wait an error carries, when the response it came from asked for one. */
+export function retryAfterOf(err: unknown): number | undefined {
+  const ms = (err as { retryAfterMs?: unknown } | null)?.retryAfterMs;
+  return typeof ms === "number" && Number.isFinite(ms) && ms >= 0 ? ms : undefined;
+}
+
+/** Keep the header's wait on the error that is about to be thrown, without changing its shape. */
+function withRetryAfter<T extends Error>(err: T, res: Response): T {
+  const ms = parseRetryAfter(res.headers);
+  if (ms !== undefined) (err as { retryAfterMs?: number }).retryAfterMs = ms;
+  return err;
+}
+
+/** Wait before the next attempt, never shorter than the response asked for. */
+function retryDelayMs(fixed: number, err: unknown): number {
+  return Math.max(fixed, retryAfterOf(err) ?? 0);
+}
+
+/** Wait, or return at once when the caller stops the call. */
+function waitOrStop(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  // A signal that already fired must not wait out one more delay before the caller sees it.
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener("abort", done, { once: true });
+  });
 }
 
 /** A provider that speaks OpenAI Chat Completions. */
@@ -160,6 +224,8 @@ export interface StreamState {
   usage: Usage;
   sawDone: boolean;
   sawFinish: boolean;
+  /** Why the provider says the reply stopped (`length`, `stop`, …); empty when it said nothing. */
+  finishReason: string;
 }
 
 export function newStreamState(): StreamState {
@@ -170,6 +236,7 @@ export function newStreamState(): StreamState {
     usage: { promptTokens: 0, completionTokens: 0, cachedPromptTokens: 0 },
     sawDone: false,
     sawFinish: false,
+    finishReason: "",
   };
 }
 
@@ -227,7 +294,10 @@ function feedSSE(
     if (chunk.usage) state.usage = usageOf(chunk.usage);
     const choices = chunk.choices as Array<Record<string, unknown>> | undefined;
     const choice = choices?.[0];
-    if (choice?.finish_reason) state.sawFinish = true;
+    if (choice?.finish_reason) {
+      state.sawFinish = true;
+      state.finishReason = String(choice.finish_reason);
+    }
     const delta = choice?.delta as Record<string, unknown> | undefined;
     if (!delta) return;
     if (typeof delta.content === "string" && delta.content) {
@@ -298,7 +368,13 @@ function stateToReply(state: StreamState): ModelReply {
       name: c.name || "bash",
       arguments: toolArguments(c.args || "{}"),
     }));
-  return { content: state.content || null, toolCalls, usage: state.usage };
+  return {
+    content: state.content || null,
+    toolCalls,
+    usage: state.usage,
+    // `length` is Chat Completions saying the reply was cut at the output limit, not that it ended.
+    ...(state.finishReason === "length" ? { cut: "output-limit" as const } : {}),
+  };
 }
 
 /**
@@ -408,9 +484,12 @@ export class OpenAIChatProvider implements Provider {
     const headers = authHeader(cfg, this.options.apiKey);
     const key = credentialOf(cfg, this.options.apiKey);
     const maxRetries = opts?.streamMaxRetries ?? 3;
+    const budget = opts?.retryBudgetMs ?? DEFAULT_RETRY_BUDGET_MS;
+    const startedAt = Date.now();
     // State persists across reconnections: partial tool args survive a drop.
     const state = newStreamState();
     let lastErr: unknown;
+    let budgetHit = false;
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       try {
@@ -426,7 +505,7 @@ export class OpenAIChatProvider implements Provider {
             ? " (redirects are not followed; point apiBase at the final address)" : "";
           const err = new Error(`HTTP ${res.status}${hint} from ${sanitizeUrl(url)}: ${redactKey(text.slice(0, 300), key)}`);
           (err as { status?: number }).status = res.status;
-          throw err;
+          throw withRetryAfter(err, res);
         }
         if (!res.body) throw new Error("empty response body");
         const complete = await feedSSE(res.body, state, attempt > 0, onEvent);
@@ -447,7 +526,24 @@ export class OpenAIChatProvider implements Provider {
         if (attempt >= maxRetries) break;
         onEvent?.({ type: "retry", reason: "error", attempt: attempt + 1, maxRetries });
       }
-      if (attempt < maxRetries) await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+      if (attempt < maxRetries) {
+        // The person may have stopped the turn while the error was being handled; a wait they
+        // asked to end must not keep them waiting for the Retry-After.
+        if (opts?.signal?.aborted) throw lastErr instanceof Error ? lastErr : new Error("the turn was stopped");
+        // The upstream may have said how long to wait; a longer wait is honoured, but the call as a
+        // whole may not run past its budget.
+        const delay = retryDelayMs(1500 * (attempt + 1), lastErr);
+        if (Date.now() - startedAt + delay > budget) {
+          budgetHit = true;
+          break;
+        }
+        await waitOrStop(delay, opts?.signal);
+        if (opts?.signal?.aborted) throw lastErr instanceof Error ? lastErr : new Error("the turn was stopped");
+      }
+    }
+    // The budget is a promise to the person waiting: an attempt that would start past it is not made.
+    if (budgetHit) {
+      throw lastErr instanceof Error ? lastErr : new Error("the reply did not arrive within the retry budget");
     }
     // If we accumulated anything useful, return it rather than throwing away
     // a partial answer (a completed-but-empty reply is still useful).
@@ -482,7 +578,9 @@ export class OpenAIJsonProvider implements Provider {
       const text = await res.text();
       const hint = res.status >= 300 && res.status < 400
         ? " (redirects are not followed; point apiBase at the final address)" : "";
-      throw new Error(`HTTP ${res.status}${hint} from ${sanitizeUrl(url)}: ${redactKey(text.slice(0, 300), key)}`);
+      const err = new Error(`HTTP ${res.status}${hint} from ${sanitizeUrl(url)}: ${redactKey(text.slice(0, 300), key)}`);
+      (err as { status?: number }).status = res.status;
+      throw withRetryAfter(err, res);
     }
     let j: Record<string, unknown>;
     try {
@@ -499,6 +597,7 @@ export class OpenAIJsonProvider implements Provider {
       content: typeof msg.content === "string" ? msg.content : null,
       toolCalls: toolCallsOf(msg),
       usage: usageOf(j.usage),
+      ...(choice.finish_reason === "length" ? { cut: "output-limit" as const } : {}),
     };
   }
 }

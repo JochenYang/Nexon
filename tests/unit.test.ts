@@ -44,7 +44,18 @@ test("runtime prompt stays concise and names the tools", () => {
   assert.match(p, /Tools: bash, read, write, edit, grep, find, fetch, websearch, session_search\./);
   assert.ok(!p.includes("Memory:"), "a folder that is not trusted is told nothing about memory");
   assert.match(p, /transcript\.json/);
-  assert.equal(BASH_TOOL.function.name, "bash");
+  assert.equal((BASH_TOOL([]) as { function: { name: string } }).function.name, "bash");
+});
+
+test("the bash tool describes how a sub-agent task and its report are used", () => {
+  const text = String((BASH_TOOL([]) as { function: { description: string } }).function.description);
+  assert.match(text, /SUBTASK\.md/);
+  assert.match(text, /verbatim, not a paraphrase/);
+  assert.match(text, /SUBDIR\/log\/result\.md/);
+  assert.match(text, /exit code is non-zero unless the run finished/);
+  assert.match(text, /final-reply\.txt/);
+  assert.match(text, /Do not restate what the report says/);
+  assert.match(text, /worker model is configured/);
 });
 
 test("filterEnv drops secrets by default and honors inherit=core", () => {
@@ -65,6 +76,14 @@ test("truncateMiddle keeps head, tail and a truncation marker", () => {
   assert.ok(r.text.startsWith("0"), "head kept");
   assert.ok(r.text.includes("…") || r.text.includes("trunc"), "a truncation marker is present");
   assert.ok(r.text.endsWith("9"), "tail kept");
+});
+
+test("truncateMiddle tells the model how to page through the saved full output", () => {
+  const r = truncateMiddle("0123456789".repeat(100), 400, "/tmp/full.txt");
+  assert.equal(r.truncated, true);
+  assert.match(r.text, /full output: \/tmp\/full\.txt/);
+  assert.match(r.text, /grep that file first, then read the range/);
+  assert.match(r.text, /do not print the whole file/);
 });
 
 test("costOf computes input/output/cached correctly", () => {

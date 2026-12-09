@@ -14,7 +14,9 @@ import {
   type Variants,
 } from "motion/react";
 import {
+  Children,
   createContext,
+  isValidElement,
   type ReactNode,
   useCallback,
   useContext,
@@ -62,6 +64,10 @@ const PANEL_RADIUS = 16;
 const GAP = 8;
 // The surface starts as a thin lip flush against the trigger's edge.
 const LIP = 8;
+// Past this many options the rows are drawn without their own reveal. A provider can list hundreds
+// of models; one motion component per row costs more to mount and to paint than the reveal is
+// worth, and the panel's own unfold still carries the entrance.
+const PLAIN_ROWS_FROM = 40;
 const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
 
 // `custom` is the instant flag: rows of a list opened from the keyboard are
@@ -125,6 +131,8 @@ const ActiveOptionContext = createContext<ActiveOption>({
   glide: true,
   setActive: () => {},
 });
+// Set by the content for a list long enough to drop the per-row reveal.
+const PlainRowsContext = createContext(false);
 
 function useSelectContext(component: string) {
   const ctx = useContext(SelectContext);
@@ -162,6 +170,41 @@ export interface SelectProps {
   children: ReactNode;
 }
 
+// The options as their elements declare them, read without mounting them. A closed panel keeps no
+// option DOM, so the trigger's label and the keyboard's rows cannot wait for the options to
+// register themselves.
+function declaredOptions(
+  children: ReactNode,
+): Map<string, { label: string; disabled: boolean }> {
+  const found = new Map<string, { label: string; disabled: boolean }>();
+  const walk = (nodes: ReactNode) => {
+    Children.forEach(nodes, (node) => {
+      if (!isValidElement(node)) return;
+      const props = node.props as {
+        value?: unknown;
+        label?: unknown;
+        disabled?: unknown;
+        children?: ReactNode;
+      };
+      if (node.type === SelectItem && typeof props.value === "string") {
+        found.set(props.value, {
+          label:
+            typeof props.label === "string"
+              ? props.label
+              : typeof props.children === "string"
+                ? props.children
+                : props.value,
+          disabled: props.disabled === true,
+        });
+        return;
+      }
+      if (props.children !== undefined) walk(props.children);
+    });
+  };
+  walk(children);
+  return found;
+}
+
 export function Select({
   value,
   defaultValue,
@@ -185,6 +228,7 @@ export function Select({
   const [placement, setPlacement] = useState<Placement>("bottom");
   const [instant, setInstant] = useState(false);
   const picked = useRef(false);
+  const declared = useMemo(() => declaredOptions(children), [children]);
 
   const controlled = value !== undefined;
   const current = controlled ? value : internal;
@@ -238,17 +282,27 @@ export function Select({
     [controlled, onValueChange, close, playSelect],
   );
 
+  // Options written as elements already told us their names, so they never register. An option the
+  // scan cannot see (one rendered by a component of its own) registers while it is mounted; its
+  // last known name stays for the trigger after the panel has closed, and it leaves the keyboard's
+  // rows with the panel.
+  const declaredRef = useRef(declared);
+  declaredRef.current = declared;
+  const [mounted, setMounted] = useState<Set<string>>(() => new Set());
   const register = useCallback((v: string, label: string, disabled: boolean) => {
+    if (declaredRef.current.has(v)) return;
     setLabels((m) => {
       const entry = m.get(v);
       if (entry?.label === label && entry.disabled === disabled) return m;
       return new Map(m).set(v, { label, disabled });
     });
+    setMounted((s) => (s.has(v) ? s : new Set(s).add(v)));
   }, []);
   const unregister = useCallback((v: string) => {
-    setLabels((m) => {
-      if (!m.has(v)) return m;
-      const next = new Map(m);
+    if (declaredRef.current.has(v)) return;
+    setMounted((s) => {
+      if (!s.has(v)) return s;
+      const next = new Set(s);
       next.delete(v);
       return next;
     });
@@ -273,13 +327,18 @@ export function Select({
   useDismiss(open, dismiss, rootRef);
 
   const rows = useMemo(
-    () =>
-      Array.from(labels, ([id, entry]) => ({
+    () => [
+      ...Array.from(declared, ([id, entry]) => ({
         id,
         label: entry.label,
         disabled: entry.disabled,
       })),
-    [labels],
+      // What registered itself and is on screen now; a name that left with the panel is no row.
+      ...Array.from(labels).flatMap(([id, entry]) => (mounted.has(id)
+        ? [{ id, label: entry.label, disabled: entry.disabled }]
+        : [])),
+    ],
+    [declared, labels, mounted],
   );
 
   const ctx = useMemo<SelectContextValue>(
@@ -290,7 +349,10 @@ export function Select({
       select,
       register,
       unregister,
-      labelFor: (v) => (v === undefined ? undefined : labels.get(v)?.label),
+      labelFor: (v) =>
+        v === undefined
+          ? undefined
+          : (declared.get(v)?.label ?? labels.get(v)?.label),
       rows,
       close,
       instant,
@@ -311,6 +373,7 @@ export function Select({
       register,
       unregister,
       labels,
+      declared,
       rows,
       close,
       instant,
@@ -342,18 +405,25 @@ export interface SelectTriggerProps {
   "aria-labelledby"?: string;
   /** A stable hook for tests, since the wording of the name changes with the language. */
   "data-testid"?: string;
+  /**
+   * The settings rows' size: 32px tall with 8px corners, like their other fields, instead of the
+   * library's 40px pill.
+   * design-exception: diverges from beUI / 触发条件：beUI 给 SelectTrigger 提供 size 变体时 / 何时回来：换回 registry 版本并删掉这个开关
+   */
+  compact?: boolean;
 }
 
-export function SelectTrigger({ className, children, ...aria }: SelectTriggerProps) {
+export function SelectTrigger({ className, children, compact = false, ...aria }: SelectTriggerProps) {
   const ctx = useSelectContext("SelectTrigger");
   const isTop = ctx.placement === "top";
+  const radius = compact ? 8 : TRIGGER_RADIUS;
   // The edge facing the panel flattens while the panel is attached to it and
   // rounds back as the panel pulls away - the two pinch apart - on the same
   // curve the panel moves on. The far edge stays rounded.
   const nearRadius = useTransform(
     ctx.progress,
     [0, 0.2, 0.4, 1],
-    [TRIGGER_RADIUS, 0, 0, TRIGGER_RADIUS],
+    [radius, 0, 0, radius],
   );
   const rotate = useTransform(ctx.progress, (p) =>
     ctx.reduce ? (ctx.open ? 180 : 0) : Math.min(1, Math.max(0, p)) * 180,
@@ -379,15 +449,17 @@ export function SelectTrigger({ className, children, ...aria }: SelectTriggerPro
         }
       }}
       style={{
-        borderTopLeftRadius: ctx.reduce || !isTop ? TRIGGER_RADIUS : nearRadius,
-        borderTopRightRadius: ctx.reduce || !isTop ? TRIGGER_RADIUS : nearRadius,
-        borderBottomLeftRadius: ctx.reduce || isTop ? TRIGGER_RADIUS : nearRadius,
-        borderBottomRightRadius: ctx.reduce || isTop ? TRIGGER_RADIUS : nearRadius,
+        borderTopLeftRadius: ctx.reduce || !isTop ? radius : nearRadius,
+        borderTopRightRadius: ctx.reduce || !isTop ? radius : nearRadius,
+        borderBottomLeftRadius: ctx.reduce || isTop ? radius : nearRadius,
+        borderBottomRightRadius: ctx.reduce || isTop ? radius : nearRadius,
       }}
       className={cn(
-        "relative z-10 flex h-10 w-full items-center justify-between gap-2 border border-border bg-background px-4 text-sm text-foreground outline-none transition-colors",
-        "hover:border-(--color-border-strong) focus-visible:ring-2 focus-visible:ring-foreground/20",
-        "disabled:pointer-events-none disabled:opacity-50",
+        "relative z-10 flex w-full items-center justify-between gap-2 border border-border bg-background text-foreground outline-none transition-colors",
+        "hover:border-(--color-border-strong) disabled:pointer-events-none disabled:opacity-50",
+        compact
+          ? "h-8 px-2.5 text-body focus-visible:ring-1 focus-visible:ring-ring/30"
+          : "h-10 px-4 text-sm focus-visible:ring-2 focus-visible:ring-foreground/20",
         className,
       )}
     >
@@ -478,10 +550,11 @@ export function SelectContent({ className, children }: SelectContentProps) {
     [activeId, glide, moveTo],
   );
 
-  // Keep descendants laid out while hidden: display:none resets nested
-  // scrollers in Chromium. Collapse only the hidden outer footprint after
-  // exit so it cannot extend page scrolling. Opening restores the full box
-  // before measurement or focus; neither layout change is animated.
+  // A closed panel carries no options: a provider can list hundreds of models, and a hidden row
+  // still costs its element, its motion component and its registration. The options mount when the
+  // panel first opens and leave again once it has folded away. The hidden outer footprint is
+  // collapsed after exit so it cannot extend page scrolling; opening restores the full box before
+  // measurement or focus, and neither layout change is animated.
   const [exiting, setExiting] = useState(false);
   const [wasOpen, setWasOpen] = useState(open);
   if (open !== wasOpen) {
@@ -517,6 +590,7 @@ export function SelectContent({ className, children }: SelectContentProps) {
   }, [open, ctx.triggerId, setPlacement]);
 
   const isTop = ctx.placement === "top";
+  const plain = ctx.rows.length >= PLAIN_ROWS_FROM;
 
   // Reveal a full-size panel from its near edge. No ancestor scales the list,
   // so rows, borders and shadow keep their natural thickness. The clip and
@@ -581,22 +655,27 @@ export function SelectContent({ className, children }: SelectContentProps) {
         marginBottom: isTop ? GAP : 0,
       }}
       // flush against the trigger, then separates into its own rounded pill;
-      // sits above or below depending on available space
+      // sits above or below depending on available space. A long list scrolls
+      // inside the panel instead of growing past the window; the bar is
+      // hidden, as on the other scrolling lists in the library.
       className={cn(
         // The same soft shadow as the menus, so floating lists read as one family.
-        "absolute left-0 right-0 z-20 overflow-hidden border border-border bg-background shadow-[0_8px_24px_-8px_rgb(0_0_0/0.16)]",
+        "absolute left-0 right-0 z-20 overflow-y-auto overscroll-contain border border-border bg-background shadow-[0_8px_24px_-8px_rgb(0_0_0/0.16)]",
+        "max-h-[min(16rem,calc(100vh-1.5rem))] [-ms-overflow-style:none] scrollbar-none [&::-webkit-scrollbar]:hidden",
         isTop ? "bottom-full" : "top-full",
         className,
       )}
     >
       <ActiveOptionContext.Provider value={active}>
-        <motion.div
-          initial={false}
-          animate={open ? "show" : "hidden"}
-          className="p-2"
-        >
-          {children}
-        </motion.div>
+        <PlainRowsContext.Provider value={plain}>
+          <motion.div
+            initial={false}
+            animate={open ? "show" : "hidden"}
+            className="p-2"
+          >
+            {present ? children : null}
+          </motion.div>
+        </PlainRowsContext.Provider>
       </ActiveOptionContext.Provider>
     </motion.div>
   );
@@ -626,6 +705,7 @@ export function SelectItem({
 }: SelectItemProps) {
   const ctx = useSelectContext("SelectItem");
   const { activeId, glide, setActive } = useContext(ActiveOptionContext);
+  const plain = useContext(PlainRowsContext);
   const selected = ctx.value === value;
   const active = activeId === value;
   const label = name ?? (typeof children === "string" ? children : value);
@@ -635,8 +715,7 @@ export function SelectItem({
   }, [ctx.register, value, label, disabled]);
   useLayoutEffect(() => () => ctx.unregister(value), [ctx.unregister, value]);
 
-  return (
-    <motion.div custom={ctx.instant} variants={ctx.reduce ? undefined : ITEM_VARIANTS}>
+  const row = (
       <button
         type="button"
         role="option"
@@ -671,6 +750,12 @@ export function SelectItem({
         <span className="flex min-w-0 flex-1 items-center gap-2">{children}</span>
         {selected ? <Check aria-hidden="true" className="h-3.5 w-3.5 shrink-0" /> : null}
       </button>
+  );
+  // A long list is simply there with its panel; only a short one reveals its rows.
+  if (plain) return <div>{row}</div>;
+  return (
+    <motion.div custom={ctx.instant} variants={ctx.reduce ? undefined : ITEM_VARIANTS}>
+      {row}
     </motion.div>
   );
 }

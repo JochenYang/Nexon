@@ -13,6 +13,7 @@
 import { useRef, useState, type JSX } from "react";
 import {
   ArrowLeft,
+  Bot,
   Brain,
   Cpu,
   Database,
@@ -33,6 +34,7 @@ import { GeneralPage, AppearancePage, ShortcutsPage } from "./pages/general";
 import { ExtensionsPage } from "./pages/extensions";
 import { MemoryPage } from "./pages/memory";
 import { ModelsPage } from "./pages/models";
+import { SubagentsPage } from "./pages/subagents";
 import { TerminalPage } from "./pages/terminal";
 import { DataPage, ToolsPage } from "./pages/tools";
 import { useSettingsStrings } from "./use-settings-strings";
@@ -43,6 +45,7 @@ export type SettingsPageId =
   | "shortcuts"
   | "terminal"
   | "models"
+  | "subagents"
   | "memory"
   | "tools"
   | "extensions"
@@ -55,6 +58,7 @@ const PAGES: { id: SettingsPageId; title: string; lede: string; icon: LucideIcon
   { id: "shortcuts", title: "pageShortcuts", lede: "pageShortcutsLede", icon: Keyboard },
   { id: "terminal", title: "pageTerminal", lede: "pageTerminalLede", icon: SquareTerminal },
   { id: "models", title: "pageModels", lede: "pageModelsLede", icon: Cpu },
+  { id: "subagents", title: "pageSubagents", lede: "pageSubagentsLede", icon: Bot },
   { id: "memory", title: "pageMemory", lede: "pageMemoryLede", icon: Brain },
   { id: "tools", title: "pageTools", lede: "pageToolsLede", icon: Wrench },
   { id: "extensions", title: "pageExtensions", lede: "pageExtensionsLede", icon: Puzzle },
@@ -63,7 +67,8 @@ const PAGES: { id: SettingsPageId; title: string; lede: string; icon: LucideIcon
 
 export interface SettingsWindowProps {
   settings: Record<string, unknown>;
-  change: (key: string, value: unknown) => void;
+  /** Saves one key; the reason when the service refused it, null when it was saved. */
+  change: (key: string, value: unknown, quiet?: boolean) => Promise<string | null>;
   session: SessionState | null;
   overview: Overview | null;
   onClose: () => void;
@@ -154,6 +159,7 @@ export function SettingsWindow({
             {page === "shortcuts" ? <ShortcutsPage /> : null}
             {page === "terminal" ? <TerminalPage settings={settings} change={change} /> : null}
             {page === "models" ? <ModelsPage settings={settings} change={change} session={session} /> : null}
+            {page === "subagents" ? <SubagentsPage settings={settings} change={change} /> : null}
             {page === "memory" ? (
               <MemoryPage projects={overview?.projects ?? []} current={session?.cwd ?? overview?.cwd ?? ""} />
             ) : null}

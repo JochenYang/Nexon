@@ -111,7 +111,7 @@ export interface BuiltinToolSummary {
  * always listed, even when it cannot work in this folder: the settings page still needs its row.
  */
 export function builtinToolSummaries(): BuiltinToolSummary[] {
-  return [BASH_TOOL, ...BUILTIN_TOOL_DEFINITIONS].flatMap((definition) => {
+  return [BASH_TOOL(), ...BUILTIN_TOOL_DEFINITIONS].flatMap((definition) => {
     const name = toolDefinitionName(definition);
     if (name === null) return [];
     const description = (definition as { function?: { description?: unknown } }).function?.description;

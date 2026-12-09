@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 import path from "node:path";
 import { Agent } from "./agent.js";
-import { loadConfig } from "./config.js";
+import { loadConfig, loadHomeConfig } from "./config.js";
+import { isReasoningEffort } from "./provider.js";
 import { listHooks, type HookSpec } from "./hooks.js";
-import { nexonHome, recordTamper, trustedFile } from "./session.js";
+import { loadSettings, nexonHome, recordTamper, trustedFile } from "./session.js";
+import { resolveSubagent } from "./subagents.js";
 import { scheduledMode, unattendedGate } from "./scheduler.js";
 import {
   pinNexonDir,
@@ -43,6 +45,7 @@ Task options:
   --session DIR       Session directory (default: .nexon-session in the working directory)
   --config FILE       JSON config file
   --model NAME        Model name (overrides config)
+  --subagent NAME     Run this task as the named sub-agent: its model, provider, effort, tools and instructions
   --workdir DIR       Bash working directory
   --max-turns N       Max loop iterations
   --json-provider     Use non-streaming Chat Completions (for relays without SSE)
@@ -158,33 +161,40 @@ if (args[0] === "web") {
     process.exit(0);
   }
 
-  let task = val("--task");
-  if (!task) {
-    const tf = val("--task-file");
-    if (tf) {
-      const fs = await import("node:fs");
-      task = fs.readFileSync(tf, "utf8");
-    } else {
-      const positional = args.filter((a) => !a.startsWith("-") && a !== val("--session") && a !== val("--config") && a !== val("--model") && a !== val("--workdir") && a !== val("--max-turns"));
-      task = positional[0];
-    }
-  }
-  if (!task) {
-    const { tuiAvailable, startTui } = await import("./tui.js");
-    if (tuiAvailable()) {
-      const { code } = await startTui({
-        cwd: process.cwd(),
-        sessionDir: val("--session"),
-        home: process.env.NEXON_HOME,
-        model: val("--model"),
-      });
-      process.exitCode = code;
-    } else {
-      console.error("nexon: no task given. See --help.");
-      process.exitCode = 2;
-    }
+  // A named sub-agent brings its own provider, while --json-provider forces the legacy transport
+  // and drops that choice entirely. Refuse the combination before a task file is even read.
+  if (args.includes("--json-provider") && val("--subagent") !== undefined) {
+    console.error("nexon: --subagent and --json-provider cannot be used together.");
+    process.exitCode = 2;
   } else {
-    await runTask(task);
+    let task = val("--task");
+    if (!task) {
+      const tf = val("--task-file");
+      if (tf) {
+        const fs = await import("node:fs");
+        task = fs.readFileSync(tf, "utf8");
+      } else {
+        const positional = args.filter((a) => !a.startsWith("-") && a !== val("--session") && a !== val("--config") && a !== val("--model") && a !== val("--workdir") && a !== val("--max-turns") && a !== val("--subagent"));
+        task = positional[0];
+      }
+    }
+    if (!task) {
+      const { tuiAvailable, startTui } = await import("./tui.js");
+      if (tuiAvailable()) {
+        const { code } = await startTui({
+          cwd: process.cwd(),
+          sessionDir: val("--session"),
+          home: process.env.NEXON_HOME,
+          model: val("--model"),
+        });
+        process.exitCode = code;
+      } else {
+        console.error("nexon: no task given. See --help.");
+        process.exitCode = 2;
+      }
+    } else {
+      await runTask(task);
+    }
   }
 }
 
@@ -212,13 +222,62 @@ function askTrust(cwd: string): Promise<string> {
   });
 }
 
+/** A non-empty text setting; a hand-edited value of another type is ignored rather than guessed. */
+function textSetting(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() !== "" ? value.trim() : undefined;
+}
+
 /** The one-off task path: one agent loop, its reply on stdout. */
 async function runTask(task: string): Promise<void> {
   const quiet = args.includes("--quiet");
   const useJson = args.includes("--json-provider");
   const cfgPath = val("--config");
-  const override: Partial<Config> = {};
-  if (val("--model")) override.model = val("--model");
+  const home = nexonHome();
+  const settings = loadSettings(home);
+  // A named sub-agent is resolved before anything else: an unknown name is a usage error, the
+  // same way an unknown provider is, and must not start a run on the wrong model.
+  const subagentName = val("--subagent");
+  const subagent = subagentName === undefined ? null : resolveSubagent(home, subagentName);
+  if (subagentName !== undefined && subagent === null) {
+    console.error(`nexon: Unknown sub-agent: ${oneLine(subagentName)}. Run nexon --help for the names.`);
+    process.exitCode = 2;
+    return;
+  }
+  // The person's own `<home>/config.json` is the floor for a task run: the turn cap, recursion
+  // depth, timeouts and compaction settings they chose apply here too. An explicit `--config`
+  // replaces it rather than being layered on top, so what the caller passed is all there is.
+  const override: Partial<Config> = cfgPath ? {} : loadHomeConfig(home);
+  // The home file's `model` is not an explicit request: a provider profile's own default model
+  // outranks it. It still travels as the fallback, so a run against the home endpoint (no profile,
+  // or a profile with no usable model) pairs that endpoint and key with the model written beside
+  // them instead of the kernel default.
+  const fallbackModel = cfgPath ? undefined : textSetting(override.model);
+  if (!cfgPath) delete override.model;
+  const explicitModel = val("--model");
+  if (explicitModel) {
+    override.model = explicitModel;
+  } else if (subagent?.model) {
+    // The profile names where this sub-agent runs; an explicit --model still wins over it.
+    override.model = subagent.model;
+  } else {
+    // A delegated run may be told to use a cheaper model than the conversation that spawned it.
+    // Only this task path reads the setting, so the person's main session is unchanged. The
+    // environment wins over the file, so a wrapper can override it for one call.
+    const workerModel = textSetting(process.env.NEXON_WORKER_MODEL) ?? textSetting(settings.worker_model);
+    if (workerModel) override.model = workerModel;
+  }
+  // A named sub-agent's provider wins over the worker default; the environment still overrides
+  // the saved worker value, and an unnamed run keeps its old behaviour.
+  const workerProvider = subagent?.provider
+    ?? textSetting(process.env.NEXON_WORKER_PROVIDER)
+    ?? textSetting(settings.worker_provider);
+  // A sub-agent's own effort is the first choice; `worker_effort` is the built-in general
+  // sub-agent's effort and the fallback for an installed one that names none. With neither, the
+  // home (or explicit `--config`) file's `reasoningEffort` stays in place as the last resort.
+  const subagentEffort = subagent?.effort;
+  const workerEffort = textSetting(settings.worker_effort);
+  if (subagentEffort) override.reasoningEffort = subagentEffort;
+  else if (workerEffort && isReasoningEffort(workerEffort)) override.reasoningEffort = workerEffort;
   if (val("--workdir")) override.workdir = val("--workdir");
   if (val("--max-turns")) {
     const n = Number(val("--max-turns"));
@@ -235,7 +294,6 @@ async function runTask(task: string): Promise<void> {
   // trust gate and the command gate must judge that folder, not wherever the CLI was started.
   const effective = { ...loadConfig(cfgPath), ...override };
   const cwd = path.resolve(effective.workdir);
-  const home = nexonHome();
 
   // NEXON_HOME holds the trust list, the quarantine list and the user's hooks. If the model can reach
   // it from the working directory, it can re-trust its own folder or edit the guard it must obey.
@@ -314,30 +372,55 @@ async function runTask(task: string): Promise<void> {
       }));
     },
   });
-  agent = new Agent({
-    sessionDir,
-    task,
-    configPath: cfgPath,
-    configOverride: override,
-    useJsonProvider: useJson,
-    resume,
-    hooks,
-    onEvent: (kind, data) => {
-      if (quiet) return;
-      if (kind === "model_call" || kind === "done" || kind === "error" || kind === "context_edit") {
-        console.error(`[nexon:${kind}]`, JSON.stringify(data));
-      } else if (kind === "tool") {
-        const d = data as { command?: string };
-        // The command is model-generated: a raw ESC/CR would repaint the terminal or forge a log line.
-        console.error(`[nexon:tool] $ ${oneLine(d.command ?? "").slice(0, 160)}`);
-      }
-    },
-  });
+  try {
+    agent = new Agent({
+      sessionDir,
+      task,
+      configPath: cfgPath,
+      configOverride: override,
+      ...(fallbackModel ? { fallbackModel } : {}),
+      ...(workerProvider ? { providerId: workerProvider } : {}),
+      ...(subagent && subagent.instructions.trim() ? { promptSuffix: subagent.instructions } : {}),
+      ...(subagent && subagent.tools !== null ? { allowedTools: subagent.tools } : {}),
+      useJsonProvider: useJson,
+      resume,
+      hooks,
+      onEvent: (kind, data) => {
+        if (quiet) return;
+        if (kind === "model_call" || kind === "done" || kind === "error" || kind === "context_edit") {
+          console.error(`[nexon:${kind}]`, JSON.stringify(data));
+        } else if (kind === "tool") {
+          const d = data as { command?: string };
+          // The command is model-generated: a raw ESC/CR would repaint the terminal or forge a log line.
+          console.error(`[nexon:tool] $ ${oneLine(d.command ?? "").slice(0, 160)}`);
+        }
+      },
+    });
+  } catch (err) {
+    // A worker setting names an outside value (an environment variable or settings.json); an unknown
+    // or disabled provider must be a readable usage error, not a stack trace.
+    console.error(`nexon: ${oneLine(err instanceof Error ? err.message : String(err))}`);
+    process.exitCode = 2;
+    return;
+  }
   // Nobody is at the screen: the scheduled permission mode decides, and anything it would ask
   // about is refused.
   agent.setGate(async (command, tool) => unattendedGate(command, scheduledMode(home), cwd, home, tool));
 
   const result = await agent.run();
+  // The report is the folder's record; the command line is where its absence ends a process.
+  // An embedded service session keeps running with the run's own status instead.
+  const reportFailure = agent?.reportFailure ?? null;
+  if (reportFailure !== null) {
+    console.error(
+      `nexon: the run report at ${oneLine(path.join(sessionDir, "log", "result.md"))} could not be written: `
+      + oneLine(reportFailure),
+    );
+    process.exitCode = 1;
+  }
+  // A one-off run tells its caller how it ended through the exit code too: a report that says
+  // "failed" must not exit 0, or a shell pipeline takes a half-finished task as done.
+  if (result.status !== "done") process.exitCode = 1;
   if (tampered !== null) {
     // A half-finished answer must not look like a complete one.
     console.error(`nexon: Stopped: the project's .nexon/ changed during the run (${oneLine(tampered)}).`);

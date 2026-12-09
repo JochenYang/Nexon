@@ -13,7 +13,15 @@
  */
 
 import type { ChatMessage, Config, ModelReply, ToolCall, Usage } from "../types.js";
-import { resolveReasoning, toolArguments, type ChatOpts, type Provider } from "../provider.js";
+import {
+  DEFAULT_RETRY_BUDGET_MS,
+  parseRetryAfter,
+  resolveReasoning,
+  retryAfterOf,
+  toolArguments,
+  type ChatOpts,
+  type Provider,
+} from "../provider.js";
 import { sanitizeText, sanitizeUrl } from "../trace.js";
 
 export interface ResponsesOptions {
@@ -356,10 +364,14 @@ function parseReply(
     });
   }
 
+  const cutByOutputLimit = root.status === "incomplete"
+    && asRecord(root.incomplete_details)?.reason === "max_output_tokens";
+
   return {
     content: content || null,
     toolCalls,
     usage: usageOf(root.usage),
+    ...(cutByOutputLimit ? { cut: "output-limit" as const } : {}),
     ...(searches.length ? { native: items } : {}),
   };
 }
@@ -492,6 +504,8 @@ interface StreamState {
   calls: Map<number, { id: string; name: string; args: string }>;
   usage: Usage;
   completed: boolean;
+  /** The API said the reply was cut off by the model's output limit. */
+  cut: boolean;
   /** Output items by index, kept verbatim for a reply that used server-side search. */
   items: Map<number, Block>;
   /** The final output item list when the gateway sends one. */
@@ -508,6 +522,7 @@ function newStreamState(): StreamState {
     calls: new Map(),
     usage: { promptTokens: 0, completionTokens: 0, cachedPromptTokens: 0 },
     completed: false,
+    cut: false,
     items: new Map(),
     searches: [],
     started: new Set(),
@@ -615,6 +630,7 @@ function stateToReply(state: StreamState): ModelReply {
     content: state.content || null,
     toolCalls,
     usage: state.usage,
+    ...(state.cut ? { cut: "output-limit" as const } : {}),
     ...(native.some(isSearchItem) ? { native } : {}),
   };
 }
@@ -692,12 +708,18 @@ export class OpenAIResponsesProvider implements Provider {
     // did, with what was said kept in the message.
     let emitted = false;
     const report = onEvent ? (event: unknown) => { emitted = true; onEvent(event); } : undefined;
+    const budget = opts?.retryBudgetMs ?? DEFAULT_RETRY_BUDGET_MS;
+    const startedAt = Date.now();
     for (let attempt = 0; ; attempt += 1) {
       try {
         return await this.request(messages, tools, cfg, report, opts);
       } catch (err) {
         if (emitted || attempt >= RETRY_DELAYS_MS.length || opts?.signal?.aborted || !worthRetrying(err)) throw err;
-        await wait(RETRY_DELAYS_MS[attempt], opts?.signal);
+        // A response that asked for a longer wait gets it, unless the call as a whole would then
+        // run past its budget.
+        const delay = Math.max(RETRY_DELAYS_MS[attempt], retryAfterOf(err) ?? 0);
+        if (Date.now() - startedAt + delay > budget) throw err;
+        await wait(delay, opts?.signal);
         if (opts?.signal?.aborted) throw err;
       }
     }
@@ -739,6 +761,8 @@ export class OpenAIResponsesProvider implements Provider {
         const text = await res.text().catch(() => "");
         const err = new Error(`Responses HTTP ${res.status} from ${sanitizeUrl(url)}: ${redact(text, key)}`);
         (err as { status?: number }).status = res.status;
+        const wait = parseRetryAfter(res.headers);
+        if (wait !== undefined) (err as { retryAfterMs?: number }).retryAfterMs = wait;
         throw err;
       }
 
@@ -850,6 +874,10 @@ export class OpenAIResponsesProvider implements Provider {
       if (type === "response.completed" || type === "response.incomplete") {
         state.completed = true;
         const response = asRecord(event.response);
+        if (type === "response.incomplete"
+          && asRecord(response?.incomplete_details)?.reason === "max_output_tokens") {
+          state.cut = true;
+        }
         if (response) {
           state.usage = usageOf(response.usage);
           // Some gateways only send the final item list; fill in anything the

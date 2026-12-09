@@ -173,7 +173,7 @@ export function SchedulesPage() {
           <div className="grid gap-3 md:grid-cols-2">
             <Field label={t("scheduleWhen")}>
               <Select value={form.mode} onValueChange={(value) => setForm((c) => ({ ...c, mode: value as Mode }))}>
-                <SelectTrigger className="w-full" aria-label={t("scheduleWhen")} data-testid="schedule-mode"><SelectValue /></SelectTrigger>
+                <SelectTrigger compact className="w-full" aria-label={t("scheduleWhen")} data-testid="schedule-mode"><SelectValue /></SelectTrigger>
                 <SelectContent>
                   <SelectItem value="every">{t("scheduleModeEvery")}</SelectItem>
                   <SelectItem value="cron">{t("scheduleModeCron")}</SelectItem>

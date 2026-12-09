@@ -521,7 +521,10 @@ test("cli: a trusted folder passes the gate and the unattended policy refuses it
         home,
       );
       assert.notEqual(result.status, 3, result.stderr);
-      assert.notEqual(result.status, 1, "an unchanged .nexon/ does not stop the run");
+      // The refusing endpoint ends the run as an ordinary failure, which now exits 1. What must
+      // not happen is the tamper stop: an unchanged .nexon/ is not a reason to stop.
+      assert.equal(result.status, 1, result.stderr);
+      assert.doesNotMatch(result.stderr, /changed during the run/);
     });
 
     // The mode a one-off run uses with nobody approved it: autonomous unless settings say otherwise.

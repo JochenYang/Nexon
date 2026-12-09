@@ -125,7 +125,7 @@ export function MemoryPage({ projects, current }: { projects: ProjectGroup[]; cu
             setScope(value);
           }}
         >
-          <SelectTrigger className="w-64" aria-label={t("memoryScope")} data-testid="memory-scope">
+          <SelectTrigger compact className="w-64" aria-label={t("memoryScope")} data-testid="memory-scope">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -176,7 +176,7 @@ export function MemoryPage({ projects, current }: { projects: ProjectGroup[]; cu
             </Field>
             <Field label={t("memoryType")}>
               <Select value={form.type} onValueChange={(value) => setForm((c) => ({ ...c, type: value as MemoryKind }))}>
-                <SelectTrigger className="w-full" aria-label={t("memoryType")} data-testid="memory-type"><SelectValue /></SelectTrigger>
+                <SelectTrigger compact className="w-full" aria-label={t("memoryType")} data-testid="memory-type"><SelectValue /></SelectTrigger>
                 <SelectContent>
                   {KINDS.map((kind) => <SelectItem key={kind} value={kind}>{t(KIND_LABELS[kind])}</SelectItem>)}
                 </SelectContent>

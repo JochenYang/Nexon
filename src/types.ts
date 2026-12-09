@@ -137,13 +137,35 @@ export interface ChatMessage {
   native?: unknown[];
 }
 
+/**
+ * Why a reply stopped before it was whole. `output-limit` means the model hit the output limit its
+ * provider enforces: the text may stop mid-sentence, and a tool call's arguments may be incomplete.
+ * Providers without a reason leave it out.
+ */
+export type ReplyCut = "output-limit";
+
 export interface ModelReply {
   content: string | null;
   toolCalls: ToolCall[];
   usage: Usage;
   /** See {@link ChatMessage.native}; absent for a reply that used no server-side tool. */
   native?: unknown[];
+  /** Set when the provider says the reply was cut off by the model's output limit. */
+  cut?: ReplyCut;
 }
+
+/**
+ * How one model request's prefix relates to the request sent before it, reported on the
+ * `model_call` event:
+ * - `first`: the first request of the session, with nothing to compare it to.
+ * - `identical`: the same system prompt, the same tools and the same messages, in the same order.
+ * - `append-only`: everything the previous request carried is still there, in place, and the
+ *   request only added messages after it — the shape a prefix cache can reuse.
+ * - `diverged`: something in the shared prefix changed (or the request became shorter), so a cache
+ *   built on the previous request cannot answer it. `prefixDiff` names the first difference:
+ *   `"system"`, `"tools"`, or `"message <index>"` (the index in the request's message list).
+ */
+export type RequestPrefix = "first" | "identical" | "append-only" | "diverged";
 
 export interface Meta {
   turn: number;

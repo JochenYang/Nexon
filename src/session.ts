@@ -3,6 +3,7 @@ import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
 import { oneLine } from "./text.js";
+import type { SubagentOverride, SubagentSetting } from "./subagents.js";
 
 /** Where Nexon keeps sessions and settings: `NEXON_HOME`, normally `~/.nexon`. */
 export function nexonHome(): string {
@@ -698,6 +699,29 @@ export interface Settings {
   model?: string | null;
   /** Default provider profile id, as listed by `GET /api/providers`. */
   provider?: string | null;
+  /**
+   * Model a delegated sub-agent runs on, so a job handed to a fresh context can use a cheaper
+   * model while the main session keeps its own. Absent means the sub-agent runs on what a new
+   * conversation would start with — the default profile and its own default model — not on the
+   * open conversation's current pick.
+   */
+  worker_model?: string | null;
+  /** Provider profile id for a delegated sub-agent; absent means the default profile. */
+  worker_provider?: string | null;
+  /**
+   * Reasoning effort for a delegated sub-agent. Absent means the same effort a new session would
+   * start with. It is the built-in `general-purpose` sub-agent's effort, and the fallback for an
+   * installed sub-agent that names none of its own.
+   */
+  worker_effort?: string | null;
+  /**
+   * Named sub-agents the person installed. A model names one with `--subagent NAME`; that run gets
+   * the entry's model, provider, effort, tools and instructions. Written only through the
+   * service, which validates the whole list first.
+   */
+  subagents?: SubagentSetting[] | null;
+  /** Where a built-in sub-agent sends to instead of the default; only model, provider and effort. */
+  subagent_overrides?: Record<string, SubagentOverride> | null;
   /** `system` or a BCP 47 tag the page knows. */
   language?: string | null;
   /** minimal | low | medium | high; absent means the request carries no reasoning parameter. */
@@ -731,9 +755,9 @@ export interface Settings {
 
 const SETTINGS_KEYS = new Set([
   "notify", "web_theme", "progress_updates", "next_question",
-  "model", "provider", "language", "reasoning_effort", "scheduled_mode",
+  "model", "provider", "worker_model", "worker_provider", "worker_effort", "language", "reasoning_effort", "scheduled_mode",
   "terminal_shell", "terminal_prompt", "auto_compact", "search_url", "websearch_enabled", "disabled_tools",
-  "show_thinking",
+  "show_thinking", "subagents", "subagent_overrides",
 ]);
 
 export function settingsPath(home = nexonHome()): string {

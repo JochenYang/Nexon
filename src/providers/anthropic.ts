@@ -1,5 +1,14 @@
 import type { ChatMessage, Config, ModelReply, ToolCall, Usage } from "../types.js";
-import { resolveReasoning, toolArguments, type ChatOpts, type Provider, type ReasoningEffort } from "../provider.js";
+import {
+  DEFAULT_RETRY_BUDGET_MS,
+  parseRetryAfter,
+  resolveReasoning,
+  retryAfterOf,
+  toolArguments,
+  type ChatOpts,
+  type Provider,
+  type ReasoningEffort,
+} from "../provider.js";
 import { sanitizeText, sanitizeUrl } from "../trace.js";
 import { anthropicBaseUrl } from "./url.js";
 
@@ -423,6 +432,7 @@ function parseReply(
     content: texts.length ? texts.join("") : null,
     toolCalls,
     usage: usageFrom(root.usage),
+    ...(root.stop_reason === "max_tokens" ? { cut: "output-limit" as const } : {}),
     ...(usedServerTool ? { native } : {}),
   };
 }
@@ -612,12 +622,18 @@ export class AnthropicProvider implements Provider {
     // did, with what was said kept in the message.
     let emitted = false;
     const report = onEvent ? (event: unknown) => { emitted = true; onEvent(event); } : undefined;
+    const budget = opts?.retryBudgetMs ?? DEFAULT_RETRY_BUDGET_MS;
+    const startedAt = Date.now();
     for (let attempt = 0; ; attempt += 1) {
       try {
         return await this.request(messages, tools, cfg, report, opts);
       } catch (err) {
         if (emitted || attempt >= RETRY_DELAYS_MS.length || opts?.signal?.aborted || !worthRetrying(err)) throw err;
-        await wait(RETRY_DELAYS_MS[attempt], opts?.signal);
+        // A response that asked for a longer wait gets it, unless the call as a whole would then
+        // run past its budget.
+        const delay = Math.max(RETRY_DELAYS_MS[attempt], retryAfterOf(err) ?? 0);
+        if (Date.now() - startedAt + delay > budget) throw err;
+        await wait(delay, opts?.signal);
         if (opts?.signal?.aborted) throw err;
       }
     }
@@ -670,6 +686,8 @@ export class AnthropicProvider implements Provider {
         const text = await res.text().catch(() => "");
         const err = new Error(`Anthropic HTTP ${res.status} from ${sanitizeUrl(url)}: ${redactKey(text, key)}`);
         (err as { status?: number }).status = res.status;
+        const wait = parseRetryAfter(res.headers);
+        if (wait !== undefined) (err as { retryAfterMs?: number }).retryAfterMs = wait;
         throw err;
       }
 
@@ -749,6 +767,8 @@ export class AnthropicProvider implements Provider {
     const usage: Usage = { promptTokens: 0, completionTokens: 0, cachedPromptTokens: 0 };
     /** Query by server_tool_use id, so its result block can be reported with it. */
     const queries = new Map<string, string>();
+    /** Why the API says the reply stopped; `max_tokens` means it hit the output limit. */
+    let stopReason = "";
     let buf = "";
 
     const handle = (line: string) => {
@@ -833,6 +853,9 @@ export class AnthropicProvider implements Provider {
         return;
       }
       if (type === "message_delta") {
+        // `stop_reason` travels in the delta object, not beside it.
+        const stop = asRecord(event.delta)?.stop_reason;
+        if (typeof stop === "string" && stop) stopReason = stop;
         const deltaUsage = asRecord(event.usage);
         if (deltaUsage) {
           if (typeof deltaUsage.output_tokens === "number") usage.completionTokens = deltaUsage.output_tokens;
@@ -921,6 +944,7 @@ export class AnthropicProvider implements Provider {
       content: texts.length ? texts.join("") : null,
       toolCalls,
       usage,
+      ...(stopReason === "max_tokens" ? { cut: "output-limit" as const } : {}),
       ...(usedServerTool ? { native } : {}),
     };
   }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DICTIONARIES, LOCALES, resolveLocale } from "../desktop/renderer/src/i18n";
+import { DICTIONARIES, LOCALES, LOCALE_NAMES, resolveLocale } from "../desktop/renderer/src/i18n";
 
 const NAMESPACES = ["app", "promptInput", "toolApproval", "toolResult", "codeBlock", "message", "aiSidebar"] as const;
 
@@ -33,4 +33,12 @@ test("i18n: an explicit language wins and an unknown one falls back", () => {
   assert.equal(resolveLocale("ja", "zh-CN"), "ja");
   assert.equal(resolveLocale("pt-BR", "zh-CN"), "en");
   assert.equal(resolveLocale("zh-TW", "en"), "zh-CN");   // the same language family, when the exact tag is absent
+});
+
+test("i18n: a language is offered by its own name, never by its tag", () => {
+  for (const locale of LOCALES) {
+    const name = LOCALE_NAMES[locale];
+    assert.ok(typeof name === "string" && name.trim().length > 0, `${locale} has no name`);
+    assert.notEqual(name, locale, `${locale} would be shown as its tag`);
+  }
 });

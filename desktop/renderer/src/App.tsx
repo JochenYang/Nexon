@@ -157,7 +157,8 @@ type Item =
   // its answer, which is what a speed is measured against.
   | { id: string; kind: "stats"; outputTokens: number; inputTokens: number; cachedTokens: number;
       modelMs: number; streamMs: number; /** The answer's tokens in the calls that have a writing window. */
-      rateTokens: number; calls: number; endedAt?: number }
+      rateTokens: number; calls: number; /** Calls whose request no longer started with the previous one's prefix. */
+      diverged: number; endedAt?: number }
   // A line the page adds between the messages, saying what happened around them. Which kind it is
   // decides its words: the page translates them, so they are not the service's own English.
   | { id: string; kind: "note"; text: string; note?: "stall-warning" | "stall-stop" | "compacting" | "compacted" | "auto-compacted" | "context-edited" | "compact-failed" | "retracted" | "retract-failed" | "retract-no-files" | "retract-kept-files"; tokens?: number; summary?: string; usage?: number; window?: number }
@@ -376,6 +377,8 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
         streamMs,
         rateTokens: streamMs > 0 ? answerTokens(count(usage.completionTokens), count(ev.answerChars), count(ev.thinkingChars)) : 0,
         calls: 1,
+        // A call whose prefix changed cannot read what the previous one wrote into the cache.
+        diverged: ev.prefix === "diverged" ? 1 : 0,
       };
       const since = lastIndexOfKind(settled, "user");
       const index = settled.findIndex((item, position) => item.kind === "stats" && position > since);
@@ -390,6 +393,7 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
         streamMs: stats.streamMs + added.streamMs,
         rateTokens: stats.rateTokens + added.rateTokens,
         calls: stats.calls + 1,
+        diverged: stats.diverged + added.diverged,
       }, ...settled.slice(index + 1)];
     }
     case "tool_start": {
@@ -1022,10 +1026,15 @@ function Workbench({ settings, changeSetting }: {
   /** The message this page took back itself, so its own event does not send the thread through a full read. */
   const selfRetract = useRef<number | null>(null);
   const { toasts, showToast, dismissToast } = useAnimatedToastStack();
-  /** Saving a setting, with the refusal said: a save that did not happen must not pass in silence. */
-  const change = useCallback(async (key: string, value: unknown) => {
+  /**
+   * Saving a setting, with the refusal said: a save that did not happen must not pass in silence.
+   * A form that shows the reason itself, beside the button that was pressed, passes `quiet` and
+   * reads the returned reason; everyone else gets the toast and ignores the result.
+   */
+  const change = useCallback(async (key: string, value: unknown, quiet = false) => {
     const reason = await changeSetting(key, value);
-    if (reason) showToast({ title: t("settingNotSaved"), description: reason, status: "error" });
+    if (reason && !quiet) showToast({ title: t("settingNotSaved"), description: reason, status: "error" });
+    return reason;
   }, [changeSetting, showToast, t]);
   const notifyRef = useRef<unknown>(settings.notify);
   // The plan the model keeps; `null` until a session state or a `todo` event carries one.
@@ -2540,7 +2549,9 @@ function Workbench({ settings, changeSetting }: {
                 current={at === turns.length - 1}
                 attachments={attachmentItems}
                 onApprove={approve}
-                onRetract={(n) => void askRetract(n)}
+                // The callback itself, not a wrapper made here: a new function on every render would
+                // redraw every turn of the conversation on every keystroke in the composer.
+                onRetract={askRetract}
                 onFork={forkSession}
                 lastUserMessage={lastUserMessage}
                 showThinking={settings.show_thinking === true}
@@ -4020,6 +4031,8 @@ function TurnFooter({ stats, startedAt }: { stats: StatsRow; startedAt?: number 
   const ended = stats.endedAt ?? 0;
   const seconds = startedAt !== undefined ? Math.max(0, ended - startedAt) : null;
   const rate = tokensPerSecond(stats.rateTokens, stats.streamMs);
+  // How much of what this turn sent was read from the provider's cache rather than paid for again.
+  const cached = stats.inputTokens > 0 ? Math.round((stats.cachedTokens / stats.inputTokens) * 100) : null;
   const time = ended > 0
     ? new Date(ended * 1000).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })
     : null;
@@ -4029,6 +4042,8 @@ function TurnFooter({ stats, startedAt }: { stats: StatsRow; startedAt?: number 
       {seconds !== null ? <span>{t("turnTook", { duration: durationText(seconds, t) })}</span> : null}
       {stats.outputTokens > 0 ? <span>{t("turnTokens", { count: stats.outputTokens })}</span> : null}
       {rate !== null ? <span>{t("turnSpeed", { rate })}</span> : null}
+      {cached !== null ? <span data-testid="turn-cache">{t("turnCacheHit", { percent: cached })}</span> : null}
+      {stats.diverged > 0 ? <span data-testid="turn-prefix-changed">{t("turnPrefixChanged", { count: stats.diverged })}</span> : null}
     </div>
   );
 }

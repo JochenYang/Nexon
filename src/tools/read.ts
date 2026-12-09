@@ -5,7 +5,8 @@
  * `\n` and joined back the same way, so CRLF files keep their `\r` and no line
  * numbers are prefixed (a prefix would be copied into `edit`'s old text). The
  * range is bounded by 1000 lines by default, 2000 lines at most and 100 KB of
- * output; the note at the end names the line where the next read should start.
+ * output; the note at the end gives `next_offset` and `offset_unit "line"` for
+ * the next read.
  * Binary files are refused with their size, never decoded as text. An image is
  * returned as an image part next to the same header; one over 4 MB is named
  * instead of attached.
@@ -36,7 +37,8 @@ export const READ_TOOL = {
     description:
       "Read a file inside the working directory. Returns the file's text without line-number prefixes. "
       + `Starts at line offset (1-based, default 1) and reads limit lines (default ${DEFAULT_READ_LINES}, at most ${MAX_READ_LINES}), `
-      + `and at most ${MAX_READ_BYTES / 1024} KB of output; when truncated, the last line says where the next read starts. `
+      + `and at most ${MAX_READ_BYTES / 1024} KB of output; when truncated, the last line gives next_offset and offset_unit "line" for the next read. `
+      + "Reuse what is already in your context: do not re-read a file only to confirm that a write or edit succeeded. "
       + "The first line names the file, the line range and the total line count. "
       + `Files over ${MAX_TEXT_BYTES / (1024 * 1024)} MB are refused; files that are not valid UTF-8 or contain NUL bytes are refused as binary; a directory is an error. `
       + `A png, jpeg, gif or webp image is returned as an image part (up to ${MAX_IMAGE_BYTES / (1024 * 1024)} MB; larger images are only described). `
@@ -184,7 +186,10 @@ function readText(
       + `use bash cut -c 1-1000 ${JSON.stringify(relative)} or grep to read a slice]`,
     );
   } else if (lineTruncated) {
-    notes.push(`[truncated: next read starts at line ${nextLine}]`);
+    notes.push(
+      `[truncated: lines ${start + 1}-${lastLine} of ${totalLines} shown; next_offset ${nextLine}, offset_unit "line". `
+      + "Call read again with the same path and this exact offset to continue.]",
+    );
   }
   return { ok: true, text: [header, body, ...notes].join("\n") };
 }

@@ -3,6 +3,7 @@ import { test, type TestContext } from "node:test";
 
 import { AnthropicProvider } from "../src/providers/anthropic.js";
 import { OpenAIResponsesProvider } from "../src/providers/responses.js";
+import { OpenAIChatProvider, parseRetryAfter } from "../src/provider.js";
 import type { ChatMessage, Config } from "../src/types.js";
 
 /**
@@ -65,6 +66,13 @@ const textReply = () => streamOf([
   sse({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "hello" } }),
   sse({ type: "content_block_stop", index: 0 }),
   sse({ type: "message_stop" }),
+]);
+
+/** Chat Completions' stream shape: a text delta, then the finish reason. */
+const chatReply = () => streamOf([
+  `data: ${JSON.stringify({ choices: [{ delta: { content: "hello" } }] })}\n\n`,
+  `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n`,
+  "data: [DONE]\n\n",
 ]);
 
 test("Anthropic: a stream that fails before the model says anything is tried again", async (t) => {
@@ -261,4 +269,70 @@ test("Anthropic: an id beside the error, and an error that is a string, are both
     .chat(messages, [], baseCfg, () => undefined)
     .then(() => "", (err: unknown) => (err instanceof Error ? err.message : String(err)));
   assert.match(plain, /plain words/);
+});
+
+test("Retry-After: seconds and HTTP dates are read, anything else yields no instruction, and it is capped", () => {
+  assert.equal(parseRetryAfter(new Headers({ "retry-after": "1" })), 1_000);
+  assert.equal(parseRetryAfter(new Headers({ "retry-after": "0.5" })), 500);
+  assert.equal(parseRetryAfter(new Headers({ "retry-after": "3600" })), 60_000, "a huge value is capped at a minute");
+  assert.equal(parseRetryAfter(new Headers({ "retry-after": "later, maybe" })), undefined, "unparseable is no instruction");
+  assert.equal(parseRetryAfter(new Headers()), undefined, "a response without the header asks for nothing");
+
+  const at = Date.now() + 2_000;
+  const fromDate = parseRetryAfter(new Headers({ "retry-after": new Date(at).toUTCString() }));
+  assert.ok(fromDate !== undefined, "an HTTP date is accepted");
+  // The date carries whole seconds, so the value is between the two second boundaries around it.
+  assert.ok(fromDate! >= 1_000 && fromDate! <= 2_000, `the date's wait is honoured (${fromDate})`);
+});
+
+test("Anthropic: a Retry-After longer than the fixed backoff is what the next attempt waits", async (t) => {
+  const scripted = script(t, [
+    () => new Response("busy", { status: 429, headers: { "retry-after": "2" } }),
+    textReply,
+  ]);
+  const began = Date.now();
+  const reply = await new AnthropicProvider({ apiKey: "k", baseUrl: "http://127.0.0.1:1/v1" })
+    .chat(messages, [], baseCfg, () => undefined);
+  assert.equal(reply.content, "hello");
+  assert.equal(scripted.calls(), 2);
+  assert.ok(Date.now() - began >= 1_900, "the upstream's two seconds were waited, not the fixed one");
+});
+
+test("Chat Completions: a Retry-After wait stops when the person stops the call", async (t) => {
+  const scripted = script(t, [
+    () => new Response("busy", { status: 429, headers: { "retry-after": "2" } }),
+    chatReply,
+  ]);
+  const controller = new AbortController();
+  const stopper = setTimeout(() => controller.abort(), 50);
+  const began = Date.now();
+  await assert.rejects(
+    new OpenAIChatProvider({ apiKey: "k", baseUrl: "http://127.0.0.1:1/v1" })
+      .chat(messages, [], baseCfg, () => undefined, { signal: controller.signal }),
+    /HTTP 429/,
+  );
+  const waited = Date.now() - began;
+  clearTimeout(stopper);
+  assert.ok(waited < 1_500, `the wait ended with the stop (${waited}ms), not the upstream's two seconds`);
+  assert.equal(scripted.calls(), 1, "no further attempt was made after the stop");
+});
+
+test("Anthropic: a spent retry budget stops the call with the last error", async (t) => {
+  const scripted = script(t, [() => new Response("busy", { status: 429 })]);
+  await assert.rejects(
+    new AnthropicProvider({ apiKey: "k", baseUrl: "http://127.0.0.1:1/v1" })
+      .chat(messages, [], baseCfg, () => undefined, { retryBudgetMs: 0 }),
+    /HTTP 429/,
+  );
+  assert.equal(scripted.calls(), 1, "a budget with no room left makes no further attempt");
+});
+
+test("Chat Completions: a spent retry budget stops the call with the last error", async (t) => {
+  const scripted = script(t, [() => new Response("busy", { status: 429 })]);
+  await assert.rejects(
+    new OpenAIChatProvider({ apiKey: "k", baseUrl: "http://127.0.0.1:1/v1" })
+      .chat(messages, [], baseCfg, () => undefined, { retryBudgetMs: 0 }),
+    /HTTP 429/,
+  );
+  assert.equal(scripted.calls(), 1, "the streaming line honours the same budget");
 });

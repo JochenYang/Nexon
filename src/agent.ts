@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import crypto from "node:crypto";
 import { RUNTIME_PROMPT, BASH_TOOL, withLimits, type PromptLimits } from "./prompt.js";
 import { loadConfig, newMeta, costOf, statusLine } from "./config.js";
 import { FallbackProvider, OpenAIChatProvider, OpenAIJsonProvider, type Provider } from "./provider.js";
@@ -7,12 +8,13 @@ import { providerForResolved } from "./providers/factory.js";
 import { resolveProvider, type ResolvedProvider } from "./providers/resolve.js";
 import { lookupModelCached } from "./providers/model-catalog.js";
 import { loadSettings, disabledTools, isTrusted, nexonHome } from "./session.js";
-import { modelEntry, modelInputs } from "./providers/store.js";
+import { listSubagents, installedSubagents, installedSubagentOverrides } from "./subagents.js";
+import { modelEntry, modelInputs, getProvider, listProviders, parseKeyRef, unreadableProviderIds } from "./providers/store.js";
 import { runBash, truncateMiddle, filterEnv, type BashResult } from "./bash.js";
 import { Transcript } from "./transcript.js";
 import { WorkspaceFingerprint } from "./workspace.js";
 import { ProgressTracker, STALL_NUDGE, WRAP_UP_INSTRUCTION, commandShape } from "./progress.js";
-import { compactTranscript, insertRestoredMessage, isRestoredMessage, isSummaryMessage, recentFilesMessage, recordRecentFile, stripJournalPointer, JOURNAL_POINTER_PREFIX, RESTORE_OVERHEAD_CHARS, RESTORE_TOTAL_CHARS, type RecentFile } from "./compact.js";
+import { compactTranscript, insertRestoredMessage, isRestoredMessage, isSummaryMessage, recentFilesMessage, recordRecentFile, stripJournalPointer, JOURNAL_POINTER_PREFIX, RESTORE_OVERHEAD_CHARS, RESTORE_TOTAL_CHARS, type FoldPrefixSummarizer, type RecentFile } from "./compact.js";
 
 /** How far up the fold threshold the conversation may be taken by the files a fold puts back. */
 const RESTORE_HEADROOM = 0.6;
@@ -28,7 +30,7 @@ import {
 } from "./tools/index.js";
 import type { WebsearchOptions } from "./tools/index.js";
 import { websearchEnabled } from "./tools/search/config.js";
-import type { Config, ChatMessage, ContentPart, Meta, RunResult, ToolCall } from "./types.js";
+import type { Config, ChatMessage, ContentPart, Meta, ModelReply, RequestPrefix, RunResult, ToolCall } from "./types.js";
 import type { MemoryScope } from "./memory.js";
 import type { Scheduler } from "./scheduler.js";
 
@@ -64,6 +66,12 @@ export interface AgentOptions {
   maxOutput?: number;
   /** Force the non-streaming Chat Completions transport (legacy `--json-provider`). */
   useJsonProvider?: boolean;
+  /**
+   * A model from the home configuration. It is only a fallback: a provider profile's own default
+   * model outranks it, and it is used only when nothing else names a model. It is never treated as
+   * an explicit request, so it does not override a profile's default.
+   */
+  fallbackModel?: string;
   /** Home folder holding `providers.json`; defaults to `NEXON_HOME` / `~/.nexon`. */
   home?: string;
   /** Explicit provider profile. An unknown id fails instead of borrowing another key. */
@@ -77,6 +85,11 @@ export interface AgentOptions {
   callTool?: ToolRunner;
   /** Appended to the system prompt: the session's skills, for instance. */
   promptSuffix?: string;
+  /**
+   * Tool names this session may offer and run. Present means a sub-agent's own list: anything
+   * outside it is left out of the definitions and refused at execution. Absent means every tool.
+   */
+  allowedTools?: string[];
   hooks?: AgentHooks;
   /** Writes the compaction summary with the model instead of the mechanical serializer. */
   summarizer?: (older: ChatMessage[], previous: string) => Promise<string>;
@@ -170,6 +183,188 @@ export function autoCompactThreshold(contextWindow: number, maxOutput?: number):
   );
   return Math.max(0, contextWindow - reserve - AUTO_COMPACT_BUFFER_TOKENS);
 }
+
+/** How many times one model call may be recovered after it was cut at the output limit. */
+const OUTPUT_LIMIT_MAX_RECOVERIES = 3;
+
+/**
+ * A token count by the transcript's own rule: an ASCII character is a quarter of a token, every
+ * other code point one. The result report uses it so "too long" means the same thing here as it
+ * does everywhere else the session measures a conversation.
+ */
+function textTokens(text: string): number {
+  let tokens = 0;
+  for (const character of text) tokens += (character.codePointAt(0) ?? 0) < 0x80 ? 0.25 : 1;
+  return Math.round(tokens);
+}
+
+/** The first `maxTokens` tokens of a text. */
+function headTokens(text: string, maxTokens: number): string {
+  let used = 0;
+  let at = 0;
+  for (const character of text) {
+    const cost = (character.codePointAt(0) ?? 0) < 0x80 ? 0.25 : 1;
+    if (used + cost > maxTokens) break;
+    used += cost;
+    at += character.length;
+  }
+  return text.slice(0, at);
+}
+
+/** The last `maxTokens` tokens of a text. */
+function tailTokens(text: string, maxTokens: number): string {
+  let used = 0;
+  const kept: string[] = [];
+  const characters = Array.from(text);
+  for (let i = characters.length - 1; i >= 0; i -= 1) {
+    const character = characters[i];
+    const cost = (character.codePointAt(0) ?? 0) < 0x80 ? 0.25 : 1;
+    if (used + cost > maxTokens) break;
+    used += cost;
+    kept.push(character);
+  }
+  return kept.reverse().join("");
+}
+
+/** How much of a final reply a result report keeps whole, and how much at each end when it is cut. */
+const RESULT_REPLY_MAX_TOKENS = 4_000;
+const RESULT_REPLY_KEEP_TOKENS = 800;
+/** Where a cut report's whole reply is left, relative to the session folder. */
+const RESULT_REPLY_FILE = "log/outputs/final-reply.txt";
+/** How many changed paths a report keeps; a runaway session is not a change list of its own. */
+const CHANGED_FILES_MAX = 200;
+/**
+ * Below this many characters a summary reply is a sentence of preamble rather than a summary of
+ * the work. The threshold is shared by the fold's two model-written paths so neither accepts one.
+ */
+const SUMMARY_MIN_CHARS = 40;
+
+type ResultStatus = "running" | "done" | "interrupted" | "failed";
+
+interface ResultReport {
+  sessionId: string;
+  status: ResultStatus;
+  started: string;
+  model: string;
+  turns: number;
+  inputTokens: number;
+  outputTokens: number;
+  workdir: string;
+  changedFiles: string[];
+  reply: string;
+}
+
+/** One path as one line of data: control characters and line breaks cannot forge a report line. */
+function oneReportLine(value: string): string {
+  return value
+    .replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ")
+    .replace(/`/g, "'")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** The final reply as the report carries it: whole, or its two ends with the rest pointed at. */
+function reportReply(reply: string, wholeReplyAt: string | null): string {
+  const text = reply.trim();
+  if (!text) return "(none)";
+  if (textTokens(text) <= RESULT_REPLY_MAX_TOKENS) return text;
+  const head = headTokens(text, RESULT_REPLY_KEEP_TOKENS);
+  const tail = tailTokens(text, RESULT_REPLY_KEEP_TOKENS);
+  const omitted = Math.max(0, textTokens(text) - textTokens(head) - textTokens(tail));
+  const where = wholeReplyAt ? `in ${wholeReplyAt}` : "not saved (the folder could not take it)";
+  return `${head}\n[… ${omitted} tokens omitted; the whole reply is ${where}]\n${tail}`;
+}
+
+/** The fixed, plain-text report one agent run leaves in `log/result.md`. */
+function renderResultReport(report: ResultReport, wholeReplyAt: string | null): string {
+  const files = report.changedFiles.length
+    ? report.changedFiles.map((file) => `\`${oneReportLine(file)}\``).join("\n")
+    : "none recorded (only built-in write/edit are tracked; what bash changed is not)";
+  return [
+    "# Sub-agent report",
+    `- session: ${oneReportLine(report.sessionId)}`,
+    `- status: ${oneReportLine(report.status)}`,
+    `- started: ${oneReportLine(report.started)}`,
+    `- model: ${oneReportLine(report.model)}`,
+    `- turns: ${report.turns}   tokens: ${report.inputTokens}/${report.outputTokens}`,
+    `- workdir: ${oneReportLine(report.workdir)}`,
+    "",
+    "## Changed files",
+    files,
+    "",
+    "## Final reply",
+    reportReply(report.reply, wholeReplyAt),
+  ].join("\n");
+}
+
+/** The hashes one request's prefix is compared by: its system prompt, its tools, its messages. */
+export interface RequestFingerprint {
+  system: string;
+  tools: string;
+  messages: string[];
+}
+
+function shortHash(value: string): string {
+  return crypto.createHash("sha1").update(value).digest("hex").slice(0, 12);
+}
+
+/** How long a tool call id may make the name of the file that holds its whole output. */
+const OUTPUT_FILE_NAME_MAX = 80;
+/** Windows treats these as devices, with or without an extension; such a file is not a normal file. */
+const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+
+/**
+ * The file name one tool call's whole output is written under. The provider chooses the call id,
+ * so it is data, not a path: every character outside the safe set becomes `_` and a name with
+ * nothing usable left is a short hash. A truncated id could collide with another one, so the full
+ * id's hash always ends the stem, and a Windows device name falls back to the hash alone. A report
+ * folder must not be reachable from it.
+ */
+export function outputFileName(callId: string): string {
+  const raw = String(callId ?? "");
+  const hash = crypto.createHash("sha256").update(raw).digest("hex").slice(0, 8);
+  const safe = raw.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, OUTPUT_FILE_NAME_MAX);
+  const usable = safe.replace(/_/g, "") ? safe : "";
+  const stem = usable && !WINDOWS_RESERVED_NAME.test(usable) ? `${usable}-${hash}` : hash;
+  return `${stem}.txt`;
+}
+
+/** Fingerprint a request without keeping its text: only the short hashes survive the call. */
+export function fingerprintRequest(messages: ChatMessage[], tools: unknown[]): RequestFingerprint {
+  const system = messages
+    .filter((message) => message.role === "system")
+    .map((message) => JSON.stringify(message))
+    .join("\n");
+  return {
+    system: shortHash(system),
+    tools: shortHash(JSON.stringify(tools)),
+    messages: messages.map((message) => shortHash(JSON.stringify(message))),
+  };
+}
+
+/**
+ * How this request relates to the previous one. The first difference is named in the order a
+ * provider walks the request: the system prompt, then the tool list, then the messages.
+ */
+export function classifyRequestPrefix(
+  previous: RequestFingerprint | null,
+  current: RequestFingerprint,
+): { prefix: RequestPrefix; prefixDiff: string | null } {
+  if (!previous) return { prefix: "first", prefixDiff: null };
+  if (previous.system !== current.system) return { prefix: "diverged", prefixDiff: "system" };
+  if (previous.tools !== current.tools) return { prefix: "diverged", prefixDiff: "tools" };
+  const shared = Math.min(previous.messages.length, current.messages.length);
+  for (let index = 0; index < shared; index += 1) {
+    if (previous.messages[index] !== current.messages[index]) {
+      return { prefix: "diverged", prefixDiff: `message ${index}` };
+    }
+  }
+  if (current.messages.length === previous.messages.length) return { prefix: "identical", prefixDiff: null };
+  if (current.messages.length > previous.messages.length) return { prefix: "append-only", prefixDiff: null };
+  // Same shared part but shorter: the message the previous request ended with is gone.
+  return { prefix: "diverged", prefixDiff: `message ${shared}` };
+}
+
 /** A fence's opening character and run length, which a closing line must match. */
 interface FenceMark {
   char: "`" | "~";
@@ -379,6 +574,10 @@ export class Agent {
   private abort: AbortController | null = null;
   private gate: ToolGate | null = null;
   private extraTools: unknown[];
+  /** The names this session may run, when a sub-agent named its tools; null means every tool. */
+  private allowedTools: Set<string> | null;
+  /** The bash definition carrying this session's sub-agent list, built once at construction. */
+  private readonly bashTool: unknown;
   private callTool: ToolRunner | null;
   private hooks: AgentHooks;
   private summarizer: AgentOptions["summarizer"];
@@ -401,9 +600,26 @@ export class Agent {
    */
   private lastRequest: { tokens: number; estimate: number } | null = null;
   private readonly providerWrapper: (provider: Provider) => Provider;
+  /** Whether the caller built the provider: the shared-prefix fold is only safe when it did. */
+  private readonly injectedProvider: boolean;
+  /** The fingerprint of the last main request, for classifying the next one's prefix. */
+  private lastPrefix: RequestFingerprint | null = null;
   /** The plan as of the last reply that carried a valid ```todo block. */  private currentTodos: TodoItem[] = [];
   /** Files this session successfully read or changed, newest first; restored after a fold. */
   private recentFiles: RecentFile[] = [];
+  /**
+   * Paths this run successfully created or edited through the built-in `write` / `edit`, newest
+   * first and once each. Kept beside the tool call rather than read back from the journal: a
+   * report needs only these, and a folder with no journal still has them.
+   */
+  private changedFiles: Array<{ key: string; shown: string }> = [];
+  /** When this run started; the report says when the work it describes began. */
+  private startedAt: string | null = null;
+  /**
+   * Why the last report write failed, when it did. Read by the caller that decides what a failed
+   * report means for it: the command line exits non-zero, an embedded service keeps running.
+   */
+  reportFailure: string | null = null;
   /**
    * Asked once, right before the first tool of a turn that can change the folder. The session
    * takes its checkpoint there rather than before the model is called, so a turn that only talks
@@ -495,8 +711,9 @@ export class Agent {
   /** bash plus the built-in tools and whatever else this session offers (MCP tools). */
   private tools(): unknown[] {
     const off = this.disabledToolNames();
+    const allowed = this.allowedTools;
     const assistant = this.sessionKind === "assistant";
-    return [BASH_TOOL, ...builtinToolDefinitions({
+    return [this.bashTool, ...builtinToolDefinitions({
       websearch: this.websearchConfigured(),
       memory: this.memoryTrusted(),
       // Every conversation can read a session the person named; only the assistant also browses
@@ -506,7 +723,10 @@ export class Agent {
     }), ...this.extraTools]
       .filter((definition) => {
         const name = toolDefinitionName(definition);
-        return name === null || !off.has(name);
+        if (name === null) return true;
+        if (off.has(name)) return false;
+        // A sub-agent's list is also the offer: a tool it may not run is not shown in the first place.
+        return allowed === null || allowed.has(name);
       });
   }
 
@@ -703,6 +923,10 @@ export class Agent {
     this.onEvent = opts.onEvent ?? (() => {});
     this.progressUpdates = opts.progressUpdates === true;
     this.home = opts.home ?? nexonHome();
+    this.allowedTools = opts.allowedTools ? new Set(opts.allowedTools) : null;
+    // Read once per session: the same names are described for the whole conversation, while a
+    // settings change between sessions is picked up by the next one.
+    this.bashTool = BASH_TOOL(listSubagents(this.home));
     this.memoryScope = opts.memoryScope ?? "project";
     this.sessionKind = opts.sessionKind;
     this.scheduler = opts.scheduler;
@@ -715,6 +939,7 @@ export class Agent {
     // back to the non-streaming provider on a transport error (429/5xx/network).
     // Without an injected provider, a stored profile selects the protocol; with
     // no profiles at all the legacy config path is kept byte-for-byte.
+    this.injectedProvider = opts.provider !== undefined;
     this.provider = opts.provider ?? this.providerFromConfig(opts);
     // A caller that built the provider itself states its model's output limit; one that did not
     // leaves it to `providerFromConfig` above.
@@ -792,8 +1017,14 @@ export class Agent {
    * must fail rather than silently use the legacy key.
    */
   private providerFromConfig(opts: AgentOptions): Provider {
+    const fallbackModel = typeof opts.fallbackModel === "string" && opts.fallbackModel.trim() !== ""
+      ? opts.fallbackModel.trim()
+      : undefined;
     if (opts.useJsonProvider) {
       this.providerId = null;
+      // These bytes reach the config's endpoint with its key, so the config's own model is what
+      // goes with them; a profile does not apply on this transport.
+      if (!this.explicitModel(opts) && fallbackModel) this.cfg.model = fallbackModel;
       return new OpenAIJsonProvider();
     }
     const explicitModel = this.explicitModel(opts);
@@ -803,7 +1034,7 @@ export class Agent {
       ...(explicitModel ? { model: explicitModel } : {}),
       // Last resort for the legacy (no-profile) path and for a profile that names no usable model;
       // a model from the config file is treated as an explicit request above, not carried here.
-      fallback: { apiBase: this.cfg.apiBase, model: this.cfg.model, contextWindow: this.configuredContextWindow },
+      fallback: { apiBase: this.cfg.apiBase, model: fallbackModel ?? this.cfg.model, contextWindow: this.configuredContextWindow },
     });
     // A model entry's context window replaces the configured default for this
     // session. Without a value the existing config semantics are unchanged.
@@ -817,6 +1048,9 @@ export class Agent {
         throw new Error(`Unknown provider: ${opts.providerId}`);
       }
       this.providerId = null;
+      // This transport sends `cfg.model`; it must be the model that was resolved, so the config's
+      // fallback model (when it is the one chosen) is what really reaches the endpoint.
+      this.cfg.model = resolved.model;
       return new FallbackProvider(new OpenAIChatProvider(), new OpenAIJsonProvider());
     }
     this.providerId = resolved.providerId;
@@ -844,6 +1078,62 @@ export class Agent {
     } catch {
       return undefined;
     }
+  }
+
+  /**
+   * The environment variable names a delegation started from this session can need. A sub-agent
+   * sent to a provider profile reads that profile's `env:` key from its own environment, and the
+   * bash tool's default exclusions would otherwise drop it as secret-shaped. The list is only the
+   * profiles a child command can choose: the default profile, the worker provider (the environment
+   * override included), each installed sub-agent's provider, and every built-in override's
+   * provider. The session's own profile is not one of them: `--subagent` never falls back to it.
+   * With no readable profile at all, the legacy config's `apiKeyEnv` is the only credential a
+   * child can use.
+   */
+  private delegatedEnvKeys(): string[] {
+    const names = new Set<string>();
+    const addProfile = (id: unknown): void => {
+      const wanted = typeof id === "string" ? id.trim() : "";
+      if (!wanted) return;
+      try {
+        const profile = getProvider(this.home, wanted);
+        // A disabled profile is refused by every run that names it, so its key is not needed.
+        if (profile === null || profile.enabled === false) return;
+        const ref = parseKeyRef(profile.keyRef);
+        if (ref?.kind === "env") names.add(ref.name);
+      } catch {
+        // A profile that cannot be read cannot be reached by a child either.
+      }
+    };
+    const settings = loadSettings(this.home);
+    addProfile(settings.worker_provider);
+    addProfile(process.env.NEXON_WORKER_PROVIDER);
+    for (const row of installedSubagents(this.home)) addProfile(row.provider);
+    for (const row of Object.values(installedSubagentOverrides(this.home))) addProfile(row.provider);
+    let profiles: ReturnType<typeof listProviders> = [];
+    try {
+      profiles = listProviders(this.home);
+      // A child that names no provider profile runs the structural default.
+      const usable = profiles.filter((row) => row.enabled !== false);
+      addProfile((usable.find((row) => row.pinned === true) ?? usable[0])?.id);
+    } catch {
+      // No readable provider list, so there is no default profile to add either.
+    }
+    // The legacy key is used only when there is no profile at all: with profiles a child picks one
+    // of them, and with unreadable rows it fails rather than borrowing the legacy credential.
+    if (profiles.length === 0) {
+      let unreadable = true;
+      try {
+        unreadable = unreadableProviderIds(this.home).length > 0;
+      } catch {
+        // An unreadable list leaves the legacy credential unusable as well.
+      }
+      if (!unreadable) {
+        const legacy = this.cfg.apiKeyEnv.trim();
+        if (legacy) names.add(legacy);
+      }
+    }
+    return [...names];
   }
 
   private observe(kind: string, data: unknown): void {
@@ -970,8 +1260,13 @@ export class Agent {
       result = { ok: false, text: `[nexon] tool failed: ${err instanceof Error ? err.message : String(err)}` };
     }
     // A file the model just read or changed is one it may still be reasoning about; a later fold
-    // puts its current contents back. A failed call changed nothing, so it is not remembered.
-    if (builtin && result.ok) this.rememberFile(tc.name, args);
+    // puts its current contents back. A failed call changed nothing, so it is not remembered. Only
+    // the built-in write/edit are changes the report can name: bash and MCP tools change files too,
+    // but not through a path this harness saw.
+    if (builtin && result.ok) {
+      this.rememberFile(tc.name, args);
+      this.rememberChangedFile(tc.name, args);
+    }
     // bash cuts its own output; every other tool's result is cut the same way here, with the whole
     // of it written to disk. An MCP server can return anything, and one unbounded result would
     // take the rest of the conversation's room with it.
@@ -1026,6 +1321,15 @@ export class Agent {
       this.observe("tool_end", { name: tc.name, args: card, output: `Not run: ${why}.`, ok: false, status: "denied" });
       return { role: "tool", tool_call_id: tc.id, content: `[nexon] tool not run: ${why}.` };
     }
+    // The list a sub-agent was started with is also enforced here: a model can name a tool it
+    // remembers from another session, and a tool it was not given must not run.
+    if (this.allowedTools !== null && !this.allowedTools.has(tc.name)) {
+      const why = `"${tc.name}" is not in this sub-agent's tool list`;
+      const card = { command: describeToolCall(tc.name, tc.arguments), description: `tool ${tc.name}` };
+      this.observe("tool_start", { name: tc.name, args: card });
+      this.observe("tool_end", { name: tc.name, args: card, output: `Not run: ${why}.`, ok: false, status: "denied" });
+      return { role: "tool", tool_call_id: tc.id, content: `[nexon] tool not run: ${why}.` };
+    }
     if (tc.name !== "bash") return this.executeForeignTool(tc, signal);
     const cmd = typeof tc.arguments.command === "string" ? tc.arguments.command : "";
     const asked = tc.arguments.timeout_s;
@@ -1042,6 +1346,9 @@ export class Agent {
     const env = filterEnv(process.env, {
       inherit: "all",
       ignoreDefaultExcludes: false, // drop *KEY*/*SECRET*/*TOKEN* by default
+      // A delegated run reaches its provider through its profile's `env:` key, and that name is
+      // otherwise dropped as secret-shaped. Only the names travel; no value is read here.
+      keep: this.delegatedEnvKeys(),
       set: {
         NEXON_SESSION: this.sessionDir,
         NEXON_SELF: self,
@@ -1109,7 +1416,7 @@ export class Agent {
     this.meta.bashCalls++;
 
     let body = res.output;
-    const fullPath = path.join(this.sessionDir, "log", "outputs", `${tc.id}.txt`);
+    const fullPath = path.join(this.sessionDir, "log", "outputs", outputFileName(tc.id));
     const t = truncateMiddle(body, this.cfg.toolOutputMaxChars, fullPath);
     if (t.truncated) {
       fs.writeFileSync(fullPath, body, "utf8");
@@ -1147,6 +1454,13 @@ export class Agent {
       this.meta.modelCalls++;
       this.meta.outputTokens += r.usage.completionTokens;
       const text = String(r.content ?? "").trim();
+      // A reply the provider cut at its output limit is not a final answer, even if it looks like
+      // one: say what happened rather than passing half a sentence off as the wrap-up.
+      if (r.cut === "output-limit") {
+        const stopped = "[nexon] stopped: the reply was cut off at the output limit; "
+          + "no complete final answer was received.";
+        return text ? `${text}\n\n${stopped}` : stopped;
+      }
       return text || fallback;
     } catch {
       return fallback;
@@ -1158,6 +1472,21 @@ export class Agent {
   /** Run the loop for the task given at construction. */
   async run(): Promise<RunResult> {
     this.adoptCatalogWindow();
+    this.startedAt = new Date().toISOString();
+    // A report that is already in the folder belongs to an earlier run, or to whoever put it
+    // there: this run states itself before the first call, so a reader can never mistake it.
+    // When it cannot, the run has nowhere to say what it is doing: fail it instead of returning a
+    // result that a reader would take for a finished one.
+    if (!this.writeResultReport("running", "(the run is still in progress)")) {
+      const where = path.join(this.sessionDir, "log", "result.md");
+      const why = this.reportFailure ?? "the folder refused it";
+      // The run states its own failure; the caller decides whether that ends a process.
+      return {
+        reply: `[nexon] stopped: the run report at ${where} could not be written (${why}).`,
+        meta: this.meta,
+        status: "error",
+      };
+    }
     return this.loop();
   }
 
@@ -1166,7 +1495,10 @@ export class Agent {
    * replies without a tool. Each message gets its own turn budget.
    */
   async send(text: string, opts: SendOptions = {}): Promise<RunResult> {
+    // The first message of an interactive session is when that run began; the report says so.
+    this.startedAt ??= new Date().toISOString();
     if (!String(text ?? "").trim()) {
+      this.writeResultReport("failed", "");
       return { reply: "", meta: this.meta, status: "error" };
     }
     // Attachments travel with the message as OpenAI content parts, so the model sees them on this turn.
@@ -1177,6 +1509,33 @@ export class Agent {
     this.transcript.save();
     this.adoptCatalogWindow();
     return this.loop(opts.signal);
+  }
+
+  /**
+   * Remember a path the built-in `write` / `edit` changed, as the tool was given it. The resolved
+   * absolute path is the identity, so `./a` and `a` are one change; the shown path stays the words
+   * the model used. Only a successful built-in call reaches here: an MCP tool that happens to be
+   * called `write` changed a file the harness did not track.
+   */
+  private rememberChangedFile(name: string, args: unknown): void {
+    if (name !== "write" && name !== "edit") return;
+    const raw = args && typeof args === "object" && !Array.isArray(args)
+      ? (args as Record<string, unknown>).path
+      : undefined;
+    if (typeof raw !== "string" || !raw.trim()) return;
+    const shown = raw.trim();
+    let key = shown;
+    try {
+      key = resolvePath(this.cfg.workdir, shown).absolute;
+    } catch {
+      // The path no longer resolves; the words the tool accepted still identify it.
+    }
+    const same = (one: string, other: string): boolean =>
+      process.platform === "win32" ? one.toLowerCase() === other.toLowerCase() : one === other;
+    this.changedFiles = [
+      { key, shown },
+      ...this.changedFiles.filter((file) => !same(file.key, key)),
+    ].slice(0, CHANGED_FILES_MAX);
   }
 
   /** Remember a successful file-tool call by the absolute path its argument resolved to. */
@@ -1194,11 +1553,12 @@ export class Agent {
 
   /**
    * Cut a tool's output to what the conversation can carry, with the whole of it written to
-   * `log/outputs/<call id>.txt` and the path named in the cut. Nothing is cut when it already fits.
+   * `log/outputs/<safe call id>.txt` and the path named in the cut. Nothing is cut when it already
+   * fits.
    */
   private cutToolOutput(text: string, callId: string): string {
     if (text.length <= this.cfg.toolOutputMaxChars) return text;
-    const fullPath = path.join(this.sessionDir, "log", "outputs", `${callId}.txt`);
+    const fullPath = path.join(this.sessionDir, "log", "outputs", outputFileName(callId));
     const cut = truncateMiddle(text, this.cfg.toolOutputMaxChars, fullPath);
     if (!cut.truncated) return text;
     try {
@@ -1266,18 +1626,161 @@ export class Agent {
   }
 
   /**
+   * The shared-prefix summary request, when the caller gave the agent its provider. It sends the
+   * conversation exactly as the main request does — the same system message, the same tools, the
+   * same history — and appends one control message at the end. Nothing it writes reaches the
+   * transcript and no stream event reaches the page. It uses the tool list captured for this turn,
+   * so a settings change cannot make the prefix differ from the main request's.
+   */
+  private foldPrefixSummarizer(offered: unknown[]): FoldPrefixSummarizer | undefined {
+    if (!this.injectedProvider) return undefined;
+    return (instruction) => this.writeSummaryOnPrefix(instruction, offered);
+  }
+
+  private async writeSummaryOnPrefix(instruction: string, offered: unknown[]): Promise<string> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 60_000);
+    const forward = () => controller.abort();
+    const external = this.abort?.signal;
+    if (external?.aborted) {
+      clearTimeout(timer);
+      return "";
+    }
+    external?.addEventListener("abort", forward, { once: true });
+    try {
+      const messages: ChatMessage[] = [
+        ...this.transcript.get(),
+        { role: "user", content: instruction },
+      ];
+      const reply = await this.provider.chat(messages, offered, this.cfg, undefined, {
+        signal: controller.signal,
+      });
+      // This is a model call the person pays for, even when its answer is unusable. Counting it
+      // like the main loop does keeps a spend limit from being bypassed by repeated folds.
+      this.meta.inputTokens += reply.usage.promptTokens;
+      this.meta.cachedTokens += reply.usage.cachedPromptTokens ?? 0;
+      this.meta.outputTokens += reply.usage.completionTokens;
+      this.meta.costUsd += costOf(
+        reply.usage.promptTokens,
+        reply.usage.completionTokens,
+        reply.usage.cachedPromptTokens ?? 0,
+        this.cfg.pricing,
+      );
+      const text = String(reply.content ?? "").trim();
+      // A tool call is not a summary, neither is a sentence too short to carry the work, and a
+      // reply the provider cut at the output limit stops mid-sentence: it cannot replace the
+      // conversation either.
+      const usable = !reply.cut && reply.toolCalls.length === 0 && text.length >= SUMMARY_MIN_CHARS;
+      // Emitted for listeners that follow the turn; the session's journal keeps no entry for it.
+      this.observe("fold_call", { sharedPrefix: true, ok: usable, chars: text.length });
+      return usable ? text : "";
+    } catch (err) {
+      this.observe("fold_call", {
+        sharedPrefix: true, ok: false,
+        error: (err instanceof Error ? err.message : String(err)).slice(0, 200),
+      });
+      return "";
+    } finally {
+      clearTimeout(timer);
+      external?.removeEventListener("abort", forward);
+    }
+  }
+
+  /**
+   * Fingerprint the request about to be sent, classify it against the previous one, and keep it as
+   * the one the next request is compared with. Only the last fingerprint is kept.
+   */
+  private requestPrefix(sent: ChatMessage[], tools: unknown[]): { prefix: RequestPrefix; prefixDiff: string | null } {
+    const current = fingerprintRequest(sent, tools);
+    const answer = classifyRequestPrefix(this.lastPrefix, current);
+    this.lastPrefix = current;
+    return answer;
+  }
+
+  /**
+   * Keep what a reply that hit the output limit already wrote, and ask for the rest. A truncated
+   * tool call is dropped rather than run: its arguments may be half a value, and the transcript
+   * must not carry a call whose result will never exist.
+   */
+  private recoverFromOutputLimit(reply: ModelReply, attempt: number): void {
+    const text = typeof reply.content === "string" ? reply.content : "";
+    const droppedCalls = reply.toolCalls.length;
+    // An assistant message with neither text nor calls is refused by strict providers; the note
+    // alone still tells the model where it stopped.
+    if (text.trim()) this.transcript.append({ role: "assistant", content: text });
+    this.transcript.append({
+      role: "user",
+      content: droppedCalls
+        ? "[nexon] your previous reply was cut off at the output limit while writing a tool call. "
+          + "Those calls were incomplete and have been dropped; send them again in full. "
+          + "Do not repeat text you already wrote."
+        : "[nexon] your previous reply was cut off at the output limit. "
+          + "Continue from exactly where it stopped; do not repeat what you already wrote.",
+    });
+    // Emitted for listeners that follow the turn; the session's journal keeps no entry for it.
+    this.observe("output_limit_recovery", { attempt, toolCalls: droppedCalls, chars: text.length });
+  }
+
+  /**
+   * Write the fixed result report beside the turn: what this run was, what it changed, and what it
+   * said. A report too long to carry whole leaves its reply in `log/outputs/final-reply.txt` and
+   * points there — only when that file really took it. Returns whether `log/result.md` was written:
+   * a report the folder refuses is not silently mistaken for an earlier run's.
+   */
+  private writeResultReport(status: ResultStatus, reply: string): boolean {
+    this.reportFailure = null;
+    const file = path.join(this.sessionDir, "log", "result.md");
+    try {
+      const text = reply.trim();
+      let wholeReplyAt: string | null = null;
+      if (textTokens(text) > RESULT_REPLY_MAX_TOKENS) {
+        const full = path.join(this.sessionDir, RESULT_REPLY_FILE);
+        try {
+          fs.mkdirSync(path.dirname(full), { recursive: true });
+          fs.writeFileSync(full, reply, "utf8");
+          wholeReplyAt = RESULT_REPLY_FILE;
+        } catch {
+          // The report still says the reply was cut; it just cannot name a file that holds it.
+        }
+      }
+      const body = renderResultReport({
+        sessionId: path.basename(this.sessionDir),
+        status,
+        started: this.startedAt ?? new Date().toISOString(),
+        model: this.cfg.model,
+        turns: this.meta.turn,
+        inputTokens: this.meta.inputTokens,
+        outputTokens: this.meta.outputTokens,
+        workdir: path.resolve(this.cfg.workdir),
+        changedFiles: this.changedFiles.map((file) => file.shown),
+        reply,
+      }, wholeReplyAt);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, `${body}\n`, "utf8");
+      return true;
+    } catch (err) {
+      // The report is a record, not the process's exit status: the reason is kept for whoever
+      // called this run, and an embedded service session does not end the whole service.
+      this.reportFailure = err instanceof Error ? err.message : String(err);
+      return false;
+    }
+  }
+
+  /**
    * Fold the conversation once when a successful call reached the fold threshold, so the next call
    * starts below it. This is the same fold overflow recovery uses. The page is told when the fold
    * starts and how it ended — done, nothing to fold, or failed — so its line never stays pending.
    */
-  private async compactWhenUsageHigh(usage: number): Promise<boolean> {
+  private async compactWhenUsageHigh(usage: number, offered: unknown[]): Promise<boolean> {
     const window = this.cfg.contextWindow;
     const threshold = autoCompactThreshold(window, this.modelMaxOutput);
     if (threshold <= 0 || usage < threshold) return false;
     this.observe("compaction_start", { automatic: true, usage, window, threshold });
     let result: Awaited<ReturnType<typeof compactTranscript>>;
     try {
-      result = await compactTranscript(this.transcript.get(), this.cfg.compactionKeepRecent, this.summarizer);
+      result = await compactTranscript(
+        this.transcript.get(), this.cfg.compactionKeepRecent, this.summarizer, this.foldPrefixSummarizer(offered),
+      );
     } catch (err) {
       // The turn goes on with the longer conversation rather than failing over a summary.
       this.observe("compaction_failed", { automatic: true, error: err instanceof Error ? err.message : String(err) });
@@ -1339,23 +1842,34 @@ export class Agent {
 
         if (controller.signal.aborted) {
           this.observe("interrupted", {});
+          this.writeResultReport("interrupted", finalReply || lastReply);
           return { reply: finalReply || lastReply, meta: this.meta, status: "interrupted" };
         }
         if (this.meta.turn >= turnLimit) {
           this.observe("turn_end", { status: "max_turns" });
+          this.writeResultReport("failed", finalReply || lastReply);
           return { reply: finalReply || lastReply, meta: this.meta, status: "max_turns" };
         }
         if (this.cfg.maxCostUsd !== null && this.meta.costUsd >= this.cfg.maxCostUsd) {
           this.observe("turn_end", { status: "max_cost" });
+          this.writeResultReport("failed", finalReply || lastReply);
           return { reply: finalReply || lastReply, meta: this.meta, status: "max_cost" };
         }
 
         // What was put into the conversation for the call about to be made is what a refused edit
         // hands back. A turn that ends here, before any call, leaves nothing to hand back.
         steeredPending = steeredThisTurn;
-        const t0 = Date.now();
+        // Each attempt times itself: a continuation after the output limit must not carry the
+        // earlier attempt's wait and tokens as its own.
+        let t0 = Date.now();
+        /** The tools the last attempt was offered, which a fold's shared-prefix request reuses. */
+        let offeredTools: unknown[] = [];
         let reply;
         let compactedThisCall = 0;
+        /** How many times this call has already been asked to continue after the output limit. */
+        let recoveries = 0;
+        /** What the next request's prefix is, against the request sent before it. */
+        let prefixInfo: { prefix: RequestPrefix; prefixDiff: string | null } = { prefix: "first", prefixDiff: null };
         /** When the answer of the attempt that answered began and ended, from `t0`. */
         let answerStartMs: number | undefined;
         let answerEndMs: number | undefined;
@@ -1371,7 +1885,9 @@ export class Agent {
         for (;;) {
           try {
             // The wait a person sees begins here, before the model's first word: the service times
-            // the thought from this moment.
+            // the thought from this moment. A continuation restarts it, so the timings it reports
+            // describe this attempt alone.
+            t0 = Date.now();
             this.observe("model_start", {});
             answerStartMs = undefined;
             answerEndMs = undefined;
@@ -1379,7 +1895,11 @@ export class Agent {
             answerChars = 0;
             estimateAtCall = this.transcript.estimateTokens();
             thought = "";
-            reply = await this.provider.chat(this.transcript.get(), this.tools(), this.cfg, (e) => {
+            const sent = this.transcript.get();
+            const offered = this.tools();
+            offeredTools = offered;
+            prefixInfo = this.requestPrefix(sent, offered);
+            reply = await this.provider.chat(sent, offered, this.cfg, (e) => {
               const ev = e as { type?: string; text?: string };
               const text = typeof ev?.text === "string" ? ev.text : "";
               if (ev?.type === "reasoning_delta") {
@@ -1409,10 +1929,81 @@ export class Agent {
             if (reply.usage.promptTokens > 0 && estimateAtCall > 0) {
               this.lastRequest = { tokens: reply.usage.promptTokens, estimate: estimateAtCall };
             }
+            // The person may have stopped the turn while the model was answering, and the answer
+            // may still have come back whole rather than as a failure. That is a stopped turn all
+            // the same: taking the reply here would run any tool it asked for after the person
+            // said to stop, and would report the turn as finished when it was cut short.
+            if (controller.signal.aborted) {
+              this.observe("interrupted", {});
+              this.appendFailureNote("the turn was stopped", thought);
+              this.transcript.save();
+              this.writeResultReport("interrupted", finalReply || lastReply);
+              return { reply: finalReply || lastReply, meta: this.meta, status: "interrupted" };
+            }
+            const took = Date.now() - t0;
+            this.meta.modelLatencyMs += took;
+            this.meta.modelCalls++;
+            // The conversation the provider just took. It is what is put back if the model's next
+            // edit to its context is refused.
+            accepted = this.transcript.snapshot();
+            this.meta.inputTokens += reply.usage.promptTokens;
+            this.meta.cachedTokens += reply.usage.cachedPromptTokens ?? 0;
+            this.meta.outputTokens += reply.usage.completionTokens;
+            this.meta.costUsd += costOf(
+              reply.usage.promptTokens,
+              reply.usage.completionTokens,
+              reply.usage.cachedPromptTokens ?? 0,
+              this.cfg.pricing,
+            );
+            this.observe("model_call", {
+              usage: reply.usage, toolCalls: reply.toolCalls.length, durationMs: took,
+              // What the conversation was estimated to weigh when it was sent. Kept beside the real
+              // figure so a session that is reopened can calibrate its context size again.
+              estimateTokens: estimateAtCall,
+              // How this request's prefix relates to the one sent before it; `prefixDiff` names the
+              // first thing that changed when it diverged, so a cache miss is explainable.
+              prefix: prefixInfo.prefix,
+              prefixDiff: prefixInfo.prefixDiff,
+              // When the model's answer began and ended, both counted from the same moment as
+              // `durationMs`, and how much of the call's output was answer and how much was thought.
+              // A speed is the answer's tokens over the time between those two moments, so neither the
+              // wait before the model says anything nor the closing of the call is counted against it,
+              // and the thought is left out of both sides: a gateway that hands the whole thought over
+              // at once would otherwise have its tokens counted against a window that starts after they
+              // were written. A call that wrote no answer has no such moments and says so.
+              answerStartMs: answerStartMs ?? null,
+              answerEndMs: answerEndMs ?? null,
+              answerChars: answerChars + reply.toolCalls.reduce((sum, call) => sum + JSON.stringify(call.arguments ?? {}).length, 0),
+              thinkingChars,
+            });
+
+            // The provider cut this reply at the model's output limit. Keep what arrived and ask
+            // for the rest rather than failing the turn over an answer that was almost whole.
+            if (reply.cut === "output-limit") {
+              if (recoveries >= OUTPUT_LIMIT_MAX_RECOVERIES) {
+                // Three continuations did not produce a whole reply either: stop and say so, with
+                // whatever the last attempt wrote, instead of pretending a cut reply is an answer.
+                const partial = String(reply.content ?? "").trim();
+                const stopped = `[nexon] stopped: the reply was cut off at the output limit `
+                  + `${OUTPUT_LIMIT_MAX_RECOVERIES} times in a row; no complete answer was received.`;
+                this.observe("error", { message: "the output limit cut the reply again" });
+                this.observe("turn_end", { status: "error" });
+                this.transcript.save();
+                const stoppedReply = partial ? `${partial}\n\n${stopped}` : stopped;
+                this.writeResultReport("failed", stoppedReply);
+                return { reply: stoppedReply, meta: this.meta, status: "error" };
+              }
+              recoveries += 1;
+              this.recoverFromOutputLimit(reply, recoveries);
+              // The conversation the next attempt sends is the one a refused edit must return to.
+              accepted = this.transcript.snapshot();
+              continue;
+            }
             break;
           } catch (err) {
             if (controller.signal.aborted) {
               this.observe("interrupted", {});
+              this.writeResultReport("interrupted", finalReply || lastReply);
               return { reply: finalReply || lastReply, meta: this.meta, status: "interrupted" };
             }
             const msg = err instanceof Error ? err.message : String(err);
@@ -1432,7 +2023,11 @@ export class Agent {
               continue;
             }
             if (this.cfg.compactionEnabled && isOverflow(err) && compactedThisCall < this.cfg.compactionMaxAttempts) {
-              const result = await compactTranscript(this.transcript.get(), this.cfg.compactionKeepRecent, this.summarizer);
+              // Overflow recovery must not use the shared-prefix request: it would send the same
+              // oversized conversation again. The stand-alone summary, then the mechanical one.
+              const result = await compactTranscript(
+                this.transcript.get(), this.cfg.compactionKeepRecent, this.summarizer,
+              );
               if (result) {
                 // Overflow recovery is the one fold that must make the conversation smaller, not
                 // keep it where it was: nothing is put back, and an earlier copy is dropped.
@@ -1461,59 +2056,15 @@ export class Agent {
             // The failure is the reply's first line, whatever the model said before it: a turn that
             // ended on an error and reads only "Working." tells the person nothing about why.
             const said = finalReply || lastReply;
-            return {
-              reply: `[nexon] model call failed: ${msg}${said ? `\n\nWhat the model said before that: ${said}` : ""}`,
-              meta: this.meta, status: "error",
-            };
+            const reply = `[nexon] model call failed: ${msg}${said ? `\n\nWhat the model said before that: ${said}` : ""}`;
+            this.writeResultReport("failed", reply);
+            return { reply, meta: this.meta, status: "error" };
           }
         }
-        // The person may have stopped the turn while the model was answering, and the answer may
-        // still have come back whole rather than as a failure. That is a stopped turn all the same:
-        // taking the reply here would run any tool it asked for after the person said to stop, and
-        // would report the turn as finished when it was cut short.
-        if (controller.signal.aborted) {
-          this.observe("interrupted", {});
-          this.appendFailureNote("the turn was stopped", thought);
-          this.transcript.save();
-          return { reply: finalReply || lastReply, meta: this.meta, status: "interrupted" };
-        }
-        const took = Date.now() - t0;
-        this.meta.modelLatencyMs += took;
-        this.meta.modelCalls++;
-        // The conversation the provider just took. It is what is put back if the model's next edit
-        // to its context is refused.
-        accepted = this.transcript.snapshot();
-        this.meta.inputTokens += reply.usage.promptTokens;
-        this.meta.cachedTokens += reply.usage.cachedPromptTokens ?? 0;
-        this.meta.outputTokens += reply.usage.completionTokens;
-        this.meta.costUsd += costOf(
-          reply.usage.promptTokens,
-          reply.usage.completionTokens,
-          reply.usage.cachedPromptTokens ?? 0,
-          this.cfg.pricing,
-        );
-        this.observe("model_call", {
-          usage: reply.usage, toolCalls: reply.toolCalls.length, durationMs: took,
-          // What the conversation was estimated to weigh when it was sent. Kept beside the real
-          // figure so a session that is reopened can calibrate its context size again.
-          estimateTokens: estimateAtCall,
-          // When the model's answer began and ended, both counted from the same moment as
-          // `durationMs`, and how much of the call's output was answer and how much was thought.
-          // A speed is the answer's tokens over the time between those two moments, so neither the
-          // wait before the model says anything nor the closing of the call is counted against it,
-          // and the thought is left out of both sides: a gateway that hands the whole thought over
-          // at once would otherwise have its tokens counted against a window that starts after they
-          // were written. A call that wrote no answer has no such moments and says so.
-          answerStartMs: answerStartMs ?? null,
-          answerEndMs: answerEndMs ?? null,
-          answerChars: answerChars + reply.toolCalls.reduce((sum, call) => sum + JSON.stringify(call.arguments ?? {}).length, 0),
-          thinkingChars,
-        });
-
         // Start the next call smaller when this one already filled most of the window. This is
         // separate from overflow recovery: it runs on a call that succeeded, never retries, and
         // is governed by the `auto_compact` setting alone.
-        if (autoCompact && await this.compactWhenUsageHigh(reply.usage.promptTokens)) {
+        if (autoCompact && await this.compactWhenUsageHigh(reply.usage.promptTokens, offeredTools)) {
           // The fold is this harness's own doing, so a conversation the provider later refuses goes
           // back to the folded one; without this the fold would be undone by that rollback.
           accepted = this.transcript.snapshot();
@@ -1522,6 +2073,7 @@ export class Agent {
           // waiting on.
           if (controller.signal.aborted) {
             this.observe("interrupted", {});
+            this.writeResultReport("interrupted", finalReply || lastReply);
             return { reply: finalReply || lastReply, meta: this.meta, status: "interrupted" };
           }
         }
@@ -1539,7 +2091,7 @@ export class Agent {
           if (this.meta.emptyReplies >= 3) {
             this.transcript.save();
             const summary = "[nexon] stopped: the model returned no assistant text or tool calls in 3 consecutive responses; no final answer was received.";
-            fs.writeFileSync(path.join(this.sessionDir, "log", "result.md"), summary + "\n", "utf8");
+            this.writeResultReport("failed", summary);
             this.observe("turn_end", { status: "empty_replies" });
             return { reply: summary, meta: this.meta, status: "empty_replies" };
           }
@@ -1565,7 +2117,7 @@ export class Agent {
           lastReply = finalReply;
           this.meta.turn++;
           this.transcript.save();
-          fs.writeFileSync(path.join(this.sessionDir, "log", "result.md"), finalReply + "\n", "utf8");
+          this.writeResultReport("done", finalReply);
           this.observe("done", { reply: finalReply });
           this.observe("turn_end", { status: "done" });
           return { reply: finalReply, meta: this.meta, status: "done" };
@@ -1595,6 +2147,7 @@ export class Agent {
             }
             this.transcript.save();
             this.observe("interrupted", {});
+            this.writeResultReport("interrupted", finalReply || lastReply);
             return { reply: finalReply || lastReply, meta: this.meta, status: "interrupted" };
           }
         }
@@ -1645,7 +2198,7 @@ export class Agent {
           // model completion. Prefix it so the caller can tell the difference.
           const final = `[nexon/stalled after ${this.meta.turn} turns] ${modelFinal}`;
           this.transcript.save();
-          fs.writeFileSync(path.join(this.sessionDir, "log", "result.md"), final + "\n", "utf8");
+          this.writeResultReport("failed", final);
           this.observe("turn_end", { status: "stalled" });
           return { reply: final, meta: this.meta, status: "stalled" };
         }

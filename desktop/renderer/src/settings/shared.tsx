@@ -78,7 +78,8 @@ export function Card({ title, actions, children, className, fill = false }: {
 }
 
 export function Row({ label, hint, children }: {
-  label: string;
+  /** The row's name; a node, so an identifier can be shown in a monospace face. */
+  label: ReactNode;
   hint?: string;
   children?: ReactNode;
 }) {

@@ -55,9 +55,36 @@ test("filterEnv: drops password/credential/auth/cookie vars too", () => {
   assert.equal(e.KEEP_ME, "ok");
 });
 
+test("filterEnv: keep is exact, yields to includeOnly, invents nothing, and set wins", () => {
+  const base = { MY_KEY: "kept", MY_KEY_2: "glob-only", OTHER: "o", HOME: "/h" };
+
+  const exact = filterEnv(base, { inherit: "all", ignoreDefaultExcludes: false, keep: ["MY_KEY"] });
+  assert.equal(exact.MY_KEY, "kept", "the exact name is put back");
+  assert.equal(exact.MY_KEY_2, undefined, "keep is not a glob");
+
+  const overriding = filterEnv(base, { inherit: "all", exclude: ["MY_KEY"], keep: ["MY_KEY"] });
+  assert.equal(overriding.MY_KEY, "kept", "keep overrides the caller's explicit exclude");
+
+  const narrowed = filterEnv(base, {
+    inherit: "all", ignoreDefaultExcludes: false, keep: ["MY_KEY"], includeOnly: ["OTHER"],
+  });
+  assert.equal(narrowed.MY_KEY, undefined, "includeOnly still has the last word");
+  assert.equal(narrowed.OTHER, "o");
+
+  const absent = filterEnv({ HOME: "/h" }, { inherit: "all", keep: ["ABSENT"] });
+  assert.ok(!("ABSENT" in absent), "a name the base does not carry is not invented");
+
+  const overridden = filterEnv(base, {
+    inherit: "all", ignoreDefaultExcludes: false, keep: ["MY_KEY"], set: { MY_KEY: "set" },
+  });
+  assert.equal(overridden.MY_KEY, "set", "set is applied after keep");
+});
+
 test("truncateMiddle: result respects the hard length limit", () => {
   const text = "x".repeat(1000);
   const r = truncateMiddle(text, 200, "/tmp/full.txt");
   assert.equal(r.truncated, true);
   assert.ok(r.text.length <= 200, `result length ${r.text.length} should be <= 200`);
+  assert.match(r.text, /full output: \/tmp\/full\.txt/);
+  assert.match(r.text, /grep that file first, then read the range you need/);
 });

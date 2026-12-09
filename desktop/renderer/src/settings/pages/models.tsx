@@ -13,8 +13,8 @@ import { Card, Row } from "../shared";
 import { useSettingsStrings } from "../use-settings-strings";
 import { ProvidersCard } from "./providers";
 
-const EFFORTS = ["", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
-const EFFORT_LABELS: Record<(typeof EFFORTS)[number], string> = {
+export const EFFORTS = ["", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export const EFFORT_LABELS: Record<(typeof EFFORTS)[number], string> = {
   "": "effortNone",
   minimal: "effortMinimal",
   low: "effortLow",
@@ -47,7 +47,7 @@ export function ModelsPage({ settings, change, session }: {
               if (session) void api.config(session.id, "reasoning_effort", value);
             }}
           >
-            <SelectTrigger className="w-44" aria-label={t("effortLabel")} data-testid="effort-select"><SelectValue /></SelectTrigger>
+            <SelectTrigger compact className="w-44" aria-label={t("effortLabel")} data-testid="effort-select"><SelectValue /></SelectTrigger>
             <SelectContent>
               {EFFORTS.map((value) => (
                 <SelectItem key={value || "none"} value={value}>{t(EFFORT_LABELS[value])}</SelectItem>

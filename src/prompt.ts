@@ -139,26 +139,41 @@ After each turn the framework appends one line with the turn number, context siz
   return limits ? withLimits(withMemory, limits) : withMemory;
 };
 
-/** The bash tool, in OpenAI Chat Completions function-calling shape. */
-export const BASH_TOOL = {
-  type: "function",
-  function: {
-    name: "bash",
-    description:
-      "Run a bash command (bash -lc) in the configured workdir. Returns combined stdout+stderr and the exit code. The process group is killed after timeout_s seconds. For a long-running job, start it detached: nohup CMD > LOG 2>&1 & then read LOG later. To delegate a search or subtask to a fresh-context sub-agent, run: \"$NEXON_SELF\" --task-file SUBTASK.md --session SUBDIR --workdir \"$PWD\" --quiet  and read SUBDIR/log/result.md (depth is capped by NEXON_DEPTH).",
-    parameters: {
-      type: "object",
-      properties: {
-        command: { type: "string", description: "The shell command to run." },
-        timeout_s: { type: "integer", description: "Seconds before the command is killed." },
-        description: {
-          type: "string",
-          description:
-            "Required: a clear, concise description of what the command does, in active voice. Do not echo the command text, flags or paths.",
+/** One sub-agent as the bash tool describes it to the model: the name and what it is for. */
+export interface SubagentChoice {
+  name: string;
+  description: string;
+}
+
+/**
+ * The bash tool, in OpenAI Chat Completions function-calling shape. The sub-agent list is part of
+ * the description because a name is only useful to the model if it is told which ones exist; a
+ * caller passes the list once per session so a settings change applies to the next one.
+ */
+export function BASH_TOOL(subagents: readonly SubagentChoice[] = []): Record<string, unknown> {
+  const list = subagents.length
+    ? ` Sub-agents: ${subagents.map((row) => `${row.name} — ${row.description}`).join("; ")}.`
+    : "";
+  return {
+    type: "function",
+    function: {
+      name: "bash",
+      description:
+        "Run a bash command (bash -lc) in the configured workdir. Returns combined stdout+stderr and the exit code. The process group is killed after timeout_s seconds. For a long-running job, start it detached: nohup CMD > LOG 2>&1 & then read LOG later. To delegate a search or subtask to a fresh-context sub-agent, run: \"$NEXON_SELF\" --task-file SUBTASK.md --session SUBDIR --workdir \"$PWD\" --quiet and read SUBDIR/log/result.md (depth is capped by NEXON_DEPTH). In SUBTASK.md put the person's own words and the acceptance criteria verbatim, not a paraphrase. Read SUBDIR/log/result.md as the report: its status, the changed files and the final reply. The exit code is non-zero unless the run finished; when the final reply of a cut report is not all there, read the whole of it from SUBDIR/log/outputs/final-reply.txt. Do not restate what the report says in the next subtask. When a worker model is configured, the sub-agent runs that model. To hand the work to a named sub-agent, add --subagent NAME to that command; it then runs on that sub-agent's own model, provider, effort and tool list. Without --subagent the run is the general-purpose sub-agent on the default worker model." + list,
+      parameters: {
+        type: "object",
+        properties: {
+          command: { type: "string", description: "The shell command to run." },
+          timeout_s: { type: "integer", description: "Seconds before the command is killed." },
+          description: {
+            type: "string",
+            description:
+              "Required: a clear, concise description of what the command does, in active voice. Do not echo the command text, flags or paths.",
+          },
         },
+        required: ["command", "description"],
+        additionalProperties: false,
       },
-      required: ["command", "description"],
-      additionalProperties: false,
     },
-  },
-};
+  };
+}

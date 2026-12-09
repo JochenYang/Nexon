@@ -34,6 +34,10 @@ import {
   PluginError,
 } from "./plugins.js";
 import { builtinToolSummaries, runWebsearch, searchEndpointOf } from "./tools/index.js";
+import {
+  BUILTIN_SUBAGENTS, installedSubagentOverrides, installedSubagents, singleLine,
+  validateSubagentOverrides, validateSubagents,
+} from "./subagents.js";
 import { lastQuotaFailure } from "./tools/search/quota.js";
 import { searchKeyOf, websearchEnabled } from "./tools/search/config.js";
 import { credentialName } from "./tools/search/endpoint.js";
@@ -79,7 +83,7 @@ import { PROVIDER_TEMPLATES } from "./providers/templates.js";
 import { providerForResolved } from "./providers/factory.js";
 import { resolveProvider } from "./providers/resolve.js";
 import { FallbackProvider, isReasoningEffort, OpenAIChatProvider, OpenAIJsonProvider } from "./provider.js";
-import type { Config, ReasoningEffort } from "./types.js";
+import { REASONING_EFFORTS, type Config, type ReasoningEffort } from "./types.js";
 import type { Provider } from "./provider.js";
 
 /** What the terminal panel needs from a shell, whether it is a pty or a pipe. */
@@ -957,6 +961,22 @@ export class WebHub {
         reasoning_effort: s.reasoning_effort ?? cfg.reasoningEffort ?? "",
         model: cfg.model,
         provider: defaultProvider,
+        // What a delegated sub-agent runs on; empty means the same as a new session. A
+        // hand-edited value of another type reads as "inherit", the way the task path reads it.
+        worker_model: typeof s.worker_model === "string" ? s.worker_model : "",
+        worker_provider: typeof s.worker_provider === "string" ? s.worker_provider : "",
+        // The built-in general sub-agent's reasoning effort, and the fallback for an installed
+        // one that names none; empty means the same effort a new session would start with.
+        worker_effort: typeof s.worker_effort === "string" ? s.worker_effort : "",
+        // The named sub-agents the person installed, and where the built-ins send to. The built-in
+        // list is shipped by the kernel, so the page can show the two rows it cannot delete.
+        subagents: installedSubagents(this.store.home),
+        subagent_overrides: installedSubagentOverrides(this.store.home),
+        subagent_builtins: BUILTIN_SUBAGENTS.map((row) => ({
+          name: row.name,
+          description: row.description,
+          tools: row.tools === null ? null : [...row.tools],
+        })),
         // The terminal's own choices: the shell a new tab starts, and whether Nexon's prompt shows.
         terminal_shell: s.terminal_shell ?? "",
         terminal_prompt: s.terminal_prompt !== false,
@@ -1834,6 +1854,61 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
         return json(res, 400, { error: errorText(err) });
       }
       saveSettings({ disabled_tools: names }, hub.store.home);
+      return json(res, 200, hub.settings());
+    }
+    if (key === "subagents" || key === "subagent_overrides") {
+      // The whole value is validated before anything is written: a list with one unusable row
+      // would leave the page showing a sub-agent a run cannot start.
+      let saved: unknown;
+      try {
+        saved = key === "subagents"
+          ? validateSubagents(value, hub.store.home)
+          : validateSubagentOverrides(value, hub.store.home);
+      } catch (err) {
+        return json(res, 400, { error: errorText(err) });
+      }
+      saveSettings({ [key]: saved }, hub.store.home);
+      return json(res, 200, hub.settings());
+    }
+    if (key === "worker_model" || key === "worker_provider" || key === "worker_effort") {
+      // What a delegated sub-agent runs on. Clearing it (null or "") means the same as a new
+      // session; anything else is a bounded name, so an unbounded or non-string value cannot be
+      // written into `settings.json` and sent upstream by a sub-agent.
+      if (value === null || value === "") {
+        saveSettings({ [key]: null }, hub.store.home);
+        return json(res, 200, hub.settings());
+      }
+      if (key === "worker_effort") {
+        if (!isReasoningEffort(value)) {
+          return json(res, 400, {
+            error: `The sub-agent's effort must be one of ${REASONING_EFFORTS.join(", ")}.`,
+          });
+        }
+        saveSettings({ [key]: value }, hub.store.home);
+        return json(res, 200, hub.settings());
+      }
+      // A model or provider name is one line, like an installed sub-agent's own model: control
+      // characters and line breaks would otherwise be written into `settings.json` and sent on.
+      const name = typeof value === "string" ? singleLine(value) : "";
+      if (!name || name.length > 200) {
+        return json(res, 400, {
+          error: `The sub-agent's ${key === "worker_model" ? "model" : "provider"} must be a name of at most 200 characters.`,
+        });
+      }
+      if (key === "worker_provider") {
+        // A profile that is not stored, or is switched off, would make every sub-agent fail with a
+        // usage error the moment it starts; the page offers only profiles that can be picked.
+        let profile: ReturnType<typeof getProvider> = null;
+        try {
+          profile = getProvider(hub.store.home, name);
+        } catch (err) {
+          return json(res, 400, { error: errorText(err) });
+        }
+        if (profile === null || profile.enabled === false) {
+          return json(res, 400, { error: "The sub-agent's provider must be a provider that is stored and switched on." });
+        }
+      }
+      saveSettings({ [key]: name }, hub.store.home);
       return json(res, 200, hub.settings());
     }
     if (!allowed.has(key)) return json(res, 400, { error: `${key} cannot be set here.` });

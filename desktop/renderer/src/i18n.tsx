@@ -6,6 +6,19 @@ import { LocaleProvider, type LocaleMessages, type Messages } from "./lib/i18n";
 export const LOCALES = ["en", "zh-CN", "ja", "ko", "fr", "es"] as const;
 export type Locale = (typeof LOCALES)[number];
 
+/**
+ * Each language's own name, the way a person who reads it writes it. A picker shows these rather
+ * than the tag: `zh-CN` is a code, and someone choosing a language is looking for its name.
+ */
+export const LOCALE_NAMES: Record<Locale, string> = {
+  en: "English",
+  "zh-CN": "简体中文",
+  ja: "日本語",
+  ko: "한국어",
+  fr: "Français",
+  es: "Español",
+};
+
 /** The strings of one language: our app, then the beUI components we compose. */
 export type Dictionary = LocaleMessages & { app: Messages };
 
@@ -331,6 +344,8 @@ const en: Dictionary = {
     turnTook: "Took {duration}",
     turnTokens: "{count} tokens",
     turnSpeed: "{rate} tok/s",
+    turnCacheHit: "{percent}% cached",
+    turnPrefixChanged: "prefix changed {count}×",
     phaseThinking: "Thinking",
     phaseExecuting: "Running a command",
     phaseApproval: "Waiting for your approval",
@@ -814,6 +829,8 @@ export const DICTIONARIES: Record<Locale, Dictionary> = {
       turnTook: "耗时 {duration}",
       turnTokens: "{count} tokens",
       turnSpeed: "{rate} tok/s",
+      turnCacheHit: "{percent}% 命中缓存",
+      turnPrefixChanged: "前缀变化 {count} 次",
       phaseThinking: "正在思考",
       phaseExecuting: "正在执行命令",
       phaseApproval: "等待你的授权",
@@ -1294,6 +1311,8 @@ export const DICTIONARIES: Record<Locale, Dictionary> = {
       turnTook: "所要時間 {duration}",
       turnTokens: "{count} トークン",
       turnSpeed: "{rate} tok/s",
+      turnCacheHit: "キャッシュ {percent}%",
+      turnPrefixChanged: "プレフィックス変更 {count} 回",
       phaseThinking: "考え中",
       phaseExecuting: "コマンドを実行中",
       phaseApproval: "承認を待っています",
@@ -1774,6 +1793,8 @@ export const DICTIONARIES: Record<Locale, Dictionary> = {
       turnTook: "소요 시간 {duration}",
       turnTokens: "{count} 토큰",
       turnSpeed: "{rate} tok/s",
+      turnCacheHit: "캐시 {percent}%",
+      turnPrefixChanged: "접두사 변경 {count}회",
       phaseThinking: "생각 중",
       phaseExecuting: "명령 실행 중",
       phaseApproval: "승인 대기 중",
@@ -2254,6 +2275,8 @@ export const DICTIONARIES: Record<Locale, Dictionary> = {
       turnTook: "Durée {duration}",
       turnTokens: "{count} jetons",
       turnSpeed: "{rate} tok/s",
+      turnCacheHit: "{percent}% en cache",
+      turnPrefixChanged: "préfixe modifié {count}×",
       phaseThinking: "Réflexion",
       phaseExecuting: "Exécution d'une commande",
       phaseApproval: "En attente de votre accord",
@@ -2734,6 +2757,8 @@ export const DICTIONARIES: Record<Locale, Dictionary> = {
       turnTook: "Duración {duration}",
       turnTokens: "{count} tokens",
       turnSpeed: "{rate} tok/s",
+      turnCacheHit: "{percent}% en caché",
+      turnPrefixChanged: "prefijo cambiado {count}×",
       phaseThinking: "Pensando",
       phaseExecuting: "Ejecutando un comando",
       phaseApproval: "Esperando tu aprobación",

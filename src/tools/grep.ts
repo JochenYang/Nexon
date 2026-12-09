@@ -218,6 +218,7 @@ export const GREP_TOOL = {
       + "pattern is a JavaScript regular expression by default (an invalid pattern is an error); set literal=true to search a plain substring. "
       + "path defaults to the working directory and may be a file or a directory. glob filters files (for example *.ts or src/**/*.ts). "
       + `context adds up to ${MAX_GREP_CONTEXT} lines around each match (marked with -). limit defaults to ${DEFAULT_GREP_LIMIT} matches and is capped at ${MAX_GREP_LIMIT}. `
+      + "When a result stops at a limit the note says how to continue; there is no offset parameter to resume matches. "
       + "Files are taken from git when possible, so .gitignore applies; otherwise a bounded walk is used and the result says so. "
       + "Regex matching runs in a worker: one match is stopped after 10 seconds and the whole search after 60 seconds; use literal: true or a simpler pattern if it times out. "
       + "Binary files, files over 2 MB and credential files are skipped, including links that resolve to one; links pointing outside are skipped too, and the counts are reported. "
@@ -544,9 +545,9 @@ export async function runGrep(rawArgs: unknown, options: GrepOptions): Promise<G
     }
 
     const notes: string[] = [];
-    if (limitHit) notes.push(`[grep] stopped at the ${args.limit}-match limit; increase limit (max ${MAX_GREP_LIMIT}) or narrow the pattern or path to see more.`);
+    if (limitHit) notes.push(`[grep] stopped at the ${args.limit}-match limit; this tool has no offset to resume matches, so narrow the pattern or path, or raise limit (max ${MAX_GREP_LIMIT}).`);
     if (overallHit) notes.push(`[grep] stopped at the ${overallTimeoutMs / 1000}-second overall limit; the results above are partial. Narrow the pattern or path to see the rest.`);
-    if (outputTruncated) notes.push(`[grep] output stopped at the ${MAX_GREP_OUTPUT_BYTES / 1024} KB limit; narrow the pattern or path, or use context: 0, to see more.`);
+    if (outputTruncated) notes.push(`[grep] output stopped at the ${MAX_GREP_OUTPUT_BYTES / 1024} KB limit; this tool has no offset to resume matches, so narrow the pattern or path, or use context: 0 to see more.`);
     if (skippedCredential) notes.push(`[grep] skipped ${skippedCredential} credential file(s).`);
     if (skippedOutside) notes.push(`[grep] skipped ${skippedOutside} link(s) pointing outside the working directory.`);
     if (skippedBinary) notes.push(`[grep] skipped ${skippedBinary} binary file(s).`);
@@ -563,7 +564,7 @@ export async function runGrep(rawArgs: unknown, options: GrepOptions): Promise<G
     // put the joined text over the total. Reserve the note and cut on a
     // character boundary, never through a UTF-8 sequence.
     if (Buffer.byteLength(text, "utf8") > MAX_GREP_OUTPUT_BYTES) {
-      const note = `\n[grep] output stopped at the ${MAX_GREP_OUTPUT_BYTES / 1024} KB limit; narrow the pattern or path to see more.`;
+      const note = `\n[grep] output stopped at the ${MAX_GREP_OUTPUT_BYTES / 1024} KB limit; this tool has no offset to resume matches, so narrow the pattern or path to see more.`;
       text = clipToBytes(text, MAX_GREP_OUTPUT_BYTES - Buffer.byteLength(note, "utf8")) + note;
     }
     return { ok: true, text };

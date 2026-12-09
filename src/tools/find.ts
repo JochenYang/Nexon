@@ -38,7 +38,7 @@ export const FIND_TOOL = {
       "List files inside the working directory whose path matches a glob such as **/*.ts. "
       + "path defaults to the working directory. Only files are listed, never directories. "
       + `limit defaults to ${DEFAULT_FIND_LIMIT} and is capped at ${MAX_FIND_LIMIT}; offset skips that many sorted results. `
-      + "The last line gives the total and, when more remain, the next offset. "
+      + "The last line gives the total and, when more remain, next_offset with offset_unit \"file\", which is the offset to pass next. "
       + "Files are taken from git when possible, so .gitignore applies; otherwise a bounded walk is used and the result says so. "
       + "Credential files are skipped and counted, including links that resolve to one; links pointing outside are skipped too. "
       + "Output paths use / and are relative to the working directory; "
@@ -171,7 +171,7 @@ export async function runFind(rawArgs: unknown, options: FindOptions): Promise<F
     // The next offset is where the listed lines ended, not where the page was meant to end: when
     // the output was cut short, following the page's own end would skip paths that were never shown.
     const next = offset + lines.length;
-    lines.push(`[find] ${total} file(s) matched; showing ${lines.length}${next < total ? ` (next offset ${next})` : ""}.`);
+    lines.push(`[find] ${total} file(s) matched; showing ${lines.length}${next < total ? `; next_offset ${next}, offset_unit "file"` : ""}.`);
     if (skippedCredential) notes.push(`[find] skipped ${skippedCredential} credential file(s).`);
     if (skippedOutside) notes.push(`[find] skipped ${skippedOutside} link(s) pointing outside the working directory.`);
     if (!gitignore) notes.push("[find] not filtered by .gitignore / 未按 .gitignore 过滤 (git is unavailable or this is not a repository).");
