@@ -9,6 +9,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
   type TextareaHTMLAttributes,
+  forwardRef,
   useCallback,
   useEffect,
   useId,
@@ -123,6 +124,12 @@ export interface PromptInputProps extends Omit<
   loading?: boolean;
   /** Called when the stop button is pressed while loading. */
   onStop?: () => void;
+  /**
+   * Added by this app: the agent is working, but the person may still send. The button is the
+   * stop button until something is typed; from then on it is the send button alone, and Enter
+   * still submits.
+   */
+  running?: boolean;
   /** Height of the empty input, in text rows. Default: 2 */
   minRows?: number;
   /** Rows the input grows to before it scrolls. Default: 8 */
@@ -149,6 +156,7 @@ export function PromptInput({
   onCommand,
   onSubmit,
   loading = false,
+  running = false,
   onStop,
   minRows = 2,
   maxRows = 8,
@@ -163,6 +171,9 @@ export function PromptInput({
 }: PromptInputProps) {
   const t = useMessages("promptInput", promptInputMessages, labels);
   const reduce = useReducedMotion() ?? false;
+  // `running` takes precedence over `loading`: with it the send button stays and prompts are still
+  // accepted, so passing both never draws two stop buttons.
+  const blocked = loading && !running;
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const measurementRef = useRef<HTMLDivElement>(null);
   const [internalValue, setInternalValue] = useState(defaultValue);
@@ -176,7 +187,11 @@ export function PromptInput({
   const currentModel = models.find(
     (option) => option.value === currentModelValue,
   );
-  const canSubmit = Boolean(currentValue.trim()) && !disabled && !loading;
+  const hasText = Boolean(currentValue.trim());
+  const canSubmit = hasText && !disabled && !blocked;
+  // Added by this app: while the agent works the button is the stop button until something is
+  // typed; from then on it is the send button alone, so the next message is the one thing it does.
+  const showStop = blocked || (running && !hasText);
 
   // Slash commands: the word before the caret, when it starts with `/`.
   const [caret, setCaret] = useState(currentValue.length);
@@ -258,7 +273,7 @@ export function PromptInput({
   const submit = (event?: FormEvent) => {
     event?.preventDefault();
     const prompt = currentValue.trim();
-    if (!prompt || disabled || loading) return;
+    if (!prompt || disabled || blocked) return;
 
     onSubmit?.(prompt, currentModelValue);
     if (value === undefined) setInternalValue("");
@@ -428,7 +443,7 @@ export function PromptInput({
               <AddButton
                 open={actionsOpen}
                 reduce={reduce}
-                disabled={disabled || loading}
+                disabled={disabled || blocked}
                 aria-label={t("addToPrompt")}
               />
             </Tooltip>
@@ -465,10 +480,10 @@ export function PromptInput({
           // The same menu as the plus: a model is a pick from a short list,
           // with the check at the end of the chosen row.
           <DropdownMenu open={modelsOpen} onOpenChange={setModelsOpen}>
-            <DropdownMenuTrigger disabled={disabled || loading}>
+            <DropdownMenuTrigger disabled={disabled || blocked}>
               <button
                 type="button"
-                disabled={disabled || loading}
+                disabled={disabled || blocked}
                 className="inline-flex h-8 min-w-0 max-w-52 items-center gap-1.5 rounded-full px-3 text-xs text-muted-foreground outline-none transition-colors hover:bg-foreground/[0.06] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none data-[state=open]:bg-foreground/[0.06] data-[state=open]:text-foreground"
               >
                 {currentModel?.icon ? (
@@ -511,70 +526,43 @@ export function PromptInput({
         ) : null}
 
         <span className="relative ml-auto flex">
-          <Tooltip content={loading ? t("stop") : t("send")} side="top">
-          <Button
-            type={loading ? "button" : "submit"}
-            size="icon"
-            disabled={loading ? !onStop : !canSubmit}
-            aria-label={loading ? t("stop") : t("send")}
-            onClick={loading ? onStop : undefined}
-            className={cn(
-              "size-8 rounded-full",
-              // Nothing to send: a quiet gray chip, not a dimmed primary. It
-              // lights up the moment there is a prompt.
-              !loading && !canSubmit && "bg-foreground/[0.06] text-muted-foreground disabled:opacity-100",
-            )}
-          >
-            <AnimatePresence initial={false} mode="popLayout">
-              <motion.span
-                key={loading ? "stop" : "send"}
-                // A little blur melts the arrow into the square, so the swap
-                // reads as one icon changing rather than two crossing.
-                initial={reduce ? { opacity: 1 } : { opacity: 0, y: 3, scale: 0.8, filter: "blur(2px)" }}
-                animate={{ opacity: 1, y: 0, scale: 1, filter: "blur(0px)" }}
-                exit={reduce ? { opacity: 0 } : { opacity: 0, y: -3, scale: 0.8, filter: "blur(2px)" }}
-                transition={reduce ? { duration: 0 } : SPRING_SWAP}
-                className="grid place-items-center"
-              >
-                {loading ? (
-                  <Square className="size-3 fill-current" />
-                ) : (
-                  <ArrowUp className="size-4" />
-                )}
-              </motion.span>
-            </AnimatePresence>
-          </Button>
+          <Tooltip content={showStop ? t("stop") : t("send")} side="top">
+            <Button
+              type={showStop ? "button" : "submit"}
+              size="icon"
+              disabled={showStop ? !onStop : !canSubmit}
+              aria-label={showStop ? t("stop") : t("send")}
+              onClick={showStop ? onStop : undefined}
+              className={cn(
+                "size-8 rounded-full",
+                // Nothing to send: a quiet gray chip, not a dimmed primary. It
+                // lights up the moment there is a prompt.
+                !showStop && !canSubmit && "bg-foreground/[0.06] text-muted-foreground disabled:opacity-100",
+              )}
+            >
+              <AnimatePresence initial={false} mode="popLayout">
+                <motion.span
+                  key={showStop ? "stop" : "send"}
+                  // A little blur melts the arrow into the square, so the swap
+                  // reads as one icon changing rather than two crossing.
+                  initial={reduce ? { opacity: 1 } : { opacity: 0, y: 3, scale: 0.8, filter: "blur(2px)" }}
+                  animate={{ opacity: 1, y: 0, scale: 1, filter: "blur(0px)" }}
+                  exit={reduce ? { opacity: 0 } : { opacity: 0, y: -3, scale: 0.8, filter: "blur(2px)" }}
+                  transition={reduce ? { duration: 0 } : SPRING_SWAP}
+                  className="grid place-items-center"
+                >
+                  {showStop ? (
+                    <Square className="size-3 fill-current" />
+                  ) : (
+                    <ArrowUp className="size-4" />
+                  )}
+                </motion.span>
+              </AnimatePresence>
+            </Button>
           </Tooltip>
           {/* While the agent works, a thin arc circles the stop button. */}
           <AnimatePresence>
-            {loading ? (
-              <motion.svg
-                key="working"
-                aria-hidden="true"
-                viewBox="0 0 40 40"
-                initial={{ opacity: 0, scale: reduce ? 1 : 0.9 }}
-                animate={{ opacity: 1, scale: 1, rotate: reduce ? 0 : 360 }}
-                exit={{ opacity: 0, transition: { duration: 0.15, ease: EASE_OUT } }}
-                transition={{
-                  opacity: { duration: 0.2, ease: EASE_OUT },
-                  scale: { duration: 0.2, ease: EASE_OUT },
-                  rotate: { duration: 1, ease: "linear", repeat: Number.POSITIVE_INFINITY },
-                }}
-                className="pointer-events-none absolute -inset-1 size-10 text-primary"
-              >
-                <circle cx="20" cy="20" r="19" fill="none" stroke="currentColor" strokeOpacity={0.15} strokeWidth="1.5" />
-                <circle
-                  cx="20"
-                  cy="20"
-                  r="19"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.5"
-                  strokeLinecap="round"
-                  strokeDasharray="30 90"
-                />
-              </motion.svg>
-            ) : null}
+            {showStop ? <WorkingArc /> : null}
           </AnimatePresence>
         </span>
       </div>
@@ -613,3 +601,40 @@ function AddButton({
     </DropdownMenuTrigger>
   );
 }
+
+/**
+ * The thin arc that circles a stop button while the agent works. It forwards its ref so the
+ * `AnimatePresence` around it can keep it mounted while it fades out.
+ */
+const WorkingArc = forwardRef<SVGSVGElement>(function WorkingArc(_props, ref) {
+  const reduce = useReducedMotion() ?? false;
+  return (
+    <motion.svg
+      ref={ref}
+      key="working"
+      aria-hidden="true"
+      viewBox="0 0 40 40"
+      initial={{ opacity: 0, scale: reduce ? 1 : 0.9 }}
+      animate={{ opacity: 1, scale: 1, rotate: reduce ? 0 : 360 }}
+      exit={{ opacity: 0, transition: { duration: 0.15, ease: EASE_OUT } }}
+      transition={{
+        opacity: { duration: 0.2, ease: EASE_OUT },
+        scale: { duration: 0.2, ease: EASE_OUT },
+        rotate: { duration: 1, ease: "linear", repeat: Number.POSITIVE_INFINITY },
+      }}
+      className="pointer-events-none absolute -inset-1 size-10 text-primary"
+    >
+      <circle cx="20" cy="20" r="19" fill="none" stroke="currentColor" strokeOpacity={0.15} strokeWidth={1.5} />
+      <circle
+        cx="20"
+        cy="20"
+        r="19"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth={1.5}
+        strokeLinecap="round"
+        strokeDasharray="30 90"
+      />
+    </motion.svg>
+  );
+});

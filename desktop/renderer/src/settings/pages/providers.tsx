@@ -117,8 +117,8 @@ export function ProvidersCard({ settings, change }: {
   /** Set by the service when the providers file exists but cannot be read; empty while it is healthy. */
   const broken = String(settings.providers_error ?? "").trim();
   const note = (id: string, text: string) => setNotes((current) => ({ ...current, [id]: text }));
-  /** One action on one profile, in the queue: it reports, then the list is re-read. */
-  const run = (id: string, work: () => Promise<string>, quiet?: (failure: unknown) => boolean): Promise<void> => {
+  /** One action on one profile, in the queue: it reports, then the list is re-read. Resolves false when the action failed. */
+  const run = (id: string, work: () => Promise<string>, quiet?: (failure: unknown) => boolean): Promise<boolean> => {
     const next = saves.current.then(async () => {
       let failure: unknown = null;
       try {
@@ -129,6 +129,7 @@ export function ProvidersCard({ settings, change }: {
       }
       // The list is re-read first: what the action said is the message to keep, unless the reload itself failed.
       if (await reload()) setError(failure === null || quiet?.(failure) ? "" : messageOf(failure));
+      return failure === null;
     });
     saves.current = next.catch(() => undefined);
     return next;
@@ -197,7 +198,7 @@ export function ProvidersCard({ settings, change }: {
   const isKeyRedirect = (failure: unknown): failure is Error & { host?: string } =>
     (failure as { code?: unknown } | null)?.code === "key-redirect";
 
-  const patch = (id: string, changes: ProviderChanges) => {
+  const patch = (id: string, changes: ProviderChanges): Promise<boolean> => {
     if (changes.apiBase !== undefined || changes.protocol !== undefined) forgetModels(id);
     // The row shows what was asked for at once: a second click before the reload would otherwise
     // compute its next value from the state the first click has not replaced yet, and a switch
@@ -205,7 +206,7 @@ export function ProvidersCard({ settings, change }: {
     const apply = (row: ProviderRow) => (row.id === id ? { ...row, ...changes } : row);
     providersRef.current = providersRef.current.map(apply);
     setProviders((current) => current.map(apply));
-    void run(id, async () => {
+    return run(id, async () => {
       const row = providersRef.current.find((item) => item.id === id);
       if (!row) return "";
       try {
@@ -223,6 +224,8 @@ export function ProvidersCard({ settings, change }: {
   /**
    * What is known about an id: what the provider itself says first, the public catalogue for what
    * the provider left unsaid. A field the provider did state wins, an empty level list included.
+   * The output limit is the exception: only the provider's own figure is filled in, because a
+   * catalogue figure saved into the entry would be sent as though this endpoint had stated it.
    * The dialog asks as the id is typed.
    */
   const lookupModel = useCallback(async (model: string, providerId: string): Promise<ModelCatalogueEntry | null> => {
@@ -233,20 +236,21 @@ export function ProvidersCard({ settings, change }: {
     const mine = own.find((row) => row.id === model);
     const answer: ModelCatalogueEntry = {
       contextWindow: mine?.contextWindow ?? catalogue.contextWindow,
-      maxOutput: mine?.maxOutput ?? catalogue.maxOutput,
+      maxOutput: mine?.maxOutput,
+      catalogueMaxOutput: catalogue.maxOutput,
       efforts: mine?.efforts ?? catalogue.efforts,
       inputs: mine?.inputs ?? catalogue.inputs,
     };
     const known = answer.contextWindow !== undefined || answer.maxOutput !== undefined
-      || answer.efforts !== undefined || answer.inputs !== undefined;
+      || answer.catalogueMaxOutput !== undefined || answer.efforts !== undefined || answer.inputs !== undefined;
     return known ? answer : null;
   }, [listedBy]);
 
-  const setKey = (id: string, key: string) => run(id, async () => {
+  const setKey = (id: string, key: string): Promise<void> => run(id, async () => {
     await api.setProviderKey(id, key);
     forgetModels(id);
     return "";
-  });
+  }).then(() => undefined);
 
   const clearKey = (id: string) => void run(id, async () => {
     await api.clearProviderKey(id);

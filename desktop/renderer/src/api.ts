@@ -429,6 +429,9 @@ export const api = {
   message: (id: string, text: string, mode: "steer" | "queue" = "steer") =>
     request<{ result: string }>(`/api/sessions/${id}/message`, { text, mode }),
   interrupt: (id: string) => request<{ ok: true }>(`/api/sessions/${id}/interrupt`, {}),
+  /** Takes one queued message back before the turn that follows reads it. */
+  unqueue: (id: string, queueId: string) =>
+    request<{ state: SessionState }>(`/api/sessions/${id}/unqueue`, { queue_id: queueId }),
   approve: (id: string, approvalId: string, allow: boolean) =>
     request<{ ok: true }>(`/api/sessions/${id}/approve`, { id: approvalId, allow }),
   config: (id: string, key: string, value: unknown) =>

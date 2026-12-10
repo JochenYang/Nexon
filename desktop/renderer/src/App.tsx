@@ -46,6 +46,7 @@ import { ResponseAction, StreamingResponse } from "@/components/agents/streaming
 import { Message, MessageBubble, MessageBubbleContent, MessageContent } from "@/components/agents/message";
 import { MessageScroller } from "@/components/agents/message-scroller";
 import { PromptInput } from "@/components/agents/prompt-input";
+import { QueuedInputs } from "@/components/agents/queued-inputs";
 import { TodoList, type TodoItem as TodoRow } from "@/components/agents/todo-list";
 import { ToolApproval, ToolApprovalCode } from "@/components/agents/tool-approval";
 import { ToolResultOutput } from "@/components/agents/tool-result";
@@ -129,7 +130,11 @@ type Item =
       /** The names of the files that went with the message, as the service kept them. */
       attachments?: string[];
       /** Drawn the moment it was sent, before the service echoed it back. */
-      optimistic?: boolean }
+      optimistic?: boolean;
+      /** Sent while a turn was running, to be read on the model's next call. */
+      steer?: boolean;
+      /** Said by the service once that call has it; until then the row says it is waiting. */
+      steerPending?: boolean }
   // `streamStart` / `streamEnd` are when the first and the last piece of this block arrived.
   | { id: string; kind: "assistant"; text: string; live?: boolean; at?: number; fresh?: boolean;
       streamStart?: number; streamEnd?: number }
@@ -282,12 +287,18 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
     case "user": {
       const names = Array.isArray(ev.attachments) ? ev.attachments.map((name) => String(name)) : undefined;
       const text = String(ev.text ?? "");
+      // A message steered into a turn that ended without reading it comes back as the message that
+      // starts the next turn. Its earlier row goes, and the message is drawn where that turn is:
+      // the turn may not be the next one — messages queued before it ran first.
+      const kept = typeof ev.replaces === "number"
+        ? items.filter((item) => !(item.kind === "user" && item.n === ev.replaces))
+        : items;
       // The message the person just sent is on screen from the moment it was sent; the event says
       // the same thing, so it takes that row's place instead of drawing it a second time.
       let waiting = -1;
       let waitingRow: Extract<Item, { kind: "user" }> | null = null;
-      for (let index = items.length - 1; index >= 0; index -= 1) {
-        const item = items[index];
+      for (let index = kept.length - 1; index >= 0; index -= 1) {
+        const item = kept[index];
         if (item.kind === "user" && item.optimistic && item.text === text) {
           waiting = index;
           waitingRow = item;
@@ -295,7 +306,7 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
         }
       }
       if (waiting >= 0 && waitingRow) {
-        const copy = items.slice();
+        const copy = kept.slice();
         copy[waiting] = {
           ...waitingRow,
           text,
@@ -305,14 +316,43 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
           fresh: false,
           ...(typeof ev.n === "number" ? { n: ev.n } : {}),
           ...(names && names.length ? { attachments: names } : {}),
+          // What the service says it is, not what the page guessed when the message was sent.
+          steer: ev.steer === true,
+          steerPending: ev.steer === true,
         };
         return copy;
       }
-      return [...items, {
+      return [...kept, {
         id: nextId("u"), kind: "user", text, at: ev.at, fresh: live,
         ...(typeof ev.n === "number" ? { n: ev.n } : {}),
         ...(names && names.length ? { attachments: names } : {}),
+        ...(ev.steer === true ? { steer: true, steerPending: true } : {}),
       }];
+    }
+    case "unqueued":
+    case "steer_withdrawn": {
+      // A queued message that had been steered into a turn is taken back: the row drawn for that
+      // steer goes with it. `steer_withdrawn` is the same thing said in the record, for a
+      // conversation opened again.
+      const n = typeof ev.n === "number" ? ev.n : null;
+      if (n === null) return items;
+      const rest = items.filter((item) => !(item.kind === "user" && item.n === n));
+      return rest.length === items.length ? items : rest;
+    }
+    case "steer_read": {
+      // The service put a steered message into the conversation for the next call: its row stops
+      // saying that it is waiting.
+      const n = typeof ev.n === "number" ? ev.n : null;
+      if (n === null) return items;
+      for (let index = items.length - 1; index >= 0; index -= 1) {
+        const item = items[index];
+        if (item.kind !== "user" || item.n !== n) continue;
+        if (item.steerPending !== true) return items;
+        const copy = items.slice();
+        copy[index] = { ...item, steerPending: false };
+        return copy;
+      }
+      return items;
     }
     case "assistant":
       return [...items, { id: nextId("a"), kind: "assistant", text: String(ev.text ?? ""), at: ev.at, fresh: live }];
@@ -1268,6 +1308,10 @@ function Workbench({ settings, changeSetting }: {
           setSession(event.state as SessionState);
           setTodos(readTodos(event.state));
         }
+        // The queue changed: a message was queued, taken back, or started its turn.
+        if ((event.type === "queue_changed" || event.type === "unqueued") && event.state) {
+          setSession(event.state as SessionState);
+        }
         if (event.type === "todo") {
           setTodos(readTodos(event));
         }
@@ -1446,33 +1490,54 @@ function Workbench({ settings, changeSetting }: {
     setNewTaskOpen(true);
   }, []);
 
-  const send = useCallback(async (text: string, sendMode: "steer" | "queue" = "steer") => {
+  /** What Enter does while a turn is running; the General settings page chooses it. Ctrl+Enter does the other. */
+  const runningMode: "steer" | "queue" = settings.send_while_running === "queue" ? "queue" : "steer";
+  const send = useCallback(async (text: string, sendMode?: "steer" | "queue") => {
     const clean = text.trim();
     if (!clean) return;
+    const chosen = sendMode ?? runningMode;
     const open = sessionId;
     let id = open;
+    // The words leave the composer once, when they are sent, and only if they are still what was
+    // sent: nothing that comes back later may clear what the person has typed since.
+    const clearSent = () => setDraft((current) => (current.trim() === clean ? "" : current));
     if (!id) {
       id = await create();
       if (!id) return;
+      // A conversation made by this message: its words leave the composer once it exists.
+      clearSent();
+      setSuggestions([]);
     }
     // The person's own message is on screen from the moment it is sent. Waiting for the service to
     // echo it back would show the working state before the message that started it.
     if (open) {
-      const names = pendingItems.map((row) => row.name);
-      setItems((current) => [...current, {
-        id: nextId("u"), kind: "user", text: clean, at: nowSeconds(), fresh: true, optimistic: true,
-        ...(names.length ? { attachments: names } : {}),
-      }]);
-      setDraft("");
+      // A message queued for after the running turn is not in the conversation yet: it waits above
+      // the composer until that turn is over.
+      if (!(session?.busy && chosen === "queue")) {
+        const names = pendingItems.map((row) => row.name);
+        setItems((current) => [...current, {
+          id: nextId("u"), kind: "user", text: clean, at: nowSeconds(), fresh: true, optimistic: true,
+          ...(names.length ? { attachments: names } : {}),
+        }]);
+      }
+      clearSent();
       setSuggestions([]);
     }
     try {
       await api.config(id, "mode", mode);
-      await api.message(id, clean, sendMode);
+      const answer = await api.message(id, clean, chosen);
+      // The page thought nothing was running and drew the message at once; the service had a turn
+      // running and queued it. It waits above the composer, so its row comes off the conversation
+      // until the turn that follows says it. What the service answers settles it, not what the
+      // page's own state said when the message was sent.
+      if (answer.result === "queued") {
+        setItems((current) => current.filter((item) => !(item.kind === "user" && item.optimistic && item.text === clean)));
+      }
     } catch (failure) {
-      // It never reached the service: take it off the screen and give the words back.
+      // It never reached the service: take it off the screen and give the words back, unless the
+      // person has typed something since.
       setItems((current) => current.filter((item) => !(item.kind === "user" && item.optimistic && item.text === clean)));
-      setDraft(clean);
+      setDraft((current) => (current.trim() === "" ? clean : current));
       showToast({
         title: t("sendFailed"),
         description: failure instanceof Error ? failure.message : String(failure),
@@ -1483,11 +1548,11 @@ function Workbench({ settings, changeSetting }: {
     // The turn is running from here. The session's own state arrives with the service's next event
     // that carries one, which for a slow model is the first streamed words: until then the composer
     // would still offer nothing to stop the turn with. Marking it busy now shows the stop button at
-    // once; the service's state replaces this as soon as it arrives.
-    if (session) setSession({ ...session, busy: true });
-    setDraft("");
-    setSuggestions([]);
-  }, [sessionId, session, create, mode, pendingItems, showToast, t]);
+    // once. Only that one field is set, on whatever the state is by now: an event that arrived
+    // while the request was on its way — a message queued, a title — must not be overwritten by
+    // the state this call started with.
+    setSession((current) => (current ? { ...current, busy: true } : current));
+  }, [sessionId, session, create, mode, pendingItems, runningMode, showToast, t]);
 
   /** The plus panel's file row, and a picture pasted into the prompt: what comes back goes to the service. */
   const uploadAttachments = useCallback(async (files: File[]) => {
@@ -2276,6 +2341,19 @@ function Workbench({ settings, changeSetting }: {
   }, [breakdown, usedTokens, t]);
 
   const todoItems = todos ?? [];
+  /** The messages waiting for the running turn to end; the service's own list, not a guess. */
+  const queued = session?.queued_messages ?? [];
+  /**
+   * The keys under the composer. While a turn runs, Enter and Ctrl+Enter are the two ways to send.
+   * With nothing running both keys send at once, so only one of them is named.
+   */
+  const composerShortcuts = session?.busy
+    ? [
+        { keys: "Enter", label: runningMode === "queue" ? "hintQueue" : "hintSteer" },
+        { keys: "Shift+Enter", label: "hintNewLine" },
+        { keys: "Ctrl+Enter", label: runningMode === "queue" ? "hintSteer" : "hintQueue" },
+      ]
+    : SHORTCUTS.filter((shortcut) => shortcut.keys !== "Ctrl+Enter");
 
   return (
     // Text can be selected where there is something to copy from — the conversation and the
@@ -2640,6 +2718,19 @@ function Workbench({ settings, changeSetting }: {
                   <TodoList items={todoItems} direction="up" />
                 </div>
               ) : null}
+              {queued.length > 0 ? (
+                <div className="mb-2 w-full">
+                  <QueuedInputs
+                    items={queued}
+                    title={t("queuedTitle", { count: queued.length })}
+                    removeLabel={t("queuedRemove")}
+                    onRemove={(id) => {
+                      if (!sessionId) return;
+                      void api.unqueue(sessionId, id).then((data) => setSession(data.state), () => undefined);
+                    }}
+                  />
+                </div>
+              ) : null}
               <AddContextPanel
                 open={addOpen}
                 skills={skills}
@@ -2696,7 +2787,7 @@ function Workbench({ settings, changeSetting }: {
                 if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && draft.trim()) {
                   event.preventDefault();
                   event.stopPropagation();
-                  void send(draft, "queue");
+                  void send(draft, runningMode === "queue" ? "steer" : "queue");
                 }
               }}
               onPaste={(event) => {
@@ -2719,7 +2810,10 @@ function Workbench({ settings, changeSetting }: {
                 <PromptInput
                   value={draft}
                   onValueChange={setDraft}
-                  loading={Boolean(session?.busy)}
+                  // While a turn runs the composer still sends: Enter steers it, Ctrl+Enter queues
+                  // the message for after it. The button is the stop button until something is typed.
+                  running={Boolean(session?.busy)}
+                  placeholder={session?.busy ? t(runningMode === "queue" ? "queuePlaceholder" : "steerPlaceholder") : undefined}
                   onStop={() => sessionId && void api.interrupt(sessionId)}
                   onSubmit={(value) => send(value)}
                   // The `/` panel above the input replaces the composer's own command list: it
@@ -2810,7 +2904,7 @@ function Workbench({ settings, changeSetting }: {
               <ul data-testid="composer-hint" className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 px-1 text-caption text-tertiary">
                 {/* Each key with what it does, as its own item: a narrow composer wraps between
                     items instead of breaking a sentence in the middle. */}
-                {SHORTCUTS.map((shortcut) => (
+                {composerShortcuts.map((shortcut) => (
                   <li key={shortcut.keys} className="flex items-center gap-1">
                     <kbd className="rounded border border-border bg-muted px-1 py-px font-mono text-caption text-muted-foreground">{shortcut.keys}</kbd>
                     <span>{t(shortcut.label)}</span>
@@ -3920,6 +4014,14 @@ const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current,
               </MessageBubbleContent>
             </MessageBubble>
           </Message>
+          {/* A message sent into the running turn says so under its bubble: what it is, and until
+              the model has it, when it will be read. The line stays after that, so nothing moves
+              when the message stops waiting. */}
+          {user.steer === true ? (
+            <p data-testid="steer-status" className="mt-1 text-caption text-tertiary">
+              {user.steerPending === true ? t("steerPending") : t("steerLabel")}
+            </p>
+          ) : null}
           {/* What a person can do to their own message: keep its words, or take it back. Both are
               the message's own, so they appear with it and nowhere else; the row keeps its height
               while hidden, so nothing moves when the pointer arrives. A turn that is running must

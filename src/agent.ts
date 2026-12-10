@@ -59,9 +59,9 @@ export interface AgentOptions {
   configuredContextWindow?: number;
   provider?: Provider;
   /**
-   * The output limit of the model the injected `provider` was built for. A caller that resolved
-   * the provider itself knows it; without it the session cannot tell the model what one reply may
-   * carry.
+   * The output limit the session plans with for the model the injected `provider` was built for:
+   * the entry's own figure, else the catalog's. It tells the model what one reply may carry and
+   * sizes the compaction reserve; what the request itself sends is the transport's business.
    */
   maxOutput?: number;
   /** Force the non-streaming Chat Completions transport (legacy `--json-provider`). */
@@ -559,6 +559,13 @@ export function defaultImageInput(home: string, providerId: string | null, model
   }
 }
 
+/** A message sent while the model works, with the number the session's record knows it by. */
+interface SteeredMessage {
+  text: string;
+  /** The message's number in the record, when the sender gave one. */
+  n?: number;
+}
+
 /** The whole harness: one ReAct loop, a small tool set, model-managed context. */
 export class Agent {
   readonly cfg: Config;
@@ -570,7 +577,7 @@ export class Agent {
   private progress: ProgressTracker;
   private workspace: WorkspaceFingerprint;
   /** Messages sent while the model works, shown to it on its next call. */
-  private steerQueue: string[] = [];
+  private steerQueue: SteeredMessage[] = [];
   private abort: AbortController | null = null;
   private gate: ToolGate | null = null;
   private extraTools: unknown[];
@@ -1169,8 +1176,31 @@ export class Agent {
   }
 
   /** A message sent while the model works: it is read on the model's next call. */
-  steer(text: string): void {
-    if (text.trim()) this.steerQueue.push(text);
+  steer(text: string, n?: number): void {
+    if (text.trim()) this.steerQueue.push({ text, ...(n !== undefined ? { n } : {}) });
+  }
+
+  /**
+   * What was sent while the model worked and has not been read: the caller takes it, so a turn
+   * that ended without reading it can pass it on instead of leaving it here for a later turn.
+   */
+  takeSteer(): SteeredMessage[] {
+    return this.steerQueue.splice(0);
+  }
+
+  /**
+   * Puts every waiting message into the conversation, for the call that follows, and says which
+   * ones went in: the page shows a steered message as waiting until this is said.
+   */
+  private takeSteerForNextCall(): SteeredMessage[] {
+    const taken: SteeredMessage[] = [];
+    while (this.steerQueue.length) {
+      const item = this.steerQueue.shift()!;
+      taken.push(item);
+      this.transcript.append({ role: "user", content: item.text });
+      this.observe("steer_read", { n: item.n });
+    }
+    return taken;
   }
 
   /**
@@ -1825,13 +1855,18 @@ export class Agent {
     let accepted: ChatMessage[] | null = null;
     // Messages the person queued during the turn that were put into the conversation for the call
     // being made. They are put back if that conversation is put back.
-    let steeredPending: string[] = [];
-    let steeredThisTurn: string[] = [];
+    let steeredPending: SteeredMessage[] = [];
+    let steeredThisTurn: SteeredMessage[] = [];
     // Whether this message's turn already put the conversation back after a refused edit. It is
     // done once for the whole turn, not once per call: a model that makes the same edit again
     // after seeing it undone would otherwise be undone again on every turn, each time repeating
     // the call and the tools it asked for, until the turn limit.
     let undone = false;
+    // Whether the loop would make another call once the one in flight has been counted: both
+    // limits are checked at its top. A message put into the conversation with no call to read it
+    // would get no answer, so it is left unread for the caller to pass on.
+    const roomForAnotherCall = (): boolean => this.meta.turn + 1 < turnLimit
+      && (this.cfg.maxCostUsd === null || this.meta.costUsd < this.cfg.maxCostUsd);
     try {
       for (;;) {
         // Adopt any context edit the model made between turns.
@@ -2017,7 +2052,7 @@ export class Agent {
               this.transcript.restore(accepted);
               // What the person queued during the turn was taken out of the conversation with the
               // rest: it goes back in, in the same order, so the model reads it on the retry.
-              for (const text of steeredPending) this.transcript.append({ role: "user", content: text });
+              for (const item of steeredPending) this.transcript.append({ role: "user", content: item.text });
               undone = true;
               this.observe("context_edit_undone", { reason: "refused" });
               continue;
@@ -2111,6 +2146,19 @@ export class Agent {
         this.adoptTodos(reply.content);
 
         if (reply.toolCalls.length === 0) {
+          // A message the person sent while this answer was being written has not been read. The
+          // turn goes on with one more call, the way it goes on after a tool result, instead of
+          // ending with an answer the model wrote without it. Only when the next iteration would
+          // really make a call: at the turn or cost limit the loop returns at its top, and a
+          // message written into the conversation there would get no answer. It stays unread
+          // instead, and the caller passes it on.
+          if (this.steerQueue.length > 0 && !controller.signal.aborted && roomForAnotherCall()) {
+            steeredThisTurn = this.takeSteerForNextCall();
+            if (reply.content) lastReply = reply.content;
+            this.meta.turn++;
+            this.transcript.save();
+            continue;
+          }
           // No tool call ends the task (content is non-empty here). Do not append
           // a trailing status line on the terminating turn (R16).
           finalReply = reply.content ?? "";
@@ -2165,12 +2213,8 @@ export class Agent {
         // is then refused and the conversation is put back, the messages are put back into it, in
         // the same order, for the call that follows. They must not be lost, and the person must
         // not see them as sent when the model never read them.
-        steeredThisTurn = [];
-        while (this.steerQueue.length) {
-          const text = this.steerQueue.shift()!;
-          steeredThisTurn.push(text);
-          this.transcript.append({ role: "user", content: text });
-        }
+        // The same limit as at the text-only end: with no call to follow, the message waits.
+        if (roomForAnotherCall()) steeredThisTurn = this.takeSteerForNextCall();
 
         this.meta.turn++;
         this.appendStatus();

@@ -42,7 +42,11 @@ export interface ProviderModel {
   efforts?: ReasoningEffort[];
   /** What the model takes as input. Absent means it was not said. */
   inputs?: ModelInput[];
-  /** Output limit in tokens for this model; absent means the request is sent without one. */
+  /**
+   * Output limit in tokens for this model, as this endpoint's own figure: the provider listed it,
+   * or the person typed it. Absent means the Chat and Responses requests are sent without one and
+   * the endpoint decides; the Anthropic wire, which requires the field, then uses the catalog's.
+   */
   maxOutput?: number;
   /**
    * Let the provider run web search on its own side for this model. Absent or false keeps the

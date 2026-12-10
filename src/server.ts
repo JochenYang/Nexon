@@ -665,7 +665,7 @@ export class WebHub {
       }
       c = new SessionController({ id, cwd: record.cwd, store: this.store, provider: selection.provider,
         providerId: selection.providerId ?? null, configOverride: override,
-        // The model's own output limit, so the session can tell the model what one reply may carry.
+        // The output limit the session plans with, so it can tell the model what one reply may carry.
         ...(selection.maxOutput !== undefined ? { maxOutput: selection.maxOutput } : {}),
         // The configured default, kept apart from the model's own window folded into `override`:
         // that window must not become the fallback for a model switched to later.
@@ -995,6 +995,8 @@ export class WebHub {
           : [],
         // A page-only preference: absent means off, and nothing in the kernel reads it.
         show_thinking: s.show_thinking === true,
+        // What Enter does while a turn is running. A page-only preference too; absent means steer.
+        send_while_running: s.send_while_running === "queue" ? "queue" : "steer",
       },
       mcp: [],
       skills: [],
@@ -1909,6 +1911,15 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
         }
       }
       saveSettings({ [key]: name }, hub.store.home);
+      return json(res, 200, hub.settings());
+    }
+    if (key === "send_while_running") {
+      // What Enter does while a turn is running: steer it, or queue the message for after it.
+      // Anything else would leave the composer with a mode it cannot show.
+      if (value !== "steer" && value !== "queue") {
+        return json(res, 400, { error: "send_while_running must be steer or queue." });
+      }
+      saveSettings({ send_while_running: value }, hub.store.home);
       return json(res, 200, hub.settings());
     }
     if (!allowed.has(key)) return json(res, 400, { error: `${key} cannot be set here.` });

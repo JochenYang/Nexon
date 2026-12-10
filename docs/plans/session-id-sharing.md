@@ -11,6 +11,7 @@
 
 ## Scope
 - Must-have: 会话菜单里「复制会话 ID」；普通会话也提供 `session_search`，但必须带 `sessionId`；读出来的每一行都脱敏；工具说明写清 ID 的样子
+- 后续补充（用户 2026-12-09）：侧边栏会话行的下拉菜单也要有「复制会话 ID」，复制的是那一行的会话，不是当前打开的会话
 - Out of scope: 写或改另一个会话；自动把整段上下文塞进当前会话；跨机器的会话引用
 
 ## Ruled out
@@ -30,11 +31,13 @@
 | W4 | P0 | 界面：会话菜单加「复制会话 ID」（助手会话也有），走 `bridge().clipboardWriteText`，菜单保持打开并把标签换成「已复制」；没有打开会话时该项禁用 | [x] |
 | W5 | P1 | 工具说明：写明 ID 的样子（`mxfnm2og-7ce23a`）、用户贴了 ID 就用它读、普通会话必须带 ID；提示词的工具列表里普通会话也列出 `session_search` | [x] |
 | W6 | P1 | 测试：按 ID 读、缺 ID 被拒、助手仍可浏览、脱敏覆盖消息文本与标题；界面探针：菜单项复制出当前会话 ID、贴 ID 后模型读到那个会话 | [x] |
+| W7 | P1 | 界面：侧边栏会话行的下拉菜单加「复制会话 ID」——复制该行的 `row.id`，不打开会话；位置在「导出 Markdown」之后、分割线之前，与标题栏菜单一致；复制后标签变「已复制」（`ResourceMenuAction` 支持不关闭菜单就保持打开并换标签，不支持则关闭菜单并给一个顶部的「已复制」提示）；助手与归档列表不在这个菜单里 | [x] |
 
 ## Phases
 | 阶段 | 包含条目 | Gate |
 |------|----------|------|
 | 1 | W1–W6 | 条目全 [x]；`npx tsc --noEmit -p .` 0、`npm test` 0 失败、渲染层三项检查通过；真实窗口探针：菜单复制 ID、在另一个会话贴 ID 后模型读到那个会话、缺 ID 的调用被拒 |
+| 2 | W7 | 条目 [x]；渲染层三项检查通过；真实窗口探针：在侧边栏某一行的菜单里复制，剪贴板里是那一行的会话 ID（当前打开的是另一个会话） |
 
 ## Affected behaviors
 | 行为 | 类型 | 位置 |
@@ -44,6 +47,7 @@
 | 读出的消息行与搜索片段脱敏 | modified | `src/tools/session-search.ts`（`readMessages`）、`src/search.ts`（`journalEntry`、`transcriptEntries`） |
 | 提示词的工具列表含 `session_search` | modified | `src/prompt.ts` |
 | 会话菜单「复制会话 ID」 | added | `desktop/renderer/src/App.tsx`（会话菜单） |
+| 侧边栏会话行菜单「复制会话 ID」 | added | `desktop/renderer/src/sidebar.tsx`（`renderMenu`） |
 | 助手的 `session_search`（浏览、跨会话搜索） | 不变 | `src/tools/session-search.ts` |
 
 ## Test plan
@@ -57,13 +61,14 @@
 | 5b (W3) | 标题里的凭据 | 标题含 `GITHUB_TOKEN=…`，browse、discover、`{sessionId}`、`{sessionId, query}` | 四种形态都不含密钥，标题里是 `[redacted]` | 同上；另用独立探针 `.devflow/tmp/title-redaction-probe.ts` 复核 | PASS |
 | 6 (W4) | 菜单复制 ID | 真实窗口里点「复制会话 ID」 | 剪贴板里是当前会话 ID，标签变「已复制」 | `.devflow/tmp/session-id-probe.cjs` | PASS |
 | 7 (W4) | 贴 ID 后模型读到 | 第二个会话里模型用贴的 ID 调 `session_search`，另一次不带 ID | 读到第一个会话的内容；不带 ID 被拒 | 同上 | PASS |
+| 8 (W7) | 侧边栏行菜单复制 ID | 打开会话 A，在侧边栏会话 B 的行菜单里点「复制会话 ID」 | 剪贴板里是 B 的会话 ID，不是 A 的；标签变「已复制」；会话没有因此切换 | `.devflow/tmp/batch-probe.cjs`（隔离数据目录、脚本化模型） | PASS（剪贴板里是 B 的 ID；标签变「已复制」后恢复；打开菜单与复制都没有切换会话） |
 
 ## Verification commands
 - `npx tsc --noEmit -p .`
 - `npm test`
 - `cd desktop/renderer && npx tsc -b && npx oxlint src && npx vite build`
 - `npm run build:core`
-- 真实窗口探针 `.devflow/tmp/session-id-probe.cjs`（隔离数据目录、脚本化模型）
+- 真实窗口探针 `.devflow/tmp/session-id-probe.cjs`（会话菜单那条路）、`.devflow/tmp/batch-probe.cjs`（侧边栏行菜单，W7）；都是隔离数据目录、脚本化模型
 
 ## Deferred
 | 项 | 为什么本轮不做 | 何时该回来 |
@@ -79,3 +84,4 @@
 | 阶段 | 日期 | 证据 | 结论 |
 |------|------|------|------|
 | 1 | 2026-12-09 | `npx tsc --noEmit -p .` 0；`npm test` 963 项 0 失败（5 项原有跳过）；渲染层三项 0；`npm run build:core` 0；真实窗口探针 6 项全过；标题脱敏另用独立探针复核 | 通过 |
+| 2 | 2026-12-10 | W7 已实现：`desktop/renderer/src/sidebar.tsx` 的行菜单在「导出 Markdown」之后加「复制会话 ID」，菜单保持打开、写入成功后才换标签；`ResourceMenuAction` 增加可选 `testId`；渲染层 `tsc -b` 0、`oxlint` 0、`vite build` 0。真实窗口探针 `.devflow/tmp/batch-probe.cjs` 51 项全过；探针查出「行菜单里的操作会打开那一行的会话」并已修（菜单项自己截住点击与双击） | 通过 |

@@ -645,6 +645,114 @@ test("a model's output limit resolves from its own profile entry and reaches the
   }
 });
 
+test("a catalog output limit is planned with, and never sent to an endpoint that did not declare it", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-catalog-output-"));
+  const chat = await stub((_req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] })}\n\n`);
+    res.write("data: [DONE]\n\n");
+    res.end();
+  });
+  // A relay that refuses the stream: the JSON transport is the one that answers, and its body counts.
+  const relay = await stub((_req, res, body) => {
+    if ((JSON.parse(body) as { stream?: boolean }).stream === true) {
+      sendJson(res, 500, { error: { message: "stream not supported" } });
+      return;
+    }
+    sendJson(res, 200, { choices: [{ message: { content: "ok" }, finish_reason: "stop" }], usage: {} });
+  });
+  const responses = await stub((_req, res) => sendJson(res, 200, {
+    output: [{ type: "message", content: [{ type: "output_text", text: "ok" }] }],
+    usage: {},
+  }));
+  const anthropic = await stub((_req, res) => sendJson(res, 200, {
+    type: "message",
+    role: "assistant",
+    content: [{ type: "text", text: "ok" }],
+    stop_reason: "end_turn",
+    usage: { input_tokens: 1, output_tokens: 1 },
+  }));
+  const bodyOf = (request: RecordedRequest): Record<string, unknown> => JSON.parse(request.body) as Record<string, unknown>;
+  const ask = (): ChatMessage[] => [{ role: "user", content: "hi" }];
+  const listed = () => [{ id: "vendor/capped" }, { id: "declared", maxOutput: 4096 }];
+  try {
+    fs.mkdirSync(path.join(home, "cache"), { recursive: true });
+    fs.writeFileSync(path.join(home, "cache", "models-dev.json"), JSON.stringify({
+      fetchedAt: Date.now(),
+      models: { "vendor/capped": [{ contextWindow: 1000, maxOutput: 384_000 }] },
+    }));
+    const chatProfile = saveProvider(home, {
+      name: "Catalog Chat",
+      protocol: "openai-chat",
+      apiBase: `${chat.url}/v1`,
+      models: listed(),
+    });
+    const relayProfile = saveProvider(home, {
+      name: "Catalog Relay",
+      protocol: "openai-chat",
+      apiBase: `${relay.url}/v1`,
+      models: listed(),
+    });
+    const responsesProfile = saveProvider(home, {
+      name: "Catalog Responses",
+      protocol: "openai-responses",
+      apiBase: `${responses.url}/v1`,
+      models: listed(),
+    });
+    const anthropicProfile = saveProvider(home, {
+      name: "Catalog Anthropic",
+      protocol: "anthropic",
+      apiBase: `${anthropic.url}/v1`,
+      models: listed(),
+    });
+
+    const capped = resolveProvider({ home, env: {}, providerId: chatProfile.id, model: "vendor/capped" });
+    assert.equal(capped.maxOutput, 384_000, "the catalog's figure is what the harness plans with");
+    assert.equal(capped.declaredMaxOutput, undefined, "the endpoint itself declared nothing");
+    await providerForResolved(capped).chat(ask(), [], makeCfg());
+    assert.equal("max_tokens" in bodyOf(chat.requests[0]), false,
+      "a number this endpoint never declared is not sent to it");
+
+    const declared = resolveProvider({ home, env: {}, providerId: chatProfile.id, model: "declared" });
+    assert.equal(declared.declaredMaxOutput, 4096);
+    await providerForResolved(declared).chat(ask(), [], makeCfg());
+    assert.equal(bodyOf(chat.requests[1]).max_tokens, 4096);
+
+    // The same on the JSON transport, which is what answers when a relay refuses the stream.
+    const relayCapped = resolveProvider({ home, env: {}, providerId: relayProfile.id, model: "vendor/capped" });
+    await providerForResolved(relayCapped).chat(ask(), [], makeCfg(), undefined, { streamMaxRetries: 0 });
+    assert.equal(relay.requests.length, 2, "the stream was refused and the JSON transport answered");
+    assert.equal("max_tokens" in bodyOf(relay.requests[1]), false,
+      "the JSON fallback sends no number the endpoint never declared");
+    const relayDeclared = resolveProvider({ home, env: {}, providerId: relayProfile.id, model: "declared" });
+    await providerForResolved(relayDeclared).chat(ask(), [], makeCfg(), undefined, { streamMaxRetries: 0 });
+    assert.equal(bodyOf(relay.requests[3]).max_tokens, 4096);
+
+    const cappedResponses = resolveProvider({ home, env: {}, providerId: responsesProfile.id, model: "vendor/capped" });
+    await providerForResolved(cappedResponses).chat(ask(), [], makeCfg());
+    assert.equal("max_output_tokens" in bodyOf(responses.requests[0]), false);
+    const declaredResponses = resolveProvider({ home, env: {}, providerId: responsesProfile.id, model: "declared" });
+    await providerForResolved(declaredResponses).chat(ask(), [], makeCfg());
+    assert.equal(bodyOf(responses.requests[1]).max_output_tokens, 4096);
+
+    // The Anthropic wire requires the field, so it carries the planned figure: the entry's own,
+    // else the catalog's.
+    const cappedAnthropic = resolveProvider({ home, env: {}, providerId: anthropicProfile.id, model: "vendor/capped" });
+    assert.equal(cappedAnthropic.declaredMaxOutput, undefined);
+    await providerForResolved(cappedAnthropic).chat(ask(), [], makeCfg());
+    assert.equal(bodyOf(anthropic.requests[0]).max_tokens, 384_000);
+    const declaredAnthropic = resolveProvider({ home, env: {}, providerId: anthropicProfile.id, model: "declared" });
+    await providerForResolved(declaredAnthropic).chat(ask(), [], makeCfg());
+    assert.equal(bodyOf(anthropic.requests[1]).max_tokens, 4096);
+  } finally {
+    await chat.close();
+    await relay.close();
+    await responses.close();
+    await anthropic.close();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
 test("OpenAIChatProvider request body is unchanged without reasoning effort and extended with it", async () => {
   const server = await stub((_req, res) => {
     res.writeHead(200, { "content-type": "text/event-stream" });

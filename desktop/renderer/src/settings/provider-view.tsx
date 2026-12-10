@@ -10,10 +10,11 @@
  * service says only whether one exists.
  */
 
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { motion, useReducedMotion } from "motion/react";
-import { Activity, ChevronRight, Eye, EyeOff, GripVertical, Loader2, MoreHorizontal, Pencil, Plus, Search, Trash2 } from "lucide-react";
+import { Activity, ChevronRight, Eye, EyeOff, GripVertical, Loader2, MoreHorizontal, Pencil, Plus, Search } from "lucide-react";
 import { Button } from "@/components/motion/button";
+import { DeleteButton } from "@/components/motion/delete-button";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -71,10 +72,17 @@ export interface ProviderModelView {
   nativeSearch?: boolean;
 }
 
-/** What is known about one model id: what the provider itself says, else what the catalogue knows. */
+/**
+ * What is known about one model id: what the provider itself says, else what the catalogue knows.
+ * `maxOutput` is the provider's own figure alone — a catalogue figure written into the entry would
+ * be sent as if this endpoint had declared it, and a relay that caps the field lower refuses it.
+ */
 export interface ModelCatalogueEntry {
   contextWindow?: number;
+  /** The output limit the provider itself states for the model; the only one filled in. */
   maxOutput?: number;
+  /** The output limit the public catalogue lists for the model in general; shown, never saved. */
+  catalogueMaxOutput?: number;
   /** The levels the model has; an empty list means it has none. */
   efforts?: string[];
   /** What the model takes as input, when the provider says so. */
@@ -153,7 +161,8 @@ export interface ProviderViewProps {
   onSelect: (id: string | null) => void;
   onCreateFromPreset: (preset: ProviderPresetView) => void;
   onCreateCustom: (draft: { name: string; protocol: ProviderProtocol; apiBase: string; key: string }) => void;
-  onChange: (id: string, changes: ProviderChanges) => void;
+  /** Resolves once the change is saved and the list re-read; false when the service refused it. */
+  onChange: (id: string, changes: ProviderChanges) => Promise<boolean>;
   /** May answer with a promise: a key typed and left is still being written when a button is clicked. */
   onSetKey: (id: string, key: string) => void | Promise<void>;
   onClearKey: (id: string) => void;
@@ -414,7 +423,7 @@ function ProviderDetail({
   row: ProviderViewRow;
   note: string;
   isDefault: boolean;
-  onChange: (changes: ProviderChanges) => void;
+  onChange: (changes: ProviderChanges) => Promise<boolean>;
   onSetKey: (key: string) => void;
   onClearKey: () => void;
   onProbe: () => void;
@@ -431,6 +440,12 @@ function ProviderDetail({
   const [showKey, setShowKey] = useState(false);
   const [editing, setEditing] = useState<string | "new" | null>(null);
   const [askDelete, setAskDelete] = useState(false);
+  /**
+   * Models whose removal was confirmed and whose row stays until the delete control has shown its
+   * result. The list is saved without them at once, so without this the row would leave before its
+   * spinner and its check were seen.
+   */
+  const [leaving, setLeaving] = useState<Record<string, { model: ProviderModelView; index: number; wasDefault: boolean }>>({});
   /**
    * The row being dragged: the index it started at, the index it would land at, and how far the
    * pointer has moved it. The list keeps its saved order while this is set — the rows are moved
@@ -463,6 +478,7 @@ function ProviderDetail({
     setAskDelete(false);
     setDrag(null);
     setTests({});
+    setLeaving({});
   }, [row.id, row.apiBase]);
 
   // While a row is dragged the pointer keeps the grabbing cursor wherever it goes, and nothing
@@ -595,6 +611,9 @@ function ProviderDetail({
   const moveModel = (id: string, target: string) => saveOrder(movedOrder(id, target));
   /** One step up or down, for the handle's arrow keys. */
   const moveModelBy = (id: string, step: number) => {
+    // A row on its way out still holds a place the saved order no longer has, so the rows are left
+    // where they are until it is gone.
+    if (Object.keys(leaving).length > 0) return;
     const at = models.findIndex((model) => model.id === id);
     const to = at + step;
     if (at < 0 || to < 0 || to >= models.length) return;
@@ -608,6 +627,9 @@ function ProviderDetail({
    */
   const startRowDrag = (index: number) => (event: ReactPointerEvent<HTMLLIElement>) => {
     if (event.button !== 0) return;
+    // The same reason the arrow keys wait: the places on screen and the saved order differ while a
+    // removed row is still showing its result.
+    if (Object.keys(leaving).length > 0) return;
     const target = event.target as HTMLElement;
     if (target.closest("button, a, input, textarea, select, [data-no-drag]")) return;
     const startY = event.clientY;
@@ -681,7 +703,22 @@ function ProviderDetail({
     if (drag.to < drag.from && index >= drag.to && index < drag.from) return height;
     return 0;
   };
-  const shown = models;
+  const stopLeaving = (id: string) => setLeaving((current) => {
+    if (!(id in current)) return current;
+    const rest = { ...current };
+    delete rest[id];
+    return rest;
+  });
+  /** The rows on screen: the saved list, plus a removed model whose control is still showing its result. */
+  const shown = useMemo(() => {
+    const extra = Object.values(leaving)
+      .filter((entry) => !models.some((model) => model.id === entry.model.id))
+      .sort((a, b) => a.index - b.index);
+    if (extra.length === 0) return models;
+    const merged = [...models];
+    for (const entry of extra) merged.splice(Math.min(entry.index, merged.length), 0, entry.model);
+    return merged;
+  }, [leaving, models]);
 
   return (
     <div className="space-y-4">
@@ -823,7 +860,7 @@ function ProviderDetail({
             </Button>
           </div>
         </div>
-        {models.length === 0 ? (
+        {shown.length === 0 ? (
           <p className="text-caption text-tertiary">{t("providersModelsEmpty")}</p>
         ) : null}
         <ul ref={listRef} className="divide-y divide-border rounded-md border border-border" data-testid="provider-model-list">
@@ -884,7 +921,7 @@ function ProviderDetail({
                     {off ? (
                       <span data-testid="provider-model-off-tag" className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-caption text-tertiary">{t("providersModelOff")}</span>
                     ) : null}
-                    {model.id === defaultModel ? (
+                    {model.id === defaultModel || leaving[model.id]?.wasDefault === true ? (
                       <span data-testid="provider-model-default-tag" className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-caption text-tertiary">
                         {t("providersDefaultTag")}
                       </span>
@@ -915,30 +952,54 @@ function ProviderDetail({
                   </span>
                   {/* The three actions sit at the row's right edge, so they line up in every row. */}
                   <span className="ml-auto flex shrink-0 items-center justify-end gap-1">
+                    {/* A row on its way out is already gone from the profile: testing it would ask
+                        about a model that is not there, and saving an edit would put it back. */}
                     <TooltipButton label={test?.running ? t("providersTesting") : t("providersTestModel")} variant="ghost" size="icon"
-                      className="text-muted-foreground" data-testid="provider-test-model" onClick={testModel(model.id)}>
+                      className="text-muted-foreground" data-testid="provider-test-model" disabled={leaving[model.id] !== undefined}
+                      onClick={testModel(model.id)}>
                       {test?.running
                         ? <Loader2 className="size-icon-s animate-spin" aria-hidden="true" />
                         : <Activity className="size-icon-s" aria-hidden="true" />}
                     </TooltipButton>
                     <TooltipButton label={t("providersEditModel")} variant="ghost" size="icon" className="text-muted-foreground"
-                      data-testid="provider-edit-model" onClick={() => setEditing(model.id)}>
+                      data-testid="provider-edit-model" disabled={leaving[model.id] !== undefined} onClick={() => setEditing(model.id)}>
                       <Pencil className="size-icon-s" aria-hidden="true" />
                     </TooltipButton>
-                    <TooltipButton label={t("providersRemoveModel")} variant="ghost" size="icon" className="text-muted-foreground"
-                      data-testid="provider-remove-model"
-                      onClick={() => {
-                        // A removed model takes its test result with it: a model added under the
-                        // same name later starts with none.
-                        forgetTests([model.id]);
-                        onChange({
-                          models: models.filter((item) => item.id !== model.id),
-                          // A default that was removed must not linger as a choice nobody can pick.
-                          ...(model.id === defaultModel ? { defaultModel: null } : {}),
-                        });
-                      }}>
-                      <Trash2 className="size-icon-s" aria-hidden="true" />
-                    </TooltipButton>
+                    {/* The delete control opens to the left over the buttons beside it, so the row's
+                        other actions stay where they are while it asks. The slot keeps its width.
+                        `data-no-drag`: a press on the gap between the cross and the tick is not on
+                        a button, and would otherwise start dragging the row. */}
+                    <span className="relative inline-flex size-8 shrink-0" data-no-drag>
+                      <DeleteButton
+                        size="sm"
+                        testId="provider-remove-model"
+                        className="absolute top-1/2 right-0 z-10 -translate-y-1/2"
+                        labels={{
+                          delete: t("providersRemoveModel"),
+                          cancel: t("providersCancel"),
+                          confirm: t("providersRemoveModelConfirm"),
+                          deleting: t("providersRemoveModelDeleting"),
+                          deleted: t("providersRemoveModelDeleted"),
+                        }}
+                        onDelete={async () => {
+                          setLeaving((current) => ({ ...current, [model.id]: { model, index, wasDefault: model.id === defaultModel } }));
+                          const saved = await onChange({
+                            models: models.filter((item) => item.id !== model.id),
+                            // A default that was removed must not linger as a choice nobody can pick.
+                            ...(model.id === defaultModel ? { defaultModel: null } : {}),
+                          });
+                          // The page says why; the control only goes back to the bin.
+                          if (!saved) {
+                            stopLeaving(model.id);
+                            throw new Error("The model was not removed.");
+                          }
+                          // A removed model takes its test result with it: a model added under the
+                          // same name later starts with none.
+                          forgetTests([model.id]);
+                        }}
+                        onDeleted={() => stopLeaving(model.id)}
+                      />
+                    </span>
                   </span>
                 </div>
                 {test && !test.running ? (
@@ -1022,6 +1083,8 @@ function ModelDialog({ initial, listed, protocol, onLookup, onSave, onCancel }: 
   // built-in search is then not offered beside it.
   const [nativeSearch, setNativeSearch] = useState(initial?.nativeSearch ?? false);
   const [filled, setFilled] = useState(false);
+  /** What the public catalogue lists for this id: a hint beside the output field, never a value. */
+  const [catalogueOutput, setCatalogueOutput] = useState<number | undefined>(undefined);
   /** What the person has already decided: an answer that arrives late never replaces it. */
   const touched = useRef({ efforts: false, inputs: false });
   const toggle = (list: string[], set: (next: string[]) => void, value: string) => {
@@ -1076,6 +1139,7 @@ function ModelDialog({ initial, listed, protocol, onLookup, onSave, onCancel }: 
   useEffect(() => {
     if (name.length < 3 || asked.current === name) return;
     asked.current = name;
+    setCatalogueOutput(undefined);
     let alive = true;
     const timer = setTimeout(() => {
       void lookup.current(name).then((found) => {
@@ -1088,7 +1152,9 @@ function ModelDialog({ initial, listed, protocol, onLookup, onSave, onCancel }: 
         const fillOutput = !at.output.trim() && found.maxOutput !== undefined;
         const fillEfforts = !chosen.efforts && !at.none && at.efforts === undefined && levels !== undefined;
         const fillInputs = !chosen.inputs && at.inputs.length === 0 && kinds !== undefined;
-        if (!fillContext && !fillOutput && !fillEfforts && !fillInputs) return;
+        const hint = found.catalogueMaxOutput !== undefined;
+        const fills = fillContext || fillOutput || fillEfforts || fillInputs;
+        if (!fills && !hint) return;
         if (fillContext) setContext(String(found.contextWindow));
         if (fillOutput) setOutput(String(found.maxOutput));
         if (fillEfforts && levels !== undefined) {
@@ -1096,7 +1162,8 @@ function ModelDialog({ initial, listed, protocol, onLookup, onSave, onCancel }: 
           else setEfforts(levels);
         }
         if (fillInputs && kinds !== undefined) setInputs(kinds);
-        setFilled(true);
+        if (hint) setCatalogueOutput(found.catalogueMaxOutput);
+        if (fills) setFilled(true);
       }).catch(() => undefined);
     }, 500);
     return () => { alive = false; clearTimeout(timer); };
@@ -1120,11 +1187,21 @@ function ModelDialog({ initial, listed, protocol, onLookup, onSave, onCancel }: 
             </Field>
             <Field label={t("providersModelOutput")}>
               <Input data-testid="provider-model-output" value={output} onChange={setOutput} inputMode="numeric"
-                placeholder="8192" error={outputBad} />
+                placeholder={catalogueOutput !== undefined ? String(catalogueOutput) : "8192"} error={outputBad} />
             </Field>
           </div>
           {clash ? <p data-testid="provider-model-clash" className="mt-1 text-caption text-pen-pink">{t("providersModelDuplicate")}</p> : null}
           {filled ? <p data-testid="provider-model-autofill" className="mt-1 text-caption text-tertiary">{t("providersModelAutoFill")}</p> : null}
+          {catalogueOutput !== undefined && output.trim() === "" ? (
+            <p data-testid="provider-model-output-catalogue" className="mt-1 text-caption text-tertiary">
+              {t("providersModelOutputCatalogue", { tokens: compactTokens(catalogueOutput) })}
+            </p>
+          ) : null}
+          {catalogueOutput !== undefined && outputTokens === catalogueOutput ? (
+            <p data-testid="provider-model-output-from-catalogue" className="mt-1 text-caption text-tertiary">
+              {t("providersModelOutputFromCatalogue")}
+            </p>
+          ) : null}
 
           <div className="mt-4 flex flex-col gap-2">
             <div className="flex flex-wrap items-center gap-2">

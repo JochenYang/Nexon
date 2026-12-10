@@ -751,13 +751,15 @@ export interface Settings {
   disabled_tools?: string[] | null;
   /** Whether the page shows the model's reasoning text. The kernel never reads it. */
   show_thinking?: boolean | null;
+  /** What Enter does while a turn is running: steer it, or queue the message for after it. The kernel never reads it. */
+  send_while_running?: "steer" | "queue" | null;
 }
 
 const SETTINGS_KEYS = new Set([
   "notify", "web_theme", "progress_updates", "next_question",
   "model", "provider", "worker_model", "worker_provider", "worker_effort", "language", "reasoning_effort", "scheduled_mode",
   "terminal_shell", "terminal_prompt", "auto_compact", "search_url", "websearch_enabled", "disabled_tools",
-  "show_thinking", "subagents", "subagent_overrides",
+  "show_thinking", "send_while_running", "subagents", "subagent_overrides",
 ]);
 
 export function settingsPath(home = nexonHome()): string {

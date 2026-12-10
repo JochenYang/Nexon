@@ -45,7 +45,7 @@ export interface ControllerOptions {
   /** The configured context window, kept apart from a model's own window folded into the override. */
   configuredContextWindow?: number;
   provider?: Provider;
-  /** The output limit of the model the injected provider was built for, so the session can state it. */
+  /** The output limit the session plans with for the model the injected provider was built for, so it can state it. */
   maxOutput?: number;
   /**
    * The provider profile this session was started on, so the page can tell whether a model
@@ -61,7 +61,7 @@ export interface ControllerOptions {
 
 const HISTORY_TYPES = new Set([
   "user", "assistant", "reasoning", "model_call", "tool", "finish", "compaction", "interrupt", "turn_end", "changes", "context_edit", "shared", "retract",
-  "approval_request", "approval_result", "stall_warning", "stall_stop", "scheduled_run",
+  "approval_request", "approval_result", "stall_warning", "stall_stop", "scheduled_run", "steer_read", "steer_withdrawn",
 ]);
 
 /**
@@ -254,6 +254,8 @@ interface QueuedMessage {
   parts?: ContentPart[];
   /** The attachment names shown next to the echoed message. */
   names?: string[];
+  /** Set when the message was steered into a turn that ended without reading it: the record's number of that steer. */
+  steerN?: number;
 }
 
 
@@ -970,6 +972,10 @@ export class SessionController {
         // event is passed on, and `emit` keeps it in the journal for a reload.
         this.emit({ type: kind, streak: Number(d.streak ?? 0), at: Date.now() / 1000 });
         break;
+      case "steer_read":
+        // A message the page shows as waiting has gone into the conversation for the next call.
+        this.emit({ type: "steer_read", n: typeof d.n === "number" ? d.n : null });
+        break;
       case "todo":
         // The plan the model keeps in its replies; the page draws it from here
         // and from `state().todos`, so it needs no journal entry of its own.
@@ -1232,7 +1238,7 @@ export class SessionController {
     if (this.busy) {
       if (mode === "steer") {
         // Steering carries text only: attachments stay pending for the next message.
-        this.agent.steer(this.expand(clean));
+        this.agent.steer(this.expand(clean), this.asked + 1);
         this.asked += 1;
         this.patch({ asked: this.asked });
         // Said in the record as a steer: it belongs to the turn that is running, and does not start another.
@@ -1882,7 +1888,19 @@ export class SessionController {
   unqueue(text: string, queueId = ""): { state: Record<string, unknown> } {
     const at = this.queue.findIndex((q) => (queueId ? q.id === queueId : q.text === text));
     const removed = at >= 0 ? this.queue.splice(at, 1)[0] : null;
-    this.emit({ type: "unqueued", text, queue_id: removed?.id ?? null, state: this.state() });
+    // A message that was steered into a turn that never read it keeps its number here: the page
+    // takes the row it drew for that steer off the conversation.
+    if (removed?.steerN !== undefined) {
+      // The record keeps the number and nothing else. A conversation opened again replays it and
+      // takes the row off as well; without it the row would come back, waiting for a call that
+      // will never read it. The event itself carries the whole state, so it is not the record.
+      this.write({ type: "steer_withdrawn", n: removed.steerN, at: Date.now() / 1000 });
+    }
+    this.emit({
+      type: "unqueued", text, queue_id: removed?.id ?? null,
+      ...(removed?.steerN !== undefined ? { n: removed.steerN } : {}),
+      state: this.state(),
+    });
     return { state: this.state() };
   }
 
@@ -2017,7 +2035,7 @@ export class SessionController {
     return { ok: true };
   }
 
-  private async runTurn(text: string, parts?: ContentPart[], attachmentNames: string[] = []): Promise<void> {
+  private async runTurn(text: string, parts?: ContentPart[], attachmentNames: string[] = [], replaces?: number): Promise<void> {
     // Before `busy`, before the checkpoint and before SessionStart: a queued turn can reach this
     // method after a previous one, and an overlapping folder must never run a tool or a hook.
     if (this.overlapsHome()) {
@@ -2037,6 +2055,9 @@ export class SessionController {
     this.emit({
       type: "user", text, n: this.asked, at: this.since,
       ...(attachmentNames.length ? { attachments: attachmentNames } : {}),
+      // The message was already said in the record as a steer into a turn that ended without
+      // reading it: the page takes that row as this one instead of showing the words twice.
+      ...(replaces !== undefined ? { replaces } : {}),
       // The state as the turn begins, busy already: an interface showing this session learns that
       // the turn is running from its first moment, whoever or whatever started it, and can offer
       // to stop it before the model has said anything.
@@ -2106,10 +2127,26 @@ export class SessionController {
       // TurnEnd runs once the page knows the turn is over, before the next queued turn.
       await runHooks("TurnEnd", { session: this.id, status },
         { cwd: this.cwd, home: this.store.home, trusted: this.trusted() });
+      // A message that arrived while the hooks ran has started its own turn. This one is over and
+      // must not take the queue or the unread steers out from under it.
+      if (this.busy) return;
+      // What was said into this turn and has not been read is not lost: it waits as a queued
+      // message, and runs as the next turn.
+      const unread = this.agent.takeSteer();
+      if (unread.length) {
+        for (const item of unread) {
+          this.queue.push({
+            id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+            text: item.text, mode: "steer",
+            ...(item.n !== undefined ? { steerN: item.n } : {}),
+          });
+        }
+        this.emit({ type: "queue_changed", state: this.state() });
+      }
       const next = this.queue.shift();
       if (next) {
         this.emit({ type: "queue_changed", state: this.state() });
-        void this.runTurn(next.text, next.parts, next.names ?? []);
+        void this.runTurn(next.text, next.parts, next.names ?? [], next.steerN);
       }
     }
   }

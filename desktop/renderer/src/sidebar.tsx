@@ -12,6 +12,7 @@ import {
   Check,
   ChevronRight,
   Circle,
+  Copy,
   Download,
   FolderMinus,
   FolderOpen,
@@ -27,7 +28,7 @@ import {
   SquarePen,
   Trash2,
 } from "lucide-react";
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AISidebar,
   type SidebarResource,
@@ -61,6 +62,7 @@ import { Input } from "@/components/motion/input";
 import { cn } from "@/lib/utils";
 import { type Overview, type ProjectGroup, type SessionRow } from "./api";
 import { useI18n } from "./i18n";
+import { bridge } from "./TitleBar";
 
 export interface SidebarProps {
   overview: Overview | null;
@@ -298,6 +300,26 @@ export function Sidebar({
     }, 3000);
   }, []);
 
+  // Copying a row's id keeps the menu open: the label says whether the id is on the clipboard, and
+  // it says so only once the write has worked.
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const copyTimer = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+  }, []);
+  const copyId = useCallback((id: string) => {
+    void (bridge()?.clipboardWriteText?.(id) ?? Promise.reject(new Error("no clipboard")))
+      .then(() => {
+        setCopiedId(id);
+        if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+        copyTimer.current = window.setTimeout(() => {
+          copyTimer.current = null;
+          setCopiedId((current) => (current === id ? null : current));
+        }, 1600);
+      })
+      .catch(() => undefined);
+  }, []);
+
   const renderMenu = useCallback(
     (item: SidebarResource, controls: SidebarResourceMenuControls) => {
       const act = (action: () => void) => () => {
@@ -338,6 +360,9 @@ export function Sidebar({
           <ResourceMenuAction icon={Download} onSelect={act(() => onExport(row.id))}>
             {t("exportMarkdown")}
           </ResourceMenuAction>
+          <ResourceMenuAction icon={copiedId === row.id ? Check : Copy} testId="session-row-copy-id" onSelect={() => copyId(row.id)}>
+            {copiedId === row.id ? t("copiedMessage") : t("copySessionId")}
+          </ResourceMenuAction>
           <div aria-hidden="true" className="my-1 h-px bg-border" />
           <ResourceMenuAction icon={Archive} onSelect={act(() => onFlag(row.id, "archived", true))}>
             {t("archive")}
@@ -361,7 +386,7 @@ export function Sidebar({
         </>
       );
     },
-    [armedDelete, armDelete, folders, onCreateIn, onDelete, onExport, onFlag, onOpen, onRemoveProject, rows, t],
+    [armedDelete, armDelete, copiedId, copyId, folders, onCreateIn, onDelete, onExport, onFlag, onOpen, onRemoveProject, rows, t],
   );
 
   // Offcanvas, not the icon rail: the collapsed state stays the one the shell already had. The

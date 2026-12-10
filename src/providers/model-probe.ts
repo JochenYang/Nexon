@@ -16,6 +16,7 @@ import type { Config } from "../types.js";
 import type { Provider } from "../provider.js";
 import { providerForResolved } from "./factory.js";
 import { resolveProbeTarget } from "./probe.js";
+import { maxOutputOf } from "./resolve.js";
 import { describeKey, getProvider, readKey } from "./store.js";
 
 export interface ModelProbe {
@@ -102,6 +103,9 @@ async function askModel(home: string, providerId: string, model: string): Promis
   // can fail, and it is reported as that, not as a broken request.
   let transport: Provider;
   try {
+    // The entry's own output limit travels with the request, as it does in a conversation: a model
+    // the endpoint refuses for that number must fail here too, not only once a session sends it.
+    const limit = maxOutputOf(profile, model);
     transport = providerForResolved({
       providerId: profile.id,
       protocol: profile.protocol,
@@ -109,6 +113,7 @@ async function askModel(home: string, providerId: string, model: string): Promis
       apiKey: readKey(home, profile.id),
       model,
       keySource: describeKey(home, profile.id).source,
+      ...(limit !== undefined ? { maxOutput: limit, declaredMaxOutput: limit } : {}),
     });
   } catch (error) {
     return failed(error);

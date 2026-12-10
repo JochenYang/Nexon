@@ -22,12 +22,16 @@ export function providerForResolved(resolved: ResolvedProvider): Provider {
   const key = resolved.apiKey;
   switch (resolved.protocol) {
     case "openai-chat":
-      // Chat first, then the non-streaming JSON shape when a relay dislikes SSE.
+      // Chat first, then the non-streaming JSON shape when a relay dislikes SSE. The output limit
+      // is optional here, so only a figure this profile's own entry states is sent: the catalog's
+      // is about the model in general, and an endpoint that caps the field lower refuses it.
       return new FallbackProvider(
-        new OpenAIChatProvider({ apiKey: key, baseUrl: resolved.apiBase, model: resolved.model, maxOutput: resolved.maxOutput }),
-        new OpenAIJsonProvider({ apiKey: key, baseUrl: resolved.apiBase, model: resolved.model, maxOutput: resolved.maxOutput }),
+        new OpenAIChatProvider({ apiKey: key, baseUrl: resolved.apiBase, model: resolved.model, maxOutput: resolved.declaredMaxOutput }),
+        new OpenAIJsonProvider({ apiKey: key, baseUrl: resolved.apiBase, model: resolved.model, maxOutput: resolved.declaredMaxOutput }),
       );
     case "anthropic":
+      // The wire requires `max_tokens`, so the planned figure is used: the entry's own, else the
+      // catalog's, else the provider's default.
       return new AnthropicProvider({
         apiKey: key,
         baseUrl: resolved.apiBase,
@@ -40,7 +44,7 @@ export function providerForResolved(resolved: ResolvedProvider): Provider {
         apiKey: key,
         baseUrl: resolved.apiBase,
         model: resolved.model,
-        maxOutput: resolved.maxOutput,
+        maxOutput: resolved.declaredMaxOutput,
         nativeSearch: resolved.nativeSearch === true,
       });
     default: {

@@ -75,10 +75,19 @@ export interface ResolvedProvider {
    */
   efforts?: ReasoningEffort[];
   /**
-   * The resolved model's own output limit, when its profile entry sets one. Absent means the
-   * request is sent without an output limit, exactly as before this setting existed.
+   * The reply's output limit as the harness plans with it: the profile entry's own figure, else
+   * what the public catalog lists for the model. It sizes the prompt's limit statement, the
+   * compaction reserve and the required `max_tokens` of the Anthropic wire. It is not what the
+   * Chat and Responses wires send; see `declaredMaxOutput`.
    */
   maxOutput?: number;
+  /**
+   * The output limit this profile's own entry states, and the only one sent as `max_tokens` /
+   * `max_output_tokens` on the Chat and Responses wires. The catalog's figure describes the model
+   * in general, not what this endpoint accepts: a relay that caps the field lower refuses every
+   * request that carries a number it never declared.
+   */
+  declaredMaxOutput?: number;
   /**
    * Whether the model entry lets the provider search the web on its own side. Absent or false
    * leaves the request unchanged.
@@ -154,7 +163,7 @@ function effortsOf(profile: ProviderProfile, model: string): ReasoningEffort[] |
 }
 
 /** The resolved model's output limit, when its own entry carries one. */
-function maxOutputOf(profile: ProviderProfile, model: string): number | undefined {
+export function maxOutputOf(profile: ProviderProfile, model: string): number | undefined {
   const limit = profile.models?.find((row) => row.id === model)?.maxOutput;
   return typeof limit === "number" && limit > 0 ? limit : undefined;
 }
@@ -224,9 +233,13 @@ function fromProfile(
   const efforts = effortsOf(profile, model);
   if (efforts !== undefined) resolved.efforts = efforts;
   // The model's own limit, then what the catalog lists: a profile entry that names none must not
-  // leave the wire to guess a small one.
-  const maxOutput = maxOutputOf(profile, model) ?? catalogOutputOf(input.home, model);
+  // leave the wire to guess a small one. Only the entry's own figure is sent on the Chat and
+  // Responses wires (`declaredMaxOutput`); the catalog's is for planning and for the Anthropic
+  // wire's required field.
+  const declaredMaxOutput = maxOutputOf(profile, model);
+  const maxOutput = declaredMaxOutput ?? catalogOutputOf(input.home, model);
   if (maxOutput !== undefined) resolved.maxOutput = maxOutput;
+  if (declaredMaxOutput !== undefined) resolved.declaredMaxOutput = declaredMaxOutput;
   const nativeSearch = nativeSearchOf(profile, model);
   if (nativeSearch !== undefined) resolved.nativeSearch = nativeSearch;
   return resolved;

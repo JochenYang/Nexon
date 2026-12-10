@@ -371,6 +371,38 @@ test("server: the settings page is told the real config path and the dead keys a
   }
 });
 
+test("server: what Enter does while a turn runs is steer or queue, and steer when nothing was chosen", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-send-while-running-"));
+  const running = await startServer({ store: new SessionStore(home), provider: new Scripted([]), mcp: false });
+  const url = new URL(running.url);
+  const headers = { Authorization: `Bearer ${url.searchParams.get("token")}`, "Content-Type": "application/json" };
+  try {
+    const before = await (await fetch(`${url.origin}/api/settings`, { headers })).json() as { values: Record<string, unknown> };
+    assert.equal(before.values.send_while_running, "steer", "with nothing chosen, Enter steers");
+
+    const refused = await fetch(`${url.origin}/api/settings`, {
+      method: "POST", headers, body: JSON.stringify({ key: "send_while_running", value: "later" }),
+    });
+    assert.equal(refused.status, 400, "only the two ways to send are stored");
+
+    const accepted = await fetch(`${url.origin}/api/settings`, {
+      method: "POST", headers, body: JSON.stringify({ key: "send_while_running", value: "queue" }),
+    });
+    assert.equal(accepted.status, 200, "queue is stored");
+    const again = await (await fetch(`${url.origin}/api/settings`, { headers })).json() as { values: Record<string, unknown> };
+    assert.equal(again.values.send_while_running, "queue", "and it is read back from the saved settings");
+
+    // A value written into the file by hand is read the way the page needs it, not as typed.
+    fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify({ send_while_running: "later" }), "utf8");
+    const handEdited = await (await fetch(`${url.origin}/api/settings`, { headers })).json() as { values: Record<string, unknown> };
+    assert.equal(handEdited.values.send_while_running, "steer", "a value that is neither way reads as the default");
+  } finally {
+    running.hub.close();
+    running.http.close();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
 test("server: choosing model default for new conversations overrides config.json", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-effort-default-"));
   const project = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-project-"));

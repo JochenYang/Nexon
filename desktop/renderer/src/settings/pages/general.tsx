@@ -54,6 +54,18 @@ export function GeneralPage({ settings, change }: ChoicePageProps) {
             onCheckedChange={(on) => change("show_thinking", on)}
           />
         </Row>
+        {/* What Enter does while a turn is running; Ctrl+Enter does the other. Steer unless the
+            person chose to queue: a message read on the next call is the one that keeps a turn on
+            the person's track. */}
+        <Row label={t("runningSend")} hint={t("runningSendHint")}>
+          <Select value={String(settings.send_while_running ?? "steer")} onValueChange={(value) => change("send_while_running", value)}>
+            <SelectTrigger compact className="w-44" aria-label={t("runningSend")} data-testid="running-send-select"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="steer">{t("runningSendSteer")}</SelectItem>
+              <SelectItem value="queue">{t("runningSendQueue")}</SelectItem>
+            </SelectContent>
+          </Select>
+        </Row>
       </Card>
       <Card title={t("cardAttention")}>
         <Row label={t("notify")} hint={t("notifyHint")}>
