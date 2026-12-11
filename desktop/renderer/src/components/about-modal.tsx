@@ -70,6 +70,8 @@ export function AboutModal({ open, onOpenChange, version }: {
         <div data-testid="about-signoff" className="mt-6 flex flex-col items-center gap-1 border-t border-border pt-4 text-center text-caption text-tertiary">
           <span>{t("aboutMaker", { name: MAKER })}</span>
           <span>© {years} Nexon{version ? ` · v${version}` : ""}</span>
+          {/* The MiSans licence asks for a notice inside the software, not only in the repository. */}
+          <span data-testid="about-fonts">Fonts: MiSans · MiSans Latin © Xiaomi</span>
         </div>
         {tilt.glare}
       </CenterMorphModalContent>

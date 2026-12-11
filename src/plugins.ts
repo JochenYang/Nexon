@@ -28,6 +28,11 @@ export interface PluginManifest {
   name: string;
   version: string;
   description?: string;
+  /**
+   * The host surfaces this plugin uses. Absent means it is offered every surface the host has;
+   * a name this host does not provide blocks the plugin, and the reason names the missing one.
+   */
+  capabilities?: string[];
   /** Each value is one server config, the same shape as an entry of `mcp.json`'s `mcpServers`. */
   mcpServers?: Record<string, unknown>;
   /** Folders holding skills / commands, and hook files; relative to the plugin root. */
@@ -98,6 +103,17 @@ const MAX_VERSION_CHARS = 64;
 const MAX_DESCRIPTION_CHARS = 500;
 const MAX_PATH_ENTRIES = 32;
 const MAX_PATH_CHARS = 200;
+/** A declared surface list is bounded like the path lists; unknown names are kept so they can be reported. */
+const MAX_CAPABILITIES = 16;
+const MAX_CAPABILITY_CHARS = 64;
+
+/**
+ * The surfaces this host provides. A plugin names the ones it uses; the host only offers those,
+ * and a name outside this list is a blocked plugin with the name in the reason rather than a
+ * silent no-op.
+ */
+export const PLUGIN_CAPABILITIES = ["mcp", "skills", "commands", "hooks"] as const;
+export type PluginCapability = (typeof PLUGIN_CAPABILITIES)[number];
 const STATE_MODE = 0o600;
 const CLONE_TIMEOUT_MS = 120_000;
 /** Kept next to the plugin command so every refusal says the same thing. */
@@ -211,6 +227,26 @@ function validateManifest(raw: unknown): PluginManifest {
     manifest.mcpServers = raw.mcpServers;
   }
 
+  // Shape only: a name this host does not know is not a malformed manifest, it is a plugin asking
+  // for a surface the host lacks. That is decided at list / install time so the reason can name it.
+  if (raw.capabilities !== undefined) {
+    if (!Array.isArray(raw.capabilities)) {
+      throw manifestError("capabilities", "must be an array of capability names");
+    }
+    if (raw.capabilities.length > MAX_CAPABILITIES) {
+      throw manifestError("capabilities", `must have at most ${MAX_CAPABILITIES} entries`);
+    }
+    const declared: string[] = [];
+    raw.capabilities.forEach((value, index) => {
+      const field = `capabilities[${index}]`;
+      if (typeof value !== "string" || value.length === 0 || value.length > MAX_CAPABILITY_CHARS) {
+        throw manifestError(field, `must be a non-empty string of at most ${MAX_CAPABILITY_CHARS} characters`);
+      }
+      if (!declared.includes(value)) declared.push(value);
+    });
+    manifest.capabilities = declared;
+  }
+
   const skills = manifestPaths(raw.skills, "skills");
   if (skills !== undefined) manifest.skills = skills;
   const commands = manifestPaths(raw.commands, "commands");
@@ -254,6 +290,25 @@ function readManifestFile(dir: string, limits: PluginLimits): PluginManifest {
 
 export function readPluginManifest(dir: string): PluginManifest {
   return readManifestFile(dir, PLUGIN_LIMITS);
+}
+
+/** The surfaces a plugin asks for: its own list, or every surface this host has. */
+export function declaredCapabilities(manifest: PluginManifest): string[] {
+  return manifest.capabilities ?? [...PLUGIN_CAPABILITIES];
+}
+
+/** The declared surfaces this host does not provide, in manifest order. */
+export function unsupportedCapabilities(manifest: PluginManifest): string[] {
+  const known = new Set<string>(PLUGIN_CAPABILITIES);
+  return declaredCapabilities(manifest).filter((name) => !known.has(name));
+}
+
+/** The sentence a refused plugin carries; null when every declared surface is provided. */
+function capabilityRefusal(manifest: PluginManifest): string | null {
+  const missing = unsupportedCapabilities(manifest);
+  if (!missing.length) return null;
+  const named = missing.map((name) => JSON.stringify(name)).join(", ");
+  return `plugin.json: this host does not provide ${named}`;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -343,16 +398,21 @@ function listedPlugin(
   const enabled = scope === "user" ? entry?.enabled !== false : true;
   try {
     const manifest = readManifestFile(dir, limits);
-    return {
+    const base = {
       name,
       version: manifest.version,
       ...(manifest.description !== undefined ? { description: manifest.description } : {}),
       dir: path.resolve(dir),
       scope,
-      enabled,
       source,
-      manifest,
     };
+    // A plugin that asks for a surface this host does not have contributes nothing, and says so
+    // by name: quietly offering the rest would run part of a contract nobody agreed to.
+    const refusal = capabilityRefusal(manifest);
+    if (refusal !== null) {
+      return { ...base, enabled: false, blocked: refusal, manifest };
+    }
+    return { ...base, enabled, manifest };
   } catch (err) {
     if (!(err instanceof PluginError)) throw err;
     // One broken plugin must not hide the others, so the failure becomes an entry of its own.
@@ -617,6 +677,8 @@ export async function previewPlugin(
   const fetched = await fetchSource(source, opts);
   try {
     const manifest = readManifestFile(fetched.root, limits);
+    const refusal = capabilityRefusal(manifest);
+    if (refusal !== null) throw new PluginError(400, refusal);
     const files = sourceFiles(fetched.root, limits, fetched.cloned);
     return {
       manifest,
@@ -644,11 +706,20 @@ export interface PluginContributes {
  * would let a preview promise parts the installed row then shows as absent.
  */
 function resolvedContributes(root: string, manifest: PluginManifest): PluginContributes {
+  // The declared list is the callable surface: a manifest that names only some of the parts it
+  // carries still hands over only those, so the preview promises exactly what the host would load.
+  const declared = new Set(declaredCapabilities(manifest));
   return {
-    mcpServers: Object.keys(manifest.mcpServers ?? {}),
-    skills: (manifest.skills ?? []).filter((rel) => existingTarget(root, rel, "directory") !== null),
-    commands: (manifest.commands ?? []).filter((rel) => existingTarget(root, rel, "directory") !== null),
-    hooks: (manifest.hooks ?? []).filter((rel) => existingTarget(root, rel, "file") !== null),
+    mcpServers: declared.has("mcp") ? Object.keys(manifest.mcpServers ?? {}) : [],
+    skills: declared.has("skills")
+      ? (manifest.skills ?? []).filter((rel) => existingTarget(root, rel, "directory") !== null)
+      : [],
+    commands: declared.has("commands")
+      ? (manifest.commands ?? []).filter((rel) => existingTarget(root, rel, "directory") !== null)
+      : [],
+    hooks: declared.has("hooks")
+      ? (manifest.hooks ?? []).filter((rel) => existingTarget(root, rel, "file") !== null)
+      : [],
   };
 }
 
@@ -658,6 +729,8 @@ export async function installPlugin(source: string, opts?: PluginOptions): Promi
   const fetched = await fetchSource(source, opts);
   try {
     const manifest = readManifestFile(fetched.root, limits);
+    const refusal = capabilityRefusal(manifest);
+    if (refusal !== null) throw new PluginError(400, refusal);
     const files = sourceFiles(fetched.root, limits, fetched.cloned);
     // A preview is what the person decided on; installing something else would make the decision
     // meaningless. Only checked when the caller carried a digest, so a direct install still works.
@@ -803,20 +876,29 @@ export function pluginContributions(plugins: Plugin[]): {
   const hookFiles: string[] = [];
 
   for (const plugin of active) {
-    for (const [name, config] of Object.entries(plugin.manifest.mcpServers ?? {})) {
-      mcpServers.push({ name, config, plugin: plugin.name });
+    const declared = new Set(declaredCapabilities(plugin.manifest));
+    if (declared.has("mcp")) {
+      for (const [name, config] of Object.entries(plugin.manifest.mcpServers ?? {})) {
+        mcpServers.push({ name, config, plugin: plugin.name });
+      }
     }
-    for (const rel of plugin.manifest.skills ?? []) {
-      const target = existingTarget(plugin.dir, rel, "directory");
-      if (target !== null) skillRoots.push(target);
+    if (declared.has("skills")) {
+      for (const rel of plugin.manifest.skills ?? []) {
+        const target = existingTarget(plugin.dir, rel, "directory");
+        if (target !== null) skillRoots.push(target);
+      }
     }
-    for (const rel of plugin.manifest.commands ?? []) {
-      const target = existingTarget(plugin.dir, rel, "directory");
-      if (target !== null) commandRoots.push(target);
+    if (declared.has("commands")) {
+      for (const rel of plugin.manifest.commands ?? []) {
+        const target = existingTarget(plugin.dir, rel, "directory");
+        if (target !== null) commandRoots.push(target);
+      }
     }
-    for (const rel of plugin.manifest.hooks ?? []) {
-      const target = existingTarget(plugin.dir, rel, "file");
-      if (target !== null) hookFiles.push(target);
+    if (declared.has("hooks")) {
+      for (const rel of plugin.manifest.hooks ?? []) {
+        const target = existingTarget(plugin.dir, rel, "file");
+        if (target !== null) hookFiles.push(target);
+      }
     }
   }
 

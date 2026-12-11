@@ -1,4 +1,5 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { blockedNetworkHosts } from "./policy.js";
 import { resolveTrustedBinary } from "./trusted-bin.js";
 
 export interface BashResult {
@@ -102,6 +103,22 @@ export function runBash(
   signal?: AbortSignal,
   onOutput?: (delta: string) => void,
 ): Promise<BashResult> {
+  // The permission gate refuses a blocked destination before it gets here, but this runner is also
+  // the public entry point and the terminal's shell call: a host the operator's allowlist does not
+  // name is refused here too, so no caller can reach it by skipping the gate. The command text is
+  // what can be read; a host a script computes is a limit noted with the allowlist itself.
+  const blocked = blockedNetworkHosts(command);
+  if (blocked.length > 0) {
+    const list = blocked.map((host) => `"${host}"`).join(", ");
+    return Promise.resolve({
+      output: `[nexon] network access blocked: ${list} is not on the network allowlist (NEXON_NETWORK_ALLOWLIST); nothing was run. Add the host there to allow it.`,
+      exitCode: 126,
+      truncated: false,
+      timedOut: false,
+      aborted: false,
+      durationMs: 0,
+    });
+  }
   // A `bash.exe` dropped in the workdir must never be the one that runs. The
   // absolute path is resolved from the process PATH, not from the model's cwd.
   let shell: string;
@@ -139,8 +156,40 @@ export function runBash(
       onOutput?.(text);
     });
 
+    /**
+     * End what this command started, not just its shell. Windows has no process groups to signal,
+     * so a negative pid is refused there and only the shell would die: what it started keeps
+     * running, and keeps holding the folder it was started in. `taskkill /T` ends the whole tree.
+     *
+     * A child created in the instant the tree is read can still slip through, and no process tree
+     * walk can be asked to close that race; a Windows job object would, and Node does not offer one.
+     * The headless conhost Windows gives a console child can also outlive the tree by a moment and
+     * keep the folder open. Both are noted in the plan's Deferred; callers that delete the folder
+     * retry.
+     *
+     * Nothing is signalled once the shell has ended: `taskkill` takes a pid as text and cannot
+     * tell an ended process from a live one, so a stop that lands in the 150 ms between the shell
+     * ending and this command finishing could otherwise end a tree that inherited the number.
+     * `taskkill` is run synchronously and blocks the loop for the moment it takes (bounded by the
+     * timeout below); it is the only way to reach the whole tree from Node.
+     */
+    let killing = false;
     const killGroup = () => {
-      try { process.kill(-child.pid!, "SIGKILL"); } catch { child.kill("SIGKILL"); }
+      if (killing) return;
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      const pid = child.pid;
+      if (pid === undefined) return;
+      killing = true;
+      if (process.platform === "win32") {
+        try {
+          spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", timeout: 5000 });
+        } catch {
+          // `taskkill` is part of Windows; if it could not be run, the shell is still ended below.
+        }
+        try { child.kill("SIGKILL"); } catch { /* the shell is already gone */ }
+        return;
+      }
+      try { process.kill(-pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
     };
     const timer = setTimeout(() => {
       timedOut = true;

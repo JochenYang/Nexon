@@ -156,7 +156,7 @@ export function SettingsWindow({
           <div className={cn("mx-auto flex w-full flex-col gap-4", page === "models" ? "md:min-h-[32rem] md:min-w-0 md:flex-1" : "max-w-3xl")}>
             {page === "general" ? <GeneralPage settings={settings} change={change} /> : null}
             {page === "appearance" ? <AppearancePage settings={settings} change={change} /> : null}
-            {page === "shortcuts" ? <ShortcutsPage /> : null}
+            {page === "shortcuts" ? <ShortcutsPage settings={settings} change={change} /> : null}
             {page === "terminal" ? <TerminalPage settings={settings} change={change} /> : null}
             {page === "models" ? <ModelsPage settings={settings} change={change} session={session} /> : null}
             {page === "subagents" ? <SubagentsPage settings={settings} change={change} /> : null}

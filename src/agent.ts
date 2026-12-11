@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { RUNTIME_PROMPT, BASH_TOOL, withLimits, type PromptLimits } from "./prompt.js";
+import { RUNTIME_PROMPT, BASH_TOOL, ON_DEMAND_TOOL_NOTE, TOOL_SEARCH_NAME, TOOL_SEARCH_TOOL, withLimits, type PromptLimits } from "./prompt.js";
 import { loadConfig, newMeta, costOf, statusLine } from "./config.js";
 import { FallbackProvider, OpenAIChatProvider, OpenAIJsonProvider, type Provider } from "./provider.js";
 import { providerForResolved } from "./providers/factory.js";
@@ -113,6 +113,27 @@ export interface AgentOptions {
    * setting not one such event is emitted, and the tool's end still carries the whole output.
    */
   progressUpdates?: boolean;
+  /**
+   * Offer the lower-frequency built-in tools only after `tool_search` loads them. On by default;
+   * false keeps the full list in every request. The loaded set is per session and survives a
+   * switch, so a tool loaded before is still offered after one.
+   */
+  lazyTools?: boolean;
+}
+
+/**
+ * Foreign tools under a name the built-in loader already answers. The loader is matched first, so
+ * an MCP or plugin tool called `tool_search` could never run: it is left out, and the conflict is
+ * written to the service log instead of being passed over in silence.
+ */
+function withoutLoaderName(extraTools: unknown[]): unknown[] {
+  const shadowing = extraTools.filter((definition) => toolDefinitionName(definition) === TOOL_SEARCH_NAME);
+  if (shadowing.length === 0) return extraTools;
+  process.stderr.write(
+    `[nexon] ${shadowing.length} tool(s) named ${TOOL_SEARCH_NAME} were not loaded: `
+    + "that name belongs to the built-in loader.\n",
+  );
+  return extraTools.filter((definition) => toolDefinitionName(definition) !== TOOL_SEARCH_NAME);
 }
 
 /** Options for one message in an interactive session. */
@@ -168,6 +189,14 @@ const PROGRESS_MIN_BYTES = 256;
  * checkpoint before the first of them runs.
  */
 const READ_ONLY_TOOLS: ReadonlySet<string> = new Set(["read", "grep", "find", "fetch", "websearch", "session_search", "schedule"]);
+
+/**
+ * The built-in tools a session starts without and reaches through `tool_search`: the network
+ * tools, the assistant-only scheduler and the cross-session search. The shell, the five file
+ * tools and `memory` stay in every first request; `memory` is read during the work and its index
+ * is already in the prompt.
+ */
+const LAZY_TOOL_NAMES: ReadonlySet<string> = new Set(["fetch", "websearch", "session_search", "schedule"]);
 
 /**
  * The usage an automatic fold starts at. `0` means never: an unknown window is not guessed.
@@ -591,6 +620,10 @@ export class Agent {
   private imageInput: () => boolean;
   private imageBudgetBytes: number;
   private readonly progressUpdates: boolean;
+  /** Whether the lower-frequency built-ins wait for `tool_search`; see `setLazyTools`. */
+  private lazyTools: boolean;
+  /** The lower-frequency built-in names this session has loaded, in this conversation's life. */
+  private readonly loadedTools = new Set<string>();
   private readonly home: string;
   private readonly memoryScope: MemoryScope;
   private readonly sessionKind: "assistant" | undefined;
@@ -676,8 +709,21 @@ export class Agent {
    * next model call must offer the tools that exist now.
    */
   setForeignTools(extraTools: unknown[], callTool: ToolRunner | null): void {
-    this.extraTools = extraTools;
+    this.extraTools = withoutLoaderName(extraTools);
     this.callTool = callTool;
+  }
+
+  /**
+   * Switch on-demand loading between requests. The loaded set is kept: switching off offers the
+   * full list on the next request, and switching back on drops only the lower-frequency tools that
+   * were never loaded (the ones loaded before stay). The system prompt is written once at
+   * construction and is not rewritten; `tool_search` stays offered either way, so its sentence
+   * remains true and a call made after switching off only reports that the tool is available.
+   * A session started with an explicit tool list (a sub-agent) cannot turn it on: that list is
+   * already the offer, so a tool in it would otherwise be unreachable.
+   */
+  setLazyTools(on: boolean): void {
+    this.lazyTools = on && this.allowedTools === null;
   }
 
   /**
@@ -704,6 +750,15 @@ export class Agent {
     return new Set(disabledTools(this.home));
   }
 
+  /**
+   * Whether on-demand loading applies right now: this session allows it and the loader itself is
+   * not switched off. With the loader disabled the full list is sent, so the prompt must not tell
+   * the model to call a tool that is not in the request.
+   */
+  private loadingOn(): boolean {
+    return this.lazyTools && !this.disabledToolNames().has(TOOL_SEARCH_NAME);
+  }
+
   /** Whether this folder's memory may be read and written: the same trust the store itself checks. */
   private memoryTrusted(): boolean {
     // The global store belongs to no folder, so no folder's trust gate applies to it.
@@ -715,19 +770,55 @@ export class Agent {
     }
   }
 
-  /** bash plus the built-in tools and whatever else this session offers (MCP tools). */
-  private tools(): unknown[] {
-    const off = this.disabledToolNames();
-    const allowed = this.allowedTools;
-    const assistant = this.sessionKind === "assistant";
-    return [this.bashTool, ...builtinToolDefinitions({
+  /** The built-in definitions this session could offer, with the session's flags applied. */
+  private builtinDefinitions(): unknown[] {
+    return builtinToolDefinitions({
       websearch: this.websearchConfigured(),
       memory: this.memoryTrusted(),
       // Every conversation can read a session the person named; only the assistant also browses
       // and searches across all of them, and only the assistant repeats a task on a timer.
       sessionSearch: true,
-      schedule: assistant,
-    }), ...this.extraTools]
+      schedule: this.sessionKind === "assistant",
+    });
+  }
+
+  /**
+   * The lower-frequency tools this session could load right now: available in this session,
+   * not switched off, and inside a sub-agent's own list when it named one.
+   */
+  private loadableToolNames(): Set<string> {
+    const off = this.disabledToolNames();
+    const allowed = this.allowedTools;
+    return new Set(this.builtinDefinitions()
+      .map((definition) => toolDefinitionName(definition))
+      .filter((name): name is string => name !== null
+        && LAZY_TOOL_NAMES.has(name)
+        && !off.has(name)
+        && (allowed === null || allowed.has(name))));
+  }
+
+  /** bash plus the built-in tools and whatever else this session offers (MCP tools). */
+  private tools(): unknown[] {
+    const off = this.disabledToolNames();
+    const allowed = this.allowedTools;
+    // Switching the loader off in settings must not leave the tools it loads unreachable: with no
+    // loader to call, the full set is offered, exactly as if loading were off.
+    const lazy = this.loadingOn();
+    return [
+      this.bashTool,
+      ...this.builtinDefinitions().filter((definition) => {
+        const name = toolDefinitionName(definition);
+        if (name === null) return true;
+        // While on-demand loading is on, a lower-frequency tool is described only after
+        // `tool_search` loaded it. MCP and plugin tools are always offered as before.
+        return !lazy || !LAZY_TOOL_NAMES.has(name) || this.loadedTools.has(name);
+      }),
+      // It stays offered even when loading is off: the prompt written at construction may tell the
+      // model to call it, and a call then simply answers that the tool is already available. A
+      // sub-agent's explicit list never gets it, since loading does not apply to that list.
+      ...(allowed !== null || off.has(TOOL_SEARCH_NAME) ? [] : [TOOL_SEARCH_TOOL()]),
+      ...this.extraTools,
+    ]
       .filter((definition) => {
         const name = toolDefinitionName(definition);
         if (name === null) return true;
@@ -931,6 +1022,9 @@ export class Agent {
     this.progressUpdates = opts.progressUpdates === true;
     this.home = opts.home ?? nexonHome();
     this.allowedTools = opts.allowedTools ? new Set(opts.allowedTools) : null;
+    // A sub-agent's own list is already the offer: hiding one of its tools behind the loader would
+    // mean a configured tool it can never reach. On-demand loading is for sessions with no list.
+    this.lazyTools = opts.lazyTools !== false && this.allowedTools === null;
     // Read once per session: the same names are described for the whole conversation, while a
     // settings change between sessions is picked up by the next one.
     this.bashTool = BASH_TOOL(listSubagents(this.home));
@@ -951,7 +1045,7 @@ export class Agent {
     // A caller that built the provider itself states its model's output limit; one that did not
     // leaves it to `providerFromConfig` above.
     if (opts.maxOutput !== undefined) this.modelMaxOutput = opts.maxOutput;
-    this.extraTools = opts.extraTools ?? [];
+    this.extraTools = withoutLoaderName(opts.extraTools ?? []);
     this.callTool = opts.callTool ?? null;
     this.hooks = opts.hooks ?? {};
     this.summarizer = opts.summarizer;
@@ -979,7 +1073,12 @@ export class Agent {
       const first = this.transcript.get()[0];
       if (first?.role === "system" && typeof first.content === "string") {
         const withSuffix = suffix && !first.content.includes(suffix.trim()) ? first.content + suffix : first.content;
-        const refreshed = withLimits(withSuffix, this.promptLimits());
+        let refreshed = withLimits(withSuffix, this.promptLimits());
+        // A prompt written before on-demand loading existed lists tools this request no longer
+        // carries. Say how they come back once, so a resumed conversation is not a silent change.
+        if (this.loadingOn() && !refreshed.includes(TOOL_SEARCH_NAME)) {
+          refreshed = `${refreshed}\n\n${ON_DEMAND_TOOL_NOTE}`;
+        }
         if (refreshed !== first.content) {
           this.transcript.replaceAll([{ ...first, content: refreshed }, ...this.transcript.get().slice(1)]);
           this.transcript.save();
@@ -1001,7 +1100,8 @@ export class Agent {
           transcriptPath,
           { home: this.home, cwd: this.cfg.workdir, ...(this.memoryScope === "global" ? { scope: "global" as const } : {}) },
           this.promptLimits(),
-          ...(this.sessionKind === "assistant" ? [{ assistant: true }] : []),
+          { ...(this.sessionKind === "assistant" ? { assistant: true } : {}) },
+          this.loadingOn(),
         ) + suffix,
       };
       const items: ChatMessage[] = [system];
@@ -1230,6 +1330,13 @@ export class Agent {
     // the list the model is given is the list that may run. The assistant's two tools are on no
     // ordinary conversation's list, and a tool switched off in settings is on nobody's.
     if (builtin && !this.offers(tc.name)) {
+      // A tool that exists but was left out of the first request is not a typo: say how to get it.
+      if (this.loadableToolNames().has(tc.name)) {
+        return {
+          role: "tool", tool_call_id: tc.id,
+          content: `[nexon] tool not loaded: "${tc.name}". Call ${TOOL_SEARCH_NAME} with its name first; it becomes available on the next model call.`,
+        };
+      }
       return { role: "tool", tool_call_id: tc.id, content: `[nexon] unknown tool: ${tc.name}` };
     }
     const args = (tc.arguments ?? {}) as unknown;
@@ -1339,6 +1446,59 @@ export class Agent {
     return { role: "tool", tool_call_id: tc.id, content };
   }
 
+  /**
+   * Load the tools the model named. It changes what the next request offers and nothing else: a
+   * name that is not a tool of this session fails the call and loads nothing, so a typo is never
+   * a silent success.
+   */
+  private executeToolSearch(tc: ToolCall): ChatMessage {
+    const card = { command: describeToolCall(tc.name, tc.arguments ?? {}), description: "Loads tools by name" };
+    const answer = (text: string, ok: boolean): ChatMessage => {
+      this.observe("tool_start", { name: tc.name, args: card });
+      this.observe("tool_end", { name: tc.name, args: card, output: text, ok, status: ok ? "ok" : "error" });
+      return { role: "tool", tool_call_id: tc.id, content: text };
+    };
+    const raw = (tc.arguments ?? {}).names;
+    if (!Array.isArray(raw) || raw.length === 0) {
+      return answer(`[${TOOL_SEARCH_NAME}] names must be a non-empty array of tool names. Nothing was loaded.`, false);
+    }
+    const entries: string[] = [];
+    for (const name of raw) {
+      if (typeof name !== "string" || !name.trim()) {
+        return answer(`[${TOOL_SEARCH_NAME}] names must be a non-empty array of tool names. Nothing was loaded.`, false);
+      }
+      entries.push(name.trim());
+    }
+    const names = [...new Set(entries)];
+    const offered = new Set(this.tools().map((definition) => toolDefinitionName(definition)).filter((name): name is string => name !== null));
+    const loadable = this.loadableToolNames();
+    const extraNames = new Set(this.extraTools.map((definition) => toolDefinitionName(definition)).filter((name): name is string => name !== null));
+    const already: string[] = [];
+    const toLoad: string[] = [];
+    const unavailable: string[] = [];
+    const unknown: string[] = [];
+    for (const name of names) {
+      if (offered.has(name)) already.push(name);
+      else if (loadable.has(name)) toLoad.push(name);
+      else if (isBuiltinTool(name) || extraNames.has(name)) unavailable.push(name);
+      else unknown.push(name);
+    }
+    if (unknown.length || unavailable.length) {
+      const reasons: string[] = [];
+      if (unknown.length) reasons.push(`unknown tool: ${unknown.join(", ")}`);
+      if (unavailable.length) reasons.push(`not available in this session: ${unavailable.join(", ")}`);
+      return answer(`[${TOOL_SEARCH_NAME}] ${reasons.join("; ")}. Nothing was loaded.`, false);
+    }
+    for (const name of toLoad) this.loadedTools.add(name);
+    const said: string[] = [];
+    if (toLoad.length) said.push(`loaded: ${toLoad.join(", ")}`);
+    if (already.length) said.push(`already available: ${already.join(", ")}`);
+    return answer(
+      `[${TOOL_SEARCH_NAME}] ${said.join("; ")}.${toLoad.length ? " Available from the next model call." : ""}`,
+      true,
+    );
+  }
+
   /** Execute one tool call and return the tool-result message. */
   private async executeTool(tc: ToolCall, signal?: AbortSignal): Promise<ChatMessage> {
     this.meta.toolCalls++;
@@ -1360,6 +1520,7 @@ export class Agent {
       this.observe("tool_end", { name: tc.name, args: card, output: `Not run: ${why}.`, ok: false, status: "denied" });
       return { role: "tool", tool_call_id: tc.id, content: `[nexon] tool not run: ${why}.` };
     }
+    if (tc.name === TOOL_SEARCH_NAME) return this.executeToolSearch(tc);
     if (tc.name !== "bash") return this.executeForeignTool(tc, signal);
     const cmd = typeof tc.arguments.command === "string" ? tc.arguments.command : "";
     const asked = tc.arguments.timeout_s;
@@ -1911,6 +2072,10 @@ export class Agent {
         /** How much the attempt in flight wrote as thought and as answer, in characters. */
         let thinkingChars = 0;
         let answerChars = 0;
+        /** How many pieces the answer arrived in: a gateway that holds a reply sends one or two. */
+        let answerPieces = 0;
+        /** When the first piece of anything (thought or answer) arrived, from `t0`. */
+        let firstContentMs: number | undefined;
         /** What the attempt in flight has thought so far; only a call that dies leaves it behind. */
         let thought = "";
         /** What the conversation was estimated to weigh when the attempt in flight was sent. */
@@ -1928,6 +2093,8 @@ export class Agent {
             answerEndMs = undefined;
             thinkingChars = 0;
             answerChars = 0;
+            answerPieces = 0;
+            firstContentMs = undefined;
             estimateAtCall = this.transcript.estimateTokens();
             thought = "";
             const sent = this.transcript.get();
@@ -1937,6 +2104,7 @@ export class Agent {
             reply = await this.provider.chat(sent, offered, this.cfg, (e) => {
               const ev = e as { type?: string; text?: string };
               const text = typeof ev?.text === "string" ? ev.text : "";
+              if (text.length > 0 && firstContentMs === undefined) firstContentMs = Date.now() - t0;
               if (ev?.type === "reasoning_delta") {
                 thinkingChars += text.length;
               } else if (ev?.type === "delta" || ev?.type === "tool_delta") {
@@ -1944,6 +2112,7 @@ export class Agent {
                 // calls. An empty piece wrote nothing and does not open the window.
                 if (ev.type === "delta") answerChars += text.length;
                 if (ev.type === "tool_delta" || text.length > 0) {
+                  if (text.length > 0) answerPieces += 1;
                   const at = Date.now() - t0;
                   if (answerStartMs === undefined) answerStartMs = at;
                   answerEndMs = at;
@@ -2010,6 +2179,8 @@ export class Agent {
               answerEndMs: answerEndMs ?? null,
               answerChars: answerChars + reply.toolCalls.reduce((sum, call) => sum + JSON.stringify(call.arguments ?? {}).length, 0),
               thinkingChars,
+              answerPieces,
+              firstContentMs: firstContentMs ?? null,
             });
 
             // The provider cut this reply at the model's output limit. Keep what arrived and ask

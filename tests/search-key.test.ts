@@ -160,7 +160,7 @@ test("a non-string endpoint or key value is treated as absent instead of throwin
   assert.equal(searchEndpointOf({}, "https://search.example/api"), "https://search.example/api");
 });
 
-test("a session offers websearch by default, and the switch removes it", async () => {
+test("a session can load websearch by default, and the switch refuses it", async () => {
   const root = tmpHome("nexon-search-agent-");
   const work = path.join(root, "work");
   fs.mkdirSync(work, { recursive: true });
@@ -168,32 +168,53 @@ test("a session offers websearch by default, and the switch removes it", async (
   delete process.env.NEXON_SEARCH_KEY;
   try {
     saveSettings({ search_url: "https://search.example/api" }, root);
-    const offered: string[][] = [];
-    const provider: Provider = {
-      async chat(_messages: ChatMessage[], tools: unknown[], _cfg: Config) {
-        offered.push(tools
-          .map((tool) => (tool as { function?: { name?: unknown } }).function?.name)
-          .filter((name): name is string => typeof name === "string"));
-        return { content: "ok", toolCalls: [], usage: { promptTokens: 1, completionTokens: 1 } };
-      },
+    const names = (tools: unknown[]): string[] => tools
+      .map((tool) => (tool as { function?: { name?: unknown } }).function?.name)
+      .filter((name): name is string => typeof name === "string");
+    const run = async (name: string, expectRefusal = false): Promise<string[][]> => {
+      const offered: string[][] = [];
+      let calls = 0;
+      const provider: Provider = {
+        async chat(messages: ChatMessage[], tools: unknown[], _cfg: Config) {
+          offered.push(names(tools));
+          calls += 1;
+          if (calls === 1) {
+            return {
+              content: null,
+              toolCalls: [{ id: "load", name: "tool_search", arguments: { names: ["websearch"] } }],
+              usage: { promptTokens: 1, completionTokens: 1 },
+            };
+          }
+          if (expectRefusal) {
+            const result = messages.find((message) => message.role === "tool" && message.tool_call_id === "load");
+            assert.match(String(result?.content), /not available in this session: websearch/);
+          }
+          return { content: "ok", toolCalls: [], usage: { promptTokens: 1, completionTokens: 1 } };
+        },
+      };
+      await new Agent({
+        sessionDir: path.join(root, name),
+        task: "hi",
+        home: root,
+        provider,
+        configOverride: { workdir: work, maxTurns: 3 },
+      }).run();
+      return offered;
     };
-    const session = (name: string) => new Agent({
-      sessionDir: path.join(root, name),
-      task: "hi",
-      home: root,
-      provider,
-      configOverride: { workdir: work, maxTurns: 2 },
-    });
-    await session("without").run();
-    assert.equal(offered[0].includes("websearch"), true, "the built-in sources need no key");
+
+    const without = await run("without");
+    assert.equal(without[0].includes("websearch"), false, "the built-in sources need no key, but wait for the loader");
+    assert.equal(without[1].includes("websearch"), true, "the built-in sources need no key, once loaded");
 
     setSearchKey(root, KEY);
-    await session("with").run();
-    assert.equal(offered[1].includes("websearch"), true, "a key of the person's own does not remove it either");
+    const withKey = await run("with");
+    assert.equal(withKey[0].includes("websearch"), false, "not in the first request");
+    assert.equal(withKey[1].includes("websearch"), true, "a key of the person's own does not remove it either");
 
     saveSettings({ websearch_enabled: false }, root);
-    await session("off").run();
-    assert.equal(offered[2].includes("websearch"), false, "the switch removes it from the offered list");
+    const off = await run("off", true);
+    assert.equal(off[0].includes("websearch"), false, "the switch removes it from the first request");
+    assert.equal(off[1].includes("websearch"), false, "the switch also refuses it to the loader");
   } finally {
     if (previous === undefined) delete process.env.NEXON_SEARCH_KEY;
     else process.env.NEXON_SEARCH_KEY = previous;

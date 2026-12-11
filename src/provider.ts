@@ -169,10 +169,14 @@ function usageOf(raw: unknown): Usage {
   // part is reported differs: OpenAI and OpenRouter use `prompt_tokens_details.cached_tokens`,
   // DeepSeek `prompt_cache_hit_tokens`, and Kimi a top-level `cached_tokens`.
   const cached = details.cached_tokens ?? u.prompt_cache_hit_tokens ?? u.cached_tokens ?? u.cached_prompt_tokens ?? 0;
+  // The thought is reported apart on some wires; when it is, the answer's size is exact.
+  const completionDetails = (u.completion_tokens_details ?? u.output_tokens_details ?? {}) as Record<string, unknown>;
+  const reasoning = completionDetails.reasoning_tokens ?? u.reasoning_tokens;
   return {
     promptTokens: Number(prompt) || 0,
     completionTokens: Number(completion) || 0,
     cachedPromptTokens: Number(cached) || 0,
+    ...(typeof reasoning === "number" && Number.isFinite(reasoning) && reasoning >= 0 ? { reasoningTokens: reasoning } : {}),
   };
 }
 

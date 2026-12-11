@@ -24,6 +24,7 @@ import https from "node:https";
 import net from "node:net";
 
 import { isForbiddenTarget, resolveProbeTarget } from "../providers/probe.js";
+import { blockedNetworkUrl } from "../policy.js";
 import { sanitizeText, sanitizeUrl } from "../trace.js";
 
 export const DEFAULT_MAX_CHARS = 20_000;
@@ -495,6 +496,16 @@ export async function runFetch(rawArgs: unknown, opts: FetchOptions = {}): Promi
   try {
     let current = url;
     for (let hop = 0; hop <= maxRedirects; hop += 1) {
+      // Every hop is re-checked, not just the URL the model typed: a redirect is the request the
+      // allowlist has to cover, and the answer says which hop it was.
+      const blocked = blockedNetworkUrl(current.toString());
+      if (blocked.length > 0) {
+        const list = blocked.map((host) => `"${host}"`).join(", ");
+        return {
+          ok: false,
+          text: `[fetch] hop ${hop + 1} (${safeUrl(current)}) targets ${list}, which is not on the network allowlist; not followed.`,
+        };
+      }
       // DNS, connect and read share one window per hop: a slow resolver must
       // not add its latency on top of a full request timeout.
       const hopStart = Date.now();

@@ -101,6 +101,45 @@ function memorySection(index: MemoryIndex, global: boolean): string {
 /** What the assistant is called where no language is in play: the record's title and its own prompt. */
 export const ASSISTANT_NAME = "Nex Sprite";
 
+/** The meta-tool that loads a tool the first request leaves out. */
+export const TOOL_SEARCH_NAME = "tool_search";
+
+/**
+ * What a session whose prompt was written before on-demand loading existed is told when it is
+ * resumed: its old tool list names tools this request no longer carries, and the loader is how
+ * they come back. A prompt that already names the loader is left as it is.
+ */
+export const ON_DEMAND_TOOL_NOTE = `Some tools are loaded on demand. If a tool you need is not in this request, call ${TOOL_SEARCH_NAME} with its name; an unknown name fails and loads nothing.`;
+
+/**
+ * The loader, in OpenAI function-calling shape: the one schema every wire already knows how to
+ * convert. It takes tool names, never a query; the session decides which names exist, and a name
+ * it does not have fails the call instead of being ignored.
+ */
+export function TOOL_SEARCH_TOOL(): Record<string, unknown> {
+  return {
+    type: "function",
+    function: {
+      name: TOOL_SEARCH_NAME,
+      description:
+        "Load tools that are not in this request yet. Pass the names of the tools you need; they are offered from the next model call. Unknown names fail the whole call and load nothing.",
+      parameters: {
+        type: "object",
+        properties: {
+          names: {
+            type: "array",
+            items: { type: "string" },
+            minItems: 1,
+            description: "Tool names to load, for example [\"fetch\", \"websearch\"].",
+          },
+        },
+        required: ["names"],
+        additionalProperties: false,
+      },
+    },
+  };
+}
+
 /** Which kind of session this prompt is for; an ordinary conversation in a folder is the default. */
 export interface PromptRole {
   /** The always-on desktop assistant: one conversation that belongs to no project. */
@@ -120,13 +159,28 @@ function assistantSection(): string {
   ].join("\n");
 }
 
-export const RUNTIME_PROMPT = (transcriptPath: string, memory: MemoryOptions = {}, limits?: PromptLimits, role: PromptRole = {}): string => {
+export const RUNTIME_PROMPT = (
+  transcriptPath: string,
+  memory: MemoryOptions = {},
+  limits?: PromptLimits,
+  role: PromptRole = {},
+  // No default that promises a loader: a caller that forgets to say gets the full-list prompt,
+  // which is true, rather than a sentence about a tool its request may not carry.
+  lazyTools = false,
+): string => {
   const index = memoryIndexText({ ...memory, cwd: memory.cwd ?? sessionFolder(transcriptPath) });
   const global = memory.scope === "global";
   const tools = `bash, read, write, edit, grep, find, fetch, websearch${index.trusted ? ", memory" : ""}, session_search${global ? ", schedule" : ""}`;
+  // The lower-frequency tools are not in the first request. Naming them here is what tells the
+  // model they exist at all; the loader is the only way to get their schemas. `memory` is in every
+  // request, so it is not named as loaded on demand.
+  const onDemand = `fetch, websearch, session_search${global ? ", schedule" : ""}`;
+  const loadedOnDemand = lazyTools
+    ? ` Of them, ${onDemand} are loaded on demand: call ${TOOL_SEARCH_NAME} with their names; an unknown name fails and loads nothing.`
+    : "";
   const base = `You are a coding agent inside a minimal framework: one loop sends this conversation to you, executes the tools you call, and appends their results. Nothing else is decided for you; how you approach the task and use your context is yours. Complete it as efficiently and accurately as possible.
 
-${role.assistant ? `${assistantSection()}\n\n` : ""}Tools: ${tools}.
+${role.assistant ? `${assistantSection()}\n\n` : ""}Tools: ${tools}.${loadedOnDemand}
 
 Use read for files (it returns an image, or a text description when the current model does not accept images), grep/find for search, and edit/write for changes instead of cat, sed, shell search or redirection.
 

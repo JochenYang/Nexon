@@ -162,6 +162,24 @@ function WebSearchRows() {
               </Value>
             </span>
           </Row>
+          <Row
+            label={t("networkTitle")}
+            hint={status.network === undefined
+              ? t("networkHintUnknown")
+              : status.network.allowlist === null ? t("networkHintUnset") : t("networkHintSet")}
+          >
+            <span data-testid="network-allowlist">
+              <Value>
+                {status.network === undefined
+                  ? t("networkUnknown")
+                  : status.network.allowlist === null
+                    ? t("networkOpen")
+                    : status.network.allowlist.length === 0
+                      ? t("networkClosed")
+                      : t("networkListed", { hosts: status.network.allowlist.join(", ") })}
+              </Value>
+            </span>
+          </Row>
           {status.quota ? (
             // The person's own endpoint is refused for its own reasons (a wrong key, its own
             // limit): saying "free quota used up" there would point at the wrong thing.

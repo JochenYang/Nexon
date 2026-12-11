@@ -293,10 +293,15 @@ function usageFrom(raw: unknown): Usage {
   const fresh = num(u.input_tokens);
   const cacheRead = num(u.cache_read_input_tokens);
   const cacheWritten = num(u.cache_creation_input_tokens);
+  // `output_tokens_details.thinking_tokens` is the thought inside `output_tokens`, when present.
+  const details = asRecord(u.output_tokens_details) ?? {};
   return {
     promptTokens: fresh + cacheRead + cacheWritten,
     completionTokens: num(u.output_tokens),
     cachedPromptTokens: cacheRead,
+    ...(typeof details.thinking_tokens === "number" && Number.isFinite(details.thinking_tokens)
+      ? { reasoningTokens: details.thinking_tokens as number }
+      : {}),
   };
 }
 
@@ -796,6 +801,8 @@ export class AnthropicProvider implements Provider {
         const startUsage = usageFrom(asRecord(event.message)?.usage);
         usage.promptTokens = startUsage.promptTokens;
         usage.cachedPromptTokens = startUsage.cachedPromptTokens ?? 0;
+        // The thought is inside `output_tokens`; the page needs its size to tell the answer apart.
+        if (startUsage.reasoningTokens !== undefined) usage.reasoningTokens = startUsage.reasoningTokens;
         return;
       }
       if (type === "content_block_start") {
@@ -868,6 +875,10 @@ export class AnthropicProvider implements Provider {
           }
           if (typeof deltaUsage.cache_read_input_tokens === "number") {
             usage.cachedPromptTokens = deltaUsage.cache_read_input_tokens;
+          }
+          const thinking = num(asRecord(deltaUsage.output_tokens_details)?.thinking_tokens);
+          if (typeof asRecord(deltaUsage.output_tokens_details)?.thinking_tokens === "number") {
+            usage.reasoningTokens = thinking;
           }
         }
       }

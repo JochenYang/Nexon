@@ -21,6 +21,8 @@
     "web": "tsx src/cli.ts web --no-open",
     "desktop": "npm --prefix desktop run start",
     "desktop:smoke": "node desktop/scripts/smoke.js",
+    "desktop:cache-probe": "node desktop/scripts/cache-probe.js",
+    "desktop:diagnostics-probe": "node desktop/scripts/diagnostics-probe.js",
     "rebuild:electron": "electron-rebuild -f -w node-pty -v 39.8.10",
     "pack:dir": "npm run build && electron-builder --dir --config electron-builder.yml",
     "dist:win": "npm run build && electron-builder --win --config electron-builder.yml",

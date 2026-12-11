@@ -684,10 +684,12 @@ test("cli: a tampered run quarantines the folder; the next run exits 3 and runs 
     writeNexon(cwd, "hooks.json", JSON.stringify({
       hooks: { PreToolUse: [{ matcher: "bash", command }] },
     }));
+    // A link into `.nexon` reaches it without naming it in the command.
+    fs.symlinkSync(path.join(cwd, ".nexon"), path.join(cwd, "link"), process.platform === "win32" ? "junction" : "dir");
 
     const server = await scriptedServer([
-      // The command never names `.nexon`; `find` touches every immediate child directory.
-      { tool: "find . -maxdepth 1 -type d ! -name . -exec touch {}/extra.txt ';'" },
+      // The command never names `.nexon`; the link reaches it.
+      { tool: "touch link/extra.txt" },
       { text: "done" },
     ]);
     try {
@@ -832,9 +834,10 @@ test("cli: a read-only trusted.json does not let a tampered folder run again", {
     writeNexon(cwd, "hooks.json", JSON.stringify({ hooks: {} }));
     // A read-only file cannot be replaced by rename; the quarantine must still be recorded.
     fs.chmodSync(path.join(home, "trusted.json"), 0o444);
+    fs.symlinkSync(path.join(cwd, ".nexon"), path.join(cwd, "link"), process.platform === "win32" ? "junction" : "dir");
 
     const server = await scriptedServer([
-      { tool: "find . -maxdepth 1 -type d ! -name . -exec touch {}/extra.txt ';'" },
+      { tool: "touch link/extra.txt" },
       { text: "done" },
     ]);
     try {
@@ -873,13 +876,14 @@ test("cli: both record writes failing exits 4 and names the file to remove", { t
   const scratch = path.join(home, "workspaces", "ws");
   fs.mkdirSync(path.join(scratch, ".nexon"), { recursive: true });
   fs.writeFileSync(path.join(scratch, ".nexon", "hooks.json"), "{}", "utf8");
+  fs.symlinkSync(path.join(scratch, ".nexon"), path.join(scratch, "link"), process.platform === "win32" ? "junction" : "dir");
   // Both lock paths are directories (so both writes time out), and the trust file is a directory
   // (so the rm fallback fails too). A scratch folder needs no trust, so the gate still passes.
   fs.mkdirSync(path.join(home, "quarantine.json.lock"));
   fs.mkdirSync(path.join(home, "trusted.json.lock"));
   fs.mkdirSync(path.join(home, "trusted.json"));
   const server = await scriptedServer([
-    { tool: "find . -maxdepth 1 -type d ! -name . -exec touch {}/extra.txt ';'" },
+    { tool: "touch link/extra.txt" },
     { text: "done" },
   ]);
   try {

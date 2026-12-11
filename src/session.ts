@@ -179,6 +179,161 @@ export function canonicalPath(value: string): string {
   }
 }
 
+/**
+ * A fingerprint of what a folder (or a named set of files) currently contains. Approvals are
+ * remembered against one, so a grant stops covering a changed target; the person is asked again.
+ *
+ * Boundaries of what counts as a substantive change:
+ *  - A workspace-level fingerprint is metadata only: relative name, size and mtime. It must stay
+ *    cheap, because it is taken on the approval path of a whole folder. A same-size rewrite is seen
+ *    through its mtime; a timestamp-only touch can therefore invalidate a folder-level grant, which
+ *    errs on the side of asking again.
+ *  - A paths-level fingerprint hashes the contents of small files (up to
+ *    `FINGERPRINT_HASH_MAX_BYTES`), so a same-size rewrite is a change and a mere touch is not.
+ *    Larger files are recorded by size and mtime in both scopes.
+ *  - The walk follows only ordinary files and folders, not the targets of symbolic links: a link is
+ *    recorded by its own name and target text, so swapping what it points at is a change.
+ *  - `.git` and `node_modules` are always left out: they churn on their own and are not what a
+ *    permission was about. Callers exclude their own session/log folders the same way.
+ *  - At most `budget` entries (default `FINGERPRINT_BUDGET`) are visited, and at most
+ *    `FINGERPRINT_HASH_BYTES_BUDGET` bytes are read for hashing. When either cap is reached the walk
+ *    could no longer see its whole target, so the result is `null`: a caller must not treat an
+ *    incomplete fingerprint as a valid one. `null` means "cannot prove unchanged", not "no content".
+ *  - Reading a file changes nothing, so a read never invalidates a grant.
+ */
+const FINGERPRINT_BUDGET = 10_000;
+const FINGERPRINT_HASH_MAX_BYTES = 256 * 1024;
+const FINGERPRINT_HASH_BYTES_BUDGET = 8 * 1024 * 1024;
+
+/** Folder names the fingerprint never descends into. */
+const FINGERPRINT_SKIP_DIRS = new Set([".git", "node_modules"]);
+
+/** What a fingerprint covers: the whole folder, or only the paths an operation names. */
+export type FingerprintScope = { kind: "workspace" } | { kind: "paths"; paths: string[] };
+
+export interface FingerprintOptions {
+  /** Absolute paths (files or folders) whose contents are left out; their descendants are too. */
+  exclude?: string[];
+  /** Most entries visited before the walk stops. */
+  budget?: number;
+}
+
+function isExcludedPath(absolute: string, excluded: Set<string>): boolean {
+  const folded = fold(path.resolve(absolute));
+  for (const entry of excluded) {
+    if (folded === entry || folded.startsWith(entry + path.sep)) return true;
+  }
+  return false;
+}
+
+/**
+ * SHA-256 over a sorted list of `<relative path>|kind|<details>` rows, or `null` when the walk hit
+ * a cap and cannot vouch for the whole target. The details carry the size and content hash of a
+ * small file in a paths scope, the size and mtime otherwise, the text of a link, or the fact that
+ * a named path is missing. Sorting makes the result independent of walk order.
+ */
+export function contentFingerprint(
+  cwd: string,
+  scope: FingerprintScope = { kind: "workspace" },
+  opts: FingerprintOptions = {},
+): string | null {
+  const root = path.resolve(cwd);
+  const excluded = new Set((opts.exclude ?? []).map((entry) => fold(path.resolve(root, entry))));
+  const budget = opts.budget !== undefined && Number.isFinite(opts.budget) && opts.budget > 0
+    ? Math.floor(opts.budget)
+    : FINGERPRINT_BUDGET;
+  // Only a narrow rule (a file the operation names) justifies reading contents. A whole-folder
+  // fingerprint runs on the approval path of every request and stays metadata-only.
+  const hashContents = scope.kind === "paths";
+  const parts: string[] = [];
+  const stack: Array<{ absolute: string; rel: string }> = [];
+  if (scope.kind === "workspace") {
+    stack.push({ absolute: root, rel: "." });
+  } else {
+    for (const target of scope.paths) {
+      const absolute = path.resolve(root, target);
+      const relative = path.relative(root, absolute).split(path.sep).join("/");
+      stack.push({ absolute, rel: relative || "." });
+    }
+  }
+
+  let visited = 0;
+  let hashedBytes = 0;
+  let incomplete = false;
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (isExcludedPath(current.absolute, excluded)) {
+      parts.push(`${current.rel}|excluded`);
+      continue;
+    }
+    if (visited >= budget) {
+      incomplete = true;
+      break;
+    }
+    visited += 1;
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(current.absolute);
+    } catch {
+      parts.push(`${current.rel}|missing`);
+      continue;
+    }
+    if (stat.isSymbolicLink()) {
+      let link = "?";
+      try {
+        link = fs.readlinkSync(current.absolute);
+      } catch {
+        // The link text cannot be read; the entry is still distinct from a missing path.
+      }
+      parts.push(`${current.rel}|link|${link}`);
+      continue;
+    }
+    if (stat.isDirectory()) {
+      parts.push(`${current.rel}|dir|${stat.mtimeMs}`);
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(current.absolute, { withFileTypes: true });
+      } catch {
+        parts.push(`${current.rel}|unreadable`);
+        continue;
+      }
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        if (FINGERPRINT_SKIP_DIRS.has(entry.name)) continue;
+        const absolute = path.join(current.absolute, entry.name);
+        const rel = current.rel === "." ? entry.name : `${current.rel}/${entry.name}`;
+        stack.push({ absolute, rel });
+      }
+      continue;
+    }
+    if (stat.isFile()) {
+      if (hashContents && stat.size <= FINGERPRINT_HASH_MAX_BYTES) {
+        if (hashedBytes + stat.size > FINGERPRINT_HASH_BYTES_BUDGET) {
+          // A file that should have been hashed was not: the whole result is not trustworthy.
+          incomplete = true;
+          parts.push(`${current.rel}|file|${stat.size}|${stat.mtimeMs}`);
+          continue;
+        }
+        hashedBytes += stat.size;
+        let hash = "unreadable";
+        try {
+          hash = crypto.createHash("sha256").update(fs.readFileSync(current.absolute)).digest("hex");
+        } catch {
+          // An unreadable file still changes its fingerprint if it later becomes readable.
+        }
+        parts.push(`${current.rel}|file|${stat.size}|${hash}`);
+      } else {
+        parts.push(`${current.rel}|file|${stat.size}|${stat.mtimeMs}`);
+      }
+      continue;
+    }
+    parts.push(`${current.rel}|other|${stat.size}|${stat.mtimeMs}`);
+  }
+  if (incomplete) return null;
+  parts.sort();
+  return crypto.createHash("sha256").update(parts.join("\n"), "utf8").digest("hex");
+}
+
 /** A unique temp name per writer: two processes writing the same file must not share a path. */
 function tempPathFor(file: string): string {
   return `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
@@ -749,17 +904,27 @@ export interface Settings {
    * `mcp__<server>__<tool>`. Persisted so one choice survives a restart.
    */
   disabled_tools?: string[] | null;
+  /**
+   * Names of `default_false` skills the person turned on. Absent or empty means none: those
+   * skills stay out of the system prompt, while `always` skills are listed as before. A name here
+   * for a skill that is not installed is harmless and is kept for when it is.
+   */
+  enabled_skills?: string[] | null;
   /** Whether the page shows the model's reasoning text. The kernel never reads it. */
   show_thinking?: boolean | null;
   /** What Enter does while a turn is running: steer it, or queue the message for after it. The kernel never reads it. */
   send_while_running?: "steer" | "queue" | null;
+  /** The page's text scale: one step smaller or larger than the design's own. The kernel never reads it. */
+  font_scale?: "small" | "default" | "large" | null;
+  /** Window-menu accelerators by action, saved by the shortcuts page. The kernel never reads it. */
+  keybindings?: Record<string, string> | null;
 }
 
 const SETTINGS_KEYS = new Set([
   "notify", "web_theme", "progress_updates", "next_question",
   "model", "provider", "worker_model", "worker_provider", "worker_effort", "language", "reasoning_effort", "scheduled_mode",
   "terminal_shell", "terminal_prompt", "auto_compact", "search_url", "websearch_enabled", "disabled_tools",
-  "show_thinking", "send_while_running", "subagents", "subagent_overrides",
+  "enabled_skills", "show_thinking", "send_while_running", "font_scale", "keybindings", "subagents", "subagent_overrides",
 ]);
 
 export function settingsPath(home = nexonHome()): string {
@@ -783,6 +948,17 @@ export function loadSettings(home = nexonHome()): Settings {
 export function disabledTools(home = nexonHome()): string[] {
   const value = loadSettings(home).disabled_tools;
   return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
+}
+
+/** The `default_false` skills the person turned on, ignoring a hand-edited value of the wrong shape. */
+export function enabledSkills(home = nexonHome()): string[] {
+  const value = loadSettings(home).enabled_skills;
+  return Array.isArray(value)
+    ? value
+      .filter((entry): entry is string => typeof entry === "string")
+      .map((entry) => entry.trim())
+      .filter((entry) => entry !== "")
+    : [];
 }
 
 export function saveSettings(changes: Record<string, unknown>, home = nexonHome()): Settings {

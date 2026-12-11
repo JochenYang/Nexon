@@ -116,6 +116,11 @@ export interface MessageScrollerProps extends ComponentPropsWithRef<"div"> {
   busy?: boolean;
   /** Adds a compact rail for navigating between rendered Message rows. */
   navigation?: "rail";
+  /**
+   * Nexon: which messages get a rail tick. "user" keeps the rail to the person's own messages,
+   * which is what the conversation wants; the default is every Message.
+   */
+  railMessages?: "all" | "user";
   /** Shows a button back to the latest message once the reader scrolls up. Default true. */
   jumpButton?: boolean;
   /** Accessible label for the optional message navigation rail. */
@@ -151,6 +156,7 @@ export function MessageScroller({
   label,
   busy,
   navigation,
+  railMessages = "all",
   jumpButton = true,
   navigationLabel,
   viewportClassName,
@@ -263,9 +269,15 @@ export function MessageScroller({
     const viewport = viewportRef.current;
     if (!content || !viewport) return;
 
-    const messages = Array.from(
+    // Nexon: `railMessages` decides which rows get a tick. A conversation draws one assistant
+    // message per turn; with "user" the rail is the person's own messages only, while the preview
+    // still looks at the whole list for the reply that follows one of them.
+    const all = Array.from(
       content.querySelectorAll<HTMLElement>('[data-slot="message"]'),
     );
+    const messages = railMessages === "user"
+      ? all.filter((message) => message.dataset.from === "user")
+      : all;
     const targets = new Map<string, HTMLElement>();
     const nextItems = messages.map((message, index) => {
       let id = railIdRef.current.get(message);
@@ -276,10 +288,11 @@ export function MessageScroller({
       }
       targets.set(id, message);
       const sender = message.dataset.from ?? "conversation";
+      const at = all.indexOf(message);
       const assistantResponse =
         sender === "user"
-          ? messages
-              .slice(index + 1)
+          ? all
+              .slice(at + 1)
               .find((candidate) => candidate.dataset.from === "assistant")
           : undefined;
       const preview = getMessagePreview(
@@ -319,7 +332,7 @@ export function MessageScroller({
     setRailOverflowing(
       viewport.scrollHeight > viewport.clientHeight + 1 && messages.length > 1,
     );
-  }, [navigation]);
+  }, [navigation, railMessages]);
 
   const scheduleRailSync = useCallback(() => {
     if (navigation !== "rail") return;
@@ -584,7 +597,10 @@ export function MessageScroller({
         // the effects above), and it does not need anchoring switched off. A registry sync would
         // drop this; it is why the line is written out.
         "h-full overflow-y-auto overscroll-contain outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-        navigation === "rail"
+        // The rail takes the scrollbar's place only while it is actually shown: with one message
+        // there is no rail, and hiding the scrollbar too would leave a long reply with no sign
+        // that it scrolls.
+        navigation === "rail" && railOverflowing
           ? "[-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
           : "[scrollbar-gutter:stable]",
         viewportClassName,

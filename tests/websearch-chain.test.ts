@@ -275,7 +275,7 @@ test("the cache is an LRU with a hard cap and a five-minute clock", () => {
   assert.equal(cache.get("a|5"), undefined, "the entry expired");
 });
 
-test("the switch and the model's own search keep websearch out of the offered list", async () => {
+test("the switch and the model's own search keep websearch out of the first request and the loader", async () => {
   const previousUrl = process.env.NEXON_SEARCH_URL;
   const previousKey = process.env.NEXON_SEARCH_KEY;
   delete process.env.NEXON_SEARCH_URL;
@@ -285,47 +285,63 @@ test("the switch and the model's own search keep websearch out of the offered li
   fs.mkdirSync(work, { recursive: true });
 
   class CaptureProvider implements Provider {
-    tools: unknown[] = [];
+    every: string[][] = [];
     searchesItself = false;
+    private calls = 0;
     async chat(_messages: ChatMessage[], offered: unknown[]): Promise<ModelReply> {
-      this.tools = offered;
+      this.every.push(offered
+        .map((tool) => (tool as { function?: { name?: unknown } }).function?.name)
+        .filter((name): name is string => typeof name === "string"));
+      this.calls += 1;
+      if (this.calls === 1) {
+        return {
+          content: null,
+          toolCalls: [{ id: "load", name: "tool_search", arguments: { names: ["websearch"] } }],
+          usage: { promptTokens: 1, completionTokens: 1 },
+        };
+      }
       return { content: "done", toolCalls: [], usage: { promptTokens: 1, completionTokens: 1 } };
     }
   }
-  const names = (tools: unknown[]): string[] => tools
-    .map((tool) => (tool as { function?: { name?: unknown } }).function?.name)
-    .filter((name): name is string => typeof name === "string");
 
   let sessionCount = 0;
-  const run = async (provider: CaptureProvider, home: string): Promise<string[]> => {
+  const run = async (provider: CaptureProvider, home: string) => {
     sessionCount += 1;
     const agent = new Agent({
       sessionDir: path.join(home, `session-${sessionCount}`),
       task: "hi",
       home,
       provider,
-      configOverride: { workdir: work, maxTurns: 2 } as Partial<Config>,
+      configOverride: { workdir: work, maxTurns: 3 } as Partial<Config>,
     });
     await agent.run();
-    return names(provider.tools);
+    return { every: provider.every, agent };
   };
 
   try {
-    const plain = new CaptureProvider();
-    assert.equal((await run(plain, root)).includes("websearch"), true, "on by default");
+    const plain = await run(new CaptureProvider(), root);
+    assert.equal(plain.every[0].includes("websearch"), false, "on by default: not in the first request");
+    assert.ok(plain.every[0].includes("tool_search"));
+    assert.equal(plain.every[1].includes("websearch"), true, "on by default: loaded for the next request");
 
     const offHome = tmpHome("nexon-websearch-off-");
     saveSettings({ websearch_enabled: false }, offHome);
-    const off = new CaptureProvider();
     try {
-      assert.equal((await run(off, offHome)).includes("websearch"), false, "switched off");
+      const off = await run(new CaptureProvider(), offHome);
+      assert.equal(off.every[0].includes("websearch"), false, "switched off: not in the first request");
+      const results = off.agent.transcript.get()
+        .filter((message) => message.role === "tool").map((message) => String(message.content));
+      assert.match(results[0], /not available in this session: websearch/, "the loader refuses it");
+      assert.equal(off.every[1].includes("websearch"), false, "switched off: still absent");
     } finally {
       cleanup(offHome);
     }
 
-    const native = new CaptureProvider();
-    native.searchesItself = true;
-    assert.equal((await run(native, root)).includes("websearch"), false, "the model searches on its own");
+    const nativeProvider = new CaptureProvider();
+    nativeProvider.searchesItself = true;
+    const native = await run(nativeProvider, root);
+    assert.equal(native.every[0].includes("websearch"), false, "the model searches on its own: not in the first request");
+    assert.equal(native.every[1].includes("websearch"), false, "the model searches on its own: the loader refuses it");
   } finally {
     cleanup(root);
     if (previousUrl === undefined) delete process.env.NEXON_SEARCH_URL;

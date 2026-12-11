@@ -439,7 +439,9 @@ class Tui {
       // A credential read is refused by policy in every mode; the mode's own name would mislead.
       this.info(verdict.reason === "credential"
         ? `凭据文件不读取（任何模式都不允许）: ${command}`
-        : `${this.mode} 模式未运行: ${command}`);
+        : verdict.message
+          ? `未运行（${verdict.message}）: ${command}`
+          : `${this.mode} 模式未运行: ${command}`);
       this.renderNow();
       return "deny";
     }

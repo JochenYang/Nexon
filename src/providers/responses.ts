@@ -194,10 +194,15 @@ function convertTools(tools: unknown[]): Block[] {
 function usageOf(raw: unknown): Usage {
   const u = asRecord(raw) ?? {};
   const details = asRecord(u.input_tokens_details) ?? asRecord(u.prompt_tokens_details) ?? {};
+  // The thought is reported apart on this wire: `output_tokens_details.reasoning_tokens`.
+  const outputDetails = asRecord(u.output_tokens_details) ?? {};
   return {
     promptTokens: num(u.input_tokens ?? u.prompt_tokens),
     completionTokens: num(u.output_tokens ?? u.completion_tokens),
     cachedPromptTokens: num(details.cached_tokens),
+    ...(typeof outputDetails.reasoning_tokens === "number" && Number.isFinite(outputDetails.reasoning_tokens)
+      ? { reasoningTokens: outputDetails.reasoning_tokens as number }
+      : {}),
   };
 }
 

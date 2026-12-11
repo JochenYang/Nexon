@@ -604,6 +604,8 @@ test("mcp api: builtin and tools rows carry the disabled state; disabled_tools i
     const builtin = listed.body.builtin as Array<{ name: string; description: string; disabled: boolean }>;
     assert.ok(builtin.some((tool) => tool.name === "bash" && tool.disabled === true));
     assert.ok(builtin.some((tool) => tool.name === "read" && tool.disabled === false));
+    assert.ok(builtin.some((tool) => tool.name === "tool_search" && tool.disabled === false),
+      "the loader is a row in the same list, so it can be seen and switched off");
     assert.ok(builtin.every((tool) => typeof tool.description === "string"));
     const tools = listed.body.tools as Array<Record<string, unknown>>;
     assert.equal(tools.find((tool) => tool.qualified === "mcp__demo__ping")?.disabled, true);

@@ -1,0 +1,1445 @@
+// Nexon's desktop app: a window around `nexon web`.
+//
+// The shell has no agent logic. It asks the bundled (or development) CLI for the browser interface's server running
+// in the background (`nexon web --background`, which starts one when there is none), and shows its page. A daemon
+// this app started is stopped when the app quits; a service the user already ran is left alone. Sessions,
+// settings and credentials live under `~/.nexon`.
+const { app, BrowserWindow, Menu, dialog, ipcMain, shell, nativeImage, nativeTheme, clipboard, screen,
+  globalShortcut, session, protocol, crashReporter } = require("electron");
+const { spawn } = require("node:child_process");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const crypto = require("node:crypto");
+const diagnostics = require("./diagnostics");
+
+// The file viewer is served over a scheme of its own so its response carries the policy that forbids
+// everything the page could load or run. The scheme has to be declared before the app is ready.
+const FILE_SCHEME = "nexon-file";
+// A file window shows text, never markup: no script, style, image or font may load in it.
+const FILE_POLICY = "default-src 'none'";
+const FILE_TEXT_LIMIT = 8 * 1024 * 1024;
+protocol.registerSchemesAsPrivileged([{ scheme: FILE_SCHEME, privileges: { standard: true, secure: true } }]);
+
+const ICON = path.join(__dirname, "build", "icon.png");
+const DEVELOPMENT = !app.isPackaged;
+const SMOKE = process.env.NEXON_DESKTOP_SMOKE === "1";
+// A walkthrough or a probe reads the page's motion, and Windows stops painting a window it decides
+// is covered by another one: every animation driven from the page would then sit still. Only a
+// smoke run turns that detection off.
+if (SMOKE) app.commandLine.appendSwitch("disable-features", "CalculateNativeWinOcclusion");
+// Updates only exist for a packaged app with a feed; a development checkout updates from the repository.
+const updater = app.isPackaged ? require("electron-updater").autoUpdater : null;
+if (updater) {
+  updater.autoDownload = true;
+  updater.autoInstallOnAppQuit = true;
+  updater.on("update-downloaded", (info) => { if (win) win.webContents.send("command", "update-ready", String(info?.version ?? "")); });
+  updater.on("error", (error) => console.error(`[nexon:desktop] update check failed: ${diagnostics.sanitize(error?.message ?? error)}`));
+}
+const recovery = require("./recovery");
+const { createNotices } = require("./notice");
+let win = null;
+// Child windows. The approval window is modal to the main one and holds the request it was opened
+// for; the quick window is a small always-on-top launcher; file windows only ever show text.
+let approvalWin = null, approvalData = null, quickWin = null, quickShortcut = "";
+const fileWindows = new Set();
+const filePages = new Map();
+let fileSession = null;
+let unseenTurns = 0;
+let serviceBin = null, restarting = null, serviceChild = null;
+// The daemon behind `address`: stopped on quit only when this app started it, and only by its recorded pid.
+let serviceStarted = false, servicePid = 0, stoppingService = null, startingService = null;
+let address = null;
+let allowedOrigin = null;
+
+// How to run the CLI: NEXON_BIN names an entry file; a built checkout uses dist/cli.js; a source checkout uses tsx.
+function findNexon() {
+  if (process.env.NEXON_BIN) return { command: process.execPath, args: [process.env.NEXON_BIN, "web", "--background"] };
+  const root = path.join(__dirname, "..");
+  const compiled = path.join(root, "dist", "cli.js");
+  if (fs.existsSync(compiled)) return { command: process.execPath, args: [compiled, "web", "--background"] };
+  return { command: process.execPath, args: ["--import", "tsx", path.join(root, "src", "cli.ts"), "web", "--background"] };
+}
+
+const statePath = () => path.join(app.getPath("userData"), "state.json");
+
+function readState() {
+  try {
+    const state = JSON.parse(fs.readFileSync(statePath(), "utf8"));
+    return state && typeof state === "object" ? state : {};
+  } catch {
+    return {};
+  }
+}
+
+function remember(changes) {
+  try {
+    fs.mkdirSync(path.dirname(statePath()), { recursive: true });
+    fs.writeFileSync(statePath(), JSON.stringify({ ...readState(), ...changes }) + "\n");
+  } catch {
+    // not worth stopping for
+  }
+}
+
+const isFolder = (folder) => {
+  try { return typeof folder === "string" && fs.statSync(folder).isDirectory(); } catch { return false; }
+};
+const selectedFolder = () => {
+  const { folder } = readState();
+  return isFolder(folder) ? folder : null;
+};
+const lastFolder = () => selectedFolder() || os.homedir();
+const rememberFolder = (folder) => { if (folder === null || isFolder(folder)) remember({ folder }); };
+
+// Crash diagnostics. A record is written for every way a process can die that Electron reports, and the
+// text in it is sanitized before it reaches disk. The last captured frame is the screenshot: the window
+// is gone by the time `render-process-gone` arrives, so the frame has to be kept before the crash.
+function appInfo() {
+  return { name: app.getName(), version: app.getVersion(), electron: process.versions.electron,
+    chrome: process.versions.chrome, node: process.versions.node, platform: process.platform, arch: process.arch };
+}
+
+function crashSecrets() {
+  const secrets = [];
+  try {
+    if (address) {
+      const token = new URL(address).searchParams.get("token");
+      if (token) secrets.push(token);
+    }
+  } catch {
+    // the address is only set after a successful start
+  }
+  return secrets;
+}
+
+function reportCrash(kind, details, windowKind) {
+  // A utility or renderer process that was shut down in an orderly way is not a crash.
+  if (details?.reason === "clean-exit") return null;
+  try {
+    const result = diagnostics.recordCrash({
+      root: crashesRoot,
+      kind,
+      window: windowKind || "",
+      reason: details?.reason,
+      exitCode: details?.exitCode,
+      details,
+      app: appInfo(),
+      screenshot: diagnostics.lastFrame(),
+      frameFile: lastFramePath,
+      crashDumps: crashDumpsPath,
+      since: startedAt,
+      secrets: crashSecrets(),
+      now: new Date(),
+    });
+    // The renderer's dump is written by crashpad just after the event. The first copy above may see
+    // nothing; this retry collects it, then prunes the raw staging area.
+    const retry = setTimeout(() => {
+      try {
+        diagnostics.attachMinidumps(result.dir, {
+          crashDumps: crashDumpsPath, since: startedAt, secrets: crashSecrets(), now: new Date(),
+        });
+        diagnostics.pruneDumps(crashDumpsPath);
+        diagnostics.prune(crashesRoot);
+      } catch (error) {
+        console.error(`[nexon:desktop] crash dump collection failed: ${diagnostics.sanitize(error?.message ?? error)}`);
+      }
+    }, 3000);
+    retry.unref?.();
+    diagnostics.pruneDumps(crashDumpsPath);
+    diagnostics.prune(crashesRoot);
+    return result;
+  } catch (error) {
+    console.error(`[nexon:desktop] crash record failed: ${diagnostics.sanitize(error?.message ?? error)}`);
+    return null;
+  }
+}
+
+let frameTimer = null, frameBusy = false;
+// The file windows are left out on purpose: they show a file's text, and a screenshot of that is not
+// something a crash record should carry. The main, approval and quick windows are the app's own pages.
+function visibleAppWindow() {
+  for (const candidate of [quickWin, approvalWin, win]) {
+    try {
+      if (candidate && !candidate.isDestroyed() && candidate.isVisible() && !candidate.isMinimized()) return candidate;
+    } catch {
+      // a window that is going away has no frame
+    }
+  }
+  return null;
+}
+
+async function captureCrashFrame() {
+  if (frameBusy) return;
+  // A smoke run keeps its window hidden; capturePage still paints it, which is what lets the crash
+  // test check the screenshot path without showing a window.
+  const target = visibleAppWindow() || (SMOKE && win && !win.isDestroyed() ? win : null);
+  if (!target) {
+    // A hidden or minimized window has no current picture. The frame is cleared here and from the
+    // window's own hide/minimize/closed events so an old picture cannot travel with a later crash.
+    diagnostics.clearFrame(lastFramePath);
+    return;
+  }
+  frameBusy = true;
+  try {
+    const image = await target.webContents.capturePage();
+    if (!image || image.isEmpty()) return;
+    const png = image.toPNG();
+    if (png.length) diagnostics.rememberFrame(png, Date.now(), lastFramePath);
+  } catch {
+    // a window that cannot be captured simply has no frame
+  } finally {
+    frameBusy = false;
+  }
+}
+
+// The frame belongs to whatever was visible. Once that window is hidden, minimized or closed, the
+// picture is stale; clear it immediately instead of waiting for the next capture tick.
+function clearFrameWhenHidden(target) {
+  const clear = () => diagnostics.clearFrame(lastFramePath);
+  target.on("hide", clear);
+  target.on("minimize", clear);
+  target.on("closed", clear);
+}
+
+function startCrashFrames() {
+  if (frameTimer) return;
+  // Half a minute, not seconds: one capture of a window this size measures about 45 ms on an idle
+  // machine (106 ms the first time), and this runs for as long as a window is open. The frame is
+  // only kept when the picture changed, and the record says when it was taken, so an older frame
+  // costs a little accuracy and nothing else.
+  frameTimer = setInterval(() => { void captureCrashFrame(); }, 30_000);
+  frameTimer.unref?.();
+}
+
+// The smoke run's crash check: capture the hidden window, crash its renderer, and report the record,
+// the screenshot and the crashpad dump the shell collected. The window is never shown.
+async function runCrashSmoke() {
+  const before = new Set(diagnostics.listRecords(crashesRoot).map((dir) => path.basename(dir)));
+  await captureCrashFrame();
+  win.webContents.forcefullyCrashRenderer();
+  const recordDeadline = Date.now() + 20000;
+  let dir = null;
+  while (Date.now() < recordDeadline) {
+    dir = diagnostics.listRecords(crashesRoot).find((candidate) => !before.has(path.basename(candidate))) || null;
+    if (dir) break;
+    await delay(200);
+  }
+  if (!dir) return { ok: false, error: "no crash record was written" };
+  let record = diagnostics.readRecord(dir);
+  const dumpDeadline = Date.now() + 15000;
+  while (Date.now() < dumpDeadline && (!record || !(record.minidumps || []).length)) {
+    await delay(300);
+    record = diagnostics.readRecord(dir);
+  }
+  return {
+    ok: Boolean(record) && Boolean(record.screenshot) && (record.minidumps || []).length > 0,
+    dir: path.basename(dir),
+    files: fs.readdirSync(dir).sort(),
+    reason: record?.reason ?? null,
+    screenshot: record?.screenshot ?? null,
+    minidumps: record?.minidumps ?? [],
+    notes: record?.notes ?? [],
+  };
+}
+
+// The export entry is the main-process menu and one IPC channel. The archive is written to the path the
+// person picks; nothing here opens a socket. The confirmation exists because a screenshot and a dump are
+// binary: known secrets are removed, but they cannot be redacted as reliably as text.
+async function exportDiagnostics() {
+  const parent = win && !win.isDestroyed() ? win : null;
+  const message = (options) => (parent ? dialog.showMessageBox(parent, options) : dialog.showMessageBox(options));
+  const records = diagnostics.listRecords(crashesRoot);
+  if (!records.length) {
+    await message({ type: "info", title: "Diagnostics", message: "No crash reports to export",
+      detail: "Nexon writes a record here when the app or one of its windows crashes." });
+    return { ok: false, reason: "empty" };
+  }
+  const hasBinary = records.some((dir) => {
+    const record = diagnostics.readRecord(dir);
+    return Boolean(record?.screenshot) || (record?.minidumps || []).length > 0;
+  });
+  let includeBinary = true;
+  if (hasBinary) {
+    const answer = await message({
+      type: "info", title: "Export diagnostics",
+      message: "The archive includes a screenshot and crash dumps",
+      detail: "These are binary files. Known secrets are removed, but they cannot be fully redacted. "
+        + "The archive is written only to the location you choose; Nexon never uploads it.",
+      buttons: ["Export", "Cancel"], defaultId: 0, cancelId: 1,
+      checkboxLabel: "Include the screenshot and crash dumps", checkboxChecked: true,
+    });
+    if (answer.response !== 0) return { ok: false, canceled: true };
+    includeBinary = answer.checkboxChecked !== false;
+  }
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const suggested = path.join(app.getPath("documents"), `nexon-diagnostics-${stamp}.zip`);
+  const chosen = parent
+    ? await dialog.showSaveDialog(parent, { title: "Export diagnostics", defaultPath: suggested,
+      filters: [{ name: "Zip archive", extensions: ["zip"] }] })
+    : await dialog.showSaveDialog({ title: "Export diagnostics", defaultPath: suggested,
+      filters: [{ name: "Zip archive", extensions: ["zip"] }] });
+  if (chosen.canceled || !chosen.filePath) return { ok: false, canceled: true };
+  const destination = /\.zip$/i.test(chosen.filePath) ? chosen.filePath : `${chosen.filePath}.zip`;
+  try {
+    const exported = await diagnostics.exportBundle({
+      source: crashesRoot, destination, includeBinary, secrets: crashSecrets(),
+    });
+    return { ok: true, file: exported.file, bytes: exported.bytes };
+  } catch (error) {
+    console.error(`[nexon:desktop] diagnostics export failed: ${diagnostics.sanitize(error?.message ?? error)}`);
+    await message({ type: "error", title: "Export diagnostics",
+      message: "The diagnostics archive could not be written",
+      detail: "The crash records are still in the app's data folder." });
+    return { ok: false, error: "write-failed" };
+  }
+}
+
+function startServer(bin) {
+  return new Promise((resolve, reject) => {
+    let out = "", err = "";
+    const run = spawn(bin.command, bin.args, {
+      cwd: lastFolder(), stdio: ["ignore", "pipe", "pipe"],
+      // In a packaged app process.execPath is Electron itself; this makes it run the CLI as Node.
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+    });
+    serviceChild = run;
+    let settled = false;
+    const finish = (fn) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn();
+    };
+    const timer = setTimeout(() => {
+      run.kill();
+      finish(() => reject(new Error("Local service startup timed out (45 seconds).")));
+    }, 45000);
+    run.on("error", (error) => finish(() => reject(error)));
+    run.stdout.on("data", (chunk) => {
+      out += chunk;
+      // The service may stay alive (a daemon that serves in this process): the address is the first line.
+      const line = out.split("\n")[0];
+      if (!line.trim().startsWith("{")) return;
+      try {
+        const server = JSON.parse(line);
+        const url = new URL(server.url);
+        if (url.protocol !== "http:" || url.hostname !== "127.0.0.1" || !url.searchParams.get("token")) {
+          throw new Error("The CLI returned an invalid local service address.");
+        }
+        finish(() => resolve({ url: url.href, started: server.started === true, pid: Number(server.pid) || 0 }));
+      } catch {
+        // not the address yet
+      }
+    });
+    run.stderr.on("data", (chunk) => { err = (err + chunk).slice(-4000); });
+    run.on("exit", (code) => {
+      if (settled) return;
+      finish(() => reject(new Error(err.trim() || `nexon web --background exited with status ${code}`)));
+    });
+  });
+}
+
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function processAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (error) { return error?.code === "EPERM"; }
+}
+
+// Ask the service to close its hub. This does not end the daemon process, so the pid check that follows decides.
+async function requestShutdown(url) {
+  try {
+    const base = new URL(url);
+    const reply = await fetch(`${base.origin}/api/shutdown`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${base.searchParams.get("token")}`, "Content-Type": "application/json" },
+      body: "{}", signal: AbortSignal.timeout(2000),
+    });
+    return reply.ok;
+  } catch {
+    return false;
+  }
+}
+
+function killService(pid) {
+  if (process.platform === "win32") {
+    return new Promise((resolve) => {
+      const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+      killer.on("error", resolve);
+      killer.on("exit", resolve);
+    });
+  }
+  return (async () => {
+    // The daemon was spawned detached, so it leads its own process group: the group dies with it.
+    try { process.kill(-pid, "SIGTERM"); } catch { try { process.kill(pid, "SIGTERM"); } catch { /* gone */ } }
+    await delay(500);
+    if (!processAlive(pid)) return;
+    try { process.kill(-pid, "SIGKILL"); } catch { try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } }
+  })();
+}
+
+// Stop the daemon only when this app started it. A service the user ran themselves must survive the app.
+function stopService() {
+  if (stoppingService) return stoppingService;
+  const started = serviceStarted, pid = servicePid, url = address;
+  serviceStarted = false;
+  servicePid = 0;
+  if (!started) return Promise.resolve();
+  stoppingService = (async () => {
+    const asked = url ? await requestShutdown(url) : false;
+    if (asked) {
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline && processAlive(pid)) await delay(100);
+    }
+    if (processAlive(pid)) {
+      await killService(pid);
+      if (processAlive(pid)) console.error(`[nexon:desktop] the local service (pid ${pid}) did not stop`);
+    }
+  })().catch((error) => {
+    console.error(`[nexon:desktop] stopping the local service failed: ${diagnostics.sanitize(error?.message ?? error)}`);
+  }).finally(() => { stoppingService = null; });
+  return stoppingService;
+}
+
+// While the app is open it keeps the server alive and recovers it if it stops answering.
+function keepServer(bin) {
+  let misses = 0, checking = false;
+  setInterval(async () => {
+    if (!address || !win || restarting || checking) return;
+    checking = true;
+    try {
+      const url = new URL(address);
+      try {
+        const reply = await fetch(`${url.origin}/api/ping`, {
+          headers: { Authorization: `Bearer ${url.searchParams.get("token")}` }, signal: AbortSignal.timeout(5000),
+        });
+        misses = reply.ok ? 0 : misses + 1;
+      } catch {
+        misses += 1;
+      }
+      if (misses >= 2) {
+        misses = 0;
+        try { await restartService(bin); } catch { /* tried again in a minute */ }
+      }
+    } finally { checking = false; }
+  }, 60_000);
+}
+
+const tell = (name, value) => { if (win) win.webContents.send("command", name, value); };
+
+async function pickFolder() {
+  const picked = await dialog.showOpenDialog(win, { properties: ["openDirectory", "createDirectory"] });
+  if (picked.canceled || !picked.filePaths.length) return null;
+  rememberFolder(picked.filePaths[0]);
+  return picked.filePaths[0];
+}
+
+// The keys the app starts with, following the conventions of editors and browsers (new, open,
+// search, settings, sidebar). A saved `keybindings` map in settings.json overrides any of them.
+const KEY_DEFAULTS = {
+  new: "CmdOrCtrl+N",
+  settings: "CmdOrCtrl+,",
+  folder: "CmdOrCtrl+O",
+  find: "CmdOrCtrl+K",
+  sidebar: "CmdOrCtrl+B",
+};
+
+/** Whether a saved value looks like an Electron accelerator; a value that does not is ignored. */
+function looksLikeAccelerator(value) {
+  const key = /^(?:.+\+)?([A-Za-z0-9]|F(?:[1-9]|1[0-2])|Plus|Space|Tab|Backspace|Delete|Insert|Return|Enter|Up|Down|Left|Right|Home|End|PageUp|PageDown|,|\.|\/|;|'|\[|\]|\\|-|=|`)$/;
+  return typeof value === "string" && value.length > 0 && value.length <= 80
+    && /^(?:(?:CommandOrControl|CmdOrCtrl|Command|Cmd|Control|Ctrl|Alt|Option|Shift|Super)\+)+/.test(value)
+    && key.test(value);
+}
+
+/** The accelerator for one command: the person's saved key when it is usable, else the default. */
+function keyAccelerator(action) {
+  try {
+    const home = process.env.NEXON_HOME || path.join(os.homedir(), ".nexon");
+    const saved = JSON.parse(fs.readFileSync(path.join(home, "settings.json"), "utf8")).keybindings;
+    const value = saved && typeof saved === "object" ? saved[action] : null;
+    if (looksLikeAccelerator(value)) return value;
+  } catch {
+    // No settings yet, or one that cannot be read: the defaults stand.
+  }
+  return KEY_DEFAULTS[action];
+}
+
+function buildMenu() {
+  const mac = process.platform === "darwin";
+  const settings = { label: "Settings…", accelerator: keyAccelerator("settings"), click: () => tell("settings") };
+  Menu.setApplicationMenu(Menu.buildFromTemplate([
+    ...(mac ? [{ role: "appMenu", submenu: [{ label: "About Nexon", click: () => tell("about") },
+      { type: "separator" }, settings,
+      { type: "separator" }, { role: "hide" }, { role: "hideOthers" }, { role: "unhide" },
+      { type: "separator" }, { role: "quit" }] }] : []),
+    { label: "File", submenu: [
+      { label: "New Session", accelerator: keyAccelerator("new"), click: () => tell("new") },
+      { label: "Open Folder…", accelerator: keyAccelerator("folder"),
+        click: async () => { const folder = await pickFolder(); if (folder) tell("folder", folder); } },
+      { label: "Go Anywhere…", accelerator: keyAccelerator("find"), click: () => tell("find") },
+      ...(mac ? [] : [{ type: "separator" }, settings, { type: "separator" }, { role: "quit" }]),
+    ] },
+    { label: "Edit", submenu: [
+      { role: "undo" }, { role: "redo" }, { type: "separator" }, { role: "cut" }, { role: "copy" },
+      { role: "paste" }, { role: "selectAll" }, { type: "separator" },
+      { label: "Find…", accelerator: "CmdOrCtrl+F", click: () => tell("findtext") },
+      { label: "Find Next", accelerator: "CmdOrCtrl+G", click: () => tell("findnext") },
+      { label: "Find Previous", accelerator: "CmdOrCtrl+Shift+G", click: () => tell("findprev") },
+    ] },
+    { label: "View", submenu: [
+      ...[["files", "Files", "Alt+1"], ["git", "Git", "Alt+2"], ["terminal", "Terminal", "Alt+3"],
+        ["context", "Context", "Alt+4"], ["activity", "Activity", "Alt+5"], ["mcp", "MCP", "Alt+6"],
+        ["trace", "Call trace", "Alt+7"], ["snapshots", "Checkpoints", "Alt+8"]].map(([key, label, fallback]) => ({
+          label, accelerator: fallback, click: () => tell("workbench", key),
+        })),
+      { type: "separator" }, { label: "Toggle Sidebar", accelerator: keyAccelerator("sidebar"), click: () => tell("sidebar") },
+      { type: "separator" }, { role: "reload" }, { role: "toggleDevTools" },
+      { type: "separator" }, { role: "resetZoom" }, { role: "zoomIn" }, { role: "zoomOut" },
+      { type: "separator" }, { role: "togglefullscreen" },
+    ] },
+    { role: "windowMenu" },
+    { label: "Help", submenu: [
+      { label: "About Nexon", click: () => tell("about") },
+      { label: "Usage Help", click: () => tell("help") },
+      { type: "separator" },
+      { label: "Export Diagnostics…", click: () => {
+        exportDiagnostics().catch((error) => {
+          console.error(`[nexon:desktop] diagnostics export failed: ${diagnostics.sanitize(error?.message ?? error)}`);
+        });
+      } },
+    ] },
+  ]));
+}
+
+// The page's own address with one query parameter switched: the hash carries the open session, so the
+// kind of window has to travel in the query instead. The token is left out on purpose — a token
+// address answers with a redirect to `/` and the query would be dropped with it. The cookie the first
+// load set is what signs the request, and every window shares it.
+function windowURL(kind) {
+  if (!address) return null;
+  const url = new URL(address);
+  url.search = "";
+  url.hash = "";
+  url.searchParams.set("window", kind);
+  return url.href;
+}
+
+// A child window can be opened before the main page's tokened address has finished its redirect and
+// set the cookie, so the shell writes the same sign-in first; then the window works either way.
+async function signInForChildren(url) {
+  const token = new URL(address).searchParams.get("token") || "";
+  if (!url || !token) return;
+  await session.defaultSession.cookies.set({ url: new URL(url).origin, name: "nexon", value: token,
+    path: "/", httpOnly: true, sameSite: "strict" });
+}
+
+function childWebPreferences() {
+  return { preload: path.join(__dirname, "preload.js"), contextIsolation: true, nodeIntegration: false,
+    sandbox: true };
+}
+
+// Every window shows the service's own page: none of them may leave it, and a link meant for the
+// outside belongs to the browser rather than to a window of this app.
+function guardNavigation(contents) {
+  contents.setWindowOpenHandler(({ url: target }) => {
+    if (/^https?:\/\//.test(target)) shell.openExternal(target);
+    return { action: "deny" };
+  });
+  contents.on("will-navigate", (event, target) => {
+    let targetOrigin = "";
+    try { targetOrigin = new URL(target).origin; } catch { targetOrigin = ""; }
+    if (targetOrigin !== allowedOrigin) {
+      event.preventDefault();
+      if (/^https?:\/\//.test(target)) shell.openExternal(target);
+    }
+  });
+}
+
+const boundedText = (value, limit) => (typeof value === "string" ? value.slice(0, limit) : "");
+
+// The renderer sends this, but it is drawn in another window: keep the shape the card promises and
+// leave out anything it cannot show, so a malformed event cannot fill the modal with arbitrary data.
+function normalizeApproval(payload) {
+  if (!payload || typeof payload !== "object") return null;
+  const approvalId = boundedText(payload.approvalId, 200);
+  const sessionId = boundedText(payload.sessionId, 200);
+  const command = boundedText(payload.command, 20000);
+  if (!approvalId || !sessionId) return null;
+  const data = { approvalId, sessionId, command };
+  const description = boundedText(payload.description, 4000);
+  if (description) data.description = description;
+  const reason = boundedText(payload.reason, 40);
+  if (reason) data.reason = reason;
+  if (payload.stale === true) data.stale = true;
+  const preview = payload.preview;
+  if (preview && typeof preview === "object" && (preview.kind === "write" || preview.kind === "edit")) {
+    const blocks = Array.isArray(preview.blocks) ? preview.blocks.slice(0, 20).flatMap((block) => {
+      if (!block || typeof block !== "object" || typeof block.after !== "string") return [];
+      return [{ ...(typeof block.before === "string" ? { before: block.before.slice(0, 20000) } : {}),
+        after: block.after.slice(0, 20000) }];
+    }) : [];
+    if (blocks.length) {
+      data.preview = { kind: preview.kind, path: boundedText(preview.path, 4000), blocks,
+        ...(preview.truncated === true ? { truncated: true } : {}) };
+    }
+  }
+  return data;
+}
+
+// The main window already shows the same card: a modal child only exists while the request is the one
+// being answered, and the main window's focus closes it so two prompts never compete.
+function showApprovalWindow(payload) {
+  const data = normalizeApproval(payload);
+  if (!data || !win) return { ok: false };
+  const url = windowURL("approval");
+  if (!url) return { ok: false };
+  if (approvalWin && !approvalWin.isDestroyed()) {
+    const same = approvalData && JSON.stringify(approvalData) === JSON.stringify(data);
+    approvalData = data;
+    if (!same) approvalWin.webContents.reload();
+    approvalWin.show();
+    approvalWin.moveTop();
+    approvalWin.focus();
+    return { ok: true };
+  }
+  approvalData = data;
+  const parent = win.getBounds();
+  const width = Math.min(640, Math.max(420, Math.round(parent.width * 0.55)));
+  const height = Math.min(720, Math.max(440, Math.round(parent.height * 0.72)));
+  approvalWin = new BrowserWindow({
+    width, height, minWidth: 380, minHeight: 340,
+    x: Math.round(parent.x + (parent.width - width) / 2),
+    y: Math.round(parent.y + (parent.height - height) / 2),
+    parent: win, modal: true, show: false, resizable: true, minimizable: false, maximizable: false,
+    fullscreenable: false, autoHideMenuBar: true, title: "Nexon", icon: ICON,
+    backgroundColor: nativeTheme?.shouldUseDarkColors ? "#16181c" : "#f6f3ea",
+    webPreferences: childWebPreferences(),
+  });
+  approvalWin.once("ready-to-show", () => {
+    if (!approvalWin || approvalWin.isDestroyed()) return;
+    approvalWin.show();
+    approvalWin.focus();
+  });
+  approvalWin.on("closed", () => { approvalWin = null; approvalData = null; });
+  clearFrameWhenHidden(approvalWin);
+  guardNavigation(approvalWin.webContents);
+  approvalWin.webContents.on("render-process-gone", (_event, details) => reportCrash("renderer", details, "approval"));
+  const opened = approvalWin;
+  signInForChildren(url).catch(() => {}).then(() => {
+    if (!opened.isDestroyed()) return opened.loadURL(url);
+  }).catch(
+    (error) => console.error(`[nexon:desktop] approval window failed: ${diagnostics.sanitize(error?.message ?? error)}`));
+  return { ok: true };
+}
+
+// A small, borderless launcher over the screen the main window is on. Reopening it shows the same
+// window instead of building a second one, and the caret goes back into its field.
+const QUICK_FIELD = "(() => { const el = document.querySelector('[data-testid=quick-field]')"
+  + " || document.querySelector('textarea, input'); if (el) { el.focus(); return true; } return false; })()";
+
+function revealQuickWindow() {
+  if (!quickWin || quickWin.isDestroyed()) return;
+  // Asked for again on every raise, at the level that sits above everything else: a window that
+  // has been put away and shown again is not always kept topmost by the system, and this one
+  // exists to sit over whatever the person is doing.
+  quickWin.setAlwaysOnTop(true, "screen-saver");
+  quickWin.show();
+  quickWin.moveTop();
+  quickWin.focus();
+  quickWin.webContents.focus();
+  // The window may have been put away with its field no longer focused: give the field the caret
+  // back. A page that has no such field simply keeps the document focus.
+  quickWin.webContents.executeJavaScript(QUICK_FIELD).catch(() => {});
+  // The page re-reads which conversation is open each time the window is raised: the main window
+  // may have moved on while this one was away.
+  quickWin.webContents.executeJavaScript("window.dispatchEvent(new Event('nexon-quick-shown'))").catch(() => {});
+}
+
+function showQuickWindow() {
+  const url = windowURL("quick");
+  if (!url) return { ok: false };
+  if (quickWin && !quickWin.isDestroyed()) {
+    if (quickWin.isMinimized()) quickWin.restore();
+    revealQuickWindow();
+    return { ok: true };
+  }
+  const reference = win && !win.isDestroyed()
+    ? screen.getDisplayMatching(win.getBounds()) : screen.getPrimaryDisplay();
+  const area = reference.workArea;
+  const width = Math.min(680, Math.max(420, area.width - 80));
+  const height = 148;
+  quickWin = new BrowserWindow({
+    width, height,
+    x: Math.round(area.x + (area.width - width) / 2),
+    y: Math.round(area.y + (area.height - height) / 2),
+    show: false, frame: false, resizable: false, movable: true, minimizable: false, maximizable: false,
+    fullscreenable: false, skipTaskbar: true, alwaysOnTop: true, title: "Nexon",
+    backgroundColor: nativeTheme?.shouldUseDarkColors ? "#16181c" : "#f6f3ea",
+    webPreferences: childWebPreferences(),
+  });
+  quickWin.setMenuBarVisibility(false);
+  if (process.platform === "darwin") quickWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  quickWin.once("ready-to-show", revealQuickWindow);
+  quickWin.on("closed", () => { quickWin = null; });
+  clearFrameWhenHidden(quickWin);
+  guardNavigation(quickWin.webContents);
+  quickWin.webContents.on("render-process-gone", (_event, details) => reportCrash("renderer", details, "quick"));
+  const opened = quickWin;
+  signInForChildren(url).catch(() => {}).then(() => {
+    if (!opened.isDestroyed()) return opened.loadURL(url);
+  }).catch(
+    (error) => console.error(`[nexon:desktop] quick window failed: ${diagnostics.sanitize(error?.message ?? error)}`));
+  return { ok: true };
+}
+
+// A global shortcut is tried in order, so an accelerator another application already owns does not
+// leave the quick window unreachable. Every candidate avoids the menus above and the page's own keys.
+const QUICK_SHORTCUTS = ["CommandOrControl+Shift+Space",
+  ...(process.platform === "darwin" ? ["CommandOrControl+Shift+J"] : ["CommandOrControl+Alt+Space"]),
+  "CommandOrControl+Alt+J"];
+
+function registerQuickShortcut() {
+  for (const accelerator of QUICK_SHORTCUTS) {
+    try {
+      if (globalShortcut.register(accelerator, () => { showQuickWindow(); })) {
+        quickShortcut = accelerator;
+        break;
+      }
+    } catch {
+      // an accelerator this runtime refuses is simply not the one to use
+    }
+  }
+  if (quickShortcut) console.error(`[nexon:desktop] quick window shortcut: ${quickShortcut}`);
+  else console.error("[nexon:desktop] no global shortcut for the quick window is available");
+}
+
+// The file viewer gets a session of its own, so its policy never applies to the app window and its
+// storage goes away with the app. The handler answers only the ids this process put in the map.
+const FILE_VIEW_HTML = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Nexon</title>"
+  + "</head><body><pre id=\"nexon-file-content\"></pre></body></html>";
+
+function viewSession() {
+  if (fileSession) return fileSession;
+  fileSession = session.fromPartition("nexon-file-view");
+  fileSession.protocol.handle(FILE_SCHEME, (request) => {
+    let id = "";
+    try { id = new URL(request.url).hostname; } catch { id = ""; }
+    const body = id ? filePages.get(id) : null;
+    if (!body) {
+      return new Response("Not found", { status: 404, headers: {
+        "Content-Type": "text/plain; charset=utf-8", "Content-Security-Policy": FILE_POLICY } });
+    }
+    return new Response(body, { status: 200, headers: {
+      "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": FILE_POLICY,
+      "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" } });
+  });
+  return fileSession;
+}
+
+function openFileWindow(payload) {
+  const title = typeof payload?.title === "string" && payload.title.trim()
+    ? payload.title.slice(0, 300) : "Nexon";
+  const text = typeof payload?.text === "string" ? payload.text : null;
+  if (text === null) return { ok: false, error: "invalid" };
+  if (text.length > FILE_TEXT_LIMIT) return { ok: false, error: "too-large" };
+  const id = crypto.randomUUID().toLowerCase();
+  filePages.set(id, FILE_VIEW_HTML);
+  const window = new BrowserWindow({
+    width: 860, height: 640, minWidth: 360, minHeight: 240, show: false, title,
+    autoHideMenuBar: true, backgroundColor: nativeTheme?.shouldUseDarkColors ? "#16181c" : "#f6f3ea",
+    webPreferences: { session: viewSession(), contextIsolation: true, nodeIntegration: false, sandbox: true },
+  });
+  fileWindows.add(window);
+  window.setMenuBarVisibility(false);
+  // The served document may not replace the name the caller gave this window.
+  window.on("page-title-updated", (event) => event.preventDefault());
+  window.on("closed", () => { filePages.delete(id); fileWindows.delete(window); });
+  window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  window.webContents.on("render-process-gone", (_event, details) => reportCrash("renderer", details, "file"));
+  window.webContents.on("will-navigate", (event) => event.preventDefault());
+  window.once("ready-to-show", () => { if (!window.isDestroyed()) window.show(); });
+  // The file is text and only text: the value is handed to `textContent` as a JavaScript string
+  // literal, so a `<script>` in the file arrives as characters and never becomes an element. Every
+  // completed load gets the text again, so a reload of the view does not end up blank.
+  const injection = "(() => { const node = document.getElementById(\"nexon-file-content\");"
+    + " if (!node) return false; node.textContent = " + JSON.stringify(text) + "; return true; })()";
+  window.webContents.on("did-finish-load", () => {
+    if (window.isDestroyed()) return;
+    window.webContents.executeJavaScript(injection).then((shown) => {
+      if (!shown) console.error("[nexon:desktop] the file window has no content node");
+    }).catch((error) => console.error(`[nexon:desktop] file window injection failed: ${diagnostics.sanitize(error?.message ?? error)}`));
+  });
+  window.loadURL(`${FILE_SCHEME}://${id}/`).catch((error) => {
+    console.error(`[nexon:desktop] file window failed: ${diagnostics.sanitize(error?.message ?? error)}`);
+  });
+  return { ok: true };
+}
+
+function createWindow(url) {
+  allowedOrigin = new URL(url).origin;
+  // A first run has no remembered bounds: open a comfortably wide window, centred on the screen
+  // and never larger than the screen's own work area. Remembered bounds win over all of it.
+  const area = screen.getPrimaryDisplay().workArea;
+  const width = Math.min(area.width, Math.max(1100, Math.min(1680, Math.round(area.width * 0.84))));
+  const height = Math.min(area.height, Math.max(720, Math.min(1050, Math.round(area.height * 0.88))));
+  const bounds = {
+    width, height,
+    x: area.x + Math.round((area.width - width) / 2),
+    y: area.y + Math.round((area.height - height) / 2),
+    ...(readState().bounds || {}),
+  };
+  const mac = process.platform === "darwin";
+  win = new BrowserWindow({
+    width: bounds.width, height: bounds.height, x: bounds.x, y: bounds.y, minWidth: 420,
+    minHeight: 480, show: false, title: "Nexon", icon: ICON,
+    backgroundColor: nativeTheme?.shouldUseDarkColors ? "#16181c" : "#f6f3ea",
+    // The page draws its own title bar, menus and caption buttons; macOS keeps its native
+    // traffic lights and menu bar (hiddenInset), so only the bar itself is ours there.
+    frame: mac,
+    ...(mac ? { titleBarStyle: "hiddenInset", trafficLightPosition: { x: 14, y: 12 } } : {}),
+    webPreferences: { preload: path.join(__dirname, "preload.js"), contextIsolation: true, nodeIntegration: false,
+      sandbox: true },
+  });
+  // The caption glyph follows the real window state, including the OS restoring a maximized window.
+  win.on("maximize", () => win?.webContents.send("window-maximized", true));
+  win.on("unmaximize", () => win?.webContents.send("window-maximized", false));
+  win.on("close", () => { if (!SMOKE && !win.isFullScreen()) remember({ bounds: win.getNormalBounds() }); });
+  win.on("focus", () => {
+    notices.clear();
+    unseenTurns = 0;
+    win.flashFrame(false);
+    // The main window draws the same card: a modal prompt must not stay up beside it. The child's own
+    // focus is left alone, so a pseudo-modal window that still emits a parent focus event survives.
+    if (approvalWin && !approvalWin.isDestroyed() && !approvalWin.isFocused()) approvalWin.close();
+  });
+  guardNavigation(win.webContents);
+  win.webContents.on("render-process-gone", (_event, details) => reportCrash("renderer", details, "main"));
+  startCrashFrames();
+  clearFrameWhenHidden(win);
+  win.webContents.once("did-finish-load", () => {
+    const first = setTimeout(() => { void captureCrashFrame(); }, 1500);
+    first.unref?.();
+  });
+  if (SMOKE) {
+    // A smoke run must never hold the console: whatever happens, it reports and leaves.
+    const watchdog = setTimeout(() => {
+      console.error("[nexon:desktop] smoke watchdog: giving up");
+      try { serviceChild?.kill(); } catch { /* gone */ }
+      stopService().finally(() => app.exit(3));
+    }, process.env.NEXON_DESKTOP_TOUR === "1" || process.env.NEXON_DESKTOP_MOTION === "1"
+      || process.env.NEXON_DESKTOP_STATES === "1" || process.env.NEXON_DESKTOP_WINDOWS === "1" ? 300000 : 120000);
+    win.webContents.once("did-finish-load", async () => {
+      try {
+      await win.webContents.executeJavaScript("new Promise(resolve => {const started = Date.now(); "
+        + "const check = () => window.__nexonReady === true || Date.now() - started > 15000 "
+        + "? resolve() : setTimeout(check, 100); check();})");
+      const report = await win.webContents.executeJavaScript(
+        "({title: document.title, page: Boolean(document.querySelector('#root')?.childElementCount), "
+        + "bridge: typeof window.nexonDesktop?.pickFolder, "
+        + "diagnosticsBridge: typeof window.nexonDesktop?.exportDiagnostics, "
+        + "ready: window.__nexonReady === true, "
+        + "sessions: document.querySelectorAll('aside button').length, "
+        + "text: document.body.innerText.replace(/\\s+/g, ' ').slice(0, 160)})");
+      // A hidden window never dispatches focus events, so a step that leaves a field would look like a
+      // broken blur handler. Show the window when a run needs the real focus behaviour.
+      if (process.env.NEXON_DESKTOP_SHOW === "1") {
+        win.show();
+        win.focus();
+        await new Promise((resolve) => setTimeout(resolve, 800));
+      }
+      if (process.env.NEXON_DESKTOP_MOCK === "1") {   // a whole turn through the page, against the scripted model
+        await win.webContents.executeJavaScript(`
+          (() => {
+            const field = document.querySelector("textarea");
+            const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+            set.call(field, "hello from the desktop test");
+            field.dispatchEvent(new Event("input", { bubbles: true }));
+            document.querySelector("form button[type=submit]")?.click();
+          })()`);
+        await win.webContents.executeJavaScript("new Promise(resolve => {const started = Date.now(); "
+          + "const check = () => /hello-from-mock/.test(document.body.innerText) || Date.now() - started > 25000 "
+          + "? resolve() : setTimeout(check, 100); check();})");
+        if (process.env.NEXON_DESKTOP_MOCK_MUTATE === "1") {   // the permission card: allow the change
+          await win.webContents.executeJavaScript("new Promise(resolve => {const started = Date.now(); "
+            + "const check = () => [...document.querySelectorAll('button')].some((b) => /允许一次|Allow once/.test(b.textContent || '')) "
+            + "|| Date.now() - started > 15000 ? resolve() : setTimeout(check, 100); check();})");
+          await win.webContents.executeJavaScript("(() => {"
+            + "const button = [...document.querySelectorAll('button')].find((b) => /允许一次|Allow once/.test(b.textContent || ''));"
+            + "button?.click(); })()");
+          await win.webContents.executeJavaScript("new Promise(resolve => {const started = Date.now(); "
+            + "const check = () => /Done/.test(document.body.innerText) || Date.now() - started > 20000 "
+            + "? resolve() : setTimeout(check, 100); check();})");
+        }
+        report.turn = await win.webContents.executeJavaScript("({"
+          + "text: document.body.innerText.replace(/\\s+/g, ' ').slice(-260), "
+          // The plan is drawn once, from the session state; the fence the model wrote must not show as JSON.
+          + "plan: /Check the folder/.test(document.body.innerText), "
+          + "planJsonShown: /\"status\":/.test(document.body.innerText), "
+          + "activity: /print a marker/.test(document.body.innerText)})");
+      }
+      if (process.env.NEXON_DESKTOP_SETTINGS === "1") {   // the settings page opens and shows its sections
+        await win.webContents.executeJavaScript(
+          "window.dispatchEvent(new KeyboardEvent('keydown', {key: ',', ctrlKey: true, bubbles: true}))");
+        await win.webContents.executeJavaScript("new Promise(resolve => {const started = Date.now(); "
+          + "const check = () => document.querySelector('[data-testid=settings-page]') || Date.now() - started > 5000 "
+          + "? resolve() : setTimeout(check, 50); check();})");
+        report.settings = await win.webContents.executeJavaScript(
+          "document.querySelector('[data-testid=settings-page]')?.innerText.replace(/\\s+/g, ' ').slice(0, 240) || ''");
+      }
+      if (process.env.NEXON_DESKTOP_PROBE === "1") {   // the page's own chrome: title bar, sidebar, empty state, settings input
+        const wait = (expression, ms = 5000) => win.webContents.executeJavaScript(
+          `new Promise(resolve => {const started = Date.now(); const check = () => (${expression}) `
+          + `|| Date.now() - started > ${ms} ? resolve(Boolean(${expression})) : setTimeout(check, 50); check();})`);
+        const mark = (label) => console.error(`[probe] ${label}`);   // a stalled step names itself in the log
+        mark("chrome");
+        report.chrome = await win.webContents.executeJavaScript(`({
+          titleBar: Boolean(document.querySelector('[data-testid=title-bar]')),
+          captionButtons: document.querySelectorAll('[data-testid=caption-button]').length,
+          menus: document.querySelectorAll('[data-testid=menu-trigger]').length,
+          emptyState: document.querySelector('[data-testid=empty-state]')?.innerText.replace(/\\s+/g, ' ').trim() || '',
+          sidebar: Boolean(document.querySelector('[data-testid=sidebar]')),
+          tree: document.querySelectorAll('[data-testid=sidebar] [role=treeitem]').length,
+        })`);
+        // The title bar's logo is the sidebar's one control: a click collapses the panel, another brings it back.
+        await win.webContents.executeJavaScript(
+          "document.querySelector('[data-testid=titlebar-sidebar-toggle]')?.click()");
+        await wait("document.querySelector('[data-testid=sidebar]')?.dataset.state === 'collapsed'");
+        report.chrome.collapsed = await win.webContents.executeJavaScript(`({
+          sidebar: Boolean(document.querySelector('[data-testid=sidebar]')),
+          state: document.querySelector('[data-testid=sidebar]')?.dataset.state || '',
+          headerText: document.querySelector('[data-testid=thread-header]')?.innerText.replace(/\\s+/g, ' ').trim() || '',
+        })`);
+        await win.webContents.executeJavaScript(
+          "document.querySelector('[data-testid=titlebar-sidebar-toggle]')?.click()");
+        await wait("document.querySelector('[data-testid=sidebar]')?.dataset.state === 'expanded'");
+        // The side panels must render inside the app, not only type-check: Alt+1 opens the first one.
+        mark("panel");
+        await win.webContents.executeJavaScript(
+          "window.dispatchEvent(new KeyboardEvent('keydown', {key: '1', altKey: true, bubbles: true}))");
+        // Wait for the panel's own data, so the report shows what it renders and not its spinner.
+        await wait("[...document.querySelectorAll('aside')].some(el => !el.dataset.testid && el.querySelector('h2') "
+          + "&& !/加载中|Loading/.test(el.innerText))", 10000);
+        report.chrome.panel = await win.webContents.executeJavaScript(`(() => {
+          const panel = [...document.querySelectorAll('aside')].find(el => !el.dataset.testid && el.querySelector('h2'));
+          if (!panel) return { missing: true };
+          return {
+            title: panel.querySelector('h2')?.textContent?.trim() || '',
+            text: panel.innerText.replace(/\\s+/g, ' ').trim().slice(0, 200),
+          };
+        })()`);
+        await win.webContents.executeJavaScript(
+          "window.dispatchEvent(new KeyboardEvent('keydown', {key: '1', altKey: true, bubbles: true}))");
+        // The terminal panel must be a real system terminal: a shell picker, tabs and an xterm surface.
+        mark("terminal");
+        await win.webContents.executeJavaScript(
+          "window.dispatchEvent(new KeyboardEvent('keydown', {key: '3', altKey: true, bubbles: true}))");
+        await wait("[...document.querySelectorAll('aside')].some(el => !el.dataset.testid && el.querySelector('h2') "
+          + "&& !/加载中|Loading/.test(el.innerText))", 12000);
+        report.chrome.terminal = await win.webContents.executeJavaScript(`(() => {
+          const panel = [...document.querySelectorAll('aside')].find(el => !el.dataset.testid && el.querySelector('h2'));
+          if (!panel) return { missing: true };
+          return {
+            title: panel.querySelector('h2')?.textContent?.trim() || '',
+            tabs: panel.querySelectorAll('[role=tab]').length,
+            picker: panel.querySelectorAll('[aria-haspopup="listbox"]').length,
+            xterm: Boolean(panel.querySelector('.xterm')),
+            text: panel.innerText.replace(/\\s+/g, ' ').trim().slice(0, 160),
+          };
+        })()`);
+        await win.webContents.executeJavaScript(
+          "window.dispatchEvent(new KeyboardEvent('keydown', {key: '3', altKey: true, bubbles: true}))");
+        // A settings field must take real keystrokes, not only programmatic value changes. The models
+        // page is the list of providers, so the field is the catalogue's search: letters narrow the
+        // list as they arrive, and clearing the field brings every preset back.
+        mark("model");
+        await win.webContents.executeJavaScript(
+          "window.dispatchEvent(new KeyboardEvent('keydown', {key: ',', ctrlKey: true, bubbles: true}))");
+        await wait("document.querySelector('[data-testid=settings-page]')");
+        await win.webContents.executeJavaScript(
+          "document.querySelector('[data-testid=settings-page-models]')?.click()");
+        await wait("document.querySelector('[data-testid=provider-search]')");
+        const catalogue = "document.querySelectorAll('[data-testid^=\"provider-preset-\"]').length";
+        const searchField = "document.querySelector('[data-testid=provider-search]')";
+        report.chrome.model = await win.webContents.executeJavaScript(`(() => {
+          const input = ${searchField};
+          if (!input) return { missing: true };
+          input.focus();
+          return { focused: document.activeElement === input, readOnly: input.readOnly, disabled: input.disabled,
+            inert: Boolean(document.body.inert), before: ${catalogue} };
+        })()`);
+        const typeKeys = async (keys) => {
+          for (const key of keys) {
+            win.webContents.sendInputEvent({ type: "keyDown", keyCode: key });
+            win.webContents.sendInputEvent({ type: "char", keyCode: key });
+            win.webContents.sendInputEvent({ type: "keyUp", keyCode: key });
+          }
+          await new Promise((resolve) => setTimeout(resolve, 300));
+        };
+        const settle = () => new Promise((resolve) => setTimeout(resolve, 500));
+        // Settings is a page, not a dialog: what stays open behind its own popups is the page itself.
+        const dialogOpen = () => win.webContents.executeJavaScript("Boolean(document.querySelector('[data-testid=settings-page]'))");
+
+        // Phase 1: what was typed narrows the list.
+        await typeKeys(["d", "e", "e", "p"]);
+        report.chrome.model.afterTyping = await win.webContents.executeJavaScript(
+          `({ value: ${searchField}?.value ?? '', shown: ${catalogue} })`);
+
+        // Phase 2: clearing the field the way a script does brings the list back.
+        await win.webContents.executeJavaScript(`(() => { const el = ${searchField};
+          if (!el) return; const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+          set.call(el, ''); el.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+        await settle();
+        report.chrome.model.afterClear = await win.webContents.executeJavaScript(`({ value: ${searchField}?.value ?? '', shown: ${catalogue} })`);
+        report.chrome.model.dialogOpen = await dialogOpen();
+        // The walkthrough starts from the main window, so the settings page is left again here.
+        win.webContents.sendInputEvent({ type: "keyDown", keyCode: "Escape" });
+        win.webContents.sendInputEvent({ type: "keyUp", keyCode: "Escape" });
+        await wait("!document.querySelector('[data-testid=settings-page]')", 3000);
+        report.chrome.model.closedAfter = !(await dialogOpen());
+        mark("model-done");
+      }
+      if (process.env.NEXON_DESKTOP_TOUR === "1") {   // a scripted walk through every feature, recorded step by step
+        const { runTour } = require("./scripts/tour.js");
+        // The walkthrough needs the folder the service was started in: the page can be showing
+        // "no project" while memory and schedules still belong to that folder.
+        report.tour = await runTour(win, { folder: lastFolder() });
+      }
+      if (process.env.NEXON_DESKTOP_MOTION === "1") {   // the session page's motion: triangles, the plan ring, the About card
+        const { runMotionProbe } = require("./scripts/motion-probe.js");
+        report.motion = await runMotionProbe(win);
+      }
+      if (process.env.NEXON_DESKTOP_STATES === "1") {   // what the page shows for each way a turn can end
+        const { runStates } = require("./scripts/states.js");
+        report.states = await runStates(win);
+      }
+      if (process.env.NEXON_DESKTOP_WINDOWS === "1") {   // the windows that are not the workspace
+        const { runWindowsProbe } = require("./scripts/windows-probe.js");
+        report.windows = await runWindowsProbe(win, {
+          approvalWin: () => approvalWin,
+          quickWin: () => quickWin,
+          fileWindows,
+        });
+      }
+      if (process.env.NEXON_DESKTOP_SHOT) {        // a hidden window paints nothing on Windows: show it for the picture
+        win.show();
+        await new Promise((resolve) => setTimeout(resolve, process.env.NEXON_DESKTOP_MOCK === "1" ? 4000 : 3000));
+        fs.writeFileSync(process.env.NEXON_DESKTOP_SHOT, (await win.webContents.capturePage()).toPNG());
+      }
+      if (process.env.NEXON_DESKTOP_CRASH_TEST === "1") {   // a real renderer crash against the diagnostics path
+        report.crash = await runCrashSmoke();
+      }
+      console.log(JSON.stringify(report));
+      // The scripted service is a child of this process; a smoke run must not leave it holding the console.
+      if (process.env.NEXON_DESKTOP_MOCK === "1") { try { serviceChild?.kill(); } catch { /* gone */ } }
+      // app.exit skips before-quit: stop the daemon this run started before leaving.
+      await stopService();
+      const crashOk = process.env.NEXON_DESKTOP_CRASH_TEST === "1" ? report.crash?.ok === true : true;
+      app.exit(report.page && report.ready && crashOk ? 0 : 1);
+      } catch (failure) {
+        console.error(`[nexon:desktop] smoke failed: ${diagnostics.sanitize(failure?.message || failure)}`);
+        await stopService();
+        app.exit(2);
+      } finally {
+        clearTimeout(watchdog);
+      }
+    });
+  }
+  if (!SMOKE) {
+    let shown = false;
+    const reveal = () => {
+      if (shown || !win || win.isDestroyed()) return;
+      shown = true;
+      win.show();
+    };
+    win.once("ready-to-show", reveal);
+    win.webContents.once("did-finish-load", reveal);
+    win.webContents.once("did-fail-load", reveal);
+  }
+  win.webContents.on("did-fail-load", (_event, code, description, url) => {
+    console.error(diagnostics.sanitize(`[nexon:desktop] load failed ${code} ${description} ${url}`));
+    if (SMOKE) stopService().finally(() => app.exit(4));
+  });
+  win.webContents.on("console-message", (_event, level, message) => {
+    if (SMOKE || level >= 2) console.error(`[nexon:page] ${diagnostics.sanitize(message)}`);
+  });
+  win.loadURL(url).catch((err) => console.error(`[nexon:desktop] ${diagnostics.sanitize(err.message)}`));
+  win.webContents.on("did-navigate-in-page", (_event, target, isMainFrame) => {
+    if (isMainFrame) {
+      const url = new URL(target);
+      if (url.origin === allowedOrigin) remember({ session: url.hash });
+    }
+  });
+  win.on("closed", () => {
+    win = null;
+    // The main window is the application: its children must not outlive it, or a hidden launcher or a
+    // file view would keep the process (and the local service) alive with no window of its own.
+    for (const child of [approvalWin, quickWin, ...fileWindows]) {
+      try { if (child && !child.isDestroyed()) child.destroy(); } catch { /* closing */ }
+    }
+    approvalWin = null; quickWin = null; approvalData = null;
+    fileWindows.clear(); filePages.clear();
+  });
+}
+
+ipcMain.handle("pick-folder", (event) => { assertTrusted(event); return pickFolder(); });
+
+// The three extra windows. The approval and file windows are opened by the main window only; the
+// quick window and the target it asks about may also come from the quick window itself.
+ipcMain.handle("open-approval-window", (event, payload) => {
+  assertTrusted(event);
+  return showApprovalWindow(payload);
+});
+ipcMain.handle("approval-payload", (event) => {
+  if (!approvalWin || approvalWin.isDestroyed() || event.sender !== approvalWin.webContents) return null;
+  return approvalData;
+});
+ipcMain.handle("quick-window", (event) => {
+  if (!knownWindow(event)) return { ok: false };
+  return showQuickWindow();
+});
+ipcMain.handle("quick-target", (event) => {
+  if (!knownWindow(event) || !win || win.isDestroyed()) return { sessionId: null };
+  let hash = "";
+  try { hash = new URL(win.webContents.getURL()).hash; } catch { hash = ""; }
+  return { sessionId: hash.slice(1) || null };
+});
+ipcMain.handle("hide-window", (event) => {
+  // The quick window is hidden and reused. A modal prompt is closed instead: a hidden modal would
+  // leave the main window blocked by a parent nobody can see.
+  if (approvalWin && !approvalWin.isDestroyed() && event.sender === approvalWin.webContents) {
+    approvalWin.close();
+    return { ok: true };
+  }
+  if (!quickWin || quickWin.isDestroyed() || event.sender !== quickWin.webContents) return { ok: false };
+  quickWin.hide();
+  return { ok: true };
+});
+ipcMain.handle("open-file-window", (event, payload) => {
+  assertTrusted(event);
+  return openFileWindow(payload);
+});
+
+// A saved keybinding reaches the window's menu list only after it is rebuilt: the menu was built
+// at start-up from the settings that existed then.
+ipcMain.handle("menu-rebuild", (event) => {
+  assertTrusted(event);
+  buildMenu();
+  return { ok: true };
+});
+
+// The page's own title bar: window controls, the handful of commands a self-drawn menu cannot do itself
+// (reload, devtools, zoom, fullscreen, quit) and the clipboard, which the page may not read directly.
+const PAGE_COMMANDS = {
+  reload: () => win?.webContents.reload(),
+  devtools: () => win?.webContents.toggleDevTools(),
+  "zoom-in": () => win?.webContents.setZoomLevel(win.webContents.getZoomLevel() + 0.5),
+  "zoom-out": () => win?.webContents.setZoomLevel(win.webContents.getZoomLevel() - 0.5),
+  "zoom-reset": () => win?.webContents.setZoomLevel(0),
+  fullscreen: () => win?.setFullScreen(!win.isFullScreen()),
+  quit: () => app.quit(),
+};
+ipcMain.handle("window-minimize", (event) => { if (trusted(event)) win?.minimize(); });
+ipcMain.handle("window-toggle-maximize", (event) => {
+  if (!trusted(event) || !win) return;
+  if (win.isMaximized()) win.unmaximize(); else win.maximize();
+});
+// A window closes itself: the caption button of the main window, and the prompt's own "close" after
+// it has been answered, must not close one another.
+ipcMain.handle("window-close", (event) => {
+  if (approvalWin && !approvalWin.isDestroyed() && event.sender === approvalWin.webContents) {
+    approvalWin.close();
+    return;
+  }
+  if (quickWin && !quickWin.isDestroyed() && event.sender === quickWin.webContents) {
+    quickWin.close();
+    return;
+  }
+  if (trusted(event)) win?.close();
+});
+ipcMain.handle("window-is-maximized", (event) => (trusted(event) ? Boolean(win?.isMaximized()) : false));
+ipcMain.handle("page-command", (event, name) => {
+  if (!trusted(event)) return { ok: false };
+  const run = PAGE_COMMANDS[String(name)];
+  if (!run) return { ok: false };
+  run();
+  return { ok: true };
+});
+ipcMain.handle("clipboard-read-text", (event) => (trusted(event) ? clipboard.readText() : ""));
+ipcMain.handle("clipboard-write-text", (event, text) => {
+  if (trusted(event)) clipboard.writeText(String(text ?? "").slice(0, 1_000_000));
+});
+// The folder the service runs in: the one that was opened, or the home folder when none was. This is
+// where a conversation started from the empty page begins, so it is what the page's side panels read.
+// The quick window starts a conversation here when none is open, so it may ask too.
+ipcMain.handle("last-folder", (event) => {
+  if (!knownWindow(event)) throw new Error("Untrusted window");
+  return lastFolder();
+});
+ipcMain.on("folder", (event, folder) => { if (trusted(event)) rememberFolder(folder); });
+ipcMain.on("focus", (event) => {
+  if (!trusted(event) || !win) return;
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+});
+const notices = createNotices({ BrowserWindow, screen: require("electron").screen, platform: process.platform,
+  onOpen(id) {
+    if (!win) return;
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+    if (id) tell("session", id);
+  } });
+ipcMain.on("notify", (event, title, body, id, look) => {
+  if (!trusted(event) || !win || win.isFocused()) return;
+  look = look && typeof look === "object" ? look : {};
+  void notices.show({ title: String(title || "Nexon").slice(0, 200), body: String(body || "").slice(0, 500),
+    id: String(id || ""), ok: Boolean(look.ok), dark: Boolean(look.dark),
+    lang: String(look.lang || "en").slice(0, 16) });
+});
+ipcMain.on("notice-resize", (event, height) => notices.resized(event.sender, height));
+ipcMain.on("notice-open", (event, id) => notices.clicked(event.sender, id));
+ipcMain.on("notice-bounds", (event, rects) => notices.bounds(event.sender, rects));
+ipcMain.on("attention", (event) => {
+  if (!trusted(event) || !win || win.isFocused()) return;
+  unseenTurns += 1;
+  win.flashFrame(true);
+});
+
+if (SMOKE) app.setPath("userData", fs.mkdtempSync(path.join(os.tmpdir(), "nexon-smoke-")));
+// Crash records live under the app's own data directory. The reporter starts before the app is ready so
+// a crash during startup is collected too; `uploadToServer: false` is the whole outbound policy: Nexon
+// never sends a report. The `ignoreSystemCrashHandler` option is set as well, but Electron documents
+// that Windows ignores it; whether the OS's own reporting path runs is up to that machine's settings.
+// The rolling frame is the screenshot a record uses when the crash takes the process before it can
+// capture the window. A hidden or minimized window clears it, so an old picture is never attached to a
+// later, unrelated crash.
+const diagnosticsRoot = path.join(app.getPath("userData"), "diagnostics");
+const crashesRoot = path.join(diagnosticsRoot, "crashes");
+const crashDumpsPath = path.join(diagnosticsRoot, "minidumps");
+const lastFramePath = path.join(diagnosticsRoot, "last-frame.png");
+const startedAt = Date.now();
+try {
+  fs.mkdirSync(crashesRoot, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(crashDumpsPath, { recursive: true, mode: 0o700 });
+  app.setPath("crashDumps", crashDumpsPath);
+} catch (error) {
+  console.error(`[nexon:desktop] diagnostics directory failed: ${diagnostics.sanitize(error?.message ?? error)}`);
+}
+const crashReporterState = diagnostics.startCrashReporter(crashReporter, { version: app.getVersion() });
+if (!crashReporterState.ok) {
+  console.error(`[nexon:desktop] crash reporter failed: ${diagnostics.sanitize(crashReporterState.error)}`);
+}
+process.on("uncaughtExceptionMonitor", (error, origin) => {
+  reportCrash("uncaught-exception", {
+    name: error?.name, message: error?.message, stack: error?.stack, origin, value: String(error),
+  }, "main");
+});
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on("second-instance", () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
+  app.on("child-process-gone", (_event, details) => reportCrash("child-process", details, details?.type || ""));
+  // Quitting is delayed while a startup, recovery restart or daemon stop is still settling.
+  app.on("before-quit", (event) => {
+    app.isQuitting = true;
+    if (!serviceStarted && !startingService && !restarting && !stoppingService) return;
+    event.preventDefault();
+    (async () => {
+      if (startingService) await startingService.catch(() => {});
+      if (restarting) await restarting.catch(() => {});
+      await stopService();
+      app.quit();
+    })();
+  });
+  app.on("window-all-closed", () => app.quit());
+  // A quit has to take the global shortcut, the extra windows and the rolling frame with it.
+  app.on("will-quit", () => {
+    if (frameTimer) { clearInterval(frameTimer); frameTimer = null; }
+    // A normal quit needs no screenshot for a later crash; keeping it would leave window content on disk.
+    diagnostics.clearFrame(lastFramePath);
+    try { globalShortcut.unregisterAll(); } catch { /* already gone */ }
+    for (const child of [approvalWin, quickWin, ...fileWindows]) {
+      try { if (child && !child.isDestroyed()) child.destroy(); } catch { /* quitting */ }
+    }
+    approvalWin = null; quickWin = null; approvalData = null; quickShortcut = "";
+    fileWindows.clear(); filePages.clear();
+  });
+  app.whenReady().then(async () => {
+    // A crash that took the previous process left a crashpad dump and no record. Turn it into a record
+    // before the first window, so the next export includes it.
+    try {
+      diagnostics.pruneDumps(crashDumpsPath);
+      diagnostics.prune(crashesRoot);
+      const imported = diagnostics.importOrphanDumps({
+        root: crashesRoot, crashDumps: crashDumpsPath, frameFile: lastFramePath,
+        app: appInfo(), secrets: crashSecrets(), now: new Date(),
+      });
+      if (imported.length) {
+        console.error(`[nexon:desktop] imported ${imported.length} crash dump(s) from a previous run`);
+      }
+      // The frame has served the import (or there was no crash to pair it with): a stale picture of the
+      // window must not stay on disk for the next run.
+      diagnostics.clearFrame(lastFramePath);
+      diagnostics.prune(crashesRoot);
+    } catch (error) {
+      console.error(`[nexon:desktop] crash import failed: ${diagnostics.sanitize(error?.message ?? error)}`);
+    }
+    buildMenu();
+    registerQuickShortcut();
+    await launchWithRecovery();
+  });
+}
+
+const recoveryPath = () => path.join(app.getPath("userData"), "draft-recovery.json");
+function trustedOrigin(event) {
+  const source = event?.senderFrame?.url || "";
+  try { return new URL(source).origin === allowedOrigin; } catch { return false; }
+}
+function trusted(event) {
+  return trustedOrigin(event) && event.sender === win?.webContents;
+}
+// Any window this shell loaded from the service may ask for the quick launcher or its target; a
+// message from anywhere else is not answered. The file windows are not in this set and can never
+// be: they are loaded from `nexon-file:` and carry no preload, so they cannot send IPC at all.
+function knownWindow(event) {
+  if (!trustedOrigin(event) || !event?.sender) return false;
+  if (win && !win.isDestroyed() && event.sender === win.webContents) return true;
+  if (approvalWin && !approvalWin.isDestroyed() && event.sender === approvalWin.webContents) return true;
+  if (quickWin && !quickWin.isDestroyed() && event.sender === quickWin.webContents) return true;
+  return false;
+}
+function assertTrusted(event) {
+  if (!trusted(event)) throw new Error("Untrusted window");
+}
+async function callService(route, body, url = address) {
+  const base = new URL(url);
+  const result = await fetch(base.origin + route, { method: body === undefined ? "GET" : "POST",
+    headers: { Authorization: `Bearer ${base.searchParams.get("token")}`, "Content-Type": "application/json" },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(10000) });
+  const data = await result.json();
+  if (!result.ok) throw new Error(data.error || "The local service refused this operation.");
+  return data;
+}
+async function replayRecovery() {
+  const changes = recovery.read(recoveryPath());
+  if (Object.keys(changes).length) {
+    await callService("/api/workbench/state", { changes });
+    recovery.ack(recoveryPath(), changes);
+  }
+}
+async function restartService() {
+  if (restarting) return restarting;
+  if (app.isQuitting) return;
+  restarting = (async () => {
+    if (app.isQuitting) return;
+    const hash = win ? new URL(win.webContents.getURL()).hash : readState().session || "";
+    if (win) await win.webContents.executeJavaScript(
+      "keepDraft(); saveDrafts(); document.body.inert = true; notice('Reconnecting to the local service…'); "
+      + "window.nexonStorage?.flush()").catch(() => {});
+    if (address) {
+      await stopService();
+      await new Promise((resolve) => setTimeout(resolve, 750));
+    }
+    // A quit may have started while the old service was stopping: do not leave a new daemon behind.
+    if (app.isQuitting) return;
+    const server = await startServer(serviceBin);
+    address = server.url;
+    serviceStarted = server.started;
+    servicePid = server.pid;
+    if (app.isQuitting) { await stopService(); return; }
+    allowedOrigin = new URL(address).origin;
+    await replayRecovery();
+    // The old service's token is dead: a prompt tied to it cannot be answered, and the quick window
+    // has to load the new address with the new sign-in. File windows hold text and need nothing.
+    if (approvalWin && !approvalWin.isDestroyed()) approvalWin.close();
+    if (win) await win.loadURL(address + hash);
+    if (quickWin && !quickWin.isDestroyed()) {
+      const quick = windowURL("quick");
+      signInForChildren(quick).catch(() => {}).then(() => {
+        if (quickWin && !quickWin.isDestroyed() && quick) return quickWin.loadURL(quick);
+      }).catch(() => {});
+    }
+  })();
+  try { await restarting; } finally {
+    restarting = null;
+    if (win) win.webContents.executeJavaScript("document.body.inert = false").catch(() => {});
+  }
+}
+async function launchWithRecovery() {
+  let error = "";
+  for (;;) {
+    serviceBin = findNexon();
+    startingService = null;
+    if (app.isQuitting) return;
+    try {
+      startingService = startServer(serviceBin);
+      const server = await startingService;
+      startingService = null;
+      address = server.url;
+      serviceStarted = server.started;
+      servicePid = server.pid;
+      if (app.isQuitting) { await stopService(); return; }
+      await replayRecovery();
+      createWindow(address + (readState().session || ""));
+      keepServer(serviceBin);
+      return;
+    } catch (failure) { startingService = null; error = failure.message; }
+    if (app.isQuitting) return;
+    // A smoke run must never wait on a dialog nobody can answer: report and leave.
+    if (SMOKE) {
+      console.error(`[nexon:desktop] smoke failed to start the local service: ${diagnostics.sanitize(error)}`);
+      app.exit(5);
+      return;
+    }
+    const answer = await dialog.showMessageBox({ type: "error", title: "Nexon recovery",
+      message: "The local service could not start",
+      detail: diagnostics.sanitize(error) + "\n\nConversations and credentials were not removed.",
+      buttons: ["Retry", "Open data folder", "Quit"], defaultId: 0, cancelId: 2 });
+    if (answer.response === 2) { app.quit(); return; }
+    if (answer.response === 1) await shell.openPath(process.env.NEXON_HOME || path.join(os.homedir(), ".nexon"));
+  }
+}
+ipcMain.handle("save-as", async (event, name) => {
+  if (!trusted(event)) throw new Error("Untrusted window");
+  const result = await dialog.showSaveDialog(win, { defaultPath: path.basename(String(name || "artifact")) });
+  return result.canceled ? null : result.filePath;
+});
+// The menu entry calls the same function; this channel exists for a page that has no menu of its own.
+ipcMain.handle("export-diagnostics", async (event) => {
+  assertTrusted(event);
+  return exportDiagnostics();
+});
+ipcMain.handle("restart-service", async (event) => {
+  if (!trusted(event)) throw new Error("Untrusted window");
+  await restartService();
+  return { ok: true };
+});
+ipcMain.handle("save-ui-state", (event, changes) => {
+  if (!trusted(event)) throw new Error("Untrusted window");
+  recovery.save(recoveryPath(), changes);
+});
+ipcMain.handle("ack-ui-state", (event, changes) => {
+  if (!trusted(event)) throw new Error("Untrusted window");
+  recovery.ack(recoveryPath(), changes);
+});
+ipcMain.handle("check-updates", async (event) => {
+  if (!trusted(event)) throw new Error("Untrusted window");
+  if (!updater) return { status: "dev", message: "Nexon desktop is a development build; update it from the repository." };
+  try {
+    const result = await updater.checkForUpdates();
+    const version = String(result?.updateInfo?.version ?? "");
+    return version
+      ? { status: "available", version, message: `Nexon ${version} is available.` }
+      : { status: "current", message: "Nexon is up to date." };
+  } catch (failure) {
+    return { status: "error", message: `The update check failed: ${diagnostics.sanitize(failure?.message ?? failure)}` };
+  }
+});
+ipcMain.handle("install-update", (event) => {
+  if (!trusted(event)) throw new Error("Untrusted window");
+  if (!updater) return { ok: false };
+  updater.quitAndInstall();
+  return { ok: true };
+});

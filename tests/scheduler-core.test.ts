@@ -130,8 +130,9 @@ test("scheduler: an unattended run refuses what nobody is there to approve", () 
         deny: "the unattended policy does not allow touching .nexon/",
       }, command);
     }
-    // A command that does not reach the guard is still allowed.
-    assert.equal(unattendedVerdict("npm test", "autonomous", cwd), "allow");
+    // A command that does not reach the guard is still allowed. (`npm test` is a package runner
+    // now: its write location cannot be placed, so an unattended run refuses it.)
+    assert.equal(unattendedVerdict("mkdir -p build", "autonomous", cwd), "allow");
     // A backslash separates path components on Windows and escapes a character on POSIX, so the same
     // text names a guard file on one platform and an ordinary one on the other.
     const windows = process.platform === "win32";
@@ -284,10 +285,12 @@ test("scheduler: a tampered run disables the job, and the next trigger refuses",
     trustFolder(cwd, home);
     fs.mkdirSync(path.join(cwd, ".nexon"), { recursive: true });
     fs.writeFileSync(path.join(cwd, ".nexon", "hooks.json"), "{}", "utf8");
+    // A link into `.nexon` reaches it without naming it in the command.
+    fs.symlinkSync(path.join(cwd, ".nexon"), path.join(cwd, "link"), process.platform === "win32" ? "junction" : "dir");
 
     const server = await scriptedServer([
-      // The command never names `.nexon`; `find` touches every immediate child directory.
-      { tool: "find . -maxdepth 1 -type d ! -name . -exec touch {}/extra.txt ';'" },
+      // The command never names `.nexon`; the link reaches it.
+      { tool: "touch link/extra.txt" },
       { tool: `touch "${second}"` },
       { text: "done" },
     ]);
@@ -350,9 +353,10 @@ test("scheduler: a read-only trusted.json does not let a tampered job run again"
     fs.mkdirSync(path.join(cwd, ".nexon"), { recursive: true });
     fs.writeFileSync(path.join(cwd, ".nexon", "hooks.json"), "{}", "utf8");
     fs.chmodSync(path.join(home, "trusted.json"), 0o444);
+    fs.symlinkSync(path.join(cwd, ".nexon"), path.join(cwd, "link"), process.platform === "win32" ? "junction" : "dir");
 
     const server = await scriptedServer([
-      { tool: "find . -maxdepth 1 -type d ! -name . -exec touch {}/extra.txt ';'" },
+      { tool: "touch link/extra.txt" },
       { tool: `touch "${second}"` },
       { text: "done" },
     ]);

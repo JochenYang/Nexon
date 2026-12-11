@@ -9,7 +9,8 @@
 
 import type { ContentPart } from "../types.js";
 import { sanitizeUrl } from "../trace.js";
-import { BASH_TOOL } from "../prompt.js";
+import { blockedNetworkUrl } from "../policy.js";
+import { BASH_TOOL, TOOL_SEARCH_TOOL } from "../prompt.js";
 import { FETCH_TOOL, runFetch, type FetchOptions } from "./fetch.js";
 import { WEBSEARCH_TOOL, runWebsearch, type WebsearchOptions } from "./websearch.js";
 import { READ_TOOL, runRead } from "./read.js";
@@ -107,11 +108,12 @@ export interface BuiltinToolSummary {
 }
 
 /**
- * Every tool Nexon itself provides, in the order the model is offered them. `websearch` is
+ * Every tool Nexon itself provides, in a stable order for the settings page. `websearch` is
  * always listed, even when it cannot work in this folder: the settings page still needs its row.
+ * The loader is listed too, so it can be seen and switched off like any other built-in.
  */
 export function builtinToolSummaries(): BuiltinToolSummary[] {
-  return [BASH_TOOL(), ...BUILTIN_TOOL_DEFINITIONS].flatMap((definition) => {
+  return [BASH_TOOL(), ...BUILTIN_TOOL_DEFINITIONS, TOOL_SEARCH_TOOL()].flatMap((definition) => {
     const name = toolDefinitionName(definition);
     if (name === null) return [];
     const description = (definition as { function?: { description?: unknown } }).function?.description;
@@ -212,6 +214,19 @@ export async function runBuiltinTool(
     return runFind(args, { workdir: options.workdir, signal });
   }
   if (name === "fetch") {
+    // The gate hears the label, not these arguments, so the destination is checked again here:
+    // this runner is also reached by an embedder that calls it directly. `websearch` is not
+    // filtered: its destinations are the operator's configured endpoint and the engines compiled
+    // into this build, not a host this call names.
+    const url = isRecord(args) && typeof args.url === "string" ? args.url : "";
+    const blocked = url ? blockedNetworkUrl(url) : [];
+    if (blocked.length > 0) {
+      const list = blocked.map((host) => `"${host}"`).join(", ");
+      return {
+        ok: false,
+        text: `[fetch] ${list} is not on the network allowlist (NEXON_NETWORK_ALLOWLIST); nothing was fetched. Add the host there or use one that is listed.`,
+      };
+    }
     const outcome = await runFetch(args, { signal, ...(options.fetch ?? {}) });
     return { ok: outcome.ok, text: outcome.text };
   }

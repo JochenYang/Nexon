@@ -10,6 +10,7 @@ contextBridge.exposeInMainWorld("nexonDesktop", {
   restartService: () => ipcRenderer.invoke("restart-service"),
   checkUpdates: () => ipcRenderer.invoke("check-updates"),
   installUpdate: () => ipcRenderer.invoke("install-update"),
+  exportDiagnostics: () => ipcRenderer.invoke("export-diagnostics"),
   saveUIState: (changes) => ipcRenderer.invoke("save-ui-state", changes),
   ackUIState: (changes) => ipcRenderer.invoke("ack-ui-state", changes),
   lastFolder: () => ipcRenderer.invoke("last-folder"),
@@ -40,4 +41,15 @@ contextBridge.exposeInMainWorld("nexonDesktop", {
   pageCommand: (name) => ipcRenderer.invoke("page-command", String(name)),
   clipboardReadText: () => ipcRenderer.invoke("clipboard-read-text"),
   clipboardWriteText: (text) => ipcRenderer.invoke("clipboard-write-text", String(text ?? "")),
+  // The shell's own windows: a modal prompt for one request, a small always-on-top launcher, and a
+  // read-only view of a file. The file is fetched by the page over the local API; the shell never
+  // reads a path itself, and the view only ever receives text.
+  openApprovalWindow: (payload) => ipcRenderer.invoke("open-approval-window", payload),
+  approvalPayload: () => ipcRenderer.invoke("approval-payload"),
+  quickWindow: () => ipcRenderer.invoke("quick-window"),
+  quickTarget: () => ipcRenderer.invoke("quick-target"),
+  hideWindow: () => ipcRenderer.invoke("hide-window"),
+  openFileWindow: (payload) => ipcRenderer.invoke("open-file-window", payload),
+  // A saved keybinding is read by the shell when it builds the window menu; this rebuilds it.
+  rebuildMenu: () => ipcRenderer.invoke("menu-rebuild"),
 });

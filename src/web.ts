@@ -95,9 +95,11 @@ interface Background {
 /**
  * How long the handshake waits for the permission inspection of a record left by an earlier run.
  * Past it the record is not reused and a fresh daemon is started instead: slower, but it always
- * starts.
+ * starts. PowerShell takes about a second on an idle machine and several on a busy one; a budget
+ * that a loaded machine can miss turns one healthy service into two, and the abandoned one keeps
+ * running. Eight seconds still leaves the desktop's own 45-second start-up bound untouched.
  */
-const INSPECT_BUDGET_MS = 3_000;
+const INSPECT_BUDGET_MS = 8_000;
 
 /**
  * Whether a service of this kind answers at the record's origin. The probe carries no token: the

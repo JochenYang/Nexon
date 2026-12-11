@@ -14,6 +14,12 @@ import { listPluginsSafe, pluginContributions, type Plugin } from "./plugins.js"
  */
 export type SkillSource = "nexon" | "agents" | "plugin" | "project";
 
+/**
+ * How a skill is offered to the model. `always` entries are listed in the system prompt;
+ * `default_false` entries are kept out of it until the person turns the skill on for the session.
+ */
+export type SkillTier = "always" | "default_false";
+
 export interface Skill {
   /** Directory name or file basename; on conflicts the higher-priority root wins. */
   name: string;
@@ -26,6 +32,8 @@ export interface Skill {
   source: SkillSource;
   /** Everything after the frontmatter block. */
   body: string;
+  /** `frontmatter.tier`; absent or unrecognized means `always`, so existing skills keep showing. */
+  tier: SkillTier;
   /** Human-readable reason the entry could not be used. The entry is still listed. */
   error?: string;
 }
@@ -143,6 +151,7 @@ function readSkillFile(input: ReadSkillInput): Skill {
     dir: input.dir,
     source: input.source,
     body: "",
+    tier: "always",
   };
   let text: string;
   try {
@@ -153,11 +162,16 @@ function readSkillFile(input: ReadSkillInput): Skill {
   const frontmatter = parseFrontmatter(text);
   const declaredName = typeof frontmatter.data.name === "string" ? frontmatter.data.name.trim() : "";
   const description = typeof frontmatter.data.description === "string" ? frontmatter.data.description.trim() : "";
+  // The tier is read from the same frontmatter block as the name and the description. A value
+  // other than the one known name is not an error: a skill written before tiers existed has none,
+  // and those must keep being listed exactly as they were.
+  const tier: SkillTier = frontmatter.data.tier === "default_false" ? "default_false" : "always";
   return {
     ...base,
     name: declaredName || input.name,
     description,
     body: frontmatter.body,
+    tier,
     ...(frontmatter.error ? { error: frontmatter.error } : {}),
   };
 }
@@ -177,6 +191,7 @@ function escapingEntry(
     dir,
     source,
     body: "",
+    tier: "always",
     error: `skipped '${name}': resolved path ${entryReal} is outside skill root ${rootReal}`,
   };
 }
@@ -270,7 +285,9 @@ export function expandSkill(
 ): string | null {
   const skill = readSkill(name, opts);
   if (!skill) return null;
-  const prompt = skillPrompt([skill]);
+  // Typing `$name` is the person naming this skill directly, so a `default_false` entry is listed
+  // even though it stays out of the standing prompt.
+  const prompt = skillPrompt([skill], { enabled: [skill.name] });
   return args.trim() === "" ? prompt : `${prompt}\n${args}`;
 }
 
@@ -290,11 +307,59 @@ function clampText(text: string, maxChars: number): string {
  * The system-prompt block: names, descriptions and paths only. Full bodies are
  * intentionally excluded so the transcript stays small and the model reads a
  * skill on demand.
+ *
+ * The size limit is a share of the model's context window when the caller knows it: the block is
+ * counted in characters, so the window is taken in tokens and multiplied by a rough
+ * characters-per-token estimate. The share is bounded below and above so a small window still
+ * has room for a usable list and a large one cannot take over the prompt. Without a window the
+ * old fixed cap is used, which keeps the prompt of an existing session byte-for-byte the same.
  */
-export function skillPrompt(skills: Skill[], opts?: { maxChars?: number }): string {
-  const usable = skills.filter((skill) => !skill.error);
+export interface SkillPromptOptions {
+  /** Explicit character cap; when present it wins over the window-based budget. */
+  maxChars?: number;
+  /** Model context window in tokens. Absent means the fixed cap. */
+  contextWindowTokens?: number;
+  /** Share of the window the block may take; default `DEFAULT_SKILL_RATIO`. */
+  ratio?: number;
+  /** `default_false` skills the person turned on for this session; all others stay hidden. */
+  enabled?: readonly string[];
+}
+
+/** A rough characters-per-token estimate, used only to turn a token window into a character cap. */
+const CHARS_PER_TOKEN = 4;
+/** 0.5% of a 200k-token window is the 4,000 characters the block used before this option existed. */
+const DEFAULT_SKILL_RATIO = 0.005;
+/** Kept identical to the old cap so a caller that passes no window sees no change. */
+const DEFAULT_SKILL_MAX_CHARS = 4000;
+/**
+ * The window-based budget never drops below this, so a small window still has a usable list
+ * (0.5% of an 8k-token window would otherwise be 160 characters), and never grows past the
+ * ceiling, so the block cannot crowd out the conversation on a very large window.
+ */
+const SKILL_BUDGET_FLOOR = 2000;
+const SKILL_BUDGET_CEILING = 8000;
+
+/**
+ * The character cap for one prompt block, from an explicit cap or a share of the window.
+ * Window form: `min(8000, max(2000, floor(tokens × 4 chars/token × ratio)))`.
+ * At 200k tokens that is the same 4,000 characters the fixed cap gave; at 8k it is the floor.
+ */
+function skillBudget(opts?: SkillPromptOptions): number {
+  if (opts?.maxChars !== undefined) return Math.max(0, opts.maxChars);
+  const window = opts?.contextWindowTokens;
+  if (window === undefined || !Number.isFinite(window) || window <= 0) return DEFAULT_SKILL_MAX_CHARS;
+  const ratio = opts?.ratio === undefined || !Number.isFinite(opts.ratio) ? DEFAULT_SKILL_RATIO : Math.max(0, opts.ratio);
+  const share = Math.floor(window * CHARS_PER_TOKEN * ratio);
+  return Math.min(SKILL_BUDGET_CEILING, Math.max(SKILL_BUDGET_FLOOR, share));
+}
+
+export function skillPrompt(skills: Skill[], opts?: SkillPromptOptions): string {
+  const enabled = new Set(opts?.enabled ?? []);
+  const usable = skills.filter((skill) => (
+    !skill.error && (skill.tier !== "default_false" || enabled.has(skill.name))
+  ));
   if (usable.length === 0) return "";
-  const maxChars = Math.max(0, opts?.maxChars ?? 4000);
+  const maxChars = skillBudget(opts);
   const lines = usable.map((skill) => {
     const description = skill.description ? oneLine(skill.description, 300) : "(no description)";
     return `- ${oneLine(skill.name, 120)}: ${description} (${skill.path})`;

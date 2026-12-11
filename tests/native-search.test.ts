@@ -354,10 +354,24 @@ test("Responses reports a server search and echoes its output items into the nex
 
 class CaptureProvider implements Provider {
   tools: unknown[] = [];
+  /** Every model call's offered tool names, oldest first. */
+  every: string[][] = [];
   /** Set by a test that needs a model searching on the provider's own side. */
   searchesItself = false;
+  /** Tool names the first reply asks the loader for, one loader call per entry. */
+  constructor(private readonly load: string[][] = []) {}
   async chat(_messages: ChatMessage[], offered: unknown[]): Promise<ModelReply> {
     this.tools = offered;
+    this.every.push(toolNames(offered));
+    if (this.every.length === 1 && this.load.length > 0) {
+      return {
+        content: null,
+        toolCalls: this.load.map((names, index) => ({
+          id: `load-${index}`, name: "tool_search", arguments: { names },
+        })),
+        usage: { promptTokens: 1, completionTokens: 1 },
+      };
+    }
     return { content: "done", toolCalls: [], usage: { promptTokens: 1, completionTokens: 1 } };
   }
 }
@@ -388,39 +402,46 @@ function withEnv(changes: Record<string, string | undefined>): () => void {
   };
 }
 
-test("the built-in websearch is offered unless the person turned it off", async () => {
+test("the built-in websearch is loadable unless the person turned it off", async () => {
   const restore = withEnv({ NEXON_SEARCH_URL: undefined, NEXON_SEARCH_KEY: undefined });
   try {
     // No environment values and no settings: the built-in engines answer anonymously, so the
-    // tool works and is offered.
+    // tool works and is offered once the loader has brought it into the request.
     const home = tmpHome();
-    const first = new CaptureProvider();
+    const first = new CaptureProvider([["websearch"]]);
     try {
       const agent = new Agent({ sessionDir: path.join(home, "session-a"), task: "hi", home, provider: first });
       await agent.run();
-      assert.equal(toolNames(first.tools).includes("websearch"), true, "built-in sources: present");
+      assert.equal(first.every[0].includes("websearch"), false, "built-in sources: not in the first request");
+      assert.ok(first.every[0].includes("tool_search"), "the first request carries the loader");
+      assert.equal(first.every[1].includes("websearch"), true, "built-in sources: loaded for the next request");
     } finally {
       cleanup(home);
     }
 
     // The switch is the only thing that removes it when the model does not search by itself.
     const offHome = tmpHome();
-    const second = new CaptureProvider();
+    const second = new CaptureProvider([["websearch"], ["fetch"]]);
     try {
       saveSettings({ websearch_enabled: false }, offHome);
       const agent = new Agent({
         sessionDir: path.join(offHome, "session-b"), task: "hi", home: offHome, provider: second,
       });
       await agent.run();
-      assert.equal(toolNames(second.tools).includes("websearch"), false, "switched off: absent");
-      assert.equal(toolNames(second.tools).includes("fetch"), true, "the other built-ins stay");
+      assert.equal(second.every[0].includes("websearch"), false, "switched off: not in the first request");
+      const results = agent.transcript.get()
+        .filter((message) => message.role === "tool").map((message) => String(message.content));
+      assert.match(results[0], /not available in this session: websearch/, "the loader refuses the switched-off tool");
+      assert.match(results[1], /loaded: fetch/);
+      assert.equal(second.every[1].includes("websearch"), false, "switched off: still absent after the loader");
+      assert.equal(second.every[1].includes("fetch"), true, "the other built-ins stay, once loaded");
     } finally {
       cleanup(offHome);
     }
 
     // A configured endpoint does not change the switch's default.
     const configuredHome = tmpHome();
-    const third = new CaptureProvider();
+    const third = new CaptureProvider([["websearch"]]);
     const restoreKey = withEnv({ NEXON_SEARCH_KEY: "sk-search-test-key" });
     try {
       saveSettings({ search_url: "https://search.example/api" }, configuredHome);
@@ -428,7 +449,8 @@ test("the built-in websearch is offered unless the person turned it off", async 
         sessionDir: path.join(configuredHome, "session-c"), task: "hi", home: configuredHome, provider: third,
       });
       await agent.run();
-      assert.equal(toolNames(third.tools).includes("websearch"), true, "settings search_url plus env key: present");
+      assert.equal(third.every[0].includes("websearch"), false, "settings search_url plus env key: not in the first request");
+      assert.equal(third.every[1].includes("websearch"), true, "settings search_url plus env key: loaded for the next request");
     } finally {
       restoreKey();
       cleanup(configuredHome);
@@ -438,31 +460,34 @@ test("the built-in websearch is offered unless the person turned it off", async 
   }
 });
 
-test("a model that searches on the provider's own side is not offered the built-in websearch too", async () => {
+test("a model that searches on the provider's own side cannot load the built-in websearch too", async () => {
   const restore = withEnv({ NEXON_SEARCH_URL: "https://search.example/api", NEXON_SEARCH_KEY: "sk-search-test-key" });
   try {
     // The built-in search is fully configured here, so the only reason to leave it out is that
     // the model already searches by itself: two tools for one job, and the model's own is the one
     // that sees the results.
     const home = tmpHome();
-    const native = new CaptureProvider();
+    const native = new CaptureProvider([["fetch"]]);
     native.searchesItself = true;
     try {
       const agent = new Agent({ sessionDir: path.join(home, "session-native"), task: "hi", home, provider: native });
       await agent.run();
-      const offered = toolNames(native.tools);
-      assert.equal(offered.includes("websearch"), false, "the built-in search is not offered beside the provider's own");
-      assert.equal(offered.includes("fetch"), true, "the other built-ins stay");
+      assert.equal(native.every[0].includes("websearch"), false, "the built-in search is not in the first request");
+      assert.equal(native.every[0].includes("fetch"), false, "the lower-frequency tools wait for the loader");
+      assert.ok(native.every[0].includes("tool_search"));
+      assert.equal(native.every[1].includes("websearch"), false, "the built-in search is not offered beside the provider's own");
+      assert.equal(native.every[1].includes("fetch"), true, "the other built-ins stay, once loaded");
     } finally {
       cleanup(home);
     }
 
     const plainHome = tmpHome();
-    const plain = new CaptureProvider();
+    const plain = new CaptureProvider([["websearch"]]);
     try {
       const agent = new Agent({ sessionDir: path.join(plainHome, "session-plain"), task: "hi", home: plainHome, provider: plain });
       await agent.run();
-      assert.equal(toolNames(plain.tools).includes("websearch"), true, "a model that does not search by itself still gets it");
+      assert.equal(plain.every[0].includes("websearch"), false, "not in the first request");
+      assert.equal(plain.every[1].includes("websearch"), true, "a model that does not search by itself still gets it, once loaded");
     } finally {
       cleanup(plainHome);
     }
@@ -479,15 +504,7 @@ test("a session wraps its provider for the trace and still leaves the built-in w
   const work = path.join(root, "work");
   fs.mkdirSync(work, { recursive: true });
 
-  class RecordingProvider extends CaptureProvider {
-    every: unknown[][] = [];
-    override async chat(messages: ChatMessage[], offered: unknown[]): Promise<ModelReply> {
-      this.every.push(offered);
-      return super.chat(messages, offered);
-    }
-  }
-
-  const provider = new RecordingProvider();
+  const provider = new CaptureProvider([["fetch"]]);
   provider.searchesItself = true;
   const store = new SessionStore(home);
   const record = store.create(work);
@@ -505,10 +522,12 @@ test("a session wraps its provider for the trace and still leaves the built-in w
     });
     assert.equal(controller.send("hi").result, "sent");
     await idle;
-    assert.ok(provider.every.length > 0, "the turn reached the provider");
-    const offered = toolNames(provider.every[0]);
-    assert.equal(offered.includes("websearch"), false, "the built-in search is not offered beside the provider's own");
-    assert.equal(offered.includes("fetch"), true, "the other built-ins stay");
+    assert.ok(provider.every.length > 1, "the turn reached the provider and loaded a tool");
+    assert.equal(provider.every[0].includes("websearch"), false, "the built-in search is not in the first request");
+    assert.equal(provider.every[0].includes("fetch"), false, "the lower-frequency tools wait for the loader");
+    assert.ok(provider.every[0].includes("tool_search"));
+    assert.equal(provider.every[1].includes("websearch"), false, "the built-in search is not offered beside the provider's own");
+    assert.equal(provider.every[1].includes("fetch"), true, "the other built-ins stay, once loaded");
   } finally {
     controller.close();
     cleanup(root);

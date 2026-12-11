@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { threadTurns } from "../desktop/renderer/src/lib/thread-rows.js";
+import { stepRuns, threadTurns } from "../desktop/renderer/src/lib/thread-rows.js";
 
 type Row = { kind: string; name: string };
 const row = (kind: string, name: string): Row => ({ kind, name });
@@ -67,4 +67,23 @@ test("a turn whose row was replaced is a new object, and one with a new message 
   const withMessage = threadTurns([u1, t1, row("user", "u2")], first);
   assert.equal(withMessage[0], first[0], "the turn before the new message is unchanged");
   assert.equal(withMessage.length, 2);
+});
+
+// A thought between two calls does not cut the work into two summary lines: it happened while the
+// model was working, and with thoughts hidden the person would see two folds where there was one run.
+test("a thought between two calls keeps them in one stretch of work", () => {
+  const rows = [row("user", "u"), row("tool", "t1"), row("reasoning", "th"), row("tool", "t2"), row("reply", "r")];
+  const runs = stepRuns(rows);
+  assert.equal(runs.length, 1, "one run across the thought");
+  assert.equal(runs[0].at, 1, "it starts at the first call");
+  assert.equal(runs[0].tools, 2, "two calls in it");
+  assert.equal(names(runs[0].rows.map((held) => held.item)), "t1 th t2", "the thought sits between them");
+});
+
+test("an answer ends the stretch, and a run that holds no call is not a fold", () => {
+  const rows = [row("user", "u"), row("tool", "t1"), row("reply", "r"), row("tool", "t2")];
+  const runs = stepRuns(rows);
+  assert.deepEqual(runs.map((run) => [run.at, run.tools]), [[1, 1], [3, 1]], "a reply separates two runs");
+  const thoughtOnly = stepRuns([row("reasoning", "th"), row("user", "u")]);
+  assert.equal(thoughtOnly[0].tools, 0, "a thought alone is not a run of calls");
 });

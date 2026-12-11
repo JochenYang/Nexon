@@ -116,6 +116,12 @@ export interface Usage {
   promptTokens: number;
   completionTokens: number;
   cachedPromptTokens?: number;
+  /**
+   * The part of `completionTokens` the model spent thinking, when the provider reports it apart
+   * (OpenAI `reasoning_tokens`, Anthropic `thinking_tokens`, Gemini `thoughtsTokenCount`). Absent
+   * when the wire gives one figure for both.
+   */
+  reasoningTokens?: number;
 }
 
 /** Text content, or a multimodal parts array (OpenAI Chat Completions shape). */

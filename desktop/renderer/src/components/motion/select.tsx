@@ -43,11 +43,8 @@ import { cn } from "@/lib/utils";
 // spring suits the full reveal distance; each reader clamps its small internal
 // overshoot, so all visible endpoints settle together. Rows share a short
 // reveal so long lists have no late entries.
-const UNFOLD_SPRING = {
-  type: "spring",
-  visualDuration: 0.2,
-  bounce: 0.12,
-} as const;
+// Nexon: no unfold animation on open. The registry's spring settles for ~0.3 s and reads as lag on
+// every select; the panel appears on the click's own frame, and only the exit still folds.
 // Exits are faster than entrances: the panel folds back on a short ease.
 const UNFOLD_EXIT = { duration: 0.15, ease: EASE_OUT } as const;
 // Opened or closed from the keyboard: no motion at all.
@@ -313,7 +310,10 @@ export function Select({
     const animation = animate(
       progress,
       open ? 1 : 0,
-      instant ? INSTANT : reduce ? { duration: 0.12 } : open ? UNFOLD_SPRING : UNFOLD_EXIT,
+      // Nexon: the panel arrives on the click's own frame. The registry's unfold animation paints a
+      // clipped, shadowed panel for ~0.3 s and reads as lag on every select; a list of options has
+      // no reason to grow.
+      instant || open ? INSTANT : UNFOLD_EXIT,
     );
     return () => animation.stop();
   }, [open, progress, reduce, instant]);
@@ -507,12 +507,12 @@ export function SelectValue({ placeholder, className }: SelectValueProps) {
       <AnimatePresence initial={false}>
         <motion.span
           key={rolled.current.id}
-          initial={still ? { opacity: 0 } : { opacity: 0, y: "70%", filter: "blur(2px)" }}
-          animate={{ opacity: 1, y: "0%", filter: "blur(0px)" }}
+          initial={still ? { opacity: 0 } : { opacity: 0, y: "70%" }}
+          animate={{ opacity: 1, y: "0%" }}
           exit={
             still
               ? { opacity: 0, transition: swap }
-              : { opacity: 0, y: "-70%", filter: "blur(2px)", transition: LABEL_OUT }
+              : { opacity: 0, y: "-70%", transition: LABEL_OUT }
           }
           transition={swap}
           className={cn(

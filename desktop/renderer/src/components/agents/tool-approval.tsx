@@ -282,8 +282,11 @@ export function ToolApproval({
         </dl>
       </AgentDisclosure>
 
+      {/* Nexon: a pending card with no handler to call draws no buttons. A button that does
+          nothing when pressed is worse than none — the approval window draws the same card to
+          show the question and answers it with its own controls. */}
       <AnimatePresence initial={false}>
-        {pending ? (
+        {pending && (onApprove || onDeny || onAlwaysAllow) ? (
           <motion.div
             initial={reduce ? { opacity: 0 } : { opacity: 0, y: 4 }}
             animate={{ opacity: 1, y: 0 }}

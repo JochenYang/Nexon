@@ -249,17 +249,25 @@ test("memory: the assistant controller reads and extracts into the global store"
   }
 });
 
-test("tools: every conversation is offered session_search; only the assistant is offered schedule", async () => {
+test("tools: the first request carries no cross-session tools; the loader brings them", async () => {
   const home = tempHome();
   const scratch = path.join(home, "workspaces", "a");
   fs.mkdirSync(scratch, { recursive: true });
-  const offered: { assistant: string[]; project: string[] } = { assistant: [], project: [] };
 
-  const make = (sessionKind: "assistant" | undefined, key: "assistant" | "project"): Agent => {
-    let captured: string[] = [];
+  const make = (sessionKind: "assistant" | undefined, key: "assistant" | "project", load: string[]) => {
+    const offered: string[][] = [];
+    let calls = 0;
     const provider: Provider = {
-      async chat(messages: ChatMessage[], tools: unknown[]): Promise<ModelReply> {
-        captured = names(tools);
+      async chat(_messages: ChatMessage[], tools: unknown[]): Promise<ModelReply> {
+        offered.push(names(tools));
+        calls += 1;
+        if (calls === 1) {
+          return {
+            content: null,
+            toolCalls: [{ id: "load", name: "tool_search", arguments: { names: load } }],
+            usage,
+          };
+        }
         return { content: "done", toolCalls: [], usage };
       },
     };
@@ -268,31 +276,39 @@ test("tools: every conversation is offered session_search; only the assistant is
       task: "hello",
       provider,
       home,
-      configOverride: { workdir: scratch, apiBase: "http://x/v1", maxTurns: 1 } as Partial<Config>,
+      configOverride: { workdir: scratch, apiBase: "http://x/v1", maxTurns: 3 } as Partial<Config>,
       ...(sessionKind ? { sessionKind, memoryScope: "global" as const } : {}),
     });
-    return Object.assign(agent, { captured: () => captured });
+    return { agent, offered };
   };
 
-  const assistant = make("assistant", "assistant") as Agent & { captured: () => string[] };
-  await assistant.run();
-  offered.assistant = assistant.captured();
-  const project = make(undefined, "project") as Agent & { captured: () => string[] };
-  await project.run();
-  offered.project = project.captured();
+  const assistant = make("assistant", "assistant", ["session_search", "schedule"]);
+  await assistant.agent.run();
+  const project = make(undefined, "project", ["session_search"]);
+  await project.agent.run();
 
-  assert.ok(offered.assistant.includes("session_search"));
-  assert.ok(offered.assistant.includes("schedule"));
-  assert.ok(offered.assistant.includes("memory"), "the global memory tool is offered");
-  assert.ok(offered.project.includes("session_search"), "an ordinary conversation can read a session the person named");
-  assert.ok(!offered.project.includes("schedule"));
+  assert.ok(!assistant.offered[0].includes("session_search"), "the first assistant request does not carry it");
+  assert.ok(!assistant.offered[0].includes("schedule"), "the first assistant request does not carry it");
+  assert.ok(assistant.offered[0].includes("tool_search"), "the loader is in the first request");
+  assert.ok(assistant.offered[0].includes("memory"), "the global memory tool stays in the first request");
+  assert.ok(assistant.offered[1].includes("session_search"), "loaded for the next request");
+  assert.ok(assistant.offered[1].includes("schedule"), "loaded for the next request");
+  const assistantResults = assistant.agent.transcript.get()
+    .filter((message) => message.role === "tool").map((message) => String(message.content));
+  assert.match(assistantResults[0], /loaded: session_search, schedule/);
+
+  assert.ok(!project.offered[0].includes("session_search"), "the first project request does not carry it");
+  assert.ok(!project.offered[0].includes("schedule"));
+  assert.ok(project.offered[0].includes("tool_search"), "the loader is in the first request");
+  assert.ok(project.offered[1].includes("session_search"), "an ordinary conversation can read a session the person named");
+  assert.ok(!project.offered[1].includes("schedule"), "the assistant's schedule is not an ordinary conversation's tool");
 
   // The assistant is told what it is; an ordinary conversation is not.
-  const assistantSystem = String(assistant.transcript.get()[0]?.content ?? "");
+  const assistantSystem = String(assistant.agent.transcript.get()[0]?.content ?? "");
   assert.match(assistantSystem, new RegExp(ASSISTANT_NAME), "the assistant's prompt names it");
   assert.match(assistantSystem, /always-on desktop assistant/, "and says what it is for");
   assert.match(assistantSystem, /scratch folder/, "and where it works");
-  const projectSystem = String(project.transcript.get()[0]?.content ?? "");
+  const projectSystem = String(project.agent.transcript.get()[0]?.content ?? "");
   assert.ok(!projectSystem.includes("always-on desktop assistant"), "an ordinary conversation's prompt does not");
 });
 
@@ -319,6 +335,11 @@ test("tools: an ordinary conversation reads only a session the person named, and
   const provider = new Scripted([
     () => ({
       content: null,
+      toolCalls: [{ id: "load", name: "tool_search", arguments: { names: ["session_search"] } }],
+      usage,
+    }),
+    () => ({
+      content: null,
       toolCalls: [
         { id: "c1", name: "session_search", arguments: { query: "anything" } },
         { id: "c2", name: "schedule", arguments: { action: "create", prompt: "p", everyMinutes: 60 } },
@@ -334,14 +355,15 @@ test("tools: an ordinary conversation reads only a session the person named, and
     provider,
     home,
     scheduler,
-    configOverride: { workdir: scratch, apiBase: "http://x/v1", maxTurns: 3 } as Partial<Config>,
+    configOverride: { workdir: scratch, apiBase: "http://x/v1", maxTurns: 5 } as Partial<Config>,
   });
   await agent.run();
   const results = agent.transcript.get().filter((message) => message.role === "tool").map((message) => String(message.content));
-  assert.ok(results.length >= 3, `every call was answered: ${JSON.stringify(results)}`);
-  assert.match(results[0], /one session at a time/, `a call that names no session is refused: ${results[0]}`);
-  assert.match(results[1], /unknown tool/i, "the assistant's schedule is still not an ordinary conversation's tool");
-  assert.ok(results[2].includes("the earlier question"), `the session the person named is read: ${results[2]}`);
+  assert.ok(results.length >= 4, `every call was answered: ${JSON.stringify(results)}`);
+  assert.match(results[0], /loaded: session_search/, `the tool is loaded first: ${results[0]}`);
+  assert.match(results[1], /one session at a time/, `a call that names no session is refused: ${results[1]}`);
+  assert.match(results[2], /unknown tool/i, "the assistant's schedule is still not an ordinary conversation's tool");
+  assert.ok(results[3].includes("the earlier question"), `the session the person named is read: ${results[3]}`);
   assert.equal(saved, 0, "no schedule was created");
 });
 
@@ -349,6 +371,11 @@ test("approval: a card for running a schedule names the prompt and the folder", 
   const home = tempHome();
   let scheduleId = "";
   const provider = new Scripted([
+    () => ({
+      content: null,
+      toolCalls: [{ id: "load", name: "tool_search", arguments: { names: ["schedule"] } }],
+      usage,
+    }),
     () => ({
       content: null,
       toolCalls: [{ id: "s1", name: "schedule", arguments: { action: "run", id: scheduleId } }],

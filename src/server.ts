@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
   SessionStore, atomicWriteJson, checkWorkdirPath, loadSettings, saveSettings, nexonHome, isQuarantined, isTrusted,
-  sameFolder, trustFolder, withFileLock, disabledTools,
+  isScratch, sameFolder, trustFolder, withFileLock, disabledTools, enabledSkills,
 } from "./session.js";
 import { forkSession, ForkError } from "./fork.js";
 import { overlapMessage, workdirOverlapsHome } from "./unattended.js";
@@ -20,7 +20,9 @@ import { PtyTerminal, listShells, ptyAvailable, type TerminalListener } from "./
 import * as gitOps from "./git.js";
 import { insideRoot } from "./boundary.js";
 import { McpRegistry, maskedServerConfig, readMcpConfig, mergeServerConfig, parseServerConfig, readMcpConfigFile, serverConfigEntry, updateUserMcpConfig, userMcpFile, DISABLED_SERVER_REASON, type McpTool } from "./mcp.js";
+import { networkAllowlist } from "./policy.js";
 import { searchSessions } from "./search.js";
+import { fileIndexFor } from "./file-index.js";
 import { listSkills } from "./skills.js";
 import { listCommands } from "./commands.js";
 import { listHooks, readHookSpecs, readUserHookRows, validateHookRows, writeUserHookRows } from "./hooks.js";
@@ -31,6 +33,7 @@ import {
   previewPlugin,
   removePlugin,
   setPluginEnabled,
+  declaredCapabilities,
   PluginError,
 } from "./plugins.js";
 import { builtinToolSummaries, runWebsearch, searchEndpointOf } from "./tools/index.js";
@@ -204,6 +207,7 @@ function searchStatusFor(home: string): {
   engines: Array<{ id: SearchEngineId; keys: Array<{ id: string; masked: string }> }>;
   quota: { engine: string; at: number } | null;
   failure: { source: string; reason: string; at: number } | null;
+  network: { allowlist: string[] | null };
 } {
   const settings = loadSettings(home);
   const endpoint = searchEndpointOf(process.env, settings.search_url);
@@ -233,6 +237,9 @@ function searchStatusFor(home: string): {
     engines: engineKeys,
     quota: lastQuotaFailure(),
     failure: lastSearchFailure(),
+    // `null` is "the switch is not set, nothing is restricted"; an empty array is a set-and-empty
+    // list, which refuses every host. The page shows which of the two it is.
+    network: { allowlist: networkAllowlist() },
   };
 }
 
@@ -542,6 +549,7 @@ export class WebHub {
       const cwd = path.join(this.store.home, "workspaces", "assistant");
       fs.mkdirSync(cwd, { recursive: true });
       const record = this.store.create(cwd, null, { kind: "assistant", title: ASSISTANT_NAME, titleLocked: true });
+      this.invalidateSessionFolders();
       return { id: record.id };
     });
   }
@@ -559,6 +567,7 @@ export class WebHub {
     this.controllers.get(id)?.close();
     this.controllers.delete(id);
     this.store.remove(id);
+    this.invalidateSessionFolders();
     return { ok: true };
   }
 
@@ -993,10 +1002,19 @@ export class WebHub {
         disabled_tools: Array.isArray(s.disabled_tools)
           ? s.disabled_tools.filter((name): name is string => typeof name === "string")
           : [],
+        // The `default_false` skills the person turned on; a name that no longer matches an
+        // installed skill is harmless and stays listed, so the switch can survive a reinstall.
+        enabled_skills: enabledSkills(this.store.home),
         // A page-only preference: absent means off, and nothing in the kernel reads it.
         show_thinking: s.show_thinking === true,
         // What Enter does while a turn is running. A page-only preference too; absent means steer.
         send_while_running: s.send_while_running === "queue" ? "queue" : "steer",
+        // The page's own scales and keys. Read back here, or a saved choice would fall back to the
+        // default on the next render.
+        font_scale: s.font_scale === "small" || s.font_scale === "large" ? s.font_scale : "default",
+        keybindings: s.keybindings && typeof s.keybindings === "object" && !Array.isArray(s.keybindings)
+          ? s.keybindings
+          : {},
       },
       mcp: [],
       skills: [],
@@ -1019,7 +1037,40 @@ export class WebHub {
       fs.mkdirSync(workdir, { recursive: true });
     }
     const record = this.store.create(workdir, cwd === null ? null : workdir);
+    this.invalidateSessionFolders();
     return { id: record.id };
+  }
+
+  /**
+   * The folders conversations live in, cached for a short window. The file routes ask on every
+   * keystroke, and `SessionStore.list()` reads the sessions folder and every record in it: doing
+   * that per request is a synchronous walk of the whole store. Creating or deleting a conversation
+   * drops the cache, so a folder becomes reachable (or stops being reachable) at once.
+   */
+  private sessionFolderCache: { at: number; folders: string[] } | null = null;
+
+  sessionFolders(): string[] {
+    const now = Date.now();
+    if (this.sessionFolderCache !== null && now - this.sessionFolderCache.at < 5_000) {
+      return this.sessionFolderCache.folders;
+    }
+    let folders: string[] = [];
+    try {
+      folders = this.store.list()
+        .map((record) => record.cwd)
+        .filter((cwd): cwd is string => typeof cwd === "string" && cwd !== "");
+    } catch {
+      // A store that cannot be read offers no conversation folders; the served and trusted ones
+      // are still checked by the caller.
+      folders = [];
+    }
+    this.sessionFolderCache = { at: now, folders };
+    return folders;
+  }
+
+  /** A conversation was created or removed: the cached folders no longer describe the store. */
+  invalidateSessionFolders(): void {
+    this.sessionFolderCache = null;
   }
 
   close(): void {
@@ -1130,6 +1181,15 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
   await new Promise<void>((resolve) => server.listen(opts.port ?? 0, "127.0.0.1", resolve));
   const address = server.address();
   const port = typeof address === "object" && address ? address.port : 0;
+  // The network rule is an environment switch, so nothing else in the app would say whether it is
+  // on. One line on stderr (stdout carries the daemon's address): unset means every destination is
+  // reachable, which is a state a person should know they are in.
+  const allowlist = networkAllowlist();
+  process.stderr.write(allowlist === null
+    ? "[nexon:service] network allowlist: not set — outbound hosts are not restricted (set NEXON_NETWORK_ALLOWLIST to enforce one)\n"
+    : allowlist.length === 0
+      ? "[nexon:service] network allowlist: set and empty — every outbound host is refused\n"
+      : `[nexon:service] network allowlist: ${allowlist.join(", ")}\n`);
   return { http: server, hub, url: `http://127.0.0.1:${port}/?token=${hub.token}` };
 }
 
@@ -1390,6 +1450,26 @@ function terminalStream(req: http.IncomingMessage, res: http.ServerResponse, hub
   req.on("error", close);
 }
 
+/**
+ * Whether the file routes may name the files of a folder: the served folder, a folder a
+ * conversation already belongs to, or one the person trusted. Reading their contents is stricter
+ * and asks for trust separately: names are cheap and the page draws them while typing, contents
+ * are what the permission gate makes a person decide about.
+ */
+function readableFolder(hub: WebHub, cwd: string): boolean {
+  if (sameFolder(cwd, hub.cwd)) return true;
+  try {
+    if (isTrusted(cwd, hub.store.home)) return true;
+  } catch {
+    // A trust list that cannot be read trusts nothing; conversations are checked next.
+  }
+  try {
+    return hub.sessionFolders().some((folder) => sameFolder(folder, cwd));
+  } catch {
+    return false;
+  }
+}
+
 async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: WebHub, url: URL, parts: string[]): Promise<void> {
   const q = url.searchParams;
   const session = (id: string) => {
@@ -1432,6 +1512,47 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   }
   // Installed plugins, and what each one actually contributes in this folder.
   if (parts.join("/") === "api/plugins") return json(res, 200, { plugins: pluginRows(hub) });
+  // Candidate paths for an @ mention, and a literal content search of one folder. The folder is
+  // named by the caller (a conversation's own) or is the served one; an unusable path is a
+  // request error rather than an empty answer, and a folder git does not know degrades in place.
+  if (parts[0] === "api" && parts[1] === "files" && parts.length <= 3) {
+    const check = checkWorkdirPath(q.get("cwd") ?? hub.cwd);
+    if (!check.ok) return json(res, 400, { error: check.error });
+    let isFolder = false;
+    try {
+      isFolder = fs.statSync(check.cwd).isDirectory();
+    } catch {
+      isFolder = false;
+    }
+    if (!isFolder) return json(res, 400, { error: "The folder to list does not exist." });
+    // Listing and searching are reads of a folder. A folder the person did not open or trust is
+    // exactly what the permission rule asks about first, so the page cannot reach it through this
+    // route and skip the question.
+    if (!readableFolder(hub, check.cwd)) {
+      return json(res, 403, {
+        error: "This folder is outside the conversation and is not trusted; open it as a project or trust it before listing it.",
+      });
+    }
+    const index = fileIndexFor(check.cwd);
+    const rawLimit = q.get("limit");
+    const limit = rawLimit === null ? undefined : Number(rawLimit);
+    if (parts.length === 3 && parts[2] === "search") {
+      // A list of names is what the page draws while the person types; reading the contents of a
+      // folder is what the permission gate asks about first. The rule is the kernel's own: a
+      // trusted folder, or a scratch workspace under Nexon's home where tools already run without
+      // a trust decision (the assistant lives in one). Anything else is refused.
+      if (!isTrusted(check.cwd, hub.store.home) && !isScratch(check.cwd, hub.store.home)) {
+        return json(res, 403, {
+          error: "Reading a folder's contents needs it to be trusted; trust the folder before searching it.",
+        });
+      }
+      const query = q.get("q") ?? "";
+      if (query.trim() === "") return json(res, 400, { error: "A search query is required." });
+      return json(res, 200, await index.search(query, limit));
+    }
+    if (parts.length === 3) return json(res, 404, { error: "Not found." });
+    return json(res, 200, await index.mention(q.get("q") ?? "", limit));
+  }
   if (parts.join("/") === "api/memory") {
     // The index is the same text RUNTIME_PROMPT appends, so the page and the
     // model cannot drift apart. `cwd` names the project whose memory is shown;
@@ -1496,11 +1617,6 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   if (parts.join("/") === "api/commands") {
     const cwd = q.get("cwd") ?? hub.cwd;
     return json(res, 200, { commands: listCommands({ cwd, home: hub.store.home, trusted: isTrusted(cwd, hub.store.home) }) });
-  }
-  if (parts.join("/") === "api/files") {
-    const cwd = q.get("cwd") ?? hub.cwd;
-    const needle = (q.get("q") ?? "").toLowerCase();
-    return json(res, 200, { files: listFiles(cwd, needle) });
   }
   if (parts.join("/") === "api/search") {
     const needle = q.get("q") ?? "";
@@ -1739,6 +1855,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     const allowed = new Set([
       "notify", "web_theme", "progress_updates", "next_question",
       "model", "language", "reasoning_effort", "provider", "terminal_prompt", "auto_compact",
+      "font_scale", "keybindings",
     ]);
     // A shell is chosen from what this machine has: an id that is not one of them would leave
     // every new terminal with a tab that cannot open. Clearing the choice (null) is always allowed.
@@ -1922,6 +2039,18 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       saveSettings({ send_while_running: value }, hub.store.home);
       return json(res, 200, hub.settings());
     }
+    if (key === "enabled_skills") {
+      // Which `default_false` skills the person turned on. The kernel reads the saved list when it
+      // builds a session's prompt, so the next session sees what this write stored.
+      let names: string[];
+      try {
+        names = validateEnabledSkills(value, pluginOptions(hub));
+      } catch (err) {
+        return json(res, 400, { error: errorText(err) });
+      }
+      saveSettings({ enabled_skills: names }, hub.store.home);
+      return json(res, 200, hub.settings());
+    }
     if (!allowed.has(key)) return json(res, 400, { error: `${key} cannot be set here.` });
     // The saved defaults a new conversation starts from: bounded like a session's own pick, so an
     // unbounded or non-string value cannot be written into `settings.json` and sent upstream.
@@ -2032,6 +2161,23 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     return json(res, 200, mcpPayload(hub, c));
   }
 
+  // The queue while a turn runs: its order, and sending one message into the current turn now.
+  if (parts[0] === "api" && parts[1] === "sessions" && parts.length === 5 && parts[3] === "queue") {
+    const c = session(parts[2]);
+    if (parts[4] === "reorder") {
+      const result = c.reorderQueue(data.ids);
+      return json(res, result.ok ? 200 : 400, result);
+    }
+    if (parts[4] === "promote") {
+      const result = c.promoteQueue(data.queue_id);
+      // A queue with no turn running, or a message that carries attachments, is a state conflict
+      // rather than a malformed request: the page says it in its own words.
+      const status = result.ok ? 200 : result.code === "queue-idle" || result.code === "queue-attachments" ? 409 : 400;
+      return json(res, status, result);
+    }
+    return json(res, 404, { error: "Not found." });
+  }
+
   if (parts[0] === "api" && parts[1] === "sessions" && parts.length === 4) {
     const action = parts[3];
     // A fork reads the source's files and must not copy a turn that is still writing them. The
@@ -2044,7 +2190,9 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
         return json(res, 400, { ok: false, code: "assistant-immutable", error: "The assistant session cannot be forked." });
       }
       try {
-        return json(res, 200, forkSession(hub.store, parts[2], data.beforeUserMessage, hub.reasoningEffort(parts[2])));
+        const forked = forkSession(hub.store, parts[2], data.beforeUserMessage, hub.reasoningEffort(parts[2]));
+        hub.invalidateSessionFolders();
+        return json(res, 200, forked);
       } catch (err) {
         if (err instanceof ForkError) return json(res, err.status, { error: err.message });
         throw err;
@@ -2490,9 +2638,11 @@ function pluginOptions(hub: WebHub): { cwd: string; home: string; trusted: boole
 function pluginServerOwner(hub: WebHub, name: string): string | null {
   try {
     for (const plugin of listPlugins(pluginOptions(hub))) {
-      // Only a plugin that is switched on and loads at all owns its names. A disabled or blocked
-      // one contributes no server, so the same name may be added and edited as a user server.
+      // Only a plugin that is switched on, loads at all, and actually asked for the MCP surface
+      // owns its names. A plugin that declared other capabilities carries a server config it is
+      // not allowed to run, and that name stays editable as a user server.
       if (!plugin.enabled || plugin.blocked !== undefined) continue;
+      if (!declaredCapabilities(plugin.manifest).includes("mcp")) continue;
       if (plugin.manifest.mcpServers && Object.hasOwn(plugin.manifest.mcpServers, name)) {
         return plugin.name;
       }
@@ -2548,6 +2698,9 @@ function pluginRows(hub: WebHub): Array<Record<string, unknown>> {
       name: plugin.name,
       version: plugin.version,
       ...(plugin.description !== undefined ? { description: plugin.description } : {}),
+      // The surfaces the plugin asked for; absent in its manifest means the host offered all of
+      // them, which is what the page shows rather than an empty list.
+      capabilities: declaredCapabilities(plugin.manifest),
       enabled: plugin.enabled,
       scope: plugin.scope,
       source: plugin.source,
@@ -2704,6 +2857,48 @@ function validateDisabledTools(value: unknown): string[] | null {
     }
     return entry;
   });
+}
+
+const MAX_ENABLED_SKILLS = 500;
+const MAX_ENABLED_SKILL_CHARS = 200;
+
+/**
+ * The `enabled_skills` setting. An array is required: `[]` turns every opt-in skill off, while a
+ * missing value is refused so a wrong-shaped request cannot quietly clear the switches. Names are
+ * trimmed and de-duplicated. A name that belongs to an `always` skill is refused because listing
+ * it in this setting would change nothing, and the page would show a switch that cannot be off.
+ * A name that is not installed (yet) is kept, the same rule `Settings.enabled_skills` documents.
+ */
+function validateEnabledSkills(
+  value: unknown,
+  opts: { cwd: string; home: string; trusted: boolean },
+): string[] {
+  if (!Array.isArray(value)) {
+    throw httpError(400, "enabled_skills must be an array of skill names; send [] to enable none.");
+  }
+  if (value.length > MAX_ENABLED_SKILLS) {
+    throw httpError(400, `At most ${MAX_ENABLED_SKILLS} skills can be enabled.`);
+  }
+  const always = new Set(
+    listSkills(opts).filter((skill) => skill.tier === "always").map((skill) => skill.name),
+  );
+  const names: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of value) {
+    if (typeof entry !== "string") throw httpError(400, "Each enabled skill name must be a string.");
+    const name = entry.trim();
+    if (name === "") throw httpError(400, "An enabled skill name cannot be empty.");
+    if (name.length > MAX_ENABLED_SKILL_CHARS) {
+      throw httpError(400, `An enabled skill name must be at most ${MAX_ENABLED_SKILL_CHARS} characters.`);
+    }
+    if (always.has(name)) {
+      throw httpError(400, `"${name}" is always listed; only default_false skills can be enabled.`);
+    }
+    if (seen.has(name)) continue;
+    seen.add(name);
+    names.push(name);
+  }
+  return names;
 }
 
 function putUserHooks(hub: WebHub, data: Record<string, unknown>): { hooks: unknown[] } {
@@ -2983,34 +3178,6 @@ async function discoverModels(cfg: Config): Promise<{ models: string[]; current:
     // An unreachable or unusual endpoint falls back to the configured model.
   }
   return { models: [cfg.model], current: cfg.model, models_scope: "config" };
-}
-
-function listFiles(cwd: string, needle: string, limit = 200): string[] {
-  const out: string[] = [];
-  const root = path.resolve(cwd);
-  const walk = (dir: string, depth: number): void => {
-    if (depth > 6 || out.length >= limit) return;
-    let names: fs.Dirent[];
-    try {
-      names = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of names) {
-      if (out.length >= limit) return;
-      if (entry.name === ".git" || entry.name === "node_modules" || entry.name.startsWith(".nexon")) continue;
-      const full = path.join(dir, entry.name);
-      const rel = path.relative(root, full).split(path.sep).join("/");
-      if (needle && !rel.toLowerCase().includes(needle)) {
-        if (entry.isDirectory()) walk(full, depth + 1);
-        continue;
-      }
-      if (entry.isDirectory()) walk(full, depth + 1);
-      else out.push(rel);
-    }
-  };
-  walk(root, 0);
-  return out.sort();
 }
 
 function exportMarkdown(res: http.ServerResponse, c: SessionController): void {

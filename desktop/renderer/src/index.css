@@ -14,11 +14,32 @@
 @import "shadcn/tailwind.css";
 @import "@fontsource-variable/geist";
 
+/*
+ * MiSans (小米澎湃 OS 字体), variable cut: one file covers every weight, and the Latin family is
+ * listed first so Latin text uses it while Chinese falls to the SC face. Both are copied from the
+ * publisher's archive unchanged: the licence forbids modifying the font, so they are not subset.
+ * Attribution is in NOTICE.md, as the licence requires.
+ */
+@font-face {
+    font-family: "MiSans Latin";
+    src: url("/fonts/MiSansLatinVF.ttf") format("truetype");
+    font-weight: 100 900;
+    font-style: normal;
+    font-display: swap;
+}
+@font-face {
+    font-family: "MiSans";
+    src: url("/fonts/MiSansVF.ttf") format("truetype");
+    font-weight: 100 900;
+    font-style: normal;
+    font-display: swap;
+}
+
 @custom-variant dark (&:is(.dark *));
 
 @theme inline {
     --font-heading: var(--font-sans);
-    --font-sans: 'Geist Variable', sans-serif;
+    --font-sans: 'MiSans Latin', 'MiSans', 'Geist Variable', sans-serif;
     --color-sidebar-ring: var(--sidebar-ring);
     --color-sidebar-border: var(--sidebar-border);
     --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
@@ -443,4 +464,24 @@ textarea,
 @utility size-icon-xl {
     width: var(--icon-xl);
     height: var(--icon-xl);
+}
+
+/*
+ * 字号档位（设置 → 通用）：只改五个字号 token，其余间距、圆角、动效不动。默认档不写规则，
+ * 保持 design.md 的原始字阶。
+ */
+html[data-font-scale="small"] {
+    --font-size-caption: 11px;
+    --font-size-body: 13px;
+    --font-size-subtitle: 15px;
+    --font-size-title: 19px;
+    --font-size-display: 26px;
+}
+
+html[data-font-scale="large"] {
+    --font-size-caption: 13px;
+    --font-size-body: 15px;
+    --font-size-subtitle: 17px;
+    --font-size-title: 22px;
+    --font-size-display: 30px;
 }

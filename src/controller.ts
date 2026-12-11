@@ -3,11 +3,14 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { Agent, type GateVerdict } from "./agent.js";
-import { SessionStore, isQuarantined, isScratch, isTrusted, loadSettings, trustFolder, type SessionRecord } from "./session.js";
+import { SessionStore, enabledSkills, isQuarantined, isScratch, isTrusted, loadSettings, trustFolder, type SessionRecord } from "./session.js";
 import { overlapMessage, workdirOverlapsHome } from "./unattended.js";
 import { runBash, filterEnv } from "./bash.js";
 import { gitEnvironment, resolveTrustedBinary } from "./trusted-bin.js";
-import { decide, decideBuiltinTool, type PermissionMode } from "./policy.js";
+import {
+  ApprovalLedger, approvalKey, approvalScope, decide, decideBuiltinTool, rememberableReason,
+  type PermissionMode,
+} from "./policy.js";
 import { buildApprovalPreview, type ApprovalPreview } from "./approval-preview.js";
 import { loadConfig } from "./config.js";
 import { listSkills, skillPrompt, expandSkill, type Skill } from "./skills.js";
@@ -63,6 +66,13 @@ const HISTORY_TYPES = new Set([
   "user", "assistant", "reasoning", "model_call", "tool", "finish", "compaction", "interrupt", "turn_end", "changes", "context_edit", "shared", "retract",
   "approval_request", "approval_result", "stall_warning", "stall_stop", "scheduled_run", "steer_read", "steer_withdrawn",
 ]);
+
+/**
+ * Tools whose completion cannot have changed the working folder. Anything else — bash, write, edit,
+ * a schedule run, or an MCP tool this build does not know — invalidates the cached approval
+ * fingerprints, so a later check sees what that call did.
+ */
+const NON_WRITING_TOOLS = new Set(["read", "grep", "find", "session_search", "fetch", "websearch", "memory"]);
 
 /**
  * An approval request as the page may see it: the command, the description and the preview with
@@ -357,6 +367,13 @@ export class SessionController {
   private pendingSkillBlock = "";
   /** Commands waiting for the person's answer, by approval id. */
   private approvals = new Map<string, { command: string; resolve: (allow: boolean) => void }>();
+  /**
+   * The context window known when this session was built, used to size the skill block. A window
+   * discovered from the provider later does not rewrite the system prompt this session carries.
+   */
+  private readonly contextWindowTokens: number;
+  /** Grants the person gave this session, each tied to the content it was given for. */
+  private readonly approvalLedger: ApprovalLedger;
   private provider: Provider | undefined;
   /** The profile `provider` was built from; "" when there is none. Follows a model switch. */
   private providerId: string;
@@ -400,6 +417,17 @@ export class SessionController {
     const home = opts.store.home;
     this.overlap = workdirOverlapsHome(home, opts.cwd);
     this.journal = path.join(dir, "log", "journal.jsonl");
+    // The window the session will request with, so the skill block is sized to it even before the
+    // agent resolves a model: the selection's window sits in the override, the configured default
+    // arrives separately. 0 means "not known", and the block falls back to its fixed cap.
+    const overrideWindow = opts.configOverride?.contextWindow;
+    const configuredWindow = opts.configuredContextWindow;
+    this.contextWindowTokens = overrideWindow !== undefined && overrideWindow > 0
+      ? overrideWindow
+      : (configuredWindow !== undefined && configuredWindow > 0 ? configuredWindow : 0);
+    // Approvals last for this session only and die with the process. The session folder and its log
+    // are the harness's own writes, not the content a grant was about, so the fingerprint skips them.
+    this.approvalLedger = new ApprovalLedger({ exclude: [dir, path.join(dir, "log")] });
     const record = opts.store.get(opts.id);
     this.kind = record?.kind === "assistant" ? "assistant" : undefined;
     this.providerId = opts.providerId ?? "";
@@ -436,7 +464,7 @@ export class SessionController {
       resume: hasTranscript,      onEvent: (kind, data) => this.onAgentEvent(kind, data),
       // A long command's output while it runs, when the page asked for progress updates (on by default).
       progressUpdates: loadSettings(home).progress_updates !== false,
-      promptSuffix: [skillPrompt(this.skills), instructionPrompt(this.instructions)].filter(Boolean).join("\n\n"),
+      promptSuffix: [this.skillPromptBlock(this.skills), instructionPrompt(this.instructions)].filter(Boolean).join("\n\n"),
       extraTools: opts.mcp ? mcpToolDefinitions(opts.mcp.tools) : [],
       callTool: opts.mcp
         ? (name, args, signal) => opts.mcp!.registry.callTool(name, args, { signal })
@@ -901,6 +929,11 @@ export class SessionController {
           answerEndMs: typeof d.answerEndMs === "number" && Number.isFinite(d.answerEndMs) ? d.answerEndMs : null,
           answerChars: typeof d.answerChars === "number" && Number.isFinite(d.answerChars) ? d.answerChars : 0,
           thinkingChars: typeof d.thinkingChars === "number" && Number.isFinite(d.thinkingChars) ? d.thinkingChars : 0,
+          // How many pieces the answer arrived in: a streamed answer has many, a gateway that holds
+          // the reply sends one or two, and only the first can be timed as writing.
+          answerPieces: typeof d.answerPieces === "number" && Number.isFinite(d.answerPieces) ? d.answerPieces : 0,
+          // When the first piece of anything arrived: the speed counts from there to the end.
+          firstContentMs: typeof d.firstContentMs === "number" && Number.isFinite(d.firstContentMs) ? d.firstContentMs : null,
         });
         this.patch({ turns: this.agent.meta.modelCalls });
         break;
@@ -928,6 +961,10 @@ export class SessionController {
           // so the time a person took to answer is not counted as the tool's.
           startedAt: this.liveToolStarted || undefined,
         });
+        // The cache may have described the folder as it was before this call. A tool that can write
+        // drops it whatever the result: a failed, refused or interrupted call may already have
+        // written part of its work, and the next approval check must see the content that is there.
+        if (!NON_WRITING_TOOLS.has(String(d.name ?? "bash"))) this.approvalLedger.invalidate();
         break;
       }
       case "context_edit":
@@ -1023,6 +1060,10 @@ export class SessionController {
       context_share: window ? Math.min(1, tokens / window) : null,
       /** What the last call's request really weighed; null until a call has been answered. */
       context_actual: this.agent.lastRequestTokens(),
+      // What the conversation has sent and read from the provider's cache, for the meter's
+      // cache-hit line: the same ratio the turn footer shows, at the session's scale.
+      input_tokens: m.inputTokens,
+      cached_tokens: m.cachedTokens,
       cost: m.inputTokens ? `$${m.costUsd.toFixed(2)}` : "",
       model_calls: m.modelCalls,
       since: this.since,
@@ -1379,6 +1420,18 @@ export class SessionController {
   /** The skills this session offers the model. */
   skillList(): Skill[] {
     return this.skills;
+  }
+
+  /**
+   * The skill block for this session: sized from the window known at build time, and listing the
+   * `default_false` skills the person turned on in settings. With no window and no enabled names
+   * it is exactly the block a session produced before those options existed.
+   */
+  private skillPromptBlock(skills: Skill[]): string {
+    return skillPrompt(skills, {
+      contextWindowTokens: this.contextWindowTokens,
+      enabled: enabledSkills(this.store.home),
+    });
   }
 
   /** The `/name` commands the composer can complete. */
@@ -1806,7 +1859,7 @@ export class SessionController {
     // prompt. A running turn owns the transcript, so the block waits for the turn to end.
     const known = new Set(this.skills.map((skill) => `${skill.name}\u0000${skill.description}\u0000${skill.path}`));
     this.skills = listSkills({ cwd: this.cwd, home: this.store.home, trusted: true });
-    const block = skillPrompt(this.skills.filter(
+    const block = this.skillPromptBlock(this.skills.filter(
       (skill) => !known.has(`${skill.name}\u0000${skill.description}\u0000${skill.path}`),
     ));
     if (block) this.pendingSkillBlock = block;
@@ -1847,7 +1900,7 @@ export class SessionController {
       // reports the reason, and the session keeps the skills and commands it already had.
       return;
     }
-    const block = skillPrompt(this.skills.filter(
+    const block = this.skillPromptBlock(this.skills.filter(
       (skill) => !known.has(`${skill.name}\u0000${skill.description}\u0000${skill.path}`),
     ));
     if (block) this.pendingSkillBlock = block;
@@ -1904,6 +1957,76 @@ export class SessionController {
     return { state: this.state() };
   }
 
+  /**
+   * Put the queued messages in the order given. The list must name exactly the messages that are
+   * queued — every one, once — so a page that read a stale state is refused instead of reordering
+   * a queue that is no longer there. Nothing runs and no message is added or dropped: only the
+   * order `runTurn` shifts from changes.
+   */
+  reorderQueue(ids: unknown): { ok: true; state: Record<string, unknown> } | { ok: false; code: string; error: string } {
+    if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string" || id === "")) {
+      return { ok: false, code: "queue-invalid", error: "The order must be a list of queued message ids." };
+    }
+    if (ids.length !== this.queue.length) {
+      return { ok: false, code: "queue-mismatch", error: "The order must list every queued message exactly once." };
+    }
+    const remaining = new Map(this.queue.map((entry) => [entry.id, entry]));
+    const next: QueuedMessage[] = [];
+    for (const id of ids as string[]) {
+      const entry = remaining.get(id);
+      if (!entry) {
+        return { ok: false, code: "queue-mismatch", error: "The order must list every queued message exactly once." };
+      }
+      remaining.delete(id);
+      next.push(entry);
+    }
+    this.queue = next;
+    const state = this.state();
+    this.emit({ type: "queue_changed", state });
+    return { ok: true, state };
+  }
+
+  /**
+   * Send one queued message into the running turn now, the same way Enter steers: it leaves the
+   * queue, the model is given it on its next call, and the page draws it as a steer row. It is the
+   * existing steer path — there is no second way into the current turn — so an unread message is
+   * carried over to the next turn exactly like one sent while the turn runs. The recorded `user`
+   * event says `promoted` so the page can tell where it came from, and carries `replaces` when the
+   * message was itself an earlier steer that no call read, so its old row becomes this one.
+   *
+   * A message with attachments stays queued: steering carries text only, and dropping the files
+   * silently would be worse than refusing. When the message was already waiting for the turn to
+   * end, the same reason is the way forward: take it back and send it as the next message.
+   */
+  promoteQueue(queueId: unknown): { ok: true; result: "steered"; n: number; state: Record<string, unknown> } | { ok: false; code: string; error: string } {
+    if (typeof queueId !== "string" || queueId === "") {
+      return { ok: false, code: "queue-invalid", error: "A queued message id is required." };
+    }
+    if (this.overlapsHome()) return { ok: false, code: "queue-overlap", error: this.overlapReason() };
+    if (!this.busy) {
+      return { ok: false, code: "queue-idle", error: "No turn is running; a queued message starts its own turn as it is." };
+    }
+    const at = this.queue.findIndex((entry) => entry.id === queueId);
+    if (at < 0) return { ok: false, code: "queue-not-found", error: "That message is not in the queue." };
+    const entry = this.queue[at];
+    if (entry.parts !== undefined && entry.parts.length) {
+      return { ok: false, code: "queue-attachments", error: "A message with attachments cannot be sent into the running turn; take it back and send it as the next message." };
+    }
+    this.queue.splice(at, 1);
+    this.asked += 1;
+    const n = this.asked;
+    this.patch({ asked: this.asked });
+    this.agent.steer(this.expand(entry.text), n);
+    this.emit({
+      type: "user", text: entry.text, n, at: Date.now() / 1000, steer: true, promoted: true,
+      // The row an earlier steer drew is the same message: the page takes it as this one.
+      ...(entry.steerN !== undefined ? { replaces: entry.steerN } : {}),
+    });
+    const state = this.state();
+    this.emit({ type: "queue_changed", state });
+    return { ok: true, result: "steered", n, state };
+  }
+
   /** The permission mode decides; an unanswered change waits here for the page. */
   private async gate(command: string, tool?: { name: string; args: unknown }): Promise<GateVerdict> {
     const info = this.info();
@@ -1917,10 +2040,13 @@ export class SessionController {
     }
     const mode = (info?.mode ?? "confirm") as PermissionMode;
     const verdict = tool
-      ? decideBuiltinTool(tool.name, tool.args, mode, this.cwd)
-      : decide(command, mode, this.cwd);
+      ? decideBuiltinTool(tool.name, tool.args, mode, this.cwd, this.approvalLedger)
+      : decide(command, mode, this.cwd, this.approvalLedger);
     if (verdict.action === "allow") return "allow";
     if (verdict.action === "deny") {
+      // A policy refusal that names the way forward says it; the credential case keeps its own
+      // sentence, and a mode's own refusal stays the generic one.
+      if (verdict.message) return { deny: verdict.message };
       // Plan mode's refusal is the mode's own business; a credential read is refused by policy.
       return verdict.reason === "credential"
         ? { deny: "it reads a credential file, which no permission mode allows" }
@@ -1945,10 +2071,22 @@ export class SessionController {
     // command as written, and the journal keeps that same original command.
     const request: UiEvent = {
       type: "approval_request", id, command, description, reason: verdict.reason, mode,
+      // A first-time question carries no flag. `stale: true` means the person had granted this
+      // operation before and the content it covered changed since, so the page can say the earlier
+      // approval no longer applies instead of drawing it as a new question.
+      ...(verdict.stale ? { stale: true } : {}),
       ...(preview ? { preview } : {}),
     };
     this.emit(request, approvalForPage(request));
     const allowed = await answer;
+    if (allowed && rememberableReason(verdict.reason)) {
+      // Remember the grant against the content it was given for. The same operation on unchanged
+      // content then runs without a card; a change drops the grant, and the next attempt says so.
+      // A network call or a broad read is never remembered, so its answer is not even fingerprinted.
+      const key = tool ? approvalKey("", tool) : approvalKey(command);
+      const scope = tool ? approvalScope("", tool, this.cwd) : approvalScope(command, undefined, this.cwd);
+      this.approvalLedger.approve(key, scope, this.cwd);
+    }
     this.emit({ type: "approval_result", id, allow: allowed });
     return allowed ? "allow" : "deny";
   }

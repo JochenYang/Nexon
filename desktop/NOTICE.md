@@ -34,6 +34,13 @@ The page under `desktop/renderer/` is Nexon's own React application. Its agent c
 The terminal panel renders with `@xterm/xterm` and `@xterm/addon-fit` (both MIT licensed, bundled
 into the page). The Nexon name, mark, splash and icon are original to this project.
 
+## Fonts
+
+The page bundles **MiSans** and **MiSans Latin** (Xiaomi HyperOS fonts), copied unchanged from the
+publisher's archive at https://hyperos.mi.com/font/zh/ and used under Xiaomi's free commercial-use
+licence. They are not modified, subset or redistributed on their own; they ship only as part of this
+application. The licence requires this notice: this software uses the MiSans font.
+
 ## Third-party provider marks
 
 The provider picker shows an icon for each built-in provider. The icon assets and the record of

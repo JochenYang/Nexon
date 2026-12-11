@@ -15,7 +15,7 @@
  */
 
 import { useMemo, useState } from "react";
-import { ArrowLeft, Download, Eye, FileText, Folder, FolderOpen, FolderUp, RefreshCw } from "lucide-react";
+import { ArrowLeft, Download, ExternalLink, Eye, FileText, Folder, FolderOpen, FolderUp, RefreshCw } from "lucide-react";
 import { AISidebar, type SidebarResource } from "@/components/agents/ai-sidebar";
 import { ResourceMenuAction } from "@/components/agents/ai-sidebar/resource-menu-action";
 import { CodeBlock } from "@/components/agents/code-block";
@@ -23,6 +23,7 @@ import { Button, ButtonLink } from "@/components/motion/button";
 import { Table, type TableColumn } from "@/components/motion/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/motion/tooltip";
 import { api, type FileEntry } from "../api";
+import { bridge } from "@/TitleBar";
 import {
   IconButton,
   PanelEmpty,
@@ -256,6 +257,8 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
   const state = useAsync<Preview>(() => api.file(cwd, path), [cwd, path]);
   const file = state.data;
   const download = api.downloadUrl(cwd, path);
+  /** Why the file could not be shown in a window of its own; the shell refuses what it cannot serve. */
+  const [windowFailure, setWindowFailure] = useState<string | null>(null);
 
   const delimited = useMemo(() => {
     if (!file || file.kind !== "text" || !file.text) return null;
@@ -270,17 +273,45 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
           <ArrowLeft className="size-icon-s" aria-hidden="true" />
           {t("filesBack")}
         </Button>
+        <Button
+          variant="ghost"
+          size="sm"
+          className="ml-auto gap-1 rounded-md px-2"
+          // A text file can be read in a window of its own, where the page may run nothing at all:
+          // the shell injects the text under `default-src 'none'`, so nothing in the file can run.
+          disabled={file?.kind !== "text" || !file.text}
+          onClick={() => {
+            if (file?.kind !== "text" || !file.text) return;
+            setWindowFailure(null);
+            // The shell answers whether it opened the window: a file past its text limit is
+            // refused, and a click that opens nothing must say so.
+            void Promise.resolve(bridge()?.openFileWindow?.({ title: file.name, text: file.text })).then(
+              (result) => {
+                if (result && result.ok === false) setWindowFailure(t("filesOpenWindowFailed"));
+              },
+              () => setWindowFailure(t("filesOpenWindowFailed")),
+            );
+          }}
+        >
+          <ExternalLink className="size-icon-s" aria-hidden="true" />
+          {t("filesOpenWindow")}
+        </Button>
         <ButtonLink
           href={download}
           download={file?.name}
           variant="ghost"
           size="sm"
-          className="ml-auto gap-1 rounded-md px-2"
+          className="gap-1 rounded-md px-2"
         >
           <Download className="size-icon-s" aria-hidden="true" />
           {t("download")}
         </ButtonLink>
       </div>
+      {windowFailure ? (
+        <p className="shrink-0 text-caption text-destructive" role="alert" data-testid="files-window-failure">
+          {windowFailure}
+        </p>
+      ) : null}
 
       {state.loading ? <PanelLoading /> : null}
       {state.error ? <PanelError message={state.error} onRetry={state.reload} /> : null}

@@ -1083,3 +1083,26 @@ test("Anthropic and Responses pass on what the model thought, as it arrives", as
     await server.close();
   }
 });
+
+// The speed shown for a turn is the answer's tokens; a provider that reports the thought apart lets
+// that figure be exact instead of estimated from characters.
+test("a chat wire that reports reasoning tokens keeps the figure on the usage", async () => {
+  const server = await stub((_req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "hi" } }] })}\n\n`);
+    res.write(`data: ${JSON.stringify({
+      choices: [{ delta: {}, finish_reason: "stop" }],
+      usage: { prompt_tokens: 10, completion_tokens: 100, completion_tokens_details: { reasoning_tokens: 60 } },
+    })}\n\n`);
+    res.write("data: [DONE]\n\n");
+    res.end();
+  });
+  try {
+    const provider = new OpenAIChatProvider();
+    const result = await provider.chat([{ role: "user", content: "hi" }], [], makeCfg({ apiBase: server.url, apiKeyEnv: "" }));
+    assert.equal(result.usage.completionTokens, 100);
+    assert.equal(result.usage.reasoningTokens, 60, "the thought is 60 of the 100 output tokens");
+  } finally {
+    await server.close();
+  }
+});

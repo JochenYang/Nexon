@@ -41,6 +41,23 @@ const provider = {
       await new Promise((resolve) => setTimeout(resolve, 300));
       return { content: "", toolCalls: [], usage };
     }
+    if (state === "hold") {
+      // A turn that is still running while the queue probe arranges, drags and promotes: the strip
+      // only exists while a turn runs, and a turn that answers at once would leave nothing to see.
+      await new Promise((resolve) => setTimeout(resolve, Number(process.env.NEXON_MOCK_HOLD_MS ?? 20000)));
+      return { content: "held", toolCalls: [], usage };
+    }
+    if (state === "stale") {
+      // The same command twice. It appends to the file it was approved for, so the second time the
+      // content behind the grant has changed and the question comes back as a stale one.
+      if (answered) return { content: "Appended a line.", toolCalls: [], usage };
+      return {
+        content: "Appending a line.",
+        toolCalls: [{ id: "call_stale", name: "bash", arguments: {
+          command: "printf 'line\\n' >> nexon-state-stale.txt", description: "append a line to a file", timeout_s: 10 } }],
+        usage,
+      };
+    }
     if (state === "stall") {
       // The model keeps calling a tool and never gets anywhere: each round it asks for the same
       // quick command. That is what the harness treats as a stall (a run of turns without progress),

@@ -13,6 +13,7 @@
  */
 
 import { sanitizeText, sanitizeUrl } from "../trace.js";
+import { hostAllowed, networkAllowlist } from "../policy.js";
 import { configHint } from "./search/config.js";
 import { sharedSearchCache, cacheKey, type SearchCache } from "./search/cache.js";
 import { DEFAULT_BUDGET_MS, runSearchChain } from "./search/chain.js";
@@ -215,6 +216,19 @@ function sourcesFor(opts: WebsearchOptions, env: NodeJS.ProcessEnv): SearchSourc
   });
 }
 
+/** The host a search source will contact; the configured endpoint may carry `{query}` placeholders. */
+function endpointHost(endpoint: string): string | null {
+  const value = endpoint.trim();
+  const match = /^([A-Za-z][A-Za-z0-9+.-]*):\/\/([^/?#\s]+)/.exec(value);
+  if (!match) return null;
+  try {
+    return new URL(value.replace(/\{[^}]*\}/g, "x")).hostname.replace(/^\[/, "").replace(/\]$/, "").toLowerCase();
+  } catch {
+    const host = match[2].replace(/^.*@/, "").replace(/:\d+$/, "").toLowerCase();
+    return host || null;
+  }
+}
+
 /**
  * Run the `websearch` tool. Always returns readable text: an unconfigured endpoint, a bad status,
  * a malformed body, a timeout and an exhausted quota are outcomes, not exceptions.
@@ -242,6 +256,29 @@ export async function runWebsearch(rawArgs: unknown, opts: WebsearchOptions = {}
   if (sources.length === 0) {
     return { ok: false, text: configHint(env, opts.settingsUrl, opts.storedKey) };
   }
+
+  // The allowlist covers the search sources too: a source whose host is not listed is dropped,
+  // not attempted, and the listed ones keep working. A set-but-empty list leaves no source, so the
+  // call is refused instead of sending the query to an unlisted engine.
+  const allowlist = networkAllowlist(env);
+  let usable = sources;
+  if (allowlist !== null) {
+    const dropped: string[] = [];
+    usable = sources.filter((source) => {
+      const host = endpointHost(source.endpoint);
+      if (host !== null && hostAllowed(host, allowlist)) return true;
+      if (host !== null && !dropped.includes(host)) dropped.push(host);
+      return false;
+    });
+    if (usable.length === 0) {
+      const list = dropped.map((host) => `"${host}"`).join(", ");
+      return {
+        ok: false,
+        text: `[websearch] no search source is on the network allowlist (NEXON_NETWORK_ALLOWLIST)${list ? `: ${list}` : ""}; nothing was searched. Add a source's host there, or turn web search off.`,
+      };
+    }
+  }
+  sources = usable;
 
   const cache = opts.useCache === false ? null : opts.cache ?? sharedSearchCache;
   const cacheKeyValue = cacheKey(query, limit, sources);

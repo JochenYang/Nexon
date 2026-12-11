@@ -75,7 +75,7 @@ test("describeToolCall never puts file content or edit text in the label", () =>
   assert.match(read, /offset/);
 });
 
-test("the agent offers fetch and websearch next to bash and MCP tools, and the real call reaches the gate", async () => {
+test("the agent loads fetch and websearch on demand next to bash and MCP tools, and the real call reaches the gate", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-tools-agent-"));
   const work = path.join(root, "work");
   fs.mkdirSync(work, { recursive: true });
@@ -85,14 +85,25 @@ test("the agent offers fetch and websearch next to bash and MCP tools, and the r
   saveSettings({ search_url: "https://search.example/api" }, root);
   const gates: string[] = [];
   const events: unknown[] = [];
-  let offered: string[] = [];
+  const offered: string[][] = [];
   let calls = 0;
 
   const provider: Provider = {
     async chat(messages: ChatMessage[], tools: unknown[], _cfg: Config) {
       calls += 1;
-      offered = names(tools);
+      offered.push(names(tools));
       if (calls === 1) {
+        return {
+          content: null,
+          toolCalls: [{ id: "t1", name: "tool_search", arguments: { names: ["fetch", "websearch"] } }],
+          usage: { promptTokens: 1, completionTokens: 1 },
+        };
+      }
+      if (calls === 2) {
+        assert.ok(
+          messages.some((message) => message.role === "tool" && String(message.content).includes("loaded: fetch, websearch")),
+          "the loader ran before the tool",
+        );
         return {
           content: null,
           toolCalls: [{ id: "c1", name: "fetch", arguments: { url: SECRET_URL, maxChars: 200 } }],
@@ -126,9 +137,13 @@ test("the agent offers fetch and websearch next to bash and MCP tools, and the r
     const result = await agent.run();
     assert.equal(result.reply, "done");
     assert.deepEqual(
-      offered.sort(),
-      ["bash", "read", "write", "edit", "grep", "find", "fetch", "websearch", "session_search", "mcp__demo__ping"].sort(),
+      offered[0].sort(),
+      ["bash", "read", "write", "edit", "grep", "find", "tool_search", "mcp__demo__ping"].sort(),
+      "the first request carries the core tools, the loader and MCP tools, not fetch or websearch",
     );
+    assert.ok(offered[1].includes("fetch"), "the loaded fetch is offered on the next request");
+    assert.ok(offered[1].includes("websearch"), "both names were loaded in one call");
+    assert.ok(offered[1].includes("mcp__demo__ping"), "MCP tools stay offered as before");
     assert.equal(gates.length, 1, "the built-in tool asks the gate once");
     assert.match(gates[0], /^fetch \{/, "the gate sees the real call, not a stand-in");
     assert.ok(!gates[0].includes("supersecret"), gates[0]);

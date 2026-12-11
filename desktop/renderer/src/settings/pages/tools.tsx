@@ -984,6 +984,27 @@ export function ToolsPage({ session, settings, change }: {
   // The list of tools follows the saved setting: when it changes the page asks the service what
   // it applies now, and a refused save shows up as the tools it kept.
   const off = Array.isArray(settings.disabled_tools) ? (settings.disabled_tools as unknown[]).join("\n") : "";
+  /** The skills the person turned on; a name the service kept from an earlier install stays as it is. */
+  const enabledSkills = Array.isArray(settings.enabled_skills)
+    ? (settings.enabled_skills as unknown[]).filter((name): name is string => typeof name === "string")
+    : [];
+  /**
+   * What the skill switches asked for while the service has not answered yet. Two switches clicked
+   * in quick succession would otherwise each save from the rows the other has not changed, and the
+   * second save would undo the first.
+   */
+  const pendingSkills = useRef<Set<string> | null>(null);
+  useEffect(() => {
+    // The setting now comes from the service, so what was pending has either landed or was refused.
+    pendingSkills.current = null;
+  }, [settings.enabled_skills]);
+  const switchSkill = (name: string, on: boolean) => {
+    const next = new Set(pendingSkills.current ?? enabledSkills);
+    if (on) next.add(name);
+    else next.delete(name);
+    pendingSkills.current = next;
+    change("enabled_skills", [...next]);
+  };
 
   useEffect(() => {
     let alive = true;
@@ -1058,9 +1079,23 @@ export function ToolsPage({ session, settings, change }: {
         <Card title={t("cardSkills")}>
           {failures.skills ? <ReadFailed reason={failures.skills} /> : skills.length === 0 ? <Empty>{t("skillsEmpty")}</Empty> : skills.map((skill) => (
             <Row key={skill.path} label={skill.name} hint={skill.description || skill.error}>
-              <Value>{sourceLabel(skill.source, t)}</Value>
+              <div className="flex items-center gap-3">
+                <Value>{sourceLabel(skill.source, t)}</Value>
+                {/* A skill that is off by default is the only kind the person can switch: the others
+                    are always listed, so a switch on them would be one that cannot be turned off. */}
+                {skill.tier === "default_false" ? (
+                  <Switch
+                    checked={enabledSkills.includes(skill.name)}
+                    ariaLabel={t("skillsUse", { name: skill.name })}
+                    onCheckedChange={(on) => switchSkill(skill.name, on)}
+                  />
+                ) : null}
+              </div>
             </Row>
           ))}
+          {skills.some((skill) => skill.tier === "default_false") ? (
+            <p className="px-4 pb-3 text-caption text-tertiary" data-testid="skills-note">{t("skillsDefaultOff")}</p>
+          ) : null}
         </Card>
       ) : null}
       {tab === "hooks" ? (

@@ -34,6 +34,36 @@ export interface DesktopBridge {
   attention?: () => void;
   checkUpdates?: () => Promise<{ status?: string; version?: string; message?: string }>;
   installUpdate?: () => Promise<{ ok: boolean }>;
+  /** The approval question in a window of its own; the shell keeps the payload for that window. */
+  openApprovalWindow?: (payload: ApprovalWindowPayload) => Promise<{ ok: boolean }>;
+  /** What this approval window is showing; null when there is nothing to answer. */
+  approvalPayload?: () => Promise<ApprovalWindowPayload | null>;
+  /** Raises the quick window; the global shortcut does the same. */
+  quickWindow?: () => Promise<{ ok: boolean }>;
+  /** The conversation the main window has open, for the quick window to send to. */
+  quickTarget?: () => Promise<{ sessionId: string | null }>;
+  /** Puts this window away without closing it. */
+  hideWindow?: () => Promise<void>;
+  /** A file's text in a window whose page may run nothing: the shell injects it under `default-src 'none'`. */
+  openFileWindow?: (input: { title: string; text: string }) => Promise<{ ok: boolean }>;
+  /** Rebuilds the window menu after a keybinding was saved; the menu holds the accelerators. */
+  rebuildMenu?: () => Promise<{ ok: boolean }>;
+}
+
+/** What an approval window shows: the question, and what the command would change. */
+export interface ApprovalWindowPayload {
+  approvalId: string;
+  sessionId: string;
+  command: string;
+  description?: string;
+  reason?: string;
+  stale?: boolean;
+  preview?: {
+    kind: "write" | "edit";
+    path: string;
+    truncated?: boolean;
+    blocks: { before?: string; after: string }[];
+  };
 }
 
 export function bridge(): DesktopBridge | undefined {

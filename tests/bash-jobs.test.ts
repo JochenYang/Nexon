@@ -31,7 +31,8 @@ test("runBash: a timed-out command is killed and reported", async () => {
   const r = await runBash("sleep 30", dir, 1, filterEnv(process.env, { inherit: "core" }));
   assert.equal(r.timedOut, true);
   assert.ok(r.durationMs < 5000);
-  fs.rmSync(dir, { recursive: true, force: true });
+  // The headless conhost Windows gave the stopped command can hold the folder for a moment.
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 12, retryDelay: 120 });
 });
 
 test("filterEnv: inherit=core drops key-like vars but keeps PATH", () => {

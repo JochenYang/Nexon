@@ -47,6 +47,8 @@ import { Message, MessageBubble, MessageBubbleContent, MessageContent } from "@/
 import { MessageScroller } from "@/components/agents/message-scroller";
 import { PromptInput } from "@/components/agents/prompt-input";
 import { QueuedInputs } from "@/components/agents/queued-inputs";
+import { ApprovalWindow } from "@/views/approval-window";
+import { QuickWindow } from "@/views/quick-window";
 import { TodoList, type TodoItem as TodoRow } from "@/components/agents/todo-list";
 import { ToolApproval, ToolApprovalCode } from "@/components/agents/tool-approval";
 import { ToolResultOutput } from "@/components/agents/tool-result";
@@ -60,10 +62,10 @@ import { useCopy } from "@/lib/hooks/use-copy";
 import { codeLanguageOf, languageOf, patchToLines } from "@/lib/patch";
 import { CodeBlock } from "@/components/agents/code-block";
 import { warmAgentCode } from "@/components/agents/agent-code";
-import { threadTurns, type ThreadTurn } from "@/lib/thread-rows";
+import { stepRuns, threadTurns, type ThreadTurn } from "@/lib/thread-rows";
 import { durationText } from "@/lib/duration";
 import { useNowSeconds } from "@/lib/clock";
-import { answerTokens, generationMs, tokensPerSecond } from "@/lib/rate";
+import { generationRate, tokensPerSecond } from "@/lib/rate";
 import { nextReveal, startReveal } from "@/lib/reveal";
 import { endsThought, newTrack, place, type Track } from "@/lib/conversation/adapter";
 import { useAsync } from "./panels/shared";
@@ -163,7 +165,8 @@ type Item =
   | { id: string; kind: "stats"; outputTokens: number; inputTokens: number; cachedTokens: number;
       modelMs: number; streamMs: number; /** The answer's tokens in the calls that have a writing window. */
       rateTokens: number; calls: number; /** Calls whose request no longer started with the previous one's prefix. */
-      diverged: number; endedAt?: number }
+      diverged: number; /** Some of the speed came from whole-call throughput, not a writing window. */
+      rateApprox?: boolean; endedAt?: number }
   // A line the page adds between the messages, saying what happened around them. Which kind it is
   // decides its words: the page translates them, so they are not the service's own English.
   | { id: string; kind: "note"; text: string; note?: "stall-warning" | "stall-stop" | "compacting" | "compacted" | "auto-compacted" | "context-edited" | "compact-failed" | "retracted" | "retract-failed" | "retract-no-files" | "retract-kept-files"; tokens?: number; summary?: string; usage?: number; window?: number }
@@ -173,7 +176,9 @@ type Item =
   | { id: string; kind: "approval"; approvalId: string; command: string; description?: string;
       reason?: string; status: "pending" | "approved" | "denied"; preview?: ApprovalPreview;
       /** How many values the service hid from this card; the command it runs is the whole one. */
-      redacted?: number }
+      redacted?: number;
+      /** The person had allowed this operation before, but what it covered has changed since. */
+      stale?: true }
   // What a scheduled task left in the assistant's conversation when it ran: the prompt it was
   // given, and the reply it came back with. Nothing here was said by the person in this turn.
   | { id: string; kind: "scheduled"; scheduleId: string; prompt: string; reply: string;
@@ -400,22 +405,22 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       // What the call used belongs to the turn the person's last message started.
       const usage = (ev.usage ?? {}) as { promptTokens?: unknown; completionTokens?: unknown; cachedPromptTokens?: unknown };
       const count = (value: unknown) => (typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0);
-      // The time this call spent writing its answer, and the tokens it wrote in that time. A call
-      // that wrote no answer has no window, and its own duration is not a stand-in for one — the
-      // wait before the model says anything is not time it spent writing. The tokens of a call with
-      // no window are left out of the speed as well, so that the speed is always tokens over the
-      // time those tokens were written in.
-      const streamMs = generationMs(
-        typeof ev.answerStartMs === "number" ? ev.answerStartMs : null,
-        typeof ev.answerEndMs === "number" ? ev.answerEndMs : null,
+      // The reference client's figure: all output tokens over first-content-to-end. An old journal
+      // has no `firstContentMs`; the first answer piece stands in for it.
+      const rate = generationRate(
+        count(usage.completionTokens),
+        count(ev.durationMs),
+        count(ev.firstContentMs) || count(ev.answerStartMs),
       );
       const added = {
         outputTokens: count(usage.completionTokens),
         inputTokens: count(usage.promptTokens),
         cachedTokens: count(usage.cachedPromptTokens),
         modelMs: count(ev.durationMs),
-        streamMs,
-        rateTokens: streamMs > 0 ? answerTokens(count(usage.completionTokens), count(ev.answerChars), count(ev.thinkingChars)) : 0,
+        streamMs: rate?.ms ?? 0,
+        rateTokens: rate?.tokens ?? 0,
+        // The figure is the reference client's own definition, not a fallback: no caveat marker.
+        rateApprox: false,
         calls: 1,
         // A call whose prefix changed cannot read what the previous one wrote into the cache.
         diverged: ev.prefix === "diverged" ? 1 : 0,
@@ -432,6 +437,7 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
         modelMs: stats.modelMs + added.modelMs,
         streamMs: stats.streamMs + added.streamMs,
         rateTokens: stats.rateTokens + added.rateTokens,
+        rateApprox: (stats.rateApprox ?? false) || added.rateApprox,
         calls: stats.calls + 1,
         diverged: stats.diverged + added.diverged,
       }, ...settled.slice(index + 1)];
@@ -566,6 +572,7 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
         command: String(ev.command ?? ""), description: String(ev.description ?? ""),
         reason: String(ev.reason ?? "confirm"), status: "pending", preview: approvalPreview(ev.preview),
         ...(typeof ev.redacted === "number" && ev.redacted > 0 ? { redacted: ev.redacted } : {}),
+        ...(ev.stale === true ? { stale: true as const } : {}),
       }];
     case "scheduled_run":
       // A task that ran on its own: it is drawn where it happened, with the prompt it was given
@@ -781,8 +788,7 @@ function TurnProgress({ items }: { items: Item[] }) {
   );
 }
 
-function useTheme(theme: string | undefined) {
-  useEffect(() => {
+function useTheme(theme: string | undefined) {  useEffect(() => {
     const media = window.matchMedia("(prefers-color-scheme: dark)");
     const apply = () => {
       const dark = theme === "dark" || ((theme === undefined || theme === "system") && media.matches);
@@ -795,6 +801,18 @@ function useTheme(theme: string | undefined) {
       return () => media.removeEventListener("change", apply);
     }
   }, [theme]);
+}
+
+/**
+ * The text scale setting: one step smaller or larger than the design's own scale. It only sets an
+ * attribute; the five size tokens follow it in `index.css`, so spacing and motion stay as they are.
+ */
+function useFontScale(scale: string | undefined) {
+  useEffect(() => {
+    const value = scale === "small" || scale === "large" ? scale : "default";
+    if (value === "default") delete document.documentElement.dataset.fontScale;
+    else document.documentElement.dataset.fontScale = value;
+  }, [scale]);
 }
 
 /** What `/api/boot.js` applied before the first frame: the theme when it named one of the three, and the language. */
@@ -828,6 +846,7 @@ export default function App() {
   }, [locale]);
 
   useTheme(settings.web_theme as string | undefined);
+  useFontScale(settings.font_scale as string | undefined);
 
   const changeSetting = useCallback(async (key: string, value: unknown): Promise<string | null> => {
     setSettings((current) => ({ ...current, [key]: value }));
@@ -851,13 +870,24 @@ export default function App() {
     }
   }, []);
 
+  // A window that is not the workspace says so in its address: the shell opens this same page
+  // with `?window=approval` or `?window=quick`, and that view takes the workspace's place.
+  const windowKind = new URLSearchParams(window.location.search).get("window");
   return (
     <I18nProvider locale={locale}>
-      {!splashed && <SplashGate onDone={() => {
-        sessionStorage.setItem("nexon.splashed", "1");
-        setSplashed(true);
-      }} />}
-      <Workbench settings={settings} changeSetting={changeSetting} />
+      {windowKind === "approval" ? (
+        <ApprovalWindow />
+      ) : windowKind === "quick" ? (
+        <QuickWindow />
+      ) : (
+        <>
+          {!splashed && <SplashGate onDone={() => {
+            sessionStorage.setItem("nexon.splashed", "1");
+            setSplashed(true);
+          }} />}
+          <Workbench settings={settings} changeSetting={changeSetting} />
+        </>
+      )}
     </I18nProvider>
   );
 }
@@ -1311,6 +1341,19 @@ function Workbench({ settings, changeSetting }: {
         // The queue changed: a message was queued, taken back, or started its turn.
         if ((event.type === "queue_changed" || event.type === "unqueued") && event.state) {
           setSession(event.state as SessionState);
+        }
+        // A question that arrives while the person is in another application gets a window of its
+        // own; with this window in front, the card in the conversation is the question.
+        if (event.type === "approval_request" && !document.hasFocus()) {
+          void bridge()?.openApprovalWindow?.({
+            approvalId: String(event.id ?? ""),
+            sessionId,
+            command: String(event.command ?? ""),
+            ...(typeof event.description === "string" ? { description: event.description } : {}),
+            ...(typeof event.reason === "string" ? { reason: event.reason } : {}),
+            ...(event.stale === true ? { stale: true } : {}),
+            ...(approvalPreview(event.preview) ? { preview: approvalPreview(event.preview) } : {}),
+          });
         }
         if (event.type === "todo") {
           setTodos(readTodos(event));
@@ -2343,6 +2386,33 @@ function Workbench({ settings, changeSetting }: {
   const todoItems = todos ?? [];
   /** The messages waiting for the running turn to end; the service's own list, not a guess. */
   const queued = session?.queued_messages ?? [];
+  /** What the last action on the queue could not do; it goes when the queue itself changes. */
+  const [queuedNote, setQueuedNote] = useState<string | null>(null);
+  const queuedKey = queued.map((entry) => entry.id).join("\u0000");
+  /**
+   * The queue order the note on screen explains. A refused order is followed by a re-read of the
+   * queue, and that re-read is the very change the note is about: it must not clear the note that
+   * was written for it.
+   */
+  const noteKey = useRef<string | null>(null);
+  useEffect(() => {
+    if (noteKey.current === queuedKey) return;
+    noteKey.current = null;
+    setQueuedNote(null);
+  }, [queuedKey]);
+  /** Show a note about the queue in the order `key`; it stays until the queue is in another order. */
+  const showQueuedNote = (note: string, key: string) => {
+    noteKey.current = key;
+    setQueuedNote(note);
+  };
+  /** Why a queue action was refused, in the page's words; the service's own text is the fallback. */
+  const queueRefusal = (failure: unknown): string => {
+    const code = (failure as { code?: string } | null)?.code;
+    if (code === "queue-attachments") return t("queuedNowAttachments");
+    if (code === "queue-idle") return t("queuedNowIdle");
+    if (code === "queue-mismatch") return t("queuedReorderRefused");
+    return t("queuedActionFailed", { error: failure instanceof Error ? failure.message : String(failure) });
+  };
   /**
    * The keys under the composer. While a turn runs, Enter and Ctrl+Enter are the two ways to send.
    * With nothing running both keys send at once, so only one of them is named.
@@ -2541,6 +2611,15 @@ function Workbench({ settings, changeSetting }: {
             placementKey={placement}
             busy={busy}
             jumpButton
+            // The beUI rail: one tick per message, the one on screen marked, a preview on hover.
+            // It replaces the scrollbar, which is the component's own design for it.
+            navigation="rail"
+            railMessages="user"
+            navigationLabel={t("messageNavigation")}
+            // The rail sits 4 px from the window edge by default; at this width that reads as
+            // glued to the frame. The inset keeps it clear of the edge while the viewport's own
+            // `pr-10` still leaves room for it.
+            railClassName="right-3"
           >
             {!sessionId && (
               <div data-testid="empty-state" className="mx-auto flex w-full max-w-2xl flex-1 flex-col items-center justify-center gap-8 text-center">
@@ -2724,9 +2803,49 @@ function Workbench({ settings, changeSetting }: {
                     items={queued}
                     title={t("queuedTitle", { count: queued.length })}
                     removeLabel={t("queuedRemove")}
+                    sendNowLabel={t("queuedSendNow")}
+                    dragLabel={t("queuedDrag")}
+                    note={queuedNote}
                     onRemove={(id) => {
                       if (!sessionId) return;
                       void api.unqueue(sessionId, id).then((data) => setSession(data.state), () => undefined);
+                    }}
+                    onReorder={(ids) => {
+                      if (!sessionId) return;
+                      // The rows move at once, the way the model list does, so a dropped row does
+                      // not jump back to its old place while the service is asked. A list that is
+                      // not the queue is left for the service to refuse, and the rows stay put.
+                      setSession((current) => {
+                        if (!current) return current;
+                        const byId = new Map(current.queued_messages.map((entry) => [entry.id, entry]));
+                        const next = ids
+                          .map((id) => byId.get(id))
+                          .filter((entry): entry is SessionState["queued_messages"][number] => entry !== undefined);
+                        if (next.length !== current.queued_messages.length) return current;
+                        return { ...current, queued_messages: next };
+                      });
+                      void api.reorderQueue(sessionId, ids).then(
+                        (data) => setSession(data.state),
+                        (failure) => {
+                          const note = queueRefusal(failure);
+                          // What the queue really is after a refused order: the service's own list.
+                          // The note belongs to that list, so the re-read does not take it away.
+                          void api.session(sessionId).then(
+                            (data) => {
+                              setSession(data.state);
+                              showQueuedNote(note, data.state.queued_messages.map((entry) => entry.id).join("\u0000"));
+                            },
+                            () => showQueuedNote(note, queuedKey),
+                          );
+                        },
+                      );
+                    }}
+                    onPromote={(id) => {
+                      if (!sessionId) return;
+                      void api.promoteQueue(sessionId, id).then(
+                        (data) => setSession(data.state),
+                        (failure) => showQueuedNote(queueRefusal(failure), queuedKey),
+                      );
                     }}
                   />
                 </div>
@@ -2847,6 +2966,9 @@ function Workbench({ settings, changeSetting }: {
                           <ContextMeter
                             segments={contextSegments}
                             limit={contextLimit}
+                            cacheHit={session && session.input_tokens
+                              ? { cached: session.cached_tokens ?? 0, input: session.input_tokens }
+                              : undefined}
                             side="top"
                             align="end"
                             // The service folds the older messages into a summary on its own: no model
@@ -3502,6 +3624,23 @@ const markdownComponents = (grow: boolean): Components => {
         />,
       );
     },
+    // A table is drawn by Markdown as bare elements, and the page carries no typography plugin:
+    // without cell padding the columns ran into each other and a row read as one line. The frame
+    // scrolls sideways when the table is wider than the reply instead of squeezing its columns.
+    table: ({ children }) => (
+      <div className="scrollbar-visible my-2 w-full overflow-x-auto">
+        <table className="w-full border-collapse text-caption">{children}</table>
+      </div>
+    ),
+    thead: ({ children }) => <thead className="border-b border-border">{children}</thead>,
+    tr: ({ children }) => <tr className="border-b border-border/60 last:border-b-0">{children}</tr>,
+    th: ({ children, style }) => (
+      <th style={style} className="whitespace-nowrap px-2.5 py-1.5 text-left align-top font-medium text-foreground">{children}</th>
+    ),
+    td: ({ children, style }) => (
+      <td style={style} className="px-2.5 py-1.5 align-top text-foreground/90">{children}</td>
+    ),
+    hr: () => <hr className="my-3 border-border" />,
   };
 };
 
@@ -3736,11 +3875,13 @@ function StepRow({ item }: { item: ToolRow }) {
  * the group did, and folds. An approval the person has not answered keeps the group open: folding
  * it away would hide the question the turn is waiting on.
  */
-function StepGroup({ rows, cwd, sessionId, onApprove }: {
+function StepGroup({ rows, cwd, sessionId, onApprove, showThinking }: {
   rows: { item: Item }[];
   cwd: string;
   sessionId: string | null;
   onApprove: (id: string, allow: boolean) => Promise<void>;
+  /** A thought inside the stretch is drawn in its panel, and folds with it like every other row. */
+  showThinking: boolean;
 }) {
   const { t } = useI18n();
   const reduce = useReducedMotion() ?? false;
@@ -3787,7 +3928,8 @@ function StepGroup({ rows, cwd, sessionId, onApprove }: {
       <AgentDisclosure open={open} className="grid gap-0.5 pl-3">
         {rows.map(({ item }) => (item.kind === "tool"
           ? <StepRow key={item.id} item={item} />
-          : <ThreadItem key={item.id} item={item} cwd={cwd} sessionId={sessionId} live={false} onApprove={onApprove} />))}
+          : <ThreadItem key={item.id} item={item} cwd={cwd} sessionId={sessionId} live={false}
+              onApprove={onApprove} showThinking={showThinking} />))}
       </AgentDisclosure>
     </div>
   );
@@ -3971,21 +4113,14 @@ const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current,
   // whatever the turn does next.
   const turnOver = !(busy && current);
   const startedAt = user?.kind === "user" ? user.at : undefined;
-  // What the turn did, as steps: calls that ran one after another are one group; a thought or a
-  // reply between two calls ends the group. A group of one is drawn on its own, so a lone call is
-  // never hidden behind a summary. Everything else — the thoughts, the notes, the changed files,
-  // the reply — stays where it happened.
-  const runs: { at: number; rows: { item: Item; index: number }[] }[] = [];
-  shown.forEach((item, index) => {
-    if (item.kind !== "tool" && item.kind !== "approval") return;
-    const open = runs[runs.length - 1];
-    if (open && open.at + open.rows.length === index) {
-      open.rows.push({ item, index });
-      return;
-    }
-    runs.push({ at: index, rows: [{ item, index }] });
-  });
-  const runAt = new Map(runs.flatMap((run) => run.rows.map((row) => [row.index, run] as const)));
+  // What the turn did, as stretches of work: the calls it ran without an answer between them, with
+  // the thoughts they had. Two or more calls fold into one line — a thought between them does not
+  // cut the fold in two — while a lone call is drawn as itself, so it is never hidden behind a
+  // summary. Everything else (the notes, the changed files, the reply) stays where it happened.
+  const runs = stepRuns(shown);
+  const runAt = new Map(runs
+    .filter((run) => run.tools > 1)
+    .flatMap((run) => run.rows.map((row) => [row.index, run] as const)));
   return (
     <>
       {user?.kind === "user" ? (
@@ -4066,17 +4201,9 @@ const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current,
               if (run) {
                 // A group is drawn once, where its first call happened.
                 if (index !== run.at) return null;
-                if (run.rows.length > 1) {
-                  return (
-                    <StepGroup key={`group-${item.id}`} rows={run.rows} cwd={cwd} sessionId={sessionId} onApprove={onApprove} />
-                  );
-                }
                 return (
-                  <div key={item.id} className="w-full">
-                    {item.kind === "tool"
-                      ? <StepRow item={item} />
-                      : <ThreadItem item={item} cwd={cwd} sessionId={sessionId} live={live} onApprove={onApprove} />}
-                  </div>
+                  <StepGroup key={`group-${item.id}`} rows={run.rows} cwd={cwd} sessionId={sessionId}
+                    onApprove={onApprove} showThinking={showThinking} />
                 );
               }
               return (
@@ -4143,7 +4270,15 @@ function TurnFooter({ stats, startedAt }: { stats: StatsRow; startedAt?: number 
       {time ? <span>{time}</span> : null}
       {seconds !== null ? <span>{t("turnTook", { duration: durationText(seconds, t) })}</span> : null}
       {stats.outputTokens > 0 ? <span>{t("turnTokens", { count: stats.outputTokens })}</span> : null}
-      {rate !== null ? <span>{t("turnSpeed", { rate })}</span> : null}
+      {rate !== null ? (
+        <span
+          data-testid="turn-speed"
+          data-approx={stats.rateApprox ? "true" : undefined}
+          title={stats.rateApprox ? t("turnSpeedApproxHint") : undefined}
+        >
+          {stats.rateApprox ? t("turnSpeedApprox", { rate }) : t("turnSpeed", { rate })}
+        </span>
+      ) : null}
       {cached !== null ? <span data-testid="turn-cache">{t("turnCacheHit", { percent: cached })}</span> : null}
       {stats.diverged > 0 ? <span data-testid="turn-prefix-changed">{t("turnPrefixChanged", { count: stats.diverged })}</span> : null}
     </div>
@@ -4284,16 +4419,22 @@ const ThreadItem = memo(function ThreadItem({ item, cwd, sessionId, live, onAppr
     const reason = item.reason === "plan" ? t("approvalReasonPlan")
       : item.reason === "outside" ? t("approvalReasonOutside")
         : item.reason === "network" ? t("approvalReasonNetwork")
-          : item.reason === "broad" ? t("approvalReasonBroad") : t("approvalReasonConfirm");
+          : item.reason === "broad" ? t("approvalReasonBroad")
+            : item.reason === "opaque" ? t("approvalReasonOpaque") : t("approvalReasonConfirm");
     return (
       <ToolApproval
         // A question as short as its command: the card is as wide as what it asks, up to a cap
         // that keeps a long command readable.
         className="w-fit max-w-[min(36rem,100%)]"
         tool={item.command}
-        title={t("approvalTitle")}
+        title={item.stale ? t("approvalStaleTitle") : t("approvalTitle")}
         description={
           <div className="grid gap-0.5">
+            {/* A grant the person gave before no longer covers what this command would touch now:
+                the card says so instead of asking as if it had never been allowed. */}
+            {item.stale ? (
+              <span data-testid="approval-stale" className="text-foreground">{t("approvalStale")}</span>
+            ) : null}
             <span>{reason}</span>
             {/* The card shows the command with the secrets taken out; what runs is the whole one,
                 so the card says how much it left out rather than letting it pass as the command. */}

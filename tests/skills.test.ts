@@ -214,6 +214,73 @@ test("skillPrompt: names, descriptions and paths only, never the body", () => {
   assert.equal(skillPrompt([]), "");
 });
 
+test("skillPrompt: the budget follows a share of the context window", () => {
+  const home = tmpDir("skills-budget-home");
+  const cwd = tmpDir("skills-budget-cwd");
+  const root = path.join(home, "skills");
+  for (let index = 0; index < 40; index++) {
+    writeSkill(root, `skill-${index}`, `BODY_${index}`, {
+      description: `a long description for skill number ${index}, long enough to fill the list`,
+    });
+  }
+  const skills = listSkills({ home, cwd });
+
+  // No window keeps the old cap byte-for-byte, so an existing session sees no change.
+  const legacy = skillPrompt(skills);
+  assert.equal(legacy.length, 4000, "the legacy cap is still 4,000 characters");
+  assert.equal(
+    skillPrompt(skills, { contextWindowTokens: 200_000 }),
+    legacy,
+    "0.5% of a 200k-token window is the same 4,000-character cap",
+  );
+
+  // An 8k-token window's 0.5% share would be 160 characters; the floor keeps the list usable.
+  const small = skillPrompt(skills, { contextWindowTokens: 8_000 });
+  assert.equal(small.length, 2000);
+  assert.ok(small.length < legacy.length, "the injected length changes with the window");
+  assert.ok(small.includes("skill list truncated"), "the truncation marker is unchanged");
+
+  // The share is bounded at both ends: a tiny window still gets the floor, a huge one the ceiling.
+  assert.equal(skillPrompt(skills, { contextWindowTokens: 1_000 }).length, 2000);
+  assert.equal(skillPrompt(skills, { contextWindowTokens: 10_000_000 }).length, 8000);
+
+  // An explicit cap wins over a window, and the ratio is adjustable.
+  assert.equal(skillPrompt(skills, { maxChars: 300, contextWindowTokens: 200_000 }).length, 300);
+  assert.equal(skillPrompt(skills, { contextWindowTokens: 100_000, ratio: 0.01 }).length, 4000);
+  // A nonsensical window falls back to the old cap instead of producing an empty block.
+  assert.equal(skillPrompt(skills, { contextWindowTokens: 0 }).length, 4000);
+});
+
+test("skills: tier default_false stays out of the prompt until it is turned on", () => {
+  const home = tmpDir("skills-tier-home");
+  const cwd = tmpDir("skills-tier-cwd");
+  const root = path.join(home, "skills");
+  writeSkill(root, "always-on", "ALWAYS_BODY", { description: "listed by default" });
+  writeSkill(root, "opt-in", "OPT_IN_BODY", {
+    description: "only when enabled",
+    frontmatter: "---\nname: opt-in\ndescription: only when enabled\ntier: default_false\n---\n",
+  });
+  writeSkill(root, "typo", "TYPO_BODY", {
+    description: "unknown tier",
+    frontmatter: "---\nname: typo\ndescription: unknown tier\ntier: sometimes\n---\n",
+  });
+  const skills = listSkills({ home, cwd });
+  assert.equal(skills.find((skill) => skill.name === "opt-in")?.tier, "default_false");
+  assert.equal(skills.find((skill) => skill.name === "always-on")?.tier, "always");
+  assert.equal(skills.find((skill) => skill.name === "typo")?.tier, "always", "an unknown tier keeps the old default");
+
+  const off = skillPrompt(skills);
+  assert.match(off, /always-on/);
+  assert.ok(!off.includes("only when enabled"), "a default_false skill is not listed by default");
+  assert.ok(!off.includes("OPT_IN_BODY"), "the body is never listed");
+
+  const on = skillPrompt(skills, { enabled: ["opt-in"] });
+  assert.match(on, /only when enabled/);
+  // `$name` is an explicit choice, so it expands even a default_false skill.
+  const expanded = expandSkill("opt-in", "", { home, cwd });
+  assert.ok(expanded?.includes("SKILL.md"));
+});
+
 test("hooks: user and project configs merge by event, user first", () => {
   const home = tmpDir("hooks-merge-home");
   const cwd = tmpDir("hooks-merge-cwd");

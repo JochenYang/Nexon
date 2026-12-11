@@ -2,7 +2,7 @@
 
 /** General, Appearance and Shortcuts: the pages whose settings are a handful of choices. */
 
-import { useState } from "react";
+import { useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { Button } from "@/components/motion/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/motion/select";
 import { Switch } from "@/components/motion/switch";
@@ -121,17 +121,31 @@ export function AppearancePage({ settings, change }: ChoicePageProps) {
           </SelectContent>
         </Select>
       </Row>
+      <Row label={t("fontSize")} hint={t("fontSizeHint")}>
+        <Select value={String(settings.font_scale ?? "default")} onValueChange={(value) => change("font_scale", value)}>
+          <SelectTrigger compact className="w-44" aria-label={t("fontSize")} data-testid="font-scale-select"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value="small">{t("fontSizeSmall")}</SelectItem>
+            <SelectItem value="default">{t("fontSizeDefault")}</SelectItem>
+            <SelectItem value="large">{t("fontSizeLarge")}</SelectItem>
+          </SelectContent>
+        </Select>
+      </Row>
     </Card>
   );
 }
 
-/** What each shortcut does; the keys are the app's, shown as they are bound. */
-export const SHORTCUTS: { label: string; keys: string; mac?: string }[] = [
-  { label: "shortcutNew", keys: "Ctrl+N", mac: "⌘N" },
-  { label: "shortcutSettings", keys: "Ctrl+,", mac: "⌘," },
-  { label: "shortcutFolder", keys: "Ctrl+O", mac: "⌘O" },
-  { label: "shortcutSearch", keys: "Ctrl+K", mac: "⌘K" },
-  { label: "shortcutSidebar", keys: "Ctrl+B", mac: "⌘B" },
+/** What each shortcut does; the keys are the app's defaults, shown as they are bound. */
+export const SHORTCUTS: { action: string; label: string; keys: string; mac?: string }[] = [
+  { action: "new", label: "shortcutNew", keys: "Ctrl+N", mac: "⌘N" },
+  { action: "settings", label: "shortcutSettings", keys: "Ctrl+,", mac: "⌘," },
+  { action: "folder", label: "shortcutFolder", keys: "Ctrl+O", mac: "⌘O" },
+  { action: "find", label: "shortcutSearch", keys: "Ctrl+K", mac: "⌘K" },
+  { action: "sidebar", label: "shortcutSidebar", keys: "Ctrl+B", mac: "⌘B" },
+];
+const KEY_DEFAULTS = Object.fromEntries(SHORTCUTS.map((row) => [row.action,
+  `CmdOrCtrl+${row.keys.slice("Ctrl+".length)}`])) as Record<string, string>;
+const FIXED_SHORTCUTS = [
   { label: "shortcutPanels", keys: "Alt+1 … 9", mac: "⌥1 … 9" },
   { label: "shortcutSend", keys: "Enter" },
   { label: "shortcutNewLine", keys: "Shift+Enter" },
@@ -139,12 +153,88 @@ export const SHORTCUTS: { label: string; keys: string; mac?: string }[] = [
   { label: "shortcutClose", keys: "Esc" },
 ];
 
-export function ShortcutsPage() {
+/** How a saved accelerator reads on this machine. */
+function acceleratorText(value: string, mac: boolean): string {
+  return mac
+    ? value.replace(/CmdOrCtrl|CommandOrControl/g, "⌘").replace(/Alt|Option/g, "⌥").replace(/Shift/g, "⇧").replace(/\+/g, "")
+    : value.replace(/CmdOrCtrl|CommandOrControl/g, "Ctrl");
+}
+
+/** The accelerator a key press means, or null for a bare key or a modifier alone. */
+function acceleratorFrom(event: ReactKeyboardEvent, mac: boolean): string | null {
+  if (["Control", "Meta", "Alt", "Shift"].includes(event.key)) return null;
+  const modifiers: string[] = [];
+  if (event.ctrlKey || event.metaKey) modifiers.push(mac ? "Command" : "Ctrl");
+  if (event.altKey) modifiers.push(mac ? "Option" : "Alt");
+  if (event.shiftKey) modifiers.push("Shift");
+  if (modifiers.length === 0) return null;
+  const named: Record<string, string> = {
+    " ": "Space", ArrowUp: "Up", ArrowDown: "Down", ArrowLeft: "Left", ArrowRight: "Right",
+    Escape: "Esc", Enter: "Enter", Backspace: "Backspace", Delete: "Delete", Tab: "Tab",
+    ",": ",", ".": ".", "/": "/", ";": ";", "'": "'", "[": "[", "]": "]", "\\": "\\", "-": "-", "=": "=", "`": "`",
+  };
+  const key = named[event.key] ?? (event.key.length === 1 ? event.key.toUpperCase() : event.key);
+  return [...modifiers, key].join("+");
+}
+
+export function ShortcutsPage({ settings, change }: ChoicePageProps) {
   const { t } = useSettingsStrings();
   const mac = bridge()?.platform === "darwin";
+  const saved = (settings.keybindings && typeof settings.keybindings === "object")
+    ? settings.keybindings as Record<string, unknown>
+    : {};
+  const value = (action: string) => typeof saved[action] === "string" && saved[action] ? String(saved[action]) : KEY_DEFAULTS[action];
+  /** The action whose next key press is being recorded, and why the last one was refused. */
+  const [listening, setListening] = useState<string | null>(null);
+  const [refusal, setRefusal] = useState<string | null>(null);
+
+  const assign = (event: ReactKeyboardEvent) => {
+    if (!listening) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const next = acceleratorFrom(event, mac);
+    if (!next) return;
+    const taken = SHORTCUTS.find((row) => row.action !== listening && value(row.action) === next);
+    if (taken) {
+      setRefusal(t("shortcutConflict", { name: t(taken.label) }));
+      setListening(null);
+      return;
+    }
+    setRefusal(null);
+    setListening(null);
+    change("keybindings", { ...saved, [listening]: next });
+    void bridge()?.rebuildMenu?.();
+  };
+
   return (
     <Card title={t("cardShortcuts")}>
       {SHORTCUTS.map((row) => (
+        <Row key={row.action} label={t(row.label)} hint={listening === row.action ? t("shortcutPress") : undefined}>
+          <button
+            type="button"
+            data-testid={`shortcut-${row.action}`}
+            aria-label={`${t(row.label)}: ${t("shortcutChange")}`}
+            onKeyDown={(event) => {
+              if (listening === row.action) assign(event);
+              else if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setListening(row.action); setRefusal(null); }
+            }}
+            onClick={() => { setListening(row.action); setRefusal(null); }}
+            className={`rounded-md border px-2 py-1 text-caption tabular-nums outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring ${
+              listening === row.action ? "border-ring text-foreground" : "border-border text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            {listening === row.action ? t("shortcutPress") : acceleratorText(value(row.action), mac)}
+          </button>
+        </Row>
+      ))}
+      {refusal ? <p className="px-3 pb-2 text-caption text-pen-pink" role="alert">{refusal}</p> : null}
+      <div className="flex justify-end px-3 py-2">
+        <Button variant="ghost" size="sm" data-testid="shortcuts-reset"
+          onClick={() => { change("keybindings", {}); setRefusal(null); void bridge()?.rebuildMenu?.(); }}>
+          {t("shortcutReset")}
+        </Button>
+      </div>
+      {FIXED_SHORTCUTS.map((row) => (
         <Row key={row.label} label={t(row.label)}>
           <Keys>{mac && row.mac ? row.mac : row.keys}</Keys>
         </Row>

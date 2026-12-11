@@ -106,7 +106,9 @@ test("interrupt: tool calls that never ran each get a result, so the conversatio
   const second = path.join(dir, "second.txt");
   // The model asks for two commands at once. The first takes a moment, and the turn is stopped
   // while it runs: the second is then never executed.
-  const slow = process.platform === "win32" ? "ping -n 4 127.0.0.1 > nul" : "sleep 3";
+  // `/dev/null`, not `nul`: Git Bash treats `nul` as an ordinary file name, and Windows cannot
+  // delete a folder holding a file with that reserved name, so this test's cleanup would fail.
+  const slow = process.platform === "win32" ? "ping -n 4 127.0.0.1 > /dev/null" : "sleep 3";
   const provider = new ScriptProvider([
     reply(null, [readCmd(slow, "c1"), readCmd(`echo x > "${second}"`, "c2")]),
   ]);
@@ -136,5 +138,7 @@ test("interrupt: tool calls that never ran each get a result, so the conversatio
   assert.deepEqual([...results].sort(), ["c1", "c2"], "both calls have a result");
   const late = saved.find((m) => m.role === "tool" && m.tool_call_id === "c2");
   assert.match(String(late?.content), /not run/i, "the result that was never run says so");
-  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  // The headless conhost Windows gave the stopped command can hold the folder for a moment after
+  // everything the command started is gone; the deletion waits that out.
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 12, retryDelay: 120 });
 });

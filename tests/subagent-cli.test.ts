@@ -379,11 +379,14 @@ test("a sub-agent started from bash gets its provider's env key, while an unrela
     }, home);
 
     const task = writeTask(home);
-    const childTask = path.join(home, "CHILD.md");
+    // The child's own files live inside the parent's folder, as the prompt tells the model to do
+    // (`--task-file SUBTASK.md --session SUBDIR`): a write outside the folder is refused now.
+    const childTask = path.join(work, "CHILD.md");
     fs.writeFileSync(childTask, "Reply with done.", "utf8");
-    const childSession = path.join(home, "child-session");
+    const childSession = path.join(work, "child-session");
 
-    // The path the model types as `"$NEXON_SELF"` must be executable in a plain shell. A launcher
+    // The harness sets NEXON_SELF to its own entry in the bash environment; the model is told to
+    // start a sub-agent with it, and that is the only spelling the sandbox trusts. A launcher
     // imports the real entry, so the CLI process's `argv[1]` is the launcher.
     const launcher = path.join(home, "nexon-cli.mjs");
     fs.writeFileSync(
@@ -393,8 +396,8 @@ test("a sub-agent started from bash gets its provider's env key, while an unrela
     );
     fs.chmodSync(launcher, 0o755);
     const command = [
-      shWord(launcher), "--task-file", shWord(childTask), "--session", shWord(childSession),
-      "--workdir", shWord(work), "--subagent", "child-agent", "--trust", "--quiet",
+      '"$NEXON_SELF"', "--task-file", shWord(childTask), "--session", shWord(childSession),
+      "--workdir", '"$PWD"', "--subagent", "child-agent", "--trust", "--quiet",
     ].join(" ") + `; printf 'OTHER=%s' "\${MY_OTHER_TOKEN-unset}"`;
     scripted = await authModelServer([{ bash: command }, "done"]);
     saveProvider(home, {

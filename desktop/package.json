@@ -5,6 +5,7 @@
   "description": "A local-first AI workbench with the Nexon harness.",
   "license": "MIT",
   "private": true,
+  "type": "commonjs",
   "main": "main.js",
   "scripts": {
     "start": "electron .",

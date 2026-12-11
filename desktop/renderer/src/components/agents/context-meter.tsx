@@ -40,6 +40,7 @@ export const contextMeterMessages = {
   danger: "Almost full. Older messages may be dropped.",
   compact: "Compact",
   compacting: "Compacting",
+  cacheHit: "Cache hits",
   warningReached: "Context window {percent}% full",
 };
 
@@ -60,6 +61,8 @@ export interface ContextMeterProps
   segments: ContextSegment[];
   /** Size of the context window in tokens. */
   limit: number;
+  /** Nexon: what this conversation has sent and how much the provider read from its cache. */
+  cacheHit?: { cached: number; input: number };
   /** Share of the window (0 to 1) where the meter turns to the warning color. Default: 0.8 */
   warnAt?: number;
   /** Share of the window (0 to 1) where the meter turns to the danger color. Default: 0.95 */
@@ -242,6 +245,7 @@ function MeterBar({ segments, ends, fill, springIn }: MeterBarProps) {
 export function ContextMeter({
   segments,
   limit,
+  cacheHit,
   warnAt = 0.8,
   dangerAt = 0.95,
   onCompact,
@@ -426,6 +430,13 @@ export function ContextMeter({
             </motion.li>
           );
         })}
+        {cacheHit && cacheHit.input > 0 ? (
+          <motion.li variants={ITEM} data-testid="context-cache" className="flex items-center gap-2 text-muted-foreground">
+            <span aria-hidden="true" className="size-2 shrink-0" />
+            <span className="min-w-0 flex-1 truncate">{t("cacheHit")}</span>
+            <span className="tabular-nums">{Math.round((cacheHit.cached / cacheHit.input) * 100)}%</span>
+          </motion.li>
+        ) : null}
         {known ? (
           <motion.li variants={ITEM} className="flex items-center gap-2 text-muted-foreground">
             <span aria-hidden="true" className="size-2 shrink-0 rounded-full border border-border" />

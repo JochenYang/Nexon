@@ -64,6 +64,9 @@ export interface SessionState {
   context_share: number | null;
   /** What the last call's request really weighed; null until a call has been answered. */
   context_actual?: number | null;
+  /** What this conversation has sent, and how much of it the provider read from its cache. */
+  input_tokens?: number;
+  cached_tokens?: number;
   cost: string;
   model_calls: number;
   commands: number;
@@ -253,6 +256,13 @@ export interface SearchStatus {
    * clears it. `reason` is what that source said about itself, never a key.
    */
   failure: { source: string; reason: string; at: number } | null;
+  /**
+   * The network rule in force: `null` means NEXON_NETWORK_ALLOWLIST is not set, so no host is
+   * restricted; an empty array is a list that is set and empty, which refuses every host.
+   * Absent when the service that answers is older than this field; the page then says "not
+   * reported" instead of reading through it.
+   */
+  network?: { allowlist: string[] | null };
 }
 
 export interface ProviderRow {
@@ -432,6 +442,15 @@ export const api = {
   /** Takes one queued message back before the turn that follows reads it. */
   unqueue: (id: string, queueId: string) =>
     request<{ state: SessionState }>(`/api/sessions/${id}/unqueue`, { queue_id: queueId }),
+  /** Puts the queued messages in the order given; a list that is not the queue any more is refused. */
+  reorderQueue: (id: string, ids: string[]) =>
+    request<{ ok: true; state: SessionState }>(`/api/sessions/${id}/queue/reorder`, { ids }),
+  /** Sends one queued message into the running turn now; refused when no turn runs or it carries files. */
+  promoteQueue: (id: string, queueId: string) =>
+    request<{ ok: true; result: "steered"; n: number; state: SessionState }>(
+      `/api/sessions/${id}/queue/promote`,
+      { queue_id: queueId },
+    ),
   approve: (id: string, approvalId: string, allow: boolean) =>
     request<{ ok: true }>(`/api/sessions/${id}/approve`, { id: approvalId, allow }),
   config: (id: string, key: string, value: unknown) =>
@@ -498,7 +517,7 @@ export const api = {
     request<{ ok: true }>("/api/workbench/terminal", { action: "close", session: id, id: terminalId }),
   // What the session offers the model: skills, `/name` commands, hooks, MCP servers and file checkpoints.
   skills: (id: string) =>
-    request<{ skills: { name: string; description: string; path: string; source: string; error?: string }[] }>(
+    request<{ skills: { name: string; description: string; path: string; source: string; error?: string; tier?: "always" | "default_false" }[] }>(
       `/api/sessions/${id}/skills`),
   commands: (id: string) =>
     request<{ commands: { name: string; description: string; argumentHint?: string; source: string }[] }>(
@@ -553,7 +572,7 @@ export const api = {
       error?: string }>("/api/mcp"),
   reloadMcpWithoutSession: () => request<{ ok: true }>("/api/mcp/reload", {}),
   skillsWithoutSession: () =>
-    request<{ skills: { name: string; description: string; path: string; source: string; error?: string }[] }>("/api/skills"),
+    request<{ skills: { name: string; description: string; path: string; source: string; error?: string; tier?: "always" | "default_false" }[] }>("/api/skills"),
   hooksWithoutSession: () =>
     request<{ specs: { event: string; matcher?: string; command: string; source: string }[]; error?: string }>("/api/hooks/specs"),
   // The user's own MCP servers, written to `~/.nexon/mcp.json` only. A server this folder brings

@@ -39,3 +39,36 @@ export function threadTurns<T extends { kind: string }>(items: T[], previous?: T
   }
   return turns;
 }
+
+/** One stretch of work: the tools a turn ran without an answer between them, and the thoughts they had. */
+export interface StepRun<T> {
+  /** The index of the run's first row. */
+  at: number;
+  /** The run's rows, in order; reasoning sits between the calls it belongs to. */
+  rows: { item: T; index: number }[];
+  /** How many of the rows are calls (or approval questions); a run with one is drawn as that call. */
+  tools: number;
+}
+
+/**
+ * The rows of one turn as stretches of work. A thought between two calls does not end the stretch:
+ * it happened while the model was working, and a hidden thought must not cut one run of calls into
+ * several summary lines. An answer does end it — what the model said between two calls is read by
+ * the person, and belongs between them.
+ *
+ * A stretch keeps its row indices, so a caller can draw it where it happened.
+ */
+export function stepRuns<T extends { kind: string }>(rows: T[]): StepRun<T>[] {
+  const runs: StepRun<T>[] = [];
+  rows.forEach((item, index) => {
+    if (item.kind !== "tool" && item.kind !== "approval" && item.kind !== "reasoning") return;
+    const open = runs[runs.length - 1];
+    if (open && open.at + open.rows.length === index) {
+      open.rows.push({ item, index });
+      if (item.kind !== "reasoning") open.tools += 1;
+      return;
+    }
+    runs.push({ at: index, rows: [{ item, index }], tools: item.kind === "reasoning" ? 0 : 1 });
+  });
+  return runs;
+}

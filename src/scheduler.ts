@@ -420,6 +420,7 @@ export function unattendedVerdict(
   }
   if (verdict.action === "allow") return "allow";
   if (verdict.reason === "plan") return { deny: "the unattended policy is read-only" };
+  if (verdict.message) return { deny: verdict.message };
   return { deny: `the unattended policy (${mode}) does not allow this without an approval` };
 }
 

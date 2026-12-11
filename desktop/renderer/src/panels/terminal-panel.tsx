@@ -121,6 +121,7 @@ function TerminalView({
   onStarted,
   onReady,
   onRestart,
+  onExit,
 }: {
   sessionId: string;
   cwd: string;
@@ -131,12 +132,24 @@ function TerminalView({
   /** Hands the dock this terminal's clear action; `null` once the terminal is gone. */
   onReady: (clear: (() => void) | null) => void;
   onRestart: () => void;
+  /** The shell ended on its own. A clean exit closes the tab; a failure keeps its reason on screen. */
+  onExit: (code: number) => void;
 }) {
   const { t } = usePanelStrings();
   const hostRef = useRef<HTMLDivElement>(null);
   const [starting, setStarting] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [exit, setExit] = useState<number | null>(null);
+  /** The shell's ending is reported to the dock once, whichever path sees it first. */
+  const exitReported = useRef(false);
+  const onExitRef = useRef(onExit);
+  onExitRef.current = onExit;
+  const reportExit = (code: number) => {
+    setExit(code);
+    if (exitReported.current) return;
+    exitReported.current = true;
+    onExitRef.current?.(code);
+  };
 
   useEffect(() => {
     const host = hostRef.current;
@@ -147,6 +160,7 @@ function TerminalView({
     let reading = false;
     let stream: EventSource | null = null;
     let timer: number | null = null;
+    exitReported.current = false;
 
     // A fresh surface per run: xterm owns the DOM inside it, and a restart must
     // not inherit the previous shell's screen.
@@ -242,7 +256,7 @@ function TerminalView({
             if (item.output) term.write(item.output);
             cursor = item.cursor;
             if (item.exit !== null) {
-              setExit(item.exit);
+              reportExit(item.exit);
               stopPolling();
             }
           }
@@ -272,7 +286,7 @@ function TerminalView({
           if (data.output) term.write(data.output);
           cursor = data.cursor;
           if (typeof data.exit === "number") {
-            setExit(data.exit);
+            reportExit(data.exit);
             source.close();
             if (stream === source) stream = null;
           }
@@ -368,6 +382,9 @@ export function TerminalPanel({ sessionId, cwd, open = true, onClose }: {
   const [shells, setShells] = useState<ShellOption[]>([]);
   const [ready, setReady] = useState(false);
   const [tabs, setTabs] = useState<Tab[]>([]);
+  /** The tabs as they are now, for a terminal that ends between renders. */
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
   const [active, setActive] = useState("");
   /** What each tab's terminal reported starting: the shell's id and the folder it runs in. */
   const [started, setStarted] = useState<Record<string, { shell: string; cwd: string }>>({});
@@ -513,6 +530,15 @@ export function TerminalPanel({ sessionId, cwd, open = true, onClose }: {
               else delete clears.current[tab.key];
             }}
             onRestart={() => restartTab(tab.key)}
+            onExit={(code) => {
+              // A clean exit (the person typed `exit`, or closed the shell's input) ends the
+              // terminal: its tab goes, and the last one takes the dock with it. A shell that died
+              // with an error keeps its tab and the reason on screen.
+              if (code !== 0) return;
+              const remaining = tabsRef.current.filter((entry) => entry.key !== tab.key);
+              closeTab(tab.key);
+              if (remaining.length === 0) onClose?.();
+            }}
           />
         </div>
       ))}

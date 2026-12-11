@@ -2,6 +2,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { contentFingerprint, type FingerprintScope } from "./session.js";
 
 export type PermissionMode = "plan" | "confirm" | "autonomous" | "full";
 
@@ -10,7 +11,20 @@ export const MODES: PermissionMode[] = ["plan", "confirm", "autonomous", "full"]
 export interface Verdict {
   action: "allow" | "ask" | "deny";
   /** A code the page translates, never a sentence. */
-  reason?: "plan" | "outside" | "confirm" | "network" | "credential" | "broad";
+  reason?: "plan" | "outside" | "confirm" | "network" | "credential" | "broad" | "sandbox" | "opaque";
+  /**
+   * Set only on an `ask`: the person had granted this same operation, but the content the grant was
+   * given for changed, so the old answer no longer stands. The page can say that instead of showing
+   * a first-time question. The stale record is dropped when this is returned.
+   */
+  stale?: true;
+  /**
+   * Set on a `deny`: what to do instead, in one sentence for the model and the person. A code the
+   * page translates cannot carry that, and "the permission mode stopped it" would point the model
+   * at a mode that has no answer (a credential read or a write outside the folder is refused in
+   * every mode).
+   */
+  message?: string;
 }
 
 export interface CommandFacts {
@@ -22,7 +36,667 @@ export interface CommandFacts {
   credential: boolean;
   /** The command reads more than its text names: a glob, a recursive search, history, the environment. */
   broadRead: boolean;
+  /**
+   * The change the command would make names something outside the working folder, or something the
+   * text cannot place (a shell variable in a writing command). A read outside is not this: `outside`
+   * alone covers those.
+   */
+  writeOutside: boolean;
+  /**
+   * The command runs another program whose write location cannot be told from the text: an
+   * interpreter, a package runner, a path-shaped executable or a command this policy does not know.
+   * It is not a write outside by itself; it needs a person's answer in every mode but plan.
+   */
+  opaqueWrite: boolean;
+  /** A folder change whose target the text cannot place (`cd "$VAR"`). */
+  cwdUnconfirmed: boolean;
+  /** A `NEXON_*` assignment or a sub-agent flag that points somewhere the sandbox refuses. */
+  envProblem?: string | null;
+  /** Hosts the command reaches that the network allowlist does not name; empty when it is unset. */
+  blockedHosts: string[];
 }
+
+/* ---------------------------------------------------------------- approval memory */
+
+/**
+ * A grant the person gave to one operation is remembered against a content fingerprint, so it
+ * covers the same operation on the same content and nothing else. Two kinds of grant use it:
+ *
+ *  - A workspace-level grant (`{ kind: "workspace" }`) covers the whole folder. Any substantive
+ *    change anywhere under it invalidates the grant, which is the trust-level case.
+ *  - A rule-level grant (`{ kind: "paths" }`) covers only the files an operation names. An edit to
+ *    an unrelated file leaves it valid; an edit to one of those files invalidates it.
+ *
+ * Fingerprints follow the boundary documented on `contentFingerprint` in `session.ts`: a workspace
+ * grant is metadata only (size/mtime), a rule grant hashes the contents of the files it names,
+ * reads never change them, `.git` and `node_modules` are ignored, and a walk that hits its budget
+ * cannot vouch for the whole target. A grant lives for the process only; nothing here is written
+ * to disk, so a restart asks again. Fingerprints are cached until a write tool or bash call ends
+ * (`ApprovalLedger.invalidate`), which keeps the approval path from walking the tree on every ask.
+ */
+/**
+ * What a grant is checked against. `workspace` and `paths` are fingerprintable; `unresolvable`
+ * means the operation named a target this process cannot see (a shell-expanded home path, a
+ * variable, a process substitution), so no grant may be recorded for it: the next attempt asks
+ * again instead of relying on a fingerprint that never covered the real target.
+ */
+export type ApprovalScope = FingerprintScope | { kind: "unresolvable" };
+
+/** What a remembered grant is keyed by: the operation, not the content. */
+export interface ApprovalTarget {
+  name: string;
+  args: unknown;
+}
+
+export interface ApprovalLedgerOptions {
+  /** Paths (files or folders) the fingerprint must leave out, such as the session's own log. */
+  exclude?: string[];
+  /** Most entries a fingerprint walks; see `FingerprintOptions`. */
+  budget?: number;
+  /**
+   * How long a cached fingerprint may be reused, in milliseconds. It is a backstop for a change
+   * made outside this process (another editor, another session): such a change is not announced
+   * by a tool ending here, so without a limit it would stay invisible for the life of the grant.
+   * Defaults to `FINGERPRINT_CACHE_TTL_MS`.
+   */
+  ttlMs?: number;
+  /** Clock, injected by tests; defaults to `Date.now`. */
+  now?: () => number;
+}
+
+interface ApprovalRecord {
+  scope: ApprovalScope;
+  fingerprint: string;
+}
+
+interface FingerprintCacheEntry {
+  value: string | null;
+  at: number;
+}
+
+/** A cached fingerprint older than this is recomputed even without a write. */
+const FINGERPRINT_CACHE_TTL_MS = 2_000;
+
+const MAX_APPROVAL_PATHS = 32;
+const URL_SHAPED = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//;
+
+function normalizeScope(scope: ApprovalScope): ApprovalScope {
+  if (scope.kind !== "paths") return scope;
+  return { kind: "paths", paths: [...scope.paths].sort() };
+}
+
+function sameScope(a: ApprovalScope, b: ApprovalScope): boolean {
+  if (a.kind !== "paths" || b.kind !== "paths") return a.kind === b.kind;
+  return a.paths.length === b.paths.length && a.paths.every((entry, index) => entry === b.paths[index]);
+}
+
+/**
+ * On Windows the bash tool runs Git Bash, which maps a leading `/` to its own root (`/tmp`,
+ * `/dev/null`, `/c/...`). `path.resolve` would instead name `C:\\tmp` and the like, a path the
+ * command never touches. A UNC path (`\\\\host\\share`, also written `//host/share`) is refused
+ * too: `lstat` over a network share can block the process, and the command may reach the same
+ * share through another spelling. POSIX absolute paths are unaffected.
+ */
+function win32UnresolvablePath(value: string): boolean {
+  if (process.platform !== "win32") return false;
+  return value.startsWith("/") || value.startsWith("\\\\");
+}
+
+/** A value the bash tool's shell expands or maps: home, variable, process substitution, Windows root/UNC. */
+function bashExpandedTarget(value: string): boolean {
+  return value.startsWith("~")
+    || value.includes("$")
+    || value.includes("`")
+    || value.includes("<(")
+    || value.includes(">(")
+    || win32UnresolvablePath(value);
+}
+
+/**
+ * A value a shell expands or maps, plus `%NAME%`. Approval scope keeps `%NAME%` unresolvable: no
+ * grant is recorded for such an operation, so each attempt asks again. Nothing that passes the
+ * gate runs cmd or PowerShell today — the bash tool and the session shell are both Git Bash, and
+ * the terminal panel does not go through this policy at all — but a scope that assumed one shell's
+ * spelling would be wrong the day another executor is added, and asking again costs nothing. The
+ * credential check is the opposite: it follows the shell that actually runs the command, where
+ * `%NAME%` is a literal file name (see `bashExpandedTarget`).
+ */
+function unresolvableTarget(value: string): boolean {
+  return /%[A-Za-z_][A-Za-z0-9_]*%/.test(value) || bashExpandedTarget(value);
+}
+
+/* ------------------------------------------------------------------ network allowlist */
+
+/**
+ * The hosts a command may reach, from `NEXON_NETWORK_ALLOWLIST`: a comma or whitespace separated
+ * list of exact hosts (`docs.example.com`) and one-label wildcards (`*.example.com`, which also
+ * covers the bare domain). Case, a trailing dot and a pasted `https://` prefix are ignored.
+ *
+ * `null` means the variable is not set, and therefore that no host is restricted: that keeps the
+ * documented default experience (a fetch or a search works until an operator opts in) and makes
+ * the sandbox a switch a deployment turns on deliberately. An empty value is a set list with no
+ * entries, so every target is refused; that spelling makes the switch testable and leaves no
+ * "accidentally blank means allow" gap for whoever writes the configuration.
+ */
+export function networkAllowlist(env: NodeJS.ProcessEnv = process.env): string[] | null {
+  const raw = env.NEXON_NETWORK_ALLOWLIST;
+  if (raw === undefined) return null;
+  return raw.split(/[\s,]+/).map(normalizeHost).filter(Boolean);
+}
+
+function normalizeHost(value: string): string {
+  let raw = value.trim().toLowerCase();
+  if (!raw) return "";
+  if (raw.includes("://")) {
+    try {
+      raw = new URL(raw).hostname;
+    } catch {
+      return "";
+    }
+  }
+  raw = raw.replace(/^\[/, "").replace(/\]$/, "").replace(/\.$/, "");
+  // An entry written as `host:port` names the host, not the port; an IPv6 literal keeps its colons.
+  if (/^[^:]+:\d+$/.test(raw)) raw = raw.slice(0, raw.lastIndexOf(":"));
+  return raw;
+}
+
+/** Whether one host (a URL's `hostname`) is named by the allowlist. */
+export function hostAllowed(host: string, rules: readonly string[]): boolean {
+  const target = normalizeHost(host);
+  if (!target) return false;
+  return rules.some((rule) => {
+    const entry = normalizeHost(rule);
+    if (!entry) return false;
+    if (!entry.startsWith("*.")) return target === entry;
+    const base = entry.slice(2);
+    return target === base || target.endsWith(`.${base}`);
+  });
+}
+
+/** Download clients whose positional argument may name a host with no scheme (`curl host/x`). */
+const BARE_HOST_CLIENTS = new Set(["curl", "wget", "http", "https", "aria2c", "ftp"]);
+/** Commands whose own job is to reach a host. */
+const NETWORK_CLIENTS = new Set([
+  ...BARE_HOST_CLIENTS, "fetch", "sftp", "scp", "ssh", "nc", "netcat", "telnet", "dig", "nslookup", "host",
+]);
+/** git subcommands that contact (or record) a remote. `commit` and the rest do not. */
+const NETWORK_GIT = new Set(["clone", "fetch", "pull", "push", "ls-remote", "submodule", "remote"]);
+/** The outbound ones whose remote may live only in `.git/config`, invisible to the text. */
+const GIT_OUTBOUND = new Set(["fetch", "pull", "push", "ls-remote", "submodule"]);
+
+/**
+ * Deferred: a repository holds code the command text cannot show. `.git/config` can define
+ * `[alias] x = !cmd` and filter drivers, and git runs its hooks (pre-commit, pre-push, …). This
+ * policy cannot read them, so an alias or hook can still run a program the sandbox never saw. The
+ * precondition is the folder's trust decision — nothing runs in an untrusted folder, and an
+ * unattended run pins `.nexon/` — but reading `.git/config` to judge aliases is a follow-up.
+ */
+
+/** Options of a download client whose following word is a value, not a destination. */
+const BARE_VALUE_FLAGS = new Set([
+  "-o", "--output", "-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "-H", "--header",
+  "-X", "--request", "-A", "--user-agent", "-e", "--referer", "-u", "--user", "-b", "--cookie",
+  "-c", "--cookie-jar", "-T", "--upload-file", "-F", "--form", "-m", "--max-time", "-x", "--proxy",
+  "-U", "--proxy-user", "--retry", "--connect-timeout", "--cacert", "--cert", "--key", "--output-dir",
+  "-O", "--directory-prefix", "--user-agent-string",
+]);
+
+/** The host of a scp-style remote (`host:path`, `user@host:path`), or null for a local path. */
+function scpLikeHost(value: string): string | null {
+  const token = value.trim();
+  if (!token || token.startsWith("-") || token.includes("://")) return null;
+  if (/^[A-Za-z]:[\\/]/.test(token) || token.startsWith("/") || token.startsWith("\\")) return null;
+  if (token.startsWith(".") || token.startsWith("~") || token.includes("=")) return null;
+  const match = /^(?:[^@\s/\\]+@)?([A-Za-z0-9][A-Za-z0-9.-]*):[^\s/\\].*$/.exec(token);
+  return match ? normalizeHost(match[1]) : null;
+}
+
+/** The host of a value that starts with a scheme; `file:` is local and names no host. */
+function hostOfUrlText(value: string): string | null {
+  const token = value.trim();
+  const scheme = /^([A-Za-z][A-Za-z0-9+.-]*):\/\//.exec(token);
+  if (!scheme || scheme[1].toLowerCase() === "file") return null;
+  try {
+    return normalizeHost(new URL(token).hostname);
+  } catch {
+    const rest = token.slice(scheme[0].length);
+    return normalizeHost(rest.split(/[/?#]/)[0].replace(/^.*@/, ""));
+  }
+}
+
+/** The host of a host-and-path spelling a download client accepts (`curl host/x`, `curl user@host/x`). */
+function bareHostOf(value: string): string | null {
+  const token = value.trim();
+  if (!token || token.startsWith("-") || token.startsWith(".") || token.startsWith("~")) return null;
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(token) || /^[A-Za-z]:[\\/]/.test(token)) return null;
+  if (token.startsWith("/") || token.startsWith("\\") || !token.includes("/")) return null;
+  const host = token.split("/")[0].replace(/^.*@/, "");
+  if (!host || host === "." || host === ".." || host.includes("=")) return null;
+  return normalizeHost(host);
+}
+
+/** Every scheme URL inside a piece of text, for an interpreter whose code is the argument. */
+function scanSchemeUrls(text: string): string[] {
+  const out: string[] = [];
+  for (const match of text.matchAll(/[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"'<>`)\\]+/g)) {
+    const host = hostOfUrlText(match[0]);
+    if (host && !out.includes(host)) out.push(host);
+  }
+  return out;
+}
+
+/** The script a `bash -c '<script>'` runs, read from the raw segment so quotes keep it whole. */
+function shellDashCScript(segment: string): string | null {
+  const match = /\s-c\s+(?:"([^"]*)"|'([^']*)'|(\S+))/.exec(segment);
+  if (!match) return null;
+  return match[1] ?? match[2] ?? match[3] ?? null;
+}
+
+/** The words after `env`'s options and assignments: the command env would run. */
+function envCommand(args: string[]): string[] {
+  const withValue = new Set(["-u", "--unset", "-C", "--chdir", "-S", "--split-string"]);
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    if (arg === "--") return args.slice(index + 1);
+    if (arg.startsWith("-")) {
+      const flag = arg.split("=")[0];
+      if (!arg.includes("=") && withValue.has(flag)) index++;
+      continue;
+    }
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(arg)) continue;
+    return args.slice(index);
+  }
+  return [];
+}
+
+/** The command `xargs` would run, with its own value-taking options skipped. */
+function xargsCommand(args: string[]): string[] {
+  const withValue = new Set([
+    "-n", "-L", "-P", "-I", "-d", "-E", "-s", "-a", "--max-args", "--max-lines", "--max-procs",
+    "--replace", "--delimiter", "--eof", "--arg-file", "--max-chars",
+  ]);
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    if (arg.startsWith("-")) {
+      const flag = arg.split("=")[0];
+      if (!arg.includes("=") && withValue.has(flag)) index++;
+      continue;
+    }
+    return args.slice(index);
+  }
+  return [];
+}
+
+/** The shell text an interpreter runs, when its own arguments hold it. */
+function interpreterScript(name: string, args: string[], segment: string): string | null {
+  if (name === "bash" || name === "sh" || name === "zsh" || name === "fish" || name === "dash") {
+    return shellDashCScript(segment);
+  }
+  if (name === "eval" || name === "source" || name === ".") return args.length ? args.join(" ") : null;
+  if (name === "env") {
+    const rest = envCommand(args);
+    return rest.length ? rest.join(" ") : null;
+  }
+  if (name === "xargs") {
+    const rest = xargsCommand(args);
+    return rest.length ? rest.join(" ") : null;
+  }
+  return null;
+}
+
+/** The hosts one segment actually reaches; a URL it merely prints or searches for is not one. */
+function hostsInSegment(segment: string): string[] {
+  const { name, args } = commandWords(segment);
+  if (!name) return [];
+  // A built-in fetch label carries the destination as JSON, not shell text.
+  if (name === "fetch" && isJsonObjectLabel(rawJsonLabel(segment))) {
+    try {
+      const parsed = JSON.parse(rawJsonLabel(segment)) as { url?: unknown };
+      const host = typeof parsed.url === "string" ? hostOfUrlText(parsed.url) : null;
+      return host ? [host] : [];
+    } catch {
+      return [];
+    }
+  }
+  const out: string[] = [];
+  const add = (host: string | null): void => {
+    if (host && !out.includes(host)) out.push(host);
+  };
+  // A wrapper runs the words that follow it: `env curl host/x`, `xargs curl host/x`,
+  // `bash -c 'curl host/x'` all reach the same destination as the inner command.
+  if (INTERPRETER.has(name)) {
+    const script = interpreterScript(name, args, segment);
+    if (script !== null) {
+      for (const host of hostsInNetworkText(script)) add(host);
+    }
+    // Code handed to node/python can hold a URL even when no shell word does.
+    for (const host of scanSchemeUrls(segment)) add(host);
+    return out;
+  }
+  let network = NETWORK_CLIENTS.has(name);
+  if (name === "git") network = NETWORK_GIT.has(gitArgs(args).sub);
+  if (!network) return [];
+  for (const arg of args) add(hostOfUrlText(arg));
+  if (BARE_HOST_CLIENTS.has(name)) {
+    // Only the client's own positional destinations count: `curl --data a/b URL` sends data, it
+    // does not fetch `a`.
+    for (let index = 0; index < args.length; index++) {
+      const arg = args[index];
+      if (arg.startsWith("-")) {
+        const flag = arg.split("=")[0];
+        if (!arg.includes("=") && BARE_VALUE_FLAGS.has(flag)) index++;
+        continue;
+      }
+      add(bareHostOf(arg));
+    }
+  }
+  if (name === "git") for (const arg of args) add(scpLikeHost(arg));
+  return out;
+}
+
+/**
+ * A git call that reaches a remote configured in `.git/config` without a host in the command. When
+ * the allowlist is set, such a call would otherwise look local and be allowed; it becomes opaque.
+ */
+function gitOutboundWithoutHost(segment: string): boolean {
+  const { name, args } = commandWords(segment);
+  if (name !== "git") return false;
+  if (!GIT_OUTBOUND.has(gitArgs(args).sub)) return false;
+  return hostsInSegment(segment).length === 0;
+}
+
+/** Every host the command actually contacts, including a command hidden in a substitution. */
+function hostsInNetworkText(text: string): string[] {  const out: string[] = [];
+  const add = (hosts: readonly string[]): void => {
+    for (const host of hosts) if (!out.includes(host)) out.push(host);
+  };
+  for (const segment of segments(text)) add(hostsInSegment(segment));
+  for (const body of substitutionBodies(text)) add(hostsInNetworkText(body));
+  return out;
+}
+
+/**
+ * The hosts a command names that the allowlist does not cover. Only a segment that actually
+ * reaches the network is counted: a URL in a commit message, a search pattern or an `echo` is
+ * text, not a request. This is read from the text, so a host built by a variable or printed by a
+ * script is not seen; it is not a packet filter.
+ */
+export function blockedNetworkHosts(command: string, env: NodeJS.ProcessEnv = process.env): string[] {
+  const rules = networkAllowlist(env);
+  if (rules === null) return [];
+  return hostsInNetworkText(String(command ?? "")).filter((host) => !hostAllowed(host, rules));
+}
+
+/** One destination's host, for a caller already holding a URL (a fetch request or redirect hop). */
+export function blockedNetworkUrl(url: string, env: NodeJS.ProcessEnv = process.env): string[] {
+  const rules = networkAllowlist(env);
+  if (rules === null) return [];
+  const host = hostOfUrlText(String(url ?? ""));
+  return host && !hostAllowed(host, rules) ? [host] : [];
+}
+
+/** A path argument is only a rule's content when its spelling can actually name a file. */
+function looksLikePath(value: string, cwd?: string): boolean {
+  if (!value || value.startsWith("-")) return false;
+  if (URL_SHAPED.test(value) || /\s/.test(value)) return false;
+  if (value === "." || value === "..") return true;
+  if (path.isAbsolute(value) || /^[A-Za-z]:[\\/]/.test(value)) return true;
+  if (value.includes("/") || value.includes("\\")) return true;
+  if (/\.[A-Za-z0-9]{1,10}$/.test(value)) return true;
+  // A bare word such as `build` names a path when the folder actually holds it.
+  if (cwd) {
+    try {
+      return fs.existsSync(path.resolve(cwd, value));
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+/** Absolute, sorted, deduplicated paths; an empty result means "the rule names no file". */
+function absolutePaths(values: readonly string[], cwd?: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const value of values) {
+    // `~`, `~user`, a variable or a substitution is expanded by the shell, not by this process: it
+    // cannot be resolved from the text, so the rule stays as wide as the whole folder instead of
+    // silently pointing at a path the command never touches.
+    if (!value || unresolvableTarget(value)) return [];
+    const absolute = path.resolve(cwd ?? ".", value);
+    if (seen.has(absolute)) continue;
+    seen.add(absolute);
+    out.push(absolute);
+  }
+  return out.sort();
+}
+
+/** The files a shell command names through arguments, redirects and `<` inputs. */
+function commandPaths(command: string, cwd?: string): string[] {
+  const text = String(command ?? "");
+  // Process substitution (`<(cat a)`) puts a command where a path would be; the text is not the
+  // file that command will produce, so the rule stays as wide as the whole folder.
+  if (/<\(|>\(/.test(text)) return [];
+  const candidates: string[] = [...inputTargets(text), ...redirectTargets(text)];
+  for (const segment of segments(text)) {
+    const { args } = commandWords(segment);
+    for (const argument of args) {
+      const value = argumentPath(argument);
+      if (!value) continue;
+      // A target the shell expands, or a glob that stands for every file it can match, keeps the
+      // rule as wide as the whole folder.
+      if (unresolvableTarget(value) || GLOB_META.test(value)) return [];
+      if (!looksLikePath(value, cwd)) continue;
+      candidates.push(value);
+    }
+  }
+  if (candidates.length === 0 || candidates.length > MAX_APPROVAL_PATHS) return [];
+  return absolutePaths(candidates, cwd);
+}
+
+/** A stable key for one operation: a shell command as typed, or a tool name with its arguments. */
+export function approvalKey(command: string, tool?: ApprovalTarget): string {
+  if (tool) return `tool:${tool.name}:${stableJson(tool.args)}`;
+  return `bash:${String(command ?? "").replace(/\s+/g, " ").trim()}`;
+}
+
+function stableJson(value: unknown): string {
+  try {
+    return JSON.stringify(stableValue(value)) ?? String(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function stableValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stableValue);
+  if (value && typeof value === "object") {
+    const source = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(source).sort()) out[key] = stableValue(source[key]);
+    return out;
+  }
+  return value;
+}
+
+/**
+ * A UNC spelling at the start of a word in the raw command text. Shell-word parsing removes
+ * backslashes as escapes, so `\\host\share` reaches the argument list as `\hostshare`; the raw
+ * text still carries the form the person typed. Only Windows treats it this way, and `//` after a
+ * `:` (a URL) is not at a word start, so it is not caught.
+ */
+function rawUncTarget(text: string): boolean {
+  return process.platform === "win32" && /(?:^|[\s"'=(])[/\\]{2}[^/\s]/.test(text);
+}
+
+/**
+ * Whether the command names a target only the shell can resolve (or a process substitution
+ * produces): its real file is outside what a workspace fingerprint can watch, so no grant may be
+ * recorded for the operation. Process substitution is checked on the raw text because it is not a
+ * path token at all.
+ */
+function namesUnresolvableTarget(command: string): boolean {
+  const text = String(command ?? "");
+  if (/<\(|>\(/.test(text)) return true;
+  if (rawUncTarget(text)) return true;
+  const targets = [...inputTargets(text), ...redirectTargets(text)];
+  if (targets.some(unresolvableTarget)) return true;
+  return segments(text).some((segment) => commandWords(segment).args.some((argument) => {
+    const value = argumentPath(argument);
+    return Boolean(value) && unresolvableTarget(value);
+  }));
+}
+
+/** The content a grant for this operation relies on: named paths, else the whole folder. */
+export function approvalScope(command: string, tool: ApprovalTarget | undefined, cwd?: string): ApprovalScope {
+  if (tool) {
+    const row = tool.args && typeof tool.args === "object" && !Array.isArray(tool.args)
+      ? tool.args as Record<string, unknown>
+      : {};
+    if (typeof row.path === "string" && row.path.trim() !== "") {
+      if (unresolvableTarget(row.path)) return { kind: "unresolvable" };
+      const paths = absolutePaths([row.path], cwd);
+      return paths.length > 0 ? { kind: "paths", paths } : { kind: "workspace" };
+    }
+    return { kind: "workspace" };
+  }
+  if (namesUnresolvableTarget(command)) return { kind: "unresolvable" };
+  const paths = commandPaths(command, cwd);
+  return paths.length > 0 ? { kind: "paths", paths } : { kind: "workspace" };
+}
+
+/**
+ * Whether an `ask` may become a standing grant. A network call stands for every host and payload
+ * it could reach, and a broad read for every file its pattern could match, so neither is
+ * remembered: one approval must not silently cover the next request. A change or an outside read
+ * names the content it is about, and that is what the fingerprint watches.
+ */
+export function rememberableReason(reason: Verdict["reason"]): boolean {
+  return reason === "confirm" || reason === "outside";
+}
+
+/**
+ * The state of one remembered grant: still valid, invalidated because the content it covered
+ * changed (the record is dropped), or never granted.
+ */
+export type ApprovalCheck = "valid" | "stale" | "missing";
+
+/**
+ * The grants a session has given, each tied to the content it was given for. `check` compares the
+ * current fingerprint and drops the grant when it no longer matches, so a changed file means a new
+ * question instead of a reused answer, and the caller can say the old approval went stale.
+ * `approve` always reads the disk afresh; `check` may reuse a value for at most a short TTL, and
+ * `invalidate` drops every cached value after a tool that could have written.
+ */
+export class ApprovalLedger {
+  private readonly records = new Map<string, ApprovalRecord>();
+  /**
+   * Fingerprints are expensive on a large folder, and the gate asks on every request. A value is
+   * kept until `invalidate()` (after any tool that could write) or until its short TTL runs out, so
+   * a change made outside this process is seen soon even when no tool ended here.
+   */
+  private readonly fingerprints = new Map<string, FingerprintCacheEntry>();
+  private readonly now: () => number;
+  private readonly ttlMs: number;
+
+  constructor(private readonly opts: ApprovalLedgerOptions = {}) {
+    this.now = opts.now ?? Date.now;
+    this.ttlMs = opts.ttlMs !== undefined && Number.isFinite(opts.ttlMs) && opts.ttlMs >= 0
+      ? opts.ttlMs
+      : FINGERPRINT_CACHE_TTL_MS;
+  }
+
+  get size(): number {
+    return this.records.size;
+  }
+
+  /** Drop cached fingerprints after anything that could have written to the folder. */
+  invalidate(): void {
+    this.fingerprints.clear();
+  }
+
+  private cacheKey(cwd: string, scope: FingerprintScope): string {
+    return `${path.resolve(cwd)}\u0000${scope.kind === "workspace" ? "workspace" : scope.paths.join("\u0000")}`;
+  }
+
+  /** A fresh walk, never the cache: an approval must describe the content that is there now. */
+  private compute(cwd: string, scope: FingerprintScope): string | null {
+    return contentFingerprint(cwd, scope, { exclude: this.opts.exclude, budget: this.opts.budget });
+  }
+
+  /** `null` when the target is too large to fingerprint completely; it cannot vouch for content. */
+  private fingerprint(cwd: string, scope: FingerprintScope): string | null {
+    const key = this.cacheKey(cwd, scope);
+    const cached = this.fingerprints.get(key);
+    if (cached && this.now() - cached.at <= this.ttlMs) return cached.value;
+    const value = this.compute(cwd, scope);
+    this.fingerprints.set(key, { value, at: this.now() });
+    return value;
+  }
+
+  /** Record the person's allow for one operation against the content as it is right now. */
+  approve(key: string, scope: ApprovalScope, cwd: string): void {
+    const normalized = normalizeScope(scope);
+    if (normalized.kind === "unresolvable") {
+      // The real target is outside the fingerprint (a shell-expanded path, a variable, a process
+      // substitution). No grant can be checked later, so none is stored: the next attempt asks.
+      this.records.delete(key);
+      return;
+    }
+    // The answer describes what the person saw, so it is taken from the disk now even when a
+    // cached value exists. Otherwise a stale cache entry would be written into the new record.
+    const fingerprint = this.compute(cwd, normalized);
+    this.fingerprints.set(this.cacheKey(cwd, normalized), { value: fingerprint, at: this.now() });
+    if (fingerprint === null) {
+      // A target too large to judge completely cannot be granted: a later check could not prove it
+      // unchanged, so any older grant for this key is dropped rather than trusted again.
+      this.records.delete(key);
+      return;
+    }
+    this.records.set(key, { scope: normalized, fingerprint });
+  }
+
+  /** Whether this operation was approved and the content it relied on is unchanged. */
+  approved(key: string, scope: ApprovalScope, cwd: string): boolean {
+    return this.check(key, scope, cwd) === "valid";
+  }
+
+  /** The grant's state, dropping a record whose target or content no longer matches. */
+  check(key: string, scope: ApprovalScope, cwd: string): ApprovalCheck {
+    const record = this.records.get(key);
+    if (!record) return "missing";
+    const normalized = normalizeScope(scope);
+    if (!sameScope(record.scope, normalized)) {
+      // A key never widens to another target: a record that does not describe this request is gone.
+      this.records.delete(key);
+      return "stale";
+    }
+    if (normalized.kind === "unresolvable") {
+      // Nothing can prove an unverifiable target unchanged; an old record for it is dropped and
+      // the question is a fresh one.
+      this.records.delete(key);
+      return "missing";
+    }
+    const current = this.fingerprint(cwd, normalized);
+    // An incomplete fingerprint cannot prove the target unchanged, so it fails closed like a change.
+    if (current === null || record.fingerprint !== current) {
+      this.records.delete(key);
+      return "stale";
+    }
+    return "valid";
+  }
+
+  forget(key: string): boolean {
+    return this.records.delete(key);
+  }
+
+  clear(): void {
+    this.records.clear();
+    this.fingerprints.clear();
+  }
+}
+
+/* ------------------------------------------------------------------------------------ */
 
 /** Commands that only read when their arguments are harmless too. */
 const READ_ONLY = new Set([
@@ -31,6 +705,11 @@ const READ_ONLY = new Set([
   "top", "uname", "whoami", "id", "nl", "od", "md5sum", "shasum",
   "sha256sum", "sort", "uniq", "cut", "tr", "rev", "fold", "paste", "comm", "join", "diff", "cmp",
   "basename", "dirname", "realpath", "readlink", "true", "false", "test", "jq", "yq", "date", "tree",
+  // Commands that change nothing a person or the folder can see: they only wait, print or test.
+  "sleep", "wait", ":", "[", "[[", "clear", "stty", "seq", "yes", "nproc", "getconf",
+  // Shell flow and state builtins: they end or steer the shell and touch no file.
+  "exit", "return", "break", "continue", "read", "export", "local", "declare", "typeset", "readonly",
+  "unset", "set", "shift", "alias", "unalias", "umask",
 ]);
 
 /** The flags a read-only tool may carry. Anything else is a change: a long option can hide a program or a file. */
@@ -64,10 +743,33 @@ const INTERPRETER = new Set([
   "xargs", "awk", "gawk", "perl", "ruby", "php", "node", "python", "python3", "pip", "uv", "make",
 ]);
 
+/** Package runners: the script they run decides where it writes, not the command line. */
+const PACKAGE_RUNNERS = new Set(["npm", "npx", "yarn", "pnpm", "deno", "bun", "corepack"]);
+
+/**
+ * Commands whose write target is a path on their own command line, so the policy can place it.
+ * Every other name that is not `READ_ONLY` is unknown, and its write location cannot be judged.
+ */
+const KNOWN_WRITERS = new Set([
+  "rm", "rmdir", "unlink", "mkdir", "touch", "cp", "mv", "ln", "chmod", "chown", "chgrp", "install",
+  "tee", "truncate", "dd", "mkfifo", "mknod", "rsync", "tar", "unzip", "zip", "gzip", "gunzip",
+  "bzip2", "xz", "zstd", "7z", "patch",
+]);
+
+/** A command word that names an executable by path, rather than through PATH. */
+function pathShapedCommand(rawName: string): boolean {
+  return /^[.~]?[\\/]/.test(rawName)
+    || /^[A-Za-z]:[\\/]/.test(rawName)
+    || /\.(?:exe|cmd|bat|com|ps1)$/i.test(rawName);
+}
+
 const GIT_READ = new Set(["status", "log", "diff", "show", "branch", "remote", "rev-parse", "ls-files", "describe", "shortlog", "blame"]);
 
 /** Built-in tools whose whole job is to reach the network: their label is judged as a network read. */
 const NETWORK_TOOLS = new Set(["fetch", "websearch"]);
+
+/** A built-in tool's label is not a shell program: its own gate answers for it. */
+const BUILTIN_LABELS = new Set([...NETWORK_TOOLS, "memory", "session_search", "schedule"]);
 
 /**
  * Files that hold credentials or private keys. Reading one is refused in every
@@ -78,11 +780,12 @@ const NETWORK_TOOLS = new Set(["fetch", "websearch"]);
 const CREDENTIAL_FILE = /(?:^|[\\/])(?:credentials\.json|\.git-credentials|\.netrc|\.pgpass|\.npmrc|\.pypirc|\.envrc|id_(?:rsa|dsa|ecdsa|ed25519)|\.env(?:\.[^\\/]*)?|[^\\/]*\.(?:pem|key|p12|pfx|keystore|jks))$|\.aws[\\/]credentials$/i;
 
 /** The command word of one segment and its arguments, with leading `VAR=value` assignments dropped. */
-function commandWords(segment: string): { name: string; args: string[] } {
+function commandWords(segment: string): { name: string; args: string[]; rawName: string } {
   const list = words(segment);
   while (list.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(list[0])) list.shift();
-  if (!list.length) return { name: "", args: [] };
-  return { name: list[0].replace(/\\/g, "").replace(/^.*[\\/]/, "").toLowerCase(), args: list.slice(1) };
+  if (!list.length) return { name: "", args: [], rawName: "" };
+  const rawName = list[0];
+  return { name: rawName.replace(/\\/g, "").replace(/^.*[\\/]/, "").toLowerCase(), args: list.slice(1), rawName };
 }
 
 /** The path an argument points at, or "" when it is not path-shaped. */
@@ -153,6 +856,105 @@ export function isCredentialPath(value: string): boolean {
   return CREDENTIAL_FILE.test(candidate);
 }
 
+/** Trailing punctuation belongs to the shell or to the surrounding `$( )`, not to the file name. */
+function strippedTarget(value: string): string {
+  return value.replace(/[)\]}'",;]+$/, "").trim();
+}
+
+/**
+ * Folders that are a credential store as a whole: a private key, a saved token or the file that
+ * holds the key to one lives below them. A read *of or below* one is a credential read, which is
+ * what closes the case where a link is renamed to `.aws` or `.ssh`: `link/credentials` and
+ * `link/*` are not credential-shaped by name, but the folder they reach is.
+ */
+function inCredentialStore(value: string): boolean {
+  return value.split(/[\\/]+/).some((part) => {
+    const name = part.toLowerCase();
+    return name === ".ssh" || name === ".aws";
+  });
+}
+
+/** The lexical rules: a credential's own name, or a path inside a credential store. */
+function credentialShaped(value: string): boolean {
+  return isCredentialPath(value) || inCredentialStore(value);
+}
+
+/**
+ * Whether an existing path is reached through a link that lands on a credential. The components
+ * are walked with `lstat`; only a component that really is a link is `readlink`ed, and only then
+ * is `realpath` asked for — no `realpath` runs for an ordinary path, which keeps the check cheap
+ * and keeps a path whose text names an unreachable target from blocking the event loop.
+ *
+ * A link whose own target text names a UNC share is skipped rather than resolved: the share may
+ * be offline, and the command may reach it through another spelling anyway. A `readlink` target
+ * that cannot be resolved (a broken link, a loop) is skipped for the same reason: this process
+ * cannot see the file, so it cannot vouch for what the command does with it.
+ */
+function namesCredentialOnDisk(absolute: string, base: string): boolean {
+  const parts = path.relative(base, absolute).split(/[\\/]+/).filter(Boolean);
+  let current = base;
+  for (const part of parts) {
+    current = path.join(current, part);
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(current);
+    } catch {
+      return false; // The rest does not exist (a glob, or a missing folder): nothing below it is a link.
+    }
+    if (!stat.isSymbolicLink()) continue;
+    let target = "";
+    try {
+      target = fs.readlinkSync(current);
+    } catch {
+      return false;
+    }
+    if (process.platform === "win32" && /^[\\/]{2}/.test(target)) return false;
+    let real: string;
+    try {
+      real = fs.realpathSync.native(current);
+    } catch {
+      return false;
+    }
+    if (credentialShaped(real)) return true;
+    // A link to an ordinary folder is followed so a later component can still reach a credential;
+    // a link to a file with components after it fails at the next `lstat` and is skipped.
+    current = real;
+  }
+  return false;
+}
+
+/**
+ * Whether a path argument reaches a credential file, following symlinks and directory junctions.
+ * The lexical name is judged first (`link/credentials` is not credential-shaped, `.aws/credentials`
+ * is), then the components on disk: a harmless-looking link name must not stand for a key, and a
+ * folder that is itself a credential store makes every read below it one.
+ *
+ * `~`, a variable and a backtick are not skipped: the shell expands them, but a *literal* file or
+ * link can carry the same character (`a$b -> .aws`), so the text is judged and the on-disk walk
+ * still runs on the literal spelling. Windows root and UNC spellings are judged by text only:
+ * `lstat` over a share can block, and `path.resolve` would name `C:\\tmp` where Git Bash means
+ * `/tmp`. `%NAME%` is a literal name to Git Bash, so it is walked like any other. Without a workdir
+ * a relative value is not resolved, since resolving it against the wrong base could name another
+ * file.
+ */
+function resolvesToCredential(value: string, cwd?: string): boolean {
+  const candidate = strippedTarget(value);
+  if (!candidate || candidate.includes("\0")) return false;
+  if (credentialShaped(candidate)) return true;
+  if (!cwd) return false;
+  if (/<\(|>\(/.test(candidate)) return false;
+  if (win32UnresolvablePath(candidate)) return false;
+  // A relative target is walked from the folder the command runs in; an absolute one from its
+  // root. Starting at the folder keeps a link above it (a symlinked temp directory, for instance)
+  // from being resolved for every argument.
+  if (path.isAbsolute(candidate)) {
+    const absolute = path.resolve(candidate);
+    return namesCredentialOnDisk(absolute, path.parse(absolute).root || path.sep);
+  }
+  const base = path.resolve(cwd);
+  return namesCredentialOnDisk(path.resolve(base, candidate), base);
+}
+
 /** The paths one argument names: the value itself, and git's `rev:path` right-hand side. */
 function credentialPaths(argument: string): string[] {
   const value = argumentPath(argument);
@@ -187,21 +989,36 @@ function rawJsonLabel(segment: string): string {
   return segment.slice(at).trim().replace(/["']\s*$/, "");
 }
 
+/**
+ * UNC targets as typed. Shell-word parsing removes the backslashes of `\\\\host\\share` as escapes,
+ * so the argument list no longer holds the form the person wrote; the stored credential is still
+ * reached over the share. The raw text keeps it, and only Windows gives `\\\\` that meaning.
+ */
+function rawUncTargets(text: string): string[] {
+  if (process.platform !== "win32") return [];
+  const out: string[] = [];
+  for (const match of String(text ?? "").matchAll(/(?:^|[\s"'=(])([/\\]{2}[^\s"'<>|;&]*)/g)) {
+    if (match[1]) out.push(match[1]);
+  }
+  return out;
+}
+
 /** Whether a command reads a credential file, through an argument or a `<` redirect. */
-function readsCredential(text: string): boolean {
-  if (inputTargets(text).some(isCredentialPath)) return true;
+function readsCredential(text: string, cwd?: string): boolean {
+  if (rawUncTargets(text).some(credentialShaped)) return true;
+  if (inputTargets(text).some((target) => resolvesToCredential(target, cwd))) return true;
   return segments(text).some((segment) => {
     const { name, args } = commandWords(segment);
     // A built-in tool's argument is a JSON object (its label), not a path: a page that ends in
     // `.env` is not a credential read. A shell command that happens to be named `fetch` is not
     // exempt, and neither is a non-JSON label such as a brace expansion (`{.env,x}`).
     if (NETWORK_TOOLS.has(name) && isJsonObjectLabel(rawJsonLabel(segment))) return false;
-    if (args.some((arg) => credentialPaths(arg).some(isCredentialPath))) return true;
+    if (args.some((arg) => credentialPaths(arg).some((target) => resolvesToCredential(target, cwd)))) return true;
     // An interpreter's arguments are code that can read any file, and a substitution hides its own
     // command: there a credential file named anywhere in the text is a read attempt. A network
     // tool whose label is not a JSON object is shell text, so the same scan applies.
     if (!INTERPRETER.has(name) && !NETWORK_TOOLS.has(name) && !/\$\(|`/.test(segment)) return false;
-    return (segment.match(CODE_TOKEN) ?? []).some(isCredentialPath);
+    return (segment.match(CODE_TOKEN) ?? []).some((token) => resolvesToCredential(token, cwd));
   });
 }
 
@@ -491,6 +1308,12 @@ function redirectTargets(command: string): string[] {
   return targets;
 }
 
+/** A redirect to the null device changes no file; it is the usual way to hide a command's noise. */
+function isDiscardTarget(value: string): boolean {
+  const name = path.posix.normalize(value.replace(/\\/g, "/")).toLowerCase();
+  return name === "/dev/null" || name === "/dev/stdout" || name === "/dev/stderr" || name === "nul";
+}
+
 /** A path argument may be `--opt=path` or `of=path`; judge the value after the `=` only for options. */
 function argumentOutside(argument: string, cwd?: string): boolean {
   if (argument.startsWith("-")) {
@@ -509,48 +1332,631 @@ function argumentOutside(argument: string, cwd?: string): boolean {
 function pathIsOutside(target: string, cwd?: string): boolean {
   if (!target) return false;
   if (target.startsWith("~") || target.startsWith("$") || target.includes("`")) return true;
-  const absolute = path.isAbsolute(target) || /^[A-Za-z]:[\\/]/.test(target) || /^\/(?!\/)/.test(target);
-  if (absolute) {
-    if (!cwd) return true;
-    const root = path.resolve(cwd).toLowerCase();
-    const full = path.resolve(target).toLowerCase();
-    return full !== root && !full.startsWith(root + path.sep);
+  const relativeDotDot = /(^|[\\/])\.\.([\\/]|$)/.test(target);
+  if (!cwd) {
+    // Without a folder to resolve against, `..` cannot be shown to stay inside.
+    return path.isAbsolute(target) || /^[A-Za-z]:[\\/]/.test(target) || /^\/(?!\/)/.test(target) || relativeDotDot;
   }
-  return /(^|[\\/])\.\.([\\/]|$)/.test(target);
+  // Normalize before comparing: `sub/../inside.txt` is inside, `../out` is not. Absolute paths and
+  // the relative ones both resolve against the folder, which is what the command will do.
+  return !isInsideFolder(target, cwd);
 }
 
-/** What one segment would change; network and credential reads are judged on the whole command. */
+/**
+ * What the shell will expand in a piece of text. A `$` or a backtick inside single quotes is
+ * literal (`sed -n '1,$w out'` is a sed program, not a variable), while the same character in
+ * double quotes or bare is expanded. Process substitution only runs outside quotes. Knowing this
+ * keeps a literal `$` in a quoted argument from being read as an unverifiable write.
+ */
+function shellExpansion(text: string): { variable: boolean; substitution: boolean } {
+  let quote: "'" | '"' | null = null;
+  let variable = false;
+  let substitution = false;
+  for (let index = 0; index < text.length; index++) {
+    const char = text[index];
+    if (quote === "'") {
+      if (char === "'") quote = null;
+      continue;
+    }
+    if (char === "\\") {
+      index++;
+      continue;
+    }
+    if (char === "'" && quote === null) {
+      quote = "'";
+      continue;
+    }
+    if (char === '"') {
+      quote = quote === '"' ? null : quote ?? '"';
+      continue;
+    }
+    if (char === "`") {
+      variable = true;
+      substitution = true;
+      continue;
+    }
+    if (char === "$") {
+      variable = true;
+      if (text[index + 1] === "(") substitution = true;
+      continue;
+    }
+    if ((char === "<" || char === ">") && text[index + 1] === "(" && quote === null) {
+      substitution = true;
+    }
+  }
+  return { variable, substitution };
+}
+
+/**
+ * The commands a substitution runs: the body of each `$( … )`, `< ( … )`, `> ( … )` and of each
+ * backtick pair, read outside single quotes. The bodies are inspected as commands of their own so a
+ * read such as `diff <(cat a) <(cat b)` is not mistaken for a write, while `$(rm /tmp/x)` is.
+ */
+function substitutionBodies(text: string): string[] {
+  const out: string[] = [];
+  let quote: "'" | '"' | null = null;
+  for (let index = 0; index < text.length; index++) {
+    const char = text[index];
+    if (quote === "'") {
+      if (char === "'") quote = null;
+      continue;
+    }
+    if (char === "\\") {
+      index++;
+      continue;
+    }
+    if (char === "'" && quote === null) {
+      quote = "'";
+      continue;
+    }
+    if (char === '"') {
+      quote = quote === '"' ? null : quote ?? '"';
+      continue;
+    }
+    if (char === "`") {
+      let end = index + 1;
+      while (end < text.length && text[end] !== "`") {
+        if (text[end] === "\\") end++;
+        end++;
+      }
+      out.push(text.slice(index + 1, end));
+      index = end;
+      continue;
+    }
+    const dollar = char === "$" && text[index + 1] === "(";
+    const process = (char === "<" || char === ">") && text[index + 1] === "(";
+    if (!dollar && !process) continue;
+    const start = index + 2;
+    let depth = 1;
+    let end = start;
+    let inner: "'" | '"' | null = null;
+    for (; end < text.length; end++) {
+      const bodyChar = text[end];
+      if (inner === "'") {
+        if (bodyChar === "'") inner = null;
+        continue;
+      }
+      if (bodyChar === "\\") {
+        end++;
+        continue;
+      }
+      if (bodyChar === "'" && inner === null) {
+        inner = "'";
+        continue;
+      }
+      if (bodyChar === '"') {
+        inner = inner === '"' ? null : inner ?? '"';
+        continue;
+      }
+      if (bodyChar === "(") depth++;
+      else if (bodyChar === ")") {
+        depth--;
+        if (depth === 0) break;
+      }
+    }
+    out.push(depth === 0 ? text.slice(start, end) : text.slice(start));
+    index = end;
+  }
+  return out;
+}
+
+/** What one segment would change from its words; network and credential reads are judged on the whole command. */
 interface SegmentFacts {
   mutating: boolean;
   outside: boolean;
+  /** Absent means `mutating && outside`: every change that reaches outside is a change outside. */
+  writeOutside?: boolean;
+  /** The segment moves the shell's folder outside; a later relative write lands there too. */
+  cwdOutside?: boolean;
+  /** The segment runs a program whose write location the text cannot place. */
+  opaque?: boolean;
+  /** The segment moves the shell's folder, but its target cannot be read from the text. */
+  cwdUnconfirmed?: boolean;
 }
 
+/** The flags that let `find` / `fd` act on what they match, rather than print it. */
+function findHasTeeth(name: string, args: string[]): boolean {
+  return args.some((arg) => /^-(?:delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)/.test(arg)
+    || arg === "-exec" || arg === "-execdir" || arg === "-ok"
+    || (name === "fd" && (arg === "-x" || arg === "-X" || /^-[xX]/.test(arg) || arg.startsWith("--exec"))));
+}
+
+/** `find` / `fd` flags that run another program; their write location cannot be read. */
+function findExecutes(name: string, args: string[]): boolean {
+  return args.some((arg) => /^-(?:exec|execdir|ok|okdir)/.test(arg)
+    || arg === "-exec" || arg === "-execdir" || arg === "-ok"
+    || (name === "fd" && (arg === "-x" || arg === "-X" || /^-[xX]/.test(arg) || arg.startsWith("--exec"))));
+}
+
+/** tar long options whose value is a program tar will run. */
+const TAR_EXEC_OPTIONS = [
+  "--to-command", "--use-compress-program", "--info-script", "--new-volume-script",
+  "--checkpoint-action", "--rsh-command",
+];
+
+/**
+ * GNU getopt_long accepts any unambiguous prefix of a long option (`--to-comm`). A prefix of an
+ * exec-capable option counts here, unless it is `--checkpoint`, which is its own tar option.
+ */
+function tarLongOptionRunsProgram(optionName: string): boolean {
+  if (!optionName.startsWith("--") || optionName.length <= 2) return false;
+  return TAR_EXEC_OPTIONS.some((option) => option.startsWith(optionName) && optionName !== "--checkpoint");
+}
+
+/** Writer options that name a program the writer will run. */
+function runsExternalProgram(name: string, args: string[]): boolean {
+  const any = (patterns: RegExp[]): boolean => args.some((arg) => patterns.some((pattern) => pattern.test(arg)));
+  if (name === "tar") {
+    return args.some((arg) => {
+      if (arg.startsWith("--")) return tarLongOptionRunsProgram(arg.split("=")[0]);
+      return /^-I$/.test(arg) || /^-I./.test(arg) || /^-F$/.test(arg) || /^-F./.test(arg);
+    });
+  }
+  if (name === "rsync") {
+    return any([/^-e$/, /^-e./, /^--rsh(?:=|$)/, /^--rsync-path(?:=|$)/, /^--remote-option(?:=|$)/]);
+  }
+  if (name === "zip") return any([/^-TT/, /^--unzip-command(?:=|$)/]);
+  if (name === "install") return any([/^--strip-program(?:=|$)/]);
+  if (name === "patch") return true; // the target comes from the patch body, not the command line
+  return false;
+}
+
+/** Builtins that change only the shell's own state, never a file. */
+const SHELL_STATE = new Set([
+  "export", "local", "declare", "typeset", "readonly", "unset", "set", "shift", "alias", "unalias", "umask",
+]);
+
+/**
+ * Whether a read-only command still only reads when its operands hold a shell variable or a
+ * backtick. The variable can hide any flag or path, so the text cannot be trusted; but refusing
+ * `cat "$HOME/notes"` as a write, which is a plain read, would be wrong the other way. The commands
+ * that can write through an operand or a flag are the ones with a branch below `segmentFacts`; here
+ * they keep the conservative answer.
+ */
+function readsOnlyExpanded(name: string, args: string[]): boolean {
+  if (SHELL_STATE.has(name)) return true;
+  if (!READ_ONLY.has(name)) return false;
+  if (unsafeFlag(name, args)) return false;
+  if (name === "sed") return false;
+  if (name === "date") return !args.some((arg) => arg === "-s" || /^-s./.test(arg) || arg.startsWith("--set"));
+  if (name === "sort" || name === "tree") {
+    return !args.some((arg) => arg === "-o" || /^-o./.test(arg) || arg.startsWith("--output")
+      || arg.startsWith("--compress-program"));
+  }
+  if (name === "yq") return !args.includes("-i") && !args.includes("--inplace");
+  if (name === "uniq") return args.filter((arg) => !arg.startsWith("-")).length <= 1;
+  if (name === "find" || name === "fd") return !findHasTeeth(name, args);
+  return true;
+}
+
+/** Shell keywords that open or close a construct; no command runs as the keyword's own words. */
+const KEYWORD_OPEN = new Set(["for", "select", "case"]);
+const KEYWORD_END = new Set(["in", "done", "fi", "esac", "}"]);
+/** Keywords a command follows on the same segment: `do echo …`, `if rm …`, `then …`. */
+const KEYWORD_PREFIX = new Set(["do", "then", "else", "elif", "if", "while", "until"]);
+
 /** What one segment would change, from its words. */
-function segmentFacts(segment: string, cwd: string | undefined): SegmentFacts {
-  const raw = segment;
-  if (/\$\(|`|<\(|>\(/.test(raw)) return { mutating: true, outside: true };
+function segmentFacts(segment: string, cwd: string | undefined, selfLaunch = false): SegmentFacts {
+  const expansion = shellExpansion(segment);
+  const { name, args, rawName } = commandWords(segment);
+  let facts: SegmentFacts;
+  if (KEYWORD_OPEN.has(name) || KEYWORD_END.has(name)) {
+    facts = { mutating: false, outside: false };
+  } else if (KEYWORD_PREFIX.has(name)) {
+    const next = args[0] ?? "";
+    // `do echo "$x"` and `if rm -rf /tmp/x` both run the words after the keyword.
+    facts = next
+      ? wordFacts(next.replace(/\\/g, "").replace(/^.*[\\/]/, "").toLowerCase(), args.slice(1), cwd, expansion, segment, next, false)
+      : { mutating: false, outside: false };
+  } else {
+    facts = wordFacts(name, args, cwd, expansion, segment, rawName, selfLaunch);
+  }
+  if (!expansion.substitution) return facts;
+  // A substitution hides what the outer command receives, but the outer command word is still
+  // known: `eval`, `bash -c` and `xargs` are opaque, `dd of=$(…)` names an unplaceable target. The
+  // body is inspected as its own command, so an inner write or an inner opaque executor counts too.
+  const nested = substitutionBodies(segment).map((body) => inspectCommand(body, cwd));
+  const baseWrite = facts.writeOutside ?? (facts.mutating && facts.outside && !facts.opaque);
+  return {
+    ...facts,
+    mutating: true,
+    outside: true,
+    writeOutside: baseWrite || nested.some((inner) => inner.writeOutside),
+    opaque: Boolean(facts.opaque || nested.some((inner) => inner.opaqueWrite)),
+    cwdUnconfirmed: Boolean(facts.cwdUnconfirmed || nested.some((inner) => inner.cwdUnconfirmed)),
+  };
+}
+
+/** The harness's own entry, as the model is told to start a sub-agent (`"$NEXON_SELF"`). */
+function isSelfCommandWord(name: string): boolean {
+  return name === "$nexon_self" || name === "${nexon_self}";
+}
+
+/**
+ * The path the harness itself runs from: `NEXON_SELF` when the environment carries it, else
+ * `argv[1]`. A command that assigns `NEXON_SELF` may only point at this path.
+ */
+function ownEntryPath(): string | null {
+  const raw = (process.env.NEXON_SELF ?? "").trim() || (process.argv[1] ?? "");
+  if (!raw) return null;
+  try {
+    return path.resolve(raw);
+  } catch {
+    return null;
+  }
+}
+
+function sameEntryPath(value: string): boolean {
+  const entry = ownEntryPath();
+  if (!entry) return false;
+  try {
+    const candidate = path.resolve(value);
+    return process.platform === "win32"
+      ? candidate.toLowerCase() === entry.toLowerCase()
+      : candidate === entry;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The words that are assignments in one segment: the ones before the command word (a segment of
+ * only assignments has no command word) and the ones `env`/`export`/`declare` pass through. The
+ * same spelling after another command (`echo NEXON_SELF=/tmp`) is an argument, not an assignment.
+ */
+function segmentAssignments(segment: string): string[] {
+  const list = words(segment);
+  const out: string[] = [];
+  let index = 0;
+  while (index < list.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(list[index])) {
+    out.push(list[index]);
+    index++;
+  }
+  if (index >= list.length) return out;
+  const command = list[index].replace(/\\/g, "").replace(/^.*[\\/]/, "").toLowerCase();
+  if (command === "env" || command === "export" || command === "declare" || command === "typeset"
+    || command === "local" || command === "readonly") {
+    for (const arg of list.slice(index + 1)) {
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(arg)) out.push(arg);
+    }
+  }
+  return out;
+}
+
+/**
+ * Variables that change which program runs, which library it loads, or what code a shell runs
+ * before the command. Seeing one means the command's real effect cannot be read from its text.
+ */
+const RISKY_ASSIGNMENT = new Set([
+  "PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "BASH_ENV", "ENV", "SHELLOPTS",
+  "BASHOPTS", "PROMPT_COMMAND", "CDPATH", "GLOBIGNORE", "IFS", "NODE_OPTIONS", "NODE_PATH",
+  "PYTHONPATH", "PYTHONSTARTUP", "PERL5LIB", "PERL5OPT", "RUBYLIB", "RUBYOPT",
+]);
+
+function isRiskyAssignmentName(name: string): boolean {
+  const upper = name.toUpperCase();
+  return RISKY_ASSIGNMENT.has(upper) || upper.startsWith("GIT_");
+}
+
+/** How one assigned value is judged: an unreadable value is opaque, an outside path is refused. */
+function assignedValueRisk(value: string, name: string, cwd?: string): { opaque: boolean; problem: string | null } {
+  const raw = value.trim();
+  if (!raw) return { opaque: false, problem: null };
+  if (raw.startsWith("~") || raw.includes("$") || raw.includes("`")
+    || /%[A-Za-z_][A-Za-z0-9_]*%/.test(raw) || /<\(|>\(/.test(raw)) {
+    return { opaque: true, problem: null };
+  }
+  if (pathIsOutside(raw, cwd)) {
+    return { opaque: false, problem: `${name} points outside the working folder; keep assignment values inside it` };
+  }
+  return { opaque: false, problem: null };
+}
+
+/**
+ * Variables a command writes without a `NAME=value` word. `printf -v NAME value` is the same
+ * assignment as `NAME=value`; `read`/`mapfile`/`readarray` fill a name from stdin, whose value the
+ * text cannot show; `declare -n`/`typeset -n`/`local -n` creates a nameref, so a later `R=…` can
+ * rename any variable through it. All three are judged like an assignment.
+ */
+function variableWrites(segment: string, cwd?: string): { opaque: boolean; problem: string | null } {
+  const clean = { opaque: false, problem: null };
   const { name, args } = commandWords(segment);
+  if (name === "printf") {
+    const at = args.findIndex((arg) => arg === "-v" || /^-v./.test(arg));
+    if (at < 0) return clean;
+    const flag = args[at];
+    const target = flag === "-v" ? args[at + 1] ?? "" : flag.slice(2);
+    const value = flag === "-v" ? args[at + 2] ?? "" : args[at + 1] ?? "";
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(target)) {
+      // The name is held in a variable (`printf -v "$n"`): the assignment target itself cannot be
+      // read, so the value it writes is unknown too.
+      return { opaque: true, problem: null };
+    }
+    if (isRiskyAssignmentName(target)) return { opaque: true, problem: null };
+    return assignedValueRisk(value, target, cwd);
+  }
+  // The value comes from stdin (a here-string, a pipe, a file); the text cannot confirm it.
+  if (name === "read" || name === "mapfile" || name === "readarray") {
+    return { opaque: true, problem: null };
+  }
+  if (name === "declare" || name === "typeset" || name === "local") {
+    // `-n` creates a nameref; `+n` removes the attribute, so only the minus form counts.
+    if (args.some((arg) => /^-[A-Za-z]*n[A-Za-z]*$/.test(arg))) return { opaque: true, problem: null };
+  }
+  return clean;
+}
+
+/**
+ * What the assignments in a command do. A risky name (`PATH`, `LD_PRELOAD`, `GIT_*`, …) is found
+ * anywhere in a segment, because a wrapper (`env`, `time`, `!`) hides it from the command word; it
+ * makes the command opaque. `NEXON_*` keeps its own rules: `NEXON_SELF` must be this harness's
+ * entry and every other value must name a literal path inside the folder. Any other assignment is
+ * read only in an assignment position; an unreadable value is opaque, an outside value is refused.
+ */
+function assignmentScan(text: string, cwd?: string): { opaque: boolean; problem: string | null } {
+  let opaque = false;
+  let problem: string | null = null;
+  for (const segment of segments(text)) {
+    // A control keyword is not the command: `while read PATH` writes a variable through `read`.
+    const effective = stripKeywordPrefix(segment) ?? segment;
+    const base = commandWords(segment);
+    if ((base.name === "for" || base.name === "select") && base.args[0]
+      && isRiskyAssignmentName(base.args[0])) {
+      opaque = true;
+    }
+    const indirect = variableWrites(effective, cwd);
+    if (indirect.opaque) opaque = true;
+    if (indirect.problem && !problem) problem = indirect.problem;
+    // Blunt on purpose: a risky name after a wrapper still points the shell at another program.
+    for (const word of words(segment)) {
+      const at = word.indexOf("=");
+      if (at <= 0) continue;
+      const name = word.slice(0, at);
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) continue;
+      if (isRiskyAssignmentName(name)) opaque = true;
+    }
+    for (const assignment of segmentAssignments(effective)) {
+      const at = assignment.indexOf("=");
+      const rawName = assignment.slice(0, at);
+      const name = rawName.toUpperCase();
+      const value = assignment.slice(at + 1).trim();
+      if (isRiskyAssignmentName(rawName)) continue; // already opaque, and never a path rule
+      if (!name.startsWith("NEXON_")) {
+        if (!value) continue;
+        if (value.startsWith("~") || value.includes("$") || value.includes("`")
+          || /%[A-Za-z_][A-Za-z0-9_]*%/.test(value) || /<\(|>\(/.test(value)) {
+          opaque = true;
+          continue;
+        }
+        if (pathIsOutside(value, cwd)) {
+          problem = `${rawName} points outside the working folder; keep assignment values inside it`;
+        }
+        continue;
+      }
+      if (!value) continue;
+      if (value.startsWith("~") || value.includes("$") || value.includes("`")
+        || /%[A-Za-z_][A-Za-z0-9_]*%/.test(value) || /<\(|>\(/.test(value)) {
+        problem = `the ${name} assignment's value cannot be confirmed from the command text; write it as a literal path inside the working folder`;
+        continue;
+      }
+      if (name === "NEXON_SELF") {
+        if (!sameEntryPath(value)) {
+          problem = "NEXON_SELF names a program other than this harness's own entry; the sandbox would not be able to place what it runs";
+        }
+        continue;
+      }
+      if (pathIsOutside(value, cwd)) {
+        problem = `${name} points outside the working folder; keep the harness's own paths inside it`;
+      }
+    }
+  }
+  return { opaque, problem };
+}
+
+/** The first raw word of a segment, quotes and escapes included, as the shell wrote it. */
+/** Where the first raw word of a segment starts and ends, quotes and escapes included. */
+function firstRawWordSpan(segment: string): { start: number; end: number } {
+  let index = 0;
+  while (index < segment.length && /\s/.test(segment[index])) index++;
+  const start = index;
+  let quote: "'" | '"' | null = null;
+  for (; index < segment.length; index++) {
+    const char = segment[index];
+    if (quote) {
+      if (char === quote) quote = null;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      quote = char;
+      continue;
+    }
+    if (/\s/.test(char) || ";|&<>".includes(char)) break;
+  }
+  return { start, end: index };
+}
+
+function firstRawWord(segment: string): string {
+  const span = firstRawWordSpan(segment);
+  return segment.slice(span.start, span.end);
+}
+
+/**
+ * The segment's text with a leading control keyword removed (`do read x` → `read x`), or null when
+ * there is no prefix keyword. Both the classifier and the assignment scan use this, so a variable
+ * written after `while`/`if`/`then` is judged like one written at the start of a segment.
+ */
+function stripKeywordPrefix(segment: string): string | null {
+  const { name } = commandWords(segment);
+  if (!KEYWORD_PREFIX.has(name)) return null;
+  const rest = segment.slice(firstRawWordSpan(segment).end).trim();
+  return rest === "" ? null : rest;
+}
+
+/**
+ * Whether the first segment is the harness entry itself. The word must be exactly one complete
+ * `$NEXON_SELF` / `${NEXON_SELF}` expansion (bare or double-quoted): a path prefix (`./$NEXON_SELF`),
+ * a concatenation (`x$NEXON_SELF`), a suffix (`${NEXON_SELF}x`), single quotes or an escaped `\$`
+ * name something else, and a leading assignment is not this shape at all.
+ */
+function isSelfLaunchSegment(segment: string): boolean {
+  const token = firstRawWord(segment);
+  return token === "$NEXON_SELF" || token === "${NEXON_SELF}"
+    || token === '"$NEXON_SELF"' || token === '"${NEXON_SELF}"';
+}
+
+/** A command word that looks like the harness entry but is not one of its exact spellings. */
+function selfEntrySpoof(segmentsInCommand: readonly string[]): string | null {
+  for (const segment of segmentsInCommand) {
+    const word = firstRawWord(segment);
+    if (!/NEXON_SELF/i.test(word)) continue;
+    if (isSelfLaunchSegment(segment)) continue;
+    return "NEXON_SELF may only be the harness's own entry, spelled exactly as $NEXON_SELF or ${NEXON_SELF}; a prefixed, concatenated or suffixed spelling runs another program";
+  }
+  return null;
+}
+
+const SELF_PATH_FLAGS = new Set(["--workdir", "--config", "--session"]);
+
+/**
+ * The flags that tell a sub-agent where to work, read or keep its record. A value outside the
+ * folder would move the child's root, so it is refused; `$PWD` is the folder the parent runs in.
+ */
+function selfLaunchArgProblem(segment: string, cwd?: string): string | null {
+  const list = words(segment);
+  let index = 0;
+  while (index < list.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(list[index])) index++;
+  const rest = list.slice(index + 1);
+  for (let at = 0; at < rest.length; at++) {
+    const arg = rest[at];
+    let flag = arg;
+    let value = "";
+    if (arg.startsWith("--") && arg.includes("=")) {
+      flag = arg.slice(0, arg.indexOf("="));
+      value = arg.slice(arg.indexOf("=") + 1);
+    } else if (SELF_PATH_FLAGS.has(arg)) {
+      flag = arg;
+      value = rest[at + 1] ?? "";
+      at++;
+    }
+    if (!SELF_PATH_FLAGS.has(flag) || !value) continue;
+    if (value === "$PWD" || value === "${PWD}") continue;
+    if (pathIsOutside(value, cwd)) {
+      return `the sub-agent's ${flag} points outside the working folder (${value}); start it inside the folder or pass "$PWD"`;
+    }
+  }
+  return null;
+}
+
+function wordFacts(
+  name: string,
+  args: string[],
+  cwd: string | undefined,
+  expansion: { variable: boolean },
+  raw: string,
+  rawName: string,
+  allowSelfLaunch: boolean,
+): SegmentFacts {
   if (!name) return { mutating: false, outside: false };
 
-  // A variable or ANSI-C quote can hide any flag or path; the text cannot be trusted.
-  if (args.some((arg) => arg.includes("$") || arg.includes("`"))) {
-    return { mutating: true, outside: true };
+  // A folder change is judged before the variables are: `cd "$HOME"` moves the shell and is not
+  // itself a write, but anything written after it in relative terms lands outside. A target held
+  // in a variable cannot be placed at all, so the command is refused with that reason.
+  if (name === "cd" || name === "pushd" || name === "popd") {
+    if (name === "popd") return { mutating: false, outside: false, cwdOutside: true };
+    const operands = args.filter((arg) => arg !== "--");
+    const target = operands.find((arg) => !arg.startsWith("-")) ?? "";
+    const unconfirmed = expansion.variable;
+    const moved = unconfirmed || operands.includes("-") || pathIsOutside(target, cwd);
+    return { mutating: false, outside: moved, cwdOutside: moved, cwdUnconfirmed: unconfirmed };
   }
-  if (INTERPRETER.has(name)) return { mutating: true, outside: true };
+
+  const opaque = (): SegmentFacts => ({ mutating: true, outside: true, opaque: true });
+
+  // A variable or ANSI-C quote can hide any flag or path; the text cannot be trusted. The one
+  // trusted shape is the harness's own entry as the first segment: `env`/`export` or a second
+  // segment could point the same name at another program, so only the first segment qualifies.
+  if (expansion.variable) {
+    if (allowSelfLaunch && isSelfCommandWord(name)) {
+      return { mutating: true, outside: true, writeOutside: false };
+    }
+    if (pathShapedCommand(rawName) || INTERPRETER.has(name) || PACKAGE_RUNNERS.has(name)) return opaque();
+    return { mutating: true, outside: true, writeOutside: !readsOnlyExpanded(name, args) };
+  }
+  if (pathShapedCommand(rawName)) return opaque();
+  if (INTERPRETER.has(name) || PACKAGE_RUNNERS.has(name)) return opaque();
   const argOutside = args.some((arg) => argumentOutside(arg, cwd));
   if (unsafeFlag(name, args)) return { mutating: true, outside: argOutside };
   if (name === "find" || name === "fd") {
-    const teeth = args.some((arg) => /^-(?:delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)/.test(arg)
-      || arg === "-exec" || arg === "-execdir" || arg === "-ok"
-      || (name === "fd" && (arg === "-x" || arg === "-X" || /^-[xX]/.test(arg) || arg.startsWith("--exec"))));
-    return { mutating: teeth, outside: argOutside };
+    // `-exec` / `-ok` run a program; `-delete` / `-fprint` only write the paths they matched.
+    if (findExecutes(name, args)) return opaque();
+    return { mutating: findHasTeeth(name, args), outside: argOutside };
   }
   if (name === "sed") return { mutating: true, outside: argOutside };
   if (name === "git") {
     const { sub, rest, unsafe } = gitArgs(args);
-    // A git option that chooses a program to run, or moves the repository, is not something the
-    // command text can be judged by: the call is a change outside the folder.
-    if (unsafe) return { mutating: true, outside: true };
+    // A git option that chooses a program to run moves the work outside what the text can place.
+    if (unsafe) return opaque();
+    // Subcommands that run a program of their own: a hook, a tree filter, a diff tool, a credential
+    // helper, or a command run once per commit / submodule. None can be placed from the text.
+    if (sub === "filter-branch" || sub === "filter-repo" || sub === "difftool" || sub === "mergetool"
+      || sub === "credential") {
+      return opaque();
+    }
+    if (sub === "rebase" && rest.some((arg) => arg === "--exec" || arg.startsWith("--exec=")
+      || arg === "-x" || (/^-x./.test(arg) && !arg.startsWith("-x-")))) {
+      return opaque();
+    }
+    if (sub === "bisect" && rest.includes("run")) return opaque();
+    if (sub === "submodule" && rest.includes("foreach")) return opaque();
+    // `git grep` can send its output through a program named on the command line.
+    if (sub === "grep" && rest.some((arg) => arg === "-O" || /^-O./.test(arg)
+      || arg === "--open-files-in-pager" || arg.startsWith("--open-files-in-pager="))) {
+      return opaque();
+    }
+    // Options that name a program the git command runs: an upload pack, a receive pack, an archiver
+    // command, a merge strategy driver. `-u` is that option for `clone` only: on `fetch` it is
+    // `--update-head-ok`, which runs nothing, and `cherry-pick -s` is `--signoff`.
+    if (sub === "clone"
+      && rest.some((arg) => arg === "--upload-pack" || arg.startsWith("--upload-pack=")
+        || (!arg.startsWith("--") && /^-[A-Za-z]*u/.test(arg)))) {
+      return opaque();
+    }
+    if ((sub === "fetch" || sub === "pull")
+      && rest.some((arg) => arg === "--upload-pack" || arg.startsWith("--upload-pack="))) {
+      return opaque();
+    }
+    if (sub === "push" && rest.some((arg) => arg === "--receive-pack" || arg.startsWith("--receive-pack="))) {
+      return opaque();
+    }
+    if (sub === "archive" && rest.some((arg) => arg === "--exec" || arg.startsWith("--exec="))) {
+      return opaque();
+    }
+    if ((sub === "merge" || sub === "rebase")
+      && rest.some((arg) => arg === "--strategy" || arg.startsWith("--strategy=")
+        || arg === "--strategy-option" || arg.startsWith("--strategy-option=")
+        || (!arg.startsWith("--") && /^-[A-Za-z]*s/.test(arg)))) {
+      return opaque();
+    }
     const safeBranch = new Set(["-a", "-r", "-v", "-vv", "--list", "--show-current", "--format", "--contains",
       "--merged", "--no-merged", "--column", "--sort", "--points-at", "--verbose"]);
     if (sub === "branch") {
@@ -588,65 +1994,167 @@ function segmentFacts(segment: string, cwd: string | undefined): SegmentFacts {
   if (name === "uniq") {
     return { mutating: args.filter((arg) => !arg.startsWith("-")).length > 1, outside: argOutside };
   }
-  if (name === "cd" || name === "pushd") {
-    const operands = args.filter((arg) => arg !== "--");
-    const target = operands.find((arg) => !arg.startsWith("-")) ?? "";
-    return { mutating: false, outside: operands.includes("-") || pathIsOutside(target, cwd) };
-  }
-  if (name === "popd") return { mutating: false, outside: false };
-
-  if (!READ_ONLY.has(name)) return { mutating: true, outside: argOutside };
+  // A built-in tool's label is answered by its own gate; it is not a shell program.
+  if (BUILTIN_LABELS.has(name)) return { mutating: true, outside: argOutside };
+  // A writer that can be told to run a program is opaque before its target is considered.
+  if (runsExternalProgram(name, args)) return opaque();
+  // A writer whose target is on its own command line can be placed by this policy.
+  if (KNOWN_WRITERS.has(name)) return { mutating: true, outside: argOutside };
+  if (!READ_ONLY.has(name)) return { mutating: true, outside: true, opaque: true };
   return { mutating: false, outside: argOutside };
 }
 
 /** What a command would change. Unknown commands count as changes. */
 export function inspectCommand(command: string, cwd?: string): CommandFacts {
   const text = String(command ?? "").trim();
-  if (!text) return { mutating: false, outside: false, network: false, credential: false, broadRead: false };
-  // Judged on the raw text, before any early return: a credential read hidden inside `$( )` counts.
-  const credential = readsCredential(text);
+  const blockedHosts = blockedNetworkHosts(text);
+  if (!text) {
+    return {
+      mutating: false, outside: false, network: false, credential: false, broadRead: false,
+      writeOutside: false, opaqueWrite: false, cwdUnconfirmed: false, blockedHosts,
+    };
+  }
   const parts = segments(text);
+  const firstSelf = parts.length > 0 && isSelfLaunchSegment(parts[0]);
+  // Assignments are judged as a whole: a risky name (`PATH`, `LD_PRELOAD`, `GIT_*`, …) makes the
+  // command opaque, a `NEXON_*` value that leaves the folder is refused, and a sub-agent flag on
+  // the first segment is checked against the folder it would move the child to.
+  const assignment = assignmentScan(text, cwd);
+  const substitutionBodiesFound = shellExpansion(text).substitution ? substitutionBodies(text) : [];
+  const inner = substitutionBodiesFound.map((body) => inspectCommand(body, cwd));
+  const envProblem = selfEntrySpoof(parts)
+    ?? assignment.problem
+    ?? (firstSelf ? selfLaunchArgProblem(parts[0], cwd) : null)
+    ?? inner.map((facts) => facts.envProblem).find(Boolean)
+    ?? null;
+  // Judged on the raw text, before any early return: a credential read hidden inside `$( )` counts.
+  const credential = readsCredential(text, cwd);
   const network = parts.some(isNetworkSegment);
   const broadRead = parts.some((part) => isBroadSegment(part, cwd));
-  if (/\$\(|`|<\(|>\(/.test(text)) return { mutating: true, outside: true, network, credential, broadRead };
-  // An inline `GIT_*=value` assignment is git's own configuration channel: `GIT_CONFIG_COUNT`,
-  // `GIT_CONFIG_PARAMETERS`, `GIT_EXEC_PATH`, `GIT_DIR` and their kind make git run a program or look
-  // somewhere else. `commandWords` drops the assignments before a segment is classified, a wrapper
-  // (`( … )`, `!`, `time`, `nice`) hides the command word, and Windows environment names are not
-  // case-sensitive — so the whole command is scanned, wherever the assignment sits.
-  if (/(?:^|[^\w])git_[a-z0-9_]*=/i.test(text)) return { mutating: true, outside: true, network, credential, broadRead };
   const redirects = redirectTargets(text);
   const inputs = inputTargets(text);
   let mutating = false;
   // A file read through `<` is a read like any other: `cat </etc/passwd` reaches outside the folder.
   let outside = [...redirects, ...inputs].some((target) => pathIsOutside(target, cwd));
+  // A redirect is a write wherever it goes; `echo x > "$HOME/out"` or `> /tmp/out` changes a file
+  // the folder does not hold. `/dev/null` is the exception: nothing is changed there.
+  let writeOutside = redirects.some((target) => !isDiscardTarget(target) && pathIsOutside(target, cwd));
+  let cwdOutside = false;
+  // With an allowlist set, an outbound git call whose remote is only in `.git/config` cannot be
+  // judged from the text: it asks instead of looking local. `git status` is not in this set.
+  const hiddenRemote = networkAllowlist() !== null && parts.some(gitOutboundWithoutHost);
+  let opaqueWrite = assignment.opaque || hiddenRemote;
+  let cwdUnconfirmed = false;
   if (redirects.length) mutating = true;
-  for (const segment of parts) {
-    const facts = segmentFacts(segment, cwd);
+  // Every segment is classified, substitution or not: `eval "$(…)"` and `dd of=$(…)` keep their
+  // outer command word, so the interpreter/target they name is judged here, while the substituted
+  // body is inspected as its own command.
+  for (let index = 0; index < parts.length; index++) {
+    const facts = segmentFacts(parts[index], cwd, firstSelf && index === 0);
     if (facts.mutating) mutating = true;
     if (facts.outside) outside = true;
+    if (facts.cwdOutside) cwdOutside = true;
+    if (facts.opaque) opaqueWrite = true;
+    if (facts.cwdUnconfirmed) cwdUnconfirmed = true;
+    if (facts.writeOutside ?? (facts.mutating && facts.outside && !facts.opaque)) writeOutside = true;
   }
-  return { mutating, outside, network, credential, broadRead };
+  // `cd /tmp && rm x` changes a path outside the folder through the new folder, not through the
+  // text of the write: the earlier folder change makes every relative change after it outside.
+  if (cwdOutside && mutating) writeOutside = true;
+  for (const facts of inner) {
+    if (facts.opaqueWrite) opaqueWrite = true;
+    if (facts.cwdUnconfirmed) cwdUnconfirmed = true;
+  }
+  return {
+    mutating, outside, network, credential, broadRead, writeOutside, opaqueWrite, cwdUnconfirmed,
+    envProblem, blockedHosts,
+  };
 }
 
-/** What the mode does with a command. */
-export function decide(command: string, mode: PermissionMode, cwd?: string): Verdict {
+/** What the mode does with a command. A ledger, when given, may answer an earlier approval. */
+export function decide(
+  command: string,
+  mode: PermissionMode,
+  cwd?: string,
+  approvals?: ApprovalLedger,
+): Verdict {
   const facts = inspectCommand(command, cwd);
+  const ask = (reason: NonNullable<Verdict["reason"]>): Verdict => {
+    if (approvals && cwd && rememberableReason(reason)) {
+      const check = approvals.check(approvalKey(command), approvalScope(command, undefined, cwd), cwd);
+      if (check === "valid") return { action: "allow" };
+      if (check === "stale") return { action: "ask", reason, stale: true };
+    }
+    return { action: "ask", reason };
+  };
   // A credential store is never handed to the model, whatever the mode.
   if (facts.credential) return { action: "deny", reason: "credential" };
+  // A NEXON_* assignment or a sub-agent flag moves this harness's own paths; the text has already
+  // been judged, so the refusal can say which one and what to do.
+  if (facts.envProblem) {
+    return { action: "deny", reason: "sandbox", message: facts.envProblem };
+  }
+  // A destination the operator's allowlist does not name is refused in every mode, `full`
+  // included: the list is the deployment's decision, not the folder's.
+  if (facts.blockedHosts.length > 0) {
+    const list = facts.blockedHosts.map((host) => `"${host}"`).join(", ");
+    return {
+      action: "deny",
+      reason: "network",
+      message: `${list} ${facts.blockedHosts.length === 1 ? "is" : "are"} not on the network allowlist (NEXON_NETWORK_ALLOWLIST); add the host there or use one that is listed`,
+    };
+  }
+  // A folder change held in a variable cannot be placed: `cd "$VAR"` may land anywhere, and every
+  // relative write after it inherits that.
+  if (facts.cwdUnconfirmed) {
+    return {
+      action: "deny",
+      reason: "sandbox",
+      message: "the folder change target cannot be confirmed from the command text; use a literal path inside the working folder",
+    };
+  }
+  // A change outside the folder is refused in every mode: reads may leave the folder, writes may
+  // not. This is checked before an opaque executor: `eval true; rm -rf /tmp/x` contains a definite
+  // outside write, and a definite write is not downgraded to a question.
+  //
+  // shortcut: this check is lexical. A link inside the folder that points outside (`ln -s /tmp x`,
+  // then `echo y > x/f`) is not seen here, because resolving every bash path would put a disk walk
+  // (and, for a share, a blocking one) on the gate. The file tools resolve their paths themselves
+  // (`resolvePath`); bash does not. Revisit when a bash write has to carry the same guarantee.
+  if (facts.writeOutside) {
+    return {
+      action: "deny",
+      reason: "sandbox",
+      message: "this would change something outside the working folder, and writes are limited to it; run the command inside the folder or write to a path it holds (reads outside are still allowed)",
+    };
+  }
+  // The command runs another program whose write location the text cannot place. Plan mode is
+  // read-only and refuses it; every other mode asks, `full` included, because an approval is the
+  // only thing that can cover a target the policy cannot name. The answer is not remembered: an
+  // approved `npm run …` may run a different script on the next call.
+  if (facts.opaqueWrite) {
+    if (mode === "plan") {
+      return {
+        action: "deny",
+        reason: "plan",
+        message: "this command runs another program, and where it writes cannot be confirmed from the command text; run the steps it needs inside the working folder, or approve it deliberately",
+      };
+    }
+    return ask("opaque");
+  }
   if (mode === "full") return { action: "allow" };
   // A network read is a read for the folder and a write for the world: plan and confirm ask.
-  if (facts.network && (mode === "plan" || mode === "confirm")) return { action: "ask", reason: "network" };
+  if (facts.network && (mode === "plan" || mode === "confirm")) return ask("network");
   if (!facts.mutating) {
     // A glob, a recursive search or a history dump returns whatever it finds, so what it read cannot
     // be judged from the command text.
-    if (facts.broadRead) return { action: "ask", reason: "broad" };
+    if (facts.broadRead) return ask("broad");
     // A read that leaves the folder can carry the folder's contents out with it.
-    return facts.outside ? { action: "ask", reason: "outside" } : { action: "allow" };
+    return facts.outside ? ask("outside") : { action: "allow" };
   }
   if (mode === "plan") return { action: "deny", reason: "plan" };
-  if (mode === "autonomous") return facts.outside ? { action: "ask", reason: "outside" } : { action: "allow" };
-  return { action: "ask", reason: "confirm" };
+  if (mode === "autonomous") return facts.outside ? ask("outside") : { action: "allow" };
+  return ask("confirm");
 }
 
 /**
@@ -661,19 +2169,27 @@ export function decideBuiltinTool(
   args: unknown,
   mode: PermissionMode,
   cwd?: string,
+  approvals?: ApprovalLedger,
 ): Verdict {
-  void cwd;
   const row = args && typeof args === "object" && !Array.isArray(args)
     ? args as Record<string, unknown>
     : {};
   if (name === "read" || name === "grep" || name === "find" || name === "session_search") {
     const target = typeof row.path === "string" ? row.path : "";
-    if (target && isCredentialPath(target)) return { action: "deny", reason: "credential" };
+    if (target && resolvesToCredential(target, cwd)) return { action: "deny", reason: "credential" };
     return { action: "allow" };
   }
   if (name === "write" || name === "edit" || name === "schedule") {
     if (mode === "plan") return { action: "deny", reason: "plan" };
-    if (mode === "confirm") return { action: "ask", reason: "confirm" };
+    if (mode === "confirm") {
+      const tool = { name, args };
+      if (approvals && cwd) {
+        const check = approvals.check(approvalKey("", tool), approvalScope("", tool, cwd), cwd);
+        if (check === "valid") return { action: "allow" };
+        if (check === "stale") return { action: "ask", reason: "confirm", stale: true };
+      }
+      return { action: "ask", reason: "confirm" };
+    }
     return { action: "allow" };
   }
   return { action: "deny" };

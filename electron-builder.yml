@@ -20,8 +20,13 @@ directories:
 files:
   - package.json
   - desktop/main.js
+  - desktop/app-main.js
+  - desktop/code-cache.js
+  - desktop/diagnostics.js
   - desktop/preload.js
   - desktop/recovery.js
+  - desktop/NOTICE.md
+  - desktop/package.json          # marks the shell's files CommonJS; without it Electron reads them as ESM
   - desktop/notice.js
   - desktop/notice-preload.js
   - desktop/notice-sound.js
