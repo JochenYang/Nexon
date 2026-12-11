@@ -90,6 +90,15 @@ export function GeneralPage({ settings, change }: ChoicePageProps) {
         </Row>
       </Card>
       <Card title={t("cardUpdates")}>
+        <Row label={t("updateChannel")} hint={t("updateChannelHint")}>
+          <Select value={String(settings.update_channel ?? "stable")} onValueChange={(value) => change("update_channel", value)}>
+            <SelectTrigger compact className="w-44" aria-label={t("updateChannel")} data-testid="update-channel"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="stable">{t("updateChannelStable")}</SelectItem>
+              <SelectItem value="beta">{t("updateChannelBeta")}</SelectItem>
+            </SelectContent>
+          </Select>
+        </Row>
         <Row label={t("checkUpdates")} hint={note || undefined}>
           <Button variant="secondary" size="sm" data-testid="check-updates" onClick={async () => {
             try {

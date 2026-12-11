@@ -722,9 +722,23 @@ export class SessionController {
   private write(entry: UiEvent): void {
     try {
       fs.appendFileSync(this.journal, JSON.stringify(entry) + "\n", "utf8");
+      if (this.journalLines >= 0) this.journalLines += 1;
     } catch {
       // The journal is a convenience for reloads; the transcript is the record.
     }
+  }
+
+  /** Journal lines written so far, counting an existing file once; the line an event was written as. */
+  private journalLines = -1;
+  private journalLineCount(): number {
+    if (this.journalLines < 0) {
+      try {
+        this.journalLines = fs.readFileSync(this.journal, "utf8").split("\n").filter(Boolean).length;
+      } catch {
+        this.journalLines = 0;
+      }
+    }
+    return this.journalLines;
   }
 
   /**
@@ -1590,8 +1604,13 @@ export class SessionController {
     // once, so it is the order that says which one: how many of them came before this message and
     // how many after it, and the context must hold exactly that many. Anything else — a fold or
     // the model's own edit that removed or added one — and nothing is cut on a guess.
-    const expected = this.expand(target.text);
     const items = this.agent.transcript.get();
+    // A message recorded with its journal line names itself: the same words sent twice are told
+    // apart by that line, whatever the context holds. Messages from older records have no line and
+    // fall back to the count below.
+    const exact = items.findIndex((item) => item.role === "user" && typeof item.line === "number" && item.line === target.line);
+    if (exact >= 0) return { ok: true, lines, at: target.line, cut: exact, items };
+    const expected = this.expand(target.text);
     const found: number[] = [];
     items.forEach((item, index) => {
       if (item.role !== "user" || index === 0) return;
@@ -2201,6 +2220,10 @@ export class SessionController {
       // to stop it before the model has said anything.
       state: this.state(),
     });
+    // The line the journal just took for this message is its identity (the record counts lines
+    // from zero, the way `locateRetract` reads them): the same words may be sent again, and taking
+    // one back must name the one the person pointed at.
+    const userLine = this.journalLineCount() - 1;
     this.emit({ type: "title", title: this.info()?.title ?? "" });
     if (!this.started) {
       // SessionStart runs once, before this session's first turn, and after the message is on
@@ -2222,7 +2245,7 @@ export class SessionController {
     this.agent.setBeforeCall(() => this.startTurnCheckpoint());
     let status = "error";
     try {
-      const result = await this.agent.send(this.expand(text), { parts });
+      const result = await this.agent.send(this.expand(text), { parts, line: userLine });
       // The service keeps running when a session's report cannot be written, but the failure must
       // not disappear: one line on the service's stderr names the record and why it is missing.
       if (this.agent.reportFailure !== null) {

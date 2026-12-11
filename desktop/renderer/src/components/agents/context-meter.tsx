@@ -432,9 +432,10 @@ export function ContextMeter({
         })}
         {cacheHit && cacheHit.input > 0 ? (
           <motion.li variants={ITEM} data-testid="context-cache" className="flex items-center gap-2 text-muted-foreground">
-            <span aria-hidden="true" className="size-2 shrink-0" />
+            <span aria-hidden="true" className="size-2 shrink-0 rounded-full border border-border" />
             <span className="min-w-0 flex-1 truncate">{t("cacheHit")}</span>
-            <span className="tabular-nums">{Math.round((cacheHit.cached / cacheHit.input) * 100)}%</span>
+            <span className="tabular-nums">{formatTokens(cacheHit.cached)}</span>
+            <span className="w-[4ch] text-right tabular-nums">{Math.round((cacheHit.cached / cacheHit.input) * 100)}%</span>
           </motion.li>
         ) : null}
         {known ? (

@@ -132,6 +132,12 @@ export type ContentPart =
 export interface ChatMessage {
   role: "system" | "user" | "assistant" | "tool";
   content: string | ContentPart[] | null;
+  /**
+   * Nexon: the journal line this message was recorded as, on the person's own messages. It is the
+   * message's identity for taking it back when the same words were sent more than once. Providers
+   * send `role` and `content` only, so the field never reaches a model.
+   */
+  line?: number;
   tool_calls?: ToolCall[];
   tool_call_id?: string;
   /**

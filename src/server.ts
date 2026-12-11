@@ -1015,6 +1015,8 @@ export class WebHub {
         keybindings: s.keybindings && typeof s.keybindings === "object" && !Array.isArray(s.keybindings)
           ? s.keybindings
           : {},
+        update_channel: s.update_channel === "beta" ? "beta" : "stable",
+        update_url: typeof s.update_url === "string" ? s.update_url : "",
       },
       mcp: [],
       skills: [],
@@ -1855,7 +1857,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     const allowed = new Set([
       "notify", "web_theme", "progress_updates", "next_question",
       "model", "language", "reasoning_effort", "provider", "terminal_prompt", "auto_compact",
-      "font_scale", "keybindings",
+      "font_scale", "keybindings", "update_channel", "update_url",
     ]);
     // A shell is chosen from what this machine has: an id that is not one of them would leave
     // every new terminal with a tab that cannot open. Clearing the choice (null) is always allowed.

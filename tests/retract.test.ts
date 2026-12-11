@@ -439,19 +439,18 @@ test("retract: taking the first of two identical messages back takes the second 
   cleanup(f);
 });
 
-test("retract: identical words the context no longer matches cannot be told apart", async () => {
+test("retract: identical words are told apart by the message's own line", async () => {
   const f = fixture(["a1", "a2"]);
   await turn(f, "same words");
   const second = askedIn(await turn(f, "same words"));
-  // The model's own edit took one of them out of its context.
+  // The model's own edit took one of them out of its context; the second one still knows its line.
   const items = f.controller.agent.transcript.get();
   const at = items.findIndex((m) => m.role === "user" && m.content === "same words");
   f.controller.agent.transcript.replaceAll([...items.slice(0, at), ...items.slice(at + 1)]);
 
   const result = await f.controller.retract(second);
-  assert.equal(result.ok, false);
-  assert.equal(result.code, "retract-ambiguous");
-  assert.deepEqual(texts(f, "user"), ["same words", "same words"], "the record is left alone");
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.deepEqual(texts(f, "user"), ["same words"], "the second message is gone, the first stays");
   cleanup(f);
 });
 

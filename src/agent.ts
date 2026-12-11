@@ -142,6 +142,8 @@ export interface SendOptions {
   signal?: AbortSignal;
   /** Attachments: image or text parts appended after the message text. */
   parts?: ContentPart[];
+  /** The journal line this message is recorded as: its identity for taking the message back. */
+  line?: number;
 }
 
 /** What the session answers before a tool runs: allowed, refused, or refused with a reason of its own. */
@@ -1696,7 +1698,7 @@ export class Agent {
     const content = opts.parts?.length
       ? [{ type: "text" as const, text }, ...opts.parts]
       : text;
-    this.transcript.append({ role: "user", content });
+    this.transcript.append({ role: "user", content, ...(opts.line !== undefined ? { line: opts.line } : {}) });
     this.transcript.save();
     this.adoptCatalogWindow();
     return this.loop(opts.signal);

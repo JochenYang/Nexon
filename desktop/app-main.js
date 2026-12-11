@@ -29,13 +29,61 @@ const SMOKE = process.env.NEXON_DESKTOP_SMOKE === "1";
 // smoke run turns that detection off.
 if (SMOKE) app.commandLine.appendSwitch("disable-features", "CalculateNativeWinOcclusion");
 // Updates only exist for a packaged app with a feed; a development checkout updates from the repository.
+const DEFAULT_UPDATE_BASE = "https://github.com/JochenYang/Nexon/releases/latest/download";
 const updater = app.isPackaged ? require("electron-updater").autoUpdater : null;
 if (updater) {
   updater.autoDownload = true;
   updater.autoInstallOnAppQuit = true;
-  updater.on("update-downloaded", (info) => { if (win) win.webContents.send("command", "update-ready", String(info?.version ?? "")); });
+  // A feed lists its channel as a file: `latest.yml` for stable, `beta.yml` for beta. The address
+  // stays the same and the channel picks the file, which is what both GitHub releases and a flat
+  // ModelScope repository offer.
+  updater.allowDowngrade = false;
+  updater.on("update-downloaded", (info) => {
+    console.log(`[nexon:desktop] update downloaded: ${diagnostics.sanitize(String(info?.version ?? ""))}`);
+    if (win) win.webContents.send("command", "update-ready", String(info?.version ?? ""));
+  });
+  updater.on("update-available", (info) => {
+    console.log(`[nexon:desktop] update available: ${diagnostics.sanitize(String(info?.version ?? ""))}`);
+  });
+  updater.on("download-progress", (progress) => {
+    if (win) win.webContents.send("command", "update-progress", String(Math.round(Number(progress?.percent) || 0)));
+  });
   updater.on("error", (error) => console.error(`[nexon:desktop] update check failed: ${diagnostics.sanitize(error?.message ?? error)}`));
 }
+
+/**
+ * Where an update comes from and which channel file it reads. The base is `NEXON_UPDATE_URL`, then
+ * `update_url` in settings.json (a mirror), then the GitHub release feed; `update_channel` picks
+ * `beta.yml` over `latest.yml`. `null` means no feed could be named.
+ */
+function updateFeed() {
+  let base = String(process.env.NEXON_UPDATE_URL || "").trim();
+  let channel = "latest";
+  try {
+    const home = process.env.NEXON_HOME || path.join(os.homedir(), ".nexon");
+    const saved = JSON.parse(fs.readFileSync(path.join(home, "settings.json"), "utf8"));
+    if (!base && typeof saved.update_url === "string" && saved.update_url.trim()) base = saved.update_url.trim();
+    if (saved.update_channel === "beta") channel = "beta";
+  } catch {
+    // No settings yet: the defaults stand.
+  }
+  if (!base) base = DEFAULT_UPDATE_BASE;
+  return { base: base.replace(/\/+$/, ""), channel };
+}
+
+/** Ask for an update on start-up and every six hours; the feed is set before the first check. */
+function startUpdateChecks() {
+  if (!updater) return;
+  const feed = updateFeed();
+  updater.setFeedURL({ provider: "generic", url: feed.base });
+  updater.channel = feed.channel;
+  const check = () => { updater.checkForUpdates().catch(() => { /* the error handler logs it */ }); };
+  const first = setTimeout(check, 30_000);
+  first.unref?.();
+  const timer = setInterval(check, 6 * 60 * 60_000);
+  timer.unref?.();
+}
+
 const recovery = require("./recovery");
 const { createNotices } = require("./notice");
 let win = null;
@@ -1289,6 +1337,7 @@ if (!app.requestSingleInstanceLock()) {
     buildMenu();
     registerQuickShortcut();
     await launchWithRecovery();
+    startUpdateChecks();
   });
 }
 
@@ -1427,6 +1476,10 @@ ipcMain.handle("ack-ui-state", (event, changes) => {
 ipcMain.handle("check-updates", async (event) => {
   if (!trusted(event)) throw new Error("Untrusted window");
   if (!updater) return { status: "dev", message: "Nexon desktop is a development build; update it from the repository." };
+  // The feed is set before the first check: the default release feed, or the mirror in settings.
+  const feed = updateFeed();
+  updater.setFeedURL({ provider: "generic", url: feed.base });
+  updater.channel = feed.channel;
   try {
     const result = await updater.checkForUpdates();
     const version = String(result?.updateInfo?.version ?? "");

@@ -918,13 +918,17 @@ export interface Settings {
   font_scale?: "small" | "default" | "large" | null;
   /** Window-menu accelerators by action, saved by the shortcuts page. The kernel never reads it. */
   keybindings?: Record<string, string> | null;
+  /** Which update feed to follow: the stable directory or the beta one. The kernel never reads it. */
+  update_channel?: "stable" | "beta" | null;
+  /** The update feed's base address, override for a mirror. Empty means the packaged feed. */
+  update_url?: string | null;
 }
 
 const SETTINGS_KEYS = new Set([
   "notify", "web_theme", "progress_updates", "next_question",
   "model", "provider", "worker_model", "worker_provider", "worker_effort", "language", "reasoning_effort", "scheduled_mode",
   "terminal_shell", "terminal_prompt", "auto_compact", "search_url", "websearch_enabled", "disabled_tools",
-  "enabled_skills", "show_thinking", "send_while_running", "font_scale", "keybindings", "subagents", "subagent_overrides",
+  "enabled_skills", "show_thinking", "send_while_running", "font_scale", "keybindings", "update_channel", "update_url", "subagents", "subagent_overrides",
 ]);
 
 export function settingsPath(home = nexonHome()): string {

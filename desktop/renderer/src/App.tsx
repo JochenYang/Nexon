@@ -2269,9 +2269,13 @@ function Workbench({ settings, changeSetting }: {
         : current));
     } catch (failure) {
       setRetractAsk((current) => (current && current.id === id && current.n === n ? null : current));
-      setItems((current) => [...current, {
-        id: nextId("n"), kind: "note", note: "retract-failed", text: retractReason(failure, t),
-      }]);
+      setItems((current) => {
+        const reason = retractReason(failure, t);
+        const last = current[current.length - 1];
+        // The same refusal, asked again, is the same line: it is not stacked.
+        if (last?.kind === "note" && last.note === "retract-failed" && last.text === reason) return current;
+        return [...current, { id: nextId("n"), kind: "note", note: "retract-failed", text: reason }];
+      });
     }
   }, [t]);
 
@@ -2292,6 +2296,10 @@ function Workbench({ settings, changeSetting }: {
     // What is on screen, and how the events were being counted: a refusal puts both back.
     const before = itemsRef.current;
     const track = trackRef.current;
+    // The words that are about to leave the conversation go back into the composer, so taking a
+    // message back is a way to rewrite it rather than a way to retype it.
+    const retracted = before.find((item) => item.kind === "user" && item.n === n);
+    const retractedText = retracted?.kind === "user" ? retracted.text : "";
     const cut = cutAt(before, n);
     selfRetract.current = n;
     setItems(cut);
@@ -2313,6 +2321,11 @@ function Workbench({ settings, changeSetting }: {
         rows.push({ id: nextId("n"), kind: "note", text: "", note: "retract-kept-files" });
       }
       setItems((current) => [...current, ...rows]);
+      // The message is back in the composer: what the person wrote is theirs to edit and send
+      // again. A draft already there keeps its place, with the restored words after it.
+      if (retractedText.trim()) {
+        setDraft((current) => (current.trim() ? `${current.replace(/\s+$/, "")}\n${retractedText}` : retractedText));
+      }
       // Everything after the message is gone, and the line that says so is what the person was
       // looking at: the thread is put at its end again. The meter follows the context that is left.
       setPlacement((count) => count + 1);
@@ -2336,9 +2349,12 @@ function Workbench({ settings, changeSetting }: {
         void fillRetract(id, n, true);
         return "changed";
       }
-      setItems((current) => [...current, {
-        id: nextId("n"), kind: "note", note: "retract-failed", text: retractReason(failure, t),
-      }]);
+      setItems((current) => {
+        const reason = retractReason(failure, t);
+        const last = current[current.length - 1];
+        if (last?.kind === "note" && last.note === "retract-failed" && last.text === reason) return current;
+        return [...current, { id: nextId("n"), kind: "note", note: "retract-failed", text: reason }];
+      });
       return "failed";
     }
   }, [fillRetract, t]);
@@ -2969,6 +2985,7 @@ function Workbench({ settings, changeSetting }: {
                             cacheHit={session && session.input_tokens
                               ? { cached: session.cached_tokens ?? 0, input: session.input_tokens }
                               : undefined}
+                            labels={{ cacheHit: t("contextCacheHit") }}
                             side="top"
                             align="end"
                             // The service folds the older messages into a summary on its own: no model
@@ -3441,7 +3458,7 @@ function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
   const [open, setOpen] = useState(false);
   const line = item.note === "stall-warning" ? t("stallWarning")
     : item.note === "stall-stop" ? t("stallStop")
-      : item.note === "compacting" ? t("compacting")
+      : item.note === "compacting" ? t("compactingNote")
         : item.note === "compacted" ? t("compacted")
           : item.note === "auto-compacted"
             ? t("autoCompacted", { percent: item.window ? Math.round(((item.usage ?? 0) / item.window) * 100) : 0 })
@@ -3461,7 +3478,7 @@ function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
   // every other waiting state in the app uses.
   const pending = item.note === "compacting";
   return (
-    <div data-testid="thread-note" data-note={dataNote} className={cn("flex flex-col gap-1 text-caption", failed ? "text-pen-pink" : "text-tertiary")}>
+    <div data-testid="thread-note" data-note={dataNote} className={cn("flex flex-col gap-1 text-caption", (pending || folded) && "items-center text-center", failed ? "text-pen-pink" : "text-tertiary")}>
       {pending ? (
         <span className="flex items-center gap-2 italic">
           <Loader variant="dots" size={14} label={line} />

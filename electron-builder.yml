@@ -55,6 +55,9 @@ npmRebuild: false
 extraMetadata:
   main: desktop/main.js
 
+# One name for every artifact, so the update feed and the mirror list the same files.
+artifactName: ${productName}-${version}-${os}-${arch}.${ext}
+
 win:
   target:
     - target: nsis
@@ -93,6 +96,8 @@ linux:
   category: Development
   icon: desktop/build/icon.png
 
-# No update feed is configured: `nexon desktop` checks for updates only when a `publish` provider is set
-# here (for example `{ provider: github, owner: ..., repo: ... }`) and the app is packaged.
-publish: null
+# The feed baked into resources/app-update.yml. The app may point at another base at run time
+# (`NEXON_UPDATE_URL`, or a mirror in settings); this one is what a fresh install starts with.
+publish:
+  provider: generic
+  url: https://github.com/JochenYang/Nexon/releases/latest/download

@@ -940,13 +940,21 @@ const TEMPLATE_IDS_IN_SOURCE_ORDER = [
   "opencode-zen-responses",
   "opencode-zen-messages",
   "opencode-zen-chat",
+  "google-gemini",
+  "groq",
+  "mistral",
+  "together",
+  "fireworks",
+  "perplexity",
+  "cerebras",
+  "baidu-qianfan",
 ];
 
 /** Strings that would look like a credential value rather than metadata. */
 const KEY_LIKE_VALUE = /(?:^|[^a-z0-9])sk-[a-z0-9_-]{16,}/i;
 
 test("provider templates mirror the built-in catalogue without credentials", () => {
-  assert.equal(PROVIDER_TEMPLATES.length, 34);
+  assert.equal(PROVIDER_TEMPLATES.length, 42);
   assert.deepEqual(PROVIDER_TEMPLATES.map((template) => template.id), TEMPLATE_IDS_IN_SOURCE_ORDER);
 
   const ids = new Set<string>();
@@ -987,7 +995,7 @@ test("provider templates mirror the built-in catalogue without credentials", () 
     }
   }
 
-  assert.equal(PROVIDER_TEMPLATES.length, 34);
+  assert.equal(PROVIDER_TEMPLATES.length, 42);
 });
 
 test("provider templates keep the catalogue's values for known entries", () => {
