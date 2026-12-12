@@ -3292,7 +3292,8 @@ async function marketplaceInstallRoute(
   let name: string;
   let updated = false;
   if (existing === undefined) {
-    ({ name } = await installPlugin(source.source, marketplaceFetchOptions(entry, source, opts, digest)));
+    // Switched on as it arrives: the person confirmed the preview that showed what it brings.
+    ({ name } = await installPlugin(source.source, { ...marketplaceFetchOptions(entry, source, opts, digest), enabled: true }));
   } else {
     // A name can only be taken over by an update of the same marketplace source; another source
     // installed under that name belongs to it. The recorded form is what an install stores, so a

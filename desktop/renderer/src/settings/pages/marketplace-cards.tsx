@@ -138,7 +138,11 @@ export function MarketCard({ entry, source, badges, testId, onOpen, children }: 
         <span className="min-w-0 truncate rounded-full border border-border bg-muted/40 px-2 py-0.5 text-caption text-tertiary">
           {source}
         </span>
-        <div className="pointer-events-auto flex shrink-0 items-center gap-1.5">{children}</div>
+        {/* Above the cover. The card's own button is positioned, so it takes every press and every
+            hover meant for what comes after it in the order unless that is positioned too; a real
+            pointer never reached the install button or the switch here (2026-12-12), while a
+            scripted press did, which is why a walkthrough that clicks by script saw nothing. */}
+        <div className="pointer-events-auto relative flex shrink-0 items-center gap-1.5">{children}</div>
       </div>
     </article>
   );

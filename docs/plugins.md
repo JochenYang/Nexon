@@ -192,7 +192,7 @@ catalogue that are deliberately not shown (`LEFT_OUT_OF_CATALOGUE`): two that ar
 product's agent.
 
 - **Install** reads the plugin first and shows what it would bring; confirming installs it switched
-  off, like any plugin.
+  on, since the preview you confirmed is the consent.
 - A pick is read from one folder of its repository, so its repository has to be reachable when it
   is previewed, installed, updated or compared. The preview refuses a pick whose folder has since
   grown a part its entry does not list, such as a server or a hook. A catalogue entry is a package
@@ -224,10 +224,12 @@ The description of an entry is its author's own text and is shown as it is.
 3. The preview shows the manifest's name, version and description, how many of each extension
    point it brings, and how many files would be installed. This step reads in a temporary folder
    and writes nothing.
-4. **Install** puts it in `~/.nexon/plugins/<name>/`; whether it is enabled, and where it came
-   from, is kept in `~/.nexon/plugins.json`.
+4. **Install** puts it in `~/.nexon/plugins/<name>/`, switched on; where it came from is kept in
+   `~/.nexon/plugins.json`.
 5. The list switches a plugin on and off and removes it. Every change reloads MCP for the open
-   conversations; nothing needs a restart.
+   conversations and is offered by the `/` panel of an open conversation; nothing needs a restart.
+   A plugin that brings skills and no commands changes what the model reads when a task matches
+   one of them, not what `/` lists as a command; its skills are listed under `/` with the others.
 
 To see it working: open a conversation, look at the servers and tools in Settings → **Tools**, type
 `/release-note 1.2.0`, and ask something the skill's description matches. A plugin with agents

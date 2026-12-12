@@ -280,7 +280,7 @@ test("marketplace api: a pick leads the list, gives its name to no catalogue ent
 
     const after = await env.call("GET", "/api/plugins/marketplace");
     const row = (after.body.entries as Array<Record<string, unknown>>).find((entry) => entry.id === "pick");
-    assert.deepEqual(row?.installed, { version: "1.0.0", enabled: false });
+    assert.deepEqual(row?.installed, { version: "1.0.0", enabled: true }, "a marketplace install arrives switched on");
     // The catalogue's package of the same name was never fetched: the pick owns that name here.
     assert.equal(upstream.cloneCalls, 0);
   } finally {
@@ -413,7 +413,7 @@ test("marketplace api: preview, install, then reinstall a catalogue package upda
 
     let listed = await env.call("GET", "/api/plugins/marketplace");
     let row = (listed.body.entries as Array<Record<string, unknown>>).find((entry) => entry.id === id);
-    assert.deepEqual(row?.installed, { version: "1.2.3", enabled: false });
+    assert.deepEqual(row?.installed, { version: "1.2.3", enabled: true });
     // Taken straight from the catalogue's checksum, so the page has no reason to ask again.
     assert.equal((row?.update as { state?: string } | null)?.state, "current");
 
@@ -425,7 +425,7 @@ test("marketplace api: preview, install, then reinstall a catalogue package upda
 
     listed = await env.call("GET", "/api/plugins/marketplace");
     row = (listed.body.entries as Array<Record<string, unknown>>).find((entry) => entry.id === id);
-    assert.deepEqual(row?.installed, { version: "1.2.3", enabled: false });
+    assert.deepEqual(row?.installed, { version: "1.2.3", enabled: true });
     assert.deepEqual(stateOf(home)[id].upstream, {
       ref: fixture.sha256,
       tree: fixture.sha256,
@@ -617,13 +617,13 @@ test("marketplace api: a catalogue entry previews and installs from its package"
     assert.equal(fs.existsSync(path.join(target, "plugin.json")), true);
     assert.equal(fs.existsSync(path.join(target, "skills", "hello", "SKILL.md")), true);
     const state = stateOf(home).demo;
-    assert.equal(state.enabled, false);
+    assert.equal(state.enabled, true, "the person confirmed the preview; the install is switched on");
     assert.equal(state.source, fixture.url);
     assert.deepEqual(state.upstream, { ref: fixture.sha256, tree: fixture.sha256, path: "demo" });
 
     const listed = await env.call("GET", "/api/plugins/marketplace");
     const row = (listed.body.entries as Array<Record<string, unknown>>).find((entry) => entry.id === "demo");
-    assert.deepEqual(row?.installed, { version: "1.2.3", enabled: false });
+    assert.deepEqual(row?.installed, { version: "1.2.3", enabled: true });
     assert.deepEqual((row?.update as { state?: string } | null)?.state, "current");
   } finally {
     env.close();
@@ -775,7 +775,7 @@ test("marketplace api: a package's next version, at its own address, is still th
     // Still the entry's own plugin: the card does not go back to offering an install.
     const row = await rowOf();
     assert.equal(typeof row?.installed?.version, "string", JSON.stringify(row?.installed));
-    assert.equal(row?.installed?.enabled, false);
+    assert.equal(row?.installed?.enabled, true);
 
     const checked = await env.call("POST", "/api/plugins/updates/check", {});
     assert.equal(checked.status, 200, String(checked.body.error ?? ""));
@@ -890,7 +890,7 @@ test("marketplace api: a signed package address still matches after install and 
 
     const listed = await env.call("GET", "/api/plugins/marketplace");
     const row = (listed.body.entries as Array<Record<string, unknown>>).find((entry) => entry.id === "demo");
-    assert.deepEqual(row?.installed, { version: "1.2.3", enabled: false }, "the card sees the installed plugin");
+    assert.deepEqual(row?.installed, { version: "1.2.3", enabled: true }, "the card sees the installed plugin");
 
     // The same package from the same (signed) source is an update, not another plugin.
     const again = await env.call("POST", "/api/plugins/marketplace/install", { id: "demo", digest });

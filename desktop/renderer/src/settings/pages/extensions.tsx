@@ -18,6 +18,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { api, withoutAddressSecrets, type MarketplaceEntry, type PluginPreview, type PluginRow, type SearchEngineStatus, type SearchStatus } from "../../api";
+import { announceExtensionsChanged } from "../../lib/extensions-changed";
 import { useI18n } from "../../i18n";
 import { Button } from "@/components/motion/button";
 import { Alert, AlertContent, AlertDescription, AlertIcon, AlertTitle } from "@/components/motion/alert";
@@ -355,6 +356,15 @@ export function ExtensionsPage() {
   const [problem, setProblem] = useState<string | null>(null);
   /** Bumped to read the lists again, after a change the service accepted. */
   const [again, setAgain] = useState(0);
+  // Every change this page made is told to the page at large: the composer reads the skills and
+  // commands its `/` offers once per conversation, and an open conversation then offers what
+  // changed without being reopened.
+  const announced = useRef(again);
+  useEffect(() => {
+    if (announced.current === again) return;
+    announced.current = again;
+    announceExtensionsChanged();
+  }, [again]);
   /** Whether the page already asked upstream on its own; the button is the way to ask again sooner. */
   const autoChecked = useRef(false);
   /** The list of installed plugins, which the header's manage button leads to. */
@@ -568,7 +578,9 @@ export function ExtensionsPage() {
     pick: t("marketplaceSourcePick"),
   };
   const itemActions = {
-    onOpen: (entry: MarketplaceEntry) => void openDetail({ entry, mode: "install" }),
+    // The details of a plugin that is already installed offer bringing it up to date, not an
+    // install: it is installed, and saying otherwise reads as the install having failed.
+    onOpen: (entry: MarketplaceEntry) => void openDetail({ entry, mode: entry.installed ? "update" : "install" }),
     onInstall: (entry: MarketplaceEntry) => void openDetail({ entry, mode: "install" }),
     onUpdate: (entry: MarketplaceEntry) => void openDetail({ entry, mode: "update" }),
     onToggle: (entry: MarketplaceEntry, on: boolean) => run(async () => {

@@ -58,6 +58,7 @@ import { AnimatedSidebarProvider } from "@/components/motion/animated-sidebar";
 import { Alert, AlertAction, AlertContent, AlertDescription, AlertIcon, AlertTitle } from "@/components/motion/alert";
 import { escapeClaimed } from "@/lib/layers";
 import { useLayoutSize } from "@/lib/layout";
+import { onExtensionsChanged } from "@/lib/extensions-changed";
 import { useCopy } from "@/lib/hooks/use-copy";
 import { codeLanguageOf, languageOf, patchToLines } from "@/lib/patch";
 import { CodeBlock } from "@/components/agents/code-block";
@@ -1058,7 +1059,7 @@ function Workbench({ settings, changeSetting }: {
   const { copied: idCopied, copy: copySessionId } = useCopy({
     onCopy: () => bridge()?.clipboardWriteText?.(sessionId ?? "") ?? Promise.reject(new Error("no clipboard")),
   });
-  const [commands, setCommands] = useState<{ value: string; label: string; description?: string; source?: string }[]>([]);
+  const [commands, setCommands] = useState<SlashCommand[]>([]);
   const [suggestions, setSuggestions] = useState<string[]>([]);
   // The files waiting to go out with the next message; the service owns that list and this mirrors it.
   const [pendingItems, setPendingItems] = useState<Attachment[]>([]);
@@ -1406,9 +1407,7 @@ function Workbench({ settings, changeSetting }: {
       if (!alive) return;
       void refreshAttachments(sessionId);
       void api.commands(sessionId)
-        .then((data) => setCommands(data.commands.map((row) => ({
-          value: row.name, label: row.name, description: row.description || row.argumentHint || "", source: row.source,
-        }))))
+        .then((data) => setCommands(commandItems(data.commands)))
         .catch(() => setCommands([]));
       close = open();
     });
@@ -1856,6 +1855,21 @@ function Workbench({ settings, changeSetting }: {
   useEffect(() => { setSlashActive(0); }, [slashQuery]);
   // A retry reads the conversation again: what the panel learned about its skills is asked afresh.
   useEffect(() => { skillsLoaded.current = false; }, [sessionId, reconnect]);
+  // A plugin that was installed, switched, updated or removed changes what `/` offers. The lists
+  // were read once for this conversation; they are read again, so the change is offered here
+  // without the conversation being reopened.
+  useEffect(() => onExtensionsChanged(() => {
+    skillsLoaded.current = false;
+    if (sessionId === null) {
+      // No conversation: the panel asks for the folder's commands again when it next opens.
+      setCommands([]);
+      return;
+    }
+    void loadSkills(sessionId);
+    void api.commands(sessionId)
+      .then((data) => setCommands(commandItems(data.commands)))
+      .catch(() => undefined);
+  }), [sessionId, loadSkills]);
   useEffect(() => {
     if (!slashOpen) return;
     // One panel at a time above the input.
@@ -1870,9 +1884,7 @@ function Workbench({ settings, changeSetting }: {
       void loadSkills(sessionId);
     } else if (!sessionId && commands.length === 0) {
       void api.folderCommands()
-        .then((data) => setCommands(data.commands.map((row) => ({
-          value: row.name, label: row.name, description: row.description || row.argumentHint || "", source: row.source,
-        }))))
+        .then((data) => setCommands(commandItems(data.commands)))
         .catch(() => undefined);
     }
   }, [slashOpen, sessionId, sessionFailure, commands.length, loadSkills]);
@@ -3559,6 +3571,20 @@ const ImagePreviewContext = createContext<(src: string, alt: string) => void>(()
  * one thing it needs from the page is this.
  */
 const OpenReviewContext = createContext<(source: ReviewSource) => void>(() => {});
+
+/** A command as the `/` panel lists it. */
+interface SlashCommand {
+  value: string;
+  label: string;
+  description?: string;
+  source?: string;
+}
+
+function commandItems(rows: ReadonlyArray<{ name: string; description?: string; argumentHint?: string; source?: string }>): SlashCommand[] {
+  return rows.map((row) => ({
+    value: row.name, label: row.name, description: row.description || row.argumentHint || "", source: row.source,
+  }));
+}
 
 /** A picture in the conversation: a press opens it centred, at its own size. */
 function PreviewImage({ src, alt, className }: { src: string; alt: string; className?: string }) {

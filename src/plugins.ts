@@ -156,6 +156,12 @@ export interface PluginOptions {
    * is the refusal.
    */
   judge?: (source: { manifest: PluginManifest; contributes: PluginContributes }) => void;
+  /**
+   * Whether an install leaves the plugin switched on. Off unless the caller says otherwise: a
+   * plugin's hooks and servers are programs, and switching one on is for a caller that showed the
+   * person what it brings first.
+   */
+  enabled?: boolean;
 }
 
 export class PluginError extends Error {
@@ -1266,11 +1272,12 @@ export async function installPlugin(
         removeQuietly(asideDir(pluginsDir, manifest.name));
         const stateFile = pluginsPath(home);
         const state = readStateFile(stateFile);
-        // Installed and off: its hooks and MCP servers run on this machine only once the person
-        // has looked at what the preview showed and turned it on. A git install is recorded as
-        // compared with upstream the moment it was taken from there.
+        // A plugin's hooks and MCP servers are programs, so whether an install leaves it on is the
+        // caller's to say: a marketplace install follows the preview the person confirmed and
+        // arrives switched on (their decision, 2026-12-12); a caller that shows nothing leaves it
+        // off. A git install is recorded as compared with upstream the moment it was taken from there.
         state[manifest.name] = {
-          enabled: false,
+          enabled: opts?.enabled === true,
           source: recordedSource(fetched, source),
           ...justFetched(upstream),
         };
