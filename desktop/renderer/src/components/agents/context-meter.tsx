@@ -535,7 +535,7 @@ export function ContextMeter({
             className={cn(
               ROW,
               anchor,
-              "z-10 border border-border bg-background text-foreground outline-none transition-colors hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring",
+              "z-10 border border-border bg-background text-foreground outline-none transition-colors hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring",
             )}
           >
             <motion.span layout="position" className="flex items-center gap-1.5">

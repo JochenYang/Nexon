@@ -1,9 +1,11 @@
-// Checks a packaged build before it is published: the shell's CommonJS marker, the licence notice and
-// the page must all be inside app.asar, or a build that looks fine ships six-day-old code.
+// Checks a packaged build before it is published: the shell's CommonJS marker, the licence notice, the
+// page and every module the shell loads to come up must all be inside app.asar, or a build that looks
+// fine ships six-day-old code — or fails on its first require.
 // Usage: node scripts/release-check.cjs <unpacked-dir>
 const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
+const { startupChain } = require("./startup-chain.cjs");
 
 const unpacked = path.resolve(process.argv[2] || "release/win-unpacked");
 const asar = path.join(unpacked, "resources", "app.asar");
@@ -21,6 +23,13 @@ if (fs.existsSync(asar)) {
   check(/NOTICE\.md/.test(listing), "desktop/NOTICE.md (font attribution) is packaged");
   check(/renderer[\\/]dist[\\/]assets[\\/]index-[^\\/]+\.js/.test(listing), "the built page is packaged");
   check(/desktop[\\/]main\.js/.test(listing), "the shell entry is packaged");
+  // The packaging list names files one by one, so a module added to the shell and not to the list is
+  // left out: the packaged app then fails before any window appears.
+  const listed = new Set(listing.split(/\r?\n/).map((line) => line.replace(/\\/g, "/").replace(/^\//, "")));
+  const missing = startupChain(path.join(__dirname, "..")).filter((file) => !listed.has(file));
+  check(missing.length === 0, missing.length === 0
+    ? "every module on the shell's startup chain is packaged"
+    : `modules on the shell's startup chain are missing from the package: ${missing.join(", ")}`);
 }
 
 const exe = fs.existsSync(path.join(unpacked, "Nexon.exe")) ? path.join(unpacked, "Nexon.exe") : null;

@@ -251,7 +251,9 @@ export function ProviderView({
               data-testid="provider-add"
               aria-current={!selected && !creating ? "true" : undefined}
               onClick={() => { setCreating(false); onSelect(null); }}
-              className={cn(ROW, "gap-2 text-foreground", !selected && !creating && "bg-muted")}
+              // The row rests on `muted`, which is close to the hover colour: a hairline in the
+              // hover border colour makes the step under the pointer unmistakable.
+              className={cn(ROW, "gap-2 text-foreground", !selected && !creating && "bg-muted hover:shadow-[inset_0_0_0_1px_var(--border-hover)]")}
             >
               <span className="grid size-6 shrink-0 place-items-center rounded-md border border-border text-tertiary">
                 <Plus className="size-icon-xs" aria-hidden="true" />
@@ -878,7 +880,7 @@ function ProviderDetail({
                 data-testid="provider-model-drag"
                 className={cn(
                   "grid size-6 shrink-0 cursor-grab place-items-center rounded-full text-tertiary active:cursor-grabbing",
-                  drag === null && "hover:bg-muted/60 hover:text-foreground",
+                  drag === null && "hover:bg-hover hover:text-foreground",
                 )}
                 onKeyDown={(event) => {
                   if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;

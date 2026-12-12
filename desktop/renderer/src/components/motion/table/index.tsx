@@ -373,7 +373,7 @@ export function Table<T>({
                       className={cn(
                         "border-border/60 border-b transition-colors",
                         "data-[selected=true]:bg-muted/60",
-                        "hover:bg-muted/50",
+                        "hover:bg-hover/60",
                       )}
                     >
                       {selectable ? (

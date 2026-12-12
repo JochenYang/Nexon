@@ -1,5 +1,25 @@
 /** The local service's API, in the shape the page uses. */
 
+/**
+ * An address as the page may show it: userinfo, query string and fragment are where credentials
+ * live, so they are left out. Null when the text is not an http(s) address at all, so a value
+ * like `javascript:` can never be turned into a link later.
+ */
+export function withoutAddressSecrets(value: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+  url.username = "";
+  url.password = "";
+  url.search = "";
+  url.hash = "";
+  return url.toString();
+}
+
 /** What testing one model came back with: the model answered, or why it did not. */
 export interface ModelProbe {
   ok: boolean;
@@ -151,10 +171,12 @@ export interface PluginManifest {
   description?: string;
   /** MCP servers the plugin brings, by name; each has the shape of an `mcp.json` entry. */
   mcpServers?: Record<string, unknown>;
-  /** Folders with skills, commands and hooks, relative to the plugin. */
+  /** Folders with skills, commands, agents and hooks, relative to the plugin. */
   skills?: string[];
   commands?: string[];
   hooks?: string[];
+  /** Folders with sub-agent files, relative to the plugin. */
+  agents?: string[];
 }
 
 export interface PluginRow {
@@ -167,7 +189,105 @@ export interface PluginRow {
   source: string;
   /** Why it contributes nothing although it is here; a plugin of an untrusted folder says so. */
   blocked?: string;
-  contributes: { mcpServers: string[]; skills: string[]; commands: string[]; hooks: string[] };
+  /**
+   * What it brings, as the names that really load here: servers, skills, commands, hooks and
+   * the sub-agents of its agent files.
+   */
+  contributes: { mcpServers: string[]; skills: string[]; commands: string[]; hooks: string[]; agents: string[] };
+  /** Agent files that could not be used, each with its reason. */
+  problems?: string[];
+}
+
+/**
+ * One plugin of the marketplace. Nothing in it is installed until the person chooses it;
+ * `installed` and `update` say what is here now, and are both null before that.
+ */
+export interface MarketplaceEntry {
+  /** The plugin's name upstream, which is also the folder it is installed into. */
+  id: string;
+  /** The plugin's name and description in the page's language. */
+  name: string;
+  description: string;
+  /** The address of the plugin's icon when the catalogue has one; https only. */
+  icon?: string;
+  /** What the plugin is for; it is the group it sits in. Empty when unnamed. */
+  category: string;
+  /** What it brings: commands, agents, skills, MCP servers, hooks. */
+  surfaces: string[];
+  /** Every listed entry is public: the page has no other list. */
+  segment: "public";
+  /**
+   * Which public list it comes from: a plugin this app picked from a public repository, or the
+   * public catalogue. It is what the card says about where the plugin is from; never an address.
+   */
+  origin: "pick" | "catalogue";
+  homepage?: string;
+  installed: { version: string; enabled: boolean } | null;
+  update: { state: "available" | "current"; checkedAt: number } | null;
+}
+
+/** The marketplace as the page lists it, and how the reading of the public catalogue went. */
+export interface MarketplaceListing {
+  catalogue: { fetchedAt: number | null; failure: string | null };
+  entries: MarketplaceEntry[];
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * The listing as the page may use it. The service is read across a version change — a page drawn
+ * by a newer build can meet a service that was started before it — so every field is taken for
+ * what it is, and what is missing gets the value that shows nothing rather than one that throws.
+ */
+export function marketplaceListing(data: unknown): MarketplaceListing {
+  const listing = isRecord(data) ? data : {};
+  const catalogue = isRecord(listing.catalogue) ? listing.catalogue : {};
+  const entries = Array.isArray(listing.entries) ? listing.entries : [];
+  const read = entries.filter(isRecord).flatMap((entry): MarketplaceEntry[] => {
+    if (typeof entry.id !== "string" || entry.id === "") return [];
+    const installed = isRecord(entry.installed) && typeof entry.installed.enabled === "boolean"
+      ? { version: typeof entry.installed.version === "string" ? entry.installed.version : "", enabled: entry.installed.enabled }
+      : null;
+    const rawUpdate = isRecord(entry.update) ? entry.update : null;
+    const state: "available" | "current" | null =
+      rawUpdate !== null && (rawUpdate.state === "available" || rawUpdate.state === "current") ? rawUpdate.state : null;
+    const update = state !== null && rawUpdate !== null && typeof rawUpdate.checkedAt === "number"
+      ? { state, checkedAt: rawUpdate.checkedAt }
+      : null;
+    return [{
+      id: entry.id,
+      // A service that predates the localized names has only the id to show.
+      name: typeof entry.name === "string" && entry.name !== "" ? entry.name : entry.id,
+      description: typeof entry.description === "string" ? entry.description : "",
+      ...(typeof entry.icon === "string" ? { icon: entry.icon } : {}),
+      category: typeof entry.category === "string" ? entry.category : "",
+      surfaces: Array.isArray(entry.surfaces) ? entry.surfaces.filter((surface): surface is string => typeof surface === "string") : [],
+      segment: "public",
+      // A service that predates the picks has only the catalogue.
+      origin: entry.origin === "pick" ? "pick" : "catalogue",
+      ...(typeof entry.homepage === "string" && /^https:\/\//i.test(entry.homepage) ? { homepage: entry.homepage } : {}),
+      installed,
+      update,
+    }];
+  });
+  return {
+    catalogue: {
+      fetchedAt: typeof catalogue.fetchedAt === "number" ? catalogue.fetchedAt : null,
+      failure: typeof catalogue.failure === "string" ? catalogue.failure : null,
+    },
+    entries: read,
+  };
+}
+
+/** What the extensions page needs from a preview: what would be written, and the digest binding the install to it. */
+export interface PluginPreview {
+  manifest: PluginManifest;
+  files: string[];
+  contributes: PluginRow["contributes"];
+  agentProblems: string[];
+  digest: string;
 }
 
 export interface FileEntry {
@@ -585,12 +705,28 @@ export const api = {
     request<{ ok: true }>(`/api/mcp/servers/${encodeURIComponent(name)}`, {}, "DELETE"),
   /** What is installed: the user's own plugins and the ones this folder brings. */
   plugins: () => request<{ plugins: PluginRow[] }>("/api/plugins"),
-  /** Reads a source without installing it: the manifest, the files, what of it would really load, and the digest of those bytes. */
-  previewPlugin: (source: string) =>
-    request<{ manifest: PluginManifest; files: string[]; contributes: PluginRow["contributes"]; digest: string; installed: false }>("/api/plugins/install", { source }),
-  /** Installs what the preview showed: the digest makes the service refuse a source that changed since. */
-  installPlugin: (source: string, digest: string) =>
-    request<{ name: string; installed: true }>("/api/plugins/install", { source, confirm: true, digest }),
+  // The marketplace routes name an entry of the built-in list and never an address: where a plugin
+  // comes from is the list's decision, not the page's. Names and descriptions come back in the
+  // language the page is showing.
+  /** The listing as the page may use it, whatever the service made of the request. */
+  marketplace: (locale: string) =>
+    request<unknown>(`/api/plugins/marketplace?locale=${encodeURIComponent(locale)}`).then(marketplaceListing),
+  /** Reads the public catalogue again now; the listing comes back with it. */
+  refreshMarketplace: (locale: string) =>
+    request<unknown>("/api/plugins/marketplace/refresh", { locale }).then(marketplaceListing),
+  previewMarketplacePlugin: (id: string) =>
+    request<PluginPreview & { installed: false }>("/api/plugins/marketplace/preview", { id }),
+  /** Installs the entry, or brings an installed one up to its upstream once the preview was seen. */
+  installMarketplacePlugin: (id: string, digest: string) =>
+    request<{ name: string; installed: true; updated: boolean }>("/api/plugins/marketplace/install", { id, digest }),
+  /** Compares each installed plugin's own folder with upstream; `ok` is false when no repository answered. */
+  checkPluginUpdates: () =>
+    request<{
+      ok: boolean;
+      checkedAt: number;
+      entries: { id: string; state: "available" | "current" }[];
+      unreachable: string[];
+    }>("/api/plugins/updates/check", {}),
   setPluginEnabled: (name: string, enabled: boolean) =>
     request<{ ok: true }>(`/api/plugins/${encodeURIComponent(name)}/${enabled ? "enable" : "disable"}`, {}),
   removePlugin: (name: string) =>

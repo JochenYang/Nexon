@@ -121,7 +121,7 @@ export function PanelTabs({
                 "focus-visible:ring-2 focus-visible:ring-ring",
                 selected
                   ? "bg-sidebar-accent text-foreground shadow-sm"
-                  : "text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground",
+                  : "text-muted-foreground hover:bg-hover hover:text-foreground",
               )}
             >
               <row.icon className="size-icon-s shrink-0" aria-hidden="true" />

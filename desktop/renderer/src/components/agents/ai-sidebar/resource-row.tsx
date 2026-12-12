@@ -344,7 +344,7 @@ function ActionsTrigger({ className, ...props }: ComponentProps<"button">) {
           event.stopPropagation();
         }}
         className={cn(
-          "grid size-7 shrink-0 place-items-center rounded-full outline-none transition-opacity hover:bg-foreground/5 focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring group-hover/resource:opacity-100 group-data-[menu-open=true]/resource:opacity-100",
+          "grid size-7 shrink-0 place-items-center rounded-full outline-none transition-opacity hover:bg-foreground/10 focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring group-hover/resource:opacity-100 group-data-[menu-open=true]/resource:opacity-100",
           className,
         )}
       >

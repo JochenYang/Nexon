@@ -10,7 +10,8 @@ import { readMcpConfig } from "../src/mcp.js";
 import { listSkills } from "../src/skills.js";
 import { listCommands } from "../src/commands.js";
 import { listHooks } from "../src/hooks.js";
-import { listPlugins, setPluginEnabled } from "../src/plugins.js";
+import { installPlugin, listPlugins, PluginError, previewPlugin, setPluginEnabled, type PluginOptions } from "../src/plugins.js";
+import { agentFilesOf, takenSubagentNames } from "../src/subagents.js";
 
 const tempDirs: string[] = [];
 
@@ -105,35 +106,40 @@ function pluginSource(root: string, name: string): string {
   return dir;
 }
 
-test("plugins api: preview writes nothing, install then list, disable stops the contributions, remove deletes", async () => {
+/** Reads an agent folder the way the sub-agent module would, for a source that is not installed yet. */
+function agentsHook(home: string): NonNullable<PluginOptions["agents"]> {
+  return (root, manifest) => {
+    const slots = agentFilesOf(root, manifest, takenSubagentNames(home));
+    return {
+      names: slots.flatMap((slot) => (slot.profile !== null ? [slot.profile.name] : [])),
+      problems: slots.flatMap((slot) => (slot.problem !== null ? [`${slot.file}: ${slot.problem}`] : [])),
+    };
+  };
+}
+
+test("plugins: preview writes nothing, install then list, disable stops the contributions, remove deletes", async () => {
   const { root, home, cwd } = sandbox();
   const source = pluginSource(path.join(root, "source"), "demo");
+  const opts: PluginOptions = { home, cwd };
   const env = await start(home, cwd);
   try {
-    const preview = await env.call("POST", "/api/plugins/install", { source });
-    assert.equal(preview.status, 200);
-    assert.equal(preview.body.installed, false);
-    const manifest = preview.body.manifest as Record<string, unknown>;
-    assert.equal(manifest.name, "demo");
-    assert.ok((preview.body.files as string[]).includes("plugin.json"));
-    const digest = String(preview.body.digest ?? "");
-    assert.match(digest, /^[0-9a-f]{64}$/);
+    const preview = await previewPlugin(source, opts);
+    assert.equal(preview.manifest.name, "demo");
+    assert.ok(preview.files.includes("plugin.json"));
+    assert.match(preview.digest, /^[0-9a-f]{64}$/);
     assert.equal(fs.existsSync(path.join(home, "plugins", "demo")), false, "a preview writes nothing");
 
     // The source changes between the preview and the install: the install must refuse it.
     fs.writeFileSync(path.join(source, "skills", "hello", "SKILL.md"), "---\nname: hello\ndescription: Changed.\n---\nBody.\n", "utf8");
-    const stale = await env.call("POST", "/api/plugins/install", { source, confirm: true, digest });
-    assert.equal(stale.status, 409);
-    assert.match(String(stale.body.error ?? ""), /changed since it was previewed/);
+    await assert.rejects(
+      installPlugin(source, { ...opts, expectDigest: preview.digest }),
+      (error: unknown) => error instanceof PluginError && error.status === 409 && /changed since it was previewed/.test(error.message),
+    );
     assert.equal(fs.existsSync(path.join(home, "plugins", "demo")), false);
 
-    const installed = await env.call("POST", "/api/plugins/install", {
-      source,
-      confirm: true,
-      digest: String((await env.call("POST", "/api/plugins/install", { source })).body.digest ?? ""),
-    });
-    assert.equal(installed.status, 200, String(installed.body.error ?? ""));
-    assert.deepEqual(installed.body, { name: "demo", installed: true });
+    // Read again as it is now, and installed under the name its manifest gives.
+    const read = await previewPlugin(source, opts);
+    assert.deepEqual(await installPlugin(source, { ...opts, expectDigest: read.digest }), { name: "demo" });
     assert.ok(fs.existsSync(path.join(home, "plugins", "demo", "plugin.json")));
 
     let listed = await env.call("GET", "/api/plugins");
@@ -144,7 +150,7 @@ test("plugins api: preview writes nothing, install then list, disable stops the 
     assert.equal(row.enabled, false);
     assert.equal(row.scope, "user");
     assert.equal(row.source, source);
-    assert.deepEqual(row.contributes, { mcpServers: [], skills: [], commands: [], hooks: [] });
+    assert.deepEqual(row.contributes, { mcpServers: [], skills: [], commands: [], hooks: [], agents: [] });
     assert.equal(readMcpConfig({ home, cwd }).some((server) => server.name === "demo"), false);
 
     // A conversation that is already open gets what the plugin brings in, without being reopened.
@@ -165,6 +171,7 @@ test("plugins api: preview writes nothing, install then list, disable stops the 
       skills: ["hello"],
       commands: ["run"],
       hooks: ["hooks.json"],
+      agents: [],
     });
     assert.equal(controller.skillList().some((skill) => skill.name === "hello"), true);
     assert.equal(controller.commandList().some((command) => command.name === "run"), true);
@@ -175,7 +182,7 @@ test("plugins api: preview writes nothing, install then list, disable stops the 
     listed = await env.call("GET", "/api/plugins");
     row = (listed.body.plugins as Array<Record<string, unknown>>).find((plugin) => plugin.name === "demo");
     assert.equal(row?.enabled, false);
-    assert.deepEqual(row?.contributes, { mcpServers: [], skills: [], commands: [], hooks: [] });
+    assert.deepEqual(row?.contributes, { mcpServers: [], skills: [], commands: [], hooks: [], agents: [] });
 
     assert.equal(readMcpConfig({ home, cwd }).some((server) => server.name === "demo"), false);
     assert.equal(listSkills({ home, cwd, trusted: true }).some((skill) => skill.name === "hello"), false);
@@ -194,7 +201,8 @@ test("plugins api: preview writes nothing, install then list, disable stops the 
       true,
     );
 
-    assert.equal((await env.call("POST", "/api/plugins/install", { source, confirm: true })).status, 409);
+    // Installed already: the same source is not installed a second time over it.
+    await assert.rejects(installPlugin(source, opts), (error: unknown) => error instanceof PluginError && error.status === 409);
 
     const removed = await env.call("DELETE", "/api/plugins/demo", {});
     assert.equal(removed.status, 200);
@@ -203,6 +211,46 @@ test("plugins api: preview writes nothing, install then list, disable stops the 
     listed = await env.call("GET", "/api/plugins");
     assert.equal((listed.body.plugins as unknown[]).length, 0);
     assert.equal((await env.call("DELETE", "/api/plugins/demo", {})).status, 404);
+  } finally {
+    env.close();
+  }
+});
+
+test("plugins: a preview and the installed row count the agent files a plugin really offers", async () => {
+  const { root, home, cwd } = sandbox();
+  const source = path.join(root, "source", "team");
+  writeJson(path.join(source, "plugin.json"), { name: "team", version: "1.0.0", agents: ["agents"] });
+  fs.mkdirSync(path.join(source, "agents"), { recursive: true });
+  fs.writeFileSync(path.join(source, "agents", "scout.md"), "---\nname: scout\ndescription: Scout sub-agent.\n---\nLook around.\n", "utf8");
+  // A name that is a built-in's is refused, and the row says so rather than counting nothing.
+  fs.writeFileSync(path.join(source, "agents", "explore.md"), "---\nname: explore\ndescription: Not the built-in.\n---\nBody.\n", "utf8");
+
+  const env = await start(home, cwd);
+  try {
+    const opts: PluginOptions = { home, cwd };
+    const preview = await previewPlugin(source, { ...opts, agents: agentsHook(home) });
+    assert.deepEqual(preview.contributes.agents, ["scout"]);
+    assert.deepEqual(preview.agentProblems, ["agents/explore.md: \"explore\" is a built-in sub-agent name"]);
+
+    await installPlugin(source, opts);
+    const read = async () => {
+      const listed = await env.call("GET", "/api/plugins");
+      return (listed.body.plugins as Array<Record<string, unknown>>).find((plugin) => plugin.name === "team");
+    };
+    // Installed and off, nothing is offered; the reason a file is unusable does not depend on that.
+    let row = await read();
+    assert.equal(row?.enabled, false);
+    assert.deepEqual(row?.contributes, { mcpServers: [], skills: [], commands: [], hooks: [], agents: [] });
+
+    assert.equal((await env.call("POST", "/api/plugins/team/enable", {})).status, 200);
+    row = await read();
+    assert.equal(row?.enabled, true);
+    assert.deepEqual(
+      (row?.contributes as Record<string, unknown>).agents,
+      ["scout"],
+      "the row counts the agent files that would load, not the folder holding them",
+    );
+    assert.deepEqual(row?.problems, ["agents/explore.md: \"explore\" is a built-in sub-agent name"]);
   } finally {
     env.close();
   }
@@ -232,7 +280,7 @@ test("plugins: an untrusted project plugin is listed blocked and contributes not
     assert.equal(row.scope, "project");
     assert.equal(row.enabled, false);
     assert.match(String(row.blocked ?? ""), /not trusted/i);
-    assert.deepEqual(row.contributes, { mcpServers: [], skills: [], commands: [], hooks: [] });
+    assert.deepEqual(row.contributes, { mcpServers: [], skills: [], commands: [], hooks: [], agents: [] });
   } finally {
     env.close();
   }

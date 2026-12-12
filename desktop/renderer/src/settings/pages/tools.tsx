@@ -958,7 +958,7 @@ function TabCard({ icon: Icon, label, count, active, onClick, testId }: {
       className={cn(
         "flex min-w-0 items-center gap-2 rounded-lg border border-border px-3 py-2 text-left outline-none transition-colors",
         "focus-visible:ring-2 focus-visible:ring-ring",
-        active ? "bg-muted text-foreground" : "bg-background text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+        active ? "bg-muted text-foreground" : "bg-background text-muted-foreground hover:bg-hover hover:text-foreground",
       )}
     >
       <Icon className="size-icon-s shrink-0" aria-hidden="true" />

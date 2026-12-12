@@ -139,7 +139,7 @@ test("the agent loads fetch and websearch on demand next to bash and MCP tools, 
     assert.deepEqual(
       offered[0].sort(),
       ["bash", "read", "write", "edit", "grep", "find", "tool_search", "mcp__demo__ping"].sort(),
-      "the first request carries the core tools, the loader and MCP tools, not fetch or websearch",
+      "the first request carries the core tools, the loader and MCP tools; no bridge means no browser",
     );
     assert.ok(offered[1].includes("fetch"), "the loaded fetch is offered on the next request");
     assert.ok(offered[1].includes("websearch"), "both names were loaded in one call");

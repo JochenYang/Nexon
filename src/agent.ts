@@ -29,6 +29,8 @@ import {
   toolDefinitionName,
 } from "./tools/index.js";
 import type { WebsearchOptions } from "./tools/index.js";
+import type { BrowserBridge } from "./tools/browser.js";
+import { isReadOnlyToolCall } from "./policy.js";
 import { websearchEnabled } from "./tools/search/config.js";
 import type { Config, ChatMessage, ContentPart, Meta, ModelReply, RequestPrefix, RunResult, ToolCall } from "./types.js";
 import type { MemoryScope } from "./memory.js";
@@ -109,6 +111,11 @@ export interface AgentOptions {
   /** The scheduler behind the assistant's `schedule` tool. */
   scheduler?: Scheduler;
   /**
+   * The built-in desktop browser's bridge, when the service was started by the desktop app. Null
+   * (or absent) still offers the `browser` tool: a call then says no browser is attached.
+   */
+  browser?: { bridge: BrowserBridge | null; fetch?: typeof fetch };
+  /**
    * Show a long command's output while it runs (`tool_output` events). Off by default: without the
    * setting not one such event is emitted, and the tool's end still carries the whole output.
    */
@@ -184,13 +191,6 @@ const AUTO_COMPACT_DEFAULT_OUTPUT_RESERVE = 32_000;
 const PROGRESS_START_DELAY_MS = 1_000;
 const PROGRESS_MIN_INTERVAL_MS = 300;
 const PROGRESS_MIN_BYTES = 256;
-
-/**
- * The built-in tools that only read. Everything else — a command, `write`, `edit`, and any tool an
- * MCP server offers — is taken as able to change the folder, and the session is asked for its
- * checkpoint before the first of them runs.
- */
-const READ_ONLY_TOOLS: ReadonlySet<string> = new Set(["read", "grep", "find", "fetch", "websearch", "session_search", "schedule"]);
 
 /**
  * The built-in tools a session starts without and reaches through `tool_search`: the network
@@ -615,7 +615,7 @@ export class Agent {
   /** The names this session may run, when a sub-agent named its tools; null means every tool. */
   private allowedTools: Set<string> | null;
   /** The bash definition carrying this session's sub-agent list, built once at construction. */
-  private readonly bashTool: unknown;
+  private bashTool: unknown;
   private callTool: ToolRunner | null;
   private hooks: AgentHooks;
   private summarizer: AgentOptions["summarizer"];
@@ -630,6 +630,7 @@ export class Agent {
   private readonly memoryScope: MemoryScope;
   private readonly sessionKind: "assistant" | undefined;
   private readonly scheduler: Scheduler | undefined;
+  private readonly browser: NonNullable<AgentOptions["browser"]>;
   private providerId: string | null = null;
   /** The config file's window, restored when a model entry does not declare one. */
   private readonly configuredContextWindow: number;
@@ -781,6 +782,8 @@ export class Agent {
       // and searches across all of them, and only the assistant repeats a task on a timer.
       sessionSearch: true,
       schedule: this.sessionKind === "assistant",
+      // Only the desktop app attaches a browser: elsewhere every call could only fail.
+      browser: this.browser.bridge !== null,
     });
   }
 
@@ -1028,11 +1031,13 @@ export class Agent {
     // mean a configured tool it can never reach. On-demand loading is for sessions with no list.
     this.lazyTools = opts.lazyTools !== false && this.allowedTools === null;
     // Read once per session: the same names are described for the whole conversation, while a
-    // settings change between sessions is picked up by the next one.
+    // settings change between sessions is picked up by the next one. A plugin switched on
+    // meanwhile is picked up by `refreshSubagents`.
     this.bashTool = BASH_TOOL(listSubagents(this.home));
     this.memoryScope = opts.memoryScope ?? "project";
     this.sessionKind = opts.sessionKind;
     this.scheduler = opts.scheduler;
+    this.browser = opts.browser ?? { bridge: null };
     this.providerId = opts.providerId ?? null;
     this.progress = new ProgressTracker({
       threshold: this.cfg.stallThreshold,
@@ -1277,6 +1282,15 @@ export class Agent {
     this.abort?.abort();
   }
 
+  /**
+   * The plugins changed: read the sub-agents again, so a session that is already open offers what
+   * a plugin brought in without being reopened. A delegation runs in a child process that reads
+   * the names for itself, so this is what tells the model they exist.
+   */
+  refreshSubagents(): void {
+    this.bashTool = BASH_TOOL(listSubagents(this.home));
+  }
+
   /** A message sent while the model works: it is read on the model's next call. */
   steer(text: string, n?: number): void {
     if (text.trim()) this.steerQueue.push({ text, ...(n !== undefined ? { n } : {}) });
@@ -1355,17 +1369,18 @@ export class Agent {
     }
     // The checkpoint that makes this turn's writes undoable starts as the call arrives, while the
     // person reads the approval card; it is awaited before anything is written.
-    if (!builtin || !READ_ONLY_TOOLS.has(tc.name)) this.beforeCall?.();
+    if (!builtin || !isReadOnlyToolCall(tc.name, args)) this.beforeCall?.();
     if (this.gate) {
       // The label itself goes to the gate: the policy decides whether a network read needs an
       // approval card, and the folder-trust check lives there too. An MCP tool's name comes from
       // the server, so it is prefixed: a server that calls its tool `cat` must not inherit the
-      // read-only treatment the shell's `cat` gets. Only the five file tools pass their name and
-      // arguments, so the gate can apply `decideBuiltinTool` without parsing the label; fetch and
-      // websearch keep the label-based network policy they already had.
+      // read-only treatment the shell's `cat` gets. The file tools, session search, schedule and
+      // browser pass their name and arguments, so the gate can apply `decideBuiltinTool` without
+      // parsing the label; fetch and websearch keep the label-based network policy they already had.
       const verdict = await this.gate(
         builtin ? label : `mcp:${label}`,
-        builtin && (isFileTool(tc.name) || tc.name === "session_search" || tc.name === "schedule")
+        builtin && (isFileTool(tc.name) || tc.name === "session_search" || tc.name === "schedule"
+          || tc.name === "browser")
           ? { name: tc.name, args }
           : undefined,
       );
@@ -1377,7 +1392,7 @@ export class Agent {
     // The checkpoint that makes this turn's writes undoable is taken here: a file write or edit
     // changes the folder, and so can anything an MCP server offers — only the built-in tools that
     // read are known not to.
-    if (!builtin || !READ_ONLY_TOOLS.has(tc.name)) await this.beforeWrite?.();
+    if (!builtin || !isReadOnlyToolCall(tc.name, args)) await this.beforeWrite?.();
     let result: { ok: boolean; text: string; parts?: ContentPart[] };
     try {
       if (builtin) result = await runBuiltinTool(tc.name, args, signal, {
@@ -1392,6 +1407,7 @@ export class Agent {
         schedule: this.sessionKind === "assistant"
           ? { scheduler: this.scheduler, home: this.home, defaultWorkdir: this.cfg.workdir }
           : undefined,
+        browser: this.browser,
       });
       else if (foreignRunner) result = await foreignRunner(tc.name, args, signal);
       else result = { ok: false, text: `[nexon] unknown tool: ${tc.name}` };

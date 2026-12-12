@@ -27,7 +27,12 @@ contextBridge.exposeInMainWorld("nexonDesktop", {
       return path ? await ipcRenderer.invoke("file-thumbnail", path) : "";
     } catch { return ""; }
   },
-  onCommand: (listener) => ipcRenderer.on("command", (event, name, value) => listener(name, value)),
+  // Returns the way to stop listening: a component that mounts and unmounts must not stack listeners.
+  onCommand: (listener) => {
+    const forward = (_event, name, value) => listener(name, value);
+    ipcRenderer.on("command", forward);
+    return () => ipcRenderer.removeListener("command", forward);
+  },
   // The page's own title bar: window controls, the commands only the shell can run, and the clipboard.
   minimizeWindow: () => ipcRenderer.invoke("window-minimize"),
   toggleMaximizeWindow: () => ipcRenderer.invoke("window-toggle-maximize"),
@@ -41,6 +46,9 @@ contextBridge.exposeInMainWorld("nexonDesktop", {
   pageCommand: (name) => ipcRenderer.invoke("page-command", String(name)),
   clipboardReadText: () => ipcRenderer.invoke("clipboard-read-text"),
   clipboardWriteText: (text) => ipcRenderer.invoke("clipboard-write-text", String(text ?? "")),
+  // The built-in browser's page is a webview the renderer owns; a link meant for the outside is
+  // handed to the system browser.
+  openExternal: (url) => ipcRenderer.invoke("open-external", String(url ?? "")),
   // The shell's own windows: a modal prompt for one request, a small always-on-top launcher, and a
   // read-only view of a file. The file is fetched by the page over the local API; the shell never
   // reads a path itself, and the view only ever receives text.

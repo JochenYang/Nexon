@@ -105,12 +105,14 @@ export function formatTime(at: number): string {
  * panel's own name as an `h2`, so the thread's `h1` keeps the top — the actions, the control that
  * folds the column away, and the body.
  */
-export function PanelShell({ title, onClose, actions, tabs, children }: {
+export function PanelShell({ title, onClose, actions, tabs, bodyClassName, children }: {
   title: string;
   onClose: () => void;
   actions?: ReactNode;
   /** The column's tab strip, when panels are open as tabs; it takes the title's place in the header. */
   tabs?: ReactNode;
+  /** The body's own classes; a panel that fills the column (the browser) brings its own. */
+  bodyClassName?: string;
   children: ReactNode;
 }) {
   const { t } = usePanelStrings();
@@ -130,7 +132,7 @@ export function PanelShell({ title, onClose, actions, tabs, children }: {
           <PanelRightClose className="size-icon-s" aria-hidden="true" />
         </IconButton>
       </header>
-      <div className="min-h-0 flex-1 overflow-y-auto p-3 text-body">{children}</div>
+      <div className={bodyClassName ?? "min-h-0 flex-1 overflow-y-auto p-3 text-body"}>{children}</div>
     </aside>
   );
 }

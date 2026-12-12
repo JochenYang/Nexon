@@ -222,7 +222,7 @@ function CitationRow({
   // The row a marker just led to is lit, so the reader sees which source they
   // landed on: `highlighted` from Citations, or `:target` after a plain jump.
   const className = cn(
-    "group/citation flex scroll-my-3 items-center gap-2 rounded-lg px-1.5 py-1 outline-none transition-colors duration-200 hover:bg-foreground/[0.04] focus-visible:ring-2 focus-visible:ring-ring target:bg-foreground/[0.07]",
+    "group/citation flex scroll-my-3 items-center gap-2 rounded-lg px-1.5 py-1 outline-none transition-colors duration-200 hover:bg-foreground/[0.08] focus-visible:ring-2 focus-visible:ring-ring target:bg-foreground/[0.07]",
     highlighted && "bg-foreground/[0.07] hover:bg-foreground/[0.07]",
   );
   const id = citationTargetId(idPrefix, citation.id);

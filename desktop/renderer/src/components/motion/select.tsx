@@ -456,7 +456,9 @@ export function SelectTrigger({ className, children, compact = false, ...aria }:
       }}
       className={cn(
         "relative z-10 flex w-full items-center justify-between gap-2 border border-border bg-background text-foreground outline-none transition-colors",
-        "hover:border-(--color-border-strong) disabled:pointer-events-none disabled:opacity-50",
+        // `--border-strong` is lighter than the resting border on the paper theme, so a hover that
+        // named it changed nothing; the hover border is a step darker than the resting one.
+        "hover:border-border-hover disabled:pointer-events-none disabled:opacity-50",
         compact
           ? "h-8 px-2.5 text-body focus-visible:ring-1 focus-visible:ring-ring/30"
           : "h-10 px-4 text-sm focus-visible:ring-2 focus-visible:ring-foreground/20",

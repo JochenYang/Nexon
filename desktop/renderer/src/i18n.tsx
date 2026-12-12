@@ -118,7 +118,7 @@ const en: Dictionary = {
     helpShortcuts: "Keyboard shortcuts",
     helpNewChat: "Ctrl+N starts a conversation; Ctrl+O adds a project folder.",
     helpModes: "The mode picker beside the composer sets how far the agent may go on its own.",
-    helpPanels: "Alt+1 … 9 open the side panels: files, Git, terminal, activity.",
+    helpPanels: "Alt+1 … 9 open the side panels: files, Git, terminal, activity. Alt+0 opens the browser.",
     helpPlan: "Plan mode only reads; switch to Confirm changes when you want it to write.",
     helpSettings: "Ctrl+, opens settings: models, providers, tools, data and per-project memory.",
     scheduledTasks: "Scheduled tasks",
@@ -535,6 +535,65 @@ const en: Dictionary = {
     renameFailed: "Rename failed. {item} was restored.",
     unnamedItem: "item",
   },
+  // Words of the shared components the app draws without passing labels of its own. Each
+  // namespace is the component's English defaults: a language that lacks one shows English.
+  centerMorphModal: {
+    close: "Close modal",
+    dismiss: "Dismiss modal",
+  },
+  alert: {
+    dismiss: "Dismiss alert",
+  },
+  animatedToastStack: {
+    dismiss: "Dismiss toast",
+    region: "Notifications",
+    more: "{count} more",
+  },
+  fileDiff: {
+    applying: "Applying changes",
+    applied: "Changes applied",
+    changes: "File changes",
+    copy: "Copy diff",
+    copied: "Copied",
+  },
+  tabs: {
+    scrollLeft: "Scroll tabs left",
+    scrollRight: "Scroll tabs right",
+  },
+  table: {
+    empty: "No data",
+    selectAll: "Select all rows",
+    selectRow: "Select row {row}",
+    cellLabel: "{column} for row {row}",
+    cellPlaceholder: "Empty",
+    columnOptions: "{column} column options",
+    reorderColumn: "Reorder {column} column",
+    renameColumn: "Rename {column} column",
+    resizeColumn: "Resize {column} column",
+    rowOptions: "Row {row} options",
+    insertBefore: "Insert before",
+    insertAfter: "Insert after",
+    deleteColumn: "Delete column",
+    deleteRow: "Delete row",
+  },
+  loader: {
+    label: "Loading",
+    scramble: "LOADING",
+  },
+  checkbox: {
+    checked: "Selected",
+    indeterminate: "Partially selected",
+  },
+  contextMenu: {
+    label: "Context menu",
+  },
+  previewRail: {
+    label: "Section navigation",
+  },
+  messageBubble: {
+    showMore: "Show more",
+    showLess: "Show less",
+  },
 };
 
 export const DICTIONARIES: Record<Locale, Dictionary> = {
@@ -635,7 +694,7 @@ export const DICTIONARIES: Record<Locale, Dictionary> = {
     helpShortcuts: "快捷键",
     helpNewChat: "Ctrl+N 新建对话；Ctrl+O 添加项目目录。",
     helpModes: "输入框旁的模式选择决定智能体可以自行做到哪一步。",
-    helpPanels: "Alt+1 … 9 打开侧边面板：文件、Git、终端、活动。",
+    helpPanels: "Alt+1 … 9 打开侧边面板：文件、Git、终端、活动。Alt+0 打开浏览器。",
     helpPlan: "计划模式只读不写；要让它动手就切到「变更前确认」。",
     helpSettings: "Ctrl+, 打开设置：模型、供应商、工具、数据与按项目的记忆。",
     scheduledTasks: "定时任务",
@@ -1049,6 +1108,63 @@ export const DICTIONARIES: Record<Locale, Dictionary> = {
       renameFailed: "重命名失败。{item} 已恢复。",
       unnamedItem: "项目",
     },
+    centerMorphModal: {
+      close: "关闭",
+      dismiss: "关闭弹层",
+    },
+    alert: {
+      dismiss: "关闭提示",
+    },
+    animatedToastStack: {
+      dismiss: "关闭通知",
+      region: "通知",
+      more: "还有 {count} 条",
+    },
+    fileDiff: {
+      applying: "正在应用更改",
+      applied: "更改已应用",
+      changes: "文件更改",
+      copy: "复制差异",
+      copied: "已复制",
+    },
+    tabs: {
+      scrollLeft: "向左滚动标签页",
+      scrollRight: "向右滚动标签页",
+    },
+    table: {
+      empty: "没有数据",
+      selectAll: "全选行",
+      selectRow: "选择第 {row} 行",
+      cellLabel: "第 {row} 行的 {column}",
+      cellPlaceholder: "空",
+      columnOptions: "{column} 列选项",
+      reorderColumn: "调整 {column} 列顺序",
+      renameColumn: "重命名 {column} 列",
+      resizeColumn: "调整 {column} 列宽",
+      rowOptions: "第 {row} 行选项",
+      insertBefore: "在前面插入",
+      insertAfter: "在后面插入",
+      deleteColumn: "删除列",
+      deleteRow: "删除行",
+    },
+    loader: {
+      label: "加载中",
+      scramble: "加载中",
+    },
+    checkbox: {
+      checked: "已选中",
+      indeterminate: "部分选中",
+    },
+    contextMenu: {
+      label: "右键菜单",
+    },
+    previewRail: {
+      label: "章节导航",
+    },
+    messageBubble: {
+      showMore: "展开",
+      showLess: "收起",
+    },
   },
   ja: {
     app: {
@@ -1146,7 +1262,7 @@ export const DICTIONARIES: Record<Locale, Dictionary> = {
     helpShortcuts: "キーボードショートカット",
     helpNewChat: "Ctrl+N で新しい会話、Ctrl+O でプロジェクトフォルダを追加します。",
     helpModes: "入力欄の横のモード選択で、エージェントがどこまで自律的に動くかを決めます。",
-    helpPanels: "Alt+1 … 9 でサイドパネル（ファイル、Git、ターミナル、アクティビティ）を開きます。",
+    helpPanels: "Alt+1 … 9 でサイドパネル（ファイル、Git、ターミナル、アクティビティ）を開きます。Alt+0 でブラウザを開きます。",
     helpPlan: "プランモードは読むだけ。書き込ませるには「変更前に確認」へ切り替えます。",
     helpSettings: "Ctrl+, で設定を開きます：モデル、プロバイダー、ツール、データ、プロジェクトごとのメモリ。",
     scheduledTasks: "スケジュールタスク",
@@ -1560,6 +1676,63 @@ export const DICTIONARIES: Record<Locale, Dictionary> = {
       renameFailed: "名前の変更に失敗しました。{item} を元に戻しました。",
       unnamedItem: "項目",
     },
+    centerMorphModal: {
+      close: "閉じる",
+      dismiss: "ダイアログを閉じる",
+    },
+    alert: {
+      dismiss: "通知を閉じる",
+    },
+    animatedToastStack: {
+      dismiss: "通知を閉じる",
+      region: "通知",
+      more: "ほか {count} 件",
+    },
+    fileDiff: {
+      applying: "変更を適用中",
+      applied: "変更を適用しました",
+      changes: "ファイルの変更",
+      copy: "差分をコピー",
+      copied: "コピーしました",
+    },
+    tabs: {
+      scrollLeft: "タブを左へスクロール",
+      scrollRight: "タブを右へスクロール",
+    },
+    table: {
+      empty: "データがありません",
+      selectAll: "すべての行を選択",
+      selectRow: "{row} 行目を選択",
+      cellLabel: "{row} 行目の {column}",
+      cellPlaceholder: "空",
+      columnOptions: "{column} 列のオプション",
+      reorderColumn: "{column} 列の並び順を変更",
+      renameColumn: "{column} 列の名前を変更",
+      resizeColumn: "{column} 列の幅を変更",
+      rowOptions: "{row} 行目のオプション",
+      insertBefore: "前に挿入",
+      insertAfter: "後ろに挿入",
+      deleteColumn: "列を削除",
+      deleteRow: "行を削除",
+    },
+    loader: {
+      label: "読み込み中",
+      scramble: "読み込み中",
+    },
+    checkbox: {
+      checked: "選択中",
+      indeterminate: "一部選択中",
+    },
+    contextMenu: {
+      label: "コンテキストメニュー",
+    },
+    previewRail: {
+      label: "セクションナビゲーション",
+    },
+    messageBubble: {
+      showMore: "もっと見る",
+      showLess: "閉じる",
+    },
   },
   ko: {
     app: {
@@ -1657,7 +1830,7 @@ export const DICTIONARIES: Record<Locale, Dictionary> = {
     helpShortcuts: "키보드 단축키",
     helpNewChat: "Ctrl+N 으로 새 대화를, Ctrl+O 로 프로젝트 폴더를 추가합니다.",
     helpModes: "입력창 옆의 모드 선택으로 에이전트가 스스로 할 수 있는 범위를 정합니다.",
-    helpPanels: "Alt+1 … 9 로 사이드 패널(파일, Git, 터미널, 활동)을 엽니다.",
+    helpPanels: "Alt+1 … 9 로 사이드 패널(파일, Git, 터미널, 활동)을 엽니다. Alt+0 으로 브라우저를 엽니다.",
     helpPlan: "계획 모드는 읽기만 합니다. 쓰게 하려면 '변경 전 확인'으로 전환하세요.",
     helpSettings: "Ctrl+, 로 설정을 엽니다: 모델, 공급자, 도구, 데이터, 프로젝트별 메모리.",
     scheduledTasks: "예약 작업",
@@ -2071,6 +2244,63 @@ export const DICTIONARIES: Record<Locale, Dictionary> = {
       renameFailed: "이름 변경에 실패했습니다. {item}을(를) 복원했습니다.",
       unnamedItem: "항목",
     },
+    centerMorphModal: {
+      close: "닫기",
+      dismiss: "창 닫기",
+    },
+    alert: {
+      dismiss: "알림 닫기",
+    },
+    animatedToastStack: {
+      dismiss: "알림 닫기",
+      region: "알림",
+      more: "{count}개 더",
+    },
+    fileDiff: {
+      applying: "변경 사항 적용 중",
+      applied: "변경 사항이 적용됨",
+      changes: "파일 변경 사항",
+      copy: "차이점 복사",
+      copied: "복사됨",
+    },
+    tabs: {
+      scrollLeft: "탭 왼쪽으로 스크롤",
+      scrollRight: "탭 오른쪽으로 스크롤",
+    },
+    table: {
+      empty: "데이터 없음",
+      selectAll: "모든 행 선택",
+      selectRow: "{row}행 선택",
+      cellLabel: "{row}행의 {column}",
+      cellPlaceholder: "비어 있음",
+      columnOptions: "{column} 열 옵션",
+      reorderColumn: "{column} 열 순서 변경",
+      renameColumn: "{column} 열 이름 변경",
+      resizeColumn: "{column} 열 너비 변경",
+      rowOptions: "{row}행 옵션",
+      insertBefore: "앞에 삽입",
+      insertAfter: "뒤에 삽입",
+      deleteColumn: "열 삭제",
+      deleteRow: "행 삭제",
+    },
+    loader: {
+      label: "불러오는 중",
+      scramble: "불러오는 중",
+    },
+    checkbox: {
+      checked: "선택됨",
+      indeterminate: "일부 선택됨",
+    },
+    contextMenu: {
+      label: "컨텍스트 메뉴",
+    },
+    previewRail: {
+      label: "구역 탐색",
+    },
+    messageBubble: {
+      showMore: "더 보기",
+      showLess: "접기",
+    },
   },
   fr: {
     app: {
@@ -2168,7 +2398,7 @@ export const DICTIONARIES: Record<Locale, Dictionary> = {
     helpShortcuts: "Raccourcis clavier",
     helpNewChat: "Ctrl+N lance une conversation ; Ctrl+O ajoute un dossier de projet.",
     helpModes: "Le sélecteur de mode près de la zone de saisie définit jusqu'où l'agent peut aller seul.",
-    helpPanels: "Alt+1 … 9 ouvrent les panneaux latéraux : fichiers, Git, terminal, activité.",
+    helpPanels: "Alt+1 … 9 ouvrent les panneaux latéraux : fichiers, Git, terminal, activité. Alt+0 ouvre le navigateur.",
     helpPlan: "Le mode Plan ne fait que lire ; passez à « Confirmer les modifications » pour écrire.",
     helpSettings: "Ctrl+, ouvre les paramètres : modèles, fournisseurs, outils, données et mémoire par projet.",
     scheduledTasks: "Tâches planifiées",
@@ -2582,6 +2812,63 @@ export const DICTIONARIES: Record<Locale, Dictionary> = {
       renameFailed: "Échec du renommage. {item} a été restauré.",
       unnamedItem: "élément",
     },
+    centerMorphModal: {
+      close: "Fermer",
+      dismiss: "Fermer la fenêtre",
+    },
+    alert: {
+      dismiss: "Fermer l'alerte",
+    },
+    animatedToastStack: {
+      dismiss: "Fermer la notification",
+      region: "Notifications",
+      more: "{count} de plus",
+    },
+    fileDiff: {
+      applying: "Application des modifications",
+      applied: "Modifications appliquées",
+      changes: "Modifications du fichier",
+      copy: "Copier le diff",
+      copied: "Copié",
+    },
+    tabs: {
+      scrollLeft: "Faire défiler les onglets vers la gauche",
+      scrollRight: "Faire défiler les onglets vers la droite",
+    },
+    table: {
+      empty: "Aucune donnée",
+      selectAll: "Sélectionner toutes les lignes",
+      selectRow: "Sélectionner la ligne {row}",
+      cellLabel: "{column} pour la ligne {row}",
+      cellPlaceholder: "Vide",
+      columnOptions: "Options de la colonne {column}",
+      reorderColumn: "Déplacer la colonne {column}",
+      renameColumn: "Renommer la colonne {column}",
+      resizeColumn: "Redimensionner la colonne {column}",
+      rowOptions: "Options de la ligne {row}",
+      insertBefore: "Insérer avant",
+      insertAfter: "Insérer après",
+      deleteColumn: "Supprimer la colonne",
+      deleteRow: "Supprimer la ligne",
+    },
+    loader: {
+      label: "Chargement",
+      scramble: "CHARGEMENT",
+    },
+    checkbox: {
+      checked: "Sélectionné",
+      indeterminate: "Partiellement sélectionné",
+    },
+    contextMenu: {
+      label: "Menu contextuel",
+    },
+    previewRail: {
+      label: "Navigation par section",
+    },
+    messageBubble: {
+      showMore: "Voir plus",
+      showLess: "Voir moins",
+    },
   },
   es: {
     app: {
@@ -2679,7 +2966,7 @@ export const DICTIONARIES: Record<Locale, Dictionary> = {
     helpShortcuts: "Atajos de teclado",
     helpNewChat: "Ctrl+N inicia una conversación; Ctrl+O añade una carpeta de proyecto.",
     helpModes: "El selector de modo junto al compositor define hasta dónde puede llegar el agente por su cuenta.",
-    helpPanels: "Alt+1 … 9 abren los paneles laterales: archivos, Git, terminal, actividad.",
+    helpPanels: "Alt+1 … 9 abren los paneles laterales: archivos, Git, terminal, actividad. Alt+0 abre el navegador.",
     helpPlan: "El modo Plan solo lee; cambia a «Confirmar cambios» cuando quieras que escriba.",
     helpSettings: "Ctrl+, abre los ajustes: modelos, proveedores, herramientas, datos y memoria por proyecto.",
     scheduledTasks: "Tareas programadas",
@@ -3092,6 +3379,63 @@ export const DICTIONARIES: Record<Locale, Dictionary> = {
       moveFailed: "El movimiento falló. {item} se restauró.",
       renameFailed: "El cambio de nombre falló. {item} se restauró.",
       unnamedItem: "elemento",
+    },
+    centerMorphModal: {
+      close: "Cerrar",
+      dismiss: "Cerrar la ventana",
+    },
+    alert: {
+      dismiss: "Cerrar la alerta",
+    },
+    animatedToastStack: {
+      dismiss: "Cerrar la notificación",
+      region: "Notificaciones",
+      more: "{count} más",
+    },
+    fileDiff: {
+      applying: "Aplicando cambios",
+      applied: "Cambios aplicados",
+      changes: "Cambios del archivo",
+      copy: "Copiar diferencias",
+      copied: "Copiado",
+    },
+    tabs: {
+      scrollLeft: "Desplazar pestañas a la izquierda",
+      scrollRight: "Desplazar pestañas a la derecha",
+    },
+    table: {
+      empty: "Sin datos",
+      selectAll: "Seleccionar todas las filas",
+      selectRow: "Seleccionar la fila {row}",
+      cellLabel: "{column} de la fila {row}",
+      cellPlaceholder: "Vacío",
+      columnOptions: "Opciones de la columna {column}",
+      reorderColumn: "Mover la columna {column}",
+      renameColumn: "Renombrar la columna {column}",
+      resizeColumn: "Redimensionar la columna {column}",
+      rowOptions: "Opciones de la fila {row}",
+      insertBefore: "Insertar antes",
+      insertAfter: "Insertar después",
+      deleteColumn: "Eliminar columna",
+      deleteRow: "Eliminar fila",
+    },
+    loader: {
+      label: "Cargando",
+      scramble: "CARGANDO",
+    },
+    checkbox: {
+      checked: "Seleccionado",
+      indeterminate: "Parcialmente seleccionado",
+    },
+    contextMenu: {
+      label: "Menú contextual",
+    },
+    previewRail: {
+      label: "Navegación por secciones",
+    },
+    messageBubble: {
+      showMore: "Ver más",
+      showLess: "Ver menos",
     },
   },
 };

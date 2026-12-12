@@ -1,8 +1,8 @@
 /**
- * Plugins package four existing extension points — MCP servers, skills, commands and hooks —
+ * Plugins package five existing extension points — MCP servers, skills, commands, hooks and agents —
  * under one folder carrying a `plugin.json` manifest. This module owns the on-disk side only:
  * manifest validation, listing, preview / install, enable / disable / remove and the state file.
- * Merge into the MCP, skill, command and hook loaders happens in the callers, from
+ * Merge into the MCP, skill, command, hook and sub-agent loaders happens in the callers, from
  * `pluginContributions`.
  *
  * Two boundaries shape the code below:
@@ -21,6 +21,10 @@ import { promisify } from "node:util";
 import { insideRoot } from "./boundary.js";
 import { withFileLock } from "./session.js";
 import { atomicWriteJson, restrictFileToCurrentUser } from "./providers/store.js";
+import { readCommunityManifest, type GeneratedFile } from "./plugin-upstream.js";
+import { unpackArchive, UnpackError } from "./unpack.js";
+import { downloadGuarded } from "./tools/fetch.js";
+import { gitEnvironment, resolveTrustedBinary } from "./trusted-bin.js";
 
 export type PluginScope = "user" | "project";
 
@@ -35,10 +39,12 @@ export interface PluginManifest {
   capabilities?: string[];
   /** Each value is one server config, the same shape as an entry of `mcp.json`'s `mcpServers`. */
   mcpServers?: Record<string, unknown>;
-  /** Folders holding skills / commands, and hook files; relative to the plugin root. */
+  /** Folders holding skills / commands / agents, and hook files; relative to the plugin root. */
   skills?: string[];
   commands?: string[];
   hooks?: string[];
+  /** Folders holding sub-agent files (`<name>.md`), relative to the plugin root. */
+  agents?: string[];
 }
 
 export interface Plugin {
@@ -51,9 +57,38 @@ export interface Plugin {
   enabled: boolean;
   /** Where a user plugin was installed from; "" for a project plugin. */
   source: string;
+  /**
+   * Where a git install came from, so an update check can compare the plugin's own folder upstream.
+   * The repository root is the path "". Only user plugins installed from git carry it.
+   */
+  upstream?: PluginUpstream;
+  /** The last update check against this plugin's folder. */
+  update?: PluginUpdate;
   /** Why it contributes nothing although it is on disk. */
   blocked?: string;
   manifest: PluginManifest;
+}
+
+/** The commit and the tree of the plugin's own folder at the last install / update. */
+export interface PluginUpstream {
+  ref: string;
+  tree: string;
+  /** The plugin folder inside the repository; "" when the repository root is the plugin. */
+  path: string;
+}
+
+/**
+ * Whether an install's record says it was made from a package. A package has no commit: its
+ * revision is its checksum, written twice. A git install never carries the same two values, since
+ * a commit is not its own tree.
+ */
+export function isPackageInstall(upstream: PluginUpstream | undefined): boolean {
+  return upstream !== undefined && upstream.ref === upstream.tree && /^[0-9a-f]{64}$/.test(upstream.ref);
+}
+
+export interface PluginUpdate {
+  state: "available" | "current";
+  checkedAt: number;
 }
 
 export interface PluginLimits {
@@ -68,8 +103,39 @@ export interface PluginOptions {
   home?: string;
   /** A project folder's plugins are listed but blocked until the folder is trusted. */
   trusted?: boolean;
-  /** How a git source is fetched into a folder. Default: `git clone --depth 1 -- <url> <dir>` through execFile (argument array, no shell). */
-  clone?: (url: string, dir: string) => Promise<void>;
+  /** The plugin's folder inside a git repository; absent means the repository root is the plugin. */
+  subdirectory?: string;
+  /**
+   * How a git source is fetched into a folder. Default: a shallow, sparse `git clone` through
+   * execFile (argument array, no shell). `checkout: false` fetches the metadata only, for a
+   * revision read.
+   */
+  clone?: (
+    url: string,
+    dir: string,
+    options: { subdirectory?: string; checkout: boolean },
+  ) => Promise<void>;
+  /**
+   * Where a clone stands: the commit and the tree of the plugin's own folder. Null when it cannot
+   * be read. A test's may answer at once; the default runs git without holding the service.
+   */
+  revision?: (
+    dir: string,
+    subdirectory?: string,
+  ) => { ref: string; tree: string } | null | Promise<{ ref: string; tree: string } | null>;
+  /** A plugin packaged as a zip: downloaded, checked against its checksum and unpacked before it is read. */
+  archive?: { url: string; sha256: string; path: string };
+  /**
+   * How a package is downloaded. Default: `downloadGuarded` from the fetch module, which follows
+   * https only and classifies and pins the address on every hop.
+   */
+  download?: (url: string) => Promise<Buffer>;
+  /**
+   * How a package is unpacked into an empty folder. Default: `unpackArchive` in `unpack.ts`, which
+   * reads the whole package before it writes and refuses one with an entry that is not a plain
+   * file or folder under a writable name.
+   */
+  extract?: (zipPath: string, dir: string) => Promise<void>;
   /** Overrides for the exported PLUGIN_LIMITS, for tests. */
   limits?: Partial<PluginLimits>;
   /**
@@ -77,6 +143,19 @@ export interface PluginOptions {
    * source that changed between the two steps is refused, so what is installed is what was read.
    */
   expectDigest?: string;
+  /**
+   * Names the agent files of a source would offer, read while a preview still has the fetched
+   * folder. The format of an agent file belongs to the sub-agent module, which reads the plugin
+   * store itself; this is how a source that is not installed yet is read the same way.
+   */
+  agents?: (root: string, manifest: PluginManifest) => { names: string[]; problems: string[] };
+  /**
+   * Judges a source that was just read, before anything is shown as decided on or written. A
+   * caller with a rule of its own about sources passes it once, and the preview, the install and
+   * the update all go through it, so none of them can be made to skip the rule. Whatever it throws
+   * is the refusal.
+   */
+  judge?: (source: { manifest: PluginManifest; contributes: PluginContributes }) => void;
 }
 
 export class PluginError extends Error {
@@ -99,6 +178,10 @@ export const PLUGIN_LIMITS: PluginLimits = Object.freeze({
 /** A preview is a decision aid, not a file browser: beyond this the list is cut, not rejected. */
 const PREVIEW_FILE_LIMIT = 2_000;
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+/** The one spelling of the plugin-name rule, shared with the public catalogue's normalization. */
+export function isPluginName(value: unknown): value is string {
+  return typeof value === "string" && NAME_RE.test(value);
+}
 const MAX_VERSION_CHARS = 64;
 const MAX_DESCRIPTION_CHARS = 500;
 const MAX_PATH_ENTRIES = 32;
@@ -112,24 +195,38 @@ const MAX_CAPABILITY_CHARS = 64;
  * and a name outside this list is a blocked plugin with the name in the reason rather than a
  * silent no-op.
  */
-export const PLUGIN_CAPABILITIES = ["mcp", "skills", "commands", "hooks"] as const;
+export const PLUGIN_CAPABILITIES = ["mcp", "skills", "commands", "hooks", "agents"] as const;
 export type PluginCapability = (typeof PLUGIN_CAPABILITIES)[number];
 const STATE_MODE = 0o600;
 const CLONE_TIMEOUT_MS = 120_000;
+/** A zip package is read into memory before it is unpacked, so its bound is a memory bound. */
+const ARCHIVE_TIMEOUT_MS = 120_000;
+const MAX_ARCHIVE_BYTES = 80 * 1024 * 1024;
 /** Kept next to the plugin command so every refusal says the same thing. */
 const SOURCE_REASON = "install source must be an existing local folder or an https:// git URL";
 const UNTRUSTED_REASON = "the project folder is not trusted; its plugins are not loaded";
+/** What an update check says of a stored source that is not an address it would fetch. */
+const SHOWN_UNFETCHABLE = "(a source that is not an https git address)";
+/**
+ * An update moves the installed folder to `<plugins>/.staging-old-<name>` before the new one
+ * takes its place. The name is fixed, not random: it is what makes an interrupted update readable.
+ */
+const ASIDE_PREFIX = ".staging-old-";
 
 interface PluginStateEntry {
   enabled: boolean;
   source: string;
+  upstream?: PluginUpstream;
+  update?: PluginUpdate;
 }
 
 type PluginState = Record<string, PluginStateEntry>;
 
 interface FetchedSource {
-  /** Folder holding `plugin.json`; the source itself for a local folder. */
+  /** Folder holding the plugin manifest: the plugin folder of a repository, or the source itself. */
   root: string;
+  /** The folder that was cloned / read; a revision is read here, and the plugin folder is below it. */
+  dir: string;
   /** True when a git clone produced the folder, whose `.git` metadata is not plugin content. */
   cloned: boolean;
   /** Removes the temporary clone; a no-op for a local folder read in place. */
@@ -165,7 +262,7 @@ function manifestError(field: string, problem: string): PluginError {
 }
 
 /** A manifest path is only ever joined to the plugin folder, never treated as a location of its own. */
-function isRelativeInside(value: string): boolean {
+export function isRelativeInside(value: string): boolean {
   if (value.includes("\0")) return false;
   if (value.startsWith("/") || value.startsWith("\\")) return false;
   if (/^[A-Za-z]:/.test(value)) return false;
@@ -193,7 +290,7 @@ function manifestPaths(raw: unknown, field: string): string[] | undefined {
   });
 }
 
-function validateManifest(raw: unknown): PluginManifest {
+export function validateManifest(raw: unknown): PluginManifest {
   if (!isRecord(raw)) throw new PluginError(400, "plugin.json: must be a JSON object");
 
   const name = raw.name;
@@ -253,20 +350,32 @@ function validateManifest(raw: unknown): PluginManifest {
   if (commands !== undefined) manifest.commands = commands;
   const hooks = manifestPaths(raw.hooks, "hooks");
   if (hooks !== undefined) manifest.hooks = hooks;
+  const agents = manifestPaths(raw.agents, "agents");
+  if (agents !== undefined) manifest.agents = agents;
 
   return manifest;
 }
 
-function readManifestFile(dir: string, limits: PluginLimits): PluginManifest {
+interface ReadManifest {
+  manifest: PluginManifest;
+  /** Files a translated layout must write at the installed folder's root; empty for a native manifest. */
+  generated: GeneratedFile[];
+}
+
+function readManifest(dir: string, limits: PluginLimits): ReadManifest {
   const file = path.join(dir, "plugin.json");
   let stat: fs.Stats;
   try {
     stat = fs.lstatSync(file);
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-      throw new PluginError(400, "plugin.json: missing from the plugin folder");
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw new PluginError(400, `plugin.json: cannot read: ${errorMessage(err)}`);
     }
-    throw new PluginError(400, `plugin.json: cannot read: ${errorMessage(err)}`);
+    // A source with another layout has no native manifest at the folder root. Translating it here
+    // keeps preview, install and listing on one validation path.
+    const translated = readCommunityManifest(dir, limits);
+    if (translated !== null) return translated;
+    throw new PluginError(400, "plugin.json: missing from the plugin folder");
   }
   // lstat, not stat: a manifest that is a link to a file elsewhere is not the plugin's manifest.
   if (!stat.isFile()) throw new PluginError(400, "plugin.json: not a regular file");
@@ -285,7 +394,11 @@ function readManifestFile(dir: string, limits: PluginLimits): PluginManifest {
   } catch (err) {
     throw new PluginError(400, `plugin.json: invalid JSON: ${errorMessage(err)}`);
   }
-  return validateManifest(raw);
+  return { manifest: validateManifest(raw), generated: [] };
+}
+
+function readManifestFile(dir: string, limits: PluginLimits): PluginManifest {
+  return readManifest(dir, limits).manifest;
 }
 
 export function readPluginManifest(dir: string): PluginManifest {
@@ -337,12 +450,32 @@ function readStateFile(file: string): PluginState {
   if (!isRecord(raw)) throw new PluginError(400, `${file}: plugin state must be a JSON object`);
   const state: PluginState = {};
   for (const [name, value] of Object.entries(raw)) {
-    // Entries written by a newer version may carry more fields; only these two are authoritative.
+    // Entries written by a newer version may carry more fields; only the known ones are
+    // authoritative. A malformed one is dropped rather than making the whole file unreadable.
     if (!isRecord(value)) continue;
-    state[name] = {
+    const entry: PluginStateEntry = {
       enabled: value.enabled !== false,
       source: typeof value.source === "string" ? value.source : "",
     };
+    const upstream = value.upstream;
+    // `path` may be "" for a repository root; ref and tree must name a commit / tree.
+    if (
+      isRecord(upstream) &&
+      typeof upstream.ref === "string" && upstream.ref !== "" &&
+      typeof upstream.tree === "string" && upstream.tree !== "" &&
+      typeof upstream.path === "string"
+    ) {
+      entry.upstream = { ref: upstream.ref, tree: upstream.tree, path: upstream.path };
+    }
+    const update = value.update;
+    if (
+      isRecord(update) &&
+      (update.state === "available" || update.state === "current") &&
+      typeof update.checkedAt === "number" && Number.isFinite(update.checkedAt)
+    ) {
+      entry.update = { state: update.state, checkedAt: update.checkedAt };
+    }
+    state[name] = entry;
   }
   return state;
 }
@@ -386,6 +519,24 @@ function isRealDirectory(target: string): boolean {
   }
 }
 
+/** Where an update puts the installed folder while the new one takes its place. */
+function asideDir(userRoot: string, name: string): string {
+  return path.join(userRoot, `${ASIDE_PREFIX}${name}`);
+}
+
+/**
+ * The folder an installed user plugin's files are in. It is its own folder, except after an update
+ * was interrupted between its two moves: then the previous version is still under the aside name
+ * with nothing in its place, and every action on the plugin — switching, removing, updating —
+ * acts on that folder until one of them puts a real one back.
+ */
+function userPluginDir(userRoot: string, name: string): string | null {
+  const target = pluginFolder(userRoot, name);
+  if (target === null || isRealDirectory(target)) return target;
+  const aside = asideDir(userRoot, name);
+  return NAME_RE.test(name) && isRealDirectory(aside) ? aside : null;
+}
+
 function listedPlugin(
   dir: string,
   name: string,
@@ -396,6 +547,10 @@ function listedPlugin(
   const entry = scope === "user" ? state[name] : undefined;
   const source = entry?.source ?? "";
   const enabled = scope === "user" ? entry?.enabled !== false : true;
+  const tracking = {
+    ...(entry?.upstream !== undefined ? { upstream: entry.upstream } : {}),
+    ...(entry?.update !== undefined ? { update: entry.update } : {}),
+  };
   try {
     const manifest = readManifestFile(dir, limits);
     const base = {
@@ -405,6 +560,7 @@ function listedPlugin(
       dir: path.resolve(dir),
       scope,
       source,
+      ...tracking,
     };
     // A plugin that asks for a surface this host does not have contributes nothing, and says so
     // by name: quietly offering the rest would run part of a contract nobody agreed to.
@@ -423,6 +579,7 @@ function listedPlugin(
       scope,
       enabled: false,
       source,
+      ...tracking,
       blocked: err.message,
       manifest: { name, version: "" },
     };
@@ -450,6 +607,23 @@ function listScope(
     // listing it would show a broken row for something that is renamed into place a moment later.
     if (entry.name.startsWith(".staging-")) continue;
     found.push(listedPlugin(path.join(pluginsDir, entry.name), entry.name, scope, state, limits));
+  }
+  // An update moves the installed folder aside and the new one into its place. A process that
+  // dies between the two leaves the previous version under the aside name and nothing in its
+  // place: until an update or a removal replaces it, that folder is the plugin. Nothing is moved
+  // here, so a listing can never get in the way of an update that is still swapping.
+  //
+  // Only a user plugin with a state entry can be in that situation. A removal deletes the entry,
+  // and a successful update leaves the entry behind with the real folder; an aside folder that
+  // outlived either is a leftover, not the plugin, and must never be listed (and enable the
+  // previous version by default).
+  for (const entry of entries) {
+    if (scope !== "user" || !entry.isDirectory() || !entry.name.startsWith(ASIDE_PREFIX)) continue;
+    const name = entry.name.slice(ASIDE_PREFIX.length);
+    if (state[name] === undefined) continue;
+    const target = pluginFolder(pluginsDir, name);
+    if (target === null || isRealDirectory(target)) continue;
+    found.push(listedPlugin(path.join(pluginsDir, entry.name), name, scope, state, limits));
   }
   found.sort((a, b) => a.name.localeCompare(b.name));
   return found;
@@ -512,6 +686,12 @@ function withoutCredentials(url: URL): string {
   return copy.toString();
 }
 
+/** The form an install records for a source: an https address with credentials and query removed. */
+export function recordedSourceKey(value: string): string {
+  const url = httpsSource(value.trim());
+  return url === null ? value.trim() : withoutCredentials(url);
+}
+
 type LocalSource =
   | { kind: "directory"; path: string }
   | { kind: "not-a-directory" }
@@ -529,19 +709,222 @@ function localSource(source: string): LocalSource {
 
 const execFileAsync = promisify(execFile);
 
-async function gitClone(url: string, dir: string): Promise<void> {
-  // An argument array, never a shell: the URL is data.
-  await execFileAsync("git", ["clone", "--depth", "1", "--", url, dir], {
+/**
+ * What every git call for a plugin source runs with, as for the other git calls of this host:
+ * the program resolved to an absolute path outside the folder the model can write (a bare name
+ * is looked up in the current folder first on Windows), an environment without git's location
+ * overrides, and the transports a URL or a config could otherwise lead git into closed. `ext`
+ * runs a command the URL names and `file` reads a folder of this machine; a plugin source is an
+ * https address and needs neither.
+ */
+function gitInvocation(workdir: string): { file: string; leading: string[]; env: NodeJS.ProcessEnv } {
+  return {
+    file: resolveTrustedBinary("git", workdir),
+    leading: ["-c", "protocol.ext.allow=never", "-c", "protocol.file.allow=never"],
+    env: gitEnvironment(undefined, workdir),
+  };
+}
+
+/** Runs one git command with an argument array, never a shell: the URL and paths are data. */
+async function git(workdir: string, dir: string | null, args: string[]): Promise<void> {
+  const { file, leading, env } = gitInvocation(workdir);
+  await execFileAsync(file, [...leading, ...(dir === null ? [] : ["-C", dir]), ...args], {
     windowsHide: true,
     timeout: CLONE_TIMEOUT_MS,
     maxBuffer: 1024 * 1024,
+    env,
   });
+}
+
+async function gitClone(
+  workdir: string,
+  url: string,
+  dir: string,
+  options: { subdirectory?: string; checkout: boolean },
+): Promise<void> {
+  const sparse = options.checkout ? ["--sparse"] : ["--no-checkout"];
+  await git(workdir, null, [
+    "clone", "--quiet", "--depth", "1", "--filter=blob:none", ...sparse, "--", url, dir,
+  ]);
+  if (!options.checkout) return;
+  // A sparse clone checks out only the plugin's folder; the full tree costs far more when the
+  // repository carries many plugins. Without a subdirectory the whole tree is checked out, with
+  // blobs fetched on demand.
+  if (options.subdirectory !== undefined) {
+    await git(workdir, dir, ["sparse-checkout", "set", "--", options.subdirectory]);
+  } else {
+    await git(workdir, dir, ["sparse-checkout", "disable"]);
+  }
+}
+
+/** The commit and the tree of the plugin's own folder; null for a folder that is not a checkout. */
+async function gitRevision(
+  workdir: string,
+  dir: string,
+  subdirectory?: string,
+): Promise<{ ref: string; tree: string } | null> {
+  // Asynchronous on purpose: this runs inside the service, where a synchronous call would hold
+  // every stream and request for its duration.
+  const read = async (args: string[]): Promise<string> => {
+    const { file, leading, env } = gitInvocation(workdir);
+    return (await execFileAsync(file, [...leading, "-C", dir, ...args], {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: CLONE_TIMEOUT_MS,
+      maxBuffer: 1024 * 1024,
+      env,
+    })).stdout.trim();
+  };
+  try {
+    const ref = await read(["rev-parse", "HEAD"]);
+    const tree = await read(["rev-parse", subdirectory !== undefined && subdirectory !== "" ? `HEAD:${subdirectory}` : "HEAD^{tree}"]);
+    if (ref === "" || tree === "") return null;
+    return { ref, tree };
+  } catch {
+    // A source fetched by a test's clone need not be a git checkout at all.
+    return null;
+  }
+}
+
+/**
+ * Why a subdirectory cannot name a plugin folder, judged from the text alone. Read before any
+ * clone so a bad one costs no network; `subdirectoryRoot` applies the rule again against the
+ * clone, where links can be followed.
+ */
+function subdirectoryRefusal(subdirectory: string): string | null {
+  if (!isRelativeInside(subdirectory)) {
+    return "subdirectory must be a relative path inside the repository";
+  }
+  // Windows drops a trailing dot or space from a name, so "plugins/x." is one folder to the file
+  // system and another to git: such a path names nothing that could be checked against the clone.
+  if (subdirectory.split(/[\\/]+/).some((segment) => /[. ]$/.test(segment))) {
+    return "subdirectory must not end a folder name with a dot or a space";
+  }
+  return null;
+}
+
+/** The plugin folder a subdirectory names, checked against the clone once it exists. */
+function subdirectoryRoot(dir: string, subdirectory: string): string {
+  const refusal = subdirectoryRefusal(subdirectory);
+  if (refusal !== null) throw new PluginError(400, refusal);
+  const root = path.resolve(dir, subdirectory);
+  // Lexical resolution above cannot see a junction; insideRoot follows links for the real answer.
+  if (!insideRoot(dir, subdirectory)) {
+    throw new PluginError(400, "subdirectory resolves outside the repository");
+  }
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(root);
+  } catch {
+    throw new PluginError(400, "subdirectory: not found in the repository");
+  }
+  if (!stat.isDirectory()) throw new PluginError(400, "subdirectory: not a directory");
+  return root;
+}
+
+/**
+ * Why an archive member path cannot name a folder, judged from the text alone. It follows the same
+ * rule as a repository subdirectory: relative, inside the package, and no trailing dot or space
+ * (Windows would read such a name differently than the archive does).
+ */
+function archivePathRefusal(memberPath: string): string | null {
+  if (memberPath === "") return "archive path must be a non-empty relative path inside the package";
+  if (!isRelativeInside(memberPath)) return "archive path must be a relative path inside the package";
+  if (memberPath.split(/[\\/]+/).some((segment) => /[. ]$/.test(segment))) {
+    return "archive path must not end a folder name with a dot or a space";
+  }
+  return null;
+}
+
+/** The folder inside the unpacked package that holds the plugin, checked once the package is out. */
+function archiveRoot(dir: string, memberPath: string): string {
+  const refusal = archivePathRefusal(memberPath);
+  if (refusal !== null) throw new PluginError(400, refusal);
+  if (!insideRoot(dir, memberPath)) {
+    throw new PluginError(400, "archive path resolves outside the package");
+  }
+  const root = path.resolve(dir, memberPath);
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(root);
+  } catch {
+    throw new PluginError(400, "archive path: not found in the package");
+  }
+  if (!stat.isDirectory()) throw new PluginError(400, "archive path: not a directory");
+  return root;
+}
+
+/**
+ * The default package download: https only, every hop of a redirect classified and its address
+ * pinned as for the `fetch` tool, and a byte count kept while it streams.
+ */
+function downloadArchive(url: string): Promise<Buffer> {
+  return downloadGuarded(url, { maxBytes: MAX_ARCHIVE_BYTES, timeoutMs: ARCHIVE_TIMEOUT_MS });
 }
 
 async function fetchSource(source: string, opts?: PluginOptions): Promise<FetchedSource> {
   const trimmed = source.trim();
+  const subdirectory = opts?.subdirectory;
+  const archive = opts?.archive;
+
+  if (archive !== undefined) {
+    // A package and a repository subdirectory name two different fetches; taking one silently
+    // would install something other than what the caller asked for.
+    if (subdirectory !== undefined) {
+      throw new PluginError(400, "a source cannot be both a zip package and a subdirectory");
+    }
+    const archiveUrl = httpsSource(archive.url);
+    if (!archiveUrl) throw new PluginError(400, "the archive address must be an https URL");
+    if (!/^[0-9a-f]{64}$/i.test(archive.sha256)) {
+      throw new PluginError(400, "the archive checksum must be 64 hexadecimal characters");
+    }
+    const refusal = archivePathRefusal(archive.path);
+    if (refusal !== null) throw new PluginError(400, refusal);
+
+    const downloadDir = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-plugin-zip-"));
+    const extractDir = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-plugin-"));
+    const dispose = () => {
+      removeQuietly(downloadDir);
+      removeQuietly(extractDir);
+    };
+    try {
+      const bytes = await (opts?.download ?? downloadArchive)(archiveUrl.href);
+      const digest = createHash("sha256").update(bytes).digest("hex");
+      if (digest !== archive.sha256.toLowerCase()) {
+        throw new PluginError(
+          400,
+          "the downloaded package does not match the checksum the catalogue gave for it; it was not unpacked",
+        );
+      }
+      const zipPath = path.join(downloadDir, "plugin.zip");
+      fs.writeFileSync(zipPath, bytes);
+      await (opts?.extract ?? ((zip: string, into: string) => unpackArchive(zip, into, limitsOf(opts))))(zipPath, extractDir);
+      const root = archiveRoot(extractDir, archive.path);
+      return { root, dir: extractDir, cloned: true, dispose };
+    } catch (err) {
+      dispose();
+      // A package refused whole is a bad package, not a failed request: the message already says so.
+      if (err instanceof UnpackError) throw new PluginError(400, err.message);
+      if (err instanceof PluginError) throw err;
+      throw fetchFailure(archiveUrl, err);
+    }
+  }
+
+  // Refused before any clone: a subdirectory that cannot name a folder is a bad request, not a
+  // fetch failure, and must not cost a round trip.
+  if (subdirectory !== undefined) {
+    const refusal = subdirectoryRefusal(subdirectory);
+    if (refusal !== null) throw new PluginError(400, refusal);
+  }
   const local = trimmed === "" ? { kind: "missing" as const } : localSource(trimmed);
-  if (local.kind === "directory") return { root: local.path, cloned: false, dispose: () => {} };
+  if (local.kind === "directory") {
+    // A subdirectory names a folder of a repository. Ignored for a local folder it would quietly
+    // install something else than the folder that was named.
+    if (subdirectory !== undefined) {
+      throw new PluginError(400, "subdirectory applies to a git source only");
+    }
+    return { root: local.path, dir: local.path, cloned: false, dispose: () => {} };
+  }
   if (local.kind === "not-a-directory") throw new PluginError(403, SOURCE_REASON);
 
   const url = httpsSource(trimmed);
@@ -556,12 +939,57 @@ async function fetchSource(source: string, opts?: PluginOptions): Promise<Fetche
     }
   };
   try {
-    await (opts?.clone ?? gitClone)(url.href, dir);
-    return { root: dir, cloned: true, dispose };
+    const workdir = path.resolve(opts?.cwd ?? process.cwd());
+    await (opts?.clone ?? gitClone.bind(null, workdir))(url.href, dir, {
+      checkout: true,
+      ...(subdirectory !== undefined ? { subdirectory } : {}),
+    });
+    const root = subdirectory !== undefined ? subdirectoryRoot(dir, subdirectory) : dir;
+    return { root, dir, cloned: true, dispose };
   } catch (err) {
     dispose();
-    throw new PluginError(400, `could not fetch ${withoutCredentials(url)}: ${errorMessage(err)}`);
+    if (err instanceof PluginError) throw err;
+    throw fetchFailure(url, err);
   }
+}
+
+/**
+ * The error of a fetch that failed. Git's own message quotes the command line it was given, the
+ * address and its credentials included, so the address is put back without them in every form
+ * git may have printed it: the address is the one thing in a clone that can carry a secret.
+ */
+/** One `scheme://` token without credentials, query or fragment; null when it is not an address. */
+function sanitizedAddressToken(token: string): string | null {
+  try {
+    return withoutCredentials(new URL(token));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * An error text with every address it quotes put back without credentials. Git may spell an
+ * address differently than it was given: without userinfo, with a trailing slash, or with the
+ * query's case changed. Rewriting the exact href alone leaves those forms in the message, so each
+ * address-looking token is parsed and stripped here.
+ */
+function withoutAddressSecretsIn(text: string): string {
+  return text.replace(/[a-z][a-z0-9+.-]*:\/\/[^\s'"`<>]+/gi, (token) => {
+    const stripped = sanitizedAddressToken(token);
+    if (stripped !== null) return stripped;
+    // Unparseable text (a port over 65535, an unclosed bracket, a bad percent escape) cannot be
+    // taken apart as a URL, but a query or fragment may still hold a token: drop everything from
+    // them on, then remove the userinfo the rule always finds.
+    return token
+      .replace(/[?#].*$/s, "")
+      .replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/\s'"`]*@/i, "$1***@");
+  });
+}
+
+function fetchFailure(url: URL, err: unknown): PluginError {
+  const shown = withoutCredentials(url);
+  const text = withoutAddressSecretsIn(errorMessage(err).split(url.href).join(shown));
+  return new PluginError(400, `could not fetch ${shown}: ${text}`);
 }
 
 /**
@@ -664,26 +1092,35 @@ function removeQuietly(target: string): void {
   }
 }
 
-export async function previewPlugin(
-  source: string,
-  opts?: PluginOptions,
-): Promise<{
+export interface PluginPreview {
   manifest: PluginManifest;
   files: string[];
   contributes: PluginContributes;
+  /** Agent files that could not be used, each with its reason. */
+  agentProblems: string[];
   digest: string;
-}> {
+}
+
+export async function previewPlugin(source: string, opts?: PluginOptions): Promise<PluginPreview> {
   const limits = limitsOf(opts);
   const fetched = await fetchSource(source, opts);
   try {
-    const manifest = readManifestFile(fetched.root, limits);
+    const { manifest } = readManifest(fetched.root, limits);
     const refusal = capabilityRefusal(manifest);
     if (refusal !== null) throw new PluginError(400, refusal);
     const files = sourceFiles(fetched.root, limits, fetched.cloned);
+    const contributes = resolvedContributes(fetched.root, manifest);
+    const agents = opts?.agents?.(fetched.root, manifest);
+    if (agents) {
+      // What a preview counts is what would be offered: agent files, not the folders holding them.
+      contributes.agents = agents.names;
+    }
+    opts?.judge?.({ manifest, contributes });
     return {
       manifest,
       files: files.slice(0, PREVIEW_FILE_LIMIT),
-      contributes: resolvedContributes(fetched.root, manifest),
+      contributes,
+      agentProblems: agents?.problems ?? [],
       digest: sourceDigest(fetched.root, files),
     };
   } finally {
@@ -697,13 +1134,14 @@ export interface PluginContributes {
   skills: string[];
   commands: string[];
   hooks: string[];
+  agents: string[];
 }
 
 /**
  * The manifest's paths that resolve in a plugin's folder, by the same rule `pluginContributions`
- * applies to an installed plugin: a skills or commands entry is a folder, a hooks entry a file,
- * and one that is missing or of the other kind contributes nothing. Counting the manifest alone
- * would let a preview promise parts the installed row then shows as absent.
+ * applies to an installed plugin: a skills, commands or agents entry is a folder, a hooks entry a
+ * file, and one that is missing or of the other kind contributes nothing. Counting the manifest
+ * alone would let a preview promise parts the installed row then shows as absent.
  */
 function resolvedContributes(root: string, manifest: PluginManifest): PluginContributes {
   // The declared list is the callable surface: a manifest that names only some of the parts it
@@ -720,18 +1158,75 @@ function resolvedContributes(root: string, manifest: PluginManifest): PluginCont
     hooks: declared.has("hooks")
       ? (manifest.hooks ?? []).filter((rel) => existingTarget(root, rel, "file") !== null)
       : [],
+    agents: declared.has("agents")
+      ? (manifest.agents ?? []).filter((rel) => existingTarget(root, rel, "directory") !== null)
+      : [],
   };
 }
 
-export async function installPlugin(source: string, opts?: PluginOptions): Promise<{ name: string }> {
+/**
+ * The caller's rule applied to a source that was just read. An install and an update are shown
+ * what a preview was shown — for agents, the files that could be used and not the folder — so
+ * the rule decides here exactly what it decided at the preview.
+ */
+function judgeSource(fetched: FetchedSource, manifest: PluginManifest, opts?: PluginOptions): void {
+  const contributes = resolvedContributes(fetched.root, manifest);
+  const agents = opts?.agents?.(fetched.root, manifest);
+  if (agents) contributes.agents = agents.names;
+  opts?.judge?.({ manifest, contributes });
+}
+
+/** The generated files, written at the installed folder's root so the host reads them natively. */
+function writeGeneratedFiles(staging: string, generated: GeneratedFile[]): void {
+  for (const file of generated) {
+    // Two-space indentation and a trailing newline, like a manifest a person would write.
+    fs.writeFileSync(path.join(staging, file.name), `${JSON.stringify(file.data, null, 2)}\n`);
+  }
+}
+
+/** Where the fetched source stands, recorded only for a source that was actually fetched. */
+async function upstreamOf(fetched: FetchedSource, opts?: PluginOptions): Promise<PluginUpstream | null> {
+  // A package is identified by its checksum, which the catalogue already gave: there is no
+  // revision to read and nothing to clone.
+  if (opts?.archive !== undefined) {
+    return { ref: opts.archive.sha256.toLowerCase(), tree: opts.archive.sha256.toLowerCase(), path: opts.archive.path };
+  }
+  if (!fetched.cloned) return null;
+  // Read while the clone still exists.
+  const revision = await (opts?.revision ?? gitRevision.bind(null, path.resolve(opts?.cwd ?? process.cwd())))(
+    fetched.dir,
+    opts?.subdirectory,
+  );
+  if (revision === null) return null;
+  return { ref: revision.ref, tree: revision.tree, path: opts?.subdirectory ?? "" };
+}
+
+/** A source that was just fetched is, by definition, what upstream holds now. */
+function justFetched(upstream: PluginUpstream | null): { upstream?: PluginUpstream; update?: PluginUpdate } {
+  return upstream === null
+    ? {}
+    : { upstream, update: { state: "current", checkedAt: Date.now() } };
+}
+
+/** The source as the state file stores it: a clone's credentials and signed query are stripped. */
+function recordedSource(fetched: FetchedSource, source: string): string {
+  return fetched.cloned ? withoutCredentials(new URL(source.trim())) : source.trim();
+}
+
+export async function installPlugin(
+  source: string,
+  opts?: PluginOptions,
+): Promise<{ name: string; upstream?: PluginUpstream }> {
   const home = nexonHome(opts);
   const limits = limitsOf(opts);
   const fetched = await fetchSource(source, opts);
   try {
-    const manifest = readManifestFile(fetched.root, limits);
+    const { manifest, generated } = readManifest(fetched.root, limits);
     const refusal = capabilityRefusal(manifest);
     if (refusal !== null) throw new PluginError(400, refusal);
     const files = sourceFiles(fetched.root, limits, fetched.cloned);
+    // The caller's rule about sources, shown what a preview showed it.
+    judgeSource(fetched, manifest, opts);
     // A preview is what the person decided on; installing something else would make the decision
     // meaningless. Only checked when the caller carried a digest, so a direct install still works.
     if (opts?.expectDigest !== undefined && sourceDigest(fetched.root, files) !== opts.expectDigest) {
@@ -740,10 +1235,12 @@ export async function installPlugin(source: string, opts?: PluginOptions): Promi
         "the source changed since it was previewed; preview it again to see what would be installed",
       );
     }
+    // Before the clone is disposed.
+    const upstream = await upstreamOf(fetched, opts);
 
     const pluginsDir = path.join(home, "plugins");
     const target = path.join(pluginsDir, manifest.name);
-    if (fs.existsSync(target)) {
+    if (userPluginDir(pluginsDir, manifest.name) !== null) {
       throw new PluginError(409, `${manifest.name}: a plugin with this name is already installed`);
     }
     fs.mkdirSync(pluginsDir, { recursive: true, mode: 0o700 });
@@ -754,19 +1251,29 @@ export async function installPlugin(source: string, opts?: PluginOptions): Promi
     let placed = false;
     try {
       copySourceFiles(fetched.root, staging, files);
+      // Written after the copy: a source that carried a root hooks.json is replaced by the one the
+      // translator generated, which is the file the manifest now names.
+      writeGeneratedFiles(staging, generated);
       withFileLock(pluginsPath(home), () => {
         // Checked again under the lock: another process may have installed the same name meanwhile.
-        if (fs.existsSync(target)) {
+        if (userPluginDir(pluginsDir, manifest.name) !== null) {
           throw new PluginError(409, `${manifest.name}: a plugin with this name is already installed`);
         }
         fs.renameSync(staging, target);
         placed = true;
+        // The real folder is here now, so the previous version of an interrupted update is only
+        // a leftover.
+        removeQuietly(asideDir(pluginsDir, manifest.name));
         const stateFile = pluginsPath(home);
         const state = readStateFile(stateFile);
-        const recorded = fetched.cloned ? withoutCredentials(new URL(source.trim())) : source.trim();
         // Installed and off: its hooks and MCP servers run on this machine only once the person
-        // has looked at what the preview showed and turned it on.
-        state[manifest.name] = { enabled: false, source: recorded };
+        // has looked at what the preview showed and turned it on. A git install is recorded as
+        // compared with upstream the moment it was taken from there.
+        state[manifest.name] = {
+          enabled: false,
+          source: recordedSource(fetched, source),
+          ...justFetched(upstream),
+        };
         writeStateFile(stateFile, state);
       });
     } catch (err) {
@@ -776,10 +1283,252 @@ export async function installPlugin(source: string, opts?: PluginOptions): Promi
       if (placed) removeQuietly(target);
       throw err;
     }
-    return { name: manifest.name };
+    return { name: manifest.name, ...(upstream !== null ? { upstream } : {}) };
   } finally {
     fetched.dispose();
   }
+}
+
+/**
+ * Replaces an installed user plugin in place. The new folder is built beside the old one and
+ * swapped under the lock, so a failure leaves the previous version exactly as it was.
+ */
+export async function updatePlugin(
+  name: string,
+  source: string,
+  opts?: PluginOptions,
+): Promise<{ name: string; upstream?: PluginUpstream }> {
+  const targets = targetsOf(opts);
+  const home = targets.home;
+  const limits = limitsOf(opts);
+  const pluginsDir = targets.userRoot;
+  // The plugin's real home, and the folder its files are in now: the two differ only after an
+  // update was interrupted, in which case this update is also what puts the real home back.
+  const target = pluginFolder(pluginsDir, name);
+  const current = userPluginDir(pluginsDir, name);
+  if (target === null || current === null) throw missingPluginError(targets, name);
+
+  const fetched = await fetchSource(source, opts);
+  try {
+    const { manifest, generated } = readManifest(fetched.root, limits);
+    const refusal = capabilityRefusal(manifest);
+    if (refusal !== null) throw new PluginError(400, refusal);
+    const files = sourceFiles(fetched.root, limits, fetched.cloned);
+    // The caller's rule about sources, shown what a preview showed it.
+    judgeSource(fetched, manifest, opts);
+    if (opts?.expectDigest !== undefined && sourceDigest(fetched.root, files) !== opts.expectDigest) {
+      throw new PluginError(
+        409,
+        "the source changed since it was previewed; preview it again to see what would be installed",
+      );
+    }
+    // The name the settings page acted on must be the name this source carries: updating a
+    // different plugin under that name would silently swap what the person sees.
+    if (manifest.name !== name) {
+      throw new PluginError(
+        400,
+        `${name}: this source names itself ${JSON.stringify(manifest.name)}; it cannot update ${JSON.stringify(name)}`,
+      );
+    }
+    const upstream = await upstreamOf(fetched, opts);
+
+    const staging = fs.mkdtempSync(path.join(pluginsDir, ".staging-"));
+    try {
+      copySourceFiles(fetched.root, staging, files);
+      writeGeneratedFiles(staging, generated);
+      withFileLock(pluginsPath(home), () => {
+        const stateFile = pluginsPath(home);
+        // Read before the swap so a corrupt state file fails with the old plugin still in place.
+        const state = readStateFile(stateFile);
+        const previous = state[name];
+        const aside = asideDir(pluginsDir, name);
+        const installed = userPluginDir(pluginsDir, name);
+        if (installed === null) throw missingPluginError(targets, name);
+        if (installed !== aside) {
+          // A leftover of an update that finished but could not delete it; the real folder exists.
+          removeQuietly(aside);
+          fs.renameSync(installed, aside);
+        }
+        try {
+          fs.renameSync(staging, target);
+        } catch (err) {
+          // Roll back, but report the failure that happened first if the rollback also fails.
+          try {
+            if (installed !== aside) fs.renameSync(aside, target);
+          } catch {
+            // The original failure is the one worth reporting.
+          }
+          throw err;
+        }
+        try {
+          state[name] = {
+            // The enable flag belongs to the person's choice, not to the version swapped in.
+            enabled: previous?.enabled !== false,
+            source: recordedSource(fetched, source),
+            ...justFetched(upstream),
+          };
+          writeStateFile(stateFile, state);
+        } catch (err) {
+          // Put the previous version back rather than leaving a half-updated plugin.
+          removeQuietly(target);
+          try {
+            fs.renameSync(aside, target);
+          } catch {
+            // The original failure is the one worth reporting.
+          }
+          throw err;
+        }
+        removeQuietly(aside);
+      });
+    } catch (err) {
+      removeQuietly(staging);
+      throw err;
+    }
+    return { name: manifest.name, ...(upstream !== null ? { upstream } : {}) };
+  } finally {
+    fetched.dispose();
+  }
+}
+
+export interface PluginUpdateCheck {
+  checkedAt: number;
+  /** Sources that could not be fetched; their recorded updates are left as they were. */
+  unreachable: string[];
+  plugins: { name: string; state: "available" | "current" }[];
+}
+
+/** At most this many distinct sources are fetched in one check; the rest are left for the next. */
+const MAX_UPDATE_SOURCES = 20;
+
+/** One package a catalogue now offers, compared against what an install recorded. */
+export interface PluginArchiveSource {
+  name: string;
+  url: string;
+  sha256: string;
+}
+
+/**
+ * The checksum the catalogue now gives for an installed plugin's package, if it gives one. The
+ * address decides first. An install whose record says it is a package is then matched by name
+ * alone, because the catalogue addresses each version at its own path and it is the same plugin
+ * at every version; only the catalogue installs packages. Several different checksums under one
+ * name would leave it unclear which is meant, and nothing is compared then.
+ */
+function catalogueChecksum(
+  archives: Map<string, Map<string, string>>,
+  name: string,
+  entry: PluginStateEntry,
+): string | undefined {
+  const byAddress = archives.get(name);
+  if (byAddress === undefined) return undefined;
+  const exact = byAddress.get(recordedSourceKey(entry.source));
+  if (exact !== undefined || !isPackageInstall(entry.upstream)) return exact;
+  const checksums = [...new Set(byAddress.values())];
+  return checksums.length === 1 ? checksums[0] : undefined;
+}
+
+/**
+ * Compares each installed git plugin's own folder upstream with what was installed, without
+ * touching the repository HEAD: siblings change every day, the plugin's folder is what matters.
+ *
+ * A plugin installed from a package is compared by its recorded checksum instead: the catalogue
+ * already names the bytes, so no download is needed to tell whether they moved.
+ */
+export async function checkPluginUpdates(
+  opts?: PluginOptions,
+  archives?: Iterable<PluginArchiveSource>,
+): Promise<PluginUpdateCheck> {
+  const home = nexonHome(opts);
+  const state = readStateFile(pluginsPath(home));
+
+  // Matching is by name and by the address the install recorded, so a same-named package from a
+  // different catalogue does not decide this plugin's update; an install made from a package is
+  // matched by name alone from then on (`catalogueChecksum`).
+  const archiveByName = new Map<string, Map<string, string>>();
+  if (archives !== undefined) {
+    for (const archive of archives) {
+      let byUrl = archiveByName.get(archive.name);
+      if (byUrl === undefined) {
+        byUrl = new Map();
+        archiveByName.set(archive.name, byUrl);
+      }
+      byUrl.set(recordedSourceKey(archive.url), archive.sha256.toLowerCase());
+    }
+  }
+
+  const groups = new Map<string, Array<{ name: string; path: string }>>();
+
+  const checkedAt = Date.now();
+  const unreachable: string[] = [];
+  const plugins: { name: string; state: "available" | "current" }[] = [];
+  const updates = new Map<string, "available" | "current">();
+
+  for (const [name, entry] of Object.entries(state)) {
+    if (entry.upstream === undefined) continue;
+    const archiveSha = catalogueChecksum(archiveByName, name, entry);
+    if (archiveSha !== undefined) {
+      const result = entry.upstream.ref.toLowerCase() === archiveSha ? "current" : "available";
+      updates.set(name, result);
+      plugins.push({ name, state: result });
+      continue;
+    }
+    // A package is never a repository. With no checksum to compare it against, its recorded
+    // result stands; its address is not something to clone.
+    if (isPackageInstall(entry.upstream)) continue;
+    const group = groups.get(entry.source);
+    if (group === undefined) groups.set(entry.source, [{ name, path: entry.upstream.path }]);
+    else group.push({ name, path: entry.upstream.path });
+  }
+
+  let sources = 0;
+  for (const [source, group] of groups) {
+    if (sources >= MAX_UPDATE_SOURCES) break;
+    sources += 1;
+    const url = httpsSource(source.trim());
+    // A source the state file carries is shown the way an install records it: never with
+    // credentials, and never as an address this host would not fetch.
+    if (!url) {
+      unreachable.push(SHOWN_UNFETCHABLE);
+      continue;
+    }
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-plugin-"));
+    try {
+      const workdir = path.resolve(opts?.cwd ?? process.cwd());
+      await (opts?.clone ?? gitClone.bind(null, workdir))(url.href, dir, { checkout: false });
+      const revisionOf = opts?.revision ?? gitRevision.bind(null, workdir);
+      let compared = 0;
+      for (const item of group) {
+        const revision = await revisionOf(dir, item.path === "" ? undefined : item.path);
+        const installed = state[item.name]?.upstream;
+        // A folder that is gone upstream, or whose revision cannot be read, keeps the result it
+        // had. Its neighbours in the repository are still compared: one removed folder must not
+        // make every plugin beside it look unreachable.
+        if (revision === null || installed === undefined) continue;
+        compared += 1;
+        const result = revision.tree === installed.tree ? "current" : "available";
+        updates.set(item.name, result);
+        plugins.push({ name: item.name, state: result });
+      }
+      // Only a repository none of whose folders could be read is reported as unreachable.
+      if (compared === 0) unreachable.push(withoutCredentials(url));
+    } catch {
+      unreachable.push(withoutCredentials(url));
+    } finally {
+      removeQuietly(dir);
+    }
+  }
+
+  if (updates.size > 0) {
+    updateState(home, (written) => {
+      for (const [name, value] of updates) {
+        const entry = written[name];
+        if (entry === undefined || entry.upstream === undefined) continue;
+        entry.update = { state: value, checkedAt };
+      }
+    });
+  }
+
+  return { checkedAt, unreachable, plugins };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -815,22 +1564,31 @@ function missingPluginError(targets: PluginTargets, name: string): PluginError {
 
 export function setPluginEnabled(name: string, enabled: boolean, opts?: PluginOptions): void {
   const targets = targetsOf(opts);
-  const userDir = pluginFolder(targets.userRoot, name);
-  if (userDir === null || !isRealDirectory(userDir)) throw missingPluginError(targets, name);
+  const userDir = userPluginDir(targets.userRoot, name);
+  if (userDir === null) throw missingPluginError(targets, name);
 
   updateState(targets.home, (state) => {
     const previous = state[name];
-    state[name] = { enabled, source: previous?.source ?? "" };
+    // The switch changes the flag only. Where the plugin came from and when it was last compared
+    // with upstream stay: without the origin a later check would silently have nothing to compare.
+    state[name] = {
+      enabled,
+      source: previous?.source ?? "",
+      ...(previous?.upstream !== undefined ? { upstream: previous.upstream } : {}),
+      ...(previous?.update !== undefined ? { update: previous.update } : {}),
+    };
   });
 }
 
 export function removePlugin(name: string, opts?: PluginOptions): void {
   const targets = targetsOf(opts);
-  const userDir = pluginFolder(targets.userRoot, name);
-  if (userDir === null || !isRealDirectory(userDir)) throw missingPluginError(targets, name);
+  // The folder the files are in, which is not its own when an update was interrupted.
+  const userDir = userPluginDir(targets.userRoot, name);
+  if (userDir === null) throw missingPluginError(targets, name);
+  const leaf = path.basename(userDir);
   // A link at the folder's own path already fails the lstat above; this also covers a plugin
   // folder that was swapped for a link between the two checks, so `rm -r` can never climb out.
-  if (!insideRoot(targets.userRoot, name)) {
+  if (!insideRoot(targets.userRoot, leaf)) {
     throw new PluginError(400, `refusing to remove ${name}: it resolves outside ${targets.userRoot}`);
   }
   // Read the state once before deleting anything: a corrupt file must fail here, not after the
@@ -838,6 +1596,19 @@ export function removePlugin(name: string, opts?: PluginOptions): void {
   readStateFile(pluginsPath(targets.home));
 
   fs.rmSync(userDir, { recursive: true, force: true, maxRetries: 3 });
+  // A previous version may still sit under the aside name when an update could not delete it.
+  // Deleting the entry while that folder remains would make the next listing offer the old
+  // version as a plugin with no state, i.e. switched on: either both go or the entry stays.
+  const aside = asideDir(targets.userRoot, name);
+  if (aside !== userDir && fs.existsSync(aside)) {
+    removeQuietly(aside);
+    if (fs.existsSync(aside)) {
+      throw new PluginError(
+        409,
+        `${name}: the previous version's folder could not be removed: ${aside}; delete it by hand and remove the plugin again`,
+      );
+    }
+  }
   updateState(targets.home, (state) => {
     delete state[name];
   });
@@ -865,6 +1636,7 @@ export function pluginContributions(plugins: Plugin[]): {
   skillRoots: string[];
   commandRoots: string[];
   hookFiles: string[];
+  agentRoots: string[];
 } {
   const active = plugins
     .filter((plugin) => plugin.enabled && plugin.blocked === undefined)
@@ -874,6 +1646,7 @@ export function pluginContributions(plugins: Plugin[]): {
   const skillRoots: string[] = [];
   const commandRoots: string[] = [];
   const hookFiles: string[] = [];
+  const agentRoots: string[] = [];
 
   for (const plugin of active) {
     const declared = new Set(declaredCapabilities(plugin.manifest));
@@ -900,7 +1673,13 @@ export function pluginContributions(plugins: Plugin[]): {
         if (target !== null) hookFiles.push(target);
       }
     }
+    if (declared.has("agents")) {
+      for (const rel of plugin.manifest.agents ?? []) {
+        const target = existingTarget(plugin.dir, rel, "directory");
+        if (target !== null) agentRoots.push(target);
+      }
+    }
   }
 
-  return { mcpServers, skillRoots, commandRoots, hookFiles };
+  return { mcpServers, skillRoots, commandRoots, hookFiles, agentRoots };
 }

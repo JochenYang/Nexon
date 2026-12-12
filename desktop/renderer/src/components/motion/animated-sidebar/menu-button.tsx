@@ -141,7 +141,9 @@ export function AnimatedSidebarMenuButton({
 
   const interactiveClassName = cn(
     "relative flex min-h-9 w-full min-w-0 items-center gap-2.5 overflow-hidden rounded-full px-3 text-left text-sm font-medium outline-none",
-    "text-muted-foreground transition-colors hover:text-foreground",
+    // The row itself lightens under the pointer as well as its label: an item whose label is
+    // already in the foreground colour would otherwise not answer a hover at all.
+    "text-muted-foreground transition-colors hover:bg-hover hover:text-foreground",
     "focus-visible:bg-muted/70 focus-visible:ring-2 focus-visible:ring-ring",
     isActive && "text-foreground",
     disabled && "cursor-not-allowed opacity-40",

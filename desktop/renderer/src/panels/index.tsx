@@ -20,6 +20,7 @@ import {
   FileSearch,
   FileText,
   GitBranch,
+  Globe,
   History,
   ListTree,
   Route,
@@ -29,6 +30,7 @@ import {
 } from "lucide-react";
 import type { Overview, ReviewSource, SessionState } from "../api";
 import { ActivityPanel } from "./activity-panel";
+import { BrowserPanel } from "./browser-panel";
 import { ContextPanel } from "./context-panel";
 import { FilesPanel } from "./files-panel";
 import { GitPanel } from "./git-panel";
@@ -48,7 +50,8 @@ export type PanelId =
   | "activity"
   | "mcp"
   | "trace"
-  | "snapshots";
+  | "snapshots"
+  | "browser";
 
 /** One row of the launcher: `label` and `description` are keys of `strings.ts`, not finished words. */
 export interface PanelRow {
@@ -58,7 +61,7 @@ export interface PanelRow {
   icon: LucideIcon;
 }
 
-/** The panels, in the order the launcher lists them and Alt+1..9 open them. `terminal` opens the bottom dock, not this column. */
+/** The panels, in the order the launcher lists them and Alt+1..9 and Alt+0 open them. `terminal` opens the bottom dock, not this column. */
 export const PANELS: PanelRow[] = [
   { id: "review", label: "review", description: "reviewDesc", icon: FileSearch },
   { id: "files", label: "files", description: "filesDesc", icon: FileText },
@@ -69,7 +72,12 @@ export const PANELS: PanelRow[] = [
   { id: "mcp", label: "mcp", description: "mcpDesc", icon: Server },
   { id: "trace", label: "trace", description: "traceDesc", icon: Route },
   { id: "snapshots", label: "snapshots", description: "snapshotsDesc", icon: History },
+  // The browser needs nothing from the folder or the conversation, so it is last: the nine
+  // shortcuts that were there keep the panels they opened, and it takes the key after nine.
+  { id: "browser", label: "browser", description: "browserDesc", icon: Globe },
 ];
+
+export { panelAccelerator, panelIndexForKey } from "./shortcuts";
 
 export interface SidePanelProps {
   panel: PanelId;
@@ -111,6 +119,9 @@ export function SidePanel({
   onOpenPanel,
 }: SidePanelProps): JSX.Element {
   const { t } = usePanelStrings();
+  // The browser brings its own frame: its body fills the column and scrolls with the page, not with
+  // the panel, so it cannot sit inside the shared padded, scrolling body.
+  if (panel === "browser") return <BrowserPanel onClose={onClose} tabs={tabs} />;
   return (
     <PanelShell title={t(panel)} onClose={onClose} tabs={tabs}>
       {/* What a panel needs it says in its own place, rather than opening and failing to load. */}

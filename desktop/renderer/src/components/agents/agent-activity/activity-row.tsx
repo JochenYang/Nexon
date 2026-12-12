@@ -106,7 +106,7 @@ function SearchResultRow({
   );
   const className = cn(
     "flex min-h-7 items-center gap-2 rounded-md px-1.5 py-1 text-left outline-none transition-colors",
-    result.url && "hover:bg-foreground/[0.04] focus-visible:ring-2 focus-visible:ring-ring",
+    result.url && "hover:bg-foreground/[0.08] focus-visible:ring-2 focus-visible:ring-ring",
   );
 
   return result.url ? (

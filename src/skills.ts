@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { parse as parseYaml } from "yaml";
+import { parseFrontmatter } from "./frontmatter.js";
 import { listPluginsSafe, pluginContributions, type Plugin } from "./plugins.js";
 
 /**
@@ -53,15 +53,6 @@ interface ScanRoot {
   source: SkillSource;
 }
 
-interface ParsedFrontmatter {
-  data: Record<string, unknown>;
-  body: string;
-  error?: string;
-}
-
-const FRONTMATTER_OPEN = /^---\s*\r?\n/;
-const FRONTMATTER_BLOCK = /^---\s*\r?\n([\s\S]*?)\r?\n---\s*(?:\r?\n|$)/;
-
 function nexonHome(opts?: { home?: string }): string {
   return opts?.home ?? process.env.NEXON_HOME ?? path.join(os.homedir(), ".nexon");
 }
@@ -93,33 +84,6 @@ export function skillRoots(opts?: SkillOptions): ScanRoot[] {
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
-}
-
-/**
- * Frontmatter is optional YAML between leading `---` fences. A missing or
- * malformed block is reported on the entry instead of aborting discovery,
- * because one broken skill must not hide the others.
- */
-function parseFrontmatter(text: string): ParsedFrontmatter {
-  if (!FRONTMATTER_OPEN.test(text)) {
-    return { data: {}, body: text, error: "missing YAML frontmatter (a leading '---' block is required)" };
-  }
-  const match = FRONTMATTER_BLOCK.exec(text);
-  if (!match) {
-    return { data: {}, body: text, error: "unterminated YAML frontmatter (no closing '---')" };
-  }
-  const body = text.slice(match[0].length);
-  let parsed: unknown;
-  try {
-    parsed = parseYaml(match[1]);
-  } catch (err) {
-    return { data: {}, body, error: `invalid YAML frontmatter: ${errorMessage(err)}` };
-  }
-  if (parsed === null || parsed === undefined) return { data: {}, body };
-  if (typeof parsed !== "object" || Array.isArray(parsed)) {
-    return { data: {}, body, error: "YAML frontmatter must be a mapping of field names to values" };
-  }
-  return { data: parsed as Record<string, unknown>, body };
 }
 
 function realpathOrNull(p: string): string | null {

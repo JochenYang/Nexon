@@ -1,9 +1,14 @@
 /**
- * Named sub-agents: the two the harness always knows, and the ones the person installed in
- * `settings.json`. A name is what the model types on the delegation command line, so every
- * field here is bounded and the whole list is validated before it is written.
+ * Named sub-agents: the two the harness always knows, the ones the person installed in
+ * `settings.json`, and the ones an enabled plugin's agent files bring. A name is what the model
+ * types on the delegation command line, so every field here is bounded and the whole list is
+ * validated before it is written.
  */
 
+import fs from "node:fs";
+import path from "node:path";
+import { parseFrontmatter } from "./frontmatter.js";
+import { listPluginsSafe, pluginContributions, type Plugin, type PluginManifest } from "./plugins.js";
 import { getProvider } from "./providers/store.js";
 import { loadSettings } from "./session.js";
 import { REASONING_EFFORTS, type ReasoningEffort } from "./types.js";
@@ -12,11 +17,48 @@ import { REASONING_EFFORTS, type ReasoningEffort } from "./types.js";
 const NAME_PATTERN = /^[a-zA-Z0-9-]{3,50}$/;
 const MAX_SUBAGENTS = 20;
 const MAX_DESCRIPTION = 300;
+/**
+ * The description of a plugin's agent file. It is written by the plugin, not typed on a command
+ * line, and the established ones explain when to use the agent with examples, so it is longer
+ * than an installed one's.
+ */
+const MAX_FILE_DESCRIPTION = 4000;
 const MAX_NAME = 200;
 const MAX_INSTRUCTIONS = 8000;
 const MAX_TOOLS = 32;
+/** An agent file larger than this is not read: its instructions are bounded well below. */
+const MAX_FILE_BYTES = 256 * 1024;
+/**
+ * How many sub-agents one plugin may bring. Each one's description is in the shell tool's text
+ * on every call, so a folder of many files would grow every request.
+ */
+const MAX_PLUGIN_AGENTS = 16;
+/**
+ * How many agent files of one plugin are opened at all. A folder of files that cannot be used
+ * costs a read each, on every session start and on every listing of the extensions page.
+ */
+const MAX_PLUGIN_AGENT_FILES = 64;
 /** Covers both a built-in tool name and an MCP tool's `mcp__<server>__<tool>`. */
 const TOOL_NAME_PATTERN = /^[A-Za-z0-9_-]{1,100}$/;
+
+/**
+ * The tool names a plugin's agent file may name, by the name this host gives the same tool. Such
+ * files are written for several hosts, each with its own names. One with no counterpart here is
+ * left out, so an agent ends up with fewer tools than it asked for, never with a different one.
+ */
+const TOOL_ALIASES: Readonly<Record<string, string>> = {
+  read: "read",
+  edit: "edit",
+  multiedit: "edit",
+  write: "write",
+  grep: "grep",
+  glob: "find",
+  ls: "find",
+  webfetch: "fetch",
+  websearch: "websearch",
+  bash: "bash",
+  shell: "bash",
+};
 
 /** One sub-agent as it reaches a run: everything except where it sends to. */
 export interface SubagentDefinition {
@@ -27,12 +69,28 @@ export interface SubagentDefinition {
   instructions: string;
 }
 
-/** A sub-agent as a run sees it: the built-in or installed fields, with any override applied. */
+/**
+ * A sub-agent as a run sees it: the built-in or installed fields, with any override applied.
+ * `plugin` names the plugin whose agent file it comes from.
+ */
 export interface SubagentProfile extends SubagentDefinition {
   model?: string;
   provider?: string;
   effort?: ReasoningEffort;
   builtIn: boolean;
+  plugin?: string;
+}
+
+/** One agent file of a plugin, as it turned out when read. */
+export interface AgentFileSlot {
+  /** The plugin the file belongs to. */
+  plugin: string;
+  /** The file, relative to the plugin folder, with `/` separators. */
+  file: string;
+  /** The sub-agent as a run sees it; null when the file contributes nothing. */
+  profile: SubagentProfile | null;
+  /** Why the file contributes nothing: it cannot be read, it is not valid, or its name is taken. */
+  problem: string | null;
 }
 
 /** One installed sub-agent, as stored in `settings.json`. */
@@ -127,16 +185,19 @@ function toolsOf(value: unknown): string[] | undefined {
   });
 }
 
+/** Instructions as stored: line breaks normalized to `\n`, the control characters that cannot appear in them dropped. */
+function normalizeInstructions(value: string): string {
+  return value.replace(/\r\n?/g, "\n").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, "");
+}
+
 function instructionsOf(value: unknown): string | undefined {
   if (value === undefined || value === null) return undefined;
   if (typeof value !== "string" || value.length > MAX_INSTRUCTIONS) {
     throw new Error(`A sub-agent's instructions must be at most ${MAX_INSTRUCTIONS} characters.`);
   }
   // Multi-line instructions are a real shape; only the control characters that cannot appear in
-  // them are dropped, and every line break is normalized to `\n`.
-  const text = value
-    .replace(/\r\n?/g, "\n")
-    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, "");
+  // them are dropped.
+  const text = normalizeInstructions(value);
   return text.trim() ? text : undefined;
 }
 
@@ -258,13 +319,162 @@ function profileOf(definition: SubagentDefinition, builtIn: boolean, override?: 
   };
 }
 
+/* -------------------------------------------------------------------------- */
+/* plugin agent files                                                          */
+/* -------------------------------------------------------------------------- */
+
+/** The tool list an agent file declares, or null when it declares none. */
+function fileTools(value: unknown): string[] | null | string {
+  if (value === undefined || value === null) return null;
+  // Both shapes are in use: a comma-separated line, or a list.
+  const names = (typeof value === "string" ? value.split(",") : Array.isArray(value) ? value : [])
+    .filter((entry): entry is string => typeof entry === "string")
+    .map((entry) => entry.trim().toLowerCase())
+    .filter((entry) => entry !== "");
+  if (names.length === 0) return "tools must be a list of tool names";
+  const mapped: string[] = [];
+  for (const name of names) {
+    const own = TOOL_ALIASES[name];
+    if (own !== undefined && !mapped.includes(own)) mapped.push(own);
+  }
+  if (mapped.length === 0) return "it names only tools this host does not have";
+  return mapped.length > MAX_TOOLS ? `it names more than ${MAX_TOOLS} tools` : mapped;
+}
+
+function readAgentFile(plugin: Plugin, file: string, taken: Set<string>): AgentFileSlot {
+  const slot: AgentFileSlot = {
+    plugin: plugin.name,
+    file: path.relative(plugin.dir, file).split(path.sep).join("/"),
+    profile: null,
+    problem: null,
+  };
+  const refuse = (problem: string): AgentFileSlot => ({ ...slot, problem });
+  let text: string;
+  try {
+    // The entry was already seen to be a regular file, so a link is not followed here.
+    if (fs.statSync(file).size > MAX_FILE_BYTES) {
+      return refuse(`the file is larger than ${MAX_FILE_BYTES} bytes`);
+    }
+    text = fs.readFileSync(file, "utf8");
+  } catch (err) {
+    return refuse(`cannot read the file: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const frontmatter = parseFrontmatter(text);
+  if (frontmatter.error) return refuse(frontmatter.error);
+
+  const name = typeof frontmatter.data.name === "string" ? frontmatter.data.name.trim() : path.basename(file, ".md");
+  if (!NAME_PATTERN.test(name)) {
+    return refuse(`the name "${singleLine(name).slice(0, 60)}" must be 3 to 50 letters, digits or hyphens`);
+  }
+  // The same two rules installation has: a built-in's name is never taken, and neither is a name
+  // already in the list, which holds an installed sub-agent and an earlier plugin's file alike.
+  if (isBuiltinSubagentName(name)) return refuse(`"${name}" is a built-in sub-agent name`);
+  if (taken.has(name)) return refuse(`another sub-agent is already named "${name}"`);
+
+  const description = typeof frontmatter.data.description === "string" ? singleLine(frontmatter.data.description) : "";
+  if (description === "") return refuse("needs a description");
+  if (description.length > MAX_FILE_DESCRIPTION) {
+    return refuse(`the description is longer than ${MAX_FILE_DESCRIPTION} characters`);
+  }
+  const tools = fileTools(frontmatter.data.tools);
+  if (typeof tools === "string") return refuse(`tools: ${tools}`);
+  const instructions = normalizeInstructions(frontmatter.body);
+  if (instructions.length > MAX_INSTRUCTIONS) {
+    return refuse(`the instructions are longer than ${MAX_INSTRUCTIONS} characters`);
+  }
+
+  // A file's `model`, `provider` and `effort` are not read: files written for other hosts name a
+  // model by that host's alias, so the sub-agent runs on the worker model, as an installed one
+  // without a model does.
+  taken.add(name);
+  return {
+    ...slot,
+    profile: {
+      name,
+      description,
+      tools,
+      instructions,
+      builtIn: false,
+      plugin: plugin.name,
+    },
+  };
+}
+
 /**
- * The sub-agents a model can name: the built-ins first, then the installed ones. Read once per
- * session so the model is told the same list for the whole conversation.
+ * The agent files of enabled plugins that load, in the order the host would offer them. `taken`
+ * holds the names that come first — the built-ins and the installed ones — and grows with every
+ * file accepted here, so between two plugins the first by plugin name wins a shared name.
  */
-export function listSubagents(home: string): SubagentProfile[] {
+export function agentFileSlots(plugins: Plugin[], taken: Set<string>): AgentFileSlot[] {
+  const slots: AgentFileSlot[] = [];
+  const active = plugins
+    .filter((plugin) => plugin.enabled && plugin.blocked === undefined)
+    .sort((a, b) => a.name.localeCompare(b.name));
+  for (const plugin of active) {
+    let offered = 0;
+    let read = 0;
+    let firstUnread: string | null = null;
+    for (const root of pluginContributions([plugin]).agentRoots) {
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(root, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+        // Only the plugin's own `.md` files are agents; a link is not the plugin's file.
+        if (!entry.isFile() || !entry.name.toLowerCase().endsWith(".md")) continue;
+        const file = path.join(root, entry.name);
+        const relative = path.relative(plugin.dir, file).split(path.sep).join("/");
+        if (offered >= MAX_PLUGIN_AGENTS) {
+          slots.push({ plugin: plugin.name, file: relative, profile: null, problem: `the plugin brings more than ${MAX_PLUGIN_AGENTS} agents; this one is not read` });
+          continue;
+        }
+        // A folder of files that cannot be used would be read in full on every session start and
+        // listed one line each. Past the bound one line says so for all of them.
+        if (read >= MAX_PLUGIN_AGENT_FILES) {
+          firstUnread ??= relative;
+          continue;
+        }
+        read += 1;
+        const slot = readAgentFile(plugin, file, taken);
+        if (slot.profile !== null) offered += 1;
+        slots.push(slot);
+      }
+    }
+    if (firstUnread !== null) {
+      slots.push({
+        plugin: plugin.name,
+        file: firstUnread,
+        profile: null,
+        problem: `more than ${MAX_PLUGIN_AGENT_FILES} agent files were read and none more are; this one and the rest are not read`,
+      });
+    }
+  }
+  return slots;
+}
+
+/** The names a plugin's file cannot have: the built-ins' and the installed sub-agents'. */
+export function takenSubagentNames(home: string): Set<string> {
+  return new Set([
+    ...BUILTIN_SUBAGENTS.map((row) => row.name),
+    ...readSettings(home).map((row) => row.name),
+  ]);
+}
+
+/** The agent files of one folder that is not installed yet, as a preview reads them. */
+export function agentFilesOf(dir: string, manifest: PluginManifest, taken: Set<string>): AgentFileSlot[] {
+  return agentFileSlots([{ name: manifest.name, version: manifest.version, dir, scope: "user", enabled: true, source: "", manifest }], taken);
+}
+
+/**
+ * The sub-agents a model can name: the built-ins first, then the installed ones, then those of
+ * the user's enabled plugins. Read once per session so the model is told the same list for the
+ * whole conversation.
+ */
+export function listSubagents(home: string, opts?: { plugins?: Plugin[] }): SubagentProfile[] {
   const overrides = readOverrides(home);
-  return [
+  const list: SubagentProfile[] = [
     ...BUILTIN_SUBAGENTS.map((row) => profileOf(row, true, overrides[row.name])),
     ...readSettings(home).map((row) => profileOf(
       { name: row.name, description: row.description, tools: row.tools ?? null, instructions: row.instructions ?? "" },
@@ -272,21 +482,32 @@ export function listSubagents(home: string): SubagentProfile[] {
       { model: row.model, provider: row.provider, effort: row.effort },
     )),
   ];
+  // A plugin's file gives way to every name above it. Only the user's own plugins are read: a
+  // delegation names its sub-agent in a child process that has not decided whether the folder is
+  // trusted, so a project plugin's agents are not offered here.
+  const taken = new Set(list.map((row) => row.name));
+  const plugins = opts?.plugins ?? listPluginsSafe({ home });
+  for (const slot of agentFileSlots(plugins, taken)) {
+    if (slot.profile !== null) list.push(slot.profile);
+  }
+  return list;
 }
 
-/** One name as a run sees it, or null when the name belongs to no built-in and no installed sub-agent. */
-export function resolveSubagent(home: string, name: string): SubagentProfile | null {
+/** One name as a run sees it, or null when the name belongs to no built-in, installed or plugin sub-agent. */
+export function resolveSubagent(home: string, name: string, opts?: { plugins?: Plugin[] }): SubagentProfile | null {
   const wanted = name.trim();
   // A built-in name is matched the way installation refuses it: without regard to case.
   const builtin = BUILTIN_SUBAGENTS.find((row) => row.name.toLowerCase() === wanted.toLowerCase());
   if (builtin) return profileOf(builtin, true, readOverrides(home)[builtin.name]);
   const installed = readSettings(home).find((row) => row.name === wanted);
-  if (!installed) return null;
-  return profileOf(
-    { name: installed.name, description: installed.description, tools: installed.tools ?? null, instructions: installed.instructions ?? "" },
-    false,
-    { model: installed.model, provider: installed.provider, effort: installed.effort },
-  );
+  if (installed) {
+    return profileOf(
+      { name: installed.name, description: installed.description, tools: installed.tools ?? null, instructions: installed.instructions ?? "" },
+      false,
+      { model: installed.model, provider: installed.provider, effort: installed.effort },
+    );
+  }
+  return listSubagents(home, opts).find((row) => row.plugin !== undefined && row.name === wanted) ?? null;
 }
 
 /**

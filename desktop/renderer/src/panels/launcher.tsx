@@ -15,6 +15,7 @@ import { Button } from "@/components/motion/button";
 import { cn } from "@/lib/utils";
 import type { PanelId, PanelRow } from "./index";
 import { PanelShell } from "./shared";
+import { panelAccelerator } from "./shortcuts";
 
 export interface PanelLauncherProps {
   /** The column's heading, in the app's language. */
@@ -58,7 +59,7 @@ export function PanelLauncher({
               onClick={() => onOpen(row.id)}
               className={cn(
                 "h-auto w-full items-center justify-start gap-3 rounded-xl px-2 py-2.5 text-left font-normal text-foreground",
-                active === row.id ? "bg-sidebar-accent" : "hover:bg-sidebar-accent/60",
+                active === row.id ? "bg-sidebar-accent" : "hover:bg-hover",
               )}
             >
               <span
@@ -71,7 +72,7 @@ export function PanelLauncher({
                 <span className="block truncate text-body font-semibold text-foreground">{row.label}</span>
                 <span className="mt-0.5 block truncate text-caption text-tertiary">{row.description}</span>
               </span>
-              <span aria-hidden="true" className="shrink-0 text-caption text-tertiary">Alt+{index + 1}</span>
+              <span aria-hidden="true" className="shrink-0 text-caption text-tertiary">{panelAccelerator(index)}</span>
             </Button>
           </li>
         ))}

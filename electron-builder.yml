@@ -21,6 +21,7 @@ files:
   - package.json
   - desktop/main.js
   - desktop/app-main.js
+  - desktop/browser-guard.js      # where the built-in browser's page may go; tests/packaging.test.ts checks the list
   - desktop/code-cache.js
   - desktop/diagnostics.js
   - desktop/preload.js

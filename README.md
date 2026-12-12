@@ -20,7 +20,7 @@ compaction. For a frontier model these become a cage. Nexon's rule:
 | Decision | Nexon |
 |---|---|
 | How to approach the task | a purely descriptive prompt, **no rules** |
-| What tools to use | a small fixed set: `bash`, `read`, `write`, `edit`, `grep`, `find`, `fetch`, `websearch` |
+| What tools to use | a small fixed set: `bash`, `read`, `write`, `edit`, `grep`, `find`, `fetch`, `websearch`, and `browser` (the desktop app's own browser) |
 | How long a command runs | the model sets `timeout_s` per call |
 | What stays in context | the model edits `transcript.json` itself; the harness adopts the edit |
 | When the context is too long | the provider's error, then a deterministic compaction and a retry |
@@ -36,7 +36,8 @@ refused, reading a project's `AGENTS.md`, or handing a sub-task to a fresh conte
   (exact replacements, each old text unique in the file), `grep` and `find` (both honour
   `.gitignore`; outside a repository they walk the tree and say so), plus `fetch` and
   `websearch`. Every path is resolved inside the working
-  directory; `..`, absolute paths and links that leave the folder are refused.
+  directory; `..`, absolute paths and links that leave the folder are refused. `browser` drives
+  the desktop app's own browser through a loopback bridge; a standalone service has none.
 - `src/agent.ts` — the one ReAct loop: call model → run tool calls → append results → adopt any
   transcript edit → append the status line → repeat until the model replies without a tool. Also
   `send()` for interactive sessions, `interrupt()`, and mid-turn `steer()`.
@@ -205,10 +206,13 @@ work in a container.
 
 ### Plugins
 
-A **plugin** (`plugin.json`) packages MCP servers, skills, commands and hooks so they install,
-switch off and uninstall as one; Settings → Extensions installs one from a local folder or an
-`https` git address, after showing what it would bring. A plugin adds no new way to run code: its
-only program is an MCP server. Writing one is described in [docs/plugins.md](docs/plugins.md).
+A **plugin** (`plugin.json`) packages MCP servers, skills, commands, agents and hooks so they
+install, switch off and uninstall as one; Settings → Extensions lists a marketplace — a few
+plugins picked from public repositories and a public catalogue — and installs one after showing
+what it would bring; an installed one is compared with where it came from and offered an update
+when that changed. A plugin adds no new way to run
+code: its only program is an MCP server. Writing one is described in
+[docs/plugins.md](docs/plugins.md).
 
 ## Install & run
 

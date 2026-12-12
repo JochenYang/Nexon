@@ -91,7 +91,7 @@ import { api, eventSource, type Attachment, type Overview, type ProviderRow, typ
 import { I18nProvider, resolveLocale, useI18n, type Locale } from "./i18n";
 import { BrandMark, Splash } from "./Brand";
 import { TitleBar, bridge } from "./TitleBar";
-import { PANELS, SidePanel, usePanels, type PanelId } from "./panels";
+import { PANELS, SidePanel, panelIndexForKey, usePanels, type PanelId } from "./panels";
 import { PanelTabs } from "./panels/column-tabs";
 import { PanelLauncher } from "./panels/launcher";
 import { RightColumn } from "./panels/right-column";
@@ -2111,6 +2111,12 @@ function Workbench({ settings, changeSetting }: {
         setRightOpen(true);
         return;
       }
+      case "browser-show": {
+        // The browser tool needs the panel to exist; this is not the column's toggle, which would
+        // close a column that was already showing the browser.
+        openPanel("browser");
+        return;
+      }
       case "terminal":
         // The dock's shells belong to a conversation's folder, so the empty page starts one; the
         // state read here is the one before that, so the dock is opened outright rather than toggled.
@@ -2165,9 +2171,11 @@ function Workbench({ settings, changeSetting }: {
         closeSettings();
         return;
       }
-      // Alt+1..9 open the workbench panels, in the order the switcher shows them.
-      if (event.altKey && /^[1-9]$/.test(key)) {
-        const next = PANELS[Number(key) - 1]?.id;
+      // Alt+1..9 open the workbench panels, in the order the switcher shows them, and Alt+0 the
+      // tenth, the browser.
+      const position = event.altKey ? panelIndexForKey(key) : null;
+      if (position !== null) {
+        const next = PANELS[position]?.id;
         if (next) {
           event.preventDefault();
           void runCommand("workbench", next);
@@ -3565,7 +3573,9 @@ function PreviewImage({ src, alt, className }: { src: string; alt: string; class
       className="block cursor-zoom-in rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-ring"
       onClick={() => open(src, alt)}
     >
-      <img src={src} alt={alt} className={className} />
+      {/* The page's own policy does not let a reply's picture come from outside the app. Should
+          that ever change, the picture is at least asked for without a referrer. */}
+      <img src={src} alt={alt} referrerPolicy="no-referrer" className={className} />
     </button>
   );
 }
@@ -3588,6 +3598,7 @@ function ImageLightbox({ picture, onClose }: {
             data-testid="image-preview"
             src={picture.src}
             alt={picture.alt}
+            referrerPolicy="no-referrer"
             className="max-h-[80vh] max-w-[88vw] rounded-lg object-contain"
           />
         ) : null}

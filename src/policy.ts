@@ -1,8 +1,10 @@
 /** The permission modes of a session, and what each does to a bash command. */
 
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import { contentFingerprint, type FingerprintScope } from "./session.js";
+import { isBlockedAddress, isForbiddenTarget } from "./providers/probe.js";
 
 export type PermissionMode = "plan" | "confirm" | "autonomous" | "full";
 
@@ -2158,11 +2160,50 @@ export function decide(
 }
 
 /**
+ * Why a browser `open` is refused before any name is resolved, or null when it is not put to a
+ * decision here. `"scheme"`: the address is not http(s), which the browser never opens. `"address"`:
+ * this machine written as a name or as an address, the network around it, or a cloud instance's
+ * credentials. The verdict and the tool ask this same question, so an open that cannot run is never
+ * put to the person first — a card for something that cannot run reads as a question that has an
+ * answer. Whether a name *resolves* into the machine needs a lookup, so that half stays with the tool.
+ */
+export type BrowserOpenHeld = "scheme" | "address";
+
+export function browserOpenHeld(url: unknown): BrowserOpenHeld | null {
+  if (typeof url !== "string") return null;
+  let parsed: URL;
+  let host: string;
+  try {
+    parsed = new URL(url);
+    host = parsed.hostname;
+  } catch {
+    // Not something the address parser reads: the tool says so, in its own words.
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "scheme";
+  // Every trailing dot goes, not one: `127.0.0.1..` is not an address until they are gone.
+  host = host.replace(/^\[/, "").replace(/\]$/, "").replace(/\.+$/, "").toLowerCase();
+  if (host === "") return "address";
+  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) return "address";
+  if (net.isIP(host) !== 0) return isBlockedAddress(host) ? "address" : null;
+  return isForbiddenTarget(host) ? "address" : null;
+}
+
+/** What the model and the person read when `open` names such an address: the refusal and the way in. */
+export const BROWSER_OPEN_HELD = '"open" does not go to loopback, private, link-local or cloud-metadata addresses; the person can type the address into the built-in browser\'s address bar';
+
+/** The same refusal the tool gives an address the browser never opens, so the reason is not "this machine". */
+export const BROWSER_OPEN_SCHEME = '"open" needs a url that starts with http:// or https://';
+
+/**
  * What the mode does with one built-in tool call. The read-only three never
  * change anything, so they run in every mode except when their `path` names a
  * credential file; `write` and `edit` follow the mode's own rule for a change.
- * An unknown name is refused: the caller only reaches this with a built-in, so
- * a name outside the set is a bug or a hallucination, not something to allow.
+ * Browser navigation asks like a network read because `open` carries the
+ * browser's login state to a real site; `read` is a local read, and click, type
+ * and stop follow the write rule. An unknown name is refused: the caller only
+ * reaches this with a built-in, so a name outside the set is a bug or a
+ * hallucination, not something to allow.
  */
 export function decideBuiltinTool(
   name: string,
@@ -2179,6 +2220,24 @@ export function decideBuiltinTool(
     if (target && resolvesToCredential(target, cwd)) return { action: "deny", reason: "credential" };
     return { action: "allow" };
   }
+  if (name === "browser") {
+    // `read` looks at the page that is already open. Every navigating action can reach a new site
+    // with the browser's cookies, so it asks like any other network read. Clicks and typing change
+    // the page or the outside world and follow the write rule, but a grant is never remembered:
+    // the approval key has no page URL, so a click approved on one site must not cover another.
+    if (row.action === "read") return { action: "allow" };
+    const held = row.action === "open" ? browserOpenHeld(row.url) : null;
+    if (held === "address") return { action: "deny", message: BROWSER_OPEN_HELD };
+    if (held === "scheme") return { action: "deny", message: BROWSER_OPEN_SCHEME };
+    if (isBrowserReadAction(row.action)) {
+      // The same rule the network read follows: the two modes where a person is watching ask, and
+      // an unattended run is not stopped by a question nobody can answer.
+      return mode === "plan" || mode === "confirm" ? { action: "ask", reason: "network" } : { action: "allow" };
+    }
+    if (mode === "plan") return { action: "deny", reason: "plan" };
+    if (mode === "confirm") return { action: "ask", reason: "confirm" };
+    return { action: "allow" };
+  }
   if (name === "write" || name === "edit" || name === "schedule") {
     if (mode === "plan") return { action: "deny", reason: "plan" };
     if (mode === "confirm") {
@@ -2193,4 +2252,34 @@ export function decideBuiltinTool(
     return { action: "allow" };
   }
   return { action: "deny" };
+}
+
+/** Browser actions that read the page or navigate without changing anything outside it. */
+const BROWSER_READ_ACTIONS: ReadonlySet<string> = new Set(["open", "read", "back", "forward", "reload"]);
+
+/** Whether one browser action is read-only. */
+export function isBrowserReadAction(action: unknown): boolean {
+  return typeof action === "string" && BROWSER_READ_ACTIONS.has(action);
+}
+
+/**
+ * Built-in tools whose completion cannot change the working folder. Anything else is taken as able
+ * to write, so the session takes its checkpoint before the first of them runs.
+ */
+const READ_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "read", "grep", "find", "fetch", "websearch", "session_search", "schedule",
+]);
+
+/**
+ * Whether one tool call only reads. The policy and the agent share this so the browser's
+ * action-sensitive rule and the plain name list cannot drift apart.
+ */
+export function isReadOnlyToolCall(name: string, args?: unknown): boolean {
+  if (name === "browser") {
+    const row = args && typeof args === "object" && !Array.isArray(args)
+      ? args as Record<string, unknown>
+      : {};
+    return isBrowserReadAction(row.action);
+  }
+  return READ_ONLY_TOOL_NAMES.has(name);
 }

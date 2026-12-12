@@ -16,6 +16,8 @@
  *  - URL credentials (userinfo, credential-looking query params) are stripped
  *    from every URL this module prints. Failures return readable text; they
  *    never throw.
+ *  - `downloadGuarded` lends the same transport to a file download (a plugin
+ *    package): https only, pinned on every hop, and never handed back in part.
  */
 
 import dns from "node:dns";
@@ -336,6 +338,63 @@ function requestOnce(url: URL, resolved: Resolved, opts: FetchOptions): Promise<
     });
     request.end();
   });
+}
+
+export interface DownloadOptions extends FetchOptions {
+  /** A response with more bytes than this is a failure; a file is never handed back in part. */
+  maxBytes: number;
+  /** Test-only: follow plain http, so a loopback stub can stand in for the package host. */
+  allowHttp?: boolean;
+}
+
+/**
+ * Download one file with the rule the `fetch` tool keeps: only https, and every hop, redirects
+ * included, is classified before a socket opens with its checked address pinned, so an address
+ * can lead the request neither to this machine nor to the network around it. Where the tool
+ * returns a readable outcome, this throws: the caller names the file in its own message, and no
+ * message here carries an address or its credentials.
+ *
+ * The network allowlist is not consulted. It bounds what the model's tools may reach; a package
+ * is fetched because the person chose to install it, not on the model's behalf.
+ */
+export async function downloadGuarded(rawUrl: string, opts: DownloadOptions): Promise<Buffer> {
+  const maxBytes = Math.max(1, opts.maxBytes);
+  const maxRedirects = Math.max(0, opts.maxRedirects ?? MAX_REDIRECTS);
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  let current = parseFetchUrl(rawUrl);
+  if (!current) throw new Error("the address is not an absolute http(s) URL");
+
+  for (let hop = 0; ; hop += 1) {
+    if (current.protocol !== "https:" && !(opts.allowHttp && current.protocol === "http:")) {
+      throw new Error(hop === 0 ? "the address is not https" : "refusing a redirect to a scheme other than https");
+    }
+    // DNS, connect and read share one window per hop, as for the tool.
+    const hopStart = Date.now();
+    const remaining = (): number => Math.max(1, timeoutMs - (Date.now() - hopStart));
+    const resolved = await resolveTarget(current, { ...opts, timeoutMs: remaining() });
+    const result = await requestOnce(current, resolved, { ...opts, maxBytes, timeoutMs: remaining() });
+    if (!result.ok) throw new Error(result.error);
+    const response = result.value;
+    if (response.truncated) throw new Error(`the response is larger than ${maxBytes} bytes`);
+
+    if (response.status >= 300 && response.status < 400) {
+      const location = firstHeader(response.headers.location);
+      if (!location) throw new Error(`HTTP ${response.status} has no Location header; not following`);
+      if (hop === maxRedirects) throw new Error(`too many redirects (limit ${maxRedirects})`);
+      let next: URL;
+      try {
+        next = new URL(location, current);
+      } catch {
+        throw new Error(`HTTP ${response.status} has an unusable Location header; not following`);
+      }
+      current = next;
+      continue;
+    }
+    if (response.status < 200 || response.status >= 300) {
+      throw new Error(`the request failed with HTTP ${response.status}`);
+    }
+    return response.body;
+  }
 }
 
 /* -------------------------------------------------------------------------- */

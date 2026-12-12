@@ -33,6 +33,8 @@ const en = {
   mcpDesc: "The MCP servers and their tools.",
   traceDesc: "Each model call, with its inputs and timings.",
   snapshotsDesc: "Checkpoints to roll the folder back to.",
+  browser: "Browser",
+  browserDesc: "A real browser with its own login state, and the page the model reads.",
 
   // The column's tab strip, and what a panel says when it has nothing to show.
   panelTabs: "Panels",
@@ -43,6 +45,18 @@ const en = {
 
   // Shared
   closePanel: "Close panel",
+  // Browser
+  browserAddress: "Address",
+  browserAddressPlaceholder: "Type an address and press Enter",
+  browserBack: "Back",
+  browserForward: "Forward",
+  browserReload: "Reload",
+  browserStop: "Stop",
+  browserOpenExternal: "Open in the system browser",
+  browserDesktopOnly: "The built-in browser is part of the desktop app. Open Nexon there to use it.",
+  browserBadAddress: "Only http and https addresses can be opened here.",
+  browserFailed: "The page could not be loaded.",
+  browserEmpty: "Type an address above to start browsing.",
   refresh: "Refresh",
   loading: "Loading",
   retry: "Try again",
@@ -297,6 +311,8 @@ const zhCN: Record<PanelStringKey, string> = {
   mcpDesc: "MCP 服务器及其工具。",
   traceDesc: "每次模型调用的输入与耗时。",
   snapshotsDesc: "可把文件夹回滚到的检查点。",
+  browser: "浏览器",
+  browserDesc: "带独立登录态的真实浏览器，也是模型读取的页面。",
 
   // 列顶的标签条，以及面板没有内容时说的话。
   panelTabs: "面板",
@@ -306,6 +322,17 @@ const zhCN: Record<PanelStringKey, string> = {
   panelNoFolder: "还没有打开文件夹。",
 
   closePanel: "关闭面板",
+  browserAddress: "地址",
+  browserAddressPlaceholder: "输入地址后按回车",
+  browserBack: "后退",
+  browserForward: "前进",
+  browserReload: "刷新",
+  browserStop: "停止",
+  browserOpenExternal: "在系统浏览器中打开",
+  browserDesktopOnly: "内置浏览器属于桌面应用，请在桌面端使用。",
+  browserBadAddress: "这里只能打开 http 与 https 地址。",
+  browserFailed: "页面未能加载。",
+  browserEmpty: "在上方输入地址开始浏览。",
   refresh: "刷新",
   loading: "加载中",
   retry: "重试",
@@ -551,6 +578,8 @@ const ja: Record<PanelStringKey, string> = {
   mcpDesc: "MCP サーバーとそのツール。",
   traceDesc: "各モデル呼び出しの入力と所要時間。",
   snapshotsDesc: "フォルダーを巻き戻せるチェックポイント。",
+  browser: "ブラウザ",
+  browserDesc: "独立したログイン状態を持つ本物のブラウザ。モデルが読むページでもあります。",
 
   // カラム上部のタブと、パネルに表示するものが無いときの言葉。
   panelTabs: "パネル",
@@ -560,6 +589,17 @@ const ja: Record<PanelStringKey, string> = {
   panelNoFolder: "フォルダーが開かれていません。",
 
   closePanel: "パネルを閉じる",
+  browserAddress: "アドレス",
+  browserAddressPlaceholder: "アドレスを入力して Enter",
+  browserBack: "戻る",
+  browserForward: "進む",
+  browserReload: "再読み込み",
+  browserStop: "停止",
+  browserOpenExternal: "システムのブラウザで開く",
+  browserDesktopOnly: "内蔵ブラウザはデスクトップアプリの機能です。デスクトップ版で開いてください。",
+  browserBadAddress: "ここで開けるのは http と https のアドレスだけです。",
+  browserFailed: "ページを読み込めませんでした。",
+  browserEmpty: "上にアドレスを入力して始めてください。",
   refresh: "更新",
   loading: "読み込み中",
   retry: "もう一度",
@@ -805,6 +845,8 @@ const ko: Record<PanelStringKey, string> = {
   mcpDesc: "MCP 서버와 그 도구.",
   traceDesc: "각 모델 호출의 입력과 소요 시간.",
   snapshotsDesc: "폴더를 되돌릴 수 있는 체크포인트.",
+  browser: "브라우저",
+  browserDesc: "자체 로그인 상태를 가진 실제 브라우저이며, 모델이 읽는 페이지입니다.",
 
   // 열 상단의 탭과, 패널에 보여 줄 것이 없을 때의 문구.
   panelTabs: "패널",
@@ -814,6 +856,17 @@ const ko: Record<PanelStringKey, string> = {
   panelNoFolder: "열린 폴더가 없습니다.",
 
   closePanel: "패널 닫기",
+  browserAddress: "주소",
+  browserAddressPlaceholder: "주소를 입력하고 Enter",
+  browserBack: "뒤로",
+  browserForward: "앞으로",
+  browserReload: "새로 고침",
+  browserStop: "중지",
+  browserOpenExternal: "시스템 브라우저에서 열기",
+  browserDesktopOnly: "내장 브라우저는 데스크톱 앱의 기능입니다. 데스크톱 앱에서 열어 주세요.",
+  browserBadAddress: "여기서는 http와 https 주소만 열 수 있습니다.",
+  browserFailed: "페이지를 불러오지 못했습니다.",
+  browserEmpty: "위에 주소를 입력해 시작하세요.",
   refresh: "새로 고침",
   loading: "불러오는 중",
   retry: "다시 시도",
@@ -1059,6 +1112,8 @@ const fr: Record<PanelStringKey, string> = {
   mcpDesc: "Les serveurs MCP et leurs outils.",
   traceDesc: "Chaque appel de modèle, avec ses entrées et sa durée.",
   snapshotsDesc: "Des points de reprise pour revenir en arrière.",
+  browser: "Navigateur",
+  browserDesc: "Un vrai navigateur avec sa propre session, et la page que lit le modèle.",
 
   // La barre d'onglets de la colonne, et ce qu'un panneau dit quand il n'a rien à montrer.
   panelTabs: "Panneaux",
@@ -1068,6 +1123,17 @@ const fr: Record<PanelStringKey, string> = {
   panelNoFolder: "Aucun dossier n'est ouvert.",
 
   closePanel: "Fermer le panneau",
+  browserAddress: "Adresse",
+  browserAddressPlaceholder: "Saisissez une adresse et appuyez sur Entrée",
+  browserBack: "Précédent",
+  browserForward: "Suivant",
+  browserReload: "Recharger",
+  browserStop: "Arrêter",
+  browserOpenExternal: "Ouvrir dans le navigateur système",
+  browserDesktopOnly: "Le navigateur intégré fait partie de l'application de bureau. Ouvrez Nexon dans l'application de bureau pour l'utiliser.",
+  browserBadAddress: "Seules les adresses http et https peuvent être ouvertes ici.",
+  browserFailed: "La page n'a pas pu être chargée.",
+  browserEmpty: "Saisissez une adresse ci-dessus pour commencer.",
   refresh: "Actualiser",
   loading: "Chargement",
   retry: "Réessayer",
@@ -1313,6 +1379,8 @@ const es: Record<PanelStringKey, string> = {
   mcpDesc: "Los servidores MCP y sus herramientas.",
   traceDesc: "Cada llamada al modelo, con sus entradas y tiempos.",
   snapshotsDesc: "Puntos de control para revertir la carpeta.",
+  browser: "Navegador",
+  browserDesc: "Un navegador real con su propia sesión, y la página que lee el modelo.",
 
   // La barra de pestañas de la columna, y lo que dice un panel cuando no tiene nada que mostrar.
   panelTabs: "Paneles",
@@ -1322,6 +1390,17 @@ const es: Record<PanelStringKey, string> = {
   panelNoFolder: "No hay ninguna carpeta abierta.",
 
   closePanel: "Cerrar panel",
+  browserAddress: "Dirección",
+  browserAddressPlaceholder: "Escribe una dirección y pulsa Intro",
+  browserBack: "Atrás",
+  browserForward: "Adelante",
+  browserReload: "Recargar",
+  browserStop: "Detener",
+  browserOpenExternal: "Abrir en el navegador del sistema",
+  browserDesktopOnly: "El navegador integrado forma parte de la aplicación de escritorio. Abre Nexon en la aplicación de escritorio para usarlo.",
+  browserBadAddress: "Aquí solo se pueden abrir direcciones http y https.",
+  browserFailed: "No se pudo cargar la página.",
+  browserEmpty: "Escribe una dirección arriba para empezar.",
   refresh: "Actualizar",
   loading: "Cargando",
   retry: "Reintentar",

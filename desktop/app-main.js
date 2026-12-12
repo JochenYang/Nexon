@@ -7,11 +7,17 @@
 const { app, BrowserWindow, Menu, dialog, ipcMain, shell, nativeImage, nativeTheme, clipboard, screen,
   globalShortcut, session, protocol, crashReporter } = require("electron");
 const { spawn } = require("node:child_process");
+const dns = require("node:dns");
 const fs = require("node:fs");
+const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const diagnostics = require("./diagnostics");
+const {
+  browserAddress, isAddressLiteral, privateAddress, pageNavigationRefused,
+  openLanded, openLoadFailed, historyStepRefused, historyStepOutcome,
+} = require("./browser-guard");
 
 // The file viewer is served over a scheme of its own so its response carries the policy that forbids
 // everything the page could load or run. The scheme has to be declared before the app is ready.
@@ -99,6 +105,16 @@ let serviceBin = null, restarting = null, serviceChild = null;
 let serviceStarted = false, servicePid = 0, stoppingService = null, startingService = null;
 let address = null;
 let allowedOrigin = null;
+// The built-in browser: the one webview the page creates, and the control endpoint the model's
+// tool reaches through the local service.
+let browserContents = null;
+let browserServer = null;
+let browserToken = null;
+const BROWSER_PARTITION = "persist:nexon-browser";
+// How many navigations the rule has held on each page, for `open` to tell a held redirect from a
+// failed load: both end the load with the same error.
+const heldNavigations = new WeakMap();
+const holdsOn = (contents) => (contents ? heldNavigations.get(contents) ?? 0 : 0);
 
 // How to run the CLI: NEXON_BIN names an entry file; a built checkout uses dist/cli.js; a source checkout uses tsx.
 function findNexon() {
@@ -536,9 +552,12 @@ function buildMenu() {
       { label: "Find Previous", accelerator: "CmdOrCtrl+Shift+G", click: () => tell("findprev") },
     ] },
     { label: "View", submenu: [
-      ...[["files", "Files", "Alt+1"], ["git", "Git", "Alt+2"], ["terminal", "Terminal", "Alt+3"],
-        ["context", "Context", "Alt+4"], ["activity", "Activity", "Alt+5"], ["mcp", "MCP", "Alt+6"],
-        ["trace", "Call trace", "Alt+7"], ["snapshots", "Checkpoints", "Alt+8"]].map(([key, label, fallback]) => ({
+      // The side panels in the launcher's order, with the keys the page binds them to (Alt+1..9
+      // and Alt+0 for the tenth), so a key the page leaves unhandled opens the same panel here.
+      ...[["review", "Review", "Alt+1"], ["files", "Files", "Alt+2"], ["git", "Git", "Alt+3"],
+        ["terminal", "Terminal", "Alt+4"], ["context", "Context", "Alt+5"], ["activity", "Activity", "Alt+6"],
+        ["mcp", "MCP", "Alt+7"], ["trace", "Call trace", "Alt+8"], ["snapshots", "Checkpoints", "Alt+9"],
+        ["browser", "Browser", "Alt+0"]].map(([key, label, fallback]) => ({
           label, accelerator: fallback, click: () => tell("workbench", key),
         })),
       { type: "separator" }, { label: "Toggle Sidebar", accelerator: keyAccelerator("sidebar"), click: () => tell("sidebar") },
@@ -602,6 +621,328 @@ function guardNavigation(contents) {
       if (/^https?:\/\//.test(target)) shell.openExternal(target);
     }
   });
+}
+
+/* ---------------------------------------------------------------- the built-in browser */
+
+/**
+ * The same question once a name has been resolved: a public-looking name can answer with a
+ * loopback address (nip.io and its kin), and the browser would then load this machine.
+ */
+async function hostReachesPrivate(value) {
+  if (privateAddress(value)) return true;
+  let host;
+  try { host = new URL(value).hostname.replace(/^\[|\]$/g, ""); } catch { return true; }
+  if (isAddressLiteral(host)) return false;
+  try {
+    const rows = await dns.promises.lookup(host, { all: true });
+    return rows.some((row) => privateAddress(`http://${row.address.includes(":") ? `[${row.address}]` : row.address}/`));
+  } catch {
+    // A name this process could not resolve is not shown to be safe: the browser resolves names
+    // its own way, so "no answer here" says nothing about where it would connect. The call fails
+    // with a reason, the same as a name that resolves into the machine.
+    return true;
+  }
+}
+
+/**
+ * The page the browser actions work on. A panel that is not drawn yet is asked for: the renderer
+ * shows the browser column, and the call waits for the page it creates.
+ */
+async function browserPage() {
+  if (browserContents && !browserContents.isDestroyed()) return browserContents;
+  // "browser-show" opens the panel without the toggle meaning of the column's own button: a tool
+  // call needs the panel to exist, not to flip whatever the person had open.
+  if (win && !win.isDestroyed()) win.webContents.send("command", "browser-show");
+  const deadline = Date.now() + 15000;
+  while (Date.now() < deadline) {
+    if (app.isQuitting) return null;
+    if (browserContents && !browserContents.isDestroyed()) return browserContents;
+    await delay(150);
+  }
+  return null;
+}
+
+/**
+ * One browser action, as the model's tool asks for it. Every answer is a plain object: a failed
+ * action says why in words instead of throwing across the endpoint.
+ */
+async function runBrowserAction(action, args) {
+  if (typeof action !== "string" || action === "") return { ok: false, note: "no action was given" };
+
+  if (action === "open") {
+    const url = browserAddress(args.url);
+    if (url === null) return { ok: false, note: "only http and https addresses can be opened" };
+    // The model may not aim the browser at this machine or the local network: a page reached that
+    // way can be an admin surface, or a cloud instance's credentials. The address bar is the
+    // person's own way in and is not limited here. A name is resolved first: a public-looking
+    // host that answers with a loopback address would load this machine just the same.
+    if (await hostReachesPrivate(url)) {
+      return { ok: false, note: "the built-in browser will not open a local or private address, or a name that does not resolve" };
+    }
+    const contents = await browserPage();
+    if (contents === null) return { ok: false, note: "the browser panel could not be opened" };
+    // Loading is the navigation: it both goes to the address and waits for the page, so a second
+    // open in an already-open panel moves it as well.
+    const before = contents.getURL();
+    const heldBefore = holdsOn(contents);
+    try {
+      await Promise.race([
+        contents.loadURL(url),
+        delay(20000).then(() => Promise.reject(new Error("the page did not finish loading"))),
+      ]);
+    } catch (error) {
+      // Where the page stands now and whether the rule held anything say what happened; the
+      // cases are told apart in the rule module, where they can be tested without a window.
+      return openLoadFailed({
+        error: diagnostics.sanitize(error?.message ?? error),
+        // Read from the error's own code: its message carries a URL the model chose.
+        aborted: error?.code === "ERR_ABORTED" || error?.errno === -3,
+        held: holdsOn(contents) > heldBefore,
+        before,
+        after: contents.isDestroyed() ? "" : contents.getURL(),
+        title: contents.isDestroyed() ? "" : contents.getTitle(),
+      });
+    }
+    if (contents.isDestroyed()) return { ok: false, note: "the browser closed while the page was loading" };
+    // Where the page stands is read once more, the way a step through history is: a page can
+    // replace what it was opened with.
+    const landed = openLanded(contents.getURL(), contents.getTitle());
+    if (landed.ok !== true) contents.stop();
+    return landed;
+  }
+
+  const contents = await browserPage();
+  if (contents === null) return { ok: false, note: "the browser is not open" };
+
+  if (action === "read") {
+    const current = contents.getURL();
+    if (!current || current === "about:blank") return { ok: false, note: "no page is open yet; open one first" };
+    const data = await contents.executeJavaScript(`(() => ({
+      url: location.href,
+      title: document.title,
+      text: (document.body ? document.body.innerText : "").slice(0, 20000),
+    }))()`, false);
+    return {
+      ok: true,
+      url: String(data?.url ?? "").slice(0, 300),
+      title: String(data?.title ?? "").slice(0, 300),
+      text: String(data?.text ?? ""),
+    };
+  }
+
+  if (action === "click") {
+    const text = typeof args.text === "string" ? args.text.slice(0, 500) : "";
+    if (text.trim() === "") return { ok: false, note: "no text was given to click" };
+    const result = await contents.executeJavaScript(`(() => {
+      const wanted = ${JSON.stringify(text)}.trim().toLowerCase();
+      const nodes = Array.from(document.querySelectorAll('a,button,[role="button"],input[type="submit"],input[type="button"],summary,label'));
+      const name = (el) => String(el.innerText || el.value || el.getAttribute("aria-label") || el.getAttribute("title") || "").trim();
+      const usable = nodes.filter((el) => {
+        const box = el.getBoundingClientRect();
+        return box.width > 0 && box.height > 0 && name(el) !== "";
+      });
+      const hit = usable.find((el) => name(el).toLowerCase() === wanted)
+        ?? usable.find((el) => name(el).toLowerCase().includes(wanted));
+      if (!hit) return { ok: false, note: "nothing clickable says that" };
+      hit.scrollIntoView({ block: "center", inline: "center" });
+      hit.click();
+      return { ok: true, text: name(hit).slice(0, 300) };
+    })()`, true);
+    if (!result || result.ok !== true) return { ok: false, note: String(result?.note ?? "nothing clickable says that") };
+    // Nothing of the page is echoed: the element's own label is page-written text, and the result
+    // line the service writes already says what was asked for.
+    return { ok: true };
+  }
+
+  if (action === "type") {
+    const value = typeof args.text === "string" ? args.text : "";
+    if (value === "") return { ok: false, note: "no text was given to type" };
+    const label = typeof args.label === "string" ? args.label.slice(0, 300) : "";
+    const result = await contents.executeJavaScript(`(() => {
+      const value = ${JSON.stringify(value)};
+      const wanted = ${JSON.stringify(label)}.trim().toLowerCase();
+      // Text fields only: a file input cannot take a value, and a checkbox would be checked by it.
+      const fields = Array.from(document.querySelectorAll(
+        'input:not([type]),input[type=text],input[type=search],input[type=email],input[type=url],input[type=tel],input[type=password],input[type=number],textarea,[contenteditable="true"]'
+      )).filter((el) => { const box = el.getBoundingClientRect(); return box.width > 0 && box.height > 0; });
+      const nameOf = (el) => {
+        const own = (el.getAttribute("aria-label") || el.getAttribute("placeholder") || "").trim();
+        if (own) return own;
+        if (el.id) {
+          const label = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+          if (label) return String(label.innerText || "").trim();
+        }
+        const wrapping = el.closest("label");
+        return wrapping ? String(wrapping.innerText || "").trim() : "";
+      };
+      const active = document.activeElement;
+      let field = null;
+      if (wanted) {
+        // A named field that is not there is a failure: typing into whatever is first could put a
+        // password into the site's search box and then send it.
+        field = fields.find((el) => nameOf(el).toLowerCase().includes(wanted)) ?? null;
+        if (!field) return { ok: false, note: "no text field is named that" };
+      } else {
+        field = (active && fields.includes(active) ? active : fields[0]) ?? null;
+      }
+      if (!field) return { ok: false, note: "no text field is visible" };
+      field.focus();
+      if (field.isContentEditable) {
+        document.execCommand("insertText", false, value);
+      } else {
+        const proto = field.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+        if (setter) setter.call(field, value); else field.value = value;
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+        field.dispatchEvent(new Event("change", { bubbles: true }));
+        if (field.value !== value) return { ok: false, note: "the field did not take the text" };
+      }
+      return { ok: true, text: nameOf(field).slice(0, 300) };
+    })()`, true);
+    if (!result || result.ok !== true) return { ok: false, note: String(result?.note ?? "no text field is visible") };
+    // The field's own name is page-written text and is not echoed. Which field took the text is
+    // said only when the model did not name one: the result line already names the field it asked for.
+    return { ok: true, note: label ? "" : "into the field in focus" };
+  }
+
+  if (action === "back" || action === "forward") {
+    const history = contents.navigationHistory;
+    const can = action === "back" ? history.canGoBack() : history.canGoForward();
+    if (!can) return { ok: false, note: action === "back" ? "there is no earlier page" : "there is no later page" };
+    // The decisions live in the rule module, where they can be tested without a window: this
+    // only reads what Electron knows and steps.
+    const entry = history.getEntryAtIndex(history.getActiveIndex() + (action === "forward" ? 1 : -1));
+    const refusal = historyStepRefused(entry !== null && entry !== undefined ? entry.url : "");
+    if (refusal !== null) return { ok: false, note: refusal };
+    const before = contents.getURL();
+    const heldBefore = holdsOn(contents);
+    if (action === "back") history.goBack(); else history.goForward();
+    // The wait ends once the page shown changes, or once the rule holds something on the way: a
+    // slow page gets a moment, not a fixed pause.
+    for (const end = Date.now() + 2000; !contents.isDestroyed() && contents.getURL() === before
+      && holdsOn(contents) === heldBefore && Date.now() < end;) await delay(100);
+    if (contents.isDestroyed()) return { ok: false, note: "the browser closed on the way" };
+    const outcome = historyStepOutcome({ before, after: contents.getURL(), held: holdsOn(contents) - heldBefore });
+    if (outcome.ok !== true) contents.stop();
+    return outcome;
+  }
+
+  if (action === "reload") {
+    contents.reload();
+    return { ok: true, url: contents.getURL() };
+  }
+
+  if (action === "stop") {
+    contents.stop();
+    return { ok: true, url: contents.getURL() };
+  }
+
+  return { ok: false, note: `unknown action: ${action}` };
+}
+
+/**
+ * The endpoint the local service reaches: a loopback address and a secret this app made, so no
+ * other program on the machine can drive the browser. It answers one action per request.
+ */
+function startBrowserControl() {
+  if (browserServer !== null) return;
+  browserToken = crypto.randomBytes(24).toString("hex");
+  browserServer = http.createServer((req, res) => {
+    const reply = (status, body) => {
+      if (res.writableEnded) return;
+      res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify(body));
+    };
+    // The caller may go away while its request is still on the way in: nothing is answered then.
+    req.on("error", () => { if (!res.writableEnded) res.destroy(); });
+    if (req.method !== "POST" || req.url !== "/api/browser") return reply(404, { ok: false });
+    const expected = Buffer.from(`Bearer ${browserToken}`);
+    const given = Buffer.from(String(req.headers.authorization ?? ""));
+    // Compared in a way whose time does not depend on where two values first differ.
+    if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) {
+      return reply(403, { ok: false, note: "not this app" });
+    }
+    const chunks = [];
+    let size = 0;
+    let tooLarge = false;
+    req.on("data", (chunk) => {
+      if (tooLarge) return;
+      size += chunk.length;
+      if (size > 65536) {
+        tooLarge = true;
+        reply(413, { ok: false, note: "the body is too large" });
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (tooLarge) return;
+      let args = null;
+      try { args = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { return reply(400, { ok: false, note: "the body is not JSON" }); }
+      if (!args || typeof args !== "object" || Array.isArray(args)) return reply(400, { ok: false, note: "the body is not an object" });
+      void runBrowserAction(args.action, args).then(
+        (result) => reply(200, result),
+        (error) => reply(500, { ok: false, note: diagnostics.sanitize(error?.message ?? error) }),
+      );
+    });
+  });
+  browserServer.on("error", (error) => {
+    console.error(`[nexon:desktop] browser control: ${diagnostics.sanitize(error?.message ?? error)}`);
+  });
+  // One action per request and one caller: a stalled request cannot hold a socket for minutes.
+  browserServer.requestTimeout = 30000;
+  browserServer.headersTimeout = 10000;
+  browserServer.maxConnections = 8;
+  browserServer.listen(0, "127.0.0.1");
+  browserServer.unref?.();
+}
+
+/** Tells the service where this app's browser answers. A service that restarted needs it again. */
+async function registerBrowserBridge() {
+  startBrowserControl();
+  // The port is the one the system gave the listener, known only once it is listening.
+  if (!browserServer.listening) await new Promise((resolve) => browserServer.once("listening", resolve));
+  const port = browserServer.address()?.port ?? 0;
+  if (!address || port === 0 || !browserToken) return;
+  try {
+    const service = new URL(address);
+    const token = service.searchParams.get("token");
+    if (!token) return;
+    const reply = await fetch(`${service.origin}/api/browser/bridge`, {
+      method: "POST",
+      headers: { "content-type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ url: `http://127.0.0.1:${port}`, token: browserToken }),
+    });
+    if (!reply.ok) console.error(`[nexon:desktop] browser bridge: the service answered ${reply.status}`);
+  } catch (error) {
+    console.error(`[nexon:desktop] browser bridge failed: ${diagnostics.sanitize(error?.message ?? error)}`);
+  }
+}
+
+/**
+ * Every webview is the browser panel's page, and only it: one partition, no preload, no node, no
+ * nested webview, no popup. Electron copies `params` into `webPreferences` before this event, so
+ * the partition is forced there too: setting `params` alone would not reach the guest's session.
+ */
+function guardWebviewAttach(event, webPreferences, params) {
+  delete webPreferences.preload;
+  delete params.allowpopups;
+  webPreferences.nodeIntegration = false;
+  webPreferences.nodeIntegrationInSubFrames = false;
+  webPreferences.contextIsolation = true;
+  webPreferences.sandbox = true;
+  webPreferences.webSecurity = true;
+  webPreferences.webviewTag = false;
+  webPreferences.disablePopups = true;
+  webPreferences.partition = BROWSER_PARTITION;
+  params.partition = BROWSER_PARTITION;
+  // An initial address goes through no navigation event; it is checked here instead.
+  const src = String(params.src ?? "");
+  if (src !== "" && src !== "about:blank" && (browserAddress(src) === null || privateAddress(src))) {
+    event.preventDefault();
+  }
 }
 
 const boundedText = (value, limit) => (typeof value === "string" ? value.slice(0, limit) : "");
@@ -847,7 +1188,7 @@ function createWindow(url) {
     frame: mac,
     ...(mac ? { titleBarStyle: "hiddenInset", trafficLightPosition: { x: 14, y: 12 } } : {}),
     webPreferences: { preload: path.join(__dirname, "preload.js"), contextIsolation: true, nodeIntegration: false,
-      sandbox: true },
+      sandbox: true, webviewTag: true },
   });
   // The caption glyph follows the real window state, including the OS restoring a maximized window.
   win.on("maximize", () => win?.webContents.send("window-maximized", true));
@@ -862,6 +1203,7 @@ function createWindow(url) {
     if (approvalWin && !approvalWin.isDestroyed() && !approvalWin.isFocused()) approvalWin.close();
   });
   guardNavigation(win.webContents);
+  win.webContents.on("will-attach-webview", guardWebviewAttach);
   win.webContents.on("render-process-gone", (_event, details) => reportCrash("renderer", details, "main"));
   startCrashFrames();
   clearFrameWhenHidden(win);
@@ -1217,6 +1559,13 @@ ipcMain.handle("clipboard-read-text", (event) => (trusted(event) ? clipboard.rea
 ipcMain.handle("clipboard-write-text", (event, text) => {
   if (trusted(event)) clipboard.writeText(String(text ?? "").slice(0, 1_000_000));
 });
+ipcMain.handle("open-external", (event, url) => {
+  if (!trusted(event)) return false;
+  const target = browserAddress(url);
+  if (target === null) return false;
+  void shell.openExternal(target);
+  return true;
+});
 // The folder the service runs in: the one that was opened, or the home folder when none was. This is
 // where a conversation started from the empty page begins, so it is what the page's side panels read.
 // The quick window starts a conversation here when none is open, so it may ask too.
@@ -1289,6 +1638,42 @@ if (!app.requestSingleInstanceLock()) {
 } else {
   app.on("second-instance", () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
   app.on("child-process-gone", (_event, details) => reportCrash("child-process", details, details?.type || ""));
+  // The browser panel's page is the only webview: it is kept as the page the tool drives, may not
+  // open a window of its own (a link meant for the outside is opened from the panel's own button),
+  // may only navigate to http and https, and is granted no permission a site asks for.
+  app.on("web-contents-created", (_event, contents) => {
+    if (contents.getType() !== "webview") return;
+    browserContents = contents;
+    // A page may not open a window, and its request is not passed on to the system browser either:
+    // the handler is called without any press from the person (measured 2026-12-12), so passing the
+    // address on would let a page open any address in the browser that holds the person's accounts.
+    // A link meant for the outside is opened from the panel's own button.
+    contents.setWindowOpenHandler(() => ({ action: "deny" }));
+    // The page's own navigation — a link, a script, a redirect, an iframe, a step through history —
+    // is held to the rule for the model's own open: http(s) only, and never this machine, the
+    // network around it, or a cloud instance's credentials. The model can click and type on
+    // whatever page is open, and a page can redirect by itself. This event covers the page's frames
+    // as well as the page itself, so a page cannot reach in through an iframe any more than through
+    // a link; `will-navigate`, which is the main frame's only, was not enough. A frame may load
+    // what has no address on any network (`data:`, a blob), which sites build frames from. Where a
+    // navigation comes from is not read — the rule says why. The person's address bar calls the
+    // webview's own loadURL, which is not a page navigation, so it is not decided here; going back
+    // and forward fires neither event and is checked where the model asks for it.
+    const guardPageNavigation = (event) => {
+      if (!pageNavigationRefused(event.url, event.isMainFrame === false)) return;
+      event.preventDefault();
+      // Only the page's own navigation is counted: a frame of the page being held says nothing
+      // about where the page itself was going.
+      if (event.isMainFrame !== false) heldNavigations.set(contents, holdsOn(contents) + 1);
+    };
+    contents.on("will-frame-navigate", guardPageNavigation);
+    contents.on("will-redirect", guardPageNavigation);
+    contents.on("destroyed", () => { if (browserContents === contents) browserContents = null; });
+    // A page inside the browser may not create a webview of its own; the same rules apply to it.
+    contents.on("will-attach-webview", guardWebviewAttach);
+    contents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+    contents.session.setPermissionCheckHandler(() => false);
+  });
   // Quitting is delayed while a startup, recovery restart or daemon stop is still settling.
   app.on("before-quit", (event) => {
     app.isQuitting = true;
@@ -1399,6 +1784,7 @@ async function restartService() {
     servicePid = server.pid;
     if (app.isQuitting) { await stopService(); return; }
     allowedOrigin = new URL(address).origin;
+    void registerBrowserBridge();
     await replayRecovery();
     // The old service's token is dead: a prompt tied to it cannot be answered, and the quick window
     // has to load the new address with the new sign-in. File windows hold text and need nothing.
@@ -1430,6 +1816,7 @@ async function launchWithRecovery() {
       serviceStarted = server.started;
       servicePid = server.pid;
       if (app.isQuitting) { await stopService(); return; }
+      void registerBrowserBridge();
       await replayRecovery();
       createWindow(address + (readState().session || ""));
       keepServer(serviceBin);

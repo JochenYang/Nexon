@@ -156,6 +156,7 @@ const KEY_DEFAULTS = Object.fromEntries(SHORTCUTS.map((row) => [row.action,
   `CmdOrCtrl+${row.keys.slice("Ctrl+".length)}`])) as Record<string, string>;
 const FIXED_SHORTCUTS = [
   { label: "shortcutPanels", keys: "Alt+1 … 9", mac: "⌥1 … 9" },
+  { label: "shortcutBrowser", keys: "Alt+0", mac: "⌥0" },
   { label: "shortcutSend", keys: "Enter" },
   { label: "shortcutNewLine", keys: "Shift+Enter" },
   { label: "shortcutQueue", keys: "Ctrl+Enter", mac: "⌘Enter" },

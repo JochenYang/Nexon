@@ -1,14 +1,15 @@
 # Plugins
 
-A plugin packages the four extension points Nexon already has, so they can be installed, switched
+A plugin packages the five extension points Nexon already has, so they can be installed, switched
 off and removed as one:
 
 - **MCP servers** — tools for the model.
 - **Skills** — instructions the model reads itself when a task matches them.
 - **Commands** — `/name` in the composer.
+- **Agents** — sub-agents the model can hand a task to.
 - **Hooks** — shell commands around lifecycle and tool events.
 
-A plugin introduces no new way to run code: the manifest declares those four things, and the only
+A plugin introduces no new way to run code: the manifest declares those five things, and the only
 program in a plugin runs as an MCP server.
 
 ## The manifest: `plugin.json`
@@ -29,6 +30,7 @@ It sits at the plugin's root and is the only required file.
   },
   "skills": ["skills"],
   "commands": ["commands"],
+  "agents": ["agents"],
   "hooks": ["hooks/hooks.json"]
 }
 ```
@@ -41,12 +43,13 @@ It sits at the plugin's root and is the only required file.
 | `mcpServers` | no | An object: each key is a server name, each value has the shape of one server in `mcp.json` (below). |
 | `skills` | no | Array of folders that hold skills, relative to the plugin's root. |
 | `commands` | no | Array of folders that hold commands, relative to the plugin's root. |
+| `agents` | no | Array of folders that hold sub-agents, relative to the plugin's root. |
 | `hooks` | no | Array of hook files, relative to the plugin's root. |
 
-Fields the manifest does not define are ignored. A path in `skills`, `commands` or `hooks` may not
-be absolute and may not contain `..`.
+Fields the manifest does not define are ignored. A path in `skills`, `commands`, `agents` or
+`hooks` may not be absolute and may not contain `..`.
 
-## The four extension points
+## The five extension points
 
 ### MCP servers (`mcpServers`)
 
@@ -102,6 +105,35 @@ Draft the release notes for version $1: read the commits since the last tag and 
 In the body, `$ARGUMENTS` becomes the whole argument string and `$1` to `$9` the whitespace-separated
 positions; a position that was not given becomes an empty string.
 
+### Agents (`agents`)
+
+Each folder holds `<name>.md` files. A file is one sub-agent: the frontmatter names it and says
+when to use it, the body is its instructions.
+
+```md
+---
+name: reviewer
+description: Reviews a finished change for bugs and security problems. Use when a change is ready to be committed.
+tools: Read, Grep, Glob
+---
+Read the change, list the problems that matter with file and line, and stop.
+```
+
+- `name` follows an installed sub-agent's rule (3 to 50 letters, digits or hyphens, never a
+  built-in's name) and defaults to the file's own name. `description` is required.
+- `tools` is optional, as a comma-separated line or a list. Without it the sub-agent may use every
+  tool. The names are the ones plugin files commonly use and are mapped to Nexon's own (`Read` →
+  `read`, `Glob` and `LS` → `find`, `WebFetch` → `fetch`, `Bash` → `bash`); a tool Nexon does not
+  have is left out.
+- The sub-agent runs on the worker model. `model`, `provider` and `effort` are not read from the
+  file: files written for another host name a model by that host's alias.
+- A file that cannot be used — no frontmatter, a name that is taken, only tools Nexon lacks — is
+  skipped and its reason is shown on the extensions page; the other files still load. One plugin
+  offers at most 16 sub-agents.
+- Only the plugins in `~/.nexon/plugins` offer sub-agents. A project folder's plugins never do,
+  however trusted the folder is: a delegation names its sub-agent in a child process that has not
+  decided whether the folder is trusted.
+
 ### Hooks (`hooks`)
 
 Each file has the shape of `~/.nexon/hooks.json`:
@@ -134,28 +166,72 @@ hello/
 │     └─ SKILL.md
 ├─ commands/
 │  └─ release-note.md
+├─ agents/
+│  └─ reviewer.md
 └─ hooks/
    └─ hooks.json
 ```
 
-`plugin.json` is the one in the manifest section, and the three extension points are the examples
+`plugin.json` is the one in the manifest section, and the four extension points are the examples
 above. The `npx` server needs Node and a network; to look at packaging and loading alone, leave
 `mcpServers` out and the plugin still installs.
+
+## The marketplace
+
+Settings → Extensions lists plugins that are not installed until you choose them. It is one public
+list, read in two parts.
+
+- First the plugins Nexon picks itself: community plugins that are useful while developing, each
+  living in a public repository and each read before it was listed, so that only ones Nexon can take
+  whole are there — skills, commands and agents, and nothing that needs a part of another host.
+- Then a public catalogue, fetched when the page opens and kept for twelve hours; if it cannot be
+  reached, the list last fetched is shown with the reason.
+
+The picks are in `src/marketplace.ts` (`CURATED_PLUGINS`), and so are the entries of the public
+catalogue that are deliberately not shown (`LEFT_OUT_OF_CATALOGUE`): two that are made for another
+product's agent.
+
+- **Install** reads the plugin first and shows what it would bring; confirming installs it switched
+  off, like any plugin.
+- A pick is read from one folder of its repository, so its repository has to be reachable when it
+  is previewed, installed, updated or compared. The preview refuses a pick whose folder has since
+  grown a part its entry does not list, such as a server or a hook. A catalogue entry is a package
+  that is checked against the checksum the catalogue gives. Nexon records where each one came from,
+  and for a pick the commit and the folder's own contents.
+- A package is downloaded over https from the address the catalogue gives, and a redirect may not
+  lead to this machine or to the network around it. It is unpacked only when every entry in it is a
+  plain file or folder under a plain name: one that carries a link, or a name Windows would rewrite,
+  is refused whole rather than partly unpacked.
+- **Check for updates** fetches each repository's commit without its files and compares every
+  installed plugin's folder with what was installed; a catalogue entry is compared by its package's
+  checksum. A change elsewhere in the repository is not an update. The page does this by itself
+  when it opens, at most every six hours, and only once something from the marketplace is installed.
+- **Update** goes through the preview again — it is third-party code that changed — and keeps
+  whether the plugin was switched on. A failed update leaves the installed version as it was.
+- An entry that uses something Nexon cannot translate yet (hooks in another format, language
+  servers, a configuration form) is not offered rather than installed half-working.
+
+There is no field for a source of your own: it was removed on 2026-12-12, because most of what it
+could be pointed at could not be translated whole. A plugin installed through it before that is
+still in the list of installed plugins, where it is switched on and off and removed.
+
+The description of an entry is its author's own text and is shown as it is.
 
 ## Installing and trying it
 
 1. Open Settings → **Extensions**.
-2. Put the full path of a local folder, or an `https` git address, in **Source**.
-3. **Preview** shows the manifest's name, version and description, how many of each extension point
-   it brings, and how many files would be installed. This step reads in a temporary folder and
-   writes nothing.
+2. Pick an entry of the marketplace and **Install**.
+3. The preview shows the manifest's name, version and description, how many of each extension
+   point it brings, and how many files would be installed. This step reads in a temporary folder
+   and writes nothing.
 4. **Install** puts it in `~/.nexon/plugins/<name>/`; whether it is enabled, and where it came
    from, is kept in `~/.nexon/plugins.json`.
 5. The list switches a plugin on and off and removes it. Every change reloads MCP for the open
    conversations; nothing needs a restart.
 
 To see it working: open a conversation, look at the servers and tools in Settings → **Tools**, type
-`/release-note 1.2.0`, and ask something the skill's description matches.
+`/release-note 1.2.0`, and ask something the skill's description matches. A plugin with agents
+adds its sub-agents to what the shell tool names; ask for one by name.
 
 ## Trust and permissions
 
@@ -163,6 +239,10 @@ To see it working: open a conversation, look at the servers and tools in Setting
   can read your files and environment. A preview only reads the manifest and runs nothing; the
   install step is the consent.
 - **Hooks are your shell commands.** A failed `PreToolUse` hook blocks the tool call.
+- **A marketplace plugin is third-party code.** It is fetched from its upstream repository when
+  you install it and again when you update it; the preview you confirm is of what was fetched, and
+  a source that changes between the preview and the install is refused. Its commands, skills and
+  agents are prompts. Its hooks and MCP servers would be programs, and are shown in the preview.
 - **A plugin in a project folder** (`<project>/.nexon/plugins/<name>/`) arrives with the
   repository: it loads nothing until the folder is trusted, is listed as blocked until then, and
   the settings page can neither change nor remove it.
@@ -176,6 +256,7 @@ To see it working: open a conversation, look at the servers and tools in Setting
 | MCP servers | Your own `~/.nexon/mcp.json` wins over a plugin; between two plugins the first by plugin name wins; a project-level server of the same name still overrides a user-level one. |
 | Skills | `~/.nexon/skills` and `~/.agents/skills` win over a plugin, a plugin wins over the project's; the first one found wins. |
 | Commands | The project's override a plugin's, a plugin's overrides `~/.nexon/commands`; any file replaces a built-in command of the same name. |
+| Agents | The built-ins and the installed sub-agents keep their names; between two plugins the first by plugin name wins. |
 | Hooks | All of them run and none replaces another; the order is the user's `hooks.json`, then plugins by name, then the project's `hooks.json`. |
 
 ## Not in this version

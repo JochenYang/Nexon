@@ -167,11 +167,12 @@ const ICON_VARIANTS: Record<CoreAnimation, Variants> = {
   },
 };
 
+// The same hover as the button's: `--hover`, and `--border-hover` on an outlined control.
 const VARIANT_CLASS: Record<ActionSwapButtonVariant, string> = {
   primary: "bg-primary text-primary-foreground hover:bg-primary/90",
-  secondary: "border border-border bg-card text-foreground hover:border-border",
-  outline: "border border-border bg-transparent text-foreground hover:bg-muted/60",
-  ghost: "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+  secondary: "border border-border bg-card text-foreground hover:border-border-hover hover:bg-hover",
+  outline: "border border-border bg-transparent text-foreground hover:border-border-hover hover:bg-hover",
+  ghost: "text-muted-foreground hover:bg-hover hover:text-foreground",
 };
 
 const SIZE_CLASS: Record<ActionSwapButtonSize, string> = {

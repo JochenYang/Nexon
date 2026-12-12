@@ -311,7 +311,7 @@ function StepRow({ step, requests }: { step: TraceStep; requests: TraceEntry[] }
     <li className="border-t border-border first:border-t-0">
       <button type="button" aria-expanded={expandable ? open : undefined} data-testid={`trace-step-${step.kind}`}
         onClick={expandable ? () => setOpen((value) => !value) : undefined}
-        className={cn("flex w-full items-center gap-2 px-2 py-1.5 text-left transition-colors", expandable && "hover:bg-muted/40")}>
+        className={cn("flex w-full items-center gap-2 px-2 py-1.5 text-left transition-colors", expandable && "hover:bg-hover")}>
         <span className="shrink-0 text-muted-foreground" aria-hidden="true">{icon}</span>
         <span className="shrink-0 text-caption font-medium text-foreground">{title}</span>
         <span className="min-w-0 flex-1 truncate text-caption text-muted-foreground">{meta}</span>

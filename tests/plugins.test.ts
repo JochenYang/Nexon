@@ -354,7 +354,9 @@ test("plugins: the preview counts what the source would really contribute", asyn
     skills: ["skills"],
     commands: ["commands"],
     hooks: ["hooks/pre.json"],
+    agents: [],
   });
+  assert.deepEqual(preview.agentProblems, []);
 });
 
 test("plugins: a git source is cloned into a temp folder that is removed again", async () => {
@@ -405,7 +407,7 @@ test("plugins: install copies the plugin, records it switched off with its sourc
   // Installed but off: nothing it contributes runs until the person switches it on.
   assert.equal(listed[0].enabled, false);
   assert.deepEqual(pluginContributions(listed), {
-    mcpServers: [], skillRoots: [], commandRoots: [], hookFiles: [],
+    mcpServers: [], skillRoots: [], commandRoots: [], hookFiles: [], agentRoots: [],
   });
   assert.equal(listed[0].source, source);
   assert.equal(listed[0].blocked, undefined);
@@ -702,7 +704,10 @@ test("plugins: untrusted project plugins contribute nothing even when they are e
   });
 
   const untrusted = pluginContributions(listPlugins({ home, cwd }));
-  assert.deepEqual(untrusted, { mcpServers: [], skillRoots: [], commandRoots: [], hookFiles: [] });
+  assert.deepEqual(
+    untrusted,
+    { mcpServers: [], skillRoots: [], commandRoots: [], hookFiles: [], agentRoots: [] },
+  );
 
   const trusted = pluginContributions(listPlugins({ home, cwd, trusted: true }));
   assert.deepEqual(trusted.mcpServers, [

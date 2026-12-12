@@ -479,7 +479,7 @@ function FileBlock({ file, open, mode, readOnly, restorable, busy, stagedSource,
   const hunkWritable = !readOnly && !file.untracked && !file.binary;
   return (
     <div className="border-b border-border" data-testid="review-file" data-path={file.path}>
-      <div className={cn("group flex h-7 items-center gap-2 px-3 transition-colors", open ? "bg-muted/60" : "hover:bg-muted/60")}>
+      <div className={cn("group flex h-7 items-center gap-2 px-3 transition-colors", open ? "bg-muted/60" : "hover:bg-hover")}>
         <button
           type="button"
           onClick={onToggle}

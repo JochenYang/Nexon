@@ -1,64 +1,58 @@
 "use client";
 
 /**
- * Extensions: the plugins installed on this machine and the ones this folder brings. A plugin is a
- * package of what Nexon already extends with — MCP servers, skills, commands, hooks — so this page
- * installs, switches on and removes packages; it runs nothing itself.
+ * Extensions: the plugin marketplace, the plugins installed on this machine and the ones this
+ * folder brings. A plugin is a package of what Nexon already extends with — MCP servers, skills,
+ * commands, agents, hooks — so this page installs, switches on and removes packages; it runs
+ * nothing itself.
  *
- * Installing takes two steps on purpose: a source is read first and what it would bring is shown,
- * and only then is it written to `~/.nexon/plugins/`. A plugin's MCP servers start programs, so
- * the person sees what they are about to get.
+ * The marketplace is one public list: the plugins this app picks from public repositories and then
+ * the public catalogue, drawn as a section per group with a flat list inside. Installing takes two
+ * steps on purpose: what a plugin would bring is read first and shown, and only then is it written
+ * to `~/.nexon/plugins/`. A plugin's MCP servers start programs, so the person sees what they are
+ * about to get. There is no way to type a source of one's own any more (removed 2026-12-12): most
+ * of what it could be pointed at could not be translated whole, and what was installed that way
+ * before is still listed below, where it is switched on and off and removed.
  */
 
-import { useEffect, useState } from "react";
-import { api, type PluginManifest, type PluginRow, type SearchEngineStatus, type SearchStatus } from "../../api";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { RefreshCw } from "lucide-react";
+import { api, withoutAddressSecrets, type MarketplaceEntry, type PluginPreview, type PluginRow, type SearchEngineStatus, type SearchStatus } from "../../api";
+import { useI18n } from "../../i18n";
 import { Button } from "@/components/motion/button";
 import { Alert, AlertContent, AlertDescription, AlertIcon, AlertTitle } from "@/components/motion/alert";
 import { Switch } from "@/components/motion/switch";
+import { CenterMorphModal, CenterMorphModalContent } from "@/components/motion/center-morph-modal";
 import { Card, ConfirmButton, Empty, Input, Row, Value } from "../shared";
 import { useSettingsStrings, type SettingsTranslate } from "../use-settings-strings";
+import { DetailBody, MarketItem, PluginIcon } from "./marketplace-cards";
 
-type Contributes = { mcpServers: string[]; skills: string[]; commands: string[]; hooks: string[] };
+type Contributes = { mcpServers: string[]; skills: string[]; commands: string[]; hooks: string[]; agents: string[] };
 
-/** What a plugin brings, as the four counts the page shows. */
+/** What a plugin brings, as the counts the page shows. */
 function counts(row: Contributes, t: SettingsTranslate): string {
   return t("pluginsContributes", {
     servers: row.mcpServers.length,
     skills: row.skills.length,
     commands: row.commands.length,
     hooks: row.hooks.length,
+    agents: row.agents.length,
   });
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-/**
- * What each MCP server in a manifest would start, one line per server: the program and its
- * arguments, or the address it answers on. A credential in an address is left out; nothing else of
- * the entry is shown, so a key in `env` or `headers` never reaches the page.
- */
-function serverLines(manifest: PluginManifest): string[] {
-  return Object.entries(manifest.mcpServers ?? {}).map(([name, config]) => {
-    if (!isRecord(config)) return name;
-    const command = typeof config.command === "string" ? config.command : "";
-    if (command) {
-      const args = Array.isArray(config.args) ? config.args.filter((arg): arg is string => typeof arg === "string") : [];
-      return `${name}: ${[command, ...args].join(" ")}`;
-    }
-    if (typeof config.url === "string") {
-      try {
-        const url = new URL(config.url);
-        url.username = "";
-        url.password = "";
-        return `${name}: ${url.toString()}`;
-      } catch {
-        return name;
-      }
-    }
-    return name;
-  });
+/** Agent files a plugin carries but does not offer, each line a file and its reason. */
+function agentProblems(problems: string[] | undefined, t: SettingsTranslate, testId: string) {
+  if (!problems || problems.length === 0) return null;
+  return (
+    <div className="space-y-1" data-testid={testId}>
+      <p className="text-caption text-muted-foreground">{t("pluginsAgentProblems")}</p>
+      <ul className="space-y-0.5">
+        {problems.map((line) => (
+          <li key={line} className="break-all font-mono text-caption text-tertiary">{line}</li>
+        ))}
+      </ul>
+    </div>
+  );
 }
 
 /** The built-in search engines, by the name each one is known under. */
@@ -294,34 +288,127 @@ function WebSearchRows() {
   );
 }
 
+/** The groups the sections are named after, in this order; what is not known here is shown by its own name and comes last. */
+const GROUP_ORDER = ["developer-tools", "development", "productivity", "security", "utilities", "finance", "games"];
+const GROUP_TEXT: Record<string, string> = {
+  "developer-tools": "marketplaceCategoryDeveloperTools",
+  development: "marketplaceCategoryDevelopment",
+  productivity: "marketplaceCategoryProductivity",
+  security: "marketplaceCategorySecurity",
+  finance: "marketplaceCategoryFinance",
+  games: "marketplaceCategoryGames",
+  utilities: "marketplaceCategoryUtilities",
+};
+
+/** The catalogue's own names for its categories, by the group they belong to. */
+const CATEGORY_GROUP: Record<string, string> = {
+  "developer-tools": "developer-tools",
+  development: "development",
+  productivity: "productivity",
+  security: "security",
+  finance: "finance",
+  "游戏/3D": "games",
+  utilities: "utilities",
+};
+
+/** Past this many cards a section shows only the first ones until it is opened up. */
+const COLLAPSE_AT = 6;
+
+/** How long an update check stands: opening the page again is not a reason to ask upstream again. */
+const CHECK_EVERY_MS = 6 * 60 * 60 * 1000;
+
+/** What the details panel is showing: an entry of the marketplace, on its way in or on its way up. */
+type Detail = { entry: MarketplaceEntry; mode: "install" | "update" };
+
+/** The group a plugin's section is named after: one of the known categories, or its own name. */
+function groupOf(entry: MarketplaceEntry): string {
+  return CATEGORY_GROUP[entry.category] ?? entry.category;
+}
+
 export function ExtensionsPage() {
   const { t } = useSettingsStrings();
+  const { locale } = useI18n();
   const [plugins, setPlugins] = useState<PluginRow[] | null>(null);
   /** Why the list could not be read; null while it is being read for the first time. */
   const [failure, setFailure] = useState<string | null>(null);
-  const [source, setSource] = useState("");
-  /** What a source would install, the source it was read from, and the digest of what was read. */
-  const [preview, setPreview] = useState<{
-    source: string;
-    manifest: PluginManifest;
-    files: string[];
-    contributes: Contributes;
-    digest: string;
-  } | null>(null);
+  /** The marketplace; null while it is being read. */
+  const [marketplace, setMarketplace] = useState<MarketplaceEntry[] | null>(null);
+  /** How the reading of the public catalogue went. */
+  const [catalogue, setCatalogue] = useState<{ fetchedAt: number | null; failure: string | null }>({ fetchedAt: null, failure: null });
+  /** Why the marketplace itself could not be read. */
+  const [marketplaceFailure, setMarketplaceFailure] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  /** Whether an update check is running, and whether the last one reached the upstream repositories. */
+  const [checking, setChecking] = useState(false);
+  const [unreachable, setUnreachable] = useState(false);
+  /** What is typed into the marketplace's search. */
+  const [query, setQuery] = useState("");
+  /** Which long sections are opened up; they are closed until the person opens them. */
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  /** The details panel: what it was opened for, what was read from upstream, and why nothing could be. */
+  const [detail, setDetail] = useState<Detail | null>(null);
+  const [preview, setPreview] = useState<PluginPreview | null>(null);
+  const [previewFailure, setPreviewFailure] = useState<string | null>(null);
   /** The plugin whose removal is being confirmed; one at a time. */
   const [asking, setAsking] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
-  /** Bumped to read the list again, after a change the service accepted. */
+  /** Bumped to read the lists again, after a change the service accepted. */
   const [again, setAgain] = useState(0);
+  /** Whether the page already asked upstream on its own; the button is the way to ask again sooner. */
+  const autoChecked = useRef(false);
+  /** The list of installed plugins, which the header's manage button leads to. */
+  const manageRef = useRef<HTMLDivElement>(null);
+
+  const readMarketplace = async (refresh: boolean) => {
+    const data = refresh ? await api.refreshMarketplace(locale) : await api.marketplace(locale);
+    setMarketplace(data.entries);
+    setCatalogue(data.catalogue);
+    setMarketplaceFailure(null);
+  };
 
   useEffect(() => {
     let alive = true;
     void api.plugins()
       .then((data) => { if (alive) { setPlugins(data.plugins); setFailure(null); } })
       .catch((error: unknown) => { if (alive) setFailure(error instanceof Error ? error.message : String(error)); });
+    void api.marketplace(locale)
+      .then((data) => {
+        if (!alive) return;
+        setMarketplace(data.entries);
+        setCatalogue(data.catalogue);
+        setMarketplaceFailure(null);
+      })
+      .catch((error: unknown) => { if (alive) setMarketplaceFailure(error instanceof Error ? error.message : String(error)); });
     return () => { alive = false; };
-  }, [again]);
+  }, [again, locale]);
+
+  const checkUpdates = async () => {
+    setChecking(true);
+    try {
+      // A repository that did not answer is not a failure of the page: the states stay as they
+      // were and the page says so, instead of the list turning into an error.
+      setUnreachable(!(await api.checkPluginUpdates()).ok);
+      await readMarketplace(false);
+    } catch (error: unknown) {
+      setProblem(error instanceof Error ? error.message : String(error));
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  useEffect(() => {
+    // An installed entry is compared with upstream when the page opens, at most every six hours:
+    // the update is shown here and nowhere else, so there is nothing to gain from asking sooner.
+    if (autoChecked.current || marketplace === null) return;
+    const installed = marketplace.filter((entry) => entry.installed !== null);
+    if (installed.length === 0) return;
+    const oldest = Math.min(...installed.map((entry) => entry.update?.checkedAt ?? 0));
+    if (Date.now() - oldest < CHECK_EVERY_MS) return;
+    // Set before asking: a repository that never answers must not turn the list into a loop.
+    autoChecked.current = true;
+    void checkUpdates();
+  }, [marketplace]);
 
   const run = async (action: () => Promise<void>) => {
     setBusy(true);
@@ -334,25 +421,49 @@ export function ExtensionsPage() {
       setBusy(false);
     }
   };
-  const look = () => run(async () => {
-    const from = source.trim();
-    const data = await api.previewPlugin(from);
-    setPreview({
-      source: from,
-      manifest: data.manifest,
-      files: data.files,
-      contributes: data.contributes,
-      digest: data.digest,
-    });
-  });
-  const install = () => run(async () => {
-    if (!preview) return;
-    // The digest is what binds this step to the preview: a source that changed in between is refused.
-    await api.installPlugin(preview.source, preview.digest);
+
+  /** Opens the details and reads what the entry's source holds; a read that fails is said inside the panel. */
+  const openDetail = async (target: Detail) => {
+    setDetail(target);
     setPreview(null);
-    setSource("");
-    setAgain((count) => count + 1);
-  });
+    setPreviewFailure(null);
+    setBusy(true);
+    try {
+      const data = await api.previewMarketplacePlugin(target.entry.id);
+      setPreview({
+        manifest: data.manifest,
+        files: data.files,
+        contributes: data.contributes,
+        agentProblems: data.agentProblems,
+        digest: data.digest,
+      });
+    } catch (error: unknown) {
+      setPreviewFailure(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const closeDetail = () => {
+    setDetail(null);
+    setPreview(null);
+    setPreviewFailure(null);
+  };
+  /** Installs what the details showed. A refusal is said inside the details, where the person is looking. */
+  const confirmDetail = async () => {
+    if (!detail || !preview) return;
+    setBusy(true);
+    try {
+      // The digest is what binds this step to what was shown: a source that changed in between is
+      // refused, so what is installed is what was read.
+      await api.installMarketplacePlugin(detail.entry.id, preview.digest);
+      closeDetail();
+      setAgain((count) => count + 1);
+    } catch (error: unknown) {
+      setPreviewFailure(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   // Two groups, each already in the order the service gave: what the person installed, then what
   // this folder brings. A heading is drawn only when both are present: one group needs no label.
@@ -360,48 +471,273 @@ export function ExtensionsPage() {
   const folderPlugins = (plugins ?? []).filter((row) => row.scope === "project");
   const pluginRow = (row: PluginRow) => {
     const own = row.scope !== "project";
-    const hint = [row.blocked || row.description || row.source, own ? null : t("sourceProject")]
+    // An address an older install recorded may still carry credentials: it is shown without them.
+    const source = withoutAddressSecrets(row.source) ?? row.source;
+    const hint = [row.blocked || row.description || source, own ? null : t("sourceProject")]
       .filter((part): part is string => Boolean(part))
       .join(" · ");
     return (
-      <Row key={`${row.scope}:${row.name}`} label={`${row.name} ${row.version}`} hint={hint}>
-        <div className="flex items-center gap-2">
-          <Value>{row.blocked ? t("stateBlocked") : counts(row.contributes, t)}</Value>
-          {own && (
-            <>
-              <Switch
-                checked={row.enabled}
-                disabled={busy}
-                ariaLabel={t("pluginsEnabled", { name: row.name })}
-                onCheckedChange={(on) => run(async () => {
-                  await api.setPluginEnabled(row.name, on);
-                  setAgain((count) => count + 1);
-                })}
-              />
-              <ConfirmButton
-                armed={asking === row.name}
-                label={t("pluginsUninstall")}
-                confirmLabel={t("pluginsUninstallAsk")}
-                testId={`plugin-uninstall-${row.name}`}
-                confirmTestId={`plugin-uninstall-confirm-${row.name}`}
-                disabled={busy}
-                onArm={() => setAsking(row.name)}
-                onDisarm={() => setAsking(null)}
-                onConfirm={() => run(async () => {
-                  await api.removePlugin(row.name);
-                  setAsking(null);
-                  setAgain((count) => count + 1);
-                })}
-              />
-            </>
-          )}
+      <Row key={`${row.scope}:${row.name}`} hint={hint} label={
+        <span className="flex items-center gap-2">
+          <PluginIcon name={row.name} size="row" />
+          <span>{row.name} <span className="text-caption text-tertiary">{row.version}</span></span>
+        </span>
+      }>
+        <div className="flex flex-col items-end gap-2">
+          <div className="flex items-center gap-2">
+            {/* The counts are what is loaded right now, and a plugin that is switched off loads
+                nothing: to count it here would read as a plugin that brings nothing at all. */}
+            <Value>{row.blocked ? t("stateBlocked") : !row.enabled ? t("marketplaceStateOff") : counts(row.contributes, t)}</Value>
+            {own && (
+              <>
+                <Switch
+                  checked={row.enabled}
+                  disabled={busy}
+                  ariaLabel={t("pluginsEnabled", { name: row.name })}
+                  onCheckedChange={(on) => run(async () => {
+                    await api.setPluginEnabled(row.name, on);
+                    setAgain((count) => count + 1);
+                  })}
+                />
+                <ConfirmButton
+                  armed={asking === row.name}
+                  label={t("pluginsUninstall")}
+                  confirmLabel={t("pluginsUninstallAsk")}
+                  testId={`plugin-uninstall-${row.name}`}
+                  confirmTestId={`plugin-uninstall-confirm-${row.name}`}
+                  disabled={busy}
+                  onArm={() => setAsking(row.name)}
+                  onDisarm={() => setAsking(null)}
+                  onConfirm={() => run(async () => {
+                    await api.removePlugin(row.name);
+                    setAsking(null);
+                    setAgain((count) => count + 1);
+                  })}
+                />
+              </>
+            )}
+          </div>
+          {/* A plugin that brings an agent file it cannot offer says which and why: the count
+              alone would look as if the file were never there. */}
+          {agentProblems(row.problems, t, `plugin-problems-${row.name}`)}
         </div>
       </Row>
     );
   };
 
+  // One line for the header: when the installed entries were last compared with upstream. Nothing
+  // is compared while nothing is installed, so then there is nothing to say.
+  const installedEntries = (marketplace ?? []).filter((entry) => entry.installed !== null);
+  const checkedAt = installedEntries.map((entry) => entry.update?.checkedAt ?? 0);
+  const checkedText = installedEntries.length === 0
+    ? ""
+    : checkedAt.every((at) => at === 0)
+      ? t("marketplaceNeverChecked")
+      : t("marketplaceChecked", { time: new Date(Math.max(...checkedAt)).toLocaleString() });
+
+  // The public entries, narrowed by the search and then grouped into sections.
+  const wanted = query.trim().toLowerCase();
+  const listed = marketplace ?? [];
+  const sections = useMemo(() => {
+    const byGroup = new Map<string, MarketplaceEntry[]>();
+    for (const entry of listed) {
+      if (wanted !== "" && !entry.name.toLowerCase().includes(wanted)
+        && !entry.id.toLowerCase().includes(wanted)
+        && !entry.description.toLowerCase().includes(wanted)) {
+        continue;
+      }
+      const group = groupOf(entry);
+      const list = byGroup.get(group) ?? [];
+      list.push(entry);
+      byGroup.set(group, list);
+    }
+    const rank = (group: string) => {
+      const index = GROUP_ORDER.indexOf(group);
+      return index === -1 ? GROUP_ORDER.length : index;
+    };
+    return [...byGroup.entries()].sort(([a], [b]) => rank(a) - rank(b));
+  }, [listed, wanted]);
+  const shownCount = sections.reduce((sum, [, entries]) => sum + entries.length, 0);
+  // What a card says about where a plugin is from: one this app picked, or one of the catalogue.
+  const itemLabels = {
+    install: t("pluginsInstallConfirm"),
+    update: t("marketplaceUpdate"),
+    updateAvailable: t("marketplaceUpdateAvailable"),
+    installed: t("marketplaceInstalled"),
+    source: t("marketplaceSourcePublic"),
+    pick: t("marketplaceSourcePick"),
+  };
+  const itemActions = {
+    onOpen: (entry: MarketplaceEntry) => void openDetail({ entry, mode: "install" }),
+    onInstall: (entry: MarketplaceEntry) => void openDetail({ entry, mode: "install" }),
+    onUpdate: (entry: MarketplaceEntry) => void openDetail({ entry, mode: "update" }),
+    onToggle: (entry: MarketplaceEntry, on: boolean) => run(async () => {
+      await api.setPluginEnabled(entry.id, on);
+      setAgain((count) => count + 1);
+    }),
+  };
+  const toggleSection = (group: string) => setExpanded((old) => ({ ...old, [group]: !(old[group] ?? false) }));
+
+  const detailEntry = detail?.entry ?? null;
+  const detailName = preview?.manifest.name ?? detailEntry?.name ?? "";
+  const confirmLabel = detail?.mode === "update" ? t("marketplaceUpdate") : t("pluginsInstallConfirm");
+
   return (
     <>
+      <Card>
+        {/* The title and what can be done for the marketplace as a whole, on one line. */}
+        <div className="flex items-center justify-between gap-3 px-4 py-3">
+          <h2 data-testid="marketplace-title" className="text-title font-semibold text-foreground">{t("cardMarketplace")}</h2>
+          <div className="flex items-center gap-2">
+            <Button
+              size="sm"
+              variant="outline"
+              data-testid="marketplace-refresh"
+              disabled={busy || refreshing}
+              aria-label={t("marketplaceRefresh")}
+              onClick={() => run(async () => {
+                setRefreshing(true);
+                try {
+                  await readMarketplace(true);
+                } finally {
+                  setRefreshing(false);
+                }
+              })}
+            >
+              <RefreshCw className="size-3.5" />
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              data-testid="marketplace-manage"
+              onClick={() => manageRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })}
+            >
+              {t("marketplaceManage")}
+            </Button>
+          </div>
+        </div>
+        <div className="flex justify-end border-t border-border px-4 py-2">
+          <Input
+            data-testid="marketplace-search"
+            className="w-64"
+            aria-label={t("marketplaceSearch")}
+            placeholder={t("marketplaceSearch")}
+            value={query}
+            onChange={setQuery}
+          />
+        </div>
+
+        {catalogue.failure !== null ? (
+          <p data-testid="marketplace-stale" className="px-4 pt-2 text-caption text-pen-pink">
+            {t("marketplaceCatalogueStale")} {catalogue.failure}
+          </p>
+        ) : null}
+        {unreachable ? (
+          <p data-testid="marketplace-unreachable" className="px-4 pt-2 text-caption text-pen-pink">{t("marketplaceUnreachable")}</p>
+        ) : null}
+        {marketplaceFailure ? (
+          <div className="px-4 py-3">
+            <Alert data-testid="marketplace-failure" variant="destructive">
+              <AlertIcon />
+              <AlertContent>
+                <AlertTitle>{t("toolsReadFailed")}</AlertTitle>
+                <AlertDescription>{marketplaceFailure}</AlertDescription>
+              </AlertContent>
+            </Alert>
+          </div>
+        ) : null}
+
+        {marketplace === null ? null : shownCount === 0 ? (
+          <Empty>{t("marketplaceNoMatch")}</Empty>
+        ) : (
+          <div className="space-y-5 px-4 pb-4 pt-1">
+            {sections.map(([group, entries]) => {
+              const open = expanded[group] ?? false;
+              const shown = open || entries.length <= COLLAPSE_AT ? entries : entries.slice(0, COLLAPSE_AT);
+              return (
+                <section key={group} data-testid={`marketplace-group-${group}`} className="space-y-2">
+                  <div className="flex items-center gap-3 px-1">
+                    <h3 className="shrink-0 text-body font-semibold text-foreground">
+                      {GROUP_TEXT[group] !== undefined ? t(GROUP_TEXT[group] ?? group) : (group || t("marketplaceCategoryOther"))}
+                    </h3>
+                    <div className="h-px flex-1 bg-border" />
+                    {entries.length > COLLAPSE_AT ? (
+                      <button
+                        type="button"
+                        data-testid={`marketplace-group-${group}-toggle`}
+                        className="shrink-0 text-caption text-tertiary hover:text-foreground"
+                        onClick={() => toggleSection(group)}
+                      >
+                        {open ? t("marketplaceCollapse") : t("marketplaceShowMore", { count: entries.length - COLLAPSE_AT })}
+                      </button>
+                    ) : null}
+                  </div>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    {shown.map((entry) => (
+                      <MarketItem
+                        key={entry.id}
+                        entry={entry}
+                        busy={busy}
+                        labels={itemLabels}
+                        useName={t("pluginsEnabled", { name: entry.name })}
+                        actions={itemActions}
+                      />
+                    ))}
+                  </div>
+                </section>
+              );
+            })}
+          </div>
+        )}
+      </Card>
+
+      <div ref={manageRef}>
+        <Card
+          title={t("cardPlugins")}
+          actions={
+            <>
+              {checkedText ? (
+                <span data-testid="marketplace-checked" className="text-caption text-tertiary">{checkedText}</span>
+              ) : null}
+              <Button
+                size="sm"
+                variant="outline"
+                data-testid="marketplace-check"
+                disabled={busy || checking || installedEntries.length === 0}
+                onClick={() => void checkUpdates()}
+              >
+                {checking ? t("marketplaceChecking") : t("marketplaceCheck")}
+              </Button>
+            </>
+          }
+        >
+          {failure ? (
+            <Alert data-testid="plugins-failure" variant="destructive">
+              <AlertIcon />
+              <AlertContent>
+                <AlertTitle>{t("toolsReadFailed")}</AlertTitle>
+                <AlertDescription>{failure}</AlertDescription>
+              </AlertContent>
+            </Alert>
+          ) : plugins === null ? null : plugins.length === 0 ? <Empty>{t("pluginsEmpty")}</Empty> : (
+            <>
+              {ownPlugins.length > 0 ? (
+                <>
+                  {folderPlugins.length > 0 ? <div className="px-4 py-2 text-caption text-tertiary">{t("pluginsScopeUser")}</div> : null}
+                  {ownPlugins.map(pluginRow)}
+                </>
+              ) : null}
+              {folderPlugins.length > 0 ? (
+                <>
+                  {ownPlugins.length > 0 ? <div className="px-4 py-2 text-caption text-tertiary">{t("pluginsScopeProject")}</div> : null}
+                  {folderPlugins.map(pluginRow)}
+                </>
+              ) : null}
+            </>
+          )}
+        </Card>
+      </div>
+
       {/* Everything Nexon ships with lives under this one heading, so that what cannot be removed
           is never mistaken for a package the person installed. A new built-in is one more named
           part inside this card. */}
@@ -409,100 +745,74 @@ export function ExtensionsPage() {
         <div className="px-4 py-2 text-caption font-medium text-muted-foreground">{t("cardWebSearch")}</div>
         <WebSearchRows />
       </Card>
-      <Card title={t("cardPlugins")}>
-        {failure ? (
-          <Alert data-testid="plugins-failure" variant="destructive">
-            <AlertIcon />
-            <AlertContent>
-              <AlertTitle>{t("toolsReadFailed")}</AlertTitle>
-              <AlertDescription>{failure}</AlertDescription>
-            </AlertContent>
-          </Alert>
-        ) : plugins === null ? null : plugins.length === 0 ? <Empty>{t("pluginsEmpty")}</Empty> : (
-          <>
-            {ownPlugins.length > 0 ? (
-              <>
-                {folderPlugins.length > 0 ? <div className="px-4 py-2 text-caption text-tertiary">{t("pluginsScopeUser")}</div> : null}
-                {ownPlugins.map(pluginRow)}
-              </>
-            ) : null}
-            {folderPlugins.length > 0 ? (
-              <>
-                {ownPlugins.length > 0 ? <div className="px-4 py-2 text-caption text-tertiary">{t("pluginsScopeProject")}</div> : null}
-                {folderPlugins.map(pluginRow)}
-              </>
-            ) : null}
-          </>
-        )}
-      </Card>
 
-      <Card title={t("cardInstall")}>
-        <Row label={t("pluginsSource")} hint={t("pluginsSourceHint")}>
-          <div className="flex items-center gap-2">
-            <Input
-              data-testid="plugin-source"
-              className="w-72"
-              value={source}
-              // While a preview is up, the field holds the source it was read from: installing
-              // something else than what was shown would make the preview say nothing.
-              disabled={preview !== null}
-              onChange={setSource}
-            />
-            <Button
-              size="sm"
-              data-testid="plugin-preview-button"
-              disabled={busy || preview !== null || source.trim() === ""}
-              onClick={() => void look()}
-            >
-              {t("pluginsPreview")}
-            </Button>
-          </div>
-        </Row>
-        {preview && (
-          <div className="space-y-2 px-4 py-3" data-testid="plugin-preview">
-            <p className="text-body text-foreground">
-              {t("pluginsPreviewTitle", { name: preview.manifest.name, version: preview.manifest.version })}
-            </p>
-            {preview.manifest.description ? (
-              <p className="text-caption text-tertiary">{preview.manifest.description}</p>
-            ) : null}
-            {/* What the source would really bring, counted as the installed row counts it: a
-                manifest path that is missing or of the wrong kind contributes nothing. */}
-            <p className="text-caption text-muted-foreground">{counts(preview.contributes, t)}</p>
-            <p className="text-caption text-muted-foreground">{t("pluginsFiles", { count: preview.files.length })}</p>
-            {/* What would start on this machine once the plugin is switched on: the programs its
-                MCP servers run and the hook files that are read. A count alone does not say that. */}
-            {serverLines(preview.manifest).length > 0 ? (
-              <div className="space-y-1" data-testid="plugin-preview-servers">
-                <p className="text-caption text-muted-foreground">{t("pluginsPreviewRuns")}</p>
-                <ul className="space-y-0.5">
-                  {serverLines(preview.manifest).map((line) => (
-                    <li key={line} className="break-all font-mono text-caption text-tertiary">{line}</li>
-                  ))}
-                </ul>
+      {detail ? (
+        <CenterMorphModal open onOpenChange={(next) => { if (!next) closeDetail(); }}>
+          <CenterMorphModalContent
+            ariaLabel={detailName || t("pluginsPreview")}
+            className="w-full max-w-lg border border-border bg-card p-0 shadow-elevation-high"
+          >
+            <div className="flex items-start gap-3 p-5 pb-4 pr-12">
+              <PluginIcon name={detailName} icon={detailEntry?.icon} />
+              <div className="min-w-0 flex-1">
+                <h3 data-testid="plugin-detail-title" className="text-subtitle font-medium text-foreground">
+                  {preview
+                    ? t("pluginsPreviewTitle", { name: preview.manifest.name, version: preview.manifest.version })
+                    : detailName || t("pluginsPreview")}
+                </h3>
+                {/* What the plugin is, in the page's language: the card's own text. The manifest's
+                    description is written in its author's language and stands in only when the
+                    entry has none. */}
+                <p className="mt-1 text-caption text-tertiary">
+                  {detailEntry?.description || preview?.manifest.description}
+                </p>
+                {/* The repository's own page for the plugin, in the system browser: where it comes
+                    from is part of deciding whether to install it. */}
+                {detailEntry?.homepage !== undefined ? (
+                  <a
+                    href={detailEntry.homepage}
+                    target="_blank"
+                    rel="noreferrer"
+                    data-testid={`marketplace-upstream-${detailEntry.id}`}
+                    className="mt-1 inline-block text-caption text-tertiary underline-offset-2 hover:text-foreground hover:underline"
+                  >
+                    {t("marketplaceUpstream")} ↗
+                  </a>
+                ) : null}
               </div>
-            ) : null}
-            {preview.contributes.hooks.length > 0 ? (
-              <div className="space-y-1" data-testid="plugin-preview-hooks">
-                <p className="text-caption text-muted-foreground">{t("pluginsPreviewHooks")}</p>
-                <ul className="space-y-0.5">
-                  {preview.contributes.hooks.map((file) => (
-                    <li key={file} className="break-all font-mono text-caption text-tertiary">{file}</li>
-                  ))}
-                </ul>
-              </div>
-            ) : null}
-            <div className="flex gap-2">
-              <Button size="sm" data-testid="plugin-install" disabled={busy} onClick={() => void install()}>
-                {t("pluginsInstallConfirm")}
+            </div>
+            <div className="max-h-[55vh] overflow-y-auto px-5 pb-4">
+              <DetailBody
+                preview={preview}
+                failure={previewFailure}
+                labels={{
+                  loading: t("marketplaceLoading"),
+                  servers: t("pluginsPreviewRuns"),
+                  hooks: t("pluginsPreviewHooks"),
+                  agentProblems: t("pluginsAgentProblems"),
+                  files: (count: number) => t("pluginsFiles", { count }),
+                }}
+                t={t}
+              />
+            </div>
+            <div className="flex items-center justify-end gap-2 border-t border-border px-5 py-3">
+              {/* After a refusal the details have to be opened again to read the source anew:
+                  installing from what was shown before would decide nothing. */}
+              <Button
+                size="sm"
+                data-testid="plugin-install"
+                disabled={busy || preview === null || previewFailure !== null}
+                onClick={() => void confirmDetail()}
+              >
+                {confirmLabel}
               </Button>
-              <Button variant="outline" size="sm" data-testid="plugin-preview-cancel" disabled={busy} onClick={() => setPreview(null)}>
+              <Button variant="outline" size="sm" data-testid="plugin-preview-cancel" disabled={busy} onClick={closeDetail}>
                 {t("pluginsCancel")}
               </Button>
             </div>
-          </div>
-        )}
-      </Card>
+          </CenterMorphModalContent>
+        </CenterMorphModal>
+      ) : null}
 
       {problem && (
         <Alert data-testid="plugins-problem" variant="destructive">

@@ -125,11 +125,40 @@ function ipv6Blocked(bytes: number[]): boolean {
   if (bytes.slice(0, 10).every((byte) => byte === 0) && bytes[10] === 0xff && bytes[11] === 0xff) {
     return ipv4Blocked(embedded);
   }
+  // IPv4-translated ::ffff:0:a.b.c.d — a different prefix from the mapped form.
+  if (bytes.slice(0, 8).every((byte) => byte === 0) && bytes[8] === 0xff && bytes[9] === 0xff
+    && bytes[10] === 0 && bytes[11] === 0) {
+    return ipv4Blocked(embedded);
+  }
+  // 6to4 2002:a.b.c.d:: — the embedded IPv4 is the second through fifth byte.
+  if (bytes[0] === 0x20 && bytes[1] === 0x02) return ipv4Blocked(bytes.slice(2, 6));
   if ((bytes[0] & 0xfe) === 0xfc) return true; // fc00::/7 unique local
   if (bytes[0] === 0xfe && (bytes[1] & 0xc0) === 0x80) return true; // fe80::/10 link-local
+  if (bytes[0] === 0xfe && (bytes[1] & 0xc0) === 0xc0) return true; // fec0::/10, the retired site-local range
   if (bytes[0] === 0xff) return true; // multicast
   if (bytes[0] === 0x20 && bytes[1] === 0x01 && bytes[2] === 0x0d && bytes[3] === 0xb8) return true; // 2001:db8::/32 docs
+  const translatedByNat = nat64Embedded(bytes);
+  if (translatedByNat !== undefined) return translatedByNat === null || ipv4Blocked(translatedByNat);
   return false;
+}
+
+/**
+ * The IPv4 address a NAT64 prefix carries (RFC 6052): `undefined` in neither NAT64 block, and
+ * `null` in the local-use block `64:ff9b:1::/48`, which callers hold whole. Only the well-known
+ * prefix `64:ff9b::/96` is read: its length is fixed, so the address is always in the last 32
+ * bits. A network may translate through any longer prefix inside the local-use block (RFC 8215),
+ * so where the IPv4 address sits cannot be known here, and reading it as if the prefix were /48
+ * would take an address that reaches this machine for a public one. The desktop's built-in browser
+ * holds the same rule (`desktop/browser-guard.js`), and the table of addresses in tests pins both
+ * to one answer.
+ *
+ * Reading the well-known prefix matters: on a network that reaches IPv4 through NAT64 every name
+ * resolves into it, and holding the whole prefix would refuse all of them.
+ */
+function nat64Embedded(bytes: number[]): number[] | null | undefined {
+  if (bytes[0] !== 0x00 || bytes[1] !== 0x64 || bytes[2] !== 0xff || bytes[3] !== 0x9b) return undefined;
+  if (bytes.slice(4, 12).every((byte) => byte === 0)) return bytes.slice(12);
+  return bytes[4] === 0x00 && bytes[5] === 0x01 ? null : undefined;
 }
 
 /**
@@ -164,8 +193,8 @@ const METADATA_HOSTNAMES = new Set([
 /**
  * True for the IPv4 ranges no provider may ever reach: link-local
  * (169.254.0.0/16, including the metadata IP) and Alibaba Cloud's metadata IP.
- * Shared by the v4 branch and the embedded IPv4 of mapped/compatible IPv6
- * literals, so the two rules cannot drift apart.
+ * Shared by the v4 branch and the embedded IPv4 of mapped, translated, compatible and 6to4
+ * IPv6 literals, so the two rules cannot drift apart.
  */
 function ipv4Forbidden(octets: number[]): boolean {
   const [a, b, c, d] = octets;
@@ -185,7 +214,8 @@ export function isForbiddenTarget(hostOrAddress: string): boolean {
     .toLowerCase()
     .replace(/^\[/, "")
     .replace(/\]$/, "")
-    .replace(/\.$/, "");
+    // Every trailing dot, not one: `169.254.169.254..` is not an address until they are gone.
+    .replace(/\.+$/, "");
   if (value === "") return true;
   if (METADATA_HOSTNAMES.has(value) || value.startsWith("metadata.")) return true;
 
@@ -203,6 +233,16 @@ export function isForbiddenTarget(hostOrAddress: string): boolean {
     if (bytes.slice(0, 10).every((byte) => byte === 0) && bytes[10] === 0xff && bytes[11] === 0xff) {
       return ipv4Forbidden(embedded);
     }
+    // IPv4-translated ::ffff:0:a.b.c.d — a different prefix from the mapped form.
+    if (bytes.slice(0, 8).every((byte) => byte === 0) && bytes[8] === 0xff && bytes[9] === 0xff
+      && bytes[10] === 0 && bytes[11] === 0) {
+      return ipv4Forbidden(embedded);
+    }
+    // 6to4 2002:a.b.c.d:: — the embedded IPv4 is the second through fifth byte.
+    if (bytes[0] === 0x20 && bytes[1] === 0x02) return ipv4Forbidden(bytes.slice(2, 6));
+    // A metadata address written behind a NAT64 prefix is that address.
+    const translatedByNat = nat64Embedded(bytes);
+    if (translatedByNat !== undefined) return translatedByNat === null || ipv4Forbidden(translatedByNat);
     if (bytes[0] === 0xfe && (bytes[1] & 0xc0) === 0x80) return true; // fe80::/10
     // fd00:ec2::/32 is the AWS IPv6 instance-metadata range.
     if (bytes[0] === 0xfd && bytes[1] === 0x00 && bytes[2] === 0x0e && bytes[3] === 0xc2) {

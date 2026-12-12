@@ -21,6 +21,7 @@ import { FIND_TOOL, runFind } from "./find.js";
 import { MEMORY_TOOL, runMemory, type MemoryToolOutcome } from "./memory.js";
 import { SESSION_SEARCH_TOOL, runSessionSearch, type SessionSearchOptions, type SessionSearchOutcome } from "./session-search.js";
 import { SCHEDULE_TOOL, runScheduleTool, type ScheduleToolOptions, type ScheduleToolOutcome } from "./schedule.js";
+import { BROWSER_TOOL, runBrowser, type BrowserBridge, type BrowserOutcome } from "./browser.js";
 import type { MemoryOptions } from "../memory.js";
 
 export { FETCH_TOOL, runFetch } from "./fetch.js";
@@ -33,9 +34,11 @@ export { FIND_TOOL, runFind } from "./find.js";
 export { MEMORY_TOOL, runMemory } from "./memory.js";
 export { SESSION_SEARCH_TOOL, runSessionSearch } from "./session-search.js";
 export { SCHEDULE_TOOL, runScheduleTool } from "./schedule.js";
+export { BROWSER_TOOL, runBrowser } from "./browser.js";
 export type { MemoryToolOutcome } from "./memory.js";
 export type { SessionSearchOptions, SessionSearchOutcome } from "./session-search.js";
 export type { ScheduleToolOptions, ScheduleToolOutcome } from "./schedule.js";
+export type { BrowserBridge, BrowserOutcome } from "./browser.js";
 export type { FetchOptions, FetchOutcome } from "./fetch.js";
 export type { WebsearchOptions, WebsearchOutcome } from "./websearch.js";
 export type { ReadOptions, ReadOutcome } from "./read.js";
@@ -62,6 +65,9 @@ export const BUILTIN_TOOL_DEFINITIONS: readonly unknown[] = [
   MEMORY_TOOL,
   SESSION_SEARCH_TOOL,
   SCHEDULE_TOOL,
+  // Always offered, even when this service has no browser attached: the desktop registers its
+  // bridge after the service starts, and a call before that states why instead of hiding the tool.
+  BROWSER_TOOL,
 ];
 
 /**
@@ -69,12 +75,15 @@ export const BUILTIN_TOOL_DEFINITIONS: readonly unknown[] = [
  * `memory` when the folder is not trusted, so a model is never offered a tool that can only fail:
  * it would spend a turn on it. `sessionSearch` and `schedule` are off unless the caller asks for
  * them: only the assistant session carries them, so every other conversation keeps its tool list.
+ * `browser` is left out when no desktop bridge is attached: every other caller (CLI, TUI, a
+ * standalone service) would only be able to fail with it.
  */
 export function builtinToolDefinitions(opts: {
   websearch?: boolean;
   memory?: boolean;
   sessionSearch?: boolean;
   schedule?: boolean;
+  browser?: boolean;
 } = {}): unknown[] {
   return BUILTIN_TOOL_DEFINITIONS.filter((definition) => {
     const fn = definition && typeof definition === "object"
@@ -84,6 +93,7 @@ export function builtinToolDefinitions(opts: {
     if (fn?.name === "memory") return opts.memory !== false;
     if (fn?.name === "session_search") return opts.sessionSearch === true;
     if (fn?.name === "schedule") return opts.schedule === true;
+    if (fn?.name === "browser") return opts.browser !== false;
     return true;
   });
 }
@@ -91,7 +101,7 @@ export function builtinToolDefinitions(opts: {
 /** Whether a name belongs to a built-in tool. */
 export function isBuiltinTool(name: string): boolean {
   return isFileTool(name) || name === "fetch" || name === "websearch" || name === "memory"
-    || name === "session_search" || name === "schedule";
+    || name === "session_search" || name === "schedule" || name === "browser";
 }
 
 /** The model-facing name of one tool definition, or null for a shape we do not recognize. */
@@ -155,6 +165,18 @@ function redactArgs(name: string, args: unknown): unknown {
   if (name === "memory") {
     return { action: args.action, name: args.name, type: args.type, bytes: textBytes(args.body) };
   }
+  // Browser text typed into a page may be a password, so only its length is shown. Clicked text is
+  // the page's own label and is what an approval card needs to say.
+  if (name === "browser") {
+    const action = args.action;
+    return {
+      action,
+      ...(typeof args.url === "string" ? { url: sanitizeUrl(args.url, { keepParams: true }) } : {}),
+      ...(typeof args.label === "string" ? { label: args.label } : {}),
+      ...(action === "click" && typeof args.text === "string" ? { text: args.text } : {}),
+      ...(action === "type" && typeof args.text === "string" ? { chars: args.text.length } : {}),
+    };
+  }
   if (name !== "fetch") return args;
   if (typeof args.url !== "string") return args;
   // The card keeps the parameter's name: a fetch that carries data out under `?key=` has to be
@@ -173,6 +195,8 @@ export interface BuiltinToolOptions {
   sessionSearch?: SessionSearchOptions;
   /** The scheduler `schedule` drives, when this session has one. */
   schedule?: ScheduleToolOptions;
+  /** The desktop app's browser bridge, when this service was started by the desktop app. */
+  browser?: { bridge: BrowserBridge | null; fetch?: typeof fetch };
 }
 
 export interface BuiltinToolOutcome {
@@ -246,6 +270,13 @@ export async function runBuiltinTool(
   if (name === "schedule") {
     if (!options.schedule) return { ok: false, text: "[schedule] scheduling is not configured." };
     const outcome: ScheduleToolOutcome = runScheduleTool(args, options.schedule);
+    return { ok: outcome.ok, text: outcome.text };
+  }
+  if (name === "browser") {
+    const outcome: BrowserOutcome = await runBrowser(args, {
+      signal,
+      ...(options.browser ?? { bridge: null }),
+    });
     return { ok: outcome.ok, text: outcome.text };
   }
   return { ok: false, text: `[nexon] unknown tool: ${name}` };

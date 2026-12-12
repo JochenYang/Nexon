@@ -55,12 +55,18 @@ export interface ButtonLinkProps extends Omit<
 
 type Ripple = { id: number; x: number; y: number; size: number };
 
+// A hover is `--hover` and, on an outlined control, `--border-hover`: both are a clear step away
+// from every resting surface of the theme. A fraction of `muted`, the earlier hover, was within
+// three L* steps of the page and read as "nothing happens" (measured 2026-12-12). A bordered
+// button takes the deeper `--hover-strong`: nine steps on the marketplace's install button were
+// still read as nothing happening, so it is seventeen.
 const VARIANT_CLASS: Record<ButtonVariant, string> = {
   primary: "bg-primary text-primary-foreground hover:bg-primary/90",
-  secondary: "border border-border bg-card text-foreground hover:border-border",
-  ghost: "text-muted-foreground hover:text-foreground hover:bg-muted/60",
+  secondary:
+    "border border-border bg-card text-foreground hover:border-border-hover hover:bg-hover-strong",
+  ghost: "text-muted-foreground hover:text-foreground hover:bg-hover",
   outline:
-    "border border-border bg-transparent text-foreground hover:bg-muted/60",
+    "border border-border bg-transparent text-foreground hover:border-border-hover hover:bg-hover-strong",
 };
 
 const SIZE_CLASS: Record<ButtonSize, string> = {

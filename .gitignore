@@ -7,6 +7,8 @@ desktop/dist/
 
 # Packaging output (`npm run pack:dir` / `dist:win`): 359 MB of unpacked app, never committed.
 release/
+# A rebuild of the packaged app while `release/` is held by a running Nexon.exe lands here.
+release-new*/
 
 .devflow/
 

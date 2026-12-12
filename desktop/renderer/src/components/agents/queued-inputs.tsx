@@ -221,7 +221,7 @@ export function QueuedInputs({
                 data-testid="queued-drag"
                 className={cn(
                   "grid size-6 shrink-0 cursor-grab place-items-center rounded-full text-tertiary active:cursor-grabbing",
-                  drag === null && "hover:bg-muted/60 hover:text-foreground",
+                  drag === null && "hover:bg-hover hover:text-foreground",
                 )}
                 onKeyDown={(event) => {
                   if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;

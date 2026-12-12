@@ -29,6 +29,7 @@ import { isReasoningEffort, type Provider } from "./provider.js";
 import { modelEntry, modelInputs } from "./providers/store.js";
 import { MemoryStore, redactSecrets, redactSecretsWithCount, type MemoryOptions } from "./memory.js";
 import type { Scheduler } from "./scheduler.js";
+import type { BrowserBridge } from "./tools/browser.js";
 import type { Config, ChatMessage, ContentPart } from "./types.js";
 
 /** One event of the page's protocol. `seq` is set when it is emitted. */
@@ -60,6 +61,8 @@ export interface ControllerOptions {
   mcp?: { registry: McpRegistry; tools: McpTool[] };
   /** The scheduler the assistant's `schedule` tool drives. */
   scheduler?: Scheduler;
+  /** The desktop app's browser bridge; null or absent means this service has no browser. */
+  browser?: { bridge: BrowserBridge | null; fetch?: typeof fetch };
 }
 
 const HISTORY_TYPES = new Set([
@@ -485,6 +488,7 @@ export class SessionController {
       imageInput: () => this.modelTakesImages(),
       ...(this.kind === "assistant" ? { sessionKind: "assistant" as const, memoryScope: "global" as const } : {}),
       ...(opts.scheduler ? { scheduler: opts.scheduler } : {}),
+      ...(opts.browser ? { browser: opts.browser } : {}),
     });
     this.agent.setGate((command, tool) => this.gate(command, tool));
     this.agent.meta.turn = record?.turns ?? 0;
@@ -1904,16 +1908,18 @@ export class SessionController {
   }
 
   /**
-   * The plugins changed (installed, switched on or off, removed): read the skills and the commands
-   * again, so a session that is already open offers what a plugin brought in without being
-   * reopened. Skills that are new go into the system prompt the way trusting a folder adds its
-   * own; a turn that is running owns the transcript, so their block waits for it to end.
+   * The plugins changed (installed, switched on or off, removed): read the skills, the commands
+   * and the sub-agents again, so a session that is already open offers what a plugin brought in
+   * without being reopened. Skills that are new go into the system prompt the way trusting a
+   * folder adds its own; a turn that is running owns the transcript, so their block waits for it
+   * to end.
    */
   refreshExtensions(): void {
     const known = new Set(this.skills.map((skill) => `${skill.name}\u0000${skill.description}\u0000${skill.path}`));
     try {
       this.skills = listSkills({ cwd: this.cwd, home: this.store.home, trusted: this.trusted() });
       this.userCommands = listCommands({ cwd: this.cwd, home: this.store.home, trusted: this.trusted() });
+      this.agent.refreshSubagents();
     } catch {
       // A plugin store that cannot be read must not take an open session down; the extensions page
       // reports the reason, and the session keeps the skills and commands it already had.

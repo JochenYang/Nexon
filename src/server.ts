@@ -27,19 +27,37 @@ import { listSkills } from "./skills.js";
 import { listCommands } from "./commands.js";
 import { listHooks, readHookSpecs, readUserHookRows, validateHookRows, writeUserHookRows } from "./hooks.js";
 import {
+  checkPluginUpdates,
   installPlugin,
   listPlugins,
   pluginContributions,
   previewPlugin,
+  recordedSourceKey,
   removePlugin,
   setPluginEnabled,
+  updatePlugin,
   declaredCapabilities,
+  isPackageInstall,
   PluginError,
+  type PluginContributes,
+  type PluginManifest,
+  type PluginOptions,
 } from "./plugins.js";
-import { builtinToolSummaries, runWebsearch, searchEndpointOf } from "./tools/index.js";
 import {
-  BUILTIN_SUBAGENTS, installedSubagentOverrides, installedSubagents, singleLine,
-  validateSubagentOverrides, validateSubagents,
+  allMarketplaceEntries,
+  catalogueArchives,
+  loadCatalogue,
+  localize,
+  PUBLIC_CATALOGUE_HOST,
+  type CatalogueLoad,
+  type MarketplaceEntry,
+  type Surface,
+} from "./marketplace.js";
+import { builtinToolSummaries, runWebsearch, searchEndpointOf } from "./tools/index.js";
+import type { BrowserBridge } from "./tools/browser.js";
+import {
+  BUILTIN_SUBAGENTS, agentFileSlots, agentFilesOf, installedSubagentOverrides, installedSubagents, singleLine,
+  takenSubagentNames, validateSubagentOverrides, validateSubagents,
 } from "./subagents.js";
 import { lastQuotaFailure } from "./tools/search/quota.js";
 import { searchKeyOf, websearchEnabled } from "./tools/search/config.js";
@@ -335,6 +353,21 @@ export interface ServerOptions {
   mcp?: boolean;
   /** Extra config for every controller this hub creates (tests, embedding). */
   configOverride?: Partial<Config>;
+  /** How plugin sources are fetched and their revisions read (tests, embedding). */
+  pluginClone?: PluginOptions["clone"];
+  pluginRevision?: PluginOptions["revision"];
+  /** How a packaged plugin is downloaded and unpacked (tests, embedding). */
+  pluginDownload?: PluginOptions["download"];
+  pluginExtract?: PluginOptions["extract"];
+  /** How the public catalogue is fetched (tests, embedding). */
+  catalogueFetch?: typeof fetch;
+  /**
+   * The marketplace's own picks: absent means the module's list, null means none of them, so a run
+   * that must stay offline sees the catalogue alone (tests, embedding).
+   */
+  marketplaceCurated?: readonly MarketplaceEntry[] | null;
+  /** How a browser tool call is forwarded to the desktop bridge (tests, embedding). */
+  browserFetch?: typeof fetch;
 }
 
 interface SessionRow {
@@ -494,6 +527,25 @@ export class WebHub {
   /** Serializes `startMcp()` so overlapping restarts cannot close each other's registry. */
   private mcpStart: Promise<void> = Promise.resolve();
   readonly cwd: string;
+  /** How plugin sources are fetched and read; absent means the plugin module's git defaults. */
+  readonly pluginClone?: PluginOptions["clone"];
+  readonly pluginRevision?: PluginOptions["revision"];
+  /** How a packaged plugin is downloaded and unpacked; absent means the module's own defaults. */
+  readonly pluginDownload?: PluginOptions["download"];
+  readonly pluginExtract?: PluginOptions["extract"];
+  /** How the public catalogue is fetched; absent means the global fetch. */
+  readonly catalogueFetch?: typeof fetch;
+  /** The marketplace's own picks; undefined is the module's list and null is none of them. */
+  readonly marketplaceCurated?: readonly MarketplaceEntry[] | null;
+  /**
+   * The desktop app's browser bridge, registered after the service starts. Memory only: it is gone
+   * when this process ends, and the desktop registers again on the next start.
+   */
+  browserBridge: BrowserBridge | null = null;
+  /** How a browser tool call is forwarded; absent means the global fetch. */
+  readonly browserFetch?: typeof fetch;
+  /** The update check running for this hub, shared by concurrent requests; null when none runs. */
+  pluginCheck: Promise<PluginUpdateCheckPayload> | null = null;
   /** Scheduled prompts for this home folder; runs inside the service process. */
   readonly scheduler: Scheduler;
   lastActive = Date.now();
@@ -501,6 +553,13 @@ export class WebHub {
   constructor(opts: ServerOptions = {}) {
     this.store = opts.store ?? new SessionStore();
     this.provider = opts.provider;
+    this.pluginClone = opts.pluginClone;
+    this.pluginRevision = opts.pluginRevision;
+    this.pluginDownload = opts.pluginDownload;
+    this.pluginExtract = opts.pluginExtract;
+    this.catalogueFetch = opts.catalogueFetch;
+    this.marketplaceCurated = opts.marketplaceCurated;
+    this.browserFetch = opts.browserFetch;
     // The service reads the same file config the CLI does, from this home folder: without it the
     // context window, and everything else that is file-only, would stay at its default.
     this.configOverride = { ...loadHomeConfig(this.store.home), ...(opts.configOverride ?? {}) };
@@ -680,7 +739,11 @@ export class WebHub {
         // that window must not become the fallback for a model switched to later.
         configuredContextWindow: this.configOverride.contextWindow ?? 0,
         ...(this.mcp ? { mcp: this.mcp } : {}),
-        scheduler: this.scheduler });
+        scheduler: this.scheduler,
+        browser: {
+          bridge: this.browserBridge,
+          ...(this.browserFetch ? { fetch: this.browserFetch } : {}),
+        } });
       this.controllers.set(id, c);
     }
     return c;
@@ -1156,6 +1219,44 @@ function bodyOf(req: http.IncomingMessage, limit = 4_000_000): Promise<Record<st
   });
 }
 
+/**
+ * A bridge address is a loopback origin and nothing else: plain http, the hosts the desktop app can
+ * actually listen on, an explicit port, and no path, query or userinfo. The token becomes a bearer
+ * header, so it must fit one and is not allowed to be empty.
+ */
+function bridgeOrigin(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  try {
+    const url = new URL(raw.trim());
+    if (url.protocol !== "http:") return null;
+    if (url.username || url.password) return null;
+    if (url.hostname !== "127.0.0.1" && url.hostname !== "localhost") return null;
+    if (url.port === "") return null;
+    const port = Number(url.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+    if (url.pathname !== "/" || url.search || url.hash) return null;
+    return url.origin;
+  } catch {
+    return null;
+  }
+}
+
+/** The bridge a registration body names, with the origin normalized so no trailing slash is kept. */
+export function parseBrowserBridge(value: unknown): BrowserBridge | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const row = value as Record<string, unknown>;
+  const url = bridgeOrigin(row.url);
+  const token = row.token;
+  if (url === null || typeof token !== "string" || token.length < 1 || token.length > 200) return null;
+  return { url, token };
+}
+
+/** Whether a registration body, or a bare bridge address, is a usable loopback bridge. */
+export function isLoopbackBridge(value: unknown): boolean {
+  if (typeof value === "string") return bridgeOrigin(value) !== null;
+  return parseBrowserBridge(value) !== null;
+}
+
 export interface RunningServer {
   http: http.Server;
   hub: WebHub;
@@ -1295,8 +1396,14 @@ function staticFile(res: http.ServerResponse, webDir: string, pathname: string):
   const attachment = document && relative !== "index.html";
   const csp = attachment
     ? "sandbox; default-src 'none'"
+    // The page may load a picture from this app and from the hosts the marketplace's icons are on:
+    // the catalogue's own host, and the repository host a pick's icon comes from, which passes the
+    // request on to its picture host (so both are named). Nothing else. A picture a reply names, or
+    // a citation's favicon, is an address chosen by content from outside, and fetching on such an
+    // address would send a request nobody asked for.
     : "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: "
-      + "https://www.google.com https://*.gstatic.com; font-src 'self' data:; "
+      + `https://${PUBLIC_CATALOGUE_HOST} https://github.com https://avatars.githubusercontent.com; `
+      + "font-src 'self' data:; "
       + "frame-src 'self' blob: http://localhost:* http://127.0.0.1:*; frame-ancestors 'none'; "
       + "object-src 'none'; base-uri 'none'; form-action 'none'";
   res.writeHead(200, {
@@ -1496,6 +1603,10 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   // The assistant's fixed entry point: the one session, created on first use. Safe on every load.
   if (parts.join("/") === "api/assistant") return json(res, 200, hub.assistant());
   if (parts.join("/") === "api/settings") return json(res, 200, hub.settings());
+  // Whether the desktop app's browser bridge is attached; the page and the model may ask.
+  if (parts.join("/") === "api/browser/bridge") {
+    return json(res, 200, { connected: hub.browserBridge !== null });
+  }
   // The person's own hooks file, no session needed: the settings page edits exactly this file.
   if (parts.join("/") === "api/hooks") return json(res, 200, readUserHookRows({ home: hub.store.home }));
   // What this folder's configuration holds, for the settings page when no conversation is open:
@@ -1514,6 +1625,12 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   }
   // Installed plugins, and what each one actually contributes in this folder.
   if (parts.join("/") === "api/plugins") return json(res, 200, { plugins: pluginRows(hub) });
+  if (parts.join("/") === "api/plugins/marketplace") {
+    return json(res, 200, await marketplacePayload(hub, {
+      locale: normalizeLocale(q.get("locale")),
+      refresh: q.get("refresh") === "1",
+    }));
+  }
   // Candidate paths for an @ mention, and a literal content search of one folder. The folder is
   // named by the caller (a conversation's own) or is the served one; an unusable path is a
   // request error rather than an empty answer, and a folder git does not know degrades in place.
@@ -1714,6 +1831,19 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     if (!c) throw Object.assign(new Error("No such session."), { status: 404 });
     return c;
   };
+
+  // The desktop app registers its built-in browser here after the service starts. The address is
+  // loopback only and the token is kept in memory; a restart drops it and the desktop registers again.
+  if (parts.join("/") === "api/browser/bridge") {
+    const bridge = parseBrowserBridge(data);
+    if (!bridge) {
+      return json(res, 400, {
+        error: "The bridge must be http://127.0.0.1:<port> or http://localhost:<port>, with a token of 1-200 characters.",
+      });
+    }
+    hub.browserBridge = bridge;
+    return json(res, 200, { ok: true });
+  }
 
   // The built-in search key, stored beside the provider keys. `null` removes it; the answer is
   // its status and a mask, never the key itself.
@@ -2142,8 +2272,20 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     await hub.startMcp();
     return json(res, 200, { ok: true });
   }
-  if (parts.join("/") === "api/plugins/install") {
-    return json(res, 200, await installPluginRoute(hub, data));
+  if (parts.join("/") === "api/plugins/marketplace/refresh") {
+    return json(res, 200, await marketplacePayload(hub, {
+      locale: normalizeLocale(data.locale),
+      refresh: true,
+    }));
+  }
+  if (parts.join("/") === "api/plugins/marketplace/preview") {
+    return json(res, 200, await marketplacePreviewRoute(hub, data));
+  }
+  if (parts.join("/") === "api/plugins/marketplace/install") {
+    return json(res, 200, await marketplaceInstallRoute(hub, data));
+  }
+  if (parts.join("/") === "api/plugins/updates/check") {
+    return json(res, 200, await pluginUpdatesCheck(hub));
   }
   if (
     parts[0] === "api" && parts[1] === "plugins" && parts.length === 4 &&
@@ -2630,10 +2772,18 @@ function projectServerNames(hub: WebHub): Set<string> {
   }
 }
 
-function pluginOptions(hub: WebHub): { cwd: string; home: string; trusted: boolean } {
+function pluginOptions(hub: WebHub): PluginOptions & { cwd: string; home: string; trusted: boolean } {
   const home = hub.store.home;
   const cwd = path.resolve(hub.cwd);
-  return { cwd, home, trusted: isTrusted(cwd, home) };
+  return {
+    cwd,
+    home,
+    trusted: isTrusted(cwd, home),
+    ...(hub.pluginClone !== undefined ? { clone: hub.pluginClone } : {}),
+    ...(hub.pluginRevision !== undefined ? { revision: hub.pluginRevision } : {}),
+    ...(hub.pluginDownload !== undefined ? { download: hub.pluginDownload } : {}),
+    ...(hub.pluginExtract !== undefined ? { extract: hub.pluginExtract } : {}),
+  };
 }
 
 /** The plugin whose manifest names this server, if any: such a name is read-only here. */
@@ -2674,6 +2824,9 @@ function pluginRows(hub: WebHub): Array<Record<string, unknown>> {
   }
   const skills = listSkills(opts);
   const commands = listCommands(opts);
+  // Only the user's own plugins offer sub-agents to a session, so only theirs are counted here;
+  // the names already taken are the same ones `listSubagents` starts from.
+  const agentSlots = agentFileSlots(plugins.filter((plugin) => plugin.scope === "user"), takenSubagentNames(opts.home));
 
   return plugins.map((plugin) => {
     const contributions = pluginContributions([plugin]);
@@ -2687,6 +2840,10 @@ function pluginRows(hub: WebHub): Array<Record<string, unknown>> {
     const commandNames = commands
       .filter((command) => command.path !== "" && contributions.commandRoots.some((root) => inside(root, command.path)))
       .map((command) => command.name);
+    const agentNames = agentSlots.flatMap((slot) => (slot.plugin === plugin.name && slot.profile !== null ? [slot.profile.name] : []));
+    // An agent file that could not be used is said here rather than left out quietly: the count
+    // alone would not show that the plugin brought more than it offers.
+    const agentProblems = agentSlots.flatMap((slot) => (slot.plugin === plugin.name && slot.problem !== null ? [`${slot.file}: ${slot.problem}`] : []));
     const hooks: string[] = [];
     for (const file of contributions.hookFiles) {
       try {
@@ -2707,7 +2864,8 @@ function pluginRows(hub: WebHub): Array<Record<string, unknown>> {
       scope: plugin.scope,
       source: plugin.source,
       ...(plugin.blocked !== undefined ? { blocked: plugin.blocked } : {}),
-      contributes: { mcpServers, skills: skillNames, commands: commandNames, hooks },
+      contributes: { mcpServers, skills: skillNames, commands: commandNames, hooks, agents: agentNames },
+      ...(agentProblems.length > 0 ? { problems: agentProblems } : {}),
     };
   });
 }
@@ -2918,32 +3076,297 @@ function putUserHooks(hub: WebHub, data: Record<string, unknown>): { hooks: unkn
   return { hooks: rows };
 }
 
-async function installPluginRoute(hub: WebHub, data: Record<string, unknown>): Promise<Record<string, unknown>> {
-  if (typeof data.source !== "string" || data.source.trim() === "") {
-    throw httpError(400, "source must be a non-empty string.");
+/** Reads an agent folder the way the sub-agent module would, for a source that is not installed yet. */
+function pluginAgentsHook(home: string): NonNullable<PluginOptions["agents"]> {
+  return (root, manifest) => {
+    const slots = agentFilesOf(root, manifest, takenSubagentNames(home));
+    return {
+      names: slots.flatMap((slot) => (slot.profile !== null ? [slot.profile.name] : [])),
+      problems: slots.flatMap((slot) => (slot.problem !== null ? [`${slot.file}: ${slot.problem}`] : [])),
+    };
+  };
+}
+
+interface MarketplaceRow extends Omit<MarketplaceEntry, "source"> {
+  name: string;
+  description: string;
+  /** Which public list the entry came from; the card's word for it, never an address. */
+  origin: "pick" | "catalogue";
+  installed: { version: string; enabled: boolean } | null;
+  update: { state: "available" | "current"; checkedAt: number } | null;
+}
+
+/**
+ * A locale is echoed into catalogue text only, and only one of the page's own languages: any
+ * other text, whatever it spells, reads the catalogue in English.
+ */
+function normalizeLocale(value: unknown): string {
+  return typeof value === "string" && PAGE_LANGUAGES.has(value) ? value : "en";
+}
+
+/** The static list plus the public catalogue, with what is installed here and the last check. */
+async function marketplacePayload(
+  hub: WebHub,
+  opts?: { locale?: string; refresh?: boolean },
+): Promise<{ catalogue: { fetchedAt: number | null; failure: string | null }; entries: MarketplaceRow[] }> {
+  const catalogue = await loadCatalogue(hub.store.home, {
+    ...(opts?.refresh === true ? { refresh: true } : {}),
+    ...(hub.catalogueFetch !== undefined ? { fetch: hub.catalogueFetch } : {}),
+  });
+  return marketplacePayloadFrom(hub, catalogue, normalizeLocale(opts?.locale));
+}
+
+function marketplacePayloadFrom(
+  hub: WebHub,
+  catalogue: CatalogueLoad,
+  locale: string,
+): { catalogue: { fetchedAt: number | null; failure: string | null }; entries: MarketplaceRow[] } {
+  const plugins = listPlugins(pluginOptions(hub)).filter((plugin) => plugin.scope === "user");
+  // A plugin counts as the entry only by name and by source: one of the same name installed from
+  // elsewhere is somebody else's plugin, and the entry must keep offering its own. Both sides are
+  // compared in the form an install records, so a signed query string on a package address does
+  // not hide an installed plugin. A package goes one step further: it counts by name once it is an
+  // install from a package, because the catalogue addresses each version at its own path.
+  const installedByKey = new Map(
+    plugins.map((plugin) => [`${plugin.name}\u0000${recordedSourceKey(plugin.source)}`, plugin]),
+  );
+  const installedPackages = new Map(plugins.filter((plugin) => isPackageInstall(plugin.upstream)).map((plugin) => [plugin.name, plugin]));
+  const entries = allMarketplaceEntries(catalogue.entries, hub.marketplaceCurated).map((item): MarketplaceRow => {
+    const address = item.source.kind === "git" ? item.source.repo : item.source.url;
+    const installed = installedByKey.get(`${item.id}\u0000${recordedSourceKey(address)}`)
+      ?? (item.source.kind === "zip" ? installedPackages.get(item.id) : undefined);
+    const localized = localize(item, locale);
+    const { source: _source, ...visible } = item;
+    return {
+      ...visible,
+      name: localized.name,
+      description: localized.description,
+      // Which public list it came from, for the card to say; never where it was fetched from.
+      origin: item.source.kind === "git" ? ("pick" as const) : ("catalogue" as const),
+      installed: installed ? { version: installed.version, enabled: installed.enabled } : null,
+      update: installed?.update ?? null,
+    };
+  });
+  return {
+    catalogue: { fetchedAt: catalogue.fetchedAt, failure: catalogue.failure },
+    entries,
+  };
+}
+
+/** The catalogue load a preview / install uses: the cache when it is fresh, a fetch otherwise. */
+async function marketplaceLookup(hub: WebHub, id: string): Promise<MarketplaceEntry | null> {
+  const catalogue = await loadCatalogue(hub.store.home, {
+    ...(hub.catalogueFetch !== undefined ? { fetch: hub.catalogueFetch } : {}),
+  });
+  return allMarketplaceEntries(catalogue.entries, hub.marketplaceCurated).find((item) => item.id === id) ?? null;
+}
+
+/** A source and the fetch options it needs: a git folder, or a package and its checksum. */
+function marketplaceSource(entry: MarketplaceEntry): {
+  source: string;
+  subdirectory?: string;
+  archive?: { url: string; sha256: string; path: string };
+} {
+  if (entry.source.kind === "git") {
+    // An empty path is the repository's root, where the whole tree is the plugin.
+    return entry.source.path === ""
+      ? { source: entry.source.repo }
+      : { source: entry.source.repo, subdirectory: entry.source.path };
   }
-  const opts = pluginOptions(hub);
-  if (data.confirm === true) {
-    // The name comes from the manifest; the folder is written only now. The digest is the one the
-    // preview handed the page: a source that changed since then is refused, so what is installed
-    // is what was read.
-    const digest = data.digest;
-    if (digest !== undefined && typeof digest !== "string") {
-      throw httpError(400, "digest must be a string.");
+  return {
+    source: entry.source.url,
+    archive: { url: entry.source.url, sha256: entry.source.sha256, path: entry.source.path },
+  };
+}
+
+/**
+ * The options every read of an entry's source goes through: a git folder, or a package and its
+ * checksum, and the rule the source has to pass (`judgeEntrySource`).
+ */
+function marketplaceFetchOptions(
+  entry: MarketplaceEntry,
+  source: ReturnType<typeof marketplaceSource>,
+  opts: ReturnType<typeof pluginOptions>,
+  digest?: string,
+): PluginOptions {
+  return {
+    ...opts,
+    ...(source.subdirectory !== undefined ? { subdirectory: source.subdirectory } : {}),
+    ...(source.archive !== undefined ? { archive: source.archive } : {}),
+    ...(digest !== undefined ? { expectDigest: digest } : {}),
+    // Agent files are counted the way a preview counts them, for every read of the source.
+    agents: pluginAgentsHook(opts.home),
+    judge: judgeEntrySource(entry),
+  };
+}
+
+/** What a source shows a plugin offers, by the surface each part belongs to. */
+const OFFERED_PARTS: readonly (readonly [part: keyof PluginContributes, surface: Surface])[] = [
+  ["mcpServers", "mcp"],
+  ["skills", "skills"],
+  ["commands", "commands"],
+  ["hooks", "hooks"],
+  ["agents", "agents"],
+];
+
+/** The surfaces a pick's source offers that its entry does not list. */
+function surfacesBeyondTheEntry(
+  entry: MarketplaceEntry,
+  source: { manifest: PluginManifest; contributes: PluginContributes },
+): Surface[] {
+  const listed = new Set(entry.surfaces);
+  const beyond = new Set<Surface>();
+  for (const [part, surface] of OFFERED_PARTS) {
+    if ((source.contributes[part]?.length ?? 0) > 0 && !listed.has(surface)) beyond.add(surface);
+  }
+  for (const name of source.manifest.capabilities ?? []) {
+    if (!listed.has(name as Surface)) beyond.add(name as Surface);
+  }
+  return [...beyond];
+}
+
+/**
+ * The rule a marketplace entry's source has to pass, whoever reads it: the preview the person
+ * decides on, and the install or update that follows it. One rule for all three is what keeps a
+ * call that names a digest of its own from skipping it.
+ */
+function judgeEntrySource(entry: MarketplaceEntry): PluginOptions["judge"] {
+  return ({ manifest, contributes }) => {
+    // The entry is installed, switched on and updated under its own name. A source that names
+    // itself differently would be installed beside the entry, which would then still show "not
+    // installed" for as long as the two disagree.
+    if (manifest.name !== entry.id) {
+      throw httpError(400, `${entry.id}: its source now names itself "${manifest.name}"; it cannot be installed under this entry.`);
     }
-    const { name } = await installPlugin(data.source, { ...opts, ...(digest ? { expectDigest: digest } : {}) });
-    await hub.startMcp();
-    hub.refreshExtensions();
-    return { name, installed: true };
-  }
-  const preview = await previewPlugin(data.source, opts);
+    // A pick is listed as offering certain parts and nothing else, and its repository was read
+    // before it was listed; the repository can change afterwards. A source that now brings a
+    // server or a hook is not the plugin the card described, so it is refused rather than
+    // installed under the entry.
+    if (entry.source.kind === "git") {
+      const beyond = surfacesBeyondTheEntry(entry, { manifest, contributes });
+      if (beyond.length > 0) {
+        throw httpError(
+          400,
+          `${entry.id}: its source now offers ${beyond.join(", ")}, which this entry does not list; it cannot be installed under this entry.`,
+        );
+      }
+    }
+  };
+}
+
+async function marketplacePreviewRoute(
+  hub: WebHub,
+  data: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  // An unknown id is answered before any fetch: the route never turns into a generic proxy.
+  const entry = await marketplaceLookup(hub, typeof data.id === "string" ? data.id : "");
+  if (entry === null) throw httpError(404, "No such marketplace plugin.");
+  const opts = pluginOptions(hub);
+  const source = marketplaceSource(entry);
+  const preview = await previewPlugin(source.source, marketplaceFetchOptions(entry, source, opts));
   return {
     manifest: preview.manifest,
     files: preview.files,
     contributes: preview.contributes,
+    agentProblems: preview.agentProblems,
     digest: preview.digest,
     installed: false,
   };
+}
+
+async function marketplaceInstallRoute(
+  hub: WebHub,
+  data: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const entry = await marketplaceLookup(hub, typeof data.id === "string" ? data.id : "");
+  if (entry === null) throw httpError(404, "No such marketplace plugin.");
+  const digest = data.digest;
+  if (typeof digest !== "string" || digest.trim() === "") {
+    throw httpError(400, "digest must be a non-empty string.");
+  }
+  const opts = pluginOptions(hub);
+  const source = marketplaceSource(entry);
+  const existing = listPlugins(opts).find(
+    (plugin) => plugin.scope === "user" && plugin.name === entry.id,
+  );
+  let name: string;
+  let updated = false;
+  if (existing === undefined) {
+    ({ name } = await installPlugin(source.source, marketplaceFetchOptions(entry, source, opts, digest)));
+  } else {
+    // A name can only be taken over by an update of the same marketplace source; another source
+    // installed under that name belongs to it. The recorded form is what an install stores, so a
+    // signed query string on the entry's address still names the same source. And the catalogue's
+    // package of that name is the same plugin at every version's address.
+    const sameSource = recordedSourceKey(existing.source) === recordedSourceKey(source.source)
+      || (entry.source.kind === "zip" && isPackageInstall(existing.upstream));
+    if (!sameSource) {
+      throw httpError(
+        409,
+        `${entry.id}: this name is used by a plugin installed from another source; remove it first.`,
+      );
+    }
+    ({ name } = await updatePlugin(entry.id, source.source, marketplaceFetchOptions(entry, source, opts, digest)));
+    updated = true;
+  }
+  await hub.startMcp();
+  hub.refreshExtensions();
+  return { name, installed: true, updated };
+}
+
+interface PluginUpdateCheckPayload {
+  ok: boolean;
+  checkedAt: number;
+  entries: { id: string; state: "available" | "current" }[];
+  unreachable: string[];
+}
+
+/** The check's answer, narrowed to the marketplace's own entries, static and catalogue alike. */
+function pluginUpdateCheckPayload(
+  check: {
+    checkedAt: number;
+    unreachable: string[];
+    plugins: { name: string; state: "available" | "current" }[];
+  },
+  entries: readonly MarketplaceEntry[],
+): PluginUpdateCheckPayload {
+  const byName = new Map(check.plugins.map((plugin) => [plugin.name, plugin.state]));
+  const rows: PluginUpdateCheckPayload["entries"] = [];
+  const seen = new Set<string>();
+  for (const item of entries) {
+    const state = byName.get(item.id);
+    if (state === undefined || seen.has(item.id)) continue;
+    seen.add(item.id);
+    rows.push({ id: item.id, state });
+  }
+  return {
+    // Every configured source being unreachable is reported as a page condition, not an error.
+    ok: check.plugins.length > 0 || check.unreachable.length === 0,
+    checkedAt: check.checkedAt,
+    entries: rows,
+    unreachable: check.unreachable,
+  };
+}
+
+/** One check per hub at a time; a request that arrives during one waits for the same answer. */
+async function pluginUpdatesCheck(hub: WebHub): Promise<PluginUpdateCheckPayload> {
+  if (hub.pluginCheck !== null) return hub.pluginCheck;
+  const run = (async (): Promise<PluginUpdateCheckPayload> => {
+    // The catalogue is refreshed first so a package's new checksum is what the check compares
+    // against. A catalogue failure is a page condition: the recorded checksums still answer.
+    const catalogue = await loadCatalogue(hub.store.home, {
+      refresh: true,
+      ...(hub.catalogueFetch !== undefined ? { fetch: hub.catalogueFetch } : {}),
+    });
+    const check = await checkPluginUpdates(pluginOptions(hub), catalogueArchives(catalogue));
+    return pluginUpdateCheckPayload(check, allMarketplaceEntries(catalogue.entries, hub.marketplaceCurated));
+  })();
+  hub.pluginCheck = run;
+  const clear = () => {
+    if (hub.pluginCheck === run) hub.pluginCheck = null;
+  };
+  void run.then(clear, clear);
+  return run;
 }
 
 async function pluginToggle(hub: WebHub, rawName: string, enabled: boolean): Promise<{ ok: true }> {

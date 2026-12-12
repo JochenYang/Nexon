@@ -2,7 +2,7 @@ import { Fragment, useCallback, useEffect, useMemo, useState, type ReactNode } f
 import { Copy, Minus, PanelLeftClose, PanelLeftOpen, PanelRight, Square, SquareTerminal, X } from "lucide-react";
 import { BrandMark } from "./Brand";
 import { useI18n } from "./i18n";
-import { usePanels } from "./panels";
+import { panelAccelerator, usePanels } from "./panels";
 import { TooltipButton } from "./components/tooltip-button";
 import { Button } from "@/components/motion/button";
 import {
@@ -177,9 +177,9 @@ export function TitleBar({ onCommand, sidebarOpen, panelOpen, terminalOpen }: {
     },
     {
       id: "view", label: t("menuView"), items: [
-        // The panels in the launcher's order, so Alt+1..8 name the same panel here and there.
+        // The panels in the launcher's order, so the keys named here are the keys that open them.
         ...panels.map((row, index) => ({
-          id: `panel-${row.id}`, label: row.label, accelerator: `Alt+${index + 1}`,
+          id: `panel-${row.id}`, label: row.label, accelerator: panelAccelerator(index),
           run: () => onCommand("workbench", row.id),
         })),
         { id: "sidebar", label: t("toggleSidebar"), accelerator: "Ctrl+B", run: () => onCommand("sidebar"),
