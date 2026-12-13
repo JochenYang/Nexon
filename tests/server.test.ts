@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { startServer } from "../src/server.js";
+import { chooseEditorLauncher, startServer } from "../src/server.js";
 import { saveSettings, loadSettings, SessionStore } from "../src/session.js";
 import { lookupModel } from "../src/providers/model-catalog.js";
 import { saveProvider } from "../src/providers/store.js";
@@ -758,6 +758,16 @@ test("server: the provider list carries each model's output limit", async () => 
     running.http.close();
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
+});
+
+test("an editor is started by a program the platform can run: an exe directly, a cmd shim through a shell", () => {
+  assert.deepEqual(chooseEditorLauncher(["C:\\tools\\code", "C:\\tools\\code.exe"]),
+    { command: "C:\\tools\\code.exe", viaShell: false }, "an exe is started by itself");
+  assert.deepEqual(chooseEditorLauncher([" C:\\tools\\code.cmd "]),
+    { command: "C:\\tools\\code.cmd", viaShell: true }, "a cmd shim is started by the shell it needs");
+  assert.equal(chooseEditorLauncher(["C:\\tools\\code"]), null,
+    "the extensionless entry beside it is not runnable on Windows");
+  assert.equal(chooseEditorLauncher([]), null);
 });
 
 test("a port the app's own requests refuse is never the service's, and a named one is refused rather than changed", async () => {

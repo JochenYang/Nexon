@@ -3902,6 +3902,23 @@ function gitStatus(cwd: string): GitStatus {
   };
 }
 
+/** Which program an editor id names here: on Windows a `.cmd` shim cannot be started by itself. */
+export function chooseEditorLauncher(candidates: string[]): { command: string; viaShell: boolean } | null {
+  const usable = candidates.map((line) => line.trim()).filter((file) => /\.(exe|cmd|bat)$/i.test(file));
+  const exe = usable.find((file) => /\.exe$/i.test(file));
+  if (exe) return { command: exe, viaShell: false };
+  const shim = usable.find((file) => /\.(cmd|bat)$/i.test(file));
+  return shim ? { command: shim, viaShell: true } : null;
+}
+
+/** The program to start for an editor id, or null when the machine has none. */
+function editorLauncher(id: string): { command: string; viaShell: boolean } | null {
+  if (process.platform !== "win32") return { command: id, viaShell: false };
+  // `where` lists every match, and the extensionless entry it also finds is not runnable.
+  const found = spawnSync("where.exe", [id], { encoding: "utf8", windowsHide: true });
+  return found.status === 0 ? chooseEditorLauncher(String(found.stdout ?? "").split(/\r?\n/)) : null;
+}
+
 async function workbenchPost(res: http.ServerResponse, hub: WebHub, action: string, data: Record<string, unknown>, q: URLSearchParams): Promise<void> {
   const cwd = q.get("cwd") ?? hub.cwd;
   const sid = String(data.session ?? q.get("session") ?? "");
@@ -4055,7 +4072,15 @@ async function workbenchPost(res: http.ServerResponse, hub: WebHub, action: stri
     const asked = String(data.path ?? ".");
     const target = path.resolve(cwd, asked);
     if (!insideRoot(cwd, asked)) return json(res, 400, { error: "Select a file in this folder." });
-    spawnSync(editor, [target], { stdio: "ignore", windowsHide: true });
+    const launcher = editorLauncher(editor);
+    if (!launcher) return json(res, 404, { error: "That editor is not installed on this machine." });
+    // A `.cmd` shim is run by the shell it needs. The paths travel as environment values, so a
+    // name carrying `%`, `&` or a space is still one argument and not a command.
+    const started = launcher.viaShell
+      ? spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "& $env:NEXON_EDITOR $env:NEXON_TARGET"],
+        { stdio: "ignore", windowsHide: true, env: { ...process.env, NEXON_EDITOR: launcher.command, NEXON_TARGET: target } })
+      : spawnSync(launcher.command, [target], { stdio: "ignore", windowsHide: true });
+    if (started.error) return json(res, 500, { error: started.error.message });
     return json(res, 200, { ok: true });
   }
   json(res, 400, { error: "Not available in Nexon yet." });

@@ -345,6 +345,13 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
           onClick={onBack} className="size-7 shrink-0 rounded-md px-0">
           <ArrowLeft className="size-icon-s" aria-hidden="true" />
         </TooltipButton>
+        {/* The name reads first, as the reference does; the actions sit together at the end. */}
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span data-testid="files-name" className="min-w-0 flex-1 truncate font-medium text-foreground">{file?.name ?? ""}</span>
+          </TooltipTrigger>
+          <TooltipContent side="bottom" interactive={false}>{file?.name ?? ""}</TooltipContent>
+        </Tooltip>
         {/* Code or the page it makes. Only a file the browser would draw gets the choice. */}
         {previewable ? (
           <div className="ml-1 flex shrink-0 items-center gap-0.5 rounded-md bg-muted p-0.5" role="group" aria-label={t("filesView")}>
@@ -365,7 +372,7 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
           </div>
         ) : null}
         <DropdownMenu>
-          <div className="ml-auto flex min-w-0 items-center">
+          <div className="flex shrink-0 items-center">
             {/* The main button opens with the tool chosen last; the arrow offers the others. */}
             <Button
               variant="ghost" size="sm" data-testid="files-open-with"
@@ -427,12 +434,6 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
 
       {file ? (
         <>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <p className="shrink-0 truncate font-medium text-foreground">{file.name}</p>
-            </TooltipTrigger>
-            <TooltipContent side="top">{file.name}</TooltipContent>
-          </Tooltip>
           {/* The picture is shown as large as the panel's remaining height allows and never
               stretched past its own size; the area itself reaches the bottom of the panel. */}
           {file.kind === "image" && file.dataUrl ? (
