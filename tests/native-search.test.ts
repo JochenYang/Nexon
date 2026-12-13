@@ -173,6 +173,73 @@ test("Anthropic sends the server search tool only when the model declares native
   }
 });
 
+test("a refusal that names the server search tool retries without it and lets the built-in search back", async () => {
+  // An endpoint that does not implement the server tool refuses the whole request. The call must
+  // still answer, and the provider must stop claiming it searches on its own side.
+  const server = await stub((_req, res) => {
+    if (server.requests.length === 1) {
+      sendJson(res, 400, { type: "error", error: { type: "invalid_request_error", message: "tools: unknown tool type web_search_20250305" } });
+      return;
+    }
+    sendJson(res, 200, { content: [{ type: "text", text: "answered anyway" }], usage: { input_tokens: 1, output_tokens: 1 } });
+  });
+  try {
+    const provider = new AnthropicProvider({
+      apiKeyEnv: "", baseUrl: `${server.url}/v1`, model: "claude-test", nativeSearch: true,
+    });
+    const reply = await provider.chat(messages, tools, makeCfg());
+    assert.equal(reply.content, "answered anyway", "the conversation went on");
+    assert.equal(server.requests.length, 2, "one retry, not a second answer");
+    const first = bodyOf(server.requests[0]);
+    const second = bodyOf(server.requests[1]);
+    assert.deepEqual((first.tools as unknown[])[1], ANTHROPIC_SEARCH_TOOL, "the first call declares it");
+    assert.equal((second.tools as unknown[]).length, 1, "the retry asks without it");
+    assert.equal(provider.searchesItself, false, "the provider no longer claims to search on its own side");
+  } finally {
+    await server.close();
+  }
+});
+
+test("a refusal that does not name the search tool keeps it and fails as before", async () => {
+  const server = await stub((_req, res) => {
+    sendJson(res, 400, { type: "error", error: { type: "invalid_request_error", message: "max_tokens is required" } });
+  });
+  try {
+    const provider = new AnthropicProvider({
+      apiKeyEnv: "", baseUrl: `${server.url}/v1`, model: "claude-test", nativeSearch: true,
+    });
+    await assert.rejects(provider.chat(messages, tools, makeCfg()), /HTTP 400/);
+    assert.equal(server.requests.length, 1, "a refusal for another reason is not retried");
+    assert.equal(provider.searchesItself, true, "search was not taken away for an unrelated refusal");
+  } finally {
+    await server.close();
+  }
+});
+
+test("Responses retries without web_search_preview when the endpoint refuses it", async () => {
+  const server = await stub((_req, res) => {
+    if (server.requests.length === 1) {
+      sendJson(res, 400, { error: { type: "invalid_request_error", message: "Unsupported tool type: web_search_preview" } });
+      return;
+    }
+    sendJson(res, 200, {
+      status: "completed",
+      output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "still answered" }] }],
+      usage: { input_tokens: 1, output_tokens: 1 },
+    });
+  });
+  try {
+    const provider = new OpenAIResponsesProvider({ baseUrl: `${server.url}/v1`, model: "responses-model", nativeSearch: true });
+    const reply = await provider.chat(messages, tools, makeCfg());
+    assert.equal(reply.content, "still answered");
+    assert.equal(server.requests.length, 2);
+    assert.equal((bodyOf(server.requests[1]).tools as unknown[]).length, 1, "the retry asks without the server tool");
+    assert.equal(provider.searchesItself, false);
+  } finally {
+    await server.close();
+  }
+});
+
 test("Anthropic reports a server search and echoes its blocks into the next request", async () => {
   const server = await stub((_req, res) => {
     if (server.requests.length > 1) {
@@ -528,6 +595,51 @@ test("a session wraps its provider for the trace and still leaves the built-in w
     assert.ok(provider.every[0].includes("tool_search"));
     assert.equal(provider.every[1].includes("websearch"), false, "the built-in search is not offered beside the provider's own");
     assert.equal(provider.every[1].includes("fetch"), true, "the other built-ins stay, once loaded");
+  } finally {
+    controller.close();
+    cleanup(root);
+    restore();
+  }
+});
+
+test("a provider that stops searching on its own side lets the built-in search back in mid-conversation", async () => {
+  const restore = withEnv({ NEXON_SEARCH_URL: "https://search.example/api", NEXON_SEARCH_KEY: "sk-search-test-key" });
+  const root = tmpHome();
+  const home = path.join(root, "home");
+  const work = path.join(root, "work");
+  fs.mkdirSync(work, { recursive: true });
+  // The provider is wrapped by the controller for the trace. The wrapper has to ask the provider
+  // each time: a refusal at the endpoint takes the server tool away, and the built-in search must
+  // come back rather than stay out for the rest of the conversation.
+  const every: string[][] = [];
+  const provider: Provider = {
+    searchesItself: true,
+    async chat(_messages: ChatMessage[], offered: unknown[]): Promise<ModelReply> {
+      every.push(toolNames(offered));
+      if (every.length === 1) return { content: null, toolCalls: [{ id: "a", name: "tool_search", arguments: { names: ["fetch"] } }], usage: { promptTokens: 1, completionTokens: 1 } };
+      // The second call is where the endpoint's refusal would have set this.
+      (provider as { searchesItself: boolean }).searchesItself = false;
+      if (every.length === 2) return { content: null, toolCalls: [{ id: "b", name: "tool_search", arguments: { names: ["websearch"] } }], usage: { promptTokens: 1, completionTokens: 1 } };
+      return { content: "done", toolCalls: [], usage: { promptTokens: 1, completionTokens: 1 } };
+    },
+  };
+  const store = new SessionStore(home);
+  const record = store.create(work);
+  const controller = new SessionController({ id: record.id, cwd: record.cwd, store, provider });
+  try {
+    const idle = new Promise<void>((resolve) => {
+      const off = controller.subscribe((ev) => {
+        if (ev.type === "idle") {
+          off();
+          resolve();
+        }
+      });
+    });
+    assert.equal(controller.send("hi").result, "sent");
+    await idle;
+    assert.equal(every[1].includes("websearch"), false, "still out while the provider claims it searches itself");
+    assert.ok(every.length >= 3, "the loader's second call was answered");
+    assert.equal(every[2].includes("websearch"), true, "the built-in search is offered once the claim is gone");
   } finally {
     controller.close();
     cleanup(root);

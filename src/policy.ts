@@ -4,6 +4,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { contentFingerprint, type FingerprintScope } from "./session.js";
+import { shellMountsDrivesAtSlash } from "./shell-kind.js";
 import { isBlockedAddress, isForbiddenTarget } from "./providers/probe.js";
 
 export type PermissionMode = "plan" | "confirm" | "autonomous" | "full";
@@ -1053,10 +1054,23 @@ function hasFlag(args: string[], flag: string): boolean {
   return args.some((arg) => arg === flag || arg.startsWith(`${flag}=`));
 }
 
+/**
+ * The path a Windows command names, for a shell that mounts the drives at `/`: `/d/codes/x` is
+ * `D:\codes\x` there, and `path.resolve` alone reads it as a folder `d` under the current drive.
+ * Only a single drive letter is translated — `/usr/...` is the shell's own root — and only when
+ * the shell really is Git Bash or MSYS2, whose mount is what makes the spelling mean that.
+ */
+function shellTextPath(value: string, cwd: string | undefined): string {
+  if (!cwd || !/^\/([A-Za-z])(?=\/|$)/.test(value) || !shellMountsDrivesAtSlash(cwd)) return value;
+  const match = /^\/([A-Za-z])(?=\/|$)/.exec(value) as RegExpExecArray;
+  const rest = value.slice(match[0].length).replace(/^\/+/, "").replace(/\//g, "\\");
+  return `${match[1].toUpperCase()}:\\${rest}`;
+}
+
 /** Whether a resolved path stays inside the session folder, judged without touching the disk. */
 function isInsideFolder(value: string, cwd: string): boolean {
   const root = path.resolve(cwd);
-  const full = path.resolve(root, value);
+  const full = path.resolve(root, shellTextPath(value, cwd));
   return full.toLowerCase() === root.toLowerCase()
     || full.toLowerCase().startsWith(root.toLowerCase() + path.sep);
 }
@@ -1071,7 +1085,7 @@ function isDirectoryish(value: string, cwd?: string): boolean {
   if (value.startsWith("\\\\") || value.startsWith("//")) return false;
   if (!isInsideFolder(value, cwd)) return false;
   try {
-    return fs.statSync(path.resolve(cwd, value)).isDirectory();
+    return fs.statSync(path.resolve(cwd, shellTextPath(value, cwd))).isDirectory();
   } catch {
     return false;
   }

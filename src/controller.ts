@@ -617,7 +617,9 @@ export class SessionController {
     return {
       // What the wrapper wraps decides what the agent may ask of it: a provider that searches on
       // its own side must still say so, or the built-in search would be offered beside its own.
-      ...(raw.searchesItself === true ? { searchesItself: true } : {}),
+      // The answer is read on every call, because a provider that finds its endpoint does not know
+      // the server tool stops searching on its own side after that refusal.
+      get searchesItself() { return raw.searchesItself === true; },
       chat: (messages, tools, cfg, onEvent, opts) => withTrace(
         this.trace,
         {

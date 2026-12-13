@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { startServer } from "../src/server.js";
 import { SessionStore } from "../src/session.js";
 import { decide } from "../src/policy.js";
+import { shellMountsDrivesAtSlash } from "../src/shell-kind.js";
 import type { Provider } from "../src/provider.js";
 import type { ChatMessage, ModelReply } from "../src/types.js";
 
@@ -698,5 +699,48 @@ test("an approval preview is live-only: not journaled and not traced", async () 
     running.http.closeAllConnections?.();
     running.http.close();
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("policy: a Git Bash drive path is the folder it names, not a folder called c under the drive", { skip: process.platform !== "win32" }, () => {
+  const cwd = "C:/Users/Administrator/.nexon/workspaces/assistant";
+  // The shell on this machine mounts the drives at `/`, so the spelling means what it says: the
+  // assistant's own folder, which was refused as outside on 2026-12-13. A machine whose shell is
+  // not Git Bash or MSYS2 keeps every one of these refused, because there `/c` is a folder under
+  // that shell's own root and the translation would point somewhere the command never touches.
+  const maps = shellMountsDrivesAtSlash(cwd);
+  // The gate has to follow the shell PATH really resolves, not answer on its own: a shell that is
+  // not Git Bash or MSYS2 must leave every one of these refused.
+  let shell = "";
+  try {
+    shell = String(execFileSync("where.exe", ["bash"], { encoding: "utf8", windowsHide: true })).split(/\r?\n/)[0] ?? "";
+  } catch {
+    shell = "";
+  }
+  assert.equal(maps, /[\\/](git|msys[^\\/]*)[\\/]/i.test(shell), `the gate follows ${shell || "no bash on PATH"}`);
+  const sameFolder = [
+    "cd /c/Users/Administrator/.nexon/workspaces/assistant && echo x > subagents/a.log",
+    "cd /C/Users/Administrator/.nexon/workspaces/assistant && echo x > subagents/a.log",
+  ];
+  for (const command of sameFolder) {
+    assert.equal(decide(command, "full", cwd).action, maps ? "allow" : "deny", command);
+  }
+  // The whole boundary, once the spelling is read as a real path: a direct write names the folder
+  // it is in, a sibling with the folder's name as a prefix is not, and neither `/c` on its own nor
+  // the two-slash form is this shell's drive root.
+  if (maps) {
+    assert.equal(decide("echo x > /c/Users/Administrator/.nexon/workspaces/assistant/a.log", "full", cwd).action, "allow");
+    assert.equal(decide("echo x > /c/Users/Administrator/.nexon/workspaces/assistant/a.log", "autonomous", cwd).action, "allow");
+    assert.equal(decide("echo x > /c/Users/Administrator/.nexon/workspaces/assistant/a.log", "confirm", cwd).action, "ask");
+    assert.equal(decide("git -C /c/Users/Administrator/.nexon/workspaces/assistant status", "full", cwd).action, "allow");
+  }
+  for (const command of [
+    "cd /d/codes/Nexon && echo x > a.log",
+    "cd /c/Users/Administrator/.nexon/workspaces/assistant/../other && echo x > a.log",
+    "echo x > /c/Users/Administrator/.nexon/workspaces/assistantX/a.log",
+    "cd /c && echo x > /c/Users/Administrator/.nexon/workspaces/assistant/a.log",
+    "echo x > //c/Users/Administrator/.nexon/workspaces/assistant/a.log",
+  ]) {
+    assert.equal(decide(command, "full", cwd).reason, "sandbox", command);
   }
 });

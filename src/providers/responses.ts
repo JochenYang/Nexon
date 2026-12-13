@@ -448,6 +448,18 @@ function keepMarks<T extends Error>(err: T, source: unknown): T {
   return err;
 }
 
+/**
+ * Whether a refusal is the endpoint saying it does not know the server-side search tool. Only a
+ * shape error whose message names the tool counts: a 400 for any other reason must not silently
+ * take search away.
+ */
+function rejectedSearchTool(err: unknown): boolean {
+  const status = (err as { status?: unknown } | null)?.status;
+  if (status !== 400 && status !== 422) return false;
+  const message = err instanceof Error ? err.message : String(err);
+  return /web_search/i.test(message);
+}
+
 /** Waits, or returns at once when the caller stops the call. */
 function wait(ms: number, signal: AbortSignal | undefined): Promise<void> {
   return new Promise((resolve) => {
@@ -646,6 +658,8 @@ export class OpenAIResponsesProvider implements Provider {
   private readonly model: string | undefined;
   private readonly maxOutput: number | undefined;
   private readonly nativeSearch: boolean;
+  /** Set when the endpoint answered that it does not know `web_search_preview`. */
+  private nativeSearchRejected = false;
 
   constructor(options: ResponsesOptions = {}) {
     this.apiKey = options.apiKey;
@@ -657,7 +671,7 @@ export class OpenAIResponsesProvider implements Provider {
 
   /** Whether this model searches on the provider's side; the agent then leaves the built-in search out. */
   get searchesItself(): boolean {
-    return this.nativeSearch;
+    return this.nativeSearch && !this.nativeSearchRejected;
   }
 
   private credential(cfg: Config): string | undefined {
@@ -682,7 +696,7 @@ export class OpenAIResponsesProvider implements Provider {
     const mappedTools = convertTools(tools);
     // The server tool is declared next to the client's own; the API runs it itself, so it never
     // reaches the harness's tool runner.
-    if (this.nativeSearch) mappedTools.push({ type: "web_search_preview" });
+    if (this.nativeSearch && !this.nativeSearchRejected) mappedTools.push({ type: "web_search_preview" });
     if (mappedTools.length) {
       body.tools = mappedTools;
       body.tool_choice = opts?.toolChoice === "none" ? "none" : "auto";
@@ -719,6 +733,13 @@ export class OpenAIResponsesProvider implements Provider {
       try {
         return await this.request(messages, tools, cfg, report, opts);
       } catch (err) {
+        // An endpoint that does not implement `web_search_preview` refuses the whole request with
+        // a shape error. Dropping the tool and asking again keeps the conversation working, and the
+        // built-in search returns to the tool list on the next model call.
+        if (!emitted && this.nativeSearch && !this.nativeSearchRejected && rejectedSearchTool(err)) {
+          this.nativeSearchRejected = true;
+          continue;
+        }
         if (emitted || attempt >= RETRY_DELAYS_MS.length || opts?.signal?.aborted || !worthRetrying(err)) throw err;
         // A response that asked for a longer wait gets it, unless the call as a whole would then
         // run past its budget.
