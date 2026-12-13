@@ -192,3 +192,36 @@ test("a scratch workspace is searched like a trusted folder, matching the kernel
     env.running.http.close();
   }
 });
+
+test("a PDF, a video and a recording are served as themselves; a page or a picture only ever downloads", async () => {
+  const root = tmp("inline");
+  const home = path.join(root, "home");
+  const served = path.join(root, "served");
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(served, { recursive: true });
+  for (const name of ["doc.pdf", "clip.mp4", "tone.mp3", "page.html", "pic.svg"]) {
+    fs.writeFileSync(path.join(served, name), "bytes\n");
+  }
+  const env = await start(home, served);
+  const ask = (name: string, inline: boolean) => fetch(`${env.origin}/api/workbench/download?cwd=${encodeURIComponent(served)}&path=${encodeURIComponent(name)}${inline ? "&inline=1" : ""}`, { headers: env.headers });
+  try {
+    for (const [name, type] of [["doc.pdf", "application/pdf"], ["clip.mp4", "video/mp4"], ["tone.mp3", "audio/mpeg"]]) {
+      const res = await ask(name, true);
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get("content-type"), type, `${name} is handed over as its own type`);
+      assert.equal(res.headers.get("content-disposition"), `inline; filename="${name}"`, `${name} is drawn, not saved`);
+    }
+    for (const name of ["page.html", "pic.svg"]) {
+      const res = await ask(name, true);
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get("content-type"), "application/octet-stream", `${name} keeps its bytes opaque`);
+      assert.equal(res.headers.get("content-disposition"), `attachment; filename="${name}"`, `${name} is never drawn on this origin`);
+    }
+    const plain = await ask("doc.pdf", false);
+    assert.equal(plain.headers.get("content-type"), "application/octet-stream", "a download stays a download");
+    assert.equal(plain.headers.get("content-disposition"), 'attachment; filename="doc.pdf"');
+  } finally {
+    env.running.hub.close();
+    env.running.http.close();
+  }
+});

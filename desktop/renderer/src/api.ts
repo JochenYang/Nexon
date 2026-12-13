@@ -601,6 +601,9 @@ export const api = {
   /** Shows a path in the system's file manager, with the file picked. */
   reveal: (cwd: string, path: string) =>
     request<{ ok: true }>(`/api/workbench/reveal?cwd=${encodeURIComponent(cwd)}`, { path }),
+  /** Opens a path with the system's own association for it. */
+  openSystem: (cwd: string, path: string) =>
+    request<{ ok: true }>(`/api/workbench/system?cwd=${encodeURIComponent(cwd)}`, { path }),
   addProject: (path: string) => request<{ path: string }>("/api/projects", { path }),
   /** Takes the project off the sidebar; the folder and its conversations stay. */
   removeProject: (path: string) =>
@@ -759,6 +762,9 @@ export const api = {
     request<{ patch: string }>(`/api/sessions/${id}/changes/diff?path=${encodeURIComponent(path)}`),
   downloadUrl: (cwd: string, path: string) =>
     `/api/workbench/download?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(path)}`,
+  /** The same file with its own type, for an element that draws it: a PDF, a video, a recording. */
+  fileUrl: (cwd: string, path: string) =>
+    `/api/workbench/download?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(path)}&inline=1`,
   // Attachments travel with the next message; the server keeps the files after it is sent.
   attachments: (id: string) =>
     request<{ items: Attachment[]; pending: string[] }>(`/api/sessions/${id}/attachments`),

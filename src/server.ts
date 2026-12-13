@@ -1264,8 +1264,24 @@ export interface RunningServer {
   url: string;
 }
 
+/** The ports the Fetch standard refuses to connect to, as the app's own requests use fetch. */
+const FETCH_REFUSED_PORTS = new Set([
+  1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102,
+  103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465,
+  512, 513, 514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993,
+  995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668,
+  6669, 6679, 6697, 10080,
+]);
+
 /** Start the local page and its API on 127.0.0.1. */
 export async function startServer(opts: ServerOptions = {}): Promise<RunningServer> {
+  // The system may hand out any port in its dynamic range, and this machine starts that range at
+  // 1024. A handful of those ports are ones the Fetch standard refuses to connect to, so a service
+  // bound to one cannot be reached by the page or by anything else in the app. A named port is the
+  // caller's decision and is refused instead of quietly changed.
+  if (opts.port !== undefined && FETCH_REFUSED_PORTS.has(opts.port)) {
+    throw new Error(`port ${opts.port} is one the app's own requests refuse; choose another`);
+  }
   const hub = new WebHub(opts);
   if (opts.mcp !== false) await hub.startMcp();
   // Polling continues while the service runs; jobs missed while it was down are
@@ -1282,9 +1298,14 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
       });
     });
   });
-  await new Promise<void>((resolve) => server.listen(opts.port ?? 0, "127.0.0.1", resolve));
-  const address = server.address();
-  const port = typeof address === "object" && address ? address.port : 0;
+  let port = 0;
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    await new Promise<void>((resolve) => server.listen(opts.port ?? 0, "127.0.0.1", resolve));
+    const address = server.address();
+    port = typeof address === "object" && address ? address.port : 0;
+    if (!FETCH_REFUSED_PORTS.has(port)) break;
+    await new Promise<void>((resolve) => { server.close(() => resolve()); });
+  }
   // The network rule is an environment switch, so nothing else in the app would say whether it is
   // on. One line on stderr (stdout carries the daemon's address): unset means every destination is
   // reachable, which is a state a person should know they are in.
@@ -3722,12 +3743,19 @@ async function workbenchGet(res: http.ServerResponse, hub: WebHub, action: strin
       return json(res, 404, { error: "That file is not here." });
     }
     const name = path.basename(file).replace(/["\\\r\n]/g, "_");
+    // The panel draws a PDF, a video or a recording from the same bytes a download would get, so
+    // those three are served with the type that lets the element read them. Every other file —
+    // a page, a picture — stays a download whoever asks: an inline page would be this app's origin.
+    const extension = path.extname(file).toLowerCase();
+    const inline = q.get("inline") === "1"
+      ? extension === ".pdf" ? "application/pdf" : PREVIEW_AUDIO[extension] ?? PREVIEW_VIDEO[extension]
+      : undefined;
     res.writeHead(200, {
-      "Content-Type": "application/octet-stream",
+      "Content-Type": inline ?? "application/octet-stream",
       "Content-Length": body.length,
-      "Content-Disposition": `attachment; filename="${name}"`,
+      "Content-Disposition": `${inline ? "inline" : "attachment"}; filename="${name}"`,
       "X-Content-Type-Options": "nosniff",
-      "Content-Security-Policy": "sandbox; default-src 'none'",
+      ...(inline ? {} : { "Content-Security-Policy": "sandbox; default-src 'none'" }),
       "Cache-Control": "no-store",
     });
     res.end(body);
@@ -3782,12 +3810,11 @@ const PREVIEW_TEXT = new Set([
   ".html", ".htm", ".yml", ".yaml", ".toml", ".ini", ".cfg", ".csv", ".tsv", ".log", ".sh", ".bash",
   ".py", ".rb", ".rs", ".go", ".java", ".c", ".h", ".cpp", ".hpp", ".cs", ".php", ".sql", ".xml",
 ]);
-const PREVIEW_IMAGE: Record<string, string> = {
-  ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
-  ".webp": "image/webp", ".bmp": "image/bmp", ".svg": "image/svg+xml",
-};
-
 /** A file's first page: text to read, an image to show, or a note that it is neither. */
+const PREVIEW_IMAGE: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".avif": "image/avif", ".bmp": "image/bmp", ".ico": "image/x-icon", ".svg": "image/svg+xml" };
+const PREVIEW_AUDIO: Record<string, string> = { ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4", ".ogg": "audio/ogg", ".opus": "audio/opus", ".flac": "audio/flac" };
+const PREVIEW_VIDEO: Record<string, string> = { ".mp4": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm", ".m4v": "video/mp4" };
+
 function readPreview(file: string): Record<string, unknown> {
   const name = path.basename(file);
   let stat: fs.Stats;
@@ -3798,6 +3825,11 @@ function readPreview(file: string): Record<string, unknown> {
   if (image && stat.size <= 4 * 1024 * 1024) {
     return { kind: "image", name, path: file, dataUrl: `data:${image};base64,${fs.readFileSync(file).toString("base64")}` };
   }
+  // A PDF and a recording are drawn by the page from the same bytes a download would get; neither
+  // is read into memory here.
+  if (extension === ".pdf") return { kind: "pdf", name, path: file, bytes: stat.size };
+  if (PREVIEW_AUDIO[extension]) return { kind: "media", media: "audio", mime: PREVIEW_AUDIO[extension], name, path: file, bytes: stat.size };
+  if (PREVIEW_VIDEO[extension]) return { kind: "media", media: "video", mime: PREVIEW_VIDEO[extension], name, path: file, bytes: stat.size };
   if (stat.size > 1_000_000) return { kind: "large", name, path: file, bytes: stat.size };
   if (PREVIEW_TEXT.has(extension) || !extension) {
     const text = fs.readFileSync(file, "utf8");
@@ -4003,6 +4035,16 @@ async function workbenchPost(res: http.ServerResponse, hub: WebHub, action: stri
     if (process.platform === "win32") spawnSync("explorer", ["/select,", target], { stdio: "ignore", windowsHide: true });
     else if (process.platform === "darwin") spawnSync("open", ["-R", target], { stdio: "ignore" });
     else spawnSync("xdg-open", [path.dirname(target)], { stdio: "ignore" });
+    return json(res, 200, { ok: true });
+  }
+  if (action === "system") {
+    // The system's own association for this file, as a double click in its file manager would.
+    const asked = String(data.path ?? ".");
+    const target = path.resolve(cwd, asked);
+    if (!insideRoot(cwd, asked)) return json(res, 400, { error: "Select a file in this folder." });
+    if (process.platform === "win32") spawnSync("explorer", [target], { stdio: "ignore", windowsHide: true });
+    else if (process.platform === "darwin") spawnSync("open", [target], { stdio: "ignore" });
+    else spawnSync("xdg-open", [target], { stdio: "ignore" });
     return json(res, 200, { ok: true });
   }
   if (action === "editor") {

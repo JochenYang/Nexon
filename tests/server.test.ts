@@ -759,3 +759,17 @@ test("server: the provider list carries each model's output limit", async () => 
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
+
+test("a port the app's own requests refuse is never the service's, and a named one is refused rather than changed", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-bad-port-"));
+  try {
+    // 6666 is on the Fetch standard's list: bound to it, the service could not be fetched at all.
+    await assert.rejects(
+      startServer({ store: new SessionStore(home), mcp: false, port: 6666 }),
+      /6666.*refuse/,
+      "a caller naming a port the app cannot reach is told so, not given a different one",
+    );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});

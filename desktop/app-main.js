@@ -1135,7 +1135,10 @@ function createWindow(url) {
     frame: mac,
     ...(mac ? { titleBarStyle: "hiddenInset", trafficLightPosition: { x: 14, y: 12 } } : {}),
     webPreferences: { preload: path.join(__dirname, "preload.js"), contextIsolation: true, nodeIntegration: false,
-      sandbox: true, webviewTag: true },
+      // Chromium's own PDF viewer is the only plugin this build carries, and the files panel draws
+      // a PDF in a frame of its own. The document is drawn by the viewer's plugin surface, with no
+      // Node and no script access to this page.
+      sandbox: true, webviewTag: true, plugins: true },
   });
   // The caption glyph follows the real window state, including the OS restoring a maximized window.
   win.on("maximize", () => win?.webContents.send("window-maximized", true));

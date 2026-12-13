@@ -17,7 +17,7 @@
 import { useEffect, useMemo, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { ArrowLeft, Check, ChevronDown, Code2, Download, Eye, FileText, Folder, FolderOpen, FolderUp, RefreshCw } from "lucide-react";
+import { ArrowLeft, Check, ChevronDown, Code2, Download, ExternalLink, Eye, FileText, Folder, FolderOpen, FolderUp, RefreshCw } from "lucide-react";
 import { AISidebar, type SidebarResource } from "@/components/agents/ai-sidebar";
 import { ResourceMenuAction } from "@/components/agents/ai-sidebar/resource-menu-action";
 import { CodeBlock } from "@/components/agents/code-block";
@@ -25,6 +25,7 @@ import { Button, ButtonLink } from "@/components/motion/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/motion/dropdown-menu";
 import { Table, type TableColumn } from "@/components/motion/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/motion/tooltip";
+import { TooltipButton } from "@/components/tooltip-button";
 import { api, type FileEntry } from "../api";
 import {
   IconButton,
@@ -44,6 +45,7 @@ const MAX_COLUMNS = 40;
 
 /** The applications a file can be opened with; the one picked last is the main button's. */
 const OPENERS = [
+  { id: "system", icon: ExternalLink },
   { id: "explorer", icon: FolderOpen },
   { id: "code", icon: Code2 },
   { id: "cursor", icon: Code2 },
@@ -56,6 +58,7 @@ type PanelTranslate = ReturnType<typeof usePanelStrings>["t"];
 /** The name of one application, in the panel's language. */
 function openerLabel(id: string, t: PanelTranslate): string {
   switch (id) {
+    case "system": return t("filesOpenSystem");
     case "explorer": return t("filesReveal");
     case "cursor": return "Cursor";
     case "windsurf": return "Windsurf";
@@ -73,6 +76,9 @@ type Preview = {
   dataUrl?: string;
   bytes?: number;
   truncated?: boolean;
+  /** A recording's own kind, and the type the element is given. */
+  media?: "audio" | "video";
+  mime?: string;
 };
 
 type DelimitedRow = { id: string; cells: string[] };
@@ -281,6 +287,8 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
   const state = useAsync<Preview>(() => api.file(cwd, path), [cwd, path]);
   const file = state.data;
   const download = api.downloadUrl(cwd, path);
+  /** The file as a drawing element reads it; a page or an image is never served this way. */
+  const inline = api.fileUrl(cwd, path);
   /** Why the file could not be opened in another application. */
   const [openFailure, setOpenFailure] = useState<string | null>(null);
   /** The tool a file opens with by default: chosen from the menu and remembered on this machine. */
@@ -292,6 +300,7 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
     setOpenFailure(null);
     try {
       if (choice === "explorer") await api.reveal(cwd, path);
+      else if (choice === "system") await api.openSystem(cwd, path);
       else await api.openWith(cwd, choice, path);
     } catch (error) {
       setOpenFailure(t("filesOpenFailed", { error: error instanceof Error ? error.message : String(error) }));
@@ -308,6 +317,9 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
   const drawsMarkdown = previewable && view === "preview" && /\.(md|markdown)$/i.test(file?.name ?? "");
   /** The blob a sandboxed frame reads; revoked when the file changes or the panel closes. */
   const [frameUrl, setFrameUrl] = useState<string | null>(null);
+  /** A picture's own size, when its name says it is drawn at a multiple. */
+  const [imageSize, setImageSize] = useState<{ width: number; height: number } | null>(null);
+  useEffect(() => { setImageSize(null); }, [path]);
   useEffect(() => {
     if (!drawsFrame || !file?.text) {
       setFrameUrl(null);
@@ -329,42 +341,44 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
   return (
     <div className="flex h-full min-h-0 flex-col gap-2">
       <div className="flex shrink-0 items-center gap-1">
-        <Button variant="ghost" size="sm" data-testid="files-back" onClick={onBack} className="gap-1 rounded-md px-2">
+        <TooltipButton label={t("filesBack")} data-testid="files-back" variant="ghost" size="sm"
+          onClick={onBack} className="size-7 shrink-0 rounded-md px-0">
           <ArrowLeft className="size-icon-s" aria-hidden="true" />
-          {t("filesBack")}
-        </Button>
+        </TooltipButton>
         {/* Code or the page it makes. Only a file the browser would draw gets the choice. */}
         {previewable ? (
-          <div className="ml-1 flex items-center gap-0.5 rounded-md bg-muted p-0.5" role="group" aria-label={t("filesView")}>
+          <div className="ml-1 flex shrink-0 items-center gap-0.5 rounded-md bg-muted p-0.5" role="group" aria-label={t("filesView")}>
             <Button
               variant="ghost" size="sm" aria-pressed={view === "code"} data-testid="files-view-code"
               onClick={() => setView("code")}
-              className={view === "code" ? "h-6 px-2 text-caption bg-background text-foreground" : "h-6 px-2 text-caption"}
+              className={view === "code" ? "h-6 whitespace-nowrap px-2 text-caption bg-background text-foreground" : "h-6 whitespace-nowrap px-2 text-caption"}
             >
               {t("filesViewCode")}
             </Button>
             <Button
               variant="ghost" size="sm" aria-pressed={view === "preview"} data-testid="files-view-preview"
               onClick={() => setView("preview")}
-              className={view === "preview" ? "h-6 px-2 text-caption bg-background text-foreground" : "h-6 px-2 text-caption"}
+              className={view === "preview" ? "h-6 whitespace-nowrap px-2 text-caption bg-background text-foreground" : "h-6 whitespace-nowrap px-2 text-caption"}
             >
               {t("filesViewPreview")}
             </Button>
           </div>
         ) : null}
         <DropdownMenu>
-          <div className="ml-auto flex items-center">
+          <div className="ml-auto flex min-w-0 items-center">
             {/* The main button opens with the tool chosen last; the arrow offers the others. */}
             <Button
               variant="ghost" size="sm" data-testid="files-open-with"
               onClick={() => void openExternally(opener)}
-              className="gap-1 rounded-r-none px-2 pr-1 text-caption"
+              className="min-w-0 gap-1 whitespace-nowrap rounded-r-none px-2 pr-1 text-caption"
             >
-              {opener === "explorer" ? <FolderOpen className="size-icon-s" aria-hidden="true" /> : <Code2 className="size-icon-s" aria-hidden="true" />}
-              {openerLabel(opener, t)}
+              {opener === "explorer" ? <FolderOpen className="size-icon-s shrink-0" aria-hidden="true" />
+                : opener === "system" ? <ExternalLink className="size-icon-s shrink-0" aria-hidden="true" />
+                  : <Code2 className="size-icon-s shrink-0" aria-hidden="true" />}
+              <span className="truncate">{openerLabel(opener, t)}</span>
             </Button>
             <DropdownMenuTrigger>
-              <Button variant="ghost" size="sm" data-testid="files-open-with-menu" aria-label={t("filesOpenWith")} className="rounded-l-none px-1 text-caption">
+              <Button variant="ghost" size="sm" data-testid="files-open-with-menu" aria-label={t("filesOpenWith")} className="shrink-0 rounded-l-none px-1 text-caption">
                 <ChevronDown className="size-icon-s text-tertiary" aria-hidden="true" />
               </Button>
             </DropdownMenuTrigger>
@@ -385,16 +399,22 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
             ))}
           </DropdownMenuContent>
         </DropdownMenu>
-        <ButtonLink
-          href={download}
-          download={file?.name}
-          variant="ghost"
-          size="sm"
-          className="gap-1 rounded-md px-2"
-        >
-          <Download className="size-icon-s" aria-hidden="true" />
-          {t("download")}
-        </ButtonLink>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <ButtonLink
+              href={download}
+              download={file?.name}
+              data-testid="files-download"
+              variant="ghost"
+              size="sm"
+              aria-label={t("download")}
+              className="size-7 shrink-0 rounded-md px-0"
+            >
+              <Download className="size-icon-s" aria-hidden="true" />
+            </ButtonLink>
+          </TooltipTrigger>
+          <TooltipContent side="bottom" interactive={false}>{t("download")}</TooltipContent>
+        </Tooltip>
       </div>
       {openFailure ? (
         <p className="shrink-0 text-caption text-destructive" role="alert" data-testid="files-open-failure">
@@ -416,12 +436,45 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
           {/* The picture is shown as large as the panel's remaining height allows and never
               stretched past its own size; the area itself reaches the bottom of the panel. */}
           {file.kind === "image" && file.dataUrl ? (
-            <div className="flex min-h-0 flex-1 items-center justify-center">
+            <div
+              className="flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-md border border-border"
+              // A transparent picture reads against a checkerboard, the way every image tool shows it.
+              style={{ backgroundImage: "repeating-conic-gradient(rgba(127,127,127,0.12) 0% 25%, transparent 0% 50%)", backgroundSize: "16px 16px" }}
+            >
               <img
                 src={file.dataUrl}
                 alt={file.name}
-                className="max-h-full max-w-full rounded-md border border-border bg-card object-contain"
+                onLoad={(event) => {
+                  // A file drawn at 2× is shown at the size it was meant to be seen, not twice it.
+                  const scale = Number(/@([0-9.]+)x/i.exec(file.name)?.[1] ?? 1);
+                  const node = event.currentTarget;
+                  setImageSize(scale > 0 && scale !== 1
+                    ? { width: node.naturalWidth / scale, height: node.naturalHeight / scale }
+                    : null);
+                }}
+                style={imageSize ?? undefined}
+                className="max-h-full max-w-full object-contain"
               />
+            </div>
+          ) : null}
+
+          {file.kind === "pdf" ? (
+            <iframe
+              title={file.name}
+              data-testid="files-pdf"
+              src={`${inline}#view=FitH`}
+              className="min-h-0 flex-1 rounded-md border border-border bg-card"
+            />
+          ) : null}
+
+          {file.kind === "media" && file.media === "video" ? (
+            <div className="flex min-h-0 flex-1 items-center justify-center">
+              <video data-testid="files-video" controls src={inline} className="max-h-full max-w-full rounded-md border border-border" />
+            </div>
+          ) : null}
+          {file.kind === "media" && file.media === "audio" ? (
+            <div className="flex min-h-0 flex-1 items-center justify-center">
+              <audio data-testid="files-audio" controls src={inline} className="w-full" />
             </div>
           ) : null}
 
