@@ -155,6 +155,31 @@ test("retract: the message and its answer leave the conversation", async () => {
   cleanup(f);
 });
 
+test("retract: a sub-agent's ending cut away with the message is given back to its card", async () => {
+  const f = fixture(["first answer", "second answer"]);
+  const runId = "abcdef012345";
+  await turn(f, "one");
+  // A sub-agent the first turn started is still going when the second message arrives.
+  f.controller.recordEvent({ type: "subagent_start", id: runId, name: "explore", description: "a task", startedAt: 1, at: 1 });
+  const n = askedIn(await turn(f, "two"));
+  // It ends after that message, so its ending is written after the message it does not belong to.
+  f.controller.recordEvent({ type: "subagent_end", id: runId, status: "done", durationMs: 5, toolCalls: 1, at: 2 });
+  const folder = path.join(f.store.dir(f.id), "log", "subagents");
+  fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(path.join(folder, `${runId}.json`), JSON.stringify({
+    id: runId, name: "explore", description: "a task", parent: null, pid: null, startedAt: 1,
+    status: "done", endedAt: 2, durationMs: 5_000, toolCalls: 1, modelCalls: 1,
+  }), "utf8");
+
+  const result = await f.controller.retract(n);
+  assert.equal(result.ok, true, result.error);
+  const ends = f.controller.history().filter((ev) => ev.type === "subagent_end");
+  assert.equal(ends.length, 1, "the card does not stay saying running once its ending is cut away");
+  assert.equal(ends[0].status, "done");
+  assert.equal(f.controller.history().filter((ev) => ev.type === "subagent_start").length, 1);
+  cleanup(f);
+});
+
 test("retract: everything sent after the message goes with it", async () => {
   const f = fixture(["a1", "a2", "a3"]);
   const n = askedIn(await turn(f, "one"));

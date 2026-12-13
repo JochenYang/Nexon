@@ -8,7 +8,7 @@ import { Agent } from "../src/agent.js";
 import { Transcript } from "../src/transcript.js";
 import { truncateMiddle, filterEnv, runBash } from "../src/bash.js";
 import { costOf, statusLine, loadConfig, newMeta } from "../src/config.js";
-import { RUNTIME_PROMPT, BASH_TOOL } from "../src/prompt.js";
+import { RUNTIME_PROMPT, AGENT_TOOL, BASH_TOOL } from "../src/prompt.js";
 import type { Provider } from "../src/provider.js";
 import type { ChatMessage, Config, ModelReply } from "../src/types.js";
 
@@ -41,21 +41,21 @@ test("runtime prompt stays concise and names the tools", () => {
   // that are true, an omitted block that keeps the list, an empty array that takes it off the
   // screen, a fence that is always closed). Shortening it means dropping a rule the page depends on.
   assert.ok(words >= 150 && words <= 400, `prompt words=${words}`);
-  assert.match(p, /Tools: bash, read, write, edit, grep, find, fetch, websearch, session_search\./);
+  assert.match(p, /Tools: agent, send_message, bash, read, write, edit, grep, find, fetch, websearch, session_search\./);
   assert.ok(!p.includes("Memory:"), "a folder that is not trusted is told nothing about memory");
   assert.match(p, /transcript\.json/);
-  assert.equal((BASH_TOOL([]) as { function: { name: string } }).function.name, "bash");
+  assert.equal((BASH_TOOL() as { function: { name: string } }).function.name, "bash");
 });
 
-test("the bash tool describes how a sub-agent task and its report are used", () => {
-  const text = String((BASH_TOOL([]) as { function: { description: string } }).function.description);
-  assert.match(text, /SUBTASK\.md/);
-  assert.match(text, /verbatim, not a paraphrase/);
-  assert.match(text, /SUBDIR\/log\/result\.md/);
-  assert.match(text, /exit code is non-zero unless the run finished/);
-  assert.match(text, /final-reply\.txt/);
-  assert.match(text, /Do not restate what the report says/);
-  assert.match(text, /worker model is configured/);
+test("the agent tool describes a task for a fresh context and the report it brings back", () => {
+  const text = String((AGENT_TOOL([]) as { function: { description: string } }).function.description);
+  assert.match(text, /fresh-context sub-agent/);
+  assert.match(text, /does not see this conversation/);
+  assert.match(text, /what counts as done/);
+  assert.match(text, /never invent or predict/);
+  // The task itself is a parameter, not a file written to the folder and read back.
+  const parameters = (AGENT_TOOL([]) as { function: { parameters: { required: string[] } } }).function.parameters;
+  assert.deepEqual(parameters.required, ["description", "prompt"]);
 });
 
 test("filterEnv drops secrets by default and honors inherit=core", () => {

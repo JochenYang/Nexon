@@ -2190,6 +2190,16 @@ function wordFacts(
       // folder, asked for as any other such read is.
       return { mutating: false, outside: argOutside || !read.confined };
     }
+    // `git apply` / `git am` write where the patch says, not where the command line does. Git keeps
+    // that inside the tree and refuses a path that leads out — until it is told `--unsafe-paths`,
+    // which is that telling: with it a patch is a way to write anywhere (measured 2026-12-13: a
+    // patch naming `../out/x.json` is refused without the flag and written with it). git accepts an
+    // unambiguous abbreviation of a long option, so `--uns` and `--unsafe-p` are the same flag; the
+    // whole family is judged as what it does, a write outside the folder.
+    if ((sub === "apply" || sub === "am")
+      && rest.some((arg) => arg.split("=")[0].startsWith("--uns"))) {
+      return { mutating: true, outside: true };
+    }
     return { mutating: !reads || writes, outside: argOutside };
   }
   if (name === "date") {
@@ -2345,10 +2355,16 @@ export function decide(
       message: "this would change something outside the working folder, and writes are limited to it; run the command inside the folder or write to a path it holds (reads outside are still allowed)",
     };
   }
+  // Full access is the person's own decision to stop being asked. Everything this policy would put
+  // to them — an opaque executor, a network read, a change inside the folder — runs on its own
+  // there; the refusals above are the folder boundary and stay. Until 2026-12-13 a command whose
+  // write location could not be read from its text still asked in this mode, which read as the
+  // mode not being what it says.
+  if (mode === "full") return { action: "allow" };
   // The command runs another program whose write location the text cannot place. Plan mode is
-  // read-only and refuses it; every other mode asks, `full` included, because an approval is the
-  // only thing that can cover a target the policy cannot name. The answer is not remembered: an
-  // approved `npm run …` may run a different script on the next call.
+  // read-only and refuses it; every other mode asks, because an approval is the only thing that
+  // can cover a target the policy cannot name. The answer is not remembered: an approved
+  // `npm run …` may run a different script on the next call.
   if (facts.opaqueWrite) {
     if (mode === "plan") {
       return {
@@ -2359,7 +2375,6 @@ export function decide(
     }
     return ask("opaque");
   }
-  if (mode === "full") return { action: "allow" };
   // A network read is a read for the folder and a write for the world: plan and confirm ask.
   if (facts.network && (mode === "plan" || mode === "confirm")) return ask("network");
   if (!facts.mutating) {

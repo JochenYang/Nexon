@@ -47,7 +47,6 @@ import { Message, MessageBubble, MessageBubbleContent, MessageContent } from "@/
 import { MessageScroller } from "@/components/agents/message-scroller";
 import { PromptInput } from "@/components/agents/prompt-input";
 import { QueuedInputs } from "@/components/agents/queued-inputs";
-import { ApprovalWindow } from "@/views/approval-window";
 import { QuickWindow } from "@/views/quick-window";
 import { TodoList, type TodoItem as TodoRow } from "@/components/agents/todo-list";
 import { ToolApproval, ToolApprovalCode } from "@/components/agents/tool-approval";
@@ -64,6 +63,16 @@ import { codeLanguageOf, languageOf, patchToLines } from "@/lib/patch";
 import { CodeBlock } from "@/components/agents/code-block";
 import { warmAgentCode } from "@/components/agents/agent-code";
 import { stepRuns, threadTurns, type ThreadTurn } from "@/lib/thread-rows";
+import {
+  SubagentsContext,
+  subagentEnded,
+  subagentStarted,
+  subagentStatusKey,
+  useSubagents,
+  type SubagentRow,
+  type SubagentsApi,
+} from "@/lib/subagents";
+import { SubagentMark, SubagentStatusChip } from "@/components/subagents";
 import { durationText } from "@/lib/duration";
 import { useNowSeconds } from "@/lib/clock";
 import { generationRate, tokensPerSecond } from "@/lib/rate";
@@ -170,7 +179,7 @@ type Item =
       rateApprox?: boolean; endedAt?: number }
   // A line the page adds between the messages, saying what happened around them. Which kind it is
   // decides its words: the page translates them, so they are not the service's own English.
-  | { id: string; kind: "note"; text: string; note?: "stall-warning" | "stall-stop" | "compacting" | "compacted" | "auto-compacted" | "context-edited" | "compact-failed" | "retracted" | "retract-failed" | "retract-no-files" | "retract-kept-files"; tokens?: number; summary?: string; usage?: number; window?: number }
+  | { id: string; kind: "note"; text: string; note?: "stall-warning" | "stall-stop" | "compacting" | "compacted" | "auto-compacted" | "context-edited" | "compact-failed" | "retracted" | "retract-failed" | "retract-no-files" | "retract-kept-files" | "subagent-finished"; tokens?: number; summary?: string; usage?: number; window?: number }
   // A line the harness adds when a turn ends some way other than with a reply. `stopped` marks the
   // ones the person ended; `detail` is the harness's own reason, for anyone who wants it.
   | { id: string; kind: "receipt"; text: string; error?: boolean; stopped?: boolean; detail?: string }
@@ -183,7 +192,10 @@ type Item =
   // What a scheduled task left in the assistant's conversation when it ran: the prompt it was
   // given, and the reply it came back with. Nothing here was said by the person in this turn.
   | { id: string; kind: "scheduled"; scheduleId: string; prompt: string; reply: string;
-      ok: boolean; error?: string; at?: number };
+      ok: boolean; error?: string; at?: number }
+  // A sub-agent the turn started, kept as one row that says how it stands from the event that
+  // started it to the event that says how it ended.
+  | SubagentRow;
 
 /** What a `write` or an `edit` is about to change: shown on the approval card, never stored. */
 interface ApprovalPreview {
@@ -244,6 +256,16 @@ function toolTarget(args: { query?: string; url?: string; path?: string; pattern
 /** The last row of a kind, or -1. */
 function lastIndexOfKind(items: Item[], kind: Item["kind"]): number {
   for (let index = items.length - 1; index >= 0; index -= 1) if (items[index].kind === kind) return index;
+  return -1;
+}
+
+/**
+ * The row a running call's output and end belong to: the last row that is not a sub-agent's card.
+ * A sub-agent is started from a shell call and reports while that call is still running, so its
+ * card stands between the call's row and the call's end; the end still belongs to the call.
+ */
+function callRow(items: Item[]): number {
+  for (let index = items.length - 1; index >= 0; index -= 1) if (items[index].kind !== "subagent") return index;
   return -1;
 }
 
@@ -444,6 +466,9 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       }, ...settled.slice(index + 1)];
     }
     case "tool_start": {
+      // The sub-agent tool is the card the conversation draws for the run itself; a row for the
+      // call as well would say the same thing twice.
+      if (ev.name === "agent") return items;
       const args = (ev.args ?? {}) as { command?: string; description?: string; query?: string; url?: string; path?: string; pattern?: string };
       const command = String(args.command ?? "");
       return [...items, {
@@ -453,28 +478,31 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       }];
     }
     case "tool_output": {
-      const last = items[items.length - 1];
+      const row = callRow(items);
+      const last = row < 0 ? undefined : items[row];
       if (last && last.kind === "tool") {
-        return [...items.slice(0, -1), { ...last, output: last.output + String(ev.delta ?? "") }];
+        return [...items.slice(0, row), { ...last, output: last.output + String(ev.delta ?? "") }, ...items.slice(row + 1)];
       }
       return items;
     }
     case "tool_end": {
+      if (ev.name === "agent") return items;
       const status: ToolStatus = ev.status === "denied" ? "denied"
         : ev.status === "stopped" ? "stopped"
           : ev.ok === false ? "error" : "success";
       const args = (ev.args ?? {}) as { command?: string; description?: string; query?: string; url?: string; path?: string; pattern?: string };
       const command = String(args.command ?? "");
-      const last = items[items.length - 1];
+      const row = callRow(items);
+      const last = row < 0 ? undefined : items[row];
       if (last && last.kind === "tool") {
-        return [...items.slice(0, -1), {
+        return [...items.slice(0, row), {
           ...last,
           name: last.name ?? String(ev.name ?? "bash"),
           target: last.target ?? toolTarget(args),
           output: String(ev.output ?? last.output),
           status,
           endedAt: at,
-        }];
+        }, ...items.slice(row + 1)];
       }
       return [...items, {
         id: nextId("t"), kind: "tool", command,
@@ -483,6 +511,7 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       }];
     }
     case "tool": {
+      if (ev.name === "agent") return items;
       const args = (ev.args ?? {}) as { command?: string; description?: string; query?: string; url?: string; path?: string; pattern?: string };
       const command = String(args.command ?? "");
       const status: ToolStatus = ev.ok === false ? "error" : "success";
@@ -583,6 +612,18 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
         prompt: String(ev.prompt ?? ""), reply: String(ev.reply ?? ""), ok: ev.ok !== false,
         ...(typeof ev.error === "string" && ev.error ? { error: ev.error } : {}), at,
       }];
+    case "subagent_start": {
+      // The card stands where the sub-agent began and stays there; what changes afterwards is how
+      // it stands, which is folded into the same row.
+      const row = subagentStarted(nextId("sa"), ev, at);
+      return row ? [...items, row] : items;
+    }
+    case "subagent_end":
+      return subagentEnded(items, ev, at);
+    case "subagent_notice":
+      // A background sub-agent finished and its report is being carried into the conversation as
+      // a turn of the model's own: a line says so where the turn it belongs to begins.
+      return [...items, { id: nextId("n"), kind: "note", text: "", note: "subagent-finished" }];
     case "approval_result": {
       const id = String(ev.id ?? "");
       // The answer ends the question. What the command then did is the tool row's own story, so
@@ -872,13 +913,11 @@ export default function App() {
   }, []);
 
   // A window that is not the workspace says so in its address: the shell opens this same page
-  // with `?window=approval` or `?window=quick`, and that view takes the workspace's place.
+  // with `?window=quick`, and that view takes the workspace's place. An approval is never a window.
   const windowKind = new URLSearchParams(window.location.search).get("window");
   return (
     <I18nProvider locale={locale}>
-      {windowKind === "approval" ? (
-        <ApprovalWindow />
-      ) : windowKind === "quick" ? (
+      {windowKind === "quick" ? (
         <QuickWindow />
       ) : (
         <>
@@ -1019,6 +1058,46 @@ function Workbench({ settings, changeSetting }: {
     setReviewSource(source);
     openPanel("review");
   }, [openPanel]);
+  /**
+   * What the three places that show sub-agents read: the thread's own rows, so the conversation's
+   * card, the capsule above the composer and the side panel cannot disagree.
+   */
+  const [subagentSelected, setSubagentSelected] = useState<string | null>(null);
+  // The choice belongs to the conversation it was made in.
+  useEffect(() => { setSubagentSelected(null); }, [sessionId]);
+  // The thread changes with every piece of a reply; the sub-agents' rows change only when one of
+  // them does, and the places that read them are drawn again only then.
+  const subagentRowsNext = useMemo(() => items.flatMap((row) => (row.kind === "subagent" ? [row] : [])), [items]);
+  const subagentRowsRef = useRef(subagentRowsNext);
+  if (subagentRowsRef.current.length !== subagentRowsNext.length
+    || subagentRowsRef.current.some((row, index) => row !== subagentRowsNext[index])) {
+    subagentRowsRef.current = subagentRowsNext;
+  }
+  const subagentRows = subagentRowsRef.current;
+  const openSubagent = useCallback((agentId: string) => {
+    setSubagentSelected(agentId);
+    openPanel("subagents");
+  }, [openPanel]);
+  const stopSubagent = useCallback(async (agentId: string): Promise<string | null> => {
+    if (!sessionId) return "No conversation is open.";
+    try {
+      await api.stopSubagent(sessionId, agentId);
+      return null;
+    } catch (failure) {
+      return failure instanceof Error ? failure.message : String(failure);
+    }
+  }, [sessionId]);
+  const subagentTrace = useCallback(
+    (agentId: string) => <SubagentTrace key={agentId} sessionId={sessionId} agentId={agentId} />,
+    [sessionId],
+  );
+  const subagentsApi = useMemo<SubagentsApi>(() => ({
+    rows: subagentRows,
+    selected: subagentSelected,
+    open: openSubagent,
+    stop: stopSubagent,
+    trace: subagentTrace,
+  }), [subagentRows, subagentSelected, openSubagent, stopSubagent, subagentTrace]);
   /** Close one tab: its neighbour takes over, and the column folds once the last one is gone. */
   const closeTab = useCallback((id: PanelId) => {
     const index = openPanels.indexOf(id);
@@ -1343,19 +1422,9 @@ function Workbench({ settings, changeSetting }: {
         if ((event.type === "queue_changed" || event.type === "unqueued") && event.state) {
           setSession(event.state as SessionState);
         }
-        // A question that arrives while the person is in another application gets a window of its
-        // own; with this window in front, the card in the conversation is the question.
-        if (event.type === "approval_request" && !document.hasFocus()) {
-          void bridge()?.openApprovalWindow?.({
-            approvalId: String(event.id ?? ""),
-            sessionId,
-            command: String(event.command ?? ""),
-            ...(typeof event.description === "string" ? { description: event.description } : {}),
-            ...(typeof event.reason === "string" ? { reason: event.reason } : {}),
-            ...(event.stale === true ? { stale: true } : {}),
-            ...(approvalPreview(event.preview) ? { preview: approvalPreview(event.preview) } : {}),
-          });
-        }
+        // A question is always the card in the conversation. It used to also get a window of its
+        // own while this window was not focused, and that window stayed up after the person came
+        // back — a second copy of a question already on screen (the user's mark, 2026-12-13).
         if (event.type === "todo") {
           setTodos(readTodos(event));
         }
@@ -2467,6 +2536,7 @@ function Workbench({ settings, changeSetting }: {
     // and a selection there is always an accident.
     <ImagePreviewContext.Provider value={openPicture}>
     <OpenReviewContext.Provider value={openReview}>
+    <SubagentsContext.Provider value={subagentsApi}>
     <div className="flex h-dvh select-none flex-col overflow-hidden bg-background text-foreground">
       <TitleBar onCommand={(name, value) => void runCommand(name, value)}
         sidebarOpen={sideOpen} panelOpen={rightOpen} terminalOpen={terminalOpen} />
@@ -3069,6 +3139,9 @@ function Workbench({ settings, changeSetting }: {
                     <span>{t(shortcut.label)}</span>
                   </li>
                 ))}
+                {/* The sub-agents still running, after the hints: an item of this row, so it takes
+                    its place in it and covers nothing. */}
+                <SubagentStatusChip />
               </ul>
             </div>
           </div>
@@ -3185,6 +3258,7 @@ function Workbench({ settings, changeSetting }: {
       <ImageLightbox picture={picture} onClose={() => setPicture(null)} />
       <AnimatedToastStack toasts={toasts} onDismiss={dismissToast} position="top-center" fixed />
     </div>
+    </SubagentsContext.Provider>
     </OpenReviewContext.Provider>
     </ImagePreviewContext.Provider>
   );
@@ -3488,6 +3562,7 @@ function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
                   : item.note === "retract-failed" ? t("retractFailed", { error: item.text })
                     : item.note === "retract-no-files" ? t("retractNoFiles")
                       : item.note === "retract-kept-files" ? t("retractKeptFiles")
+                      : item.note === "subagent-finished" ? t("subagentNotice")
                         : item.text;
   // A compaction or a retraction that was refused, or one whose files stayed as they were, is a
   // line here that is not a quiet aside.
@@ -4112,6 +4187,38 @@ function ScheduledRow({ item }: { item: Extract<Item, { kind: "scheduled" }> }) 
 }
 
 /**
+ * A sub-agent the turn started, as one line: which one ran, what it was asked to do, and how it
+ * stands — running until it has ended, then how it ended and nothing more. What it did is in the
+ * side panel, which the line opens: a line of this conversation is not where a second one fits.
+ */
+function SubagentCard({ item }: { item: SubagentRow }) {
+  const { t } = useI18n();
+  const { open } = useSubagents();
+  const status = t(subagentStatusKey(item.status));
+  return (
+    <button
+      type="button"
+      data-testid="subagent-card"
+      data-agent-id={item.agentId}
+      data-status={item.status}
+      onClick={() => open(item.agentId)}
+      aria-label={`${item.name}: ${status}`}
+      className={STEP_LINE}
+    >
+      <span className="grid size-3.5 shrink-0 place-items-center"><SubagentMark status={item.status} /></span>
+      <span className="shrink-0 text-caption">{item.name}</span>
+      <span data-line className="min-w-0 truncate text-caption text-tertiary">{item.description}</span>
+      <span
+        data-testid="subagent-card-status"
+        className={cn("shrink-0 text-caption", item.status === "failed" ? "text-pen-pink" : "text-muted-foreground")}
+      >
+        {status}
+      </span>
+    </button>
+  );
+}
+
+/**
  * One turn of the conversation: the person's message, then one message of the agent's holding
  * everything the turn produced in the order it happened — the calls, the approvals, the changes,
  * the reply. Each row is drawn by `ThreadItem`; calls that ran one after another are drawn
@@ -4160,8 +4267,9 @@ const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current,
   // and only once the turn is over.
   const stats = shown.find((row): row is StatsRow => row.kind === "stats");
   const lastReply = shown.reduce((last, row, index) => (row.kind === "assistant" ? index : last), -1);
-  // The last row that is content: a turn's totals are a row of their own and end nothing.
-  const lastRow = shown.reduce((last, row, index) => (row.kind === "stats" ? last : index), -1);
+  // The last row that is content: a turn's totals are a row of their own and end nothing, and so is
+  // a sub-agent's card — a delegation started in the background reports after the reply it follows.
+  const lastRow = shown.reduce((last, row, index) => (row.kind === "stats" || row.kind === "subagent" ? last : index), -1);
   // What can be done to a reply belongs to the end of a turn: while the turn is running its newest
   // reply is not the end of it, and a row of actions under it would stand between that message and
   // whatever the turn does next.
@@ -4172,6 +4280,17 @@ const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current,
   // cut the fold in two — while a lone call is drawn as itself, so it is never hidden behind a
   // summary. Everything else (the notes, the changed files, the reply) stays where it happened.
   const runs = stepRuns(shown);
+  // The files this turn wrote or edited, at its end. A path named twice is one row.
+  const turnFiles = useMemo(() => {
+    const seen = new Map<string, { path: string; name: string }>();
+    for (const row of shown) {
+      // Only what a call actually changed: a refused or failed write changed nothing, and a path
+      // it named may lead anywhere.
+      if (row.kind !== "tool" || (row.name !== "write" && row.name !== "edit") || !row.target || row.status !== "success") continue;
+      seen.set(row.target, { path: row.target, name: row.target.split(/[\\/]/).pop() || row.target });
+    }
+    return [...seen.values()];
+  }, [shown]);
   const runAt = new Map(runs
     .filter((run) => run.tools > 1)
     .flatMap((run) => run.rows.map((row) => [row.index, run] as const)));
@@ -4292,6 +4411,9 @@ const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current,
                 </div>
               );
             })}
+            {/* The files the turn wrote or edited, at its end, each with a way to read it and a
+                menu to open it in an editor this machine has. */}
+            {turnFiles.length > 0 ? <TurnFiles files={turnFiles} cwd={cwd} /> : null}
           </MessageContent>
         </Message>
       ) : null}
@@ -4335,6 +4457,276 @@ function TurnFooter({ stats, startedAt }: { stats: StatsRow; startedAt?: number 
       ) : null}
       {cached !== null ? <span data-testid="turn-cache">{t("turnCacheHit", { percent: cached })}</span> : null}
       {stats.diverged > 0 ? <span data-testid="turn-prefix-changed">{t("turnPrefixChanged", { count: stats.diverged })}</span> : null}
+    </div>
+  );
+}
+
+/** How tall a sub-agent's task is kept while it is folded: four lines or so. */
+const TASK_FOLDED_HEIGHT = 72;
+
+/**
+ * What the sub-agent was asked, as the model wrote it. A task is Markdown — its title line, a
+ * quote of the person's words, a list of what counts as done — so it is drawn the way a reply is,
+ * not as the marks themselves (the user's mark of that, 2026-12-13: 「会有 > …-」). A long one is
+ * folded to a few lines until the person opens it, and folds again when they close it.
+ */
+function SubagentTask({ text }: { text: string }) {
+  const { t } = useI18n();
+  const reduce = useReducedMotion() ?? false;
+  const [open, setOpen] = useState(false);
+  /**
+   * Whether there is more than a folded box shows, decided from the words themselves — four lines
+   * or a few hundred characters — not by measuring after the first paint. A measurement would set
+   * the height after the component had already drawn at "auto", and every switch between
+   * sub-agents would then play the fold: the task unrolled in full and shrank again. Animation is
+   * for what the person does, never for a panel being opened.
+   */
+  const long = useMemo(() => text.length > 240 || text.split("\n").length > 4, [text]);
+  const body = useMemo(() => (
+    <div className="prose prose-sm max-w-none break-words pb-1 pl-2 [overflow-wrap:anywhere] dark:prose-invert">
+      <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownCode}>{text}</ReactMarkdown>
+    </div>
+  ), [text]);
+  return (
+    <div data-testid="subagent-task" data-open={open ? "true" : "false"} data-long={long ? "true" : "false"} className="w-full border-l border-border">
+      <motion.div
+        initial={false}
+        animate={{ height: open || !long ? "auto" : TASK_FOLDED_HEIGHT }}
+        // Eased rather than sprung: a sprung height overshoots, and a line shows again after it
+        // had been folded away.
+        transition={reduce ? { duration: 0 } : { duration: 0.2, ease: "easeOut" }}
+        className="relative overflow-hidden"
+      >
+        {body}
+        {/* The fold: the last line fades into the surface, so it reads as cut off rather than ended. */}
+        <div
+          aria-hidden="true"
+          className={cn("pointer-events-none absolute inset-x-0 bottom-0 h-6 bg-gradient-to-b from-transparent to-background transition-opacity", open ? "opacity-0" : "opacity-100")}
+        />
+      </motion.div>
+      {long || open ? (
+        <button
+          type="button"
+          aria-expanded={open}
+          data-testid="subagent-task-toggle"
+          onClick={() => setOpen(!open)}
+          className={cn(STEP_LINE, "w-auto")}
+        >
+          <RowTriangle open={open} />
+          <span>{open ? t("subagentTaskLess") : t("subagentTaskMore")}</span>
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+/** Nothing to approve: a sub-agent's record holds no question for the person. */
+const answerNobody = async (): Promise<void> => {};
+
+/**
+ * What one sub-agent did, read-only, in the side panel: its task, then the rows of its work drawn
+ * the way a turn of this conversation is drawn — the thoughts, the calls, the reply. The service
+ * keeps the record and hands it over from a cursor, so it is read again while the sub-agent runs
+ * and once more when it has ended, and then no more. The box keeps to the newest row while the
+ * reader is at the end, and stops following when they scroll back.
+ */
+function SubagentTrace({ sessionId, agentId }: { sessionId: string | null; agentId: string }) {
+  const { t } = useI18n();
+  const status = useSubagents().rows.find((row) => row.agentId === agentId)?.status ?? "running";
+  const running = status === "running";
+  const [items, setItems] = useState<Item[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  /** How far into the record has been read: the number of its last line. */
+  const cursor = useRef(0);
+  // Another sub-agent, or another conversation, is another record: neither the rows nor the place
+  // in it carry over.
+  useEffect(() => {
+    cursor.current = 0;
+    setItems([]);
+    setError(null);
+  }, [sessionId, agentId]);
+  useEffect(() => {
+    if (!sessionId) return;
+    let alive = true;
+    let timer = 0;
+    // One read at a time: a long record is read in parts, and a part still being read when the
+    // next moment comes would ask for the same lines twice.
+    let reading = false;
+    const read = async (): Promise<void> => {
+      if (reading) return;
+      reading = true;
+      try {
+        // The record comes in parts; a full part means there is more, and it is read at once rather
+        // than a moment later, so a long record opens whole.
+        for (;;) {
+          const before = cursor.current;
+          const data = await api.subagentTrace(sessionId, agentId, before);
+          if (!alive) return;
+          cursor.current = data.cursor;
+          setItems((current) => data.events.reduce((rows, event) => reduceEvent(rows, event, false), current));
+          setError(null);
+          if (!data.more || (data.cursor === before && data.events.length === 0)) break;
+        }
+      } catch (failure) {
+        // Said where the rows would be. While the sub-agent runs the record is read again, and a
+        // later read that works takes the line away.
+        if (alive) setError(failure instanceof Error ? failure.message : String(failure));
+      } finally {
+        reading = false;
+      }
+    };
+    void read();
+    // The last read is the one that follows the ending: it brings whatever the run wrote last.
+    if (running) timer = window.setInterval(() => void read(), 800);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [sessionId, agentId, running]);
+  /** Whether the box keeps to the newest row; the reader scrolling back turns it off. */
+  const following = useRef(true);
+  const box = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    const node = box.current;
+    if (!node || !following.current) return;
+    node.scrollTop = node.scrollHeight;
+  }, [items]);
+  // Once the run is over nothing of it is still arriving. A reply it left open — a run that was
+  // stopped, or cut off — is shown whole, the way a turn's last reply is when the turn ends.
+  const settled = useMemo(
+    () => (running ? items : items.map((row) => (row.kind === "assistant" && row.live ? { ...row, live: false } : row))),
+    [items, running],
+  );
+  const runs = stepRuns(settled);
+  const runAt = new Map(runs
+    .filter((run) => run.tools > 1)
+    .flatMap((run) => run.rows.map((row) => [row.index, run] as const)));
+  const task = settled.find((row) => row.kind === "user");
+  return (
+    <div
+      ref={box}
+      data-testid="subagent-trace"
+      data-status={status}
+      onScroll={(event) => {
+        const node = event.currentTarget;
+        following.current = node.scrollHeight - node.scrollTop - node.clientHeight <= 24;
+      }}
+      className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto p-2"
+    >
+      {task?.kind === "user" ? <SubagentTask text={task.text} /> : null}
+      {settled.map((item, index) => {
+        // The task is said above, and the totals are this conversation's concern, not the panel's.
+        if (item.kind === "user" || item.kind === "stats") return null;
+        const run = runAt.get(index);
+        // A group is drawn once, where its first call happened.
+        if (run) {
+          if (index !== run.at) return null;
+          return (
+            <StepGroup key={`group-${item.id}`} rows={run.rows} cwd="" sessionId={sessionId}
+              onApprove={answerNobody} showThinking />
+          );
+        }
+        return (
+          <div key={item.id} className="w-full">
+            <ThreadItem
+              item={item}
+              cwd=""
+              sessionId={sessionId}
+              live={running && index === settled.length - 1}
+              onApprove={answerNobody}
+              // The panel is where the whole of the work is read: a thought is never folded away.
+              showThinking
+            />
+          </div>
+        );
+      })}
+      {running ? <StatusLine text={t("subagentRunning")} /> : null}
+      {error ? (
+        <p data-testid="subagent-trace-error" className="text-caption text-pen-pink">{t("subagentLoadFailed", { error })}</p>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * The files one turn wrote or edited, at the end of the turn: a row each, with a way to read it
+ * here and a menu to open it in an editor this machine has. A turn that wrote nothing draws
+ * nothing.
+ */
+function TurnFiles({ files, cwd }: { files: { path: string; name: string }[]; cwd: string }) {
+  const { t } = useI18n();
+  const [failure, setFailure] = useState<string | null>(null);
+  const read = async (path: string, name: string): Promise<void> => {
+    setFailure(null);
+    try {
+      const file = await api.file(cwd, path);
+      if (file.kind !== "text" || !file.text) {
+        // A picture or a file too large to read here still opens where the system or an editor
+        // would: the row names the path, and the menu is right beside it.
+        await api.openWith(cwd, "code", path);
+        return;
+      }
+      const opened = await Promise.resolve(bridge()?.openFileWindow?.({
+        title: name, text: file.text,
+        dark: document.documentElement.classList.contains("dark"),
+      }));
+      if (opened && opened.ok === false) setFailure(t("turnFilesFailed", { error: "the window refused it" }));
+    } catch (error) {
+      setFailure(t("turnFilesFailed", { error: error instanceof Error ? error.message : String(error) }));
+    }
+  };
+  const openWith = async (editor: string, path: string): Promise<void> => {
+    setFailure(null);
+    try {
+      await api.openWith(cwd, editor, path);
+    } catch (error) {
+      setFailure(t("turnFilesFailed", { error: error instanceof Error ? error.message : String(error) }));
+    }
+  };
+  return (
+    <div data-testid="turn-files" className="mt-2 w-full">
+      <p className="px-1 text-caption text-tertiary">{t("turnFiles", { count: files.length })}</p>
+      <ul className="mt-1 flex flex-col gap-0.5">
+        {files.map((file) => (
+          <li key={file.path} className="flex min-w-0 items-center gap-2 rounded-lg px-1 py-1 hover:bg-hover">
+            <FileCode2 className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+            <button
+              type="button"
+              data-testid="turn-file"
+              data-path={file.path}
+              onClick={() => void read(file.path, file.name)}
+              className="flex min-w-0 flex-1 items-baseline gap-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <span className="shrink-0 text-caption text-foreground">{file.name}</span>
+              <span className="min-w-0 truncate text-caption text-tertiary">{file.path}</span>
+            </button>
+            <Button variant="ghost" size="sm" className="h-6 shrink-0 px-2 text-caption" onClick={() => void read(file.path, file.name)}>
+              {t("turnFilesOpen")}
+            </Button>
+            <DropdownMenu>
+              <DropdownMenuTrigger>
+                <Button variant="ghost" size="sm" className="h-6 shrink-0 gap-0.5 px-1.5 text-caption" data-testid="turn-file-open-with">
+                  <span>{t("turnFilesOpenWith")}</span>
+                  <ChevronDown className="size-3 text-tertiary" aria-hidden="true" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" sideOffset={6} className="min-w-36">
+                {[["code", "VS Code"], ["cursor", "Cursor"], ["windsurf", "Windsurf"], ["zed", "Zed"]].map(([editor, label]) => (
+                  <DropdownMenuItem
+                    key={editor}
+                    onSelect={() => void openWith(editor, file.path)}
+                    textValue={label}
+                    data-testid={`turn-file-editor-${editor}`}
+                  >
+                    {label}
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </li>
+        ))}
+      </ul>
+      {failure ? <p className="px-1 pt-1 text-caption text-pen-pink">{failure}</p> : null}
     </div>
   );
 }
@@ -4469,6 +4861,7 @@ const ThreadItem = memo(function ThreadItem({ item, cwd, sessionId, live, onAppr
   if (item.kind === "assistant") return <ReplyRow item={item} fork={fork} final={final} />;
   if (item.kind === "tool") return <StepRow item={item} />;
   if (item.kind === "scheduled") return <ScheduledRow item={item} />;
+  if (item.kind === "subagent") return <SubagentCard item={item} />;
   if (item.kind === "approval") {
     const reason = item.reason === "plan" ? t("approvalReasonPlan")
       : item.reason === "outside" ? t("approvalReasonOutside")

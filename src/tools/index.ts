@@ -10,7 +10,7 @@
 import type { ContentPart } from "../types.js";
 import { sanitizeUrl } from "../trace.js";
 import { blockedNetworkUrl } from "../policy.js";
-import { BASH_TOOL, TOOL_SEARCH_TOOL } from "../prompt.js";
+import { AGENT_TOOL, BASH_TOOL, SEND_MESSAGE_TOOL, TOOL_SEARCH_TOOL } from "../prompt.js";
 import { FETCH_TOOL, runFetch, type FetchOptions } from "./fetch.js";
 import { WEBSEARCH_TOOL, runWebsearch, type WebsearchOptions } from "./websearch.js";
 import { READ_TOOL, runRead } from "./read.js";
@@ -123,7 +123,7 @@ export interface BuiltinToolSummary {
  * The loader is listed too, so it can be seen and switched off like any other built-in.
  */
 export function builtinToolSummaries(): BuiltinToolSummary[] {
-  return [BASH_TOOL(), ...BUILTIN_TOOL_DEFINITIONS, TOOL_SEARCH_TOOL()].flatMap((definition) => {
+  return [AGENT_TOOL(), SEND_MESSAGE_TOOL(), BASH_TOOL(), ...BUILTIN_TOOL_DEFINITIONS, TOOL_SEARCH_TOOL()].flatMap((definition) => {
     const name = toolDefinitionName(definition);
     if (name === null) return [];
     const description = (definition as { function?: { description?: unknown } }).function?.description;

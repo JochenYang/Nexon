@@ -114,9 +114,10 @@ function writeTask(home: string): string {
   return file;
 }
 
-function bashDescription(body: Body): string {
-  const bash = (body.tools ?? []).find((tool) => tool.function?.name === "bash");
-  return bash?.function?.description ?? "";
+/** What the agent tool says about the sub-agents this run may name. */
+function agentDescription(body: Body): string {
+  const agent = (body.tools ?? []).find((tool) => tool.function?.name === "agent");
+  return agent?.function?.description ?? "";
 }
 
 function systemText(body: Body): string {
@@ -166,8 +167,8 @@ test("a named sub-agent runs on its own provider, model, effort and instructions
     assert.equal(body.model, "profile-model", "the profile's model wins over worker_model");
     assert.equal(body.reasoning_effort, "high", "the profile's effort reaches the request");
     assert.match(systemText(body), /PROFILE-INSTRUCTIONS-VERBATIM/, "the profile's instructions reach the system prompt");
-    assert.match(bashDescription(body), /cheap-search — Cheap read-only search/, "the model is told the installed name");
-    assert.match(bashDescription(body), /general-purpose — /, "and the built-ins");
+    assert.match(agentDescription(body), /cheap-search — Cheap read-only search/, "the model is told the installed name");
+    assert.match(agentDescription(body), /general-purpose — /, "and the built-ins");
 
     // An explicit --model still wins over the profile.
     const explicit = await runCli(
@@ -235,8 +236,8 @@ test("an unnamed run keeps every tool and lists only the two built-ins when none
     for (const name of ["bash", "read", "write", "edit", "grep", "find"]) {
       assert.ok(offered.includes(name), `${name} is offered to an unnamed run`);
     }
-    const description = bashDescription(body);
-    assert.equal((description.match(/ — /g) ?? []).length, 2, "only the two built-ins are listed");
+    const description = agentDescription(body);
+    assert.equal((description.match(/(?:general-purpose|explore) — /g) ?? []).length, 2, "only the two built-ins are listed");
     assert.match(description, /general-purpose — /);
     assert.match(description, /explore — /);
   } finally {

@@ -159,7 +159,7 @@ test("the prompt says what lasts, what does not, and that writing waits for the 
     assert.match(prompt, /What the repository already records/);
     assert.match(prompt, /only matters to this conversation/);
     assert.match(prompt, /Never put a credential, a key or a token in an entry/);
-    assert.match(prompt, /Tools: bash, read, write, edit, grep, find, fetch, websearch, memory, session_search\./);
+    assert.match(prompt, /Tools: agent, send_message, bash, read, write, edit, grep, find, fetch, websearch, memory, session_search\./);
 
     // The index block is what the settings page's route reads too, so the two cannot drift.
     const index = memoryIndexText({ home, cwd });
@@ -193,7 +193,7 @@ test("a session in a folder that is not trusted is told nothing about memory", (
   try {
     const prompt = RUNTIME_PROMPT(path.join(cwd, "s", "transcript.json"), { home, cwd });
     assert.ok(!prompt.includes("Memory:"));
-    assert.match(prompt, /Tools: bash, read, write, edit, grep, find, fetch, websearch, session_search\./);
+    assert.match(prompt, /Tools: agent, send_message, bash, read, write, edit, grep, find, fetch, websearch, session_search\./);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
     fs.rmSync(cwd, { recursive: true, force: true });

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import fs from "node:fs";
 import path from "node:path";
 import { Agent } from "./agent.js";
 import { loadConfig, loadHomeConfig } from "./config.js";
@@ -15,6 +16,11 @@ import {
   type NexonDirPin,
 } from "./unattended.js";
 import { oneLine } from "./text.js";
+import { redactSecrets } from "./memory.js";
+import {
+  appendTraceLine, newSubagentId, stopPath, SUBAGENT_ID, tracePath, TRACED_EVENTS, writeRun,
+  type SubagentRun, type SubagentStatus,
+} from "./subagent-runs.js";
 import type { Config } from "./types.js";
 
 const args = process.argv.slice(2);
@@ -243,6 +249,14 @@ async function runTask(task: string): Promise<void> {
     process.exitCode = 2;
     return;
   }
+  // Where a spawned run registers itself. An empty or relative value is not a folder: the run then
+  // behaves exactly as a one-off command always has.
+  const envFolder = process.env.NEXON_SUBAGENTS;
+  const subagentFolder = typeof envFolder === "string" && envFolder !== "" && path.isAbsolute(envFolder)
+    ? envFolder : undefined;
+  const taskLine = oneLine(task);
+  // A task file's title line carries its heading marks, which are not part of what was asked.
+  const taskDescription = taskLine.replace(/^#{1,6}\s+/, "").slice(0, 200);
   // The person's own `<home>/config.json` is the floor for a task run: the turn cap, recursion
   // depth, timeouts and compaction settings they chose apply here too. An explicit `--config`
   // replaces it rather than being layered on top, so what the caller passed is all there is.
@@ -372,6 +386,27 @@ async function runTask(task: string): Promise<void> {
       }));
     },
   });
+  // Set once the run has registered itself; the events the page draws then go to the trace too,
+  // whether or not `--quiet` keeps them off stderr.
+  let traceFile: string | null = null;
+  /** Set once the run looks for the parent's request that it end; cleared when the run is over. */
+  let stopWatch: NodeJS.Timeout | null = null;
+  /** Where that request would be, once the run has registered itself. */
+  let askedPath: string | null = null;
+  /**
+   * What the model is thinking, held until the thought is over. The trace keeps a thought the way
+   * the conversation's own record keeps one: whole, once, and with anything shaped like a key taken
+   * out. A key arrives from the provider in pieces, so there is nothing to take out of the pieces
+   * one by one — only the whole thought can be read for one.
+   */
+  let thought = "";
+  let thoughtStartedAt = 0;
+  const keepThought = (): void => {
+    const whole = thought;
+    thought = "";
+    if (traceFile === null || !whole) return;
+    appendTraceLine(traceFile, "reasoning", { delta: redactSecrets(whole) }, thoughtStartedAt);
+  };
   try {
     agent = new Agent({
       sessionDir,
@@ -382,10 +417,26 @@ async function runTask(task: string): Promise<void> {
       ...(workerProvider ? { providerId: workerProvider } : {}),
       ...(subagent && subagent.instructions.trim() ? { promptSuffix: subagent.instructions } : {}),
       ...(subagent && subagent.tools !== null ? { allowedTools: subagent.tools } : {}),
+      // A registered run shows its long command's output while it runs: that is the progress the
+      // parent's page draws. A plain one-off run keeps the environment it always had.
+      ...(subagentFolder ? { subagentFolder, progressUpdates: true } : {}),
       useJsonProvider: useJson,
       resume,
       hooks,
       onEvent: (kind, data) => {
+        if (traceFile !== null) {
+          if (kind === "reasoning") {
+            if (!thought) thoughtStartedAt = Date.now() / 1000;
+            thought += String((data as { delta?: unknown }).delta ?? "");
+          } else if (kind !== "stream") {
+            // Anything else the run does means the thought is over. The provider's stream events
+            // are left out altogether: each is a piece of something the run's own events say once
+            // already, and one arrives between every two pieces of a thought. Of the run's own
+            // events only those the page draws are kept: nothing that is not shown is written down.
+            keepThought();
+            if (TRACED_EVENTS.has(kind)) appendTraceLine(traceFile, kind, data, Date.now() / 1000);
+          }
+        }
         if (quiet) return;
         if (kind === "model_call" || kind === "done" || kind === "error" || kind === "context_edit") {
           console.error(`[nexon:${kind}]`, JSON.stringify(data));
@@ -403,11 +454,99 @@ async function runTask(task: string): Promise<void> {
     process.exitCode = 2;
     return;
   }
+
+  const startedMs = Date.now();
+  let registration: SubagentRun | null = null;
+  if (subagentFolder !== undefined) {
+    const parent = process.env.NEXON_SUBAGENT_PARENT;
+    const run: SubagentRun = {
+      id: newSubagentId(),
+      name: subagentName ?? "general-purpose",
+      description: taskDescription,
+      parent: typeof parent === "string" && SUBAGENT_ID.test(parent) ? parent : null,
+      pid: process.pid,
+      startedAt: startedMs / 1000,
+      status: "running",
+      endedAt: null,
+      durationMs: null,
+      toolCalls: null,
+      modelCalls: null,
+    };
+    // Registering is a convenience for the parent, never a condition for the task: a folder that
+    // refuses the write leaves a working one-off run, just without a card.
+    if (writeRun(subagentFolder, run)) {
+      registration = run;
+      traceFile = tracePath(subagentFolder, run.id);
+      appendTraceLine(traceFile, "task", { text: task }, startedMs / 1000);
+      // A run this one spawns names it as its parent. The bash tool reads this environment, so the
+      // number travels down without changing the model's view of the command.
+      process.env.NEXON_SUBAGENT_PARENT = run.id;
+      // The parent ends this run by asking: it writes `<id>.stop` beside the registration, and the
+      // run ends itself the way a stopped turn does, with the command it is running. Nothing ends
+      // it from outside, so no process number ever has to be trusted — least of all one written in
+      // a file, which a command can write. The request is a plain file and nothing else: a folder
+      // of that name is not one and is left alone, and nothing that happens while looking for it
+      // may end the run — the security review of 2026-12-13 had a folder there crash it.
+      const askedFor = stopPath(subagentFolder, run.id);
+      askedPath = askedFor;
+      let endedByRequest = false;
+      stopWatch = setInterval(() => {
+        if (endedByRequest) return;
+        let asked = false;
+        try { asked = fs.lstatSync(askedFor).isFile(); } catch { /* not asked yet */ }
+        if (!asked) return;
+        endedByRequest = true;
+        try { fs.rmSync(askedFor, { force: true }); } catch { /* it could not be taken away; the run still ends */ }
+        agent?.interrupt();
+      }, 250);
+      stopWatch.unref?.();
+      if (process.platform !== "win32") {
+        // A parent that signals says the same thing as its request file.
+        const onSignal = (): void => { agent?.interrupt(); };
+        process.once("SIGTERM", onSignal);
+        process.once("SIGINT", onSignal);
+      }
+    }
+  }
+
+  const finishRegistration = (status: string, meta: { toolCalls: number; modelCalls: number }): void => {
+    // A request that comes now is for a run that is over: the look for it stops, and one that
+    // landed between the last look and this moment is taken away with it.
+    if (stopWatch !== null) {
+      clearInterval(stopWatch);
+      stopWatch = null;
+    }
+    if (askedPath !== null) {
+      try { fs.rmSync(askedPath, { force: true }); } catch { /* nothing was asked, or it is not this run's to remove */ }
+      askedPath = null;
+    }
+    // A run stopped while the model was thinking still keeps what it had thought by then.
+    keepThought();
+    if (registration === null || subagentFolder === undefined) return;
+    const endedMs = Date.now();
+    const finalStatus: SubagentStatus = status === "done" ? "done"
+      : status === "interrupted" ? "interrupted" : "failed";
+    writeRun(subagentFolder, {
+      ...registration,
+      status: finalStatus,
+      endedAt: endedMs / 1000,
+      durationMs: Math.max(0, endedMs - startedMs),
+      toolCalls: meta.toolCalls,
+      modelCalls: meta.modelCalls,
+    });
+    registration = null;
+  };
+
   // Nobody is at the screen: the scheduled permission mode decides, and anything it would ask
   // about is refused.
   agent.setGate(async (command, tool) => unattendedGate(command, scheduledMode(home), cwd, home, tool));
 
-  const result = await agent.run();
+  // A run that throws still says so in its registration before the error goes on.
+  const result = await agent.run().catch((err: unknown) => {
+    finishRegistration("error", agent.meta);
+    throw err;
+  });
+  finishRegistration(result.status, result.meta);
   // The report is the folder's record; the command line is where its absence ends a process.
   // An embedded service session keeps running with the run's own status instead.
   const reportFailure = agent?.reportFailure ?? null;

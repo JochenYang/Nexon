@@ -25,8 +25,16 @@ export type EffortLevel = (typeof EFFORT_LEVELS)[number];
 /** The square's side and the distance between squares, in pixels. */
 const CELL = 2;
 const PITCH = 5;
-/** The knob's diameter; it overhangs the fill by half of it at each end. */
-const KNOB = 22;
+/** The track's height and the width of its border, in pixels; the track's own height is set from it. */
+const TRACK = 26;
+const EDGE = 1;
+/**
+ * The knob's diameter: the track's height inside its border. So the knob fills the track from its
+ * top line to its bottom line and reads as the fill's own rounded end. Until 2026-12-13 it was two
+ * pixels short and drawn with an edge, which left a gap above and below it and cut the track in
+ * two wherever the level was not the highest.
+ */
+const KNOB = TRACK - 2 * EDGE;
 /**
  * How far past an end of the track the knob may travel, as a fraction of the track's travel. The
  * spring passes its stop a little; more than this would carry the knob past the padding of the
@@ -36,6 +44,20 @@ const OVERSHOOT = 0.03;
 /** The spring: its stiffness, and the damping that leaves one small pass beyond the stop. */
 const STIFFNESS = 620;
 const DAMPING = 36;
+/**
+ * Where, along the track, a passed stop stops taking the ahead colour. Nearer the start the fill
+ * is still pale — the lightest ink on paper, grey light ink on the dark theme — and a dot of the
+ * reverse colour would show less there than the ahead colour does, a little stronger.
+ */
+const TICK_NEAR = 0.25;
+/**
+ * Where, along the track, a passed stop on the dark theme takes the dark dot: by here the fill has
+ * turned from grey light ink towards the highlighter, which a dark dot shows on and a light one
+ * does not.
+ */
+const TICK_FAR = 0.5;
+/** How much the stop under the pointer grows: a 3px dot becomes one of about 7px. */
+const TICK_HOVER_SCALE = 2.2;
 
 /** A fixed number in [0, 1) for one place in the field. */
 function seedOf(index: number): number {
@@ -86,6 +108,21 @@ export function EffortSlider({ value, onChange, label, levels = EFFORT_LEVELS, d
   targetRef.current = placeOf(shown);
   /** Puts the knob and the field at the chosen level without animation; set while the track is drawn. */
   const placeNow = useRef<() => void>(() => {});
+  // The stop under the pointer, so the level a click would select is seen before the click. It
+  // grows that one stop and nothing else: the colour of a stop says whether the level has been
+  // passed, and a pointer that recoloured one would read as the level having changed.
+  const [hovered, setHovered] = useState<number | null>(null);
+  useEffect(() => {
+    if (hovered !== null && hovered >= stops.length) setHovered(null);
+  }, [stops.length, hovered]);
+  /** The level a pointer at this place on the page would choose. */
+  const levelAt = (clientX: number): number => {
+    const track = trackRef.current;
+    if (!track) return 0;
+    const box = track.getBoundingClientRect();
+    const across = (clientX - box.left - KNOB / 2) / Math.max(1, box.width - KNOB);
+    return Math.round(Math.max(0, Math.min(1, across)) * (stops.length - 1));
+  };
   // Read from the system, and read again when the person changes the setting while the track is shown.
   const [reduced, setReduced] = useState(() => window.matchMedia("(prefers-reduced-motion: reduce)").matches);
   useEffect(() => {
@@ -229,12 +266,7 @@ export function EffortSlider({ value, onChange, label, levels = EFFORT_LEVELS, d
     onChange(next);
   };
   const pickFrom = (clientX: number) => {
-    const track = trackRef.current;
-    if (!track) return;
-    const box = track.getBoundingClientRect();
-    const across = (clientX - box.left - KNOB / 2) / Math.max(1, box.width - KNOB);
-    const index = Math.round(Math.max(0, Math.min(1, across)) * (stops.length - 1));
-    choose(stops[index]);
+    choose(stops[levelAt(clientX)]);
   };
   const step = (direction: number) => {
     const index = Math.max(0, Math.min(stops.length - 1, stops.indexOf(shownRef.current) + direction));
@@ -257,17 +289,24 @@ export function EffortSlider({ value, onChange, label, levels = EFFORT_LEVELS, d
       data-levels={stops.join(" ")}
       onPointerDown={(event) => {
         event.currentTarget.setPointerCapture(event.pointerId);
+        // A press starts a drag, and the knob is the mark during a drag: a stop left lit under a
+        // pointer about to move away from it would name a level the person is leaving.
+        setHovered(null);
         pickFrom(event.clientX);
       }}
-      onPointerMove={(event) => { if (event.buttons === 1) pickFrom(event.clientX); }}
+      onPointerMove={(event) => { if (event.buttons === 1) pickFrom(event.clientX); else setHovered(levelAt(event.clientX)); }}
+      onPointerLeave={() => { setHovered(null); }}
       onKeyDown={(event) => {
         if (event.key === "ArrowLeft" || event.key === "ArrowDown") { event.preventDefault(); step(-1); }
         else if (event.key === "ArrowRight" || event.key === "ArrowUp") { event.preventDefault(); step(1); }
         else if (event.key === "Home") { event.preventDefault(); choose(stops[0]); }
         else if (event.key === "End") { event.preventDefault(); choose(stops[stops.length - 1]); }
       }}
+      // The height is written rather than named in a class: the knob is sized from the same
+      // number, and the two must not be able to disagree.
+      style={{ height: TRACK }}
       className={cn(
-        "relative h-[26px] w-full cursor-pointer touch-none rounded-full border border-border bg-muted select-none",
+        "relative w-full cursor-pointer touch-none rounded-full border border-border bg-muted select-none",
         // The theme's own colours, as design.md names them: ink that thickens to the right, with
         // paper-coloured squares; light ink ending in the highlighter on the dark theme.
         "[--effort-a:#9aa1ab] [--effort-b:#555d6a] [--effort-c:#23262d] [--effort-dot:#fbfaf5]",
@@ -275,41 +314,103 @@ export function EffortSlider({ value, onChange, label, levels = EFFORT_LEVELS, d
         // --effort-x is the fill's place from 0 to 1 and --effort-knob the knob's own, which the
         // spring may carry a little past an end; every layer below is placed from one of them.
         "[--effort-x:0] [--effort-knob:0] [--effort-glow:0]",
-        dimmed && "opacity-60",
+        // The stops. A stop ahead of the knob is faint ink on the light track (light ink on the dark
+        // track); one the knob has passed is the colour that shows on the fill where it stands, on
+        // paper the reverse of the ink and on the dark theme the reverse of the light fill. Both
+        // fills start pale, so a passed stop nearest the knob's start takes the ahead colour, a
+        // little stronger: on pale nothing lighter shows. The strength is what a pointer on the
+        // track changes, and only for the stop under it.
+        "[--effort-tick:#23262d] [--effort-tick-at:0.34] [--effort-tick-on:#fbfaf5] [--effort-tick-on-far:#fbfaf5]"
+          + " [--effort-tick-on-at:0.55] [--effort-tick-on-hover:0.92] [--effort-tick-on-far-at:0.55] [--effort-tick-on-far-hover:0.92]",
+        "dark:[--effort-tick:#f5f2e8] dark:[--effort-tick-at:0.30] dark:[--effort-tick-on:#f5f2e8] dark:[--effort-tick-on-far:#1d2025]"
+          + " dark:[--effort-tick-on-at:0.55] dark:[--effort-tick-on-hover:0.92] dark:[--effort-tick-on-far-at:0.8] dark:[--effort-tick-on-far-hover:1]",
+        // The knob's face takes the colour that stands out on this theme's track: the track is pale
+        // on paper and dark on the dark theme, so the face is ink there and light ink here. It has
+        // no edge of its own: the ring around it is the track's colour (see the knob below).
+        "[--effort-knob-face:#23262d] dark:[--effort-knob-face:#f5f2e8]",
       )}
     >
       {/* The fill, cut off at the knob's front edge. */}
       <span
         aria-hidden="true"
-        className="absolute inset-0 rounded-full bg-[linear-gradient(90deg,var(--effort-a),var(--effort-b)_55%,var(--effort-c))] [clip-path:inset(0_calc((1-var(--effort-x))*100%)_0_0)]"
+        className={cn(
+          "absolute inset-0 rounded-full bg-[linear-gradient(90deg,var(--effort-a),var(--effort-b)_55%,var(--effort-c))] [clip-path:inset(0_calc((1-var(--effort-x))*100%)_0_0)]",
+          dimmed && "opacity-60",
+        )}
       />
-      <canvas ref={canvasRef} aria-hidden="true" className="absolute inset-0 h-full w-full rounded-full" />
-      {/* A stopper for each level, so the steps can be counted without reading the label. */}
+      <canvas
+        ref={canvasRef}
+        aria-hidden="true"
+        className={cn("absolute inset-0 h-full w-full rounded-full", dimmed && "opacity-60")}
+      />
+      {/* A stop for each level, so the steps can be counted without reading the label: a small
+          solid dot, faint at rest. The stop under the pointer grows and takes its colour whole; the
+          others keep their rest look, because a stop's colour says whether its level has been
+          passed and only its size says where the pointer is. It is scaled rather than sized so it
+          grows about its own centre, and the transition names the scale alone so a level change —
+          a colour swap on the stops — stays instant. Until 2026-12-13 the stops carried colour
+          classes this theme does not define (`ink-500`, `highlighter-400`, `night-ink-soft`), so
+          they were drawn as nothing at all, and with no level chosen the whole track was dimmed
+          with them. The fill, the field, the glow and the knob are dimmed now and the stops are
+          not: they are the scale, not the choice. */}
       {stops.map((level, at) => {
         const across = stops.length === 1 ? 0 : at / (stops.length - 1);
+        // With no level chosen the track only shows where "medium" is, faintly: nothing is passed.
+        const passed = at <= index && !dimmed;
+        // A passed stop's colour by where it stands (see the variables on the track): the reverse
+        // of the fill from TICK_NEAR on, and dark instead of light on the dark theme past TICK_FAR.
+        const colour = !passed || across <= TICK_NEAR ? "var(--effort-tick)" : across > TICK_FAR ? "var(--effort-tick-on-far)" : "var(--effort-tick-on)";
+        const rest = !passed || across <= TICK_NEAR
+          ? passed ? "var(--effort-tick-on-at)" : "var(--effort-tick-at)"
+          : across > TICK_FAR ? "var(--effort-tick-on-far-at)" : "var(--effort-tick-on-at)";
+        const strength = !passed || across <= TICK_FAR ? "var(--effort-tick-on-hover)" : "var(--effort-tick-on-far-hover)";
+        const underPointer = hovered === at;
         return (
           <span
             key={level}
             aria-hidden="true"
+            data-testid={`effort-tick-${level}`}
+            data-on={passed ? "1" : "0"}
+            data-hover={underPointer ? "1" : "0"}
             className={cn(
-              "absolute top-1/2 size-1 -translate-x-1/2 -translate-y-1/2 rounded-[1px]",
-              at <= index ? "bg-highlighter-400" : "bg-ink-500/70 dark:bg-night-ink-soft/70",
+              "pointer-events-none absolute top-1/2 size-[3px] -ml-[1.5px] -mt-[1.5px] rounded-full",
+              "transition-transform duration-[120ms] ease-[cubic-bezier(0.2,0,0.2,1)] motion-reduce:transition-none",
             )}
-            style={{ left: `calc(${KNOB / 2}px + ${across} * (100% - ${KNOB}px))` }}
+            style={{
+              left: `calc(${KNOB / 2}px + ${across} * (100% - ${KNOB}px))`,
+              // Written as a number rather than as a class: a class name built from a constant is
+              // not one the stylesheet knows to make.
+              scale: underPointer ? String(TICK_HOVER_SCALE) : "1",
+              background: `color-mix(in srgb, ${colour} calc(${underPointer ? strength : rest} * 100%), transparent)`,
+            }}
           />
         );
       })}
       {/* The highlighter glow on the front edge, brighter the further the fill has come. */}
       <span
         aria-hidden="true"
-        className="absolute inset-y-[3px] w-[22px] -translate-x-1/2 rounded-full bg-[radial-gradient(closest-side,rgba(255,226,74,0.85),rgba(255,226,74,0))] opacity-[var(--effort-glow)]"
-        style={{ left: `calc(${KNOB / 2}px + var(--effort-knob) * (100% - ${KNOB}px))` }}
+        className={cn(
+          "absolute inset-y-[3px] -translate-x-1/2 rounded-full bg-[radial-gradient(closest-side,rgba(255,226,74,0.85),rgba(255,226,74,0))] opacity-[var(--effort-glow)]",
+          dimmed && "[opacity:calc(var(--effort-glow)*0.6)]",
+        )}
+        style={{ width: KNOB, left: `calc(${KNOB / 2}px + var(--effort-knob) * (100% - ${KNOB}px))` }}
       />
+      {/* The knob is as tall as the track inside its border, so it reads as the fill's own end and
+          does not cut the track in two. Around its face sits a ring of the track's colour: on the
+          fill's side it is the gap that makes the face a ball; on the empty side it is the track
+          itself, so there is no outline drawn around it. A paper face was tried and could not be
+          seen on the pale track, least of all with no level chosen; an ink edge was tried and read
+          as a black outline. */}
       <span
         aria-hidden="true"
         data-testid="effort-knob"
-        className="absolute top-1/2 size-[22px] -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-ink-900 bg-paper-200 shadow-elevation-low dark:border-night-ink dark:bg-night-800"
-        style={{ left: `calc(${KNOB / 2}px + var(--effort-knob) * (100% - ${KNOB}px))` }}
+        className={cn(
+          "absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-(--muted) bg-(--effort-knob-face) shadow-elevation-low",
+          dimmed && "opacity-60",
+        )}
+        // The size is written rather than named in a class: it is the track's own height less its
+        // border, and the two must not be able to disagree.
+        style={{ width: KNOB, height: KNOB, left: `calc(${KNOB / 2}px + var(--effort-knob) * (100% - ${KNOB}px))` }}
       />
     </div>
   );

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { atomicWriteJson, checkWorkdirPath, SessionStore, type SessionRecord } from "./session.js";
 import { overlapMessage, workdirOverlapsHome } from "./unattended.js";
+import { SUBAGENT_ID } from "./subagent-runs.js";
 import type { ChatMessage } from "./types.js";
 
 /** A fork request that cannot be honoured, with the HTTP status the page expects. */
@@ -230,6 +231,7 @@ export function forkSession(
     if (keptMessages.length) atomicWriteJson(path.join(targetDir, "transcript.json"), keptMessages);
     fs.mkdirSync(path.join(targetDir, "log"), { recursive: true });
     fs.writeFileSync(path.join(targetDir, "log", "journal.jsonl"), keptJournal, "utf8");
+    copySubagentRuns(sourceDir, targetDir, keptJournal);
     const changes: Partial<SessionRecord> = {
       title: String(record.title ?? ""),
       turns: keptTurns,
@@ -253,4 +255,37 @@ export function forkSession(
     throw err;
   }
   return { id: created.id };
+}
+
+/**
+ * The registration and the trace of every sub-agent the kept record says was started. A
+ * sub-agent's card is a line of the record, and what the card opens is kept beside the record, in
+ * the conversation's own folder: without the copy the fork's cards would open nothing, and one
+ * left running would say so for good. A run whose files are gone leaves a card that says it was
+ * interrupted, which is what the copy's conversation makes of it when it is opened.
+ */
+function copySubagentRuns(sourceDir: string, targetDir: string, keptJournal: string): void {
+  const ids = new Set<string>();
+  for (const line of keptJournal.split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const row = JSON.parse(line) as { type?: unknown; id?: unknown };
+      if (row.type === "subagent_start" && typeof row.id === "string" && SUBAGENT_ID.test(row.id)) ids.add(row.id);
+    } catch {
+      // A line that is not an event names no run.
+    }
+  }
+  if (ids.size === 0) return;
+  const from = path.join(sourceDir, "log", "subagents");
+  const to = path.join(targetDir, "log", "subagents");
+  fs.mkdirSync(to, { recursive: true });
+  for (const id of ids) {
+    for (const name of [`${id}.json`, `${id}.jsonl`]) {
+      try {
+        fs.copyFileSync(path.join(from, name), path.join(to, name));
+      } catch {
+        // A run whose files are gone keeps its card; what it did is no longer there to show.
+      }
+    }
+  }
 }

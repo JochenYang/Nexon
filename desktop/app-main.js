@@ -22,8 +22,10 @@ const {
 // The file viewer is served over a scheme of its own so its response carries the policy that forbids
 // everything the page could load or run. The scheme has to be declared before the app is ready.
 const FILE_SCHEME = "nexon-file";
-// A file window shows text, never markup: no script, style, image or font may load in it.
-const FILE_POLICY = "default-src 'none'";
+// A file window shows text, never markup: no script, image, font or network request may load in
+// it. Inline style is the one exception, for the page's own theme — the file's own text goes in as
+// text, so a style element inside it is characters on the page, not a rule.
+const FILE_POLICY = "default-src 'none'; style-src 'unsafe-inline'";
 const FILE_TEXT_LIMIT = 8 * 1024 * 1024;
 protocol.registerSchemesAsPrivileged([{ scheme: FILE_SCHEME, privileges: { standard: true, secure: true } }]);
 
@@ -945,82 +947,9 @@ function guardWebviewAttach(event, webPreferences, params) {
   }
 }
 
-const boundedText = (value, limit) => (typeof value === "string" ? value.slice(0, limit) : "");
-
-// The renderer sends this, but it is drawn in another window: keep the shape the card promises and
-// leave out anything it cannot show, so a malformed event cannot fill the modal with arbitrary data.
-function normalizeApproval(payload) {
-  if (!payload || typeof payload !== "object") return null;
-  const approvalId = boundedText(payload.approvalId, 200);
-  const sessionId = boundedText(payload.sessionId, 200);
-  const command = boundedText(payload.command, 20000);
-  if (!approvalId || !sessionId) return null;
-  const data = { approvalId, sessionId, command };
-  const description = boundedText(payload.description, 4000);
-  if (description) data.description = description;
-  const reason = boundedText(payload.reason, 40);
-  if (reason) data.reason = reason;
-  if (payload.stale === true) data.stale = true;
-  const preview = payload.preview;
-  if (preview && typeof preview === "object" && (preview.kind === "write" || preview.kind === "edit")) {
-    const blocks = Array.isArray(preview.blocks) ? preview.blocks.slice(0, 20).flatMap((block) => {
-      if (!block || typeof block !== "object" || typeof block.after !== "string") return [];
-      return [{ ...(typeof block.before === "string" ? { before: block.before.slice(0, 20000) } : {}),
-        after: block.after.slice(0, 20000) }];
-    }) : [];
-    if (blocks.length) {
-      data.preview = { kind: preview.kind, path: boundedText(preview.path, 4000), blocks,
-        ...(preview.truncated === true ? { truncated: true } : {}) };
-    }
-  }
-  return data;
-}
-
-// The main window already shows the same card: a modal child only exists while the request is the one
-// being answered, and the main window's focus closes it so two prompts never compete.
-function showApprovalWindow(payload) {
-  const data = normalizeApproval(payload);
-  if (!data || !win) return { ok: false };
-  const url = windowURL("approval");
-  if (!url) return { ok: false };
-  if (approvalWin && !approvalWin.isDestroyed()) {
-    const same = approvalData && JSON.stringify(approvalData) === JSON.stringify(data);
-    approvalData = data;
-    if (!same) approvalWin.webContents.reload();
-    approvalWin.show();
-    approvalWin.moveTop();
-    approvalWin.focus();
-    return { ok: true };
-  }
-  approvalData = data;
-  const parent = win.getBounds();
-  const width = Math.min(640, Math.max(420, Math.round(parent.width * 0.55)));
-  const height = Math.min(720, Math.max(440, Math.round(parent.height * 0.72)));
-  approvalWin = new BrowserWindow({
-    width, height, minWidth: 380, minHeight: 340,
-    x: Math.round(parent.x + (parent.width - width) / 2),
-    y: Math.round(parent.y + (parent.height - height) / 2),
-    parent: win, modal: true, show: false, resizable: true, minimizable: false, maximizable: false,
-    fullscreenable: false, autoHideMenuBar: true, title: "Nexon", icon: ICON,
-    backgroundColor: nativeTheme?.shouldUseDarkColors ? "#16181c" : "#f6f3ea",
-    webPreferences: childWebPreferences(),
-  });
-  approvalWin.once("ready-to-show", () => {
-    if (!approvalWin || approvalWin.isDestroyed()) return;
-    approvalWin.show();
-    approvalWin.focus();
-  });
-  approvalWin.on("closed", () => { approvalWin = null; approvalData = null; });
-  clearFrameWhenHidden(approvalWin);
-  guardNavigation(approvalWin.webContents);
-  approvalWin.webContents.on("render-process-gone", (_event, details) => reportCrash("renderer", details, "approval"));
-  const opened = approvalWin;
-  signInForChildren(url).catch(() => {}).then(() => {
-    if (!opened.isDestroyed()) return opened.loadURL(url);
-  }).catch(
-    (error) => console.error(`[nexon:desktop] approval window failed: ${diagnostics.sanitize(error?.message ?? error)}`));
-  return { ok: true };
-}
+// The approval question is always the card in the conversation, in the main window. The separate
+// window it used to open here was removed on 2026-12-13: it appeared whenever the main window was
+// not focused and stayed up beside the card after the person came back.
 
 // A small, borderless launcher over the screen the main window is on. Reopening it shows the same
 // window instead of building a second one, and the caret goes back into its field.
@@ -1105,8 +1034,25 @@ function registerQuickShortcut() {
 
 // The file viewer gets a session of its own, so its policy never applies to the app window and its
 // storage goes away with the app. The handler answers only the ids this process put in the map.
-const FILE_VIEW_HTML = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Nexon</title>"
-  + "</head><body><pre id=\"nexon-file-content\"></pre></body></html>";
+/**
+ * The page a file opens in: the text and nothing else. It has a theme of its own, given by the
+ * caller, because the window's own background follows the system while the app may be on either
+ * theme — an unstyled page on a dark system was a black window with white text beside a light app.
+ */
+function fileViewHtml(dark) {
+  const bg = dark ? "#16181c" : "#fbfaf5";
+  const fg = dark ? "#f5f2e8" : "#23262d";
+  const edge = dark ? "#2b2f37" : "#e6e2d6";
+  return "<!doctype html><html><head><meta charset=\"utf-8\"><title>Nexon</title>"
+    + `<style>:root{color-scheme:${dark ? "dark" : "light"}}`
+    + `html,body{margin:0;height:100%;background:${bg};color:${fg}}`
+    + "body{padding:16px 20px;box-sizing:border-box}"
+    + "#nexon-file-content{margin:0;font:12.5px/1.65 ui-monospace,SFMono-Regular,Consolas,monospace;"
+    + "white-space:pre-wrap;overflow-wrap:anywhere;tab-size:2}"
+    + `::selection{background:${dark ? "#3a4150" : "#d9d3c1"}}`
+    + `@media (prefers-color-scheme: light){body{border-top:1px solid ${edge}}}`
+    + "</style></head><body><pre id=\"nexon-file-content\"></pre></body></html>";
+}
 
 function viewSession() {
   if (fileSession) return fileSession;
@@ -1132,11 +1078,12 @@ function openFileWindow(payload) {
   const text = typeof payload?.text === "string" ? payload.text : null;
   if (text === null) return { ok: false, error: "invalid" };
   if (text.length > FILE_TEXT_LIMIT) return { ok: false, error: "too-large" };
+  const dark = payload?.dark === true;
   const id = crypto.randomUUID().toLowerCase();
-  filePages.set(id, FILE_VIEW_HTML);
+  filePages.set(id, fileViewHtml(dark));
   const window = new BrowserWindow({
     width: 860, height: 640, minWidth: 360, minHeight: 240, show: false, title,
-    autoHideMenuBar: true, backgroundColor: nativeTheme?.shouldUseDarkColors ? "#16181c" : "#f6f3ea",
+    autoHideMenuBar: true, backgroundColor: dark ? "#16181c" : "#fbfaf5",
     webPreferences: { session: viewSession(), contextIsolation: true, nodeIntegration: false, sandbox: true },
   });
   fileWindows.add(window);
@@ -1474,16 +1421,9 @@ function createWindow(url) {
 
 ipcMain.handle("pick-folder", (event) => { assertTrusted(event); return pickFolder(); });
 
-// The three extra windows. The approval and file windows are opened by the main window only; the
-// quick window and the target it asks about may also come from the quick window itself.
-ipcMain.handle("open-approval-window", (event, payload) => {
-  assertTrusted(event);
-  return showApprovalWindow(payload);
-});
-ipcMain.handle("approval-payload", (event) => {
-  if (!approvalWin || approvalWin.isDestroyed() || event.sender !== approvalWin.webContents) return null;
-  return approvalData;
-});
+// The extra windows. The file window is opened by the main window only; the quick window and the
+// target it asks about may also come from the quick window itself. There is no approval window:
+// the question is the card in the conversation.
 ipcMain.handle("quick-window", (event) => {
   if (!knownWindow(event)) return { ok: false };
   return showQuickWindow();

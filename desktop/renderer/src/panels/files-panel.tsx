@@ -14,16 +14,18 @@
  * drag or a rename is refused and the tree snaps back.
  */
 
-import { useMemo, useState } from "react";
-import { ArrowLeft, Download, ExternalLink, Eye, FileText, Folder, FolderOpen, FolderUp, RefreshCw } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import { ArrowLeft, Check, ChevronDown, Code2, Download, Eye, FileText, Folder, FolderOpen, FolderUp, RefreshCw } from "lucide-react";
 import { AISidebar, type SidebarResource } from "@/components/agents/ai-sidebar";
 import { ResourceMenuAction } from "@/components/agents/ai-sidebar/resource-menu-action";
 import { CodeBlock } from "@/components/agents/code-block";
 import { Button, ButtonLink } from "@/components/motion/button";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/motion/dropdown-menu";
 import { Table, type TableColumn } from "@/components/motion/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/motion/tooltip";
 import { api, type FileEntry } from "../api";
-import { bridge } from "@/TitleBar";
 import {
   IconButton,
   PanelEmpty,
@@ -39,6 +41,28 @@ const MAX_TEXT_CHARS = 20_000;
 /** How much of a delimited file the table draws. */
 const MAX_ROWS = 500;
 const MAX_COLUMNS = 40;
+
+/** The applications a file can be opened with; the one picked last is the main button's. */
+const OPENERS = [
+  { id: "explorer", icon: FolderOpen },
+  { id: "code", icon: Code2 },
+  { id: "cursor", icon: Code2 },
+  { id: "windsurf", icon: Code2 },
+  { id: "zed", icon: Code2 },
+] as const;
+
+type PanelTranslate = ReturnType<typeof usePanelStrings>["t"];
+
+/** The name of one application, in the panel's language. */
+function openerLabel(id: string, t: PanelTranslate): string {
+  switch (id) {
+    case "explorer": return t("filesReveal");
+    case "cursor": return "Cursor";
+    case "windsurf": return "Windsurf";
+    case "zed": return "Zed";
+    default: return "VS Code";
+  }
+}
 const ROW_HEIGHT = 32;
 
 type Preview = {
@@ -257,8 +281,44 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
   const state = useAsync<Preview>(() => api.file(cwd, path), [cwd, path]);
   const file = state.data;
   const download = api.downloadUrl(cwd, path);
-  /** Why the file could not be shown in a window of its own; the shell refuses what it cannot serve. */
-  const [windowFailure, setWindowFailure] = useState<string | null>(null);
+  /** Why the file could not be opened in another application. */
+  const [openFailure, setOpenFailure] = useState<string | null>(null);
+  /** The tool a file opens with by default: chosen from the menu and remembered on this machine. */
+  const [opener, setOpener] = useState<string>(() => {
+    const saved = localStorage.getItem("nexon.fileOpener");
+    return OPENERS.some((row) => row.id === saved) ? saved as string : "code";
+  });
+  const openExternally = async (choice: string): Promise<void> => {
+    setOpenFailure(null);
+    try {
+      if (choice === "explorer") await api.reveal(cwd, path);
+      else await api.openWith(cwd, choice, path);
+    } catch (error) {
+      setOpenFailure(t("filesOpenFailed", { error: error instanceof Error ? error.message : String(error) }));
+    }
+  };
+  /**
+   * The code the file was written as, or the page it makes. A review reads the code; a preview
+   * shows what a browser would draw. A preview runs in a sandboxed frame with no scripts and no
+   * access to this page, so a file in the folder can never act on the app.
+   */
+  const [view, setView] = useState<"code" | "preview">("code");
+  const previewable = useMemo(() => /\.(html?|svg|md|markdown)$/i.test(file?.name ?? ""), [file?.name]);
+  const drawsFrame = previewable && view === "preview" && /\.(html?|svg)$/i.test(file?.name ?? "");
+  const drawsMarkdown = previewable && view === "preview" && /\.(md|markdown)$/i.test(file?.name ?? "");
+  /** The blob a sandboxed frame reads; revoked when the file changes or the panel closes. */
+  const [frameUrl, setFrameUrl] = useState<string | null>(null);
+  useEffect(() => {
+    if (!drawsFrame || !file?.text) {
+      setFrameUrl(null);
+      return;
+    }
+    const url = URL.createObjectURL(new Blob([file.text], {
+      type: /\.svg$/i.test(file.name) ? "image/svg+xml" : "text/html",
+    }));
+    setFrameUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [drawsFrame, file?.name, file?.text]);
 
   const delimited = useMemo(() => {
     if (!file || file.kind !== "text" || !file.text) return null;
@@ -269,33 +329,62 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
   return (
     <div className="flex h-full min-h-0 flex-col gap-2">
       <div className="flex shrink-0 items-center gap-1">
-        <Button variant="ghost" size="sm" onClick={onBack} className="gap-1 rounded-md px-2">
+        <Button variant="ghost" size="sm" data-testid="files-back" onClick={onBack} className="gap-1 rounded-md px-2">
           <ArrowLeft className="size-icon-s" aria-hidden="true" />
           {t("filesBack")}
         </Button>
-        <Button
-          variant="ghost"
-          size="sm"
-          className="ml-auto gap-1 rounded-md px-2"
-          // A text file can be read in a window of its own, where the page may run nothing at all:
-          // the shell injects the text under `default-src 'none'`, so nothing in the file can run.
-          disabled={file?.kind !== "text" || !file.text}
-          onClick={() => {
-            if (file?.kind !== "text" || !file.text) return;
-            setWindowFailure(null);
-            // The shell answers whether it opened the window: a file past its text limit is
-            // refused, and a click that opens nothing must say so.
-            void Promise.resolve(bridge()?.openFileWindow?.({ title: file.name, text: file.text })).then(
-              (result) => {
-                if (result && result.ok === false) setWindowFailure(t("filesOpenWindowFailed"));
-              },
-              () => setWindowFailure(t("filesOpenWindowFailed")),
-            );
-          }}
-        >
-          <ExternalLink className="size-icon-s" aria-hidden="true" />
-          {t("filesOpenWindow")}
-        </Button>
+        {/* Code or the page it makes. Only a file the browser would draw gets the choice. */}
+        {previewable ? (
+          <div className="ml-1 flex items-center gap-0.5 rounded-md bg-muted p-0.5" role="group" aria-label={t("filesView")}>
+            <Button
+              variant="ghost" size="sm" aria-pressed={view === "code"} data-testid="files-view-code"
+              onClick={() => setView("code")}
+              className={view === "code" ? "h-6 px-2 text-caption bg-background text-foreground" : "h-6 px-2 text-caption"}
+            >
+              {t("filesViewCode")}
+            </Button>
+            <Button
+              variant="ghost" size="sm" aria-pressed={view === "preview"} data-testid="files-view-preview"
+              onClick={() => setView("preview")}
+              className={view === "preview" ? "h-6 px-2 text-caption bg-background text-foreground" : "h-6 px-2 text-caption"}
+            >
+              {t("filesViewPreview")}
+            </Button>
+          </div>
+        ) : null}
+        <DropdownMenu>
+          <div className="ml-auto flex items-center">
+            {/* The main button opens with the tool chosen last; the arrow offers the others. */}
+            <Button
+              variant="ghost" size="sm" data-testid="files-open-with"
+              onClick={() => void openExternally(opener)}
+              className="gap-1 rounded-r-none px-2 pr-1 text-caption"
+            >
+              {opener === "explorer" ? <FolderOpen className="size-icon-s" aria-hidden="true" /> : <Code2 className="size-icon-s" aria-hidden="true" />}
+              {openerLabel(opener, t)}
+            </Button>
+            <DropdownMenuTrigger>
+              <Button variant="ghost" size="sm" data-testid="files-open-with-menu" aria-label={t("filesOpenWith")} className="rounded-l-none px-1 text-caption">
+                <ChevronDown className="size-icon-s text-tertiary" aria-hidden="true" />
+              </Button>
+            </DropdownMenuTrigger>
+          </div>
+          <DropdownMenuContent align="end" sideOffset={6} className="min-w-44">
+            {OPENERS.map((row) => (
+              <DropdownMenuItem
+                key={row.id}
+                onSelect={() => { setOpener(row.id); localStorage.setItem("nexon.fileOpener", row.id); void openExternally(row.id); }}
+                textValue={openerLabel(row.id, t)}
+                data-testid={`files-open-with-${row.id}`}
+                className="gap-2"
+              >
+                <row.icon className="size-3.5 text-tertiary" aria-hidden="true" />
+                <span className="min-w-0 flex-1 truncate">{openerLabel(row.id, t)}</span>
+                {opener === row.id ? <Check className="size-3 text-muted-foreground" aria-hidden="true" /> : null}
+              </DropdownMenuItem>
+            ))}
+          </DropdownMenuContent>
+        </DropdownMenu>
         <ButtonLink
           href={download}
           download={file?.name}
@@ -307,9 +396,9 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
           {t("download")}
         </ButtonLink>
       </div>
-      {windowFailure ? (
-        <p className="shrink-0 text-caption text-destructive" role="alert" data-testid="files-window-failure">
-          {windowFailure}
+      {openFailure ? (
+        <p className="shrink-0 text-caption text-destructive" role="alert" data-testid="files-open-failure">
+          {openFailure}
         </p>
       ) : null}
 
@@ -352,6 +441,23 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
           ) : null}
 
           {file.kind === "text" && !delimited ? (
+            drawsFrame && frameUrl ? (
+              // No scripts, no same-origin: the page is drawn, and it cannot touch this one.
+              <iframe
+                title={file.name}
+                data-testid="files-preview-frame"
+                sandbox=""
+                src={frameUrl}
+                className="min-h-0 flex-1 rounded-md border border-border bg-card"
+              />
+            ) : drawsMarkdown ? (
+              <div
+                data-testid="files-preview-markdown"
+                className="prose prose-sm min-h-0 flex-1 max-w-none overflow-auto break-words [overflow-wrap:anywhere] dark:prose-invert"
+              >
+                <ReactMarkdown remarkPlugins={[remarkGfm]}>{file.text ?? ""}</ReactMarkdown>
+              </div>
+            ) : (
             <>
               <div className="min-h-0 flex-1">
                 <CodeBlock
@@ -369,6 +475,7 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
                 </p>
               ) : null}
             </>
+            )
           ) : null}
 
           {file.kind === "large" || file.kind === "binary" ? (

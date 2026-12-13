@@ -34,10 +34,6 @@ export interface DesktopBridge {
   attention?: () => void;
   checkUpdates?: () => Promise<{ status?: string; version?: string; message?: string }>;
   installUpdate?: () => Promise<{ ok: boolean }>;
-  /** The approval question in a window of its own; the shell keeps the payload for that window. */
-  openApprovalWindow?: (payload: ApprovalWindowPayload) => Promise<{ ok: boolean }>;
-  /** What this approval window is showing; null when there is nothing to answer. */
-  approvalPayload?: () => Promise<ApprovalWindowPayload | null>;
   /** Raises the quick window; the global shortcut does the same. */
   quickWindow?: () => Promise<{ ok: boolean }>;
   /** The conversation the main window has open, for the quick window to send to. */
@@ -45,7 +41,7 @@ export interface DesktopBridge {
   /** Puts this window away without closing it. */
   hideWindow?: () => Promise<void>;
   /** A file's text in a window whose page may run nothing: the shell injects it under `default-src 'none'`. */
-  openFileWindow?: (input: { title: string; text: string }) => Promise<{ ok: boolean }>;
+  openFileWindow?: (input: { title: string; text: string; dark?: boolean }) => Promise<{ ok: boolean }>;
   /** Rebuilds the window menu after a keybinding was saved; the menu holds the accelerators. */
   rebuildMenu?: () => Promise<{ ok: boolean }>;
 }
@@ -179,7 +175,7 @@ export function TitleBar({ onCommand, sidebarOpen, panelOpen, terminalOpen }: {
       id: "view", label: t("menuView"), items: [
         // The panels in the launcher's order, so the keys named here are the keys that open them.
         ...panels.map((row, index) => ({
-          id: `panel-${row.id}`, label: row.label, accelerator: panelAccelerator(index),
+          id: `panel-${row.id}`, label: row.label, accelerator: panelAccelerator(index) ?? undefined,
           run: () => onCommand("workbench", row.id),
         })),
         { id: "sidebar", label: t("toggleSidebar"), accelerator: "Ctrl+B", run: () => onCommand("sidebar"),

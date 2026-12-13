@@ -21,6 +21,7 @@ import * as gitOps from "./git.js";
 import { insideRoot } from "./boundary.js";
 import { McpRegistry, maskedServerConfig, readMcpConfig, mergeServerConfig, parseServerConfig, readMcpConfigFile, serverConfigEntry, updateUserMcpConfig, userMcpFile, DISABLED_SERVER_REASON, type McpTool } from "./mcp.js";
 import { networkAllowlist } from "./policy.js";
+import { SUBAGENT_ID } from "./subagent-runs.js";
 import { searchSessions } from "./search.js";
 import { fileIndexFor } from "./file-index.js";
 import { listSkills } from "./skills.js";
@@ -1801,6 +1802,30 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
     if (q.get("format") === "md") return exportMarkdown(res, c);
     return exportHtml(res, c);
   }
+  // The sub-agents this conversation spawned, and one run's own record. The id is checked before
+  // it is turned into a path: a name that is not 12 lowercase hex digits never reaches the folder.
+  if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "subagents" && parts.length === 4) {
+    return json(res, 200, { subagents: session(parts[2]).subagentSummaries() });
+  }
+  if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "subagents" && parts.length === 6 && parts[5] === "trace") {
+    const agentId = parts[4];
+    if (!SUBAGENT_ID.test(agentId)) return json(res, 404, { error: "No such sub-agent." });
+    const c = session(parts[2]);
+    const line = q.get("line");
+    if (line !== null) {
+      const n = Number(line);
+      if (!Number.isInteger(n) || n < 1) return json(res, 400, { error: "line must be a positive integer." });
+      const event = c.subagentTraceLine(agentId, n);
+      if (!event) return json(res, 404, { error: "No such event." });
+      return json(res, 200, event);
+    }
+    const rawAfter = q.get("after");
+    const after = rawAfter === null ? 0 : Number(rawAfter);
+    if (!Number.isInteger(after) || after < 0) return json(res, 400, { error: "after must be a non-negative integer." });
+    const trace = c.subagentTrace(agentId, after);
+    if (!trace) return json(res, 404, { error: "No such sub-agent." });
+    return json(res, 200, trace);
+  }
   if (parts[0] === "api" && parts[1] === "sessions" && parts.length === 4) {
     const action = parts[3];
     const c = session(parts[2]);
@@ -2320,6 +2345,19 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       return json(res, status, result);
     }
     return json(res, 404, { error: "Not found." });
+  }
+
+  // Stop one sub-agent of this conversation. Only a run this service saw start is asked, and only
+  // while it is still running; the run ends itself, and the answer says stopped only once it has.
+  if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "subagents" && parts.length === 6 && parts[5] === "stop") {
+    const agentId = parts[4];
+    if (!SUBAGENT_ID.test(agentId)) return json(res, 404, { error: "No such sub-agent." });
+    const result = await session(parts[2]).stopSubagent(agentId);
+    if (result.ok) return json(res, 200, { ok: true });
+    const reason = result.code === "ended" ? "This sub-agent has already ended."
+      : result.code === "not-stopped" ? "The sub-agent was asked to stop and has not said it has; it may still be running."
+        : "No such sub-agent.";
+    return json(res, result.code === "not-found" ? 404 : 409, { error: reason, code: result.code });
   }
 
   if (parts[0] === "api" && parts[1] === "sessions" && parts.length === 4) {
@@ -3956,10 +3994,26 @@ async function workbenchPost(res: http.ServerResponse, hub: WebHub, action: stri
     spawnSync(opener, [target], { stdio: "ignore", windowsHide: true });
     return json(res, 200, { ok: true });
   }
+  if (action === "reveal") {
+    // Show the file in the system's file manager, with the file itself picked. A path that leads
+    // out of the folder is not shown: the model can write one, and the editor would open it.
+    const asked = String(data.path ?? ".");
+    const target = path.resolve(cwd, asked);
+    if (!insideRoot(cwd, asked)) return json(res, 400, { error: "Select a file in this folder." });
+    if (process.platform === "win32") spawnSync("explorer", ["/select,", target], { stdio: "ignore", windowsHide: true });
+    else if (process.platform === "darwin") spawnSync("open", ["-R", target], { stdio: "ignore" });
+    else spawnSync("xdg-open", [path.dirname(target)], { stdio: "ignore" });
+    return json(res, 200, { ok: true });
+  }
   if (action === "editor") {
     const editor = String(data.editor ?? "code");
     if (!["code", "cursor", "windsurf", "zed"].includes(editor)) return json(res, 400, { error: "Choose a supported editor." });
-    spawnSync(editor, [String(data.path ?? cwd)], { stdio: "ignore", windowsHide: true });
+    // The path the model wrote is usually relative to the conversation's folder, not to the
+    // service's own working directory. One that leads out of the folder is refused.
+    const asked = String(data.path ?? ".");
+    const target = path.resolve(cwd, asked);
+    if (!insideRoot(cwd, asked)) return json(res, 400, { error: "Select a file in this folder." });
+    spawnSync(editor, [target], { stdio: "ignore", windowsHide: true });
     return json(res, 200, { ok: true });
   }
   json(res, 400, { error: "Not available in Nexon yet." });

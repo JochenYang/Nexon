@@ -122,14 +122,14 @@ test("an enabled plugin's agent is offered and can be named; a disabled plugin's
 
 const usage = { promptTokens: 1, completionTokens: 1, cachedPromptTokens: 0 };
 
-/** Answers every call and keeps the shell tool's text, where the sub-agents are named. */
+/** Answers every call and keeps the agent tool's text, where the sub-agents are named. */
 class RecordingProvider implements Provider {
   descriptions: string[] = [];
   async chat(_messages: ChatMessage[], tools: unknown[], _cfg: Config): Promise<ModelReply> {
-    const bash = tools.find((tool) => (tool as { function?: { name?: string } }).function?.name === "bash") as
+    const agent = tools.find((tool) => (tool as { function?: { name?: string } }).function?.name === "agent") as
       | { function: { description: string } }
       | undefined;
-    this.descriptions.push(bash?.function.description ?? "");
+    this.descriptions.push(agent?.function.description ?? "");
     return { content: "ok", toolCalls: [], usage };
   }
 }

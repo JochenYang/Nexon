@@ -595,6 +595,12 @@ export const api = {
     request<{ kind: string; name: string; path: string; text?: string; dataUrl?: string; bytes?: number }>(
       `/api/workbench/file?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(path)}`,
     ),
+  /** Opens a path in an editor the machine has: VS Code, Cursor, Windsurf or Zed. */
+  openWith: (cwd: string, editor: string, path: string) =>
+    request<{ ok: true }>(`/api/workbench/editor?cwd=${encodeURIComponent(cwd)}`, { editor, path }),
+  /** Shows a path in the system's file manager, with the file picked. */
+  reveal: (cwd: string, path: string) =>
+    request<{ ok: true }>(`/api/workbench/reveal?cwd=${encodeURIComponent(cwd)}`, { path }),
   addProject: (path: string) => request<{ path: string }>("/api/projects", { path }),
   /** Takes the project off the sidebar; the folder and its conversations stay. */
   removeProject: (path: string) =>
@@ -766,6 +772,19 @@ export const api = {
     request<{ entries: { at: number; provider: string; model: string; url: string; status: number | null;
       stream: boolean; attempts: number; durationMs: number; promptTokens: number; completionTokens: number;
       cachedPromptTokens: number; error?: string }[] }>(`/api/sessions/${id}/trace`),
+  /**
+   * What one sub-agent did, from the line after `after`: the events in the page's own protocol, so
+   * the conversation's rows are drawn from them as they are from the conversation's own. It comes
+   * in parts: `more` says the part was full and the next read starts after `cursor`. A tool's
+   * output is cut in the middle when it is long, and says so with `truncated`.
+   */
+  subagentTrace: (id: string, agentId: string, after = 0) =>
+    request<{ events: UiEvent[]; cursor: number; more: boolean; status: string }>(
+      `/api/sessions/${id}/subagents/${agentId}/trace?after=${Math.max(0, Math.floor(after))}`,
+    ),
+  /** Ends one running sub-agent; the service refuses one it did not see start, or that has ended. */
+  stopSubagent: (id: string, agentId: string) =>
+    request<{ ok: true }>(`/api/sessions/${id}/subagents/${agentId}/stop`, {}),
   models: () =>
     request<{ models: string[]; current: string; models_scope: string }>("/api/models"),
   // Providers: profiles never carry a key; `key` is what the service will say about one.

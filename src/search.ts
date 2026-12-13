@@ -148,6 +148,9 @@ function makeSnippet(text: string, terms: string[]): string | null {
 
 function journalEntry(ev: JsonObject, fallbackAt: number): { kind: SearchHit["kind"]; text: string; at: number } | null {
   const type = typeof ev.type === "string" ? ev.type : "";
+  // A sub-agent's cards are not text the person wrote or the model answered: their name and task
+  // are not search hits, and a journal that carries them must read exactly as it did before.
+  if (type === "subagent_start" || type === "subagent_end") return null;
   const pieces: string[] = [];
   const add = (value: unknown): void => {
     if (typeof value === "string" && value.trim()) pieces.push(value);

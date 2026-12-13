@@ -35,6 +35,22 @@ function write(file: string, text: string): void {
   fs.writeFileSync(file, text);
 }
 
+/**
+ * A command whose write location the text cannot place: refused in plan, asked in confirm and
+ * autonomous, and run on its own in full access, which is the mode that stops asking.
+ */
+function expectOpaque(command: string, cwd: string): void {
+  const planned = decide(command, "plan", cwd);
+  assert.equal(planned.action, "deny", command);
+  assert.equal(planned.reason, "plan", command);
+  for (const mode of ["confirm", "autonomous"] as const) {
+    const verdict = decide(command, mode, cwd);
+    assert.equal(verdict.action, "ask", `${mode}: ${command}`);
+    assert.equal(verdict.reason, "opaque", `${mode}: ${command}`);
+  }
+  assert.equal(decide(command, "full", cwd).action, "allow", `full: ${command}`);
+}
+
 /** Run with one allowlist value in place, restoring whatever the process had before. */
 async function withAllowlist(value: string | undefined, run: () => void | Promise<void>): Promise<void> {
   const previous = process.env.NEXON_NETWORK_ALLOWLIST;
@@ -251,10 +267,7 @@ test("sandbox: a redirection is where the output goes, not an argument; hiding a
   }
   // A program whose effect the text cannot place still asks, with a redirection in front of it.
   for (const command of ["npm run build", ">/dev/null npm run build", "2>/dev/null npm run build"]) {
-    assert.equal(decide(command, "plan", work).reason, "plan", command);
-    for (const mode of ["confirm", "autonomous", "full"] as const) {
-      assert.equal(decide(command, mode, work).reason, "opaque", `${mode}: ${command}`);
-    }
+    expectOpaque(command, work);
   }
   // A credential read is refused wherever its redirection stands.
   for (const command of ["cat ~/.aws/credentials 2>/dev/null", "2>/dev/null cat ~/.aws/credentials"]) {
@@ -467,11 +480,7 @@ test("sandbox: a keyword in front of a command does not take it past the network
     }
     // A git call whose remote is only in the repository's own config asks, keyword or not.
     for (const command of ["git push", "if true; then git push; fi", "git fetch", "while true; do git fetch; break; done"]) {
-      for (const mode of ["confirm", "autonomous", "full"] as const) {
-        const verdict = decide(command, mode, cwd);
-        assert.equal(verdict.action, "ask", `${mode}: ${command}`);
-        assert.equal(verdict.reason, "opaque", `${mode}: ${command}`);
-      }
+      expectOpaque(command, cwd);
     }
   });
 });
@@ -556,11 +565,7 @@ test("sandbox: an executor whose write location cannot be seen asks, it is not c
     assert.equal(planned.action, "deny", command);
     assert.equal(planned.reason, "plan", command);
     assert.match(String(planned.message), /runs another program/, command);
-    for (const mode of ["confirm", "autonomous", "full"] as const) {
-      const verdict = decide(command, mode, cwd);
-      assert.equal(verdict.action, "ask", `${mode}: ${command}`);
-      assert.equal(verdict.reason, "opaque", `${mode}: ${command}`);
-    }
+    expectOpaque(command, cwd);
   }
   // A command the policy knows, writing inside the folder, is still allowed without a card.
   for (const command of ["rm -rf build", "mkdir -p src", "touch note.txt"]) {
@@ -582,7 +587,14 @@ test("sandbox: a substitution does not hide the outer command's classification",
     `bash -c "$(printf 'mkdir -p x')"`,
     `xargs "$(printf 'rm')"`,
   ]) {
-    assert.notEqual(decide(command, "full", cwd).action, "allow", command);
+    // The outer command word is what runs: a substitution makes the destination unknown, never the
+    // command safe. Confirm and autonomous ask; full access stops asking, which is its decision.
+    for (const mode of ["confirm", "autonomous"] as const) {
+      const verdict = decide(command, mode, cwd);
+      assert.equal(verdict.action, "ask", `${mode}: ${command}`);
+      assert.equal(verdict.reason, "opaque", `${mode}: ${command}`);
+    }
+    assert.equal(decide(command, "full", cwd).action, "allow", command);
     const planned = decide(command, "plan", cwd);
     assert.equal(planned.action, "deny", command);
   }
@@ -591,9 +603,9 @@ test("sandbox: a substitution does not hide the outer command's classification",
   assert.equal(dd.reason, "sandbox");
 
   // An inner NEXON_SELF override inside the substituted text must not be swallowed: the outer
-  // executor is opaque, so the answer is a question, not an allow.
-  const override = decide(`eval "$(printf 'NEXON_SELF=/bin/sh; rm -rf ${outside.replace(/\\/g, "/")}')"`, "full", cwd);
-  assert.notEqual(override.action, "allow");
+  // executor is opaque, so confirm asks rather than allowing it unseen.
+  const override = decide(`eval "$(printf 'NEXON_SELF=/bin/sh; rm -rf ${outside.replace(/\\/g, "/")}')"`, "confirm", cwd);
+  assert.equal(override.action, "ask");
 });
 
 test("sandbox: an assignment that changes how a program resolves is opaque", () => {
@@ -607,11 +619,7 @@ test("sandbox: an assignment that changes how a program resolves is opaque", () 
     const planned = decide(command, "plan", cwd);
     assert.equal(planned.action, "deny", command);
     assert.equal(planned.reason, "plan", command);
-    for (const mode of ["confirm", "autonomous", "full"] as const) {
-      const verdict = decide(command, mode, cwd);
-      assert.equal(verdict.action, "ask", `${mode}: ${command}`);
-      assert.equal(verdict.reason, "opaque", `${mode}: ${command}`);
-    }
+    expectOpaque(command, cwd);
   }
   // A plain assignment whose value is a local word is not touched; one that names an outside path
   // is refused.
@@ -645,11 +653,7 @@ test("sandbox: a writer option that names another program is opaque", () => {
     const planned = decide(command, "plan", cwd);
     assert.equal(planned.action, "deny", command);
     assert.equal(planned.reason, "plan", command);
-    for (const mode of ["confirm", "autonomous", "full"] as const) {
-      const verdict = decide(command, mode, cwd);
-      assert.equal(verdict.action, "ask", `${mode}: ${command}`);
-      assert.equal(verdict.reason, "opaque", `${mode}: ${command}`);
-    }
+    expectOpaque(command, cwd);
   }
   // `-delete` writes only the paths it matched, so an inside tree keeps the old allow.
   assert.equal(decide("find . -delete", "autonomous", cwd).action, "allow");
@@ -673,11 +677,7 @@ test("sandbox: a variable written without NAME= is judged too", () => {
     const planned = decide(command, "plan", cwd);
     assert.equal(planned.action, "deny", command);
     assert.equal(planned.reason, "plan", command);
-    for (const mode of ["confirm", "autonomous", "full"] as const) {
-      const verdict = decide(command, mode, cwd);
-      assert.equal(verdict.action, "ask", `${mode}: ${command}`);
-      assert.equal(verdict.reason, "opaque", `${mode}: ${command}`);
-    }
+    expectOpaque(command, cwd);
   }
   // A non-risk name with a literal value is a plain shell assignment: no card.
   assert.equal(decide("printf -v FOO bar", "full", cwd).action, "allow");
@@ -686,10 +686,12 @@ test("sandbox: a variable written without NAME= is judged too", () => {
   const outside = decide("printf -v FOO /etc/passwd", "full", cwd);
   assert.equal(outside.action, "deny");
   assert.equal(outside.reason, "sandbox");
-  // The target itself held in a variable cannot be read, so the write is opaque too.
-  const dynamic = decide("printf -v \"$n\" './'; ls x", "full", cwd);
+  // The target itself held in a variable cannot be read, so the write is opaque too: asked in
+  // confirm and autonomous, and run on its own in full access.
+  const dynamic = decide("printf -v \"$n\" './'; ls x", "confirm", cwd);
   assert.equal(dynamic.action, "ask");
   assert.equal(dynamic.reason, "opaque");
+  assert.equal(decide("printf -v \"$n\" './'; ls x", "full", cwd).action, "allow");
 });
 
 test("sandbox: a variable written after a control keyword is judged too", () => {
@@ -703,11 +705,7 @@ test("sandbox: a variable written after a control keyword is judged too", () => 
     const planned = decide(command, "plan", cwd);
     assert.equal(planned.action, "deny", command);
     assert.equal(planned.reason, "plan", command);
-    for (const mode of ["confirm", "autonomous", "full"] as const) {
-      const verdict = decide(command, mode, cwd);
-      assert.equal(verdict.action, "ask", `${mode}: ${command}`);
-      assert.equal(verdict.reason, "opaque", `${mode}: ${command}`);
-    }
+    expectOpaque(command, cwd);
   }
   // A loop reading an ordinary name is still fail-closed: the value comes from stdin.
   const ordinary = decide("while read line; do echo \"$line\"; done < f", "autonomous", cwd);
@@ -740,11 +738,7 @@ test("sandbox: git subcommands that run a program are opaque", () => {
     const planned = decide(command, "plan", cwd);
     assert.equal(planned.action, "deny", command);
     assert.equal(planned.reason, "plan", command);
-    for (const mode of ["confirm", "autonomous", "full"] as const) {
-      const verdict = decide(command, mode, cwd);
-      assert.equal(verdict.action, "ask", `${mode}: ${command}`);
-      assert.equal(verdict.reason, "opaque", `${mode}: ${command}`);
-    }
+    expectOpaque(command, cwd);
   }
   // `-i` opens an editor but is not an exec flag: it keeps the subcommand's normal rule.
   assert.notEqual(decide("git rebase -i HEAD~1", "autonomous", cwd).reason, "opaque");
@@ -765,17 +759,53 @@ test("sandbox: a definite outside write is not downgraded by an earlier opaque c
   }
 });
 
+test("sandbox: a patch allowed to leave the tree is a write outside the folder", () => {
+  const cwd = tmp("sandbox-patch");
+  // With the flag a patch names any path on the machine (the security review of 2026-12-13 wrote
+  // a forged file into the service's own folder through it), so it is judged as every other write
+  // outside the folder is: refused in every mode, full access included.
+  for (const command of [
+    "git apply --unsafe-paths p.diff",
+    // git takes any unambiguous abbreviation of a long option: the flag is the same one.
+    "git apply --uns p.diff",
+    "git apply --unsafe-p p.diff",
+    "git apply --unsafe-path p.diff",
+    "git apply -p0 --unsafe-paths p.diff",
+    "git -C . apply --unsafe-paths p.diff",
+    "git am --unsafe-paths p.patch",
+  ]) {
+    for (const mode of MODES) {
+      const verdict = decide(command, mode, cwd);
+      assert.equal(verdict.action, "deny", `${mode}: ${command}`);
+      assert.equal(verdict.reason, "sandbox", `${mode}: ${command}`);
+      assert.match(String(verdict.message), /outside the working folder/, `${mode}: ${command}`);
+    }
+  }
+  // Without the flag git keeps a patch inside the tree — it refuses a path that leads out — and the
+  // command is the ordinary change inside the folder it always was.
+  for (const command of ["git apply p.diff", "git apply --no-unsafe-paths p.diff", "git am p.patch"]) {
+    assert.equal(decide(command, "plan", cwd).action, "deny", command);
+    assert.equal(decide(command, "autonomous", cwd).action, "allow", command);
+    assert.equal(decide(command, "full", cwd).action, "allow", command);
+    const asked = decide(command, "confirm", cwd);
+    assert.equal(asked.action, "ask", command);
+    assert.equal(asked.reason, "confirm", command);
+  }
+});
+
 test("sandbox: an opaque command's approval is never reused", () => {
   const cwd = tmp("sandbox-opaque-reuse");
   const command = "npm run evil";
   const ledger = new ApprovalLedger();
   ledger.approve(approvalKey(command), approvalScope(command, undefined, cwd), cwd);
   assert.equal(rememberableReason("opaque"), false);
-  for (const mode of ["confirm", "autonomous", "full"] as const) {
+  for (const mode of ["confirm", "autonomous"] as const) {
     const verdict = decide(command, mode, cwd, ledger);
     assert.equal(verdict.action, "ask", mode);
     assert.equal(verdict.reason, "opaque", mode);
   }
+  // Full access does not ask, and so has nothing to remember.
+  assert.equal(decide(command, "full", cwd, ledger).action, "allow");
 });
 
 test("sandbox: a prefixed or concatenated NEXON_SELF is not the harness entry", () => {

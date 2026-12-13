@@ -103,6 +103,35 @@ export const ASSISTANT_NAME = "Nex Sprite";
 
 /** The meta-tool that loads a tool the first request leaves out. */
 export const TOOL_SEARCH_NAME = "tool_search";
+/** The tool a task is handed to a fresh-context sub-agent with. */
+export const AGENT_TOOL_NAME = "agent";
+/** The tool a running or finished sub-agent is given another message with. */
+export const SEND_MESSAGE_TOOL_NAME = "send_message";
+
+/**
+ * Continue a sub-agent this conversation started. It keeps its context: the message is spoken to
+ * the same agent, which is the one difference from starting a new task.
+ */
+export function SEND_MESSAGE_TOOL(): Record<string, unknown> {
+  return {
+    type: "function",
+    function: {
+      name: SEND_MESSAGE_TOOL_NAME,
+      description:
+        "Send another message to a sub-agent this conversation started, keeping its context. Use the agentId the agent tool gave you: a new agent tool call starts a fresh context instead. A sub-agent that has finished starts another run on that same context when it is asked.",
+      parameters: {
+        type: "object",
+        properties: {
+          agentId: { type: "string", description: "The agentId the agent tool returned." },
+          message: { type: "string", description: "What to say to the sub-agent." },
+          summary: { type: "string", description: "A short (5-10 word) summary of the message, for the person." },
+        },
+        required: ["agentId", "message"],
+        additionalProperties: false,
+      },
+    },
+  };
+}
 
 /**
  * What a session whose prompt was written before on-demand loading existed is told when it is
@@ -170,7 +199,7 @@ export const RUNTIME_PROMPT = (
 ): string => {
   const index = memoryIndexText({ ...memory, cwd: memory.cwd ?? sessionFolder(transcriptPath) });
   const global = memory.scope === "global";
-  const tools = `bash, read, write, edit, grep, find, fetch, websearch${index.trusted ? ", memory" : ""}, session_search${global ? ", schedule" : ""}`;
+  const tools = `agent, send_message, bash, read, write, edit, grep, find, fetch, websearch${index.trusted ? ", memory" : ""}, session_search${global ? ", schedule" : ""}`;
   // The lower-frequency tools are not in the first request. Naming them here is what tells the
   // model they exist at all; the loader is the only way to get their schemas. `memory` is in every
   // request, so it is not named as loaded on demand.
@@ -193,27 +222,66 @@ After each turn the framework appends one line with the turn number, context siz
   return limits ? withLimits(withMemory, limits) : withMemory;
 };
 
-/** One sub-agent as the bash tool describes it to the model: the name and what it is for. */
+/** One sub-agent as the agent tool describes it to the model: the name and what it is for. */
 export interface SubagentChoice {
   name: string;
   description: string;
 }
 
 /**
- * The bash tool, in OpenAI Chat Completions function-calling shape. The sub-agent list is part of
- * the description because a name is only useful to the model if it is told which ones exist; a
- * caller passes the list once per session so a settings change applies to the next one.
+ * The sub-agent tool, in OpenAI Chat Completions function-calling shape. A delegation is a task
+ * written for a fresh context: the child sees the agent type's own instructions and this task,
+ * nothing of the conversation that asked for it. The list of agent types travels with the tool,
+ * since a name is only useful to the model if it is told which ones exist.
  */
-export function BASH_TOOL(subagents: readonly SubagentChoice[] = []): Record<string, unknown> {
+export function AGENT_TOOL(subagents: readonly SubagentChoice[] = []): Record<string, unknown> {
   const list = subagents.length
-    ? ` Sub-agents: ${subagents.map((row) => `${row.name} — ${row.description}`).join("; ")}.`
+    ? ` Available agent types: ${subagents.map((row) => `${row.name} — ${row.description}`).join("; ")}.`
     : "";
+  return {
+    type: "function",
+    function: {
+      name: "agent",
+      description:
+        "Hand a self-contained task to a fresh-context sub-agent and get its report back. Pass subagent_type to choose an agent type; without one the general-purpose agent is used. The sub-agent does not see this conversation: write the task so that someone who has read none of it can do the work — what is wanted, where to look, and what counts as done. Use it when the task matches an available agent type, when answering would mean reading across many files, or when independent work can run in parallel; search directly for a single fact you already know where to find. Do not also do the work yourself once you have delegated it. It runs in the background by default: the call returns at once with an agentId, and its report arrives on its own — never invent or predict that report before it arrives. Pass run_in_background false only when the next step needs the answer now. The report is the sub-agent's own words, not the person's: relay what matters." + list,
+      parameters: {
+        type: "object",
+        properties: {
+          description: {
+            type: "string",
+            description: "A short (3-5 word) description of the task, for the person.",
+          },
+          prompt: {
+            type: "string",
+            description: "The task for the sub-agent to perform. It starts with no context of this conversation.",
+          },
+          subagent_type: {
+            type: "string",
+            description: "The agent type to use. Without one, the general-purpose agent is used.",
+          },
+          run_in_background: {
+            type: "boolean",
+            description: "Default true. Set to false to wait for the report before the call returns.",
+          },
+        },
+        required: ["description", "prompt"],
+        additionalProperties: false,
+      },
+    },
+  };
+}
+
+/**
+ * The bash tool, in OpenAI Chat Completions function-calling shape. Delegation has a tool of its
+ * own (`AGENT_TOOL`): the shell runs commands, and a sub-agent is a task, not a command line.
+ */
+export function BASH_TOOL(): Record<string, unknown> {
   return {
     type: "function",
     function: {
       name: "bash",
       description:
-        "Run a bash command (bash -lc) in the configured workdir. Returns combined stdout+stderr and the exit code. The process group is killed after timeout_s seconds. For a long-running job, start it detached: nohup CMD > LOG 2>&1 & then read LOG later. To delegate a search or subtask to a fresh-context sub-agent, run: \"$NEXON_SELF\" --task-file SUBTASK.md --session SUBDIR --workdir \"$PWD\" --quiet and read SUBDIR/log/result.md (depth is capped by NEXON_DEPTH). In SUBTASK.md put the person's own words and the acceptance criteria verbatim, not a paraphrase. Read SUBDIR/log/result.md as the report: its status, the changed files and the final reply. The exit code is non-zero unless the run finished; when the final reply of a cut report is not all there, read the whole of it from SUBDIR/log/outputs/final-reply.txt. Do not restate what the report says in the next subtask. When a worker model is configured, the sub-agent runs that model. To hand the work to a named sub-agent, add --subagent NAME to that command; it then runs on that sub-agent's own model, provider, effort and tool list. Without --subagent the run is the general-purpose sub-agent on the default worker model." + list,
+        "Run a bash command (bash -lc) in the configured workdir. Returns combined stdout+stderr and the exit code. The process group is killed after timeout_s seconds. For a long-running job, start it detached: nohup CMD > LOG 2>&1 & then read LOG later.",
       parameters: {
         type: "object",
         properties: {

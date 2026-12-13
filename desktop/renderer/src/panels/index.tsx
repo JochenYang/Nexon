@@ -26,6 +26,7 @@ import {
   Route,
   Server,
   SquareTerminal,
+  Users,
   type LucideIcon,
 } from "lucide-react";
 import type { Overview, ReviewSource, SessionState } from "../api";
@@ -38,6 +39,7 @@ import { McpPanel } from "./mcp-panel";
 import { ReviewPanel } from "./review-panel";
 import { PanelShell, PanelEmpty } from "./shared";
 import { SnapshotsPanel } from "./snapshots-panel";
+import { SubagentsPanel } from "./subagents-panel";
 import { TracePanel } from "./trace-panel";
 import { usePanelStrings, type PanelTranslate } from "./use-panel-strings";
 
@@ -51,6 +53,7 @@ export type PanelId =
   | "mcp"
   | "trace"
   | "snapshots"
+  | "subagents"
   | "browser";
 
 /** One row of the launcher: `label` and `description` are keys of `strings.ts`, not finished words. */
@@ -61,7 +64,7 @@ export interface PanelRow {
   icon: LucideIcon;
 }
 
-/** The panels, in the order the launcher lists them and Alt+1..9 and Alt+0 open them. `terminal` opens the bottom dock, not this column. */
+/** The panels, in the order the launcher lists them and Alt+1..9 and Alt+0 open them: the first ten have a key each. `terminal` opens the bottom dock, not this column. */
 export const PANELS: PanelRow[] = [
   { id: "review", label: "review", description: "reviewDesc", icon: FileSearch },
   { id: "files", label: "files", description: "filesDesc", icon: FileText },
@@ -72,9 +75,14 @@ export const PANELS: PanelRow[] = [
   { id: "mcp", label: "mcp", description: "mcpDesc", icon: Server },
   { id: "trace", label: "trace", description: "traceDesc", icon: Route },
   { id: "snapshots", label: "snapshots", description: "snapshotsDesc", icon: History },
-  // The browser needs nothing from the folder or the conversation, so it is last: the nine
-  // shortcuts that were there keep the panels they opened, and it takes the key after nine.
+  // The browser needs nothing from the folder or the conversation, so it comes after the panels
+  // about them, and it is the tenth: the nine shortcuts that were there keep the panels they
+  // opened, and it takes Alt+0.
   { id: "browser", label: "browser", description: "browserDesc", icon: Globe },
+  // The sub-agents are about one conversation and came last. Ten digits are taken by the ten
+  // panels before it, so it has no key of its own: a list shows none for it rather than take
+  // Alt+0 from the browser.
+  { id: "subagents", label: "subagents", description: "subagentsDesc", icon: Users },
 ];
 
 export { panelAccelerator, panelIndexForKey } from "./shortcuts";
@@ -100,7 +108,7 @@ export interface SidePanelProps {
 }
 
 /** The panels that read one conversation; without one they have nothing to show. */
-const NEEDS_SESSION: ReadonlySet<PanelId> = new Set(["context", "mcp", "trace", "snapshots"]);
+const NEEDS_SESSION: ReadonlySet<PanelId> = new Set(["context", "mcp", "trace", "snapshots", "subagents"]);
 /** The panels that read the open folder. */
 const NEEDS_FOLDER: ReadonlySet<PanelId> = new Set(["files", "git"]);
 
@@ -153,6 +161,7 @@ export function SidePanel({
       {panel === "mcp" && sessionId ? <McpPanel sessionId={sessionId} /> : null}
       {panel === "trace" && sessionId ? <TracePanel sessionId={sessionId} /> : null}
       {panel === "snapshots" && sessionId ? <SnapshotsPanel sessionId={sessionId} /> : null}
+      {panel === "subagents" && sessionId ? <SubagentsPanel /> : null}
     </PanelShell>
   );
 }

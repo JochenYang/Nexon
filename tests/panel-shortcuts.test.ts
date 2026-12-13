@@ -12,9 +12,15 @@ test("panel shortcuts: the first nine positions take Alt+1..9 and the tenth take
 
 test("panel shortcuts: each digit names one position, and the label and the key mean the same panel", () => {
   for (let index = 0; index < 10; index += 1) {
-    assert.equal(panelIndexForKey(panelAccelerator(index).slice("Alt+".length)), index);
+    assert.equal(panelIndexForKey((panelAccelerator(index) ?? "").slice("Alt+".length)), index);
   }
   for (const key of ["", "a", "10", " ", "①", "Alt", "01"]) {
     assert.equal(panelIndexForKey(key), null, JSON.stringify(key));
   }
+});
+
+test("panel shortcuts: a panel after the tenth has no key, so no list shows one for it", () => {
+  // Ten digits are taken by the first ten panels. An eleventh written as "Alt+11" would be the
+  // label of a key no keyboard has, so it has none.
+  for (const index of [10, 11, 40]) assert.equal(panelAccelerator(index), null);
 });

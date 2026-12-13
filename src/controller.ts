@@ -25,6 +25,10 @@ import { suggestNext, type Suggestion } from "./suggestions.js";
 import { TraceCollector, withTrace, sanitizeUrl, type TraceEntry } from "./trace.js";
 import { compactTranscript } from "./compact.js";
 import { oneLine } from "./text.js";
+import {
+  SUBAGENT_ID, TRACE_READ_LIMIT, alive, readRuns, readTrace, requestStop, summaryOf, tracePath, traceToUiEvents, writeRun,
+  type SubagentRun, type SubagentStatus, type SubagentSummary,
+} from "./subagent-runs.js";
 import { isReasoningEffort, type Provider } from "./provider.js";
 import { modelEntry, modelInputs } from "./providers/store.js";
 import { MemoryStore, redactSecrets, redactSecretsWithCount, type MemoryOptions } from "./memory.js";
@@ -38,6 +42,44 @@ export interface UiEvent {
   seq?: number;
   at?: number;
   [key: string]: unknown;
+}
+
+/**
+ * A sub-agent this service saw start. Its process number is taken from the registration once, at
+ * that moment, and used for one thing only: to notice that the run is gone while its registration
+ * still says it is going. Nothing is ever ended by it.
+ */
+interface TrackedSubagent {
+  id: string;
+  name: string;
+  description: string;
+  startedAt: number;
+  pid: number | null;
+  status: SubagentStatus;
+  startEmitted: boolean;
+  endEmitted: boolean;
+  stopping: boolean;
+}
+
+/** How long the folder is still read after a bash call ended, for a sub-agent that registers late. */
+const SUBAGENT_GRACE_MS = 5_000;
+/** How long a run found going when the session opened is watched for the way it ended. */
+const DETACHED_WATCH_MS = 10 * 60_000;
+/**
+ * How long a run is given to say it has stopped once it was asked. It looks for the request four
+ * times a second and ends a stopped turn's way, so this is long for a run that is going and short
+ * for one that is not there to answer.
+ */
+const STOP_WAIT_MS = 5_000;
+
+/**
+ * The description the model gave the call that is running, cut to what a line holds: it is
+ * written for the person, in words that say what the call is for. Empty for any other call.
+ */
+function callDescription(live: { name: string; args: unknown } | null): string {
+  if (!live || (live.name !== "bash" && live.name !== "agent")) return "";
+  const value = (live.args as { description?: unknown } | null)?.description;
+  return typeof value === "string" ? value.replace(/\s+/g, " ").trim().slice(0, 200) : "";
 }
 
 export interface ControllerOptions {
@@ -68,6 +110,10 @@ export interface ControllerOptions {
 const HISTORY_TYPES = new Set([
   "user", "assistant", "reasoning", "model_call", "tool", "finish", "compaction", "interrupt", "turn_end", "changes", "context_edit", "shared", "retract",
   "approval_request", "approval_result", "stall_warning", "stall_stop", "scheduled_run", "steer_read", "steer_withdrawn",
+  // A sub-agent's card and its result belong to the conversation: a reopened page draws both.
+  "subagent_start", "subagent_end",
+  // The line that says a background run finished and its report is arriving.
+  "subagent_notice",
 ]);
 
 /**
@@ -365,6 +411,10 @@ export class SessionController {
   stopping = false;
   since: number | null = null;
   private queue: QueuedMessage[] = [];
+  /** Reports of background sub-agents that finished while a turn was running, waiting their turn. */
+  private pendingAgentReports: string[] = [];
+  /** Set once the conversation is closed or deleted: no report may start a turn for it after that. */
+  private closed = false;
   private pending: Record<string, unknown> = {};
   /** Skills a mid-session trust brought in, waiting for the turn that owns the transcript to end. */
   private pendingSkillBlock = "";
@@ -408,6 +458,38 @@ export class SessionController {
   private pendingAttachments = new Set<string>();
   /** Provider calls for this session, sanitized for the trace endpoint. */
   private trace = new TraceCollector();
+  /** Where this session's spawned runs register and record their work. */
+  private readonly subagentFolder: string;
+  /** Runs this service saw start, by id; only these may be stopped. */
+  private readonly subagents = new Map<string, TrackedSubagent>();
+  /** Registrations that were already on disk when this session opened: an earlier service's runs. */
+  private readonly knownSubagents = new Set<string>();
+  /**
+   * Journal entries held back while a bash call runs. A bash call writes its `tool` line only when
+   * it ends, so writing a start seen during it immediately would put the card above the command
+   * in a replay; these are written right after that line.
+   */
+  private deferredSubagentJournal: UiEvent[] = [];
+  private subagentTimer: NodeJS.Timeout | null = null;
+  /**
+   * Until when the folder keeps being read after a bash call has ended: a sub-agent started in the
+   * background can register a moment after the call that started it returns.
+   */
+  private subagentGraceUntil = 0;
+  /**
+   * Runs that said `running` when this session opened, whose process was still there. This service
+   * did not see them start and will not stop them; their card was set to `shown`. If the run is in
+   * fact still going, it writes how it ended, and the card is corrected to that. One that has said
+   * nothing else for ten minutes is let go as it stands.
+   */
+  private readonly detachedSubagents = new Map<string, { since: number; shown: SubagentStatus }>();
+  /**
+   * The last bash call and the description the model gave it, with when it ran: a run that
+   * started inside it, and was first read only as it ended or just after, takes its card from it.
+   */
+  private lastBashCall: { description: string; startedAt: number; endedAt: number } | null = null;
+  /** When the person last stopped the turn; a run that ends within five seconds counts as stopped. */
+  private interruptedAt = 0;
 
   constructor(opts: ControllerOptions) {
     this.id = opts.id;
@@ -418,6 +500,7 @@ export class SessionController {
     this.mcp = opts.mcp;
     const dir = opts.store.dir(opts.id);
     const home = opts.store.home;
+    this.subagentFolder = path.join(dir, "log", "subagents");
     this.overlap = workdirOverlapsHome(home, opts.cwd);
     this.journal = path.join(dir, "log", "journal.jsonl");
     // The window the session will request with, so the skill block is sized to it even before the
@@ -465,8 +548,13 @@ export class SessionController {
       provider: this.tracedProvider(opts.provider),
       ...(opts.maxOutput !== undefined ? { maxOutput: opts.maxOutput } : {}),
       resume: hasTranscript,      onEvent: (kind, data) => this.onAgentEvent(kind, data),
+      // A background sub-agent's report comes back when the conversation is free; a busy one takes
+      // it on its next call, the way a steered message is read.
+      onBackgroundAgentDone: (text: string) => this.deliverSubagentReport(text),
       // A long command's output while it runs, when the page asked for progress updates (on by default).
       progressUpdates: loadSettings(home).progress_updates !== false,
+      // Every bash call tells a spawned run where to register; the page reads those registrations.
+      subagentFolder: this.subagentFolder,
       promptSuffix: [this.skillPromptBlock(this.skills), instructionPrompt(this.instructions)].filter(Boolean).join("\n\n"),
       extraTools: opts.mcp ? mcpToolDefinitions(opts.mcp.tools) : [],
       callTool: opts.mcp
@@ -493,6 +581,7 @@ export class SessionController {
     this.agent.setGate((command, tool) => this.gate(command, tool));
     this.agent.meta.turn = record?.turns ?? 0;
     this.adoptLastMeasurement();
+    this.reconcileSubagentsOnOpen();
   }
 
   /**
@@ -881,13 +970,7 @@ export class SessionController {
       }
     }
     const outgoing = wire ?? event;
-    for (const listener of [...this.listeners]) {
-      try {
-        listener(outgoing);
-      } catch {
-        // An interface that went away must not stop the turn.
-      }
-    }
+    this.notify(outgoing);
   }
 
   subscribe(listener: (ev: UiEvent) => void): () => void {
@@ -960,6 +1043,15 @@ export class SessionController {
         this.liveToolStarted = Date.now() / 1000;
         this.liveTool = { name: String(d.name ?? "bash"), args: d.args ?? {} };
         this.emit({ type: "tool_start", name: String(d.name ?? "bash"), args: d.args ?? {} });
+        // A sub-agent started by this call registers while it runs. Reading now lets its card
+        // appear before the call ends; the timer keeps reading until it does.
+        if (this.liveTool.name === "bash" || this.liveTool.name === "agent") {
+          if (this.liveTool.name === "bash") {
+            this.lastBashCall = { description: callDescription(this.liveTool), startedAt: this.liveToolStarted, endedAt: Infinity };
+          }
+          this.refreshSubagents();
+          this.ensureSubagentTimer();
+        }
         break;
       case "tool_output":
         // The live card only: the journal keeps the whole output in `tool_end`, so a reload shows
@@ -968,7 +1060,10 @@ export class SessionController {
         break;
       case "tool_end": {
         const args = (d.args ?? {}) as Record<string, unknown>;
-        this.liveTool = null;
+        // A background sub-agent's ending arrives long after its call returned, possibly while
+        // another tool runs: only the tool that is actually live ends with this event.
+        const endedName = String(d.name ?? "bash");
+        if (this.liveTool && this.liveTool.name === endedName) this.liveTool = null;
         this.emit({ type: "tool_end", name: String(d.name ?? "bash"), args, output: d.output ?? "",
           ok: d.ok !== false, status: String(d.status ?? "") });
         // The card a reload shows: the live card is drawn from tool_start/tool_end, the journal keeps the whole.
@@ -983,6 +1078,18 @@ export class SessionController {
         // drops it whatever the result: a failed, refused or interrupted call may already have
         // written part of its work, and the next approval check must see the content that is there.
         if (!NON_WRITING_TOOLS.has(String(d.name ?? "bash"))) this.approvalLedger.invalidate();
+        // A bash or agent call's `tool` line is written now, so a start held while it ran can follow
+        // it in the record. Then a run that also ended meanwhile is read and announced in order. The
+        // folder keeps being read for a moment after the call: one started in the background
+        // registers after the call that started it has returned.
+        const callName = String(d.name ?? "bash");
+        if ((callName === "bash" || callName === "agent") && (!this.liveTool || this.liveTool.name === callName)) {
+          if (callName === "bash" && this.lastBashCall) this.lastBashCall.endedAt = Date.now() / 1000;
+          this.flushDeferredSubagentJournal();
+          this.refreshSubagents();
+          this.subagentGraceUntil = Date.now() + SUBAGENT_GRACE_MS;
+          this.ensureSubagentTimer();
+        }
         break;
       }
       case "context_edit":
@@ -1209,6 +1316,11 @@ export class SessionController {
     if (this.liveTool) {
       events.push({ type: "tool_start", name: this.liveTool.name, args: this.liveTool.args, at: this.liveToolStarted || at });
     }
+    // A sub-agent's start or end seen while that call runs is held back from the record until the
+    // call's own line is written, yet its number is already counted in `seq`. A page reading the
+    // conversation now gets them here, in the place they are about to have in the record; left
+    // out, the card would be missing until the record was read again.
+    events.push(...this.deferredSubagentJournal);
     if (this.liveReasoning.trim()) {
       // A key the model repeats in its thought is not kept in the record of this conversation.
       events.push({ type: "reasoning_delta", delta: redactSecrets(this.liveReasoning), at: this.liveReasoningStarted || at });
@@ -1856,6 +1968,9 @@ export class SessionController {
           ? "No checkpoint is kept for that message, so the files it changed were not put back."
           : "This session keeps no file checkpoints, so the files it changed were not put back.";
     const files = takeFiles && snapshot ? "restored" : "none";
+    // The cut may have taken away a sub-agent's ending and left its card saying running: as the
+    // record now stands, every card says what its run came to.
+    this.mendSubagentCards();
     this.emit({
       type: "retract", n, ok: true, restored, removed, files, wrote,
       ...(takeFiles ? {} : { keptFiles: true }),
@@ -2157,6 +2272,9 @@ export class SessionController {
   interrupt(): void {
     if (!this.busy) return;
     this.stopping = true;
+    // A sub-agent that is killed by this stop ends within this window: the parent records it as
+    // stopped rather than interrupted, which is what the person asked for.
+    this.interruptedAt = Date.now();
     this.emit({ type: "stopping", state: this.state() });
     // The gate emits the result once its promise settles; interrupt only ends the wait.
     for (const pending of this.approvals.values()) pending.resolve(false);
@@ -2198,7 +2316,27 @@ export class SessionController {
     return { ok: true };
   }
 
-  private async runTurn(text: string, parts?: ContentPart[], attachmentNames: string[] = [], replaces?: number): Promise<void> {
+  /**
+   * A background sub-agent's report, carried into the conversation as a turn of its own — the
+   * model is told, in the child's framed words, and answers. It is not a message of the person's:
+   * no number is spent, nothing about the conversation's name changes, and the page draws a line
+   * saying the sub-agent finished rather than a message bubble.
+   */
+  private deliverSubagentReport(text: string): void {
+    // A conversation that is gone has no one to read a report: its runs end with it.
+    if (this.closed || this.overlapsHome()) return;
+    // A turn that is running cannot take a notice mid-call: it is held, and starts a turn of its
+    // own when this one is over, before the next queued message.
+    if (this.busy) {
+      // Held reports are a few lines at most, and a turn cannot collect more than a handful.
+      this.pendingAgentReports.push(text);
+      if (this.pendingAgentReports.length > 20) this.pendingAgentReports.shift();
+      return;
+    }
+    void this.runTurn(text, undefined, [], undefined, true);
+  }
+
+  private async runTurn(text: string, parts?: ContentPart[], attachmentNames: string[] = [], replaces?: number, notice = false): Promise<void> {
     // Before `busy`, before the checkpoint and before SessionStart: a queued turn can reach this
     // method after a previous one, and an overlapping folder must never run a tool or a hook.
     if (this.overlapsHome()) {
@@ -2208,13 +2346,19 @@ export class SessionController {
     this.busy = true;
     this.stopping = false;
     this.since = Date.now() / 1000;
-    this.asked += 1;
-    this.patch({ asked: this.asked });
+    if (!notice) {
+      this.asked += 1;
+      this.patch({ asked: this.asked });
+    }
     const info = this.info();
     // The first message gets a cleaned placeholder; the model then names the conversation once
     // and later messages leave that name alone. A name the person typed is kept (`titleLocked`),
-    // and clearing it lets the next message name the session again.
-    if (info && !info.title && !info.titleLocked) this.patch({ title: this.titleFrom(text) });
+    // and clearing it lets the next message name the session again. A sub-agent's report is not a
+    // message that names anything.
+    if (!notice && info && !info.title && !info.titleLocked) this.patch({ title: this.titleFrom(text) });
+    if (notice) {
+      this.emit({ type: "subagent_notice", at: this.since, state: this.state() });
+    } else {
     this.emit({
       type: "user", text, n: this.asked, at: this.since,
       ...(attachmentNames.length ? { attachments: attachmentNames } : {}),
@@ -2226,10 +2370,11 @@ export class SessionController {
       // to stop it before the model has said anything.
       state: this.state(),
     });
+    }
     // The line the journal just took for this message is its identity (the record counts lines
     // from zero, the way `locateRetract` reads them): the same words may be sent again, and taking
     // one back must name the one the person pointed at.
-    const userLine = this.journalLineCount() - 1;
+    const userLine = notice ? undefined : this.journalLineCount() - 1;
     this.emit({ type: "title", title: this.info()?.title ?? "" });
     if (!this.started) {
       // SessionStart runs once, before this session's first turn, and after the message is on
@@ -2251,7 +2396,9 @@ export class SessionController {
     this.agent.setBeforeCall(() => this.startTurnCheckpoint());
     let status = "error";
     try {
-      const result = await this.agent.send(this.expand(text), { parts, line: userLine });
+      // A sub-agent's report is not the person's words: it goes in as a tool result, so nothing in
+      // it can be read as their consent or instruction.
+      const result = await this.agent.send(this.expand(text), { parts, line: userLine, ...(notice ? { external: true } : {}) });
       // The service keeps running when a session's report cannot be written, but the failure must
       // not disappear: one line on the service's stderr names the record and why it is missing.
       if (this.agent.reportFailure !== null) {
@@ -2287,6 +2434,11 @@ export class SessionController {
       this.liveReasoningEnded = 0;
       this.liveToolStarted = 0;
       this.liveTool = null;
+      // A start still held for a bash call must not be lost when the turn ends under it, and a
+      // run that ended while the turn did gets its card now.
+      this.flushDeferredSubagentJournal();
+      this.refreshSubagents();
+      this.ensureSubagentTimer();
       this.patch({ turns: this.agent.meta.turn });
       // A trust granted during the turn could not touch the transcript; it can now.
       this.flushSkillBlock();
@@ -2309,6 +2461,13 @@ export class SessionController {
           });
         }
         this.emit({ type: "queue_changed", state: this.state() });
+      }
+      // A background sub-agent finished while this turn was running: its report is the next
+      // thing the model sees, as a turn of its own.
+      const report = this.pendingAgentReports.shift();
+      if (report !== undefined) {
+        void this.runTurn(report, undefined, [], undefined, true);
+        return;
       }
       const next = this.queue.shift();
       if (next) {
@@ -2352,12 +2511,347 @@ export class SessionController {
     return { state: this.state() };
   }
 
+  /**
+   * What a reopened session makes of runs an earlier service left behind. A registration says
+   * `running`, but its process number may now belong to something else (or to nothing): this
+   * service did not see the run start and will not treat it as its own, so it becomes interrupted.
+   * One whose process is still there is watched (see `detachedSubagents`): if it is in fact still
+   * going and writes how it ended, its card is corrected. Then every run gets its card, and a card
+   * whose run has ended gets its ending, as the record stands, so opening twice changes nothing.
+   */
+  private reconcileSubagentsOnOpen(): void {
+    for (const original of readRuns(this.subagentFolder)) {
+      this.knownSubagents.add(original.id);
+      if (original.status !== "running") continue;
+      const endedAt = Date.now() / 1000;
+      writeRun(this.subagentFolder, {
+        ...original, status: "interrupted", endedAt,
+        durationMs: Math.max(0, Math.round((endedAt - original.startedAt) * 1000)),
+      });
+      if (alive(original.pid)) this.detachedSubagents.set(original.id, { since: Date.now(), shown: "interrupted" });
+    }
+    this.mendSubagentCards();
+    this.ensureSubagentTimer();
+  }
+
+  /** Which runs the record says were started and, of those, which it says have ended. */
+  private recordedSubagents(): { starts: Set<string>; ends: Set<string> } {
+    const starts = new Set<string>();
+    const ends = new Set<string>();
+    try {
+      for (const line of fs.readFileSync(this.journal, "utf8").split("\n")) {
+        if (!line.trim()) continue;
+        let event: unknown;
+        try {
+          event = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (!event || typeof event !== "object" || Array.isArray(event)) continue;
+        const row = event as Record<string, unknown>;
+        if (row.type === "subagent_start" && typeof row.id === "string") starts.add(row.id);
+        if (row.type === "subagent_end" && typeof row.id === "string") ends.add(row.id);
+      }
+    } catch {
+      // No record yet: nothing was written as started, so nothing is missing its end.
+    }
+    return { starts, ends };
+  }
+
+  /**
+   * Give every run in the folder its card in the record, and every card whose run has ended its
+   * ending. Called when the session opens, and after a message is taken back: that cuts the record
+   * from the message on, which can take an ending away and leave its card saying running.
+   */
+  private mendSubagentCards(): void {
+    const { starts, ends } = this.recordedSubagents();
+    for (const run of readRuns(this.subagentFolder)) {
+      if (!starts.has(run.id)) {
+        this.emit({
+          type: "subagent_start", id: run.id, name: run.name, description: run.description,
+          startedAt: run.startedAt, at: run.startedAt,
+        });
+      }
+      // A run still going has no ending to give; its card gets one when it ends.
+      if (!ends.has(run.id) && run.status !== "running") {
+        this.emit({
+          type: "subagent_end", id: run.id, status: run.status,
+          durationMs: run.durationMs ?? 0, toolCalls: run.toolCalls ?? 0, at: run.endedAt ?? Date.now() / 1000,
+        });
+      }
+    }
+  }
+
+  /**
+   * Read the registration folder and turn what changed into page events. A run that was not on
+   * disk when the session opened is one this service saw start; one that ended between two reads
+   * still gets its start first, so the record reads in the order the page saw it. A tracked run
+   * whose process is gone while its registration still says `running` is finished here, because
+   * a killed child (a stop, an interrupt, a crash) cannot write its own final status.
+   */
+  private refreshSubagents(): void {
+    const runs = readRuns(this.subagentFolder);
+    const byId = new Map(runs.map((run) => [run.id, run]));
+    // A run an earlier service left going, shown as interrupted: if it is in fact still going and
+    // writes an ending other than the one its card was given, the card says that instead. One
+    // whose process is gone, or that has said nothing else for ten minutes, is let go as it stands.
+    const now = Date.now();
+    for (const [id, watch] of this.detachedSubagents) {
+      const run = byId.get(id);
+      const changed = run !== undefined && run.status !== watch.shown;
+      if (!changed && run !== undefined && alive(run.pid) && now - watch.since <= DETACHED_WATCH_MS) continue;
+      this.detachedSubagents.delete(id);
+      if (run && changed) {
+        this.emit({
+          type: "subagent_end", id, status: run.status,
+          durationMs: run.durationMs ?? 0, toolCalls: run.toolCalls ?? 0, at: run.endedAt ?? now / 1000,
+        });
+      }
+    }
+    for (const run of runs) {
+      if (this.knownSubagents.has(run.id)) continue;
+      this.knownSubagents.add(run.id);
+      const tracked: TrackedSubagent = {
+        id: run.id, name: run.name,
+        // What the card says the run was asked to do, in the model's own words for the person
+        // (see `askedOf`); the run's own first line stands in when no call is known for it.
+        description: this.askedOf(run),
+        startedAt: run.startedAt,
+        pid: run.pid, status: run.status, startEmitted: false, endEmitted: false, stopping: false,
+      };
+      this.subagents.set(run.id, tracked);
+      this.announceSubagentStart(tracked);
+      if (run.status !== "running") this.finishSubagent(tracked, run);
+    }
+    for (const tracked of this.subagents.values()) {
+      if (tracked.stopping) continue;
+      const run = byId.get(tracked.id);
+      if (!run) {
+        if (!tracked.endEmitted && tracked.status === "running" && !alive(tracked.pid)) {
+          this.finishSubagent(tracked, null, "interrupted");
+        }
+        continue;
+      }
+      if (run.status !== "running") {
+        // A run that ended as interrupted just after the person stopped the turn was stopped by
+        // them, whichever way it ran: a sub-agent in this process writes interrupted itself, where
+        // a child process cannot write at all.
+        const asStopped = run.status === "interrupted" && this.interruptedAt !== 0
+          && Date.now() - this.interruptedAt <= 5_000;
+        const shown = asStopped ? { ...run, status: "stopped" as SubagentStatus } : run;
+        if (asStopped) writeRun(this.subagentFolder, shown);
+        if (!tracked.endEmitted) this.finishSubagent(tracked, shown);
+        continue;
+      }
+      if (!alive(tracked.pid)) {
+        const now = Date.now();
+        const status: SubagentStatus = this.interruptedAt !== 0 && now - this.interruptedAt <= 5_000
+          ? "stopped" : "interrupted";
+        const endedAt = now / 1000;
+        const updated: SubagentRun = {
+          ...run, status, endedAt,
+          durationMs: Math.max(0, Math.round((endedAt - run.startedAt) * 1000)),
+        };
+        writeRun(this.subagentFolder, updated);
+        this.finishSubagent(tracked, updated);
+      }
+    }
+  }
+
+  /**
+   * What the card says the run was asked to do. The model writes a description of every call for
+   * the person, so the call that started the run says it best: the one running now, or the last
+   * one when the run began while it ran or in the moment after it returned — a run that finished
+   * inside its call is first read as that call ends. The run's own first line, a task file's
+   * title with its marks, stands in when no call is known for it.
+   */
+  private askedOf(run: SubagentRun): string {
+    const live = callDescription(this.liveTool);
+    if (live) return live;
+    const call = this.lastBashCall;
+    if (!call || !call.description) return run.description;
+    // A run that began inside the call, or in the moment after it returned.
+    return run.startedAt >= call.startedAt - 1 && run.startedAt <= call.endedAt + SUBAGENT_GRACE_MS / 1000
+      ? call.description : run.description;
+  }
+
+  private announceSubagentStart(tracked: TrackedSubagent): void {
+    if (tracked.startEmitted) return;
+    tracked.startEmitted = true;
+    this.emitSubagentStart({
+      type: "subagent_start", id: tracked.id, name: tracked.name, description: tracked.description,
+      startedAt: tracked.startedAt, at: Date.now() / 1000,
+    });
+  }
+
+  private finishSubagent(tracked: TrackedSubagent, run: SubagentRun | null, forced?: SubagentStatus): void {
+    if (tracked.endEmitted) return;
+    this.announceSubagentStart(tracked);
+    tracked.endEmitted = true;
+    tracked.status = forced ?? run?.status ?? "interrupted";
+    const at = Date.now() / 1000;
+    this.emitSubagentEnd({
+      type: "subagent_end", id: tracked.id, status: tracked.status,
+      durationMs: run?.durationMs ?? Math.max(0, Math.round((at - tracked.startedAt) * 1000)),
+      toolCalls: run?.toolCalls ?? 0, at,
+    });
+  }
+
+  /** A start is sent live at once; its record entry waits for the bash line it would overtake. */
+  private emitSubagentStart(event: UiEvent): void {
+    this.seq += 1;
+    event.seq = this.seq;
+    if (this.liveTool?.name === "bash" || this.liveTool?.name === "agent") this.deferredSubagentJournal.push(event);
+    else this.write(event);
+    this.notify(event);
+  }
+
+  /** An end follows its start into the record even when that start is still held. */
+  private emitSubagentEnd(event: UiEvent): void {
+    this.seq += 1;
+    event.seq = this.seq;
+    const held = this.deferredSubagentJournal.some(
+      (row) => row.type === "subagent_start" && row.id === event.id,
+    );
+    if (held) this.deferredSubagentJournal.push(event);
+    else this.write(event);
+    this.notify(event);
+  }
+
+  private notify(event: UiEvent): void {
+    for (const listener of [...this.listeners]) {
+      try {
+        listener(event);
+      } catch {
+        // An interface that went away must not stop the turn.
+      }
+    }
+  }
+
+  private flushDeferredSubagentJournal(): void {
+    if (this.deferredSubagentJournal.length === 0) return;
+    const rows = this.deferredSubagentJournal;
+    this.deferredSubagentJournal = [];
+    for (const row of rows) this.write(row);
+  }
+
+  /**
+   * Read the folder every second while a bash call runs (it may be a sub-agent starting) or while a
+   * sub-agent is running (it may end without saying so). With neither, the timer is stopped.
+   */
+  private ensureSubagentTimer(): void {
+    const watching = this.liveTool !== null
+      || [...this.subagents.values()].some((tracked) => !tracked.endEmitted && tracked.status === "running")
+      || Date.now() < this.subagentGraceUntil
+      || this.detachedSubagents.size > 0;
+    if (watching && this.subagentTimer === null) {
+      this.subagentTimer = setInterval(() => {
+        this.refreshSubagents();
+        this.ensureSubagentTimer();
+      }, 1_000);
+      this.subagentTimer.unref?.();
+    } else if (!watching && this.subagentTimer !== null) {
+      clearInterval(this.subagentTimer);
+      this.subagentTimer = null;
+    }
+  }
+
+  /**
+   * The runs in this session's folder, in the order the page's own list shows them (see
+   * `subagentsInListOrder`): those still running first, oldest first; then those that have ended,
+   * latest first.
+   */
+  subagentSummaries(): SubagentSummary[] {
+    return readRuns(this.subagentFolder)
+      .map(summaryOf)
+      .sort((a, b) => {
+        const running = (row: SubagentSummary): number => (row.status === "running" ? 0 : 1);
+        if (running(a) !== running(b)) return running(a) - running(b);
+        // Those still running are met in the order they began; those that have ended are news.
+        return (a.status === "running" ? a.startedAt - b.startedAt : b.startedAt - a.startedAt) || a.id.localeCompare(b.id);
+      });
+  }
+
+  /**
+   * A run's trace after one line, in parts of at most `TRACE_READ_LIMIT` events, or null when
+   * neither a registration nor a trace names it. `more` says the part was full: the next read
+   * starts after `cursor` and brings what is left.
+   */
+  subagentTrace(runId: string, after: number): {
+    events: Array<Record<string, unknown>>; cursor: number; more: boolean; status: SubagentStatus | "unknown";
+  } | null {
+    if (!SUBAGENT_ID.test(runId)) return null;
+    const run = readRuns(this.subagentFolder).find((row) => row.id === runId);
+    const file = tracePath(this.subagentFolder, runId);
+    if (!run && !fs.existsSync(file)) return null;
+    const read = readTrace(file, { after, limit: TRACE_READ_LIMIT });
+    return { events: traceToUiEvents(read.records), cursor: read.cursor, more: read.more, status: run?.status ?? "unknown" };
+  }
+
+  /** One trace line, whole: the output a listing truncated. */
+  subagentTraceLine(runId: string, line: number): Record<string, unknown> | null {
+    if (!SUBAGENT_ID.test(runId)) return null;
+    const read = readTrace(tracePath(this.subagentFolder, runId), { line });
+    return traceToUiEvents(read.records, { truncate: false })[0] ?? null;
+  }
+
+  /**
+   * Stop one sub-agent this service saw start — by asking it, never by ending anything from here.
+   * The ask is a file beside its registration that the run itself looks for; it then ends the way
+   * a stopped turn does, with the command it is running. No process number is used: one written in
+   * a registration is a thing a command can write, and until 2026-12-13 this ended whatever
+   * process it named once the person pressed stop on the card it made.
+   *
+   * The run is stopped only once it says so: its registration leaves `running`. One that has not
+   * said so within a few seconds is reported as not stopped, and its card keeps saying running. A
+   * run that already ended is not a stop, and one this service never saw is not ours to ask.
+   */
+  async stopSubagent(runId: string): Promise<{ ok: true } | { ok: false; code: "not-found" | "ended" | "not-stopped" }> {
+    if (!SUBAGENT_ID.test(runId)) return { ok: false, code: "not-found" };
+    const tracked = this.subagents.get(runId);
+    if (!tracked || !tracked.startEmitted) return { ok: false, code: "not-found" };
+    if (tracked.endEmitted || tracked.status !== "running" || tracked.stopping) {
+      return { ok: false, code: "ended" };
+    }
+    // While this is set the timer does not finish the run on its own: the ending is written here,
+    // as the person's.
+    tracked.stopping = true;
+    try {
+      if (!requestStop(this.subagentFolder, runId)) return { ok: false, code: "not-stopped" };
+      const registration = (): SubagentRun | null =>
+        readRuns(this.subagentFolder).find((run) => run.id === runId) ?? null;
+      const deadline = Date.now() + STOP_WAIT_MS;
+      let current = registration();
+      while ((current === null || current.status === "running") && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        current = registration();
+      }
+      // A registration that vanished, or still says running, has not said the run is over.
+      if (!current || current.status === "running") return { ok: false, code: "not-stopped" };
+      // What the run wrote of its ending stays — when, how long, how many calls; only the way it
+      // ended is the person's to name.
+      const updated: SubagentRun = { ...current, status: "stopped" };
+      writeRun(this.subagentFolder, updated);
+      this.finishSubagent(tracked, updated);
+      return { ok: true };
+    } finally {
+      tracked.stopping = false;
+    }
+  }
+
   close(): void {
+    this.closed = true;
+    if (this.subagentTimer !== null) {
+      clearInterval(this.subagentTimer);
+      this.subagentTimer = null;
+    }
+    this.flushDeferredSubagentJournal();
     for (const [id, pending] of this.approvals) {
       this.approvals.delete(id);
       pending.resolve(false);
     }
     this.agent.interrupt();
+    this.agent.interruptBackground();
     this.listeners.clear();
   }
 }

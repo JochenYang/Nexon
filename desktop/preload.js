@@ -49,15 +49,12 @@ contextBridge.exposeInMainWorld("nexonDesktop", {
   // The built-in browser's page is a webview the renderer owns; a link meant for the outside is
   // handed to the system browser.
   openExternal: (url) => ipcRenderer.invoke("open-external", String(url ?? "")),
-  // The shell's own windows: a modal prompt for one request, a small always-on-top launcher, and a
-  // read-only view of a file. The file is fetched by the page over the local API; the shell never
-  // reads a path itself, and the view only ever receives text.
-  openApprovalWindow: (payload) => ipcRenderer.invoke("open-approval-window", payload),
-  approvalPayload: () => ipcRenderer.invoke("approval-payload"),
+  // The shell's own windows: a small always-on-top launcher, and a read-only view of a file. The
+  // file is fetched by the page over the local API; the shell never reads a path itself, and the
+  // view only ever receives text. An approval is not a window: it is the card in the conversation.
   quickWindow: () => ipcRenderer.invoke("quick-window"),
   quickTarget: () => ipcRenderer.invoke("quick-target"),
   hideWindow: () => ipcRenderer.invoke("hide-window"),
-  openFileWindow: (payload) => ipcRenderer.invoke("open-file-window", payload),
-  // A saved keybinding is read by the shell when it builds the window menu; this rebuilds it.
+  openFileWindow: (payload) => ipcRenderer.invoke("open-file-window", payload),  // A saved keybinding is read by the shell when it builds the window menu; this rebuilds it.
   rebuildMenu: () => ipcRenderer.invoke("menu-rebuild"),
 });

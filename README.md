@@ -142,12 +142,18 @@ once, and the ones that are off are not offered to a conversation.
 
 The composer's mode menu decides what happens before a bash command runs:
 
-| Mode | Reads inside the folder | Reads outside the folder | Changes inside the folder | Changes outside the folder |
+| Mode | Reads inside the folder | Reads outside the folder | Changes inside the folder | Changes outside the folder (readable from the command) |
 |---|---|---|---|---|
 | Plan | allowed | asks first | refused, with a note | refused |
-| Confirm changes (default) | allowed | asks first | asks first | asks first |
-| Autonomous | allowed | asks first | runs on its own | asks first |
-| Full access | allowed | runs on its own | runs on its own | runs on its own |
+| Confirm changes (default) | allowed | asks first | asks first | refused |
+| Autonomous | allowed | asks first | runs on its own | refused |
+| Full access | allowed | runs on its own | runs on its own | refused |
+
+Full access is the mode that stops asking, and it asks nothing: a command whose write location
+cannot be read from its text — an interpreter, a package script, a build tool — runs there too, and
+may write anywhere the person's own account can. What the text itself shows stays refused: a change
+written outside the folder, a credential file, a host the allowlist does not name. A question is
+never shown in a window of its own: it is the card in the conversation.
 
 Three rules sit on top of the table. A command that reads a credential file (`credentials.json`,
 `.env`, `id_rsa`, `*.pem`, `*.key`, …) is refused in **every** mode: a key that reaches the model
@@ -156,7 +162,9 @@ approval in Plan and Confirm, because a URL can carry data out. A read that retu
 text names — a glob (`cat .e*`), a recursive search (`grep -rn`, `rg` over a folder), a history
 dump (`git show`, `git log -p`) or `printenv` — asks as well, because what it read cannot be judged
 from the command. The credential and broad-read rules are judged on the command text: a path a
-glob or a variable builds at run time is not recognised, and `Full access` does not ask.
+glob or a variable builds at run time is not recognised, and `Full access` does not ask. A patch
+git is allowed to apply outside the tree (`git apply --unsafe-paths`) is a change outside the
+folder, judged as one: without that flag git itself refuses a path that leads out.
 
 The five file tools answer to the same modes. `read`, `grep` and `find` only read inside the
 working directory and never ask; `write` and `edit` count as a change — refused in Plan, asked in
@@ -334,18 +342,32 @@ provider accepted — once per message — and the reply that follows says what 
 
 ## Sub-agents
 
-Nexon keeps its tool set small and fixed. Instead of a first-class `task` tool (which
-would bake a summarisation policy into the harness and create a second copy of every failure
-mode), a model can spawn a fresh-context Nexon sub-agent **through bash**:
+A model hands a task to a fresh context with the `agent` tool: `description` (a few words for the
+person), `prompt` (the task, written so that someone who has read none of the conversation can do
+it) and an optional `subagent_type` (the built-ins are `general-purpose` and `explore`; installed
+and plugin agents are listed by name). The child runs in the same process, with its own session
+folder and only its agent type's instructions plus that task — none of the conversation reaches it,
+and it cannot search for it either. Its tool calls go through the same permission mode and hooks.
+A sub-agent does not start one of its own: depth is 1.
 
-```bash
-"$NEXON_SELF" --task-file SUBTASK.md --session sub/s1 --workdir "$PWD" --quiet
-cat sub/s1/log/result.md
-```
+A call returns at once with an `agentId`; the report arrives when the run is over, as a tool
+result in a turn of its own — model output, framed, never a message of the person's. Pass
+`run_in_background: false` when the next step needs the answer inside the same turn.
+`send_message` says something more to an agent that finished, keeping its context.
 
-`NEXON_SELF` (the CLI path) and `NEXON_DEPTH` are injected into every tool call's env; depth is
-capped by `recursionMaxDepth` (default 2). This keeps the one-loop design intact while
-giving the model the context-isolation benefit of a task tool.
+The same runs can also be started from the command line — `nexon --task-file SUBTASK.md --session
+SUBDIR --workdir "$PWD" --quiet` — and by hand from the shell, which is how a script delegates.
+
+A run registers itself in the conversation's folder (`NEXON_SUBAGENTS`, `<session>/log/subagents`):
+which agent type, what it was asked, and how it stands, with each event it receives written to a
+trace. In the desktop app this is what the conversation's card is drawn from — running while it
+runs, then how it ended — and the status line under the composer, which counts the ones still
+running (`3 个子智能体运行中`); pressing it opens the side panel's **Sub-agents** tab, where every
+run is listed — those still running first, each with its own stop — and picking one shows its task,
+its thoughts, every call it made and its reply, read-only, the way a turn is drawn. A stop is a
+request the run itself acts on: the card says stopped only once the run has said it is over, and
+no process is ever ended by a number taken from a registration, which is a file a command can
+write.
 
 ## Provider resilience & context management
 

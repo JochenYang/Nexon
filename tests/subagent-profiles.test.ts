@@ -5,7 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 
 import { Agent } from "../src/agent.js";
-import { BASH_TOOL } from "../src/prompt.js";
+import { BASH_TOOL, AGENT_TOOL } from "../src/prompt.js";
 import type { Provider } from "../src/provider.js";
 import { saveSettings } from "../src/session.js";
 import {
@@ -35,6 +35,12 @@ function names(tools: unknown[]): string[] {
 function bashDescription(tools: unknown[]): string {
   const bash = tools.find((tool) => (tool as { function?: { name?: unknown } }).function?.name === "bash");
   return String((bash as { function?: { description?: unknown } } | undefined)?.function?.description ?? "");
+}
+
+/** What the agent tool tells the model about the sub-agents it may name. */
+function agentDescription(tools: unknown[]): string {
+  const agent = tools.find((tool) => (tool as { function?: { name?: unknown } }).function?.name === "agent");
+  return String((agent as { function?: { description?: unknown } } | undefined)?.function?.description ?? "");
 }
 
 test("malformed installed sub-agents are dropped, duplicates keep the first, and built-in names are ignored", () => {
@@ -187,16 +193,16 @@ test("a sub-agent's description and model are one line, while instructions keep 
   }
 });
 
-test("the bash tool lists the built-ins and the installed sub-agents", () => {
+test("the agent tool lists the built-ins and the installed sub-agents", () => {
   const dir = home();
   try {
-    const builtinOnly = String((BASH_TOOL(BUILTIN_SUBAGENTS) as { function: { description: string } }).function.description);
-    assert.match(builtinOnly, /--subagent NAME/, "the model is told how to name one");
+    const builtinOnly = String((AGENT_TOOL(BUILTIN_SUBAGENTS) as { function: { description: string } }).function.description);
+    assert.match(builtinOnly, /subagent_type/, "the model is told how to name one");
     assert.match(builtinOnly, /general-purpose — General-purpose sub-agent/);
     assert.match(builtinOnly, /explore — Read-only sub-agent/);
 
     saveSettings({ subagents: [{ name: "cheap-search", description: "Cheap read-only search" }] }, dir);
-    const withInstalled = bashDescription([BASH_TOOL(listSubagents(dir))]);
+    const withInstalled = agentDescription([AGENT_TOOL(listSubagents(dir))]);
     assert.match(withInstalled, /general-purpose — /);
     assert.match(withInstalled, /explore — /);
     assert.match(withInstalled, /cheap-search — Cheap read-only search/);
@@ -269,7 +275,7 @@ test("the sub-agent list is read once per session, not per model call", async ()
           saveSettings({ subagents: [{ name: "second-agent", description: "Saved mid-session" }] }, dir);
           return call("c1", "read", { path: "missing.txt" });
         }
-        second = bashDescription(tools);
+        second = agentDescription(tools);
         return reply("done");
       },
     };

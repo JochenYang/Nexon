@@ -107,11 +107,13 @@ test("policy: read-only commands pass and known bypasses count as changes", () =
     assert.equal(planned.action, "deny", command);
     assert.equal(planned.reason, "plan", command);
     assert.match(String(planned.message), /runs another program/, command);
-    for (const mode of ["confirm", "autonomous", "full"] as const) {
+    for (const mode of ["confirm", "autonomous"] as const) {
       const verdict = decide(command, mode, "C:/work");
       assert.equal(verdict.action, "ask", `${mode}: ${command}`);
       assert.equal(verdict.reason, "opaque", `${mode}: ${command}`);
     }
+    // Full access is the mode that stops asking; the refusals above still stand there.
+    assert.equal(decide(command, "full", "C:/work").action, "allow", `full: ${command}`);
   }
   // A write whose target is outside stays a refusal in every mode.
   for (const command of ["rg --hostname-bin=/tmp/x x .", "echo $(rm -rf /tmp/x)", "ls;${IFS}rm -rf x"]) {
