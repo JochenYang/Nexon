@@ -94,7 +94,7 @@ test("the first request carries only the core tools and the loader; a loaded too
   }
 });
 
-test("a name that does not exist fails the load, names the tool and loads nothing", async () => {
+test("an unknown name does not cancel the names that can be loaded", async () => {
   const root = tmpDir("nexon-lazy-unknown-");
   const work = path.join(root, "work");
   fs.mkdirSync(work, { recursive: true });
@@ -113,7 +113,7 @@ test("a name that does not exist fails the load, names the tool and loads nothin
         const result = messages.find((message) => message.role === "tool" && message.tool_call_id === "t1");
         const text = String(result?.content ?? "");
         assert.match(text, /unknown tool: not_a_tool/, "the unknown name is named");
-        assert.match(text, /Nothing was loaded/, "the whole call failed, it did not silently load the rest");
+        assert.match(text, /loaded: fetch/, "the name that exists is loaded anyway");
         return reply("done");
       },
     };
@@ -121,7 +121,7 @@ test("a name that does not exist fails the load, names the tool and loads nothin
     const agent = agentFor(root, work, provider);
     assert.equal((await agent.run()).status, "done");
     assert.equal(snapshots.length, 2);
-    assert.equal(snapshots[1].includes("fetch"), false, "fetch was not loaded by the failed call");
+    assert.equal(snapshots[1].includes("fetch"), true, "one wrong name does not hide the tool that was asked for");
   } finally {
     cleanup(root);
   }
@@ -261,7 +261,7 @@ test("a switched-off or disabled tool cannot be loaded, and MCP tools stay offer
         const result = messages.find((message) => message.role === "tool" && message.tool_call_id === "t1");
         const text = String(result?.content ?? "");
         assert.match(text, /not available in this session: websearch, fetch/);
-        assert.match(text, /Nothing was loaded/);
+        assert.equal(/loaded:/.test(text), false, "nothing could be loaded, and the answer says only why");
         return reply("done");
       },
     };
@@ -340,7 +340,7 @@ test("the prompt tells the model what is loaded on demand, and the loader schema
   );
   assert.match(p, /Tools: agent, send_message, bash, read, write, edit, grep, find, fetch, websearch, session_search\./);
   assert.match(p, /fetch, websearch, session_search are loaded on demand/);
-  assert.match(p, /an unknown name fails and loads nothing/);
+  assert.match(p, /a short query, or with the names you know/);
 
   const direct = RUNTIME_PROMPT(
     "/x/transcript.json",
@@ -358,7 +358,7 @@ test("the prompt tells the model what is loaded on demand, and the loader schema
 
   const fn = (TOOL_SEARCH_TOOL() as { function: Record<string, any> }).function;
   assert.equal(fn.name, TOOL_SEARCH_NAME);
-  assert.deepEqual(fn.parameters.required, ["names"]);
+  assert.equal(fn.parameters.properties.query.type, "string", "a query for a model that does not know a name");
   assert.equal(fn.parameters.properties.names.type, "array");
   assert.deepEqual(fn.parameters.properties.names.items, { type: "string" });
   assert.equal(fn.parameters.additionalProperties, false);
@@ -485,7 +485,7 @@ test("Chat Completions wire: the first body is core plus the loader, the second 
     }
     const loader = tools.find((tool) => tool.function?.name === TOOL_SEARCH_NAME)!;
     assert.equal(loader.function.parameters.properties.names.type, "array");
-    assert.deepEqual(loader.function.parameters.required, ["names"]);
+    assert.equal(loader.function.parameters.properties.query.type, "string");
 
     const second = (stub.requests[1].body.tools as Array<Record<string, any>>).map((tool) => tool.function?.name);
     assert.ok(second.includes("fetch"));
@@ -516,7 +516,7 @@ test("Anthropic wire: every tool is converted to name/input_schema, including th
     }
     const loader = tools.find((tool) => tool.name === TOOL_SEARCH_NAME)!;
     assert.equal(loader.input_schema.properties.names.type, "array");
-    assert.deepEqual(loader.input_schema.required, ["names"]);
+    assert.equal(loader.input_schema.properties.query.type, "string");
     assert.deepEqual(stub.requests[0].body.tool_choice, { type: "auto" });
 
     const second = (stub.requests[1].body.tools as Array<Record<string, any>>).map((tool) => tool.name);
@@ -548,7 +548,7 @@ test("Responses wire: every tool is a flat function, including the loader", asyn
     }
     const loader = tools.find((tool) => tool.name === TOOL_SEARCH_NAME)!;
     assert.equal(loader.parameters.properties.names.type, "array");
-    assert.deepEqual(loader.parameters.required, ["names"]);
+    assert.equal(loader.parameters.properties.query.type, "string");
     assert.equal(stub.requests[0].body.tool_choice, "auto");
 
     const second = (stub.requests[1].body.tools as Array<Record<string, any>>).map((tool) => tool.name);

@@ -138,7 +138,7 @@ export function SEND_MESSAGE_TOOL(): Record<string, unknown> {
  * resumed: its old tool list names tools this request no longer carries, and the loader is how
  * they come back. A prompt that already names the loader is left as it is.
  */
-export const ON_DEMAND_TOOL_NOTE = `Some tools are loaded on demand. If a tool you need is not in this request, call ${TOOL_SEARCH_NAME} with its name; an unknown name fails and loads nothing.`;
+export const ON_DEMAND_TOOL_NOTE = `Some tools are loaded on demand. If a tool you need is not in this request, call ${TOOL_SEARCH_NAME} with a short query, or with the names you know; the tools are offered from the next model call.`;
 
 /**
  * The loader, in OpenAI function-calling shape: the one schema every wire already knows how to
@@ -151,18 +151,20 @@ export function TOOL_SEARCH_TOOL(): Record<string, unknown> {
     function: {
       name: TOOL_SEARCH_NAME,
       description:
-        "Load tools that are not in this request yet. Pass the names of the tools you need; they are offered from the next model call. Unknown names fail the whole call and load nothing.",
+        "Find and load tools that are not in this request yet. Pass a short query describing what you need (for example \"search the web\"), or the exact names you know; the tools are offered from the next model call. A name that cannot be loaded does not cancel the others: the answer says which were loaded and which were not.",
       parameters: {
         type: "object",
         properties: {
+          query: {
+            type: "string",
+            description: "What the tool should do, in a few words. Use this when you do not know a tool's name.",
+          },
           names: {
             type: "array",
             items: { type: "string" },
-            minItems: 1,
-            description: "Tool names to load, for example [\"fetch\", \"websearch\"].",
+            description: "Exact tool names to load, for example [\"fetch\", \"websearch\"].",
           },
         },
-        required: ["names"],
         additionalProperties: false,
       },
     },
@@ -205,7 +207,7 @@ export const RUNTIME_PROMPT = (
   // request, so it is not named as loaded on demand.
   const onDemand = `fetch, websearch, session_search${global ? ", schedule" : ""}`;
   const loadedOnDemand = lazyTools
-    ? ` Of them, ${onDemand} are loaded on demand: call ${TOOL_SEARCH_NAME} with their names; an unknown name fails and loads nothing.`
+    ? ` Of them, ${onDemand} are loaded on demand: call ${TOOL_SEARCH_NAME} with a short query, or with the names you know.`
     : "";
   const base = `You are a coding agent inside a minimal framework: one loop sends this conversation to you, executes the tools you call, and appends their results. Nothing else is decided for you; how you approach the task and use your context is yours. Complete it as efficiently and accurately as possible.
 

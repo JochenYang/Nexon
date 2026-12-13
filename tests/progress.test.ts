@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isReadOnlyCommand, ProgressTracker, commandSig, commandShape } from "../src/progress.js";
+import { isReadOnlyCommand, ProgressTracker, commandSig, commandShape, errorFamily, errorNudge, pollingNudge } from "../src/progress.js";
 
 // Classification of commands as read-only (kept as a conservative hint).
 const READS = [
@@ -100,4 +100,50 @@ test("progress tracker: threshold 0 disables stall detection", () => {
   for (let i = 0; i < 20; i++) {
     assert.equal(t.observe({ commands: ["cat f"], transcriptShrank: false, workspaceChanged: false }), "ok");
   }
+});
+
+test("errorFamily: the same failure from another address is the same family", () => {
+  const one = errorFamily({ name: "fetch", text: "[fetch] HTTP 432 Unknown for https://hk.example/a/1." });
+  const two = errorFamily({ name: "fetch", text: "[fetch] HTTP 432 Unknown for https://tw.example/b/2." });
+  const other = errorFamily({ name: "fetch", text: "[fetch] HTTP 404 for https://tw.example/b/2." });
+  assert.equal(one, two, "a different host and path is the same HTTP 432");
+  assert.notEqual(one, other, "a different status is a different problem");
+  assert.notEqual(errorFamily({ name: "bash", text: "x" }), errorFamily({ name: "fetch", text: "x" }), "the tool is part of it");
+});
+
+test("progress tracker: the same failure three turns running is one reminder, then silence", () => {
+  const t = new ProgressTracker({ threshold: 2, hardStop: 6 });
+  const failure = { name: "fetch", text: "[fetch] HTTP 432 Unknown for https://a.example/x" };
+  const change = ["cd sub", "cat other.txt", "ls -la", "wc -l f", "date"];
+  for (const command of change) {
+    assert.equal(t.observe({ commands: [command], transcriptShrank: false, workspaceChanged: false, failures: [] }), "ok");
+  }
+  assert.equal(t.observe({ commands: ["git status"], transcriptShrank: false, workspaceChanged: false, failures: [failure] }), "ok");
+  assert.equal(t.observe({ commands: ["git log"], transcriptShrank: false, workspaceChanged: false, failures: [failure] }), "ok");
+  assert.equal(t.observe({ commands: ["git diff"], transcriptShrank: false, workspaceChanged: false, failures: [failure] }), "warn");
+  assert.equal(t.lastSignal, "error");
+  assert.equal(t.observe({ commands: ["git show"], transcriptShrank: false, workspaceChanged: false, failures: [failure] }), "ok",
+    "the same reminder does not go out twice while the trouble lasts");
+  assert.match(errorNudge(3), /not a standing instruction/);
+});
+
+test("progress tracker: reading one file turn after turn is a polling reminder, not a generic repeat", () => {
+  const t = new ProgressTracker({ threshold: 2, hardStop: 6 });
+  // Different offsets are the same request in the guard's eyes (paging is not progress), and the
+  // file is one: the wording asks the model to stop polling rather than to change its action.
+  const label = (offset: number) => `read {"path":"subagents/run/report.md","offset":${offset}}`;
+  assert.equal(t.observe({ commands: [label(1)], transcriptShrank: false, workspaceChanged: false }), "ok");
+  assert.equal(t.observe({ commands: [label(21)], transcriptShrank: false, workspaceChanged: false }), "ok");
+  assert.equal(t.observe({ commands: [label(41)], transcriptShrank: false, workspaceChanged: false }), "warn");
+  assert.equal(t.lastSignal, "polling");
+  assert.equal(t.observe({ commands: [label(61)], transcriptShrank: false, workspaceChanged: false }), "ok",
+    "the same reminder does not go out twice");
+  assert.match(pollingNudge(3), /Stop polling/);
+
+  // Two files in one turn is reading, not polling: the reminder is the ordinary one.
+  const pair = new ProgressTracker({ threshold: 2, hardStop: 6 });
+  for (let i = 0; i < 3; i++) {
+    pair.observe({ commands: ['read {"path":"a.md"}', 'read {"path":"b.md"}'], transcriptShrank: false, workspaceChanged: false });
+  }
+  assert.equal(pair.lastSignal, "repeat");
 });

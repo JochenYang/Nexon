@@ -9,11 +9,12 @@ import { resolveProvider, type ResolvedProvider } from "./providers/resolve.js";
 import { lookupModelCached } from "./providers/model-catalog.js";
 import { loadSettings, disabledTools, isTrusted, nexonHome } from "./session.js";
 import { resolveSubagent, listSubagents, installedSubagents, installedSubagentOverrides } from "./subagents.js";
+import { rankTools, type DeferredTool } from "./tool-search.js";
 import { modelEntry, modelInputs, getProvider, listProviders, parseKeyRef, unreadableProviderIds } from "./providers/store.js";
 import { runBash, truncateMiddle, filterEnv, type BashResult } from "./bash.js";
 import { Transcript } from "./transcript.js";
 import { WorkspaceFingerprint } from "./workspace.js";
-import { ProgressTracker, STALL_NUDGE, WRAP_UP_INSTRUCTION, commandShape } from "./progress.js";
+import { ProgressTracker, STALL_NUDGE, WRAP_UP_INSTRUCTION, commandShape, errorNudge, pollingNudge, type TurnFailure } from "./progress.js";
 import { compactTranscript, insertRestoredMessage, isRestoredMessage, isSummaryMessage, recentFilesMessage, recordRecentFile, stripJournalPointer, JOURNAL_POINTER_PREFIX, RESTORE_OVERHEAD_CHARS, RESTORE_TOTAL_CHARS, type FoldPrefixSummarizer, type RecentFile } from "./compact.js";
 
 /** How far up the fold threshold the conversation may be taken by the files a fold puts back. */
@@ -642,6 +643,8 @@ export class Agent {
   private provider: Provider;
   private onEvent: (kind: string, data: unknown) => void;
   private progress: ProgressTracker;
+  /** Calls that failed during the current turn, for the progress guard. */
+  private turnFailures: TurnFailure[] = [];
   private workspace: WorkspaceFingerprint;
   /** Messages sent while the model works, shown to it on its next call. */
   private steerQueue: SteeredMessage[] = [];
@@ -1315,6 +1318,14 @@ export class Agent {
   }
 
   private observe(kind: string, data: unknown): void {
+    // A failed call is what the progress guard watches for next; `tool_end` is the one place every
+    // path of a tool call passes through, so its `ok` is the truth of how the call ended.
+    if (kind === "tool_end") {
+      const row = data as { name?: unknown; ok?: unknown; output?: unknown } | null;
+      if (row?.ok === false && typeof row.name === "string") {
+        this.turnFailures.push({ name: row.name, text: String(row.output ?? "") });
+      }
+    }
     this.onEvent(kind, data);
   }
 
@@ -1547,27 +1558,33 @@ export class Agent {
   }
 
   /**
-   * Load the tools the model named. It changes what the next request offers and nothing else: a
-   * name that is not a tool of this session fails the call and loads nothing, so a typo is never
-   * a silent success.
+   * Load the tools the model named, or find tools by what they do. It changes what the next
+   * request offers and nothing else. A name that cannot be loaded no longer takes the whole call
+   * down: the ones that can are loaded and the answer says which were not, so one mistyped name
+   * does not hide the tool the model actually needs. A query returns the tools that answer it,
+   * loaded the same way.
    */
   private executeToolSearch(tc: ToolCall): ChatMessage {
-    const card = { command: describeToolCall(tc.name, tc.arguments ?? {}), description: "Loads tools by name" };
+    const card = { command: describeToolCall(tc.name, tc.arguments ?? {}), description: "Loads tools by name or query" };
     const answer = (text: string, ok: boolean): ChatMessage => {
       this.observe("tool_start", { name: tc.name, args: card });
       this.observe("tool_end", { name: tc.name, args: card, output: text, ok, status: ok ? "ok" : "error" });
       return { role: "tool", tool_call_id: tc.id, content: text };
     };
+    const rawQuery = (tc.arguments ?? {}).query;
+    const query = typeof rawQuery === "string" ? rawQuery.trim() : "";
     const raw = (tc.arguments ?? {}).names;
-    if (!Array.isArray(raw) || raw.length === 0) {
-      return answer(`[${TOOL_SEARCH_NAME}] names must be a non-empty array of tool names. Nothing was loaded.`, false);
+    if (!query && (!Array.isArray(raw) || raw.length === 0)) {
+      return answer(`[${TOOL_SEARCH_NAME}] pass a query describing the tool, or a non-empty list of names. Nothing was loaded.`, false);
     }
     const entries: string[] = [];
-    for (const name of raw) {
-      if (typeof name !== "string" || !name.trim()) {
-        return answer(`[${TOOL_SEARCH_NAME}] names must be a non-empty array of tool names. Nothing was loaded.`, false);
+    if (Array.isArray(raw)) {
+      for (const name of raw) {
+        if (typeof name !== "string" || !name.trim()) {
+          return answer(`[${TOOL_SEARCH_NAME}] names must be a list of tool names. Nothing was loaded.`, false);
+        }
+        entries.push(name.trim());
       }
-      entries.push(name.trim());
     }
     const names = [...new Set(entries)];
     const offered = new Set(this.tools().map((definition) => toolDefinitionName(definition)).filter((name): name is string => name !== null));
@@ -1583,20 +1600,33 @@ export class Agent {
       else if (isBuiltinTool(name) || extraNames.has(name)) unavailable.push(name);
       else unknown.push(name);
     }
-    if (unknown.length || unavailable.length) {
-      const reasons: string[] = [];
-      if (unknown.length) reasons.push(`unknown tool: ${unknown.join(", ")}`);
-      if (unavailable.length) reasons.push(`not available in this session: ${unavailable.join(", ")}`);
-      return answer(`[${TOOL_SEARCH_NAME}] ${reasons.join("; ")}. Nothing was loaded.`, false);
+    // A query is answered from the tools that could be loaded right now: their name and the words
+    // that describe them are all this session can read about them.
+    const loadedByQuery: string[] = [];
+    if (query && loadable.size > 0) {
+      const definitions = new Map<string, DeferredTool>();
+      for (const definition of this.builtinDefinitions()) {
+        const name = toolDefinitionName(definition);
+        const description = (definition as { function?: { description?: unknown } }).function?.description;
+        if (name && loadable.has(name) && typeof description === "string") definitions.set(name, { name, description });
+      }
+      for (const found of rankTools(query, [...definitions.values()], 3)) {
+        if (toLoad.includes(found.name)) continue;
+        toLoad.push(found.name);
+        loadedByQuery.push(found.name);
+      }
     }
     for (const name of toLoad) this.loadedTools.add(name);
     const said: string[] = [];
     if (toLoad.length) said.push(`loaded: ${toLoad.join(", ")}`);
     if (already.length) said.push(`already available: ${already.join(", ")}`);
-    return answer(
-      `[${TOOL_SEARCH_NAME}] ${said.join("; ")}.${toLoad.length ? " Available from the next model call." : ""}`,
-      true,
-    );
+    if (unknown.length) said.push(`unknown tool: ${unknown.join(", ")}`);
+    if (unavailable.length) said.push(`not available in this session: ${unavailable.join(", ")}`);
+    if (said.length === 0) {
+      return answer(`[${TOOL_SEARCH_NAME}] no tool answers "${query}". Nothing was loaded.`, false);
+    }
+    const next = toLoad.length ? " Available from the next model call." : "";
+    return answer(`[${TOOL_SEARCH_NAME}] ${said.join("; ")}.${next}`, toLoad.length > 0 || already.length > 0);
   }
 
   /** Execute one tool call and return the tool-result message. */
@@ -2787,6 +2817,7 @@ export class Agent {
         }
 
         const tokensBefore = this.transcript.estimateTokens();
+        this.turnFailures = [];
         const turnCommands: string[] = [];
         for (const [at, tc] of reply.toolCalls.entries()) {
           const label = tc.name === "bash"
@@ -2844,11 +2875,16 @@ export class Agent {
           commands: turnCommands,
           transcriptShrank: shrank,
           workspaceChanged,
+          failures: this.turnFailures,
         });
         if (verdict === "warn") {
           this.meta.stallWarnings++;
           this.observe("stall_warning", { streak: this.progress.streak, threshold: this.cfg.stallThreshold });
-          this.transcript.append({ role: "user", content: STALL_NUDGE });
+          const signal = this.progress.lastSignal;
+          const nudge = signal === "error" ? errorNudge(3)
+            : signal === "polling" ? pollingNudge(3)
+              : STALL_NUDGE;
+          this.transcript.append({ role: "user", content: nudge });
           this.transcript.save();
         } else if (verdict === "stop") {
           this.observe("stall_stop", { streak: this.progress.streak });

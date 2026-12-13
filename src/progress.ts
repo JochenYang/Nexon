@@ -57,9 +57,26 @@ export interface TurnObservation {
   transcriptShrank: boolean;
   /** True if the workspace fingerprint changed this turn. */
   workspaceChanged: boolean;
+  /** Calls this turn that came back as failures, in order. */
+  failures?: readonly TurnFailure[];
+}
+
+/** One failed call: what was called, and what came back. */
+export interface TurnFailure {
+  name: string;
+  text: string;
 }
 
 export type StallVerdict = "ok" | "warn" | "stop";
+
+/**
+ * Which observation asked for the reminder. The wording differs because the fix differs: a repeat
+ * wants a different action, an error family wants a changed route, and polling wants a wait.
+ */
+export type StallSignal = "repeat" | "error" | "polling";
+
+/** Failures of the same kind before one reminder: an error seen once is ordinary. */
+const ERROR_THRESHOLD = 3;
 
 export interface StallPolicy {
   /** Consecutive no-progress turns before the one-time nudge. */
@@ -101,17 +118,70 @@ export function isReadOnlyCommand(command: string): boolean {
   return READ_ONLY.includes(base);
 }
 
+/**
+ * What makes two failures the same family: the same tool and the same message once the parts that
+ * change between attempts are folded away — a different URL, a different port, a different file.
+ * Those are the same problem seen from another address, and retrying with another address is not a
+ * changed route.
+ */
+export function errorFamily(failure: TurnFailure): string {
+  const text = failure.text
+    .replace(/https?:\/\/[^\s"')]+/g, "<url>")
+    .replace(/\b\d{2,}\b/g, "#")
+    .replace(/["'][^"']{0,200}["']/g, "<q>");
+  return `${failure.name}: ${text.replace(/\s+/g, " ").trim().slice(0, 160)}`;
+}
+
 export class ProgressTracker {
   private count = 0;
   private warned = false;
   private readonly seen = new Set<string>();
+  /** Consecutive turns whose failures were all of one family. */
+  private errorStreak = 0;
+  private lastErrorFamily = "";
+  /** The signal the one reminder already went out for this run of trouble. */
+  private remindedFor: StallSignal | null = null;
+  private signal: StallSignal | null = null;
 
   constructor(private readonly policy: StallPolicy) {}
 
   get streak(): number { return this.count; }
   get isWarned(): boolean { return this.warned; }
   get seenCount(): number { return this.seen.size; }
+  /** The signal behind the last reminder, for the wording. */
+  get lastSignal(): StallSignal | null { return this.signal; }
   hasSeen(sig: string): boolean { return this.seen.has(sig); }
+
+  /**
+   * The one file a turn only read, when it read exactly one: a label the read tool writes is
+   * `read {"path":…}`. Several files, or none, is not polling.
+   */
+  private readOnlyPath(commands: readonly string[]): string {
+    const paths = new Set<string>();
+    for (const label of commands) {
+      if (!label.startsWith("read {")) return "";
+      try {
+        const args = JSON.parse(label.slice("read ".length)) as { path?: unknown };
+        if (typeof args.path !== "string" || !args.path) return "";
+        paths.add(args.path);
+      } catch {
+        return "";
+      }
+    }
+    return paths.size === 1 ? [...paths][0] : "";
+  }
+
+  private noteFailure(failures: readonly TurnFailure[] | undefined): void {
+    const families = new Set((failures ?? []).map(errorFamily));
+    if (families.size !== 1) {
+      this.errorStreak = 0;
+      this.lastErrorFamily = "";
+      return;
+    }
+    const family = [...families][0];
+    this.errorStreak = family === this.lastErrorFamily ? this.errorStreak + 1 : 1;
+    this.lastErrorFamily = family;
+  }
 
   private isNoProgress(o: TurnObservation): boolean {
     const novel = o.commands.some((c) => !this.seen.has(commandShape(c)));
@@ -120,39 +190,75 @@ export class ProgressTracker {
 
   observe(o: TurnObservation): StallVerdict {
     if (this.policy.threshold <= 0) return "ok";
+    this.noteFailure(o.failures);
     const noProgress = this.isNoProgress(o);
     for (const c of o.commands) this.seen.add(commandShape(c)); // always record
     if (!noProgress) {
       this.count = 0;
       this.warned = false;
+    } else {
+      this.count++;
+    }
+    // The signals are looked at one at a time, most actionable first, and each reminder goes out
+    // once per run of trouble: repeating it on every turn turns steering into noise.
+    const signal: StallSignal | null = this.errorStreak >= ERROR_THRESHOLD ? "error"
+      : noProgress && this.count >= this.policy.threshold
+        ? (this.readOnlyPath(o.commands) ? "polling" : "repeat")
+        : null;
+    if (signal === null) {
+      this.remindedFor = null;
       return "ok";
     }
-    this.count++;
-    if (this.count < this.policy.threshold) return "ok";
-    if (this.count < this.policy.hardStop) {
-      if (!this.warned) {
-        this.warned = true; // NOTE: do NOT reset here; keep counting after warn
-        return "warn";
-      }
-      return "ok";
+    if (signal === "repeat") {
+      if (this.count >= this.policy.hardStop) return "stop";
     }
-    return "stop";
+    if (this.remindedFor === signal) return "ok";
+    this.remindedFor = signal;
+    this.signal = signal;
+    if (signal === "repeat") this.warned = true;
+    return "warn";
   }
 
   reset(): void {
     this.count = 0;
     this.warned = false;
+    this.errorStreak = 0;
+    this.lastErrorFamily = "";
+    this.remindedFor = null;
+    this.signal = null;
   }
 }
 
 export const STALL_NUDGE = [
-  "[harness] You have repeated the same inspection commands without changing any file.",
+  "[nexon] you have repeated the same inspection commands without changing any file.",
   "If the task is complete, reply now WITHOUT calling a tool and say what you produced and where.",
   "If it is not complete, take a concrete action (write/edit a file) rather than inspecting further.",
+  "This reminder is for this turn only; it is not a standing instruction to keep.",
 ].join(" ");
 
 export const WRAP_UP_INSTRUCTION = [
-  "[nexon] You have repeated the same inspection commands without changing any file.",
+  "[nexon] you have repeated the same inspection commands without changing any file.",
   "Stop inspecting. Reply now with no tool call, stating what was produced and where.",
   "If the artifact is already correct, do not verify it again.",
 ].join(" ");
+
+/** The same failure back again is a route to change, not a reason to retry it unchanged. */
+export function errorNudge(seen: number): string {
+  return [
+    `[nexon] the same tool failure has come back ${seen} turns in a row.`,
+    "Retrying the same call with another address, file or argument is not a changed route.",
+    "Read what the error says, change one controlled thing, or switch approach.",
+    "If it cannot work from here, say what blocks it and stop.",
+    "This reminder is for this turn only; it is not a standing instruction to keep.",
+  ].join(" ");
+}
+
+/** Reading one file again adds nothing; it either finished or it did not. */
+export function pollingNudge(seen: number): string {
+  return [
+    `[nexon] you have read the same file in ${seen} turns in a row.`,
+    "Stop polling it. Use what you already read, or finish the work that will change it.",
+    "If you are waiting for a background result, wait for its notice instead of reading the file again.",
+    "This reminder is for this turn only; it is not a standing instruction to keep.",
+  ].join(" ");
+}
