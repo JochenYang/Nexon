@@ -348,7 +348,7 @@ function interpreterScript(name: string, args: string[], segment: string): strin
 
 /** The hosts one segment actually reaches; a URL it merely prints or searches for is not one. */
 function hostsInSegment(segment: string): string[] {
-  const { name, args } = commandWords(segment);
+  const { name, args } = commandWords(effectiveCommand(segment));
   if (!name) return [];
   // A built-in fetch label carries the destination as JSON, not shell text.
   if (name === "fetch" && isJsonObjectLabel(rawJsonLabel(segment))) {
@@ -401,7 +401,7 @@ function hostsInSegment(segment: string): string[] {
  * the allowlist is set, such a call would otherwise look local and be allowed; it becomes opaque.
  */
 function gitOutboundWithoutHost(segment: string): boolean {
-  const { name, args } = commandWords(segment);
+  const { name, args } = commandWords(effectiveCommand(segment));
   if (name !== "git") return false;
   if (!GIT_OUTBOUND.has(gitArgs(args).sub)) return false;
   return hostsInSegment(segment).length === 0;
@@ -783,7 +783,7 @@ const CREDENTIAL_FILE = /(?:^|[\\/])(?:credentials\.json|\.git-credentials|\.net
 
 /** The command word of one segment and its arguments, with leading `VAR=value` assignments dropped. */
 function commandWords(segment: string): { name: string; args: string[]; rawName: string } {
-  const list = words(segment);
+  const list = words(withoutRedirections(segment));
   while (list.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(list[0])) list.shift();
   if (!list.length) return { name: "", args: [], rawName: "" };
   const rawName = list[0];
@@ -1026,7 +1026,7 @@ function readsCredential(text: string, cwd?: string): boolean {
 
 /** Whether a segment is one of the built-in network tools. */
 function isNetworkSegment(segment: string): boolean {
-  return NETWORK_TOOLS.has(commandWords(segment).name);
+  return NETWORK_TOOLS.has(commandWords(effectiveCommand(segment)).name);
 }
 
 /** Commands whose output is file content: a glob in their arguments can pull in a file the text never named. */
@@ -1148,6 +1148,93 @@ function formatPatchPrints(rest: string[]): boolean {
   return !rest.some((arg) => FORMAT_PATCH_VALUED.some((flag) => arg === flag || arg.startsWith(`${flag}=`)));
 }
 
+/** The options of `git config` that change a file. */
+const GIT_CONFIG_WRITES = new Set(["--add", "--replace-all", "--unset", "--unset-all", "--rename-section", "--remove-section",
+  "--edit", "--comment", "--no-comment"]);
+/** The options of `git config` under which it only prints. */
+const GIT_CONFIG_PRINTS = new Set(["--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "--get-color",
+  "--get-colorbool"]);
+/** Options of `git config` that change neither reading nor changing, and take a value. */
+const GIT_CONFIG_WITH_VALUE = new Set(["--type", "--file", "--blob", "--default"]);
+/** Options of `git config` that change neither reading nor changing. */
+const GIT_CONFIG_NEUTRAL = new Set(["--global", "--system", "--local", "--worktree", "--fixed-value", "--show-origin",
+  "--show-scope", "--null", "--name-only", "--includes", "--no-includes"]);
+/** What a `git config` call is: whether it only prints, and whether what it reads stays in one place. */
+interface GitConfigRead {
+  prints: boolean;
+  /**
+   * Told to keep to the repository, a worktree or one named file. Told nothing, git reads every
+   * file it reads: the repository's, the person's and the system's.
+   */
+  confined: boolean;
+}
+
+/**
+ * `git config`, read from its options: whether it only prints, and whether it was told to keep to
+ * the repository, a worktree or one file. Printing is `--list`, a `--get`, or a name with no value
+ * after it, and no option that adds, removes, renames or opens an editor. An option this does not
+ * know is a change, so a newer git's write flag never reads as a read; so is a second value after
+ * a name.
+ */
+function gitConfigRead(rest: readonly string[]): GitConfigRead {
+  let mode: "none" | "list" | "get" = "none";
+  let operands = 0;
+  let options = true;
+  let confined = false;
+  let followsIncludes = false;
+  const refuse = (): GitConfigRead => ({ prints: false, confined });
+  for (let index = 0; index < rest.length; index++) {
+    const argument = rest[index];
+    if (!options || argument === "-" || !argument.startsWith("-")) {
+      operands += 1;
+      continue;
+    }
+    if (argument === "--") {
+      options = false;
+      continue;
+    }
+    if (argument.startsWith("--")) {
+      const at = argument.indexOf("=");
+      const name = at < 0 ? argument : argument.slice(0, at);
+      if (GIT_CONFIG_WRITES.has(name)) return refuse();
+      if (GIT_CONFIG_PRINTS.has(name)) {
+        if (at >= 0) return refuse();
+        mode = name === "--list" ? "list" : "get";
+      } else if (GIT_CONFIG_WITH_VALUE.has(name)) {
+        if (name === "--file" || name === "--blob") confined = true;
+        if (at < 0) index += 1;
+      } else if (!GIT_CONFIG_NEUTRAL.has(name) || at >= 0) {
+        return refuse();
+      } else if (name === "--local" || name === "--worktree") {
+        confined = true;
+      } else if (name === "--includes") {
+        followsIncludes = true;
+      }
+      continue;
+    }
+    // Short options written together: `-zl` lists with nulls, `-t bool` and `-tbool` name a type,
+    // `-f file` names a file, `-e` opens the editor.
+    for (let at = 1; at < argument.length; at++) {
+      const letter = argument[at];
+      if (letter === "l") mode = "list";
+      else if (letter === "z") continue;
+      else if (letter === "t" || letter === "f") {
+        if (letter === "f") confined = true;
+        if (at === argument.length - 1) index += 1;
+        break;
+      } else return refuse();
+    }
+  }
+  // A file told to follow `include` directives reads whichever files they name, wherever those
+  // are. For a named file git does not follow them on its own; with `--includes` it does
+  // (measured 2026-12-13).
+  const kept = confined && !followsIncludes;
+  if (mode === "list") return { prints: operands === 0, confined: kept };
+  // `--get name [pattern]` takes a second word to match values by; it is still printing.
+  if (mode === "get") return { prints: operands >= 1 && operands <= 2, confined: kept };
+  return { prints: operands === 1, confined: kept };
+}
+
 /**
  * Flags that make `git log` print a patch. `-U3` / `--unified` widen the context,
  * `-c` / `-m` / `--diff-merges` print merge diffs, and `--patch-with-*` / `--word-diff`
@@ -1173,7 +1260,7 @@ function isPatchFlag(argument: string): boolean {
  * judged from the command text, so it has to be approved.
  */
 function isBroadSegment(segment: string, cwd?: string): boolean {
-  const { name, args } = commandWords(segment);
+  const { name, args } = commandWords(effectiveCommand(segment));
   if (!name) return false;
   // The inherited environment carries DSNs and URLs whose names hold no KEY/SECRET/TOKEN.
   if (name === "printenv") return true;
@@ -1259,6 +1346,92 @@ function segments(command: string): string[] {
   return out.map((part) => part.trim()).filter(Boolean);
 }
 
+/** The redirection operators of the shell, the longest spelling of each first. */
+const REDIRECTION = /^(?:&>>|&>|<<<|<<-|<<|<>|<&|>>|>&|>\||>|<)/;
+
+/**
+ * One segment with its redirections taken out, for the word splitter: a redirection is where the
+ * output goes, not something the command receives. An unquoted `<`, `>` or `&>` starts one, and
+ * the word after it is its target; a number glued to the operator (`2>`) names the stream and goes
+ * with it. An operator inside quotes or after a backslash is text, and `>(` / `<(` opens a process
+ * substitution, which does reach the command as a word.
+ *
+ * Only what to take out is decided here. What is left is split by `words()`, so quotes and escapes
+ * in the arguments read exactly as they did before.
+ *
+ * Until 2026-12-13 the splitter kept redirections among the words. `git remote -v 2>&1` then
+ * carried a third word after its subcommand and read as `git remote add`; with the repository in
+ * another folder that was refused as a change outside the working folder. A redirection in front
+ * of the command was read as the command itself, so `>/dev/null rm -rf <outside>` was a question
+ * where `rm -rf <outside>` is a refusal.
+ */
+function withoutRedirections(segment: string): string {
+  let out = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < segment.length; i++) {
+    const char = segment[i];
+    // The same reading of quotes and escapes as `words()`: the two must agree on what is text.
+    if (quote) {
+      out += char;
+      if (char === quote) quote = null;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      quote = char;
+      out += char;
+      continue;
+    }
+    if (char === "\\" && i + 1 < segment.length) {
+      out += char + segment[i + 1];
+      i++;
+      continue;
+    }
+    const opens = char === ">" || char === "<" || (char === "&" && segment[i + 1] === ">");
+    const operator = opens ? REDIRECTION.exec(segment.slice(i))?.[0] : undefined;
+    if (!operator || segment[i + operator.length] === "(") {
+      out += char;
+      continue;
+    }
+    // A number written against the operator, a token on its own, names the stream: it is not a
+    // word the command gets (`cmd 2>file`), where `cmd x2>file` passes `x2` along.
+    let digits = i;
+    while (digits > 0 && /\d/.test(segment[digits - 1])) digits--;
+    if (digits < i && (digits === 0 || /\s/.test(segment[digits - 1]))) out = out.slice(0, -(i - digits));
+    out += " ";
+    i += operator.length;
+    // The target: one word, quoted or escaped or glued to the operator. A number written against
+    // the next operator is that operator's stream, not a target.
+    while (i < segment.length && /\s/.test(segment[i])) i++;
+    if (i < segment.length && /^\d+[<>]/.test(segment.slice(i))) {
+      i--;
+      continue;
+    }
+    let target: "'" | '"' | null = null;
+    while (i < segment.length) {
+      const at = segment[i];
+      if (target) {
+        if (at === target) target = null;
+        i++;
+        continue;
+      }
+      if (at === "'" || at === '"') {
+        target = at;
+        i++;
+        continue;
+      }
+      if (at === "\\" && i + 1 < segment.length) {
+        i += 2;
+        continue;
+      }
+      if (/\s/.test(at) || at === "<" || at === ">") break;
+      i++;
+    }
+    // The loop moves on by one from where the target ended.
+    i--;
+  }
+  return out;
+}
+
 /** Words of one segment, with quotes removed. */
 function words(segment: string): string[] {
   const out: string[] = [];
@@ -1310,10 +1483,18 @@ function redirectTargets(command: string): string[] {
   return targets;
 }
 
-/** A redirect to the null device changes no file; it is the usual way to hide a command's noise. */
+/**
+ * A redirect to the null device changes no file; it is the usual way to hide a command's noise.
+ *
+ * Only these three spellings count, read the way the tool's shell reads them. That shell is bash
+ * on Windows too, where `>nul` makes a file called `nul` (measured 2026-12-13) and where a
+ * backslash escapes the next character instead of separating folders, so `\dev\null` is a file
+ * called `devnull`. Until 2026-12-13 both were read as the null device, and a backslash was
+ * turned into a separator before the comparison.
+ */
 function isDiscardTarget(value: string): boolean {
-  const name = path.posix.normalize(value.replace(/\\/g, "/")).toLowerCase();
-  return name === "/dev/null" || name === "/dev/stdout" || name === "/dev/stderr" || name === "nul";
+  const name = path.posix.normalize(value);
+  return name === "/dev/null" || name === "/dev/stdout" || name === "/dev/stderr";
 }
 
 /** A path argument may be `--opt=path` or `of=path`; judge the value after the `=` only for options. */
@@ -1554,8 +1735,24 @@ function readsOnlyExpanded(name: string, args: string[]): boolean {
 /** Shell keywords that open or close a construct; no command runs as the keyword's own words. */
 const KEYWORD_OPEN = new Set(["for", "select", "case"]);
 const KEYWORD_END = new Set(["in", "done", "fi", "esac", "}"]);
-/** Keywords a command follows on the same segment: `do echo …`, `if rm …`, `then …`. */
-const KEYWORD_PREFIX = new Set(["do", "then", "else", "elif", "if", "while", "until"]);
+/**
+ * Keywords a command follows on the same segment: `do echo …`, `if rm …`, `then …`. The `{` that
+ * opens a group of commands is one of them. Until 2026-12-13 it was not, so it was read as the
+ * command itself — a program nobody knows, whose effect cannot be placed: `{ git status; }` asked
+ * like `npm run`, and after a folder change outside the working folder it was refused as a write
+ * there.
+ */
+const KEYWORD_PREFIX = new Set(["do", "then", "else", "elif", "if", "while", "until", "{"]);
+
+/**
+ * The command of one segment with a control keyword or an opening brace in front of it left off:
+ * `then curl …` and `{ curl …` are `curl …`. A check that goes by the command's name reads this,
+ * so a keyword in front never hides what the command is — a broad read was allowed behind `then`
+ * that asked on its own, and so was a host the operator's allowlist does not name.
+ */
+function effectiveCommand(segment: string): string {
+  return stripKeywordPrefix(segment) ?? segment;
+}
 
 /** What one segment would change, from its words. */
 function segmentFacts(segment: string, cwd: string | undefined, selfLaunch = false): SegmentFacts {
@@ -1565,10 +1762,13 @@ function segmentFacts(segment: string, cwd: string | undefined, selfLaunch = fal
   if (KEYWORD_OPEN.has(name) || KEYWORD_END.has(name)) {
     facts = { mutating: false, outside: false };
   } else if (KEYWORD_PREFIX.has(name)) {
-    const next = args[0] ?? "";
-    // `do echo "$x"` and `if rm -rf /tmp/x` both run the words after the keyword.
+    // `do echo "$x"`, `if rm -rf /tmp/x` and `{ FOO=1 git status` all run the words after the
+    // keyword. Assignments may stand in front of that command as they may in front of any other;
+    // they are judged where every assignment is (`variableWrites`), not as the command itself.
+    const at = args.findIndex((arg) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(arg));
+    const next = at < 0 ? "" : args[at];
     facts = next
-      ? wordFacts(next.replace(/\\/g, "").replace(/^.*[\\/]/, "").toLowerCase(), args.slice(1), cwd, expansion, segment, next, false)
+      ? wordFacts(next.replace(/\\/g, "").replace(/^.*[\\/]/, "").toLowerCase(), args.slice(at + 1), cwd, expansion, segment, next, false)
       : { mutating: false, outside: false };
   } else {
     facts = wordFacts(name, args, cwd, expansion, segment, rawName, selfLaunch);
@@ -1979,8 +2179,18 @@ function wordFacts(
       || gitShowsContent(sub, rest)
       || (sub === "format-patch" && formatPatchPrints(rest));
     // `git config` writes a file git reads later: `--global` / `--system` are outside the folder, and
-    // a local `core.fsmonitor` is the same channel one command later.
-    return { mutating: !reads || writes, outside: argOutside || sub === "config" };
+    // a local `core.fsmonitor` is the same channel one command later. Printing is a read like any
+    // other, judged by its options: `git config --list` and `git config user.name` were refused as
+    // changes until 2026-12-13.
+    if (sub === "config") {
+      const read = gitConfigRead(rest);
+      if (!read.prints) return { mutating: true, outside: true };
+      // What a printing form reads when it was not kept to one place includes the person's and the
+      // system's configuration, which can hold a token in a URL or a header: a read that leaves the
+      // folder, asked for as any other such read is.
+      return { mutating: false, outside: argOutside || !read.confined };
+    }
+    return { mutating: !reads || writes, outside: argOutside };
   }
   if (name === "date") {
     return { mutating: args.some((arg) => arg === "-s" || /^-s./.test(arg) || arg.startsWith("--set")), outside: false };
@@ -2034,20 +2244,25 @@ export function inspectCommand(command: string, cwd?: string): CommandFacts {
   const network = parts.some(isNetworkSegment);
   const broadRead = parts.some((part) => isBroadSegment(part, cwd));
   const redirects = redirectTargets(text);
-  const inputs = inputTargets(text);
+  // A redirect to the null device changes no file: it is the usual way of hiding a command's noise,
+  // so it makes the command neither a change nor one that leaves the folder. Until 2026-12-13 it
+  // did both, and `cat notes.txt 2>/dev/null` was refused as a change in the read-only mode.
+  const written = redirects.filter((target) => !isDiscardTarget(target));
+  // What a command reads through `<` is judged the same way: `cmd </dev/null` reads nothing.
+  const read = inputTargets(text).filter((target) => !isDiscardTarget(target));
   let mutating = false;
   // A file read through `<` is a read like any other: `cat </etc/passwd` reaches outside the folder.
-  let outside = [...redirects, ...inputs].some((target) => pathIsOutside(target, cwd));
-  // A redirect is a write wherever it goes; `echo x > "$HOME/out"` or `> /tmp/out` changes a file
-  // the folder does not hold. `/dev/null` is the exception: nothing is changed there.
-  let writeOutside = redirects.some((target) => !isDiscardTarget(target) && pathIsOutside(target, cwd));
+  let outside = [...written, ...read].some((target) => pathIsOutside(target, cwd));
+  // A redirect is a write wherever it goes to a file; `echo x > "$HOME/out"` or `> /tmp/out`
+  // changes a file the folder does not hold.
+  let writeOutside = written.some((target) => pathIsOutside(target, cwd));
   let cwdOutside = false;
   // With an allowlist set, an outbound git call whose remote is only in `.git/config` cannot be
   // judged from the text: it asks instead of looking local. `git status` is not in this set.
   const hiddenRemote = networkAllowlist() !== null && parts.some(gitOutboundWithoutHost);
   let opaqueWrite = assignment.opaque || hiddenRemote;
   let cwdUnconfirmed = false;
-  if (redirects.length) mutating = true;
+  if (written.length) mutating = true;
   // Every segment is classified, substitution or not: `eval "$(…)"` and `dd of=$(…)` keep their
   // outer command word, so the interpreter/target they name is judged here, while the substituted
   // body is inspected as its own command.

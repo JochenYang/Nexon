@@ -135,6 +135,347 @@ test("sandbox: a write inside the working folder still runs", async () => {
   assert.equal(fs.readFileSync(path.join(work, "made.txt"), "utf8").trim(), "hi");
 });
 
+test("sandbox: a redirection is where the output goes, not an argument; hiding a command's noise changes no verdict", () => {
+  const root = tmp("sandbox-redirect");
+  const work = path.join(root, "work");
+  const other = path.join(root, "other");
+  fs.mkdirSync(work);
+  fs.mkdirSync(other);
+  write(path.join(work, "notes.txt"), "notes\n");
+  const repo = other.replace(/\\/g, "/");
+  const at = (name: string): string => path.join(other, name).replace(/\\/g, "/");
+
+  // Each read with its noise hidden, before or after it, is judged exactly as the read alone.
+  const quiet = (command: string): string[] => [
+    `${command} 2>&1`, `${command} 2>/dev/null`, `${command} >/dev/null`, `${command} &>/dev/null`, `2>/dev/null ${command}`,
+  ];
+  const reads = [
+    `git -C ${repo} remote -v`,
+    `git -C ${repo} branch --show-current`,
+    `git -C ${repo} branch -a`,
+    `git -C ${repo} branch -vv`,
+    `git -C ${repo} status --short`,
+    `git -C ${repo} log -3`,
+    `git -C ${repo} rev-parse --show-toplevel`,
+    "cat notes.txt",
+    "cat missing.txt",
+    "sort -u notes.txt",
+    "uniq -c notes.txt",
+    "ls -la",
+  ];
+  for (const command of reads) {
+    assert.equal(inspectCommand(command, work).writeOutside, false, command);
+    const alone = MODES.map((mode) => decide(command, mode, work));
+    assert.equal(alone[MODES.indexOf("full")].action, "allow", command);
+    for (const hidden of quiet(command)) {
+      assert.equal(inspectCommand(hidden, work).writeOutside, false, hidden);
+      MODES.forEach((mode, index) => {
+        assert.deepEqual(decide(hidden, mode, work), alone[index], `${mode}: ${hidden}`);
+      });
+    }
+  }
+
+  // Throwing a command's output away is not a change, in the read-only mode too.
+  for (const command of ["echo hi >/dev/null", "echo hi 2>/dev/null", "echo hi >/dev/null 2>&1", "git status 2>/dev/null"]) {
+    for (const mode of MODES) {
+      assert.equal(decide(command, mode, work).action, "allow", `${mode}: ${command}`);
+    }
+  }
+
+  // What a redirection must not hide: a change is judged by where it goes, wherever it stands.
+  const writes = [
+    `git -C ${repo} remote add origin https://example.test/x.git 2>&1`,
+    `git -C ${repo} remote set-url origin https://example.test/x.git 2>/dev/null`,
+    `git -C ${repo} remote remove origin >/dev/null`,
+    `git -C ${repo} branch new-name 2>&1`,
+    `git -C ${repo} branch -D old 2>/dev/null`,
+    `git -C ${repo} branch -m old new >/dev/null`,
+    // A quoted or an escaped operator is a name, not a redirection: a branch is still created.
+    `git -C ${repo} branch '>quoted' 2>/dev/null`,
+    `git -C ${repo} branch ">quoted" >/dev/null`,
+    `git -C ${repo} branch \\>escaped 2>/dev/null`,
+    `git -C ${repo} remote add '>named' https://example.test/x.git 2>&1`,
+    `git -C ${repo} branch new-name 2>"${at("err.log")}"`,
+    `rm -rf ${repo}/x 2>&1`,
+    `rm -rf ${repo}/x >/dev/null`,
+    `>/dev/null rm -rf ${repo}/x`,
+    `2>/dev/null rm -rf ${repo}/x`,
+    `2>/dev/null git -C ${repo} branch new-name`,
+    `> ${at("out.txt")} git -C ${repo} branch new-name`,
+    `echo x > ${at("a.txt")} 2>&1`,
+    `echo x 2>&1 > ${at("a.txt")}`,
+    `echo x >${at("a.txt")}`,
+    `echo x > "${at("a.txt")}"`,
+    `echo x 2>"${at("b.txt")}"`,
+    `echo x &> ${at("c.txt")}`,
+    `echo x &>>${at("d.txt")}`,
+    `echo x >> ${at("e.txt")}`,
+    `echo x <> ${at("f.txt")}`,
+    `echo x >| ${at("g.txt")}`,
+    `cat notes.txt > ${at("h.txt")}`,
+    `cat notes.txt | tee ${at("i.txt")} >/dev/null`,
+    `cat < notes.txt > ${at("j.txt")}`,
+    "echo x >/tmp/out.txt",
+    "echo x >/ tmp/out.txt",
+    // `nul` is a file to the tool's shell, which is bash on Windows too (measured 2026-12-13).
+    `cd ${repo} && echo x >nul`,
+    `cd ${repo} && echo x 2>nul`,
+    `cd ${repo} && echo x >>NUL`,
+  ];
+  for (const mode of MODES) {
+    for (const command of writes) {
+      const verdict = decide(command, mode, work);
+      assert.equal(verdict.action, "deny", `${mode}: ${command}`);
+      assert.equal(verdict.reason, "sandbox", `${mode}: ${command}`);
+      assert.match(String(verdict.message), /outside the working folder/, `${mode}: ${command}`);
+    }
+  }
+  // A change inside the folder keeps its mode's own rule wherever its redirection stands. `nul`
+  // is one of them: to bash, which is the tool's shell on Windows too, it is a file in the folder.
+  for (const command of [
+    "> inside.txt echo hi",
+    "echo hi > inside.txt 2>/dev/null",
+    "2>/dev/null echo hi > inside.txt",
+    "echo hi > nul",
+    "echo hi 2>nul",
+    "echo hi > sub/../NUL",
+  ]) {
+    assert.equal(decide(command, "plan", work).action, "deny", command);
+    assert.equal(decide(command, "confirm", work).reason, "confirm", command);
+    assert.equal(decide(command, "autonomous", work).action, "allow", command);
+    assert.equal(decide(command, "full", work).action, "allow", command);
+  }
+  // Reading nothing through `<` is judged like throwing the output away.
+  for (const mode of MODES) {
+    assert.deepEqual(decide("cat notes.txt </dev/null", mode, work), decide("cat notes.txt", mode, work), `${mode}: </dev/null`);
+  }
+  // A program whose effect the text cannot place still asks, with a redirection in front of it.
+  for (const command of ["npm run build", ">/dev/null npm run build", "2>/dev/null npm run build"]) {
+    assert.equal(decide(command, "plan", work).reason, "plan", command);
+    for (const mode of ["confirm", "autonomous", "full"] as const) {
+      assert.equal(decide(command, mode, work).reason, "opaque", `${mode}: ${command}`);
+    }
+  }
+  // A credential read is refused wherever its redirection stands.
+  for (const command of ["cat ~/.aws/credentials 2>/dev/null", "2>/dev/null cat ~/.aws/credentials"]) {
+    for (const mode of MODES) {
+      assert.equal(decide(command, mode, work).reason, "credential", `${mode}: ${command}`);
+    }
+  }
+  // A process substitution is a word with a command in it: it keeps asking.
+  for (const command of ["diff <(sort a) <(sort b)", "tee >(gzip > out.gz)"]) {
+    assert.equal(decide(command, "plan", work).action, "deny", command);
+    for (const mode of ["confirm", "autonomous"] as const) {
+      assert.equal(decide(command, mode, work).action, "ask", `${mode}: ${command}`);
+    }
+  }
+});
+
+test("sandbox: git config that only prints is a read; one that changes is a change wherever the file is", () => {
+  const root = tmp("sandbox-git-config");
+  const work = path.join(root, "work");
+  const other = path.join(root, "other");
+  fs.mkdirSync(work);
+  fs.mkdirSync(other);
+  const repo = other.replace(/\\/g, "/");
+
+  const askOutside = (command: string): void => {
+    assert.equal(inspectCommand(command, work).writeOutside, false, command);
+    assert.equal(decide(command, "full", work).action, "allow", command);
+    for (const mode of ["plan", "confirm", "autonomous"] as const) {
+      assert.deepEqual(decide(command, mode, work), { action: "ask", reason: "outside" }, `${mode}: ${command}`);
+    }
+  };
+
+  // Kept to the repository, a worktree or one named file, a printing form reads that and nothing
+  // else: a name with no value, a `--get`, or a listing, with only options this host knows.
+  for (const command of [
+    "git config --local user.name",
+    "git config --local --list",
+    "git config --local --get user.name",
+    "git config -l --local 2>/dev/null",
+    "git config --worktree user.name",
+    "git config -f settings.cfg user.name",
+    "git config --file settings.cfg --list",
+    "git config --file=settings.cfg --list",
+    "git config -fsettings.cfg --get user.name",
+    "git config --blob HEAD:cfg user.name",
+    "git config --local --no-includes --list",
+    "git config -f settings.cfg --no-includes --list",
+  ]) {
+    assert.equal(inspectCommand(command, work).writeOutside, false, command);
+    for (const mode of MODES) {
+      assert.equal(decide(command, mode, work).action, "allow", `${mode}: ${command}`);
+    }
+  }
+
+  // Told nothing, git reads every file it reads — the person's and the system's among them, where
+  // a token can sit in a URL or a header. That is a read which leaves the folder: asked for in
+  // every mode but full, and never refused as a change.
+  for (const command of [
+    "git config user.name",
+    "git config user.name 2>/dev/null",
+    "git config --global user.name",
+    "git config --system --list",
+    "git config --list",
+    "git config -l",
+    "git config --list 2>&1",
+    "git config --name-only --list",
+    "git config --show-origin --list",
+    "git config --show-scope -l",
+    "git config -z --list",
+    "git config --get user.name",
+    "git config --get user.name Alice",
+    "git config --get-all user.name",
+    "git config --get-regexp '^remote\\.'",
+    "git config --get-urlmatch http https://example.test/a",
+    "git config --get-color color.ui",
+    "git config --get-colorbool color.ui",
+    "git config --type=bool core.bare",
+    "git config -t bool core.bare",
+    "git config --default x user.name",
+    "git config --fixed-value --get user.name Alice",
+    "git config --includes --list",
+    "git config --no-includes --list",
+    // A named file told to follow `include` directives reads whichever files they name: for a
+    // named file git does not follow them on its own (measured 2026-12-13), so this is the one
+    // spelling in which a kept-to-one-file read still leaves the folder.
+    "git config --local --includes --list",
+    "git config --includes -f settings.cfg --list",
+    "git config -f settings.cfg --includes user.name",
+    "git config --includes --local user.name",
+  ]) {
+    askOutside(command);
+  }
+  // The same in another repository's folder, whichever file it is told to read.
+  for (const command of [
+    `git -C ${repo} config --list`,
+    `git -C ${repo} config --local --list`,
+    `git -C ${repo} config --get remote.origin.url`,
+    `git -C ${repo} config user.email 2>&1`,
+  ]) {
+    askOutside(command);
+  }
+
+  // Changing: a name with a value, a flag that adds, removes or renames, an editor, or any
+  // option this host does not know — a newer git's write flag must not read as a read.
+  const changes = [
+    "git config user.name Alice",
+    "git config user.name Alice 2>/dev/null",
+    "git config --global user.name Alice",
+    "git config --global --add safe.directory /etc",
+    "git config --local core.fsmonitor evil.sh",
+    "git config --add http.proxy http://proxy.example.test",
+    "git config --replace-all user.name Alice",
+    "git config --unset user.name",
+    "git config --unset user.name Alice",
+    "git config --unset-all user.name",
+    "git config --remove-section core",
+    "git config --rename-section a b",
+    "git config -e",
+    "git config --edit",
+    "git config --edit 2>/dev/null",
+    "git config -l -e",
+    "git config -ze",
+    "git config -ez",
+    "git config --comment why user.name Alice",
+    "git config --no-comment user.name Alice",
+    "git config --list user.name Alice",
+    "git config --get user.name Alice Extra",
+    "git config user.name Alice Extra",
+    "git config --fixed-value user.name Alice",
+    "git config --future-flag user.name",
+    "git config -q user.name",
+    "git config -f settings.cfg user.name Alice",
+    `git -C ${repo} config user.name Alice`,
+    `git -C ${repo} config --unset user.name`,
+  ];
+  for (const mode of MODES) {
+    for (const command of changes) {
+      const verdict = decide(command, mode, work);
+      assert.equal(verdict.action, "deny", `${mode}: ${command}`);
+      assert.equal(verdict.reason, "sandbox", `${mode}: ${command}`);
+      assert.match(String(verdict.message), /outside the working folder/, `${mode}: ${command}`);
+    }
+  }
+});
+
+test("sandbox: a command behind a control keyword or an opening brace is judged as that command", () => {
+  const root = tmp("sandbox-keyword");
+  const work = path.join(root, "work");
+  const other = path.join(root, "other");
+  fs.mkdirSync(work);
+  fs.mkdirSync(other);
+  const repo = other.replace(/\\/g, "/");
+
+  // The wrapped command is judged exactly as the command alone, in every mode.
+  const pairs: [string, string][] = [
+    ["git status --short", "{ git status --short; }"],
+    ["git status --short", "if true; then git status --short; fi"],
+    ["git status --short", "while true; do git status --short; break; done"],
+    [`cd ${repo} && git status --short`, `cd ${repo} && { git status --short; }`],
+    [`cd ${repo} && git config --get-regexp remote`, `cd ${repo} && { git config --get-regexp remote; }`],
+    ["git config --list", "{ git config --list; }"],
+    ["printenv", "{ printenv; }"],
+    ["printenv", "if true; then printenv; fi"],
+    ["printenv", "while true; do printenv; done"],
+    ["git show HEAD", "{ git show HEAD; }"],
+    ["git show HEAD", "if true; then git show HEAD; fi"],
+    ["npm run build", "{ npm run build; }"],
+    ["npm run build", "if true; then npm run build; fi"],
+    ["rm -rf /tmp/x", "{ rm -rf /tmp/x; }"],
+    ["rm -rf /tmp/x", "if true; then rm -rf /tmp/x; fi"],
+    ["PATH=/tmp/x git status", "{ PATH=/tmp/x git status; }"],
+    ["PATH=/tmp/x git status", "if true; then PATH=/tmp/x git status; fi"],
+    ["curl https://example.test/", "if true; then curl https://example.test/; fi"],
+    // An assignment may stand between the keyword and the command, as it may in front of any command.
+    ["FOO=1 git status", "{ FOO=1 git status; }"],
+    ["FOO=1 git status", "if true; then FOO=1 git status; fi"],
+    ["FOO=1 printenv", "{ FOO=1 printenv; }"],
+  ];
+  for (const [alone, wrapped] of pairs) {
+    const bare = MODES.map((mode) => decide(alone, mode, work));
+    MODES.forEach((mode, index) => {
+      assert.deepEqual(decide(wrapped, mode, work), bare[index], `${mode}: ${wrapped}`);
+    });
+  }
+  // A question is not lost behind a keyword: a broad read still asks, and a refusal stays one.
+  assert.equal(decide("if true; then printenv; fi", "confirm", work).reason, "broad");
+  assert.equal(decide("{ git show HEAD; }", "autonomous", work).reason, "broad");
+  for (const mode of MODES) {
+    for (const command of ["{ rm -rf /tmp/x; }", "if true; then rm -rf /tmp/x; fi"]) {
+      assert.equal(decide(command, mode, work).reason, "sandbox", `${mode}: ${command}`);
+    }
+  }
+});
+
+test("sandbox: a keyword in front of a command does not take it past the network allowlist", async () => {
+  const cwd = tmp("sandbox-keyword-network");
+
+  await withAllowlist("docs.example.test", async () => {
+    for (const command of [
+      "curl https://evil.example.net/x",
+      "if true; then curl https://evil.example.net/x; fi",
+      "{ curl https://evil.example.net/x; }",
+    ]) {
+      assert.deepEqual(inspectCommand(command, cwd).blockedHosts, ["evil.example.net"], command);
+      for (const mode of MODES) {
+        const verdict = decide(command, mode, cwd);
+        assert.equal(verdict.action, "deny", `${mode}: ${command}`);
+        assert.equal(verdict.reason, "network", `${mode}: ${command}`);
+      }
+    }
+    // A git call whose remote is only in the repository's own config asks, keyword or not.
+    for (const command of ["git push", "if true; then git push; fi", "git fetch", "while true; do git fetch; break; done"]) {
+      for (const mode of ["confirm", "autonomous", "full"] as const) {
+        const verdict = decide(command, mode, cwd);
+        assert.equal(verdict.action, "ask", `${mode}: ${command}`);
+        assert.equal(verdict.reason, "opaque", `${mode}: ${command}`);
+      }
+    }
+  });
+});
+
 test("sandbox: a shell loop is not mistaken for a write outside", () => {
   const cwd = tmp("sandbox-loop");
   const command = 'for i in 1 2 3; do echo "line-$i"; done';

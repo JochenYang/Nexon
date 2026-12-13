@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -490,6 +491,40 @@ test("mode full: a change inside the folder still runs", async () => {
     await fetch(`${origin}/api/sessions/${id}/message`, { method: "POST", headers, body: JSON.stringify({ text: "go" }) });
     await finished;
     assert.equal(fs.readFileSync(file, "utf8").startsWith("x"), true);
+  } finally {
+    running.hub.close();
+    running.http.close();
+  }
+});
+
+test("mode full: a read of another repository with its noise hidden runs, and is not refused as a change", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-full-read-"));
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-project-"));
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-other-repo-"));
+  // A repository outside the working folder, as a project's repository is to the assistant that
+  // works in a folder of its own.
+  execFileSync("git", ["init", "--quiet"], { cwd: other });
+  const repo = other.replace(/\\/g, "/");
+  // What one conversation had refused on 2026-12-12: reads of that repository with their output
+  // and their errors sent elsewhere, and a listing of its configuration.
+  const command = [
+    `git -C ${repo} remote -v 2>&1 | head -4`,
+    'echo "--- branch ---"',
+    `git -C ${repo} branch --show-current 2>&1`,
+    'echo "--- config ---"',
+    `git -C ${repo} config --list 2>&1 | head -3`,
+  ].join("; ");
+  const { running, origin, headers, id } = await open(home, project, command, "full");
+  const token = new URL(running.url).searchParams.get("token")!;
+  try {
+    const finished = until(origin, token, id, (ev) => ev.type === "idle");
+    await fetch(`${origin}/api/sessions/${id}/message`, { method: "POST", headers, body: JSON.stringify({ text: "go" }) });
+    const events = await finished;
+    assert.equal(events.some((ev) => ev.type === "approval_request"), false, "a read asks for nothing");
+    const end = events.find((ev) => ev.type === "tool_end") as Record<string, unknown> | undefined;
+    assert.notEqual(end?.status, "denied");
+    assert.doesNotMatch(String(end?.output), /command not run/);
+    assert.match(String(end?.output), /--- config ---/, "the whole command ran to its end");
   } finally {
     running.hub.close();
     running.http.close();
