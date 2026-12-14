@@ -223,7 +223,7 @@ const MAX_HELPER_OUTPUT = 1024 * 1024;
 /** The helper beside this module's built output; a source tree run finds it through the same name. */
 export function defaultHelperPath(): string {
   const here = path.dirname(fileURLToPath(import.meta.url));
-  return path.join(here, "computer-helper.mjs");
+  return path.join(here, process.platform === "linux" ? "computer-helper-linux.mjs" : "computer-helper.mjs");
 }
 
 function clampTimeout(value: number | undefined): number {
@@ -241,10 +241,10 @@ export async function runComputerBatch(
   batch: ComputerBatch,
   options: ComputerExecutorOptions = {},
 ): Promise<ComputerOutcome> {
-  if (process.platform !== "win32") {
+  if (process.platform !== "win32" && process.platform !== "linux") {
     return {
       ok: false,
-      text: `[computer] computer use is not available on this platform yet (${process.platform}); nothing was run.`,
+      text: `[computer] computer use is not available on this platform (${process.platform}); nothing was run.`,
     };
   }
   if (options.signal?.aborted) {

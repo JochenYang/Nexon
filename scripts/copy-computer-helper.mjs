@@ -7,7 +7,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const from = path.join(root, "src", "computer-helper.mjs");
-const to = path.join(root, "dist", "computer-helper.mjs");
-fs.mkdirSync(path.dirname(to), { recursive: true });
-fs.copyFileSync(from, to);
+for (const name of ["computer-helper.mjs", "computer-helper-linux.mjs"]) {
+  const from = path.join(root, "src", name);
+  const to = path.join(root, "dist", name);
+  fs.mkdirSync(path.dirname(to), { recursive: true });
+  fs.copyFileSync(from, to);
+}
