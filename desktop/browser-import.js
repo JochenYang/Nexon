@@ -53,7 +53,7 @@ function profilesOf(userDataDir) {
  * null when koffi is not available, which the caller reports as its own answer.
  */
 let cryptUnprotect = null;
-async function dpapiUnprotect(blob) {
+async function dpapiUnprotect(blob, entropy) {
   if (cryptUnprotect === false) return null;
   if (!cryptUnprotect) {
     let koffi;
@@ -68,10 +68,15 @@ async function dpapiUnprotect(blob) {
     cryptUnprotect = { koffi, DATA_BLOB, fn: crypt32.func("int CryptUnprotectData(void* pDataIn, void* ppszDataDescr, void* pOptionalEntropy, void* pvReserved, void* pPromptStruct, uint32_t dwFlags, void* pDataOut)") };
   }
   const { koffi, DATA_BLOB, fn } = cryptUnprotect;
+  // A subarray keeps its parent's offset, which FFI reads as the start of the buffer: copy first.
+  const copied = Buffer.from(blob);
   const input = koffi.alloc(DATA_BLOB, 1);
-  koffi.encode(input, DATA_BLOB, { cbData: blob.length, pbData: blob });
+  koffi.encode(input, DATA_BLOB, { cbData: copied.length, pbData: copied });
+  const entropyBlob = entropy ? koffi.alloc(DATA_BLOB, 1) : null;
+  if (entropyBlob) koffi.encode(entropyBlob, DATA_BLOB, { cbData: entropy.length, pbData: entropy });
   const output = koffi.alloc(DATA_BLOB, 1);
-  const ok = fn(input, null, null, null, null, 0, output);
+  const ok = fn(input, null, entropyBlob, null, null, 0, output);
+  if (entropyBlob) koffi.free(entropyBlob);
   koffi.free(input);
   if (!ok) {
     koffi.free(output);
@@ -89,9 +94,22 @@ async function dpapiUnprotect(blob) {
   return copy;
 }
 
-/** AES-128-CBC for the v10 scheme: the IV is sixteen spaces, padding is PKCS#7. */
+/**
+ * The v10 scheme in two generations: current Chrome/Edge encrypt it with AES-256-GCM under the
+ * 32-byte DPAPI key (nonce after the prefix, tag at the end, no AAD), older builds with
+ * AES-128-CBC under a 16-byte key and a space-filled IV. GCM first: a CBC attempt on GCM data
+ * fails padding, and a GCM attempt on CBC data fails its tag, so the order only costs time.
+ */
 function decryptV10(value, key) {
-  const decipher = crypto.createDecipheriv("aes-128-cbc", key, Buffer.alloc(16, 0x20));
+  if (key.length === 32 && value.length > 31) {
+    try {
+      const decipher = crypto.createDecipheriv("aes-256-gcm", key, value.subarray(3, 15));
+      decipher.setAuthTag(value.subarray(value.length - 16));
+      return Buffer.concat([decipher.update(value.subarray(15, value.length - 16)), decipher.final()]);
+    } catch { /* fall through to CBC */ }
+  }
+  const cbcKey = key.length > 16 ? key.subarray(0, 16) : key;
+  const decipher = crypto.createDecipheriv("aes-128-cbc", cbcKey, Buffer.alloc(16, 0x20));
   return Buffer.concat([decipher.update(value.subarray(3)), decipher.final()]);
 }
 
@@ -127,11 +145,74 @@ function copyCookies(source, scratch) {
 }
 
 /**
+ * Imports cookies over the DevTools protocol from a browser the person relaunched with
+ * `--remote-debugging-port`. This is the one path that needs no decryption: the browser itself
+ * hands its cookies to whoever holds the debugging port, v20 included. Returns null when no
+ * browser answers on the usual ports.
+ */
+async function importViaCdp(target) {
+  for (const port of [9222, 9223, 9229]) {
+    let version;
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(1500) });
+      version = await res.json();
+    } catch { continue; }
+    const wsUrl = version && typeof version.webSocketDebuggerUrl === "string" ? version.webSocketDebuggerUrl : null;
+    if (!wsUrl) continue;
+    return await new Promise((resolve) => {
+      const socket = new WebSocket(wsUrl);
+      let settled = false;
+      const finish = (value) => { if (settled) return; settled = true; try { socket.close(); } catch { /* closed */ } resolve(value); };
+      const timer = setTimeout(() => finish(null), 8000);
+      socket.onopen = () => {
+        socket.send(JSON.stringify({ id: 1, method: "Network.enable" }));
+        socket.send(JSON.stringify({ id: 2, method: "Network.getAllCookies" }));
+      };
+      socket.onmessage = async (event) => {
+        try {
+          const message = JSON.parse(String(event.data));
+          if (message.id !== 2) return;
+          clearTimeout(timer);
+          const cookies = Array.isArray(message.result?.cookies) ? message.result.cookies : [];
+          let imported = 0;
+          for (const cookie of cookies) {
+            try {
+              const domain = String(cookie.domain ?? "");
+              const host = domain.startsWith(".") ? domain.slice(1) : domain;
+              await target.cookies.set({
+                url: `${cookie.secure ? "https" : "http"}://${host}${cookie.path || "/"}`,
+                name: String(cookie.name ?? ""),
+                value: String(cookie.value ?? ""),
+                path: String(cookie.path || "/"),
+                secure: Boolean(cookie.secure),
+                httpOnly: Boolean(cookie.httpOnly),
+                sameSite: cookie.sameSite === "Strict" ? "strict" : cookie.sameSite === "Lax" ? "lax" : "no_restriction",
+                ...(typeof cookie.expires === "number" && cookie.expires > 0 ? { expirationDate: cookie.expires } : {}),
+              });
+              imported += 1;
+            } catch { /* one bad cookie does not lose the rest */ }
+          }
+          finish({ browser: String(version.Browser ?? "System browser"), imported, skipped: 0, reason: null });
+        } catch { finish(null); }
+      };
+      socket.onerror = () => { clearTimeout(timer); finish(null); };
+    });
+  }
+  return null;
+}
+
+/**
  * Imports one browser's cookies into `target` (an Electron session). Returns the counts the
  * page is told; values themselves never leave this module.
  */
 async function importBrowserCookies(browser, target) {
   const result = { browser: browser.label, imported: 0, skipped: 0, reason: null };
+  // A browser relaunched with a debugging port answers for itself, v20 included; no decryption
+  // is involved. This is tried per browser, so an answering browser is reported under its name.
+  const viaCdp = await importViaCdp(target).catch(() => null);
+  if (viaCdp && viaCdp.imported > 0) {
+    return { ...viaCdp, browser: browser.label };
+  }
   const localStatePath = path.join(browser.dir, "Local State");
   let localState;
   try {
@@ -147,14 +228,16 @@ async function importBrowserCookies(browser, target) {
     let v10Key = null;
     if (typeof osCrypt.encrypted_key === "string") {
       const blob = Buffer.from(osCrypt.encrypted_key, "base64");
-      const plain = blob.length > 5 ? await dpapiUnprotect(blob.subarray(5)) : null;
+      const plain = blob.length > 5 ? await dpapiUnprotect(Buffer.from(blob.subarray(5))) : null;
       if (plain && (plain.length === 16 || plain.length === 32)) v10Key = plain;
     }
     let v20Key = null;
     if (typeof osCrypt.app_bound_encrypted_key === "string") {
       const blob = Buffer.from(osCrypt.app_bound_encrypted_key, "base64");
       // Shape: "APPB" + version + DPAPI blob. The DPAPI output is the AES key material.
-      const plain = blob.length > 5 ? await dpapiUnprotect(blob.subarray(5)) : null;
+      // App-Bound was protected with an entropy blob: the SHA-256 of a fixed ASCII string.
+      const entropy = crypto.createHash("sha256").update("4D4C4310-5E5B-4C9A-9F14-7A5CA6A2B9C0", "utf8").digest();
+      const plain = blob.length > 5 ? await dpapiUnprotect(Buffer.from(blob.subarray(5)), entropy) : null;
       if (plain && plain.length >= 32) v20Key = plain.subarray(0, 32);
     }
     if (!v10Key && !v20Key) {
@@ -180,10 +263,17 @@ async function importBrowserCookies(browser, target) {
       }
       let db = null;
       try {
-        db = new DatabaseSync(scratch, { readOnly: true });
-        const rows = db.prepare(
+        // Opened read-write on the copy: a copied WAL pair needs recovery, which a read-only
+        // open refuses; the scratch copy is ours and is deleted below.
+        db = new DatabaseSync(scratch);
+        // expires_utc is a 64-bit count of microseconds; as a JS number it exceeds the safe
+        // range and the read throws before any row comes back. BigInts keep the whole table.
+        db.prepare("PRAGMA busy_timeout = 2000").run();
+        const query = db.prepare(
           "SELECT host_key, name, path, encrypted_value, expires_utc, is_secure, is_httponly, samesite FROM cookies",
-        ).all();
+        );
+        query.setReadBigInts(true);
+        const rows = query.all();
         for (const row of rows) {
           try {
             const encrypted = Buffer.from(row.encrypted_value ?? []);
@@ -210,8 +300,8 @@ async function importBrowserCookies(browser, target) {
               secure,
               httpOnly: Number(row.is_httponly ?? 0) !== 0,
               sameSite,
-              ...(Number(row.expires_utc ?? 0) > 0
-                ? { expirationDate: Math.floor(Number(row.expires_utc) / 1_000_000 - 11644473600) }
+              ...(BigInt(row.expires_utc ?? 0) > 0n
+                ? { expirationDate: Number(BigInt(row.expires_utc) / 1_000_000n - 11644473600n) }
                 : {}),
             });
             result.imported += 1;
