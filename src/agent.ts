@@ -1546,6 +1546,7 @@ export class Agent {
           : undefined,
         browser: { ...this.browser, enabled: loadSettings(this.home).browser_enabled !== false },
         computer: { budget: this.computerBudget, enabled: loadSettings(this.home).computer_enabled !== false },
+        ...(this.sshTarget() ? { ssh: { target: this.sshTarget()! } } : {}),
       });
       else if (foreignRunner) result = await foreignRunner(tc.name, args, signal);
       else result = { ok: false, text: `[nexon] unknown tool: ${tc.name}` };

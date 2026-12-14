@@ -15,7 +15,7 @@
  */
 
 import { createElement, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { ChevronLeft, ChevronRight, ExternalLink, Globe, RefreshCw } from "lucide-react";
+import { ChevronLeft, ChevronRight, ExternalLink, Globe, RefreshCw, Trash2 } from "lucide-react";
 import { Input } from "@/components/motion/input";
 import { TooltipButton } from "@/components/tooltip-button";
 import { cn } from "@/lib/utils";
@@ -42,6 +42,7 @@ interface DesktopBridge {
     results?: Array<{ browser: string; imported: number; skipped: number; reason?: string | null }>;
     reason?: string;
   }>;
+  clearBrowserData?: () => Promise<{ ok: boolean; reason?: string }>;
 }
 
 /** The shell's bridge, or null when this page is not running inside the desktop app. */
@@ -88,6 +89,7 @@ export function BrowserPanel({ onClose, tabs }: { onClose: () => void; tabs?: Re
   const [canForward, setCanForward] = useState(false);
   const [importNote, setImportNote] = useState<string | null>(null);
   const [importBusy, setImportBusy] = useState(false);
+  const [clearArmed, setClearArmed] = useState(false);
 
   const sync = useCallback(() => {
     const view = viewRef.current;
@@ -208,6 +210,36 @@ export function BrowserPanel({ onClose, tabs }: { onClose: () => void; tabs?: Re
         <ToolButton label={t("browserOpenExternal")} onClick={openOutside} disabled={address === ""} testId="browser-external">
           <ExternalLink className="size-icon-s" aria-hidden="true" />
         </ToolButton>
+        {/* Clearing is two presses and never moves the row: the first arms it in place, the
+            second does it. What goes is this browser's own cookies, cache and stored site data. */}
+        <button
+          type="button"
+          data-testid="browser-clear"
+          aria-label={clearArmed ? t("browserClearConfirm") : t("browserClear")}
+          onClick={() => {
+            if (!clearArmed) {
+              setClearArmed(true);
+              return;
+            }
+            setClearArmed(false);
+            void bridge?.clearBrowserData?.()
+              .then((answer) => {
+                setImportNote(answer?.ok ? t("browserClearDone") : t("browserImportFailed", { browser: "", reason: answer?.reason ?? "" }));
+              })
+              .catch((error: unknown) => {
+                setImportNote(t("browserImportFailed", { browser: "", reason: error instanceof Error ? error.message : String(error) }));
+              });
+          }}
+          className={cn(
+            "shrink-0 rounded-md px-2 py-1 text-caption",
+            clearArmed ? "bg-destructive font-medium text-destructive-foreground" : "text-muted-foreground hover:text-foreground",
+          )}
+        >
+          <span className="inline-flex items-center gap-1">
+            <Trash2 className="size-icon-s" aria-hidden="true" />
+            {clearArmed ? t("browserClearConfirm") : t("browserClear")}
+          </span>
+        </button>
       </div>
 
       {failure !== null ? (

@@ -1513,6 +1513,17 @@ ipcMain.handle("pick-file", async (event) => {
   const result = await dialog.showOpenDialog(win, { properties: ["openFile"] });
   return result.canceled || !result.filePaths[0] ? null : result.filePaths[0];
 });
+ipcMain.handle("browser-clear-data", async (event) => {
+  if (!trusted(event)) return { ok: false, reason: "not trusted" };
+  const target = session.fromPartition(BROWSER_PARTITION);
+  try {
+    await target.clearStorageData();
+    await target.cookies.flushStore();
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+  }
+});
 ipcMain.handle("clipboard-read-text", (event) => (trusted(event) ? clipboard.readText() : ""));
 ipcMain.handle("clipboard-write-text", (event, text) => {
   if (trusted(event)) clipboard.writeText(String(text ?? "").slice(0, 1_000_000));

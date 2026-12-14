@@ -71,10 +71,23 @@ const KINDS: ReadonlySet<string> = new Set([
   "click", "double_click", "move", "drag", "scroll", "type", "key", "wait", "screenshot", "launch",
 ]);
 
-/** Terminal programs a launch may never start: driving one by sight is the bash tool's job done properly. */
+/**
+ * Programs a launch may never start. Terminals first — driving one by sight is the bash tool's
+ * job done properly — plus every interpreter or loader that can run a command from its
+ * arguments (`wsl -e bash`, `python -c …`, `node -e …`, `mshta`, `rundll32`). GUI applications
+ * are what launch is for; anything that executes text is the bash tool's, judged as shell text.
+ */
 const TERMINAL_LAUNCH = new Set([
   "cmd.exe", "powershell.exe", "pwsh.exe", "wt.exe", "windowsterminal.exe",
   "bash.exe", "sh.exe", "zsh.exe", "terminal.exe", "gnome-terminal", "konsole", "xterm",
+  "wsl.exe", "wsl", "conhost.exe", "conhost",
+  "python.exe", "python3.exe", "python", "python3", "py.exe", "pyw.exe",
+  "node.exe", "node", "deno.exe", "deno", "bun.exe", "bun",
+  "ruby.exe", "ruby", "perl.exe", "perl", "php.exe", "php",
+  "java.exe", "javaw.exe", "java",
+  "mshta.exe", "mshta", "rundll32.exe", "rundll32", "regsvr32.exe", "regsvr32",
+  "curl.exe", "curl", "wget.exe", "wget", "msiexec.exe", "msiexec",
+  "cscript.exe", "cscript", "wscript.exe", "wscript",
 ]);
 
 /**

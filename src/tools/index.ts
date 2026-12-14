@@ -26,6 +26,10 @@ import {
   COMPUTER_TOOL, MAX_COMPUTER_CALLS_PER_TURN, computerBatchForbidden, parseComputerBatch,
   runComputerBatch, type ComputerExecutorOptions,
 } from "../computer.js";
+import {
+  runRemoteEdit, runRemoteFind, runRemoteGrep, runRemoteRead, runRemoteWrite,
+  type RemoteFileTarget,
+} from "./remote-fs.js";
 import type { MemoryOptions } from "../memory.js";
 
 export { FETCH_TOOL, runFetch } from "./fetch.js";
@@ -188,12 +192,21 @@ function redactArgs(name: string, args: unknown): unknown {
     };
   }
   // A computer batch on the card names its actions and counts, never the text it would type:
-  // typed text may be a password the person pasted into the prompt.
+  // typed text may be a password the person pasted into the prompt. A launch is the exception
+  // shown in full: what program and with what arguments is exactly what the person is approving.
   if (name === "computer") {
     const actions = Array.isArray(args.actions) ? args.actions : [];
+    const launches = actions.flatMap((a) => {
+      if (!a || typeof a !== "object" || (a as { kind?: unknown }).kind !== "launch") return [];
+      const row = a as { path?: unknown; args?: unknown };
+      const shown = [typeof row.path === "string" ? row.path : "?",
+        ...(Array.isArray(row.args) ? row.args.filter((v): v is string => typeof v === "string") : [])].join(" ");
+      return [shown.slice(0, 200)];
+    });
     return {
       actions: actions.length,
       kinds: actions.map((a) => (a && typeof a === "object" && "kind" in a ? String((a as { kind?: unknown }).kind) : "?")).join(","),
+      ...(launches.length ? { launches } : {}),
       ...(typeof args.rationale === "string" ? { rationale: args.rationale.slice(0, 120) } : {}),
     };
   }
@@ -222,6 +235,8 @@ export interface BuiltinToolOptions {
    * the agent holds one across a turn and zeroes it when the person's next message starts.
    */
   computer?: ComputerExecutorOptions & { budget?: { used: number }; enabled?: boolean };
+  /** The SSH connection this session's files live on; absent means this disk. */
+  ssh?: { target: RemoteFileTarget };
 }
 
 export interface BuiltinToolOutcome {
@@ -242,6 +257,16 @@ export async function runBuiltinTool(
   signal?: AbortSignal,
   options: BuiltinToolOptions = {},
 ): Promise<BuiltinToolOutcome> {
+  // A session pointed at an SSH connection works on that host's files: the same five tools,
+  // over SFTP and remote search instead of this disk. The gate above still judges the path.
+  if (options.ssh?.target && (name === "read" || name === "write" || name === "edit" || name === "grep" || name === "find")) {
+    const target = options.ssh.target;
+    if (name === "read") return runRemoteRead(target, args);
+    if (name === "write") return runRemoteWrite(target, args);
+    if (name === "edit") return runRemoteEdit(target, args);
+    if (name === "grep") return runRemoteGrep(target, args);
+    return runRemoteFind(target, args);
+  }
   if (name === "read") {
     if (!options.workdir) return missingWorkdir(name);
     return runRead(args, { workdir: options.workdir, signal });

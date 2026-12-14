@@ -81,6 +81,12 @@ test("credential prompts, terminals by sight and the system key are refused", ()
   assert.match(String(computerBatchForbidden(batch([{ kind: "key", keys: "ctrl+alt+t" }], "open a terminal"))), /terminal/);
   assert.match(String(computerBatchForbidden(batch([{ kind: "key", keys: "win+r" }]))), /system key/);
   assert.match(String(computerBatchForbidden(batch([{ kind: "launch", path: "C:\\Windows\\System32\\cmd.exe" }]))), /bash tool/);
+  for (const exe of ["wsl.exe", "python.exe", "node.exe", "mshta.exe", "rundll32.exe", "curl.exe"]) {
+    assert.match(
+      String(computerBatchForbidden(batch([{ kind: "launch", path: `C:\\Tools\\${exe}`, args: ["-c", "x"] }]))),
+      /bash tool/, exe,
+    );
+  }
   assert.equal(computerBatchForbidden(batch([{ kind: "launch", path: "C:\\Apps\\music.exe", args: ["--flag"] }])), null, "an ordinary app may launch on the shadow desktop");
   assert.equal(parseComputerBatch({ actions: [{ kind: "launch" }] }).ok, false, "launch needs a path");
   assert.equal(computerBatchForbidden(batch([{ kind: "click", x: 1, y: 1 }], "open the settings page")), null);
