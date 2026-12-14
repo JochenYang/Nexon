@@ -1192,6 +1192,22 @@ function Workbench({ settings, changeSetting }: {
   const [pickerOpen, setPickerOpen] = useState(false);
   /** The SSH host picker's panel above the composer, and the hosts it offers. */
   const [sshOpen, setSshOpen] = useState(false);
+  const sshPickerRef = useRef<HTMLDivElement | null>(null);
+  // The picker panel closes on a press anywhere outside it (or Escape), like every other menu
+  // in the composer: a panel that only its own button can close traps the conversation.
+  useEffect(() => {
+    if (!sshOpen) return;
+    const onDown = (event: MouseEvent) => {
+      if (sshPickerRef.current && !sshPickerRef.current.contains(event.target as Node)) setSshOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") setSshOpen(false); };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [sshOpen]);
   const [sshConnections, setSshConnections] = useState<Awaited<ReturnType<typeof api.sshConnections>>["connections"]>([]);
   /** Bumped by "try again" on a conversation that could not be read: it is opened again from its first request. */
   const [reconnect, setReconnect] = useState(0);
@@ -3202,13 +3218,13 @@ function Workbench({ settings, changeSetting }: {
                             className="shrink-0 @max-[420px]:hidden"
                           />
                         )}
-                        <div className="relative">
+                        <div className="relative" ref={sshPickerRef}>
                           <Button
                             variant="ghost"
                             size="sm"
                             data-testid="ssh-picker-button"
                             aria-expanded={sshOpen}
-                            aria-label={`${t("sshHost")}: ${liveSession?.ssh_connection?.alias ?? t("sshThisComputer")}`}
+                            aria-label={`${t("sshHost")}: ${liveSession?.ssh_connection?.name ?? liveSession?.ssh_connection?.alias ?? t("sshThisComputer")}`}
                             onClick={() => {
                               const opening = !sshOpen;
                               setSshOpen(opening);
@@ -3217,7 +3233,7 @@ function Workbench({ settings, changeSetting }: {
                             className="h-8 gap-1.5 rounded-full px-2.5 text-xs text-muted-foreground hover:text-foreground"
                           >
                             <Server className="size-3.5 shrink-0" aria-hidden />
-                            <span className="max-w-[10rem] truncate">{liveSession?.ssh_connection?.alias ?? t("sshThisComputer")}</span>
+                            <span className="max-w-[10rem] truncate">{liveSession?.ssh_connection?.name ?? liveSession?.ssh_connection?.alias ?? t("sshThisComputer")}</span>
                           </Button>
                           {sshOpen ? (
                             <div className="absolute bottom-full right-0 z-30 mb-2 w-80 rounded-xl border border-border bg-card p-3 shadow-lg">
@@ -3237,10 +3253,10 @@ function Workbench({ settings, changeSetting }: {
                                 onPick={async (connection) => {
                                   if (!sessionId) return "no session";
                                   try {
-                                    if (!connection.verified) {
-                                      const probe = await api.sshProbe(sessionId, connection.alias);
-                                      if (probe.status !== "ok") return probe.detail ?? probe.status;
-                                    }
+                                    // Selecting is not gated on a probe: the first real command
+                                    // asks to confirm the connection (once, in the gate), and a
+                                    // probe here without the stored password would refuse every
+                                    // password connection outright.
                                     const saved = await api.sshSet(sessionId, connection.alias, connection.remoteCwd, connection.port);
                                     setSession(saved.state);
                                     setSshOpen(false);

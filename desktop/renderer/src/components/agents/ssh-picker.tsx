@@ -13,9 +13,15 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 export interface SshPickerConnection {
   id: string;
   alias: string;
+  name?: string;
   port?: number;
   remoteCwd: string;
   verified: boolean;
+}
+
+/** What a connection is called wherever it is listed: its name when it has one. */
+export function sshConnectionLabel(row: SshPickerConnection): string {
+  return row.name ? `${row.name} · ${row.alias}` : row.alias;
 }
 
 const LOCAL = "__local__";
@@ -71,8 +77,8 @@ export function SshPicker({
         <SelectContent>
           <SelectItem value={LOCAL} label={labels.thisComputer}>{labels.thisComputer}</SelectItem>
           {connections.map((row) => (
-            <SelectItem key={row.id} value={row.id} label={`${row.alias} · ${row.remoteCwd}`}>
-              {row.alias} · {row.remoteCwd}
+            <SelectItem key={row.id} value={row.id} label={`${sshConnectionLabel(row)} · ${row.remoteCwd}`}>
+              {sshConnectionLabel(row)} · {row.remoteCwd}
               {row.verified ? null : <span className="text-tertiary"> ({labels.unverified})</span>}
             </SelectItem>
           ))}

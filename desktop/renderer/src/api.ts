@@ -117,7 +117,9 @@ export interface SessionState {
 export interface SshConnectionState {
   id: string;
   alias: string;
+  name?: string;
   port?: number;
+  auth?: "key" | "password";
   remoteCwd: string;
   verified: boolean;
   createdAt: number;
@@ -603,13 +605,17 @@ export const api = {
   /** The global SSH connections every session can pick from. */
   sshConnections: () => request<{ connections: SshConnectionState[] }>("/api/ssh-connections"),
   /** Saves one global SSH connection (a known alias and its folder on that host). */
-  sshConnectionCreate: (alias: string, remoteCwd: string, port?: number, identityFile?: string, auth?: "key" | "password", password?: string) =>
+  sshConnectionCreate: (alias: string, remoteCwd: string, port?: number, identityFile?: string, auth?: "key" | "password", password?: string, name?: string) =>
     request<{ connection: SshConnectionState; connections: SshConnectionState[] }>("/api/ssh-connections", {
       alias, remote_cwd: remoteCwd,
+      ...(name ? { name } : {}),
       ...(port && port !== 22 ? { port } : {}),
       ...(identityFile ? { identity_file: identityFile } : {}),
       ...(auth === "password" ? { auth, ...(password ? { password } : {}) } : {}),
     }),
+  /** Whether one saved connection answers; nothing is changed on the host. */
+  sshConnectionProbe: (id: string) =>
+    request<{ status: string; detail?: string }>("/api/ssh-connections/probe", { id }),
   /** Drops one global SSH connection; sessions using it fall back to this computer. */
   sshConnectionDrop: (id: string) =>
     request<{ ok: boolean; connections: SshConnectionState[] }>("/api/ssh-connections/drop", { id }),

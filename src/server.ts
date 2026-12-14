@@ -29,8 +29,8 @@ import { listCommands } from "./commands.js";
 import { listHooks, readHookSpecs, readUserHookRows, validateHookRows, writeUserHookRows } from "./hooks.js";
 import { parsePermissionRules, storedPermissionRules } from "./permission-rules.js";
 import { listSshAliases } from "./ssh-config.js";
-import { ensureSshConnection, listSshConnections, removeSshConnection } from "./ssh-connections.js";
-import { putStoredSecret } from "./providers/store.js";
+import { ensureSshConnection, getSshConnection, listSshConnections, removeSshConnection } from "./ssh-connections.js";
+import { getStoredSecret, putStoredSecret } from "./providers/store.js";
 import {
   checkPluginUpdates,
   installPlugin,
@@ -2629,7 +2629,8 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     const connection = ensureSshConnection(
       hub.store.home, alias, remoteCwd, portRaw,
       typeof data.identity_file === "string" ? data.identity_file : undefined,
-      auth,
+      auth, undefined,
+      typeof data.name === "string" ? data.name : undefined,
     );
     if (!connection) return json(res, 400, { error: "That host name or folder cannot be saved: the folder must be an absolute path on the host." });
     try {
@@ -2640,6 +2641,21 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       return json(res, 400, { error: error instanceof Error ? error.message : String(error) });
     }
     return json(res, 200, { connection, connections: listSshConnections(hub.store.home) });
+  }
+  // Probes one saved connection with its stored credentials; nothing is changed on the host.
+  if (parts.join("/") === "api/ssh-connections/probe") {
+    const id = typeof data.id === "string" ? data.id : "";
+    const connection = id ? getSshConnection(hub.store.home, id) : null;
+    if (!connection) return json(res, 404, { error: "No such connection." });
+    const { probeSshHost } = await import("./ssh-transport.js");
+    const result = await probeSshHost(connection.alias, {
+      ...(connection.port ? { port: connection.port } : {}),
+      ...(connection.privateKeyPath ? { identityFile: connection.privateKeyPath } : {}),
+      ...(connection.auth === "password" && connection.passwordCredentialId
+        ? { password: getStoredSecret(hub.store.home, connection.passwordCredentialId) ?? undefined }
+        : {}),
+    });
+    return json(res, 200, result);
   }
   if (parts.join("/") === "api/ssh-connections/drop") {
     const id = typeof data.id === "string" ? data.id : "";

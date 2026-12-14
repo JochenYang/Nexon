@@ -31,6 +31,8 @@ export function RemotePage() {
   const [keyPath, setKeyPath] = useState("");
   const [auth, setAuth] = useState<"key" | "password">("key");
   const [password, setPassword] = useState("");
+  const [serverName, setServerName] = useState("");
+  const [probeNotes, setProbeNotes] = useState<Record<string, string>>({});
   const [folder, setFolder] = useState("");
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -50,8 +52,8 @@ export function RemotePage() {
     if (!ready || busy) return;
     setBusy(true);
     setProblem(null);
-    void api.sshConnectionCreate(destination, folder.trim(), portValue, keyPath.trim() || undefined, auth, password || undefined)
-      .then((data) => { setConnections(data.connections); setFolder(""); })
+    void api.sshConnectionCreate(destination, folder.trim(), portValue, keyPath.trim() || undefined, auth, password || undefined, serverName.trim() || undefined)
+      .then((data) => { setConnections(data.connections); setFolder(""); setServerName(""); setPassword(""); })
       .catch((error: unknown) => setProblem(why(error)))
       .finally(() => setBusy(false));
   };
@@ -65,10 +67,38 @@ export function RemotePage() {
       <div className="flex flex-col gap-4 p-4" data-testid="ssh-card">
         <p className="text-caption text-tertiary">{t("sshHint")}</p>
         {connections.length === 0 ? <Empty>{t("sshNone")}</Empty> : connections.map((row) => (
-          <Row key={row.id} label={`${row.alias}${row.port ? `:${row.port}` : ""} · ${row.remoteCwd}`} hint={row.verified ? t("sshVerified") : t("sshUnverified")}>
-            <Button size="sm" variant="ghost" data-testid={`ssh-drop-${row.id}`} onClick={() => drop(row.id)}>{t("sshRemove")}</Button>
+          <Row
+            key={row.id}
+            label={row.name ? `${row.name} · ${row.alias}${row.port ? `:${row.port}` : ""}` : `${row.alias}${row.port ? `:${row.port}` : ""}`}
+            hint={[row.remoteCwd, row.verified ? t("sshVerified") : t("sshUnverified"), probeNotes[row.id]].filter(Boolean).join(" · ")}
+          >
+            <div className="flex items-center gap-1">
+              <Button
+                size="sm"
+                variant="ghost"
+                data-testid={`ssh-test-${row.id}`}
+                onClick={() => {
+                  void api.sshConnectionProbe(row.id)
+                    .then((answer) => {
+                      setProbeNotes((current) => ({
+                        ...current,
+                        [row.id]: answer.status === "ok" ? t("sshTestOk") : t("sshTestFailed", { reason: answer.detail ?? answer.status }),
+                      }));
+                    })
+                    .catch((error: unknown) => {
+                      setProbeNotes((current) => ({ ...current, [row.id]: t("sshTestFailed", { reason: why(error) }) }));
+                    });
+                }}
+              >
+                {t("sshTest")}
+              </Button>
+              <Button size="sm" variant="ghost" data-testid={`ssh-drop-${row.id}`} onClick={() => drop(row.id)}>{t("sshRemove")}</Button>
+            </div>
           </Row>
         ))}
+        <Field label={t("sshServerName")}>
+          <Input data-testid="ssh-new-name" value={serverName} onChange={setServerName} placeholder={t("sshServerNamePlaceholder")} />
+        </Field>
         {hosts.length > 0 ? (
           <Field label={t("sshAlias")}>
             <Select value={host} onValueChange={setHost}>

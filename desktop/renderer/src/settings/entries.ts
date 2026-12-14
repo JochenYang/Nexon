@@ -154,6 +154,8 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["sshAuthHint", ["ssh", "auth", "key", "password", "认证", "密钥"], "cardSsh"],
     ["sshKeyPath", ["ssh", "private", "key", "identity", "私钥", "密钥"], "cardSsh"],
     ["sshAuth", ["ssh", "auth", "method", "认证", "方式"], "cardSsh"],
+    ["sshServerName", ["ssh", "name", "server", "名称", "服务器"], "cardSsh"],
+    ["sshTest", ["ssh", "test", "connect", "测试", "连接"], "cardSsh"],
     ["sshAuthKey", ["ssh", "key", "密钥"], "cardSsh"],
     ["sshAuthPassword", ["ssh", "password", "密码"], "cardSsh"],
     ["sshPassword", ["ssh", "password", "密码"], "cardSsh"],
@@ -173,6 +175,7 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["cardBrowser", ["browser", "web", "page", "浏览器", "网页"]],
     ["browserEnabled", ["browser", "web", "allow", "enable", "允许", "浏览器"], "cardBrowser"],
     ["browserEnabledHint", ["browser", "login", "登录态"], "cardBrowser"],
+    ["browserClearData", ["browser", "clear", "cache", "data", "清除", "缓存"], "cardBrowser"],
   ]),
   ...page("data", "tools.tsx", [
     ["cardArchived", ["archive", "conversation", "归档", "会话"]],

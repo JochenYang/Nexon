@@ -25,6 +25,8 @@ export interface SshConnection {
    * destination (`host` or `user@host`) typed into the form.
    */
   alias: string;
+  /** The name the person gave this server; the pickers show it instead of the bare destination. */
+  name?: string;
   /** Port for a literal destination; absent (or 22) uses ssh's own choice. */
   port?: number;
   /** Private key file to offer for this connection; absent uses ssh's own configuration/agent. */
@@ -90,7 +92,7 @@ export function getSshConnection(home: string, id: string): SshConnection | null
  */
 export function ensureSshConnection(
   home: string, alias: string, remoteCwd: string, port?: number, privateKeyPath?: string,
-  auth?: "key" | "password", passwordCredentialId?: string,
+  auth?: "key" | "password", passwordCredentialId?: string, name?: string,
 ): SshConnection | null {
   if (!isSshDestination(alias) || !isRemoteCwd(remoteCwd)) return null;
   const cleanPort = port !== undefined && Number.isInteger(port) && port >= 1 && port <= 65535 && port !== 22 ? port : undefined;
@@ -106,9 +108,11 @@ export function ensureSshConnection(
   // and a removed-then-recreated connection must never silently take over the old one's
   // sessions (they are supposed to fall back to this computer).
   const createdId = crypto.randomUUID();
+  const cleanName = name && name.trim() ? name.trim().slice(0, 80) : undefined;
   const created: SshConnection = {
     id: createdId,
     alias,
+    ...(cleanName ? { name: cleanName } : {}),
     ...(cleanPort ? { port: cleanPort } : {}),
     ...(cleanKey ? { privateKeyPath: cleanKey } : {}),
     ...(cleanAuth ? { auth: cleanAuth, passwordCredentialId: passwordCredentialId ?? createdId } : {}),
