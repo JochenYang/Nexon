@@ -21,6 +21,7 @@
  */
 
 import crypto from "node:crypto";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const reply = (value) => process.stdout.write(JSON.stringify(value) + "\n");
@@ -273,48 +274,62 @@ async function runOnThisDesktop(koffi, actions, maxWidth, desktopName) {
   // PNG by hand (zlib deflate + manual chunks): a screenshot is a fixed format, and the helper
   // carries no image dependency for one encoding.
   const { deflateSync } = await import("node:zlib");
-  const rawRows = Buffer.alloc(outH * (1 + outW * 4));
-  for (let y = 0; y < outH; y += 1) {
-    const rowAt = y * (1 + outW * 4);
-    for (let x = 0; x < outW; x += 1) {
-      const at = (y * outW + x) * 4;
+  const png = encodePng(pixels, outW, outH, (buf) => deflateSync(buf));
+  return { ok: true, width: outW, height: outH, png: png.toString("base64"), ran, windows: drawn };
+}
+
+const CRC_TABLE = (() => {
+  const table = [];
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+/** The PNG CRC-32 of one buffer (over type+data, as the format requires). */
+export function pngCrc32(buf) {
+  let c = 0xffffffff;
+  for (const byte of buf) c = CRC_TABLE[(c ^ byte) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+/**
+ * Encodes top-down BGRA pixels as an RGBA PNG. Pure: the caller supplies the deflate, so tests
+ * can check the framing with a fixed deflate instead of depending on zlib's output bytes.
+ */
+export function encodePng(pixels, width, height, deflate) {
+  const rawRows = Buffer.alloc(height * (1 + width * 4));
+  for (let y = 0; y < height; y += 1) {
+    const rowAt = y * (1 + width * 4);
+    for (let x = 0; x < width; x += 1) {
+      const at = (y * width + x) * 4;
       rawRows[rowAt + 1 + x * 4] = pixels[at + 2];
       rawRows[rowAt + 2 + x * 4] = pixels[at + 1];
       rawRows[rowAt + 3 + x * 4] = pixels[at];
       rawRows[rowAt + 4 + x * 4] = 255;
     }
   }
-  const crcTable = [];
-  for (let n = 0; n < 256; n += 1) {
-    let c = n;
-    for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    crcTable[n] = c >>> 0;
-  }
-  const crc32 = (buf) => {
-    let c = 0xffffffff;
-    for (const byte of buf) c = crcTable[(c ^ byte) & 0xff] ^ (c >>> 8);
-    return (c ^ 0xffffffff) >>> 0;
-  };
   const chunk = (type, data) => {
     const out = Buffer.alloc(12 + data.length);
     out.writeUInt32BE(data.length, 0);
     out.write(type, 4, "ascii");
     data.copy(out, 8);
-    out.writeUInt32BE(crc32(Buffer.concat([Buffer.from(type, "ascii"), data])), 8 + data.length);
+    out.writeUInt32BE(pngCrc32(Buffer.concat([Buffer.from(type, "ascii"), data])), 8 + data.length);
     return out;
   };
   const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(outW, 0);
-  ihdr.writeUInt32BE(outH, 4);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
   ihdr[8] = 8;
   ihdr[9] = 6;
-  const png = Buffer.concat([
+  return Buffer.concat([
     Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
     chunk("IHDR", ihdr),
-    chunk("IDAT", deflateSync(rawRows)),
+    chunk("IDAT", deflate(rawRows)),
     chunk("IEND", Buffer.alloc(0)),
   ]);
-  return { ok: true, width: outW, height: outH, png: png.toString("base64"), ran, windows: drawn };
 }
 
 /**
@@ -495,9 +510,13 @@ async function parentMain() {
 }
 
 const argv = process.argv.slice(2);
-if (argv[0] === "--shadow-worker") {
+// Only run when executed as the program; an import (the tests) gets the pure helpers above
+// without a desktop being created as a side effect.
+const entry = process.argv[1] ? path.resolve(process.argv[1]) : "";
+const isEntry = entry === fileURLToPath(import.meta.url) || entry.endsWith("computer-helper.mjs");
+if (isEntry && argv[0] === "--shadow-worker") {
   await workerMain(argv[1], argv[2]);
-} else {
+} else if (isEntry) {
   await parentMain().catch((error) => {
     reply({ ok: false, error: `the helper failed: ${error instanceof Error ? error.message : String(error)}` });
   });
