@@ -29,7 +29,7 @@ import { listCommands } from "./commands.js";
 import { listHooks, readHookSpecs, readUserHookRows, validateHookRows, writeUserHookRows } from "./hooks.js";
 import { parsePermissionRules, storedPermissionRules } from "./permission-rules.js";
 import { listSshAliases } from "./ssh-config.js";
-import { ensureSshConnection, getSshConnection, listSshConnections, removeSshConnection } from "./ssh-connections.js";
+import { ensureSshConnection, getSshConnection, listSshConnections, removeSshConnection, updateSshConnection } from "./ssh-connections.js";
 import { getStoredSecret, putStoredSecret } from "./providers/store.js";
 import {
   checkPluginUpdates,
@@ -2641,6 +2641,26 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       return json(res, 400, { error: error instanceof Error ? error.message : String(error) });
     }
     return json(res, 200, { connection, connections: listSshConnections(hub.store.home) });
+  }
+  if (parts.join("/") === "api/ssh-connections/update") {
+    const id = typeof data.id === "string" ? data.id : "";
+    const updated = id ? updateSshConnection(hub.store.home, id, {
+      ...(typeof data.name === "string" ? { name: data.name } : {}),
+      ...(typeof data.alias === "string" ? { alias: data.alias } : {}),
+      ...(typeof data.remote_cwd === "string" ? { remoteCwd: data.remote_cwd } : {}),
+      ...(typeof data.port === "number" ? { port: data.port } : {}),
+      ...(typeof data.identity_file === "string" ? { privateKeyPath: data.identity_file } : {}),
+      ...(data.auth === "password" || data.auth === "key" ? { auth: data.auth } : {}),
+    }) : null;
+    if (!updated) return json(res, 404, { error: "No such connection, or the new destination cannot be saved." });
+    try {
+      if (data.auth === "password" && typeof data.password === "string" && data.password) {
+        putStoredSecret(hub.store.home, updated.passwordCredentialId ?? updated.id, data.password);
+      }
+    } catch (error) {
+      return json(res, 400, { error: error instanceof Error ? error.message : String(error) });
+    }
+    return json(res, 200, { connection: updated, connections: listSshConnections(hub.store.home) });
   }
   // Probes one saved connection with its stored credentials; nothing is changed on the host.
   if (parts.join("/") === "api/ssh-connections/probe") {

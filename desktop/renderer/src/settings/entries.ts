@@ -156,6 +156,7 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["sshAuth", ["ssh", "auth", "method", "认证", "方式"], "cardSsh"],
     ["sshServerName", ["ssh", "name", "server", "名称", "服务器"], "cardSsh"],
     ["sshTest", ["ssh", "test", "connect", "测试", "连接"], "cardSsh"],
+    ["sshEdit", ["ssh", "edit", "编辑"], "cardSsh"],
     ["sshAuthKey", ["ssh", "key", "密钥"], "cardSsh"],
     ["sshAuthPassword", ["ssh", "password", "密码"], "cardSsh"],
     ["sshPassword", ["ssh", "password", "密码"], "cardSsh"],

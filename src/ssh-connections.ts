@@ -134,6 +134,59 @@ export function verifySshConnection(home: string, id: string): boolean {
   return true;
 }
 
+export interface SshConnectionPatch {
+  name?: string;
+  alias?: string;
+  remoteCwd?: string;
+  port?: number;
+  privateKeyPath?: string;
+  auth?: "key" | "password";
+}
+
+/**
+ * Edits one connection in place. The id (and therefore every session pointing at it) stays the
+ * same; changing where it points (destination, folder or auth) makes it unverified again, since
+ * the confirmation was for the old host. Null when there is no such connection or the patch is
+ * not placeable.
+ */
+export function updateSshConnection(home: string, id: string, patch: SshConnectionPatch): SshConnection | null {
+  const connections = listSshConnections(home);
+  const at = connections.findIndex((row) => row.id === id);
+  if (at < 0) return null;
+  const current = connections[at]!;
+  const alias = patch.alias !== undefined ? patch.alias : current.alias;
+  const remoteCwd = patch.remoteCwd !== undefined ? patch.remoteCwd : current.remoteCwd;
+  if (!isSshDestination(alias) || !isRemoteCwd(remoteCwd)) return null;
+  const cleanPort = patch.port !== undefined
+    ? (Number.isInteger(patch.port) && patch.port >= 1 && patch.port <= 65535 && patch.port !== 22 ? patch.port : undefined)
+    : current.port;
+  const cleanKey = patch.privateKeyPath !== undefined
+    ? (patch.privateKeyPath && patch.privateKeyPath.length <= 500 && !/[\u0000-\u001f\u007f]/.test(patch.privateKeyPath) ? patch.privateKeyPath : undefined)
+    : current.privateKeyPath;
+  if (patch.privateKeyPath !== undefined && patch.privateKeyPath !== "" && cleanKey === undefined) return null;
+  const cleanName = patch.name !== undefined ? (patch.name.trim() ? patch.name.trim().slice(0, 80) : undefined) : current.name;
+  const nextAuth = patch.auth ?? current.auth;
+  const repointed = alias !== current.alias || remoteCwd !== current.remoteCwd
+    || cleanPort !== current.port || cleanKey !== current.privateKeyPath || nextAuth !== current.auth;
+  const updated: SshConnection = {
+    ...current,
+    alias,
+    remoteCwd,
+    ...(cleanName ? { name: cleanName } : {}),
+    ...(cleanPort ? { port: cleanPort } : {}),
+    ...(cleanKey ? { privateKeyPath: cleanKey } : {}),
+    ...(nextAuth ? { auth: nextAuth } : {}),
+    verified: repointed ? false : current.verified,
+  };
+  // A cleared optional field is removed, not left as an empty value.
+  if (patch.port !== undefined && cleanPort === undefined) delete updated.port;
+  if (patch.privateKeyPath !== undefined && cleanKey === undefined) delete updated.privateKeyPath;
+  if (patch.name !== undefined && cleanName === undefined) delete updated.name;
+  connections[at] = updated;
+  saveConnections(home, connections);
+  return updated;
+}
+
 /** Drops a connection. Sessions pointing at it fall back to this computer when next read. */
 export function removeSshConnection(home: string, id: string): boolean {
   const connections = listSshConnections(home);

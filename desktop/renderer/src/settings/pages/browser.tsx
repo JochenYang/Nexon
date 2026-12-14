@@ -58,10 +58,9 @@ export function BrowserPage({ settings, change }: {
         <Row label={t("browserClearData")} hint={t("browserClearDataHint")}>
           <Button
             size="sm"
-            variant="outline"
+            variant={armed ? "primary" : "outline"}
             data-testid="browser-clear-data"
             onClick={clear}
-            className={armed ? "bg-destructive text-destructive-foreground hover:bg-destructive/90" : undefined}
           >
             {armed ? t("browserClearConfirm") : t("browserClearData")}
           </Button>

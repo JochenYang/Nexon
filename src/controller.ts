@@ -513,6 +513,28 @@ export class SessionController {
     this.subagentFolder = path.join(dir, "log", "subagents");
     this.overlap = workdirOverlapsHome(home, opts.cwd);
     this.journal = path.join(dir, "log", "journal.jsonl");
+    // An approval card left unanswered by a previous process can never be answered now (its
+    // resolver died with it), yet the page redraws it from the journal forever. Settle those
+    // here as refused, so a reopened conversation does not reopen a question nobody can answer.
+    try {
+      const lines = fs.existsSync(this.journal) ? fs.readFileSync(this.journal, "utf8").split("\n") : [];
+      const settled = new Set<string>();
+      const open = new Map<string, number>();
+      let seq = 0;
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        try {
+          const event = JSON.parse(line) as { type?: string; id?: string; seq?: number };
+          if (typeof event.seq === "number") seq = Math.max(seq, event.seq);
+          if (event.type === "approval_request" && typeof event.id === "string") open.set(event.id, seq);
+          if (event.type === "approval_result" && typeof event.id === "string") { settled.add(event.id); open.delete(event.id); }
+        } catch { /* a torn last line is ignored */ }
+      }
+      this.seq = seq;
+      for (const id of open.keys()) {
+        if (!settled.has(id)) this.write({ type: "approval_result", id, allow: false });
+      }
+    } catch { /* a journal that cannot be read settles nothing */ }
     // The window the session will request with, so the skill block is sized to it even before the
     // agent resolves a model: the selection's window sits in the override, the configured default
     // arrives separately. 0 means "not known", and the block falls back to its fixed cap.
@@ -2295,10 +2317,19 @@ export class SessionController {
     // asks for the person's confirmation once; the gate's text judgement below then applies to
     // the command exactly as it would on this computer.
     const connection = info?.ssh_connection_id ? getSshConnection(this.store.home, info.ssh_connection_id) : null;
+    // Full access is the person's standing answer, so it covers the first connection too:
+    // asking here would put a card in front of a mode whose whole point is not asking. The
+    // connection is still recorded as confirmed, so other modes ask next time... they do not:
+    // a confirmation given under full access is the person's, and it stands.
+    const modeNow = (info?.mode ?? "confirm") as PermissionMode;
     if ((tool?.name ?? "bash") === "bash" && connection && !connection.verified) {
-      const allowed = await this.askSshFirstConnect(connection.alias);
-      if (!allowed) return { deny: `the first connection to ${connection.alias} was not confirmed` };
-      verifySshConnection(this.store.home, connection.id);
+      if (modeNow === "full") {
+        verifySshConnection(this.store.home, connection.id);
+      } else {
+        const allowed = await this.askSshFirstConnect(connection.alias);
+        if (!allowed) return { deny: `the first connection to ${connection.alias} was not confirmed` };
+        verifySshConnection(this.store.home, connection.id);
+      }
     }
     if (this.overlapsHome()) {
       this.emit({ type: "trust_required", cwd: this.cwd, overlap: true, reason: this.overlapReason(), state: this.state() });

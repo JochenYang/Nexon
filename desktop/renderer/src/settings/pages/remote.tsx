@@ -33,6 +33,8 @@ export function RemotePage() {
   const [password, setPassword] = useState("");
   const [serverName, setServerName] = useState("");
   const [probeNotes, setProbeNotes] = useState<Record<string, string>>({});
+  const [probing, setProbing] = useState<Record<string, boolean>>({});
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [folder, setFolder] = useState("");
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -48,12 +50,52 @@ export function RemotePage() {
     && Number.isInteger(portValue) && portValue >= 1 && portValue <= 65535
     && folder.trim().startsWith("/")
     && (auth === "key" || password.length > 0);
+  const beginEdit = (row: Awaited<ReturnType<typeof api.sshConnections>>["connections"][number]) => {
+    setEditingId(row.id);
+    setServerName(row.name ?? "");
+    const at = row.alias.lastIndexOf("@");
+    if (at >= 0) {
+      setUser(row.alias.slice(0, at));
+      setHost(row.alias.slice(at + 1));
+    } else {
+      setUser("");
+      setHost(row.alias);
+    }
+    setPort(String(row.port ?? 22));
+    setKeyPath(row.privateKeyPath ?? "");
+    setAuth(row.auth ?? "key");
+    setPassword("");
+    setFolder(row.remoteCwd);
+    setProblem(null);
+  };
+  const cancelEdit = () => {
+    setEditingId(null);
+    setServerName("");
+    setHost("");
+    setUser("");
+    setPort("22");
+    setKeyPath("");
+    setPassword("");
+    setFolder("");
+  };
   const add = () => {
     if (!ready || busy) return;
     setBusy(true);
     setProblem(null);
-    void api.sshConnectionCreate(destination, folder.trim(), portValue, keyPath.trim() || undefined, auth, password || undefined, serverName.trim() || undefined)
-      .then((data) => { setConnections(data.connections); setFolder(""); setServerName(""); setPassword(""); })
+    const done = () => { cancelEdit(); };
+    const request = editingId
+      ? api.sshConnectionUpdate(editingId, {
+          name: serverName.trim() || undefined,
+          alias: destination,
+          remoteCwd: folder.trim(),
+          port: portValue === 22 ? undefined : portValue,
+          identityFile: auth === "key" ? (keyPath.trim() || undefined) : undefined,
+          auth,
+          password: auth === "password" && password ? password : undefined,
+        })
+      : api.sshConnectionCreate(destination, folder.trim(), portValue, keyPath.trim() || undefined, auth, password || undefined, serverName.trim() || undefined);
+    void request
+      .then((data) => { setConnections(data.connections); done(); })
       .catch((error: unknown) => setProblem(why(error)))
       .finally(() => setBusy(false));
   };
@@ -77,7 +119,9 @@ export function RemotePage() {
                 size="sm"
                 variant="ghost"
                 data-testid={`ssh-test-${row.id}`}
+                disabled={probing[row.id] === true}
                 onClick={() => {
+                  setProbing((current) => ({ ...current, [row.id]: true }));
                   void api.sshConnectionProbe(row.id)
                     .then((answer) => {
                       setProbeNotes((current) => ({
@@ -87,11 +131,13 @@ export function RemotePage() {
                     })
                     .catch((error: unknown) => {
                       setProbeNotes((current) => ({ ...current, [row.id]: t("sshTestFailed", { reason: why(error) }) }));
-                    });
+                    })
+                    .finally(() => setProbing((current) => ({ ...current, [row.id]: false })));
                 }}
               >
-                {t("sshTest")}
+                {probing[row.id] ? t("sshTesting") : t("sshTest")}
               </Button>
+              <Button size="sm" variant="ghost" data-testid={`ssh-edit-${row.id}`} onClick={() => beginEdit(row)}>{t("sshEdit")}</Button>
               <Button size="sm" variant="ghost" data-testid={`ssh-drop-${row.id}`} onClick={() => drop(row.id)}>{t("sshRemove")}</Button>
             </div>
           </Row>
@@ -182,8 +228,13 @@ export function RemotePage() {
             </AlertContent>
           </Alert>
         ) : null}
-        <div>
-          <Button size="sm" data-testid="ssh-add" disabled={!ready || busy} onClick={add}>{t("sshAdd")}</Button>
+        <div className="flex items-center gap-2">
+          <Button size="sm" data-testid="ssh-add" disabled={!ready || busy} onClick={add}>
+            {editingId ? t("sshSaveEdit") : t("sshAdd")}
+          </Button>
+          {editingId ? (
+            <Button size="sm" variant="ghost" data-testid="ssh-cancel-edit" onClick={cancelEdit}>{t("sshCancelEdit")}</Button>
+          ) : null}
         </div>
       </div>
     </Card>

@@ -119,6 +119,7 @@ export interface SshConnectionState {
   alias: string;
   name?: string;
   port?: number;
+  privateKeyPath?: string;
   auth?: "key" | "password";
   remoteCwd: string;
   verified: boolean;
@@ -612,6 +613,18 @@ export const api = {
       ...(port && port !== 22 ? { port } : {}),
       ...(identityFile ? { identity_file: identityFile } : {}),
       ...(auth === "password" ? { auth, ...(password ? { password } : {}) } : {}),
+    }),
+  /** Edits one saved connection in place; its id (and the sessions using it) stay. */
+  sshConnectionUpdate: (id: string, patch: { name?: string; alias?: string; remoteCwd?: string; port?: number; identityFile?: string; auth?: "key" | "password"; password?: string }) =>
+    request<{ connection: SshConnectionState; connections: SshConnectionState[] }>("/api/ssh-connections/update", {
+      id,
+      ...(patch.name !== undefined ? { name: patch.name } : {}),
+      ...(patch.alias !== undefined ? { alias: patch.alias } : {}),
+      ...(patch.remoteCwd !== undefined ? { remote_cwd: patch.remoteCwd } : {}),
+      ...(patch.port !== undefined ? { port: patch.port } : {}),
+      ...(patch.identityFile !== undefined ? { identity_file: patch.identityFile } : {}),
+      ...(patch.auth !== undefined ? { auth: patch.auth } : {}),
+      ...(patch.password ? { password: patch.password } : {}),
     }),
   /** Whether one saved connection answers; nothing is changed on the host. */
   sshConnectionProbe: (id: string) =>
