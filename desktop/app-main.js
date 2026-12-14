@@ -1498,6 +1498,16 @@ ipcMain.handle("page-command", (event, name) => {
   run();
   return { ok: true };
 });
+ipcMain.handle("browser-import-cookies", async (event) => {
+  if (!trusted(event)) return { ok: false, reason: "not trusted" };
+  const { systemBrowsers, importBrowserCookies } = require("./browser-import.js");
+  const target = session.fromPartition(BROWSER_PARTITION);
+  const results = [];
+  for (const browser of systemBrowsers()) {
+    results.push(await importBrowserCookies(browser, target));
+  }
+  return { ok: results.length > 0, results };
+});
 ipcMain.handle("clipboard-read-text", (event) => (trusted(event) ? clipboard.readText() : ""));
 ipcMain.handle("clipboard-write-text", (event, text) => {
   if (trusted(event)) clipboard.writeText(String(text ?? "").slice(0, 1_000_000));

@@ -37,6 +37,11 @@ interface WebviewElement extends HTMLElement {
 
 interface DesktopBridge {
   openExternal?: (url: string) => Promise<boolean>;
+  importBrowserCookies?: () => Promise<{
+    ok: boolean;
+    results?: Array<{ browser: string; imported: number; skipped: number; reason?: string | null }>;
+    reason?: string;
+  }>;
 }
 
 /** The shell's bridge, or null when this page is not running inside the desktop app. */
@@ -81,6 +86,8 @@ export function BrowserPanel({ onClose, tabs }: { onClose: () => void; tabs?: Re
   const [failure, setFailure] = useState<string | null>(null);
   const [canBack, setCanBack] = useState(false);
   const [canForward, setCanForward] = useState(false);
+  const [importNote, setImportNote] = useState<string | null>(null);
+  const [importBusy, setImportBusy] = useState(false);
 
   const sync = useCallback(() => {
     const view = viewRef.current;
@@ -207,6 +214,42 @@ export function BrowserPanel({ onClose, tabs }: { onClose: () => void; tabs?: Re
         <p data-testid="browser-failure" role="alert" className="shrink-0 px-3 pb-2 text-caption text-pen-pink">
           {failure}
         </p>
+      ) : null}
+
+      {/* The system browsers' sign-in state, offered once: importing copies the cookie store
+          and decrypts it into this browser's own partition; nothing is asked again after. */}
+      {bridge !== null ? (
+        <div data-testid="browser-import" className="flex shrink-0 items-center gap-2 border-y border-border px-3 py-2">
+          <p className="min-w-0 flex-1 text-caption text-tertiary">
+            {importNote ?? t("browserImportHint")}
+          </p>
+          <button
+            type="button"
+            data-testid="browser-import-button"
+            disabled={importBusy}
+            onClick={() => {
+              setImportBusy(true);
+              void bridge.importBrowserCookies?.()
+                .then((answer) => {
+                  if (!answer?.ok || !answer.results?.length) {
+                    setImportNote(answer?.reason ?? t("browserImportNone"));
+                    return;
+                  }
+                  const parts = answer.results.map((row) => row.reason
+                    ? t("browserImportFailed", { browser: row.browser, reason: row.reason })
+                    : t("browserImportDone", { browser: row.browser, imported: row.imported, skipped: row.skipped }));
+                  setImportNote(parts.join(" "));
+                })
+                .catch((error: unknown) => {
+                  setImportNote(t("browserImportFailed", { browser: "", reason: error instanceof Error ? error.message : String(error) }));
+                })
+                .finally(() => setImportBusy(false));
+            }}
+            className="shrink-0 rounded-md bg-foreground px-2.5 py-1 text-caption font-medium text-background disabled:opacity-50"
+          >
+            {t("browserImport")}
+          </button>
+        </div>
       ) : null}
 
       <div className="relative min-h-0 flex-1 bg-white">
