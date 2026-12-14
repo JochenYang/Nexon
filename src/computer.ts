@@ -1,5 +1,10 @@
 /**
  * `computer`: drive this computer's desktop on the person's behalf, one batch of actions at a
+ *
+ * The `koffi` dependency exists for this file and its helper alone: the shadow-desktop work
+ * (CreateDesktopW, SendInput, CreateProcessW on a desktop) is Win32-only, and Node has no
+ * built-in FFI. It is loaded dynamically by the helper so a missing native binding degrades to a
+ * plain sentence instead of a service that will not start.
  * time, with a screenshot back after each batch.
  *
  * The shape follows the contract the reference implementations settled on: a batch runs whole or
