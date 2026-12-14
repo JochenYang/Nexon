@@ -28,6 +28,7 @@ export function RemotePage() {
   const [host, setHost] = useState("");
   const [user, setUser] = useState("");
   const [port, setPort] = useState("22");
+  const [keyPath, setKeyPath] = useState("");
   const [folder, setFolder] = useState("");
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -46,7 +47,7 @@ export function RemotePage() {
     if (!ready || busy) return;
     setBusy(true);
     setProblem(null);
-    void api.sshConnectionCreate(destination, folder.trim(), portValue)
+    void api.sshConnectionCreate(destination, folder.trim(), portValue, keyPath.trim() || undefined)
       .then((data) => { setConnections(data.connections); setFolder(""); })
       .catch((error: unknown) => setProblem(why(error)))
       .finally(() => setBusy(false));
@@ -91,6 +92,9 @@ export function RemotePage() {
         </div>
         <Field label={t("sshUser")}>
           <Input data-testid="ssh-new-user" value={user} onChange={setUser} placeholder={t("sshUserPlaceholder")} />
+        </Field>
+        <Field label={t("sshKeyPath")}>
+          <Input data-testid="ssh-new-key" value={keyPath} onChange={setKeyPath} placeholder={t("sshKeyPlaceholder")} />
         </Field>
         <Field label={t("sshFolderLabel")} hint={t("sshAuthHint")}>
           <Input data-testid="ssh-new-folder" value={folder} onChange={setFolder} placeholder="/srv/app" />

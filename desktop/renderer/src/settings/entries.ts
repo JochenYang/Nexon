@@ -152,6 +152,7 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["sshPort", ["ssh", "port", "端口"], "cardSsh"],
     ["sshUser", ["ssh", "user", "username", "用户名"], "cardSsh"],
     ["sshAuthHint", ["ssh", "auth", "key", "password", "认证", "密钥"], "cardSsh"],
+    ["sshKeyPath", ["ssh", "private", "key", "identity", "私钥", "密钥"], "cardSsh"],
     ["sshFolderLabel", ["ssh", "folder", "path", "文件夹", "路径"], "cardSsh"],
     ["sshAdd", ["ssh", "save", "add", "connection", "保存", "连接"], "cardSsh"],
     ["sshRemove", ["ssh", "remove", "drop", "移除"], "cardSsh"],

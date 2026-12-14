@@ -2618,7 +2618,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     const alias = typeof data.alias === "string" ? data.alias : "";
     const remoteCwd = typeof data.remote_cwd === "string" ? data.remote_cwd : "";
     const portRaw = typeof data.port === "number" ? data.port : undefined;
-    const connection = ensureSshConnection(hub.store.home, alias, remoteCwd, portRaw);
+    const connection = ensureSshConnection(hub.store.home, alias, remoteCwd, portRaw, typeof data.identity_file === "string" ? data.identity_file : undefined);
     if (!connection) return json(res, 400, { error: "That host name or folder cannot be saved: the folder must be an absolute path on the host." });
     return json(res, 200, { connection, connections: listSshConnections(hub.store.home) });
   }
