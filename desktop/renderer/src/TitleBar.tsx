@@ -124,8 +124,14 @@ function CaptionButton({ label, onClick, destructive, children }: {
   );
 }
 
+function displayAccelerator(spec: string, mac: boolean): string {
+  return mac
+    ? spec.replace(/CmdOrCtrl|CommandOrControl/g, "⌘").replace(/Alt|Option/g, "⌥").replace(/Shift/g, "⇧").replace(/\+/g, "")
+    : spec.replace(/CmdOrCtrl|CommandOrControl/g, "Ctrl");
+}
+
 /** The page's title bar: our own menus and caption buttons where the OS would draw them. */
-export function TitleBar({ onCommand, sidebarOpen, panelOpen, terminalOpen }: {
+export function TitleBar({ onCommand, sidebarOpen, panelOpen, terminalOpen, keybindings }: {
   onCommand: (name: string, value?: unknown) => void;
   /** Whether the left sidebar is expanded; the logo's hover icon and its label follow it. */
   sidebarOpen: boolean;
@@ -133,6 +139,8 @@ export function TitleBar({ onCommand, sidebarOpen, panelOpen, terminalOpen }: {
   panelOpen: boolean;
   /** Whether the terminal dock is open. */
   terminalOpen: boolean;
+  /** Custom accelerators saved in settings, keyed by action. */
+  keybindings?: Record<string, string>;
 }) {
   const { t } = useI18n();
   const panels = usePanels();
@@ -148,12 +156,17 @@ export function TitleBar({ onCommand, sidebarOpen, panelOpen, terminalOpen }: {
     return shell.onWindowMaximized(setMaximized);
   }, [shell]);
 
+  const accel = useCallback(
+    (action: string, fallback: string) => displayAccelerator(keybindings?.[action] || fallback, mac),
+    [keybindings, mac],
+  );
+
   const menus = useMemo<Menu[]>(() => [
     {
       id: "file", label: t("menuFile"), items: [
-        { id: "new", label: t("newTask"), accelerator: "Ctrl+N", run: () => onCommand("new") },
-        { id: "open-folder", label: t("openFolder"), accelerator: "Ctrl+O", run: () => onCommand("open-folder") },
-        { id: "settings", label: t("settingsTitle"), accelerator: "Ctrl+,", run: () => onCommand("settings"),
+        { id: "new", label: t("newTask"), accelerator: accel("new", "Ctrl+N"), run: () => onCommand("new") },
+        { id: "open-folder", label: t("openFolder"), accelerator: accel("folder", "Ctrl+O"), run: () => onCommand("open-folder") },
+        { id: "settings", label: t("settingsTitle"), accelerator: accel("settings", "Ctrl+,"), run: () => onCommand("settings"),
           separatorBefore: true },
         { id: "quit", label: t("quit"), accelerator: "Ctrl+Q", run: () => void shell?.pageCommand?.("quit"),
           separatorBefore: true },
@@ -178,7 +191,7 @@ export function TitleBar({ onCommand, sidebarOpen, panelOpen, terminalOpen }: {
           id: `panel-${row.id}`, label: row.label, accelerator: panelAccelerator(index) ?? undefined,
           run: () => onCommand("workbench", row.id),
         })),
-        { id: "sidebar", label: t("toggleSidebar"), accelerator: "Ctrl+B", run: () => onCommand("sidebar"),
+        { id: "sidebar", label: t("toggleSidebar"), accelerator: accel("sidebar", "Ctrl+B"), run: () => onCommand("sidebar"),
           separatorBefore: true },
         { id: "reload", label: t("reload"), accelerator: "Ctrl+R", run: () => void shell?.pageCommand?.("reload"),
           separatorBefore: true },
@@ -199,7 +212,7 @@ export function TitleBar({ onCommand, sidebarOpen, panelOpen, terminalOpen }: {
         { id: "usage-help", label: t("usageHelp"), run: () => onCommand("help") },
       ],
     },
-  ], [t, onCommand, shell, panels]);
+  ], [t, onCommand, shell, panels, accel]);
 
   const run = useCallback((item: MenuItem) => {
     setOpen(null);

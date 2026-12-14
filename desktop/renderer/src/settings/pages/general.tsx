@@ -13,7 +13,7 @@ import { useSettingsStrings } from "../use-settings-strings";
 
 export interface ChoicePageProps {
   settings: Record<string, unknown>;
-  change: (key: string, value: unknown) => void;
+  change: (key: string, value: unknown) => Promise<unknown> | void;
 }
 
 export function GeneralPage({ settings, change }: ChoicePageProps) {
@@ -210,18 +210,20 @@ export function ShortcutsPage({ settings, change }: ChoicePageProps) {
       setListening(null);
       return;
     }
+    const target = listening;
     setRefusal(null);
     setListening(null);
-    change("keybindings", { ...saved, [listening]: next });
-    void bridge()?.rebuildMenu?.();
+    void Promise.resolve(change("keybindings", { ...saved, [target]: next }))
+      .then(() => bridge()?.rebuildMenu?.());
   };
 
   return (
     <Card title={t("cardShortcuts")}>
       {SHORTCUTS.map((row) => (
         <Row key={row.action} label={t(row.label)} hint={listening === row.action ? t("shortcutPress") : undefined}>
-          <button
-            type="button"
+          <Button
+            size="sm"
+            variant="outline"
             data-testid={`shortcut-${row.action}`}
             aria-label={`${t(row.label)}: ${t("shortcutChange")}`}
             onKeyDown={(event) => {
@@ -229,18 +231,21 @@ export function ShortcutsPage({ settings, change }: ChoicePageProps) {
               else if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setListening(row.action); setRefusal(null); }
             }}
             onClick={() => { setListening(row.action); setRefusal(null); }}
-            className={`rounded-md border px-2 py-1 text-caption tabular-nums outline-none transition-colors   ${
-              listening === row.action ? "border-ring text-foreground" : "border-border text-muted-foreground hover:text-foreground"
+            className={`h-7 rounded-md px-2 text-caption tabular-nums ${
+              listening === row.action ? "border-foreground text-foreground" : "text-muted-foreground hover:text-foreground"
             }`}
           >
             {listening === row.action ? t("shortcutPress") : acceleratorText(value(row.action), mac)}
-          </button>
+          </Button>
         </Row>
       ))}
       {refusal ? <p className="px-3 pb-2 text-caption text-pen-pink" role="alert">{refusal}</p> : null}
       <div className="flex justify-end px-3 py-2">
         <Button variant="ghost" size="sm" data-testid="shortcuts-reset"
-          onClick={() => { change("keybindings", {}); setRefusal(null); void bridge()?.rebuildMenu?.(); }}>
+          onClick={() => {
+            setRefusal(null);
+            void Promise.resolve(change("keybindings", {})).then(() => bridge()?.rebuildMenu?.());
+          }}>
           {t("shortcutReset")}
         </Button>
       </div>

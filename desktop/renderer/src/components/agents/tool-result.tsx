@@ -28,7 +28,7 @@ import { SPRING_PRESS, SPRING_SWAP } from "@/lib/ease";
 import { useCopy } from "@/lib/hooks/use-copy";
 import { useStatusOpen } from "@/lib/hooks/use-status-open";
 import { useMessages } from "@/lib/i18n";
-import { cn } from "@/lib/utils";
+import { cn, stripAnsi } from "@/lib/utils";
 
 export type ToolResultStatus = "running" | "success" | "error" | "cancelled";
 export type ToolResultKind = "terminal" | "request" | "custom";
@@ -168,7 +168,7 @@ export function ToolResultOutput({
 }: ToolResultOutputProps) {
   return (
     <AgentCode
-      code={children}
+      code={stripAnsi(children)}
       language={language}
       className={cn(
         "whitespace-pre-wrap break-words text-foreground/80",

@@ -783,3 +783,88 @@ test("a port the app's own requests refuse is never the service's, and a named o
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
+
+test("server: /api/state reports project session status and pending_approvals across running, approval, idle, and error", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-state-status-"));
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-state-proj-"));
+  const store = new SessionStore(home);
+  let releaseRunning!: () => void;
+  const runningGate = new Promise<void>((resolve) => { releaseRunning = resolve; });
+  const provider = new Scripted([
+    async () => {
+      await runningGate;
+      return {
+        content: "",
+        toolCalls: [{ id: "w1", name: "write", arguments: { path: path.join(project, "out.txt"), content: "ok" } }],
+        usage,
+      };
+    },
+    (onEvent) => say("done", onEvent),
+    () => { throw new Error("provider failure"); },
+  ]);
+  const running = await startServer({ store, provider, mcp: false });
+  const url = new URL(running.url);
+  const origin = url.origin;
+  const token = url.searchParams.get("token")!;
+  const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+  const findRow = async (id: string) => {
+    const overview = await (await fetch(`${origin}/api/state`, { headers })).json() as {
+      projects: Array<{ sessions: Array<{ id: string; status: string; pending_approvals: number; busy: boolean }> }>;
+    };
+    return overview.projects.flatMap((p) => p.sessions).find((s) => s.id === id);
+  };
+  try {
+    await fetch(`${origin}/api/projects`, { method: "POST", headers, body: JSON.stringify({ path: project }) });
+    const made = await (await fetch(`${origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: project }) })).json() as { id: string };
+    await fetch(`${origin}/api/sessions/${made.id}/trust`, { method: "POST", headers, body: "{}" });
+
+    const initial = await findRow(made.id);
+    assert.equal(initial?.status, "idle");
+    assert.equal(initial?.pending_approvals, 0);
+
+    const waitingApproval = sseUntil(`${origin}/api/sessions/${made.id}/events`, token, (ev) => ev.type === "approval_request");
+    await new Promise((r) => setTimeout(r, 150));
+    await fetch(`${origin}/api/sessions/${made.id}/message`, { method: "POST", headers, body: JSON.stringify({ text: "write file" }) });
+
+    await new Promise((r) => setTimeout(r, 80));
+    const whileRunning = await findRow(made.id);
+    assert.equal(whileRunning?.status, "running");
+    assert.equal(whileRunning?.pending_approvals, 0);
+
+    releaseRunning();
+    const approvalEvents = await waitingApproval;
+    const req = approvalEvents.find((ev) => ev.type === "approval_request") as { id: string };
+
+    const whileApproval = await findRow(made.id);
+    assert.equal(whileApproval?.status, "approval");
+    assert.equal(whileApproval?.pending_approvals, 1);
+
+    const finishedTurn = sseUntil(`${origin}/api/sessions/${made.id}/events`, token, (ev) => ev.type === "idle");
+    await new Promise((r) => setTimeout(r, 150));
+    await fetch(`${origin}/api/sessions/${made.id}/approve`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ id: req.id, allow: true }),
+    });
+    await finishedTurn;
+
+    const afterDone = await findRow(made.id);
+    assert.equal(afterDone?.status, "idle");
+    assert.equal(afterDone?.pending_approvals, 0);
+
+    const erroredTurn = sseUntil(`${origin}/api/sessions/${made.id}/events`, token, (ev) => ev.type === "idle");
+    await new Promise((r) => setTimeout(r, 150));
+    await fetch(`${origin}/api/sessions/${made.id}/message`, { method: "POST", headers, body: JSON.stringify({ text: "fail now" }) });
+    await erroredTurn;
+
+    const afterError = await findRow(made.id);
+    assert.equal(afterError?.status, "error");
+    assert.equal(afterError?.pending_approvals, 0);
+  } finally {
+    releaseRunning?.();
+    running.hub.close();
+    running.http.close();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(project, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});

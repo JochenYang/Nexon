@@ -1274,11 +1274,24 @@ function Workbench({ settings, changeSetting }: {
       if (timer) window.clearTimeout(timer);
     };
   }, []);
+  const hasActiveBackground = useMemo(() => {
+    if (!overview) return false;
+    const active = (row: SessionRow) => row.busy || row.status === "approval" || (row.pending_approvals ?? 0) > 0;
+    return overview.no_project.sessions.some(active)
+      || overview.projects.some((project) => project.sessions.some(active));
+  }, [overview]);
+
   useEffect(() => {
-    if (!session?.busy) return;
+    if (!session?.busy && !hasActiveBackground) return;
     const timer = setInterval(() => void loadOverview(), 3000);
     return () => clearInterval(timer);
-  }, [session?.busy, loadOverview]);
+  }, [session?.busy, hasActiveBackground, loadOverview]);
+
+  useEffect(() => {
+    const onFocus = () => void loadOverview();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [loadOverview]);
 
   const loadSession = useCallback(async (id: string) => {
     try {
@@ -1486,6 +1499,54 @@ function Workbench({ settings, changeSetting }: {
         if (event.type === "changes") {
           // What the turn changed is on disk: the right-hand panels read the folder again.
           setFolderRefresh((value) => value + 1);
+        }
+        if (event.type === "model_call") {
+          const usage = (event.usage ?? {}) as { promptTokens?: unknown; completionTokens?: unknown; cachedPromptTokens?: unknown };
+          const input = typeof usage.promptTokens === "number" && Number.isFinite(usage.promptTokens) ? usage.promptTokens : 0;
+          const output = typeof usage.completionTokens === "number" && Number.isFinite(usage.completionTokens) ? usage.completionTokens : 0;
+          const cached = typeof usage.cachedPromptTokens === "number" && Number.isFinite(usage.cachedPromptTokens) ? usage.cachedPromptTokens : 0;
+          const nextContextTokens = typeof event.context_tokens === "number" && Number.isFinite(event.context_tokens)
+            ? event.context_tokens
+            : (input > 0 ? input + output : null);
+          const nextContextWindow = typeof event.context_window === "number" && Number.isFinite(event.context_window)
+            ? event.context_window
+            : null;
+          setSession((current) => {
+            if (!current) return current;
+            const nextCache = input > 0
+              ? { cached: Math.max(0, Math.min(input, cached)), input }
+              : current.context_cache;
+            return {
+              ...current,
+              ...(nextCache !== undefined ? { context_cache: nextCache } : {}),
+              ...(nextContextTokens !== null ? { context_tokens: nextContextTokens } : {}),
+              ...(nextContextWindow !== null ? { context_window: nextContextWindow } : {}),
+              ...(nextContextWindow && nextContextTokens !== null
+                ? { context_share: Math.min(1, nextContextTokens / nextContextWindow) }
+                : {}),
+            };
+          });
+        }
+        if (event.type === "compaction" || event.type === "context_edit") {
+          const nextContextTokens = typeof event.context_tokens === "number" && Number.isFinite(event.context_tokens)
+            ? event.context_tokens
+            : null;
+          const nextContextWindow = typeof event.context_window === "number" && Number.isFinite(event.context_window)
+            ? event.context_window
+            : null;
+          if (nextContextTokens !== null || nextContextWindow !== null) {
+            setSession((current) => {
+              if (!current) return current;
+              const tokens = nextContextTokens ?? current.context_tokens;
+              const windowSize = nextContextWindow ?? current.context_window;
+              return {
+                ...current,
+                context_tokens: tokens,
+                context_window: windowSize,
+                ...(windowSize > 0 ? { context_share: Math.min(1, tokens / windowSize) } : {}),
+              };
+            });
+          }
         }
         if (event.type === "turn_end") {
           // A turn may have written to the folder in ways no change card names.
@@ -2242,7 +2303,8 @@ function Workbench({ settings, changeSetting }: {
         return;
       }
       case "find":
-        document.getElementById("session-search")?.focus();
+        setSideOpen(true);
+        requestAnimationFrame(() => document.getElementById("session-search")?.focus());
         return;
       case "session":
         if (typeof value === "string" && value) await openSession(value);
@@ -2315,17 +2377,45 @@ function Workbench({ settings, changeSetting }: {
     bridge()?.onCommand?.((name, value) => { void commandRef.current(name, value); });
   }, []);
 
+  const savedKeybindings = useMemo(() => {
+    const raw = settings.keybindings;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {} as Record<string, string>;
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (typeof v === "string" && v) out[k] = v;
+    }
+    return out;
+  }, [settings.keybindings]);
+
   useEffect(() => {
+    const matchesAccelerator = (event: KeyboardEvent, action: string, fallback: string): boolean => {
+      const spec = savedKeybindings[action] || fallback;
+      const parts = spec.split("+").map((p) => p.trim().toLowerCase());
+      const keyPart = parts.pop();
+      if (!keyPart) return false;
+      const needMod = parts.some((p) => p === "cmdorctrl" || p === "commandorcontrol" || p === "ctrl" || p === "control" || p === "command" || p === "cmd");
+      const needAlt = parts.some((p) => p === "alt" || p === "option");
+      const needShift = parts.some((p) => p === "shift");
+      if ((event.metaKey || event.ctrlKey) !== needMod) return false;
+      if (event.altKey !== needAlt) return false;
+      if (event.shiftKey !== needShift) return false;
+      const actual = event.key === " " ? "space" : event.key.toLowerCase();
+      return actual === keyPart;
+    };
     const onKey = (event: KeyboardEvent) => {
-      const mod = event.metaKey || event.ctrlKey;
-      const key = event.key.toLowerCase();
-      if (mod) {
-        // Ctrl/Cmd+K belongs to the command palette, which listens for it itself, and Ctrl/Cmd+B to the
-        // sidebar provider, which owns the collapse: a second listener here would toggle it twice.
-        if (key === "n") { event.preventDefault(); askNewTask(); }
-        // Settings is a page, so its shortcut is a toggle and Escape is the way back from it.
-        else if (key === ",") { event.preventDefault(); setSettingsOpen((open) => !open); }
-        else if (key === "o") { event.preventDefault(); void addProject(); }
+      if (matchesAccelerator(event, "new", "CmdOrCtrl+N")) {
+        event.preventDefault();
+        askNewTask();
+        return;
+      }
+      if (matchesAccelerator(event, "settings", "CmdOrCtrl+,")) {
+        event.preventDefault();
+        setSettingsOpen((open) => !open);
+        return;
+      }
+      if (matchesAccelerator(event, "folder", "CmdOrCtrl+O")) {
+        event.preventDefault();
+        void addProject();
         return;
       }
       // Escape leaves the settings page, unless something is open on top of it (a select or a menu
@@ -2336,8 +2426,8 @@ function Workbench({ settings, changeSetting }: {
         return;
       }
       // Alt+1..9 open the workbench panels, in the order the switcher shows them, and Alt+0 the
-      // tenth, the browser.
-      const position = event.altKey ? panelIndexForKey(key) : null;
+      // tenth.
+      const position = event.altKey ? panelIndexForKey(event.key.toLowerCase()) : null;
       if (position !== null) {
         const next = PANELS[position]?.id;
         if (next) {
@@ -2348,7 +2438,7 @@ function Workbench({ settings, changeSetting }: {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [newTask, addProject, runCommand, settingsOpen, closeSettings]);
+  }, [askNewTask, addProject, runCommand, settingsOpen, closeSettings, savedKeybindings]);
 
   // Everything the command palette lists: every project's conversations, and the ones that belong
   // to no project — the default working directory. The assistant is an action of its own, as it is
@@ -2634,7 +2724,7 @@ function Workbench({ settings, changeSetting }: {
     <SubagentsContext.Provider value={subagentsApi}>
     <div className="flex h-dvh select-none flex-col overflow-hidden bg-background text-foreground">
       <TitleBar onCommand={(name, value) => void runCommand(name, value)}
-        sidebarOpen={sideOpen} panelOpen={rightOpen} terminalOpen={terminalOpen} />
+        sidebarOpen={sideOpen} panelOpen={rightOpen} terminalOpen={terminalOpen} keybindings={savedKeybindings} />
       <CommandPalette items={paletteItems} shortcut="k" labels={{
         placeholder: t("searchSessions"), empty: t("searchNoResults"),
       }} />
@@ -2800,8 +2890,8 @@ function Workbench({ settings, changeSetting }: {
           <MessageScroller
             data-testid="thread"
             className="min-h-0 flex-1"
-            viewportClassName="scrollbar-visible px-5 py-6"
-            contentClassName="mx-auto flex min-h-full w-full max-w-5xl select-text flex-col gap-3"
+            viewportClassName="scrollbar-visible px-5"
+            contentClassName="mx-auto flex min-h-full w-full max-w-5xl select-text flex-col gap-3 py-6"
             followOutput
             // While a turn runs the content grows on every frame, so a smooth scroll is started
             // again before the last one has finished and the scrollbar moves back and forth. The
@@ -3191,9 +3281,7 @@ function Workbench({ settings, changeSetting }: {
                           <ContextMeter
                             segments={contextSegments}
                             limit={contextLimit}
-                            cacheHit={session && session.input_tokens
-                              ? { cached: session.cached_tokens ?? 0, input: session.input_tokens }
-                              : undefined}
+                            cacheHit={session?.context_cache ?? undefined}
                             labels={{ cacheHit: t("contextCacheHit") }}
                             side="top"
                             align="end"
@@ -3203,7 +3291,21 @@ function Workbench({ settings, changeSetting }: {
                             onCompact={sessionId ? () => {
                               setCompacting(true);
                               void api.compact(sessionId)
-                                .then(() => api.context(sessionId).then(setBreakdown, () => undefined))
+                                .then((result) => {
+                                  setSession((current) => {
+                                    if (!current || typeof result.tokens !== "number" || !Number.isFinite(result.tokens)) {
+                                      return current;
+                                    }
+                                    return {
+                                      ...current,
+                                      context_tokens: result.tokens,
+                                      ...(current.context_window > 0
+                                        ? { context_share: Math.min(1, result.tokens / current.context_window) }
+                                        : {}),
+                                    };
+                                  });
+                                  return api.context(sessionId).then(setBreakdown, () => undefined);
+                                })
                                 .catch((failure: unknown) => {
                                   // The refusal is about this conversation, so it is shown in it.
                                   setItems((current) => [...current, {
@@ -3257,7 +3359,7 @@ function Workbench({ settings, changeSetting }: {
                                     // asks to confirm the connection (once, in the gate), and a
                                     // probe here without the stored password would refuse every
                                     // password connection outright.
-                                    const saved = await api.sshSet(sessionId, connection.alias, connection.remoteCwd, connection.port);
+                                    const saved = await api.sshSetConnection(sessionId, connection.id);
                                     setSession(saved.state);
                                     setSshOpen(false);
                                     return null;
@@ -4062,7 +4164,11 @@ function groupSummary(tools: ToolRow[], t: Translate): string {
   if (commands > 0) parts.push(commands === 1 ? t("groupRanOne") : t("groupRanMany", { count: commands }));
   if (edited.length > 0) parts.push(t("groupEdited", { files: fileList(edited.map(short), t) }));
   if (other > 0) parts.push(t("groupSteps", { count: other }));
-  return parts.length > 0 ? parts.join(" · ") : t("groupDone");
+  if (parts.length === 0) return t("groupDone");
+  // Keep multi-category or large stretches compact in one scannable count instead of listing
+  // every category and filename in a single overflowing header line.
+  if (parts.length > 2 || tools.length > 4) return t("groupSteps", { count: tools.length });
+  return parts.join(" · ");
 }
 
 function StepIcon({ status }: { status: ToolStatus }) {
@@ -4131,7 +4237,7 @@ function ReadImageFallback({ item }: { item: ToolRow }) {
         aria-label={t("toolImage")}
         onClick={() => open(src, path, path)}
       >
-        <img src={src} alt={path} className="w-full rounded-md border border-border bg-muted object-contain" />
+        <img src={src} alt={path} className="max-h-24 w-auto max-w-48 rounded-md border border-border bg-muted object-contain" />
       </button>
     </div>
   );
@@ -4210,7 +4316,7 @@ function StepRow({ item }: { item: ToolRow }) {
                 picture in the conversation. */}
             {item.image ? (
               <div className="mt-1" data-testid="tool-image">
-                <PreviewImage src={item.image} alt={t("toolImage")} path={item.target} className="w-full rounded-md border border-border bg-muted object-contain" />
+                <PreviewImage src={item.image} alt={t("toolImage")} path={item.target} className="max-h-24 w-auto max-w-48 rounded-md border border-border bg-muted object-contain" />
               </div>
             ) : (
               // A read of a picture from before the row carried its bytes: the file is still on
@@ -4230,60 +4336,119 @@ function StepRow({ item }: { item: ToolRow }) {
  * the group did, and folds. An approval the person has not answered keeps the group open: folding
  * it away would hide the question the turn is waiting on.
  */
-function StepGroup({ rows, cwd, sessionId, onApprove, showThinking }: {
+/** Whether a run of steps is still the active trailing stretch of an in-progress turn. */
+function isActiveStepRun(items: readonly Item[], run: { at: number; rows: readonly { index: number }[] }, activeTurn: boolean): boolean {
+  if (!activeTurn) return false;
+  const after = (run.rows[run.rows.length - 1]?.index ?? run.at - 1) + 1;
+  for (let i = after; i < items.length; i += 1) {
+    if (items[i].kind !== "stats") return false;
+  }
+  return true;
+}
+
+function StepGroup({ rows, cwd, sessionId, onApprove, showThinking, active = false }: {
   rows: { item: Item }[];
   cwd: string;
   sessionId: string | null;
   onApprove: (id: string, allow: boolean) => Promise<void>;
   /** A thought inside the stretch is drawn in its panel, and folds with it like every other row. */
   showThinking: boolean;
+  /** True while the enclosing turn is still executing this trailing stretch of work. */
+  active?: boolean;
 }) {
   const { t } = useI18n();
   const reduce = useReducedMotion() ?? false;
   const tools = rows.flatMap(({ item }) => (item.kind === "tool" ? [item] : []));
   const waiting = rows.some(({ item }) => item.kind === "approval" && item.status === "pending");
-  const running = waiting || tools.some((tool) => tool.status === "running");
+  const toolRunning = tools.some((tool) => tool.status === "running");
+  const thinking = active && rows.some(({ item }) => item.kind === "reasoning" && item.endedAt === undefined);
+  const running = waiting || toolRunning;
+  const working = running || thinking || active;
+  const issueCount = tools.filter((tool) => tool.status === "error" || tool.status === "denied").length;
+  const stoppedCount = tools.filter((tool) => tool.status === "stopped").length;
+  const allFailed = tools.length > 0 && issueCount === tools.length;
   const current = [...tools].reverse().find((tool) => tool.status === "running");
-  const label = waiting ? t("groupWaiting") : current ? stepPhrase(current, t, true) : groupSummary(tools, t);
-  // How long the group took: from the first call's start to the last one's end, counted while one
-  // runs. The count comes from the clock every other timer on the page reads. While something is
-  // still running it is the clock that ends the span, not the last finished call: otherwise the
-  // count would stop the moment a second call began.
-  const first = tools.find((tool) => tool.startedAt !== undefined)?.startedAt;
-  const last = [...tools].reverse().find((tool) => tool.endedAt !== undefined)?.endedAt;
-  const now = useNowSeconds(running);
-  const seconds = first !== undefined && (last !== undefined || running)
-    ? Math.max(0, Math.round((running ? now : (last ?? now)) - first))
+  const baseLabel = waiting
+    ? t("groupWaiting")
+    : current
+      ? stepPhrase(current, t, true)
+      : thinking || active
+        ? t("phaseThinking")
+        : groupSummary(tools, t);
+  const label = !waiting && !current && !thinking && !active && issueCount > 0
+    ? t("groupIssues", { summary: baseLabel, count: issueCount })
+    : baseLabel;
+  // How long the whole stretch took: from the earliest thought or call's start to the latest
+  // finished row's end (or the live clock while the stretch is still running).
+  let first: number | undefined;
+  let last: number | undefined;
+  for (const { item } of rows) {
+    const start = item.kind === "tool" ? item.startedAt : item.kind === "reasoning" ? item.at : undefined;
+    if (start !== undefined && (first === undefined || start < first)) first = start;
+    const end = item.kind === "tool" ? item.endedAt : item.kind === "reasoning" ? (item.endedAt ?? item.at) : undefined;
+    if (end !== undefined && (last === undefined || end > last)) last = end;
+  }
+  const now = useNowSeconds(working);
+  const seconds = first !== undefined && (last !== undefined || working)
+    ? Math.max(0, Math.round((working ? now : (last ?? now)) - first))
     : null;
   // What the line shows for the time: nothing for a run that was over at once.
   const elapsed = seconds !== null && seconds > 0 ? durationText(seconds, t) : null;
-  // The first render counts as a change, so a group that is already running when it appears opens
-  // at once, and one that arrives finished stays folded.
+  // Keep the group open smoothly across thinking <-> command steps within the same active stretch,
+  // folding once when the stretch ends (a reply begins or the turn finishes).
   const [open, setOpen] = useStatusOpen({
-    status: running ? "working" : "complete",
+    status: working ? "working" : "complete",
     initialStatus: "complete",
     defaultOpen: false,
     decide: (previous, next) => (previous === "complete" && next === "working" ? true
       : previous === "working" && next === "complete" ? false
         : undefined),
   });
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  const handleToggle = () => {
+    const next = !open;
+    const button = toggleRef.current;
+    const scroller = button?.closest("section");
+    const wasStuck = !next && Boolean(
+      button && scroller && button.getBoundingClientRect().top <= scroller.getBoundingClientRect().top + 4,
+    );
+    setOpen(next);
+    if (wasStuck && button) {
+      requestAnimationFrame(() => button.scrollIntoView({ block: "nearest" }));
+    }
+  };
   return (
     <div data-testid="step-group" data-open={open ? "true" : "false"} className="w-full">
-      <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className={STEP_LINE}>
+      <button
+        ref={toggleRef}
+        type="button"
+        aria-expanded={open}
+        onClick={handleToggle}
+        className={cn(
+          STEP_LINE,
+          open && "sticky top-0 z-10 rounded-none rounded-b-md border-b border-border/60 bg-background/95 px-2 backdrop-blur-sm",
+        )}
+      >
         <span className="grid size-3.5 shrink-0 place-items-center">
-          {running
+          {working
             ? <LoaderCircle className={cn("size-3", !reduce && "animate-spin")} aria-hidden="true" />
-            : <Check className="size-3" aria-hidden="true" />}
+            : allFailed
+              ? <CircleX className="size-3 text-pen-pink" aria-hidden="true" />
+              : issueCount > 0
+                ? <CircleAlert className="size-3 text-pen-orange" aria-hidden="true" />
+                : stoppedCount === tools.length && tools.length > 0
+                  ? <Ban className="size-3" aria-hidden="true" />
+                  : <Check className="size-3" aria-hidden="true" />}
         </span>
-        <span data-line className={cn("min-w-0 truncate text-caption", running && !reduce && "animate-pulse")}>{label}</span>
+        <span data-line className={cn("min-w-0 truncate text-caption", working && !reduce && "animate-pulse")}>{label}</span>
         <RowTriangle open={open} />
         {/* The triangle and the time both belong to the name: nothing of a step sits at the far end. */}
         {elapsed !== null ? <span className="shrink-0 text-caption tabular-nums text-tertiary">{elapsed}</span> : null}
       </button>
       <AgentDisclosure open={open} className="grid gap-0.5 pl-3">
-        {rows.map(({ item }) => (item.kind === "tool"
+        {rows.map(({ item }, rowIndex) => (item.kind === "tool"
           ? <StepRow key={item.id} item={item} />
-          : <ThreadItem key={item.id} item={item} cwd={cwd} sessionId={sessionId} live={false}
+          : <ThreadItem key={item.id} item={item} cwd={cwd} sessionId={sessionId} live={active && rowIndex === rows.length - 1}
               onApprove={onApprove} showThinking={showThinking} />))}
       </AgentDisclosure>
     </div>
@@ -4602,7 +4767,7 @@ const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current,
                 if (index !== run.at) return null;
                 return (
                   <StepGroup key={`group-${item.id}`} rows={run.rows} cwd={cwd} sessionId={sessionId}
-                    onApprove={onApprove} showThinking={showThinking} />
+                    onApprove={onApprove} showThinking={showThinking} active={isActiveStepRun(shown, run, !turnOver)} />
                 );
               }
               return (
@@ -4639,7 +4804,7 @@ const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current,
             })}
             {/* The files the turn wrote or edited, at its end, each with a way to read it and a
                 menu to open it in an editor this machine has. */}
-            {turnFiles.length > 0 ? <TurnFiles files={turnFiles} cwd={cwd} /> : null}
+            {turnOver && turnFiles.length > 0 ? <TurnFiles files={turnFiles} cwd={cwd} /> : null}
           </MessageContent>
         </Message>
       ) : null}
@@ -4849,7 +5014,7 @@ function SubagentTrace({ sessionId, agentId }: { sessionId: string | null; agent
           if (index !== run.at) return null;
           return (
             <StepGroup key={`group-${item.id}`} rows={run.rows} cwd="" sessionId={sessionId}
-              onApprove={answerNobody} showThinking />
+              onApprove={answerNobody} showThinking active={isActiveStepRun(settled, run, running)} />
           );
         }
         return (

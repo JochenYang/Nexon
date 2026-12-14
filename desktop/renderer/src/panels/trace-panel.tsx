@@ -15,7 +15,7 @@ import { AgentDisclosure } from "@/components/agents/agent-disclosure";
 import { Button } from "@/components/motion/button";
 import { Table, type TableColumn } from "@/components/motion/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/motion/tooltip";
-import { cn } from "@/lib/utils";
+import { cn, stripAnsi } from "@/lib/utils";
 import { stepDurationMs, traceTurns, type TraceStep } from "@/lib/conversation/trace-steps";
 import { api } from "../api";
 import { PanelEmpty, PanelError, PanelLoading, formatTime, useAsync } from "./shared";
@@ -341,7 +341,7 @@ function StepRow({ step, requests }: { step: TraceStep; requests: TraceEntry[] }
             </>
           ) : step.kind === "tool" ? (
             <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded bg-muted/40 p-2 font-mono text-caption text-foreground">
-              {step.output === "" ? "—" : step.output}
+              {step.output === "" ? "—" : stripAnsi(step.output)}
             </pre>
           ) : null}
         </div>

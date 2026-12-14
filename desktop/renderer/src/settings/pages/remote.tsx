@@ -35,6 +35,7 @@ export function RemotePage() {
   const [probeNotes, setProbeNotes] = useState<Record<string, string>>({});
   const [probing, setProbing] = useState<Record<string, boolean>>({});
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingAuth, setEditingAuth] = useState<"key" | "password" | null>(null);
   const [folder, setFolder] = useState("");
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -46,12 +47,14 @@ export function RemotePage() {
   }, []);
   const portValue = Number.parseInt(port.trim(), 10);
   const destination = user.trim() ? `${user.trim()}@${host.trim()}` : host.trim();
+  const needsPassword = auth === "password" && !(editingId !== null && editingAuth === "password");
   const ready = /^[A-Za-z0-9._-]+(@[A-Za-z0-9._-]+)?$/.test(destination)
     && Number.isInteger(portValue) && portValue >= 1 && portValue <= 65535
     && folder.trim().startsWith("/")
-    && (auth === "key" || password.length > 0);
+    && (!needsPassword || password.length > 0);
   const beginEdit = (row: Awaited<ReturnType<typeof api.sshConnections>>["connections"][number]) => {
     setEditingId(row.id);
+    setEditingAuth(row.auth ?? "key");
     setServerName(row.name ?? "");
     const at = row.alias.lastIndexOf("@");
     if (at >= 0) {
@@ -70,6 +73,7 @@ export function RemotePage() {
   };
   const cancelEdit = () => {
     setEditingId(null);
+    setEditingAuth(null);
     setServerName("");
     setHost("");
     setUser("");
@@ -85,11 +89,11 @@ export function RemotePage() {
     const done = () => { cancelEdit(); };
     const request = editingId
       ? api.sshConnectionUpdate(editingId, {
-          name: serverName.trim() || undefined,
+          name: serverName.trim(),
           alias: destination,
           remoteCwd: folder.trim(),
-          port: portValue === 22 ? undefined : portValue,
-          identityFile: auth === "key" ? (keyPath.trim() || undefined) : undefined,
+          port: portValue,
+          identityFile: auth === "key" ? keyPath.trim() : "",
           auth,
           password: auth === "password" && password ? password : undefined,
         })
@@ -101,7 +105,10 @@ export function RemotePage() {
   };
   const drop = (id: string) => {
     void api.sshConnectionDrop(id)
-      .then((data) => setConnections(data.connections))
+      .then((data) => {
+        setConnections(data.connections);
+        if (editingId === id) cancelEdit();
+      })
       .catch((error: unknown) => setProblem(why(error)));
   };
   return (
@@ -175,18 +182,17 @@ export function RemotePage() {
         <Field label={t("sshAuth")}>
           <div className="flex gap-1" role="group" aria-label={t("sshAuth")}>
             {(["key", "password"] as const).map((mode) => (
-              <button
+              <Button
                 key={mode}
-                type="button"
+                size="sm"
+                variant={auth === mode ? "primary" : "outline"}
                 data-testid={`ssh-auth-${mode}`}
                 aria-pressed={auth === mode}
                 onClick={() => setAuth(mode)}
-                className={auth === mode
-                  ? "rounded-md bg-foreground px-3 py-1 text-caption font-medium text-background"
-                  : "rounded-md border border-border px-3 py-1 text-caption text-muted-foreground hover:text-foreground"}
+                className="h-7 rounded-md px-3 text-caption"
               >
                 {mode === "key" ? t("sshAuthKey") : t("sshAuthPassword")}
-              </button>
+              </Button>
             ))}
           </div>
         </Field>

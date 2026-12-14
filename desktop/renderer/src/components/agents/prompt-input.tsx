@@ -267,7 +267,7 @@ export function PromptInput({
     );
     const height = `${nextHeight}px`;
     if (textarea.style.height !== height) textarea.style.height = height;
-  }, [currentValue, maxRows, minRows]);
+  }, [displayValue, maxRows, minRows]);
 
   useLayoutEffect(() => {
     resizeTextarea();
@@ -354,7 +354,7 @@ export function PromptInput({
           <div
             ref={measurementRef}
             aria-hidden="true"
-            className="pointer-events-none invisible absolute inset-0 whitespace-pre-wrap px-0 text-sm leading-6 [overflow-wrap:break-word]"
+            className="pointer-events-none invisible absolute inset-x-0 top-0 whitespace-pre-wrap px-0 pt-1.5 text-sm leading-6 [overflow-wrap:break-word]"
           >
             {`${displayValue}\u200b`}
           </div>

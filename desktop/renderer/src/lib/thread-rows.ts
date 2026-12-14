@@ -60,15 +60,23 @@ export interface StepRun<T> {
  */
 export function stepRuns<T extends { kind: string }>(rows: T[]): StepRun<T>[] {
   const runs: StepRun<T>[] = [];
+  let canContinue = false;
   rows.forEach((item, index) => {
-    if (item.kind !== "tool" && item.kind !== "approval" && item.kind !== "reasoning") return;
+    // `stats` holds turn totals rendered only in the footer; it is invisible in the step stream
+    // and must not split a leading thought from the tool calls that follow it.
+    if (item.kind === "stats") return;
+    if (item.kind !== "tool" && item.kind !== "approval" && item.kind !== "reasoning") {
+      canContinue = false;
+      return;
+    }
     const open = runs[runs.length - 1];
-    if (open && open.at + open.rows.length === index) {
+    if (canContinue && open) {
       open.rows.push({ item, index });
       if (item.kind !== "reasoning") open.tools += 1;
       return;
     }
     runs.push({ at: index, rows: [{ item, index }], tools: item.kind === "reasoning" ? 0 : 1 });
+    canContinue = true;
   });
   return runs;
 }

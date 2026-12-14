@@ -500,6 +500,18 @@ export class SessionController {
   private lastBashCall: { description: string; startedAt: number; endedAt: number } | null = null;
   /** When the person last stopped the turn; a run that ends within five seconds counts as stopped. */
   private interruptedAt = 0;
+  /** Outcome of the most recent completed turn in this process, cleared once a new turn begins. */
+  private lastTurnOutcome: "done" | "error" | null = null;
+
+  /** Number of unresolved approval requests currently waiting on this session. */
+  get approvalPending(): number {
+    return this.approvals.size;
+  }
+
+  /** Whether the most recent completed turn ended with an error. */
+  get lastStatus(): "done" | "error" | null {
+    return this.lastTurnOutcome;
+  }
 
   constructor(opts: ControllerOptions) {
     this.id = opts.id;
@@ -532,7 +544,10 @@ export class SessionController {
       }
       this.seq = seq;
       for (const id of open.keys()) {
-        if (!settled.has(id)) this.write({ type: "approval_result", id, allow: false });
+        if (!settled.has(id)) {
+          this.seq += 1;
+          this.write({ type: "approval_result", id, allow: false, seq: this.seq, at: Date.now() / 1000 });
+        }
       }
     } catch { /* a journal that cannot be read settles nothing */ }
     // The window the session will request with, so the skill block is sized to it even before the
@@ -644,9 +659,15 @@ export class SessionController {
       for (let at = lines.length - 1; at >= 0; at -= 1) {
         const line = lines[at].trim();
         if (!line) continue;
-        const entry = JSON.parse(line) as { type?: string; usage?: { promptTokens?: number }; estimateTokens?: number };
+        const entry = JSON.parse(line) as { type?: string; usage?: { promptTokens?: number; cachedPromptTokens?: number }; estimateTokens?: number };
         if (entry.type !== "model_call") continue;
-        this.agent.adoptMeasurement(Number(entry.usage?.promptTokens ?? 0), Number(entry.estimateTokens ?? 0));
+        const promptTokens = Number(entry.usage?.promptTokens ?? 0);
+        if (!(promptTokens > 0)) continue;
+        this.agent.adoptMeasurement(
+          promptTokens,
+          Number(entry.estimateTokens ?? 0),
+          Number(entry.usage?.cachedPromptTokens ?? 0),
+        );
         return;
       }
     } catch {
@@ -1070,6 +1091,9 @@ export class SessionController {
         this.emit({
           type: "model_call", turn: this.agent.meta.turn, at: Date.now() / 1000,
           usage: d.usage ?? null, durationMs: Number(d.durationMs ?? 0), toolCalls: Number(d.toolCalls ?? 0),
+          estimateTokens: typeof d.estimateTokens === "number" && Number.isFinite(d.estimateTokens) ? d.estimateTokens : 0,
+          context_tokens: this.agent.contextTokens(),
+          context_window: this.agent.cfg.contextWindow,
           // How this request's prefix related to the previous one, and the first difference when it
           // diverged: a caller reading the record can tell a cache hit from a request that changed.
           prefix: typeof d.prefix === "string" ? d.prefix : "first",
@@ -1146,7 +1170,13 @@ export class SessionController {
         break;
       }
       case "context_edit":
-        this.emit({ type: "context_edit", you: false, tokens: Number(d.tokens ?? 0) });
+        this.emit({
+          type: "context_edit",
+          you: false,
+          tokens: Number(d.tokens ?? 0),
+          context_tokens: this.agent.contextTokens(),
+          context_window: this.agent.cfg.contextWindow,
+        });
         break;
       case "compaction": {
         // The page says this in its own words and shows the summary; the service only says that it
@@ -1157,6 +1187,8 @@ export class SessionController {
           type: "compaction", removed: Number(d.removed ?? 0), summary: String(d.summary ?? ""),
           // Files re-read from disk after the fold and put back; `summary` is still the summary.
           restored: Number(d.restored ?? 0),
+          context_tokens: this.agent.contextTokens(),
+          context_window: this.agent.cfg.contextWindow,
           at: Date.now() / 1000,
         };
         if (d.automatic === true) {
@@ -1238,6 +1270,8 @@ export class SessionController {
       context_share: window ? Math.min(1, tokens / window) : null,
       /** What the last call's request really weighed; null until a call has been answered. */
       context_actual: this.agent.lastRequestTokens(),
+      /** Latest request cache-hit pair `{ cached, input }`, matching the current context snapshot. */
+      context_cache: this.agent.lastRequestCacheHit(),
       // What the conversation has sent and read from the provider's cache, for the meter's
       // cache-hit line: the same ratio the turn footer shows, at the session's scale.
       input_tokens: m.inputTokens,
@@ -1299,6 +1333,21 @@ export class SessionController {
   }
 
   /**
+   * Points this session at an existing saved SSH connection by id, preserving its auth mode,
+   * custom port and private key instead of recreating a separate entry.
+   */
+  setSshById(connectionId: string): { ok: boolean; code?: string } {
+    if (!connectionId) {
+      this.store.patch(this.id, { ssh_connection_id: undefined });
+      return { ok: true };
+    }
+    const connection = getSshConnection(this.store.home, connectionId);
+    if (!connection) return { ok: false, code: "not-found" };
+    this.store.patch(this.id, { ssh_connection_id: connection.id });
+    return { ok: true };
+  }
+
+  /**
    * Points this session at a global SSH connection, or takes the pointer back with an empty
    * alias. Giving an (alias, folder) pair ensures the connection exists in the registry —
    * sessions share it from then on. Takes effect on the next turn.
@@ -1339,9 +1388,12 @@ export class SessionController {
    * The first-connection question, on the same approval channel as every other question this
    * gate asks: the page allows or refuses it, and the answer is remembered on the record.
    */
-  private async askSshFirstConnect(alias: string): Promise<boolean> {
+  private async askSshFirstConnect(alias: string, port?: number): Promise<boolean> {
     const target = await describeSshAlias(alias).catch(() => null);
-    const where = target ? `${target.user ? `${target.user}@` : ""}${target.host}:${target.port}` : alias;
+    const resolvedPort = port ?? target?.port;
+    const where = target
+      ? `${target.user ? `${target.user}@` : ""}${target.host}${resolvedPort ? `:${resolvedPort}` : ""}`
+      : (port ? `${alias}:${port}` : alias);
     const id = crypto.randomUUID();
     const answer = new Promise<boolean>((resolve) => {
       this.approvals.set(id, { command: `ssh ${alias}`, resolve });
@@ -2326,7 +2378,7 @@ export class SessionController {
       if (modeNow === "full") {
         verifySshConnection(this.store.home, connection.id);
       } else {
-        const allowed = await this.askSshFirstConnect(connection.alias);
+        const allowed = await this.askSshFirstConnect(connection.alias, connection.port);
         if (!allowed) return { deny: `the first connection to ${connection.alias} was not confirmed` };
         verifySshConnection(this.store.home, connection.id);
       }
@@ -2431,14 +2483,17 @@ export class SessionController {
     this.agent.transcript.replaceAll(this.agent.withJournalPointer(folded.items));
     this.agent.transcript.save();
     this.agent.meta.compactions += 1;
+    const tokens = this.agent.contextTokens();
     this.emit({
       type: "compaction", removed: result.removed, summaryChars: result.summaryChars, attempt: 0,
       restored: folded.restored,
+      context_tokens: tokens,
+      context_window: this.agent.cfg.contextWindow,
     });
     return {
       removed: result.removed,
       summaryChars: result.summaryChars,
-      tokens: this.agent.transcript.estimateTokens(),
+      tokens,
     };
   }
 
@@ -2523,6 +2578,7 @@ export class SessionController {
     }
     this.busy = true;
     this.stopping = false;
+    this.lastTurnOutcome = null;
     this.since = Date.now() / 1000;
     if (!notice) {
       this.asked += 1;
@@ -2594,6 +2650,7 @@ export class SessionController {
           : result.status === "max_turns" ? "stopped_max_turns"
             : result.status === "max_cost" ? "stopped_max_cost" : "error";
       const summary = status === "error" ? result.reply : "";
+      this.lastTurnOutcome = status === "error" ? "error" : "done";
       this.emit({ type: "turn_end", status, summary, at: Date.now() / 1000, state: this.state() });
       // A finished turn is when the model has enough to name the conversation. The call is started
       // without awaiting so the next queued message does not wait on it.

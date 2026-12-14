@@ -148,11 +148,11 @@ export function RetractDialog({ ask, onCancel, onConfirm }: {
                 {...gate}
                 transition={{ duration: reduce ? 0.1 : 0.2, ease: EASE_OUT }}
                 onClick={cancel}
-                className="pointer-events-auto fixed inset-0 z-[100] h-full w-full cursor-default bg-background/10 backdrop-blur-sm"
+                className="pointer-events-auto fixed inset-0 z-modal h-full w-full cursor-default bg-scrim"
               />
               <div
                 inert={!isPresent}
-                className="pointer-events-none fixed inset-4 z-[100] flex items-center justify-center overflow-y-auto"
+                className="pointer-events-none fixed inset-4 z-modal flex items-center justify-center overflow-y-auto"
               >
                 <motion.div
                   ref={panelRef}

@@ -7,7 +7,7 @@
  * switching it on. Opening a card shows what it would bring before anything is written.
  */
 
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Loader } from "@/components/motion/loader";
 import { Button } from "@/components/motion/button";
 import { Switch } from "@/components/motion/switch";
@@ -36,6 +36,7 @@ function tileColour(name: string): string {
  */
 export function PluginIcon({ name, icon, size = "list" }: { name: string; icon?: string; size?: "list" | "row" }) {
   const [failed, setFailed] = useState(false);
+  useEffect(() => { setFailed(false); }, [icon]);
   // Only a picture the catalogue gives by address is fetched, and only over https.
   const source = icon !== undefined && /^https:\/\//i.test(icon) ? icon : null;
   const box = size === "list" ? "h-10 w-10 rounded-[0.7rem] text-subtitle" : "h-6 w-6 rounded-md text-caption";

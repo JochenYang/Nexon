@@ -87,3 +87,12 @@ test("an answer ends the stretch, and a run that holds no call is not a fold", (
   const thoughtOnly = stepRuns([row("reasoning", "th"), row("user", "u")]);
   assert.equal(thoughtOnly[0].tools, 0, "a thought alone is not a run of calls");
 });
+
+test("invisible stats after the first thought keep that leading thought inside the stretch", () => {
+  const rows = [row("user", "u"), row("reasoning", "th1"), row("stats", "s"), row("tool", "t1"), row("reasoning", "th2"), row("tool", "t2")];
+  const runs = stepRuns(rows);
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0].at, 1);
+  assert.equal(runs[0].tools, 2);
+  assert.equal(names(runs[0].rows.map((held) => held.item)), "th1 t1 th2 t2");
+});

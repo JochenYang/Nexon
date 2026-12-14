@@ -172,17 +172,18 @@ export function SubagentStatusChip() {
   const first = [...running].sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0))[0];
   return (
     <li>
-      <button
-        type="button"
+      <Button
+        size="sm"
+        variant="ghost"
         data-testid="subagents-chip"
         data-count={running.length}
         onClick={() => open(first.agentId)}
-        className="inline-flex h-6 items-center gap-1.5 rounded-full bg-muted pl-1.5 pr-2 text-caption text-foreground outline-none transition-colors hover:bg-hover  "
+        className="h-6 gap-1.5 rounded-full bg-muted pl-1.5 pr-2 text-caption text-foreground hover:bg-hover"
       >
         <span className="grid size-3.5 place-items-center"><SubagentMark status="running" /></span>
         <span>{t(running.length === 1 ? "subagentRunningOne" : "subagentRunningOther", { count: running.length })}</span>
         <ChevronRight className="size-3 text-tertiary" aria-hidden="true" />
-      </button>
+      </Button>
     </li>
   );
 }

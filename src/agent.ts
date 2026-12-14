@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { RUNTIME_PROMPT, AGENT_TOOL, AGENT_TOOL_NAME, GOAL_TOOL, GOAL_TOOL_NAME, BASH_TOOL, ON_DEMAND_TOOL_NOTE, SEND_MESSAGE_TOOL, SEND_MESSAGE_TOOL_NAME, TOOL_SEARCH_NAME, TOOL_SEARCH_TOOL, withLimits, type PromptLimits } from "./prompt.js";
+import { RUNTIME_PROMPT, AGENT_TOOL, AGENT_TOOL_NAME, GOAL_TOOL, GOAL_TOOL_NAME, BASH_TOOL, ON_DEMAND_TOOL_NOTE, SEND_MESSAGE_TOOL, SEND_MESSAGE_TOOL_NAME, TOOL_SEARCH_NAME, TOOL_SEARCH_TOOL, withLimits, withSshNote, type PromptLimits } from "./prompt.js";
 import { addGoalUsage, budgetMessage, clearGoal, editGoal, goalBlock, goalBudgetReached, readGoal, sanitizeLimits, setGoalPaused, writeGoal } from "./goal.js";
 import { loadConfig, newMeta, costOf, statusLine } from "./config.js";
 import { FallbackProvider, OpenAIChatProvider, OpenAIJsonProvider, type Provider } from "./provider.js";
@@ -729,6 +729,7 @@ export class Agent {
    * real one as the conversation grows.
    */
   private lastRequest: { tokens: number; estimate: number } | null = null;
+  private lastCache: { cached: number; input: number } | null = null;
   private readonly providerWrapper: (provider: Provider) => Provider;
   /** Whether the caller built the provider: the shared-prefix fold is only safe when it did. */
   private readonly injectedProvider: boolean;
@@ -982,6 +983,7 @@ export class Agent {
 
   /** Adopt a resolved profile as the session's own: nothing is written until it resolved. */
   private applyResolved(resolved: ResolvedProvider): void {
+    const switched = resolved.providerId !== this.providerId || resolved.model !== this.cfg.model;
     this.providerId = resolved.providerId;
     this.provider = this.providerWrapper(providerForResolved(resolved));
     this.cfg.model = resolved.model;
@@ -989,6 +991,11 @@ export class Agent {
     this.modelMaxOutput = resolved.maxOutput;
     if (resolved.efforts !== undefined) this.cfg.reasoningEfforts = [...resolved.efforts];
     else delete this.cfg.reasoningEfforts;
+    // Calibration and cache hits belong to the model/provider that produced the measurement.
+    if (switched) {
+      this.lastRequest = null;
+      this.lastCache = null;
+    }
     // The model the session sends to has just changed, and its output limit with it.
     this.refreshLimits();
   }
@@ -1017,6 +1024,11 @@ export class Agent {
     return this.lastRequest?.tokens ?? null;
   }
 
+  /** Cache hit tokens vs total prompt tokens of the latest model request, or null before any call. */
+  lastRequestCacheHit(): { cached: number; input: number } | null {
+    return this.lastCache;
+  }
+
   /**
    * The line the framework adds after a turn. It replaces the one before it instead of piling up
    * beside it: it is the same kind of note every time, and a long task should not spend its
@@ -1033,7 +1045,9 @@ export class Agent {
       this.transcript.append({ role: "user", content });
       return;
     }
-    this.transcript.replaceAll([...items.slice(0, at), { ...items[at], content }, ...items.slice(at + 1)]);
+    // Keep the status/plan line at the tail of the transcript instead of mutating an earlier
+    // position in place, so preceding assistant and tool turns stay immutable for prefix caching.
+    this.transcript.replaceAll([...items.slice(0, at), ...items.slice(at + 1), { role: "user", content }]);
   }
 
   /**
@@ -1077,8 +1091,11 @@ export class Agent {
    * Adopt a measurement an earlier run of this session left in its journal, so a reopened session
    * still shows a calibrated context size instead of falling back to the raw estimate.
    */
-  adoptMeasurement(tokens: number, estimate: number): void {
-    if (tokens > 0 && estimate > 0) this.lastRequest = { tokens, estimate };
+  adoptMeasurement(tokens: number, estimate: number, cachedTokens = 0): void {
+    if (tokens > 0) {
+      this.lastCache = { cached: Math.max(0, Math.min(tokens, cachedTokens)), input: tokens };
+      if (estimate > 0) this.lastRequest = { tokens, estimate };
+    }
   }
 
   /** The profile the session sends to now; null on the legacy config path. */
@@ -1177,10 +1194,7 @@ export class Agent {
     // turn through the same block, because the prompt is rebuilt from the transcript's system
     // message and the note is appended only once (see `withLimits` refresh below).
     const sshNow = this.sshTarget();
-    const sshNote = sshNow
-      ? `\n\nThis conversation's bash runs on the host "${sshNow.alias}" over SSH, starting in ${sshNow.remoteCwd}. Relative paths are on that host; the file tools still work on this computer.`
-      : "";
-    const suffix = `${opts.promptSuffix?.trim() ? `\n\n${opts.promptSuffix.trim()}` : ""}${sshNote}`;
+    const suffix = opts.promptSuffix?.trim() ? `\n\n${opts.promptSuffix.trim()}` : "";
     if (opts.resume && fs.existsSync(transcriptPath)) {
       // Resume: load the existing transcript rather than clobbering it.
       this.transcript = Transcript.load(transcriptPath);
@@ -1190,7 +1204,7 @@ export class Agent {
       const first = this.transcript.get()[0];
       if (first?.role === "system" && typeof first.content === "string") {
         const withSuffix = suffix && !first.content.includes(suffix.trim()) ? first.content + suffix : first.content;
-        let refreshed = withLimits(withSuffix, this.promptLimits());
+        let refreshed = withSshNote(withLimits(withSuffix, this.promptLimits()), sshNow);
         // A prompt written before on-demand loading existed lists tools this request no longer
         // carries. Say how they come back once, so a resumed conversation is not a silent change.
         if (this.loadingOn() && !refreshed.includes(TOOL_SEARCH_NAME)) {
@@ -1213,13 +1227,13 @@ export class Agent {
         // The session's own home and folder: memory is the folder's, and a caller that gave this
         // session another home must not be shown the memory of the process's. The assistant reads
         // the one global store instead of its scratch folder's.
-        content: RUNTIME_PROMPT(
+        content: withSshNote(RUNTIME_PROMPT(
           transcriptPath,
           { home: this.home, cwd: this.cfg.workdir, ...(this.memoryScope === "global" ? { scope: "global" as const } : {}) },
           this.promptLimits(),
           { ...(this.sessionKind === "assistant" ? { assistant: true } : {}) },
           this.loadingOn(),
-        ) + suffix,
+        ) + suffix, sshNow),
       };
       const items: ChatMessage[] = [system];
       if (opts.task) items.push({ role: "user", content: opts.task });
@@ -2581,7 +2595,7 @@ export class Agent {
     external?.addEventListener("abort", forward, { once: true });
     try {
       const messages: ChatMessage[] = [
-        ...this.transcript.get(),
+        ...this.withGoal(this.transcript.get()),
         { role: "user", content: instruction },
       ];
       const reply = await this.provider.chat(messages, offered, this.cfg, undefined, {
@@ -2710,8 +2724,11 @@ export class Agent {
     this.observe("compaction_start", { automatic: true, usage, window, threshold });
     let result: Awaited<ReturnType<typeof compactTranscript>>;
     try {
+      const prefixSummarizer = window > 0 && usage < window
+        ? this.foldPrefixSummarizer(offered)
+        : undefined;
       result = await compactTranscript(
-        this.transcript.get(), this.cfg.compactionKeepRecent, this.summarizer, this.foldPrefixSummarizer(offered),
+        this.transcript.get(), this.cfg.compactionKeepRecent, this.summarizer, prefixSummarizer,
       );
     } catch (err) {
       // The turn goes on with the longer conversation rather than failing over a summary.
@@ -2739,8 +2756,20 @@ export class Agent {
     return true;
   }
 
+  /** Keep the system prompt's SSH target block synchronized if the session's SSH target changed. */
+  private syncSshPrompt(): void {
+    const items = this.transcript.get();
+    const first = items[0];
+    if (!first || first.role !== "system" || typeof first.content !== "string") return;
+    const updated = withSshNote(first.content, this.sshTarget());
+    if (updated === first.content) return;
+    this.transcript.replaceAll([{ ...first, content: updated }, ...items.slice(1)]);
+    this.transcript.save();
+  }
+
   /** Run the loop until the model replies without a tool, or a cap is hit. */
   private async loop(external?: AbortSignal): Promise<RunResult> {
+    this.syncSshPrompt();
     let lastReply = "";       // latest narration, for error fallback only
     let finalReply = "";      // set ONLY by a real no-tool completion
     const controller = new AbortController();
@@ -2885,8 +2914,14 @@ export class Agent {
             }, { signal: controller.signal });
             // What this request really weighed, against what was estimated for the same
             // conversation: the next size shown between calls is scaled by it.
-            if (reply.usage.promptTokens > 0 && estimateAtCall > 0) {
-              this.lastRequest = { tokens: reply.usage.promptTokens, estimate: estimateAtCall };
+            if (reply.usage.promptTokens > 0) {
+              this.lastCache = {
+                cached: Math.max(0, Math.min(reply.usage.promptTokens, reply.usage.cachedPromptTokens ?? 0)),
+                input: reply.usage.promptTokens,
+              };
+              if (estimateAtCall > 0) {
+                this.lastRequest = { tokens: reply.usage.promptTokens, estimate: estimateAtCall };
+              }
             }
             // The person may have stopped the turn while the model was answering, and the answer
             // may still have come back whole rather than as a failure. That is a stopped turn all
@@ -2988,10 +3023,17 @@ export class Agent {
             }
             if (this.cfg.compactionEnabled && isOverflow(err) && compactedThisCall < this.cfg.compactionMaxAttempts) {
               // Overflow recovery must not use the shared-prefix request: it would send the same
-              // oversized conversation again. The stand-alone summary, then the mechanical one.
-              const result = await compactTranscript(
-                this.transcript.get(), this.cfg.compactionKeepRecent, this.summarizer,
-              );
+              // oversized conversation again. Step down keepRecent when the default tail cannot
+              // shrink further (for example when oversized tool output sits inside keepRecent).
+              const items = this.transcript.get();
+              let keep = Math.max(2, Math.floor(this.cfg.compactionKeepRecent / (2 ** compactedThisCall)));
+              let result: Awaited<ReturnType<typeof compactTranscript>> = null;
+              for (;;) {
+                result = await compactTranscript(items, keep, this.summarizer);
+                if (result && (result.removed > 0 || keep <= 2)) break;
+                if (keep <= 2) break;
+                keep = Math.max(2, Math.floor(keep / 2));
+              }
               if (result) {
                 // Overflow recovery is the one fold that must make the conversation smaller, not
                 // keep it where it was: nothing is put back, and an earlier copy is dropped.
@@ -3028,7 +3070,10 @@ export class Agent {
         // Start the next call smaller when this one already filled most of the window. This is
         // separate from overflow recovery: it runs on a call that succeeded, never retries, and
         // is governed by the `auto_compact` setting alone.
-        if (autoCompact && await this.compactWhenUsageHigh(reply.usage.promptTokens, offeredTools)) {
+        if (autoCompact && await this.compactWhenUsageHigh(
+          reply.usage.promptTokens > 0 ? reply.usage.promptTokens : this.contextTokens(),
+          offeredTools,
+        )) {
           // The fold is this harness's own doing, so a conversation the provider later refuses goes
           // back to the folded one; without this the fold would be undone by that rollback.
           accepted = this.transcript.snapshot();

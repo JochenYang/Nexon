@@ -503,3 +503,57 @@ test("controller: a model-written summary leaves the pending event well ahead of
     fs.rmSync(project, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
+
+test("agent: overflow recovery steps down keepRecent when default tail cannot trim oversized items", async () => {
+  const home = freshHome();
+  let calls = 0;
+  const provider: Provider = {
+    async chat(messages): Promise<ModelReply> {
+      calls += 1;
+      const totalChars = JSON.stringify(messages).length;
+      if (totalChars > 20_000) throw new Error("400 prompt is too long");
+      return usageReply(10);
+    },
+  };
+  const agent = new Agent({
+    sessionDir: path.join(home, "session"),
+    provider,
+    home,
+    configOverride: { ...baseCfg, compactionKeepRecent: 12 },
+  });
+  // Only 8 messages total (< keepRecent + 2): fixed keepRecent=12 would return null on overflow.
+  agent.transcript.replaceAll([
+    sys,
+    { role: "user", content: "step 1" },
+    { role: "assistant", content: "a".repeat(25_000) },
+    { role: "user", content: "step 2" },
+    { role: "assistant", content: "b".repeat(25_000) },
+    { role: "user", content: "step 3" },
+    { role: "assistant", content: "ok" },
+    { role: "user", content: "continue" },
+  ]);
+  const result = await agent.run();
+  assert.equal(result.status, "done");
+  assert.equal(calls, 2, "retried once after stepping down keepRecent");
+  assert.equal(result.meta.compactions, 1);
+  assert.ok(String(agent.transcript.get()[1]?.content ?? "").startsWith(SUM_PREFIX));
+  fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});
+
+test("agent: auto-compaction falls back to estimated contextTokens when provider omits promptTokens", async () => {
+  const home = freshHome();
+  const many: ChatMessage[] = [sys];
+  for (let i = 0; i < 20; i += 1) {
+    many.push({ role: i % 2 ? "assistant" : "user", content: `msg ${i} ${"x".repeat(6_000)}` });
+  }
+  const h = makeAgent({
+    reply: usageReply(0),
+    items: many,
+    home,
+    cfg: { contextWindow: 40_000 },
+  });
+  const result = await h.agent.run();
+  assert.equal(result.status, "done");
+  assert.equal(result.meta.compactions, 1, "falls back to calibrated character estimate when promptTokens is 0");
+  fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});

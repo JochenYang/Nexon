@@ -403,6 +403,7 @@ export const COMPUTER_TOOL = {
     name: "computer",
     description:
       "Drive this computer's desktop: run one batch of mouse, keyboard and wait actions, then read the screenshot that comes back. "
+      + "Only use this tool when the task actually needs interaction with a native desktop GUI app; do not launch a desktop browser with it to inspect a web page or localhost URL (use the browser tool or headless browser checks instead). "
       + "Coordinates are screenshot pixels from the last screenshot you were given. A batch runs whole or not at all, is approved by the person before anything moves, "
       + "and one call carries at most 100 actions; one turn makes at most 25 computer calls. "
       + "On Windows the actions run on a shadow desktop, so the person's own screen is not taken over. "

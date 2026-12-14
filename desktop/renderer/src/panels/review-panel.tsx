@@ -370,32 +370,34 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, onOpenGit,
             <span className="tabular-nums">{t("reviewFiles", { count: files.length })}</span>
             <span className="flex-1" />
             <div role="group" aria-label={t("reviewDiffView")} className="flex rounded-md border border-border p-0.5">
-              <button
-                type="button"
+              <Button
+                size="sm"
+                variant={mode === "unified" ? "secondary" : "ghost"}
                 aria-pressed={mode === "unified"}
                 onClick={() => setMode("unified")}
                 data-testid="review-mode-unified"
                 className={cn(
-                  "flex h-6 items-center gap-1 rounded-sm px-2 text-muted-foreground",
-                  mode === "unified" && "bg-muted text-foreground",
+                  "h-6 gap-1 rounded-sm border-0 px-2 text-caption shadow-none",
+                  mode === "unified" ? "bg-muted text-foreground" : "text-muted-foreground",
                 )}
               >
                 <Rows3 className="size-3" aria-hidden="true" />
                 {t("reviewUnified")}
-              </button>
-              <button
-                type="button"
+              </Button>
+              <Button
+                size="sm"
+                variant={mode === "split" ? "secondary" : "ghost"}
                 aria-pressed={mode === "split"}
                 onClick={() => setMode("split")}
                 data-testid="review-mode-split"
                 className={cn(
-                  "flex h-6 items-center gap-1 rounded-sm px-2 text-muted-foreground",
-                  mode === "split" && "bg-muted text-foreground",
+                  "h-6 gap-1 rounded-sm border-0 px-2 text-caption shadow-none",
+                  mode === "split" ? "bg-muted text-foreground" : "text-muted-foreground",
                 )}
               >
                 <Columns2 className="size-3" aria-hidden="true" />
                 {t("reviewSplit")}
-              </button>
+              </Button>
             </div>
           </div>
 

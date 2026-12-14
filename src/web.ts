@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { startServer, VERSION } from "./server.js";
+import { BUILD_ID, startServer, VERSION } from "./server.js";
 import { nexonHome } from "./session.js";
 import { assertFileRestricted, atomicWriteJson, fileRestrictedWithin } from "./providers/store.js";
 
@@ -58,19 +58,39 @@ export function readWebRecord(home: string): WebRead {
   return verifiedRecord(home, storedRecord(home));
 }
 
-/** Whether a server recorded in web.json still answers, and whether it is busy. */
-async function alive(record: WebRecord): Promise<{ ok: boolean; busy: boolean }> {
+/** Whether a server recorded in web.json still answers, and what build/busy state it reports. */
+async function alive(record: WebRecord): Promise<{ ok: boolean; busy: boolean; build: string }> {
   try {
     const url = new URL(record.url);
     const reply = await fetch(`${url.origin}/api/ping`, {
       headers: { Authorization: `Bearer ${url.searchParams.get("token")}` },
       signal: AbortSignal.timeout(3000),
     });
-    if (!reply.ok) return { ok: false, busy: false };
-    const data = (await reply.json()) as { busy?: boolean };
-    return { ok: true, busy: Boolean(data.busy) };
+    if (!reply.ok) return { ok: false, busy: false, build: "" };
+    const data = (await reply.json()) as { busy?: boolean; build?: unknown };
+    return { ok: true, busy: Boolean(data.busy), build: typeof data.build === "string" ? data.build : "" };
   } catch {
-    return { ok: false, busy: false };
+    return { ok: false, busy: false, build: "" };
+  }
+}
+
+/** Ask an outdated idle daemon to close so a fresh build can take over its port record. */
+async function retireDaemon(record: WebRecord): Promise<void> {
+  try {
+    const url = new URL(record.url);
+    await fetch(`${url.origin}/api/shutdown`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${url.searchParams.get("token")}`, "Content-Type": "application/json" },
+      body: "{}",
+      signal: AbortSignal.timeout(2000),
+    });
+  } catch {
+    // Already unreachable; the probe below confirms whether it exited.
+  }
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline) {
+    if (!(await listening(record))) return;
+    await new Promise((resolve) => setTimeout(resolve, 100));
   }
 }
 
@@ -125,7 +145,7 @@ async function listening(record: WebRecord): Promise<boolean> {
  * and the wait for it is bounded. An earlier version ran it synchronously on every 200 ms poll, and
  * a loaded machine turned every desktop start into a 45-second timeout.
  */
-async function reusable(home: string, record: WebRecord | null): Promise<WebRead> {
+async function reusable(home: string, record: WebRecord | null): Promise<WebRead & { stale?: boolean }> {
   if (!record || !(await listening(record))) return { record: null, warning: null };
   const file = webFile(home);
   // The address carries the token, so a record left behind is reused only once its permissions are proven.
@@ -136,7 +156,17 @@ async function reusable(home: string, record: WebRecord | null): Promise<WebRead
         + `${INSPECT_BUDGET_MS / 1000} seconds; starting a new service instead.`,
     };
   }
-  return (await alive(record)).ok ? { record, warning: null } : { record: null, warning: null };
+  const status = await alive(record);
+  if (!status.ok) return { record: null, warning: null };
+  // An idle daemon from an older build is retired cleanly so newly built routes are served at once.
+  if (status.build !== BUILD_ID) {
+    if (!status.busy) {
+      await retireDaemon(record);
+      return { record: null, warning: null };
+    }
+    return { record, warning: null, stale: true };
+  }
+  return { record, warning: null };
 }
 
 async function ensureBackground(): Promise<Background> {
@@ -145,7 +175,7 @@ async function ensureBackground(): Promise<Background> {
   const running = await reusable(home, existing);
   if (running.warning) process.stderr.write(running.warning + "\n");
   if (running.record) {
-    return { url: running.record.url, stale: false, started: false, pid: Number(running.record.pid) || 0 };
+    return { url: running.record.url, stale: running.stale === true, started: false, pid: Number(running.record.pid) || 0 };
   }
   const run = entry();
   // The daemon's stdout carries its address to this process alone, over a pipe no other account can

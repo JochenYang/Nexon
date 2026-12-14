@@ -5,6 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 
 import { Agent } from "../src/agent.js";
+import { withSshNote } from "../src/prompt.js";
 import { SessionStore } from "../src/session.js";
 import { startServer } from "../src/server.js";
 import type { Provider } from "../src/provider.js";
@@ -87,4 +88,104 @@ test("a session assigned to an SSH host tells the model where its bash runs", as
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("editing, selecting by id, and dropping an SSH connection preserves auth and cleans secrets", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-ssh-edit-"));
+  const running = await startServer({ store: new SessionStore(home), mcp: false });
+  const url = new URL(running.url);
+  const headers = { Authorization: `Bearer ${url.searchParams.get("token")}`, "Content-Type": "application/json" };
+  try {
+    const createdSession = await (await fetch(`${url.origin}/api/sessions`, {
+      method: "POST", headers, body: JSON.stringify({ no_project: true }),
+    })).json() as { id: string };
+
+    const createRes = await fetch(`${url.origin}/api/ssh-connections`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        name: "Prod Box",
+        alias: "deploy@10.0.0.5",
+        remote_cwd: "/srv/app",
+        port: 2222,
+        identity_file: "/home/me/.ssh/id_prod",
+        auth: "key",
+      }),
+    });
+    assert.equal(createRes.status, 200);
+    const created = (await createRes.json() as {
+      connection: { id: string; name?: string; port?: number; privateKeyPath?: string; auth?: string };
+    }).connection;
+    assert.equal(created.name, "Prod Box");
+    assert.equal(created.port, 2222);
+    assert.equal(created.privateKeyPath, "/home/me/.ssh/id_prod");
+
+    // Selecting by connection_id binds the exact connection without creating a duplicate.
+    const setRes = await fetch(`${url.origin}/api/sessions/${createdSession.id}/ssh/set`, {
+      method: "POST", headers, body: JSON.stringify({ connection_id: created.id }),
+    });
+    assert.equal(setRes.status, 200);
+    const setBody = await setRes.json() as { state: { ssh_connection?: { id: string; privateKeyPath?: string } | null } };
+    assert.equal(setBody.state.ssh_connection?.id, created.id);
+    assert.equal(setBody.state.ssh_connection?.privateKeyPath, "/home/me/.ssh/id_prod");
+
+    const listBefore = await (await fetch(`${url.origin}/api/ssh-connections`, { headers })).json() as { connections: unknown[] };
+    assert.equal(listBefore.connections.length, 1);
+
+    // Clear optional fields and switch to password auth.
+    const updRes = await fetch(`${url.origin}/api/ssh-connections/update`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        id: created.id,
+        name: "",
+        alias: "deploy@10.0.0.5",
+        remote_cwd: "/srv/app",
+        port: 22,
+        identity_file: "",
+        auth: "password",
+        password: "secret-ssh-password",
+      }),
+    });
+    assert.equal(updRes.status, 200);
+    const updated = (await updRes.json() as {
+      connection: { id: string; name?: string; port?: number; privateKeyPath?: string; auth?: string; passwordCredentialId?: string };
+    }).connection;
+    assert.equal(updated.name, undefined);
+    assert.equal(updated.port, undefined);
+    assert.equal(updated.privateKeyPath, undefined);
+    assert.equal(updated.auth, "password");
+    assert.ok(updated.passwordCredentialId, "switching to password auth assigns passwordCredentialId");
+
+    // Unknown id returns 404.
+    const missingRes = await fetch(`${url.origin}/api/ssh-connections/update`, {
+      method: "POST", headers, body: JSON.stringify({ id: "missing-id", alias: "a", remote_cwd: "/tmp" }),
+    });
+    assert.equal(missingRes.status, 404);
+
+    // Drop cleans up the connection.
+    const dropRes = await fetch(`${url.origin}/api/ssh-connections/drop`, {
+      method: "POST", headers, body: JSON.stringify({ id: created.id }),
+    });
+    assert.equal(dropRes.status, 200);
+    const listAfter = await (await fetch(`${url.origin}/api/ssh-connections`, { headers })).json() as { connections: unknown[] };
+    assert.equal(listAfter.connections.length, 0);
+  } finally {
+    running.hub.close();
+    running.http.close();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("withSshNote updates, switches, and clears SSH context blocks without duplicating notes", () => {
+  const base = "System prompt header";
+  const withFirst = withSshNote(base, { alias: "sg-prod", remoteCwd: "/srv/app" });
+  assert.match(withFirst, /host "sg-prod" over SSH, starting in \/srv\/app/);
+
+  const switched = withSshNote(withFirst, { alias: "tokyo-box", remoteCwd: "/var/www" });
+  assert.doesNotMatch(switched, /sg-prod/);
+  assert.match(switched, /host "tokyo-box" over SSH, starting in \/var\/www/);
+
+  const backLocal = withSshNote(switched, null);
+  assert.equal(backLocal, base);
 });

@@ -477,6 +477,10 @@ export function ExtensionsPage() {
 
   // Two groups, each already in the order the service gave: what the person installed, then what
   // this folder brings. A heading is drawn only when both are present: one group needs no label.
+  const pluginIconByName = new Map<string, string>();
+  for (const entry of marketplace ?? []) {
+    if (entry.icon) pluginIconByName.set(entry.id, entry.icon);
+  }
   const ownPlugins = (plugins ?? []).filter((row) => row.scope !== "project");
   const folderPlugins = (plugins ?? []).filter((row) => row.scope === "project");
   const pluginRow = (row: PluginRow) => {
@@ -489,7 +493,7 @@ export function ExtensionsPage() {
     return (
       <Row key={`${row.scope}:${row.name}`} hint={hint} label={
         <span className="flex items-center gap-2">
-          <PluginIcon name={row.name} size="row" />
+          <PluginIcon name={row.name} icon={pluginIconByName.get(row.name)} size="row" />
           <span>{row.name} <span className="text-caption text-tertiary">{row.version}</span></span>
         </span>
       }>
@@ -674,14 +678,15 @@ export function ExtensionsPage() {
                     </h3>
                     <div className="h-px flex-1 bg-border" />
                     {entries.length > COLLAPSE_AT ? (
-                      <button
-                        type="button"
+                      <Button
+                        variant="ghost"
+                        size="sm"
                         data-testid={`marketplace-group-${group}-toggle`}
-                        className="shrink-0 text-caption text-tertiary hover:text-foreground"
+                        className="h-7 shrink-0 px-2 text-caption text-tertiary hover:text-foreground"
                         onClick={() => toggleSection(group)}
                       >
                         {open ? t("marketplaceCollapse") : t("marketplaceShowMore", { count: entries.length - COLLAPSE_AT })}
-                      </button>
+                      </Button>
                     ) : null}
                   </div>
                   <div className="grid gap-3 sm:grid-cols-2">

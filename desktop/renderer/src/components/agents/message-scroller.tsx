@@ -406,11 +406,18 @@ export function MessageScroller({
     updateActiveRailItem();
   }, [followThreshold, setFollowing, updateActiveRailItem]);
 
-  const leaveLiveEdge = useCallback(() => {
-    programmaticScrollRef.current = false;
-    // Nexon: the reader has done something about the position, so the hold ends here.
-    placingRef.current = false;
-  }, []);
+  const leaveLiveEdge = useCallback(
+    (pauseFollowing = false) => {
+      programmaticScrollRef.current = false;
+      // Nexon: the reader has done something about the position, so the hold ends here.
+      placingRef.current = false;
+      const viewport = viewportRef.current;
+      if (pauseFollowing && viewport && viewport.scrollHeight > viewport.clientHeight + 1) {
+        setFollowing(false);
+      }
+    },
+    [setFollowing],
+  );
 
   useLayoutEffect(() => {
     followingRef.current = followOutput;
@@ -459,26 +466,32 @@ export function MessageScroller({
 
   // Nexon: while output is being written the content grows on every frame, and the resize
   // observer's answer can land a frame after the growth: for that frame the box is taller while
-  // its top has not moved, so the scrollbar is seen going up and then back down. While the reader
-  // is at the end, the end is held on every frame instead. A registry sync would drop this; it is
-  // why the block is written out here.
+  // its top has not moved, so the scrollbar is seen going up and then back down. Only track real
+  // content growth here so user scroll-up is never snapped back to the bottom.
   useEffect(() => {
     if (!busy || !followOutput) return;
     let frame = 0;
+    let lastScrollHeight = viewportRef.current?.scrollHeight ?? 0;
     const hold = () => {
       const viewport = viewportRef.current;
-      if (
-        viewport &&
-        followingRef.current &&
-        viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight > 0
-      ) {
-        viewport.scrollTop = viewport.scrollHeight;
+      if (viewport) {
+        const nextScrollHeight = viewport.scrollHeight;
+        if (
+          nextScrollHeight > lastScrollHeight &&
+          followingRef.current &&
+          nextScrollHeight - viewport.scrollTop - viewport.clientHeight > 0
+        ) {
+          programmaticScrollRef.current = true;
+          viewport.scrollTop = nextScrollHeight;
+          releaseAfterScroll(viewport, "auto");
+        }
+        lastScrollHeight = nextScrollHeight;
       }
       frame = requestAnimationFrame(hold);
     };
     frame = requestAnimationFrame(hold);
     return () => cancelAnimationFrame(frame);
-  }, [busy, followOutput]);
+  }, [busy, followOutput, releaseAfterScroll]);
 
   useEffect(() => {
     if (navigation !== "rail") {
@@ -570,16 +583,16 @@ export function MessageScroller({
         onViewportScroll?.(event);
       }}
       onWheel={(event) => {
-        leaveLiveEdge();
+        leaveLiveEdge(event.deltaY < 0);
         onViewportWheel?.(event);
       }}
       onTouchStart={(event) => {
-        leaveLiveEdge();
+        leaveLiveEdge(false);
         onViewportTouchStart?.(event);
       }}
       onKeyDown={(event) => {
-        if (["ArrowUp", "PageUp", "Home"].includes(event.key)) {
-          leaveLiveEdge();
+        if (["ArrowUp", "PageUp", "Home"].includes(event.key) || (event.key === " " && event.shiftKey)) {
+          leaveLiveEdge(true);
         }
         onViewportKeyDown?.(event);
       }}
@@ -587,7 +600,7 @@ export function MessageScroller({
       // the one way to scroll away that no other handler sees. A press on the messages is not:
       // reading or copying text must not end the hold.
       onPointerDown={(event) => {
-        if (event.target === event.currentTarget) leaveLiveEdge();
+        if (event.target === event.currentTarget) leaveLiveEdge(true);
         onViewportPointerDown?.(event);
       }}
       className={cn(

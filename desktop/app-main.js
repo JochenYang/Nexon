@@ -549,18 +549,18 @@ function buildMenu() {
     { label: "Edit", submenu: [
       { role: "undo" }, { role: "redo" }, { type: "separator" }, { role: "cut" }, { role: "copy" },
       { role: "paste" }, { role: "selectAll" }, { type: "separator" },
-      { label: "Find…", accelerator: "CmdOrCtrl+F", click: () => tell("findtext") },
-      { label: "Find Next", accelerator: "CmdOrCtrl+G", click: () => tell("findnext") },
-      { label: "Find Previous", accelerator: "CmdOrCtrl+Shift+G", click: () => tell("findprev") },
+      { label: "Find…", accelerator: "CmdOrCtrl+F", click: () => tell("find") },
     ] },
     { label: "View", submenu: [
-      // The side panels in the launcher's order, with the keys the page binds them to (Alt+1..9
-      // and Alt+0 for the tenth), so a key the page leaves unhandled opens the same panel here.
-      ...[["review", "Review", "Alt+1"], ["files", "Files", "Alt+2"], ["git", "Git", "Alt+3"],
-        ["terminal", "Terminal", "Alt+4"], ["context", "Context", "Alt+5"], ["activity", "Activity", "Alt+6"],
-        ["mcp", "MCP", "Alt+7"], ["trace", "Call trace", "Alt+8"], ["snapshots", "Checkpoints", "Alt+9"],
-        ["browser", "Browser", "Alt+0"]].map(([key, label, fallback]) => ({
-          label, accelerator: fallback, click: () => tell("workbench", key),
+      // Keep the same panel order and Alt+1..9/Alt+0 assignments as `panels/index.tsx`.
+      ...[["review", "Review", "Alt+1"], ["files", "Files", "Alt+2"], ["image", "Picture", "Alt+3"],
+        ["git", "Git", "Alt+4"], ["terminal", "Terminal", "Alt+5"], ["context", "Context", "Alt+6"],
+        ["activity", "Activity", "Alt+7"], ["mcp", "MCP", "Alt+8"], ["trace", "Call trace", "Alt+9"],
+        ["snapshots", "Checkpoints", "Alt+0"], ["browser", "Browser", null], ["subagents", "Sub-agents", null]]
+        .map(([key, label, fallback]) => ({
+          label,
+          ...(fallback ? { accelerator: fallback } : {}),
+          click: () => tell("workbench", key),
         })),
       { type: "separator" }, { label: "Toggle Sidebar", accelerator: keyAccelerator("sidebar"), click: () => tell("sidebar") },
       { type: "separator" }, { role: "reload" }, { role: "toggleDevTools" },

@@ -166,6 +166,9 @@ export function updateSshConnection(home: string, id: string, patch: SshConnecti
   if (patch.privateKeyPath !== undefined && patch.privateKeyPath !== "" && cleanKey === undefined) return null;
   const cleanName = patch.name !== undefined ? (patch.name.trim() ? patch.name.trim().slice(0, 80) : undefined) : current.name;
   const nextAuth = patch.auth ?? current.auth;
+  const passwordCredentialId = nextAuth === "password"
+    ? (current.passwordCredentialId ?? current.id)
+    : undefined;
   const repointed = alias !== current.alias || remoteCwd !== current.remoteCwd
     || cleanPort !== current.port || cleanKey !== current.privateKeyPath || nextAuth !== current.auth;
   const updated: SshConnection = {
@@ -176,12 +179,14 @@ export function updateSshConnection(home: string, id: string, patch: SshConnecti
     ...(cleanPort ? { port: cleanPort } : {}),
     ...(cleanKey ? { privateKeyPath: cleanKey } : {}),
     ...(nextAuth ? { auth: nextAuth } : {}),
+    ...(passwordCredentialId ? { passwordCredentialId } : {}),
     verified: repointed ? false : current.verified,
   };
   // A cleared optional field is removed, not left as an empty value.
   if (patch.port !== undefined && cleanPort === undefined) delete updated.port;
   if (patch.privateKeyPath !== undefined && cleanKey === undefined) delete updated.privateKeyPath;
   if (patch.name !== undefined && cleanName === undefined) delete updated.name;
+  if (nextAuth !== "password") delete updated.passwordCredentialId;
   connections[at] = updated;
   saveConnections(home, connections);
   return updated;

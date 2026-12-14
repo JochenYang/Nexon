@@ -16,6 +16,7 @@
 
 import { createElement, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { ChevronLeft, ChevronRight, ExternalLink, Globe, RefreshCw } from "lucide-react";
+import { Button } from "@/components/motion/button";
 import { Input } from "@/components/motion/input";
 import { TooltipButton } from "@/components/tooltip-button";
 import { cn } from "@/lib/utils";
@@ -224,8 +225,8 @@ export function BrowserPanel({ onClose, tabs }: { onClose: () => void; tabs?: Re
           <p className="min-w-0 flex-1 text-caption text-tertiary">
             {importNote ?? t("browserImportHint")}
           </p>
-          <button
-            type="button"
+          <Button
+            size="sm"
             data-testid="browser-import-button"
             disabled={importBusy}
             onClick={() => {
@@ -246,10 +247,10 @@ export function BrowserPanel({ onClose, tabs }: { onClose: () => void; tabs?: Re
                 })
                 .finally(() => setImportBusy(false));
             }}
-            className="shrink-0 rounded-md bg-foreground px-2.5 py-1 text-caption font-medium text-background disabled:opacity-50"
+            className="h-7 shrink-0 rounded-md px-2.5 text-caption"
           >
             {t("browserImport")}
-          </button>
+          </Button>
         </div>
       ) : null}
 

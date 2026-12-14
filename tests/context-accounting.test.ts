@@ -225,7 +225,7 @@ test("a reopened session still knows what its last call weighed", () => {
     fs.mkdirSync(log, { recursive: true });
     fs.writeFileSync(path.join(log, "journal.jsonl"), `${JSON.stringify({
       type: "model_call",
-      usage: { promptTokens: 30_000, completionTokens: 100, cachedPromptTokens: 0 },
+      usage: { promptTokens: 30_000, completionTokens: 100, cachedPromptTokens: 29_700 },
       estimateTokens: 10_000,
     })}\n`, "utf8");
 
@@ -233,6 +233,7 @@ test("a reopened session still knows what its last call weighed", () => {
     assert.ok(controller, "the hub opened the session");
     try {
       assert.equal(controller.state().context_actual, 30_000, "the measurement survives the reopen");
+      assert.deepEqual(controller.state().context_cache, { cached: 29_700, input: 30_000 });
       assert.equal(controller.agent.lastRequestTokens(), 30_000);
       // The ratio that measurement gives is applied to the conversation as it is now.
       const estimate = controller.agent.transcript.estimateTokens();
@@ -319,5 +320,97 @@ test("an upstream error that is a plain string still carries the id beside it", 
     assert.match(reason, /request_id=req_beside/);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("manual compaction reports calibrated context_tokens and emits them on the event", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-accounting-compact-"));
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-accounting-compact-cwd-"));
+  try {
+    const hub = new WebHub({ store: new SessionStore(home) });
+    const record = hub.store.create(cwd);
+    const controller = hub.controller(record.id);
+    assert.ok(controller, "the hub opened the session");
+    try {
+      const items: ChatMessage[] = [{ role: "system", content: "sys" }];
+      for (let i = 0; i < 20; i += 1) {
+        items.push({ role: i % 2 ? "assistant" : "user", content: `turn ${i} ${"x".repeat(400)}` });
+      }
+      controller.agent.transcript.replaceAll(items);
+      const compactResult = await controller.compact();
+      assert.ok(compactResult && compactResult.removed > 0, "older turns were folded");
+      assert.equal(compactResult.tokens, controller.agent.contextTokens(), "returns calibrated contextTokens");
+      const compactionEvent = [...controller.history()].reverse().find((ev) => ev.type === "compaction");
+      assert.ok(compactionEvent, "compaction event was emitted");
+      assert.equal(compactionEvent.context_tokens, compactResult.tokens);
+      assert.equal(compactionEvent.context_window, controller.agent.cfg.contextWindow);
+    } finally {
+      controller.close();
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("appendStatus moves the status line to the tail so earlier tool turns stay prefix-cacheable", async () => {
+  const dir = tmp();
+  try {
+    const agent = new Agent({
+      sessionDir: path.join(dir, "s"),
+      task: "t",
+      provider: new ScriptProvider([
+        reply("step 1", [bashCall("echo 1")]),
+        reply("step 2", [bashCall("echo 2")]),
+        reply("done"),
+      ]),
+      configOverride: { workdir: dir, stallThreshold: 0 },
+    });
+    const result = await agent.run();
+    assert.equal(result.status, "done");
+    const items = agent.transcript.get();
+    const statusIdx = items.findIndex(
+      (item) => item.role === "user" && typeof item.content === "string" && item.content.startsWith("[nexon] turn "),
+    );
+    assert.equal(statusIdx, items.length - 2, "status line moved to the tail right before the final reply");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("reopening a session restores calibration from estimateTokens and skips zero-usage model_call entries", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-accounting-skipzero-"));
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-accounting-skipzero-cwd-"));
+  try {
+    const hub = new WebHub({ store: new SessionStore(home) });
+    const record = hub.store.create(cwd);
+    const log = path.join(home, "sessions", record.id, "log");
+    fs.mkdirSync(log, { recursive: true });
+    fs.writeFileSync(path.join(log, "journal.jsonl"), [
+      JSON.stringify({
+        type: "model_call",
+        usage: { promptTokens: 40_000, completionTokens: 100, cachedPromptTokens: 32_000 },
+        estimateTokens: 10_000,
+      }),
+      JSON.stringify({
+        type: "model_call",
+        usage: { promptTokens: 0, completionTokens: 0, cachedPromptTokens: 0 },
+        estimateTokens: 0,
+      }),
+    ].join("\n") + "\n", "utf8");
+
+    const controller = hub.controller(record.id);
+    assert.ok(controller, "the hub opened the session");
+    try {
+      assert.equal(controller.state().context_actual, 40_000);
+      assert.deepEqual(controller.state().context_cache, { cached: 32_000, input: 40_000 });
+      const estimate = controller.agent.transcript.estimateTokens();
+      assert.equal(controller.agent.contextTokens(), Math.round(estimate * 4));
+    } finally {
+      controller.close();
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

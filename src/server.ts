@@ -30,7 +30,7 @@ import { listHooks, readHookSpecs, readUserHookRows, validateHookRows, writeUser
 import { parsePermissionRules, storedPermissionRules } from "./permission-rules.js";
 import { listSshAliases } from "./ssh-config.js";
 import { ensureSshConnection, getSshConnection, listSshConnections, removeSshConnection, updateSshConnection } from "./ssh-connections.js";
-import { getStoredSecret, putStoredSecret } from "./providers/store.js";
+import { deleteStoredSecret, getStoredSecret, putStoredSecret } from "./providers/store.js";
 import {
   checkPluginUpdates,
   installPlugin,
@@ -384,6 +384,8 @@ interface SessionRow {
   branch: string;
   calls: number;
   busy: boolean;
+  pending_approvals: number;
+  status: "approval" | "running" | "error" | "idle";
   pinned: boolean;
   archived: boolean;
   /** Present only on the assistant session, so a page can tell it apart. */
@@ -492,11 +494,20 @@ function providerList(home: string): { providers: ProviderRow[]; default: string
   };
 }
 
+export const BUILD_ID = (() => {
+  try {
+    const stat = fs.statSync(fileURLToPath(import.meta.url));
+    return `nexon-${VERSION}-${Math.floor(stat.mtimeMs)}-${stat.size}`;
+  } catch {
+    return `nexon-${VERSION}`;
+  }
+})();
+
 export class WebHub {
   readonly store: SessionStore;
   readonly token = crypto.randomBytes(24).toString("hex");
   readonly started = Date.now();
-  readonly build = "nexon-" + VERSION;
+  readonly build = BUILD_ID;
   readonly webDir: string;
   private controllers = new Map<string, SessionController>();
   readonly terminals = new Map<string, ShellTerminal>();
@@ -929,6 +940,13 @@ export class WebHub {
 
   row(record: ReturnType<SessionStore["get"]> & object): SessionRow {
     const c = this.controllers.get(record.id);
+    const pendingApprovals = c ? c.approvalPending : 0;
+    const busy = Boolean(c && c.busy);
+    const status: SessionRow["status"] =
+      pendingApprovals > 0 ? "approval"
+      : busy ? "running"
+      : c && c.lastStatus === "error" ? "error"
+      : "idle";
     return {
       id: record.id,
       title: record.title || "",
@@ -937,7 +955,9 @@ export class WebHub {
       project: record.project ? path.basename(record.project) : "No project",
       branch: "",
       calls: record.turns,
-      busy: Boolean(c && c.busy),
+      busy,
+      pending_approvals: pendingApprovals,
+      status,
       pinned: Boolean(record.pinned),
       archived: Boolean(record.archived),
       ...(record.kind === "assistant" ? { kind: "assistant" as const } : {}),
@@ -2411,6 +2431,11 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
   if (parts[0] === "api" && parts[1] === "sessions" && parts.length === 5 && parts[3] === "ssh") {
     const c = session(parts[2]);
     if (parts[4] === "set") {
+      if (typeof data.connection_id === "string") {
+        const result = c.setSshById(data.connection_id);
+        if (result.ok) return json(res, 200, { ok: true, state: c.state() });
+        return json(res, 404, { ok: false, code: result.code, error: "No such SSH connection." });
+      }
       const alias = typeof data.alias === "string" ? data.alias : "";
       const remoteCwd = typeof data.remote_cwd === "string" ? data.remote_cwd : "";
       const result = c.setSsh(
@@ -2644,16 +2669,22 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
   }
   if (parts.join("/") === "api/ssh-connections/update") {
     const id = typeof data.id === "string" ? data.id : "";
-    const updated = id ? updateSshConnection(hub.store.home, id, {
+    const existing = id ? getSshConnection(hub.store.home, id) : null;
+    if (!existing) return json(res, 404, { error: "No such connection." });
+    const updated = updateSshConnection(hub.store.home, id, {
       ...(typeof data.name === "string" ? { name: data.name } : {}),
       ...(typeof data.alias === "string" ? { alias: data.alias } : {}),
       ...(typeof data.remote_cwd === "string" ? { remoteCwd: data.remote_cwd } : {}),
       ...(typeof data.port === "number" ? { port: data.port } : {}),
       ...(typeof data.identity_file === "string" ? { privateKeyPath: data.identity_file } : {}),
       ...(data.auth === "password" || data.auth === "key" ? { auth: data.auth } : {}),
-    }) : null;
-    if (!updated) return json(res, 404, { error: "No such connection, or the new destination cannot be saved." });
+    });
+    if (!updated) return json(res, 400, { error: "The new destination, port, key path, or folder cannot be saved." });
     try {
+      if (updated.auth !== "password" && existing.passwordCredentialId) {
+        const shared = listSshConnections(hub.store.home).some((row) => row.passwordCredentialId === existing.passwordCredentialId);
+        if (!shared) deleteStoredSecret(hub.store.home, existing.passwordCredentialId);
+      }
       if (data.auth === "password" && typeof data.password === "string" && data.password) {
         putStoredSecret(hub.store.home, updated.passwordCredentialId ?? updated.id, data.password);
       }
@@ -2679,7 +2710,16 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
   }
   if (parts.join("/") === "api/ssh-connections/drop") {
     const id = typeof data.id === "string" ? data.id : "";
+    const existing = id ? getSshConnection(hub.store.home, id) : null;
     const removed = id ? removeSshConnection(hub.store.home, id) : false;
+    if (removed && existing?.passwordCredentialId) {
+      try {
+        const shared = listSshConnections(hub.store.home).some((row) => row.passwordCredentialId === existing.passwordCredentialId);
+        if (!shared) deleteStoredSecret(hub.store.home, existing.passwordCredentialId);
+      } catch {
+        // Removing the connection record already unlinks the secret.
+      }
+    }
     return json(res, removed ? 200 : 404, { ok: removed, connections: listSshConnections(hub.store.home) });
   }
   json(res, 404, { error: "Not found." });

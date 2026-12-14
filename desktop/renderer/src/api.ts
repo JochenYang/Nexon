@@ -38,6 +38,8 @@ export interface SessionRow {
   project: string;
   calls: number;
   busy: boolean;
+  pending_approvals?: number;
+  status?: "approval" | "running" | "error" | "idle";
   pinned: boolean;
   archived: boolean;
   /** Only the assistant's own conversation carries this: it is the sidebar's fixed entry, not a row of the list. */
@@ -84,6 +86,8 @@ export interface SessionState {
   context_share: number | null;
   /** What the last call's request really weighed; null until a call has been answered. */
   context_actual?: number | null;
+  /** Latest model request's cache hit vs prompt size; null until a call has been answered. */
+  context_cache?: { cached: number; input: number } | null;
   /** What this conversation has sent, and how much of it the provider read from its cache. */
   input_tokens?: number;
   cached_tokens?: number;
@@ -603,6 +607,9 @@ export const api = {
   /** Assigns a session to an SSH host, or takes it back to this computer with an empty alias. */
   sshSet: (id: string, alias: string, remoteCwd: string, port?: number) =>
     request<{ ok: true; state: SessionState }>(`/api/sessions/${id}/ssh/set`, { alias, remote_cwd: remoteCwd, ...(port ? { port } : {}) }),
+  /** Assigns a session to an existing saved SSH connection by id, preserving its auth and key settings. */
+  sshSetConnection: (id: string, connectionId: string) =>
+    request<{ ok: true; state: SessionState }>(`/api/sessions/${id}/ssh/set`, { connection_id: connectionId }),
   /** The global SSH connections every session can pick from. */
   sshConnections: () => request<{ connections: SshConnectionState[] }>("/api/ssh-connections"),
   /** Saves one global SSH connection (a known alias and its folder on that host). */
