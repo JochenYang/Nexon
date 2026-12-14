@@ -16,6 +16,9 @@
  */
 
 import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 /** What a remote command was ultimately able to say. */
 export type SshOutcome = "completed" | "invalid" | "unavailable" | "timeout" | "aborted" | "connection-failed";
@@ -67,6 +70,14 @@ export interface SshTransportOptions {
   port?: number;
   /** Private key file to offer (`-i`); its passphrase stays with the agent, never typed here. */
   identityFile?: string;
+  /**
+   * Password authentication. Present means the ssh2 channel is used instead of the system
+   * `ssh` program, because OpenSSH in batch mode cannot take a password. The host key is
+   * checked against `~/.ssh/known_hosts` and an unknown one fails, never prompts.
+   */
+  password?: string;
+  /** Passphrase for `identityFile` when the system-ssh path is not used. */
+  passphrase?: string;
   /** An ssh config file to read instead of the default. */
   configPath?: string;
   /** How long one invocation may run, in milliseconds; clamped to the bounds below. */
@@ -292,6 +303,11 @@ export async function runSshCommand(
   }
   const timeoutMs = clampTimeout(options.timeoutMs, DEFAULT_COMMAND_TIMEOUT_MS, MAX_COMMAND_TIMEOUT_MS);
   const started = Date.now();
+  // Password authentication goes through ssh2: OpenSSH in batch mode cannot take a password,
+  // and a prompt nobody can answer is worse than a channel with the same bounds.
+  if (options.password) {
+    return runSsh2Command(alias, remote, { ...options, password: options.password }, timeoutMs, started);
+  }
   const args = sshCommandArgs(alias, remote, options, timeoutMs);
   let raw: SshRawResult;
   try {
@@ -320,6 +336,122 @@ export async function runSshCommand(
     return withDetail({ ...base, outcome: "connection-failed", exitCode: null, failure }, failureDetail(failure));
   }
   return base;
+}
+
+/** Splits `user@host` (or a bare host) for the password channel; null when it cannot be placed. */
+function splitDestination(alias: string): { username: string; host: string } | null {
+  const at = alias.lastIndexOf("@");
+  if (at < 0) return null;
+  const username = alias.slice(0, at);
+  const host = alias.slice(at + 1);
+  return username && host ? { username, host } : null;
+}
+
+/**
+ * Whether `key` (the wire-format public key) is already trusted for `host` in
+ * `~/.ssh/known_hosts`. Plain entries only: a hashed entry cannot be matched without the salt
+ * check OpenSSH does, and guessing wrong here would accept an untrusted key, so hashed entries
+ * simply do not count.
+ */
+function hostKeyTrusted(host: string, port: number, key: Buffer): boolean {
+  try {
+    const file = path.join(os.homedir(), ".ssh", "known_hosts");
+    const text = fs.readFileSync(file, "utf8");
+    const encoded = key.toString("base64");
+    for (const line of text.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("|")) continue;
+      const parts = trimmed.split(/\s+/);
+      const hosts = (parts[0] ?? "").split(",");
+      const matches = hosts.some((entry) => entry === host || entry === `[${host}]:${port}`);
+      if (matches && parts[2] === encoded) return true;
+    }
+  } catch { /* no file, no trust */ }
+  return false;
+}
+
+/**
+ * One remote command over ssh2 password authentication, with the same bounds as the system-ssh
+ * path: ready timeout, output cap, abort. The host key must already be in `known_hosts`.
+ */
+async function runSsh2Command(
+  alias: string,
+  remote: string,
+  options: Required<Pick<SshTransportOptions, "password">> & SshTransportOptions,
+  timeoutMs: number,
+  started: number,
+): Promise<SshRunResult> {
+  const base: SshRunResult = {
+    outcome: "completed", exitCode: null, stdout: "", stderr: "",
+    timedOut: false, aborted: false, durationMs: 0,
+  };
+  const destination = splitDestination(alias);
+  if (!destination) {
+    return withDetail({ ...base, outcome: "invalid" }, "password authentication needs a user@host destination");
+  }
+  const port = options.port !== undefined && Number.isInteger(options.port) && options.port >= 1 && options.port <= 65535
+    ? options.port : 22;
+  let Client: typeof import("ssh2").Client;
+  try {
+    ({ Client } = await import("ssh2"));
+  } catch {
+    return withDetail({ ...base, outcome: "unavailable" }, "the ssh2 library is not installed");
+  }
+  return new Promise((resolve) => {
+    const client = new Client();
+    let settled = false;
+    let stdout = "";
+    let stderr = "";
+    const finish = (outcome: SshRunResult): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onAbort);
+      try { client.end(); } catch { /* already closed */ }
+      resolve({ ...outcome, stdout, stderr, durationMs: Date.now() - started });
+    };
+    const onAbort = (): void => finish(withDetail({ ...base, outcome: "aborted", aborted: true }, "stopped"));
+    const timer = setTimeout(() => {
+      finish(withDetail({ ...base, outcome: "timeout", timedOut: true, exitCode: null }, `no answer within ${Math.round(timeoutMs / 1000)}s`));
+    }, timeoutMs);
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+    client.on("error", (error: Error) => {
+      const message = error.message ?? "";
+      const kind: SshFailureKind = /host key|publickey|signature|unknown host/i.test(message) || /handshake/i.test(message)
+        ? "host-key"
+        : /authentication|permission denied|password/i.test(message) ? "auth"
+          : /getaddrinfo|name or service not known|ENOTFOUND/i.test(message) ? "dns"
+            : /timed out|timeout/i.test(message) ? "timeout"
+              : /ECONNREFUSED|EHOSTUNREACH|ENETUNREACH/i.test(message) ? "unreachable"
+                : "connection-failed";
+      finish(withDetail({ ...base, outcome: "connection-failed", exitCode: null, failure: kind }, failureDetail(kind)));
+    });
+    client.on("ready", () => {
+      client.exec(remote, (error, stream) => {
+        if (error) {
+          finish(withDetail({ ...base, outcome: "connection-failed", failure: "connection-failed" }, failureDetail("connection-failed")));
+          return;
+        }
+        stream.on("data", (chunk: Buffer) => {
+          if (stdout.length < MAX_OUTPUT_CHARS) stdout += chunk.toString("utf8").slice(0, MAX_OUTPUT_CHARS - stdout.length);
+        });
+        stream.stderr.on("data", (chunk: Buffer) => {
+          if (stderr.length < MAX_OUTPUT_CHARS) stderr += chunk.toString("utf8").slice(0, MAX_OUTPUT_CHARS - stderr.length);
+        });
+        stream.on("close", (code: number) => {
+          finish({ ...base, outcome: "completed", exitCode: typeof code === "number" ? code : 1 });
+        });
+      });
+    });
+    client.connect({
+      host: destination.host,
+      port,
+      username: destination.username,
+      password: options.password,
+      readyTimeout: Math.max(1_000, timeoutMs),
+      hostVerifier: (key: Buffer) => hostKeyTrusted(destination.host, port, key),
+    });
+  });
 }
 
 /**

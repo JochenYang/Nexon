@@ -30,6 +30,7 @@ import { listHooks, readHookSpecs, readUserHookRows, validateHookRows, writeUser
 import { parsePermissionRules, storedPermissionRules } from "./permission-rules.js";
 import { listSshAliases } from "./ssh-config.js";
 import { ensureSshConnection, listSshConnections, removeSshConnection } from "./ssh-connections.js";
+import { putStoredSecret } from "./providers/store.js";
 import {
   checkPluginUpdates,
   installPlugin,
@@ -2412,7 +2413,13 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     if (parts[4] === "set") {
       const alias = typeof data.alias === "string" ? data.alias : "";
       const remoteCwd = typeof data.remote_cwd === "string" ? data.remote_cwd : "";
-      const result = c.setSsh(alias, remoteCwd, typeof data.port === "number" ? data.port : undefined, typeof data.identity_file === "string" ? data.identity_file : undefined);
+      const result = c.setSsh(
+        alias, remoteCwd,
+        typeof data.port === "number" ? data.port : undefined,
+        typeof data.identity_file === "string" ? data.identity_file : undefined,
+        data.auth === "password" ? "password" : undefined,
+        typeof data.password === "string" && data.password ? data.password : undefined,
+      );
       if (result.ok) return json(res, 200, { ok: true, state: c.state() });
       return json(res, 400, { ok: false, code: result.code, error: "The folder on that host must be an absolute path." });
     }
@@ -2618,8 +2625,20 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     const alias = typeof data.alias === "string" ? data.alias : "";
     const remoteCwd = typeof data.remote_cwd === "string" ? data.remote_cwd : "";
     const portRaw = typeof data.port === "number" ? data.port : undefined;
-    const connection = ensureSshConnection(hub.store.home, alias, remoteCwd, portRaw, typeof data.identity_file === "string" ? data.identity_file : undefined);
+    const auth = data.auth === "password" ? "password" : undefined;
+    const connection = ensureSshConnection(
+      hub.store.home, alias, remoteCwd, portRaw,
+      typeof data.identity_file === "string" ? data.identity_file : undefined,
+      auth,
+    );
     if (!connection) return json(res, 400, { error: "That host name or folder cannot be saved: the folder must be an absolute path on the host." });
+    try {
+      if (auth === "password" && typeof data.password === "string" && data.password) {
+        putStoredSecret(hub.store.home, connection.passwordCredentialId ?? connection.id, data.password);
+      }
+    } catch (error) {
+      return json(res, 400, { error: error instanceof Error ? error.message : String(error) });
+    }
     return json(res, 200, { connection, connections: listSshConnections(hub.store.home) });
   }
   if (parts.join("/") === "api/ssh-connections/drop") {

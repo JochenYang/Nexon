@@ -133,13 +133,13 @@ export interface AgentOptions {
    * Runs this session's bash on another computer over SSH instead of here: the alias the person
    * assigns to the session in its page, and the folder there commands start in. Absent is local.
    */
-  ssh?: { alias: string; remoteCwd: string; port?: number; identityFile?: string };
+  ssh?: { alias: string; remoteCwd: string; port?: number; identityFile?: string; password?: string };
   /**
    * Where bash runs, asked at the moment it runs instead of once at construction: a session
    * whose connection was changed or removed must never keep executing on the old host while its
    * page says otherwise. Null means this computer.
    */
-  sshTarget?: () => { alias: string; remoteCwd: string; port?: number; identityFile?: string } | null;
+  sshTarget?: () => { alias: string; remoteCwd: string; port?: number; identityFile?: string; password?: string } | null;
   /**
    * Show a long command's output while it runs (`tool_output` events). Off by default: without the
    * setting not one such event is emitted, and the tool's end still carries the whole output.
@@ -678,7 +678,7 @@ export class Agent {
   private abort: AbortController | null = null;
   private gate: ToolGate | null = null;
   /** Where bash runs when this session was assigned to an SSH host; null is this computer. */
-  private readonly sshTarget: () => { alias: string; remoteCwd: string; port?: number; identityFile?: string } | null;
+  private readonly sshTarget: () => { alias: string; remoteCwd: string; port?: number; identityFile?: string; password?: string } | null;
   private extraTools: unknown[];
   /** The names this session may run, when a sub-agent named its tools; null means every tool. */
   private allowedTools: Set<string> | null;
@@ -2288,6 +2288,7 @@ export class Agent {
             timeoutMs: timeout * 1000,
             ...(sshTarget.port ? { port: sshTarget.port } : {}),
             ...(sshTarget.identityFile ? { identityFile: sshTarget.identityFile } : {}),
+            ...(sshTarget.password ? { password: sshTarget.password } : {}),
             signal,
           });
           const output = remote.stdout + (remote.stderr ? (remote.stdout && !remote.stdout.endsWith("\n") ? "\n" : "") + remote.stderr : "");

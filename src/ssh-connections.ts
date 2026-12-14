@@ -29,6 +29,12 @@ export interface SshConnection {
   port?: number;
   /** Private key file to offer for this connection; absent uses ssh's own configuration/agent. */
   privateKeyPath?: string;
+  /** How this connection authenticates: a key (default, via ssh/agent) or a stored password. */
+  auth?: "key" | "password";
+  /** Credential entry id holding this connection's password; never the password itself. */
+  passwordCredentialId?: string;
+  /** Credential entry id holding the private key's passphrase, when it has one. */
+  passphraseCredentialId?: string;
   /** Absolute folder on that host commands start in. */
   remoteCwd: string;
   /** True once a first connection to this host was confirmed from this app. */
@@ -82,22 +88,30 @@ export function getSshConnection(home: string, id: string): SshConnection | null
  * the same pair keeps its verified state; a new folder on a known host is a new connection
  * and asks again.
  */
-export function ensureSshConnection(home: string, alias: string, remoteCwd: string, port?: number, privateKeyPath?: string): SshConnection | null {
+export function ensureSshConnection(
+  home: string, alias: string, remoteCwd: string, port?: number, privateKeyPath?: string,
+  auth?: "key" | "password", passwordCredentialId?: string,
+): SshConnection | null {
   if (!isSshDestination(alias) || !isRemoteCwd(remoteCwd)) return null;
   const cleanPort = port !== undefined && Number.isInteger(port) && port >= 1 && port <= 65535 && port !== 22 ? port : undefined;
   const cleanKey = privateKeyPath && privateKeyPath.length <= 500 && !/[\u0000-\u001f\u007f]/.test(privateKeyPath) ? privateKeyPath : undefined;
   if (privateKeyPath !== undefined && cleanKey === undefined) return null;
+  const cleanAuth = auth === "password" ? "password" : undefined;
   const connections = listSshConnections(home);
-  const existing = connections.find((row) => row.alias === alias && row.remoteCwd === remoteCwd && row.port === cleanPort && row.privateKeyPath === cleanKey);
+  const existing = connections.find((row) =>
+    row.alias === alias && row.remoteCwd === remoteCwd && row.port === cleanPort && row.privateKeyPath === cleanKey
+    && (row.auth ?? "key") === (cleanAuth ?? "key"));
   if (existing) return existing;
+  // A random id, not a slug of the fields: two different folders can slug to the same text,
+  // and a removed-then-recreated connection must never silently take over the old one's
+  // sessions (they are supposed to fall back to this computer).
+  const createdId = crypto.randomUUID();
   const created: SshConnection = {
-    // A random id, not a slug of the fields: two different folders can slug to the same text,
-    // and a removed-then-recreated connection must never silently take over the old one's
-    // sessions (they are supposed to fall back to this computer).
-    id: crypto.randomUUID(),
+    id: createdId,
     alias,
     ...(cleanPort ? { port: cleanPort } : {}),
     ...(cleanKey ? { privateKeyPath: cleanKey } : {}),
+    ...(cleanAuth ? { auth: cleanAuth, passwordCredentialId: passwordCredentialId ?? createdId } : {}),
     remoteCwd,
     verified: false,
     createdAt: Date.now(),

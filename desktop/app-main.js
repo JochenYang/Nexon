@@ -1508,6 +1508,11 @@ ipcMain.handle("browser-import-cookies", async (event) => {
   }
   return { ok: results.length > 0, results };
 });
+ipcMain.handle("pick-file", async (event) => {
+  if (!trusted(event)) return null;
+  const result = await dialog.showOpenDialog(win, { properties: ["openFile"] });
+  return result.canceled || !result.filePaths[0] ? null : result.filePaths[0];
+});
 ipcMain.handle("clipboard-read-text", (event) => (trusted(event) ? clipboard.readText() : ""));
 ipcMain.handle("clipboard-write-text", (event, text) => {
   if (trusted(event)) clipboard.writeText(String(text ?? "").slice(0, 1_000_000));

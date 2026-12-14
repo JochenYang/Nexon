@@ -29,6 +29,8 @@ export function RemotePage() {
   const [user, setUser] = useState("");
   const [port, setPort] = useState("22");
   const [keyPath, setKeyPath] = useState("");
+  const [auth, setAuth] = useState<"key" | "password">("key");
+  const [password, setPassword] = useState("");
   const [folder, setFolder] = useState("");
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -42,12 +44,13 @@ export function RemotePage() {
   const destination = user.trim() ? `${user.trim()}@${host.trim()}` : host.trim();
   const ready = /^[A-Za-z0-9._-]+(@[A-Za-z0-9._-]+)?$/.test(destination)
     && Number.isInteger(portValue) && portValue >= 1 && portValue <= 65535
-    && folder.trim().startsWith("/");
+    && folder.trim().startsWith("/")
+    && (auth === "key" || password.length > 0);
   const add = () => {
     if (!ready || busy) return;
     setBusy(true);
     setProblem(null);
-    void api.sshConnectionCreate(destination, folder.trim(), portValue, keyPath.trim() || undefined)
+    void api.sshConnectionCreate(destination, folder.trim(), portValue, keyPath.trim() || undefined, auth, password || undefined)
       .then((data) => { setConnections(data.connections); setFolder(""); })
       .catch((error: unknown) => setProblem(why(error)))
       .finally(() => setBusy(false));
@@ -93,9 +96,50 @@ export function RemotePage() {
         <Field label={t("sshUser")}>
           <Input data-testid="ssh-new-user" value={user} onChange={setUser} placeholder={t("sshUserPlaceholder")} />
         </Field>
-        <Field label={t("sshKeyPath")}>
-          <Input data-testid="ssh-new-key" value={keyPath} onChange={setKeyPath} placeholder={t("sshKeyPlaceholder")} />
+        <Field label={t("sshAuth")}>
+          <div className="flex gap-1" role="group" aria-label={t("sshAuth")}>
+            {(["key", "password"] as const).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                data-testid={`ssh-auth-${mode}`}
+                aria-pressed={auth === mode}
+                onClick={() => setAuth(mode)}
+                className={auth === mode
+                  ? "rounded-md bg-foreground px-3 py-1 text-caption font-medium text-background"
+                  : "rounded-md border border-border px-3 py-1 text-caption text-muted-foreground hover:text-foreground"}
+              >
+                {mode === "key" ? t("sshAuthKey") : t("sshAuthPassword")}
+              </button>
+            ))}
+          </div>
         </Field>
+        {auth === "key" ? (
+          <Field label={t("sshKeyPath")}>
+            <div className="flex gap-2">
+              <div className="min-w-0 flex-1">
+                <Input data-testid="ssh-new-key" value={keyPath} onChange={setKeyPath} placeholder={t("sshKeyPlaceholder")} />
+              </div>
+              <Button
+                size="sm"
+                variant="outline"
+                data-testid="ssh-pick-key"
+                onClick={() => {
+                  const bridge = (window as { nexonDesktop?: { pickFile?: () => Promise<string | null> } }).nexonDesktop;
+                  void bridge?.pickFile?.()
+                    .then((picked) => { if (picked) setKeyPath(picked); })
+                    .catch(() => undefined);
+                }}
+              >
+                {t("sshPickKey")}
+              </Button>
+            </div>
+          </Field>
+        ) : (
+          <Field label={t("sshPassword")}>
+            <Input data-testid="ssh-new-password" type="password" value={password} onChange={setPassword} placeholder={t("sshPasswordPlaceholder")} />
+          </Field>
+        )}
         <Field label={t("sshFolderLabel")} hint={t("sshAuthHint")}>
           <Input data-testid="ssh-new-folder" value={folder} onChange={setFolder} placeholder="/srv/app" />
         </Field>

@@ -29,6 +29,7 @@ import { clearGoal, readGoal, setGoalPaused } from "./goal.js";
 import { listSshAliases, describeSshAlias } from "./ssh-config.js";
 import { isRemoteCwd, probeSshHost } from "./ssh-transport.js";
 import { ensureSshConnection, getSshConnection, listSshConnections, removeSshConnection, verifySshConnection } from "./ssh-connections.js";
+import { getStoredSecret, putStoredSecret } from "./providers/store.js";
 import { oneLine } from "./text.js";
 import {
   SUBAGENT_ID, TRACE_READ_LIMIT, alive, readRuns, readTrace, requestStop, summaryOf, tracePath, traceToUiEvents, writeRun,
@@ -558,7 +559,16 @@ export class SessionController {
       sshTarget: () => {
         const id = this.store.get(this.id)?.ssh_connection_id;
         const c = id ? getSshConnection(home, id) : null;
-        return c ? { alias: c.alias, remoteCwd: c.remoteCwd, ...(c.port ? { port: c.port } : {}), ...(c.privateKeyPath ? { identityFile: c.privateKeyPath } : {}) } : null;
+        if (!c) return null;
+        const password = c.auth === "password" && c.passwordCredentialId
+          ? getStoredSecret(home, c.passwordCredentialId) ?? undefined
+          : undefined;
+        return {
+          alias: c.alias, remoteCwd: c.remoteCwd,
+          ...(c.port ? { port: c.port } : {}),
+          ...(c.privateKeyPath ? { identityFile: c.privateKeyPath } : {}),
+          ...(password ? { password } : {}),
+        };
       },
       providerWrapper: (provider) => this.tracedProvider(provider) ?? provider,
       // Every model call this session makes is recorded (sanitized) for the trace view.
@@ -1271,14 +1281,24 @@ export class SessionController {
    * alias. Giving an (alias, folder) pair ensures the connection exists in the registry —
    * sessions share it from then on. Takes effect on the next turn.
    */
-  setSsh(alias: string, remoteCwd: string, port?: number, identityFile?: string): { ok: boolean; code?: string } {
+  setSsh(
+    alias: string, remoteCwd: string, port?: number, identityFile?: string,
+    auth?: "key" | "password", password?: string,
+  ): { ok: boolean; code?: string } {
     if (!alias) {
       this.store.patch(this.id, { ssh_connection_id: undefined });
       return { ok: true };
     }
     if (!remoteCwd || !isRemoteCwd(remoteCwd)) return { ok: false, code: "bad-cwd" };
-    const connection = ensureSshConnection(this.store.home, alias, remoteCwd, port, identityFile);
+    const connection = ensureSshConnection(this.store.home, alias, remoteCwd, port, identityFile, auth);
     if (!connection) return { ok: false, code: "bad-cwd" };
+    if (auth === "password" && password) {
+      try {
+        putStoredSecret(this.store.home, connection.passwordCredentialId ?? connection.id, password);
+      } catch {
+        return { ok: false, code: "bad-cwd" };
+      }
+    }
     this.store.patch(this.id, { ssh_connection_id: connection.id });
     return { ok: true };
   }

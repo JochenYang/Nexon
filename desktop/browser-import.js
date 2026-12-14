@@ -110,8 +110,16 @@ function decryptV20(value, key, hostKey) {
 function copyCookies(source, scratch) {
   try {
     fs.copyFileSync(source, scratch);
+    // Chromium keeps the newest rows in the WAL sidecar; without it the copy opens but the
+    // newest cookies are missing (or the file reads as corrupt).
+    for (const suffix of ["-wal", "-shm"]) {
+      try { fs.copyFileSync(source + suffix, scratch + suffix); } catch { /* no sidecar */ }
+    }
     return true;
   } catch (error) {
+    for (const suffix of ["", "-wal", "-shm"]) {
+      try { fs.rmSync(scratch + suffix, { force: true }); } catch { /* gone */ }
+    }
     return error && error.code === "EBUSY"
       ? { busy: true }
       : { busy: false, error: error instanceof Error ? error.message : String(error) };
@@ -216,7 +224,9 @@ async function importBrowserCookies(browser, target) {
         return result;
       } finally {
         try { db?.close(); } catch { /* already closed */ }
-        try { fs.rmSync(scratch, { force: true }); } catch { /* gone */ }
+        for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+          try { fs.rmSync(scratch + suffix, { force: true }); } catch { /* gone */ }
+        }
       }
     }
     return result;

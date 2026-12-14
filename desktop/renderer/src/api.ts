@@ -603,8 +603,13 @@ export const api = {
   /** The global SSH connections every session can pick from. */
   sshConnections: () => request<{ connections: SshConnectionState[] }>("/api/ssh-connections"),
   /** Saves one global SSH connection (a known alias and its folder on that host). */
-  sshConnectionCreate: (alias: string, remoteCwd: string, port?: number, identityFile?: string) =>
-    request<{ connection: SshConnectionState; connections: SshConnectionState[] }>("/api/ssh-connections", { alias, remote_cwd: remoteCwd, ...(port && port !== 22 ? { port } : {}), ...(identityFile ? { identity_file: identityFile } : {}) }),
+  sshConnectionCreate: (alias: string, remoteCwd: string, port?: number, identityFile?: string, auth?: "key" | "password", password?: string) =>
+    request<{ connection: SshConnectionState; connections: SshConnectionState[] }>("/api/ssh-connections", {
+      alias, remote_cwd: remoteCwd,
+      ...(port && port !== 22 ? { port } : {}),
+      ...(identityFile ? { identity_file: identityFile } : {}),
+      ...(auth === "password" ? { auth, ...(password ? { password } : {}) } : {}),
+    }),
   /** Drops one global SSH connection; sessions using it fall back to this computer. */
   sshConnectionDrop: (id: string) =>
     request<{ ok: boolean; connections: SshConnectionState[] }>("/api/ssh-connections/drop", { id }),

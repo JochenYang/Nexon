@@ -1304,6 +1304,38 @@ function writeCredentials(home: string, entries: Record<string, CredentialEntry>
   atomicWriteJson(credentialsPath(home), entries, FILE_MODE, { secureWindows: true });
 }
 
+/**
+ * Stores one secret under an arbitrary entry id in the same credential file (used for SSH
+ * connection passwords and key passphrases). The id shape is the caller's; the file's
+ * permissions and write rules are the credential store's own.
+ */
+export function putStoredSecret(home: string, id: string, secret: string): void {
+  assertStorableKey(secret);
+  const entries = readCredentialsForWrite(home);
+  entries[id] = { key: secret, createdAt: Date.now() };
+  writeCredentials(home, entries);
+}
+
+/** Reads one stored secret, or null when there is none. */
+export function getStoredSecret(home: string, id: string): string | null {
+  try {
+    const { entries } = readCredentials(home);
+    const entry = entries[id];
+    return entry && entry.key !== "" ? entry.key : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Removes one stored secret. True when there was one. */
+export function deleteStoredSecret(home: string, id: string): boolean {
+  const entries = readCredentialsForWrite(home);
+  if (!Object.hasOwn(entries, id)) return false;
+  delete entries[id];
+  writeCredentials(home, entries);
+  return true;
+}
+
 function hasStoredCredential(home: string, id: string): boolean {
   const { entries } = readCredentials(home);
   return Object.hasOwn(entries, id) && entries[id].key !== "";
