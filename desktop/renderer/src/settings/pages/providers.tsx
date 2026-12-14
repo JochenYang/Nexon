@@ -10,6 +10,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { normalizeBase } from "@/lib/utils";
 import { Button } from "@/components/motion/button";
 import { Checkbox } from "@/components/motion/checkbox";
 import { CenterMorphModal, CenterMorphModalContent } from "@/components/motion/center-morph-modal";
@@ -33,9 +34,7 @@ import { useI18n } from "../../i18n";
 import { Card, Row } from "../shared";
 import { useSettingsStrings } from "../use-settings-strings";
 
-export function normalizeBase(value: string): string {
-  return value.trim().replace(/\/+$/, "").toLowerCase();
-}
+export { normalizeBase };
 
 /** The whole profile, with the fields the service replaces rather than merges. */
 function draftOf(row: ProviderRow, changes: Partial<ProviderDraft> = {}): ProviderDraft {

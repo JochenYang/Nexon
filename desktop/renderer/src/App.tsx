@@ -1,4 +1,4 @@
-import { createContext, isValidElement, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, isValidElement, lazy, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { motion, useReducedMotion } from "motion/react";
@@ -48,7 +48,7 @@ import { Message, MessageBubble, MessageBubbleContent, MessageContent } from "@/
 import { MessageScroller } from "@/components/agents/message-scroller";
 import { PromptInput } from "@/components/agents/prompt-input";
 import { QueuedInputs } from "@/components/agents/queued-inputs";
-import { QuickWindow } from "@/views/quick-window";
+const QuickWindow = lazy(() => import("@/views/quick-window").then((m) => ({ default: m.QuickWindow })));
 import { TodoList, type TodoItem as TodoRow } from "@/components/agents/todo-list";
 import { GoalBar } from "@/components/agents/goal-bar";
 import { SshPicker } from "@/components/agents/ssh-picker";
@@ -109,16 +109,16 @@ import { PanelTabs } from "./panels/column-tabs";
 import { PanelLauncher } from "./panels/launcher";
 import { RightColumn } from "./panels/right-column";
 import { Sidebar } from "./sidebar";
-import { TerminalDock } from "./panels/terminal-dock";
+const TerminalDock = lazy(() => import("./panels/terminal-dock").then((m) => ({ default: m.TerminalDock })));
+const SettingsWindow = lazy(() => import("./settings").then((m) => ({ default: m.SettingsWindow })));
+const SchedulesView = lazy(() => import("./views/schedules").then((m) => ({ default: m.SchedulesView })));
 import { AboutModal } from "./components/about-modal";
 import { AddContextPanel, type AddContextSkill } from "./components/add-context-panel";
 import { ModelPicker, ModelPickerButton } from "./components/model-picker";
 import { SlashKindIcon, SlashPanel, slashMatches } from "./components/slash-panel";
 import { HelpModal } from "./components/help-modal";
+import { normalizeBase } from "@/lib/utils";
 import { TooltipButton } from "./components/tooltip-button";
-import { SettingsWindow } from "./settings";
-import { normalizeBase } from "./settings/pages/providers";
-import { SchedulesView } from "./views/schedules";
 
 type PermissionMode = "plan" | "confirm" | "autonomous" | "full";
 const MODES: PermissionMode[] = ["plan", "confirm", "autonomous", "full"];
@@ -930,7 +930,9 @@ export default function App() {
   return (
     <I18nProvider locale={locale}>
       {windowKind === "quick" ? (
-        <QuickWindow />
+        <Suspense fallback={null}>
+          <QuickWindow />
+        </Suspense>
       ) : (
         <>
           {!splashed && <SplashGate onDone={() => {
@@ -2775,7 +2777,9 @@ function Workbench({ settings, changeSetting }: {
         <main className="relative flex min-w-0 flex-1 flex-col">
           {view === "schedules" && (
             <div className="absolute inset-0 z-10 overflow-y-auto bg-background">
-              <SchedulesView onClose={() => setView("chat")} />
+              <Suspense fallback={null}>
+                <SchedulesView onClose={() => setView("chat")} />
+              </Suspense>
             </div>
           )}
           <header data-testid="thread-header" className="flex items-center gap-3 border-b border-border px-5 py-2">
@@ -3421,14 +3425,16 @@ function Workbench({ settings, changeSetting }: {
           {/* The terminal docks at the bottom of the session page; it mounts on its first opening, so
               a session that never opens one starts no shell. */}
           {terminalMounted && sessionId ? (
-            <TerminalDock
-              open={terminalOpen}
-              sessionId={sessionId}
-              // The session state is still the previous one until the new one loads; an empty folder
-              // starts no shell, so a switch never opens one in the folder that was left.
-              cwd={session?.id === sessionId ? session.cwd : ""}
-              onClose={() => setTerminalOpen(false)}
-            />
+            <Suspense fallback={null}>
+              <TerminalDock
+                open={terminalOpen}
+                sessionId={sessionId}
+                // The session state is still the previous one until the new one loads; an empty folder
+                // starts no shell, so a switch never opens one in the folder that was left.
+                cwd={session?.id === sessionId ? session.cwd : ""}
+                onClose={() => setTerminalOpen(false)}
+              />
+            </Suspense>
           ) : null}
         </main>
 
@@ -3483,13 +3489,15 @@ function Workbench({ settings, changeSetting }: {
       </AnimatedSidebarProvider>
       </div>
       {settingsOpen && (
-        <SettingsWindow
-          settings={settings}
-          change={change}
-          session={session}
-          overview={overview}
-          onClose={closeSettings}
-        />
+        <Suspense fallback={null}>
+          <SettingsWindow
+            settings={settings}
+            change={change}
+            session={session}
+            overview={overview}
+            onClose={closeSettings}
+          />
+        </Suspense>
       )}
       </div>
       <AboutModal open={aboutOpen} onOpenChange={setAboutOpen} version={overview?.version} />

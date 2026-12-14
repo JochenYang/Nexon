@@ -557,3 +557,43 @@ test("agent: auto-compaction falls back to estimated contextTokens when provider
   assert.equal(result.meta.compactions, 1, "falls back to calibrated character estimate when promptTokens is 0");
   fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
+
+test("agent: pre-call auto-compaction folds oversized tool growth before sending the next request", async () => {
+  const home = freshHome();
+  const calls: number[] = [];
+  const provider: Provider = {
+    async chat(messages): Promise<ModelReply> {
+      const last = String(messages[messages.length - 1]?.content ?? "");
+      if (last.startsWith("The conversation above is being folded")) return usageReply(10);
+      const msgChars = JSON.stringify(messages).length;
+      calls.push(msgChars);
+      if (calls.length === 1) {
+        return {
+          content: "",
+          toolCalls: [{ id: "tc1", name: "big_read", arguments: {} }],
+          usage: { promptTokens: 4_800, completionTokens: 5, cachedPromptTokens: 0 },
+        };
+      }
+      return usageReply(2_000);
+    },
+  };
+  const agent = new Agent({
+    sessionDir: path.join(home, "session"),
+    provider,
+    home,
+    configOverride: { ...baseCfg, contextWindow: 40_000, compactionKeepRecent: 2 },
+    callTool: async () => ({ ok: true, text: "z".repeat(6_000) }),
+  });
+  // ~18K chars (~4.5K tokens) initially, so Call 1 stays below 6K threshold, then 6K tool output crosses 6K before Call 2.
+  const seed: ChatMessage[] = [sys];
+  for (let i = 0; i < 6; i += 1) {
+    seed.push({ role: i % 2 ? "assistant" : "user", content: `turn ${i} ${"w".repeat(3_000)}` });
+  }
+  agent.transcript.replaceAll(seed);
+  const result = await agent.run();
+  assert.equal(result.status, "done");
+  assert.equal(calls.length, 2);
+  assert.equal(result.meta.compactions, 1, "pre-call compaction ran once before sending Call 2");
+  assert.ok(calls[1] < calls[0], `Call 2 (${calls[1]} chars) arrived smaller than Call 1 (${calls[0]} chars)`);
+  fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});

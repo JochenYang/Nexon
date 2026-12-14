@@ -14,7 +14,7 @@
  * beUI: buttons, inputs, tabs, tables, tooltips, the approval card.
  */
 
-import { useMemo, type JSX, type ReactNode } from "react";
+import { lazy, Suspense, useMemo, type JSX, type ReactNode } from "react";
 import {
   Activity,
   FileSearch,
@@ -31,19 +31,21 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import type { Overview, ReviewSource, SessionState } from "../api";
-import { ActivityPanel } from "./activity-panel";
-import { BrowserPanel } from "./browser-panel";
-import { ContextPanel } from "./context-panel";
-import { FilesPanel } from "./files-panel";
-import { ImagePanel, type ImagePanelSource } from "./image-panel";
-import { GitPanel } from "./git-panel";
-import { McpPanel } from "./mcp-panel";
-import { ReviewPanel } from "./review-panel";
+import type { ImagePanelSource } from "./image-panel";
 import { PanelShell, PanelEmpty } from "./shared";
-import { SnapshotsPanel } from "./snapshots-panel";
-import { SubagentsPanel } from "./subagents-panel";
-import { TracePanel } from "./trace-panel";
 import { usePanelStrings, type PanelTranslate } from "./use-panel-strings";
+
+const ActivityPanel = lazy(() => import("./activity-panel").then((m) => ({ default: m.ActivityPanel })));
+const BrowserPanel = lazy(() => import("./browser-panel").then((m) => ({ default: m.BrowserPanel })));
+const ContextPanel = lazy(() => import("./context-panel").then((m) => ({ default: m.ContextPanel })));
+const FilesPanel = lazy(() => import("./files-panel").then((m) => ({ default: m.FilesPanel })));
+const ImagePanel = lazy(() => import("./image-panel").then((m) => ({ default: m.ImagePanel })));
+const GitPanel = lazy(() => import("./git-panel").then((m) => ({ default: m.GitPanel })));
+const McpPanel = lazy(() => import("./mcp-panel").then((m) => ({ default: m.McpPanel })));
+const ReviewPanel = lazy(() => import("./review-panel").then((m) => ({ default: m.ReviewPanel })));
+const SnapshotsPanel = lazy(() => import("./snapshots-panel").then((m) => ({ default: m.SnapshotsPanel })));
+const SubagentsPanel = lazy(() => import("./subagents-panel").then((m) => ({ default: m.SubagentsPanel })));
+const TracePanel = lazy(() => import("./trace-panel").then((m) => ({ default: m.TracePanel })));
 
 export type PanelId =
   | "review"
@@ -137,7 +139,13 @@ export function SidePanel({
   const { t } = usePanelStrings();
   // The browser brings its own frame: its body fills the column and scrolls with the page, not with
   // the panel, so it cannot sit inside the shared padded, scrolling body.
-  if (panel === "browser") return <BrowserPanel onClose={onClose} tabs={tabs} />;
+  if (panel === "browser") {
+    return (
+      <Suspense fallback={null}>
+        <BrowserPanel onClose={onClose} tabs={tabs} />
+      </Suspense>
+    );
+  }
   return (
     <PanelShell title={t(panel)} onClose={onClose} tabs={tabs}>
       {/* What a panel needs it says in its own place, rather than opening and failing to load. */}
@@ -145,32 +153,34 @@ export function SidePanel({
       {NEEDS_SESSION.has(panel) && !sessionId ? <PanelEmpty>{t("panelNeedsSession")}</PanelEmpty> : null}
       {/* Review reads the folder, the conversation, or both: it says in its own place when it has
           neither, because its sources differ in what they need. */}
-      {panel === "review" && (cwd || sessionId) ? (
-        <ReviewPanel
-          cwd={cwd}
-          sessionId={sessionId}
-          source={reviewSource}
-          onSourceChange={onReviewSourceChange}
-          onOpenGit={() => onOpenPanel("git")}
-          refreshKey={refreshKey}
-        />
-      ) : null}
-      {panel === "review" && !cwd && !sessionId ? <PanelEmpty>{t("panelNeedsSession")}</PanelEmpty> : null}
-      {panel === "files" && cwd ? <FilesPanel cwd={cwd} /> : null}
-      {panel === "image" ? <ImagePanel source={imageSource} cwd={cwd} /> : null}
-      {panel === "git" && cwd ? <GitPanel cwd={cwd} refreshKey={refreshKey} /> : null}
-      {panel === "context" && sessionId ? <ContextPanel sessionId={sessionId} /> : null}
-      {panel === "activity" ? (
-        <ActivityPanel
-          overview={overview}
-          currentId={session?.id ?? sessionId ?? undefined}
-          onOpenSession={onOpenSession}
-        />
-      ) : null}
-      {panel === "mcp" && sessionId ? <McpPanel sessionId={sessionId} /> : null}
-      {panel === "trace" && sessionId ? <TracePanel sessionId={sessionId} /> : null}
-      {panel === "snapshots" && sessionId ? <SnapshotsPanel sessionId={sessionId} /> : null}
-      {panel === "subagents" && sessionId ? <SubagentsPanel /> : null}
+      <Suspense fallback={null}>
+        {panel === "review" && (cwd || sessionId) ? (
+          <ReviewPanel
+            cwd={cwd}
+            sessionId={sessionId}
+            source={reviewSource}
+            onSourceChange={onReviewSourceChange}
+            onOpenGit={() => onOpenPanel("git")}
+            refreshKey={refreshKey}
+          />
+        ) : null}
+        {panel === "review" && !cwd && !sessionId ? <PanelEmpty>{t("panelNeedsSession")}</PanelEmpty> : null}
+        {panel === "files" && cwd ? <FilesPanel cwd={cwd} /> : null}
+        {panel === "image" ? <ImagePanel source={imageSource} cwd={cwd} /> : null}
+        {panel === "git" && cwd ? <GitPanel cwd={cwd} refreshKey={refreshKey} /> : null}
+        {panel === "context" && sessionId ? <ContextPanel sessionId={sessionId} /> : null}
+        {panel === "activity" ? (
+          <ActivityPanel
+            overview={overview}
+            currentId={session?.id ?? sessionId ?? undefined}
+            onOpenSession={onOpenSession}
+          />
+        ) : null}
+        {panel === "mcp" && sessionId ? <McpPanel sessionId={sessionId} /> : null}
+        {panel === "trace" && sessionId ? <TracePanel sessionId={sessionId} /> : null}
+        {panel === "snapshots" && sessionId ? <SnapshotsPanel sessionId={sessionId} /> : null}
+        {panel === "subagents" && sessionId ? <SubagentsPanel /> : null}
+      </Suspense>
     </PanelShell>
   );
 }

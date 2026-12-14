@@ -24,3 +24,8 @@ const ANSI_ESCAPE = new RegExp(
 export function stripAnsi(text: string): string {
   return text.replace(/\r\n/g, "\n").replace(ANSI_ESCAPE, "");
 }
+
+/** Normalize provider API base URLs so matching and deduping treat trailing slashes and casing uniformly. */
+export function normalizeBase(value: string): string {
+  return value.trim().replace(/\/+$/, "").toLowerCase();
+}

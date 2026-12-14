@@ -2793,6 +2793,7 @@ export class Agent {
     // after seeing it undone would otherwise be undone again on every turn, each time repeating
     // the call and the tools it asked for, until the turn limit.
     let undone = false;
+    let foldedSinceLastCall = false;
     // Whether the loop would make another call once the one in flight has been counted: both
     // limits are checked at its top. A message put into the conversation with no call to read it
     // would get no answer, so it is left unread for the caller to pass on.
@@ -2821,6 +2822,24 @@ export class Agent {
           this.writeResultReport("failed", finalReply || lastReply);
           return { reply: finalReply || lastReply, meta: this.meta, status: "max_cost" };
         }
+
+        // If large tool results from an earlier round pushed the calibrated transcript size past
+        // the fold threshold before the next call, compact upfront instead of hitting an overflow.
+        if (autoCompact && !foldedSinceLastCall && this.meta.turn > 0) {
+          const preThreshold = autoCompactThreshold(this.cfg.contextWindow, this.modelMaxOutput);
+          const preUsage = preThreshold > 0 ? this.contextTokens() : 0;
+          if (preThreshold > 0 && preUsage >= preThreshold) {
+            if (await this.compactWhenUsageHigh(preUsage, this.tools())) {
+              if (accepted !== undefined) accepted = this.transcript.snapshot();
+              if (controller.signal.aborted) {
+                this.observe("interrupted", {});
+                this.writeResultReport("interrupted", finalReply || lastReply);
+                return { reply: finalReply || lastReply, meta: this.meta, status: "interrupted" };
+              }
+            }
+          }
+        }
+        foldedSinceLastCall = false;
 
         // What was put into the conversation for the call about to be made is what a refused edit
         // hands back. A turn that ends here, before any call, leaves nothing to hand back.
@@ -3074,6 +3093,7 @@ export class Agent {
           reply.usage.promptTokens > 0 ? reply.usage.promptTokens : this.contextTokens(),
           offeredTools,
         )) {
+          foldedSinceLastCall = true;
           // The fold is this harness's own doing, so a conversation the provider later refuses goes
           // back to the folded one; without this the fold would be undone by that rollback.
           accepted = this.transcript.snapshot();
