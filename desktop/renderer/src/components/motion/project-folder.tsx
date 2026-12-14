@@ -267,7 +267,7 @@ export function ProjectFolder({
                   type="button"
                   onClick={closeOverlay}
                   aria-label={t("close", { title })}
-                  className="flex size-10 items-center justify-center rounded-full border border-foreground/10 bg-background/50 text-muted-foreground backdrop-blur-xl transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="flex size-10 items-center justify-center rounded-full border border-foreground/10 bg-background/50 text-muted-foreground backdrop-blur-xl transition-colors hover:text-foreground   "
                 >
                   <X className="size-4" aria-hidden="true" />
                 </button>
@@ -333,7 +333,7 @@ export function ProjectFolder({
         whileTap={reduce || disabled ? undefined : { scale: 0.98 }}
         transition={reduce ? { duration: 0 } : SPRING_PRESS}
         className={cn(
-          "relative block h-56 w-72 select-none rounded-2xl text-left outline-none [perspective:1200px] focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-4 focus-visible:ring-offset-background disabled:cursor-not-allowed disabled:opacity-50",
+          "relative block h-56 w-72 select-none rounded-2xl text-left outline-none [perspective:1200px]     disabled:cursor-not-allowed disabled:opacity-50",
           className,
         )}
       >

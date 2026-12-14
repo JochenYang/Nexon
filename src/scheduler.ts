@@ -7,7 +7,8 @@ import { redactSecretsWithCount } from "./memory.js";
 import { loadHomeConfig } from "./config.js";
 import { listHooks } from "./hooks.js";
 import { pinNexonDir, unattendedHooks, wordReachingHome, workdirOverlapsHome } from "./unattended.js";
-import { decide, decideBuiltinTool, MODES, type PermissionMode } from "./policy.js";
+import { decide, decideBuiltinTool, hasBuiltinVerdict, MODES, type PermissionMode } from "./policy.js";
+import { storedDenyRule } from "./permission-rules.js";
 import { getProvider, unreadableProviderIds } from "./providers/store.js";
 import { stripControls } from "./text.js";
 import type { Config } from "./types.js";
@@ -402,10 +403,12 @@ export function unattendedVerdict(
   mode: PermissionMode,
   cwd: string,
   tool?: { name: string; args: unknown },
+  home: string = nexonHome(),
 ): "allow" | { deny: string } {
-  const verdict = tool
-    ? decideBuiltinTool(tool.name, tool.args, mode, cwd)
-    : decide(command, mode, cwd);
+  const gated = tool !== undefined && hasBuiltinVerdict(tool.name);
+  const verdict = gated
+    ? decideBuiltinTool(tool!.name, tool!.args, mode, cwd, undefined, home)
+    : decide(command, mode, cwd, undefined, home);
   if (verdict.reason === "credential") return { deny: "the unattended policy never reads credential files" };
   // A scheduled run must not be able to edit its own guard. For a tool the
   // path comes from the parsed argument, not from the display label: a JSON
@@ -435,7 +438,18 @@ export function unattendedGate(
   home: string,
   tool?: { name: string; args: unknown },
 ): "allow" | { deny: string } {
-  const verdict = unattendedVerdict(command, mode, cwd, tool);
+  const verdict = unattendedVerdict(command, mode, cwd, tool, home);
+  // The person's own deny rules apply here as they do anywhere else; this host never asks, so an
+  // allow rule has nothing to answer.
+  const refused = storedDenyRule(
+    home,
+    tool?.name ?? "bash",
+    command,
+    tool && typeof tool.args === "object" && tool.args !== null && !Array.isArray(tool.args)
+      ? tool.args as Record<string, unknown>
+      : {},
+  );
+  if (refused) return { deny: refused };
   if (verdict !== "allow" || tool) return verdict;
   const word = wordReachingHome(command, cwd, home);
   return word ? { deny: `the unattended policy does not allow reaching Nexon's own home through "${word}"` } : "allow";

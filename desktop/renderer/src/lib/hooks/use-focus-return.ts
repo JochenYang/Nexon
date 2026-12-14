@@ -8,6 +8,11 @@ import { focusFirstIn } from "@/lib/focusable";
  * the workspace's: focus moves into it on opening and goes back to whatever held it before once it
  * leaves. Unlike `useFocusTrap` the region registers no layer: nothing is modal, Tab walks out of
  * it as from any other part of the window, and Escape belongs to whatever is open inside it.
+ *
+ * Give the region `tabIndex={-1}`: it then takes the focus itself. The focus is not put on its
+ * first control, because a control that receives the focus shows what a focused control shows —
+ * opening the settings by its shortcut used to land on the back button and pop its tooltip up at
+ * once. With the region focused, the first Tab still reaches that button.
  */
 export function useFocusReturn(region: RefObject<HTMLElement | null>) {
   useEffect(() => {
@@ -19,7 +24,11 @@ export function useFocusReturn(region: RefObject<HTMLElement | null>) {
     // The focus is moved on the next frame. In the frame where the page behind turns inert the
     // browser is still clearing the focus off it, and a focus() in that same frame is dropped.
     const frame = requestAnimationFrame(() => {
-      if (node.isConnected && !node.contains(document.activeElement)) focusFirstIn(node);
+      if (!node.isConnected || node.contains(document.activeElement)) return;
+      // `tabIndex={-1}` deliberately makes the region itself the first stop: with it holding focus,
+      // its first control is not focused and its tooltip does not pop on open.
+      if (node.hasAttribute("tabindex")) node.focus({ preventScroll: true });
+      else focusFirstIn(node);
     });
     return () => {
       cancelAnimationFrame(frame);

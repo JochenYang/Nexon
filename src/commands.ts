@@ -50,6 +50,28 @@ const BUILTIN_COMMANDS: UserCommand[] = [
       "file with that summary, keeping the most recent exchange intact, and continue from there.",
     ].join("\n"),
   },
+  {
+    name: "goal",
+    description: "Keep one objective for this conversation across turns, with the caps you stated",
+    argumentHint: "objective",
+    path: "",
+    source: "builtin",
+    body: [
+      "This command is about the goal of this conversation, which the goal tool keeps across turns.",
+      "When words follow the command, they are the objective: call the goal tool with action \"set\" and",
+      "those words as the objective, exactly as the person wrote them. Put a cap on it only when the",
+      "objective states a number of hours, tokens or requests, and only the caps it states. Then begin",
+      "working toward it in this same reply.",
+      "When nothing follows, or the words only ask what the goal is, call the goal tool with action \"get\"",
+      "and tell the person the objective, its status, and how much of each cap has been used.",
+      "When the words say the work is finished, call the goal tool with action \"status\" and status",
+      "\"complete\" only if the evidence shows every part of the objective is done; otherwise say what",
+      "is left and keep the goal active.",
+      "When the words say to set the goal aside for now, call \"pause\"; to pick it up again, \"resume\";",
+      "to change what it asks or its caps, \"edit\" with the new objective or caps (usage is kept); to",
+      "drop it entirely, \"clear\".",
+    ].join("\n"),
+  },
 ];
 
 interface ParsedCommandFile {

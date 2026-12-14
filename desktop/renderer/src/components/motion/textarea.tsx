@@ -52,7 +52,7 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(function 
         aria-describedby={message ? `${id}-error` : undefined}
         className={cn(
           "min-h-24 w-full resize-y rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground outline-none transition-colors",
-          "hover:border-border-hover focus-visible:ring-2 focus-visible:ring-foreground/20",
+          "hover:border-border-hover  ",
           hasError && "border-destructive ring-2 ring-destructive/25",
           "disabled:pointer-events-none disabled:opacity-50",
         )}

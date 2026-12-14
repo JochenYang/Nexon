@@ -229,7 +229,7 @@ export function ShortcutsPage({ settings, change }: ChoicePageProps) {
               else if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setListening(row.action); setRefusal(null); }
             }}
             onClick={() => { setListening(row.action); setRefusal(null); }}
-            className={`rounded-md border px-2 py-1 text-caption tabular-nums outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring ${
+            className={`rounded-md border px-2 py-1 text-caption tabular-nums outline-none transition-colors   ${
               listening === row.action ? "border-ring text-foreground" : "border-border text-muted-foreground hover:text-foreground"
             }`}
           >

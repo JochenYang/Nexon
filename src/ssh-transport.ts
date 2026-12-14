@@ -1,0 +1,355 @@
+/**
+ * Talking to one already-configured SSH host: a bounded probe and one remote command at a time.
+ *
+ * The alias is the word the person already uses with `ssh`; its host, user, port, jump host and
+ * identity file all come from OpenSSH's own configuration. This layer adds what that configuration
+ * cannot decide for an agent:
+ *
+ *  - no password prompt is ever expected (`BatchMode=yes`), so a host that needs one fails fast
+ *    instead of leaving a turn waiting on input nobody can give;
+ *  - an unknown host key is a failure, never something to accept on the person's behalf;
+ *  - every connection attempt is short, single-shot and killable, and the output is bounded.
+ *
+ * A remote command runs in the folder it was asked for, under a login shell there, exactly as the
+ * local bash tool runs one here. Nothing about the result is trusted beyond what it says: a
+ * missing probe answer, an unknown exit and a connection failure are three different answers.
+ */
+
+import { spawn } from "node:child_process";
+
+/** What a remote command was ultimately able to say. */
+export type SshOutcome = "completed" | "invalid" | "unavailable" | "timeout" | "aborted" | "connection-failed";
+
+/** Why a connection itself did not happen, when that is what the answer says. */
+export type SshFailureKind = "host-key" | "auth" | "dns" | "timeout" | "unreachable" | "connection-failed";
+
+export interface SshRunResult {
+  outcome: SshOutcome;
+  /** The remote command's own exit code; null when no remote command ran to completion. */
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  aborted: boolean;
+  durationMs: number;
+  /** A short, human-readable reason for every outcome except a plain completion. */
+  detail?: string;
+  /** The connection failure, when the outcome is one. */
+  failure?: SshFailureKind;
+}
+
+/** What one invocation of the `ssh` program came back with, before any interpretation. */
+export interface SshRawResult {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  aborted: boolean;
+  spawnError?: string;
+}
+
+export type SshRunner = (
+  args: string[],
+  options: { timeoutMs: number; signal?: AbortSignal },
+) => Promise<SshRawResult>;
+
+/** A destination word: an alias, a host name, an address, or `user@host`. Never an option. */
+const DESTINATION = /^[A-Za-z0-9._-]+(@[A-Za-z0-9._-]+)?$/;
+
+export function isSshDestination(value: string): boolean {
+  return DESTINATION.test(value) && !value.startsWith("-");
+}
+
+export interface SshTransportOptions {
+  /** Program to run for `ssh`; by default the one on PATH. */
+  sshPath?: string;
+  /** Port for a literal destination; an alias takes its port from ssh's own configuration. */
+  port?: number;
+  /** Private key file to offer (`-i`); its passphrase stays with the agent, never typed here. */
+  identityFile?: string;
+  /** An ssh config file to read instead of the default. */
+  configPath?: string;
+  /** How long one invocation may run, in milliseconds; clamped to the bounds below. */
+  timeoutMs?: number;
+  /** Stops the invocation: the local `ssh` process is ended, and the remote command with it if it is still starting. */
+  signal?: AbortSignal;
+  /** Overrides how `ssh` is run; the seam tests use, and the one a future session transport shares. */
+  runner?: SshRunner;
+}
+
+/** What a probe of one host concluded. `ok` means the host answered and ran the marker command. */
+export type SshProbeStatus =
+  | "ok"
+  | "invalid"
+  | "unavailable"
+  | "timeout"
+  | "aborted"
+  | "host-key-unverified"
+  | "auth-failed"
+  | "dns-failed"
+  | "unreachable"
+  | "failed";
+
+export interface SshProbeResult {
+  alias: string;
+  status: SshProbeStatus;
+  durationMs: number;
+  stdout: string;
+  stderr: string;
+  /** Why, when there is a short answer worth showing. */
+  detail?: string;
+}
+
+/** Printed by the probe command, so a shell that answers something else is not mistaken for ours. */
+export const SSH_PROBE_MARKER = "nexon-ssh-probe-ok-v1";
+
+const DEFAULT_COMMAND_TIMEOUT_MS = 120_000;
+const DEFAULT_PROBE_TIMEOUT_MS = 10_000;
+const MAX_COMMAND_TIMEOUT_MS = 600_000;
+const MAX_PROBE_TIMEOUT_MS = 30_000;
+const MAX_OUTPUT_CHARS = 1024 * 1024;
+const MAX_COMMAND_CHARS = 100_000;
+
+function clampTimeout(value: number | undefined, fallback: number, ceiling: number): number {
+  if (value === undefined || !Number.isFinite(value) || value <= 0) return fallback;
+  return Math.min(Math.floor(value), ceiling);
+}
+
+function withDetail(result: SshRunResult, detail: string): SshRunResult {
+  return { ...result, detail };
+}
+
+/** A name a destination or a line of text may not carry into a call: control characters and NUL. */
+function hasControls(value: string): boolean {
+  // eslint-disable-next-line no-control-regex -- the class is the point: control characters by range.
+  return /[\u0000-\u001f\u007f]/.test(value);
+}
+
+/** Whether a path can be a remote working directory here: absolute, and one line of text. */
+export function isRemoteCwd(value: string): boolean {
+  return typeof value === "string" && value.startsWith("/") && !hasControls(value);
+}
+
+/** Wraps a string as one POSIX shell word. */
+export function posixQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+/** The one remote command line that runs `command` in `remoteCwd`; null when either cannot be placed. */
+export function buildRemoteCommand(remoteCwd: string, command: string): string | null {
+  if (!isRemoteCwd(remoteCwd)) return null;
+  if (typeof command !== "string" || !command.trim() || command.length > MAX_COMMAND_CHARS || command.includes("\0")) return null;
+  return `cd -- ${posixQuote(remoteCwd)} && exec bash -lc ${posixQuote(command)}`;
+}
+
+/**
+ * The `ssh` words every call starts with. The connection is single-shot, never prompts, and never
+ * trusts a host key on the person's behalf; the timeout OpenSSH itself applies is the call's own,
+ * clamped to whole seconds.
+ */
+function sshBaseArgs(options: SshTransportOptions, timeoutMs: number): string[] {
+  const seconds = Math.max(1, Math.ceil(timeoutMs / 1000));
+  const port = options.port !== undefined && Number.isInteger(options.port) && options.port >= 1 && options.port <= 65535 ? options.port : null;
+  const identity = options.identityFile && !/[\u0000-\u001f\u007f]/.test(options.identityFile) ? options.identityFile : null;
+  return [
+    ...(options.configPath ? ["-F", options.configPath] : []),
+    ...(port ? ["-p", String(port)] : []),
+    ...(identity ? ["-i", identity, "-o", "IdentitiesOnly=yes"] : []),
+    "-o", "BatchMode=yes",
+    "-o", `ConnectTimeout=${seconds}`,
+    "-o", "ConnectionAttempts=1",
+    "-o", "StrictHostKeyChecking=yes",
+    "-o", "LogLevel=ERROR",
+  ];
+}
+
+/** The full word list for one remote command, destination first. */
+export function sshCommandArgs(
+  alias: string,
+  remoteCommand: string,
+  options: SshTransportOptions = {},
+  timeoutMs = clampTimeout(options.timeoutMs, DEFAULT_COMMAND_TIMEOUT_MS, MAX_COMMAND_TIMEOUT_MS),
+): string[] {
+  const bounded = clampTimeout(timeoutMs, DEFAULT_COMMAND_TIMEOUT_MS, MAX_COMMAND_TIMEOUT_MS);
+  return [...sshBaseArgs(options, bounded), alias, remoteCommand];
+}
+
+/** What an `ssh` failure on stderr says went wrong, in the order that decides between them. */
+export function classifySshFailure(stderr: string): SshFailureKind {
+  const text = String(stderr ?? "");
+  if (/host key verification failed|remote host identification has changed|no such host key|host key.*(?:mismatch|changed)/i.test(text)) return "host-key";
+  if (/permission denied/i.test(text)) return "auth";
+  if (/could not resolve hostname|name or service not known|temporary failure in name resolution|nodename nor servname|no such host/i.test(text)) return "dns";
+  if (/connection timed out|operation timed out|timed out/i.test(text)) return "timeout";
+  if (/connection refused|network is unreachable|no route to host/i.test(text)) return "unreachable";
+  return "connection-failed";
+}
+
+/**
+ * Whether a 255 answer is OpenSSH failing to connect, or the remote command itself exiting 255.
+ * OpenSSH reports its own failures with these openings; a command's output is its own.
+ */
+function isSshTransportFailure(stderr: string): boolean {
+  const text = String(stderr ?? "");
+  return classifySshFailure(text) !== "connection-failed"
+    || /^\s*(?:ssh:|kex_exchange_identification:|sign_and_send_pubkey:|connection (?:closed|reset)\b|.*connection closed by .*host)/i.test(text);
+}
+
+function failureDetail(kind: SshFailureKind): string {
+  switch (kind) {
+    case "host-key": return "the host's key is not trusted yet; connect once by hand (or from a terminal) to verify it, then try again";
+    case "auth": return "the host refused the key or account offered; no password prompt is used here";
+    case "dns": return "the host name could not be resolved";
+    case "timeout": return "the host did not answer in time";
+    case "unreachable": return "the host could not be reached";
+    default: return "the connection failed before the command ran";
+  }
+}
+
+/** Runs `ssh` once and reports what came back, bounded in time and in output. */
+function defaultRunner(
+  args: string[],
+  options: { timeoutMs: number; signal?: AbortSignal; sshPath?: string },
+): Promise<SshRawResult> {
+  const timeoutMs = Math.max(1, options.timeoutMs);
+  return new Promise((resolve) => {
+    let settled = false;
+    let timedOut = false;
+    let aborted = false;
+    let stdout = "";
+    let stderr = "";
+    let child: ReturnType<typeof spawn>;
+    const finish = (partial: Partial<SshRawResult>): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onAbort);
+      resolve({
+        code: partial.code ?? null,
+        stdout,
+        stderr,
+        timedOut,
+        aborted,
+        ...partial,
+      });
+    };
+    const kill = (): void => {
+      try { child?.kill(); } catch { /* already gone */ }
+    };
+    const onAbort = (): void => {
+      aborted = true;
+      kill();
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      kill();
+    }, timeoutMs);
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      child = spawn(options.sshPath ?? "ssh", args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    } catch (error) {
+      finish({ code: null, spawnError: error instanceof Error ? error.message : String(error) });
+      return;
+    }
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (stdout.length < MAX_OUTPUT_CHARS) stdout += chunk.toString("utf8").slice(0, MAX_OUTPUT_CHARS - stdout.length);
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (stderr.length < MAX_OUTPUT_CHARS) stderr += chunk.toString("utf8").slice(0, MAX_OUTPUT_CHARS - stderr.length);
+    });
+    child.on("error", (error) => finish({ code: null, spawnError: error.message }));
+    child.on("close", (code) => finish({ code }));
+  });
+}
+
+function invalidResult(detail: string): SshRunResult {
+  return { outcome: "invalid", exitCode: null, stdout: "", stderr: "", timedOut: false, aborted: false, durationMs: 0, detail };
+}
+
+/**
+ * Runs one command on the host named by `alias`, in `remoteCwd` there. The command is handed to a
+ * login shell on the far side; the result keeps its own exit code and output. A connection failure
+ * is reported as its own outcome, so a remote command that happened to exit 255 is not confused
+ * with one that never ran.
+ */
+export async function runSshCommand(
+  alias: string,
+  remoteCwd: string,
+  command: string,
+  options: SshTransportOptions = {},
+): Promise<SshRunResult> {
+  if (!isSshDestination(alias)) return invalidResult(`"${alias}" is not a destination ssh would accept`);
+  const remote = buildRemoteCommand(remoteCwd, command);
+  if (remote === null) {
+    return invalidResult(
+      !isRemoteCwd(remoteCwd)
+        ? "the remote folder must be an absolute path on the host"
+        : "the command is empty or too long to send",
+    );
+  }
+  if (options.signal?.aborted) {
+    return { outcome: "aborted", exitCode: null, stdout: "", stderr: "", timedOut: false, aborted: true, durationMs: 0, detail: "stopped before it started" };
+  }
+  const timeoutMs = clampTimeout(options.timeoutMs, DEFAULT_COMMAND_TIMEOUT_MS, MAX_COMMAND_TIMEOUT_MS);
+  const started = Date.now();
+  const args = sshCommandArgs(alias, remote, options, timeoutMs);
+  let raw: SshRawResult;
+  try {
+    raw = await (options.runner ?? ((words, run) => defaultRunner(words, { ...run, sshPath: options.sshPath })))(args, { timeoutMs, signal: options.signal });
+  } catch (error) {
+    raw = {
+      code: null, stdout: "", stderr: "", timedOut: false, aborted: false,
+      spawnError: error instanceof Error ? error.message : String(error),
+    };
+  }
+  const durationMs = Date.now() - started;
+  const base: SshRunResult = {
+    outcome: "completed",
+    exitCode: raw.code,
+    stdout: raw.stdout,
+    stderr: raw.stderr,
+    timedOut: raw.timedOut,
+    aborted: raw.aborted,
+    durationMs,
+  };
+  if (raw.spawnError) return withDetail({ ...base, outcome: "unavailable", exitCode: null }, `ssh could not be started: ${raw.spawnError}`);
+  if (raw.aborted || options.signal?.aborted) return withDetail({ ...base, outcome: "aborted", exitCode: null }, "stopped");
+  if (raw.timedOut) return withDetail({ ...base, outcome: "timeout", exitCode: null }, `no answer within ${Math.round(timeoutMs / 1000)}s`);
+  if (raw.code === 255 && isSshTransportFailure(raw.stderr)) {
+    const failure = classifySshFailure(raw.stderr);
+    return withDetail({ ...base, outcome: "connection-failed", exitCode: null, failure }, failureDetail(failure));
+  }
+  return base;
+}
+
+/**
+ * Whether one host can be reached and will run a command there, without changing anything on it.
+ * The host key must already be trusted: an unknown one is reported, never accepted here.
+ */
+export async function probeSshHost(alias: string, options: SshTransportOptions = {}): Promise<SshProbeResult> {
+  const started = Date.now();
+  const done = (status: SshProbeStatus, stdout = "", stderr = "", detail?: string): SshProbeResult => ({
+    alias, status, durationMs: Date.now() - started, stdout, stderr, ...(detail ? { detail } : {}),
+  });
+  if (!isSshDestination(alias)) return done("invalid", "", "", `"${alias}" is not a destination ssh would accept`);
+  const timeoutMs = clampTimeout(options.timeoutMs, DEFAULT_PROBE_TIMEOUT_MS, MAX_PROBE_TIMEOUT_MS);
+  const result = await runSshCommand(alias, "/", `printf '%s\\n' '${SSH_PROBE_MARKER}'`, {
+    ...options,
+    timeoutMs,
+  });
+  if (result.outcome === "invalid") return done("invalid", result.stdout, result.stderr, result.detail);
+  if (result.outcome === "unavailable") return done("unavailable", result.stdout, result.stderr, result.detail);
+  if (result.outcome === "timeout") return done("timeout", result.stdout, result.stderr, result.detail);
+  if (result.outcome === "aborted") return done("aborted", result.stdout, result.stderr, result.detail);
+  if (result.outcome === "connection-failed") {
+    const status: SshProbeStatus = result.failure === "host-key" ? "host-key-unverified"
+      : result.failure === "auth" ? "auth-failed"
+      : result.failure === "dns" ? "dns-failed"
+      : result.failure === "timeout" ? "timeout"
+      : result.failure === "unreachable" ? "unreachable"
+      : "failed";
+    return done(status, result.stdout, result.stderr, result.detail);
+  }
+  if (result.exitCode === 0 && result.stdout.split(/\r?\n/).includes(SSH_PROBE_MARKER)) return done("ok", result.stdout, result.stderr);
+  return done("failed", result.stdout, result.stderr, `the host answered something else (exit ${result.exitCode ?? "none"})`);
+}

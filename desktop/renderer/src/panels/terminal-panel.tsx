@@ -480,7 +480,7 @@ export function TerminalPanel({ sessionId, cwd, open = true, onClose }: {
                     }}
                     className={cn(
                       "group/tab flex h-7 max-w-56 shrink-0 cursor-default items-center gap-1.5 rounded-md px-2 text-caption outline-none transition-colors",
-                      "hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring",
+                      "hover:bg-hover  ",
                       selected ? "bg-sidebar-accent text-foreground" : "text-muted-foreground",
                     )}
                   >

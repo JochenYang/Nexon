@@ -114,7 +114,7 @@ export function Citation({
       className={cn(
         // A foreground tint, not bg-muted: muted is the bubble colour, so a
         // muted marker would vanish inside a soft bubble.
-        "mx-0.5 inline-flex min-w-4 -translate-y-0.5 items-center justify-center rounded-full bg-foreground/[0.07] px-1 py-0.5 text-[11px] font-medium leading-none text-muted-foreground no-underline outline-none transition-colors hover:bg-foreground/[0.12] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
+        "mx-0.5 inline-flex min-w-4 -translate-y-0.5 items-center justify-center rounded-full bg-foreground/[0.07] px-1 py-0.5 text-[11px] font-medium leading-none text-muted-foreground no-underline outline-none transition-colors hover:bg-foreground/[0.12] hover:text-foreground  ",
         className,
       )}
     >
@@ -222,7 +222,7 @@ function CitationRow({
   // The row a marker just led to is lit, so the reader sees which source they
   // landed on: `highlighted` from Citations, or `:target` after a plain jump.
   const className = cn(
-    "group/citation flex scroll-my-3 items-center gap-2 rounded-lg px-1.5 py-1 outline-none transition-colors duration-200 hover:bg-foreground/[0.08] focus-visible:ring-2 focus-visible:ring-ring target:bg-foreground/[0.07]",
+    "group/citation flex scroll-my-3 items-center gap-2 rounded-lg px-1.5 py-1 outline-none transition-colors duration-200 hover:bg-foreground/[0.08]   target:bg-foreground/[0.07]",
     highlighted && "bg-foreground/[0.07] hover:bg-foreground/[0.07]",
   );
   const id = citationTargetId(idPrefix, citation.id);
@@ -368,7 +368,7 @@ export function Citations({
         aria-expanded={currentOpen}
         aria-controls={contentId}
         onClick={() => setOpen(!currentOpen)}
-        className="group -ml-1 flex min-h-8 items-center gap-2 rounded-full px-1 text-left text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+        className="group -ml-1 flex min-h-8 items-center gap-2 rounded-full px-1 text-left text-muted-foreground outline-none transition-colors hover:text-foreground  "
       >
         <BookOpenText className="size-4" />
         <span className="font-medium">{title ?? t("title")}</span>

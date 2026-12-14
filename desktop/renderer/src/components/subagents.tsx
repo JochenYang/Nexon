@@ -110,7 +110,7 @@ export function SubagentList({ rows, selectedId, onPick }: {
               type="button"
               aria-current={picked ? "true" : undefined}
               onClick={() => onPick(row.agentId)}
-              className="flex min-w-0 flex-1 items-start gap-2.5 py-1.5 pl-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="flex min-w-0 flex-1 items-start gap-2.5 py-1.5 pl-2 text-left outline-none  "
             >
               <span className="grid size-4 shrink-0 place-items-center pt-1 text-muted-foreground"><SubagentMark status={row.status} /></span>
               <span className="min-w-0 flex-1">
@@ -177,7 +177,7 @@ export function SubagentStatusChip() {
         data-testid="subagents-chip"
         data-count={running.length}
         onClick={() => open(first.agentId)}
-        className="inline-flex h-6 items-center gap-1.5 rounded-full bg-muted pl-1.5 pr-2 text-caption text-foreground outline-none transition-colors hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring"
+        className="inline-flex h-6 items-center gap-1.5 rounded-full bg-muted pl-1.5 pr-2 text-caption text-foreground outline-none transition-colors hover:bg-hover  "
       >
         <span className="grid size-3.5 place-items-center"><SubagentMark status="running" /></span>
         <span>{t(running.length === 1 ? "subagentRunningOne" : "subagentRunningOther", { count: running.length })}</span>

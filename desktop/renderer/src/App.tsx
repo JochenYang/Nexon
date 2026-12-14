@@ -27,6 +27,7 @@ import {
   PenLine,
   Pin,
   Plus,
+  Server,
   Settings as SettingsIcon,
   ShieldAlert,
   ShieldCheck,
@@ -49,6 +50,8 @@ import { PromptInput } from "@/components/agents/prompt-input";
 import { QueuedInputs } from "@/components/agents/queued-inputs";
 import { QuickWindow } from "@/views/quick-window";
 import { TodoList, type TodoItem as TodoRow } from "@/components/agents/todo-list";
+import { GoalBar } from "@/components/agents/goal-bar";
+import { SshPicker } from "@/components/agents/ssh-picker";
 import { ToolApproval, ToolApprovalCode } from "@/components/agents/tool-approval";
 import { ToolResultOutput } from "@/components/agents/tool-result";
 import { FileDiff } from "@/components/agents/file-diff";
@@ -110,7 +113,7 @@ import { TerminalDock } from "./panels/terminal-dock";
 import { AboutModal } from "./components/about-modal";
 import { AddContextPanel, type AddContextSkill } from "./components/add-context-panel";
 import { ModelPicker, ModelPickerButton } from "./components/model-picker";
-import { SlashPanel, slashMatches } from "./components/slash-panel";
+import { SlashKindIcon, SlashPanel, slashMatches } from "./components/slash-panel";
 import { HelpModal } from "./components/help-modal";
 import { TooltipButton } from "./components/tooltip-button";
 import { SettingsWindow } from "./settings";
@@ -162,6 +165,8 @@ type Item =
       target?: string;
       /** Which call this row is, from the event adapter; a call keeps one identity from start to end. */
       callId?: string;
+      /** A screenshot a computer batch came back with, as a data URL. */
+      image?: string;
       /** When the command began and ended, for how long it took. */
       startedAt?: number;
       endedAt?: number }
@@ -179,7 +184,7 @@ type Item =
       rateApprox?: boolean; endedAt?: number }
   // A line the page adds between the messages, saying what happened around them. Which kind it is
   // decides its words: the page translates them, so they are not the service's own English.
-  | { id: string; kind: "note"; text: string; note?: "stall-warning" | "stall-stop" | "compacting" | "compacted" | "auto-compacted" | "context-edited" | "compact-failed" | "retracted" | "retract-failed" | "retract-no-files" | "retract-kept-files" | "subagent-finished"; tokens?: number; summary?: string; usage?: number; window?: number }
+  | { id: string; kind: "note"; text: string; note?: "stall-warning" | "stall-stop" | "compacting" | "compacted" | "auto-compacted" | "context-edited" | "compact-failed" | "retracted" | "retract-failed" | "retract-no-files" | "retract-kept-files" | "subagent-finished" | "goal-continuation-limit" | "goal-continuation-held"; tokens?: number; summary?: string; usage?: number; window?: number }
   // A line the harness adds when a turn ends some way other than with a reply. `stopped` marks the
   // ones the person ended; `detail` is the harness's own reason, for anyone who wants it.
   | { id: string; kind: "receipt"; text: string; error?: boolean; stopped?: boolean; detail?: string }
@@ -501,6 +506,7 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
           target: last.target ?? toolTarget(args),
           output: String(ev.output ?? last.output),
           status,
+          ...(typeof ev.image === "string" ? { image: ev.image } : {}),
           endedAt: at,
         }, ...items.slice(row + 1)];
       }
@@ -624,6 +630,12 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       // A background sub-agent finished and its report is being carried into the conversation as
       // a turn of the model's own: a line says so where the turn it belongs to begins.
       return [...items, { id: nextId("n"), kind: "note", text: "", note: "subagent-finished" }];
+    case "goal_continuation_limit":
+      // The goal is still active but its chain reached its length: the person's next message
+      // picks it up again. Saying so keeps the stop from looking like a stall.
+      return [...items, { id: nextId("n"), kind: "note", text: "", note: "goal-continuation-limit" }];
+    case "goal_continuation_held":
+      return [...items, { id: nextId("n"), kind: "note", text: "", note: "goal-continuation-held" }];
     case "approval_result": {
       const id = String(ev.id ?? "");
       // The answer ends the question. What the command then did is the tool row's own story, so
@@ -1013,9 +1025,11 @@ function Workbench({ settings, changeSetting }: {
   }, []);
   /** Full access is asked for before it is turned on: it is the one mode that stops asking. */
   const [askFullAccess, setAskFullAccess] = useState(false);
-  /** The picture opened from the conversation, shown centred over the page. */
+  /** The picture opened from the conversation, shown centred over the page (the fallback when
+   * there is no conversation folder to read it again from). */
   const [picture, setPicture] = useState<{ src: string; alt: string } | null>(null);
-  const openPicture = useCallback((src: string, alt: string) => setPicture({ src, alt }), []);
+  /** The picture the right column shows, when one was opened beside the conversation. */
+  const [panelImage, setPanelImage] = useState<{ src?: string; path?: string; alt: string } | null>(null);
   /** The retraction being asked about: which message, and what the service says it would change. */
   const [retractAsk, setRetractAsk] = useState<RetractAsk | null>(null);
   // The question is about the conversation that was open when it was asked: opening another one
@@ -1052,6 +1066,19 @@ function Workbench({ settings, changeSetting }: {
     setLauncher(false);
     setRightOpen(true);
   }, []);
+  /**
+   * A picture opens in the right column, beside the conversation, so the thread keeps its place —
+   * the way the reference app shows one. With no conversation folder there is nowhere to read it
+   * again from, so the centred view is the fallback.
+   */
+  const openPicture = useCallback((src: string, alt: string, path?: string) => {
+    if (session?.cwd) {
+      setPanelImage({ ...(src ? { src } : {}), ...(path ? { path } : {}), alt });
+      openPanel("image");
+      return;
+    }
+    setPicture({ src, alt });
+  }, [session?.cwd, openPanel]);
   /** Which changes the review panel shows; the thread's change card opens it on this turn's. */
   const [reviewSource, setReviewSource] = useState<ReviewSource>("unstaged");
   const openReview = useCallback((source: ReviewSource) => {
@@ -1163,6 +1190,9 @@ function Workbench({ settings, changeSetting }: {
   const [addOpen, setAddOpen] = useState(false);
   /** The model menu above the input, and the provider profiles it lists. */
   const [pickerOpen, setPickerOpen] = useState(false);
+  /** The SSH host picker's panel above the composer, and the hosts it offers. */
+  const [sshOpen, setSshOpen] = useState(false);
+  const [sshConnections, setSshConnections] = useState<Awaited<ReturnType<typeof api.sshConnections>>["connections"]>([]);
   /** Bumped by "try again" on a conversation that could not be read: it is opened again from its first request. */
   const [reconnect, setReconnect] = useState(0);
   const [providerRows, setProviderRows] = useState<ProviderRow[]>([]);
@@ -1957,6 +1987,43 @@ function Workbench({ settings, changeSetting }: {
         .catch(() => undefined);
     }
   }, [slashOpen, sessionId, sessionFailure, commands.length, loadSkills]);
+  /**
+   * The picked command or skill at the head of the draft, drawn as a chip in the prompt like the
+   * reference composer does: `/name` and `$name` stay the text the service reads, the chip only
+   * shows what they mean. A draft still being typed (no trailing space yet) gets no chip.
+   */
+  const leadingChip = useMemo((): { chip: ReactNode; prefix: string } | undefined => {
+    const skill = /^\$([\w-]+) /.exec(draft);
+    if (skill) {
+      const row = skills.find((entry) => entry.name === skill[1]);
+      if (!row) return undefined;
+      return {
+        prefix: skill[0],
+        chip: (
+          <span data-testid="draft-chip-skill" className="inline-flex h-6 items-center gap-1.5 rounded-md bg-muted px-2 text-xs font-medium text-foreground">
+            <SlashKindIcon name={row.name} skill />
+            {row.name}
+          </span>
+        ),
+      };
+    }
+    const command = /^\/([\w-]+) /.exec(draft);
+    if (command) {
+      const row = commands.find((entry) => entry.value === command[1]);
+      if (!row) return undefined;
+      return {
+        prefix: command[0],
+        chip: (
+          <span data-testid="draft-chip-command" className="inline-flex h-6 items-center gap-1.5 rounded-md bg-muted px-2 text-xs font-medium text-foreground">
+            <SlashKindIcon name={row.value} />
+            {row.label.charAt(0).toUpperCase() + row.label.slice(1)}
+          </span>
+        ),
+      };
+    }
+    return undefined;
+  }, [draft, commands, skills]);
+
   const pickSlash = (index: number) => {
     const command = slashCommands[index];
     if (command) {
@@ -2489,6 +2556,17 @@ function Workbench({ settings, changeSetting }: {
   }, [breakdown, usedTokens, t]);
 
   const todoItems = todos ?? [];
+  /** What the goal bar's last action could not do; cleared by the next one. */
+  const [goalNote, setGoalNote] = useState<string | null>(null);
+  const sessionGoal = session?.goal ?? null;
+  const goalUsage = sessionGoal ? [
+    ...(sessionGoal.limits.requests !== undefined
+      ? [`${sessionGoal.usage.requests}/${sessionGoal.limits.requests} ${t("goalUnitRequests")}`] : []),
+    ...(sessionGoal.limits.tokens !== undefined
+      ? [`${sessionGoal.usage.tokens}/${sessionGoal.limits.tokens} ${t("goalUnitTokens")}`] : []),
+    ...(sessionGoal.limits.seconds !== undefined
+      ? [`${durationText(sessionGoal.usage.seconds, t)} / ${durationText(sessionGoal.limits.seconds, t)}`] : []),
+  ] : [];
   /** The messages waiting for the running turn to end; the service's own list, not a guess. */
   const queued = session?.queued_messages ?? [];
   /** What the last action on the queue could not do; it goes when the queue itself changes. */
@@ -2535,6 +2613,7 @@ function Workbench({ settings, changeSetting }: {
     // terminal — and nowhere else: a sidebar, a settings page or a title bar is not a document,
     // and a selection there is always an accident.
     <ImagePreviewContext.Provider value={openPicture}>
+    <ConversationCwdContext.Provider value={session?.cwd ?? ""}>
     <OpenReviewContext.Provider value={openReview}>
     <SubagentsContext.Provider value={subagentsApi}>
     <div className="flex h-dvh select-none flex-col overflow-hidden bg-background text-foreground">
@@ -2898,6 +2977,28 @@ function Workbench({ settings, changeSetting }: {
               {/* The plan the model keeps opens over the conversation from the composer's top edge,
                   like the other panels here: it belongs to the whole conversation, not to the box
                   the person types into, and the conversation keeps its height while it is shown. */}
+              {sessionGoal ? (
+                <div className="mb-2 w-full">
+                  <GoalBar
+                    goal={{ objective: sessionGoal.objective, status: sessionGoal.status, usage: goalUsage }}
+                    title={t("goalTitle")}
+                    statusLabel={t(sessionGoal.status === "active" ? "goalStatusActive"
+                      : sessionGoal.status === "paused" ? "goalStatusPaused"
+                        : sessionGoal.status === "complete" ? "goalStatusComplete" : "goalStatusBlocked")}
+                    pauseLabel={t("goalPause")}
+                    resumeLabel={t("goalResume")}
+                    clearLabel={t("goalClear")}
+                    onAction={(action) => {
+                      if (!sessionId) return;
+                      setGoalNote(null);
+                      void api.goalAction(sessionId, action).then((data) => setSession(data.state), (failure: unknown) => {
+                        setGoalNote(t("queuedActionFailed", { error: failure instanceof Error ? failure.message : String(failure) }));
+                      });
+                    }}
+                  />
+                  {goalNote ? <p className="mt-1 text-xs text-muted-foreground">{goalNote}</p> : null}
+                </div>
+              ) : null}
               {todoItems.length > 0 ? (
                 <div className="mb-2 w-full" data-testid="todo-strip">
                   <TodoList items={todoItems} direction="up" />
@@ -3035,6 +3136,8 @@ function Workbench({ settings, changeSetting }: {
                 <PromptInput
                   value={draft}
                   onValueChange={setDraft}
+                  leadingChip={leadingChip?.chip}
+                  leadingChipPrefix={leadingChip?.prefix}
                   // While a turn runs the composer still sends: Enter steers it, Ctrl+Enter queues
                   // the message for after it. The button is the stop button until something is typed.
                   running={Boolean(session?.busy)}
@@ -3099,6 +3202,57 @@ function Workbench({ settings, changeSetting }: {
                             className="shrink-0 @max-[420px]:hidden"
                           />
                         )}
+                        <div className="relative">
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            data-testid="ssh-picker-button"
+                            aria-expanded={sshOpen}
+                            aria-label={`${t("sshHost")}: ${liveSession?.ssh_connection?.alias ?? t("sshThisComputer")}`}
+                            onClick={() => {
+                              const opening = !sshOpen;
+                              setSshOpen(opening);
+                              if (opening) void api.sshConnections().then((data) => setSshConnections(data.connections), () => undefined);
+                            }}
+                            className="h-8 gap-1.5 rounded-full px-2.5 text-xs text-muted-foreground hover:text-foreground"
+                          >
+                            <Server className="size-3.5 shrink-0" aria-hidden />
+                            <span className="max-w-[10rem] truncate">{liveSession?.ssh_connection?.alias ?? t("sshThisComputer")}</span>
+                          </Button>
+                          {sshOpen ? (
+                            <div className="absolute bottom-full right-0 z-30 mb-2 w-80 rounded-xl border border-border bg-card p-3 shadow-lg">
+                              <SshPicker
+                                connections={sshConnections}
+                                currentId={liveSession?.ssh_connection?.id ?? null}
+                                labels={{
+                                  host: t("sshHost"),
+                                  thisComputer: t("sshThisComputer"),
+                                  unverified: t("sshUnverified"),
+                                  probeFailed: (error) => t("sshProbeFailed", { error }),
+                                }}
+                                onLocal={() => {
+                                  if (!sessionId) return;
+                                  void api.sshSet(sessionId, "", "").then((data) => { setSession(data.state); setSshOpen(false); }, () => undefined);
+                                }}
+                                onPick={async (connection) => {
+                                  if (!sessionId) return "no session";
+                                  try {
+                                    if (!connection.verified) {
+                                      const probe = await api.sshProbe(sessionId, connection.alias);
+                                      if (probe.status !== "ok") return probe.detail ?? probe.status;
+                                    }
+                                    const saved = await api.sshSet(sessionId, connection.alias, connection.remoteCwd, connection.port);
+                                    setSession(saved.state);
+                                    setSshOpen(false);
+                                    return null;
+                                  } catch (failure) {
+                                    return failure instanceof Error ? failure.message : String(failure);
+                                  }
+                                }}
+                              />
+                            </div>
+                          ) : null}
+                        </div>
                         <ModelPickerButton
                           model={liveSession?.model || overview?.model || savedModel}
                           open={pickerOpen}
@@ -3203,6 +3357,7 @@ function Workbench({ settings, changeSetting }: {
                 reviewSource={reviewSource}
                 onReviewSourceChange={setReviewSource}
                 onOpenPanel={openPanel}
+                imageSource={panelImage}
               />
             ) : null}
           </RightColumn>
@@ -3260,6 +3415,7 @@ function Workbench({ settings, changeSetting }: {
     </div>
     </SubagentsContext.Provider>
     </OpenReviewContext.Provider>
+    </ConversationCwdContext.Provider>
     </ImagePreviewContext.Provider>
   );
 }
@@ -3563,7 +3719,9 @@ function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
                     : item.note === "retract-no-files" ? t("retractNoFiles")
                       : item.note === "retract-kept-files" ? t("retractKeptFiles")
                       : item.note === "subagent-finished" ? t("subagentNotice")
-                        : item.text;
+                        : item.note === "goal-continuation-limit" ? t("goalContinuationLimit")
+                          : item.note === "goal-continuation-held" ? t("goalContinuationHeld")
+                            : item.text;
   // A compaction or a retraction that was refused, or one whose files stayed as they were, is a
   // line here that is not a quiet aside.
   const failed = item.note === "compact-failed" || item.note === "retract-failed" || item.note === "retract-no-files";
@@ -3589,7 +3747,7 @@ function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
             data-testid="thread-note-toggle"
             aria-expanded={open}
             onClick={() => setOpen((value) => !value)}
-            className="flex w-fit items-center gap-1 rounded outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+            className="flex w-fit items-center gap-1 rounded outline-none hover:text-foreground  "
           >
             {/* A closed panel's chevron points along the row and turns down when the panel opens. */}
             <ChevronRight className={cn("size-icon-xs transition-transform", open && "rotate-90")} aria-hidden="true" />
@@ -3638,7 +3796,9 @@ function GrowingBlock({ children }: { children: ReactNode }) {
 }
 
 /** Opens the picture preview; the lightbox itself is rendered once, by the page. */
-const ImagePreviewContext = createContext<(src: string, alt: string) => void>(() => {});
+const ImagePreviewContext = createContext<(src: string, alt: string, path?: string) => void>(() => {});
+/** The open conversation's folder, for a row that has to read a file again (an old image read). */
+const ConversationCwdContext = createContext<string>("");
 
 /**
  * Opens the review panel on a source, from anywhere in the thread. A context rather than a
@@ -3662,7 +3822,7 @@ function commandItems(rows: ReadonlyArray<{ name: string; description?: string; 
 }
 
 /** A picture in the conversation: a press opens it centred, at its own size. */
-function PreviewImage({ src, alt, className }: { src: string; alt: string; className?: string }) {
+function PreviewImage({ src, alt, path, className }: { src: string; alt: string; path?: string; className?: string }) {
   const { t } = useI18n();
   const open = useContext(ImagePreviewContext);
   if (!src) return null;
@@ -3671,8 +3831,8 @@ function PreviewImage({ src, alt, className }: { src: string; alt: string; class
       type="button"
       data-testid="conversation-image"
       aria-label={t("imagePreviewOpen", { name: alt || t("imagePreview") })}
-      className="block cursor-zoom-in rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-ring"
-      onClick={() => open(src, alt)}
+      className="block cursor-zoom-in rounded-lg outline-none  "
+      onClick={() => open(src, alt, path)}
     >
       {/* The page's own policy does not let a reply's picture come from outside the app. Should
           that ever change, the picture is at least asked for without a referrer. */}
@@ -3913,7 +4073,7 @@ function RowTriangle({ open }: { open: boolean }) {
 }
 
 /** The classes every step's line shares: one row high, quiet until the pointer is on it. */
-const STEP_LINE = "group flex h-7 min-w-0 w-full items-center gap-1.5 rounded-full px-1 text-left text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring";
+const STEP_LINE = "group flex h-7 min-w-0 w-full items-center gap-1.5 rounded-full px-1 text-left text-muted-foreground outline-none transition-colors hover:text-foreground  ";
 
 /**
  * One call, as one line: what it did and what it worked on, with its output folded under it. A row
@@ -3923,6 +4083,44 @@ const STEP_LINE = "group flex h-7 min-w-0 w-full items-center gap-1.5 rounded-fu
  * the row opens instead, and what the line could not carry is the first thing in its panel — the
  * command itself for a command, the whole sentence for anything else.
  */
+/**
+ * A row whose tool read a picture, from before the event carried the bytes (or with an image too
+ * large for the event stream). The file is still on disk, so opening the row asks for it and
+ * shows it in the same lightbox a conversation picture uses.
+ */
+function ReadImageFallback({ item }: { item: ToolRow }) {
+  const { t } = useI18n();
+  const open = useContext(ImagePreviewContext);
+  const [src, setSrc] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  const path = item.target ?? "";
+  const cwd = useContext(ConversationCwdContext);
+  const isImageRead = item.name === "read" && /\.(png|jpe?g|gif|webp)$/i.test(path);
+  useEffect(() => {
+    if (!isImageRead || !cwd) return;
+    let alive = true;
+    void api.file(cwd, path)
+      .then((file) => { if (alive && file.dataUrl) setSrc(file.dataUrl); })
+      .catch(() => { if (alive) setFailed(true); });
+    return () => { alive = false; };
+  }, [isImageRead, cwd, path]);
+  if (!isImageRead) return null;
+  if (failed) return <p className="px-2 pb-1 text-caption text-tertiary">{t("toolImageMissing")}</p>;
+  if (!src) return null;
+  return (
+    <div className="mt-1" data-testid="tool-image">
+      <button
+        type="button"
+        className="block w-full cursor-zoom-in rounded-md"
+        aria-label={t("toolImage")}
+        onClick={() => open(src, path, path)}
+      >
+        <img src={src} alt={path} className="w-full rounded-md border border-border bg-muted object-contain" />
+      </button>
+    </div>
+  );
+}
+
 function StepRow({ item }: { item: ToolRow }) {
   const { t } = useI18n();
   const running = item.status === "running";
@@ -3991,6 +4189,18 @@ function StepRow({ item }: { item: ToolRow }) {
             {hasOutput ? (
               <ToolResultOutput language={(item.name ?? "bash") === "bash" ? "bash" : "text"}>{output}</ToolResultOutput>
             ) : null}
+            {/* A picture the tool came back with — a computer batch's screenshot, or a file the
+                read tool opened — where the row stands. A press opens it full size, like a
+                picture in the conversation. */}
+            {item.image ? (
+              <div className="mt-1" data-testid="tool-image">
+                <PreviewImage src={item.image} alt={t("toolImage")} path={item.target} className="w-full rounded-md border border-border bg-muted object-contain" />
+              </div>
+            ) : (
+              // A read of a picture from before the row carried its bytes: the file is still on
+              // disk, so the row asks for it when opened instead of showing only the header.
+              <ReadImageFallback item={item} />
+            )}
           </div>
         </AgentDisclosure>
       ) : null}
@@ -4695,7 +4905,7 @@ function TurnFiles({ files, cwd }: { files: { path: string; name: string }[]; cw
               data-testid="turn-file"
               data-path={file.path}
               onClick={() => void read(file.path, file.name)}
-              className="flex min-w-0 flex-1 items-baseline gap-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="flex min-w-0 flex-1 items-baseline gap-2 text-left outline-none  "
             >
               <span className="shrink-0 text-caption text-foreground">{file.name}</span>
               <span className="min-w-0 truncate text-caption text-tertiary">{file.path}</span>
@@ -4867,7 +5077,8 @@ const ThreadItem = memo(function ThreadItem({ item, cwd, sessionId, live, onAppr
       : item.reason === "outside" ? t("approvalReasonOutside")
         : item.reason === "network" ? t("approvalReasonNetwork")
           : item.reason === "broad" ? t("approvalReasonBroad")
-            : item.reason === "opaque" ? t("approvalReasonOpaque") : t("approvalReasonConfirm");
+            : item.reason === "opaque" ? t("approvalReasonOpaque")
+              : item.reason === "dangerous" ? t("approvalReasonDangerous") : t("approvalReasonConfirm");
     return (
       <ToolApproval
         // A question as short as its command: the card is as wide as what it asks, up to a cap

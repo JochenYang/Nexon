@@ -596,7 +596,7 @@ export function MessageScroller({
         // person was reading moved down by that height. Following the output is ours to do (see
         // the effects above), and it does not need anchoring switched off. A registry sync would
         // drop this; it is why the line is written out.
-        "h-full overflow-y-auto overscroll-contain outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+        "h-full overflow-y-auto overscroll-contain outline-none   ",
         // The rail takes the scrollbar's place only while it is actually shown: with one message
         // there is no rail, and hiding the scrollbar too would leave a long reply with no sign
         // that it scrolls.
@@ -675,7 +675,7 @@ export function MessageScroller({
                 aria-label={t("jumpToLatest")}
                 // Card fill and the strong border: it floats over messages
                 // that share the background, and must read as a control.
-                className="pointer-events-auto inline-flex size-8 items-center justify-center rounded-full border border-(--color-border-strong) bg-card text-muted-foreground shadow-[0_8px_24px_-8px_rgb(0_0_0/0.16)] outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring active:scale-[0.97]"
+                className="pointer-events-auto inline-flex size-8 items-center justify-center rounded-full border border-(--color-border-strong) bg-card text-muted-foreground shadow-[0_8px_24px_-8px_rgb(0_0_0/0.16)] outline-none transition-colors hover:text-foreground   active:scale-[0.97]"
               >
                 <ArrowDown aria-hidden="true" className="size-4" />
               </button>

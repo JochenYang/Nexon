@@ -118,7 +118,7 @@ export function PanelTabs({
               }}
               className={cn(
                 "group relative flex h-7 min-w-[4.5rem] max-w-[9.75rem] flex-1 basis-[9.75rem] shrink-0 cursor-pointer items-center gap-1.5 rounded-lg px-1.5 outline-none transition-colors",
-                "focus-visible:ring-2 focus-visible:ring-ring",
+                " ",
                 selected
                   ? "bg-sidebar-accent text-foreground shadow-sm"
                   : "text-muted-foreground hover:bg-hover hover:text-foreground",
@@ -136,7 +136,7 @@ export function PanelTabs({
                 onClick={(event) => { event.stopPropagation(); onCloseTab(row.id); }}
                 className={cn(
                   "absolute right-1 top-1/2 grid size-5 -translate-y-1/2 place-items-center rounded-md text-muted-foreground",
-                  "hover:bg-background hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
+                  "hover:bg-background hover:text-foreground  ",
                   selected
                     ? "opacity-100"
                     : "pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 focus:pointer-events-auto focus:opacity-100",

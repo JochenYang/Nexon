@@ -92,7 +92,7 @@ export function ImagePreviewDialog({
                   }
                   whileTap={reduce ? undefined : { scale: 0.92 }}
                   transition={SPRING_PRESS}
-                  className="absolute -right-3 -top-3 grid size-9 place-items-center rounded-full bg-background text-foreground shadow-xl outline-none ring-1 ring-border/70 transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
+                  className="absolute -right-3 -top-3 grid size-9 place-items-center rounded-full bg-background text-foreground shadow-xl outline-none ring-1 ring-border/70 transition-colors hover:bg-muted  "
                 >
                   <X className="size-4" />
                 </motion.button>

@@ -298,7 +298,7 @@ export function TodoList({
         aria-expanded={currentOpen}
         aria-controls={contentId}
         onClick={() => setOpen(!currentOpen)}
-        className="group flex h-11 w-full items-center gap-2.5 rounded-2xl px-3.5 text-start outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="group flex h-11 w-full items-center gap-2.5 rounded-2xl px-3.5 text-start outline-none  "
       >
         <TodoHeaderIcon complete={allComplete} />
         <h3 className="min-w-0 flex-1 truncate text-sm font-medium text-foreground/90">

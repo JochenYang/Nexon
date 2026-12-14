@@ -130,7 +130,7 @@ function CategoryHeading({ label, open, onToggle, testId }: {
       data-testid={testId}
       aria-expanded={open}
       onClick={onToggle}
-      className="mb-1 flex h-7 w-full items-center gap-1 px-2 text-[11px] font-medium uppercase tracking-[0.14em] text-tertiary outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+      className="mb-1 flex h-7 w-full items-center gap-1 px-2 text-[11px] font-medium uppercase tracking-[0.14em] text-tertiary outline-none transition-colors hover:text-foreground  "
     >
       <span className="min-w-0 truncate">{label}</span>
       <ChevronRight className={cn("size-3 shrink-0 transition-transform", open && "rotate-90")} aria-hidden="true" />

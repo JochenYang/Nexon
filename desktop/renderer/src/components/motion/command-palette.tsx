@@ -581,7 +581,7 @@ export function CommandPalette({
                         <button
                           type="button"
                           onClick={clearRecent}
-                          className="-mx-2 rounded-full px-2 py-1 outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                          className="-mx-2 rounded-full px-2 py-1 outline-none transition-colors hover:text-foreground  "
                         >
                           {t("clearRecent")}
                         </button>

@@ -144,7 +144,7 @@ export function AnimatedSidebarMenuButton({
     // The row itself lightens under the pointer as well as its label: an item whose label is
     // already in the foreground colour would otherwise not answer a hover at all.
     "text-muted-foreground transition-colors hover:bg-hover hover:text-foreground",
-    "focus-visible:bg-muted/70 focus-visible:ring-2 focus-visible:ring-ring",
+    "focus-visible:bg-muted/70  ",
     isActive && "text-foreground",
     disabled && "cursor-not-allowed opacity-40",
     className,

@@ -613,7 +613,7 @@ function ContextMenuItemBase({
       className={cn(
         MENU_ITEM_CLASS,
         "gap-2.5",
-        "focus-visible:ring-2 focus-visible:ring-foreground/15",
+        " ",
         "disabled:pointer-events-none disabled:opacity-40",
         inset && "pl-9",
         tone === "destructive" ? "text-destructive" : "text-foreground",

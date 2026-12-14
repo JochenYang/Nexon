@@ -388,7 +388,7 @@ function Island({
         // A ring, not a border: the shell's box stays exactly the content's
         // size, so leaving content is pinned where it was drawn.
         "pointer-events-auto relative flex touch-pan-y overflow-hidden bg-card text-foreground shadow-[0_8px_24px_-8px_rgb(0_0_0/0.16)] ring-1 ring-border outline-none",
-        "focus-visible:ring-2 focus-visible:ring-ring",
+        " ",
         PIN_CLASS[position],
         classNames?.surface,
       )}

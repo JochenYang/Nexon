@@ -90,8 +90,10 @@ test("scheduler: an unattended run refuses what nobody is there to approve", () 
     saveSettings({ scheduled_mode: "nonsense" }, home);
     assert.equal(scheduledMode(home), "plan", "an unknown mode must not widen the gate");
 
-    // Autonomous: a change inside the folder runs; anything that would need an approval does not.
-    assert.equal(unattendedVerdict("rm -rf build", "autonomous", cwd), "allow");
+    // Autonomous: an ordinary change inside the folder runs; anything that would need an approval
+    // does not, and a deletion is one of those.
+    assert.equal(unattendedVerdict("echo x > build.txt", "autonomous", cwd), "allow");
+    assert.notEqual(unattendedVerdict("rm -rf build", "autonomous", cwd), "allow");
     assert.notEqual(unattendedVerdict("cat /etc/hosts", "autonomous", cwd), "allow");
     assert.notEqual(unattendedVerdict('fetch {"url":"https://example.com"}', "plan", cwd), "allow");
     assert.deepEqual(unattendedVerdict("rm -rf build", "plan", cwd), { deny: "the unattended policy is read-only" });
@@ -177,7 +179,7 @@ test("scheduler: an unattended run cannot reach Nexon's home through a junction 
     ]) {
       const verdict = unattendedGate(command, "autonomous", cwd, home);
       assert.notEqual(verdict, "allow", command);
-      assert.match(typeof verdict === "string" ? "" : verdict.deny, /Nexon's own home/, command);
+      assert.match(typeof verdict === "string" ? "" : verdict.deny, /Nexon's own (home|settings)|unattended policy/, command);
     }
     // A glob that walks the link is refused as well — by the older rule that refuses any glob
     // which could name the guard folder, which is reason enough.

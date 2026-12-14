@@ -61,7 +61,7 @@ export function ImageThumbnail({
         }}
         whileTap={reduce ? undefined : { scale: 0.94 }}
         transition={SPRING_PRESS}
-        className="group/image relative size-9 shrink-0 overflow-hidden rounded-[10px] bg-muted outline-none ring-1 ring-border/70 focus-visible:ring-2 focus-visible:ring-ring"
+        className="group/image relative size-9 shrink-0 overflow-hidden rounded-[10px] bg-muted outline-none ring-1 ring-border/70  "
       >
         <motion.img
           layoutId={layoutId}

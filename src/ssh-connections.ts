@@ -1,0 +1,126 @@
+/**
+ * The SSH connections the person has confirmed, kept once for the whole app — not per session.
+ *
+ * A connection answers three questions for every session that uses it: which host (the alias in
+ * the person's own ssh configuration), which folder commands start in, and whether the first
+ * connection from this app has been confirmed. Sessions point at a connection by id; dropping
+ * the reference is all a session has to do to come back to this computer.
+ *
+ * The file lives in the app's home beside settings: `<home>/ssh-connections.json`, written
+ * atomically. A file that cannot be read lists no connections rather than refusing them: an
+ * unconfirmed host simply asks again on its next first use.
+ */
+
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { atomicWriteJson } from "./session.js";
+import { isRemoteCwd, isSshDestination } from "./ssh-transport.js";
+
+export interface SshConnection {
+  /** Stable id the sessions reference; never reissued to a different host. */
+  id: string;
+  /**
+   * What follows `ssh`'s options: an alias from the person's ssh configuration, or a literal
+   * destination (`host` or `user@host`) typed into the form.
+   */
+  alias: string;
+  /** Port for a literal destination; absent (or 22) uses ssh's own choice. */
+  port?: number;
+  /** Private key file to offer for this connection; absent uses ssh's own configuration/agent. */
+  privateKeyPath?: string;
+  /** Absolute folder on that host commands start in. */
+  remoteCwd: string;
+  /** True once a first connection to this host was confirmed from this app. */
+  verified: boolean;
+  createdAt: number;
+}
+
+export { isSshDestination } from "./ssh-transport.js";
+
+const FILE = "ssh-connections.json";
+const MAX_CONNECTIONS = 50;
+
+export function sshConnectionsPath(home: string): string {
+  return path.join(home, FILE);
+}
+
+function isConnection(value: unknown): value is SshConnection {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const row = value as Record<string, unknown>;
+  return typeof row.id === "string" && row.id.length > 0
+    && typeof row.verified === "boolean"
+    && typeof row.alias === "string" && isSshDestination(row.alias)
+    && (row.port === undefined || (typeof row.port === "number" && row.port >= 1 && row.port <= 65535))
+    && (row.privateKeyPath === undefined || (typeof row.privateKeyPath === "string" && row.privateKeyPath.length > 0 && row.privateKeyPath.length <= 500 && !/[\u0000-\u001f\u007f]/.test(row.privateKeyPath)))
+    && typeof row.remoteCwd === "string" && isRemoteCwd(row.remoteCwd)
+    && typeof row.createdAt === "number";
+}
+
+/** Every saved connection, newest first; an unreadable file lists none. */
+export function listSshConnections(home: string): SshConnection[] {
+  try {
+    const raw = JSON.parse(fs.readFileSync(sshConnectionsPath(home), "utf8")) as { connections?: unknown };
+    if (!raw || !Array.isArray(raw.connections)) return [];
+    return raw.connections.filter(isConnection).slice(0, MAX_CONNECTIONS);
+  } catch {
+    return [];
+  }
+}
+
+function saveConnections(home: string, connections: SshConnection[]): void {
+  atomicWriteJson(sshConnectionsPath(home), { connections });
+}
+
+/** The connection with this id, or null. */
+export function getSshConnection(home: string, id: string): SshConnection | null {
+  return listSshConnections(home).find((row) => row.id === id) ?? null;
+}
+
+/**
+ * The connection for one (alias, folder) pair, created unverified when there is none. Reusing
+ * the same pair keeps its verified state; a new folder on a known host is a new connection
+ * and asks again.
+ */
+export function ensureSshConnection(home: string, alias: string, remoteCwd: string, port?: number, privateKeyPath?: string): SshConnection | null {
+  if (!isSshDestination(alias) || !isRemoteCwd(remoteCwd)) return null;
+  const cleanPort = port !== undefined && Number.isInteger(port) && port >= 1 && port <= 65535 && port !== 22 ? port : undefined;
+  const cleanKey = privateKeyPath && privateKeyPath.length <= 500 && !/[\u0000-\u001f\u007f]/.test(privateKeyPath) ? privateKeyPath : undefined;
+  if (privateKeyPath !== undefined && cleanKey === undefined) return null;
+  const connections = listSshConnections(home);
+  const existing = connections.find((row) => row.alias === alias && row.remoteCwd === remoteCwd && row.port === cleanPort && row.privateKeyPath === cleanKey);
+  if (existing) return existing;
+  const created: SshConnection = {
+    // A random id, not a slug of the fields: two different folders can slug to the same text,
+    // and a removed-then-recreated connection must never silently take over the old one's
+    // sessions (they are supposed to fall back to this computer).
+    id: crypto.randomUUID(),
+    alias,
+    ...(cleanPort ? { port: cleanPort } : {}),
+    ...(cleanKey ? { privateKeyPath: cleanKey } : {}),
+    remoteCwd,
+    verified: false,
+    createdAt: Date.now(),
+  };
+  saveConnections(home, [created, ...connections].slice(0, MAX_CONNECTIONS));
+  return created;
+}
+
+/** Marks a connection's first use confirmed. False when there is no such connection. */
+export function verifySshConnection(home: string, id: string): boolean {
+  const connections = listSshConnections(home);
+  const at = connections.findIndex((row) => row.id === id);
+  if (at < 0) return false;
+  connections[at] = { ...connections[at]!, verified: true };
+  saveConnections(home, connections);
+  return true;
+}
+
+/** Drops a connection. Sessions pointing at it fall back to this computer when next read. */
+export function removeSshConnection(home: string, id: string): boolean {
+  const connections = listSshConnections(home);
+  const next = connections.filter((row) => row.id !== id);
+  if (next.length === connections.length) return false;
+  saveConnections(home, next);
+  return true;
+}

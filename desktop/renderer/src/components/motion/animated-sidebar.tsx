@@ -320,7 +320,7 @@ export const AnimatedSidebarTrigger = forwardRef<
       }}
       className={cn(
         "inline-flex size-10 shrink-0 items-center justify-center rounded-full outline-none",
-        "focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",
+        "   ",
         className,
       )}
     />
@@ -353,7 +353,7 @@ export const AnimatedSidebarClose = forwardRef<
       }}
       className={cn(
         "inline-flex size-10 shrink-0 items-center justify-center rounded-full outline-none",
-        "focus-visible:ring-2 focus-visible:ring-ring",
+        " ",
         className,
       )}
     />

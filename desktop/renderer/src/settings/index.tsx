@@ -10,22 +10,27 @@
  * walks out of the page into the title bar and back in, as it does across any two regions.
  */
 
-import { useRef, useState, type JSX } from "react";
+import { useMemo, useRef, useState, type JSX } from "react";
 import {
   ArrowLeft,
   Bot,
   Brain,
   Cpu,
   Database,
+  Globe,
   Keyboard,
+  MonitorSmartphone,
   Palette,
   Puzzle,
+  Search,
+  Server,
   Settings2,
   SquareTerminal,
   Wrench,
   type LucideIcon,
 } from "lucide-react";
 import { Button } from "@/components/motion/button";
+import { CommandPalette, type CommandItem } from "@/components/motion/command-palette";
 import { TooltipButton } from "@/components/tooltip-button";
 import { useFocusReturn } from "@/lib/hooks/use-focus-return";
 import { cn } from "@/lib/utils";
@@ -37,6 +42,10 @@ import { ModelsPage } from "./pages/models";
 import { SubagentsPage } from "./pages/subagents";
 import { TerminalPage } from "./pages/terminal";
 import { DataPage, ToolsPage } from "./pages/tools";
+import { RemotePage } from "./pages/remote";
+import { ComputerPage } from "./pages/computer";
+import { BrowserPage } from "./pages/browser";
+import { settingsCommands } from "./entries";
 import { useSettingsStrings } from "./use-settings-strings";
 
 export type SettingsPageId =
@@ -48,12 +57,14 @@ export type SettingsPageId =
   | "subagents"
   | "memory"
   | "tools"
+  | "remote"
+  | "computer"
+  | "browser"
   | "extensions"
   | "data";
 
 /** The pages, in the order the sidebar shows them. */
-const PAGES: { id: SettingsPageId; title: string; lede: string; icon: LucideIcon }[] = [
-  { id: "general", title: "pageGeneral", lede: "pageGeneralLede", icon: Settings2 },
+const PAGES: { id: SettingsPageId; title: string; lede: string; icon: LucideIcon }[] = [  { id: "general", title: "pageGeneral", lede: "pageGeneralLede", icon: Settings2 },
   { id: "appearance", title: "pageAppearance", lede: "pageAppearanceLede", icon: Palette },
   { id: "shortcuts", title: "pageShortcuts", lede: "pageShortcutsLede", icon: Keyboard },
   { id: "terminal", title: "pageTerminal", lede: "pageTerminalLede", icon: SquareTerminal },
@@ -61,6 +72,9 @@ const PAGES: { id: SettingsPageId; title: string; lede: string; icon: LucideIcon
   { id: "subagents", title: "pageSubagents", lede: "pageSubagentsLede", icon: Bot },
   { id: "memory", title: "pageMemory", lede: "pageMemoryLede", icon: Brain },
   { id: "tools", title: "pageTools", lede: "pageToolsLede", icon: Wrench },
+  { id: "remote", title: "pageRemote", lede: "pageRemoteLede", icon: Server },
+  { id: "computer", title: "pageComputer", lede: "pageComputerLede", icon: MonitorSmartphone },
+  { id: "browser", title: "pageBrowser", lede: "pageBrowserLede", icon: Globe },
   { id: "extensions", title: "pageExtensions", lede: "pageExtensionsLede", icon: Puzzle },
   { id: "data", title: "pageData", lede: "pageDataLede", icon: Database },
 ];
@@ -85,6 +99,18 @@ export function SettingsWindow({
   const [page, setPage] = useState<SettingsPageId>("general");
   const current = PAGES.find((row) => row.id === page) ?? PAGES[0];
   const panel = useRef<HTMLDivElement>(null);
+  /** Whether the search over every setting is open; its own shortcut and this button open it. */
+  const [searchOpen, setSearchOpen] = useState(false);
+  // Every setting of every page as one command, grouped under its page. A setting on a page that
+  // is not open is found the same as one that is.
+  const searchItems = useMemo<CommandItem[]>(() => settingsCommands(t).map((row) => ({
+    id: `${row.page}:${row.key}`,
+    label: row.label,
+    group: row.group,
+    keywords: row.keywords,
+    icon: PAGES.find((rowOfPage) => rowOfPage.id === row.page)?.icon,
+    onSelect: () => setPage(row.page),
+  })), [t]);
 
   // The page takes focus when it opens, so typing at once works, and hands it back to what held it
   // before. It is one region of the window, not a layer above it, so it registers no trap and takes
@@ -118,6 +144,17 @@ export function SettingsWindow({
           </TooltipButton>
           <p className="min-w-0 truncate text-body font-medium text-foreground">{t("settingsTitle")}</p>
         </div>
+        <Button
+          variant="outline"
+          size="sm"
+          data-testid="settings-search"
+          aria-label={t("settingsSearchPlaceholder")}
+          onClick={() => setSearchOpen(true)}
+          className="mb-2 w-full justify-start gap-2 font-normal text-tertiary"
+        >
+          <Search className="size-icon-s" aria-hidden="true" />
+          <span className="truncate">{t("settingsSearchPlaceholder")}</span>
+        </Button>
         {PAGES.map((row) => (
           <Button
             key={row.id}
@@ -164,11 +201,23 @@ export function SettingsWindow({
               <MemoryPage projects={overview?.projects ?? []} current={session?.cwd ?? overview?.cwd ?? ""} />
             ) : null}
             {page === "tools" ? <ToolsPage session={session} settings={settings} change={change} /> : null}
+            {page === "remote" ? <RemotePage /> : null}
+            {page === "computer" ? <ComputerPage settings={settings} change={change} /> : null}
+            {page === "browser" ? <BrowserPage settings={settings} change={change} /> : null}
             {page === "extensions" ? <ExtensionsPage /> : null}
             {page === "data" ? <DataPage overview={overview} settings={settings} /> : null}
           </div>
         </div>
       </div>
+      {/* The search is a palette of its own, so it can list a setting from any page and open that
+          page; `f` is find-in-settings, and the page's own Ctrl+, keeps closing the page. */}
+      <CommandPalette
+        items={searchItems}
+        shortcut="f"
+        open={searchOpen}
+        onOpenChange={setSearchOpen}
+        labels={{ placeholder: t("settingsSearchPlaceholder"), empty: t("settingsSearchEmpty"), dialog: t("settingsTitle") }}
+      />
     </div>
   );
 }

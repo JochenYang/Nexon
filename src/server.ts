@@ -27,6 +27,9 @@ import { fileIndexFor } from "./file-index.js";
 import { listSkills } from "./skills.js";
 import { listCommands } from "./commands.js";
 import { listHooks, readHookSpecs, readUserHookRows, validateHookRows, writeUserHookRows } from "./hooks.js";
+import { parsePermissionRules, storedPermissionRules } from "./permission-rules.js";
+import { listSshAliases } from "./ssh-config.js";
+import { ensureSshConnection, listSshConnections, removeSshConnection } from "./ssh-connections.js";
 import {
   checkPluginUpdates,
   installPlugin,
@@ -1029,6 +1032,8 @@ export class WebHub {
         notify: s.notify ?? "system",
         web_theme: s.web_theme ?? "light",
         progress_updates: s.progress_updates ?? true,
+        computer_enabled: s.computer_enabled !== false,
+        browser_enabled: s.browser_enabled !== false,
         next_question: s.next_question ?? false,
         language: s.language ?? "system",
         reasoning_effort: s.reasoning_effort ?? cfg.reasoningEffort ?? "",
@@ -1093,6 +1098,11 @@ export class WebHub {
         sessions: this.store.sessionsDir,
       },
     };
+  }
+
+  /** The SSH hosts this computer already knows; the same list for every session. */
+  sshHosts(): { alias: string; source: string }[] {
+    return listSshAliases();
   }
 
   create(cwd: string | null): { id: string } {
@@ -1625,6 +1635,19 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   // The assistant's fixed entry point: the one session, created on first use. Safe on every load.
   if (parts.join("/") === "api/assistant") return json(res, 200, hub.assistant());
   if (parts.join("/") === "api/settings") return json(res, 200, hub.settings());
+  if (parts.join("/") === "api/permission-rules") {
+    // The reason a list could not be read travels with it: the gate refuses on it, so the page must
+    // be able to say why rather than show an empty list that looks like "no rules".
+    return json(res, 200, storedPermissionRules(hub.store.home));
+  }
+  // The SSH hosts this computer already knows, from the person's own ssh configuration.
+  if (parts.join("/") === "api/ssh-hosts") {
+    return json(res, 200, { hosts: hub.sshHosts() });
+  }
+  // The global SSH connections every session can pick from.
+  if (parts.join("/") === "api/ssh-connections") {
+    return json(res, 200, { connections: listSshConnections(hub.store.home) });
+  }
   // Whether the desktop app's browser bridge is attached; the page and the model may ask.
   if (parts.join("/") === "api/browser/bridge") {
     return json(res, 200, { connected: hub.browserBridge !== null });
@@ -2033,7 +2056,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     const allowed = new Set([
       "notify", "web_theme", "progress_updates", "next_question",
       "model", "language", "reasoning_effort", "provider", "terminal_prompt", "auto_compact",
-      "font_scale", "keybindings", "update_channel", "update_url",
+      "font_scale", "keybindings", "update_channel", "update_url", "computer_enabled", "browser_enabled",
     ]);
     // A shell is chosen from what this machine has: an id that is not one of them would leave
     // every new terminal with a tab that cannot open. Clearing the choice (null) is always allowed.
@@ -2368,6 +2391,39 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     return json(res, 404, { error: "Not found." });
   }
 
+  // The goal bar's own actions: pause, resume or drop this conversation's goal.
+  if (parts[0] === "api" && parts[1] === "sessions" && parts.length === 5 && parts[3] === "goal") {
+    const c = session(parts[2]);
+    const action = parts[4];
+    if (action !== "pause" && action !== "resume" && action !== "clear") {
+      return json(res, 404, { error: "Not found." });
+    }
+    const result = c.actOnGoal(action);
+    if (result.ok) return json(res, 200, { ok: true, state: c.state() });
+    const message = result.code === "no-goal" ? "This conversation has no goal."
+      : result.code === "not-active" ? "Only an active goal can be paused."
+        : "Only a paused goal can be resumed.";
+    return json(res, 409, { ok: false, code: result.code, error: message });
+  }
+
+  // Assign this session to an SSH host (or back to this computer), and probe one host.
+  if (parts[0] === "api" && parts[1] === "sessions" && parts.length === 5 && parts[3] === "ssh") {
+    const c = session(parts[2]);
+    if (parts[4] === "set") {
+      const alias = typeof data.alias === "string" ? data.alias : "";
+      const remoteCwd = typeof data.remote_cwd === "string" ? data.remote_cwd : "";
+      const result = c.setSsh(alias, remoteCwd, typeof data.port === "number" ? data.port : undefined, typeof data.identity_file === "string" ? data.identity_file : undefined);
+      if (result.ok) return json(res, 200, { ok: true, state: c.state() });
+      return json(res, 400, { ok: false, code: result.code, error: "The folder on that host must be an absolute path." });
+    }
+    if (parts[4] === "probe") {
+      const alias = typeof data.alias === "string" ? data.alias : "";
+      const result = await c.sshProbe(alias);
+      return json(res, 200, result);
+    }
+    return json(res, 404, { error: "Not found." });
+  }
+
   // Stop one sub-agent of this conversation. Only a run this service saw start is asked, and only
   // while it is still running; the run ends itself, and the answer says stopped only once it has.
   if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "subagents" && parts.length === 6 && parts[5] === "stop") {
@@ -2557,6 +2613,20 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
   if (parts[0] === "api" && parts[1] === "workbench" && parts.length === 3) {
     return workbenchPost(res, hub, parts[2], data, q);
   }
+  // The global SSH connection registry: created and dropped here, picked by sessions.
+  if (parts.join("/") === "api/ssh-connections") {
+    const alias = typeof data.alias === "string" ? data.alias : "";
+    const remoteCwd = typeof data.remote_cwd === "string" ? data.remote_cwd : "";
+    const portRaw = typeof data.port === "number" ? data.port : undefined;
+    const connection = ensureSshConnection(hub.store.home, alias, remoteCwd, portRaw);
+    if (!connection) return json(res, 400, { error: "That host name or folder cannot be saved: the folder must be an absolute path on the host." });
+    return json(res, 200, { connection, connections: listSshConnections(hub.store.home) });
+  }
+  if (parts.join("/") === "api/ssh-connections/drop") {
+    const id = typeof data.id === "string" ? data.id : "";
+    const removed = id ? removeSshConnection(hub.store.home, id) : false;
+    return json(res, removed ? 200 : 404, { ok: removed, connections: listSshConnections(hub.store.home) });
+  }
   json(res, 404, { error: "Not found." });
 }
 
@@ -2572,6 +2642,15 @@ async function put(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   const data = await bodyOf(req);
   if (parts.join("/") === "api/hooks") {
     return json(res, 200, putUserHooks(hub, data));
+  }
+  if (parts.join("/") === "api/permission-rules") {
+    try {
+      const rules = parsePermissionRules(data.rules);
+      saveSettings({ permission_rules: rules.length ? rules : null }, hub.store.home);
+      return json(res, 200, { rules });
+    } catch (error) {
+      return json(res, 400, { error: error instanceof Error ? error.message : String(error) });
+    }
   }
   json(res, 404, { error: "Not found." });
 }

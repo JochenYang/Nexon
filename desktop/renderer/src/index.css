@@ -338,8 +338,18 @@ textarea,
 
 @layer base {
   * {
-    @apply border-border outline-ring/50;
+    @apply border-border;
     }
+
+  /* Desktop has no keyboard-first workflow: a focus ring reads as a stray selection border
+     around whatever was clicked or tabbed to, so no control paints one. Focus itself, selection
+     and the aria attributes are unchanged — only the visible ring goes, everywhere below. */
+  *:focus,
+  *:focus-visible {
+    outline: none !important;
+    box-shadow: none !important;
+  }
+
   body {
     @apply bg-background text-foreground;
     }

@@ -38,16 +38,16 @@ export function useScrollRestore(open: boolean, marker: string): void {
 }
 
 /**
- * The library's input at the settings' own size. Its default is a composer's field — 44px tall,
- * 16px text, a two-pixel focus ring — which is out of scale beside a settings row; here a field
- * is as tall as the row's other controls, holds 14px text and its ring is one pixel wide.
+ * The library's input at the settings' own size. Its default is a composer's field — 44px tall and
+ * 16px text — which is out of scale beside a settings row; here a field is as tall as the row's
+ * other controls and holds 14px text.
  */
 export function Input({ classNames, ...props }: InputProps) {
   return (
     <LibraryInput
       classNames={{
         ...classNames,
-        field: cn("h-8 rounded-lg ring-0 data-[state=focused]:ring-1 data-[state=focused]:ring-ring/30", classNames?.field),
+        field: cn("h-8 rounded-lg ring-0", classNames?.field),
         input: cn("text-body", classNames?.input),
       }}
       {...props}

@@ -16,6 +16,7 @@ export type PanelLocale = (typeof PANEL_LOCALES)[number];
 const en = {
   // Panel names. `PANELS[].label` is one of these keys.
   files: "Files",
+  image: "Picture",
   git: "Git",
   terminal: "Terminal",
   context: "Context",
@@ -26,6 +27,9 @@ const en = {
 
   // What the launcher says about each panel. `PANELS[].description` is one of these keys.
   filesDesc: "Browse and open the files in this folder.",
+  imageDesc: "The picture a tool saw, beside the conversation.",
+  panelImageEmpty: "Press a picture in the conversation to open it here.",
+  panelImageMissing: "That picture can no longer be read from disk.",
   gitDesc: "Status, diffs, branches and commits.",
   terminalDesc: "Real shells for this folder, with tabs.",
   contextDesc: "What fills the context window, item by item.",
@@ -304,6 +308,7 @@ export type PanelStringKey = keyof typeof en;
 
 const zhCN: Record<PanelStringKey, string> = {
   files: "文件",
+  image: "图片",
   git: "Git",
   terminal: "终端",
   context: "上下文",
@@ -314,6 +319,9 @@ const zhCN: Record<PanelStringKey, string> = {
 
   // 启动栏里每个面板的说明。`PANELS[].description` 是这里的键。
   filesDesc: "浏览并打开此文件夹里的文件。",
+  imageDesc: "工具看到的图片，在对话旁边查看。",
+  panelImageEmpty: "在对话里点一张图片，就会在这里打开。",
+  panelImageMissing: "这张图片已经无法从磁盘读到了。",
   gitDesc: "状态、差异、分支与提交。",
   terminalDesc: "此文件夹的真实终端，支持多标签。",
   contextDesc: "上下文窗口被什么占满，逐项列出。",
@@ -581,6 +589,7 @@ const zhCN: Record<PanelStringKey, string> = {
 
 const ja: Record<PanelStringKey, string> = {
   files: "ファイル",
+  image: "画像",
   git: "Git",
   terminal: "ターミナル",
   context: "コンテキスト",
@@ -591,6 +600,9 @@ const ja: Record<PanelStringKey, string> = {
 
   // ランチャーが各パネルについて書く一言。`PANELS[].description` はこのキー。
   filesDesc: "このフォルダーのファイルを一覧して開きます。",
+  imageDesc: "ツールが見た画像を、会話の横で表示します。",
+  panelImageEmpty: "会話の画像を押すと、ここで開きます。",
+  panelImageMissing: "この画像はもうディスクから読めません。",
   gitDesc: "状態、差分、ブランチ、コミット。",
   terminalDesc: "このフォルダーの実ターミナル。タブ対応。",
   contextDesc: "コンテキストウィンドウの内訳を項目ごとに。",
@@ -858,6 +870,7 @@ const ja: Record<PanelStringKey, string> = {
 
 const ko: Record<PanelStringKey, string> = {
   files: "파일",
+  image: "이미지",
   git: "Git",
   terminal: "터미널",
   context: "컨텍스트",
@@ -868,6 +881,9 @@ const ko: Record<PanelStringKey, string> = {
 
   // 실행기가 각 패널에 대해 보여 주는 한 줄. `PANELS[].description` 는 이 키.
   filesDesc: "이 폴더의 파일을 둘러보고 엽니다.",
+  imageDesc: "도구가 본 이미지를 대화 옆에서 봅니다.",
+  panelImageEmpty: "대화의 이미지를 누르면 여기에서 열립니다.",
+  panelImageMissing: "이 이미지는 더 이상 디스크에서 읽을 수 없습니다.",
   gitDesc: "상태, 차이, 브랜치, 커밋.",
   terminalDesc: "이 폴더의 실제 터미널, 탭 지원.",
   contextDesc: "컨텍스트 윈도우를 무엇이 차지했는지 항목별로.",
@@ -1135,6 +1151,7 @@ const ko: Record<PanelStringKey, string> = {
 
 const fr: Record<PanelStringKey, string> = {
   files: "Fichiers",
+  image: "Image",
   git: "Git",
   terminal: "Terminal",
   context: "Contexte",
@@ -1145,6 +1162,9 @@ const fr: Record<PanelStringKey, string> = {
 
   // Ce que le lanceur dit de chaque panneau. `PANELS[].description` est l'une de ces clés.
   filesDesc: "Parcourir et ouvrir les fichiers de ce dossier.",
+  imageDesc: "L'image qu'un outil a vue, à côté de la conversation.",
+  panelImageEmpty: "Appuyez sur une image de la conversation pour l'ouvrir ici.",
+  panelImageMissing: "Cette image n'est plus lisible sur le disque.",
   gitDesc: "État, différences, branches et commits.",
   terminalDesc: "De vrais terminaux pour ce dossier, avec onglets.",
   contextDesc: "Ce qui remplit la fenêtre de contexte, poste par poste.",
@@ -1412,6 +1432,7 @@ const fr: Record<PanelStringKey, string> = {
 
 const es: Record<PanelStringKey, string> = {
   files: "Archivos",
+  image: "Imagen",
   git: "Git",
   terminal: "Terminal",
   context: "Contexto",
@@ -1422,6 +1443,9 @@ const es: Record<PanelStringKey, string> = {
 
   // Lo que el lanzador dice de cada panel. `PANELS[].description` es una de estas claves.
   filesDesc: "Explora y abre los archivos de esta carpeta.",
+  imageDesc: "La imagen que vio una herramienta, junto a la conversación.",
+  panelImageEmpty: "Pulsa una imagen de la conversación para abrirla aquí.",
+  panelImageMissing: "Esa imagen ya no se puede leer del disco.",
   gitDesc: "Estado, diferencias, ramas y confirmaciones.",
   terminalDesc: "Terminales reales para esta carpeta, con pestañas.",
   contextDesc: "Qué llena la ventana de contexto, punto por punto.",

@@ -116,18 +116,20 @@ test("policy: read-only commands pass and known bypasses count as changes", () =
     // Full access is the mode that stops asking; the refusals above still stand there.
     assert.equal(decide(command, "full", "C:/work").action, "allow", `full: ${command}`);
   }
-  // A write whose target is outside stays a refusal in every mode.
+  // A write whose target is outside is refused in the modes that keep the folder; full access is
+  // the person's decision to stop being asked, and does not keep it.
   for (const command of ["rg --hostname-bin=/tmp/x x .", "echo $(rm -rf /tmp/x)", "ls;${IFS}rm -rf x"]) {
-    for (const mode of ["plan", "confirm", "autonomous", "full"] as const) {
+    for (const mode of ["plan", "confirm", "autonomous"] as const) {
       const verdict = decide(command, mode, "C:/work");
       assert.equal(verdict.action, "deny", `${mode}: ${command}`);
       assert.equal(verdict.reason, "sandbox", `${mode}: ${command}`);
       assert.match(String(verdict.message), /outside the working folder/, `${mode}: ${command}`);
     }
+    assert.equal(decide(command, "full", "C:/work").action, "allow", `full: ${command}`);
   }
 });
 
-test("policy: a change outside the folder is refused in every mode", () => {
+test("policy: a change outside the folder is refused, except in full access", () => {
   const outside = [
     "rm -rf /tmp/x", "rm -rf ..", "cd /tmp && rm x", "cp f /tmp/", "echo x > $HOME/f",
     "ln -s /tmp/x link", "cd $HOME && rm x", "rm -rf C:/outside/x",
@@ -137,7 +139,7 @@ test("policy: a change outside the folder is refused in every mode", () => {
     "cp -t/tmp f", "sort -o/tmp/x f", "unzip -d/tmp a.zip", "tar -C/tmp -xf a.tgz",
   ];
   for (const command of outside) {
-    for (const mode of ["plan", "confirm", "autonomous", "full"] as const) {
+    for (const mode of ["plan", "confirm", "autonomous"] as const) {
       const verdict = decide(command, mode, "C:/work");
       assert.equal(verdict.action, "deny", `${mode}: ${command}`);
       assert.equal(verdict.reason, "sandbox", `${mode}: ${command}`);
@@ -147,6 +149,8 @@ test("policy: a change outside the folder is refused in every mode", () => {
         : /outside the working folder/;
       assert.match(String(verdict.message), expected, `${mode}: ${command}`);
     }
+    // Full access runs it: nobody is left to answer the question, and that is the mode's decision.
+    assert.equal(decide(command, "full", "C:/work").action, "allow", `full: ${command}`);
   }
   // A read outside still asks (or runs in full access); only the change is refused.
   for (const command of ["cat /etc/hosts", "ls ..", "cd /tmp && cat x"]) {
@@ -154,7 +158,8 @@ test("policy: a change outside the folder is refused in every mode", () => {
     assert.equal(decide(command, "full", "C:/work").action, "allow", command);
   }
   assert.equal(decide("echo x > f", "autonomous", "C:/work").action, "allow");
-  assert.equal(decide("rm f", "autonomous", "C:/work").action, "allow");
+  assert.equal(decide("rm f", "autonomous", "C:/work").action, "ask", "autonomous asks about a deletion");
+  assert.equal(decide("rm f", "full", "C:/work").action, "allow");
   assert.equal(decide("echo x > f", "full", "C:/work").action, "allow");
 });
 
@@ -462,7 +467,7 @@ test("mode autonomous: a change inside the folder runs on its own", async () => 
   }
 });
 
-test("mode full: a change outside the folder is refused", async () => {
+test("mode full: a change outside the folder runs, as the mode says it will", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-full-"));
   const project = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-project-"));
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-outside-"));
@@ -474,9 +479,8 @@ test("mode full: a change outside the folder is refused", async () => {
     await fetch(`${origin}/api/sessions/${id}/message`, { method: "POST", headers, body: JSON.stringify({ text: "go" }) });
     const events = await finished;
     const end = events.find((ev) => ev.type === "tool_end") as Record<string, unknown> | undefined;
-    assert.equal(end?.status, "denied", "full access does not widen the folder for writes");
-    assert.match(String(end?.output), /outside the working folder/);
-    assert.equal(fs.existsSync(file), false);
+    assert.equal(end?.status, "exit 0", "full access runs a write outside the folder");
+    assert.equal(fs.existsSync(file), true);
   } finally {
     running.hub.close();
     running.http.close();
@@ -741,6 +745,34 @@ test("policy: a Git Bash drive path is the folder it names, not a folder called 
     "cd /c && echo x > /c/Users/Administrator/.nexon/workspaces/assistant/a.log",
     "echo x > //c/Users/Administrator/.nexon/workspaces/assistant/a.log",
   ]) {
-    assert.equal(decide(command, "full", cwd).reason, "sandbox", command);
+    for (const mode of ["confirm", "autonomous"] as const) {
+      assert.equal(decide(command, mode, cwd).reason, "sandbox", `${mode}: ${command}`);
+    }
+    assert.equal(decide(command, "full", cwd).action, "allow", `full: ${command}`);
+  }
+});
+
+test("policy: a deletion or a thrown-away edit asks in autonomous mode; ordinary work does not", () => {
+  const cwd = "C:/work";
+  for (const command of [
+    "rm -rf build", "rmdir out", "find . -delete", "find . -name x -exec rm -rf {} +", "Remove-Item -Recurse x",
+    "git clean -fdx", "git clean -fd", "git clean --force",
+    "git checkout -- .", "git checkout .", "git checkout -f .", "git checkout --force .", "git restore .", "git restore src/a.ts",
+    "git push -f", "git push --force", "git push origin +main",
+    "git -C . reset --hard HEAD~1", "git -C . clean -fd", "git -C . push --force", "git --no-pager stash clear",
+    "git branch -d merged", "git branch -D wip", "git branch --delete wip", "git reflog expire --expire=now --all",
+    "sudo rm -rf src", "X=1 rm -rf src", "DROP TABLE t", "DELETE FROM t WHERE id = 1",
+  ]) {
+    const verdict = decide(command, "autonomous", cwd);
+    assert.equal(verdict.action, "ask", command);
+    assert.equal(verdict.reason, "dangerous", command);
+    assert.equal(decide(command, "full", cwd).action, "allow", `full: ${command}`);
+  }
+  // A word that happens to be a deletion command is not one: the command word is what counts.
+  for (const command of [
+    "mkdir rd", "git commit -m \"fix format\"", "git status", "git log --format=%H",
+    "git reflog", "git restore --staged src/a.ts", "git clean -n -fd", "git clean -fn", "git checkout -b feat",
+  ]) {
+    assert.equal(decide(command, "autonomous", cwd).action, "allow", command);
   }
 });

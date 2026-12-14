@@ -242,7 +242,11 @@ test("skillPrompt: the budget follows a share of the context window", () => {
 
   // The share is bounded at both ends: a tiny window still gets the floor, a huge one the ceiling.
   assert.equal(skillPrompt(skills, { contextWindowTokens: 1_000 }).length, 2000);
-  assert.equal(skillPrompt(skills, { contextWindowTokens: 10_000_000 }).length, 8000);
+  // The ceiling is the cap, not a guarantee the list reaches it: 40 skills end before 8,000
+  // characters, and the block is then exactly the whole list.
+  const huge = skillPrompt(skills, { contextWindowTokens: 10_000_000 });
+  assert.ok(huge.length <= 8000, `huge window length=${huge.length}`);
+  assert.ok(huge.length > legacy.length, "a huge window keeps more than the legacy cap");
 
   // An explicit cap wins over a window, and the ratio is adjustable.
   assert.equal(skillPrompt(skills, { maxChars: 300, contextWindowTokens: 200_000 }).length, 300);
@@ -505,7 +509,7 @@ test("commands: project commands override user commands and expose frontmatter",
 
   const commands = listCommands({ home, cwd });
   const names = commands.map((command) => command.name);
-  assert.deepEqual(names, ["compact", "hint", "init", "review"], "commands are sorted by name, Nexon's own among them");
+  assert.deepEqual(names, ["compact", "goal", "hint", "init", "review"], "commands are sorted by name, Nexon's own among them");
 
   const review = commands.find((command) => command.name === "review");
   assert.equal(review?.source, "project");
@@ -523,8 +527,15 @@ test("commands: Nexon's own are offered in an empty folder, and a file of the sa
   const cwd = tmpDir("commands-builtin-cwd");
 
   const empty = listCommands({ home, cwd });
-  assert.deepEqual(empty.map((command) => command.name), ["compact", "init"]);
+  assert.deepEqual(empty.map((command) => command.name), ["compact", "goal", "init"]);
   assert.ok(empty.every((command) => command.source === "builtin" && command.path === "" && command.body.length > 0));
+  // The goal command is a prompt for the goal tool: it says what to set, what to read, and that a
+  // cap comes only from a number the person stated.
+  const goal = empty.find((command) => command.name === "goal");
+  assert.equal(goal?.argumentHint, "objective");
+  assert.match(goal?.body ?? "", /action "set"/);
+  assert.match(goal?.body ?? "", /action "get"/);
+  assert.match(goal?.body ?? "", /only the caps it states/);
 
   write(path.join(home, "commands", "init.md"), "---\ndescription: our own init\n---\nProject init: $ARGUMENTS\n");
   const replaced = listCommands({ home, cwd });

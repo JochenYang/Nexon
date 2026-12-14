@@ -198,7 +198,7 @@ export function AttachmentRow({
               onClick={() => onAudioToggle?.(item)}
               whileTap={reduce ? undefined : { scale: 0.94 }}
               transition={SPRING_PRESS}
-              className="grid size-9 shrink-0 place-items-center rounded-full bg-primary text-primary-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+              className="grid size-9 shrink-0 place-items-center rounded-full bg-primary text-primary-foreground outline-none    "
             >
               <AnimatePresence mode="wait" initial={false}>
                 <motion.span
@@ -238,7 +238,7 @@ export function AttachmentRow({
                 target="_blank"
                 rel="noreferrer noopener"
                 aria-label={t("open", { name: item.name })}
-                className="grid size-8 shrink-0 place-items-center rounded-full text-muted-foreground outline-none transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                className="grid size-8 shrink-0 place-items-center rounded-full text-muted-foreground outline-none transition-colors hover:bg-muted hover:text-foreground  "
               >
                 <ExternalLink className="size-4" />
               </a>

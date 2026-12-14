@@ -957,7 +957,7 @@ function TabCard({ icon: Icon, label, count, active, onClick, testId }: {
       onClick={onClick}
       className={cn(
         "flex min-w-0 items-center gap-2 rounded-lg border border-border px-3 py-2 text-left outline-none transition-colors",
-        "focus-visible:ring-2 focus-visible:ring-ring",
+        " ",
         active ? "bg-muted text-foreground" : "bg-background text-muted-foreground hover:bg-hover hover:text-foreground",
       )}
     >
@@ -965,6 +965,66 @@ function TabCard({ icon: Icon, label, count, active, onClick, testId }: {
       <span className="min-w-0 flex-1 truncate text-caption">{label}</span>
       {count === null ? null : <span className="shrink-0 text-caption text-tertiary">{count}</span>}
     </button>
+  );
+}
+
+/**
+ * The person's own permission rules, edited as the list the service stores: one object per call.
+ * They are validated by the service, so a bad entry comes back with the reason rather than being
+ * silently dropped; the editor keeps what was typed so it can be fixed.
+ */
+function RulesCard() {
+  const { t } = useSettingsStrings();
+  const [text, setText] = useState("[]");
+  const [problem, setProblem] = useState<string | null>(null);
+  const [saved, setSaved] = useState(false);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    void api.permissionRules()
+      .then((data) => {
+        if (!alive) return;
+        setText(JSON.stringify(data.rules, null, 2));
+        // A list the service cannot read is one the gate refuses on: the page says so instead of
+        // showing an empty list that reads as "no rules".
+        if (data.error) setProblem(data.error);
+      })
+      .catch((error: unknown) => { if (alive) setProblem(why(error)); });
+    return () => { alive = false; };
+  }, []);
+  const save = () => {
+    setProblem(null);
+    setSaved(false);
+    let parsed: unknown;
+    try {
+      parsed = text.trim() ? JSON.parse(text) : [];
+    } catch {
+      setProblem(t("rulesInvalid", { error: "not valid JSON" }));
+      return;
+    }
+    setBusy(true);
+    void api.savePermissionRules(parsed as Parameters<typeof api.savePermissionRules>[0])
+      .then((data) => {
+        setText(JSON.stringify(data.rules, null, 2));
+        setSaved(true);
+      })
+      .catch((error: unknown) => setProblem(t("rulesInvalid", { error: why(error) })))
+      .finally(() => setBusy(false));
+  };
+  return (
+    <Card title={t("cardRules")} actions={<Button size="sm" variant="outline" disabled={busy} onClick={save}>{t("rulesSave")}</Button>}>
+      <div className="flex flex-col gap-2 p-4" data-testid="rules-card">
+        <p className="text-caption text-tertiary">{t("rulesHint")}</p>
+        <Textarea
+          data-testid="rules-editor"
+          className="[&_textarea]:min-h-40 [&_textarea]:font-mono [&_textarea]:text-caption"
+          value={text}
+          onChange={(next) => { setText(next); setSaved(false); }}
+        />
+        {problem ? <Problem reason={problem} title={t("rulesNotSaved")} testId="rules-failure" /> : null}
+        {saved ? <p className="text-caption text-tertiary" data-testid="rules-saved">{t("rulesSaved")}</p> : null}
+      </div>
+    </Card>
   );
 }
 
@@ -1101,6 +1161,7 @@ export function ToolsPage({ session, settings, change }: {
       {tab === "hooks" ? (
         <HooksCard others={data?.hooks ?? null} othersFailed={failures.hooks} reload={reload} />
       ) : null}
+      <RulesCard />
     </>
   );
 }

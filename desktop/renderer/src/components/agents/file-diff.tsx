@@ -199,7 +199,7 @@ export function FileDiff({
         aria-expanded={currentOpen}
         aria-controls={contentId}
         onClick={() => setOpen(!currentOpen)}
-        className="group flex min-h-9 w-full items-center gap-2 rounded-full py-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+        className="group flex min-h-9 w-full items-center gap-2 rounded-full py-1 text-left outline-none    "
       >
         <FileCode2
           aria-hidden="true"
@@ -331,7 +331,7 @@ export function FileDiff({
                     onClick={handleCopy}
                     whileTap={reduce ? undefined : { scale: 0.95 }}
                     transition={SPRING_PRESS}
-                    className="grid size-7 place-items-center rounded-full border border-border bg-background text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                    className="grid size-7 place-items-center rounded-full border border-border bg-background text-muted-foreground outline-none transition-colors hover:text-foreground  "
                   >
                     <IconSwap id={copied ? "copied" : "copy"}>
                       {copied ? (

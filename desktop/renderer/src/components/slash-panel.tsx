@@ -10,7 +10,7 @@
  * the arrow keys and Enter keep working while focus stays in the prompt.
  */
 
-import { Info, Search } from "lucide-react";
+import { Command, FilePlus2, Info, Scissors, Search, Sparkles, Target } from "lucide-react";
 import { AgentDisclosure } from "@/components/agents/agent-disclosure";
 import { Button } from "@/components/motion/button";
 import { cn } from "@/lib/utils";
@@ -63,6 +63,16 @@ export function slashMatches(query: string, name: string, description: string): 
 
 const ROW = "h-auto w-full items-start justify-start gap-2 rounded-lg px-2 py-1.5 text-left font-normal";
 
+/** The mark of one row: each built-in command keeps its own, everything else shares the rest. */
+export function SlashKindIcon({ name, skill = false, className }: { name: string; skill?: boolean; className?: string }) {
+  const cls = className ?? "size-3.5 shrink-0";
+  if (skill) return <Sparkles className={cls} aria-hidden="true" />;
+  if (name === "goal") return <Target className={cls} aria-hidden="true" />;
+  if (name === "compact") return <Scissors className={cls} aria-hidden="true" />;
+  if (name === "init") return <FilePlus2 className={cls} aria-hidden="true" />;
+  return <Command className={cls} aria-hidden="true" />;
+}
+
 /** The word for where a command or a skill comes from. */
 function sourceWord(source: string | undefined, labels: SlashPanelLabels): string {
   if (source === "builtin") return labels.builtin;
@@ -92,7 +102,10 @@ export function SlashPanel({ query, commands, skills, active, labels, onPickComm
                   <Button variant="ghost" data-testid={`slash-command-${command.name}`} data-active={index === active || undefined}
                     onClick={() => onPickCommand(command.name)}
                     className={cn(ROW, index === active && "bg-muted")}>
-                    <span className="shrink-0 font-mono text-caption font-semibold text-foreground">/{command.name}</span>
+                    <span className="flex shrink-0 items-center gap-1.5 font-mono text-caption font-semibold text-foreground">
+                      <SlashKindIcon name={command.name} className="size-icon-s shrink-0 text-muted-foreground" />
+                      /{command.name}
+                    </span>
                     <span className="min-w-0 flex-1 truncate text-caption text-tertiary">
                       {sourceWord(command.source, labels)} · {command.description}
                     </span>
@@ -114,7 +127,10 @@ export function SlashPanel({ query, commands, skills, active, labels, onPickComm
                     <Button variant="ghost" data-testid={`slash-skill-${skill.name}`} data-active={at === active || undefined}
                       onClick={() => onPickSkill(skill.name)}
                       className={cn(ROW, at === active && "bg-muted")}>
-                      <span className="shrink-0 font-mono text-caption font-semibold text-foreground">${skill.name}</span>
+                      <span className="flex shrink-0 items-center gap-1.5 font-mono text-caption font-semibold text-foreground">
+                        <SlashKindIcon name={skill.name} skill className="size-icon-s shrink-0 text-muted-foreground" />
+                        ${skill.name}
+                      </span>
                       <span className="min-w-0 flex-1 truncate text-caption text-tertiary">
                         {sourceWord(skill.source, labels)} · {skill.description}
                       </span>

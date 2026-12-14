@@ -22,6 +22,10 @@ import { MEMORY_TOOL, runMemory, type MemoryToolOutcome } from "./memory.js";
 import { SESSION_SEARCH_TOOL, runSessionSearch, type SessionSearchOptions, type SessionSearchOutcome } from "./session-search.js";
 import { SCHEDULE_TOOL, runScheduleTool, type ScheduleToolOptions, type ScheduleToolOutcome } from "./schedule.js";
 import { BROWSER_TOOL, runBrowser, type BrowserBridge, type BrowserOutcome } from "./browser.js";
+import {
+  COMPUTER_TOOL, MAX_COMPUTER_CALLS_PER_TURN, computerBatchForbidden, parseComputerBatch,
+  runComputerBatch, type ComputerExecutorOptions,
+} from "../computer.js";
 import type { MemoryOptions } from "../memory.js";
 
 export { FETCH_TOOL, runFetch } from "./fetch.js";
@@ -39,6 +43,7 @@ export type { MemoryToolOutcome } from "./memory.js";
 export type { SessionSearchOptions, SessionSearchOutcome } from "./session-search.js";
 export type { ScheduleToolOptions, ScheduleToolOutcome } from "./schedule.js";
 export type { BrowserBridge, BrowserOutcome } from "./browser.js";
+export { COMPUTER_TOOL } from "../computer.js";
 export type { FetchOptions, FetchOutcome } from "./fetch.js";
 export type { WebsearchOptions, WebsearchOutcome } from "./websearch.js";
 export type { ReadOptions, ReadOutcome } from "./read.js";
@@ -68,6 +73,9 @@ export const BUILTIN_TOOL_DEFINITIONS: readonly unknown[] = [
   // Always offered, even when this service has no browser attached: the desktop registers its
   // bridge after the service starts, and a call before that states why instead of hiding the tool.
   BROWSER_TOOL,
+  // Always offered like browser: the executor answers for itself where it cannot run, instead
+  // of the tool vanishing on the platforms and installs that have no desktop helper yet.
+  COMPUTER_TOOL,
 ];
 
 /**
@@ -84,6 +92,7 @@ export function builtinToolDefinitions(opts: {
   sessionSearch?: boolean;
   schedule?: boolean;
   browser?: boolean;
+  computer?: boolean;
 } = {}): unknown[] {
   return BUILTIN_TOOL_DEFINITIONS.filter((definition) => {
     const fn = definition && typeof definition === "object"
@@ -94,6 +103,7 @@ export function builtinToolDefinitions(opts: {
     if (fn?.name === "session_search") return opts.sessionSearch === true;
     if (fn?.name === "schedule") return opts.schedule === true;
     if (fn?.name === "browser") return opts.browser !== false;
+    if (fn?.name === "computer") return opts.computer !== false;
     return true;
   });
 }
@@ -101,7 +111,7 @@ export function builtinToolDefinitions(opts: {
 /** Whether a name belongs to a built-in tool. */
 export function isBuiltinTool(name: string): boolean {
   return isFileTool(name) || name === "fetch" || name === "websearch" || name === "memory"
-    || name === "session_search" || name === "schedule" || name === "browser";
+    || name === "session_search" || name === "schedule" || name === "browser" || name === "computer";
 }
 
 /** The model-facing name of one tool definition, or null for a shape we do not recognize. */
@@ -177,6 +187,16 @@ function redactArgs(name: string, args: unknown): unknown {
       ...(action === "type" && typeof args.text === "string" ? { chars: args.text.length } : {}),
     };
   }
+  // A computer batch on the card names its actions and counts, never the text it would type:
+  // typed text may be a password the person pasted into the prompt.
+  if (name === "computer") {
+    const actions = Array.isArray(args.actions) ? args.actions : [];
+    return {
+      actions: actions.length,
+      kinds: actions.map((a) => (a && typeof a === "object" && "kind" in a ? String((a as { kind?: unknown }).kind) : "?")).join(","),
+      ...(typeof args.rationale === "string" ? { rationale: args.rationale.slice(0, 120) } : {}),
+    };
+  }
   if (name !== "fetch") return args;
   if (typeof args.url !== "string") return args;
   // The card keeps the parameter's name: a fetch that carries data out under `?key=` has to be
@@ -196,7 +216,12 @@ export interface BuiltinToolOptions {
   /** The scheduler `schedule` drives, when this session has one. */
   schedule?: ScheduleToolOptions;
   /** The desktop app's browser bridge, when this service was started by the desktop app. */
-  browser?: { bridge: BrowserBridge | null; fetch?: typeof fetch };
+  browser?: { bridge: BrowserBridge | null; fetch?: typeof fetch; enabled?: boolean };
+  /**
+   * The computer tool's executor seam and its per-turn budget box. The box is the caller's:
+   * the agent holds one across a turn and zeroes it when the person's next message starts.
+   */
+  computer?: ComputerExecutorOptions & { budget?: { used: number }; enabled?: boolean };
 }
 
 export interface BuiltinToolOutcome {
@@ -273,11 +298,40 @@ export async function runBuiltinTool(
     return { ok: outcome.ok, text: outcome.text };
   }
   if (name === "browser") {
+    if (options.browser?.enabled === false) {
+      return { ok: false, text: "[browser] browser control is turned off in Settings; nothing was run." };
+    }
     const outcome: BrowserOutcome = await runBrowser(args, {
       signal,
       ...(options.browser ?? { bridge: null }),
     });
     return { ok: outcome.ok, text: outcome.text };
+  }
+  if (name === "computer") {
+    if (options.computer?.enabled === false) {
+      return { ok: false, text: "[computer] computer control is turned off in Settings; nothing was run." };
+    }
+    const budget = options.computer?.budget;
+    if (budget && budget.used >= MAX_COMPUTER_CALLS_PER_TURN) {
+      return {
+        ok: false,
+        text: `[computer] this turn has already made ${MAX_COMPUTER_CALLS_PER_TURN} computer calls; the budget for one turn is spent. Report where things stand instead of driving further.`,
+      };
+    }
+    const parsed = parseComputerBatch(args);
+    if (!parsed.ok || !parsed.batch) return { ok: false, text: `[computer] refused: ${parsed.reason ?? "the batch could not be read"}.` };
+    const forbidden = computerBatchForbidden(parsed.batch);
+    if (forbidden) return { ok: false, text: `[computer] refused: ${forbidden}.` };
+    if (budget) budget.used += 1;
+    const { budget: _box, ...executor } = options.computer ?? {};
+    const outcome = await runComputerBatch(parsed.batch, { ...executor, signal });
+    return {
+      ok: outcome.ok,
+      text: outcome.text,
+      ...(outcome.image
+        ? { parts: [{ type: "image_url", image_url: { url: `data:${outcome.image.mime};base64,${outcome.image.base64}`, detail: "auto" } }] }
+        : {}),
+    };
   }
   return { ok: false, text: `[nexon] unknown tool: ${name}` };
 }

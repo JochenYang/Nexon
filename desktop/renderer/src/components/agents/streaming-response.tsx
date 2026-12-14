@@ -130,7 +130,7 @@ export function ResponseAction({
         className={cn(
           // A foreground tint, not bg-muted: muted is the bubble colour, so a
           // muted hover would vanish inside a soft bubble.
-          "grid size-7 place-items-center rounded-full text-muted-foreground outline-none transition-colors hover:bg-foreground/[0.06] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
+          "grid size-7 place-items-center rounded-full text-muted-foreground outline-none transition-colors hover:bg-foreground/[0.06] hover:text-foreground  ",
           active && "bg-foreground/[0.06] text-foreground",
           disabled && "cursor-not-allowed opacity-40 hover:bg-transparent hover:text-muted-foreground",
         )}
@@ -279,7 +279,7 @@ export function StreamingResponse({
                   aria-expanded={currentSourcesOpen}
                   aria-controls={sourcesContentId}
                   onClick={() => setSourcesOpen(!currentSourcesOpen)}
-                  className="group ml-1 inline-flex min-h-7 items-center gap-2 rounded-full px-1.5 text-xs text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                  className="group ml-1 inline-flex min-h-7 items-center gap-2 rounded-full px-1.5 text-xs text-muted-foreground outline-none transition-colors hover:text-foreground  "
                 >
                   <CitationStack citations={sources} />
                   <span className="tabular-nums">

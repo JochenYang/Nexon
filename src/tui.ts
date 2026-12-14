@@ -17,7 +17,9 @@ import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { Agent } from "./agent.js";
-import { MODES, decide, decideBuiltinTool, type PermissionMode } from "./policy.js";
+import { MODES, decide, decideBuiltinTool, hasBuiltinVerdict, type PermissionMode } from "./policy.js";
+import { nexonHome } from "./session.js";
+import { storedRuleVerdict } from "./permission-rules.js";
 import { buildApprovalPreview, formatApprovalPreview, type ApprovalPreview } from "./approval-preview.js";
 import { commandShape } from "./progress.js";
 import { isFileTool } from "./tools/index.js";
@@ -211,6 +213,8 @@ class Tui {
   private readonly input: TuiInput;
   private readonly output: TuiOutput;
   private readonly cwd: string;
+  /** Where the person's settings and rules live: the same store every other entry uses. */
+  private readonly home: string;
   private readonly agent: Agent;
   private readonly decoder = new StringDecoder("utf8");
   private readonly colors: boolean;
@@ -262,6 +266,7 @@ class Tui {
     this.input = (opts.input ?? process.stdin) as TuiInput;
     this.output = (opts.output ?? process.stdout) as TuiOutput;
     this.cwd = path.resolve(typeof opts.cwd === "string" && opts.cwd.trim() ? opts.cwd : process.cwd());
+    this.home = typeof opts.home === "string" && opts.home.trim() ? path.resolve(opts.home) : nexonHome();
     const requestedMode = typeof opts.mode === "string" ? opts.mode : "";
     this.mode = (MODES as string[]).includes(requestedMode) ? (requestedMode as PermissionMode) : "confirm";
     this.colors = this.output.isTTY === true && !("NO_COLOR" in process.env);
@@ -431,25 +436,41 @@ class Tui {
   /** The permission mode decides; `ask` becomes a y/n prompt in the input row. */
   private async gate(command: string, tool?: { name: string; args: unknown }): Promise<"allow" | "deny"> {
     if (typeof command !== "string" || !command.trim()) return "allow";
-    const verdict = tool
-      ? decideBuiltinTool(tool.name, tool.args, this.mode, this.cwd)
-      : decide(command, this.mode, this.cwd);
-    if (verdict.action === "allow") return "allow";
-    if (verdict.action === "deny") {
+    const gated = tool !== undefined && hasBuiltinVerdict(tool.name);
+    const verdict = gated
+      ? decideBuiltinTool(tool!.name, tool!.args, this.mode, this.cwd, undefined, this.home)
+      : decide(command, this.mode, this.cwd, undefined, this.home);
+    // The person's own rules apply here exactly as they do in the window: a deny refuses, an
+    // allow answers a question, and a list that cannot be read refuses rather than vanishing.
+    const ruled = storedRuleVerdict(
+      this.home,
+      this.mode,
+      tool?.name ?? "bash",
+      command,
+      tool && typeof tool.args === "object" && tool.args !== null && !Array.isArray(tool.args)
+        ? tool.args as Record<string, unknown>
+        : {},
+      verdict,
+    ) ?? verdict;
+    if (ruled.action === "allow") return "allow";
+    if (ruled.action === "deny") {
       // A credential read is refused by policy in every mode; the mode's own name would mislead.
-      this.info(verdict.reason === "credential"
-        ? `凭据文件不读取（任何模式都不允许）: ${command}`
-        : verdict.message
-          ? `未运行（${verdict.message}）: ${command}`
-          : `${this.mode} 模式未运行: ${command}`);
+      this.info(ruled.message
+        ? `未运行（${ruled.message}）: ${command}`
+        : verdict.reason === "credential"
+          ? `凭据文件不读取（任何模式都不允许）: ${command}`
+          : verdict.message
+            ? `未运行（${verdict.message}）: ${command}`
+            : `${this.mode} 模式未运行: ${command}`);
       this.renderNow();
       return "deny";
     }
-    // "Always allow this shape" must not carry over to a network call, a broad read or a file
-    // tool: one fetch stands for every host and every payload, one glob for every file it can
-    // match, and a shape for `write`/`edit` has no path left in it, so it would stand for every file.
-    if (verdict.reason !== "network" && verdict.reason !== "broad" && !isFileTool(tool?.name ?? "")
-      && this.allowedShapes.has(commandShape(command))) return "allow";
+    // "Always allow this shape" must not carry over to a network call, a broad read, a file
+    // tool or a deletion: one fetch stands for every host and every payload, one glob for every
+    // file it can match, a shape for `write`/`edit` has no path left in it, and a deletion
+    // approved once is not a standing permission to delete anything like it.
+    if (verdict.reason !== "network" && verdict.reason !== "broad" && verdict.reason !== "dangerous"
+      && !isFileTool(tool?.name ?? "") && this.allowedShapes.has(commandShape(command))) return "allow";
     return this.askApproval(command, tool ? buildApprovalPreview(tool) : undefined, tool?.name);
   }
 

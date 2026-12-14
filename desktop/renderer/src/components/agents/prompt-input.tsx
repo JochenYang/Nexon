@@ -136,6 +136,14 @@ export interface PromptInputProps extends Omit<
   maxRows?: number;
   /** Extra controls placed between the add menu and the model menu. */
   leadingAction?: ReactNode;
+  /**
+   * A chip shown in place of the draft's head, for a picked slash command or skill: the head
+   * text (`leadingChipPrefix`, trailing space included) stays the value sent, but the prompt
+   * draws the chip there instead and the rest of the text after it. No clicks land on it.
+   */
+  leadingChip?: ReactNode;
+  /** The exact head the chip replaces in what the prompt draws; absent, no chip is drawn. */
+  leadingChipPrefix?: string;
   /** Override any built-in string. */
   labels?: Partial<PromptInputMessages>;
   /** Classes merged onto the form element. */
@@ -161,6 +169,8 @@ export function PromptInput({
   minRows = 2,
   maxRows = 8,
   leadingAction,
+  leadingChip,
+  leadingChipPrefix,
   labels,
   className,
   disabled,
@@ -183,6 +193,12 @@ export function PromptInput({
   const [actionsOpen, setActionsOpen] = useState(false);
   const [modelsOpen, setModelsOpen] = useState(false);
   const currentValue = value ?? internalValue;
+  // The chip stands in for the draft's head (`/goal `, `$beui `): it is drawn before the
+  // textarea and the textarea holds only what follows it, so the caret and the text after the
+  // chip are ordinary textarea text. Sending joins the head back on.
+  const chipActive = Boolean(leadingChip && leadingChipPrefix && currentValue.startsWith(leadingChipPrefix));
+  const chipPrefix = chipActive ? (leadingChipPrefix as string) : "";
+  const displayValue = chipActive ? currentValue.slice(chipPrefix.length) : currentValue;
   const currentModelValue = model ?? internalModel;
   const currentModel = models.find(
     (option) => option.value === currentModelValue,
@@ -198,11 +214,13 @@ export function PromptInput({
   // Escape closes the list for the slash it was opened by, until another one.
   const [dismissedAt, setDismissedAt] = useState(-1);
   const baseId = useId();
+  // The caret counts in the displayed text; the slash word is read in the full text.
+  const fullCaret = caret + chipPrefix.length;
   const slash = commands.length
-    ? /(?:^|\s)\/([\w-]*)$/.exec(currentValue.slice(0, caret))
+    ? /(?:^|\s)\/([\w-]*)$/.exec(currentValue.slice(0, fullCaret))
     : null;
   const query = slash ? slash[1].toLowerCase() : "";
-  const slashAt = slash ? caret - slash[1].length - 1 : -1;
+  const slashAt = slash ? fullCaret - slash[1].length - 1 : -1;
   const matches = slash
     ? commands.filter(
         (command) =>
@@ -223,21 +241,24 @@ export function PromptInput({
   const pickCommand = (command: PromptCommand) => {
     const inserted = `/${command.value} `;
     const next =
-      currentValue.slice(0, slashAt) + inserted + currentValue.slice(caret);
+      currentValue.slice(0, slashAt) + inserted + currentValue.slice(fullCaret);
     const nextCaret = slashAt + inserted.length;
+    // After the pick the chip (when the pick leads the draft) hides [/name ] from the textarea,
+    // so the caret the textarea shows counts text after that head only.
+    const shownPrefix = slashAt === 0 ? inserted.length : chipPrefix.length;
     setValue(next);
-    setCaret(nextCaret);
+    setCaret(nextCaret - shownPrefix);
     onCommand?.(command.value);
     requestAnimationFrame(() => {
       textareaRef.current?.focus({ preventScroll: true });
-      textareaRef.current?.setSelectionRange(nextCaret, nextCaret);
+      textareaRef.current?.setSelectionRange(nextCaret - shownPrefix, nextCaret - shownPrefix);
     });
   };
 
   const resizeTextarea = useCallback(() => {
     const textarea = textareaRef.current;
     const measurement = measurementRef.current;
-    if (!textarea || !measurement || textarea.value !== currentValue) return;
+    if (!textarea || !measurement || textarea.value !== displayValue) return;
 
     const lineHeight = 24;
     const nextHeight = Math.min(
@@ -321,15 +342,53 @@ export function PromptInput({
         className,
       )}
     >
-      <div
-        ref={measurementRef}
-        aria-hidden="true"
-        className="pointer-events-none invisible absolute inset-x-2 top-0 whitespace-pre-wrap px-2 text-sm leading-6 [overflow-wrap:break-word]"
-      >
-        {`${currentValue}\u200b`}
-      </div>
-
-      {/* The list rises a few px out of the input as it fades in, and drops
+      {/* The chip, when the draft leads with a picked command or skill, sits at the head of the
+          first text row; the textarea beside it holds only what follows the chip. */}
+      <div className="flex items-start gap-1.5 px-2">
+        {chipActive ? (
+          <span aria-hidden="true" className="mt-[0.45rem] flex h-6 shrink-0 items-center" data-testid="prompt-chip">
+            {leadingChip}
+          </span>
+        ) : null}
+        <div className="relative min-w-0 flex-1">
+          <div
+            ref={measurementRef}
+            aria-hidden="true"
+            className="pointer-events-none invisible absolute inset-0 whitespace-pre-wrap px-0 text-sm leading-6 [overflow-wrap:break-word]"
+          >
+            {`${displayValue}\u200b`}
+          </div>
+          <textarea
+            ref={textareaRef}
+            value={displayValue}
+            disabled={disabled}
+            placeholder={placeholder ?? t("placeholder")}
+            aria-label={ariaLabel ?? t("label")}
+            rows={minRows}
+            {...textareaProps}
+            aria-autocomplete={commands.length ? "list" : undefined}
+            aria-controls={slashOpen ? listId : undefined}
+            aria-activedescendant={activeCommand ? optionId(activeCommand.value) : undefined}
+            onChange={(event) => {
+              setValue(chipPrefix + event.target.value);
+              setCaret(event.target.selectionStart);
+            }}
+            onSelect={(event) => setCaret(event.currentTarget.selectionStart)}
+            onKeyDown={(event) => {
+              // Backspace at the head of the text after the chip takes the whole chip with it:
+              // the command leaves at once, instead of shrinking back into typed letters.
+              if (chipActive && event.key === "Backspace" && displayValue === "" && event.currentTarget.selectionStart === 0) {
+                event.preventDefault();
+                setValue("");
+                setCaret(0);
+                return;
+              }
+              handleKeyDown(event);
+            }}
+            className="scrollbar-hide block w-full resize-none overflow-y-auto bg-transparent px-0 pt-1.5 text-sm leading-6 text-foreground outline-none placeholder:text-muted-foreground/55"
+          />
+        </div>
+      </div>      {/* The list rises a few px out of the input as it fades in, and drops
           back faster. Focus stays in the input, which drives it with the arrow
           keys. As you filter, its top edge glides (the list is anchored at its
           bottom, above the input), leaving rows fade and the rest slide into
@@ -414,25 +473,6 @@ export function PromptInput({
           </motion.div>
         ) : null}
       </AnimatePresence>
-      <textarea
-        ref={textareaRef}
-        value={currentValue}
-        disabled={disabled}
-        placeholder={placeholder ?? t("placeholder")}
-        aria-label={ariaLabel ?? t("label")}
-        rows={minRows}
-        {...textareaProps}
-        aria-autocomplete={commands.length ? "list" : undefined}
-        aria-controls={slashOpen ? listId : undefined}
-        aria-activedescendant={activeCommand ? optionId(activeCommand.value) : undefined}
-        onChange={(event) => {
-          setValue(event.target.value);
-          setCaret(event.target.selectionStart);
-        }}
-        onSelect={(event) => setCaret(event.currentTarget.selectionStart)}
-        onKeyDown={handleKeyDown}
-        className="scrollbar-hide block w-full resize-none overflow-y-auto bg-transparent px-2 pt-1.5 text-sm leading-6 text-foreground outline-none placeholder:text-muted-foreground/55"
-      />
 
       <div className="mt-1 flex min-h-8 items-center gap-1">
         {actions.length ? (
@@ -484,7 +524,7 @@ export function PromptInput({
               <button
                 type="button"
                 disabled={disabled || blocked}
-                className="inline-flex h-8 min-w-0 max-w-52 items-center gap-1.5 rounded-full px-3 text-xs text-muted-foreground outline-none transition-colors hover:bg-foreground/[0.06] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none data-[state=open]:bg-foreground/[0.06] data-[state=open]:text-foreground"
+                className="inline-flex h-8 min-w-0 max-w-52 items-center gap-1.5 rounded-full px-3 text-xs text-muted-foreground outline-none transition-colors hover:bg-foreground/[0.06] hover:text-foreground   disabled:pointer-events-none data-[state=open]:bg-foreground/[0.06] data-[state=open]:text-foreground"
               >
                 {currentModel?.icon ? (
                   <span aria-hidden="true" className="flex size-4 shrink-0 items-center justify-center [&_svg]:size-3.5">

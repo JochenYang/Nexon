@@ -1,9 +1,10 @@
 /** The permission modes of a session, and what each does to a bash command. */
 
+import os from "node:os";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
-import { contentFingerprint, type FingerprintScope } from "./session.js";
+import { contentFingerprint, nexonHome, type FingerprintScope } from "./session.js";
 import { shellMountsDrivesAtSlash } from "./shell-kind.js";
 import { isBlockedAddress, isForbiddenTarget } from "./providers/probe.js";
 
@@ -14,7 +15,7 @@ export const MODES: PermissionMode[] = ["plan", "confirm", "autonomous", "full"]
 export interface Verdict {
   action: "allow" | "ask" | "deny";
   /** A code the page translates, never a sentence. */
-  reason?: "plan" | "outside" | "confirm" | "network" | "credential" | "broad" | "sandbox" | "opaque";
+  reason?: "plan" | "outside" | "confirm" | "network" | "credential" | "broad" | "sandbox" | "opaque" | "dangerous";
   /**
    * Set only on an `ask`: the person had granted this same operation, but the content the grant was
    * given for changed, so the old answer no longer stands. The page can say that instead of showing
@@ -53,6 +54,11 @@ export interface CommandFacts {
   opaqueWrite: boolean;
   /** A folder change whose target the text cannot place (`cd "$VAR"`). */
   cwdUnconfirmed: boolean;
+  /**
+   * The command deletes data or undoes work: a removal, a disk/format write, a destructive git
+   * reset or clean. Autonomous mode asks about these; plain git is not one of them.
+   */
+  destructive: boolean;
   /** A `NEXON_*` assignment or a sub-agent flag that points somewhere the sandbox refuses. */
   envProblem?: string | null;
   /** Hosts the command reaches that the network allowlist does not name; empty when it is unset. */
@@ -2247,7 +2253,7 @@ export function inspectCommand(command: string, cwd?: string): CommandFacts {
   if (!text) {
     return {
       mutating: false, outside: false, network: false, credential: false, broadRead: false,
-      writeOutside: false, opaqueWrite: false, cwdUnconfirmed: false, blockedHosts,
+      writeOutside: false, opaqueWrite: false, cwdUnconfirmed: false, destructive: false, blockedHosts,
     };
   }
   const parts = segments(text);
@@ -2308,8 +2314,580 @@ export function inspectCommand(command: string, cwd?: string): CommandFacts {
   }
   return {
     mutating, outside, network, credential, broadRead, writeOutside, opaqueWrite, cwdUnconfirmed,
+    destructive: mutating && isDestructive(text),
     envProblem, blockedHosts,
   };
+}
+
+/**
+ * Whether a command removes data or throws work away. Only the shapes that do it are listed; a
+ * plain `git status`, `add`, `commit`, `push` or `pull` is ordinary work, while `reset --hard`,
+ * `clean -f`, `checkout --`, `stash drop` and a forced push throw work away. The test is lexical on
+ * purpose: it can only add a question in autonomous mode, never a refusal, so a word inside a
+ * quoted string costs a question and nothing more.
+ *
+ * The boundary is a lost file or a lost commit. Overwriting one file with another (`cp a b`) and
+ * truncating one (`echo x > f`) are the ordinary writes every task is made of, and are not listed.
+ */
+function isDestructive(command: string): boolean {
+  const text = String(command ?? "");
+  for (const rawSegment of text.split(/[;&|\n\r]+/)) {
+    // A command behind a control keyword or a group opener is still that command: `{ rm -rf x; }`,
+    // `then rm -rf x`, `do rm -rf x`. The same strip the policy uses elsewhere is reused here so
+    // the two cannot drift apart.
+    let words = effectiveCommand(rawSegment).trim().split(/\s+/).filter(Boolean);
+    let at = 0;
+    while (at < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[at])) at++;
+    words = words.slice(at);
+    // A command run through a wrapper is still that command (`sudo rm`, `env rm`, `xargs rm`).
+    for (;;) {
+      const wrapper = (words[0] ?? "").split(/[\\/]/).pop()?.toLowerCase() ?? "";
+      if (["sudo", "doas", "nohup", "time", "command", "builtin", "exec", "xargs"].includes(wrapper)) {
+        words = words.slice(1);
+        continue;
+      }
+      if (wrapper === "env") {
+        let skip = 1;
+        while (skip < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[skip])) skip += 1;
+        if (words[skip] === "-C") skip += 2;
+        words = words.slice(skip);
+        continue;
+      }
+      break;
+    }
+    const head = (words[0] ?? "").split(/[\\/]/).pop()?.toLowerCase() ?? "";
+    // A deletion command, judged by its command word rather than by a word anywhere in the text:
+    // `mkdir rd` and `git commit -m "fix format"` are not deletions.
+    if (/^(rm|rmdir|del|rd|erase|shred|truncate|diskpart|format|format-volume|clear-disk|remove-partition|dd)$/.test(head)) return true;
+    if (head === "remove-item" || head === "clear-content") return true;
+    if (head === "find") {
+      if (words.includes("-delete")) return true;
+      const runs = words.some((word) => /^-(exec|ok|execdir|okdir)$/.test(word));
+      if (runs && words.some((word) => /^(rm|rmdir|unlink|shred|truncate)$/i.test(word))) return true;
+    }
+    if (/^(drop|truncate)$/i.test(head) && /^(table|database|schema|index|view|function|trigger|sequence)$/i.test(words[1] ?? "")) return true;
+    if (/^delete$/i.test(head) && /^from$/i.test(words[1] ?? "")) return true;
+    if (head !== "git") continue;
+    // Git's own options come before the subcommand (`git -C . reset --hard`): skip them, and the
+    // value an option takes, before reading the subcommand.
+    const takesValue = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--exec-path"]);
+    let cursor = 1;
+    while (cursor < words.length) {
+      const word = words[cursor];
+      if (!word.startsWith("-")) break;
+      cursor += takesValue.has(word) ? 2 : 1;
+    }
+    const rest = words.slice(cursor).map((word) => word.toLowerCase());
+    const sub = rest[0] ?? "";
+    const flags = rest.slice(1).filter((word) => word.startsWith("-"));
+    const paths = rest.slice(1).filter((word) => !word.startsWith("-"));
+    const short = (letter: string): boolean => flags.some((word) => /^-[a-z]*$/.test(word) && word.includes(letter));
+    if (sub === "reset" && flags.includes("--hard")) return true;
+    // A dry run deletes nothing, whatever else it says, and `-n` may travel with other letters.
+    if (sub === "clean" && !short("n") && !flags.includes("--dry-run")
+      && (flags.includes("--force") || short("f"))) return true;
+    // `checkout -- <path>`, `checkout .` and a forced checkout put the committed version back over
+    // uncommitted work.
+    if (sub === "checkout" && (rest.includes("--") || paths.includes(".") || flags.includes("--force") || short("f"))) return true;
+    if (sub === "restore" && paths.length > 0) {
+      // `--staged` alone only unstages and loses nothing; with `--worktree` it writes the tree too.
+      const stagedOnly = (flags.includes("--staged") || flags.includes("-S") || flags.includes("-s"))
+        && !flags.some((word) => /^--worktree$/.test(word) || /^-[a-z]*w[a-z]*$/.test(word));
+      if (!stagedOnly) return true;
+    }
+    if (sub === "stash" && ["drop", "clear"].includes(rest[1] ?? "")) return true;
+    // A forced push, in its long form, its short form alone or bundled, or a `+refspec`.
+    if (sub === "push" && (flags.some((word) => /^--force/.test(word)) || short("f") || paths.some((word) => word.startsWith("+")))) return true;
+    if (sub === "branch" && (flags.some((word) => /^--(delete|force)$/.test(word)) || short("d") || short("D") || short("f"))) return true;
+    if (sub === "worktree" && rest[1] === "remove" && (flags.includes("--force") || short("f"))) return true;
+    // `git reflog` on its own only shows the log. (`filter-branch` rewrites history by running a
+    // program per commit, which the policy already asks about as unplaceable.)
+    if (sub === "reflog" && ["expire", "delete"].includes(rest[1] ?? "")) return true;
+  }
+  return false;
+}
+
+/** What a refusal of the store says, in the terms the person reads. */
+const STORE_MESSAGE = "this writes Nexon's own settings or credential store; those files are not changed by the model in any mode";
+
+/**
+ * The path with its nearest existing ancestor expanded. A link or a short name in a folder that
+ * already exists is followed even when the file itself does not exist yet; a path none of whose
+ * ancestors exist is returned resolved. A share is not asked: resolving one could block.
+ */
+function expandExisting(value: string): string {
+  const absolute = path.resolve(value);
+  if (/^[\\/]{2}/.test(absolute)) return absolute;
+  const trail: string[] = [];
+  let current = absolute;
+  for (let steps = 0; steps < 64; steps += 1) {
+    try {
+      const resolved = fs.realpathSync.native(current);
+      return trail.length === 0 ? resolved : path.join(resolved, ...trail.reverse());
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) return absolute;
+      trail.push(path.basename(current));
+      current = parent;
+    }
+  }
+  return absolute;
+}
+
+/**
+ * Whether one resolved path is the store or a file directly inside it. Both spellings are
+ * compared: the path as the text names it, and the path once the disk expanded it. The second
+ * catches a link or a short name that leads into the store; the first catches a link already
+ * sitting in the store and pointing out of it, which is the store's entry all the same.
+ */
+function isStorePath(resolved: string, root: string, rootExpanded: string): boolean {
+  const literal = path.resolve(resolved).toLowerCase();
+  const expanded = expandExisting(resolved).toLowerCase();
+  const rootKey = root.toLowerCase();
+  const expandedKey = rootExpanded.toLowerCase();
+  for (const key of [rootKey, expandedKey]) {
+    for (const candidate of [literal, expanded]) {
+      if (candidate === key || path.dirname(candidate) === key) return true;
+    }
+  }
+  return false;
+}
+
+/** What reading one command found, and the shell state it leaves behind. */
+interface StoreScan {
+  hit: boolean;
+  base: string;
+  previous: string | null;
+  stack: string[];
+  assigned: Map<string, string>;
+}
+
+/**
+ * The words left after the wrappers that only run the next command are taken away, and that
+ * command's own name. An assignment in front is the command's environment, not the command, and
+ * the options of `env`/`sudo`/`timeout`/`xargs` are theirs, not its arguments.
+ */
+function unwrapCommand(words: readonly string[]): { index: number; head: string } {
+  let index = 0;
+  const headAt = (at: number): string => (words[at] ?? "").split(/[\\/]/).pop()?.toLowerCase() ?? "";
+  const skipOptions = (valueOptions: ReadonlySet<string>): void => {
+    while (index < words.length) {
+      const word = words[index] ?? "";
+      if (word === "--") { index += 1; return; }
+      if (!word.startsWith("-")) return;
+      index += valueOptions.has(word) ? 2 : 1;
+    }
+  };
+  while (index < words.length) {
+    const word = words[index] ?? "";
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) { index += 1; continue; }
+    const head = headAt(index);
+    if (head === "command" || head === "builtin" || head === "exec") { index += 1; continue; }
+    if (head === "env") {
+      index += 1;
+      while (index < words.length) {
+        const token = words[index] ?? "";
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(token) || token === "-") { index += 1; continue; }
+        if (token.startsWith("-")) {
+          index += ["-u", "-C", "-S", "--unset", "--chdir", "--split-string"].includes(token) ? 2 : 1;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (head === "sudo" || head === "doas") {
+      index += 1;
+      skipOptions(new Set(["-u", "-g", "-h", "-p", "-C", "-D", "-T", "-t", "--user", "--group", "--host", "--prompt", "--chdir", "--close-from"]));
+      continue;
+    }
+    if (head === "nohup") { index += 1; continue; }
+    if (head === "time") {
+      index += 1;
+      if (words[index] === "-p") index += 1;
+      continue;
+    }
+    if (head === "timeout") {
+      index += 1;
+      skipOptions(new Set(["-k", "-s", "--kill-after", "--signal"]));
+      if (index < words.length) index += 1; // the duration the next command runs under
+      continue;
+    }
+    if (head === "xargs") {
+      index += 1;
+      skipOptions(new Set(["-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s", "--arg-file", "--delimiter", "--eof", "--replace", "--max-lines", "--max-args", "--max-procs", "--max-chars"]));
+      continue;
+    }
+    break;
+  }
+  return { index, head: headAt(index) };
+}
+
+/**
+ * The shell's known ways of naming a place, expanded; null when the rest cannot be placed.
+ *
+ * `base` is where the command runs by this point and `previous` the folder before its last change,
+ * so `$PWD`, `~+`, `$OLDPWD` and `~-` mean what the shell would mean. A variable this same command
+ * set (`X=~/.nexon`) is expanded from what it was set to. What is left — a variable that came from
+ * the environment, a substitution, a command — hides where the write would land.
+ */
+function expandHomes(
+  raw: string,
+  root: string,
+  userHome: string,
+  base: string,
+  previous: string | null,
+  assigned: ReadonlyMap<string, string>,
+): string | null {
+  let value = String(raw).trim().replace(/^["']|["']$/g, "");
+  if (!value) return null;
+  // A variable this command set wins over the shell's own two names, and a value built from one
+  // (`A=~/.nexon; B=$A/settings.json`) is expanded until it stops changing.
+  for (let pass = 0; pass < 8; pass += 1) {
+    const next = value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (whole, braced, bare) => {
+      const name = braced ?? bare;
+      const set = assigned.get(name);
+      if (set !== undefined) return set;
+      if (name === "PWD") return base;
+      if (name === "OLDPWD") return previous ?? whole;
+      return whole;
+    });
+    if (next === value) break;
+    value = next;
+  }
+  value = value
+    .replace(/^\$\{?NEXON_HOME\}?/, root)
+    .replace(/^\$\{?HOME\}?/, userHome)
+    .replace(/^%NEXON_HOME%/i, root)
+    .replace(/^%(?:HOME|USERPROFILE)%/i, userHome)
+    .replace(/^\$env:NEXON_HOME\b/i, root)
+    .replace(/^\$env:(?:HOME|USERPROFILE)\b/i, userHome)
+    .replace(/^~\+/, base)
+    // `~-` with no folder behind it cannot be placed; a marker keeps it from reading as a path.
+    .replace(/^~-/, previous ?? "\u0000")
+    // `~` is the user's folder and `~name` another account's. Both are read as the user's: the
+    // stricter side, since an account's own store is not this one's to write either way.
+    .replace(/^~[A-Za-z0-9_.-]*/, userHome);
+  if (/[$`\u0000]/.test(value) || /%[A-Za-z_][A-Za-z0-9_]*%/i.test(value)) return null;
+  // Git Bash and MSYS2 name a drive as `/c/...`, which is the same file as `C:\...`. The store
+  // guard compares paths, so the spelling has to be folded before it is compared — otherwise
+  // `/c/Users/<name>/.nexon/settings.json` reads as an ordinary folder `c` and is allowed.
+  return shellTextPath(value, base);
+}
+
+/**
+ * The command another shell would run, when this segment hands it one; null otherwise. `eval`
+ * runs in this shell, so where it leaves the shell is the caller's folder too. A shell's `-c`
+ * takes the next argument (`bash -lc` carries other letters beside it), and an encoded PowerShell
+ * command is decoded so it is read like any other.
+ */
+function shellPayload(segment: string): { text: string; sameShell: boolean } | null {
+  const words = segment.split(/\s+/).filter(Boolean);
+  let index = 0;
+  while (index < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[index])) index += 1;
+  const bare = (word: string | undefined): string => (word ?? "").split(/[\\/]/).pop()?.toLowerCase() ?? "";
+  const direct = bare(words[index]);
+  const unwrapped = unwrapCommand(words);
+  const head = unwrapped.head;
+  index = unwrapped.index;
+  const unquote = (text: string): string => text.replace(/^["']|["']$/g, "");
+  if (head === "eval") {
+    const sameShell = direct === "eval"
+      || ((direct === "command" || direct === "builtin") && bare(words[index + 1]) === "eval");
+    return { text: unquote(words.slice(index + 1).join(" ")), sameShell };
+  }
+  const shell = /^-[A-Za-z]*c[A-Za-z]*$/;
+  const encoded = /^-(?:e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)$/i;
+  const flag: Record<string, RegExp> = {
+    bash: shell, sh: shell, zsh: shell, dash: shell, cmd: /^\/c$/i,
+    powershell: /^-(?:c|command)$/i, pwsh: /^-(?:c|command)$/i,
+  };
+  // Only PowerShell has an encoded command; in another shell `-ec` is `-e` beside `-c`.
+  const powerShell = head === "powershell" || head === "pwsh";
+  const at = words.findIndex((word, position) => position > index
+    && (flag[head]?.test(word) || (powerShell && encoded.test(word))));
+  if (at < 0) return null;
+  if (powerShell && encoded.test(words[at])) {
+    try {
+      return { text: Buffer.from(words[at + 1] ?? "", "base64").toString("utf16le"), sameShell: false };
+    } catch {
+      return null;
+    }
+  }
+  return { text: unquote(words.slice(at + 1).join(" ")), sameShell: false };
+}
+
+/**
+ * The folder this segment leaves the shell in, or null when it is not a folder change. Assignments
+ * and a control keyword may stand in front of it; `cd` and `pushd` take a literal folder, `popd`
+ * returns to the one before the last `pushd`. One-letter `/x` is a switch of the Windows shell
+ * (`cd /d C:\x`) when a folder follows it, and a folder of its own when nothing does.
+ */
+function folderChange(
+  segment: string,
+  base: string,
+  start: string,
+  stack: string[],
+  expand: (raw: string) => string | null,
+  previousBefore: string | null,
+): { base: string; previous: string } | null {
+  const words = segment.split(/\s+/).filter(Boolean);
+  let index = 0;
+  while (index < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[index]) || /^(?:then|do|else|!|\{)$/.test(words[index]))) index += 1;
+  // `command cd` runs in this shell; a wrapper that starts another process does not move it.
+  if (words[index]?.toLowerCase() === "command" || words[index]?.toLowerCase() === "builtin") index += 1;
+  const head = words[index]?.toLowerCase();
+  if (head !== "cd" && head !== "pushd" && head !== "popd" && head !== "chdir") return null;
+  if (head === "popd") return { base: stack.pop() ?? start, previous: base };
+  const rawRest = words.slice(index + 1);
+  if (head === "pushd") {
+    const rotation = rawRest.find((word) => /^[+-]\d+$/.test(word));
+    if (rotation) {
+      const full = [base, ...[...stack].reverse()];
+      if (full.length <= 1) return { base, previous: base };
+      const amount = Math.abs(Number.parseInt(rotation, 10)) % full.length;
+      const rotated = rotation.startsWith("+")
+        ? [...full.slice(amount), ...full.slice(0, amount)]
+        : [...full.slice(full.length - amount), ...full.slice(0, full.length - amount)];
+      stack.length = 0;
+      stack.push(...rotated.slice(1).reverse());
+      return { base: rotated[0] ?? base, previous: base };
+    }
+    const operands = rawRest.filter((word) => !word.startsWith("-"));
+    if (operands.length === 0) {
+      // With no folder, `pushd` swaps the current folder with the one below it.
+      if (stack.length === 0) return { base, previous: base };
+      const top = stack[stack.length - 1] as string;
+      stack[stack.length - 1] = base;
+      return { base: top, previous: base };
+    }
+  }
+  // The operand `cd` takes. `-L`/`-P` are switches; `-` alone is the previous folder, and `--`
+  // ends the switches. One-letter `/x` is a switch of the Windows shell when a folder follows,
+  // and a folder of its own when nothing does (`cd /c` in a POSIX-style shell on Windows).
+  let target: string | undefined;
+  for (let at = 0; at < rawRest.length; at += 1) {
+    const word = rawRest[at] ?? "";
+    if (word === "--") {
+      target = rawRest[at + 1];
+      break;
+    }
+    if (word === "-") {
+      target = "-";
+      break;
+    }
+    if (word.startsWith("-")) continue;
+    if (/^\/[A-Za-z]$/.test(word) && rawRest[at + 1]) {
+      target = rawRest[at + 1];
+      break;
+    }
+    target = word;
+    break;
+  }
+  if (target === undefined) {
+    // A bare `cd` goes home.
+    const home = expand("~");
+    return home === null ? null : { base: path.resolve(base, home), previous: base };
+  }
+  if (target === "-") {
+    return previousBefore === null ? null : { base: previousBefore, previous: base };
+  }
+  const value = expand(target);
+  if (value === null) return null;
+  if (head === "pushd") stack.push(base);
+  return { base: path.resolve(base, value), previous: base };
+}
+
+/**
+ * Whether a segment makes a link whose target lies inside the store, or whose own path is the
+ * store's top level. A link made to a folder inside the store turns `../..` from it into the
+ * store's own top level, and the link does not exist yet when the write after it is read, so the
+ * link itself is what is refused. A link placed in an ordinary sub-folder of the store, pointing
+ * out of it, is ordinary workspace content and is left alone.
+ */
+function linksIntoStore(
+  words: readonly string[],
+  judge: { targetInside: (raw: string) => boolean; linkIsStore: (raw: string) => boolean },
+): boolean {
+  const unwrapped = unwrapCommand(words);
+  const head = unwrapped.head;
+  const args = words.slice(unwrapped.index + 1);
+  if (head === "ln") {
+    const operands: string[] = [];
+    let targetDir: string | undefined;
+    for (let at = 0; at < args.length; at += 1) {
+      const word = args[at] ?? "";
+      if (word === "-t" || word === "--target-directory") {
+        targetDir = args[at + 1];
+        at += 1;
+        continue;
+      }
+      if (word.startsWith("-")) continue;
+      operands.push(word);
+    }
+    if (targetDir !== undefined && judge.linkIsStore(targetDir)) return true;
+    if (targetDir !== undefined) return operands.some((word) => judge.targetInside(word));
+    if (operands.length >= 2) return judge.targetInside(operands[0] as string) || judge.linkIsStore(operands[1] as string);
+    return operands.length === 1 && judge.targetInside(operands[0] as string);
+  }
+  if (head === "mklink") {
+    const operands = args.filter((word) => !/^\/[A-Za-z]$/.test(word));
+    if (operands.length >= 2) return judge.targetInside(operands[1] as string) || judge.linkIsStore(operands[0] as string);
+    return false;
+  }
+  if (head === "new-item") {
+    const isLink = args.some((word) => /^(?:-\s*)?(?:symboliclink|junction|hardlink)$/i.test(word)
+      || /^-(?:ItemType)[:=](?:symboliclink|junction|hardlink)$/i.test(word));
+    if (!isLink) return false;
+    const named = (name: string): string | undefined => {
+      const at = args.findIndex((word) => new RegExp(`^-${name}[:=]?$`, "i").test(word));
+      if (at < 0) return undefined;
+      if (args[at]?.includes("=") || args[at]?.includes(":")) return args[at]?.slice(args[at].indexOf(args[at].includes("=") ? "=" : ":") + 1);
+      return args[at + 1];
+    };
+    const target = named("target");
+    const linkPath = named("path");
+    return (target !== undefined && judge.targetInside(target))
+      || (linkPath !== undefined && judge.linkIsStore(linkPath));
+  }
+  return false;
+}
+
+/** Commands that only look: an argument of one of these is read, never written. */
+const READ_ONLY_HEADS: ReadonlySet<string> = new Set([
+  "echo", "printf", "cat", "head", "tail", "less", "more", "ls", "ll", "pwd", "printenv", "env",
+  "true", "false", "test", "stat", "file", "wc", "du", "df", "tree", "date", "whoami", "hostname", "id", "groups",
+]);
+
+/**
+ * Whether a command writes Nexon's own store: a file directly in its home (settings, credentials,
+ * the trust list, hooks, schedules, plugins, the assistant marker) or the home folder itself. A
+ * model that can rewrite those can grant itself permission, run code at the next start, or replace
+ * a credential, so this is refused in every mode, full access included. Sub-folders are ordinary
+ * work (workspaces, sessions, memory), and a read is untouched.
+ *
+ * The text is read the way the shell would run it. The two homes are expanded by name, as are the
+ * shell's own two folders and a variable set earlier in the same command; `cd`, `pushd`, `popd`
+ * and an `eval` move the base for what follows; a command handed to another shell is read again
+ * as that command; a redirection is read with its quotes folded as well as as written; a link
+ * into the store is refused as itself; and every path is compared once the disk has expanded the
+ * links and short names of its ancestors.
+ *
+ * What it cannot see: a script file (`bash run.sh`), or a value that came from the environment
+ * rather than from this command's text. Those are the limits of reading text; closing them is the
+ * job of a runtime boundary, not of this check.
+ */
+function writesNexonStore(command: string, cwd: string | undefined, home = nexonHome(), depth = 0): boolean {
+  if (!cwd || depth > 2) return false;
+  return scanStoreWrites(command, path.resolve(cwd), path.resolve(home), depth).hit;
+}
+
+interface StoreScanStart {
+  assigned?: ReadonlyMap<string, string>;
+  previous?: string | null;
+  stack?: readonly string[];
+}
+
+function scanStoreWrites(
+  command: string,
+  start: string,
+  root: string,
+  depth: number,
+  initial: StoreScanStart = {},
+): StoreScan {
+  const rootExpanded = expandExisting(root);
+  const userHome = path.resolve(os.homedir());
+  /** What this command has set, in the order it set it: what a later `$NAME` means. */
+  const assigned = new Map<string, string>(initial.assigned ?? []);
+  const stack: string[] = [...(initial.stack ?? [])];
+  let base = start;
+  let previous: string | null = initial.previous ?? null;
+  const done = (hit: boolean): StoreScan => ({ hit, base, previous, stack: [...stack], assigned });
+  const expand = (raw: string): string | null => expandHomes(raw, root, userHome, base, previous, assigned);
+  const placed = (raw: string): string | null => {
+    const value = expand(raw);
+    return value === null ? null : path.resolve(base, value);
+  };
+  const hits = (raw: string): boolean => {
+    const full = placed(raw);
+    return full !== null && isStorePath(full, root, rootExpanded);
+  };
+  // A link's own target is judged on the text, not the disk: it is the link that is refused.
+  const inside = (raw: string): boolean => {
+    const full = placed(raw);
+    if (full === null) return false;
+    const key = full.toLowerCase();
+    const rootKey = root.toLowerCase();
+    return key === rootKey || key.startsWith(rootKey + path.sep);
+  };
+  const linkIsStore = (raw: string): boolean => {
+    const full = placed(raw);
+    return full !== null && isStorePath(full, root, rootExpanded);
+  };
+  for (const segment of segments(command)) {
+    const trimmed = segment.trim();
+    if (!trimmed) continue;
+    const words = trimmed.split(/\s+/).filter(Boolean);
+    let at = ["export", "declare", "local", "readonly", "typeset"].includes((words[0] ?? "").toLowerCase()) ? 1 : 0;
+    while (at < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[at])) {
+      const word = words[at];
+      const equals = word.indexOf("=");
+      assigned.set(word.slice(0, equals), word.slice(equals + 1).replace(/^["']|["']$/g, ""));
+      at += 1;
+    }
+    // A command handed to another shell is the same command: its payload is read again. Only
+    // `eval` runs here, so only its folder is the caller's afterwards.
+    const payload = shellPayload(trimmed);
+    if (payload?.text) {
+      const inner = scanStoreWrites(payload.text, base, root, depth + 1, { assigned, previous, stack });
+      if (inner.hit) return done(true);
+      if (payload.sameShell) {
+        previous = inner.previous;
+        base = inner.base;
+        assigned.clear();
+        for (const [name, value] of inner.assigned) assigned.set(name, value);
+        stack.length = 0;
+        stack.push(...inner.stack);
+      }
+    }
+    const moved = folderChange(trimmed, base, start, stack, expand, previous);
+    if (moved) {
+      previous = moved.previous;
+      base = moved.base;
+    }
+    // A redirection's target is read twice: as written, and with its quotes folded away, because
+    // `"$HOME"/.nexon/settings.json` is one path whose first half is quoted.
+    const flat = trimmed.replace(/(["'])(.*?)\1/g, "$2");
+    for (const target of [...redirectTargets(trimmed), ...redirectTargets(flat)]) {
+      if (hits(target)) return done(true);
+    }
+    if (linksIntoStore(words, { targetInside: inside, linkIsStore })) return done(true);
+    // Entering a folder is not writing in it: the folder a `cd` names is where the next segments
+    // write, and those are judged against the base it set.
+    if (moved) continue;
+    // A command that only looks writes nothing through its arguments; a redirection above already
+    // counted. Reading a store path this way is as allowed as reading anything else.
+    if (READ_ONLY_HEADS.has(unwrapCommand(words).head)) continue;
+    const { args } = commandWords(trimmed);
+    for (const argument of args) {
+      const value = argumentPath(argument);
+      if (!value) continue;
+      // Only a word that names a file is a write target; an operand such as `echo x` is not one.
+      // An expanded word (`~`, `$NAME`, `%NAME%`) names one even without a separator.
+      if (!looksLikePath(value, base) && !/^[~$%]/.test(value)) continue;
+      if (hits(value)) return done(true);
+    }
+  }
+  return done(false);
+}
+
+/** Whether a file tool's path, resolved the way the tool resolves it, is the store. */
+function toolPathIsStore(asked: string, cwd: string | undefined, home: string): boolean {
+  if (!cwd) return false;
+  const root = path.resolve(home);
+  const value = expandHomes(asked, root, os.homedir(), path.resolve(cwd), null, new Map());
+  if (value === null) return false;
+  return isStorePath(path.resolve(cwd, value), root, expandExisting(root));
 }
 
 /** What the mode does with a command. A ledger, when given, may answer an earlier approval. */
@@ -2318,6 +2896,7 @@ export function decide(
   mode: PermissionMode,
   cwd?: string,
   approvals?: ApprovalLedger,
+  home: string = nexonHome(),
 ): Verdict {
   const facts = inspectCommand(command, cwd);
   const ask = (reason: NonNullable<Verdict["reason"]>): Verdict => {
@@ -2345,6 +2924,18 @@ export function decide(
       message: `${list} ${facts.blockedHosts.length === 1 ? "is" : "are"} not on the network allowlist (NEXON_NETWORK_ALLOWLIST); add the host there or use one that is listed`,
     };
   }
+  // Nexon's own store is not a folder the model works in: rewriting it would let the model change
+  // these rules, trust another folder or replace a credential. No approval can hand that over, so
+  // it is refused in every mode.
+  if (facts.mutating && writesNexonStore(command, cwd, home)) {
+    return { action: "deny", reason: "sandbox", message: STORE_MESSAGE };
+  }
+  // Full access is the person's own decision to stop being asked. Everything the policy would put
+  // to them runs on its own there — an opaque executor, a network read, a change outside the
+  // working folder. The refusals above are what an approval cannot hand over: a credential read,
+  // a destination the deployment's allowlist refuses, a `NEXON_*` path the harness owns, and
+  // Nexon's own store. Everything else runs here without a question.
+  if (mode === "full") return { action: "allow" };
   // A folder change held in a variable cannot be placed: `cd "$VAR"` may land anywhere, and every
   // relative write after it inherits that.
   if (facts.cwdUnconfirmed) {
@@ -2354,9 +2945,9 @@ export function decide(
       message: "the folder change target cannot be confirmed from the command text; use a literal path inside the working folder",
     };
   }
-  // A change outside the folder is refused in every mode: reads may leave the folder, writes may
-  // not. This is checked before an opaque executor: `eval true; rm -rf /tmp/x` contains a definite
-  // outside write, and a definite write is not downgraded to a question.
+  // A change outside the folder is refused before full access: reads may leave the folder, writes
+  // may not. This is checked before an opaque executor: `eval true; rm -rf /tmp/x` contains a
+  // definite outside write, and a definite write is not downgraded to a question.
   //
   // shortcut: this check is lexical. A link inside the folder that points outside (`ln -s /tmp x`,
   // then `echo y > x/f`) is not seen here, because resolving every bash path would put a disk walk
@@ -2369,12 +2960,10 @@ export function decide(
       message: "this would change something outside the working folder, and writes are limited to it; run the command inside the folder or write to a path it holds (reads outside are still allowed)",
     };
   }
-  // Full access is the person's own decision to stop being asked. Everything this policy would put
-  // to them — an opaque executor, a network read, a change inside the folder — runs on its own
-  // there; the refusals above are the folder boundary and stay. Until 2026-12-13 a command whose
-  // write location could not be read from its text still asked in this mode, which read as the
-  // mode not being what it says.
-  if (mode === "full") return { action: "allow" };
+  // In autonomous mode a deletion says so before anything else does: `sudo rm`, `Remove-Item` and
+  // a deletion behind a wrapper are also commands the policy cannot place, and the person is best
+  // served by the reason that names what is about to be lost.
+  if (mode === "autonomous" && facts.destructive) return ask("dangerous");
   // The command runs another program whose write location the text cannot place. Plan mode is
   // read-only and refuses it; every other mode asks, because an approval is the only thing that
   // can cover a target the policy cannot name. The answer is not remembered: an approved
@@ -2399,7 +2988,10 @@ export function decide(
     return facts.outside ? ask("outside") : { action: "allow" };
   }
   if (mode === "plan") return { action: "deny", reason: "plan" };
-  if (mode === "autonomous") return facts.outside ? ask("outside") : { action: "allow" };
+  // Autonomous mode runs ordinary work on its own and asks about two things: a change outside the
+  // folder, and a command that removes data or throws work away. The question is not remembered:
+  // a deletion approved once is not a standing permission to delete anything like it.
+  if (mode === "autonomous") return facts.outside ? ask("outside") : facts.destructive ? ask("dangerous") : { action: "allow" };
   return ask("confirm");
 }
 
@@ -2440,6 +3032,19 @@ export const BROWSER_OPEN_HELD = '"open" does not go to loopback, private, link-
 export const BROWSER_OPEN_SCHEME = '"open" needs a url that starts with http:// or https://';
 
 /**
+ * The built-in tools that have a verdict of their own. Every other call — a network read, a
+ * memory call, a server's tool — is judged by its text. The three gates (the window, the terminal
+ * interface and a scheduled run) all ask this one question, so they cannot drift apart.
+ */
+const TOOLS_WITH_A_VERDICT: ReadonlySet<string> = new Set([
+  "read", "grep", "find", "session_search", "browser", "write", "edit", "schedule", "computer",
+]);
+
+export function hasBuiltinVerdict(name: string | undefined): boolean {
+  return name !== undefined && TOOLS_WITH_A_VERDICT.has(name);
+}
+
+/**
  * What the mode does with one built-in tool call. The read-only three never
  * change anything, so they run in every mode except when their `path` names a
  * credential file; `write` and `edit` follow the mode's own rule for a change.
@@ -2455,6 +3060,7 @@ export function decideBuiltinTool(
   mode: PermissionMode,
   cwd?: string,
   approvals?: ApprovalLedger,
+  home: string = nexonHome(),
 ): Verdict {
   const row = args && typeof args === "object" && !Array.isArray(args)
     ? args as Record<string, unknown>
@@ -2482,7 +3088,20 @@ export function decideBuiltinTool(
     if (mode === "confirm") return { action: "ask", reason: "confirm" };
     return { action: "allow" };
   }
+  if (name === "computer") {
+    // Driving the desktop changes the outside world, so it follows the write rule: plan mode
+    // refuses it, confirm asks every time (a grant covers one batch, never the next), and the
+    // unattended modes let it run within the turn budget the tool itself enforces.
+    if (mode === "plan") return { action: "deny", reason: "plan" };
+    if (mode === "confirm") return { action: "ask", reason: "confirm" };
+    return { action: "allow" };
+  }
   if (name === "write" || name === "edit" || name === "schedule") {
+    // A file tool cannot leave its folder, but a folder that is the store itself would put the
+    // store's own files in reach; the same refusal stands, whatever the mode.
+    if ((name === "write" || name === "edit") && typeof row.path === "string" && toolPathIsStore(row.path, cwd, home)) {
+      return { action: "deny", reason: "sandbox", message: STORE_MESSAGE };
+    }
     if (mode === "plan") return { action: "deny", reason: "plan" };
     if (mode === "confirm") {
       const tool = { name, args };

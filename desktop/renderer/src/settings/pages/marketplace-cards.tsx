@@ -121,7 +121,7 @@ export function MarketCard({ entry, source, badges, testId, onOpen, children }: 
           type="button"
           aria-label={entry.name}
           onClick={onOpen}
-          className="absolute inset-0 rounded-xl focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring/40"
+          className="absolute inset-0 rounded-xl   "
         />
       ) : null}
       <div className="pointer-events-none flex min-w-0 items-start gap-3">

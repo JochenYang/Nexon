@@ -22,6 +22,7 @@ import {
   GitBranch,
   Globe,
   History,
+  Image as ImageIcon,
   ListTree,
   Route,
   Server,
@@ -34,6 +35,7 @@ import { ActivityPanel } from "./activity-panel";
 import { BrowserPanel } from "./browser-panel";
 import { ContextPanel } from "./context-panel";
 import { FilesPanel } from "./files-panel";
+import { ImagePanel, type ImagePanelSource } from "./image-panel";
 import { GitPanel } from "./git-panel";
 import { McpPanel } from "./mcp-panel";
 import { ReviewPanel } from "./review-panel";
@@ -54,7 +56,8 @@ export type PanelId =
   | "trace"
   | "snapshots"
   | "subagents"
-  | "browser";
+  | "browser"
+  | "image";
 
 /** One row of the launcher: `label` and `description` are keys of `strings.ts`, not finished words. */
 export interface PanelRow {
@@ -68,6 +71,8 @@ export interface PanelRow {
 export const PANELS: PanelRow[] = [
   { id: "review", label: "review", description: "reviewDesc", icon: FileSearch },
   { id: "files", label: "files", description: "filesDesc", icon: FileText },
+  // A picture a tool saw opens here, beside the conversation rather than over it.
+  { id: "image", label: "image", description: "imageDesc", icon: ImageIcon },
   { id: "git", label: "git", description: "gitDesc", icon: GitBranch },
   { id: "terminal", label: "terminal", description: "terminalDesc", icon: SquareTerminal },
   { id: "context", label: "context", description: "contextDesc", icon: ListTree },
@@ -105,6 +110,8 @@ export interface SidePanelProps {
   onReviewSourceChange: (next: ReviewSource) => void;
   /** Opens another panel from inside one, as the review panel's commit entry opens Git. */
   onOpenPanel: (id: PanelId) => void;
+  /** The picture the image panel shows; the app sets it when a tool row's picture is pressed. */
+  imageSource?: ImagePanelSource | null;
 }
 
 /** The panels that read one conversation; without one they have nothing to show. */
@@ -125,6 +132,7 @@ export function SidePanel({
   reviewSource,
   onReviewSourceChange,
   onOpenPanel,
+  imageSource = null,
 }: SidePanelProps): JSX.Element {
   const { t } = usePanelStrings();
   // The browser brings its own frame: its body fills the column and scrolls with the page, not with
@@ -149,6 +157,7 @@ export function SidePanel({
       ) : null}
       {panel === "review" && !cwd && !sessionId ? <PanelEmpty>{t("panelNeedsSession")}</PanelEmpty> : null}
       {panel === "files" && cwd ? <FilesPanel cwd={cwd} /> : null}
+      {panel === "image" ? <ImagePanel source={imageSource} cwd={cwd} /> : null}
       {panel === "git" && cwd ? <GitPanel cwd={cwd} refreshKey={refreshKey} /> : null}
       {panel === "context" && sessionId ? <ContextPanel sessionId={sessionId} /> : null}
       {panel === "activity" ? (

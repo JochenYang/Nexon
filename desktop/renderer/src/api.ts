@@ -108,6 +108,26 @@ export interface SessionState {
   skills?: number;
   /** The plan the model keeps in its replies; empty until it states one. */
   todos?: { id: string; title: string; status: "pending" | "in-progress" | "completed" | "cancelled" }[];
+  /** The objective this conversation works toward across turns; null when none is set. */
+  goal?: GoalState | null;
+  /** The global SSH connection this conversation runs through; null on this computer. */
+  ssh_connection?: SshConnectionState | null;
+}
+
+export interface SshConnectionState {
+  id: string;
+  alias: string;
+  port?: number;
+  remoteCwd: string;
+  verified: boolean;
+  createdAt: number;
+}
+
+export interface GoalState {
+  objective: string;
+  status: "active" | "paused" | "complete" | "blocked";
+  limits: { seconds?: number; tokens?: number; requests?: number };
+  usage: { seconds: number; tokens: number; requests: number };
 }
 
 export type UiEvent = { type: string; seq?: number; at?: number } & Record<string, unknown>;
@@ -162,6 +182,13 @@ export interface HookRow {
   matcher?: string;
   command: string;
   timeoutMs?: number;
+}
+
+/** One permission rule: a tool (or `*`), what the call must say, and what it decides. */
+export interface PermissionRuleRow {
+  tool: string;
+  match?: string;
+  decision: "allow" | "deny";
 }
 
 /** What a plugin says about itself, as `plugin.json` holds it. */
@@ -565,6 +592,25 @@ export const api = {
   /** Puts the queued messages in the order given; a list that is not the queue any more is refused. */
   reorderQueue: (id: string, ids: string[]) =>
     request<{ ok: true; state: SessionState }>(`/api/sessions/${id}/queue/reorder`, { ids }),
+  /** Pauses, resumes or drops this conversation's goal; the answer carries the fresh state. */
+  goalAction: (id: string, action: "pause" | "resume" | "clear") =>
+    request<{ ok: true; state: SessionState }>(`/api/sessions/${id}/goal/${action}`, {}),
+  /** The SSH hosts this computer already knows, from the person's own ssh configuration. */
+  sshHosts: () => request<{ hosts: { alias: string; source: string }[] }>("/api/ssh-hosts"),
+  /** Assigns a session to an SSH host, or takes it back to this computer with an empty alias. */
+  sshSet: (id: string, alias: string, remoteCwd: string, port?: number) =>
+    request<{ ok: true; state: SessionState }>(`/api/sessions/${id}/ssh/set`, { alias, remote_cwd: remoteCwd, ...(port ? { port } : {}) }),
+  /** The global SSH connections every session can pick from. */
+  sshConnections: () => request<{ connections: SshConnectionState[] }>("/api/ssh-connections"),
+  /** Saves one global SSH connection (a known alias and its folder on that host). */
+  sshConnectionCreate: (alias: string, remoteCwd: string, port?: number) =>
+    request<{ connection: SshConnectionState; connections: SshConnectionState[] }>("/api/ssh-connections", { alias, remote_cwd: remoteCwd, ...(port && port !== 22 ? { port } : {}) }),
+  /** Drops one global SSH connection; sessions using it fall back to this computer. */
+  sshConnectionDrop: (id: string) =>
+    request<{ ok: boolean; connections: SshConnectionState[] }>("/api/ssh-connections/drop", { id }),
+  /** Whether one host answers; nothing is changed there. */
+  sshProbe: (id: string, alias: string) =>
+    request<{ status: string; detail?: string }>(`/api/sessions/${id}/ssh/probe`, { alias }),
   /** Sends one queued message into the running turn now; refused when no turn runs or it carries files. */
   promoteQueue: (id: string, queueId: string) =>
     request<{ ok: true; result: "steered"; n: number; state: SessionState }>(
@@ -766,6 +812,10 @@ export const api = {
   fileUrl: (cwd: string, path: string) =>
     `/api/workbench/download?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(path)}&inline=1`,
   // Attachments travel with the next message; the server keeps the files after it is sent.
+  /** The saved rules, and the reason they could not be read when they could not: the gate refuses on it. */
+  permissionRules: () => request<{ rules: PermissionRuleRow[]; error?: string | null }>("/api/permission-rules"),
+  savePermissionRules: (rules: PermissionRuleRow[]) =>
+    request<{ rules: PermissionRuleRow[] }>("/api/permission-rules", { rules }, "PUT"),
   attachments: (id: string) =>
     request<{ items: Attachment[]; pending: string[] }>(`/api/sessions/${id}/attachments`),
   addAttachment: (id: string, name: string, data: string, mime?: string) =>

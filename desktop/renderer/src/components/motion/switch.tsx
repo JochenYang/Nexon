@@ -105,7 +105,7 @@ export function Switch({
           className={cn(
             "group peer inline-flex h-7 w-12 shrink-0 cursor-pointer items-center justify-start px-1 rounded-full outline-none",
             animated && "transition-colors duration-200",
-            "focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",
+            "   ",
             "disabled:cursor-not-allowed disabled:opacity-60",
             checked ? "bg-primary" : "bg-muted-foreground/60",
           )}

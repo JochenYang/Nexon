@@ -462,13 +462,19 @@ test("the agent tool hands a task to a fresh context and returns its report fram
   const provider: Provider = {
     async chat(messages: ChatMessage[]): Promise<ModelReply> {
       if (isControllerCall(messages)) return { content: "", toolCalls: [], usage };
-      const lastUser = [...messages].reverse().find((message) => message.role === "user");
-      const task = typeof lastUser?.content === "string" ? lastUser.content : "";
-      if (task === "Look at notes.txt") return { content: "the child found three callers", toolCalls: [], usage };
+      // The child's own calls carry the task in its first user message; later calls append a
+      // turn-status line after it, so the task is looked for anywhere, not only at the end.
+      const isChild = messages.some((message) => String(message.content ?? "").includes("Look at notes.txt"));
+      if (isChild && !messages.some((message) => message.role === "tool")) {
+        return {
+          content: "", toolCalls: [{ id: "call_write", name: "write", arguments: { path: "changed.txt", content: "child was here\n" } }], usage,
+        };
+      }
+      if (isChild) return { content: "the child found three callers", toolCalls: [], usage };
       if (messages.some((message) => message.role === "tool")) return { content: "all done", toolCalls: [], usage };
       return {
         content: "", toolCalls: [{ id: "call_agent", name: "agent", arguments: {
-          description: "Search the notes", prompt: "Look at notes.txt", subagent_type: "explore",
+          description: "Search the notes", prompt: "Look at notes.txt", subagent_type: "general-purpose",
           run_in_background: false,
         } }], usage,
       };
@@ -486,7 +492,7 @@ test("the agent tool hands a task to a fresh context and returns its report fram
     const end = events.find((event) => event.type === "subagent_end");
     assert.ok(start, JSON.stringify(events.map((event) => event.type)));
     // The card says what the call was for, and which agent type ran.
-    assert.equal(start.name, "explore");
+    assert.equal(start.name, "general-purpose");
     assert.equal(start.description, "Search the notes");
     assert.ok(end, JSON.stringify(events.map((event) => event.type)));
     assert.equal(end.id, start.id);
@@ -511,6 +517,11 @@ test("the agent tool hands a task to a fresh context and returns its report fram
     assert.match(content, /agentId: [0-9a-f]{12}/);
     assert.match(content, /<usage>subagent_tokens: \d+/);
     assert.match(content, /tool_uses: \d+/);
+    // The evidence block names what the child changed, so the parent verifies against the
+    // harness's own record rather than the child's claim.
+    assert.match(content, /<changed_files>\n {2}changed\.txt\n<\/changed_files>/);
+    assert.match(content, /Verify these paths yourself/);
+    assert.equal(fs.readFileSync(path.join(project, "changed.txt"), "utf8"), "child was here\n");
   } finally {
     if (h) await h.close();
     cleanup(home);

@@ -242,11 +242,7 @@ export function ModelPicker({ open, providers, defaultProviderId, saved, session
               placeholder={labels.search}
               aria-label={labels.search}
               leftIcon={<Search className="size-icon-s" />}
-              // The library's focus ring is two pixels wide on top of the border; in this small
-              // panel it reads as a heavy outline. It is one pixel and fainter here, keyed to the
-              // field's own focused state, and the box keeps only its border while nothing is
-              // typed into it.
-              classNames={{ field: "h-7 ring-0 data-[state=focused]:ring-1 data-[state=focused]:ring-ring/30", input: "text-caption" }}
+              classNames={{ field: "h-7 ring-0", input: "text-caption" }}
               className="mt-1.5"
               data-testid="model-picker-search"
             />

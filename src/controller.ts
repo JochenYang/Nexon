@@ -4,11 +4,12 @@ import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { Agent, type GateVerdict } from "./agent.js";
 import { SessionStore, enabledSkills, isQuarantined, isScratch, isTrusted, loadSettings, trustFolder, type SessionRecord } from "./session.js";
+import { storedRuleVerdict } from "./permission-rules.js";
 import { overlapMessage, workdirOverlapsHome } from "./unattended.js";
 import { runBash, filterEnv } from "./bash.js";
 import { gitEnvironment, resolveTrustedBinary } from "./trusted-bin.js";
 import {
-  ApprovalLedger, approvalKey, approvalScope, decide, decideBuiltinTool, rememberableReason,
+  ApprovalLedger, approvalKey, approvalScope, decide, decideBuiltinTool, hasBuiltinVerdict, rememberableReason,
   type PermissionMode,
 } from "./policy.js";
 import { buildApprovalPreview, type ApprovalPreview } from "./approval-preview.js";
@@ -24,6 +25,10 @@ import { AttachmentStore, type Attachment } from "./attachments.js";
 import { suggestNext, type Suggestion } from "./suggestions.js";
 import { TraceCollector, withTrace, sanitizeUrl, type TraceEntry } from "./trace.js";
 import { compactTranscript } from "./compact.js";
+import { clearGoal, readGoal, setGoalPaused } from "./goal.js";
+import { listSshAliases, describeSshAlias } from "./ssh-config.js";
+import { isRemoteCwd, probeSshHost } from "./ssh-transport.js";
+import { ensureSshConnection, getSshConnection, listSshConnections, removeSshConnection, verifySshConnection } from "./ssh-connections.js";
 import { oneLine } from "./text.js";
 import {
   SUBAGENT_ID, TRACE_READ_LIMIT, alive, readRuns, readTrace, requestStop, summaryOf, tracePath, traceToUiEvents, writeRun,
@@ -114,6 +119,8 @@ const HISTORY_TYPES = new Set([
   "subagent_start", "subagent_end",
   // The line that says a background run finished and its report is arriving.
   "subagent_notice",
+  // Why an active goal is not continuing itself: the chain's length, or a mode that cannot run.
+  "goal_continuation_limit", "goal_continuation_held",
 ]);
 
 /**
@@ -411,6 +418,8 @@ export class SessionController {
   stopping = false;
   since: number | null = null;
   private queue: QueuedMessage[] = [];
+  /** Automatic goal continuations since the person last spoke; bounded so a goal cannot run forever on its own. */
+  private goalContinuations = 0;
   /** Reports of background sub-agents that finished while a turn was running, waiting their turn. */
   private pendingAgentReports: string[] = [];
   /** Set once the conversation is closed or deleted: no report may start a turn for it after that. */
@@ -543,6 +552,14 @@ export class SessionController {
       ...(opts.configuredContextWindow !== undefined ? { configuredContextWindow: opts.configuredContextWindow } : {}),
       home,
       providerId: this.providerId || undefined,
+      // A session pointed at a global SSH connection runs its bash there. The target is resolved
+      // on every call, never cached: a connection changed or removed while this conversation is
+      // open must take effect at once, or the page and the machine commands run on disagree.
+      sshTarget: () => {
+        const id = this.store.get(this.id)?.ssh_connection_id;
+        const c = id ? getSshConnection(home, id) : null;
+        return c ? { alias: c.alias, remoteCwd: c.remoteCwd, ...(c.port ? { port: c.port } : {}), ...(c.privateKeyPath ? { identityFile: c.privateKeyPath } : {}) } : null;
+      },
       providerWrapper: (provider) => this.tracedProvider(provider) ?? provider,
       // Every model call this session makes is recorded (sanitized) for the trace view.
       provider: this.tracedProvider(opts.provider),
@@ -1067,7 +1084,9 @@ export class SessionController {
         const endedName = String(d.name ?? "bash");
         if (this.liveTool && this.liveTool.name === endedName) this.liveTool = null;
         this.emit({ type: "tool_end", name: String(d.name ?? "bash"), args, output: d.output ?? "",
-          ok: d.ok !== false, status: String(d.status ?? "") });
+          ok: d.ok !== false, status: String(d.status ?? ""),
+          // A computer batch's screenshot, for the tool row to show what it saw.
+          ...(typeof d.image === "string" ? { image: d.image } : {}) });
         // The card a reload shows: the live card is drawn from tool_start/tool_end, the journal keeps the whole.
         this.write({
           type: "tool", name: String(d.name ?? "bash"), args, done: true,
@@ -1212,9 +1231,88 @@ export class SessionController {
       queued: this.queue.map((q) => q.text),
       queued_messages: this.queue.map((q) => ({ id: q.id, text: q.text, mode: q.mode })),
       todos: this.agent.todos,
+      goal: readGoal(this.agent.sessionDir),
+      ssh_connection: info?.ssh_connection_id ? getSshConnection(this.store.home, info.ssh_connection_id) : null,
       pending: this.pending,
       trace: this.trace.list().length,
     };
+  }
+
+  /** Pauses, resumes or drops this conversation's goal from the page's goal bar. */
+  actOnGoal(action: "pause" | "resume" | "clear"): { ok: boolean; code?: string } {
+    const dir = this.agent.sessionDir;
+    const current = readGoal(dir);
+    if (!current) return { ok: false, code: "no-goal" };
+    if (action === "clear") {
+      clearGoal(dir);
+      this.agent.observeGoal({ objective: "", status: "cleared", limits: {} });
+      return { ok: true };
+    }
+    const { moved } = setGoalPaused(dir, action === "pause");
+    if (!moved) return { ok: false, code: action === "pause" ? "not-active" : "not-paused" };
+    return { ok: true };
+  }
+
+  /** The SSH hosts this computer already knows, for the session's host picker. */
+  sshHosts(): { alias: string; source: string }[] {
+    return listSshAliases();
+  }
+
+  /** Whether one host answers and runs a harmless marker command; nothing is changed there. */
+  async sshProbe(alias: string, port?: number, identityFile?: string) {
+    return probeSshHost(alias, {
+      ...(port ? { port } : {}),
+      ...(identityFile ? { identityFile } : {}),
+    });
+  }
+
+  /**
+   * Points this session at a global SSH connection, or takes the pointer back with an empty
+   * alias. Giving an (alias, folder) pair ensures the connection exists in the registry —
+   * sessions share it from then on. Takes effect on the next turn.
+   */
+  setSsh(alias: string, remoteCwd: string, port?: number, identityFile?: string): { ok: boolean; code?: string } {
+    if (!alias) {
+      this.store.patch(this.id, { ssh_connection_id: undefined });
+      return { ok: true };
+    }
+    if (!remoteCwd || !isRemoteCwd(remoteCwd)) return { ok: false, code: "bad-cwd" };
+    const connection = ensureSshConnection(this.store.home, alias, remoteCwd, port, identityFile);
+    if (!connection) return { ok: false, code: "bad-cwd" };
+    this.store.patch(this.id, { ssh_connection_id: connection.id });
+    return { ok: true };
+  }
+
+  /** Every global SSH connection, for the settings card and the session pickers. */
+  sshConnections(): ReturnType<typeof listSshConnections> {
+    return listSshConnections(this.store.home);
+  }
+
+  /** Drops one global connection; sessions pointing at it read as local from now on. */
+  dropSshConnection(id: string): boolean {
+    return removeSshConnection(this.store.home, id);
+  }
+
+  /**
+   * The first-connection question, on the same approval channel as every other question this
+   * gate asks: the page allows or refuses it, and the answer is remembered on the record.
+   */
+  private async askSshFirstConnect(alias: string): Promise<boolean> {
+    const target = await describeSshAlias(alias).catch(() => null);
+    const where = target ? `${target.user ? `${target.user}@` : ""}${target.host}:${target.port}` : alias;
+    const id = crypto.randomUUID();
+    const answer = new Promise<boolean>((resolve) => {
+      this.approvals.set(id, { command: `ssh ${alias}`, resolve });
+    });
+    const request: UiEvent = {
+      type: "approval_request", id,
+      command: `ssh ${alias}`,
+      description: `First connection from Nexon to ${where}. Nexon never accepts a new host key on your behalf: if this host is not already trusted by ssh, connect once by hand to verify it.`,
+      reason: "network", mode: (this.info()?.mode ?? "confirm") as PermissionMode,
+      ssh_first_connect: alias,
+    };
+    this.emit(request, approvalForPage(request));
+    return answer;
   }
 
   /**
@@ -1430,6 +1528,7 @@ export class SessionController {
       return { result: "queued" };
     }
     const attached = this.takePendingAttachments();
+    this.goalContinuations = 0;
     void this.runTurn(clean, [...(parts ?? []), ...attached.parts], attached.names);
     return { result: "sent" };
   }
@@ -2172,6 +2271,15 @@ export class SessionController {
   /** The permission mode decides; an unanswered change waits here for the page. */
   private async gate(command: string, tool?: { name: string; args: unknown }): Promise<GateVerdict> {
     const info = this.info();
+    // A session assigned to an SSH host runs its bash there. The first connection from this app
+    // asks for the person's confirmation once; the gate's text judgement below then applies to
+    // the command exactly as it would on this computer.
+    const connection = info?.ssh_connection_id ? getSshConnection(this.store.home, info.ssh_connection_id) : null;
+    if ((tool?.name ?? "bash") === "bash" && connection && !connection.verified) {
+      const allowed = await this.askSshFirstConnect(connection.alias);
+      if (!allowed) return { deny: `the first connection to ${connection.alias} was not confirmed` };
+      verifySshConnection(this.store.home, connection.id);
+    }
     if (this.overlapsHome()) {
       this.emit({ type: "trust_required", cwd: this.cwd, overlap: true, reason: this.overlapReason(), state: this.state() });
       return { deny: this.overlapReason() };
@@ -2181,11 +2289,24 @@ export class SessionController {
       return { deny: "this folder is not trusted yet" };
     }
     const mode = (info?.mode ?? "confirm") as PermissionMode;
-    const verdict = tool
-      ? decideBuiltinTool(tool.name, tool.args, mode, this.cwd, this.approvalLedger)
-      : decide(command, mode, this.cwd, this.approvalLedger);
-    if (verdict.action === "allow") return "allow";
-    if (verdict.action === "deny") {
+    const toolName = tool?.name ?? "bash";
+    // The built-in tools with a decision of their own; every other call is judged by its label as
+    // shell-like text (a network read, an interpreter, an MCP tool).
+    const gated = tool !== undefined && hasBuiltinVerdict(toolName);
+    const verdict = gated
+      ? decideBuiltinTool(toolName, tool.args, mode, this.cwd, this.approvalLedger, this.store.home)
+      : decide(command, mode, this.cwd, this.approvalLedger, this.store.home);
+    // The person's own rules sit on top of the mode's answer: a deny refuses in every mode, an ask
+    // adds a question, an allow answers one the policy asked but could place.
+    let ruled: { action: "allow" | "ask" | "deny"; message?: string } = verdict;
+    const args = tool && typeof tool.args === "object" && tool.args !== null && !Array.isArray(tool.args)
+      ? tool.args as Record<string, unknown>
+      : {};
+    const decided = storedRuleVerdict(this.store.home, mode, toolName, command, args, verdict);
+    if (decided) ruled = decided;
+    if (ruled.action === "allow") return "allow";
+    if (ruled.action === "deny") {
+      if (ruled.message) return { deny: ruled.message };
       // A policy refusal that names the way forward says it; the credential case keeps its own
       // sentence, and a mode's own refusal stays the generic one.
       if (verdict.message) return { deny: verdict.message };
@@ -2338,7 +2459,11 @@ export class SessionController {
     void this.runTurn(text, undefined, [], undefined, true);
   }
 
-  private async runTurn(text: string, parts?: ContentPart[], attachmentNames: string[] = [], replaces?: number, notice = false): Promise<void> {
+  private async runTurn(
+    text: string, parts?: ContentPart[], attachmentNames: string[] = [], replaces?: number, notice = false,
+    /** `continuation` marks the harness's own goal continuation, not the person's message. */
+    extra: { continuation?: boolean } = {},
+  ): Promise<void> {
     // Before `busy`, before the checkpoint and before SessionStart: a queued turn can reach this
     // method after a previous one, and an overlapping folder must never run a tool or a hook.
     if (this.overlapsHome()) {
@@ -2400,7 +2525,11 @@ export class SessionController {
     try {
       // A sub-agent's report is not the person's words: it goes in as a tool result, so nothing in
       // it can be read as their consent or instruction.
-      const result = await this.agent.send(this.expand(text), { parts, line: userLine, ...(notice ? { external: true } : {}) });
+      const result = await this.agent.send(this.expand(text), {
+        parts, line: userLine,
+        ...(notice ? { external: true } : {}),
+        ...(extra.continuation ? { continuation: true } : {}),
+      });
       // The service keeps running when a session's report cannot be written, but the failure must
       // not disappear: one line on the service's stderr names the record and why it is missing.
       if (this.agent.reportFailure !== null) {
@@ -2475,8 +2604,39 @@ export class SessionController {
       if (next) {
         this.emit({ type: "queue_changed", state: this.state() });
         void this.runTurn(next.text, next.parts, next.names ?? [], next.steerN);
+        return;
       }
+      // Nothing the person said is waiting, and no sub-agent reported in: an active goal carries
+      // its own next turn, as an external notice rather than words in the person's mouth. The
+      // budget cap still ends it from inside the turn; the count here bounds the chain itself.
+      if (status === "done") this.maybeContinueGoal();
     }
+  }
+
+  /**
+   * Starts the next turn for a goal that is still active when this one ended. The continuation
+   * is bounded: once the chain reaches its length the goal simply waits for the person's next
+   * message, which resets the count.
+   */
+  private maybeContinueGoal(): void {
+    const goal = readGoal(this.agent.sessionDir);
+    if (!goal || goal.status !== "active") {
+      this.goalContinuations = 0;
+      return;
+    }
+    // A goal is work, so a mode that cannot run tools (plan) or a folder that is not trusted
+    // must not keep a chain of turns going that can only be refused.
+    const mode = (this.info()?.mode ?? "confirm") as PermissionMode;
+    if (mode === "plan" || !this.mayRun()) {
+      this.emit({ type: "goal_continuation_held", mode, state: this.state() });
+      return;
+    }
+    if (this.goalContinuations >= 25) {
+      this.emit({ type: "goal_continuation_limit", state: this.state() });
+      return;
+    }
+    this.goalContinuations += 1;
+    void this.runTurn("", undefined, [], undefined, true, { continuation: true });
   }
 
   /** The model, the effort or the permission mode, chosen while the model works: set when the turn is over. */

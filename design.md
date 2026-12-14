@@ -114,7 +114,7 @@ Nexon 是一个「给模型一个 shell、其余交给模型」的极简 agent �
 | `feedback-error`（`--destructive`） | `#b3261e` | `#ff8a80` | 错误 |
 | `feedback-success`（`--success`） | `--pen-green` | `#5ad68f` | 成功 |
 | `feedback-warning`（`--warning`） | `--pen-orange` | `#ff9b5c` | 警告 |
-| `focus-ring`（`--ring`） | `--pen-blue` | `--night-ink` | 键盘焦点指示 |
+| ~~`focus-ring`（`--ring`）~~ | — | — | 桌面端不设焦点环（2026-12-13 用户决定；`--ring` 仅作主题变量保留，不用于描边） |
 | `brand-mark` | `--ink-900` | `--night-ink` | 品牌标记与字标 |
 
 > 现有 `--color-paper` / `--color-paper-hi` / `--color-ink` / `--color-highlighter` / `--color-pen-*` 保留为 Tailwind 工具类入口（`bg-paper`、`text-ink`…），语义上分别等于 `surface-default` / `surface-raised` / `text-primary` / `action-accent` / `feedback-*`。**页面代码只允许写工具类或语义变量，禁止写 hex。**
@@ -234,7 +234,7 @@ Nexon 是一个「给模型一个 shell、其余交给模型」的极简 agent �
 1. **所有交互组件来自 beUI registry**（`@beui/<slug>`）。禁止在页面里手写 `<button>`、`<input>`、`<select>`、`<textarea>`、`<dialog>`、`<details>` 等原生控件作为交互元素。
 2. **禁止 fork beUI 内部实现**：外观差异用 `className` + 语义 token 表达；确需改行为时先回到组件 API 审视，必要时用 `labels` / props 扩展。
 3. **beUI 组件文案必须走 i18n**：`labels` 覆盖或 `LocaleProvider` 的命名空间（`promptInput` / `toolApproval` / `toolResult` / `codeBlock` / `message`）。
-4. **状态矩阵必须覆盖**：交互组件至少实现 Default / Hover / Pressed / Focus-visible / Disabled，适用时加 Loading / Error / Selected / Empty。
+4. **状态矩阵必须覆盖**：交互组件至少实现 Default / Hover / Pressed / Disabled，适用时加 Loading / Error / Selected / Empty。桌面端不画焦点环（见 §9.1），不要求 Focus-visible 状态。
 
 ### 6.2 组件选型表（本项目用到的语义 → beUI slug）
 
@@ -273,7 +273,7 @@ Nexon 是一个「给模型一个 shell、其余交给模型」的极简 agent �
 - Purpose：触发即时操作；不用于跳转（跳转用链接）与提交表单流（提交在 PromptInput 内）。
 - Variants：`primary`（每屏一个主操作）/ `secondary` / `ghost`（工具条、图标按钮）/ `danger`（删除、丢弃改动）。
 - Sizes：`S`（工具条 28px 高）/ `M`（默认 32px）/ `L`（对话框主操作 36px）。
-- States：Default / Hover / Pressed（`scale(0.97)`，instant）/ Focus-visible（`focus-ring`，≥3:1）/ Disabled（opacity 40%，不可聚焦触发）/ Loading（替换为 `loader`，防重复触发）。
+- States：Default / Hover / Pressed（`scale(0.97)`，instant）/ Disabled（opacity 40%，不可聚焦触发）/ Loading（替换为 `loader`，防重复触发）。桌面端不画焦点环。
 - Content：动词开头，中文 ≤4 字；纯图标必须 `aria-label`。
 - Spacing：内边距 `space-2 space-3`（S）/ `space-2 space-4`（M）；icon 与 label 间距 `space-1`。
 - Accessibility：`role=button`；Space/Enter 触发；Disabled 用 `aria-disabled`。
@@ -282,7 +282,7 @@ Nexon 是一个「给模型一个 shell、其余交给模型」的极简 agent �
 
 #### Input（beUI `input`）
 - Purpose：单行文本输入（模型名、搜索、分支名）；多行用 PromptInput。
-- States：Default / Hover / Focus-visible（`border-strong` + `focus-ring`）/ Disabled / Error（`feedback-error` 描边 + 图标 + 文字，不只靠颜色）。
+- States：Default / Hover / Disabled / Error（`feedback-error` 描边 + 图标 + 文字，不只靠颜色）。输入获得焦点时靠已有的边框、底色与光标位置表明，不加描边。
 - Content：占位符用动词短语，不重复 label；错误文案出现在输入框下方。
 - Accessibility：必须有 `<label>` 或 `aria-label`；Error 用 `aria-invalid` + `aria-describedby`。
 - Anti-pattern：用 `defaultValue` + `onBlur` 保存设置（会丢输入）；设置项必须受控并在 Enter/失焦时提交。
@@ -320,17 +320,19 @@ Nexon 是一个「给模型一个 shell、其余交给模型」的极简 agent �
 
 ### 6.4 状态矩阵（本项目适用）
 
-| 组件 | Default | Hover | Pressed | Focus-visible | Active | Selected | Disabled | Loading | Error | Empty |
-|---|:--:|:--:|:--:|:--:|:--:|:--:|:--:|:--:|:--:|:--:|
-| Button | ● | ● | ● | ● | ○ | — | ● | ● | ○ | — |
-| Input | ● | ● | ○ | ● | — | — | ● | ○ | ● | — |
-| Select/Combobox | ● | ● | ● | ● | ○ | ● | ● | ○ | ○ | ● |
-| Tabs | ● | ● | — | ● | ● | — | ○ | — | — | — |
-| Dialog/Drawer | ● | — | — | ● | — | — | — | ○ | — | — |
-| ToolApproval | ● | ● | ● | ● | — | — | ● | ● | ● | — |
-| ToolResult | ● | ● | ○ | ● | — | — | — | ● | ● | ● |
-| PromptInput | ● | ● | ● | ● | — | — | ● | ● | ● | ● |
-| CommandPalette | ● | ● | ● | ● | ● | ● | — | ● | — | ● |
+桌面端不画焦点环，状态矩阵不再单列 Focus-visible 一列（键盘可达与名称仍按 §9.2/§9.3 执行）。
+
+| 组件 | Default | Hover | Pressed | Active | Selected | Disabled | Loading | Error | Empty |
+|---|:--:|:--:|:--:|:--:|:--:|:--:|:--:|:--:|:--:|
+| Button | ● | ● | ● | ○ | — | ● | ● | ○ | — |
+| Input | ● | ● | ○ | — | — | ● | ○ | ● | — |
+| Select/Combobox | ● | ● | ● | ○ | ● | ● | ○ | ○ | ● |
+| Tabs | ● | ● | — | ● | ● | — | ○ | — | — |
+| Dialog/Drawer | ● | — | — | ● | — | — | — | ○ | — |
+| ToolApproval | ● | ● | ● | ● | — | — | ● | ● | ● |
+| ToolResult | ● | ● | ○ | ● | — | — | ● | ● | ● |
+| PromptInput | ● | ● | ● | ● | — | — | ● | ● | ● |
+| CommandPalette | ● | ● | ● | ● | ● | ● | — | ● | — |
 | Toast | ● | — | — | ○ | — | — | — | — | ● | — |
 
 ● 必需（交付前必须实现并走查） ○ 按场景 — 不适用
@@ -391,12 +393,12 @@ Nexon 是一个「给模型一个 shell、其余交给模型」的极简 agent �
 
 ## 9. Accessibility
 
-1. **焦点可见且不被裁切**：焦点指示 `focus-ring` 对比度 ≥3:1；禁止裸 `outline: none`（必须配可见替代）。
+1. **桌面端不画焦点环**：这是桌面应用，以指针操作为主；焦点描边在真实界面里读作“选中边框”，只会误导。故全应用不绘制 `:focus-visible` 描边与阴影环（`index.css` 的全局规则兜底）。这条优先于上游组件库默认与 §9.6 旧的“控件边界与焦点指示 ≥3:1”口径：控件自身的静态边界仍须可辨，焦点指示不再另计。不要为此给组件恢复 `focus-visible:ring-*`；键盘用户靠 Tab 顺序、当前项底色与 `aria-current`/`aria-pressed` 等状态定位。
 2. **键盘可达且顺序正确**：全部交互可 Tab 到达；对话框/抽屉有焦点陷阱，Esc 关闭并回收焦点。
 3. **语义角色与名称**：纯图标控件有 `aria-label`；菜单 `role=menu`/`menuitem`；对话框 `role=dialog` + `aria-modal`。
 4. **状态可感知**：运行中/等待批准/拒绝/错误除颜色外有图标与文字；`aria-live` 播报回合结束与审批请求。
 5. **色彩非唯一载体**：错误 = 红色 + 图标 + 文案；成功 = 绿色 + 图标 + 文案；转灰度后仍可区分。
-6. **对比度**：正文 ≥4.5:1；≥18.66px Bold 或 ≥24px ≥3:1；控件边界与焦点指示 ≥3:1（明暗两套分别实测）。
+6. **对比度**：正文 ≥4.5:1；≥18.66px Bold 或 ≥24px ≥3:1；控件静态边界 ≥3:1（明暗两套分别实测）。焦点指示按 §9.1 不设焦点的对比度要求。
 7. **动效降级**：`prefers-reduced-motion` 开启时启动画面跳过、位移动效降级为淡入。
 
 ---
@@ -420,7 +422,7 @@ Nexon 是一个「给模型一个 shell、其余交给模型」的极简 agent �
 | 组件 | 原生控件 | 页面中无原生交互控件（例外需登记） |
 | 响应式 | 断点 | 420 / 900 / 1280 三档无横向滚动、内容不消失 |
 | 平台 | 标题栏 | Win/Linux 自绘、macOS 原生红绿灯 |
-| 可访问性 | 键盘与焦点 | 全流程可键盘完成；焦点可见 |
+| 可访问性 | 键盘与焦点 | 全流程可键盘完成；桌面端不画焦点环（§9.1） |
 | 可访问性 | 动效降级 | 减动效下功能完整 |
 
 **分级**：Blocker（功能/可用性受损，正文对比度不足、状态缺失、键盘不可达）必须清零；Major（系统一致性受损，硬编码、平行实现、层级混乱）逐项有修复计划；Minor（局部瑕疵）进待办。

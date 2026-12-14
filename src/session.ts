@@ -4,6 +4,7 @@ import os from "node:os";
 import crypto from "node:crypto";
 import { oneLine } from "./text.js";
 import type { SubagentOverride, SubagentSetting } from "./subagents.js";
+import type { PermissionRule } from "./permission-rules.js";
 
 /** Where Nexon keeps sessions and settings: `NEXON_HOME`, normally `~/.nexon`. */
 export function nexonHome(): string {
@@ -51,6 +52,12 @@ export interface SessionRecord {
   reasoning_effort?: string;
   /** Historical field: nothing reads it any more, authorization reads `trusted.json`. */
   trusted?: boolean;
+  /**
+   * The global SSH connection this conversation's bash runs through, by id (see
+   * `ssh-connections.ts`). Absent means this computer; a connection that no longer exists is
+   * read as this computer too, never as a dangling host.
+   */
+  ssh_connection_id?: string;
 }
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
@@ -851,6 +858,10 @@ export interface Settings {
   web_theme?: string | null;
   progress_updates?: boolean | null;
   next_question?: boolean | null;
+  /** Master switch for the computer tool; absent or true means offered. */
+  computer_enabled?: boolean | null;
+  /** Master switch for the built-in browser tool; absent or true means offered when attached. */
+  browser_enabled?: boolean | null;
   model?: string | null;
   /** Default provider profile id, as listed by `GET /api/providers`. */
   provider?: string | null;
@@ -922,6 +933,11 @@ export interface Settings {
   update_channel?: "stable" | "beta" | null;
   /** The update feed's base address, override for a mirror. Empty means the packaged feed. */
   update_url?: string | null;
+  /**
+   * The person's own permission rules, on top of the modes. Validated by the service before it is
+   * written; read on every tool call, so a long list costs the gate, not the request.
+   */
+  permission_rules?: PermissionRule[] | null;
 }
 
 const SETTINGS_KEYS = new Set([
@@ -929,6 +945,7 @@ const SETTINGS_KEYS = new Set([
   "model", "provider", "worker_model", "worker_provider", "worker_effort", "language", "reasoning_effort", "scheduled_mode",
   "terminal_shell", "terminal_prompt", "auto_compact", "search_url", "websearch_enabled", "disabled_tools",
   "enabled_skills", "show_thinking", "send_while_running", "font_scale", "keybindings", "update_channel", "update_url", "subagents", "subagent_overrides",
+  "permission_rules", "computer_enabled", "browser_enabled",
 ]);
 
 export function settingsPath(home = nexonHome()): string {
@@ -963,6 +980,29 @@ export function enabledSkills(home = nexonHome()): string[] {
       .map((entry) => entry.trim())
       .filter((entry) => entry !== "")
     : [];
+}
+
+/**
+ * Whether `settings.json` can be read at all. `loadSettings` answers an empty object for a file it
+ * cannot read, which is the right default for a setting; a safety rule that lives in the same file
+ * must be able to tell "no key" from "the file is broken", so this reports the difference.
+ */
+export function settingsFileProblem(home = nexonHome()): string | null {
+  const file = settingsPath(home);
+  let raw: string;
+  try {
+    raw = fs.readFileSync(file, "utf8");
+  } catch (error) {
+    const code = (error as { code?: string }).code;
+    return code === "ENOENT" ? null : `settings.json could not be read (${code ?? "error"})`;
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return "settings.json does not hold an object";
+    return null;
+  } catch {
+    return "settings.json is not valid JSON";
+  }
 }
 
 export function saveSettings(changes: Record<string, unknown>, home = nexonHome()): Settings {

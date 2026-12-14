@@ -40,8 +40,10 @@ test("runtime prompt stays concise and names the tools", () => {
   // Plan paragraph carries the rules of the todo list the page draws (one list per task, statuses
   // that are true, an omitted block that keeps the list, an empty array that takes it off the
   // screen, a fence that is always closed). Shortening it means dropping a rule the page depends on.
-  assert.ok(words >= 150 && words <= 400, `prompt words=${words}`);
-  assert.match(p, /Tools: agent, send_message, bash, read, write, edit, grep, find, fetch, websearch, session_search\./);
+  // 420 rather than 400: the computer line is a real capability rule (shadow desktop, never bash
+  // for a GUI) that the page depends on, and it costs a few words.
+  assert.ok(words >= 150 && words <= 420, `prompt words=${words}`);
+  assert.match(p, /Tools: agent, send_message, goal, computer, bash, read, write, edit, grep, find, fetch, websearch, session_search\./);
   assert.ok(!p.includes("Memory:"), "a folder that is not trusted is told nothing about memory");
   assert.match(p, /transcript\.json/);
   assert.equal((BASH_TOOL() as { function: { name: string } }).function.name, "bash");

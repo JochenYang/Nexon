@@ -435,7 +435,7 @@ export function TabsList({
     const viewport = viewportRef.current;
     if (viewport) viewport.scrollBy({ left: direction * viewport.clientWidth * 0.8, behavior: reduce ? "instant" : "smooth" });
   };
-  const controlClass = "absolute inset-y-0 z-20 inline-flex w-9 items-center justify-center text-foreground transition-opacity hover:opacity-70 focus-visible:outline-2 focus-visible:-outline-offset-4 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-0";
+  const controlClass = "absolute inset-y-0 z-20 inline-flex w-9 items-center justify-center text-foreground transition-opacity hover:opacity-70  focus-visible:-outline-offset-4  disabled:pointer-events-none disabled:opacity-0";
   const surfaceClass = variant === "pill" ? "rounded-full bg-card" : variant === "segment" ? "rounded-full bg-card" : "";
 
   return (
@@ -579,7 +579,7 @@ export function TabsTrigger({
         className={cn(
           "relative isolate px-3 pb-2.5 pt-1 -mb-px text-sm font-medium transition-colors min-h-[44px] inline-flex items-center whitespace-nowrap shrink-0",
           // Drawn inside the tab, so the scrolling tab list cannot clip it.
-          "rounded-lg outline-none focus-visible:outline-solid focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-muted-foreground",
+          "rounded-lg outline-none   focus-visible:-outline-offset-2 ",
           active ? "text-foreground" : "text-muted-foreground hover:text-foreground",
           className,
         )}
@@ -644,7 +644,7 @@ export function TabsTrigger({
           // so keyboard focus gets its own mark, drawn inside the tab so the
           // scrolling tab list cannot clip it. A mid gray reads on the page
           // and on the selected pill's fill in both themes.
-          "focus-visible:outline-solid focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-muted-foreground",
+          "  focus-visible:-outline-offset-2 ",
           "text-muted-foreground hover:text-foreground rounded-full",
           className,
         )}
@@ -699,7 +699,7 @@ export function TabsContent({
       initial={false}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.18, ease: EASE_OUT }}
-      className={cn("mt-4 outline-none focus-visible:ring-2 focus-visible:ring-ring/40 rounded-md", className)}
+      className={cn("mt-4 outline-none   rounded-md", className)}
     >
       {children}
     </motion.div>

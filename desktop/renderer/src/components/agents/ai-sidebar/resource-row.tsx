@@ -249,7 +249,7 @@ export function ResourceRow({
       className={cn(
         "group/resource relative flex min-h-9 min-w-0 cursor-pointer items-center gap-2.5 rounded-xl pr-3 text-sm outline-none",
         "text-muted-foreground transition-colors hover:bg-muted hover:text-foreground",
-        "focus-visible:bg-muted/70 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
+        "focus-visible:bg-muted/70   ",
         "data-[menu-open=true]:bg-muted data-[menu-open=true]:text-foreground",
         "data-[dragging=true]:opacity-40",
         "data-[drop=inside]:bg-muted data-[drop=inside]:ring-1 data-[drop=inside]:ring-primary/45",
@@ -287,7 +287,7 @@ export function ResourceRow({
               onRenameCancel();
             }
           }}
-          className="mx-1 h-7 min-w-0 flex-1 rounded-full border border-border bg-background px-3 text-sm text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="mx-1 h-7 min-w-0 flex-1 rounded-full border border-border bg-background px-3 text-sm text-foreground outline-none  "
         />
       ) : (
         <MarqueeLabel active={hovered || menuOpen}>{row.item.label}</MarqueeLabel>
@@ -344,7 +344,7 @@ function ActionsTrigger({ className, ...props }: ComponentProps<"button">) {
           event.stopPropagation();
         }}
         className={cn(
-          "grid size-7 shrink-0 place-items-center rounded-full outline-none transition-opacity hover:bg-foreground/10 focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring group-hover/resource:opacity-100 group-data-[menu-open=true]/resource:opacity-100",
+          "grid size-7 shrink-0 place-items-center rounded-full outline-none transition-opacity hover:bg-foreground/10 focus-visible:opacity-100   group-hover/resource:opacity-100 group-data-[menu-open=true]/resource:opacity-100",
           className,
         )}
       >

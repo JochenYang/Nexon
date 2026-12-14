@@ -460,8 +460,8 @@ export function SelectTrigger({ className, children, compact = false, ...aria }:
         // named it changed nothing; the hover border is a step darker than the resting one.
         "hover:border-border-hover disabled:pointer-events-none disabled:opacity-50",
         compact
-          ? "h-8 px-2.5 text-body focus-visible:ring-1 focus-visible:ring-ring/30"
-          : "h-10 px-4 text-sm focus-visible:ring-2 focus-visible:ring-foreground/20",
+          ? "h-8 px-2.5 text-body  "
+          : "h-10 px-4 text-sm  ",
         className,
       )}
     >

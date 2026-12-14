@@ -387,7 +387,7 @@ export function AttachmentUpload({
         className={cn(
           "group relative isolate flex min-h-52 w-full flex-col items-center justify-center overflow-hidden rounded-3xl bg-muted/65 p-2 text-center outline-none",
           "transition-colors duration-200 hover:bg-muted/85",
-          "focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",
+          "   ",
           "data-[dragging=true]:bg-muted",
           "disabled:pointer-events-none disabled:opacity-55",
           classNames?.dropzone,

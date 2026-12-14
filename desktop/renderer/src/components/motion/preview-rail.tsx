@@ -237,7 +237,7 @@ export function PreviewRail({
           );
 
           const sharedClassName = cn(
-            "relative flex text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",
+            "relative flex text-muted-foreground     ",
             isHorizontal
               ? "h-12 w-6 items-end justify-center"
               : "h-6 w-12 items-center",

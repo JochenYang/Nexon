@@ -1,0 +1,216 @@
+/**
+ * What the settings search can find: every labelled setting of every page, with the page it is on
+ * and a few words a person may type that its label does not contain.
+ *
+ * The list is checked against the pages themselves (`tests/settings-entries.test.ts`): a label a
+ * page gains must be added here, and a key may not be listed for a page that does not show it. So
+ * the search cannot quietly stop covering a setting.
+ *
+ * Data plus one lookup function on purpose: it imports nothing at runtime but the strings, so a
+ * plain Node test can read it and ask the same question the palette asks.
+ */
+
+import type { SettingsStringKey } from "./strings";
+import { SETTINGS_STRINGS } from "./strings";
+import type { SettingsTranslate } from "./use-settings-strings";
+import type { SettingsPageId } from "./index";
+
+export interface SettingsEntry {
+  page: SettingsPageId;
+  /** The page file that shows this label; the test keeps the list and the file in step. */
+  file: string;
+  key: SettingsStringKey;
+  /** Words a person may type that the label, in either language, does not contain. */
+  keywords?: string[];
+  /** The card the setting sits on, when its own label says too little alone ("Name", "Command"). */
+  within?: SettingsStringKey;
+}
+
+/** The entries of one page file: each a label key, the words a person may type for it, and the card it sits on. */
+function page(id: SettingsPageId, file: string, rows: Array<[SettingsStringKey, string[]?, SettingsStringKey?]>): SettingsEntry[] {
+  return rows.map(([key, keywords, within]) => ({
+    page: id, file, key,
+    ...(keywords ? { keywords } : {}),
+    ...(within ? { within } : {}),
+  }));
+}
+
+/** The pages in the order the sidebar shows them; a search result follows it. */
+export const SETTINGS_PAGE_ORDER: readonly SettingsPageId[] = [
+  "general", "appearance", "shortcuts", "terminal", "models", "subagents", "memory", "tools", "remote", "computer", "browser", "extensions", "data",
+];
+
+/** The title of each page, for a search that names a page rather than one of its settings. */
+export const SETTINGS_PAGE_TITLE: Record<SettingsPageId, SettingsStringKey> = {
+  general: "pageGeneral",
+  appearance: "pageAppearance",
+  shortcuts: "pageShortcuts",
+  terminal: "pageTerminal",
+  models: "pageModels",
+  subagents: "pageSubagents",
+  memory: "pageMemory",
+  tools: "pageTools",
+  remote: "pageRemote",
+  computer: "pageComputer",
+  browser: "pageBrowser",
+  extensions: "pageExtensions",
+  data: "pageData",
+};
+
+export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
+  ...page("general", "general.tsx", [
+    ["cardConversation", ["chat", "对话"]],
+    ["progressUpdates", ["progress", "live", "进度"]],
+    ["nextQuestion", ["question", "suggest", "follow-up", "追问"]],
+    ["autoCompact", ["compact", "context", "summar", "压缩", "上下文"]],
+    ["showThinking", ["thinking", "reasoning", "thought", "思考", "推理"]],
+    ["runningSend", ["steer", "queue", "interrupt", "while running", "运行"]],
+    ["cardAttention", ["attention", "提醒"]],
+    ["notify", ["notification", "toast", "flash", "通知"]],
+    ["cardLanguage", ["locale", "语言"]],
+    ["language", ["locale", "english", "中文", "语言"]],
+    ["cardUpdates", ["upgrade", "version", "更新"]],
+    ["updateChannel", ["stable", "beta", "release", "更新"]],
+    ["checkUpdates", ["version", "upgrade", "更新", "检查"]],
+  ]),
+  ...page("appearance", "general.tsx", [
+    ["cardTheme", ["color", "dark", "light", "主题"]],
+    ["theme", ["dark", "light", "system", "color", "深色", "浅色", "主题"]],
+    ["fontSize", ["font", "scale", "zoom", "text", "字体", "大小"]],
+  ]),
+  ...page("shortcuts", "general.tsx", [
+    ["cardShortcuts", ["keybinding", "hotkey", "快捷键", "键盘"]],
+  ]),
+  ...page("terminal", "terminal.tsx", [
+    ["cardTerminalShell", ["bash", "powershell", "cmd", "zsh", "fish", "shell", "终端"]],
+    ["terminalShell", ["bash", "powershell", "cmd", "zsh", "fish", "shell", "终端"]],
+    ["cardTerminalPrompt", ["prompt", "提示符"]],
+    ["terminalPrompt", ["prompt", "color", "提示符"]],
+  ]),
+  ...page("models", "models.tsx", [
+    ["cardNewConversations", ["default", "model", "new conversation", "默认", "模型"]],
+    ["effortLabel", ["reasoning", "thinking", "推理"]],
+  ]),
+  ...page("models", "providers.tsx", [
+    ["cardProviders", ["api", "key", "provider", "模型", "服务商"]],
+    ["providersPickAll", ["select", "选择"]],
+    ["providersTransfer", ["import", "export", "导入", "导出"]],
+  ]),
+  ...page("subagents", "subagents.tsx", [
+    ["cardSubagentInstalled", ["sub-agent", "subagent", "子智能体", "installed", "已安装"]],
+    ["cardSubagentBuiltIn", ["sub-agent", "subagent", "built-in", "内置", "子智能体"]],
+    ["subagentProvider", ["provider", "服务商"]],
+    ["subagentModel", ["model", "模型"]],
+    ["effortLabel", ["reasoning", "thinking", "推理"]],
+    ["subagentName", ["name", "名称"]],
+    ["subagentDescription", ["description", "描述"]],
+    ["subagentTools", ["tools", "工具"]],
+    ["subagentToolsOther", ["tools", "mcp", "工具"]],
+    ["subagentInstructions", ["instructions", "prompt", "system", "指令"]],
+    ["subagentRemove", ["delete", "uninstall", "删除"]],
+  ]),
+  ...page("memory", "memory.tsx", [
+    ["cardMemory", ["memory", "remember", "记忆"]],
+    ["memoryScope", ["scope", "global", "project", "folder", "范围"]],
+    ["memoryName", ["name", "名称"]],
+    ["memoryType", ["kind", "type", "类型"]],
+    ["memoryDescription", ["summary", "摘要"]],
+    ["memoryBody", ["text", "内容"]],
+    ["memoryAdd", ["new", "add", "添加"]],
+  ]),
+  ...page("tools", "tools.tsx", [
+    ["cardMcp", ["mcp", "server", "服务器"]],
+    ["mcpName", ["mcp", "server", "name", "名称"], "cardMcp"],
+    ["mcpConfig", ["mcp", "server", "json", "config", "配置"], "cardMcp"],
+    ["mcpType", ["mcp", "server", "stdio", "http", "transport", "类型"], "cardMcp"],
+    ["mcpCommand", ["mcp", "server", "command", "命令"], "cardMcp"],
+    ["mcpArgs", ["mcp", "server", "arguments", "参数"], "cardMcp"],
+    ["mcpEnv", ["mcp", "server", "environment", "variable", "环境变量"], "cardMcp"],
+    ["mcpCwd", ["mcp", "server", "directory", "folder", "working", "目录"], "cardMcp"],
+    ["mcpUrl", ["mcp", "server", "url", "address", "http", "地址"], "cardMcp"],
+    ["mcpHeaders", ["mcp", "server", "header", "auth", "请求头"], "cardMcp"],
+    ["mcpImport", ["mcp", "server", "import", "导入"], "cardMcp"],
+    ["mcpDelete", ["mcp", "server", "remove", "delete", "删除"], "cardMcp"],
+    ["cardTools", ["tool", "disable", "enable", "工具"]],
+    ["cardSkills", ["skill", "技能"]],
+    ["cardHooks", ["hook", "钩子"]],
+    ["hooksMine", ["hook", "user", "mine"]],
+    ["hooksImport", ["import", "导入"], "hooksMine"],
+    ["hooksJson", ["json", "edit"], "hooksMine"],
+    ["hooksEvent", ["event", "事件"], "hooksMine"],
+    ["hookMatcher", ["matcher", "tool", "匹配"], "hooksMine"],
+    ["hooksCommand", ["command", "命令"], "hooksMine"],
+    ["hooksTimeout", ["timeout", "超时"], "hooksMine"],
+    ["hooksOthers", ["project", "plugin", "folder", "项目", "插件"]],
+    ["cardRules", ["permission", "rule", "allow", "deny", "权限", "规则"]],
+  ]),
+  ...page("remote", "remote.tsx", [
+    ["cardSsh", ["ssh", "remote", "host", "connection", "连接", "主机"]],
+    ["sshHint", ["ssh", "remote", "connection", "连接"], "cardSsh"],
+    ["sshAlias", ["ssh", "host", "alias", "主机", "别名"], "cardSsh"],
+    ["sshHostLabel", ["ssh", "host", "address", "主机", "地址"], "cardSsh"],
+    ["sshPort", ["ssh", "port", "端口"], "cardSsh"],
+    ["sshUser", ["ssh", "user", "username", "用户名"], "cardSsh"],
+    ["sshAuthHint", ["ssh", "auth", "key", "password", "认证", "密钥"], "cardSsh"],
+    ["sshFolderLabel", ["ssh", "folder", "path", "文件夹", "路径"], "cardSsh"],
+    ["sshAdd", ["ssh", "save", "add", "connection", "保存", "连接"], "cardSsh"],
+    ["sshRemove", ["ssh", "remove", "drop", "移除"], "cardSsh"],
+    ["sshVerified", ["ssh", "verified", "confirmed", "已确认"], "cardSsh"],
+    ["sshUnverified", ["ssh", "unconfirmed", "尚未确认"], "cardSsh"],
+  ]),
+  ...page("computer", "computer.tsx", [
+    ["cardComputer", ["computer", "desktop", "control", "电脑", "桌面"]],
+    ["computerEnabled", ["computer", "desktop", "allow", "enable", "允许", "电脑控制"], "cardComputer"],
+    ["computerPlatform", ["computer", "platform", "windows", "平台"], "cardComputer"],
+  ]),
+  ...page("browser", "browser.tsx", [
+    ["cardBrowser", ["browser", "web", "page", "浏览器", "网页"]],
+    ["browserEnabled", ["browser", "web", "allow", "enable", "允许", "浏览器"], "cardBrowser"],
+    ["browserEnabledHint", ["browser", "login", "登录态"], "cardBrowser"],
+  ]),
+  ...page("data", "tools.tsx", [
+    ["cardArchived", ["archive", "conversation", "归档", "会话"]],
+    ["cardWorkspaces", ["workspace", "folder", "工作区"]],
+    ["cardAdvanced", ["advanced", "path", "高级", "路径"]],
+    ["dataFolder", ["data", "folder", "数据"]],
+    ["configPath", ["config", "path", "配置"]],
+    ["sessionsPath", ["sessions", "path", "history", "会话"]],
+  ]),
+  ...page("extensions", "extensions.tsx", [
+    ["webSearchEnabled", ["web", "search", "搜索", "联网"]],
+    ["webSearchSource", ["web", "search", "answers", "搜索"]],
+    ["networkTitle", ["network", "allowlist", "proxy", "firewall", "网络", "白名单"]],
+    ["webSearchQuotaEndpoint", ["endpoint", "url", "search", "端点"]],
+    ["webSearchQuota", ["quota", "free", "search", "额度"]],
+    ["webSearchTest", ["test", "search", "测试"]],
+    ["pluginsUninstall", ["plugin", "remove", "uninstall", "卸载"]],
+    ["marketplaceRefresh", ["marketplace", "catalogue", "refresh", "市场", "刷新"]],
+    ["marketplaceSearch", ["marketplace", "plugin", "search", "市场", "搜索"]],
+    ["cardPlugins", ["plugin", "插件"]],
+    ["cardBuiltin", ["built-in", "builtin", "内置"]],
+  ]),
+];
+
+/** One setting as the command palette lists it: a row under its page, found by its words. */
+export interface SettingsCommand extends SettingsEntry {
+  /** The label in the language the window shows. */
+  label: string;
+  /** The page's name; the palette groups its rows by it. */
+  group: string;
+  /** What the palette matches beside the label: the English label and the words kept for it. */
+  keywords: string[];
+}
+
+/**
+ * Every setting as a command, for the palette that searches them. The English label travels as a
+ * keyword, so a setting is found by either language whatever the window is showing.
+ */
+export function settingsCommands(t: SettingsTranslate): SettingsCommand[] {
+  return SETTINGS_ENTRIES.map((entry) => ({
+    ...entry,
+    // A row whose own name says too little ("Name", "Command") is shown with the card it is on.
+    label: entry.within ? `${t(entry.within)} · ${t(entry.key)}` : t(entry.key),
+    group: t(SETTINGS_PAGE_TITLE[entry.page]),
+    keywords: [SETTINGS_STRINGS.en[entry.key], ...(entry.keywords ?? [])],
+  }));
+}

@@ -387,7 +387,7 @@ export function ContextMeter({
             aria-label={compacting ? t("compacting") : t("compact")}
             onClick={onCompact}
             className={cn(
-              "inline-flex size-7 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none",
+              "inline-flex size-7 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground    disabled:pointer-events-none",
               level !== "normal" && LEVEL_TEXT[level],
             )}
           >
@@ -535,7 +535,7 @@ export function ContextMeter({
             className={cn(
               ROW,
               anchor,
-              "z-10 border border-border bg-background text-foreground outline-none transition-colors hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring",
+              "z-10 border border-border bg-background text-foreground outline-none transition-colors hover:bg-hover  ",
             )}
           >
             <motion.span layout="position" className="flex items-center gap-1.5">

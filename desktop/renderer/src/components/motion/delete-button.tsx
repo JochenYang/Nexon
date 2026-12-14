@@ -171,7 +171,7 @@ export function DeleteButton({
   });
   const round = cn(
     "inline-flex size-7 shrink-0 items-center justify-center rounded-full transition-colors",
-    "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+    "  ",
   );
 
   return (
@@ -214,7 +214,7 @@ export function DeleteButton({
             whileTap={reduce ? undefined : { scale: 0.9 }}
             className={cn(
               "inline-flex shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors",
-              "hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50",
+              "hover:text-destructive    ",
               faceSize,
             )}
             {...face}

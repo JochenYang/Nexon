@@ -1,0 +1,504 @@
+/**
+ * The Windows desktop helper for the `computer` tool.
+ *
+ * One long-lived process, two halves. The parent creates a shadow desktop once, starts a worker
+ * of itself on that desktop, and then serves batches over its own stdin/stdout: one JSON request
+ * per line in, one JSON answer per line out. The worker lives on the shadow desktop and sends the
+ * input there, because a thread that merely switches to a desktop cannot (ERROR_ACCESS_DENIED).
+ *
+ * Why the shadow desktop exists: the person's own screen keeps its cursor and its windows. The
+ * desktop is *not* switched to — switching is what would take the screen over — so the desktop
+ * has no live picture; the worker asks each window on it to draw itself (`PrintWindow`) and
+ * captures what it drew. A desktop with no windows yet is therefore black, which is the honest
+ * answer: nothing is there to see until a launch action puts something there.
+ *
+ * Lifecycle: the service starts this process when the first batch is asked for and keeps it for
+ * as long as the service lives. The first request pays for the desktop and the worker; every
+ * later one is a few milliseconds. An idle helper exits after a long quiet period, and the next
+ * request starts a new one.
+ *
+ * Input the OS will not deliver ends the batch as refused, naming the actions that did land.
+ */
+
+import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
+
+const reply = (value) => process.stdout.write(JSON.stringify(value) + "\n");
+
+const INPUT_STRUCT_FIELDS = {
+  type: "uint32_t", padding: "uint32_t",
+  dx: "int32_t", dy: "int32_t", mouseData: "uint32_t", dwFlags: "uint32_t", time: "uint32_t", dwExtraInfo: "uintptr_t",
+};
+const KEYBD_FIELDS = {
+  type: "uint32_t", padding: "uint32_t",
+  wVk: "uint16_t", wScan: "uint16_t", dwFlags: "uint32_t", time: "uint32_t", padding2: "uint32_t", dwExtraInfo: "uintptr_t",
+  // The INPUT union is as wide as its widest member (40 bytes on x64); a 32-byte keyboard
+  // array is rejected whole by SendInput, so the struct carries the same tail padding.
+  tail: "uint64_t",
+};
+
+/**
+ * The struct layouts, registered once per process. koffi keeps a type table by name, and
+ * registering the same name twice throws, so every batch shares these instead of defining them
+ * again.
+ */
+let KOFFI_TYPES = null;
+function koffiTypes(koffi) {
+  if (KOFFI_TYPES) return KOFFI_TYPES;
+  KOFFI_TYPES = {
+    MouseInput: koffi.struct("MouseInput40", INPUT_STRUCT_FIELDS),
+    KeyboardInput: koffi.struct("KeyboardInput40", KEYBD_FIELDS),
+    STARTUPINFOW: koffi.struct("STARTUPINFOW", {
+      cb: "uint32_t", lpReserved: "const wchar_t*", lpDesktop: "wchar_t*", lpTitle: "wchar_t*",
+      dwX: "uint32_t", dwY: "uint32_t", dwXSize: "uint32_t", dwYSize: "uint32_t",
+      dwXCountChars: "uint32_t", dwYCountChars: "uint32_t", dwFillAttribute: "uint32_t", dwFlags: "uint32_t",
+      wShowWindow: "uint16_t", cbReserved2: "uint16_t", lpReserved2: "void*", hStdInput: "void*", hStdOutput: "void*", hStdError: "void*",
+    }),
+    PROCESS_INFORMATION: koffi.struct("PROCESS_INFORMATION", {
+      hProcess: "void*", hThread: "void*", dwProcessId: "uint32_t", dwThreadId: "uint32_t",
+    }),
+    WNDENUMPROC: koffi.proto("int WNDENUMPROC(void* hwnd, void* lParam)"),
+  };
+  return KOFFI_TYPES;
+}
+
+/** Runs one batch on the desktop this process lives on; used by the worker process. */
+async function runOnThisDesktop(koffi, actions, maxWidth, desktopName) {
+  const user32 = koffi.load("user32.dll");
+  const gdi32 = koffi.load("gdi32.dll");
+  const kernel32 = koffi.load("kernel32.dll");
+  const GetSystemMetrics = user32.func("int GetSystemMetrics(int nIndex)");
+  const SendInput = user32.func("uint32_t SendInput(uint32_t cInputs, void* pInputs, int cbSize)");
+  const GetDC = user32.func("void* GetDC(void* hWnd)");
+  const ReleaseDC = user32.func("int ReleaseDC(void* hWnd, void* hDC)");
+  const CreateCompatibleDC = gdi32.func("void* CreateCompatibleDC(void* hdc)");
+  const CreateCompatibleBitmap = gdi32.func("void* CreateCompatibleBitmap(void* hdc, int cx, int cy)");
+  const SelectObject = gdi32.func("void* SelectObject(void* hdc, void* h)");
+  const BitBlt = gdi32.func("int BitBlt(void* hdcDest, int xDest, int yDest, int cx, int cy, void* hdcSrc, int xSrc, int ySrc, uint32_t rop)");
+  const DeleteObject = gdi32.func("int DeleteObject(void* ho)");
+  const DeleteDC = gdi32.func("int DeleteDC(void* hdc)");
+  const GetDIBits = gdi32.func("int GetDIBits(void* hdc, void* hbm, uint32_t start, uint32_t lines, void* bits, void* info, uint32_t usage)");
+  const EnumWindows = user32.func("int EnumWindows(void* lpEnumFunc, void* lParam)");
+  const IsWindowVisible = user32.func("int IsWindowVisible(void* hWnd)");
+  const GetWindowRect = user32.func("int GetWindowRect(void* hWnd, void* lpRect)");
+  const PrintWindow = user32.func("int PrintWindow(void* hWnd, void* hdcBlt, uint32_t nFlags)");
+  const GetWindowLongPtrW = user32.func("intptr_t GetWindowLongPtrW(void* hWnd, int nIndex)");
+  const GetWindowThreadProcessId = user32.func("uint32_t GetWindowThreadProcessId(void* hWnd, void* lpdwProcessId)");
+  const CreateProcessW = kernel32.func("int CreateProcessW(const wchar_t* lpApplicationName, wchar_t* lpCommandLine, void* lpProcessAttributes, void* lpThreadAttributes, int bInheritHandles, uint32_t dwCreationFlags, void* lpEnvironment, const wchar_t* lpCurrentDirectory, void* lpStartupInfo, void* lpProcessInformation)");
+  const CloseHandle = kernel32.func("int CloseHandle(void* hObject)");
+  const screenW = GetSystemMetrics(0) || 1920;
+  const screenH = GetSystemMetrics(1) || 1080;
+
+  const types = koffiTypes(koffi);
+  const MouseInput = types.MouseInput;
+  const KeyboardInput = types.KeyboardInput;
+  const sendInputs = (inputs) => {
+    // One INPUT array per call; mouse and keyboard share the first 8 bytes (the type tag), so
+    // one struct layout per kind is enough and each array is sent whole.
+    const byKind = new Map();
+    for (const input of inputs) {
+      const list = byKind.get(input.kind) ?? [];
+      list.push(input);
+      byKind.set(input.kind, list);
+    }
+    let sentTotal = 0;
+    for (const [kind, list] of byKind) {
+      const Struct = kind === "mouse" ? MouseInput : KeyboardInput;
+      const ptr = koffi.alloc(Struct, list.length);
+      const view = koffi.decode(ptr, koffi.array(Struct, list.length));
+      list.forEach((input, at) => Object.assign(view[at], input.fields));
+      sentTotal += Number(SendInput(list.length, ptr, koffi.sizeof(Struct)));
+      koffi.free(ptr);
+    }
+    return sentTotal;
+  };
+
+  const MOUSEEVENTF_MOVE = 0x0001;
+  const MOUSEEVENTF_ABSOLUTE = 0x8000;
+  const MOUSEEVENTF_WHEEL = 0x0800;
+  const KEYEVENTF_KEYUP = 0x0002;
+  const KEYEVENTF_UNICODE = 0x0004;
+  const VK = {
+    back: 0x08, tab: 0x09, enter: 0x0d, shift: 0x10, ctrl: 0x11, alt: 0x12, esc: 0x1b,
+    space: 0x20, pageup: 0x21, pagedown: 0x22, end: 0x23, home: 0x24,
+    left: 0x25, up: 0x26, right: 0x27, down: 0x28, delete: 0x2e,
+  };
+  for (let i = 0; i < 10; i += 1) VK[`f${i + 1}`] = 0x70 + i;
+  const keyCode = (namePart) => {
+    if (VK[namePart] !== undefined) return VK[namePart];
+    if (/^[a-z]$/.test(namePart)) return namePart.toUpperCase().charCodeAt(0);
+    if (/^[0-9]$/.test(namePart)) return namePart.charCodeAt(0);
+    return 0;
+  };
+
+  const absolute = (x, y) => ({
+    dx: Math.round((Math.max(0, Math.min(x, screenW - 1)) * 65535) / Math.max(1, screenW - 1)),
+    dy: Math.round((Math.max(0, Math.min(y, screenH - 1)) * 65535) / Math.max(1, screenH - 1)),
+  });
+  const mouse = (dwFlags, dx = 0, dy = 0, mouseData = 0) => ({
+    kind: "mouse",
+    fields: { type: 0, dx, dy, mouseData, dwFlags, time: 0, dwExtraInfo: 0 },
+  });
+  const moveTo = (x, y) => {
+    const p = absolute(x, y);
+    return mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, p.dx, p.dy);
+  };
+  const buttonFlag = (button, down) => {
+    if (button === "right") return down ? 0x0008 : 0x0010;
+    if (button === "middle") return down ? 0x0020 : 0x0040;
+    return down ? 0x0002 : 0x0004;
+  };
+  const key = (wVk, dwFlags = 0) => ({
+    kind: "keyboard",
+    fields: { type: 1, wVk, wScan: 0, dwFlags, time: 0, dwExtraInfo: 0 },
+  });
+  const unicode = (ch, up) => ({
+    kind: "keyboard",
+    fields: { type: 1, wVk: 0, wScan: ch.codePointAt(0), dwFlags: KEYEVENTF_UNICODE | (up ? KEYEVENTF_KEYUP : 0), time: 0, dwExtraInfo: 0 },
+  });
+
+  const ran = [];
+  for (const action of actions) {
+    const kind = action?.kind;
+    let inputs = [];
+    if (kind === "click" || kind === "double_click") {
+      inputs = [
+        moveTo(action.x, action.y),
+        mouse(buttonFlag(action.button, true)),
+        mouse(buttonFlag(action.button, false)),
+      ];
+      if (kind === "double_click") inputs.push(mouse(buttonFlag(action.button, true)), mouse(buttonFlag(action.button, false)));
+    } else if (kind === "move") {
+      inputs = [moveTo(action.x, action.y)];
+    } else if (kind === "drag") {
+      inputs = [
+        moveTo(action.x, action.y),
+        mouse(buttonFlag(action.button, true)),
+        moveTo(action.x2, action.y2),
+        mouse(buttonFlag(action.button, false)),
+      ];
+    } else if (kind === "scroll") {
+      const delta = typeof action.delta === "number" && action.delta !== 0 ? Math.trunc(action.delta) : 3;
+      inputs = [moveTo(action.x ?? 0, action.y ?? 0), mouse(MOUSEEVENTF_WHEEL, 0, 0, -delta * 120)];
+    } else if (kind === "type") {
+      for (const ch of String(action.text ?? "")) inputs.push(unicode(ch, false), unicode(ch, true));
+    } else if (kind === "key") {
+      const parts = String(action.keys ?? "").toLowerCase().split("+").map((s) => s.trim()).filter(Boolean);
+      const codes = parts.map(keyCode).filter((code) => code > 0);
+      if (codes.length !== parts.length) {
+        return { ok: false, error: `key action names a key this helper does not know: ${action.keys}`, ran };
+      }
+      inputs = [...codes.map((code) => key(code)), ...[...codes].reverse().map((code) => key(code, KEYEVENTF_KEYUP))];
+    } else if (kind === "wait") {
+      await new Promise((resolve) => setTimeout(resolve, Math.min(Math.max(0, action.ms ?? 0), 10_000)));
+    } else if (kind === "screenshot") {
+      // Taken after the batch; nothing to send.
+    } else if (kind === "launch") {
+      // Started on this desktop, so the window opens here and the following actions can drive
+      // it. Each word is quoted whole: an argument can never split into more arguments.
+      const quote = (word) => `"${String(word).replace(/"/g, "")}"`;
+      const commandLine = [quote(action.path), ...(Array.isArray(action.args) ? action.args : []).map(quote)].join(" ");
+      const { STARTUPINFOW: LaunchInfo, PROCESS_INFORMATION: LaunchProcess } = types;
+      const siPtr = koffi.alloc(LaunchInfo, 1);
+      // encode writes into the allocation; a decode view is a snapshot and its writes are lost.
+      koffi.encode(siPtr, LaunchInfo, { cb: koffi.sizeof(LaunchInfo), ...(desktopName ? { lpDesktop: desktopName } : {}) });
+      const piPtr = koffi.alloc(LaunchProcess, 1);
+      const created = CreateProcessW(null, commandLine, null, null, 0, 0x08000000, null, null, siPtr, piPtr);
+      koffi.free(siPtr);
+      const pi = koffi.decode(piPtr, LaunchProcess);
+      koffi.free(piPtr);
+      if (!created) {
+        return { ok: false, error: `launch could not start ${action.path}; the batch stopped there`, ran };
+      }
+      try { if (pi.hThread) CloseHandle(pi.hThread); } catch { /* closed */ }
+      try { if (pi.hProcess) CloseHandle(pi.hProcess); } catch { /* closed */ }
+    } else {
+      return { ok: false, error: `unknown action kind: ${String(kind)}`, ran };
+    }
+    if (inputs.length > 0) {
+      const sent = sendInputs(inputs);
+      if (sent !== inputs.length) {
+        return { ok: false, error: `the OS delivered ${sent} of ${inputs.length} inputs for ${kind}; the batch stopped there`, ran };
+      }
+    }
+    ran.push(kind);
+  }
+
+  // The picture: the shadow desktop is not the visible one, so it is captured by asking each of
+  // its top-level windows to draw itself into a bitmap. A desktop with no windows draws nothing;
+  // the frame is then the desktop's own background, which is black.
+  const windows = [];
+  const rect = Buffer.alloc(16);
+  const WNDENUMPROC = types.WNDENUMPROC;
+  const callback = koffi.register((hwnd) => {
+    if (!IsWindowVisible(hwnd)) return 1;
+    if (Number(GetWindowLongPtrW(hwnd, -20)) & 0x00000080) return 1; // WS_EX_TOOLWINDOW
+    GetWindowRect(hwnd, rect);
+    const width = rect.readInt32LE(8) - rect.readInt32LE(0);
+    const height = rect.readInt32LE(12) - rect.readInt32LE(4);
+    if (width > 0 && height > 0) windows.push({ hwnd, width, height });
+    return 1;
+  }, koffi.pointer(WNDENUMPROC));
+  EnumWindows(callback, null);
+  koffi.unregister(callback);
+
+  const scale = Math.min(1, maxWidth / Math.max(1, screenW));
+  const outW = Math.max(1, Math.round(screenW * scale));
+  const outH = Math.max(1, Math.round(screenH * scale));
+  const screenDC = GetDC(null);
+  const memDC = CreateCompatibleDC(screenDC);
+  const bitmap = CreateCompatibleBitmap(screenDC, outW, outH);
+  const old = SelectObject(memDC, bitmap);
+  // Start from the desktop's own background (black here) and draw each window at its place.
+  BitBlt(memDC, 0, 0, outW, outH, screenDC, 0, 0, 0x00FF0062); // WHITENESS
+  let drawn = 0;
+  for (const win of windows) {
+    try {
+      if (PrintWindow(win.hwnd, memDC, 2)) drawn += 1; // PW_RENDERFULLCONTENT
+    } catch { /* a window that refuses to draw is left out */ }
+  }
+  SelectObject(memDC, old);
+  const info = Buffer.alloc(40);
+  info.writeUInt32LE(40, 0);
+  info.writeInt32LE(outW, 4);
+  info.writeInt32LE(-outH, 8);
+  info.writeUInt16LE(1, 12);
+  info.writeUInt16LE(32, 14);
+  const pixels = Buffer.alloc(outW * outH * 4);
+  GetDIBits(memDC, bitmap, 0, outH, pixels, info, 0);
+  DeleteObject(bitmap);
+  DeleteDC(memDC);
+  ReleaseDC(null, screenDC);
+
+  // PNG by hand (zlib deflate + manual chunks): a screenshot is a fixed format, and the helper
+  // carries no image dependency for one encoding.
+  const { deflateSync } = await import("node:zlib");
+  const rawRows = Buffer.alloc(outH * (1 + outW * 4));
+  for (let y = 0; y < outH; y += 1) {
+    const rowAt = y * (1 + outW * 4);
+    for (let x = 0; x < outW; x += 1) {
+      const at = (y * outW + x) * 4;
+      rawRows[rowAt + 1 + x * 4] = pixels[at + 2];
+      rawRows[rowAt + 2 + x * 4] = pixels[at + 1];
+      rawRows[rowAt + 3 + x * 4] = pixels[at];
+      rawRows[rowAt + 4 + x * 4] = 255;
+    }
+  }
+  const crcTable = [];
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    crcTable[n] = c >>> 0;
+  }
+  const crc32 = (buf) => {
+    let c = 0xffffffff;
+    for (const byte of buf) c = crcTable[(c ^ byte) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const chunk = (type, data) => {
+    const out = Buffer.alloc(12 + data.length);
+    out.writeUInt32BE(data.length, 0);
+    out.write(type, 4, "ascii");
+    data.copy(out, 8);
+    out.writeUInt32BE(crc32(Buffer.concat([Buffer.from(type, "ascii"), data])), 8 + data.length);
+    return out;
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(outW, 0);
+  ihdr.writeUInt32BE(outH, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  const png = Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk("IHDR", ihdr),
+    chunk("IDAT", deflateSync(rawRows)),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+  return { ok: true, width: outW, height: outH, png: png.toString("base64"), ran, windows: drawn };
+}
+
+/**
+ * The worker half: lives on the shadow desktop and serves one batch per line on stdin. Its
+ * answers go to stdout, which the parent reads and passes on.
+ */
+async function workerMain(port, token) {
+  let koffi;
+  try {
+    koffi = (await import("koffi")).default;
+  } catch {
+    reply({ ok: false, error: "the desktop helper's native binding (koffi) is not installed on this computer" });
+    return;
+  }
+  const net = await import("node:net");
+  const socket = net.connect(Number(port), "127.0.0.1");
+  socket.setEncoding("utf8");
+  await new Promise((resolve, reject) => {
+    socket.once("connect", resolve);
+    socket.once("error", reject);
+  });
+  // The token proves the connection is this parent's, not another process that guessed the port.
+  socket.write(`${JSON.stringify({ token })}\n`);
+  let buffer = "";
+  // Batches run one at a time: two at once would interleave their input on one desktop.
+  let busy = Promise.resolve();
+  socket.on("data", (chunk) => {
+    buffer += chunk;
+    for (;;) {
+      const at = buffer.indexOf("\n");
+      if (at < 0) return;
+      const line = buffer.slice(0, at).trim();
+      buffer = buffer.slice(at + 1);
+      if (!line) continue;
+      busy = busy.then(async () => {
+        let request;
+        try {
+          request = JSON.parse(line);
+        } catch {
+          socket.write(`${JSON.stringify({ ok: false, error: "the batch was not readable JSON" })}\n`);
+          return;
+        }
+        try {
+          const result = await runOnThisDesktop(koffi, Array.isArray(request.actions) ? request.actions : [], request.maxWidth || 1280, request.desktopName ?? null);
+          socket.write(`${JSON.stringify(result)}\n`);
+        } catch (error) {
+          socket.write(`${JSON.stringify({ ok: false, error: `the worker failed: ${error instanceof Error ? error.message : String(error)}` })}\n`);
+        }
+      });
+    }
+  });
+  socket.on("close", () => process.exit(0));
+}
+
+/** The parent half: owns the shadow desktop and the worker, and serves batches on stdout. */
+async function parentMain() {
+  let koffi;
+  try {
+    koffi = (await import("koffi")).default;
+  } catch {
+    reply({ ok: false, error: "the desktop helper's native binding (koffi) is not installed on this computer" });
+    return;
+  }
+  const user32 = koffi.load("user32.dll");
+  const kernel32 = koffi.load("kernel32.dll");
+  const CreateDesktopW = user32.func("void* CreateDesktopW(const wchar_t* lpszDesktop, const wchar_t* lpszDevice, void* pDevmode, uint32_t dwFlags, uint32_t dwAccessRights)");
+  const CloseDesktop = user32.func("int CloseDesktop(void* hDesktop)");
+  const CreateProcessW = kernel32.func("int CreateProcessW(const wchar_t* lpApplicationName, wchar_t* lpCommandLine, void* lpProcessAttributes, void* lpThreadAttributes, int bInheritHandles, uint32_t dwCreationFlags, void* lpEnvironment, const wchar_t* lpCurrentDirectory, void* lpStartupInfo, void* lpProcessInformation)");
+  const TerminateProcess = kernel32.func("int TerminateProcess(void* hProcess, uint32_t uExitCode)");
+  const CloseHandle = kernel32.func("int CloseHandle(void* hObject)");
+  const { STARTUPINFOW, PROCESS_INFORMATION } = koffiTypes(koffi);
+
+  const name = `NexonShadow-${process.pid}`;
+  const shadow = CreateDesktopW(name, null, null, 0, 0x01ff);
+  if (!shadow) {
+    reply({ ok: false, error: "the shadow desktop could not be created" });
+    return;
+  }
+  // The worker cannot inherit the caller's streams: those are the parent's own protocol. So the
+  // worker connects back over a loopback socket, and the parent relays one line at a time in
+  // both directions. It is still started with CreateProcessW, which is the only way to put a
+  // process on the shadow desktop.
+  const net = await import("node:net");
+  const token = crypto.randomBytes(16).toString("hex");
+  const sockets = [];
+  // Requests that arrive before the worker has connected wait here, in order, rather than being
+  // refused: the first request is exactly the one that paid for the worker's start.
+  const waiting = [];
+  const sendToWorker = (line) => {
+    const socket = sockets.find((s) => !s.destroyed);
+    if (socket) socket.write(`${line}\n`);
+    else waiting.push(line);
+  };
+  const server = net.createServer((socket) => {
+    let buffer = "";
+    let authed = false;
+    socket.setEncoding("utf8");
+    socket.on("data", (chunk) => {
+      buffer += chunk;
+      for (;;) {
+        const at = buffer.indexOf("\n");
+        if (at < 0) return;
+        const line = buffer.slice(0, at);
+        buffer = buffer.slice(at + 1);
+        if (!authed) {
+          // The first line is the worker's token; anything else is not this parent's worker.
+          authed = (() => { try { return JSON.parse(line)?.token === token; } catch { return false; } })();
+          if (!authed) { try { socket.destroy(); } catch { /* gone */ } return; }
+          sockets.push(socket);
+          // A request that arrived before this worker connected waits in `waiting`; send it now.
+          while (waiting.length > 0) {
+            const queued = waiting.shift();
+            socket.write(`${queued}\n`);
+          }
+          continue;
+        }
+        // The worker's answer goes straight to the caller, one line per batch.
+        if (line.trim()) process.stdout.write(`${line}\n`);
+      }
+    });
+    socket.on("error", () => { /* the worker went away; the caller's timer reports it */ });
+  });
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const port = server.address().port;
+
+  // Forward slashes throughout: CreateProcessW accepts them, and a backslash written into the
+  // command line through a wchar_t* is read as an escape, which silently mangles the path.
+  const self = fileURLToPath(import.meta.url).replace(/\\/g, "/");
+  const node = process.execPath.replace(/\\/g, "/");
+  const siPtr = koffi.alloc(STARTUPINFOW, 1);
+  koffi.encode(siPtr, STARTUPINFOW, { cb: koffi.sizeof(STARTUPINFOW), lpDesktop: name });
+  const piPtr = koffi.alloc(PROCESS_INFORMATION, 1);
+  const created = CreateProcessW(
+    null,
+    `"${node}" "${self}" --shadow-worker ${port} ${token}`,
+    null, null, 0, 0x08000000, null, null, siPtr, piPtr,
+  );
+  koffi.free(siPtr);
+  if (!created) {
+    koffi.free(piPtr);
+    reply({ ok: false, error: "the worker process could not be started on the shadow desktop" });
+    return;
+  }
+  const processInfo = koffi.decode(piPtr, PROCESS_INFORMATION);
+  koffi.free(piPtr);
+  // The desktop and the worker are up; the caller may send its first batch now.
+  reply({ ok: true, ready: true, desktop: name });
+
+  let pending = "";
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk) => {
+    pending += chunk;
+    for (;;) {
+      const at = pending.indexOf("\n");
+      if (at < 0) return;
+      const line = pending.slice(0, at).trim();
+      pending = pending.slice(at + 1);
+      if (!line) continue;
+      sendToWorker(line);
+    }
+  });
+
+  const shutdown = () => {
+    try { if (processInfo.hProcess) TerminateProcess(processInfo.hProcess, 0); } catch { /* gone */ }
+    try { if (processInfo.hProcess) CloseHandle(processInfo.hProcess); } catch { /* closed */ }
+    try { if (processInfo.hThread) CloseHandle(processInfo.hThread); } catch { /* closed */ }
+    try { CloseDesktop(shadow); } catch { /* closed */ }
+    try { server.close(); } catch { /* closed */ }
+    for (const socket of sockets) { try { socket.destroy(); } catch { /* gone */ } }
+    process.exit(0);
+  };
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
+  process.stdin.on("end", shutdown);
+}
+
+const argv = process.argv.slice(2);
+if (argv[0] === "--shadow-worker") {
+  await workerMain(argv[1], argv[2]);
+} else {
+  await parentMain().catch((error) => {
+    reply({ ok: false, error: `the helper failed: ${error instanceof Error ? error.message : String(error)}` });
+  });
+}
