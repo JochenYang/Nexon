@@ -1068,6 +1068,24 @@ export function ToolsPage({ session, settings, change }: {
 
   useEffect(() => {
     let alive = true;
+    const id = session?.id;
+    void (async () => {
+      try {
+        const value = await (id ? api.mcp(id) : api.mcpWithoutSession());
+        if (!alive) return;
+        setData((current) => ({ ...(current ?? { mcp: null, skills: null, hooks: null }), mcp: value }));
+        setFailures((current) => ({ ...current, mcp: null }));
+      } catch (error: unknown) {
+        if (!alive) return;
+        setData((current) => ({ ...(current ?? { mcp: null, skills: null, hooks: null }), mcp: null }));
+        setFailures((current) => ({ ...current, mcp: why(error) }));
+      }
+    })();
+    return () => { alive = false; };
+  }, [session?.id, again, off]);
+
+  useEffect(() => {
+    let alive = true;
     const read = async <T,>(ask: () => Promise<T>): Promise<{ value: T | null; error: string | null }> => {
       try {
         return { value: await ask(), error: null };
@@ -1075,21 +1093,20 @@ export function ToolsPage({ session, settings, change }: {
         return { value: null, error: why(error) };
       }
     };
-    // With no conversation open the page still works: the servers, the skills and the hooks are
+    // With no conversation open the page still works: the skills and the hooks are
     // read from this folder's files, and nothing is started for a conversation that does not exist.
     const id = session?.id;
     void (async () => {
-      const [mcp, skills, hooks] = await Promise.all([
-        read(() => (id ? api.mcp(id) : api.mcpWithoutSession())),
+      const [skills, hooks] = await Promise.all([
         read(() => (id ? api.skills(id) : api.skillsWithoutSession())),
         read(() => (id ? api.hooks(id) : api.hooksWithoutSession())),
       ]);
       if (!alive) return;
-      setData({ mcp: mcp.value, skills: skills.value, hooks: hooks.value });
-      setFailures({ mcp: mcp.error, skills: skills.error, hooks: hooks.error });
+      setData((current) => ({ ...(current ?? { mcp: null, skills: null, hooks: null }), skills: skills.value, hooks: hooks.value }));
+      setFailures((current) => ({ ...current, skills: skills.error, hooks: hooks.error }));
     })();
     return () => { alive = false; };
-  }, [session?.id, again, off]);
+  }, [session?.id, again]);
 
   const servers = data?.mcp?.servers ?? [];
   const skills = data?.skills?.skills ?? [];

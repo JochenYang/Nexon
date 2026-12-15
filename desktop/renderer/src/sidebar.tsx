@@ -31,6 +31,7 @@ import {
   ShieldAlert,
   SquarePen,
   Trash2,
+  X,
 } from "lucide-react";
 import { useReducedMotion } from "motion/react";
 import {
@@ -75,6 +76,7 @@ import {
 } from "@/components/motion/animated-sidebar";
 import { TooltipButton } from "@/components/tooltip-button";
 import { useTouchCapable } from "@/lib/hooks/use-touch-capable";
+import { useLayoutSize } from "@/lib/layout";
 import { cn } from "@/lib/utils";
 import { type Overview, type ProjectGroup, type SessionRow } from "./api";
 import { useI18n } from "./i18n";
@@ -122,7 +124,11 @@ export interface SidebarProps {
 
 /** The sidebar never shrinks below this: the tree's rows need their icon, label and menu to fit. */
 const MIN_SIDEBAR_WIDTH = 12 * 16;
-const SIDEBAR_FOLD_KEY = "nexon.sidebar.v1";
+/** Smallest expanded standalone-tasks dock height, and minimum headroom kept for the projects pane. */
+const MIN_TASKS_HEIGHT = 96;
+const MIN_PROJECTS_HEIGHT = 96;
+const SIDEBAR_FOLD_KEY = "nexon.sidebar.v2";
+const LEGACY_SIDEBAR_FOLD_KEY = "nexon.sidebar.v1";
 
 type SessionVisualStatus = "approval" | "running" | "error" | "idle";
 
@@ -133,31 +139,38 @@ interface SidebarFoldState {
 }
 
 function loadFoldState(): SidebarFoldState {
-  try {
-    const raw = JSON.parse(localStorage.getItem(SIDEBAR_FOLD_KEY) ?? "{}");
-    if (raw && typeof raw === "object") {
-      const record = raw as Record<string, unknown>;
-      const collapsedProjects: Record<string, boolean> = {};
-      if (record.collapsedProjects && typeof record.collapsedProjects === "object") {
-        for (const [k, v] of Object.entries(record.collapsedProjects as Record<string, unknown>)) {
-          if (v === true) collapsedProjects[k] = true;
-        }
+  const extract = (rawText: string | null, tasksDefault: boolean): SidebarFoldState | null => {
+    if (!rawText) return null;
+    const raw = JSON.parse(rawText);
+    if (!raw || typeof raw !== "object") return null;
+    const record = raw as Record<string, unknown>;
+    const collapsedProjects: Record<string, boolean> = {};
+    if (record.collapsedProjects && typeof record.collapsedProjects === "object") {
+      for (const [k, v] of Object.entries(record.collapsedProjects as Record<string, unknown>)) {
+        if (v === true) collapsedProjects[k] = true;
       }
-      const cats = (record.categories && typeof record.categories === "object")
-        ? (record.categories as Record<string, unknown>)
-        : {};
-      return {
-        collapsedProjects,
-        categories: {
-          projects: cats.projects !== false,
-          tasks: cats.tasks !== false,
-        },
-      };
     }
+    const cats = (record.categories && typeof record.categories === "object")
+      ? (record.categories as Record<string, unknown>)
+      : {};
+    return {
+      collapsedProjects,
+      categories: {
+        projects: cats.projects !== false,
+        tasks: tasksDefault ? false : cats.tasks === true,
+      },
+    };
+  };
+  try {
+    return (
+      extract(localStorage.getItem(SIDEBAR_FOLD_KEY), false)
+      ?? extract(localStorage.getItem(LEGACY_SIDEBAR_FOLD_KEY), true)
+      ?? { collapsedProjects: {}, categories: { projects: true, tasks: false } }
+    );
   } catch {
-    // Ignore damaged local state and start with everything expanded.
+    // Ignore damaged local state and start with projects expanded and tasks collapsed.
   }
-  return { collapsedProjects: {}, categories: { projects: true, tasks: true } };
+  return { collapsedProjects: {}, categories: { projects: true, tasks: false } };
 }
 
 function saveFoldState(next: SidebarFoldState): void {
@@ -198,27 +211,96 @@ function summarizeWorkspace(sessions: SessionRow[]): WorkspaceSummary {
   return { approval, running, error, total: sessions.length };
 }
 
+function WorkspaceStatusBadge({
+  summary,
+  open,
+  hasChildren,
+  reduce,
+  testId,
+  idleClassName,
+}: {
+  summary: WorkspaceSummary;
+  open: boolean;
+  hasChildren: boolean;
+  reduce: boolean;
+  testId: (kind: "approval" | "running" | "error" | "count") => string;
+  idleClassName?: string;
+}) {
+  const { t } = useI18n();
+  const hasAlert = summary.approval > 0 || summary.running > 0 || summary.error > 0;
+  if (summary.approval > 0) {
+    return (
+      <span
+        data-testid={testId("approval")}
+        aria-label={t("approvalWaiting")}
+        className="inline-flex shrink-0 items-center gap-1 rounded-full bg-pen-orange/15 px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-pen-orange"
+      >
+        <ShieldAlert className="size-3" aria-hidden="true" />
+        <span>{summary.approval}</span>
+      </span>
+    );
+  }
+  if (summary.running > 0) {
+    return (
+      <span
+        data-testid={testId("running")}
+        aria-label={t("toolRunning")}
+        className="inline-flex shrink-0 items-center gap-1 rounded-full bg-pen-blue/15 px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-pen-blue"
+      >
+        <LoaderCircle className={cn("size-3", !reduce && "animate-spin")} aria-hidden="true" />
+        <span>{summary.running}</span>
+      </span>
+    );
+  }
+  if (summary.error > 0) {
+    return (
+      <span
+        data-testid={testId("error")}
+        className="inline-flex shrink-0 items-center gap-1 rounded-full bg-pen-pink/15 px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-pen-pink"
+      >
+        <CircleAlert className="size-3" aria-hidden="true" />
+        <span>{summary.error}</span>
+      </span>
+    );
+  }
+  if (!open && hasChildren && !hasAlert) {
+    return (
+      <span
+        data-testid={testId("count")}
+        className={cn("shrink-0 px-1 text-caption tabular-nums text-tertiary", idleClassName)}
+      >
+        {summary.total}
+      </span>
+    );
+  }
+  return null;
+}
+
 /**
  * A category's heading: its name, and the triangle that folds everything under it.
  */
-function CategoryHeading({ label, open, onToggle, testId }: {
+function CategoryHeading({ label, open, onToggle, testId, action }: {
   label: string;
   open: boolean;
   onToggle: () => void;
   testId: string;
+  action?: React.ReactNode;
 }) {
   return (
-    <Button
-      variant="ghost"
-      size="sm"
-      data-testid={testId}
-      aria-expanded={open}
-      onClick={onToggle}
-      className="mb-1 h-7 w-full justify-start gap-1 rounded-md px-2 text-[11px] font-medium uppercase tracking-[0.14em] text-tertiary hover:bg-transparent hover:text-foreground"
-    >
-      <span className="min-w-0 truncate">{label}</span>
-      <ChevronRight className={cn("size-3 shrink-0 transition-transform duration-150", open && "rotate-90")} aria-hidden="true" />
-    </Button>
+    <div className={cn("flex shrink-0 items-center gap-1", open && "mb-1")}>
+      <Button
+        variant="ghost"
+        size="sm"
+        data-testid={testId}
+        aria-expanded={open}
+        onClick={onToggle}
+        className="h-7 min-w-0 flex-1 justify-start gap-1 rounded-md px-2 text-[11px] font-medium uppercase tracking-[0.14em] text-tertiary hover:bg-transparent hover:text-foreground"
+      >
+        <span className="min-w-0 truncate">{label}</span>
+        <ChevronRight className={cn("size-3 shrink-0 transition-transform duration-150", open && "rotate-90")} aria-hidden="true" />
+      </Button>
+      {action}
+    </div>
   );
 }
 
@@ -270,11 +352,12 @@ export function Sidebar({
       return wanted === "" || project.name.toLowerCase().includes(wanted);
     });
 
-  const { projects, tasks, parentOf, taskIds } = useMemo(() => {
+  const { projects, tasks, tasksSummary, parentOf, taskIds } = useMemo(() => {
     const parentOf = new Map<string, string>();
     const taskIds = new Set<string>();
     const projects: { id: string; group: ProjectGroup; sessions: SessionRow[]; summary: WorkspaceSummary }[] = [];
     const tasks: SessionRow[] = [];
+    let allTasks: SessionRow[] = [];
 
     if (overview) {
       const listed = (list: SessionRow[]) => list.filter((row) => row.kind !== "assistant");
@@ -295,13 +378,14 @@ export function Sidebar({
         });
       }
       const heading = t("tasksGroup").toLowerCase();
-      for (const row of listed(overview.no_project.sessions)) {
+      allTasks = listed(overview.no_project.sessions);
+      for (const row of allTasks) {
         taskIds.add(row.id);
         if (needle && !row.title.toLowerCase().includes(needle) && !heading.includes(needle)) continue;
         tasks.push(row);
       }
     }
-    return { projects, tasks, parentOf, taskIds };
+    return { projects, tasks, tasksSummary: summarizeWorkspace(allTasks), parentOf, taskIds };
   }, [overview, needle, t]);
 
   // Persistent fold state across reloads; newly seen workspaces default to expanded.
@@ -366,6 +450,16 @@ export function Sidebar({
   const [focusedId, setFocusedId] = useState<string | null>(sessionId);
   const [menuOpenId, setMenuOpenId] = useState<string | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
+  // Track the active rename synchronously so menu close callbacks do not steal focus back to the row.
+  const renamingIdRef = useRef<string | null>(null);
+  const startRenaming = useCallback((id: string) => {
+    renamingIdRef.current = id;
+    setRenamingId(id);
+  }, []);
+  const cancelRenaming = useCallback(() => {
+    renamingIdRef.current = null;
+    setRenamingId(null);
+  }, []);
   const [renameOverrides, setRenameOverrides] = useState<Record<string, string>>({});
   const rowRefs = useRef(new Map<string, HTMLDivElement>());
 
@@ -453,6 +547,7 @@ export function Sidebar({
 
   const commitRename = useCallback((id: string, currentTitle: string, nextTitle: string) => {
     const trimmed = nextTitle.trim();
+    renamingIdRef.current = null;
     setRenamingId(null);
     if (!trimmed || trimmed === currentTitle) return;
     setRenameOverrides((current) => ({ ...current, [id]: trimmed }));
@@ -528,17 +623,72 @@ export function Sidebar({
     }
     if (event.key === "F2" && node.kind === "session") {
       event.preventDefault();
-      setRenamingId(node.id);
+      startRenaming(node.id);
       return;
     }
     if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
       event.preventDefault();
       setMenuOpenId(node.id);
     }
-  }, [focusRow, isProjectOpen, onOpen, toggleProject, visibleNodes]);
+  }, [focusRow, isProjectOpen, onOpen, startRenaming, toggleProject, visibleNodes]);
 
   const widthAtDragStart = useRef(width);
   const limit = (next: number) => Math.round(Math.min(Math.max(MIN_SIDEBAR_WIDTH, next), Math.max(MIN_SIDEBAR_WIDTH, window.innerWidth - 420)));
+
+  const treeRef = useRef<HTMLDivElement>(null);
+  const tasksGroupRef = useRef<HTMLDivElement>(null);
+  const [tasksHeight, setTasksHeight] = useLayoutSize("tasksHeight", 0);
+  const tasksHeightAtDragStart = useRef(0);
+  const clampTasksHeight = (next: number) => {
+    const total = treeRef.current?.clientHeight || window.innerHeight;
+    const max = Math.max(MIN_TASKS_HEIGHT, total - MIN_PROJECTS_HEIGHT);
+    return Math.round(Math.min(max, Math.max(MIN_TASKS_HEIGHT, next)));
+  };
+  const canResizeTasks = !searching && tasksOpen && projectsOpen && projects.length > 0;
+
+  const renderSessionRow = (row: SessionRow, level: 1 | 2, parentId: string | null) => (
+    <SessionTreeRow
+      key={row.id}
+      row={row}
+      level={level}
+      displayTitle={renameOverrides[row.id] ?? (row.title || t("newConversation"))}
+      active={!schedulesOpen && !assistantOpen && sessionId === row.id}
+      focused={effectiveFocusedId === row.id}
+      renaming={renamingId === row.id}
+      menuOpen={menuOpenId === row.id}
+      armedDelete={armedDelete === row.id}
+      copied={copiedId === row.id}
+      canTouch={canTouch}
+      reduce={reduce}
+      setRef={(node) => {
+        if (node) rowRefs.current.set(row.id, node);
+        else rowRefs.current.delete(row.id);
+      }}
+      onFocus={() => setFocusedId(row.id)}
+      onSelect={() => onOpen(row.id)}
+      onKeyDown={(event) => handleTreeKeyDown(event, {
+        id: row.id, kind: "session", parentId, hasChildren: false,
+      })}
+      onTogglePin={() => onFlag(row.id, "pinned", !row.pinned)}
+      onRenameStart={() => startRenaming(row.id)}
+      onRenameCancel={cancelRenaming}
+      onRenameCommit={(nextTitle) => commitRename(row.id, row.title || t("newConversation"), nextTitle)}
+      onMenuOpenChange={(nextOpen) => {
+        setMenuOpenId(nextOpen ? row.id : null);
+        if (!nextOpen && renamingIdRef.current !== row.id) focusRow(row.id);
+      }}
+      onExport={() => onExport(row.id)}
+      onCopyId={() => copyId(row.id)}
+      onArchive={() => onFlag(row.id, "archived", true)}
+      onDeleteArm={() => armDelete(row.id)}
+      onDeleteConfirm={() => {
+        if (armTimer.current !== null) window.clearTimeout(armTimer.current);
+        armTimer.current = null;
+        setArmedDelete(null);
+        onDelete(row.id);
+      }}
+    />
+  );
 
   return (
     <AnimatedSidebar
@@ -631,18 +781,46 @@ export function Sidebar({
           placeholder={t("searchPlaceholder")}
           aria-label={t("searchSessions")}
           leftIcon={<Search className="size-icon-xs" />}
-          classNames={{ field: "h-7", input: "text-caption" }}
+          rightIcon={search ? (
+            <TooltipButton
+              label={t("close")}
+              variant="ghost"
+              size="icon"
+              side="top"
+              data-testid="session-search-clear"
+              onClick={() => onSearch("")}
+              className="size-5 text-tertiary hover:text-foreground"
+            >
+              <X className="size-3" aria-hidden="true" />
+            </TooltipButton>
+          ) : undefined}
+          onKeyDown={(event) => {
+            if (event.key === "Escape" && search) {
+              event.stopPropagation();
+              onSearch("");
+            }
+          }}
+          classNames={{ field: "h-7", input: cn("text-caption", search && "pr-7"), rightIcon: "pr-1" }}
         />
       </AnimatedSidebarHeader>
 
-      <AnimatedSidebarContent>
+      <AnimatedSidebarContent className={cn(searching ? "scrollbar-visible" : "gap-0 overflow-hidden px-0 py-0")}>
         <div
+          ref={treeRef}
           role="tree"
           aria-label={t("projects")}
           aria-multiselectable="false"
-          className="flex min-w-0 flex-col gap-2 [overflow-anchor:none] group-data-[state=collapsed]/sidebar:hidden"
+          className={cn(
+            "flex min-w-0 flex-col [overflow-anchor:none] group-data-[state=collapsed]/sidebar:hidden",
+            searching ? "gap-2" : "min-h-0 flex-1",
+          )}
         >
-          <AnimatedSidebarGroup>
+          <AnimatedSidebarGroup
+            className={cn(
+              !searching && "px-3 py-2",
+              !searching && (projectsOpen && projects.length > 0 ? "scrollbar-visible min-h-0 flex-1 overflow-y-auto overflow-x-hidden" : "shrink-0"),
+            )}
+          >
             <CategoryHeading
               label={t("projects")}
               open={projectsOpen}
@@ -659,7 +837,7 @@ export function Sidebar({
             <AnimatedSidebarGroupContent>
               <AgentDisclosure open={projectsOpen}>
                 {projects.length === 0 ? (
-                  tasks.length === 0 ? (
+                  tasks.length === 0 && hits.length === 0 ? (
                     <p className="px-3 py-2 text-body text-tertiary">{searching ? t("searchNoResults") : t("noSessions")}</p>
                   ) : null
                 ) : (
@@ -669,7 +847,6 @@ export function Sidebar({
                       const open = isProjectOpen(id, sessions.length);
                       const cwd = group.path;
                       const menuOpen = menuOpenId === id;
-                      const hasAlert = summary.approval > 0 || summary.running > 0 || summary.error > 0;
                       return (
                         <div key={id} className="flex min-w-0 flex-col">
                           <WorkspaceHeaderRow
@@ -678,9 +855,9 @@ export function Sidebar({
                             path={group.path}
                             missing={group.missing}
                             hasChildren={hasChildren}
+                            canToggle={hasChildren && !searching}
                             open={open}
                             summary={summary}
-                            hasAlert={hasAlert}
                             focused={effectiveFocusedId === id}
                             menuOpen={menuOpen}
                             canTouch={canTouch}
@@ -690,7 +867,7 @@ export function Sidebar({
                               else rowRefs.current.delete(id);
                             }}
                             onFocus={() => setFocusedId(id)}
-                            onToggle={() => { if (hasChildren) toggleProject(id); }}
+                            onToggle={() => { if (hasChildren && !searching) toggleProject(id); }}
                             onKeyDown={(event) => handleTreeKeyDown(event, {
                               id, kind: "project", parentId: null, hasChildren,
                             })}
@@ -730,49 +907,7 @@ export function Sidebar({
                           {hasChildren ? (
                             <AgentDisclosure open={open} className="ml-3 border-l border-border/70 pl-1.5">
                               <div className="flex min-w-0 flex-col gap-0.5 py-0.5">
-                                {sessions.map((row) => (
-                                  <SessionTreeRow
-                                    key={row.id}
-                                    row={row}
-                                    level={2}
-                                    displayTitle={renameOverrides[row.id] ?? (row.title || t("newConversation"))}
-                                    active={sessionId === row.id}
-                                    focused={effectiveFocusedId === row.id}
-                                    renaming={renamingId === row.id}
-                                    menuOpen={menuOpenId === row.id}
-                                    armedDelete={armedDelete === row.id}
-                                    copied={copiedId === row.id}
-                                    canTouch={canTouch}
-                                    reduce={reduce}
-                                    setRef={(node) => {
-                                      if (node) rowRefs.current.set(row.id, node);
-                                      else rowRefs.current.delete(row.id);
-                                    }}
-                                    onFocus={() => setFocusedId(row.id)}
-                                    onSelect={() => onOpen(row.id)}
-                                    onKeyDown={(event) => handleTreeKeyDown(event, {
-                                      id: row.id, kind: "session", parentId: id, hasChildren: false,
-                                    })}
-                                    onTogglePin={() => onFlag(row.id, "pinned", !row.pinned)}
-                                    onRenameStart={() => setRenamingId(row.id)}
-                                    onRenameCancel={() => setRenamingId(null)}
-                                    onRenameCommit={(nextTitle) => commitRename(row.id, row.title || t("newConversation"), nextTitle)}
-                                    onMenuOpenChange={(nextOpen) => {
-                                      setMenuOpenId(nextOpen ? row.id : null);
-                                      if (!nextOpen && renamingId !== row.id) focusRow(row.id);
-                                    }}
-                                    onExport={() => onExport(row.id)}
-                                    onCopyId={() => copyId(row.id)}
-                                    onArchive={() => onFlag(row.id, "archived", true)}
-                                    onDeleteArm={() => armDelete(row.id)}
-                                    onDeleteConfirm={() => {
-                                      if (armTimer.current !== null) window.clearTimeout(armTimer.current);
-                                      armTimer.current = null;
-                                      setArmedDelete(null);
-                                      onDelete(row.id);
-                                    }}
-                                  />
-                                ))}
+                                {sessions.map((row) => renderSessionRow(row, 2, id))}
                               </div>
                             </AgentDisclosure>
                           ) : null}
@@ -785,8 +920,30 @@ export function Sidebar({
             </AnimatedSidebarGroupContent>
           </AnimatedSidebarGroup>
 
-          {tasks.length > 0 && (
-            <AnimatedSidebarGroup data-testid="sidebar-tasks">
+          {(!searching || tasks.length > 0) && (
+            <AnimatedSidebarGroup
+              ref={tasksGroupRef}
+              data-testid="sidebar-tasks"
+              style={
+                canResizeTasks
+                  ? { maxHeight: tasksHeight > 0 ? `min(${tasksHeight}px, calc(100% - ${MIN_PROJECTS_HEIGHT}px))` : "38%" }
+                  : undefined
+              }
+              className={cn(
+                !searching && "relative shrink-0 border-t border-sidebar-border/80 bg-sidebar px-3 py-1.5",
+                !searching && tasksOpen && "flex min-h-0 flex-col",
+                !searching && tasksOpen && !(projectsOpen && projects.length > 0) && "flex-1",
+              )}
+            >
+              {canResizeTasks ? (
+                <ResizeHandle
+                  side="top"
+                  onDragStart={() => {
+                    tasksHeightAtDragStart.current = tasksGroupRef.current?.getBoundingClientRect().height ?? (tasksHeight || MIN_TASKS_HEIGHT);
+                  }}
+                  onDrag={(delta) => setTasksHeight(clampTasksHeight(tasksHeightAtDragStart.current - delta))}
+                />
+              ) : null}
               <CategoryHeading
                 label={t("tasksGroup")}
                 open={tasksOpen}
@@ -799,54 +956,41 @@ export function Sidebar({
                   }
                 }}
                 testId="sidebar-category-tasks"
-              />
-              <AnimatedSidebarGroupContent>
-                <AgentDisclosure open={tasksOpen}>
-                  <div className="flex min-w-0 flex-col gap-0.5">
-                    {tasks.map((row) => (
-                      <SessionTreeRow
-                        key={row.id}
-                        row={row}
-                        level={1}
-                        displayTitle={renameOverrides[row.id] ?? (row.title || t("newConversation"))}
-                        active={sessionId === row.id}
-                        focused={effectiveFocusedId === row.id}
-                        renaming={renamingId === row.id}
-                        menuOpen={menuOpenId === row.id}
-                        armedDelete={armedDelete === row.id}
-                        copied={copiedId === row.id}
-                        canTouch={canTouch}
+                action={(
+                  <div className="flex shrink-0 items-center gap-1">
+                    {!searching ? (
+                      <WorkspaceStatusBadge
+                        summary={tasksSummary}
+                        open={tasksOpen}
+                        hasChildren={tasksSummary.total > 0}
                         reduce={reduce}
-                        setRef={(node) => {
-                          if (node) rowRefs.current.set(row.id, node);
-                          else rowRefs.current.delete(row.id);
-                        }}
-                        onFocus={() => setFocusedId(row.id)}
-                        onSelect={() => onOpen(row.id)}
-                        onKeyDown={(event) => handleTreeKeyDown(event, {
-                          id: row.id, kind: "session", parentId: null, hasChildren: false,
-                        })}
-                        onTogglePin={() => onFlag(row.id, "pinned", !row.pinned)}
-                        onRenameStart={() => setRenamingId(row.id)}
-                        onRenameCancel={() => setRenamingId(null)}
-                        onRenameCommit={(nextTitle) => commitRename(row.id, row.title || t("newConversation"), nextTitle)}
-                        onMenuOpenChange={(nextOpen) => {
-                          setMenuOpenId(nextOpen ? row.id : null);
-                          if (!nextOpen && renamingId !== row.id) focusRow(row.id);
-                        }}
-                        onExport={() => onExport(row.id)}
-                        onCopyId={() => copyId(row.id)}
-                        onArchive={() => onFlag(row.id, "archived", true)}
-                        onDeleteArm={() => armDelete(row.id)}
-                        onDeleteConfirm={() => {
-                          if (armTimer.current !== null) window.clearTimeout(armTimer.current);
-                          armTimer.current = null;
-                          setArmedDelete(null);
-                          onDelete(row.id);
-                        }}
+                        testId={(kind) => (kind === "count" ? "tasks-count" : `tasks-status-${kind}`)}
                       />
-                    ))}
+                    ) : null}
+                    <TooltipButton
+                      label={t("workWithoutProject")}
+                      variant="ghost"
+                      size="icon"
+                      side="top"
+                      data-testid="sidebar-tasks-new"
+                      aria-label={t("workWithoutProject")}
+                      onClick={() => onNew(null)}
+                      className="size-6 shrink-0 rounded-md text-tertiary hover:text-foreground"
+                    >
+                      <Plus className="size-3.5" aria-hidden="true" />
+                    </TooltipButton>
                   </div>
+                )}
+              />
+              <AnimatedSidebarGroupContent className={cn(!searching && tasksOpen && "scrollbar-visible min-h-0 flex-1 overflow-y-auto overflow-x-hidden")}>
+                <AgentDisclosure open={tasksOpen}>
+                  {tasks.length === 0 ? (
+                    <p className="px-2 py-1 text-caption text-tertiary">{t("tasksEmpty")}</p>
+                  ) : (
+                    <div className="flex min-w-0 flex-col gap-0.5">
+                      {tasks.map((row) => renderSessionRow(row, 1, null))}
+                    </div>
+                  )}
                 </AgentDisclosure>
               </AnimatedSidebarGroupContent>
             </AnimatedSidebarGroup>
@@ -896,9 +1040,9 @@ function WorkspaceHeaderRow({
   path,
   missing,
   hasChildren,
+  canToggle,
   open,
   summary,
-  hasAlert,
   focused,
   menuOpen,
   canTouch,
@@ -916,9 +1060,9 @@ function WorkspaceHeaderRow({
   path: string | null;
   missing: boolean;
   hasChildren: boolean;
+  canToggle: boolean;
   open: boolean;
   summary: WorkspaceSummary;
-  hasAlert: boolean;
   focused: boolean;
   menuOpen: boolean;
   canTouch: boolean;
@@ -961,8 +1105,8 @@ function WorkspaceHeaderRow({
       onMouseLeave={() => setHovered(false)}
       className={cn(
         "group/resource relative flex min-h-9 min-w-0 items-center gap-1.5 rounded-xl px-2 text-body outline-none transition-colors",
-        hasChildren ? "cursor-pointer" : "cursor-default",
-        "text-foreground/90 hover:bg-hover hover:text-foreground",
+        canToggle ? "cursor-pointer" : "cursor-default",
+        "text-foreground/90 hover:bg-hover hover:text-foreground focus-visible:bg-hover/80 focus-visible:ring-1 focus-visible:ring-ring/60",
         "data-[menu-open=true]:bg-surface-active data-[menu-open=true]:text-foreground",
         missing && "opacity-70",
       )}
@@ -995,43 +1139,26 @@ function WorkspaceHeaderRow({
 
       {/* Aggregated workspace state: surfaced whenever the workspace is folded, and kept visible for
           active/pending-approval states even when expanded so urgent turns stay obvious. */}
-      {summary.approval > 0 ? (
-        <span
-          data-testid={`project-status-approval-${id}`}
-          aria-label={t("approvalWaiting")}
-          className="inline-flex shrink-0 items-center gap-1 rounded-full bg-pen-orange/15 px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-pen-orange"
-        >
-          <ShieldAlert className="size-3" aria-hidden="true" />
-          <span>{summary.approval}</span>
-        </span>
-      ) : summary.running > 0 ? (
-        <span
-          data-testid={`project-status-running-${id}`}
-          aria-label={t("toolRunning")}
-          className="inline-flex shrink-0 items-center gap-1 rounded-full bg-pen-blue/15 px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-pen-blue"
-        >
-          <LoaderCircle className={cn("size-3", !reduce && "animate-spin")} aria-hidden="true" />
-          <span>{summary.running}</span>
-        </span>
-      ) : summary.error > 0 ? (
-        <span
-          data-testid={`project-status-error-${id}`}
-          className="inline-flex shrink-0 items-center gap-1 rounded-full bg-pen-pink/15 px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-pen-pink"
-        >
-          <CircleAlert className="size-3" aria-hidden="true" />
-          <span>{summary.error}</span>
-        </span>
-      ) : !open && hasChildren && !hasAlert ? (
-        <span
-          data-testid={`project-count-${id}`}
-          className="shrink-0 px-1 text-caption tabular-nums text-tertiary group-hover/resource:hidden group-data-[menu-open=true]/resource:hidden"
-        >
-          {summary.total}
-        </span>
-      ) : null}
+      <WorkspaceStatusBadge
+        summary={summary}
+        open={open}
+        hasChildren={hasChildren}
+        reduce={reduce}
+        idleClassName="group-hover/resource:hidden group-data-[menu-open=true]/resource:hidden"
+        testId={(kind) => (kind === "count" ? `project-count-${id}` : `project-status-${kind}-${id}`)}
+      />
 
       {/* First button in DOM order: the "…" workspace menu, visually ordered last on the right. */}
-      <MorphPopover open={menuOpen} onOpenChange={onMenuOpenChange}>
+      <MorphPopover
+        open={menuOpen}
+        onOpenChange={onMenuOpenChange}
+        className={cn(
+          "order-2 shrink-0",
+          canTouch
+            ? "inline-flex"
+            : "hidden group-hover/resource:inline-flex group-data-[menu-open=true]/resource:inline-flex",
+        )}
+      >
         <Tooltip content={menuOpen ? null : t("moreActions")} side="top">
           <MorphPopoverTrigger>
             <Button
@@ -1040,10 +1167,7 @@ function WorkspaceHeaderRow({
               tabIndex={-1}
               aria-label={t("moreActions")}
               onClick={(event) => event.stopPropagation()}
-              className={cn(
-                "order-2 size-7 shrink-0 rounded-full transition-opacity",
-                canTouch ? "opacity-100" : "opacity-0 group-hover/resource:opacity-100 group-data-[menu-open=true]/resource:opacity-100",
-              )}
+              className="size-7 rounded-full"
             >
               <MoreHorizontal className="size-4" aria-hidden="true" />
             </Button>
@@ -1064,8 +1188,10 @@ function WorkspaceHeaderRow({
         aria-label={t("newTask")}
         onClick={(event) => { event.stopPropagation(); onCreateIn(); }}
         className={cn(
-          "order-1 size-7 shrink-0 text-muted-foreground transition-opacity hover:text-foreground",
-          canTouch ? "opacity-100" : "opacity-0 group-hover/resource:opacity-100 group-data-[menu-open=true]/resource:opacity-100",
+          "order-1 size-7 shrink-0 text-muted-foreground hover:text-foreground",
+          canTouch
+            ? "inline-flex"
+            : "hidden group-hover/resource:inline-flex group-data-[menu-open=true]/resource:inline-flex",
         )}
       >
         <Plus className="size-4" aria-hidden="true" />
@@ -1188,7 +1314,7 @@ function SessionTreeRow({
       onMouseLeave={() => setHovered(false)}
       className={cn(
         "group/resource relative flex min-h-8 min-w-0 cursor-pointer items-center gap-2 rounded-xl px-2 text-body outline-none transition-colors",
-        "text-muted-foreground hover:bg-hover hover:text-foreground",
+        "text-muted-foreground hover:bg-hover hover:text-foreground focus-visible:bg-hover/80 focus-visible:ring-1 focus-visible:ring-ring/60",
         "data-[menu-open=true]:bg-surface-active data-[menu-open=true]:text-foreground",
         active && "bg-surface-active font-medium text-foreground",
       )}
@@ -1228,7 +1354,16 @@ function SessionTreeRow({
 
       {!renaming ? (
         <>
-          <MorphPopover open={menuOpen} onOpenChange={onMenuOpenChange}>
+          <MorphPopover
+            open={menuOpen}
+            onOpenChange={onMenuOpenChange}
+            className={cn(
+              "order-2 shrink-0",
+              canTouch
+                ? "inline-flex"
+                : "hidden group-hover/resource:inline-flex group-data-[menu-open=true]/resource:inline-flex",
+            )}
+          >
             <Tooltip content={menuOpen ? null : t("moreActions")} side="top">
               <MorphPopoverTrigger>
                 <Button
@@ -1237,10 +1372,7 @@ function SessionTreeRow({
                   tabIndex={-1}
                   aria-label={t("moreActions")}
                   onClick={(event) => event.stopPropagation()}
-                  className={cn(
-                    "order-2 size-7 shrink-0 rounded-full transition-opacity",
-                    canTouch ? "opacity-100" : "opacity-0 group-hover/resource:opacity-100 group-data-[menu-open=true]/resource:opacity-100",
-                  )}
+                  className="size-7 rounded-full"
                 >
                   <MoreHorizontal className="size-4" aria-hidden="true" />
                 </Button>
@@ -1301,12 +1433,14 @@ function SessionTreeRow({
             aria-label={row.pinned ? t("unpin") : t("pin")}
             onClick={(event) => { event.stopPropagation(); onTogglePin(); }}
             className={cn(
-              "order-1 size-7 shrink-0 rounded-full transition-opacity",
+              "order-1 size-7 shrink-0 rounded-full",
               row.pinned
-                ? "text-pen-blue opacity-100 hover:text-pen-blue"
+                ? "inline-flex text-pen-blue hover:text-pen-blue"
                 : cn(
                     "text-muted-foreground hover:text-foreground",
-                    canTouch ? "opacity-100" : "opacity-0 group-hover/resource:opacity-100 group-data-[menu-open=true]/resource:opacity-100",
+                    canTouch
+                      ? "inline-flex"
+                      : "hidden group-hover/resource:inline-flex group-data-[menu-open=true]/resource:inline-flex",
                   ),
             )}
           >

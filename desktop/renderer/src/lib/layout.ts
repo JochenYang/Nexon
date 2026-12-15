@@ -11,7 +11,7 @@ import { useState } from "react";
 
 const KEY = "nexon.layout";
 
-export type LayoutKey = "sidebarWidth" | "panelWidth" | "terminalHeight";
+export type LayoutKey = "sidebarWidth" | "panelWidth" | "terminalHeight" | "tasksHeight";
 
 export interface LayoutSize {
   value: number;
@@ -23,6 +23,7 @@ const DEFAULTS: Record<LayoutKey, number> = {
   sidebarWidth: 16 * 16,
   panelWidth: 20 * 16,
   terminalHeight: 18 * 16,
+  tasksHeight: 0,
 };
 
 function read(): Record<string, unknown> {

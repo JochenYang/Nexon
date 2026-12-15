@@ -74,6 +74,7 @@ export function RemotePage() {
   const cancelEdit = () => {
     setEditingId(null);
     setEditingAuth(null);
+    setAuth("key");
     setServerName("");
     setHost("");
     setUser("");
@@ -86,7 +87,18 @@ export function RemotePage() {
     if (!ready || busy) return;
     setBusy(true);
     setProblem(null);
-    const done = () => { cancelEdit(); };
+    const updatedId = editingId;
+    const done = () => {
+      if (updatedId) {
+        setProbeNotes((current) => {
+          if (!(updatedId in current)) return current;
+          const next = { ...current };
+          delete next[updatedId];
+          return next;
+        });
+      }
+      cancelEdit();
+    };
     const request = editingId
       ? api.sshConnectionUpdate(editingId, {
           name: serverName.trim(),

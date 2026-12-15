@@ -56,7 +56,7 @@ export function ModelsPage({ settings, change, session }: {
           </Select>
         </Row>
         {NOT_EVERYWHERE.has(effort) ? (
-          <p data-testid="effort-unsupported-hint" className="mt-2 text-caption text-pen-orange">{t("effortUnsupportedHint")}</p>
+          <p data-testid="effort-unsupported-hint" className="px-4 py-2.5 text-caption text-pen-orange">{t("effortUnsupportedHint")}</p>
         ) : null}
       </Card>
     </>

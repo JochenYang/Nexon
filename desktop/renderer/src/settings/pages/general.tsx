@@ -319,9 +319,14 @@ export function ShortcutsPage({ settings, change }: ChoicePageProps) {
     if (!listening) return;
     event.preventDefault();
     event.stopPropagation();
+    if (event.key === "Escape" && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+      setListening(null);
+      return;
+    }
     const next = acceleratorFrom(event, mac);
     if (!next) return;
-    const taken = SHORTCUTS.find((row) => row.action !== listening && value(row.action) === next);
+    const normalize = (accel: string) => accel.replace(/CmdOrCtrl|CommandOrControl/g, mac ? "Command" : "Ctrl");
+    const taken = SHORTCUTS.find((row) => row.action !== listening && normalize(value(row.action)) === next);
     if (taken) {
       setRefusal(t("shortcutConflict", { name: t(taken.label) }));
       setListening(null);

@@ -7,7 +7,7 @@
  * of them.
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Button } from "@/components/motion/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/motion/select";
 import { Textarea } from "@/components/motion/textarea";
@@ -28,7 +28,7 @@ const GLOBAL = "__global__";
 
 export function MemoryPage({ projects, current }: { projects: ProjectGroup[]; current: string }) {
   const { t } = useSettingsStrings();
-  const folders = projects.filter((row) => row.path);
+  const folders = useMemo(() => projects.filter((row) => row.path), [projects]);
   // The open folder when it is one of the projects; otherwise the first project, since memory is
   // kept per project and a folder nobody added has nothing to show. With no project at all the
   // page starts on the global set, which is there whatever the projects are.

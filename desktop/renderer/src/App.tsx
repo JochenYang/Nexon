@@ -2526,7 +2526,12 @@ function Workbench({ settings, changeSetting }: {
     />
   ) : undefined;
   /** The folder the column's panels read: the open conversation's, or the app's when none is open. */
-  const columnCwd = (session?.id === sessionId ? session.cwd : "") || (nextCwd ?? "") || lastCwd || overview?.cwd || appFolder || "";
+  const columnCwd =
+    session?.id === sessionId
+      ? session.cwd
+      : nextCwd === null
+        ? ""
+        : nextCwd || lastCwd || overview?.cwd || appFolder || "";
 
   const paletteItems = useMemo<CommandItem[]>(() => {
     const actions: CommandItem[] = [
@@ -2826,7 +2831,13 @@ function Workbench({ settings, changeSetting }: {
           onNew={newTask}
           newTaskOpen={newTaskOpen}
           onNewTaskOpen={setNewTaskOpen}
-          currentCwd={(session?.id === sessionId ? session.cwd : "") || (nextCwd ?? "") || lastCwd || appFolder || ""}
+          currentCwd={
+            session?.id === sessionId
+              ? session.cwd
+              : nextCwd === null
+                ? ""
+                : nextCwd || lastCwd || appFolder || ""
+          }
           onSchedules={() => setView("schedules")}
           onAddProject={() => void addProject()}
           onOpen={(id) => void openSession(id)}
@@ -2864,9 +2875,24 @@ function Workbench({ settings, changeSetting }: {
                   }}
                 />
               ) : (
-                <h1 className="truncate font-serif text-body">
-                  {assistantOpen ? t("assistantTitle") : session?.title || t("newConversation")}
-                </h1>
+                <div className="flex min-w-0 items-center gap-2">
+                  <h1 className="truncate font-serif text-body">
+                    {assistantOpen ? t("assistantTitle") : session?.title || t("newConversation")}
+                  </h1>
+                  {!sessionId && !assistantOpen ? (
+                    <span
+                      data-testid="new-task-scope-badge"
+                      title={nextCwd === null ? t("workWithoutProject") : columnCwd || t("workWithoutProject")}
+                      className="inline-flex shrink-0 items-center rounded-md border border-border bg-muted/60 px-2 py-0.5 text-caption text-ink-soft"
+                    >
+                      {nextCwd === null
+                        ? t("workWithoutProject")
+                        : columnCwd
+                          ? columnCwd.split(/[\\/]/).filter(Boolean).pop() || columnCwd
+                          : t("workWithoutProject")}
+                    </span>
+                  ) : null}
+                </div>
               )}
             </div>
             {/* The way back to the trust dialog once it has been put off: a quiet chip, not a banner.

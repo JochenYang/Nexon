@@ -129,7 +129,7 @@ export function SettingsWindow({
     >
       <nav
         aria-label={t("settingsSections")}
-        className="flex w-56 shrink-0 flex-col gap-1 border-r border-border bg-sidebar p-3"
+        className="flex min-h-0 w-56 shrink-0 flex-col gap-1 overflow-y-auto border-r border-border bg-sidebar p-3"
       >
         <div className="mb-1 flex items-center gap-1 px-1">
           <TooltipButton
