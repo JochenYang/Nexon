@@ -387,6 +387,20 @@ function parseMemoryExtraction(text: string): MemoryExtraction {
  * back as the events the page draws. The transcript on disk is the same one the
  * terminal's `--session` uses.
  */
+/** Formats a concise scheduled-job result summary so the assistant model remembers delivered background runs. */
+export function formatScheduledRunContext(run: {
+  scheduleId: string;
+  prompt: string;
+  reply?: string;
+  ok: boolean;
+  error?: string;
+}): string {
+  const status = run.ok ? "succeeded" : `failed${run.error ? ` (${run.error})` : ""}`;
+  const prompt = String(run.prompt ?? "").trim().slice(0, 300);
+  const reply = String(run.reply ?? "").trim().slice(0, 1200);
+  return `[nexon] Scheduled job "${run.scheduleId}" ${status}.\nPrompt: ${prompt}${reply ? `\nResult:\n${reply}` : ""}`;
+}
+
 export class SessionController {
   readonly id: string;
   readonly cwd: string;
@@ -1081,6 +1095,20 @@ export class SessionController {
    */
   recordEvent(event: UiEvent): void {
     this.emit(event);
+    if (event.type === "scheduled_run") {
+      const note = formatScheduledRunContext({
+        scheduleId: String(event.scheduleId ?? ""),
+        prompt: String(event.prompt ?? ""),
+        reply: typeof event.reply === "string" ? event.reply : undefined,
+        ok: event.ok === true,
+        error: typeof event.error === "string" ? event.error : undefined,
+      });
+      if (this.busy) {
+        this.agent.steer(note, this.asked);
+      } else {
+        this.agent.appendScheduledContext(note);
+      }
+    }
   }
 
   private onAgentEvent(kind: string, data: unknown): void {
@@ -2525,6 +2553,32 @@ export class SessionController {
       summaryChars: result.summaryChars,
       tokens,
     };
+  }
+
+  /** Clear the conversation transcript and UI journal while keeping saved memory, schedules, and workspace files. */
+  resetConversation(): { ok: true; state: Record<string, unknown> } | null {
+    if (this.busy) return null;
+    clearGoal(this.agent.sessionDir);
+    this.agent.resetTranscript();
+    try { fs.writeFileSync(this.journal, "", "utf8"); } catch { /* cleared */ }
+    this.seq = 0;
+    this.asked = 0;
+    this.turnMessage = 0;
+    this.turnSnapshot = null;
+    this.turnCheckpoint = null;
+    this.turnSnapshotKnown = false;
+    this.liveText = "";
+    this.liveReasoning = "";
+    this.liveReasoningStarted = 0;
+    this.liveReasoningEnded = 0;
+    this.liveToolStarted = 0;
+    this.liveTool = null;
+    this.pendingAttachments.clear();
+    this.queue = [];
+    this.goalContinuations = 0;
+    this.pendingAgentReports = [];
+    this.store.patch(this.id, { asked: 0, turns: 0 });
+    return { ok: true, state: this.state() };
   }
 
   /** Stop the turn that is running. */

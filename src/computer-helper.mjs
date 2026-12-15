@@ -142,8 +142,7 @@ function createDesktopRunner(koffi, { foreground = false, onOverlay = null } = {
     for (const [kind, list] of byKind) {
       const Struct = kind === "mouse" ? MouseInput : KeyboardInput;
       const ptr = koffi.alloc(Struct, list.length);
-      const view = koffi.decode(ptr, koffi.array(Struct, list.length));
-      list.forEach((input, at) => Object.assign(view[at], input.fields));
+      koffi.encode(ptr, koffi.array(Struct, list.length), list.map((input) => input.fields));
       sentTotal += Number(SendInput(list.length, ptr, koffi.sizeof(Struct)));
       koffi.free(ptr);
     }

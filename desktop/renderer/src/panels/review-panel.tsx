@@ -406,6 +406,7 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, onOpenGit,
               <FileBlock
                 key={keyOf(file)}
                 file={file}
+                cwd={cwd}
                 open={expanded[keyOf(file)] ?? false}
                 mode={mode}
                 readOnly={readOnly}
@@ -462,8 +463,9 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, onOpenGit,
 }
 
 /** One file: its row, and the diff under it once it is open. */
-function FileBlock({ file, open, mode, readOnly, restorable, busy, stagedSource, onToggle, onStage, onDiscard, onHunk }: {
+function FileBlock({ file, cwd, open, mode, readOnly, restorable, busy, stagedSource, onToggle, onStage, onDiscard, onHunk }: {
   file: FileView;
+  cwd: string;
   open: boolean;
   mode: "unified" | "split";
   readOnly: boolean;
@@ -534,7 +536,19 @@ function FileBlock({ file, open, mode, readOnly, restorable, busy, stagedSource,
       {open ? (
         <div className="mx-3 mb-3 overflow-hidden rounded-md border border-border bg-background" data-testid="review-diff">
           {file.binary ? (
-            <p className="px-3 py-2 text-caption text-tertiary">{t("reviewBinary")}</p>
+            cwd && /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i.test(file.path) ? (
+              <div className="flex flex-col gap-2 p-2">
+                <div
+                  className="flex items-center justify-center overflow-hidden rounded border border-border p-1"
+                  style={{ backgroundImage: "repeating-conic-gradient(rgba(127,127,127,0.12) 0% 25%, transparent 0% 50%)", backgroundSize: "16px 16px" }}
+                >
+                  <img src={api.fileUrl(cwd, file.path)} alt={file.path} className="max-h-64 max-w-full object-contain" />
+                </div>
+                <p className="px-1 text-caption text-tertiary">{t("reviewBinary")}</p>
+              </div>
+            ) : (
+              <p className="px-3 py-2 text-caption text-tertiary">{t("reviewBinary")}</p>
+            )
           ) : file.patch.hunks.length === 0 ? (
             <p className="px-3 py-2 text-caption text-tertiary">{t("reviewNoHunks")}</p>
           ) : (

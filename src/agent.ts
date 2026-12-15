@@ -671,6 +671,8 @@ export class Agent {
   private progress: ProgressTracker;
   /** Calls that failed during the current turn, for the progress guard. */
   private turnFailures: TurnFailure[] = [];
+  /** Tracks whether this turn invoked foreground computer control so its overlay stays up until turn end. */
+  private foregroundOverlayUsed = false;
   /** Computer calls spent this run; the budget box the tool reads, zeroed when a run starts. */
   private computerBudget = { used: 0 };
   /**
@@ -725,6 +727,7 @@ export class Agent {
   private readonly sessionKind: "assistant" | undefined;
   private readonly scheduler: Scheduler | undefined;
   private readonly browser: NonNullable<AgentOptions["browser"]>;
+  private readonly promptSuffixText: string;
   private providerId: string | null = null;
   /** The config file's window, restored when a model entry does not declare one. */
   private readonly configuredContextWindow: number;
@@ -883,10 +886,6 @@ export class Agent {
     });
   }
 
-  /**
-   * The lower-frequency tools this session could load right now: available in this session,
-   * not switched off, and inside a sub-agent's own list when it named one.
-   */
   private loadableToolNames(): Set<string> {
     const off = this.disabledToolNames();
     const allowed = this.allowedTools;
@@ -1202,6 +1201,7 @@ export class Agent {
     // message and the note is appended only once (see `withLimits` refresh below).
     const sshNow = this.sshTarget();
     const suffix = opts.promptSuffix?.trim() ? `\n\n${opts.promptSuffix.trim()}` : "";
+    this.promptSuffixText = suffix;
     if (opts.resume && fs.existsSync(transcriptPath)) {
       // Resume: load the existing transcript rather than clobbering it.
       this.transcript = Transcript.load(transcriptPath);
@@ -1229,19 +1229,7 @@ export class Agent {
           `[nexon] session already exists at ${transcriptPath}; pass resume:true (or --resume) to continue`,
         );
       }
-      const system: ChatMessage = {
-        role: "system",
-        // The session's own home and folder: memory is the folder's, and a caller that gave this
-        // session another home must not be shown the memory of the process's. The assistant reads
-        // the one global store instead of its scratch folder's.
-        content: withSshNote(RUNTIME_PROMPT(
-          transcriptPath,
-          { home: this.home, cwd: this.cfg.workdir, ...(this.memoryScope === "global" ? { scope: "global" as const } : {}) },
-          this.promptLimits(),
-          { ...(this.sessionKind === "assistant" ? { assistant: true } : {}) },
-          this.loadingOn(),
-        ) + suffix, sshNow),
-      };
+      const system = this.buildSystemMessage(transcriptPath, sshNow);
       const items: ChatMessage[] = [system];
       if (opts.task) items.push({ role: "user", content: opts.task });
       this.transcript = new Transcript(transcriptPath, items);
@@ -1551,6 +1539,10 @@ export class Agent {
     // changes the folder, and so can anything an MCP server offers — only the built-in tools that
     // read are known not to.
     if (!builtin || !isReadOnlyToolCall(tc.name, args)) await this.beforeWrite?.();
+    if (builtin && tc.name === "computer" && typeof args === "object" && args !== null
+      && (args as { foreground?: unknown }).foreground === true && this.browser.bridge) {
+      this.foregroundOverlayUsed = true;
+    }
     let result: { ok: boolean; text: string; parts?: ContentPart[] };
     try {
       if (builtin) result = await runBuiltinTool(tc.name, args, signal, {
@@ -1617,10 +1609,14 @@ export class Agent {
         content = `${result.text}\n[nexon] the file was read, but this model does not accept image input; only this text is attached.`;
       } else {
         // Images stay in the transcript forever, so a long session that keeps reading them would
-        // grow the request body without bound. Withhold a new one when the conversation is already
-        // at the budget; the model can edit its own transcript or ask for a description.
-        const existing = this.transcriptImageBytes();
+        // grow the request body without bound. Prune older images beyond the newest 6 when approaching
+        // the byte budget; if a single frame or remaining recent frames still exceed it, withhold.
+        let existing = this.transcriptImageBytes();
         const added = imageBytes(result.parts);
+        if (existing + added > this.imageBudgetBytes) {
+          this.pruneOldTranscriptImages(6);
+          existing = this.transcriptImageBytes();
+        }
         if (existing + added > this.imageBudgetBytes) {
           content = `${result.text}\n[nexon] the image was not attached: the transcript already holds about `
             + `${readableBytes(existing)} of image data and this image would add ${readableBytes(added)} `
@@ -2786,14 +2782,93 @@ export class Agent {
     return true;
   }
 
+  private buildSystemMessage(transcriptPath: string, sshNow = this.sshTarget()): ChatMessage {
+    return {
+      role: "system",
+      content: withSshNote(RUNTIME_PROMPT(
+        transcriptPath,
+        { home: this.home, cwd: this.cfg.workdir, ...(this.memoryScope === "global" ? { scope: "global" as const } : {}) },
+        this.promptLimits(),
+        { ...(this.sessionKind === "assistant" ? { assistant: true } : {}) },
+        this.loadingOn(),
+      ) + this.promptSuffixText, sshNow),
+    };
+  }
+
+  /** Reset this conversation's transcript and runtime counters to a fresh turn while keeping memory/files intact. */
+  resetTranscript(): void {
+    const transcriptPath = path.join(this.sessionDir, "transcript.json");
+    const system = this.buildSystemMessage(transcriptPath);
+    this.transcript.replaceAll([system]);
+    this.transcript.save();
+    this.currentTodos = [];
+    this.recentFiles = [];
+    this.changedFiles = [];
+    this.loadedTools.clear();
+    this.computerBudget.used = 0;
+    this.lastRequest = null;
+    this.lastCache = null;
+    this.lastPrefix = null;
+    Object.assign(this.meta, newMeta());
+  }
+
+  /** Append a concise scheduled-task summary into context so the assistant remembers runs delivered while idle. */
+  appendScheduledContext(note: string): void {
+    if (!note.trim()) return;
+    this.transcript.append({ role: "user", content: note });
+    this.transcript.save();
+  }
+
+  /** Keep only the newest `keep` images in transcript so long-lived sessions stay fast and never deadlock. */
+  private pruneOldTranscriptImages(keep: number): void {
+    const items = this.transcript.get();
+    const locs: Array<{ msgIdx: number; partIdx: number }> = [];
+    items.forEach((msg, msgIdx) => {
+      if (!Array.isArray(msg.content)) return;
+      msg.content.forEach((part, partIdx) => {
+        if (part.type === "image_url") locs.push({ msgIdx, partIdx });
+      });
+    });
+    if (locs.length <= keep) return;
+    const drop = new Map<number, Set<number>>();
+    for (const loc of locs.slice(0, locs.length - keep)) {
+      const set = drop.get(loc.msgIdx) ?? new Set<number>();
+      set.add(loc.partIdx);
+      drop.set(loc.msgIdx, set);
+    }
+    const pruned = items.map((msg, idx) => {
+      const parts = drop.get(idx);
+      if (!parts || !Array.isArray(msg.content)) return msg;
+      return {
+        ...msg,
+        content: msg.content.map((part, pIdx) => (
+          parts.has(pIdx)
+            ? { type: "text" as const, text: "[nexon] earlier image pruned from long-session context." }
+            : part
+        )),
+      };
+    });
+    this.transcript.replaceAll(pruned);
+    this.transcript.save();
+  }
+
   /** Keep the system prompt's SSH target block synchronized if the session's SSH target changed. */
   private syncSshPrompt(): void {
     const items = this.transcript.get();
     const first = items[0];
     if (!first || first.role !== "system" || typeof first.content !== "string") return;
-    const updated = withSshNote(first.content, this.sshTarget());
+    const target = this.sshTarget();
+    const updated = withSshNote(first.content, target);
     if (updated === first.content) return;
-    this.transcript.replaceAll([{ ...first, content: updated }, ...items.slice(1)]);
+    const hadRemote = first.content.includes("<nexon:ssh>");
+    const nextItems: ChatMessage[] = [{ ...first, content: updated }, ...items.slice(1)];
+    if (hadRemote && !target && items.length > 1) {
+      nextItems.push({
+        role: "user",
+        content: `[nexon] SSH disconnected: bash now runs locally on this computer (${process.platform}) in ${this.cfg.workdir}.`,
+      });
+    }
+    this.transcript.replaceAll(nextItems);
     this.transcript.save();
   }
 
@@ -3286,6 +3361,18 @@ export class Agent {
     } finally {
       external?.removeEventListener("abort", onAbort);
       if (this.abort === controller) this.abort = null;
+      if (this.foregroundOverlayUsed) {
+        this.foregroundOverlayUsed = false;
+        const bridge = this.browser.bridge;
+        if (bridge) {
+          void (this.browser.fetch ?? fetch)(`${bridge.url}/api/browser`, {
+            method: "POST",
+            headers: { "content-type": "application/json", Authorization: `Bearer ${bridge.token}` },
+            body: JSON.stringify({ action: "computer_overlay", event: { kind: "session_end" } }),
+            signal: AbortSignal.timeout(1500),
+          }).catch(() => {});
+        }
+      }
     }
   }
 }

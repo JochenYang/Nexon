@@ -149,9 +149,10 @@ const zh = String(navigator.language || "").toLowerCase().startsWith("zh");
 
 const TEXT = zh ? {
   active: "Nexon 前台操控中",
-  hint: "移动鼠标或按 Esc 立即接管",
+  hint: "操作期间移动鼠标或按 Esc 立即接管",
   takeover: "已停止 · 控制权已交还给你",
-  done: "本步操作完成",
+  thinking: "等待下一步操作…",
+  done: "本次操控完成",
   click: "点击",
   double_click: "双击",
   move: "移动光标",
@@ -165,9 +166,10 @@ const TEXT = zh ? {
   set_value: "写入控件值",
 } : {
   active: "Nexon controlling foreground",
-  hint: "Move mouse or press Esc to take over",
+  hint: "Move mouse or press Esc during action to take over",
   takeover: "Stopped · Control returned to you",
-  done: "Step complete",
+  thinking: "Thinking next step…",
+  done: "Session complete",
   click: "Click",
   double_click: "Double click",
   move: "Move cursor",
@@ -247,10 +249,19 @@ window.nexonOverlay?.onEvent((ev) => {
   }
   if (ev.kind === "end") {
     if (!hud.classList.contains("takeover")) {
+      label.textContent = TEXT.active;
+      tag.textContent = TEXT.thinking;
+      hint.textContent = TEXT.hint;
+      hud.classList.add("visible");
+    }
+    return;
+  }
+  if (ev.kind === "session_end") {
+    if (!hud.classList.contains("takeover")) {
       tag.textContent = TEXT.done;
-      setTimeout(() => hud.classList.remove("visible"), 500);
+      setTimeout(() => hud.classList.remove("visible"), 450);
     } else {
-      setTimeout(() => hud.classList.remove("visible"), 950);
+      setTimeout(() => hud.classList.remove("visible"), 1050);
     }
   }
 });

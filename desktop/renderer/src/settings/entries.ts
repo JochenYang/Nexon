@@ -75,6 +75,9 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["cardUpdates", ["upgrade", "version", "更新"]],
     ["updateChannel", ["stable", "beta", "release", "更新"]],
     ["checkUpdates", ["version", "upgrade", "更新", "检查"]],
+    ["cardDeveloper", ["developer", "devtools", "debug", "开发者", "调试"]],
+    ["developerMode", ["developer", "devtools", "f12", "ctrl+shift+i", "开发者", "调试"]],
+    ["openDevtools", ["devtools", "console", "inspector", "开发者工具", "控制台"]],
   ]),
   ...page("appearance", "general.tsx", [
     ["cardTheme", ["color", "dark", "light", "主题"]],

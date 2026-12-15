@@ -10,11 +10,12 @@ import {
   isScratch, sameFolder, trustFolder, withFileLock, disabledTools, enabledSkills,
 } from "./session.js";
 import { forkSession, ForkError } from "./fork.js";
+import { Transcript } from "./transcript.js";
 import { overlapMessage, workdirOverlapsHome } from "./unattended.js";
 import { MemoryStore, MemoryError } from "./memory.js";
 import { ASSISTANT_NAME } from "./prompt.js";
 import { Scheduler, ScheduleError, type ScheduledRunDelivery } from "./scheduler.js";
-import { SessionController, gitRoot } from "./controller.js";
+import { SessionController, formatScheduledRunContext, gitRoot } from "./controller.js";
 import { Terminal } from "./terminal.js";
 import { PtyTerminal, listShells, ptyAvailable, type TerminalListener } from "./pty.js";
 import * as gitOps from "./git.js";
@@ -678,6 +679,12 @@ export class WebHub {
       const journal = path.join(this.store.dir(id), "log", "journal.jsonl");
       fs.mkdirSync(path.dirname(journal), { recursive: true });
       fs.appendFileSync(journal, `${JSON.stringify(event)}\n`, "utf8");
+      const transcriptPath = path.join(this.store.dir(id), "transcript.json");
+      if (fs.existsSync(transcriptPath)) {
+        const transcript = Transcript.load(transcriptPath);
+        transcript.append({ role: "user", content: formatScheduledRunContext(run) });
+        transcript.save();
+      }
     } catch {
       // The run itself already happened; the record is best effort.
     }
@@ -1056,6 +1063,7 @@ export class WebHub {
         computer_enabled: s.computer_enabled !== false,
         computer_foreground_enabled: s.computer_foreground_enabled !== false,
         browser_enabled: s.browser_enabled !== false,
+        developer_mode: s.developer_mode === true,
         next_question: s.next_question ?? false,
         language: s.language ?? "system",
         reasoning_effort: s.reasoning_effort ?? cfg.reasoningEffort ?? "",
@@ -2106,7 +2114,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       "notify", "web_theme", "progress_updates", "next_question",
       "model", "language", "reasoning_effort", "provider", "terminal_prompt", "auto_compact",
       "auto_compact_threshold", "model_max_retries", "model_retry_budget_s",
-      "font_scale", "keybindings", "update_channel", "update_url", "computer_enabled", "computer_foreground_enabled", "browser_enabled",
+      "font_scale", "keybindings", "update_channel", "update_url", "computer_enabled", "computer_foreground_enabled", "browser_enabled", "developer_mode",
     ]);
     // A shell is chosen from what this machine has: an id that is not one of them would leave
     // every new terminal with a tab that cannot open. Clearing the choice (null) is always allowed.
@@ -2574,6 +2582,11 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     if (action === "compact") {
       const result = await c.compact();
       if (!result) return json(res, 409, { error: "the session is running; stop it before compacting" });
+      return json(res, 200, result);
+    }
+    if (action === "reset") {
+      const result = c.resetConversation();
+      if (!result) return json(res, 409, { error: "the session is running; stop it before clearing" });
       return json(res, 200, result);
     }
     if (action === "unqueue") return json(res, 200, c.unqueue(String(data.text ?? ""), String(data.queue_id ?? "")));

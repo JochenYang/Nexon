@@ -698,6 +698,10 @@ export const api = {
     request<{ removed: number; summaryChars: number; tokens: number }>(
       `/api/sessions/${encodeURIComponent(id)}/compact`, {},
     ),
+  resetSession: (id: string) =>
+    request<{ ok: true; state: SessionState }>(
+      `/api/sessions/${encodeURIComponent(id)}/reset`, {},
+    ),
   changes: (id: string) =>
     request<{ files: { path: string; added: number; deleted: number }[]; patch: string }>(
       `/api/sessions/${id}/changes`,

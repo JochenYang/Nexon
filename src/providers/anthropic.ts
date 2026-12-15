@@ -49,8 +49,8 @@ const DEFAULT_VERSION = "2023-06-01";
 export const DEFAULT_MAX_TOKENS = 32_000;
 /** How many server-side searches one reply may make; the API requires a bound. */
 const NATIVE_SEARCH_MAX_USES = 5;
-/** The wire's own per-request picture limit; a request carrying more is refused whole. */
-const MAX_IMAGES_PER_REQUEST = 100;
+/** The wire's own per-request picture limit; keeps long sessions from re-uploading dozens of old frames. */
+const MAX_IMAGES_PER_REQUEST = 12;
 const NATIVE_SEARCH_NAME = "web_search";
 /**
  * Anthropic's smallest extended-thinking budget. A budget below it is refused, so an output limit

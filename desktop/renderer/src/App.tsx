@@ -19,6 +19,7 @@ import {
   FileSearch,
   FolderGit2,
   GitBranch,
+  Image as ImageIcon,
   LoaderCircle,
   MoreHorizontal,
   Origami,
@@ -27,6 +28,7 @@ import {
   PenLine,
   Pin,
   Plus,
+  RotateCcw,
   Server,
   Settings as SettingsIcon,
   ShieldAlert,
@@ -2952,7 +2954,32 @@ function Workbench({ settings, changeSetting }: {
                       {idCopied ? <Check className="size-icon-s" /> : <Copy className="size-icon-s" />}
                       {idCopied ? t("copiedMessage") : t("copySessionId")}
                     </DropdownMenuItem>
-                    {assistantOpen ? null : (
+                    {assistantOpen ? (
+                      <>
+                        <DropdownMenuSeparator />
+                        <DropdownMenuItem
+                          className="gap-2"
+                          data-testid="assistant-clear"
+                          disabled={busy || !sessionId}
+                          onSelect={() => {
+                            if (!sessionId || busy) return;
+                            void api.resetSession(sessionId).then(async () => {
+                              await openSession(sessionId);
+                              await loadOverview();
+                            }).catch((failure) => {
+                              showToast({
+                                title: t("clearConversation"),
+                                description: failure instanceof Error ? failure.message : String(failure),
+                                status: "error",
+                              });
+                            });
+                          }}
+                        >
+                          <RotateCcw className="size-icon-s" />
+                          {t("clearConversation")}
+                        </DropdownMenuItem>
+                      </>
+                    ) : (
                       <>
                         <DropdownMenuItem className="gap-2" data-testid="session-fork" onSelect={() => {
                           void forkSession().then((reason) => setForkNote(reason ? t("forkFailed", { error: reason }) : null));
@@ -3837,6 +3864,12 @@ function FullAccessDialog({ open, onOpenChange, onConfirm }: {
 /** How many diff lines one file shows before the rest scrolls; a huge patch is not all mounted. */
 const MAX_THREAD_DIFF_LINES = 400;
 
+const IMAGE_FILE_RE = /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i;
+
+function isImageFilePath(filePath: string): boolean {
+  return IMAGE_FILE_RE.test(filePath);
+}
+
 /**
  * One changed file in the conversation's change card: its name and counts in a header, and the
  * diff itself once it is opened. The patch is asked for the first time the file is opened, so a
@@ -3851,13 +3884,51 @@ function ChangedFile({ file, cwd, sessionId, source }: {
   source?: "snapshot";
 }) {
   const { t } = useI18n();
+  const openPicture = useContext(ImagePreviewContext);
+  const image = isImageFilePath(file.path);
   const [open, setOpen] = useState(false);
   const state = useAsync(() => {
-    if (!open) return Promise.resolve(null);
+    if (!open || image) return Promise.resolve(null);
     if (source === "snapshot" && sessionId) return api.sessionDiff(sessionId, file.path);
     return cwd ? api.gitDiff(cwd, file.path) : Promise.resolve(null);
-  }, [open, cwd, sessionId, source, file.path]);
+  }, [open, image, cwd, sessionId, source, file.path]);
   const lines = useMemo(() => patchToLines(state.data?.patch ?? ""), [state.data]);
+  if (image) {
+    const src = cwd ? api.fileUrl(cwd, file.path) : "";
+    return (
+      <div data-testid="changed-file" data-path={file.path} className="flex flex-col gap-1">
+        <div className="flex min-h-9 w-full items-center gap-2 py-1">
+          <button
+            type="button"
+            aria-expanded={open}
+            onClick={() => setOpen(!open)}
+            className="group flex min-w-0 flex-1 items-center gap-2 text-left outline-none"
+          >
+            <ImageIcon aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+            <span className="min-w-0 flex-1 truncate font-mono text-xs text-foreground/80">
+              {file.path}
+            </span>
+            <Check aria-label={t("applied")} className="size-3.5 shrink-0 text-muted-foreground/60" />
+            <RowTriangle open={open} />
+          </button>
+        </div>
+        <AgentDisclosure open={open} className="pl-6 pb-1">
+          {src ? (
+            <button
+              type="button"
+              onClick={() => openPicture("", file.path, file.path)}
+              className="group relative inline-flex max-w-full overflow-hidden rounded-xl border border-border bg-muted/60 p-1.5 transition hover:border-foreground/30"
+              style={{ backgroundImage: "repeating-conic-gradient(rgba(127,127,127,0.12) 0% 25%, transparent 0% 50%)", backgroundSize: "16px 16px" }}
+            >
+              <img src={src} alt={file.path} className="max-h-56 max-w-full rounded-lg object-contain" />
+            </button>
+          ) : (
+            <p className="text-caption text-tertiary">{t("reviewBinary")}</p>
+          )}
+        </AgentDisclosure>
+      </div>
+    );
+  }
   return (
     <div data-testid="changed-file" data-path={file.path} className="flex flex-col gap-1">
       <FileDiff
@@ -3873,6 +3944,9 @@ function ChangedFile({ file, cwd, sessionId, source }: {
       />
       {open && state.loading ? <p className="text-caption text-tertiary">{t("diffLoading")}</p> : null}
       {open && state.error ? <p className="text-caption text-pen-pink">{state.error}</p> : null}
+      {open && !state.loading && !state.error && lines.length === 0 ? (
+        <p className="pl-6 text-caption text-tertiary">{t("reviewBinary")}</p>
+      ) : null}
       {lines.length > MAX_THREAD_DIFF_LINES ? <p className="text-caption text-tertiary">{t("diffCut", { count: MAX_THREAD_DIFF_LINES })}</p> : null}
     </div>
   );

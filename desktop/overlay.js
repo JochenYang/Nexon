@@ -117,8 +117,16 @@ function createOverlay({ BrowserWindow, screen, platform = process.platform }) {
         }
       }
       win.webContents.send("overlay-event", mapped);
-      if (kind === "end" || kind === "takeover") {
-        const delayMs = kind === "takeover" ? 1300 : 850;
+      if (kind === "end") {
+        // Keep the top HUD visible while the model thinks between batches; safety timeout only
+        // clears it if a turn crashes before emitting `session_end`.
+        hideTimer = setTimeout(() => {
+          hideTimer = null;
+          if (win && !win.isDestroyed()) win.hide();
+        }, 90_000);
+        hideTimer.unref?.();
+      } else if (kind === "session_end" || kind === "takeover") {
+        const delayMs = kind === "takeover" ? 1400 : 750;
         hideTimer = setTimeout(() => {
           hideTimer = null;
           if (win && !win.isDestroyed()) win.hide();

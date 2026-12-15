@@ -264,6 +264,22 @@ test("scheduler delivery: the event reaches the assistant journal and its open s
     const history = controller.history().find((event) => event.type === "scheduled_run");
     assert.ok(history, "a reload still has it");
     assert.equal(history.scheduleId, "job-1");
+    const transcript = controller.agent.transcript.get();
+    assert.ok(
+      transcript.some((msg) => msg.role === "user" && typeof msg.content === "string" && msg.content.includes("job-1") && msg.content.includes("the run's reply")),
+      "scheduled run summary is recorded into assistant transcript context",
+    );
+
+    const url = new URL(running.url);
+    const resetReply = await fetch(`${url.origin}/api/sessions/${encodeURIComponent(id)}/reset`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${url.searchParams.get("token")}`, "content-type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(resetReply.status, 200);
+    const resetBody = await resetReply.json() as { ok: boolean; state: { items: number } };
+    assert.equal(resetBody.ok, true);
+    assert.equal(controller.agent.transcript.get().length, 1, "reset keeps only the system prompt");
   } finally {
     running.hub.close();
     running.http.close();

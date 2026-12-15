@@ -281,7 +281,8 @@ export type ComputerOverlayEvent =
   | { kind: "start"; screenW: number; screenH: number; outW: number; outH: number; actionsCount: number }
   | { kind: "action"; action: ComputerAction; screenW: number; screenH: number; outW: number; outH: number }
   | { kind: "takeover"; reason?: string }
-  | { kind: "end" };
+  | { kind: "end" }
+  | { kind: "session_end" };
 
 export interface ComputerExecutorOptions {
   /** The helper program to run; the seam tests use, and the desktop's packaged helper. */

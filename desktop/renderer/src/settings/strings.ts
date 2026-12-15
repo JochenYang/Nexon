@@ -523,6 +523,11 @@ const en = {
   configPath: "Config file",
   sessionsPath: "Sessions folder",
   checkUpdates: "Check for updates",
+  cardDeveloper: "Developer",
+  developerMode: "Developer mode",
+  developerModeHint: "Allow opening Developer Tools (F12 / Ctrl+Shift+I) in packaged builds.",
+  openDevtools: "Open Developer Tools",
+  openDevtoolsHint: "Inspect interface logs, styles, and network requests.",
 
   // Memory
   pageMemory: "Memory",
@@ -1065,6 +1070,11 @@ const zhCN: Record<SettingsStringKey, string> = {
   configPath: "配置文件",
   sessionsPath: "会话目录",
   checkUpdates: "检查更新",
+  cardDeveloper: "开发者",
+  developerMode: "开发者模式",
+  developerModeHint: "允许在正式版中使用开发者工具快捷键（F12 / Ctrl+Shift+I）。",
+  openDevtools: "打开开发者工具",
+  openDevtoolsHint: "查看界面控制台、样式与本地请求状态。",
 
   // Memory
   pageMemory: "记忆",
@@ -1605,6 +1615,11 @@ const ja: Record<SettingsStringKey, string> = {
   configPath: "config ファイル",
   sessionsPath: "セッションフォルダー",
   checkUpdates: "更新を確認",
+  cardDeveloper: "開発者",
+  developerMode: "開発者モード",
+  developerModeHint: "製品版でもデベロッパーツール（F12 / Ctrl+Shift+I）を許可します。",
+  openDevtools: "デベロッパーツールを開く",
+  openDevtoolsHint: "UI ログ、スタイル、ローカルリクエストを確認します。",
 
   // Memory
   pageMemory: "メモリ",
@@ -2145,6 +2160,11 @@ const ko: Record<SettingsStringKey, string> = {
   configPath: "config 파일",
   sessionsPath: "세션 폴더",
   checkUpdates: "업데이트 확인",
+  cardDeveloper: "개발자",
+  developerMode: "개발자 모드",
+  developerModeHint: "배포 빌드에서도 개발자 도구 단축키(F12 / Ctrl+Shift+I)를 허용합니다.",
+  openDevtools: "개발자 도구 열기",
+  openDevtoolsHint: "인터페이스 로그, 스타일 및 요청을 검사합니다.",
 
   // Memory
   pageMemory: "메모리",
@@ -2685,6 +2705,11 @@ const fr: Record<SettingsStringKey, string> = {
   configPath: "Fichier de configuration",
   sessionsPath: "Dossier des sessions",
   checkUpdates: "Rechercher des mises à jour",
+  cardDeveloper: "Développeur",
+  developerMode: "Mode développeur",
+  developerModeHint: "Autoriser les outils de développement (F12 / Ctrl+Shift+I) dans la version finale.",
+  openDevtools: "Ouvrir les outils de développement",
+  openDevtoolsHint: "Inspecter les journaux, les styles et les requêtes.",
 
   // Memory
   pageMemory: "Mémoire",
@@ -3225,6 +3250,11 @@ const es: Record<SettingsStringKey, string> = {
   configPath: "Archivo de configuración",
   sessionsPath: "Carpeta de sesiones",
   checkUpdates: "Buscar actualizaciones",
+  cardDeveloper: "Desarrollador",
+  developerMode: "Modo desarrollador",
+  developerModeHint: "Permitir herramientas de desarrollo (F12 / Ctrl+Shift+I) en la versión empaquetada.",
+  openDevtools: "Abrir herramientas de desarrollo",
+  openDevtoolsHint: "Inspeccionar registros, estilos y solicitudes locales.",
 
   // Memory
   pageMemory: "Memoria",

@@ -229,6 +229,26 @@ export function GeneralPage({ settings, change }: ChoicePageProps) {
           }}>{t("checkUpdates")}</Button>
         </Row>
       </Card>
+      <Card title={t("cardDeveloper")}>
+        <Row label={t("developerMode")} hint={t("developerModeHint")}>
+          <Switch
+            checked={settings.developer_mode === true}
+            ariaLabel={t("developerMode")}
+            onCheckedChange={(on) => change("developer_mode", on)}
+          />
+        </Row>
+        <Row label={t("openDevtools")} hint={t("openDevtoolsHint")}>
+          <Button
+            variant="secondary"
+            size="sm"
+            data-testid="open-devtools"
+            disabled={settings.developer_mode !== true}
+            onClick={() => void bridge()?.pageCommand?.("devtools")}
+          >
+            {t("openDevtools")}
+          </Button>
+        </Row>
+      </Card>
     </>
   );
 }

@@ -564,7 +564,6 @@ function buildMenu() {
           click: () => tell("workbench", key),
         })),
       { type: "separator" }, { label: "Toggle Sidebar", accelerator: keyAccelerator("sidebar"), click: () => tell("sidebar") },
-      { type: "separator" }, { role: "reload" }, { role: "toggleDevTools" },
       { type: "separator" }, { role: "resetZoom" }, { role: "zoomIn" }, { role: "zoomOut" },
       { type: "separator" }, { role: "togglefullscreen" },
     ] },
@@ -609,9 +608,36 @@ function childWebPreferences() {
     sandbox: true };
 }
 
+function developerModeEnabled() {
+  if (DEVELOPMENT || process.env.NEXON_DEVTOOLS === "1") return true;
+  try {
+    const home = process.env.NEXON_HOME || path.join(os.homedir(), ".nexon");
+    return JSON.parse(fs.readFileSync(path.join(home, "settings.json"), "utf8")).developer_mode === true;
+  } catch {
+    return false;
+  }
+}
+
 // Every window shows the service's own page: none of them may leave it, and a link meant for the
 // outside belongs to the browser rather than to a window of this app.
 function guardNavigation(contents) {
+  contents.on("before-input-event", (event, input) => {
+    if (input.type !== "keyDown") return;
+    const key = String(input.key || "");
+    const lower = key.toLowerCase();
+    const mod = input.control || input.meta;
+    if (!DEVELOPMENT) {
+      if (key === "F5" || (!input.alt && mod && lower === "r")) {
+        event.preventDefault();
+        return;
+      }
+    }
+    const isDevtoolsKey = key === "F12" || (mod && input.shift && (lower === "i" || lower === "j"))
+      || (process.platform === "darwin" && input.meta && input.alt && (lower === "i" || lower === "j"));
+    if (isDevtoolsKey && !developerModeEnabled()) {
+      event.preventDefault();
+    }
+  });
   contents.setWindowOpenHandler(({ url: target }) => {
     if (/^https?:\/\//.test(target)) shell.openExternal(target);
     return { action: "deny" };
@@ -1619,13 +1645,21 @@ ipcMain.handle("menu-rebuild", (event) => {
 // The page's own title bar: window controls, the handful of commands a self-drawn menu cannot do itself
 // (reload, devtools, zoom, fullscreen, quit) and the clipboard, which the page may not read directly.
 const PAGE_COMMANDS = {
-  reload: () => win?.webContents.reload(),
-  devtools: () => win?.webContents.toggleDevTools(),
-  "zoom-in": () => win?.webContents.setZoomLevel(win.webContents.getZoomLevel() + 0.5),
-  "zoom-out": () => win?.webContents.setZoomLevel(win.webContents.getZoomLevel() - 0.5),
-  "zoom-reset": () => win?.webContents.setZoomLevel(0),
-  fullscreen: () => win?.setFullScreen(!win.isFullScreen()),
-  quit: () => app.quit(),
+  reload: () => {
+    if (!DEVELOPMENT) return false;
+    win?.webContents.reload();
+    return true;
+  },
+  devtools: () => {
+    if (!developerModeEnabled()) return false;
+    win?.webContents.toggleDevTools();
+    return true;
+  },
+  "zoom-in": () => { win?.webContents.setZoomLevel(win.webContents.getZoomLevel() + 0.5); return true; },
+  "zoom-out": () => { win?.webContents.setZoomLevel(win.webContents.getZoomLevel() - 0.5); return true; },
+  "zoom-reset": () => { win?.webContents.setZoomLevel(0); return true; },
+  fullscreen: () => { win?.setFullScreen(!win.isFullScreen()); return true; },
+  quit: () => { app.quit(); return true; },
 };
 ipcMain.handle("window-minimize", (event) => { if (trusted(event)) win?.minimize(); });
 ipcMain.handle("window-toggle-maximize", (event) => {
@@ -1650,8 +1684,7 @@ ipcMain.handle("page-command", (event, name) => {
   if (!trusted(event)) return { ok: false };
   const run = PAGE_COMMANDS[String(name)];
   if (!run) return { ok: false };
-  run();
-  return { ok: true };
+  return { ok: run() !== false };
 });
 ipcMain.handle("pick-file", async (event) => {
   if (!trusted(event)) return null;
