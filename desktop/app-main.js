@@ -509,6 +509,7 @@ const KEY_DEFAULTS = {
   folder: "CmdOrCtrl+O",
   find: "CmdOrCtrl+K",
   sidebar: "CmdOrCtrl+B",
+  panel: "CmdOrCtrl+Shift+B",
 };
 
 /** Whether a saved value looks like an Electron accelerator; a value that does not is ignored. */
@@ -563,7 +564,9 @@ function buildMenu() {
           ...(fallback ? { accelerator: fallback } : {}),
           click: () => tell("workbench", key),
         })),
-      { type: "separator" }, { label: "Toggle Sidebar", accelerator: keyAccelerator("sidebar"), click: () => tell("sidebar") },
+      { type: "separator" },
+      { label: "Toggle Sidebar", accelerator: keyAccelerator("sidebar"), click: () => tell("sidebar") },
+      { label: "Toggle Side Panel", accelerator: keyAccelerator("panel"), click: () => tell("panel") },
       { type: "separator" }, { role: "resetZoom" }, { role: "zoomIn" }, { role: "zoomOut" },
       { type: "separator" }, { role: "togglefullscreen" },
     ] },

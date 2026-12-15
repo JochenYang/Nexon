@@ -83,6 +83,8 @@ export interface AnimatedSidebarProviderProps
   style?: SidebarProviderStyle;
   /** Override any built-in string. */
   labels?: Partial<AnimatedSidebarMessages>;
+  /** Whether the provider binds CmdOrCtrl+B itself. Default: true */
+  keyboardShortcut?: boolean;
 }
 
 export function AnimatedSidebarProvider({
@@ -96,6 +98,7 @@ export function AnimatedSidebarProvider({
   className,
   style,
   labels,
+  keyboardShortcut = true,
   ...props
 }: AnimatedSidebarProviderProps) {
   const t = useMessages("animatedSidebar", animatedSidebarMessages, labels);
@@ -131,8 +134,12 @@ export function AnimatedSidebarProvider({
   }, [desktopOpen, isMobile, mobileOpen, setOpen, setOpenMobile]);
 
   useEffect(() => {
+    if (!keyboardShortcut) return;
     const handleShortcut = (event: KeyboardEvent) => {
       if (
+        !event.defaultPrevented &&
+        !event.shiftKey &&
+        !event.altKey &&
         event.key.toLowerCase() === SIDEBAR_KEYBOARD_SHORTCUT &&
         (event.metaKey || event.ctrlKey)
       ) {
@@ -143,7 +150,7 @@ export function AnimatedSidebarProvider({
 
     window.addEventListener("keydown", handleShortcut);
     return () => window.removeEventListener("keydown", handleShortcut);
-  }, [toggleSidebar]);
+  }, [keyboardShortcut, toggleSidebar]);
 
   return (
     <AnimatedSidebarContext.Provider

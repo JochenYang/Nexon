@@ -1933,7 +1933,7 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
     if (action === "skills") return json(res, 200, { skills: c.skillList() });
     if (action === "commands") return json(res, 200, { commands: c.commandList() });
     if (action === "hooks") return json(res, 200, c.hookList());
-    if (action === "snapshots") return json(res, 200, { snapshots: c.snapshotList() });
+    if (action === "snapshots") return json(res, 200, c.snapshotOverview());
     if (action === "mcp") return json(res, 200, mcpPayload(hub, c));
   }
 
@@ -2674,8 +2674,32 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       if (!already && path.resolve(c.cwd) === path.resolve(hub.cwd)) await hub.startMcp();
       return json(res, 200, { state: c.state() });
     }
+    if (action === "rewind-preview") {
+      const id = typeof data.id === "string" ? data.id : "";
+      if (!id) return json(res, 400, { ok: false, id: "", restored: [], removed: [], changes: [], code: "rewind-invalid", error: "A checkpoint id is required." });
+      const result = await c.rewindPreview(id);
+      return json(res, result.ok ? 200 : 400, result);
+    }
     if (action === "rewind") {
-      const result = await c.rewind(String(data.id ?? ""));
+      const id = typeof data.id === "string" ? data.id : "";
+      if (!id) return json(res, 400, { ok: false, restored: [], removed: [], code: "rewind-invalid", error: "A checkpoint id is required." });
+      let expected: { restored: string[]; removed: string[] } | undefined;
+      if (data.expect !== undefined) {
+        const names = (value: unknown): string[] | null =>
+          Array.isArray(value) && value.every((row) => typeof row === "string") ? value as string[] : null;
+        const shape = data.expect as { restored?: unknown; removed?: unknown } | null;
+        const restored = shape && typeof shape === "object" ? names(shape.restored) : null;
+        const removed = shape && typeof shape === "object" ? names(shape.removed) : null;
+        if (!restored || !removed) {
+          return json(res, 400, { ok: false, restored: [], removed: [], code: "rewind-invalid", error: "The list of files must be two lists of names." });
+        }
+        expected = { restored, removed };
+      }
+      const mode = data.mode === undefined ? undefined : data.mode === "files" || data.mode === "retract" ? data.mode : null;
+      if (mode === null) {
+        return json(res, 400, { ok: false, restored: [], removed: [], code: "rewind-invalid", error: "Rewind mode must be 'files' or 'retract'." });
+      }
+      const result = await c.rewind(id, { ...(expected ? { expect: expected } : {}), ...(mode ? { mode } : {}) });
       return json(res, result.ok ? 200 : 400, result);
     }
     if (action === "retract" || action === "retract-preview") {

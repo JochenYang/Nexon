@@ -14,13 +14,16 @@
  * drag or a rename is refused and the tree snaps back.
  */
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { ArrowLeft, Check, ChevronDown, Code2, Download, ExternalLink, Eye, FileText, Folder, FolderOpen, FolderUp, RefreshCw } from "lucide-react";
+import { ArrowLeft, Check, ChevronDown, Code2, Download, ExternalLink, Eye, Folder, FolderOpen, FolderUp, RefreshCw } from "lucide-react";
 import { AISidebar, type SidebarResource } from "@/components/agents/ai-sidebar";
 import { ResourceMenuAction } from "@/components/agents/ai-sidebar/resource-menu-action";
 import { CodeBlock } from "@/components/agents/code-block";
+import { FileTypeIcon } from "@/lib/file-badge";
+import { createMarkdownComponents } from "@/lib/markdown";
+import { languageOf } from "@/lib/patch";
 import { Button, ButtonLink } from "@/components/motion/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/motion/dropdown-menu";
 import { Table, type TableColumn } from "@/components/motion/table";
@@ -67,6 +70,10 @@ function openerLabel(id: string, t: PanelTranslate): string {
   }
 }
 const ROW_HEIGHT = 32;
+const FILES_CACHE_LIMIT = 48;
+const COLD_SPINNER_DELAY_MS = 150;
+
+type FilesListing = Awaited<ReturnType<typeof api.files>>;
 
 type Preview = {
   kind: string;
@@ -80,6 +87,24 @@ type Preview = {
   media?: "audio" | "video";
   mime?: string;
 };
+
+const filesListingCache = new Map<string, FilesListing>();
+const filesNavCache = new Map<string, { stack: string[]; previewPath: string | null }>();
+const filesPreviewCache = new Map<string, Preview>();
+
+function cacheSet<K, V>(map: Map<K, V>, key: K, value: V): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > FILES_CACHE_LIMIT) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+function filesCacheKey(cwd: string, folder: string): string {
+  return `${cwd}::${folder}`;
+}
 
 type DelimitedRow = { id: string; cells: string[] };
 
@@ -145,33 +170,71 @@ function delimitedRows(text: string, delimiter: string): { header: string[]; row
   return { header, rows, cut };
 }
 
-export function FilesPanel({ cwd }: { cwd: string }) {
+export function FilesPanel({ cwd, refreshKey = 0 }: { cwd: string; refreshKey?: number }) {
   const { t } = usePanelStrings();
   const [scope, setScope] = useState(cwd);
-  const [stack, setStack] = useState<string[]>(["."]);
-  const [previewPath, setPreviewPath] = useState<string | null>(null);
+  const [stack, setStack] = useState<string[]>(() => filesNavCache.get(cwd)?.stack ?? ["."]);
+  const [previewPath, setPreviewPath] = useState<string | null>(() => filesNavCache.get(cwd)?.previewPath ?? null);
+  const [keptListing, setKeptListing] = useState<{ cwd: string; data: FilesListing | null }>({
+    cwd,
+    data: null,
+  });
   const current = stack[stack.length - 1] ?? ".";
 
-  // A new project starts at its root again. Adjusting during render (rather
-  // than in an effect) means the listing never runs once against the previous
+  // A new project starts at its own saved folder (or root). Adjusting during render
+  // (rather than in an effect) means the listing never runs once against the previous
   // project's path, which the server would refuse.
   if (scope !== cwd) {
+    const saved = filesNavCache.get(cwd);
     setScope(cwd);
-    setStack(["."]);
-    setPreviewPath(null);
+    setStack(saved?.stack ?? ["."]);
+    setPreviewPath(saved?.previewPath ?? null);
+    setKeptListing({ cwd, data: null });
   }
 
+  useEffect(() => {
+    cacheSet(filesNavCache, cwd, { stack, previewPath });
+  }, [cwd, stack, previewPath]);
+
+  const cacheKey = filesCacheKey(cwd, current);
+  const cachedListing = filesListingCache.get(cacheKey) ?? null;
   const listing = useAsync(() => api.files(cwd, current), [cwd, current]);
-  const folder = listing.data ? relativeFolder(listing.data.root, listing.data.folder) : current;
-  const listed = listing.data?.items;
+  const seenRefresh = useRef(refreshKey);
+  const { reload: reloadListing } = listing;
+  useEffect(() => {
+    if (seenRefresh.current === refreshKey) return;
+    seenRefresh.current = refreshKey;
+    reloadListing();
+  }, [refreshKey, reloadListing]);
+  useEffect(() => {
+    if (listing.data) {
+      cacheSet(filesListingCache, filesCacheKey(cwd, current), listing.data);
+      setKeptListing({ cwd, data: listing.data });
+    }
+  }, [cwd, current, listing.data]);
+  // Keep showing cached/previous rows while revalidating so tab switches and folder navigation
+  // never flash to a loading spinner and remount the tree.
+  const shownListing = listing.data ?? cachedListing ?? (keptListing.cwd === cwd ? keptListing.data : null);
+  const [showColdLoading, setShowColdLoading] = useState(false);
+  useEffect(() => {
+    if (!listing.loading || shownListing) {
+      setShowColdLoading(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setShowColdLoading(true), COLD_SPINNER_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [listing.loading, shownListing]);
+  const folder = shownListing ? relativeFolder(shownListing.root, shownListing.folder) : current;
+  const listed = shownListing?.items;
   const entries = useMemo(() => listed ?? [], [listed]);
   const byPath = useMemo(() => new Map(entries.map((entry) => [entry.path, entry])), [entries]);
+  const rootId = `folder:${folder}`;
   const tree = useMemo<SidebarResource[]>(() => [{
-    id: `folder:${folder}`,
+    id: rootId,
     label: folder,
     kind: "folder",
     children: entries.map((entry) => ({ id: entry.path, label: entry.name, kind: "file" })),
-  }], [folder, entries]);
+  }], [rootId, folder, entries]);
 
   const open = (entry: FileEntry) => {
     if (entry.directory) {
@@ -210,17 +273,19 @@ export function FilesPanel({ cwd }: { cwd: string }) {
         </Tooltip>
       </div>
 
-      {listing.loading ? <PanelLoading /> : null}
-      {listing.error ? <PanelError message={listing.error} onRetry={listing.reload} /> : null}
+      {listing.loading && !shownListing && showColdLoading ? <PanelLoading /> : null}
+      {listing.error && !shownListing ? <PanelError message={listing.error} onRetry={listing.reload} /> : null}
       {!listing.loading && !listing.error && entries.length === 0 ? (
         <PanelEmpty>{t("filesEmpty")}</PanelEmpty>
       ) : null}
 
       {entries.length > 0 ? (
         <AISidebar
-          key={current}
+          key={cwd}
           items={tree}
-          defaultExpandedIds={[`folder:${folder}`]}
+          expandedIds={[rootId]}
+          onExpandedChange={() => {}}
+          animate={false}
           ariaLabel={t("filesTree")}
           onActiveChange={(id) => {
             const entry = byPath.get(id);
@@ -235,7 +300,7 @@ export function FilesPanel({ cwd }: { cwd: string }) {
             return entry.directory ? (
               <Folder className="size-4 text-pen-blue" aria-hidden="true" />
             ) : (
-              <FileText className="size-4 text-tertiary" aria-hidden="true" />
+              <FileTypeIcon path={entry.path} />
             );
           }}
           renderMenu={(item, controls) => {
@@ -284,8 +349,21 @@ export function FilesPanel({ cwd }: { cwd: string }) {
 
 function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack: () => void }) {
   const { t } = usePanelStrings();
+  const previewKey = filesCacheKey(cwd, path);
   const state = useAsync<Preview>(() => api.file(cwd, path), [cwd, path]);
-  const file = state.data;
+  useEffect(() => {
+    if (state.data) cacheSet(filesPreviewCache, previewKey, state.data);
+  }, [previewKey, state.data]);
+  const file = state.data ?? filesPreviewCache.get(previewKey) ?? null;
+  const [showLoading, setShowLoading] = useState(false);
+  useEffect(() => {
+    if (!state.loading || file) {
+      setShowLoading(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setShowLoading(true), COLD_SPINNER_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [state.loading, file]);
   const download = api.downloadUrl(cwd, path);
   /** The file as a drawing element reads it; a page or an image is never served this way. */
   const inline = api.fileUrl(cwd, path);
@@ -311,10 +389,26 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
    * shows what a browser would draw. A preview runs in a sandboxed frame with no scripts and no
    * access to this page, so a file in the folder can never act on the app.
    */
-  const [view, setView] = useState<"code" | "preview">("code");
-  const previewable = useMemo(() => /\.(html?|svg|md|markdown)$/i.test(file?.name ?? ""), [file?.name]);
+  const [view, setView] = useState<"code" | "preview">(() => (/\.(html?|svg|md|markdown|json)$/i.test(path) ? "preview" : "code"));
+  useEffect(() => {
+    setView(/\.(html?|svg|md|markdown|json)$/i.test(path) ? "preview" : "code");
+  }, [path]);
+  const prettyJson = useMemo(() => {
+    if (!file || file.kind !== "text" || !/\.json$/i.test(file.name) || !file.text) return null;
+    try {
+      return JSON.stringify(JSON.parse(file.text), null, 2);
+    } catch {
+      return null;
+    }
+  }, [file]);
+  const isJsonFormatted = prettyJson !== null;
+  const previewable = useMemo(
+    () => /\.(html?|svg|md|markdown)$/i.test(file?.name ?? "") || isJsonFormatted,
+    [file?.name, isJsonFormatted],
+  );
   const drawsFrame = previewable && view === "preview" && /\.(html?|svg)$/i.test(file?.name ?? "");
   const drawsMarkdown = previewable && view === "preview" && /\.(md|markdown)$/i.test(file?.name ?? "");
+  const markdownComponents = useMemo(() => createMarkdownComponents(), []);
   /** The blob a sandboxed frame reads; revoked when the file changes or the panel closes. */
   const [frameUrl, setFrameUrl] = useState<string | null>(null);
   /** A picture's own size, when its name says it is drawn at a multiple. */
@@ -348,7 +442,10 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
         {/* The name reads first, as the reference does; the actions sit together at the end. */}
         <Tooltip>
           <TooltipTrigger asChild>
-            <span data-testid="files-name" className="min-w-0 flex-1 truncate font-medium text-foreground">{file?.name ?? ""}</span>
+            <span data-testid="files-name" className="flex min-w-0 flex-1 items-center gap-1.5 font-medium text-foreground">
+              {file ? <FileTypeIcon path={file.path} /> : null}
+              <span className="truncate">{file?.name ?? ""}</span>
+            </span>
           </TooltipTrigger>
           <TooltipContent side="bottom" interactive={false}>{file?.name ?? ""}</TooltipContent>
         </Tooltip>
@@ -367,7 +464,7 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
               onClick={() => setView("preview")}
               className={view === "preview" ? "h-6 whitespace-nowrap px-2 text-caption bg-background text-foreground" : "h-6 whitespace-nowrap px-2 text-caption"}
             >
-              {t("filesViewPreview")}
+              {isJsonFormatted ? t("filesViewFormatted") : t("filesViewPreview")}
             </Button>
           </div>
         ) : null}
@@ -429,7 +526,7 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
         </p>
       ) : null}
 
-      {state.loading ? <PanelLoading /> : null}
+      {state.loading && showLoading ? <PanelLoading /> : null}
       {state.error ? <PanelError message={state.error} onRetry={state.reload} /> : null}
 
       {file ? (
@@ -507,16 +604,18 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
             ) : drawsMarkdown ? (
               <div
                 data-testid="files-preview-markdown"
-                className="prose prose-sm min-h-0 flex-1 max-w-none overflow-auto break-words [overflow-wrap:anywhere] dark:prose-invert"
+                className="prose prose-sm min-h-0 flex-1 max-w-none overflow-auto rounded-lg border border-border bg-card/50 px-4 py-3 break-words [overflow-wrap:anywhere] dark:prose-invert"
               >
-                <ReactMarkdown remarkPlugins={[remarkGfm]}>{file.text ?? ""}</ReactMarkdown>
+                <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+                  {file.text ?? ""}
+                </ReactMarkdown>
               </div>
             ) : (
             <>
               <div className="min-h-0 flex-1">
                 <CodeBlock
-                  code={truncateText(file.text ?? "")}
-                  language="text"
+                  code={truncateText(isJsonFormatted && view === "preview" && prettyJson ? prettyJson : (file.text ?? ""))}
+                  language={languageOf(file.name)}
                   filename={file.name}
                   showLineNumbers={false}
                   wrap

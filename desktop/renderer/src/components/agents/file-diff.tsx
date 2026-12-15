@@ -82,6 +82,8 @@ export interface FileDiffProps {
   onCopy?: () => void | Promise<void>;
   /** Override any built-in string. */
   labels?: Partial<FileDiffMessages>;
+  /** Hide the built-in file header when embedded inside an outer file row. */
+  hideHeader?: boolean;
   /** Classes merged onto the root element. */
   className?: string;
 }
@@ -141,6 +143,7 @@ export function FileDiff({
   copyText,
   onCopy,
   labels,
+  hideHeader = false,
   className,
 }: FileDiffProps) {
   const t = useMessages("fileDiff", fileDiffMessages, labels);
@@ -193,57 +196,59 @@ export function FileDiff({
       aria-busy={streaming}
       className={cn("w-full text-sm", className)}
     >
-      <button
-        id={triggerId}
-        type="button"
-        aria-expanded={currentOpen}
-        aria-controls={contentId}
-        onClick={() => setOpen(!currentOpen)}
-        className="group flex min-h-9 w-full items-center gap-2 rounded-full py-1 text-left outline-none    "
-      >
-        <FileCode2
-          aria-hidden="true"
-          className="size-4 shrink-0 text-muted-foreground"
-        />
-        <span className="min-w-0 flex-1 truncate font-mono text-xs text-foreground/80">
-          {file}
-        </span>
-        <span className="flex shrink-0 items-center gap-2">
-          <ChangeCount value={additions} type="added" />
-          <ChangeCount value={deletions} type="removed" />
-          <DiffStat additions={additions} deletions={deletions} />
-        </span>
-        <span className="grid size-4 shrink-0 place-items-center text-muted-foreground/60">
-          <IconSwap id={streaming ? "applying" : "applied"}>
-            {streaming ? (
-              <LoaderCircle
-                aria-label={t("applying")}
-                className={cn("size-3.5", !reduce && "animate-spin")}
-              />
-            ) : (
-              <Check aria-label={t("applied")} className="size-3.5" />
-            )}
-          </IconSwap>
-        </span>
-        {/* Local patch: every disclosure in Nexon points along its row when closed and down when
-            open. The library turns a closed one down and an open one up. */}
-        <motion.span
-          aria-hidden="true"
-          animate={{ rotate: currentOpen ? 90 : 0 }}
-          transition={reduce ? { duration: 0 } : SPRING_SWAP}
-          className="shrink-0 text-muted-foreground/45 transition-colors group-hover:text-muted-foreground"
+      {!hideHeader ? (
+        <button
+          id={triggerId}
+          type="button"
+          aria-expanded={currentOpen}
+          aria-controls={contentId}
+          onClick={() => setOpen(!currentOpen)}
+          className="group flex min-h-9 w-full items-center gap-2 rounded-full py-1 text-left outline-none    "
         >
-          <ChevronRight className="size-3.5" />
-        </motion.span>
-      </button>
+          <FileCode2
+            aria-hidden="true"
+            className="size-4 shrink-0 text-muted-foreground"
+          />
+          <span className="min-w-0 flex-1 truncate font-mono text-xs text-foreground/80">
+            {file}
+          </span>
+          <span className="flex shrink-0 items-center gap-2">
+            <ChangeCount value={additions} type="added" />
+            <ChangeCount value={deletions} type="removed" />
+            <DiffStat additions={additions} deletions={deletions} />
+          </span>
+          <span className="grid size-4 shrink-0 place-items-center text-muted-foreground/60">
+            <IconSwap id={streaming ? "applying" : "applied"}>
+              {streaming ? (
+                <LoaderCircle
+                  aria-label={t("applying")}
+                  className={cn("size-3.5", !reduce && "animate-spin")}
+                />
+              ) : (
+                <Check aria-label={t("applied")} className="size-3.5" />
+              )}
+            </IconSwap>
+          </span>
+          {/* Local patch: every disclosure in Nexon points along its row when closed and down when
+              open. The library turns a closed one down and an open one up. */}
+          <motion.span
+            aria-hidden="true"
+            animate={{ rotate: currentOpen ? 90 : 0 }}
+            transition={reduce ? { duration: 0 } : SPRING_SWAP}
+            className="shrink-0 text-muted-foreground/45 transition-colors group-hover:text-muted-foreground"
+          >
+            <ChevronRight className="size-3.5" />
+          </motion.span>
+        </button>
+      ) : null}
 
       <AgentDisclosure
         id={contentId}
         role="region"
-        aria-labelledby={triggerId}
-        open={currentOpen}
+        aria-labelledby={hideHeader ? undefined : triggerId}
+        open={hideHeader ? Boolean(open ?? currentOpen) : currentOpen}
       >
-        <div className="pl-6 pt-1.5">
+        <div className={hideHeader ? "pt-1" : "pl-6 pt-1.5"}>
           <div className="group/diff relative overflow-hidden rounded-xl bg-muted/80">
             <div
               ref={viewportRef}

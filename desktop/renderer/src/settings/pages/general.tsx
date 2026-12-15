@@ -288,6 +288,7 @@ export const SHORTCUTS: { action: string; label: string; keys: string; mac?: str
   { action: "folder", label: "shortcutFolder", keys: "Ctrl+O", mac: "⌘O" },
   { action: "find", label: "shortcutSearch", keys: "Ctrl+K", mac: "⌘K" },
   { action: "sidebar", label: "shortcutSidebar", keys: "Ctrl+B", mac: "⌘B" },
+  { action: "panel", label: "shortcutPanelToggle", keys: "Ctrl+Shift+B", mac: "⌘⇧B" },
 ];
 const KEY_DEFAULTS = Object.fromEntries(SHORTCUTS.map((row) => [row.action,
   `CmdOrCtrl+${row.keys.slice("Ctrl+".length)}`])) as Record<string, string>;

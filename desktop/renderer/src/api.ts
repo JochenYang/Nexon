@@ -157,6 +157,44 @@ export interface RetractChange {
   truncated?: boolean;
 }
 
+export interface SnapshotItem {
+  id: string;
+  label: string;
+  at: number;
+  files: number;
+  kind?: "turn" | "safety";
+  messageN?: number;
+  summary?: string;
+  canRetract?: boolean;
+}
+
+export interface SnapshotOverview {
+  snapshots: SnapshotItem[];
+  sshRemote?: boolean;
+  disabledReason?: string | null;
+}
+
+export interface RewindPreviewResult {
+  ok: boolean;
+  id: string;
+  restored: string[];
+  removed: string[];
+  changes: RetractChange[];
+  code?: string;
+  error?: string;
+}
+
+export interface RewindResult {
+  ok: boolean;
+  restored: string[];
+  removed: string[];
+  safetyId?: string;
+  unchanged?: boolean;
+  retracted?: boolean;
+  code?: string;
+  error?: string;
+}
+
 export interface Settings {
   values: Record<string, unknown>;
   version: string;
@@ -744,10 +782,22 @@ export const api = {
   /** Replaces the person's own hooks file with these hooks; the service answers with what it kept. */
   saveHooks: (hooks: HookRow[]) => request<{ hooks: HookRow[] }>("/api/hooks", { hooks }, "PUT"),
   snapshots: (id: string) =>
-    request<{ snapshots: { id: string; label: string; at: number; files: number }[] }>(`/api/sessions/${id}/snapshots`),
-  rewind: (id: string, snapshotId: string) =>
-    request<{ ok: boolean; restored: string[]; removed: string[]; error?: string }>(
-      `/api/sessions/${id}/rewind`, { id: snapshotId }),
+    request<SnapshotOverview>(`/api/sessions/${encodeURIComponent(id)}/snapshots`),
+  rewindPreview: (id: string, snapshotId: string) =>
+    request<RewindPreviewResult>(`/api/sessions/${encodeURIComponent(id)}/rewind-preview`, { id: snapshotId }),
+  rewind: (
+    id: string,
+    snapshotId: string,
+    opts?: { expect?: { restored: string[]; removed: string[] }; mode?: "files" | "retract" },
+  ) =>
+    request<RewindResult>(
+      `/api/sessions/${encodeURIComponent(id)}/rewind`,
+      {
+        id: snapshotId,
+        ...(opts?.expect ? { expect: opts.expect } : {}),
+        ...(opts?.mode ? { mode: opts.mode } : {}),
+      },
+    ),
   /**
    * Takes back one of the person's own messages, by the number the service gave it: the
    * conversation goes back to before it, and so do the files it led to. `files` says whether a

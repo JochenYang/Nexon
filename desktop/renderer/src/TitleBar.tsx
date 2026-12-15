@@ -193,6 +193,7 @@ export function TitleBar({ onCommand, sidebarOpen, panelOpen, terminalOpen, keyb
         })),
         { id: "sidebar", label: t("toggleSidebar"), accelerator: accel("sidebar", "Ctrl+B"), run: () => onCommand("sidebar"),
           separatorBefore: true },
+        { id: "panel-toggle", label: t("panels"), accelerator: accel("panel", "Ctrl+Shift+B"), run: () => onCommand("panel") },
         { id: "zoom-in", label: t("zoomIn"), accelerator: "Ctrl+=", run: () => void shell?.pageCommand?.("zoom-in"),
           separatorBefore: true },
         { id: "zoom-out", label: t("zoomOut"), accelerator: "Ctrl+-", run: () => void shell?.pageCommand?.("zoom-out") },

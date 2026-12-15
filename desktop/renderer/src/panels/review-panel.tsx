@@ -26,11 +26,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ArrowUpDown,
+  ChevronDown,
   ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
   Columns2,
-  FileText,
   Inbox,
   Loader2,
   Lock,
@@ -40,14 +40,18 @@ import {
   RefreshCw,
   Rows3,
   Undo2,
+  X,
 } from "lucide-react";
+import { FileTypeIcon } from "@/lib/file-badge";
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/motion/dropdown-menu";
 import { Button } from "@/components/motion/button";
+import { Input } from "@/components/motion/input";
 import { cn } from "@/lib/utils";
 import {
   hunkPatch,
@@ -63,6 +67,25 @@ import { usePanelStrings } from "./use-panel-strings";
 
 /** How long a note stays under the toolbar before it goes away. */
 const NOTE_MS = 3000;
+const REVIEW_CACHE_LIMIT = 32;
+const COLD_SPINNER_DELAY_MS = 150;
+
+const reviewListingCache = new Map<string, Listing>();
+const reviewExpandedCache = new Map<string, Record<string, boolean>>();
+
+function reviewCacheKey(cwd: string, sessionId: string | null, which: ReviewSource): string {
+  return `${cwd}::${sessionId ?? ""}::${which}`;
+}
+
+function storeListingCache(key: string, listing: Listing): void {
+  reviewListingCache.delete(key);
+  reviewListingCache.set(key, listing);
+  while (reviewListingCache.size > REVIEW_CACHE_LIMIT) {
+    const oldest = reviewListingCache.keys().next().value;
+    if (oldest === undefined) break;
+    reviewListingCache.delete(oldest);
+  }
+}
 
 const SOURCES: ReviewSource[] = ["unstaged", "staged", "turn", "branch"];
 const SOURCE_LABEL: Record<ReviewSource, string> = {
@@ -114,58 +137,98 @@ function viewOf(filePath: string, patch: FilePatch, counts?: { added: number; re
   };
 }
 
-export function ReviewPanel({ cwd, sessionId, source, onSourceChange, onOpenGit, refreshKey = 0 }: {
+export function ReviewPanel({ cwd, sessionId, source, onSourceChange, focusFile = null, onOpenGit, refreshKey = 0 }: {
   cwd: string;
   sessionId: string | null;
   source: ReviewSource;
   onSourceChange: (next: ReviewSource) => void;
+  /** A file path clicked from the conversation change card: expand and scroll it into view. */
+  focusFile?: { path: string; nonce: number } | null;
   /** The Git panel, where a commit is written; the review panel only points at it. */
   onOpenGit?: () => void;
   /** Bumped by the app when the folder may have changed under the panel. */
   refreshKey?: number;
 }) {
   const { t } = usePanelStrings();
+  const expandedScope = `${cwd}::${sessionId ?? ""}`;
   const [mode, setMode] = useState<"unified" | "split">("unified");
-  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [expanded, setExpanded] = useState<Record<string, boolean>>(() => reviewExpandedCache.get(expandedScope) ?? {});
+  const [scopeKey, setScopeKey] = useState(expandedScope);
+  if (scopeKey !== expandedScope) {
+    setScopeKey(expandedScope);
+    setExpanded(reviewExpandedCache.get(expandedScope) ?? {});
+  }
+  useEffect(() => {
+    reviewExpandedCache.set(expandedScope, expanded);
+  }, [expandedScope, expanded]);
   const [busy, setBusy] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
+  const [commitMode, setCommitMode] = useState<"staged" | "all" | null>(null);
+  const [commitMessage, setCommitMessage] = useState("");
+  const sourceRef = useRef(source);
+  sourceRef.current = source;
 
   const load = useCallback(async (which: ReviewSource): Promise<Listing> => {
-    if (which === "turn") {
-      if (!sessionId) return { files: [], root: "", base: null, truncated: false };
-      const data = await api.changes(sessionId);
-      // The turn's list names the files and their counts but carries no patch for a file the turn
-      // added, so each file's diff is asked for on its own — as the thread's change card does.
-      const files = await Promise.all(data.files.map(async (file) => {
-        let patch = "";
-        try {
-          patch = (await api.sessionDiff(sessionId, file.path)).patch;
-        } catch {
-          // A file whose diff cannot be read is still listed, with the counts the service gave.
-          patch = "";
-        }
-        return viewOf(file.path, parseFilePatch(patch), { added: file.added, removed: file.deleted });
-      }));
-      return { files, root: "", base: null, truncated: false };
+    // Let the active source run alone first so background dropdown counts (especially `turn`'s
+    // snapshot diff) never contend with it on the single-threaded backend.
+    if (which !== sourceRef.current) {
+      await new Promise((resolve) => setTimeout(resolve, 80));
     }
-    const listing = await api.gitReview(cwd, which);
-    return {
-      root: listing.root,
-      base: listing.base,
-      truncated: listing.truncated,
-      // The service's path is the row's name and the path a write names: a patch header may spell
-      // a non-ASCII name in git's octal escapes, which the service has already decoded.
-      files: listing.files.map((file) => viewOf(file.path, parseFilePatch(file.patch), undefined, file.untracked)),
-    };
+    let result: Listing;
+    if (which === "turn") {
+      if (!sessionId) {
+        result = { files: [], root: "", base: null, truncated: false };
+      } else {
+        const data = await api.changes(sessionId);
+        // Load file rows and +/- counts in one request; each file's patch loads lazily when expanded
+        // so turns with dozens of changed files never saturate the connection pool or event loop.
+        const files = data.files.map((file) =>
+          viewOf(file.path, parseFilePatch(""), { added: file.added, removed: file.deleted }),
+        );
+        result = { files, root: "", base: null, truncated: false };
+      }
+    } else {
+      const listing = await api.gitReview(cwd, which);
+      result = {
+        root: listing.root,
+        base: listing.base,
+        truncated: listing.truncated,
+        // The service's path is the row's name and the path a write names: a patch header may spell
+        // a non-ASCII name in git's octal escapes, which the service has already decoded.
+        files: listing.files.map((file) => viewOf(file.path, parseFilePatch(file.patch), undefined, file.untracked)),
+      };
+    }
+    storeListingCache(reviewCacheKey(cwd, sessionId, which), result);
+    return result;
   }, [cwd, sessionId]);
 
-  // Every source is read, so the menu can say how many files each one holds; the one showing is
-  // simply the one whose data the list draws.
+  const [turnPatches, setTurnPatches] = useState<Record<string, { patch?: FilePatch; loading?: boolean; error?: string }>>({});
+  const turnPatchesRef = useRef(turnPatches);
+  turnPatchesRef.current = turnPatches;
+  useEffect(() => { setTurnPatches({}); }, [sessionId, refreshKey]);
+  const loadTurnDiff = useCallback(async (filePath: string) => {
+    if (!sessionId) return;
+    const existing = turnPatchesRef.current[filePath];
+    if (existing?.loading || existing?.patch !== undefined) return;
+    setTurnPatches((prev) => ({ ...prev, [filePath]: { loading: true } }));
+    try {
+      const { patch } = await api.sessionDiff(sessionId, filePath);
+      setTurnPatches((prev) => ({ ...prev, [filePath]: { patch: parseFilePatch(patch), loading: false } }));
+    } catch (error) {
+      setTurnPatches((prev) => ({ ...prev, [filePath]: { error: errorText(error), loading: false } }));
+    }
+  }, [sessionId]);
+
+  // Fast sources read up front so menu counts are ready; `branch` (`git diff base...HEAD`) runs
+  // on demand when selected so large repos do not slow down opening the panel.
   const unstaged = useAsync(() => load("unstaged"), [cwd, sessionId]);
   const staged = useAsync(() => load("staged"), [cwd, sessionId]);
   const turn = useAsync(() => load("turn"), [cwd, sessionId]);
-  const branch = useAsync(() => load("branch"), [cwd, sessionId]);
+  const branch = useAsync(
+    () => (source === "branch" ? load("branch") : Promise.resolve<Listing | null>(null)),
+    [cwd, sessionId, source === "branch"],
+  );
   const listings = { unstaged, staged, turn, branch };
   const { reload: reloadUnstaged } = unstaged;
   const { reload: reloadStaged } = staged;
@@ -194,11 +257,25 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, onOpenGit,
   }, [note]);
 
   const active = listings[source];
-  const files = active.data?.files ?? [];
+  const activeData = active.data ?? reviewListingCache.get(reviewCacheKey(cwd, sessionId, source)) ?? null;
+  const unstagedData = unstaged.data ?? reviewListingCache.get(reviewCacheKey(cwd, sessionId, "unstaged")) ?? null;
+  const stagedData = staged.data ?? reviewListingCache.get(reviewCacheKey(cwd, sessionId, "staged")) ?? null;
+  const turnData = turn.data ?? reviewListingCache.get(reviewCacheKey(cwd, sessionId, "turn")) ?? null;
+  const files = activeData?.files ?? [];
   const totals = useMemo(
     () => files.reduce((sum, file) => ({ added: sum.added + file.added, removed: sum.removed + file.removed }), { added: 0, removed: 0 }),
     [files],
   );
+
+  const [showColdLoading, setShowColdLoading] = useState(false);
+  useEffect(() => {
+    if (!(active.loading && activeData === null)) {
+      setShowColdLoading(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setShowColdLoading(true), COLD_SPINNER_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [active.loading, activeData]);
 
   const readOnly = source === "turn" || source === "branch";
   /**
@@ -208,11 +285,44 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, onOpenGit,
    * working folder disagreeing.
    */
   const restorable = source === "unstaged";
-  const truncated = active.data?.truncated === true;
-  const noRepo = source !== "turn" && active.data !== null && active.data.root === "";
-  const noBase = source === "branch" && active.data !== null && active.data.base === null;
+  const truncated = activeData?.truncated === true;
+  const noRepo = source !== "turn" && activeData !== null && activeData.root === "";
+  const noBase = source === "branch" && activeData !== null && activeData.base === null;
   const noSession = source === "turn" && !sessionId;
   const stagedSource = source === "staged";
+
+  const stagedCount = stagedData?.files.length ?? 0;
+  const unstagedCount = unstagedData?.files.length ?? 0;
+  const hasAnyRepo = Boolean(cwd) && !(unstagedData !== null && unstagedData.root === "");
+  const openQuickCommit = useCallback((mode?: "staged" | "all") => {
+    setFailure(null);
+    const chosen = mode ?? (stagedCount > 0 ? "staged" : "all");
+    setCommitMode(chosen);
+  }, [stagedCount]);
+
+  const submitCommit = useCallback(async () => {
+    const msg = commitMessage.trim();
+    if (!msg) {
+      setFailure(t("gitCommitRequired"));
+      return;
+    }
+    setBusy("commit");
+    setFailure(null);
+    try {
+      if (commitMode === "all" && unstagedCount > 0) {
+        await api.gitOp(cwd, "stage", { paths: [] });
+      }
+      await api.gitOp(cwd, "commit", { message: msg });
+      setCommitMessage("");
+      setCommitMode(null);
+      setNote(t("reviewCommitted"));
+    } catch (error) {
+      setFailure(errorText(error));
+    } finally {
+      setBusy(null);
+      reloadAll();
+    }
+  }, [commitMessage, commitMode, cwd, reloadAll, t, unstagedCount]);
 
   /** One write: the sources are read again, the server's own words show on a refusal. */
   const write = useCallback(async (key: string, action: string, body: Record<string, unknown>, done?: string) => {
@@ -231,6 +341,31 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, onOpenGit,
   }, [cwd, reloadAll]);
 
   const keyOf = (file: FileView) => `${source}:${file.path}`;
+  const listRef = useRef<HTMLDivElement>(null);
+  const seenFocus = useRef(0);
+  useEffect(() => {
+    if (!focusFile || focusFile.nonce === seenFocus.current) return;
+    if (!activeData) return;
+    if (files.some((file) => file.path === focusFile.path)) {
+      seenFocus.current = focusFile.nonce;
+      setExpanded((current) => ({ ...current, [`${source}:${focusFile.path}`]: true }));
+      const frame = requestAnimationFrame(() => {
+        const rows = listRef.current?.querySelectorAll<HTMLElement>('[data-testid="review-file"]');
+        const match = rows ? [...rows].find((el) => el.dataset.path === focusFile.path) : undefined;
+        match?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      });
+      return () => cancelAnimationFrame(frame);
+    }
+    const candidateData = { turn: turnData, unstaged: unstagedData, staged: stagedData };
+    const fallback = (["turn", "unstaged", "staged"] as const).find(
+      (candidate) => candidate !== source && candidateData[candidate]?.files.some((file) => file.path === focusFile.path),
+    );
+    if (fallback) {
+      onSourceChange(fallback);
+      return;
+    }
+    seenFocus.current = focusFile.nonce;
+  }, [focusFile, activeData, files, source, turnData, unstagedData, stagedData, onSourceChange]);
   const toggle = (file: FileView) => setExpanded((current) => ({ ...current, [keyOf(file)]: !current[keyOf(file)] }));
   const setAll = (open: boolean) => {
     setExpanded((current) => {
@@ -249,15 +384,15 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, onOpenGit,
   return (
     // The shell's body is padded and scrolls; this panel is its own frame, edge to edge.
     <div className="-m-3 flex h-full min-h-0 flex-col @container/review" data-testid="review-panel" data-source={source}>
-      {active.loading && active.data ? (
+      {active.loading && activeData ? (
         <div role="progressbar" aria-label={t("loading")} className="h-0.5 shrink-0 animate-pulse bg-border" />
       ) : null}
 
       <div className="flex h-11 shrink-0 items-center gap-1 border-b border-border px-3" data-testid="review-toolbar">
         <DropdownMenu>
           <DropdownMenuTrigger>
-            <Button variant="ghost" size="sm" className="h-7 gap-1 px-2 text-caption font-medium" data-testid="review-source">
-              <span>{t(SOURCE_LABEL[source])}</span>
+            <Button variant="ghost" size="sm" className="h-7 shrink-0 gap-1 whitespace-nowrap px-2 text-caption font-medium" data-testid="review-source">
+              <span className="whitespace-nowrap">{t(SOURCE_LABEL[source])}</span>
               <span className="inline-grid h-[18px] min-w-[18px] place-items-center rounded-full bg-muted px-1 text-caption tabular-nums text-muted-foreground">
                 {files.length}
               </span>
@@ -275,14 +410,17 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, onOpenGit,
               >
                 <span className="min-w-0 flex-1 truncate">{t(SOURCE_LABEL[row])}</span>
                 <span className="inline-grid h-[18px] min-w-[18px] place-items-center rounded-full bg-muted px-1 text-caption tabular-nums text-muted-foreground">
-                  {listings[row].data ? listings[row].data.files.length : "…"}
+                  {(() => {
+                    const cached = listings[row].data ?? reviewListingCache.get(reviewCacheKey(cwd, sessionId, row));
+                    return cached ? cached.files.length : "…";
+                  })()}
                 </span>
               </DropdownMenuItem>
             ))}
           </DropdownMenuContent>
         </DropdownMenu>
 
-        <span className="mr-auto flex items-center gap-2 font-mono text-caption tabular-nums" title={t("reviewTotal")}>
+        <span className="mr-auto flex min-w-0 items-center gap-1.5 whitespace-nowrap font-mono text-caption tabular-nums" title={t("reviewTotal")}>
           <span className="text-pen-green">+{totals.added}</span>
           <span className="text-pen-pink">−{totals.removed}</span>
         </span>
@@ -291,16 +429,66 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, onOpenGit,
           label={t("reviewRefresh")}
           onClick={reloadAll}
           testId="review-refresh"
-          className="size-7"
+          className="size-7 shrink-0"
         >
           {busy === "refresh" ? <Loader2 className="size-icon-s animate-spin" aria-hidden="true" /> : <RefreshCw className="size-icon-s" aria-hidden="true" />}
         </IconButton>
-        <IconButton label={t("reviewExpandAll")} onClick={() => setAll(true)} className="size-7" testId="review-expand-all">
-          <ChevronsUpDown className="size-icon-s" aria-hidden="true" />
-        </IconButton>
-        <IconButton label={t("reviewCollapseAll")} onClick={() => setAll(false)} className="size-7" testId="review-collapse-all">
-          <ChevronsDownUp className="size-icon-s" aria-hidden="true" />
-        </IconButton>
+
+        {hasAnyRepo ? (
+          <div className="ml-1 flex shrink-0 items-center overflow-hidden rounded-full bg-[#2563eb] text-white" data-testid="review-commit-split">
+            <button
+              type="button"
+              disabled={busy !== null || (stagedCount === 0 && unstagedCount === 0)}
+              onClick={() => openQuickCommit()}
+              data-testid="review-commit-primary"
+              className="flex h-7 items-center px-2.5 text-caption font-medium transition-colors hover:bg-[#1d4ed8] disabled:pointer-events-none disabled:opacity-50"
+            >
+              {t("gitCommit")}
+            </button>
+            <DropdownMenu>
+              <DropdownMenuTrigger>
+                <button
+                  type="button"
+                  aria-label={t("reviewCommitMenu")}
+                  disabled={busy !== null}
+                  data-testid="review-commit-menu"
+                  className="flex h-7 items-center border-l border-white/25 px-1.5 transition-colors hover:bg-[#1d4ed8] disabled:pointer-events-none disabled:opacity-50"
+                >
+                  <ChevronDown className="size-3" aria-hidden="true" />
+                </button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" sideOffset={6} className="min-w-52">
+                <DropdownMenuItem
+                  onSelect={() => openQuickCommit("all")}
+                  disabled={busy !== null || (stagedCount === 0 && unstagedCount === 0)}
+                  data-testid="review-commit-all"
+                >
+                  {t("reviewStageAndCommitAll")}
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  onSelect={() => openQuickCommit("staged")}
+                  disabled={busy !== null || stagedCount === 0}
+                  data-testid="review-commit"
+                >
+                  {t("reviewCommitStaged")}
+                </DropdownMenuItem>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem
+                  onSelect={() => void write("push", "push", {})}
+                  disabled={busy !== null}
+                  data-testid="review-push"
+                >
+                  {t("reviewPush")}
+                </DropdownMenuItem>
+                {onOpenGit ? (
+                  <DropdownMenuItem onSelect={() => onOpenGit()} data-testid="review-open-git">
+                    {t("reviewOpenGit")}
+                  </DropdownMenuItem>
+                ) : null}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
+        ) : null}
 
         <DropdownMenu>
           <DropdownMenuTrigger>
@@ -309,13 +497,13 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, onOpenGit,
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" sideOffset={6} className="min-w-48">
-            <DropdownMenuItem onSelect={() => onOpenGit?.()} disabled={!onOpenGit} data-testid="review-commit">
-              {t("reviewCommitStaged")}
+            <DropdownMenuItem onSelect={() => onOpenGit?.()} disabled={!onOpenGit} data-testid="review-more-git">
+              {t("reviewOpenGit")}
             </DropdownMenuItem>
             <DropdownMenuItem
               onSelect={() => void write("push", "push", {})}
-              disabled={readOnly || busy !== null}
-              data-testid="review-push"
+              disabled={!hasAnyRepo || busy !== null}
+              data-testid="review-more-push"
             >
               {t("reviewPush")}
             </DropdownMenuItem>
@@ -323,9 +511,59 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, onOpenGit,
         </DropdownMenu>
       </div>
 
-      {active.loading && active.data ? (
-        <p className="shrink-0 px-3 pt-2 text-caption text-tertiary" aria-live="polite">{t("reviewLoading")}</p>
-      ) : note ? (
+      {commitMode ? (
+        <form
+          onSubmit={(event) => { event.preventDefault(); void submitCommit(); }}
+          className="flex shrink-0 flex-col gap-1.5 border-b border-border bg-muted/35 px-3 py-2"
+          data-testid="review-commit-bar"
+        >
+          <div className="flex items-center justify-between gap-2 text-caption text-muted-foreground">
+            <span className="truncate font-medium text-foreground">
+              {t(commitMode === "all" ? "reviewStageAndCommitAll" : "reviewCommitStaged")}
+            </span>
+            <button
+              type="button"
+              aria-label={t("cancel")}
+              onClick={() => { setCommitMode(null); setFailure(null); }}
+              className="grid size-5 place-items-center rounded text-muted-foreground hover:bg-hover hover:text-foreground"
+            >
+              <X className="size-3" aria-hidden="true" />
+            </button>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <div className="min-w-0 flex-1">
+              <Input
+                value={commitMessage}
+                onChange={setCommitMessage}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape") {
+                    event.preventDefault();
+                    setCommitMode(null);
+                    setFailure(null);
+                  }
+                }}
+                placeholder={t("gitCommitMessage")}
+                autoFocus
+                disabled={busy !== null}
+                classNames={{ field: "h-7 rounded-md", input: "text-caption" }}
+                data-testid="review-commit-input"
+              />
+            </div>
+            <Button
+              type="submit"
+              variant="primary"
+              size="sm"
+              disabled={busy !== null}
+              className="h-7 shrink-0 px-2.5 text-caption"
+              data-testid="review-commit-submit"
+            >
+              {busy === "commit" ? <Loader2 className="size-3 animate-spin" aria-hidden="true" /> : t("gitCommit")}
+            </Button>
+          </div>
+        </form>
+      ) : null}
+
+      {note ? (
         <p className="shrink-0 px-3 pt-2 text-caption text-tertiary" aria-live="polite">{note}</p>
       ) : null}
 
@@ -359,102 +597,116 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, onOpenGit,
         />
       ) : state ? (
         <ReviewState title={state.title} description={state.desc} />
-      ) : active.loading && active.data === null ? (
-        // Nothing has been read yet: an empty list here would read as a folder with no changes.
-        <div className="flex min-h-0 flex-1 items-center justify-center p-6">
-          <PanelLoading />
-        </div>
+      ) : active.loading && activeData === null ? (
+        // Nothing has been read yet: wait briefly before showing a spinner so fast local repos appear directly.
+        showColdLoading ? (
+          <div className="flex min-h-0 flex-1 items-center justify-center p-6">
+            <PanelLoading />
+          </div>
+        ) : <div className="min-h-0 flex-1" />
       ) : (
         <>
-          <div className="flex h-9 shrink-0 items-center gap-2 border-b border-border px-3 text-caption text-tertiary">
-            <span className="tabular-nums">{t("reviewFiles", { count: files.length })}</span>
-            <span className="flex-1" />
-            <div role="group" aria-label={t("reviewDiffView")} className="flex rounded-md border border-border p-0.5">
-              <Button
-                size="sm"
-                variant={mode === "unified" ? "secondary" : "ghost"}
-                aria-pressed={mode === "unified"}
-                onClick={() => setMode("unified")}
-                data-testid="review-mode-unified"
-                className={cn(
-                  "h-6 gap-1 rounded-sm border-0 px-2 text-caption shadow-none",
-                  mode === "unified" ? "bg-muted text-foreground" : "text-muted-foreground",
-                )}
-              >
-                <Rows3 className="size-3" aria-hidden="true" />
-                {t("reviewUnified")}
-              </Button>
-              <Button
-                size="sm"
-                variant={mode === "split" ? "secondary" : "ghost"}
-                aria-pressed={mode === "split"}
-                onClick={() => setMode("split")}
-                data-testid="review-mode-split"
-                className={cn(
-                  "h-6 gap-1 rounded-sm border-0 px-2 text-caption shadow-none",
-                  mode === "split" ? "bg-muted text-foreground" : "text-muted-foreground",
-                )}
-              >
-                <Columns2 className="size-3" aria-hidden="true" />
-                {t("reviewSplit")}
-              </Button>
+          <div className="flex min-h-9 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-1.5 text-caption text-tertiary">
+            {!readOnly && files.length > 0 ? (
+              <div role="group" aria-label={t("reviewBulk")} className="flex items-center gap-1.5" data-testid="review-bulk">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={busy !== null}
+                  onClick={() => void write("all", stagedSource ? "unstage" : "stage", { paths: [] })}
+                  className="h-6 gap-1 rounded-md border border-border bg-card/70 px-2 text-caption font-medium text-foreground shadow-none hover:bg-hover hover:text-foreground"
+                  data-testid="review-stage-all"
+                >
+                  {stagedSource ? <Minus className="size-3" aria-hidden="true" /> : <Plus className="size-3" aria-hidden="true" />}
+                  <span>{t(stagedSource ? "reviewUnstageAll" : "reviewStageAll")}</span>
+                </Button>
+                {restorable && !truncated ? (
+                  <ConfirmButtonPill
+                    label={t("reviewDiscardAll")}
+                    confirmLabel={t("reviewDiscardAllArmed")}
+                    disabled={busy !== null}
+                    onConfirm={() => void write("all", "discard", { paths: files.map((file) => file.path) })}
+                  />
+                ) : null}
+              </div>
+            ) : (
+              <span className="tabular-nums">{t("reviewFiles", { count: files.length })}</span>
+            )}
+            <div className="ml-auto flex shrink-0 items-center gap-1">
+              <IconButton label={t("reviewExpandAll")} onClick={() => setAll(true)} className="size-6" testId="review-expand-all">
+                <ChevronsUpDown className="size-icon-s" aria-hidden="true" />
+              </IconButton>
+              <IconButton label={t("reviewCollapseAll")} onClick={() => setAll(false)} className="size-6" testId="review-collapse-all">
+                <ChevronsDownUp className="size-icon-s" aria-hidden="true" />
+              </IconButton>
+              <div role="group" aria-label={t("reviewDiffView")} className="flex rounded-md border border-border p-0.5">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  aria-pressed={mode === "unified"}
+                  onClick={() => setMode("unified")}
+                  data-testid="review-mode-unified"
+                  className={cn(
+                    "h-6 gap-1 rounded-sm border-0 px-2 text-caption shadow-none",
+                    mode === "unified" ? "bg-muted text-foreground hover:bg-muted" : "text-muted-foreground hover:bg-hover hover:text-foreground",
+                  )}
+                >
+                  <Rows3 className="size-3" aria-hidden="true" />
+                  {t("reviewUnified")}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  aria-pressed={mode === "split"}
+                  onClick={() => setMode("split")}
+                  data-testid="review-mode-split"
+                  className={cn(
+                    "h-6 gap-1 rounded-sm border-0 px-2 text-caption shadow-none",
+                    mode === "split" ? "bg-muted text-foreground hover:bg-muted" : "text-muted-foreground hover:bg-hover hover:text-foreground",
+                  )}
+                >
+                  <Columns2 className="size-3" aria-hidden="true" />
+                  {t("reviewSplit")}
+                </Button>
+              </div>
             </div>
           </div>
 
-          <div className="min-h-0 flex-1 overflow-y-auto pb-16" data-testid="review-list">
-            {files.map((file) => (
-              <FileBlock
-                key={keyOf(file)}
-                file={file}
-                cwd={cwd}
-                open={expanded[keyOf(file)] ?? false}
-                mode={mode}
-                readOnly={readOnly}
-                restorable={restorable}
-                busy={busy}
-                stagedSource={stagedSource}
-                onToggle={() => toggle(file)}
-                onStage={() => void write(
-                  `stage:${file.path}`,
-                  stagedSource ? "unstage" : "stage",
-                  { paths: [file.path] },
-                )}
-                onDiscard={() => void write(`discard:${file.path}`, "discard", { paths: [file.path] })}
-                onHunk={(index, action) => void write(
-                  `hunk:${file.path}:${index}`,
-                  "apply-hunk",
-                  { mode: action, patch: hunkPatch(file.patch, index) },
-                )}
-              />
-            ))}
-
-            {/* The wide actions stay within reach of a long list: the pill is stuck to the bottom. */}
-            <div
-              role="group"
-              aria-label={t("reviewBulk")}
-              className="sticky bottom-3 mx-auto mt-3 flex w-max max-w-[calc(100%-1rem)] items-center gap-1 rounded-full border border-border bg-background p-1 shadow-sm"
-              data-testid="review-bulk"
-            >
-              <Button
-                variant="ghost"
-                size="sm"
-                disabled={readOnly || busy !== null || files.length === 0}
-                onClick={() => void write("all", stagedSource ? "unstage" : "stage", { paths: [] })}
-                className="h-7 gap-1 rounded-full px-3 text-caption"
-                data-testid="review-stage-all"
-              >
-                {stagedSource ? <Minus className="size-icon-s" aria-hidden="true" /> : <Plus className="size-icon-s" aria-hidden="true" />}
-                <span className="hidden @[26rem]/review:inline">{t(stagedSource ? "reviewUnstageAll" : "reviewStageAll")}</span>
-              </Button>
-              {restorable && !truncated ? (
-                <ConfirmButtonPill
-                  label={t("reviewDiscardAll")}
-                  confirmLabel={t("reviewDiscardAllArmed")}
-                  disabled={busy !== null || files.length === 0}
-                  onConfirm={() => void write("all", "discard", { paths: files.map((file) => file.path) })}
+          <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto" data-testid="review-list">
+            {files.map((file) => {
+              const turnState = source === "turn" ? turnPatches[file.path] : undefined;
+              const resolvedFile = turnState?.patch
+                ? { ...file, patch: turnState.patch, binary: turnState.patch.binary }
+                : file;
+              return (
+                <FileBlock
+                  key={keyOf(file)}
+                  file={resolvedFile}
+                  cwd={cwd}
+                  open={expanded[keyOf(file)] ?? false}
+                  mode={mode}
+                  readOnly={readOnly}
+                  restorable={restorable}
+                  busy={busy}
+                  stagedSource={stagedSource}
+                  diffLoading={turnState?.loading === true}
+                  diffError={turnState?.error}
+                  onNeedDiff={source === "turn" ? loadTurnDiff : undefined}
+                  onToggle={() => toggle(file)}
+                  onStage={() => void write(
+                    `stage:${file.path}`,
+                    stagedSource ? "unstage" : "stage",
+                    { paths: [file.path] },
+                  )}
+                  onDiscard={() => void write(`discard:${file.path}`, "discard", { paths: [file.path] })}
+                  onHunk={(index, action) => void write(
+                    `hunk:${file.path}:${index}`,
+                    "apply-hunk",
+                    { mode: action, patch: hunkPatch(resolvedFile.patch, index) },
+                  )}
                 />
-              ) : null}
-            </div>
+              );
+            })}
           </div>
         </>
       )}
@@ -463,7 +715,7 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, onOpenGit,
 }
 
 /** One file: its row, and the diff under it once it is open. */
-function FileBlock({ file, cwd, open, mode, readOnly, restorable, busy, stagedSource, onToggle, onStage, onDiscard, onHunk }: {
+function FileBlock({ file, cwd, open, mode, readOnly, restorable, busy, stagedSource, diffLoading = false, diffError, onNeedDiff, onToggle, onStage, onDiscard, onHunk }: {
   file: FileView;
   cwd: string;
   open: boolean;
@@ -473,69 +725,82 @@ function FileBlock({ file, cwd, open, mode, readOnly, restorable, busy, stagedSo
   restorable: boolean;
   busy: string | null;
   stagedSource: boolean;
+  diffLoading?: boolean;
+  diffError?: string;
+  onNeedDiff?: (filePath: string) => void;
   onToggle: () => void;
   onStage: () => void;
   onDiscard: () => void;
   onHunk: (index: number, action: "stage" | "unstage" | "discard") => void;
 }) {
   const { t } = usePanelStrings();
+  useEffect(() => {
+    if (open && onNeedDiff) onNeedDiff(file.path);
+  }, [open, onNeedDiff, file.path]);
   // A block of a file git does not track cannot be staged on its own: only the whole file can.
   const hunkWritable = !readOnly && !file.untracked && !file.binary;
   return (
     <div className="border-b border-border" data-testid="review-file" data-path={file.path}>
-      <div className={cn("group flex h-7 items-center gap-2 px-3 transition-colors", open ? "bg-muted/60" : "hover:bg-hover")}>
+      <div className={cn("group flex h-8 items-center gap-1.5 px-3 transition-colors", open ? "bg-muted/60" : "hover:bg-hover")}>
         <button
           type="button"
           onClick={onToggle}
           aria-expanded={open}
           title={file.path}
           data-testid="review-file-toggle"
-          className="flex h-full min-w-0 flex-1 items-center gap-2 text-left"
+          className="flex h-full min-w-0 flex-1 items-center gap-1.5 text-left outline-none"
         >
           <ChevronRight className={cn("size-3 shrink-0 text-tertiary transition-transform", open && "rotate-90")} aria-hidden="true" />
-          <FileText className="size-4 shrink-0 text-tertiary" aria-hidden="true" />
-          <span className="truncate text-body text-foreground">{file.name}</span>
-          {file.dir ? <span className="truncate text-caption text-tertiary">{file.dir}</span> : null}
-          <span className="ml-auto flex shrink-0 items-center gap-2 font-mono text-caption tabular-nums">
+          <FileTypeIcon path={file.path} />
+          <span className="max-w-[68%] shrink-0 truncate text-caption font-medium text-foreground">{file.name}</span>
+          {file.dir ? <span className="min-w-0 flex-1 truncate text-caption text-tertiary">{file.dir}</span> : null}
+          <span className="ml-auto flex shrink-0 items-center gap-1.5 font-mono text-caption tabular-nums">
             <span className="text-pen-green">+{file.added}</span>
             <span className="text-pen-pink">−{file.removed}</span>
           </span>
         </button>
-        {/* The row's own actions appear when the pointer or the keyboard reaches the row; the row
-            keeps their room so nothing shifts when they show. */}
-        <span className="flex w-14 shrink-0 items-center justify-end gap-0.5 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100 hover:opacity-100">
-          {restorable ? (
-            <ConfirmIconButton
-              label={t("reviewDiscard", { name: file.name })}
-              confirmLabel={t("reviewDiscardArmed", { name: file.name })}
-              disabled={readOnly || busy !== null}
-              onConfirm={onDiscard}
+        {/* Shown only while hovered or keyboard-focused so the filename keeps full width at rest. */}
+        {!readOnly ? (
+          <span className="hidden shrink-0 items-center gap-0.5 group-hover:flex group-focus-within:flex">
+            {restorable ? (
+              <ConfirmIconButton
+                label={t("reviewDiscard", { name: file.name })}
+                confirmLabel={t("reviewDiscardArmed", { name: file.name })}
+                disabled={busy !== null}
+                onConfirm={onDiscard}
+                className="size-6"
+              >
+                {busy === `discard:${file.path}` ? <Loader2 className="size-icon-s animate-spin" aria-hidden="true" /> : <Undo2 className="size-icon-s" aria-hidden="true" />}
+              </ConfirmIconButton>
+            ) : null}
+            <IconButton
+              label={t(stagedSource ? "reviewUnstage" : "reviewStage", { name: file.name })}
+              disabled={busy !== null}
+              onClick={onStage}
               className="size-6"
+              testId="review-file-stage"
             >
-              {busy === `discard:${file.path}` ? <Loader2 className="size-icon-s animate-spin" aria-hidden="true" /> : <Undo2 className="size-icon-s" aria-hidden="true" />}
-            </ConfirmIconButton>
-          ) : null}
-          <IconButton
-            label={t(stagedSource ? "reviewUnstage" : "reviewStage", { name: file.name })}
-            disabled={readOnly || busy !== null}
-            onClick={onStage}
-            className="size-6"
-            testId="review-file-stage"
-          >
-            {busy === `stage:${file.path}` ? (
-              <Loader2 className="size-icon-s animate-spin" aria-hidden="true" />
-            ) : stagedSource ? (
-              <Minus className="size-icon-s" aria-hidden="true" />
-            ) : (
-              <Plus className="size-icon-s" aria-hidden="true" />
-            )}
-          </IconButton>
-        </span>
+              {busy === `stage:${file.path}` ? (
+                <Loader2 className="size-icon-s animate-spin" aria-hidden="true" />
+              ) : stagedSource ? (
+                <Minus className="size-icon-s" aria-hidden="true" />
+              ) : (
+                <Plus className="size-icon-s" aria-hidden="true" />
+              )}
+            </IconButton>
+          </span>
+        ) : null}
       </div>
 
       {open ? (
         <div className="mx-3 mb-3 overflow-hidden rounded-md border border-border bg-background" data-testid="review-diff">
-          {file.binary ? (
+          {diffLoading ? (
+            <div className="px-3">
+              <PanelLoading label={t("reviewLoading")} />
+            </div>
+          ) : diffError ? (
+            <p className="px-3 py-2 text-caption text-destructive">{diffError}</p>
+          ) : file.binary ? (
             cwd && /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i.test(file.path) ? (
               <div className="flex flex-col gap-2 p-2">
                 <div
@@ -552,7 +817,7 @@ function FileBlock({ file, cwd, open, mode, readOnly, restorable, busy, stagedSo
           ) : file.patch.hunks.length === 0 ? (
             <p className="px-3 py-2 text-caption text-tertiary">{t("reviewNoHunks")}</p>
           ) : (
-            <div className="max-h-[420px] overflow-auto">
+            <div>
               {file.patch.hunks.map((hunk, index) => (
                 <div key={index} className="border-b border-border last:border-b-0" data-testid="review-hunk">
                   <p className="bg-muted/50 px-3 py-1 font-mono text-caption text-tertiary">{hunk.head}</p>
@@ -644,13 +909,13 @@ function HunkActions({ index, file, busy, writable, restorable, stagedSource, on
 }
 
 const ROW_TONE: Record<PatchLine["type"], string> = {
-  add: "bg-pen-green/10",
-  del: "bg-pen-pink/10",
+  add: "bg-emerald-500/10 shadow-[inset_2px_0_0_var(--color-emerald-500)]",
+  del: "bg-rose-500/10 shadow-[inset_2px_0_0_var(--color-rose-500)]",
   ctx: "",
 };
 const SIGN_TONE: Record<PatchLine["type"], string> = {
-  add: "text-pen-green",
-  del: "text-pen-pink",
+  add: "text-emerald-600 dark:text-emerald-400",
+  del: "text-rose-600 dark:text-rose-400",
   ctx: "text-tertiary",
 };
 const SIGN: Record<PatchLine["type"], string> = { add: "+", del: "−", ctx: "" };
@@ -668,23 +933,24 @@ function UnifiedHunk({ hunk, actions }: { hunk: PatchHunk; actions: ReactNode })
     return at;
   }, [hunk]);
   return (
-    <table className="w-full table-fixed border-collapse font-mono text-caption leading-5">
-      <tbody>
-        {hunk.gapBefore > 0 ? (
-          <tr className="bg-muted/50 text-tertiary">
-            <td colSpan={3} className="px-3 py-1 text-center">{t("reviewGap", { count: hunk.gapBefore })}</td>
-          </tr>
-        ) : null}
-        {hunk.lines.map((line, at) => (
-          <tr key={at} className={cn(ROW_TONE[line.type], at === lastChanged && "group")}>
-            <td className="w-14 select-none px-2 text-right tabular-nums text-tertiary">{lineNumber(line) ?? ""}</td>
-            <td className={cn("w-5 select-none text-center", SIGN_TONE[line.type])}>{SIGN[line.type]}</td>
-            {/* A code line wraps by itself and follows the column's width: there is no switch. */}
-            <td className="whitespace-pre-wrap break-words pr-3">{line.text}{at === lastChanged ? actions : null}</td>
-          </tr>
-        ))}
-      </tbody>
-    </table>
+    <div className="font-mono text-caption leading-5">
+      {hunk.gapBefore > 0 ? (
+        <div className="border-y border-border/50 bg-muted/40 px-3 py-1 text-caption text-tertiary">
+          {t("reviewGap", { count: hunk.gapBefore })}
+        </div>
+      ) : null}
+      {hunk.lines.map((line, at) => (
+        <div
+          key={at}
+          className={cn("grid grid-cols-[2.75rem_1rem_minmax(0,1fr)] items-start", ROW_TONE[line.type], at === lastChanged && "group")}
+        >
+          <span className="select-none pr-2 text-right tabular-nums text-tertiary/75">{lineNumber(line) ?? ""}</span>
+          <span className={cn("select-none text-center", SIGN_TONE[line.type])}>{SIGN[line.type]}</span>
+          {/* A code line wraps by itself and follows the column's width: there is no switch. */}
+          <span className="min-w-0 whitespace-pre-wrap break-words pr-3 text-foreground">{line.text}{at === lastChanged ? actions : null}</span>
+        </div>
+      ))}
+    </div>
   );
 }
 
@@ -733,32 +999,31 @@ function SplitHunk({ hunk, actions }: { hunk: PatchHunk; actions: ReactNode }) {
   const pane = (side: (PatchLine | null)[], name: "left" | "right", label: string) => (
     <div className="min-w-0 border-r border-border last:border-r-0">
       <p className="bg-muted/50 px-2 py-1 text-caption text-tertiary">{label}</p>
-      <table className="w-full table-fixed border-collapse font-mono text-caption leading-5">
-        <tbody>
-          {side.map((line, at) => (
-            <tr key={at} className={cn(line ? ROW_TONE[line.type] : "bg-muted/30")}>
-              <td className="w-10 select-none px-1 text-right tabular-nums text-tertiary">
-                {line ? (name === "left" ? line.oldNo : line.newNo) ?? "" : ""}
-              </td>
-              <td className={cn("w-4 select-none text-center", line ? SIGN_TONE[line.type] : "text-tertiary")}>
-                {line ? SIGN[line.type] : ""}
-              </td>
-              <td className="whitespace-pre-wrap break-words pr-2">{line?.text ?? ""}</td>
-            </tr>
-          ))}
-          {target === name ? (
-            <tr className="group">
-              <td colSpan={3} className="px-2 py-0.5 text-right">{actions}</td>
-            </tr>
-          ) : null}
-        </tbody>
-      </table>
+      <div className="font-mono text-caption leading-5">
+        {side.map((line, at) => (
+          <div
+            key={at}
+            className={cn("grid grid-cols-[2.25rem_0.85rem_minmax(0,1fr)] items-start", line ? ROW_TONE[line.type] : "bg-muted/30")}
+          >
+            <span className="select-none pr-1 text-right tabular-nums text-tertiary/75">
+              {line ? (name === "left" ? line.oldNo : line.newNo) ?? "" : ""}
+            </span>
+            <span className={cn("select-none text-center", line ? SIGN_TONE[line.type] : "text-tertiary")}>
+              {line ? SIGN[line.type] : ""}
+            </span>
+            <span className="min-w-0 whitespace-pre-wrap break-words pr-2 text-foreground">{line?.text ?? ""}</span>
+          </div>
+        ))}
+        {target === name ? (
+          <div className="group px-2 py-0.5 text-right">{actions}</div>
+        ) : null}
+      </div>
     </div>
   );
   return (
     <>
       {hunk.gapBefore > 0 ? (
-        <p className="bg-muted/50 px-3 py-1 text-center text-caption text-tertiary">{t("reviewGap", { count: hunk.gapBefore })}</p>
+        <p className="border-y border-border/50 bg-muted/40 px-3 py-1 text-caption text-tertiary">{t("reviewGap", { count: hunk.gapBefore })}</p>
       ) : null}
       <div className="grid grid-cols-2">
         {pane(left, "left", t("reviewSplitBefore"))}
@@ -783,7 +1048,7 @@ function ConfirmButtonPill({ label, confirmLabel, disabled, onConfirm }: {
   }, [armed]);
   return (
     <Button
-      variant={armed ? "primary" : "ghost"}
+      variant="ghost"
       size="sm"
       disabled={disabled}
       aria-label={armed ? confirmLabel : label}
@@ -795,11 +1060,16 @@ function ConfirmButtonPill({ label, confirmLabel, disabled, onConfirm }: {
         }
         setArmed(true);
       }}
-      className="h-7 gap-1 rounded-full px-3 text-caption"
+      className={cn(
+        "h-6 gap-1 rounded-md border px-2 text-caption font-medium shadow-none",
+        armed
+          ? "border-rose-500/50 bg-rose-500/15 text-rose-600 hover:bg-rose-500/20 hover:text-rose-600 dark:text-rose-400 dark:hover:text-rose-400"
+          : "border-border bg-card/70 text-muted-foreground hover:border-rose-500/35 hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400",
+      )}
       data-testid="review-discard-all"
     >
-      <Undo2 className="size-icon-s" aria-hidden="true" />
-      <span className="hidden @[26rem]/review:inline">{armed ? confirmLabel : label}</span>
+      <Undo2 className="size-3" aria-hidden="true" />
+      <span>{armed ? confirmLabel : label}</span>
     </Button>
   );
 }

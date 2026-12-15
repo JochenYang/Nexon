@@ -468,6 +468,8 @@ export class SessionController {
   private instructions: InstructionFile[] = [];
   private userCommands: UserCommand[] = [];
   private snapshots: SnapshotStore | null = null;
+  /** Latest snapshot setup or creation failure reason, surfaced in the Checkpoints panel. */
+  private snapshotError: string | null = null;
   /** The conversation's first snapshot once looked up; undefined until then. */
   private baselineSnapshot: Snapshot | null | undefined;
   /** The checkpoint the current (or last) turn compares against. */
@@ -594,9 +596,11 @@ export class SessionController {
       // The change card never names Nexon's own home when the working folder contains it: its
       // files can hold a key. They are still snapshotted, so a rewind puts them back like any other.
       this.snapshots = new SnapshotStore(dir, opts.cwd, { hide: [homeInside(opts.cwd, home)] });
-    } catch {
+      this.snapshotError = null;
+    } catch (error) {
       // No snapshots in this session (the workdir is the session folder, for instance).
       this.snapshots = null;
+      this.snapshotError = error instanceof Error ? error.message : String(error);
     }
     this.agent = new Agent({
       sessionDir: dir,
@@ -1489,9 +1493,12 @@ export class SessionController {
     // checkpoint.
     const message = this.turnMessage;
     try {
-      return await this.snapshots!.create(`before message ${message}`, { messageId: String(message) });
-    } catch {
+      const created = await this.snapshots!.create(`before message ${message}`, { messageId: String(message) });
+      this.snapshotError = null;
+      return created;
+    } catch (error) {
       // Checkpoints are best effort: the turn goes on, and nothing it writes can be undone.
+      this.snapshotError = error instanceof Error ? error.message : String(error);
       return null;
     }
   }
@@ -1900,23 +1907,217 @@ export class SessionController {
     }
   }
 
-  /** Put the working folder back to a checkpoint. Nothing runs while a turn is working. */
-  async rewind(id: string): Promise<{ ok: boolean; restored: string[]; removed: string[]; error?: string }> {
+  /**
+   * Rich checkpoint overview for the UI: newest first, paired with user message summaries, whether
+   * conversation+files can be retracted together, and any SSH / size-limit notices.
+   */
+  snapshotOverview(): {
+    snapshots: (Snapshot & { kind: "turn" | "safety"; messageN?: number; summary?: string; canRetract?: boolean })[];
+    sshRemote: boolean;
+    disabledReason: string | null;
+  } {
+    const raw = this.snapshotList();
+    const userByN = new Map<number, { text: string; steer: boolean; foldedAfter: boolean }>();
+    try {
+      const journalText = fs.readFileSync(this.journal, "utf8");
+      const tracked: { text: string; steer: boolean; foldedAfter: boolean }[] = [];
+      for (const line of journalText.split("\n")) {
+        if (!line.trim()) continue;
+        try {
+          const ev = JSON.parse(line) as UiEvent;
+          if (ev.type === "user" && typeof ev.n === "number" && Number.isInteger(ev.n)) {
+            const row = { text: String(ev.text ?? ""), steer: ev.steer === true, foldedAfter: false };
+            userByN.set(ev.n, row);
+            tracked.push(row);
+          } else if (ev.type === "compaction") {
+            for (const row of tracked) row.foldedAfter = true;
+          }
+        } catch {
+          // ignore half-written tail line
+        }
+      }
+    } catch {
+      // no journal yet
+    }
+
+    const overlap = this.overlapsHome();
+    const snapshots = [...raw]
+      .sort((a, b) => (b.at - a.at) || b.id.localeCompare(a.id))
+      .map((snap) => {
+        const parsed = snap.messageId ? Number(snap.messageId) : NaN;
+        const messageN = Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
+        const kind: "turn" | "safety" = snap.label.startsWith("before rewind") || messageN === undefined ? "safety" : "turn";
+        const user = messageN !== undefined ? userByN.get(messageN) : undefined;
+        const summary = user ? user.text.replace(/\s+/g, " ").trim().slice(0, 120) : undefined;
+        const canRetract = Boolean(user && !user.steer && !user.foldedAfter && !overlap);
+        return {
+          ...snap,
+          kind,
+          ...(messageN !== undefined ? { messageN } : {}),
+          ...(summary ? { summary } : {}),
+          ...(messageN !== undefined ? { canRetract } : {}),
+        };
+      });
+
+    const info = this.store.get(this.id);
+    const sshRemote = Boolean(info?.ssh_connection_id && getSshConnection(this.store.home, info.ssh_connection_id));
+    const disabledReason = this.snapshots
+      ? this.snapshotError
+      : (this.snapshotError ?? (overlap ? this.overlapReason() : "This session keeps no file checkpoints."));
+    return { snapshots, sshRemote, disabledReason };
+  }
+
+  /** Preview what rewinding the working folder to `id` would modify or delete, without touching files. */
+  async rewindPreview(id: string): Promise<{
+    ok: boolean; id: string; restored: string[]; removed: string[]; changes: RetractChange[]; code?: string; error?: string;
+  }> {
     if (!this.snapshots) {
-      return { ok: false, restored: [], removed: [], error: "This session keeps no file checkpoints." };
+      return { ok: false, id, restored: [], removed: [], changes: [], code: "rewind-disabled", error: "This session keeps no file checkpoints." };
     }
     if (this.busy) {
-      return { ok: false, restored: [], removed: [], error: "Stop the turn first." };
+      return { ok: false, id, restored: [], removed: [], changes: [], code: "rewind-busy", error: "Stop the turn first." };
     }
+    try {
+      const target = this.snapshots.get(id);
+      if (!target) {
+        return { ok: false, id, restored: [], removed: [], changes: [], code: "rewind-missing", error: `Snapshot not found: ${id}` };
+      }
+      const res = await this.snapshots.preview(id);
+      if (!res.ok) {
+        return { ok: false, id, restored: [], removed: [], changes: [], code: "rewind-files", error: res.error ?? "The files could not be looked at." };
+      }
+      return { ok: true, id, restored: res.restored, removed: res.removed, changes: res.changes ?? [] };
+    } catch (failure) {
+      return {
+        ok: false, id, restored: [], removed: [], changes: [], code: "rewind-files",
+        error: failure instanceof Error ? failure.message : String(failure),
+      };
+    }
+  }
+
+  /**
+   * Put the working folder back to a checkpoint. Nothing runs while a turn is working.
+   *
+   * - `mode: "retract"` delegates to `retract()` for the checkpoint's user message so both files
+   *   and conversation history are rolled back together.
+   * - `mode: "files"` (default) restores workspace files while preserving conversation history,
+   *   first validating `expect` (when given), recording a `"before rewind"` safety snapshot for
+   *   redo, and appending a harness notice to the model transcript so it knows files changed.
+   */
+  async rewind(
+    id: string,
+    opts: { expect?: { restored: string[]; removed: string[] }; mode?: "files" | "retract" } = {},
+  ): Promise<{
+    ok: boolean; restored: string[]; removed: string[]; safetyId?: string;
+    unchanged?: boolean; retracted?: boolean; code?: string; error?: string;
+  }> {
+    if (!this.snapshots) {
+      return { ok: false, restored: [], removed: [], code: "rewind-disabled", error: "This session keeps no file checkpoints." };
+    }
+    if (this.busy) {
+      return { ok: false, restored: [], removed: [], code: "rewind-busy", error: "Stop the turn first." };
+    }
+
+    let target: Snapshot | null = null;
+    try {
+      target = this.snapshots.get(id);
+    } catch (failure) {
+      return { ok: false, restored: [], removed: [], code: "rewind-invalid", error: failure instanceof Error ? failure.message : String(failure) };
+    }
+    if (!target) {
+      return { ok: false, restored: [], removed: [], code: "rewind-missing", error: `Snapshot not found: ${id}` };
+    }
+
+    if (opts.mode === "retract") {
+      const messageN = target.messageId ? Number(target.messageId) : NaN;
+      if (!Number.isInteger(messageN) || messageN <= 0) {
+        return { ok: false, restored: [], removed: [], code: "rewind-no-message", error: "This checkpoint is not tied to a user message." };
+      }
+      const res = await this.retract(messageN, opts.expect, { files: true });
+      return {
+        ok: res.ok,
+        restored: res.restored,
+        removed: res.removed,
+        ...(res.ok ? { retracted: true } : {}),
+        ...(res.code ? { code: res.code } : {}),
+        ...(res.error ? { error: res.error } : {}),
+      };
+    }
+
+    let preview: { ok: boolean; restored: string[]; removed: string[]; error?: string } | null = null;
+    try {
+      preview = await this.snapshots.preview(id);
+    } catch (failure) {
+      preview = { ok: false, restored: [], removed: [], error: failure instanceof Error ? failure.message : String(failure) };
+    }
+    if (opts.expect) {
+      if (!preview.ok) {
+        return { ok: false, restored: [], removed: [], code: "rewind-files", error: preview.error ?? "The files could not be looked at." };
+      }
+      if (!sameNames(preview.restored, opts.expect.restored) || !sameNames(preview.removed, opts.expect.removed)) {
+        return {
+          ok: false, restored: [], removed: [], code: "rewind-changed",
+          error: "The folder changed since the list was shown; look at the list again.",
+        };
+      }
+    }
+    if (preview.ok && preview.restored.length === 0 && preview.removed.length === 0) {
+      return { ok: true, restored: [], removed: [], unchanged: true };
+    }
+
+    let safety: Snapshot | null = null;
+    try {
+      safety = await this.snapshots.create("before rewind");
+    } catch {
+      safety = null; // Best effort: rewind proceeds even if safety snapshot fails.
+    }
+
     let result: { ok: boolean; restored: string[]; removed: string[]; error?: string };
     try {
       result = await this.snapshots.restore(id);
     } catch (failure) {
       result = { ok: false, restored: [], removed: [], error: failure instanceof Error ? failure.message : String(failure) };
     }
-    this.emit({ type: "rewind", id, ok: result.ok, restored: result.restored, removed: result.removed,
-      error: result.error, state: this.state() });
-    return result;
+
+    if (!result.ok) {
+      if ((result.restored.length || result.removed.length) && safety) {
+        try {
+          await this.snapshots.restore(safety.id);
+        } catch {
+          // ignore secondary failure
+        }
+      }
+      this.emit({
+        type: "rewind", id, ok: false, restored: result.restored, removed: result.removed,
+        error: result.error, state: this.state(),
+      });
+      return { ...result, code: "rewind-files" };
+    }
+
+    this.turnSnapshot = null;
+    this.turnSnapshotKnown = true;
+    if (this.agent.transcript.get().length > 1) {
+      this.agent.transcript.append({
+        role: "user",
+        content: `[nexon] The user rewound workspace files to checkpoint "${target.label}" (${result.restored.length} restored, ${result.removed.length} removed). Conversation history was kept; re-read any modified files before assuming their contents.`,
+      });
+      try {
+        this.agent.transcript.save();
+      } catch {
+        // non-fatal
+      }
+    }
+    try {
+      this.snapshots.prune(40, this.baseline()?.id);
+    } catch {
+      // Best effort pruning
+    }
+
+    this.emit({
+      type: "rewind", id, ok: true, restored: result.restored, removed: result.removed,
+      ...(safety ? { safetyId: safety.id } : {}), state: this.state(),
+    });
+    return { ...result, ...(safety ? { safetyId: safety.id } : {}) };
   }
 
   /**

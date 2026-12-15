@@ -110,6 +110,8 @@ export interface SidePanelProps {
   /** Which list of changes the review panel shows; the thread's entry picks it. */
   reviewSource: ReviewSource;
   onReviewSourceChange: (next: ReviewSource) => void;
+  /** Optional file in the review list to expand and scroll into view when opened from the thread. */
+  reviewFocus?: { path: string; nonce: number } | null;
   /** Opens another panel from inside one, as the review panel's commit entry opens Git. */
   onOpenPanel: (id: PanelId) => void;
   /** The picture the image panel shows; the app sets it when a tool row's picture is pressed. */
@@ -149,6 +151,7 @@ export function SidePanel({
   refreshKey = 0,
   reviewSource,
   onReviewSourceChange,
+  reviewFocus = null,
   onOpenPanel,
   imageSource = null,
 }: SidePanelProps): JSX.Element {
@@ -176,12 +179,13 @@ export function SidePanel({
             sessionId={sessionId}
             source={reviewSource}
             onSourceChange={onReviewSourceChange}
+            focusFile={reviewFocus}
             onOpenGit={() => onOpenPanel("git")}
             refreshKey={refreshKey}
           />
         ) : null}
         {panel === "review" && !cwd && !sessionId ? <PanelEmpty>{t("panelNeedsSession")}</PanelEmpty> : null}
-        {panel === "files" && cwd ? <FilesPanel cwd={cwd} /> : null}
+        {panel === "files" && cwd ? <FilesPanel cwd={cwd} refreshKey={refreshKey} /> : null}
         {panel === "image" ? <ImagePanel source={imageSource} cwd={cwd} /> : null}
         {panel === "git" && cwd ? <GitPanel cwd={cwd} refreshKey={refreshKey} /> : null}
         {panel === "context" && sessionId ? <ContextPanel sessionId={sessionId} /> : null}
@@ -194,7 +198,7 @@ export function SidePanel({
         ) : null}
         {panel === "mcp" && sessionId ? <McpPanel sessionId={sessionId} /> : null}
         {panel === "trace" && sessionId ? <TracePanel sessionId={sessionId} /> : null}
-        {panel === "snapshots" && sessionId ? <SnapshotsPanel sessionId={sessionId} /> : null}
+        {panel === "snapshots" && sessionId ? <SnapshotsPanel sessionId={sessionId} refreshKey={refreshKey} /> : null}
         {panel === "subagents" && sessionId ? <SubagentsPanel /> : null}
       </Suspense>
     </PanelShell>

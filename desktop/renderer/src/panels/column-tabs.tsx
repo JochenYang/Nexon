@@ -75,9 +75,9 @@ export function PanelTabs({
   }, [active, panels.length]);
 
   const mask = fade.left && fade.right
-    ? "linear-gradient(to right, transparent 0, black 16px, black calc(100% - 16px), transparent 100%)"
-    : fade.left ? "linear-gradient(to right, transparent 0, black 16px, black 100%)"
-      : fade.right ? "linear-gradient(to right, black 0, black calc(100% - 16px), transparent 100%)"
+    ? "linear-gradient(to right, transparent 0, black 8px, black calc(100% - 8px), transparent 100%)"
+    : fade.left ? "linear-gradient(to right, transparent 0, black 8px, black 100%)"
+      : fade.right ? "linear-gradient(to right, black 0, black calc(100% - 8px), transparent 100%)"
         : undefined;
 
   return (
@@ -117,12 +117,12 @@ export function PanelTabs({
                 onCloseTab(row.id);
               }}
               className={cn(
-                "group relative flex h-7 min-w-[4.5rem] max-w-[9.75rem] flex-1 basis-[9.75rem] shrink-0 cursor-pointer items-center gap-1.5 rounded-lg px-1.5 outline-none transition-colors",
-                " ",
+                "group relative flex h-7 min-w-[4rem] max-w-[9.75rem] flex-1 basis-0 cursor-pointer items-center gap-1.5 rounded-lg px-2 outline-none transition-colors",
                 selected
                   ? "bg-sidebar-accent text-foreground shadow-sm"
                   : "text-muted-foreground hover:bg-hover hover:text-foreground",
               )}
+              title={row.label}
             >
               <row.icon className="size-icon-s shrink-0" aria-hidden="true" />
               {/* The size sits here, not on the pill: the pill's own classes carry a text colour, and

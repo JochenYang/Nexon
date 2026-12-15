@@ -69,6 +69,8 @@ interface ResourceRowProps {
   movable: boolean;
   /** Nexon addition: whether the row renames in place. */
   renamable: boolean;
+  /** Whether row layout changes animate. */
+  animate?: boolean;
   onDragEnd: () => void;
   onDragOver: (event: DragEvent<HTMLDivElement>, row: FlatResource) => void;
   onDragStart: (event: DragEvent<HTMLDivElement>, id: string) => void;
@@ -101,6 +103,7 @@ export function ResourceRow({
   renaming,
   movable,
   renamable,
+  animate = true,
   onDragEnd,
   onDragOver,
   onDragStart,
@@ -195,8 +198,8 @@ export function ResourceRow({
   return (
     <motion.div
       ref={setRef}
-      layout="position"
-      transition={reduce ? { duration: 0 } : SPRING_LAYOUT}
+      layout={animate ? "position" : false}
+      transition={!animate || reduce ? { duration: 0 } : SPRING_LAYOUT}
       role="treeitem"
       aria-level={row.depth + 1}
       aria-selected={acceptsChildren ? undefined : active}

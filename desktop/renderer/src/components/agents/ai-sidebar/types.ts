@@ -102,6 +102,8 @@ export interface AISidebarProps {
   movable?: boolean;
   /** Whether a row renames in place. Default: every row */
   renamable?: (item: SidebarResource) => boolean;
+  /** Whether row additions/layout transitions animate. Default: true */
+  animate?: boolean;
 }
 
 export interface FlatResource {

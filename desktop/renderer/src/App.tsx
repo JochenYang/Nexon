@@ -1,5 +1,5 @@
-import { createContext, isValidElement, lazy, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import ReactMarkdown, { type Components } from "react-markdown";
+import { createContext, lazy, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { motion, useReducedMotion } from "motion/react";
 import {
@@ -19,7 +19,6 @@ import {
   FileSearch,
   FolderGit2,
   GitBranch,
-  Image as ImageIcon,
   LoaderCircle,
   MoreHorizontal,
   Origami,
@@ -56,7 +55,6 @@ import { GoalBar } from "@/components/agents/goal-bar";
 import { SshPicker } from "@/components/agents/ssh-picker";
 import { ToolApproval, ToolApprovalCode } from "@/components/agents/tool-approval";
 import { ToolResultOutput } from "@/components/agents/tool-result";
-import { FileDiff } from "@/components/agents/file-diff";
 import { RetractDialog, type RetractAsk } from "@/components/retract-dialog";
 import { AnimatedSidebarProvider } from "@/components/motion/animated-sidebar";
 import { Alert, AlertAction, AlertContent, AlertDescription, AlertIcon, AlertTitle } from "@/components/motion/alert";
@@ -64,8 +62,8 @@ import { escapeClaimed } from "@/lib/layers";
 import { useLayoutSize } from "@/lib/layout";
 import { onExtensionsChanged } from "@/lib/extensions-changed";
 import { useCopy } from "@/lib/hooks/use-copy";
-import { codeLanguageOf, languageOf, patchToLines } from "@/lib/patch";
-import { CodeBlock } from "@/components/agents/code-block";
+import { FileTypeIcon, isImageFilePath, splitFilePath } from "@/lib/file-badge";
+import { createMarkdownComponents } from "@/lib/markdown";
 import { warmAgentCode } from "@/components/agents/agent-code";
 import { stepRuns, threadTurns, type ThreadTurn } from "@/lib/thread-rows";
 import {
@@ -83,7 +81,6 @@ import { useNowSeconds } from "@/lib/clock";
 import { generationRate, tokensPerSecond } from "@/lib/rate";
 import { nextReveal, startReveal } from "@/lib/reveal";
 import { endsThought, newTrack, place, type Track } from "@/lib/conversation/adapter";
-import { useAsync } from "./panels/shared";
 import { Button } from "@/components/motion/button";
 import { CenterMorphModal, CenterMorphModalContent } from "@/components/motion/center-morph-modal";
 import { Input } from "@/components/motion/input";
@@ -1076,7 +1073,7 @@ function Workbench({ settings, changeSetting }: {
    * again from, so the centred view is the fallback.
    */
   const openPicture = useCallback((src: string, alt: string, path?: string) => {
-    if (session?.cwd) {
+    if (src || session?.cwd) {
       setPanelImage({ ...(src ? { src } : {}), ...(path ? { path } : {}), alt });
       openPanel("image");
       return;
@@ -1085,8 +1082,12 @@ function Workbench({ settings, changeSetting }: {
   }, [session?.cwd, openPanel]);
   /** Which changes the review panel shows; the thread's change card opens it on this turn's. */
   const [reviewSource, setReviewSource] = useState<ReviewSource>("unstaged");
-  const openReview = useCallback((source: ReviewSource) => {
+  const [reviewFocus, setReviewFocus] = useState<{ path: string; nonce: number } | null>(null);
+  const openReview = useCallback((source: ReviewSource, focusPath?: string) => {
     setReviewSource(source);
+    if (focusPath) {
+      setReviewFocus((prev) => ({ path: focusPath, nonce: (prev?.nonce ?? 0) + 1 }));
+    }
     openPanel("review");
   }, [openPanel]);
   /**
@@ -1508,9 +1509,17 @@ function Workbench({ settings, changeSetting }: {
           setSession((current) => (current ? { ...current, title } : current));
           void loadOverview();
         }
-        if (event.type === "changes") {
-          // What the turn changed is on disk: the right-hand panels read the folder again.
+        if (
+          event.type === "changes"
+          || event.type === "snapshot"
+          || (event.type === "rewind" && event.ok !== false)
+          || (event.type === "retract" && event.ok !== false)
+        ) {
+          // What the turn or a checkpoint changed is on disk: the right-hand panels read again.
           setFolderRefresh((value) => value + 1);
+          if ((event.type === "rewind" || event.type === "retract") && event.ok !== false) {
+            void api.context(sessionId).then(setBreakdown, () => undefined);
+          }
         }
         if (event.type === "model_call") {
           const usage = (event.usage ?? {}) as { promptTokens?: unknown; completionTokens?: unknown; cachedPromptTokens?: unknown };
@@ -2480,6 +2489,16 @@ function Workbench({ settings, changeSetting }: {
         void addProject();
         return;
       }
+      if (matchesAccelerator(event, "panel", "CmdOrCtrl+Shift+B")) {
+        event.preventDefault();
+        void runCommand("panel");
+        return;
+      }
+      if (matchesAccelerator(event, "sidebar", "CmdOrCtrl+B")) {
+        event.preventDefault();
+        void runCommand("sidebar");
+        return;
+      }
       // Escape leaves the settings page, unless something is open on top of it (a select or a menu
       // closes itself first: the layer registry says whose key this is).
       if (event.key === "Escape" && settingsOpen && !event.defaultPrevented && !escapeClaimed(event)) {
@@ -2658,6 +2677,7 @@ function Workbench({ settings, changeSetting }: {
       // Everything after the message is gone, and the line that says so is what the person was
       // looking at: the thread is put at its end again. The meter follows the context that is left.
       setPlacement((count) => count + 1);
+      setFolderRefresh((value) => value + 1);
       void api.context(id).then(setBreakdown, () => undefined);
       // The plan and the session's own state follow the record the service rewrote. The rows are
       // already what it holds, so only the state is read back — not the whole conversation again.
@@ -2815,6 +2835,7 @@ function Workbench({ settings, changeSetting }: {
         onOpenChange={setSideOpen}
         openMobile={sideOpen}
         onOpenMobileChange={setSideOpen}
+        keyboardShortcut={false}
         // The width the sidebar was last dragged to, handed to beUI's sidebar the way it takes one.
         style={{ "--sidebar-width": `${sidebarWidth}px` }}
         className="min-h-0 flex-1 overflow-hidden"
@@ -3605,6 +3626,7 @@ function Workbench({ settings, changeSetting }: {
                 refreshKey={folderRefresh}
                 reviewSource={reviewSource}
                 onReviewSourceChange={setReviewSource}
+                reviewFocus={reviewFocus}
                 onOpenPanel={openPanel}
                 imageSource={panelImage}
               />
@@ -3862,102 +3884,48 @@ function FullAccessDialog({ open, onOpenChange, onConfirm }: {
 }
 
 /** How many diff lines one file shows before the rest scrolls; a huge patch is not all mounted. */
-const MAX_THREAD_DIFF_LINES = 400;
-
-const IMAGE_FILE_RE = /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i;
-
-function isImageFilePath(filePath: string): boolean {
-  return IMAGE_FILE_RE.test(filePath);
-}
-
 /**
- * One changed file in the conversation's change card: its name and counts in a header, and the
- * diff itself once it is opened. The patch is asked for the first time the file is opened, so a
- * turn that touched many files does not fetch every patch up front.
+ * One changed file in the conversation's change card: clicking an image opens it in the right
+ * Image panel, and clicking a code/text file opens the right Review panel focused on that file.
  */
-function ChangedFile({ file, cwd, sessionId, source }: {
+function ChangedFile({ file }: {
   file: { path: string; added: number; deleted: number };
-  cwd: string;
-  /** The conversation, asked for the diff when its folder has no Git to ask. */
-  sessionId: string | null;
-  /** Where the change list came from: a repository, or this conversation's first snapshot. */
-  source?: "snapshot";
 }) {
-  const { t } = useI18n();
   const openPicture = useContext(ImagePreviewContext);
+  const openReview = useContext(OpenReviewContext);
   const image = isImageFilePath(file.path);
-  const [open, setOpen] = useState(false);
-  const state = useAsync(() => {
-    if (!open || image) return Promise.resolve(null);
-    if (source === "snapshot" && sessionId) return api.sessionDiff(sessionId, file.path);
-    return cwd ? api.gitDiff(cwd, file.path) : Promise.resolve(null);
-  }, [open, image, cwd, sessionId, source, file.path]);
-  const lines = useMemo(() => patchToLines(state.data?.patch ?? ""), [state.data]);
-  if (image) {
-    const src = cwd ? api.fileUrl(cwd, file.path) : "";
-    return (
-      <div data-testid="changed-file" data-path={file.path} className="flex flex-col gap-1">
-        <div className="flex min-h-9 w-full items-center gap-2 py-1">
-          <button
-            type="button"
-            aria-expanded={open}
-            onClick={() => setOpen(!open)}
-            className="group flex min-w-0 flex-1 items-center gap-2 text-left outline-none"
-          >
-            <ImageIcon aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
-            <span className="min-w-0 flex-1 truncate font-mono text-xs text-foreground/80">
-              {file.path}
-            </span>
-            <Check aria-label={t("applied")} className="size-3.5 shrink-0 text-muted-foreground/60" />
-            <RowTriangle open={open} />
-          </button>
-        </div>
-        <AgentDisclosure open={open} className="pl-6 pb-1">
-          {src ? (
-            <button
-              type="button"
-              onClick={() => openPicture("", file.path, file.path)}
-              className="group relative inline-flex max-w-full overflow-hidden rounded-xl border border-border bg-muted/60 p-1.5 transition hover:border-foreground/30"
-              style={{ backgroundImage: "repeating-conic-gradient(rgba(127,127,127,0.12) 0% 25%, transparent 0% 50%)", backgroundSize: "16px 16px" }}
-            >
-              <img src={src} alt={file.path} className="max-h-56 max-w-full rounded-lg object-contain" />
-            </button>
-          ) : (
-            <p className="text-caption text-tertiary">{t("reviewBinary")}</p>
-          )}
-        </AgentDisclosure>
-      </div>
-    );
-  }
+  const { name, dir, ext } = splitFilePath(file.path);
+  const handleOpen = () => {
+    if (image) {
+      openPicture("", file.path, file.path);
+      return;
+    }
+    openReview("turn", file.path);
+  };
   return (
-    <div data-testid="changed-file" data-path={file.path} className="flex flex-col gap-1">
-      <FileDiff
-        file={file.path}
-        // Until the patch arrives the header still carries the counts the service reported.
-        lines={lines.slice(0, MAX_THREAD_DIFF_LINES)}
-        status="complete"
-        open={open}
-        onOpenChange={setOpen}
-        language={languageOf(file.path)}
-        maxHeight={260}
-        copyText={state.data?.patch || undefined}
-      />
-      {open && state.loading ? <p className="text-caption text-tertiary">{t("diffLoading")}</p> : null}
-      {open && state.error ? <p className="text-caption text-pen-pink">{state.error}</p> : null}
-      {open && !state.loading && !state.error && lines.length === 0 ? (
-        <p className="pl-6 text-caption text-tertiary">{t("reviewBinary")}</p>
-      ) : null}
-      {lines.length > MAX_THREAD_DIFF_LINES ? <p className="text-caption text-tertiary">{t("diffCut", { count: MAX_THREAD_DIFF_LINES })}</p> : null}
+    <div data-testid="changed-file" data-path={file.path} className="flex flex-col">
+      <button
+        type="button"
+        onClick={handleOpen}
+        className="group/file flex w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-left outline-none transition-colors hover:bg-hover/70"
+      >
+        <FileTypeIcon ext={ext} isImage={image} />
+        <span className="flex min-w-0 flex-1 items-baseline gap-2">
+          <span className="shrink-0 text-caption font-medium text-foreground">{name}</span>
+          {dir ? <span className="min-w-0 truncate text-caption text-tertiary">{dir}</span> : null}
+        </span>
+        <span className="flex shrink-0 items-center gap-1.5 text-caption font-medium tabular-nums">
+          <span className="text-emerald-600 dark:text-emerald-400">+{file.added}</span>
+          <span className="text-rose-600 dark:text-rose-400">-{file.deleted}</span>
+        </span>
+      </button>
     </div>
   );
 }
 
-/** The files a turn changed, each one opened to its diff. */
-function ChangesCard({ files, cwd, sessionId, source }: {
+/** The files a turn changed, presented as a collapsible card with a review entry. */
+function ChangesCard({ files }: {
   files: { path: string; added: number; deleted: number }[];
-  cwd: string;
-  sessionId: string | null;
-  source?: "snapshot";
 }) {
   const { t } = useI18n();
   const openReview = useContext(OpenReviewContext);
@@ -3968,29 +3936,36 @@ function ChangesCard({ files, cwd, sessionId, source }: {
   // that has a singular.
   const title = files.length === 1 ? t("filesChangedOne") : t("filesChanged", { count: files.length });
   return (
-    <div data-testid="changes-card" className="w-full">
-      <div className="flex items-center gap-1.5">
-        <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className={cn(STEP_LINE, "min-w-0 flex-1")}>
-          <span className="grid size-3.5 shrink-0 place-items-center"><FolderGit2 className="size-3" aria-hidden="true" /></span>
-          <span data-line className="min-w-0 truncate text-caption">{title}</span>
+    <div data-testid="changes-card" className="w-full overflow-hidden rounded-xl border border-border bg-card/70">
+      <div className={cn("flex items-center justify-between gap-2 px-3 py-2", open && "border-b border-border/70")}>
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={() => setOpen(!open)}
+          className="flex min-w-0 flex-1 items-center gap-2 text-left outline-none"
+        >
+          <span className="truncate text-body-s font-medium text-foreground">{title}</span>
+          <span className="flex shrink-0 items-center gap-1.5 text-caption font-medium tabular-nums">
+            <span className="text-emerald-600 dark:text-emerald-400">+{added}</span>
+            <span className="text-rose-600 dark:text-rose-400">-{deleted}</span>
+          </span>
           <RowTriangle open={open} />
-          <span className="shrink-0 text-caption tabular-nums text-tertiary">+{added} −{deleted}</span>
         </button>
-        {/* The way into the review panel, on this turn's own changes. The one place the page
-            uses the highlighter colour: the entry is meant to be found. */}
         <Button
           variant="ghost"
           size="sm"
           onClick={() => openReview("turn")}
           data-testid="changes-review"
-          className="h-7 shrink-0 gap-1.5 rounded-md bg-highlighter px-3 text-foreground"
+          className="h-7 shrink-0 gap-1.5 rounded-lg border border-border bg-background/80 px-2.5 text-caption font-medium text-foreground shadow-none hover:bg-hover"
         >
-          <FileSearch className="size-icon-s" aria-hidden="true" />
+          <FileSearch className="size-3.5 text-muted-foreground" aria-hidden="true" />
           {t("reviewChanges")}
         </Button>
       </div>
-      <AgentDisclosure open={open} className="grid min-w-0 grid-cols-1 gap-0.5 pl-3">
-        {files.map((file) => <ChangedFile key={file.path} file={file} cwd={cwd} sessionId={sessionId} source={source} />)}
+      <AgentDisclosure open={open}>
+        <div className="grid min-w-0 grid-cols-1 gap-0.5 px-1.5 py-1.5">
+          {files.map((file) => <ChangedFile key={file.path} file={file} />)}
+        </div>
       </AgentDisclosure>
     </div>
   );
@@ -4068,11 +4043,6 @@ function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
  * `ThreadItem`; tool calls that ran one after another are drawn together by `TurnActivity`.
  */
 /** The source of a fenced block, as Markdown hands it over: text, with the one newline it adds. */
-function codeText(children: unknown): string {
-  const flat = Array.isArray(children) ? children.map((part) => (typeof part === "string" ? part : "")).join("") : children;
-  return String(flat ?? "").replace(/\n$/, "");
-}
-
 /**
  * A block that grows into place. A code block that appeared at its full height in one frame would
  * move everything under it, and with the end of the reply held at the bottom of the box that is a
@@ -4104,7 +4074,7 @@ const ConversationCwdContext = createContext<string>("");
  * callback passed down: the change card is drawn several rows deep inside memoized turns, and the
  * one thing it needs from the page is this.
  */
-const OpenReviewContext = createContext<(source: ReviewSource) => void>(() => {});
+const OpenReviewContext = createContext<(source: ReviewSource, focusPath?: string) => void>(() => {});
 
 /** Known command, skill, and sub-agent names so sent pills match the composer's chip. */
 const InvocationCatalogContext = createContext<{
@@ -4226,65 +4196,14 @@ function ImageLightbox({ picture, onClose }: {
  * language and a copy button; anything else is drawn as Markdown draws it. While a reply is being
  * written a block grows into place (`grow`), so that it does not move the reply in one frame.
  */
-const markdownComponents = (grow: boolean): Components => {
-  const block = (node: ReactNode) => (grow ? <GrowingBlock>{node}</GrowingBlock> : <>{node}</>);
-  return {
-    // A picture in a reply opens at its own size, like an attached one.
-    img: ({ src, alt }) => <PreviewImage src={String(src ?? "")} alt={alt ?? ""} className="max-h-80 max-w-full rounded-lg border border-border object-contain" />,
-    pre: ({ children }) => {
-      const only = Array.isArray(children) ? children[0] : children;
-      // A fenced block is always the library's block, named or not, drawn by `code` below — with
-      // its growth wrapper around it while the reply is being written. Both are left as they are:
-      // reading a block's source out of an element that is itself a block is how it turned into
-      // "[object Object]".
-      if (isValidElement(only) && (only.type === CodeBlock || only.type === GrowingBlock)) return <>{children}</>;
-      // A fence whose language has not arrived yet is drawn as the block it is about to be: a bare
-      // <pre> that then became a block with a header and a gutter would move everything under it.
-      if (isValidElement(only)) {
-        const text = codeText((only.props as { children?: unknown }).children);
-        return block(
-          <CodeBlock
-            className="my-1"
-            code={text}
-            language="text"
-            onCopy={() => bridge()?.clipboardWriteText?.(text) ?? Promise.reject(new Error("no clipboard"))}
-          />,
-        );
-      }
-      return <pre className="scrollbar-visible w-full overflow-x-auto rounded-md border border-border bg-muted/40 p-2 font-mono text-caption">{children}</pre>;
-    },
-    code: ({ className, children }) => {
-      const named = /language-([\w+#.-]+)/.exec(className ?? "")?.[1];
-      if (!named) return <code className={className}>{children}</code>;
-      const text = codeText(children);
-      return block(
-        <CodeBlock
-          className="my-1"
-          code={text}
-          language={codeLanguageOf(named)}
-          onCopy={() => bridge()?.clipboardWriteText?.(text) ?? Promise.reject(new Error("no clipboard"))}
-        />,
-      );
-    },
-    // A table is drawn by Markdown as bare elements, and the page carries no typography plugin:
-    // without cell padding the columns ran into each other and a row read as one line. The frame
-    // scrolls sideways when the table is wider than the reply instead of squeezing its columns.
-    table: ({ children }) => (
-      <div className="scrollbar-visible my-2 w-full overflow-x-auto">
-        <table className="w-full border-collapse text-caption">{children}</table>
-      </div>
-    ),
-    thead: ({ children }) => <thead className="border-b border-border">{children}</thead>,
-    tr: ({ children }) => <tr className="border-b border-border/60 last:border-b-0">{children}</tr>,
-    th: ({ children, style }) => (
-      <th style={style} className="whitespace-nowrap px-2.5 py-1.5 text-left align-top font-medium text-foreground">{children}</th>
-    ),
-    td: ({ children, style }) => (
-      <td style={style} className="px-2.5 py-1.5 align-top text-foreground/90">{children}</td>
-    ),
-    hr: () => <hr className="my-3 border-border" />,
-  };
-};
+const markdownComponents = (grow: boolean) => createMarkdownComponents({
+  wrapBlock: grow ? (node) => <GrowingBlock>{node}</GrowingBlock> : undefined,
+  isBlockElement: (node) => (node as { type?: unknown }).type === GrowingBlock,
+  onCopy: (text) => bridge()?.clipboardWriteText?.(text) ?? Promise.reject(new Error("no clipboard")),
+  renderImage: ({ src, alt }) => (
+    <PreviewImage src={String(src ?? "")} alt={alt ?? ""} className="max-h-80 max-w-full rounded-lg border border-border object-contain" />
+  ),
+});
 
 /** The Markdown of a reply that is read back, and of one that is being written. */
 const markdownCode = markdownComponents(false);
@@ -4581,10 +4500,8 @@ function isActiveStepRun(items: readonly Item[], run: { at: number; rows: readon
   return true;
 }
 
-function StepGroup({ rows, cwd, sessionId, onApprove, showThinking, active = false }: {
+function StepGroup({ rows, onApprove, showThinking, active = false }: {
   rows: { item: Item }[];
-  cwd: string;
-  sessionId: string | null;
   onApprove: (id: string, allow: boolean) => Promise<void>;
   /** A thought inside the stretch is drawn in its panel, and folds with it like every other row. */
   showThinking: boolean;
@@ -4684,7 +4601,7 @@ function StepGroup({ rows, cwd, sessionId, onApprove, showThinking, active = fal
         <div className="grid min-w-0 grid-cols-1 gap-0.5">
           {rows.map(({ item }, rowIndex) => (item.kind === "tool"
             ? <StepRow key={item.id} item={item} />
-            : <ThreadItem key={item.id} item={item} cwd={cwd} sessionId={sessionId} live={active && rowIndex === rows.length - 1}
+            : <ThreadItem key={item.id} item={item} live={active && rowIndex === rows.length - 1}
                 onApprove={onApprove} showThinking={showThinking} />))}
         </div>
       </AgentDisclosure>
@@ -4903,11 +4820,8 @@ const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current,
   // whatever the turn does next.
   const turnOver = !(busy && current);
   const startedAt = user?.kind === "user" ? user.at : undefined;
-  // What the turn did, as stretches of work: the calls it ran without an answer between them, with
-  // the thoughts they had. Two or more calls fold into one line — a thought between them does not
-  // cut the fold in two — while a lone call is drawn as itself, so it is never hidden behind a
-  // summary. Everything else (the notes, the changed files, the reply) stays where it happened.
-  const runs = stepRuns(shown);
+  const hasChanges = shown.some((row) => row.kind === "changes" && row.files.length > 0);
+  const lastReplyItem = lastReply >= 0 ? shown[lastReply] : undefined;
   // The files this turn wrote or edited, at its end. A path named twice is one row.
   const turnFiles = useMemo(() => {
     const seen = new Map<string, { path: string; name: string }>();
@@ -4919,6 +4833,23 @@ const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current,
     }
     return [...seen.values()];
   }, [shown]);
+  // When changed files or trailing items follow the final reply, keep copy/fork and turn stats
+  // together at the very end of the turn (under the change card) instead of splitting them above it.
+  const moveActionsToTurnEnd = turnOver
+    && lastReplyItem?.kind === "assistant"
+    && (lastReply < lastRow || (!hasChanges && turnFiles.length > 0));
+  const endFork = onFork && turnOver && user?.kind === "user" && typeof user.n === "number"
+    ? {
+        before: user.n < lastUserMessage ? user.n + 1 : undefined,
+        disabled: busy,
+        onFork,
+      }
+    : undefined;
+  // What the turn did, as stretches of work: the calls it ran without an answer between them, with
+  // the thoughts they had. Two or more calls fold into one line — a thought between them does not
+  // cut the fold in two — while a lone call is drawn as itself, so it is never hidden behind a
+  // summary. Everything else (the notes, the changed files, the reply) stays where it happened.
+  const runs = stepRuns(shown);
   const runAt = new Map(runs
     .filter((run) => run.tools > 1)
     .flatMap((run) => run.rows.map((row) => [row.index, run] as const)));
@@ -5003,7 +4934,7 @@ const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current,
                 // A group is drawn once, where its first call happened.
                 if (index !== run.at) return null;
                 return (
-                  <StepGroup key={`group-${item.id}`} rows={run.rows} cwd={cwd} sessionId={sessionId}
+                  <StepGroup key={`group-${item.id}`} rows={run.rows}
                     onApprove={onApprove} showThinking={showThinking} active={isActiveStepRun(shown, run, !turnOver)} />
                 );
               }
@@ -5011,43 +4942,69 @@ const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current,
                 <div key={item.id} className="w-full min-w-0">
                   <ThreadItem
                     item={item}
-                    cwd={cwd}
-                    sessionId={sessionId}
                     // The last row of the last turn is the one the turn is still producing.
                     live={live}
                     onApprove={onApprove}
                     showThinking={showThinking}
-                    // A reply is the end of its turn only when nothing follows it and the turn is
-                    // over; then, and only then, are its actions offered.
-                    final={turnOver && index === lastReply && index === lastRow}
-                    // Starting again belongs to the end of the turn, so only its last reply offers
-                    // it. What the fork keeps is everything up to and including this turn: the next
-                    // message the person sent is the first thing left out, and the last turn has
-                    // none, so nothing is named.
-                    fork={onFork && turnOver && index === lastReply && index === lastRow && user?.kind === "user" && typeof user.n === "number" ? {
-                      before: user.n < lastUserMessage ? user.n + 1 : undefined,
-                      disabled: busy,
-                      onFork,
-                    } : undefined}
+                    final={turnOver && index === lastReply && !moveActionsToTurnEnd}
+                    fork={!moveActionsToTurnEnd && index === lastReply ? endFork : undefined}
                   />
-                  {/* The line under the turn's last reply, once the turn is over. It is drawn here
-                      rather than handed to the row, so that a row whose own content did not change
-                      is not drawn again when the line appears. */}
-                  {stats && stats.endedAt !== undefined && index === lastReply
-                    ? <TurnFooter stats={stats} startedAt={startedAt} />
-                    : null}
                 </div>
               );
             })}
-            {/* The files the turn wrote or edited, at its end, each with a way to read it and a
-                menu to open it in an editor this machine has. */}
-            {turnOver && turnFiles.length > 0 ? <TurnFiles files={turnFiles} cwd={cwd} /> : null}
+            {/* Fallback file list only when no change card already summarizes the turn's edits. */}
+            {turnOver && !hasChanges && turnFiles.length > 0 ? <TurnFiles files={turnFiles} cwd={cwd} /> : null}
+            {moveActionsToTurnEnd && lastReplyItem?.kind === "assistant" ? (
+              <TurnEndActions text={lastReplyItem.text} fork={endFork} />
+            ) : null}
+            {turnOver && stats && stats.endedAt !== undefined ? (
+              <TurnFooter stats={stats} startedAt={startedAt} />
+            ) : null}
           </MessageContent>
         </Message>
       ) : null}
     </>
   );
 });
+
+/** Turn-level reply actions shown below trailing cards (e.g. ChangesCard) at the end of a turn. */
+function TurnEndActions({ text, fork }: {
+  text: string;
+  fork?: { before: number | undefined; disabled: boolean; onFork: (before?: number) => Promise<string | null> };
+}) {
+  const { t } = useI18n();
+  const plain = useMemo(() => withoutPlanFence(text, false), [text]);
+  const { copied, copy } = useCopy({
+    text: plain,
+    onCopy: () => bridge()?.clipboardWriteText?.(plain) ?? Promise.reject(new Error("no clipboard")),
+  });
+  const [forkReason, setForkReason] = useState<string | null>(null);
+  return (
+    <div className="flex flex-col gap-1 pt-0.5">
+      <div className="flex items-center gap-0.5">
+        <ResponseAction
+          label={copied ? t("copiedMessage") : t("copyMessage")}
+          onClick={() => void copy()}
+        >
+          {copied ? <Check className="size-3.5" aria-hidden="true" /> : <Copy className="size-3.5" aria-hidden="true" />}
+        </ResponseAction>
+        {fork ? (
+          <ResponseAction
+            label={t("forkMessage")}
+            testId="reply-fork"
+            disabled={fork.disabled}
+            onClick={() => { void fork.onFork(fork.before).then((reason) => setForkReason(reason)); }}
+          >
+            <GitBranch className="size-3.5" aria-hidden="true" />
+          </ResponseAction>
+        ) : null}
+      </div>
+      {forkReason ? (
+        <p data-testid="reply-fork-failed" className="text-caption text-pen-pink">{t("forkFailed", { error: forkReason })}</p>
+      ) : null}
+    </div>
+  );
+}
 
 /** The totals of one turn's model calls, as the reducer keeps them. */
 type StatsRow = Extract<Item, { kind: "stats" }>;
@@ -5250,7 +5207,7 @@ function SubagentTrace({ sessionId, agentId }: { sessionId: string | null; agent
         if (run) {
           if (index !== run.at) return null;
           return (
-            <StepGroup key={`group-${item.id}`} rows={run.rows} cwd="" sessionId={sessionId}
+            <StepGroup key={`group-${item.id}`} rows={run.rows}
               onApprove={answerNobody} showThinking active={isActiveStepRun(settled, run, running)} />
           );
         }
@@ -5258,8 +5215,6 @@ function SubagentTrace({ sessionId, agentId }: { sessionId: string | null; agent
           <div key={item.id} className="w-full">
             <ThreadItem
               item={item}
-              cwd=""
-              sessionId={sessionId}
               live={running && index === settled.length - 1}
               onApprove={answerNobody}
               // The panel is where the whole of the work is read: a thought is never folded away.
@@ -5283,8 +5238,13 @@ function SubagentTrace({ sessionId, agentId }: { sessionId: string | null; agent
  */
 function TurnFiles({ files, cwd }: { files: { path: string; name: string }[]; cwd: string }) {
   const { t } = useI18n();
+  const openPicture = useContext(ImagePreviewContext);
   const [failure, setFailure] = useState<string | null>(null);
   const read = async (path: string, name: string): Promise<void> => {
+    if (isImageFilePath(path)) {
+      openPicture("", path, path);
+      return;
+    }
     setFailure(null);
     try {
       const file = await api.file(cwd, path);
@@ -5312,49 +5272,54 @@ function TurnFiles({ files, cwd }: { files: { path: string; name: string }[]; cw
     }
   };
   return (
-    <div data-testid="turn-files" className="mt-2 w-full">
-      <p className="px-1 text-caption text-tertiary">{t("turnFiles", { count: files.length })}</p>
-      <ul className="mt-1 flex flex-col gap-0.5">
-        {files.map((file) => (
-          <li key={file.path} className="flex min-w-0 items-center gap-2 rounded-lg px-1 py-1 hover:bg-hover">
-            <FileCode2 className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-            <button
-              type="button"
-              data-testid="turn-file"
-              data-path={file.path}
-              onClick={() => void read(file.path, file.name)}
-              className="flex min-w-0 flex-1 items-baseline gap-2 text-left outline-none  "
-            >
-              <span className="shrink-0 text-caption text-foreground">{file.name}</span>
-              <span className="min-w-0 truncate text-caption text-tertiary">{file.path}</span>
-            </button>
-            <Button variant="ghost" size="sm" className="h-6 shrink-0 px-2 text-caption" onClick={() => void read(file.path, file.name)}>
-              {t("turnFilesOpen")}
-            </Button>
-            <DropdownMenu>
-              <DropdownMenuTrigger>
-                <Button variant="ghost" size="sm" className="h-6 shrink-0 gap-0.5 px-1.5 text-caption" data-testid="turn-file-open-with">
-                  <span>{t("turnFilesOpenWith")}</span>
-                  <ChevronDown className="size-3 text-tertiary" aria-hidden="true" />
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" sideOffset={6} className="min-w-36">
-                {[["code", "VS Code"], ["cursor", "Cursor"], ["windsurf", "Windsurf"], ["zed", "Zed"]].map(([editor, label]) => (
-                  <DropdownMenuItem
-                    key={editor}
-                    onSelect={() => void openWith(editor, file.path)}
-                    textValue={label}
-                    data-testid={`turn-file-editor-${editor}`}
-                  >
-                    {label}
-                  </DropdownMenuItem>
-                ))}
-              </DropdownMenuContent>
-            </DropdownMenu>
-          </li>
-        ))}
+    <div data-testid="turn-files" className="w-full overflow-hidden rounded-xl border border-border bg-card/70">
+      <div className="border-b border-border/70 px-3 py-2">
+        <p className="text-body-s font-medium text-foreground">{t("turnFiles", { count: files.length })}</p>
+      </div>
+      <ul className="flex flex-col gap-0.5 px-1.5 py-1.5">
+        {files.map((file) => {
+          const { dir, ext } = splitFilePath(file.path);
+          return (
+            <li key={file.path} className="flex min-w-0 items-center gap-2 rounded-lg px-2 py-1 hover:bg-hover/70">
+              <FileTypeIcon ext={ext} isImage={isImageFilePath(file.path)} />
+              <button
+                type="button"
+                data-testid="turn-file"
+                data-path={file.path}
+                onClick={() => void read(file.path, file.name)}
+                className="flex min-w-0 flex-1 items-baseline gap-2 text-left outline-none"
+              >
+                <span className="shrink-0 text-caption font-medium text-foreground">{file.name}</span>
+                {dir ? <span className="min-w-0 truncate text-caption text-tertiary">{dir}</span> : null}
+              </button>
+              <Button variant="ghost" size="sm" className="h-6 shrink-0 px-2 text-caption" onClick={() => void read(file.path, file.name)}>
+                {t("turnFilesOpen")}
+              </Button>
+              <DropdownMenu>
+                <DropdownMenuTrigger>
+                  <Button variant="ghost" size="sm" className="h-6 shrink-0 gap-0.5 px-1.5 text-caption" data-testid="turn-file-open-with">
+                    <span>{t("turnFilesOpenWith")}</span>
+                    <ChevronDown className="size-3 text-tertiary" aria-hidden="true" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" sideOffset={6} className="min-w-36">
+                  {[["code", "VS Code"], ["cursor", "Cursor"], ["windsurf", "Windsurf"], ["zed", "Zed"]].map(([editor, label]) => (
+                    <DropdownMenuItem
+                      key={editor}
+                      onSelect={() => void openWith(editor, file.path)}
+                      textValue={label}
+                      data-testid={`turn-file-editor-${editor}`}
+                    >
+                      {label}
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </li>
+          );
+        })}
       </ul>
-      {failure ? <p className="px-1 pt-1 text-caption text-pen-pink">{failure}</p> : null}
+      {failure ? <p className="px-3 pb-2 text-caption text-pen-pink">{failure}</p> : null}
     </div>
   );
 }
@@ -5468,12 +5433,8 @@ function ReplyRow({ item, fork, final = false }: {
  * It is memoized on its own props, so a turn whose reply is still streaming does not redraw the
  * rows above it.
  */
-const ThreadItem = memo(function ThreadItem({ item, cwd, sessionId, live, onApprove, fork, final = false, showThinking = false }: {
+const ThreadItem = memo(function ThreadItem({ item, live, onApprove, fork, final = false, showThinking = false }: {
   item: Item;
-  /** The folder the conversation works in, where the changed files are. */
-  cwd: string;
-  /** The conversation, for what only it can answer: a diff against its own first snapshot. */
-  sessionId: string | null;
   /** Whether this is the row the running turn is producing right now. */
   live: boolean;
   onApprove: (id: string, allow: boolean) => Promise<void>;
@@ -5552,7 +5513,7 @@ const ThreadItem = memo(function ThreadItem({ item, cwd, sessionId, live, onAppr
     );
   }
   if (item.kind === "changes") {
-    return <ChangesCard files={item.files} cwd={cwd} sessionId={sessionId} source={item.source} />;
+    return <ChangesCard files={item.files} />;
   }
   if (item.kind === "note") {
     return <ThreadNote item={item} />;

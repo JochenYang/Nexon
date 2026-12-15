@@ -1,22 +1,25 @@
 "use client";
 
 /**
- * The Snapshots panel: the file checkpoints a rewind can go back to.
+ * The Checkpoints panel: per-session workspace checkpoints captured before file-mutating turns
+ * and before rewinds.
  *
- * A rewind restores files and deletes the ones added since, so it never runs
- * on one click: the row's button opens the beUI approval card, which names the
- * checkpoint and what will happen. The answer is the server's own count of
- * restored and removed files, or its error.
+ * Rewinding always inspects a live preview first so the user sees every file that will be
+ * modified, recreated, or deleted. Confirming passes the previewed file lists (`expect`) back
+ * to the service so files created after the preview opened are never touched silently, and
+ * file-only rewinds automatically record a safety checkpoint for redo.
  */
 
-import { useState } from "react";
-import { CircleCheck, History } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { AlertTriangle, CircleCheck, History, RefreshCw, ShieldCheck, X } from "lucide-react";
 import { Button } from "@/components/motion/button";
 import { Loader } from "@/components/motion/loader";
+import { Switch } from "@/components/motion/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/motion/tooltip";
-import { api } from "../api";
+import { cn } from "@/lib/utils";
+import { api, type RetractChange, type RewindPreviewResult, type SnapshotItem, type SnapshotOverview } from "../api";
 import {
-  ConfirmCard,
+  IconButton,
   PanelEmpty,
   PanelError,
   PanelLoading,
@@ -26,27 +29,161 @@ import {
 } from "./shared";
 import { usePanelStrings } from "./use-panel-strings";
 
-type Snapshot = { id: string; label: string; at: number; files: number };
+const SNAPSHOT_CACHE_LIMIT = 32;
+const COLD_SPINNER_DELAY_MS = 150;
+const snapshotsCache = new Map<string, SnapshotOverview>();
 
-export function SnapshotsPanel({ sessionId }: { sessionId: string }) {
+function storeSnapshotsCache(sessionId: string, overview: SnapshotOverview): void {
+  if (snapshotsCache.has(sessionId)) snapshotsCache.delete(sessionId);
+  snapshotsCache.set(sessionId, overview);
+  while (snapshotsCache.size > SNAPSHOT_CACHE_LIMIT) {
+    const oldest = snapshotsCache.keys().next().value;
+    if (oldest === undefined) break;
+    snapshotsCache.delete(oldest);
+  }
+}
+
+const ACTION_LABEL = {
+  create: "snapshotsActionCreate",
+  modify: "snapshotsActionRestore",
+  delete: "snapshotsActionDelete",
+} as const;
+
+const ACTION_CLASS = {
+  create: "text-pen-green",
+  modify: "text-amber-600 dark:text-amber-400",
+  delete: "text-pen-pink",
+} as const;
+
+interface PendingRewind {
+  snapshot: SnapshotItem;
+  preview: RewindPreviewResult | null;
+  previewError: string | null;
+  loading: boolean;
+  changedNotice: boolean;
+  mode: "files" | "retract";
+}
+
+function PreviewFileRow({
+  change,
+  label,
+}: {
+  change: RetractChange;
+  label: string;
+}) {
+  return (
+    <li className="flex items-center gap-2 rounded px-1.5 py-1 text-caption hover:bg-hover/60">
+      <span className={cn("shrink-0 font-medium", ACTION_CLASS[change.action])}>{label}</span>
+      <span className="min-w-0 flex-1 truncate font-mono text-foreground" title={change.path}>
+        {change.path}
+      </span>
+      {typeof change.added === "number" || typeof change.removed === "number" ? (
+        <span className="shrink-0 font-mono tabular-nums text-tertiary">
+          {change.added ? <span className="text-pen-green">+{change.added}</span> : null}
+          {change.added && change.removed ? " " : null}
+          {change.removed ? <span className="text-pen-pink">−{change.removed}</span> : null}
+        </span>
+      ) : null}
+    </li>
+  );
+}
+
+export function SnapshotsPanel({ sessionId, refreshKey = 0 }: { sessionId: string; refreshKey?: number }) {
   const { t } = usePanelStrings();
   const state = useAsync(() => api.snapshots(sessionId), [sessionId]);
-  const [pending, setPending] = useState<Snapshot | null>(null);
+  const [pending, setPending] = useState<PendingRewind | null>(null);
   const [busy, setBusy] = useState(false);
-  const [result, setResult] = useState<{ restored: number; removed: number } | null>(null);
+  const [statusNote, setStatusNote] = useState<{
+    restored: number;
+    removed: number;
+    safetySaved: boolean;
+    unchanged: boolean;
+  } | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
 
-  const rewind = async (snapshot: Snapshot) => {
+  useEffect(() => {
+    if (state.data) storeSnapshotsCache(sessionId, state.data);
+  }, [sessionId, state.data]);
+
+  const seenRefresh = useRef(refreshKey);
+  const { reload } = state;
+  useEffect(() => {
+    if (seenRefresh.current === refreshKey) return;
+    seenRefresh.current = refreshKey;
+    reload();
+  }, [refreshKey, reload]);
+
+  useEffect(() => {
+    setPending(null);
+    setFailure(null);
+    setStatusNote(null);
+  }, [sessionId]);
+
+  const overview = state.data ?? snapshotsCache.get(sessionId) ?? null;
+  const [showColdLoading, setShowColdLoading] = useState(false);
+  useEffect(() => {
+    if (!(state.loading && overview === null)) {
+      setShowColdLoading(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setShowColdLoading(true), COLD_SPINNER_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [state.loading, overview]);
+
+  const loadPreview = async (snapshot: SnapshotItem, mode: "files" | "retract", changedNotice = false) => {
+    setFailure(null);
+    setStatusNote(null);
+    setPending({ snapshot, preview: null, previewError: null, loading: true, changedNotice, mode });
+    try {
+      const preview = await api.rewindPreview(sessionId, snapshot.id);
+      setPending((current) => {
+        if (!current || current.snapshot.id !== snapshot.id) return current;
+        if (!preview.ok) {
+          return { ...current, loading: false, preview: null, previewError: preview.error || t("snapshotsFailed") };
+        }
+        return { ...current, loading: false, preview, previewError: null };
+      });
+    } catch (error) {
+      setPending((current) => {
+        if (!current || current.snapshot.id !== snapshot.id) return current;
+        return { ...current, loading: false, preview: null, previewError: errorText(error) };
+      });
+    }
+  };
+
+  const confirmRewind = async () => {
+    const preview = pending?.preview;
+    if (!pending || pending.loading || !preview) return;
+    const target = pending;
     setBusy(true);
     setFailure(null);
-    setResult(null);
+    setStatusNote(null);
     try {
-      const data = await api.rewind(sessionId, snapshot.id);
+      const expect = {
+        restored: preview.restored,
+        removed: preview.removed,
+      };
+      const data = await api.rewind(sessionId, target.snapshot.id, {
+        expect,
+        mode: target.mode,
+      });
       if (data.ok === false) {
+        if (data.code === "rewind-changed" || data.code === "retract-changed") {
+          setBusy(false);
+          await loadPreview(target.snapshot, target.mode, true);
+          return;
+        }
         setFailure(data.error || t("snapshotsFailed"));
+        setPending(null);
         return;
       }
-      setResult({ restored: data.restored.length, removed: data.removed.length });
+      setPending(null);
+      setStatusNote({
+        restored: data.restored.length,
+        removed: data.removed.length,
+        safetySaved: Boolean(data.safetyId),
+        unchanged: data.unchanged === true,
+      });
       state.reload();
     } catch (error) {
       setFailure(errorText(error));
@@ -55,74 +192,206 @@ export function SnapshotsPanel({ sessionId }: { sessionId: string }) {
     }
   };
 
-  if (state.loading) return <PanelLoading />;
-  if (state.error) return <PanelError message={state.error} onRetry={state.reload} />;
-  const snapshots = state.data?.snapshots ?? [];
-  if (snapshots.length === 0) return <PanelEmpty>{t("snapshotsEmpty")}</PanelEmpty>;
+  if (state.loading && overview === null) {
+    return showColdLoading ? <PanelLoading /> : <div className="min-h-24" />;
+  }
+  if (state.error && overview === null) return <PanelError message={state.error} onRetry={state.reload} />;
+
+  const snapshots = overview?.snapshots ?? [];
+  const sshRemote = overview?.sshRemote === true;
+  const disabledReason = overview?.disabledReason ?? null;
+
+  const titleOf = (snapshot: SnapshotItem): string => {
+    if (snapshot.kind === "safety") return t("snapshotsSafetyLabel");
+    if (typeof snapshot.messageN === "number") return t("snapshotsBeforeMessage", { n: snapshot.messageN });
+    return snapshot.label;
+  };
 
   return (
-    <div className="flex flex-col gap-2">
-      {failure ? <PanelError message={failure} /> : null}
-      {result ? (
-        <p role="status" className="flex items-start gap-2 text-caption text-success">
-          <CircleCheck className="size-icon-s shrink-0" aria-hidden="true" />
-          <span className="min-w-0">
-            {t("snapshotsRestored", { count: result.restored })}{" "}
-            {t("snapshotsRemoved", { count: result.removed })}
-          </span>
-        </p>
+    <div className="flex flex-col gap-2.5" data-testid="snapshots-panel">
+      <div className="flex items-center justify-between gap-2">
+        <span className="min-w-0 truncate text-caption text-tertiary tabular-nums">
+          {snapshots.length > 0 ? `${snapshots.length}` : ""}
+        </span>
+        <IconButton
+          label={t("refresh")}
+          onClick={() => state.reload()}
+          testId="snapshots-refresh"
+          className="size-7"
+        >
+          <RefreshCw className={cn("size-icon-s", state.loading && "animate-spin")} aria-hidden="true" />
+        </IconButton>
+      </div>
+
+      {sshRemote ? (
+        <div className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-caption text-amber-700 dark:text-amber-300" data-testid="snapshots-ssh-notice">
+          <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+          <span className="min-w-0">{t("snapshotsSshNotice")}</span>
+        </div>
       ) : null}
-      {busy ? (
-        <div className="flex items-center gap-2 text-caption text-muted-foreground">
-          <Loader variant="dots" size={16} label={t("working")} />
-          <span>{t("working")}</span>
+
+      {failure ? <PanelError message={failure} /> : null}
+
+      {statusNote ? (
+        <div role="status" className="flex items-start gap-2 rounded-md border border-border bg-card px-2.5 py-2 text-caption text-success" data-testid="snapshots-status">
+          <CircleCheck className="mt-0.5 size-icon-s shrink-0" aria-hidden="true" />
+          <div className="min-w-0 flex-1 space-y-0.5">
+            {statusNote.unchanged ? (
+              <p>{t("snapshotsUnchanged")}</p>
+            ) : (
+              <p>
+                {t("snapshotsRestored", { count: statusNote.restored })}{" "}
+                {t("snapshotsRemoved", { count: statusNote.removed })}
+              </p>
+            )}
+            {statusNote.safetySaved ? (
+              <p className="text-tertiary">{t("snapshotsSafetySaved")}</p>
+            ) : null}
+          </div>
         </div>
       ) : null}
 
       {pending ? (
-        <ConfirmCard
-          title={t("snapshotsConfirm", { label: pending.label })}
-          confirmLabel={t("snapshotsRewind")}
-          busy={busy}
-          onCancel={() => setPending(null)}
-          onConfirm={() => {
-            const snapshot = pending;
-            setPending(null);
-            void rewind(snapshot);
-          }}
-        />
+        <div className="flex flex-col gap-2 rounded-lg border border-border bg-card p-3" data-testid="snapshots-confirm">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <p className="text-body font-medium text-foreground">
+                {t("snapshotsConfirm", { label: titleOf(pending.snapshot) })}
+              </p>
+              {pending.snapshot.summary ? (
+                <p className="mt-0.5 truncate text-caption text-tertiary">{pending.snapshot.summary}</p>
+              ) : null}
+            </div>
+            <button
+              type="button"
+              aria-label={t("cancel")}
+              disabled={busy}
+              onClick={() => setPending(null)}
+              className="grid size-6 shrink-0 place-items-center rounded text-muted-foreground hover:bg-hover hover:text-foreground"
+            >
+              <X className="size-3.5" aria-hidden="true" />
+            </button>
+          </div>
+
+          {pending.changedNotice ? (
+            <p className="rounded bg-amber-500/10 px-2 py-1.5 text-caption text-amber-700 dark:text-amber-300">
+              {t("snapshotsPreviewChanged")}
+            </p>
+          ) : null}
+
+          {pending.loading ? (
+            <div className="flex items-center gap-2 py-2 text-caption text-muted-foreground">
+              <Loader variant="dots" size={16} label={t("snapshotsPreviewLoading")} />
+              <span>{t("snapshotsPreviewLoading")}</span>
+            </div>
+          ) : pending.previewError ? (
+            <PanelError message={pending.previewError} onRetry={() => void loadPreview(pending.snapshot, pending.mode)} />
+          ) : pending.preview ? (
+            <>
+              {pending.preview.changes.length === 0 && pending.preview.restored.length === 0 && pending.preview.removed.length === 0 ? (
+                <p className="rounded bg-muted/50 px-2.5 py-2 text-caption text-muted-foreground" data-testid="snapshots-no-changes">
+                  {t("snapshotsNoChanges")}
+                </p>
+              ) : (
+                <ul className="max-h-48 overflow-y-auto rounded-md border border-border bg-background/60 p-1" data-testid="snapshots-preview-list">
+                  {pending.preview.changes.map((change) => (
+                    <PreviewFileRow key={`${change.action}:${change.path}`} change={change} label={t(ACTION_LABEL[change.action])} />
+                  ))}
+                </ul>
+              )}
+
+              {pending.snapshot.canRetract ? (
+                <label className="flex cursor-pointer items-center justify-between gap-2 rounded-md border border-border bg-muted/35 px-2.5 py-2 text-caption text-foreground">
+                  <span className="min-w-0">
+                    {pending.mode === "retract" ? t("snapshotsModeRetract") : t("snapshotsModeFiles")}
+                  </span>
+                  <Switch
+                    checked={pending.mode === "retract"}
+                    disabled={busy}
+                    onCheckedChange={(checked) => {
+                      setPending((current) => (current ? { ...current, mode: checked ? "retract" : "files" } : current));
+                    }}
+                    data-testid="snapshots-mode-retract"
+                  />
+                </label>
+              ) : null}
+
+              <div className="flex items-center justify-end gap-2 pt-0.5">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => setPending(null)}
+                >
+                  {t("cancel")}
+                </Button>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => void confirmRewind()}
+                  data-testid="snapshots-confirm-apply"
+                >
+                  {busy ? <Loader variant="dots" size={14} label={t("working")} /> : null}
+                  <span>{pending.mode === "retract" ? t("snapshotsRewindAll") : t("snapshotsRewindFilesOnly")}</span>
+                </Button>
+              </div>
+            </>
+          ) : null}
+        </div>
       ) : null}
 
-      <ul className="flex flex-col gap-1">
-        {snapshots.map((snapshot) => (
-          <li key={snapshot.id} className="rounded-md border border-border bg-card px-2 py-1">
-            <div className="flex items-center gap-2">
-              <History className="size-icon-s shrink-0 text-tertiary" aria-hidden="true" />
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <span className="min-w-0 flex-1 truncate text-body">
-                    {snapshot.label}
-                  </span>
-                </TooltipTrigger>
-                <TooltipContent side="top">{snapshot.label}</TooltipContent>
-              </Tooltip>
-            </div>
-            <div className="mt-1 flex items-center gap-2">
-              <span className="min-w-0 flex-1 truncate text-caption tabular-nums text-tertiary">
-                {formatTime(snapshot.at)} · {t("snapshotsFiles", { count: snapshot.files })}
-              </span>
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={busy}
-                onClick={() => setPending(snapshot)}
-              >
-                {t("snapshotsRewind")}
-              </Button>
-            </div>
-          </li>
-        ))}
-      </ul>
+      {snapshots.length === 0 ? (
+        disabledReason ? (
+          <div className="rounded-md border border-border bg-card px-3 py-2.5 text-caption" data-testid="snapshots-disabled">
+            <p className="font-medium text-foreground">{t("snapshotsDisabledTitle")}</p>
+            <p className="mt-1 break-words text-muted-foreground">{disabledReason}</p>
+          </div>
+        ) : (
+          <PanelEmpty>{t("snapshotsEmpty")}</PanelEmpty>
+        )
+      ) : (
+        <ul className="flex flex-col gap-1.5" data-testid="snapshots-list">
+          {snapshots.map((snapshot) => (
+            <li key={snapshot.id} className="rounded-md border border-border bg-card px-2.5 py-2">
+              <div className="flex items-center gap-2">
+                {snapshot.kind === "safety" ? (
+                  <ShieldCheck className="size-icon-s shrink-0 text-pen-green" aria-hidden="true" />
+                ) : (
+                  <History className="size-icon-s shrink-0 text-tertiary" aria-hidden="true" />
+                )}
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <span className="min-w-0 flex-1 truncate text-body font-medium text-foreground">
+                      {titleOf(snapshot)}
+                    </span>
+                  </TooltipTrigger>
+                  <TooltipContent side="top">{titleOf(snapshot)}</TooltipContent>
+                </Tooltip>
+              </div>
+              {snapshot.summary ? (
+                <p className="mt-0.5 truncate pl-6 text-caption text-muted-foreground" title={snapshot.summary}>
+                  {snapshot.summary}
+                </p>
+              ) : null}
+              <div className="mt-1.5 flex items-center gap-2 pl-6">
+                <span className="min-w-0 flex-1 truncate text-caption tabular-nums text-tertiary">
+                  {formatTime(snapshot.at)} · {t("snapshotsFiles", { count: snapshot.files })}
+                </span>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => void loadPreview(snapshot, "files")}
+                  data-testid={`snapshots-rewind-${snapshot.id}`}
+                >
+                  {t("snapshotsRewind")}
+                </Button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }

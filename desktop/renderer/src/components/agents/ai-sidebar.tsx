@@ -64,6 +64,7 @@ export function AISidebar({
   onExpandedChange,
   movable = true,
   renamable = () => true,
+  animate = true,
   renderIcon,
   renderMenu,
   renderAction,
@@ -391,8 +392,8 @@ export function AISidebar({
         className,
       )}
     >
-      <AnimatePresence initial={false}>
-        {flat.map((row) => (
+      {(() => {
+        const list = flat.map((row) => (
           <ResourceRow
             key={row.item.id}
             row={row}
@@ -406,6 +407,7 @@ export function AISidebar({
             renaming={renamingId === row.item.id}
             movable={movable}
             renamable={renamable(row.item)}
+            animate={animate}
             onFocus={() => setFocusedId(row.item.id)}
             onSelect={() => select(row.item.id)}
             onToggle={() => toggle(row.item.id)}
@@ -480,8 +482,9 @@ export function AISidebar({
               else rowRefs.current.delete(row.item.id);
             }}
           />
-        ))}
-      </AnimatePresence>
+        ));
+        return animate ? <AnimatePresence initial={false}>{list}</AnimatePresence> : list;
+      })()}
 
       {draggingId ? (
         <div
