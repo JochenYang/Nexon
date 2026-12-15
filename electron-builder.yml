@@ -33,6 +33,9 @@ files:
   - desktop/notice-preload.js
   - desktop/notice-sound.js
   - desktop/notice.html
+  - desktop/overlay.js
+  - desktop/overlay-preload.js
+  - desktop/overlay.html
   - desktop/build/icon.png
   - dist/**                       # the compiled CLI the shell runs as `nexon web --background`
   - desktop/renderer/dist/**      # the built page

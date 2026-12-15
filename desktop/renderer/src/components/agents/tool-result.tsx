@@ -171,7 +171,7 @@ export function ToolResultOutput({
       code={stripAnsi(children)}
       language={language}
       className={cn(
-        "whitespace-pre-wrap break-words text-foreground/80",
+        "whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-foreground/80",
         className,
       )}
     />

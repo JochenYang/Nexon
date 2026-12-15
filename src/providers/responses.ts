@@ -24,6 +24,7 @@ import {
   type Provider,
 } from "../provider.js";
 import { sanitizeText, sanitizeUrl } from "../trace.js";
+import { limitRequestImages } from "./image-limit.js";
 
 export interface ResponsesOptions {
   /**
@@ -687,7 +688,7 @@ export class OpenAIResponsesProvider implements Provider {
     opts: ChatOpts | undefined,
     stream: boolean,
   ): Block {
-    const converted = convertInput(messages);
+    const converted = convertInput(limitRequestImages(messages, 12).messages);
     const body: Block = {
       model: this.model && this.model !== "" ? this.model : cfg.model,
       input: converted.input,

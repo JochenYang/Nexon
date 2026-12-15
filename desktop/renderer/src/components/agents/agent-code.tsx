@@ -200,7 +200,7 @@ export function AgentCode({
   return (
     <pre
       className={cn(
-        "scrollbar-visible m-0 overflow-x-auto whitespace-pre font-mono text-xs leading-5 text-foreground/85",
+        "scrollbar-visible m-0 min-w-0 max-w-full overflow-x-auto whitespace-pre font-mono text-xs leading-5 text-foreground/85",
         className,
       )}
     >

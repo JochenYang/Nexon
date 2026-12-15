@@ -125,7 +125,7 @@ export interface SidebarProps {
 /** The sidebar never shrinks below this: the tree's rows need their icon, label and menu to fit. */
 const MIN_SIDEBAR_WIDTH = 12 * 16;
 /** Smallest expanded standalone-tasks dock height, and minimum headroom kept for the projects pane. */
-const MIN_TASKS_HEIGHT = 96;
+const MIN_TASKS_HEIGHT = 72;
 const MIN_PROJECTS_HEIGHT = 96;
 const SIDEBAR_FOLD_KEY = "nexon.sidebar.v2";
 const LEGACY_SIDEBAR_FOLD_KEY = "nexon.sidebar.v1";
@@ -926,7 +926,9 @@ export function Sidebar({
               data-testid="sidebar-tasks"
               style={
                 canResizeTasks
-                  ? { maxHeight: tasksHeight > 0 ? `min(${tasksHeight}px, calc(100% - ${MIN_PROJECTS_HEIGHT}px))` : "38%" }
+                  ? tasksHeight > 0
+                    ? { height: `min(${tasksHeight}px, calc(100% - ${MIN_PROJECTS_HEIGHT}px))` }
+                    : { maxHeight: "38%" }
                   : undefined
               }
               className={cn(
@@ -941,7 +943,11 @@ export function Sidebar({
                   onDragStart={() => {
                     tasksHeightAtDragStart.current = tasksGroupRef.current?.getBoundingClientRect().height ?? (tasksHeight || MIN_TASKS_HEIGHT);
                   }}
-                  onDrag={(delta) => setTasksHeight(clampTasksHeight(tasksHeightAtDragStart.current - delta))}
+                  onDrag={(delta) => {
+                    if (Math.abs(delta) < 1) return;
+                    setTasksHeight(clampTasksHeight(tasksHeightAtDragStart.current - delta));
+                  }}
+                  onDoubleClick={() => setTasksHeight(0)}
                 />
               ) : null}
               <CategoryHeading

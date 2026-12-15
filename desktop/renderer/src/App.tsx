@@ -3915,7 +3915,7 @@ function ChangesCard({ files, cwd, sessionId, source }: {
           {t("reviewChanges")}
         </Button>
       </div>
-      <AgentDisclosure open={open} className="grid gap-0.5 pl-3">
+      <AgentDisclosure open={open} className="grid min-w-0 grid-cols-1 gap-0.5 pl-3">
         {files.map((file) => <ChangedFile key={file.path} file={file} cwd={cwd} sessionId={sessionId} source={source} />)}
       </AgentDisclosure>
     </div>
@@ -4447,7 +4447,7 @@ function StepRow({ item }: { item: ToolRow }) {
         : undefined),
   });
   return (
-    <div data-testid="step-row" data-state={item.status} className="w-full">
+    <div data-testid="step-row" data-state={item.status} className="w-full min-w-0">
       <button
         ref={ref}
         type="button"
@@ -4457,14 +4457,14 @@ function StepRow({ item }: { item: ToolRow }) {
         className={cn(STEP_LINE, "disabled:cursor-default disabled:hover:text-muted-foreground")}
       >
         <span className="grid size-3.5 shrink-0 place-items-center"><StepIcon status={item.status} /></span>
-        <span data-line className="min-w-0 truncate text-caption">{line}</span>
+        <span data-line className="min-w-0 max-w-[min(34rem,100%)] truncate text-caption">{line}</span>
         {canOpen ? <RowTriangle open={open} /> : null}
         {/* The triangle and the time both belong to the name: nothing of a step sits at the far end. */}
         {elapsed !== null ? <span className="shrink-0 text-caption tabular-nums text-tertiary">{elapsed}</span> : null}
       </button>
       {canOpen ? (
         <AgentDisclosure open={open} className="px-1">
-          <div className="max-h-56 overflow-auto pb-1">
+          <div className="max-h-56 min-w-0 overflow-y-auto overflow-x-hidden pb-1">
             {wholeCommand ? <ToolResultOutput language="bash">{command}</ToolResultOutput> : null}
             {cut && !wholeCommand ? (
               <p className="break-all px-2 pb-1 text-caption text-tertiary">{line}</p>
@@ -4579,7 +4579,7 @@ function StepGroup({ rows, cwd, sessionId, onApprove, showThinking, active = fal
     }
   };
   return (
-    <div data-testid="step-group" data-open={open ? "true" : "false"} className="w-full">
+    <div data-testid="step-group" data-open={open ? "true" : "false"} className="w-full min-w-0">
       <button
         ref={toggleRef}
         type="button"
@@ -4601,13 +4601,13 @@ function StepGroup({ rows, cwd, sessionId, onApprove, showThinking, active = fal
                   ? <Ban className="size-3" aria-hidden="true" />
                   : <Check className="size-3" aria-hidden="true" />}
         </span>
-        <span data-line className={cn("min-w-0 truncate text-caption", working && !reduce && "animate-pulse")}>{label}</span>
+        <span data-line className={cn("min-w-0 max-w-[min(38rem,100%)] truncate text-caption", working && !reduce && "animate-pulse")}>{label}</span>
         <RowTriangle open={open} />
         {/* The triangle and the time both belong to the name: nothing of a step sits at the far end. */}
         {elapsed !== null ? <span className="shrink-0 text-caption tabular-nums text-tertiary">{elapsed}</span> : null}
       </button>
       <AgentDisclosure open={open} className="pl-3">
-        <div className="grid min-w-0 gap-0.5">
+        <div className="grid min-w-0 grid-cols-1 gap-0.5">
           {rows.map(({ item }, rowIndex) => (item.kind === "tool"
             ? <StepRow key={item.id} item={item} />
             : <ThreadItem key={item.id} item={item} cwd={cwd} sessionId={sessionId} live={active && rowIndex === rows.length - 1}
@@ -4723,7 +4723,7 @@ function ScheduledRow({ item }: { item: Extract<Item, { kind: "scheduled" }> }) 
         <RowTriangle open={open} />
         <span className="min-w-0 truncate text-caption text-tertiary">{item.prompt}</span>
       </button>
-      <AgentDisclosure open={open} className="grid gap-1 px-1">
+      <AgentDisclosure open={open} className="grid min-w-0 grid-cols-1 gap-1 px-1">
         <p data-testid="scheduled-prompt" className="whitespace-pre-wrap break-words border-l border-border pl-2 text-caption text-muted-foreground">
           {item.prompt}
         </p>
@@ -4934,7 +4934,7 @@ const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current,
                 );
               }
               return (
-                <div key={item.id} className="w-full">
+                <div key={item.id} className="w-full min-w-0">
                   <ThreadItem
                     item={item}
                     cwd={cwd}
@@ -5431,7 +5431,7 @@ const ThreadItem = memo(function ThreadItem({ item, cwd, sessionId, live, onAppr
         tool={item.command}
         title={item.stale ? t("approvalStaleTitle") : t("approvalTitle")}
         description={
-          <div className="grid gap-0.5">
+          <div className="grid min-w-0 grid-cols-1 gap-0.5">
             {/* A grant the person gave before no longer covers what this command would touch now:
                 the card says so instead of asking as if it had never been allowed. */}
             {item.stale ? (

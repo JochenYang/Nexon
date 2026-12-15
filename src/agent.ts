@@ -1566,7 +1566,11 @@ export class Agent {
           ? { scheduler: this.scheduler, home: this.home, defaultWorkdir: this.cfg.workdir }
           : undefined,
         browser: { ...this.browser, enabled: loadSettings(this.home).browser_enabled !== false },
-        computer: { budget: this.computerBudget, enabled: loadSettings(this.home).computer_enabled !== false },
+        computer: {
+          budget: this.computerBudget,
+          enabled: loadSettings(this.home).computer_enabled !== false,
+          foregroundEnabled: loadSettings(this.home).computer_foreground_enabled !== false,
+        },
         ...(this.sshTarget() ? { ssh: { target: this.sshTarget()! } } : {}),
       });
       else if (foreignRunner) result = await foreignRunner(tc.name, args, signal);

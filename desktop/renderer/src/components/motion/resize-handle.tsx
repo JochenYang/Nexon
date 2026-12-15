@@ -17,6 +17,8 @@ export interface ResizeHandleProps {
   onDragStart?: () => void;
   /** Called once the drag is over, for a region that saves its size only then. */
   onDragEnd?: () => void;
+  /** Called on double-click, e.g. to reset a custom size back to auto. */
+  onDoubleClick?: () => void;
   className?: string;
 }
 
@@ -28,7 +30,7 @@ export interface ResizeHandleProps {
  * The pointer is captured for the drag, so moving fast past the edge still follows it, and the
  * page does not select text while the drag lasts. The cursor the drag shows is the edge's own.
  */
-export function ResizeHandle({ side, onDrag, onDragStart, onDragEnd, className }: ResizeHandleProps) {
+export function ResizeHandle({ side, onDrag, onDragStart, onDragEnd, onDoubleClick, className }: ResizeHandleProps) {
   // The pointer's position when the drag began, or null when there is no drag.
   const start = useRef<number | null>(null);
   // The drag handlers read the latest callbacks without re-binding, so a region that re-renders on
@@ -102,9 +104,10 @@ export function ResizeHandle({ side, onDrag, onDragStart, onDragEnd, className }
       onPointerMove={move}
       onPointerUp={up}
       onPointerCancel={up}
+      onDoubleClick={onDoubleClick}
       className={cn(
         "group/resize absolute z-10 touch-none",
-        side === "top" && "inset-x-0 top-0 h-1.5 cursor-row-resize",
+        side === "top" && "inset-x-0 top-0 h-2 cursor-row-resize",
         side === "right" && "inset-y-0 right-0 w-1.5 cursor-col-resize",
         side === "left" && "inset-y-0 left-0 w-1.5 cursor-col-resize",
         className,

@@ -3090,9 +3090,11 @@ export function decideBuiltinTool(
   }
   if (name === "computer") {
     // Driving the desktop changes the outside world, so it follows the write rule: plan mode
-    // refuses it, confirm asks every time (a grant covers one batch, never the next), and the
-    // unattended modes let it run within the turn budget the tool itself enforces.
+    // refuses it, confirm asks every time (a grant covers one batch, never the next), and
+    // foreground control (`foreground: true`) also asks in autonomous mode before touching the
+    // person's live screen.
     if (mode === "plan") return { action: "deny", reason: "plan" };
+    if (row.foreground === true && (mode === "confirm" || mode === "autonomous")) return { action: "ask", reason: "confirm" };
     if (mode === "confirm") return { action: "ask", reason: "confirm" };
     return { action: "allow" };
   }

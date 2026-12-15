@@ -1,4 +1,5 @@
 import { REASONING_EFFORTS, type Config, type ChatMessage, type ContentPart, type ModelReply, type ReasoningEffort, type ToolArguments, type ToolCall, type Usage } from "./types.js";
+import { limitRequestImages } from "./providers/image-limit.js";
 import { sanitizeText, sanitizeUrl } from "./trace.js";
 
 export interface ChatOpts {
@@ -41,8 +42,38 @@ export function backoffDelayMs(
 
 /** How long one call may spend retrying by default: a person waiting on it should not wait forever. */
 export const DEFAULT_RETRY_BUDGET_MS = 300_000;
+/** Per-chunk idle timeout on streaming OpenAI Chat calls; keeps long outputs alive while catching stalled sockets. */
+const CHAT_IDLE_TIMEOUT_MS = 180_000;
+/** Cap outgoing historical images on OpenAI wire formats so immortal sessions do not re-upload megabytes of old screenshots. */
+const MAX_WIRE_IMAGES = 12;
 /** The longest `Retry-After` this harness will honour; a longer one is treated as this. */
 export const RETRY_AFTER_MAX_MS = 60_000;
+
+function linkIdleAbort(signal: AbortSignal | undefined, timeoutMs: number): {
+  signal: AbortSignal;
+  touch: () => void;
+  cancel: () => void;
+} {
+  const ctl = new AbortController();
+  const forward = () => ctl.abort(signal?.reason);
+  if (signal) {
+    if (signal.aborted) ctl.abort(signal.reason);
+    else signal.addEventListener("abort", forward, { once: true });
+  }
+  const reason = Object.assign(new Error(`request timed out after ${Math.round(timeoutMs / 1000)}s without data`), { idle: true });
+  let timer = setTimeout(() => ctl.abort(reason), timeoutMs);
+  return {
+    signal: ctl.signal,
+    touch: () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => ctl.abort(reason), timeoutMs);
+    },
+    cancel: () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", forward);
+    },
+  };
+}
 
 /**
  * The wait a response asks for, from its `Retry-After` header. Both forms are accepted: a number of
@@ -320,6 +351,7 @@ function feedSSE(
   isReconnect: boolean,
   key: string | undefined,
   onEvent?: (e: unknown) => void,
+  onChunk?: () => void,
 ): Promise<boolean> {
   const reader = res.getReader();
   const decoder = new TextDecoder();
@@ -401,6 +433,7 @@ function feedSSE(
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
+      onChunk?.();
       buf += decoder.decode(value, { stream: true });
       let nl: number;
       while ((nl = buf.indexOf("\n")) >= 0) {
@@ -527,8 +560,9 @@ export class OpenAIChatProvider implements Provider {
     opts?: ChatOpts,
   ): Promise<ModelReply> {
     const url = `${requestBase(cfg, this.options.baseUrl)}/chat/completions`;
+    const bounded = limitRequestImages(messages, MAX_WIRE_IMAGES).messages;
     const body = {
-      model: requestModel(cfg, this.options.model), messages: chatWireMessages(messages), tools,
+      model: requestModel(cfg, this.options.model), messages: chatWireMessages(bounded), tools,
       tool_choice: opts?.toolChoice ?? "auto",
       stream: true, temperature: 0,
       stream_options: { include_usage: true },
@@ -546,10 +580,11 @@ export class OpenAIChatProvider implements Provider {
     let budgetHit = false;
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const linked = linkIdleAbort(opts?.signal, CHAT_IDLE_TIMEOUT_MS);
       try {
         const res = await fetch(url, {
           method: "POST", headers, body: JSON.stringify(body),
-          signal: opts?.signal ?? AbortSignal.timeout(300_000),
+          signal: linked.signal,
           // A redirect could carry the Authorization header to another host.
           redirect: "manual",
         });
@@ -562,7 +597,8 @@ export class OpenAIChatProvider implements Provider {
           throw withRetryAfter(err, res);
         }
         if (!res.body) throw new Error("empty response body");
-        const complete = await feedSSE(res.body, state, attempt > 0, key, onEvent);
+        linked.touch();
+        const complete = await feedSSE(res.body, state, attempt > 0, key, onEvent, linked.touch);
         if (complete || state.sawFinish) return stateToReply(state);
         // The person stopped the turn: the stream closing is that, not a drop worth reconnecting
         // to. Reconnecting would ask the model again after they said to stop.
@@ -575,10 +611,13 @@ export class OpenAIChatProvider implements Provider {
         // A stop is not a failure to retry: the backoff below would only make the person wait
         // seconds for a turn they already ended, and the retries cannot succeed.
         if (opts?.signal?.aborted) throw e;
+        if ((e as { idle?: unknown } | null)?.idle === true) break;
         const status = (e as { status?: number }).status;
         if (status && status < 500 && status !== 429) break; // non-retryable
         if (attempt >= maxRetries) break;
         onEvent?.({ type: "retry", reason: "error", attempt: attempt + 1, maxRetries });
+      } finally {
+        linked.cancel();
       }
       if (attempt < maxRetries) {
         // The person may have stopped the turn while the error was being handled; a wait they
@@ -621,7 +660,11 @@ export class OpenAIJsonProvider implements Provider {
       method: "POST",
       headers: authHeader(cfg, this.options.apiKey),
       body: JSON.stringify({
-        model: requestModel(cfg, this.options.model), messages: chatWireMessages(messages), tools, tool_choice: opts?.toolChoice ?? "auto", temperature: 0,
+        model: requestModel(cfg, this.options.model),
+        messages: chatWireMessages(limitRequestImages(messages, MAX_WIRE_IMAGES).messages),
+        tools,
+        tool_choice: opts?.toolChoice ?? "auto",
+        temperature: 0,
         ...reasoningField(cfg),
         ...maxTokensField(this.options.maxOutput),
       }),

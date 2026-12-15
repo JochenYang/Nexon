@@ -1,0 +1,259 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline'">
+<title>Nexon overlay</title>
+<style>
+  :root {
+    --pill-bg: rgba(24, 24, 27, 0.86);
+    --pill-border: rgba(255, 255, 255, 0.16);
+    --pill-text: #f4f4f5;
+    --pill-muted: #a1a1aa;
+    --accent: #38bdf8;
+    --accent-ring: rgba(56, 189, 248, 0.42);
+    --warn: #f59e0b;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  html, body {
+    margin: 0;
+    width: 100%;
+    height: 100%;
+    background: transparent;
+    overflow: hidden;
+    pointer-events: none;
+    user-select: none;
+    font: 12.5px/1.35 var(--sans);
+    -webkit-font-smoothing: antialiased;
+  }
+  #hud {
+    position: fixed;
+    top: 14px;
+    left: 50%;
+    transform: translateX(-50%) translateY(-8px);
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    padding: 7px 14px;
+    border-radius: 999px;
+    background: var(--pill-bg);
+    border: 1px solid var(--pill-border);
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.34);
+    backdrop-filter: blur(10px);
+    color: var(--pill-text);
+    opacity: 0;
+    transition: opacity 0.18s ease, transform 0.18s ease, border-color 0.18s ease;
+  }
+  #hud.visible {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+  }
+  #hud.takeover {
+    border-color: rgba(245, 158, 11, 0.55);
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 0 0 var(--accent-ring);
+    animation: pulse 1.5s infinite;
+    flex: none;
+  }
+  #hud.takeover .dot {
+    background: var(--warn);
+    animation: none;
+    box-shadow: 0 0 8px rgba(245, 158, 11, 0.7);
+  }
+  .tag {
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: rgba(56, 189, 248, 0.16);
+    color: #bae6fd;
+    font-size: 11.5px;
+    font-weight: 500;
+    max-width: 180px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .tag:empty { display: none; }
+  .hint {
+    color: var(--pill-muted);
+    font-size: 11.5px;
+  }
+  #stage {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    overflow: visible;
+  }
+  .reticle {
+    position: fixed;
+    width: 44px;
+    height: 44px;
+    margin-left: -22px;
+    margin-top: -22px;
+    border-radius: 50%;
+    border: 2px solid var(--accent);
+    background: rgba(56, 189, 248, 0.12);
+    box-shadow: 0 0 18px rgba(56, 189, 248, 0.35);
+    animation: ring 0.68s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  }
+  .reticle::after {
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 6px;
+    height: 6px;
+    margin-left: -3px;
+    margin-top: -3px;
+    border-radius: 50%;
+    background: #ffffff;
+    box-shadow: 0 0 4px var(--accent);
+  }
+  @keyframes pulse {
+    0% { box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.6); }
+    70% { box-shadow: 0 0 0 7px rgba(56, 189, 248, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(56, 189, 248, 0); }
+  }
+  @keyframes ring {
+    0% { opacity: 0.95; transform: scale(0.45); }
+    65% { opacity: 0.9; transform: scale(1.05); }
+    100% { opacity: 0; transform: scale(1.3); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .dot, .reticle { animation: none; }
+  }
+</style>
+</head>
+<body>
+<svg id="stage"></svg>
+<div id="hud">
+  <span class="dot"></span>
+  <span id="label"></span>
+  <span id="tag" class="tag"></span>
+  <span id="hint" class="hint"></span>
+</div>
+<script>
+"use strict";
+const hud = document.getElementById("hud");
+const label = document.getElementById("label");
+const tag = document.getElementById("tag");
+const hint = document.getElementById("hint");
+const stage = document.getElementById("stage");
+const zh = String(navigator.language || "").toLowerCase().startsWith("zh");
+
+const TEXT = zh ? {
+  active: "Nexon 前台操控中",
+  hint: "移动鼠标或按 Esc 立即接管",
+  takeover: "已停止 · 控制权已交还给你",
+  done: "本步操作完成",
+  click: "点击",
+  double_click: "双击",
+  move: "移动光标",
+  drag: "拖拽",
+  scroll: "滚动",
+  type: "输入文本",
+  key: "快捷键",
+  wait: "等待界面响应",
+  tree: "读取控件树",
+  invoke: "触发控件",
+  set_value: "写入控件值",
+} : {
+  active: "Nexon controlling foreground",
+  hint: "Move mouse or press Esc to take over",
+  takeover: "Stopped · Control returned to you",
+  done: "Step complete",
+  click: "Click",
+  double_click: "Double click",
+  move: "Move cursor",
+  drag: "Drag",
+  scroll: "Scroll",
+  type: "Typing",
+  key: "Key",
+  wait: "Waiting for UI",
+  tree: "Inspecting UI",
+  invoke: "Invoke control",
+  set_value: "Set value",
+};
+
+function spawnRing(x, y, doubleRing = false) {
+  const mk = (delay) => {
+    const el = document.createElement("div");
+    el.className = "reticle";
+    el.style.left = `${x}px`;
+    el.style.top = `${y}px`;
+    if (delay) el.style.animationDelay = `${delay}ms`;
+    document.body.appendChild(el);
+    setTimeout(() => el.remove(), 750 + delay);
+  };
+  mk(0);
+  if (doubleRing) mk(140);
+}
+
+function drawDrag(x, y, x2, y2) {
+  stage.innerHTML = "";
+  const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
+  line.setAttribute("x1", String(x));
+  line.setAttribute("y1", String(y));
+  line.setAttribute("x2", String(x2));
+  line.setAttribute("y2", String(y2));
+  line.setAttribute("stroke", "#38bdf8");
+  line.setAttribute("stroke-width", "2.5");
+  line.setAttribute("stroke-dasharray", "6 5");
+  line.setAttribute("stroke-linecap", "round");
+  stage.appendChild(line);
+  spawnRing(x, y);
+  spawnRing(x2, y2, false);
+  setTimeout(() => { stage.innerHTML = ""; }, 750);
+}
+
+window.nexonOverlay?.onEvent((ev) => {
+  if (!ev || typeof ev !== "object") return;
+  if (ev.kind === "start") {
+    hud.classList.remove("takeover");
+    label.textContent = TEXT.active;
+    tag.textContent = "";
+    hint.textContent = TEXT.hint;
+    hud.classList.add("visible");
+    return;
+  }
+  if (ev.kind === "action" && ev.action) {
+    hud.classList.remove("takeover");
+    label.textContent = TEXT.active;
+    hint.textContent = TEXT.hint;
+    hud.classList.add("visible");
+    const a = ev.action;
+    const base = TEXT[a.kind] || a.kind || "";
+    tag.textContent = a.kind === "key" && a.keys ? `${base}: ${a.keys}` : base;
+    if (a.kind === "drag" && typeof a.x === "number" && typeof a.y === "number" && typeof a.x2 === "number" && typeof a.y2 === "number") {
+      drawDrag(a.x, a.y, a.x2, a.y2);
+    } else if (typeof a.x === "number" && typeof a.y === "number") {
+      spawnRing(a.x, a.y, a.kind === "double_click");
+    }
+    return;
+  }
+  if (ev.kind === "takeover") {
+    hud.classList.add("takeover");
+    label.textContent = TEXT.takeover;
+    tag.textContent = "";
+    hint.textContent = "";
+    hud.classList.add("visible");
+    return;
+  }
+  if (ev.kind === "end") {
+    if (!hud.classList.contains("takeover")) {
+      tag.textContent = TEXT.done;
+      setTimeout(() => hud.classList.remove("visible"), 500);
+    } else {
+      setTimeout(() => hud.classList.remove("visible"), 950);
+    }
+  }
+});
+</script>
+</body>
+</html>

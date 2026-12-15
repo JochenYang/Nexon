@@ -158,6 +158,8 @@ async function main() {
         });
         child.on("error", () => { /* reported by the next screenshot being unchanged */ });
         child.unref();
+      } else if (kind === "tree" || kind === "invoke" || kind === "set_value") {
+        return { ok: false, error: `${kind} is currently supported on Windows only; use screenshot + coordinates on Linux`, ran };
       } else {
         return { ok: false, error: `unknown action kind: ${String(kind)}`, ran };
       }

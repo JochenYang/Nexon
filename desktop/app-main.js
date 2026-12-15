@@ -94,6 +94,7 @@ function startUpdateChecks() {
 
 const recovery = require("./recovery");
 const { createNotices } = require("./notice");
+const { createOverlay } = require("./overlay");
 let win = null;
 // Child windows. The approval window is modal to the main one and holds the request it was opened
 // for; the quick window is a small always-on-top launcher; file windows only ever show text.
@@ -671,6 +672,11 @@ async function browserPage() {
  */
 async function runBrowserAction(action, args) {
   if (typeof action !== "string" || action === "") return { ok: false, note: "no action was given" };
+
+  if (action === "computer_overlay") {
+    await computerOverlay.handle(args.event);
+    return { ok: true };
+  }
 
   if (action === "open") {
     const url = browserAddress(args.url);
@@ -1562,6 +1568,7 @@ function createWindow(url) {
     win = null;
     // The main window is the application: its children must not outlive it, or a hidden launcher or a
     // file view would keep the process (and the local service) alive with no window of its own.
+    try { computerOverlay.close(); } catch { /* quitting */ }
     for (const child of [approvalWin, quickWin, ...fileWindows]) {
       try { if (child && !child.isDestroyed()) child.destroy(); } catch { /* closing */ }
     }
@@ -1695,6 +1702,7 @@ const notices = createNotices({ BrowserWindow, screen: require("electron").scree
     win.focus();
     if (id) tell("session", id);
   } });
+const computerOverlay = createOverlay({ BrowserWindow, screen: require("electron").screen, platform: process.platform });
 ipcMain.on("notify", (event, title, body, id, look) => {
   if (!trusted(event) || !win || win.isFocused()) return;
   look = look && typeof look === "object" ? look : {};
@@ -1800,6 +1808,7 @@ if (!app.requestSingleInstanceLock()) {
     // A normal quit needs no screenshot for a later crash; keeping it would leave window content on disk.
     diagnostics.clearFrame(lastFramePath);
     try { globalShortcut.unregisterAll(); } catch { /* already gone */ }
+    try { computerOverlay.close(); } catch { /* quitting */ }
     for (const child of [approvalWin, quickWin, ...fileWindows]) {
       try { if (child && !child.isDestroyed()) child.destroy(); } catch { /* quitting */ }
     }

@@ -24,7 +24,7 @@ import { SCHEDULE_TOOL, runScheduleTool, type ScheduleToolOptions, type Schedule
 import { BROWSER_TOOL, runBrowser, type BrowserBridge, type BrowserOutcome } from "./browser.js";
 import {
   COMPUTER_TOOL, MAX_COMPUTER_CALLS_PER_TURN, computerBatchForbidden, parseComputerBatch,
-  runComputerBatch, type ComputerExecutorOptions,
+  runComputerBatch, type ComputerExecutorOptions, type ComputerOverlayEvent,
 } from "../computer.js";
 import {
   runRemoteEdit, runRemoteFind, runRemoteGrep, runRemoteRead, runRemoteWrite,
@@ -211,6 +211,7 @@ function redactArgs(name: string, args: unknown): unknown {
     return {
       actions: actions.length,
       kinds: actions.map((a) => (a && typeof a === "object" && "kind" in a ? String((a as { kind?: unknown }).kind) : "?")).join(","),
+      ...(args.foreground === true ? { foreground: true } : {}),
       ...(launches.length ? { launches } : {}),
       ...(typeof args.rationale === "string" ? { rationale: args.rationale.slice(0, 120) } : {}),
     };
@@ -239,7 +240,7 @@ export interface BuiltinToolOptions {
    * The computer tool's executor seam and its per-turn budget box. The box is the caller's:
    * the agent holds one across a turn and zeroes it when the person's next message starts.
    */
-  computer?: ComputerExecutorOptions & { budget?: { used: number }; enabled?: boolean };
+  computer?: ComputerExecutorOptions & { budget?: { used: number }; enabled?: boolean; foregroundEnabled?: boolean };
   /** The SSH connection this session's files live on; absent means this disk. */
   ssh?: { target: RemoteFileTarget };
 }
@@ -350,11 +351,25 @@ export async function runBuiltinTool(
     }
     const parsed = parseComputerBatch(args);
     if (!parsed.ok || !parsed.batch) return { ok: false, text: `[computer] refused: ${parsed.reason ?? "the batch could not be read"}.` };
+    if (parsed.batch.foreground && options.computer?.foregroundEnabled === false) {
+      return { ok: false, text: "[computer] foreground desktop input is turned off in Settings; nothing was run." };
+    }
     const forbidden = computerBatchForbidden(parsed.batch);
     if (forbidden) return { ok: false, text: `[computer] refused: ${forbidden}.` };
     if (budget) budget.used += 1;
     const { budget: _box, ...executor } = options.computer ?? {};
-    const outcome = await runComputerBatch(parsed.batch, { ...executor, signal });
+    const bridge = options.browser?.bridge;
+    const onOverlay = executor.onOverlay ?? (bridge && parsed.batch.foreground
+      ? (event: ComputerOverlayEvent) => {
+          void (options.browser?.fetch ?? fetch)(`${bridge.url}/api/browser`, {
+            method: "POST",
+            headers: { "content-type": "application/json", Authorization: `Bearer ${bridge.token}` },
+            body: JSON.stringify({ action: "computer_overlay", event }),
+            signal: AbortSignal.timeout(1500),
+          }).catch(() => {});
+        }
+      : undefined);
+    const outcome = await runComputerBatch(parsed.batch, { ...executor, ...(onOverlay ? { onOverlay } : {}), signal });
     return {
       ok: outcome.ok,
       text: outcome.text,

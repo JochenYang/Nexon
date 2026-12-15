@@ -2,12 +2,13 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 
 import {
-  MAX_COMPUTER_CALLS_PER_TURN, computerBatchForbidden, describeComputerBatch,
+  closeComputerHelper, MAX_COMPUTER_CALLS_PER_TURN, computerBatchForbidden, describeComputerBatch,
   parseComputerBatch, runComputerBatch, type ComputerBatch,
 } from "../src/computer.js";
+after(() => closeComputerHelper());
 import { decideBuiltinTool } from "../src/policy.js";
 import { runBuiltinTool } from "../src/tools/index.js";
 
@@ -92,12 +93,21 @@ test("credential prompts, terminals by sight and the system key are refused", ()
   assert.equal(computerBatchForbidden(batch([{ kind: "click", x: 1, y: 1 }], "open the settings page")), null);
 });
 
-test("the mode decides: plan refuses, confirm asks, the rest allow", () => {
+test("the mode decides: plan refuses, confirm asks, the rest allow; foreground asks in autonomous too", () => {
   const args = { actions: [{ kind: "click", x: 1, y: 1 }] };
   assert.equal(decideBuiltinTool("computer", args, "plan").action, "deny");
   assert.equal(decideBuiltinTool("computer", args, "confirm").action, "ask");
   assert.equal(decideBuiltinTool("computer", args, "autonomous").action, "allow");
   assert.equal(decideBuiltinTool("computer", args, "full").action, "allow");
+
+  const fgArgs = { actions: [{ kind: "click", x: 1, y: 1 }], foreground: true };
+  assert.equal(decideBuiltinTool("computer", fgArgs, "plan").action, "deny");
+  assert.equal(decideBuiltinTool("computer", fgArgs, "confirm").action, "ask");
+  assert.equal(decideBuiltinTool("computer", fgArgs, "autonomous").action, "ask");
+  assert.equal(decideBuiltinTool("computer", fgArgs, "full").action, "allow");
+  assert.equal(parseComputerBatch({ actions: [{ kind: "screenshot" }], foreground: "yes" }).ok, false);
+  assert.equal(parseComputerBatch({ actions: [{ kind: "screenshot" }], foreground: true }).batch?.foreground, true);
+  assert.match(describeComputerBatch({ actions: [{ kind: "screenshot" }], foreground: true }), /\[foreground\]/);
 });
 
 test("a batch runs through the helper and its screenshot comes back as an image part", async () => {
@@ -132,6 +142,7 @@ test("a batch runs through the helper and its screenshot comes back as an image 
     assert.equal(refused.ok, false);
     assert.match(refused.text, /refused/);
   } finally {
+    closeComputerHelper();
     fs.rmSync(path.dirname(helper), { recursive: true, force: true });
   }
 });
@@ -171,7 +182,117 @@ test("the turn budget refuses the call after the limit, before any helper runs",
     assert.equal(outcome.ok, false);
     assert.match(outcome.text, /budget for one turn is spent/);
     assert.equal(fs.existsSync(path.join(path.dirname(helper), "seen.json")), false, "the helper never ran");
+
+    const disabledFg = await runBuiltinTool(
+      "computer",
+      { actions: [{ kind: "screenshot" }], foreground: true },
+      undefined,
+      { computer: { helperPath: helper, foregroundEnabled: false } },
+    );
+    assert.equal(disabledFg.ok, false);
+    assert.match(disabledFg.text, /foreground desktop input is turned off/);
+    assert.equal(fs.existsSync(path.join(path.dirname(helper), "seen.json")), false, "disabled foreground helper never ran");
   } finally {
+    closeComputerHelper();
     fs.rmSync(path.dirname(helper), { recursive: true, force: true });
+  }
+});
+
+test("tree, invoke and set_value validate inputs, keep password checks, and forward UI trees", async () => {
+  assert.match(String(parseComputerBatch({ actions: [{ kind: "invoke" }] }).reason), /element_id/);
+  assert.match(String(parseComputerBatch({ actions: [{ kind: "invoke", element_id: "1/2", action: "explode" }] }).reason), /invoke action/);
+  assert.match(String(parseComputerBatch({ actions: [{ kind: "set_value", element_id: "1/2" }] }).reason), /needs the text/);
+
+  const parsed = parseComputerBatch({
+    actions: [
+      { kind: "tree", window: "Music", max_elements: 9999, max_depth: 99 },
+      { kind: "set_value", element_id: "42/7", text: "hello" },
+      { kind: "invoke", element_id: "42/8", action: "toggle" },
+    ],
+  });
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.batch?.actions[0]?.max_elements, 500);
+  assert.equal(parsed.batch?.actions[0]?.max_depth, 30);
+
+  assert.match(
+    String(computerBatchForbidden({ actions: [{ kind: "set_value", element_id: "42/7", text: "my password" }] })),
+    /password/,
+  );
+  assert.equal(
+    computerBatchForbidden({ actions: [{ kind: "launch", path: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", args: ["--user-data-dir=C:\\tmp\\prof"] }] }),
+    null,
+    "desktop browsers may be launched when requested",
+  );
+
+  const helper = fakeHelper(JSON.stringify({
+    ok: true,
+    desktop: "NexonShadow-1",
+    width: 640,
+    height: 360,
+    windows: 1,
+    tree: "[42/7] Edit \"Search\" @(100,40) [set_value]",
+    treeTruncated: true,
+  }));
+  try {
+    const outcome = await runComputerBatch({ actions: [{ kind: "tree" }] }, { helperPath: helper });
+    assert.equal(outcome.ok, true);
+    assert.match(outcome.text, /\[ui-tree\]/);
+    assert.match(outcome.text, /\[42\/7\] Edit "Search"/);
+    assert.match(outcome.text, /tree truncated/);
+  } finally {
+    closeComputerHelper();
+    fs.rmSync(path.dirname(helper), { recursive: true, force: true });
+  }
+});
+
+test("until_stable wait flag parses cleanly and overlay stream events forward without breaking batch results", async () => {
+  const parsed = parseComputerBatch({
+    actions: [{ kind: "wait", ms: 2000, until_stable: true }, { kind: "screenshot" }],
+    foreground: true,
+  });
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.batch?.actions[0]?.until_stable, true);
+  assert.equal(parsed.batch?.actions[0]?.ms, 2000);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-computer-overlay-"));
+  const helper = path.join(dir, "helper.mjs");
+  fs.writeFileSync(helper, `
+    process.stdout.write(JSON.stringify({ ok: true, ready: true, desktop: "FakeShadow" }) + "\\n");
+    process.stdin.on("data", (chunk) => {
+      for (const line of chunk.toString("utf8").split("\\n").filter(Boolean)) {
+        process.stdout.write(JSON.stringify({ overlay: { kind: "start", screenW: 1920, screenH: 1080, outW: 1280, outH: 720, actionsCount: 1 } }) + "\\n");
+        process.stdout.write(JSON.stringify({ overlay: { kind: "action", action: { kind: "click", x: 500, y: 300 }, screenW: 1920, screenH: 1080, outW: 1280, outH: 720 } }) + "\\n");
+        process.stdout.write(JSON.stringify({ overlay: { kind: "end" } }) + "\\n");
+        process.stdout.write(JSON.stringify({ ok: true, desktop: "the foreground desktop", width: 1280, height: 720, windows: 2 }) + "\\n");
+      }
+    });
+    process.stdin.on("end", () => process.exit(0));
+  `, "utf8");
+  try {
+    const events: string[] = [];
+    const posted: unknown[] = [];
+    const viaTool = await runBuiltinTool(
+      "computer",
+      { actions: [{ kind: "click", x: 500, y: 300 }, { kind: "wait", ms: 1500, until_stable: true }], foreground: true },
+      undefined,
+      {
+        browser: {
+          bridge: { url: "http://127.0.0.1:19999", token: "tok" },
+          fetch: (async (_url: unknown, init?: RequestInit) => {
+            const body = JSON.parse(String(init?.body ?? "{}"));
+            posted.push(body);
+            if (body?.event?.kind) events.push(String(body.event.kind));
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+          }) as typeof fetch,
+        },
+        computer: { helperPath: helper },
+      },
+    );
+    assert.equal(viaTool.ok, true, viaTool.text);
+    assert.deepEqual(events, ["start", "action", "end"]);
+    assert.equal((posted[0] as { action?: string })?.action, "computer_overlay");
+  } finally {
+    closeComputerHelper();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

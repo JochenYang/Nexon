@@ -860,6 +860,8 @@ export interface Settings {
   next_question?: boolean | null;
   /** Master switch for the computer tool; absent or true means offered. */
   computer_enabled?: boolean | null;
+  /** Whether foreground desktop input fallback (`foreground: true`) may be requested. */
+  computer_foreground_enabled?: boolean | null;
   /** Master switch for the built-in browser tool; absent or true means offered when attached. */
   browser_enabled?: boolean | null;
   model?: string | null;
@@ -950,7 +952,7 @@ const SETTINGS_KEYS = new Set([
   "model", "provider", "worker_model", "worker_provider", "worker_effort", "language", "reasoning_effort", "scheduled_mode",
   "terminal_shell", "terminal_prompt", "auto_compact", "auto_compact_threshold", "model_max_retries", "model_retry_budget_s", "search_url", "websearch_enabled", "disabled_tools",
   "enabled_skills", "show_thinking", "send_while_running", "font_scale", "keybindings", "update_channel", "update_url", "subagents", "subagent_overrides",
-  "permission_rules", "computer_enabled", "browser_enabled",
+  "permission_rules", "computer_enabled", "computer_foreground_enabled", "browser_enabled",
 ]);
 
 export function settingsPath(home = nexonHome()): string {

@@ -1054,6 +1054,7 @@ export class WebHub {
         web_theme: s.web_theme ?? "light",
         progress_updates: s.progress_updates ?? true,
         computer_enabled: s.computer_enabled !== false,
+        computer_foreground_enabled: s.computer_foreground_enabled !== false,
         browser_enabled: s.browser_enabled !== false,
         next_question: s.next_question ?? false,
         language: s.language ?? "system",
@@ -2105,7 +2106,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       "notify", "web_theme", "progress_updates", "next_question",
       "model", "language", "reasoning_effort", "provider", "terminal_prompt", "auto_compact",
       "auto_compact_threshold", "model_max_retries", "model_retry_budget_s",
-      "font_scale", "keybindings", "update_channel", "update_url", "computer_enabled", "browser_enabled",
+      "font_scale", "keybindings", "update_channel", "update_url", "computer_enabled", "computer_foreground_enabled", "browser_enabled",
     ]);
     // A shell is chosen from what this machine has: an id that is not one of them would leave
     // every new terminal with a tab that cannot open. Clearing the choice (null) is always allowed.
