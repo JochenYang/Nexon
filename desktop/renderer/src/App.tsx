@@ -2592,6 +2592,71 @@ function Workbench({ settings, changeSetting }: {
     previousTurns.current = next;
     return next;
   }, [items]);
+  const THREAD_WINDOW_THRESHOLD = 30;
+  const INITIAL_VISIBLE_TURNS = 24;
+  const EARLIER_TURNS_STEP = 20;
+  const threadViewportRef = useRef<HTMLElement>(null);
+  const topSentinelRef = useRef<HTMLDivElement>(null);
+  const prependAnchorRef = useRef<{ prevScrollHeight: number; prevScrollTop: number } | null>(null);
+  const [shownTurnsCount, setShownTurnsCount] = useState(INITIAL_VISIBLE_TURNS);
+  useEffect(() => {
+    setShownTurnsCount(INITIAL_VISIBLE_TURNS);
+    prependAnchorRef.current = null;
+  }, [sessionId]);
+  const hiddenTurns = turns.length > THREAD_WINDOW_THRESHOLD
+    ? Math.max(0, turns.length - shownTurnsCount)
+    : 0;
+  const visibleTurns = useMemo(
+    () => (hiddenTurns > 0 ? turns.slice(hiddenTurns) : turns),
+    [hiddenTurns, turns],
+  );
+  const loadEarlierTurns = useCallback((count: number) => {
+    const viewport = threadViewportRef.current;
+    if (viewport) {
+      prependAnchorRef.current = {
+        prevScrollHeight: viewport.scrollHeight,
+        prevScrollTop: viewport.scrollTop,
+      };
+    }
+    setShownTurnsCount((current) => current + count);
+  }, []);
+  useLayoutEffect(() => {
+    const anchor = prependAnchorRef.current;
+    const viewport = threadViewportRef.current;
+    if (!anchor || !viewport) return;
+    prependAnchorRef.current = null;
+    const delta = viewport.scrollHeight - anchor.prevScrollHeight;
+    if (delta > 0) {
+      viewport.scrollTop = anchor.prevScrollTop + delta;
+    }
+  }, [visibleTurns.length]);
+  useEffect(() => {
+    const sentinel = topSentinelRef.current;
+    const viewport = threadViewportRef.current;
+    if (!sentinel || !viewport || !placed || hiddenTurns <= 0) return;
+    if (typeof IntersectionObserver === "undefined") return;
+    let armed = false;
+    // Wait one frame after placement so bottom scroll settles before watching top intersection.
+    const armFrame = requestAnimationFrame(() => { armed = true; });
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (!armed) return;
+        const entry = entries[0];
+        if (!entry?.isIntersecting) return;
+        // Never prepend while still anchored at the bottom before user scrolls upward.
+        if (viewport.scrollHeight > viewport.clientHeight + 40 && viewport.scrollTop + viewport.clientHeight >= viewport.scrollHeight - 20) {
+          return;
+        }
+        loadEarlierTurns(EARLIER_TURNS_STEP);
+      },
+      { root: viewport, rootMargin: "320px 0px 0px 0px", threshold: 0 },
+    );
+    observer.observe(sentinel);
+    return () => {
+      cancelAnimationFrame(armFrame);
+      observer.disconnect();
+    };
+  }, [placed, hiddenTurns, loadEarlierTurns]);
   /** The number of the last message the person sent: what a fork from the end of a turn leaves out. */
   const lastUserMessage = useMemo(
     () => turns.reduce((last, turn) => (turn.user?.kind === "user" && typeof turn.user.n === "number" && turn.user.n > last ? turn.user.n : last), 0),
@@ -3033,6 +3098,7 @@ function Workbench({ settings, changeSetting }: {
           <MessageScroller
             data-testid="thread"
             className="min-h-0 flex-1"
+            viewportRef={threadViewportRef}
             viewportClassName="scrollbar-visible px-5"
             contentClassName="mx-auto flex min-h-full w-full max-w-5xl select-text flex-col gap-3 py-6"
             followOutput
@@ -3128,24 +3194,54 @@ function Workbench({ settings, changeSetting }: {
                 </AlertContent>
               </Alert>
             )}
-            {turns.map((turn, at) => (
-              <TurnBlock
-                key={turn.user?.id ?? `turn-${at}`}
-                turn={turn}
-                cwd={session?.cwd ?? ""}
-                sessionId={sessionId}
-                busy={busy}
-                current={at === turns.length - 1}
-                attachments={attachmentItems}
-                onApprove={approve}
-                // The callback itself, not a wrapper made here: a new function on every render would
-                // redraw every turn of the conversation on every keystroke in the composer.
-                onRetract={askRetract}
-                onFork={forkSession}
-                lastUserMessage={lastUserMessage}
-                showThinking={settings.show_thinking === true}
-              />
-            ))}
+            {hiddenTurns > 0 ? (
+              <div
+                ref={topSentinelRef}
+                data-testid="thread-earlier-banner"
+                className="flex flex-wrap items-center justify-center gap-2 rounded-lg border border-border/70 bg-muted/40 px-3 py-1.5 text-caption text-muted-foreground"
+              >
+                <span>{t("earlierTurnsNotice", { count: hiddenTurns })}</span>
+                <button
+                  type="button"
+                  onClick={() => loadEarlierTurns(Math.min(EARLIER_TURNS_STEP, hiddenTurns))}
+                  data-testid="thread-load-earlier"
+                  className="rounded px-1.5 py-0.5 font-medium text-foreground hover:bg-hover"
+                >
+                  {t("loadEarlierTurns", { count: Math.min(EARLIER_TURNS_STEP, hiddenTurns) })}
+                </button>
+                {hiddenTurns > EARLIER_TURNS_STEP ? (
+                  <button
+                    type="button"
+                    onClick={() => loadEarlierTurns(hiddenTurns)}
+                    data-testid="thread-load-all"
+                    className="rounded px-1.5 py-0.5 text-muted-foreground hover:bg-hover hover:text-foreground"
+                  >
+                    {t("loadAllTurns")}
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+            {visibleTurns.map((turn, at) => {
+              const turnIndex = hiddenTurns + at;
+              return (
+                <TurnBlock
+                  key={turn.user?.id ?? `turn-${turnIndex}`}
+                  turn={turn}
+                  cwd={session?.cwd ?? ""}
+                  sessionId={sessionId}
+                  busy={busy}
+                  current={turnIndex === turns.length - 1}
+                  attachments={attachmentItems}
+                  onApprove={approve}
+                  // The callback itself, not a wrapper made here: a new function on every render would
+                  // redraw every turn of the conversation on every keystroke in the composer.
+                  onRetract={askRetract}
+                  onFork={forkSession}
+                  lastUserMessage={lastUserMessage}
+                  showThinking={settings.show_thinking === true}
+                />
+              );
+            })}
             {/* What the agent is doing while the turn runs: one line that stays for the whole turn
                 and says which of its states it is in — thinking, running a command, waiting for an
                 answer, writing the reply. */}
@@ -4854,7 +4950,10 @@ const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current,
     .filter((run) => run.tools > 1)
     .flatMap((run) => run.rows.map((row) => [row.index, run] as const)));
   return (
-    <>
+    <div
+      className="flex flex-col gap-3"
+      style={current ? undefined : { contentVisibility: "auto", containIntrinsicSize: "auto 260px" }}
+    >
       {user?.kind === "user" ? (
         // The message and its own actions under it, flush with the bubble's right edge. The
         // wrapper is what the hover is on: the actions show while the pointer is on the bubble or
@@ -4963,7 +5062,7 @@ const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current,
           </MessageContent>
         </Message>
       ) : null}
-    </>
+    </div>
   );
 });
 
