@@ -2,14 +2,16 @@
 
 /** General, Appearance and Shortcuts: the pages whose settings are a handful of choices. */
 
-import { useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useEffect, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { Button } from "@/components/motion/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/motion/select";
 import { Switch } from "@/components/motion/switch";
 import { LOCALES, LOCALE_NAMES } from "../../i18n";
 import { bridge } from "../../TitleBar";
-import { Card, Keys, Row } from "../shared";
+import { Card, Input, Keys, Row } from "../shared";
 import { useSettingsStrings } from "../use-settings-strings";
+
+const RETRY_PRESETS = new Set([0, 1, 2, 3, 5, 8]);
 
 export interface ChoicePageProps {
   settings: Record<string, unknown>;
@@ -19,6 +21,33 @@ export interface ChoicePageProps {
 export function GeneralPage({ settings, change }: ChoicePageProps) {
   const { t } = useSettingsStrings();
   const [note, setNote] = useState("");
+  const savedRetries = typeof settings.model_max_retries === "number" ? settings.model_max_retries : null;
+  const [customRetriesMode, setCustomRetriesMode] = useState(
+    () => savedRetries !== null && !RETRY_PRESETS.has(savedRetries),
+  );
+  const [customRetriesText, setCustomRetriesText] = useState(
+    () => (savedRetries !== null ? String(savedRetries) : "3"),
+  );
+  useEffect(() => {
+    if (savedRetries !== null && !RETRY_PRESETS.has(savedRetries)) {
+      setCustomRetriesMode(true);
+      setCustomRetriesText(String(savedRetries));
+    }
+  }, [savedRetries]);
+  const isCustomRetries = customRetriesMode || (savedRetries !== null && !RETRY_PRESETS.has(savedRetries));
+  const selectRetriesValue = isCustomRetries ? "custom" : savedRetries !== null ? String(savedRetries) : "auto";
+  const parsedCustomRetries = /^\d+$/.test(customRetriesText.trim()) ? Number(customRetriesText.trim()) : NaN;
+  const customRetriesBad = customRetriesText.trim() !== ""
+    && (!Number.isInteger(parsedCustomRetries) || parsedCustomRetries < 0 || parsedCustomRetries > 999);
+  const commitCustomRetries = () => {
+    const trimmed = customRetriesText.trim();
+    if (trimmed === "") {
+      setCustomRetriesText(savedRetries !== null ? String(savedRetries) : "3");
+      return;
+    }
+    if (!Number.isInteger(parsedCustomRetries) || parsedCustomRetries < 0 || parsedCustomRetries > 999) return;
+    if (parsedCustomRetries !== savedRetries) void change("model_max_retries", parsedCustomRetries);
+  };
   return (
     <>
       <Card title={t("cardConversation")}>
@@ -44,6 +73,94 @@ export function GeneralPage({ settings, change }: ChoicePageProps) {
             ariaLabel={t("autoCompact")}
             onCheckedChange={(on) => change("auto_compact", on)}
           />
+        </Row>
+        <Row label={t("autoCompactThreshold")} hint={t("autoCompactThresholdHint")}>
+          <Select
+            value={typeof settings.auto_compact_threshold === "number" ? String(settings.auto_compact_threshold) : "auto"}
+            disabled={settings.auto_compact === false}
+            onValueChange={(value) => change("auto_compact_threshold", value === "auto" ? null : Number(value))}
+          >
+            <SelectTrigger compact className="w-44" aria-label={t("autoCompactThreshold")} data-testid="auto-compact-threshold-select">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="auto">{t("autoCompactThresholdAuto")}</SelectItem>
+              <SelectItem value="80">80%</SelectItem>
+              <SelectItem value="85">85%</SelectItem>
+              <SelectItem value="90">90%</SelectItem>
+              <SelectItem value="95">95%</SelectItem>
+            </SelectContent>
+          </Select>
+        </Row>
+        <Row label={t("modelMaxRetries")} hint={t("modelMaxRetriesHint")}>
+          <div className="flex items-center gap-2">
+            <Select
+              value={selectRetriesValue}
+              onValueChange={(value) => {
+                if (value === "custom") {
+                  setCustomRetriesMode(true);
+                  setCustomRetriesText(savedRetries !== null ? String(savedRetries) : "3");
+                  return;
+                }
+                setCustomRetriesMode(false);
+                void change("model_max_retries", value === "auto" ? null : Number(value));
+              }}
+            >
+              <SelectTrigger compact className="w-52" aria-label={t("modelMaxRetries")} data-testid="model-max-retries-select">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="auto">{t("modelMaxRetriesAuto")}</SelectItem>
+                <SelectItem value="0">{t("modelMaxRetriesNone")}</SelectItem>
+                <SelectItem value="1">{t("modelMaxRetriesCount", { count: 1 })}</SelectItem>
+                <SelectItem value="2">{t("modelMaxRetriesCount", { count: 2 })}</SelectItem>
+                <SelectItem value="3">{t("modelMaxRetriesCount", { count: 3 })}</SelectItem>
+                <SelectItem value="5">{t("modelMaxRetriesCount", { count: 5 })}</SelectItem>
+                <SelectItem value="8">{t("modelMaxRetriesCount", { count: 8 })}</SelectItem>
+                <SelectItem value="custom">{t("modelMaxRetriesCustom")}</SelectItem>
+              </SelectContent>
+            </Select>
+            {isCustomRetries ? (
+              <Input
+                value={customRetriesText}
+                onChange={setCustomRetriesText}
+                onBlur={commitCustomRetries}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") commitCustomRetries();
+                  else if (event.key === "Escape") {
+                    event.stopPropagation();
+                    setCustomRetriesText(savedRetries !== null ? String(savedRetries) : "3");
+                  }
+                }}
+                inputMode="numeric"
+                placeholder="0–999"
+                error={customRetriesBad}
+                aria-label={t("modelMaxRetriesCustom")}
+                data-testid="model-max-retries-custom"
+                className="w-20"
+                classNames={{ input: "text-center font-mono text-caption" }}
+              />
+            ) : null}
+          </div>
+        </Row>
+        <Row label={t("modelRetryBudget")} hint={t("modelRetryBudgetHint")}>
+          <Select
+            value={typeof settings.model_retry_budget_s === "number" ? String(settings.model_retry_budget_s) : "auto"}
+            onValueChange={(value) => change("model_retry_budget_s", value === "auto" ? null : Number(value))}
+          >
+            <SelectTrigger compact className="w-44" aria-label={t("modelRetryBudget")} data-testid="model-retry-budget-select">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="auto">{t("modelRetryBudgetAuto")}</SelectItem>
+              <SelectItem value="60">{t("modelRetryBudgetMinutes", { minutes: 1 })}</SelectItem>
+              <SelectItem value="300">{t("modelRetryBudgetMinutes", { minutes: 5 })}</SelectItem>
+              <SelectItem value="900">{t("modelRetryBudgetMinutes", { minutes: 15 })}</SelectItem>
+              <SelectItem value="1800">{t("modelRetryBudgetMinutes", { minutes: 30 })}</SelectItem>
+              <SelectItem value="3600">{t("modelRetryBudgetMinutes", { minutes: 60 })}</SelectItem>
+              <SelectItem value="0">{t("modelRetryBudgetUnlimited")}</SelectItem>
+            </SelectContent>
+          </Select>
         </Row>
         {/* Off unless it was turned on: a thought is a line while the model is thinking, and the
             line stays only when the person asked to keep thoughts. */}

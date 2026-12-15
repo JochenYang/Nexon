@@ -49,6 +49,18 @@ test("the goal route pauses, resumes and clears the goal of one session", async 
     const gone = await post(`${id}/goal/resume`);
     assert.equal(gone.status, 409);
     assert.equal(gone.body.code, "no-goal");
+
+    const controller = running.hub.controller(id);
+    assert.ok(controller);
+    const seen: unknown[] = [];
+    const off = controller.subscribe((ev) => {
+      if (ev.type === "goal") seen.push(ev.goal);
+    });
+    writeGoal(sessionDir, goal);
+    controller.agent.observeGoal({ objective: goal.objective, status: "active", limits: {} });
+    off();
+    assert.equal(seen.length, 1, "controller emitted live goal update event");
+    assert.equal((seen[0] as { objective?: string }).objective, "from the bar");
   } finally {
     running.hub.close();
     running.http.close();

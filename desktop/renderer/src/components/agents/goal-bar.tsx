@@ -6,6 +6,7 @@
  * resuming sit here because they are the person's call about the goal, not the model's.
  */
 
+import { useState } from "react";
 import { Flag, Pause, Play, X } from "lucide-react";
 import { TooltipButton } from "@/components/tooltip-button";
 import { cn } from "@/lib/utils";
@@ -37,6 +38,7 @@ export function GoalBar({
   onAction: (action: "pause" | "resume" | "clear") => void;
 }) {
   const paused = goal.status === "paused";
+  const [expanded, setExpanded] = useState(false);
   return (
     <div
       data-testid="goal-bar"
@@ -46,16 +48,22 @@ export function GoalBar({
       )}
     >
       <Flag className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-      <div className="min-w-0 flex-1">
-        <div className="flex items-baseline gap-2">
+      <button
+        type="button"
+        onClick={() => setExpanded((open) => !open)}
+        title={goal.objective}
+        aria-expanded={expanded}
+        className="min-w-0 flex-1 text-left outline-none"
+      >
+        <div className={cn("flex gap-2", expanded ? "items-start" : "items-baseline")}>
           <span className="shrink-0 text-xs font-medium uppercase tracking-wide text-muted-foreground">{title}</span>
-          <span className="truncate font-medium">{goal.objective}</span>
+          <span className={cn("font-medium", expanded ? "whitespace-pre-wrap break-words" : "truncate")}>{goal.objective}</span>
         </div>
         <div className="truncate text-xs text-muted-foreground">
           {statusLabel}
           {goal.usage.length > 0 ? ` · ${goal.usage.join(" · ")}` : ""}
         </div>
-      </div>
+      </button>
       {goal.status === "active" ? (
         <TooltipButton label={pauseLabel} onClick={() => onAction("pause")} className="shrink-0">
           <Pause className="size-4" aria-hidden />

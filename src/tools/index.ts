@@ -189,6 +189,11 @@ function redactArgs(name: string, args: unknown): unknown {
       ...(typeof args.label === "string" ? { label: args.label } : {}),
       ...(action === "click" && typeof args.text === "string" ? { text: args.text } : {}),
       ...(action === "type" && typeof args.text === "string" ? { chars: args.text.length } : {}),
+      ...(action === "scroll" && typeof args.direction === "string" ? { direction: args.direction } : {}),
+      ...(action === "press" && typeof args.key === "string" ? { key: args.key } : {}),
+      ...(action === "read" && typeof args.offset === "number" ? { offset: args.offset } : {}),
+      ...(action === "wait" && typeof args.text === "string" ? { text: args.text } : {}),
+      ...(action === "wait" && typeof args.timeout_ms === "number" ? { timeout_ms: args.timeout_ms } : {}),
     };
   }
   // A computer batch on the card names its actions and counts, never the text it would type:

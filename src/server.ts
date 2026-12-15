@@ -61,7 +61,7 @@ import {
 import { builtinToolSummaries, runWebsearch, searchEndpointOf } from "./tools/index.js";
 import type { BrowserBridge } from "./tools/browser.js";
 import {
-  BUILTIN_SUBAGENTS, agentFileSlots, agentFilesOf, installedSubagentOverrides, installedSubagents, singleLine,
+  BUILTIN_SUBAGENTS, agentFileSlots, agentFilesOf, installedSubagentOverrides, installedSubagents, listSubagents, singleLine,
   takenSubagentNames, validateSubagentOverrides, validateSubagents,
 } from "./subagents.js";
 import { lastQuotaFailure } from "./tools/search/quota.js";
@@ -1081,6 +1081,18 @@ export class WebHub {
         terminal_prompt: s.terminal_prompt !== false,
         // Fold the conversation early when a call fills most of the model's window; on by default.
         auto_compact: s.auto_compact !== false,
+        auto_compact_threshold: typeof s.auto_compact_threshold === "number" && Number.isInteger(s.auto_compact_threshold)
+          && s.auto_compact_threshold >= 50 && s.auto_compact_threshold <= 99
+          ? s.auto_compact_threshold
+          : null,
+        model_max_retries: typeof s.model_max_retries === "number" && Number.isInteger(s.model_max_retries)
+          && s.model_max_retries >= 0 && s.model_max_retries <= 999
+          ? s.model_max_retries
+          : null,
+        model_retry_budget_s: typeof s.model_retry_budget_s === "number" && Number.isInteger(s.model_retry_budget_s)
+          && (s.model_retry_budget_s === 0 || (s.model_retry_budget_s >= 10 && s.model_retry_budget_s <= 86_400))
+          ? s.model_retry_budget_s
+          : null,
         // The built-in search endpoint. The key is not here: it is in the credential store, and
         // the page asks for its status separately. A value written into `settings.json` by hand
         // is shown with any credential-shaped parameter's value hidden.
@@ -1682,6 +1694,21 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
     const opts = pluginOptions(hub);
     return json(res, 200, { skills: listSkills(opts) });
   }
+  if (parts.join("/") === "api/subagents") {
+    const order = { user: 0, plugin: 1, builtin: 2 } as const;
+    const subagents = listSubagents(hub.store.home)
+      .map((row) => {
+        const source = row.builtIn ? "builtin" as const : row.plugin ? "plugin" as const : "user" as const;
+        return {
+          name: row.name,
+          description: row.description,
+          source,
+          ...(row.plugin ? { plugin: row.plugin } : {}),
+        };
+      })
+      .sort((a, b) => order[a.source] - order[b.source]);
+    return json(res, 200, { subagents });
+  }
   if (parts.join("/") === "api/hooks/specs") {
     try {
       return json(res, 200, { specs: listHooks(pluginOptions(hub)) });
@@ -2077,6 +2104,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     const allowed = new Set([
       "notify", "web_theme", "progress_updates", "next_question",
       "model", "language", "reasoning_effort", "provider", "terminal_prompt", "auto_compact",
+      "auto_compact_threshold", "model_max_retries", "model_retry_budget_s",
       "font_scale", "keybindings", "update_channel", "update_url", "computer_enabled", "browser_enabled",
     ]);
     // A shell is chosen from what this machine has: an id that is not one of them would leave
@@ -2176,6 +2204,42 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
         return json(res, 400, { error: "websearch_enabled must be a boolean." });
       }
       saveSettings({ websearch_enabled: value }, hub.store.home);
+      return json(res, 200, hub.settings());
+    }
+    if (key === "auto_compact_threshold") {
+      if (value === null || value === "" || value === "auto") {
+        saveSettings({ auto_compact_threshold: null }, hub.store.home);
+        return json(res, 200, hub.settings());
+      }
+      const parsed = typeof value === "number" ? value : Number(value);
+      if (!Number.isInteger(parsed) || parsed < 50 || parsed > 99) {
+        return json(res, 400, { error: "auto_compact_threshold must be an integer percentage between 50 and 99." });
+      }
+      saveSettings({ auto_compact_threshold: parsed }, hub.store.home);
+      return json(res, 200, hub.settings());
+    }
+    if (key === "model_max_retries") {
+      if (value === null || value === "" || value === "auto") {
+        saveSettings({ model_max_retries: null }, hub.store.home);
+        return json(res, 200, hub.settings());
+      }
+      const parsed = typeof value === "number" ? value : Number(value);
+      if (!Number.isInteger(parsed) || parsed < 0 || parsed > 999) {
+        return json(res, 400, { error: "model_max_retries must be an integer between 0 and 999." });
+      }
+      saveSettings({ model_max_retries: parsed }, hub.store.home);
+      return json(res, 200, hub.settings());
+    }
+    if (key === "model_retry_budget_s") {
+      if (value === null || value === "" || value === "auto") {
+        saveSettings({ model_retry_budget_s: null }, hub.store.home);
+        return json(res, 200, hub.settings());
+      }
+      const parsed = typeof value === "number" ? value : Number(value);
+      if (!Number.isInteger(parsed) || (parsed !== 0 && (parsed < 10 || parsed > 86_400))) {
+        return json(res, 400, { error: "model_retry_budget_s must be 0 (unlimited) or an integer between 10 and 86400 seconds." });
+      }
+      saveSettings({ model_retry_budget_s: parsed }, hub.store.home);
       return json(res, 200, hub.settings());
     }
     if (key === "show_thinking") {
@@ -3691,6 +3755,17 @@ async function providersGet(res: http.ServerResponse, hub: WebHub, parts: string
       // The module's messages name the sanitized URL only, never the key.
       return json(res, 502, { error: errorText(err) });
     }
+  }
+  if (parts.length === 4 && parts[3] === "key") {
+    const profile = getProvider(home, parts[2]);
+    if (!profile) return json(res, 404, { error: "No such provider." });
+    const desc = describeKey(home, profile.id);
+    if (desc.source === "env") {
+      return json(res, 400, { error: "Environment-backed keys are not stored locally." });
+    }
+    const key = desc.source === "store" ? readKey(home, profile.id) : null;
+    if (!key) return json(res, 404, { error: "No stored key for this provider." });
+    return json(res, 200, { key });
   }
   return json(res, 404, { error: "Not found." });
 }

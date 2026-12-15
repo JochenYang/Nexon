@@ -70,6 +70,23 @@ const BUILTIN_COMMANDS: UserCommand[] = [
       "When the words say to set the goal aside for now, call \"pause\"; to pick it up again, \"resume\";",
       "to change what it asks or its caps, \"edit\" with the new objective or caps (usage is kept); to",
       "drop it entirely, \"clear\".",
+      "",
+      "Person's arguments: $ARGUMENTS",
+    ].join("\n"),
+  },
+  {
+    name: "computer",
+    description: "Drive a native desktop GUI application on the shadow desktop",
+    argumentHint: "instruction",
+    path: "",
+    source: "builtin",
+    body: [
+      "The person invoked /computer to drive a native desktop GUI application using the `computer` tool.",
+      "If an instruction is given below, carry it out on the shadow desktop (launch the target GUI app if needed, run compact action batches, and read the returned screenshot after each batch until done).",
+      "If no instruction is given below, inspect the current shadow desktop with a screenshot or ask which GUI task they want to run.",
+      "Remember: do not use `computer` for web pages or localhost servers when `browser` or bash HTTP checks apply, and never touch password/credential prompts.",
+      "",
+      "Instruction: $ARGUMENTS",
     ].join("\n"),
   },
 ];

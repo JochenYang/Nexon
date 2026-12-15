@@ -104,7 +104,7 @@ import { api, eventSource, type Attachment, type Overview, type ProviderRow, typ
 import { I18nProvider, resolveLocale, useI18n, type Locale } from "./i18n";
 import { BrandMark, Splash } from "./Brand";
 import { TitleBar, bridge } from "./TitleBar";
-import { PANELS, SidePanel, panelIndexForKey, usePanels, type PanelId } from "./panels";
+import { PANELS, PersistentBrowserPanel, SidePanel, panelIndexForKey, usePanels, type PanelId } from "./panels";
 import { PanelTabs } from "./panels/column-tabs";
 import { PanelLauncher } from "./panels/launcher";
 import { RightColumn } from "./panels/right-column";
@@ -115,7 +115,7 @@ const SchedulesView = lazy(() => import("./views/schedules").then((m) => ({ defa
 import { AboutModal } from "./components/about-modal";
 import { AddContextPanel, type AddContextSkill } from "./components/add-context-panel";
 import { ModelPicker, ModelPickerButton } from "./components/model-picker";
-import { SlashKindIcon, SlashPanel, slashMatches } from "./components/slash-panel";
+import { SlashKindIcon, SlashPanel, slashMatches, type SlashPanelSubagent } from "./components/slash-panel";
 import { HelpModal } from "./components/help-modal";
 import { normalizeBase } from "@/lib/utils";
 import { TooltipButton } from "./components/tooltip-button";
@@ -1215,10 +1215,14 @@ function Workbench({ settings, changeSetting }: {
   const [reconnect, setReconnect] = useState(0);
   const [providerRows, setProviderRows] = useState<ProviderRow[]>([]);
   const [skills, setSkills] = useState<AddContextSkill[]>([]);
+  const [subagents, setSubagents] = useState<SlashPanelSubagent[]>([]);
   /** Whether this conversation's skills were asked for, so the `/` panel does not ask twice. */
   const skillsLoaded = useRef(false);
+  /** Whether available sub-agents have been fetched since the last settings or extension change. */
+  const subagentsLoaded = useRef(false);
   /** Which skills request the panel's list still answers for. */
   const skillsTicket = useRef(0);
+  const subagentsTicket = useRef(0);
   /** Where the event stream is: the last number applied and the turn and tool call it is on. */
   const trackRef = useRef<Track>(newTrack());
   /** The message this page took back itself, so its own event does not send the thread through a full read. */
@@ -1489,6 +1493,10 @@ function Workbench({ settings, changeSetting }: {
         if (event.type === "todo") {
           setTodos(readTodos(event));
         }
+        if (event.type === "goal") {
+          const nextGoal = (event.goal ?? null) as SessionState["goal"];
+          setSession((current) => (current ? { ...current, goal: nextGoal } : current));
+        }
         if (event.type === "attachments_changed") {
           void refreshAttachments(sessionId);
         }
@@ -1520,6 +1528,7 @@ function Workbench({ settings, changeSetting }: {
               : current.context_cache;
             return {
               ...current,
+              ...(event.goal !== undefined ? { goal: (event.goal ?? null) as SessionState["goal"] } : {}),
               ...(nextCache !== undefined ? { context_cache: nextCache } : {}),
               ...(nextContextTokens !== null ? { context_tokens: nextContextTokens } : {}),
               ...(nextContextWindow !== null ? { context_window: nextContextWindow } : {}),
@@ -1824,11 +1833,11 @@ function Workbench({ settings, changeSetting }: {
     }
   }, [sessionId, refreshAttachments]);
 
-  /** Skills belong to a conversation: the list is the one the conversation's folder offers. */
-  const loadSkills = useCallback(async (id: string) => {
+  /** Skills belong to a conversation (or the current folder before one is started). */
+  const loadSkills = useCallback(async (id: string | null) => {
     const ticket = ++skillsTicket.current;
     try {
-      const data = await api.skills(id);
+      const data = id ? await api.skills(id) : await api.skillsWithoutSession();
       // A session opened while the list was loading owns the panel now.
       if (ticket !== skillsTicket.current) return;
       // A skill the service could not read, or one whose name the prompt cannot carry, would be
@@ -1839,6 +1848,18 @@ function Workbench({ settings, changeSetting }: {
     } catch {
       // The panel stays open with the attachment row; it just has no skills to offer.
       if (ticket === skillsTicket.current) setSkills([]);
+    }
+  }, []);
+
+  /** Configured sub-agents (user-defined, plugin, and built-in) for direct `/` invocation. */
+  const loadSubagents = useCallback(async () => {
+    const ticket = ++subagentsTicket.current;
+    try {
+      const data = await api.subagentChoices();
+      if (ticket !== subagentsTicket.current) return;
+      setSubagents(data.subagents.filter((row) => /^[A-Za-z0-9-]+$/.test(row.name)));
+    } catch {
+      if (ticket === subagentsTicket.current) setSubagents([]);
     }
   }, []);
 
@@ -2019,7 +2040,7 @@ function Workbench({ settings, changeSetting }: {
    * The `/` panel is open while the prompt is a slash and the start of one word. What follows the
    * slash narrows both groups; the arrow keys and Enter work from the prompt, which keeps the focus.
    */
-  const slashQuery = /^\/([\w-]*)$/.exec(draft)?.[1] ?? null;
+  const slashQuery = /^\/([\w.-]*)$/.exec(draft)?.[1] ?? null;
   const slashOpen = slashQuery !== null;
   const slashCommands = useMemo(
     () => commands.filter((row) => slashMatches(slashQuery ?? "", row.value, row.description ?? "")),
@@ -2029,50 +2050,68 @@ function Workbench({ settings, changeSetting }: {
     () => skills.filter((row) => slashMatches(slashQuery ?? "", row.name, row.description)),
     [skills, slashQuery],
   );
+  const slashSubagents = useMemo(
+    () => subagents.filter((row) => slashMatches(slashQuery ?? "", row.name, row.description)),
+    [subagents, slashQuery],
+  );
   const [slashActive, setSlashActive] = useState(0);
   useEffect(() => { setSlashActive(0); }, [slashQuery]);
-  // A retry reads the conversation again: what the panel learned about its skills is asked afresh.
-  useEffect(() => { skillsLoaded.current = false; }, [sessionId, reconnect]);
+  // A retry, conversation switch, or trust change reads the available skills afresh.
+  useEffect(() => {
+    skillsLoaded.current = false;
+    setSkills([]);
+  }, [sessionId, reconnect, session?.trusted]);
+  // Custom sub-agents live in user settings; reload when they change.
+  useEffect(() => {
+    subagentsLoaded.current = false;
+    void loadSubagents();
+  }, [settings.subagents, reconnect, loadSubagents]);
   // A plugin that was installed, switched, updated or removed changes what `/` offers. The lists
   // were read once for this conversation; they are read again, so the change is offered here
   // without the conversation being reopened.
   useEffect(() => onExtensionsChanged(() => {
     skillsLoaded.current = false;
+    subagentsLoaded.current = false;
+    void loadSubagents();
     if (sessionId === null) {
-      // No conversation: the panel asks for the folder's commands again when it next opens.
+      // No conversation: the panel asks for the folder's commands and skills again when it next opens.
       setCommands([]);
+      setSkills([]);
       return;
     }
     void loadSkills(sessionId);
     void api.commands(sessionId)
       .then((data) => setCommands(commandItems(data.commands)))
       .catch(() => undefined);
-  }), [sessionId, loadSkills]);
+  }), [sessionId, loadSkills, loadSubagents]);
   useEffect(() => {
     if (!slashOpen) return;
     // One panel at a time above the input.
     setAddOpen(false);
     setPickerOpen(false);
+    if (!subagentsLoaded.current) {
+      subagentsLoaded.current = true;
+      void loadSubagents();
+    }
     // A conversation that could not be read has no skills to list: nothing more is asked of it.
     if (sessionFailure !== null) return;
-    // Skills belong to a conversation, so their group fills in once there is one; the commands
-    // of the folder are listed before that.
-    if (sessionId && !skillsLoaded.current) {
+    if (!skillsLoaded.current) {
       skillsLoaded.current = true;
       void loadSkills(sessionId);
-    } else if (!sessionId && commands.length === 0) {
+    }
+    if (!sessionId && commands.length === 0) {
       void api.folderCommands()
         .then((data) => setCommands(commandItems(data.commands)))
         .catch(() => undefined);
     }
-  }, [slashOpen, sessionId, sessionFailure, commands.length, loadSkills]);
+  }, [slashOpen, sessionId, sessionFailure, commands.length, loadSkills, loadSubagents]);
   /**
    * The picked command or skill at the head of the draft, drawn as a chip in the prompt like the
    * reference composer does: `/name` and `$name` stay the text the service reads, the chip only
    * shows what they mean. A draft still being typed (no trailing space yet) gets no chip.
    */
   const leadingChip = useMemo((): { chip: ReactNode; prefix: string } | undefined => {
-    const skill = /^\$([\w-]+) /.exec(draft);
+    const skill = /^\$([A-Za-z0-9._-]+) /.exec(draft);
     if (skill) {
       const row = skills.find((entry) => entry.name === skill[1]);
       if (!row) return undefined;
@@ -2086,7 +2125,21 @@ function Workbench({ settings, changeSetting }: {
         ),
       };
     }
-    const command = /^\/([\w-]+) /.exec(draft);
+    const subagent = /^@agent:([A-Za-z0-9-]+) /.exec(draft);
+    if (subagent) {
+      const row = subagents.find((entry) => entry.name === subagent[1]);
+      if (!row) return undefined;
+      return {
+        prefix: subagent[0],
+        chip: (
+          <span data-testid="draft-chip-subagent" className="inline-flex h-6 items-center gap-1.5 rounded-md bg-muted px-2 text-xs font-medium text-foreground">
+            <SlashKindIcon name={row.name} subagent />
+            {row.name}
+          </span>
+        ),
+      };
+    }
+    const command = /^\/([A-Za-z0-9._-]+) /.exec(draft);
     if (command) {
       const row = commands.find((entry) => entry.value === command[1]);
       if (!row) return undefined;
@@ -2101,7 +2154,7 @@ function Workbench({ settings, changeSetting }: {
       };
     }
     return undefined;
-  }, [draft, commands, skills]);
+  }, [draft, commands, skills, subagents]);
 
   const pickSlash = (index: number) => {
     const command = slashCommands[index];
@@ -2110,7 +2163,12 @@ function Workbench({ settings, changeSetting }: {
       return;
     }
     const skill = slashSkills[index - slashCommands.length];
-    if (skill) setDraft(`$${skill.name} `);
+    if (skill) {
+      setDraft(`$${skill.name} `);
+      return;
+    }
+    const subagent = slashSubagents[index - slashCommands.length - slashSkills.length];
+    if (subagent) setDraft(`@agent:${subagent.name} `);
   };
 
   /**
@@ -2716,10 +2774,17 @@ function Workbench({ settings, changeSetting }: {
       ]
     : SHORTCUTS.filter((shortcut) => shortcut.keys !== "Ctrl+Enter");
 
+  const invocationCatalog = useMemo(() => ({
+    commands: new Set(["init", "compact", "goal", "computer", ...commands.map((row) => row.value)]),
+    skills: new Set(skills.map((row) => row.name)),
+    subagents: new Set(subagents.map((row) => row.name)),
+  }), [commands, skills, subagents]);
+
   return (
     // Text can be selected where there is something to copy from — the conversation and the
     // terminal — and nowhere else: a sidebar, a settings page or a title bar is not a document,
     // and a selection there is always an accident.
+    <InvocationCatalogContext.Provider value={invocationCatalog}>
     <ImagePreviewContext.Provider value={openPicture}>
     <ConversationCwdContext.Provider value={session?.cwd ?? ""}>
     <OpenReviewContext.Provider value={openReview}>
@@ -2906,15 +2971,13 @@ function Workbench({ settings, changeSetting }: {
             placementKey={placement}
             busy={busy}
             jumpButton
-            // The beUI rail: one tick per message, the one on screen marked, a preview on hover.
-            // It replaces the scrollbar, which is the component's own design for it.
+            // The navigation rail sits on the left edge clear of the right scrollbar, with a preview card on hover.
             navigation="rail"
+            navigationSide="left"
             railMessages="user"
             navigationLabel={t("messageNavigation")}
-            // The rail sits 4 px from the window edge by default; at this width that reads as
-            // glued to the frame. The inset keeps it clear of the edge while the viewport's own
-            // `pr-10` still leaves room for it.
-            railClassName="right-3"
+            // Inset 12 px from the left edge while `pl-10` on the viewport keeps messages clear of it.
+            railClassName="left-3"
           >
             {!sessionId && (
               <div data-testid="empty-state" className="mx-auto flex w-full max-w-2xl flex-1 flex-col items-center justify-center gap-8 text-center">
@@ -3027,7 +3090,7 @@ function Workbench({ settings, changeSetting }: {
                 setAddOpen(false);
                 setPickerOpen(false);
                 // The `/` panel follows the prompt: it closes when the slash is taken back out.
-                if (slashOpen) setDraft(draft.replace(/\/[\w-]*$/, ""));
+                if (slashOpen) setDraft(draft.replace(/\/[\w.-]*$/, ""));
               }
             }}>
               {suggestions.length > 0 && !session?.busy && (
@@ -3190,34 +3253,36 @@ function Workbench({ settings, changeSetting }: {
                 <SlashPanel
                   query={slashQuery ?? ""}
                   commands={slashCommands.map((row) => ({ name: row.value, description: row.description ?? "", source: row.source }))}
-                  skills={skills
-                    .filter((row) => slashMatches(slashQuery ?? "", row.name, row.description))
-                    .map((row) => ({ name: row.name, description: row.description, source: row.source }))}
+                  skills={slashSkills.map((row) => ({ name: row.name, description: row.description, source: row.source }))}
+                  subagents={slashSubagents}
                   active={slashActive}
                   labels={{
                     commands: t("slashCommands"),
                     skills: t("slashSkills"),
+                    subagents: t("slashSubagents"),
                     noMatches: t("slashNoMatches"),
                     hint: t("slashHint"),
                     builtin: t("slashBuiltin"),
                     user: t("slashUser"),
                     project: t("slashProject"),
+                    plugin: t("slashPlugin"),
                   }}
                   onPickCommand={(name) => setDraft(`/${name} `)}
                   onPickSkill={(name) => setDraft(`$${name} `)}
+                  onPickSubagent={(name) => setDraft(`@agent:${name} `)}
                 />
               ) : null}
             </div>
               <div className="@container" onKeyDownCapture={(event) => {
                 // While the `/` panel is open its rows take the arrow keys, Enter and Tab; the
                 // prompt keeps the focus and shows what was picked.
-                const rows = slashCommands.length + slashSkills.length;
+                const rows = slashCommands.length + slashSkills.length + slashSubagents.length;
                 if (slashOpen && rows > 0 && ["ArrowDown", "ArrowUp", "Enter", "Tab"].includes(event.key)) {
                   event.preventDefault();
                   event.stopPropagation();
-                  if (event.key === "ArrowDown") setSlashActive((at) => Math.min(rows - 1, at + 1));
-                  else if (event.key === "ArrowUp") setSlashActive((at) => Math.max(0, at - 1));
-                  else pickSlash(slashActive);
+                  if (event.key === "ArrowDown") setSlashActive((at) => (at + 1) % rows);
+                  else if (event.key === "ArrowUp") setSlashActive((at) => (at - 1 + rows) % rows);
+                  else pickSlash(Math.min(rows - 1, slashActive));
                   return;
                 }
                 if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && draft.trim()) {
@@ -3447,6 +3512,13 @@ function Workbench({ settings, changeSetting }: {
             // showing is not what the person asked for when they pressed the sidebar's button again.
             setLauncher(true);
           }}>
+            {openPanels.includes("browser") ? (
+              <PersistentBrowserPanel
+                hidden={launcher || activePanel !== "browser"}
+                onClose={closeColumn}
+                tabs={tabs}
+              />
+            ) : null}
             {launcher ? (
               <PanelLauncher
                 title={t("panels")}
@@ -3467,7 +3539,7 @@ function Workbench({ settings, changeSetting }: {
                 }}
                 onClose={closeColumn}
               />
-            ) : activePanel ? (
+            ) : activePanel && activePanel !== "browser" ? (
               <SidePanel
                 panel={activePanel}
                 sessionId={sessionId}
@@ -3543,6 +3615,7 @@ function Workbench({ settings, changeSetting }: {
     </OpenReviewContext.Provider>
     </ConversationCwdContext.Provider>
     </ImagePreviewContext.Provider>
+    </InvocationCatalogContext.Provider>
   );
 }
 
@@ -3932,6 +4005,60 @@ const ConversationCwdContext = createContext<string>("");
  * one thing it needs from the page is this.
  */
 const OpenReviewContext = createContext<(source: ReviewSource) => void>(() => {});
+
+/** Known command, skill, and sub-agent names so sent pills match the composer's chip. */
+const InvocationCatalogContext = createContext<{
+  commands: ReadonlySet<string>;
+  skills: ReadonlySet<string>;
+  subagents: ReadonlySet<string>;
+}>({
+  commands: new Set(["init", "compact", "goal", "computer"]),
+  skills: new Set(),
+  subagents: new Set(),
+});
+
+const BUILTIN_COMMAND_LABEL: Record<string, string> = {
+  computer: "cmdComputer",
+  goal: "cmdGoal",
+  compact: "cmdCompact",
+  init: "cmdInit",
+};
+
+function UserMessageBody({ text }: { text: string }) {
+  const { t } = useI18n();
+  const catalog = useContext(InvocationCatalogContext);
+  const trimmed = text.trim();
+  const cmdMatch = /^(\/([A-Za-z0-9._-]+))(?:\s+([\s\S]*))?$/.exec(trimmed);
+  const skillMatch = !cmdMatch ? /^(\$([A-Za-z0-9._-]+))(?:\s+([\s\S]*))?$/.exec(trimmed) : null;
+  const subagentMatch = !cmdMatch && !skillMatch ? /^(@agent:([A-Za-z0-9-]+))(?:\s+([\s\S]*))?$/.exec(trimmed) : null;
+  const invocation = cmdMatch && catalog.commands.has(cmdMatch[2])
+    ? {
+        kind: "command" as const,
+        label: BUILTIN_COMMAND_LABEL[cmdMatch[2]] ? t(BUILTIN_COMMAND_LABEL[cmdMatch[2]]) : cmdMatch[2],
+        name: cmdMatch[2],
+        rest: cmdMatch[3] ?? "",
+      }
+    : skillMatch && catalog.skills.has(skillMatch[2])
+      ? { kind: "skill" as const, label: skillMatch[2], name: skillMatch[2], rest: skillMatch[3] ?? "" }
+      : subagentMatch && catalog.subagents.has(subagentMatch[2])
+        ? { kind: "subagent" as const, label: subagentMatch[2], name: subagentMatch[2], rest: subagentMatch[3] ?? "" }
+        : null;
+  if (!invocation) return <>{text}</>;
+  return (
+    <span className="inline-flex flex-wrap items-baseline gap-1.5 whitespace-pre-wrap">
+      <span className="inline-flex items-center gap-1 self-center rounded-full bg-background/15 px-2.5 py-0.5 text-caption font-medium">
+        <SlashKindIcon
+          name={invocation.name}
+          skill={invocation.kind === "skill"}
+          subagent={invocation.kind === "subagent"}
+          className="size-3.5 shrink-0"
+        />
+        <span>{invocation.label}</span>
+      </span>
+      {invocation.rest ? <span>{invocation.rest}</span> : null}
+    </span>
+  );
+}
 
 /** A command as the `/` panel lists it. */
 interface SlashCommand {
@@ -4434,7 +4561,7 @@ function StepGroup({ rows, cwd, sessionId, onApprove, showThinking, active = fal
         onClick={handleToggle}
         className={cn(
           STEP_LINE,
-          open && "sticky top-0 z-10 rounded-none rounded-b-md border-b border-border/60 bg-background/95 px-2 backdrop-blur-sm",
+          open && "sticky top-0 z-10 bg-background/95 backdrop-blur-sm",
         )}
       >
         <span className="grid size-3.5 shrink-0 place-items-center">
@@ -4453,11 +4580,13 @@ function StepGroup({ rows, cwd, sessionId, onApprove, showThinking, active = fal
         {/* The triangle and the time both belong to the name: nothing of a step sits at the far end. */}
         {elapsed !== null ? <span className="shrink-0 text-caption tabular-nums text-tertiary">{elapsed}</span> : null}
       </button>
-      <AgentDisclosure open={open} className="grid gap-0.5 pl-3">
-        {rows.map(({ item }, rowIndex) => (item.kind === "tool"
-          ? <StepRow key={item.id} item={item} />
-          : <ThreadItem key={item.id} item={item} cwd={cwd} sessionId={sessionId} live={active && rowIndex === rows.length - 1}
-              onApprove={onApprove} showThinking={showThinking} />))}
+      <AgentDisclosure open={open} className="pl-3">
+        <div className="grid min-w-0 gap-0.5">
+          {rows.map(({ item }, rowIndex) => (item.kind === "tool"
+            ? <StepRow key={item.id} item={item} />
+            : <ThreadItem key={item.id} item={item} cwd={cwd} sessionId={sessionId} live={active && rowIndex === rows.length - 1}
+                onApprove={onApprove} showThinking={showThinking} />))}
+        </div>
       </AgentDisclosure>
     </div>
   );
@@ -4717,7 +4846,7 @@ const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current,
                     ))}
                   </div>
                 ) : null}
-                <MessageContent>{user.text}</MessageContent>
+                <MessageContent><UserMessageBody text={user.text} /></MessageContent>
               </MessageBubbleContent>
             </MessageBubble>
           </Message>

@@ -597,3 +597,95 @@ test("agent: pre-call auto-compaction folds oversized tool growth before sending
   assert.ok(calls[1] < calls[0], `Call 2 (${calls[1]} chars) arrived smaller than Call 1 (${calls[0]} chars)`);
   fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
+
+test("autoCompactThreshold and settings: explicit percent ratio overrides default reserve formula and validates via API", async () => {
+  assert.equal(autoCompactThreshold(200_000, undefined, 80), 160_000);
+  assert.equal(autoCompactThreshold(200_000, undefined, 85), 170_000);
+  assert.equal(autoCompactThreshold(200_000, undefined, 90), 180_000);
+  assert.equal(autoCompactThreshold(200_000, undefined, 95), 190_000);
+  assert.equal(autoCompactThreshold(200_000, undefined, null), 166_000);
+
+  // At 80% on 200K (160K), 162K triggers compaction even though default reserve threshold (166K) would not.
+  const home80 = freshHome({ auto_compact_threshold: 80 });
+  const h80 = makeAgent({ reply: usageReply(162_000), items: historyItems(20), home: home80 });
+  const r80 = await h80.agent.run();
+  assert.equal(r80.meta.compactions, 1, "80% threshold triggers at 162K on 200K window");
+  fs.rmSync(home80, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+
+  // Settings API validation + persistence
+  const homeApi = freshHome();
+  const projectApi = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-autocompact-api-"));
+  const running = await startServer({
+    store: new SessionStore(homeApi),
+    provider: new FixedProvider(usageReply(10)),
+    configOverride: { ...baseCfg, workdir: projectApi },
+  });
+  try {
+    const url = new URL(running.url);
+    const headers = { Authorization: `Bearer ${url.searchParams.get("token")}`, "Content-Type": "application/json" };
+    const set90 = await fetch(`${url.origin}/api/settings`, {
+      method: "POST", headers, body: JSON.stringify({ key: "auto_compact_threshold", value: 90 }),
+    });
+    assert.equal(set90.status, 200);
+    assert.equal((await set90.json() as { values?: { auto_compact_threshold?: unknown } }).values?.auto_compact_threshold, 90);
+
+    const bad = await fetch(`${url.origin}/api/settings`, {
+      method: "POST", headers, body: JSON.stringify({ key: "auto_compact_threshold", value: 100 }),
+    });
+    assert.equal(bad.status, 400);
+
+    const reset = await fetch(`${url.origin}/api/settings`, {
+      method: "POST", headers, body: JSON.stringify({ key: "auto_compact_threshold", value: null }),
+    });
+    assert.equal(reset.status, 200);
+    assert.equal((await reset.json() as { values?: { auto_compact_threshold?: unknown } }).values?.auto_compact_threshold, null);
+
+    // model_max_retries validation & persistence
+    const setRetries = await fetch(`${url.origin}/api/settings`, {
+      method: "POST", headers, body: JSON.stringify({ key: "model_max_retries", value: 120 }),
+    });
+    assert.equal(setRetries.status, 200);
+    assert.equal((await setRetries.json() as { values?: { model_max_retries?: unknown } }).values?.model_max_retries, 120);
+
+    const badRetries = await fetch(`${url.origin}/api/settings`, {
+      method: "POST", headers, body: JSON.stringify({ key: "model_max_retries", value: 1000 }),
+    });
+    assert.equal(badRetries.status, 400);
+
+    const clearRetries = await fetch(`${url.origin}/api/settings`, {
+      method: "POST", headers, body: JSON.stringify({ key: "model_max_retries", value: null }),
+    });
+    assert.equal(clearRetries.status, 200);
+    assert.equal((await clearRetries.json() as { values?: { model_max_retries?: unknown } }).values?.model_max_retries, null);
+
+    // model_retry_budget_s validation & persistence
+    const setBudget = await fetch(`${url.origin}/api/settings`, {
+      method: "POST", headers, body: JSON.stringify({ key: "model_retry_budget_s", value: 900 }),
+    });
+    assert.equal(setBudget.status, 200);
+    assert.equal((await setBudget.json() as { values?: { model_retry_budget_s?: unknown } }).values?.model_retry_budget_s, 900);
+
+    const setUnlimited = await fetch(`${url.origin}/api/settings`, {
+      method: "POST", headers, body: JSON.stringify({ key: "model_retry_budget_s", value: 0 }),
+    });
+    assert.equal(setUnlimited.status, 200);
+    assert.equal((await setUnlimited.json() as { values?: { model_retry_budget_s?: unknown } }).values?.model_retry_budget_s, 0);
+
+    const badBudget = await fetch(`${url.origin}/api/settings`, {
+      method: "POST", headers, body: JSON.stringify({ key: "model_retry_budget_s", value: 5 }),
+    });
+    assert.equal(badBudget.status, 400);
+
+    const clearBudget = await fetch(`${url.origin}/api/settings`, {
+      method: "POST", headers, body: JSON.stringify({ key: "model_retry_budget_s", value: null }),
+    });
+    assert.equal(clearBudget.status, 200);
+    assert.equal((await clearBudget.json() as { values?: { model_retry_budget_s?: unknown } }).values?.model_retry_budget_s, null);
+  } finally {
+    running.hub.close();
+    running.http.closeAllConnections?.();
+    running.http.close();
+    fs.rmSync(homeApi, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(projectApi, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});

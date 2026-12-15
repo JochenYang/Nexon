@@ -15,6 +15,7 @@ import {
 import { buildApprovalPreview, type ApprovalPreview } from "./approval-preview.js";
 import { loadConfig } from "./config.js";
 import { listSkills, skillPrompt, expandSkill, type Skill } from "./skills.js";
+import { listSubagents } from "./subagents.js";
 import { instructionPrompt, listInstructions, type InstructionFile } from "./instructions.js";
 import { listHooks, runHooks, type HookSpec } from "./hooks.js";
 import { listCommands, expandCommand, type UserCommand } from "./commands.js";
@@ -765,7 +766,8 @@ export class SessionController {
 
   /**
    * A leading `/name` becomes that command's template; otherwise a leading
-   * `$name` becomes that skill's prompt block; anything else is sent as written.
+   * `$name` becomes that skill's prompt block, or a leading `@agent:name` directs
+   * the model to delegate to that sub-agent; anything else is sent as written.
    */
   private expand(text: string): string {
     const match = /^\/([A-Za-z0-9._-]+)(?:\s+([\s\S]*))?$/.exec(text.trim());
@@ -780,13 +782,33 @@ export class SessionController {
       }
     }
     const skill = /^\$([A-Za-z0-9._-]+)(?:\s+([\s\S]*))?$/.exec(text.trim());
-    if (!skill) return text;
+    if (skill) {
+      try {
+        return expandSkill(skill[1], skill[2] ?? "", {
+          cwd: this.cwd, home: this.store.home, trusted: this.trusted(),
+        }) ?? text;
+      } catch {
+        // A skill lookup that fails must not swallow the message.
+        return text;
+      }
+    }
+    const subagent = /^@agent:([A-Za-z0-9-]+)(?:\s+([\s\S]*))?$/.exec(text.trim());
+    if (!subagent) return text;
     try {
-      return expandSkill(skill[1], skill[2] ?? "", {
-        cwd: this.cwd, home: this.store.home, trusted: this.trusted(),
-      }) ?? text;
+      const profile = listSubagents(this.store.home).find((row) => row.name === subagent[1]);
+      if (!profile) return text;
+      const task = (subagent[2] ?? "").trim();
+      const lines = [
+        `<subagent_request name="${profile.name}">`,
+        `Delegate this request to the \`agent\` tool with \`subagent_type: "${profile.name}"\` instead of doing the whole task inline.`,
+        profile.description ? `Role: ${profile.description}` : "",
+        task
+          ? `Request:\n${task}`
+          : "Request: Ask the user what task they want this sub-agent to carry out if no task details were given.",
+        `</subagent_request>`,
+      ].filter(Boolean);
+      return lines.join("\n");
     } catch {
-      // A skill lookup that fails must not swallow the message.
       return text;
     }
   }
@@ -805,6 +827,9 @@ export class SessionController {
     const skill = /^\$([A-Za-z0-9._-]+)(?:\s+([\s\S]*))?$/.exec(text.trim());
     if (skill && this.skills.some((row) => row.name === skill[1])) {
       body = (skill[2] ?? "").trim() || skill[1];
+    } else {
+      const subagent = /^@agent:([A-Za-z0-9-]+)(?:\s+([\s\S]*))?$/.exec(text.trim());
+      if (subagent) body = (subagent[2] ?? "").trim() || subagent[1];
     }
     let title = cleanName(firstSentence(withoutCode(body)));
     // "请帮我 please" can stack, so the question of how they asked is peeled off until it is gone.
@@ -1094,6 +1119,7 @@ export class SessionController {
           estimateTokens: typeof d.estimateTokens === "number" && Number.isFinite(d.estimateTokens) ? d.estimateTokens : 0,
           context_tokens: this.agent.contextTokens(),
           context_window: this.agent.cfg.contextWindow,
+          goal: readGoal(this.agent.sessionDir),
           // How this request's prefix related to the previous one, and the first difference when it
           // diverged: a caller reading the record can tell a cache hit from a request that changed.
           prefix: typeof d.prefix === "string" ? d.prefix : "first",
@@ -1227,6 +1253,10 @@ export class SessionController {
         // The plan the model keeps in its replies; the page draws it from here
         // and from `state().todos`, so it needs no journal entry of its own.
         this.emit({ type: "todo", todos: Array.isArray(d.todos) ? d.todos : [] });
+        break;
+      case "goal":
+        // Update the page's goal bar immediately while a turn is still running.
+        this.emit({ type: "goal", goal: readGoal(this.agent.sessionDir) });
         break;
       default:
         break;

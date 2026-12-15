@@ -39,7 +39,7 @@ test("browser: the tool definition names the action enum and requires only actio
     required: string[];
     additionalProperties: boolean;
   };
-  assert.deepEqual(params.properties.action.enum, ["open", "read", "click", "type", "back", "forward", "reload", "stop"]);
+  assert.deepEqual(params.properties.action.enum, ["open", "read", "screenshot", "click", "type", "scroll", "press", "wait", "back", "forward", "reload", "stop"]);
   assert.deepEqual(params.required, ["action"]);
   assert.equal(params.additionalProperties, false);
 });
@@ -513,4 +513,82 @@ test("agent: browser open and read take no checkpoint; click takes one", async (
   } finally {
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
+});
+
+test("browser: scroll, press, and read offset validate arguments and forward cleanly", async () => {
+  const { fetch: scrollFetch, calls: scrollCalls } = fakeFetch(() => Response.json({
+    ok: true, url: "https://example.com/", note: "(scroll 600/2400px)",
+  }));
+  const scrolled = await runBrowser({ action: "scroll", direction: "down" }, { bridge, fetch: scrollFetch });
+  assert.equal(scrolled.ok, true, scrolled.text);
+  assert.deepEqual(JSON.parse(String(scrollCalls[0].init.body)), { action: "scroll", direction: "down" });
+  assert.match(scrolled.text, /\[browser\] scrolled down/);
+
+  const badDir = await runBrowser({ action: "scroll", direction: "sideways" }, { bridge, fetch: scrollFetch });
+  assert.equal(badDir.ok, false);
+
+  const { fetch: pressFetch, calls: pressCalls } = fakeFetch(() => Response.json({
+    ok: true, url: "https://example.com/search",
+  }));
+  const pressed = await runBrowser({ action: "press", key: "enter" }, { bridge, fetch: pressFetch });
+  assert.equal(pressed.ok, true, pressed.text);
+  assert.deepEqual(JSON.parse(String(pressCalls[0].init.body)), { action: "press", key: "Enter" });
+  assert.match(pressed.text, /\[browser\] pressed Enter/);
+
+  const badKey = await runBrowser({ action: "press", key: "Ctrl+Alt+Delete" }, { bridge, fetch: pressFetch });
+  assert.equal(badKey.ok, false);
+
+  const { fetch: readFetch, calls: readCalls } = fakeFetch(() => Response.json({
+    ok: true, url: "https://example.com/long", title: "Long", text: "NEXT_SLICE", total: 25_000,
+  }));
+  const slice = await runBrowser({ action: "read", offset: 12_000 }, { bridge, fetch: readFetch });
+  assert.equal(slice.ok, true, slice.text);
+  assert.deepEqual(JSON.parse(String(readCalls[0].init.body)), { action: "read", offset: 12_000 });
+  assert.match(slice.text, /12000-12010 of 25000/);
+
+  assert.deepEqual(decideBuiltinTool("browser", { action: "scroll", direction: "down" }, "plan"), { action: "allow" });
+  assert.deepEqual(decideBuiltinTool("browser", { action: "press", key: "Enter" }, "plan"), { action: "deny", reason: "plan" });
+  assert.deepEqual(decideBuiltinTool("browser", { action: "press", key: "Enter" }, "confirm"), { action: "ask", reason: "confirm" });
+});
+
+test("browser: screenshot, wait, and read controls validate cleanly", async () => {
+  const { fetch: shotFetch } = fakeFetch(() => Response.json({
+    ok: true,
+    url: "https://example.com/",
+    title: "Home",
+    image: "data:image/jpeg;base64,/9j/4AAQ",
+  }));
+  const shot = await runBrowser({ action: "screenshot" }, { bridge, fetch: shotFetch });
+  assert.equal(shot.ok, true, shot.text);
+  assert.match(shot.text, /\[browser\] captured screenshot/);
+  assert.equal(shot.parts?.length, 1);
+
+  const { fetch: badShotFetch } = fakeFetch(() => Response.json({ ok: true, image: "javascript:alert(1)" }));
+  const badShot = await runBrowser({ action: "screenshot" }, { bridge, fetch: badShotFetch });
+  assert.equal(badShot.ok, false);
+
+  const { fetch: waitFetch, calls: waitCalls } = fakeFetch(() => Response.json({ ok: true, url: "https://example.com/done" }));
+  const waited = await runBrowser({ action: "wait", text: "Welcome", timeout_ms: 3000 }, { bridge, fetch: waitFetch });
+  assert.equal(waited.ok, true, waited.text);
+  assert.deepEqual(JSON.parse(String(waitCalls[0].init.body)), { action: "wait", text: "Welcome", timeout_ms: 3000 });
+  assert.match(waited.text, /\[browser\] waited for "Welcome"/);
+
+  const badWait = await runBrowser({ action: "wait", timeout_ms: 50 }, { bridge, fetch: waitFetch });
+  assert.equal(badWait.ok, false);
+
+  const { fetch: ctrlFetch } = fakeFetch(() => Response.json({
+    ok: true,
+    url: "https://example.com/login",
+    title: "Login",
+    text: "Sign in to continue",
+    controls: { inputs: ["Email", "Password"], clickables: ["Sign in", "Forgot password"] },
+  }));
+  const withControls = await runBrowser({ action: "read" }, { bridge, fetch: ctrlFetch });
+  assert.equal(withControls.ok, true, withControls.text);
+  assert.match(withControls.text, /\[Controls\]/);
+  assert.match(withControls.text, /Inputs: "Email", "Password"/);
+  assert.match(withControls.text, /Clickable: "Sign in", "Forgot password"/);
+
+  assert.deepEqual(decideBuiltinTool("browser", { action: "screenshot" }, "plan"), { action: "allow" });
+  assert.deepEqual(decideBuiltinTool("browser", { action: "wait", text: "ok" }, "plan"), { action: "allow" });
 });

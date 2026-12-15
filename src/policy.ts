@@ -3075,7 +3075,7 @@ export function decideBuiltinTool(
     // with the browser's cookies, so it asks like any other network read. Clicks and typing change
     // the page or the outside world and follow the write rule, but a grant is never remembered:
     // the approval key has no page URL, so a click approved on one site must not cover another.
-    if (row.action === "read") return { action: "allow" };
+    if (row.action === "read" || row.action === "scroll" || row.action === "screenshot" || row.action === "wait") return { action: "allow" };
     const held = row.action === "open" ? browserOpenHeld(row.url) : null;
     if (held === "address") return { action: "deny", message: BROWSER_OPEN_HELD };
     if (held === "scheme") return { action: "deny", message: BROWSER_OPEN_SCHEME };
@@ -3118,7 +3118,7 @@ export function decideBuiltinTool(
 }
 
 /** Browser actions that read the page or navigate without changing anything outside it. */
-const BROWSER_READ_ACTIONS: ReadonlySet<string> = new Set(["open", "read", "back", "forward", "reload"]);
+const BROWSER_READ_ACTIONS: ReadonlySet<string> = new Set(["open", "read", "screenshot", "scroll", "wait", "back", "forward", "reload"]);
 
 /** Whether one browser action is read-only. */
 export function isBrowserReadAction(action: unknown): boolean {

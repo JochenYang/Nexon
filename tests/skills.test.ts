@@ -509,7 +509,7 @@ test("commands: project commands override user commands and expose frontmatter",
 
   const commands = listCommands({ home, cwd });
   const names = commands.map((command) => command.name);
-  assert.deepEqual(names, ["compact", "goal", "hint", "init", "review"], "commands are sorted by name, Nexon's own among them");
+  assert.deepEqual(names, ["compact", "computer", "goal", "hint", "init", "review"], "commands are sorted by name, Nexon's own among them");
 
   const review = commands.find((command) => command.name === "review");
   assert.equal(review?.source, "project");
@@ -527,7 +527,7 @@ test("commands: Nexon's own are offered in an empty folder, and a file of the sa
   const cwd = tmpDir("commands-builtin-cwd");
 
   const empty = listCommands({ home, cwd });
-  assert.deepEqual(empty.map((command) => command.name), ["compact", "goal", "init"]);
+  assert.deepEqual(empty.map((command) => command.name), ["compact", "computer", "goal", "init"]);
   assert.ok(empty.every((command) => command.source === "builtin" && command.path === "" && command.body.length > 0));
   // The goal command is a prompt for the goal tool: it says what to set, what to read, and that a
   // cap comes only from a number the person stated.
@@ -603,4 +603,30 @@ test("$skill expansion returns the skill prompt and keeps the user's text", () =
   assert.equal(expandSkill("nope", "text", { home, cwd }), null);
   write(path.join(home, "skills", "broken", "SKILL.md"), "no frontmatter\n");
   assert.equal(expandSkill("broken", "text", { home, cwd }), null);
+});
+
+test("builtin /goal and /computer commands are listed and expand $ARGUMENTS", () => {
+  const cwd = tmpDir("commands-builtin-cwd");
+  const home = tmpDir("commands-builtin-home");
+  const commands = listCommands({ cwd, home });
+  const goal = commands.find((c) => c.name === "goal");
+  const computer = commands.find((c) => c.name === "computer");
+  assert.ok(goal && goal.source === "builtin");
+  assert.ok(computer && computer.source === "builtin");
+  assert.match(expandCommand(goal, "ship release in 2 hours"), /ship release in 2 hours/);
+  assert.match(expandCommand(computer, "open notepad and type hello"), /open notepad and type hello/);
+});
+
+test("skills: frontmatter display name with spaces falls back to valid directory slug", () => {
+  const cwd = tmpDir("skill-slug-cwd");
+  const home = tmpDir("skill-slug-home");
+  writeSkill(path.join(home, "skills"), "social-media-scheduler-1.0.0", "PLAN_BODY", {
+    frontmatter: "---\nname: Social Media Scheduler\ndescription: Content calendar\n---\n",
+  });
+
+  const skills = listSkills({ home, cwd });
+  const entry = skills.find((s) => s.name === "social-media-scheduler-1.0.0");
+  assert.ok(entry, "directory slug should be kept when frontmatter name is a display title");
+  assert.equal(entry?.description, "Content calendar");
+  assert.ok(expandSkill("social-media-scheduler-1.0.0", "weekly plan", { home, cwd })?.includes("SKILL.md"));
 });

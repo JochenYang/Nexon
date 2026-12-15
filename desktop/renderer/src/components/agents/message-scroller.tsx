@@ -116,6 +116,8 @@ export interface MessageScrollerProps extends ComponentPropsWithRef<"div"> {
   busy?: boolean;
   /** Adds a compact rail for navigating between rendered Message rows. */
   navigation?: "rail";
+  /** Which edge the navigation rail sits on when `navigation="rail"`. Default `"right"`. */
+  navigationSide?: "left" | "right";
   /**
    * Nexon: which messages get a rail tick. "user" keeps the rail to the person's own messages,
    * which is what the conversation wants; the default is every Message.
@@ -156,6 +158,7 @@ export function MessageScroller({
   label,
   busy,
   navigation,
+  navigationSide = "right",
   railMessages = "all",
   jumpButton = true,
   navigationLabel,
@@ -388,7 +391,8 @@ export function MessageScroller({
 
   const handleScroll = useCallback(() => {
     const viewport = viewportRef.current;
-    if (!viewport || programmaticScrollRef.current) return;
+    // Ignore scroll events while the viewport has zero height (e.g. minimized window).
+    if (!viewport || programmaticScrollRef.current || viewport.clientHeight === 0) return;
 
     // Nexon: while a conversation that was just put on screen is still being held at its end, a
     // scroll event says nothing about what the reader wants. The browser moves the box on its own
@@ -573,6 +577,8 @@ export function MessageScroller({
     [railItems, reduce, releaseAfterScroll, scrollToEnd, setFollowing, smooth],
   );
 
+  const railLeft = navigationSide === "left";
+
   const viewport = (
     <section
       ref={setViewportRef}
@@ -617,7 +623,7 @@ export function MessageScroller({
           ? "[-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
           : "[scrollbar-gutter:stable]",
         viewportClassName,
-        navigation === "rail" && railOverflowing && "pr-10",
+        navigation === "rail" && railOverflowing && (railLeft ? "pl-10" : "pr-10"),
       )}
     >
       <div
@@ -652,14 +658,20 @@ export function MessageScroller({
           label={navigationLabel ?? t("navigationLabel")}
           activeId={activeRailId}
           onItemSelect={scrollToRailItem}
-          previewSide="before"
+          previewSide={railLeft ? "after" : "before"}
           highlightActive
           itemSize={14}
           className="h-full min-h-0 overflow-hidden"
-          previewContainerClassName="right-8 left-3"
-          previewClassName="mr-1 w-64 max-w-full [&_[data-slot=preview-rail-card]]:h-20 [&_[data-slot=preview-rail-card]]:overflow-hidden [&_[data-slot=preview-rail-card]]:p-3 [&_[data-slot=preview-rail-title]]:line-clamp-1 [&_[data-slot=preview-rail-title]]:text-xs [&_[data-slot=preview-rail-title]]:leading-4 [&_[data-slot=preview-rail-description]]:line-clamp-2 [&_[data-slot=preview-rail-description]]:text-xs [&_[data-slot=preview-rail-description]]:leading-4"
+          previewContainerClassName={railLeft ? "left-10 right-3" : "right-8 left-3"}
+          previewClassName={cn(
+            railLeft ? "ml-1" : "mr-1",
+            "w-64 max-w-full [&_[data-slot=preview-rail-card]]:h-20 [&_[data-slot=preview-rail-card]]:overflow-hidden [&_[data-slot=preview-rail-card]]:p-3 [&_[data-slot=preview-rail-title]]:line-clamp-1 [&_[data-slot=preview-rail-title]]:text-xs [&_[data-slot=preview-rail-title]]:leading-4 [&_[data-slot=preview-rail-description]]:line-clamp-2 [&_[data-slot=preview-rail-description]]:text-xs [&_[data-slot=preview-rail-description]]:leading-4",
+          )}
           railClassName={cn(
-            "absolute inset-y-3 right-1 w-7 content-center py-1 [&_[data-slot=preview-rail-item]]:w-7 [&_[data-slot=preview-rail-item]]:justify-end [&_[data-slot=preview-rail-tick]]:h-px [&_[data-slot=preview-rail-tick]]:w-4 [&_[data-slot=preview-rail-tick]]:origin-right",
+            "absolute inset-y-3 w-7 content-center py-1 [&_[data-slot=preview-rail-item]]:w-7 [&_[data-slot=preview-rail-tick]]:h-0.5 [&_[data-slot=preview-rail-tick]]:w-4 [&_[data-slot=preview-rail-tick]]:rounded-full",
+            railLeft
+              ? "left-1 [&_[data-slot=preview-rail-item]]:justify-start [&_[data-slot=preview-rail-tick]]:origin-left"
+              : "right-1 [&_[data-slot=preview-rail-item]]:justify-end [&_[data-slot=preview-rail-tick]]:origin-right",
             railOverflowing
               ? "pointer-events-auto opacity-100"
               : "pointer-events-none opacity-0",

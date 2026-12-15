@@ -4,6 +4,8 @@ import { sanitizeText, sanitizeUrl } from "./trace.js";
 export interface ChatOpts {
   toolChoice?: "auto" | "none";
   signal?: AbortSignal;
+  /** Max retries across providers (0..10); overrides wire defaults when set. */
+  maxRetries?: number;
   /** Max stream reconnections on a mid-stream drop (default 3). */
   streamMaxRetries?: number;
   /**
@@ -11,6 +13,30 @@ export interface ChatOpts {
    * would take it past this, the last error is thrown instead of retried. Defaults to five minutes.
    */
   retryBudgetMs?: number;
+}
+
+/** Upper bound on configurable per-call model retries. */
+export const MAX_MODEL_RETRIES = 999;
+
+/** Resolves the retry count for one call, preferring explicit `maxRetries` over legacy `streamMaxRetries`. */
+export function resolveMaxRetries(opts: ChatOpts | undefined, fallback: number): number {
+  const raw = opts?.maxRetries ?? opts?.streamMaxRetries;
+  if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0) {
+    return Math.min(MAX_MODEL_RETRIES, raw);
+  }
+  return fallback;
+}
+
+/** Computes retry wait for attempt `attempt`, respecting `Retry-After` headers. */
+export function backoffDelayMs(
+  attempt: number,
+  err: unknown,
+  schedule: readonly number[] = [1_000, 3_000],
+): number {
+  const base = attempt < schedule.length
+    ? schedule[attempt]
+    : Math.min(10_000, (schedule[schedule.length - 1] ?? 3_000) + (attempt - schedule.length + 1) * 2_000);
+  return Math.max(base, retryAfterOf(err) ?? 0);
 }
 
 /** How long one call may spend retrying by default: a person waiting on it should not wait forever. */
@@ -279,10 +305,20 @@ export function providerErrorText(err: unknown): string {
  * without [DONE], returns false (= incomplete, caller should reconnect).
  * Duplicate delta fragments (relay replay on reconnect) are deduped.
  */
+const CHAT_SHAPE_ERROR_TYPES = new Set([
+  "invalid_request_error",
+  "authentication_error",
+  "permission_error",
+  "not_found_error",
+  "context_length_exceeded",
+  "request_too_large",
+]);
+
 function feedSSE(
   res: ReadableStream<Uint8Array>,
   state: StreamState,
   isReconnect: boolean,
+  key: string | undefined,
   onEvent?: (e: unknown) => void,
 ): Promise<boolean> {
   const reader = res.getReader();
@@ -295,6 +331,20 @@ function feedSSE(
     if (payload === "[DONE]") { state.sawDone = true; return; }
     let chunk: Record<string, unknown>;
     try { chunk = JSON.parse(payload); } catch { return; }
+    if (chunk.error) {
+      const rec = typeof chunk.error === "object" && chunk.error !== null
+        ? (chunk.error as Record<string, unknown>)
+        : undefined;
+      const msg = typeof chunk.error === "string"
+        ? chunk.error
+        : typeof rec?.message === "string"
+          ? rec.message
+          : JSON.stringify(chunk.error);
+      const err = new Error(`Chat Completions stream error: ${redactKey(msg, key)}`);
+      const kind = typeof rec?.code === "string" ? rec.code : typeof rec?.type === "string" ? rec.type : "";
+      if (kind && CHAT_SHAPE_ERROR_TYPES.has(kind)) (err as { status?: number }).status = 400;
+      throw err;
+    }
     if (chunk.usage) state.usage = usageOf(chunk.usage);
     const choices = chunk.choices as Array<Record<string, unknown>> | undefined;
     const choice = choices?.[0];
@@ -487,7 +537,7 @@ export class OpenAIChatProvider implements Provider {
     };
     const headers = authHeader(cfg, this.options.apiKey);
     const key = credentialOf(cfg, this.options.apiKey);
-    const maxRetries = opts?.streamMaxRetries ?? 3;
+    const maxRetries = resolveMaxRetries(opts, 3);
     const budget = opts?.retryBudgetMs ?? DEFAULT_RETRY_BUDGET_MS;
     const startedAt = Date.now();
     // State persists across reconnections: partial tool args survive a drop.
@@ -512,7 +562,7 @@ export class OpenAIChatProvider implements Provider {
           throw withRetryAfter(err, res);
         }
         if (!res.body) throw new Error("empty response body");
-        const complete = await feedSSE(res.body, state, attempt > 0, onEvent);
+        const complete = await feedSSE(res.body, state, attempt > 0, key, onEvent);
         if (complete || state.sawFinish) return stateToReply(state);
         // The person stopped the turn: the stream closing is that, not a drop worth reconnecting
         // to. Reconnecting would ask the model again after they said to stop.
@@ -536,7 +586,7 @@ export class OpenAIChatProvider implements Provider {
         if (opts?.signal?.aborted) throw lastErr instanceof Error ? lastErr : new Error("the turn was stopped");
         // The upstream may have said how long to wait; a longer wait is honoured, but the call as a
         // whole may not run past its budget.
-        const delay = retryDelayMs(1500 * (attempt + 1), lastErr);
+        const delay = backoffDelayMs(attempt, lastErr, [1_500, 3_000, 4_500]);
         if (Date.now() - startedAt + delay > budget) {
           budgetHit = true;
           break;
@@ -597,8 +647,17 @@ export class OpenAIJsonProvider implements Provider {
     const msg = (choice.message ?? {}) as Record<string, unknown>;
     const thought = msg.reasoning_content ?? msg.reasoning;
     if (typeof thought === "string" && thought) onEvent?.({ type: "reasoning_delta", text: thought });
+    const textContent = typeof msg.content === "string"
+      ? msg.content
+      : Array.isArray(msg.content)
+        ? msg.content
+          .map((part) => (part && typeof part === "object" && (part as Record<string, unknown>).type === "text"
+            ? String((part as Record<string, unknown>).text ?? "")
+            : ""))
+          .join("") || null
+        : null;
     return {
-      content: typeof msg.content === "string" ? msg.content : null,
+      content: textContent,
       toolCalls: toolCallsOf(msg),
       usage: usageOf(j.usage),
       ...(choice.finish_reason === "length" ? { cut: "output-limit" as const } : {}),

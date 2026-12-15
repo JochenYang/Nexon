@@ -49,8 +49,6 @@ contextBridge.exposeInMainWorld("nexonDesktop", {
   // The built-in browser's page is a webview the renderer owns; a link meant for the outside is
   // handed to the system browser.
   openExternal: (url) => ipcRenderer.invoke("open-external", String(url ?? "")),
-  // Import the system browsers' sign-in state into the built-in browser's own partition.
-  importBrowserCookies: () => ipcRenderer.invoke("browser-import-cookies"),
   clearBrowserData: () => ipcRenderer.invoke("browser-clear-data"),
   pickFile: () => ipcRenderer.invoke("pick-file"),
   // The shell's own windows: a small always-on-top launcher, and a read-only view of a file. The

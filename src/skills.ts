@@ -125,6 +125,8 @@ function readSkillFile(input: ReadSkillInput): Skill {
   }
   const frontmatter = parseFrontmatter(text);
   const declaredName = typeof frontmatter.data.name === "string" ? frontmatter.data.name.trim() : "";
+  const validDeclared = /^[A-Za-z0-9._-]+$/.test(declaredName);
+  const validInput = /^[A-Za-z0-9._-]+$/.test(input.name);
   const description = typeof frontmatter.data.description === "string" ? frontmatter.data.description.trim() : "";
   // The tier is read from the same frontmatter block as the name and the description. A value
   // other than the one known name is not an error: a skill written before tiers existed has none,
@@ -132,7 +134,9 @@ function readSkillFile(input: ReadSkillInput): Skill {
   const tier: SkillTier = frontmatter.data.tier === "default_false" ? "default_false" : "always";
   return {
     ...base,
-    name: declaredName || input.name,
+    // Keep frontmatter `name` when it is a usable skill token (or when the directory itself is not);
+    // fall back to the directory/file basename when frontmatter uses a display title with spaces.
+    name: declaredName && (validDeclared || !validInput) ? declaredName : input.name,
     description,
     body: frontmatter.body,
     tier,

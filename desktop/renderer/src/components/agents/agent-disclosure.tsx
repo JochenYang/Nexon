@@ -48,21 +48,70 @@ export function AgentDisclosure({
   const inner = useRef<HTMLDivElement>(null);
   /** What the content measures; null until it has been on screen and measured. */
   const [measured, setMeasured] = useState<number | null>(null);
+  /**
+   * Once the opening reveal finishes on an unconstrained disclosure (`openHeight === "auto"`), let
+   * `height` return to `"auto"` so nested disclosures or streaming content resize natively without
+   * fighting a 240 ms CSS height transition on every ResizeObserver tick.
+   */
+  const [settled, setSettled] = useState(open && openHeight === "auto");
+  const settledRef = useRef(settled);
+  settledRef.current = settled;
+  const [closingHeight, setClosingHeight] = useState<number | null>(null);
 
-  // The measurement follows the content being put on screen: what is folded away is not drawn
-  // (below), so an effect that ran while the node did not exist would measure nothing and the box
-  // would open at zero.
   useLayoutEffect(() => {
-    if (collapsed) return;
-    const node = inner.current;
-    if (!node) return;
-    const read = () => setMeasured(node.offsetHeight);
-    read();
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(read);
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, [collapsed, open]);
+    if (open) {
+      setClosingHeight(null);
+      if (collapsed) return;
+      const node = inner.current;
+      if (!node) return;
+      const read = () => {
+        if (typeof document !== "undefined" && document.hidden && node.offsetHeight === 0) return;
+        setMeasured(node.offsetHeight);
+      };
+      read();
+      if (typeof ResizeObserver === "undefined") return;
+      const observer = new ResizeObserver(read);
+      observer.observe(node);
+      return () => observer.disconnect();
+    }
+    if (settledRef.current) {
+      setSettled(false);
+      // Minimized or hidden windows freeze requestAnimationFrame while timers still fire, which
+      // would cancel the frame that clears `closingHeight` and leave a blank gap behind.
+      if (reduce || (typeof document !== "undefined" && document.hidden)) {
+        setClosingHeight(null);
+        setCollapsed(true);
+        return;
+      }
+      const current = inner.current?.offsetHeight ?? 0;
+      if (current > 0) setClosingHeight(current);
+    }
+  }, [collapsed, open, reduce]);
+
+  useEffect(() => {
+    if (!open || openHeight !== "auto") {
+      if (!open) setSettled(false);
+      return;
+    }
+    if (reduce) {
+      setSettled(true);
+      return;
+    }
+    const timer = window.setTimeout(() => setSettled(true), GROW_MS);
+    return () => window.clearTimeout(timer);
+  }, [open, openHeight, reduce]);
+
+  // Clear `closingHeight` on the next paint frame independently of `collapsed` so the collapse
+  // timer or a hidden-to-visible transition can never leave a stale pixel height behind.
+  useEffect(() => {
+    if (open || closingHeight === null) return;
+    if (reduce || (typeof document !== "undefined" && document.hidden)) {
+      setClosingHeight(null);
+      return;
+    }
+    const frame = requestAnimationFrame(() => setClosingHeight(null));
+    return () => cancelAnimationFrame(frame);
+  }, [open, closingHeight, reduce]);
 
   // Once the closing move has played, what is folded away is not drawn. A long conversation has
   // dozens of folded tool groups and thoughts, each of them a tool output or a thought with its
@@ -70,20 +119,36 @@ export function AgentDisclosure({
   // conversation.
   useEffect(() => {
     if (open) return;
-    if (reduce) {
+    if (reduce || (typeof document !== "undefined" && document.hidden)) {
+      setClosingHeight(null);
       setCollapsed(true);
       return;
     }
-    const timer = window.setTimeout(() => setCollapsed(true), SHRINK_MS + 60);
-    return () => window.clearTimeout(timer);
+    const timer = window.setTimeout(() => {
+      setClosingHeight(null);
+      setCollapsed(true);
+    }, SHRINK_MS + 60);
+    const onVisibility = () => {
+      setClosingHeight(null);
+      setCollapsed(true);
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [open, reduce]);
 
   const cap = typeof openHeight === "number" ? openHeight : Number.POSITIVE_INFINITY;
-  const height: CSSProperties["height"] = !open || collapsed
-    ? 0
-    : measured === null
-      ? openHeight
-      : Math.min(measured, cap);
+  const height: CSSProperties["height"] = !open
+    ? (collapsed ? 0 : (closingHeight ?? 0))
+    : collapsed
+      ? 0
+      : settled && openHeight === "auto"
+        ? "auto"
+        : measured === null
+          ? openHeight
+          : Math.min(measured, cap);
 
   return (
     <motion.div
@@ -125,7 +190,7 @@ export function AgentDisclosure({
         transformOrigin: "top",
       }}
     >
-      <div ref={inner}>
+      <div ref={inner} className="min-w-0">
         {collapsed ? null : (children as ReactNode)}
       </div>
     </motion.div>

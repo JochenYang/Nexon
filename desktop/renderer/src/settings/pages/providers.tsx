@@ -389,8 +389,8 @@ export function ProvidersCard({ settings, change }: {
   };
 
   return (
-      <Card title={t("cardProviders")} fill>
-        <div className="flex min-h-0 flex-1 p-3">
+      <Card title={t("cardProviders")}>
+        <div className="p-3">
         <ProviderView
           providers={rows}
           presets={presets}
@@ -409,6 +409,7 @@ export function ProvidersCard({ settings, change }: {
           onCreateCustom={createCustom}
           onChange={patch}
           onSetKey={setKey}
+          onRevealKey={(id) => api.revealProviderKey(id).then((data) => data.key)}
           onClearKey={clearKey}
           onProbe={probe}
           onTestModel={(id, model) => api.probeModel(id, model)}

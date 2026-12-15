@@ -298,9 +298,15 @@ test("providers API: key routes describe the key, support clearing, and refuse e
     assert.equal(wrote.status, 200);
     assert.equal(wrote.body.key.configured, true);
 
+    const revealed = await h.call("GET", `/api/providers/${provider.id}/key`);
+    assert.equal(revealed.status, 200);
+    assert.equal(revealed.body.key, SECRET);
+
     const cleared = await h.call("DELETE", `/api/providers/${provider.id}/key`);
     assert.equal(cleared.status, 200);
     assertNoSecret(cleared, "DELETE key");
+    const afterClear = await h.call("GET", `/api/providers/${provider.id}/key`);
+    assert.equal(afterClear.status, 404);
     assert.deepEqual(cleared.body.key, { configured: false, source: "none", writable: true });
     assert.equal(readKey(h.home, provider.id), null);
     assert.equal(JSON.parse(fs.readFileSync(credentialsPath(h.home), "utf8"))[provider.id], undefined);

@@ -1,9 +1,10 @@
 import type { ChatMessage, Config, ModelReply, ToolCall, Usage } from "../types.js";
 import {
+  backoffDelayMs,
   DEFAULT_RETRY_BUDGET_MS,
   parseRetryAfter,
+  resolveMaxRetries,
   resolveReasoning,
-  retryAfterOf,
   toolArguments,
   type ChatOpts,
   type Provider,
@@ -398,6 +399,10 @@ function parseReply(
   blocks.forEach((raw, index) => {
     const block = asRecord(raw);
     if (!block) return;
+    if (block.type === "thinking" && typeof block.thinking === "string" && block.thinking) {
+      onEvent?.({ type: "reasoning_delta", text: block.thinking });
+      return;
+    }
     if (block.type === "text" && typeof block.text === "string") {
       // An empty text block is not sent back: the API streams one at the start of a reply, and an
       // empty block in the echoed turn is not a message it accepts. The streamed path drops it too.
@@ -645,6 +650,7 @@ export class AnthropicProvider implements Provider {
     let emitted = false;
     const report = onEvent ? (event: unknown) => { emitted = true; onEvent(event); } : undefined;
     const budget = opts?.retryBudgetMs ?? DEFAULT_RETRY_BUDGET_MS;
+    const maxRetries = resolveMaxRetries(opts, RETRY_DELAYS_MS.length);
     const startedAt = Date.now();
     for (let attempt = 0; ; attempt += 1) {
       try {
@@ -657,10 +663,10 @@ export class AnthropicProvider implements Provider {
           this.nativeSearchRejected = true;
           continue;
         }
-        if (emitted || attempt >= RETRY_DELAYS_MS.length || opts?.signal?.aborted || !worthRetrying(err)) throw err;
+        if (emitted || attempt >= maxRetries || opts?.signal?.aborted || !worthRetrying(err)) throw err;
         // A response that asked for a longer wait gets it, unless the call as a whole would then
         // run past its budget.
-        const delay = Math.max(RETRY_DELAYS_MS[attempt], retryAfterOf(err) ?? 0);
+        const delay = backoffDelayMs(attempt, err, RETRY_DELAYS_MS);
         if (Date.now() - startedAt + delay > budget) throw err;
         await wait(delay, opts?.signal);
         if (opts?.signal?.aborted) throw err;

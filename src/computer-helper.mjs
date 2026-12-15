@@ -80,8 +80,16 @@ async function runOnThisDesktop(koffi, actions, maxWidth, desktopName) {
   const DeleteDC = gdi32.func("int DeleteDC(void* hdc)");
   const GetDIBits = gdi32.func("int GetDIBits(void* hdc, void* hbm, uint32_t start, uint32_t lines, void* bits, void* info, uint32_t usage)");
   const EnumWindows = user32.func("int EnumWindows(void* lpEnumFunc, void* lParam)");
+  const EnumChildWindows = user32.func("int EnumChildWindows(void* hWndParent, void* lpEnumFunc, void* lParam)");
   const IsWindowVisible = user32.func("int IsWindowVisible(void* hWnd)");
   const GetWindowRect = user32.func("int GetWindowRect(void* hWnd, void* lpRect)");
+  const ScreenToClient = user32.func("int ScreenToClient(void* hWnd, void* lpPoint)");
+  const PostMessageW = user32.func("int PostMessageW(void* hWnd, uint32_t Msg, uintptr_t wParam, intptr_t lParam)");
+  const GetFocus = user32.func("void* GetFocus()");
+  const SetFocus = user32.func("void* SetFocus(void* hWnd)");
+  const SetActiveWindow = user32.func("void* SetActiveWindow(void* hWnd)");
+  const AttachThreadInput = user32.func("int AttachThreadInput(uint32_t idAttach, uint32_t idAttachTo, int fAttach)");
+  const GetCurrentThreadId = kernel32.func("uint32_t GetCurrentThreadId()");
   const PrintWindow = user32.func("int PrintWindow(void* hWnd, void* hdcBlt, uint32_t nFlags)");
   const GetWindowLongPtrW = user32.func("intptr_t GetWindowLongPtrW(void* hWnd, int nIndex)");
   const GetWindowThreadProcessId = user32.func("uint32_t GetWindowThreadProcessId(void* hWnd, void* lpdwProcessId)");
@@ -89,6 +97,9 @@ async function runOnThisDesktop(koffi, actions, maxWidth, desktopName) {
   const CloseHandle = kernel32.func("int CloseHandle(void* hObject)");
   const screenW = GetSystemMetrics(0) || 1920;
   const screenH = GetSystemMetrics(1) || 1080;
+  const scale = Math.min(1, maxWidth / Math.max(1, screenW));
+  const outW = Math.max(1, Math.round(screenW * scale));
+  const outH = Math.max(1, Math.round(screenH * scale));
 
   const types = koffiTypes(koffi);
   const MouseInput = types.MouseInput;
@@ -132,10 +143,17 @@ async function runOnThisDesktop(koffi, actions, maxWidth, desktopName) {
     return 0;
   };
 
-  const absolute = (x, y) => ({
-    dx: Math.round((Math.max(0, Math.min(x, screenW - 1)) * 65535) / Math.max(1, screenW - 1)),
-    dy: Math.round((Math.max(0, Math.min(y, screenH - 1)) * 65535) / Math.max(1, screenH - 1)),
+  const toScreen = (x, y) => ({
+    x: Math.max(0, Math.min(Math.round((Number(x) || 0) / scale), screenW - 1)),
+    y: Math.max(0, Math.min(Math.round((Number(y) || 0) / scale), screenH - 1)),
   });
+  const absolute = (x, y) => {
+    const pt = toScreen(x, y);
+    return {
+      dx: Math.round((pt.x * 65535) / Math.max(1, screenW - 1)),
+      dy: Math.round((pt.y * 65535) / Math.max(1, screenH - 1)),
+    };
+  };
   const mouse = (dwFlags, dx = 0, dy = 0, mouseData = 0) => ({
     kind: "mouse",
     fields: { type: 0, dx, dy, mouseData, dwFlags, time: 0, dwExtraInfo: 0 },
@@ -157,6 +175,138 @@ async function runOnThisDesktop(koffi, actions, maxWidth, desktopName) {
     kind: "keyboard",
     fields: { type: 1, wVk: 0, wScan: ch.codePointAt(0), dwFlags: KEYEVENTF_UNICODE | (up ? KEYEVENTF_KEYUP : 0), time: 0, dwExtraInfo: 0 },
   });
+
+  const listTopWindows = () => {
+    const wins = [];
+    const rect = Buffer.alloc(16);
+    const cb = koffi.register((hwnd) => {
+      if (!IsWindowVisible(hwnd)) return 1;
+      if (Number(GetWindowLongPtrW(hwnd, -20)) & 0x00000080) return 1; // WS_EX_TOOLWINDOW
+      GetWindowRect(hwnd, rect);
+      const left = rect.readInt32LE(0);
+      const top = rect.readInt32LE(4);
+      const right = rect.readInt32LE(8);
+      const bottom = rect.readInt32LE(12);
+      if (right > left && bottom > top) wins.push({ hwnd, left, top, right, bottom, width: right - left, height: bottom - top });
+      return 1;
+    }, koffi.pointer(types.WNDENUMPROC));
+    EnumWindows(cb, null);
+    koffi.unregister(cb);
+    return wins;
+  };
+  let lastTopHwnd = null;
+  let lastTargetHwnd = null;
+  const hitWindow = (sx, sy) => {
+    const wins = listTopWindows();
+    const top = wins.find((w) => sx >= w.left && sx < w.right && sy >= w.top && sy < w.bottom) ?? wins[0] ?? null;
+    if (!top) return null;
+    let target = top.hwnd;
+    const rect = Buffer.alloc(16);
+    const childCb = koffi.register((hwnd) => {
+      if (!IsWindowVisible(hwnd)) return 1;
+      GetWindowRect(hwnd, rect);
+      const left = rect.readInt32LE(0);
+      const topY = rect.readInt32LE(4);
+      const right = rect.readInt32LE(8);
+      const bottom = rect.readInt32LE(12);
+      if (sx >= left && sx < right && sy >= topY && sy < bottom) target = hwnd;
+      return 1;
+    }, koffi.pointer(types.WNDENUMPROC));
+    EnumChildWindows(top.hwnd, childCb, null);
+    koffi.unregister(childCb);
+    lastTopHwnd = top.hwnd;
+    lastTargetHwnd = target;
+    return { top: top.hwnd, target };
+  };
+  const clientPoint = (hwnd, sx, sy) => {
+    const pt = Buffer.alloc(8);
+    pt.writeInt32LE(sx, 0);
+    pt.writeInt32LE(sy, 4);
+    ScreenToClient(hwnd, pt);
+    return { x: pt.readInt32LE(0), y: pt.readInt32LE(4) };
+  };
+  const packCoord = (x, y) => ((((y & 0xffff) << 16) | (x & 0xffff)) | 0);
+  const focusWindow = (topHwnd, targetHwnd) => {
+    if (!topHwnd) return null;
+    const targetTid = Number(GetWindowThreadProcessId(topHwnd, null));
+    const curTid = Number(GetCurrentThreadId());
+    const attached = targetTid && curTid && targetTid !== curTid ? AttachThreadInput(curTid, targetTid, 1) : 0;
+    try {
+      SetActiveWindow(topHwnd);
+      if (targetHwnd) SetFocus(targetHwnd);
+      return GetFocus() || targetHwnd || topHwnd;
+    } finally {
+      if (attached) AttachThreadInput(curTid, targetTid, 0);
+    }
+  };
+  const deliverByMessage = (action) => {
+    const kind = action?.kind;
+    if (kind === "click" || kind === "double_click" || kind === "move" || kind === "drag" || kind === "scroll") {
+      const pt = toScreen(action.x ?? 0, action.y ?? 0);
+      const hit = hitWindow(pt.x, pt.y);
+      if (!hit) return false;
+      focusWindow(hit.top, hit.target);
+      const c = clientPoint(hit.target, pt.x, pt.y);
+      const lp = packCoord(c.x, c.y);
+      if (kind === "move") return Boolean(PostMessageW(hit.target, 0x0200, 0, lp));
+      if (kind === "scroll") {
+        const delta = typeof action.delta === "number" && action.delta !== 0 ? Math.trunc(action.delta) : 3;
+        const wp = (((-delta * 120) & 0xffff) << 16) >>> 0;
+        return Boolean(PostMessageW(hit.target, 0x020a, wp, packCoord(pt.x, pt.y)));
+      }
+      const btn = action.button === "right" ? [0x0204, 0x0205, 0x0002]
+        : action.button === "middle" ? [0x0207, 0x0208, 0x0010]
+          : [0x0201, 0x0202, 0x0001];
+      if (kind === "drag") {
+        const pt2 = toScreen(action.x2 ?? 0, action.y2 ?? 0);
+        const c2 = clientPoint(hit.target, pt2.x, pt2.y);
+        return Boolean(
+          PostMessageW(hit.target, 0x0200, 0, lp)
+          && PostMessageW(hit.target, btn[0], btn[2], lp)
+          && PostMessageW(hit.target, 0x0200, btn[2], packCoord(c2.x, c2.y))
+          && PostMessageW(hit.target, btn[1], 0, packCoord(c2.x, c2.y)),
+        );
+      }
+      let ok = Boolean(PostMessageW(hit.target, 0x0200, 0, lp) && PostMessageW(hit.target, btn[0], btn[2], lp) && PostMessageW(hit.target, btn[1], 0, lp));
+      if (ok && kind === "double_click") {
+        const dbl = action.button === "right" ? 0x0206 : action.button === "middle" ? 0x0209 : 0x0203;
+        ok = Boolean(PostMessageW(hit.target, dbl, btn[2], lp) && PostMessageW(hit.target, btn[1], 0, lp));
+      }
+      return ok;
+    }
+    if (kind === "type" || kind === "key") {
+      if (!lastTopHwnd || !IsWindowVisible(lastTopHwnd)) {
+        const top = listTopWindows()[0];
+        if (top) hitWindow(top.left + Math.floor(top.width / 2), top.top + Math.floor(top.height / 2));
+      }
+      const target = focusWindow(lastTopHwnd, lastTargetHwnd);
+      if (!target) return false;
+      if (kind === "type") {
+        const text = String(action.text ?? "");
+        for (let i = 0; i < text.length; i += 1) {
+          const code = text.charCodeAt(i);
+          if (code === 10 || code === 13) {
+            if (!PostMessageW(target, 0x0100, 0x0d, 1) || !PostMessageW(target, 0x0102, 0x0d, 1) || !PostMessageW(target, 0x0101, 0x0d, 0xc0000001)) return false;
+          } else if (!PostMessageW(target, 0x0102, code, 1)) {
+            return false;
+          }
+        }
+        return true;
+      }
+      const parts = String(action.keys ?? "").toLowerCase().split("+").map((s) => s.trim()).filter(Boolean);
+      const codes = parts.map(keyCode).filter((code) => code > 0);
+      if (codes.length !== parts.length) return false;
+      for (const code of codes) {
+        if (!PostMessageW(target, 0x0100, code, 1)) return false;
+      }
+      if (codes.length === 1 && codes[0] === 0x0d) PostMessageW(target, 0x0102, 0x0d, 1);
+      for (const code of [...codes].reverse()) {
+        if (!PostMessageW(target, 0x0101, code, 0xc0000001)) return false;
+      }
+      return true;
+    }
+    return false;
+  };
 
   const ran = [];
   for (const action of actions) {
@@ -218,7 +368,7 @@ async function runOnThisDesktop(koffi, actions, maxWidth, desktopName) {
     }
     if (inputs.length > 0) {
       const sent = sendInputs(inputs);
-      if (sent !== inputs.length) {
+      if (sent !== inputs.length && !deliverByMessage(action)) {
         return { ok: false, error: `the OS delivered ${sent} of ${inputs.length} inputs for ${kind}; the batch stopped there`, ran };
       }
     }
@@ -228,24 +378,8 @@ async function runOnThisDesktop(koffi, actions, maxWidth, desktopName) {
   // The picture: the shadow desktop is not the visible one, so it is captured by asking each of
   // its top-level windows to draw itself into a bitmap. A desktop with no windows draws nothing;
   // the frame is then the desktop's own background, which is black.
-  const windows = [];
-  const rect = Buffer.alloc(16);
-  const WNDENUMPROC = types.WNDENUMPROC;
-  const callback = koffi.register((hwnd) => {
-    if (!IsWindowVisible(hwnd)) return 1;
-    if (Number(GetWindowLongPtrW(hwnd, -20)) & 0x00000080) return 1; // WS_EX_TOOLWINDOW
-    GetWindowRect(hwnd, rect);
-    const width = rect.readInt32LE(8) - rect.readInt32LE(0);
-    const height = rect.readInt32LE(12) - rect.readInt32LE(4);
-    if (width > 0 && height > 0) windows.push({ hwnd, width, height });
-    return 1;
-  }, koffi.pointer(WNDENUMPROC));
-  EnumWindows(callback, null);
-  koffi.unregister(callback);
+  const windows = listTopWindows();
 
-  const scale = Math.min(1, maxWidth / Math.max(1, screenW));
-  const outW = Math.max(1, Math.round(screenW * scale));
-  const outH = Math.max(1, Math.round(screenH * scale));
   const screenDC = GetDC(null);
   const memDC = CreateCompatibleDC(screenDC);
   const bitmap = CreateCompatibleBitmap(screenDC, outW, outH);

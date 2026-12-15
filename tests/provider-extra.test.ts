@@ -1114,3 +1114,54 @@ test("a chat wire that reports reasoning tokens keeps the figure on the usage", 
     await server.close();
   }
 });
+
+test("OpenAIChatProvider surfaces SSE stream error payloads without retrying request-shape errors", async () => {
+  let hits = 0;
+  const server = await stub((_req, res) => {
+    hits += 1;
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(`data: ${JSON.stringify({ error: { code: "invalid_request_error", message: "bad model sk-secret-999" } })}\n\n`);
+    res.end();
+  });
+  try {
+    const provider = new OpenAIChatProvider({ apiKey: "sk-secret-999" });
+    await assert.rejects(
+      provider.chat([{ role: "user", content: "hi" }], [], makeCfg({ apiBase: server.url }), undefined, { streamMaxRetries: 2 }),
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        return msg.includes("bad model") && !msg.includes("sk-secret-999") && (err as { status?: number }).status === 400;
+      },
+    );
+    assert.equal(hits, 1, "shape errors inside an SSE chunk must not trigger reconnects");
+  } finally {
+    await server.close();
+  }
+});
+
+test("OpenAIJsonProvider joins array text content parts and Anthropic non-streaming skips thinking blocks cleanly", async () => {
+  const server = await stub((req, res) => {
+    if (req.url?.includes("/messages")) {
+      sendJson(res, 200, {
+        content: [
+          { type: "thinking", thinking: "Step 1" },
+          { type: "text", text: "Answer" },
+        ],
+        usage: { input_tokens: 5, output_tokens: 3 },
+      });
+      return;
+    }
+    sendJson(res, 200, {
+      choices: [{ message: { content: [{ type: "text", text: "Hello " }, { type: "text", text: "world" }] }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 4, completion_tokens: 2 },
+    });
+  });
+  try {
+    const jsonReply = await new OpenAIJsonProvider().chat([{ role: "user", content: "hi" }], [], makeCfg({ apiBase: server.url, apiKeyEnv: "" }));
+    assert.equal(jsonReply.content, "Hello world");
+    const claudeReply = await new AnthropicProvider({ apiKeyEnv: "", baseUrl: `${server.url}/v1` })
+      .chat([{ role: "user", content: "hi" }], [], makeCfg());
+    assert.equal(claudeReply.content, "Answer");
+  } finally {
+    await server.close();
+  }
+});

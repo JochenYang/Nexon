@@ -261,8 +261,15 @@ const LAZY_TOOL_NAMES: ReadonlySet<string> = new Set(["fetch", "websearch", "ses
  * The reserve is what the answer may take: the model's own output limit when it has one, never
  * less than 21K, and 8% of the window for a model with a very large one.
  */
-export function autoCompactThreshold(contextWindow: number, maxOutput?: number): number {
+export function autoCompactThreshold(
+  contextWindow: number,
+  maxOutput?: number,
+  thresholdPercent?: number | null,
+): number {
   if (!(contextWindow > 0)) return 0;
+  if (typeof thresholdPercent === "number" && Number.isFinite(thresholdPercent) && thresholdPercent >= 50 && thresholdPercent <= 99) {
+    return Math.floor(contextWindow * (thresholdPercent / 100));
+  }
   const reserve = Math.min(
     maxOutput ?? AUTO_COMPACT_DEFAULT_OUTPUT_RESERVE,
     Math.max(AUTO_COMPACT_MIN_OUTPUT_RESERVE, Math.floor(contextWindow * AUTO_COMPACT_OUTPUT_RESERVE_RATIO)),
@@ -2563,8 +2570,25 @@ export class Agent {
    * that the next reply has room too. Without a known window there is no room to judge, and
    * nothing is put back: a fold must make the conversation smaller, never larger.
    */
+  private compactThreshold(): number {
+    return autoCompactThreshold(this.cfg.contextWindow, this.modelMaxOutput, loadSettings(this.home).auto_compact_threshold);
+  }
+
+  private configuredMaxRetries(): number | undefined {
+    const raw = loadSettings(this.home).model_max_retries;
+    return typeof raw === "number" && Number.isInteger(raw) && raw >= 0 && raw <= 999 ? raw : undefined;
+  }
+
+  private configuredRetryBudgetMs(): number | undefined {
+    const raw = loadSettings(this.home).model_retry_budget_s;
+    if (raw === 0) return Number.POSITIVE_INFINITY;
+    return typeof raw === "number" && Number.isInteger(raw) && raw >= 10 && raw <= 86_400
+      ? raw * 1000
+      : undefined;
+  }
+
   private roomUnder(items: ChatMessage[]): number {
-    const threshold = autoCompactThreshold(this.cfg.contextWindow, this.modelMaxOutput);
+    const threshold = this.compactThreshold();
     if (!(threshold > 0)) return 0;
     const used = Math.round(JSON.stringify(items).length / 4);
     const cap = Math.floor(threshold * RESTORE_HEADROOM);
@@ -2598,8 +2622,10 @@ export class Agent {
         ...this.withGoal(this.transcript.get()),
         { role: "user", content: instruction },
       ];
+      const maxRetries = this.configuredMaxRetries();
       const reply = await this.provider.chat(messages, offered, this.cfg, undefined, {
         signal: controller.signal,
+        ...(maxRetries !== undefined ? { maxRetries } : {}),
       });
       // This is a model call the person pays for, even when its answer is unusable. Counting it
       // like the main loop does keeps a spend limit from being bypassed by repeated folds.
@@ -2719,7 +2745,7 @@ export class Agent {
    */
   private async compactWhenUsageHigh(usage: number, offered: unknown[]): Promise<boolean> {
     const window = this.cfg.contextWindow;
-    const threshold = autoCompactThreshold(window, this.modelMaxOutput);
+    const threshold = this.compactThreshold();
     if (threshold <= 0 || usage < threshold) return false;
     this.observe("compaction_start", { automatic: true, usage, window, threshold });
     let result: Awaited<ReturnType<typeof compactTranscript>>;
@@ -2826,7 +2852,7 @@ export class Agent {
         // If large tool results from an earlier round pushed the calibrated transcript size past
         // the fold threshold before the next call, compact upfront instead of hitting an overflow.
         if (autoCompact && !foldedSinceLastCall && this.meta.turn > 0) {
-          const preThreshold = autoCompactThreshold(this.cfg.contextWindow, this.modelMaxOutput);
+          const preThreshold = this.compactThreshold();
           const preUsage = preThreshold > 0 ? this.contextTokens() : 0;
           if (preThreshold > 0 && preUsage >= preThreshold) {
             if (await this.compactWhenUsageHigh(preUsage, this.tools())) {
@@ -2904,6 +2930,8 @@ export class Agent {
             const offered = this.tools();
             offeredTools = offered;
             prefixInfo = this.requestPrefix(sent, offered);
+            const maxRetries = this.configuredMaxRetries();
+            const retryBudgetMs = this.configuredRetryBudgetMs();
             reply = await this.provider.chat(sent, offered, this.cfg, (e) => {
               const ev = e as { type?: string; text?: string };
               const text = typeof ev?.text === "string" ? ev.text : "";
@@ -2930,7 +2958,11 @@ export class Agent {
               // tool events a local tool uses, so the page draws one card for it either way.
               if (ev?.type === "tool_start" || ev?.type === "tool_end") this.observe(ev.type, e);
               this.observe("stream", e);
-            }, { signal: controller.signal });
+            }, {
+              signal: controller.signal,
+              ...(maxRetries !== undefined ? { maxRetries } : {}),
+              ...(retryBudgetMs !== undefined ? { retryBudgetMs } : {}),
+            });
             // What this request really weighed, against what was estimated for the same
             // conversation: the next size shown between calls is scaled by it.
             if (reply.usage.promptTokens > 0) {

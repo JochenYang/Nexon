@@ -898,8 +898,13 @@ export interface Settings {
   terminal_shell?: string | null;
   /** Whether Nexon's own coloured prompt is shown; absent or true means shown. */
   terminal_prompt?: boolean | null;
-  /** Fold the conversation early at 85% of the model's window; absent or true means on. */
+  /** Fold the conversation early when usage nears the model's window; absent or true means on. */
   auto_compact?: boolean | null;
+  /** Optional percentage (e.g. 80, 85, 90, 95) of the context window that triggers auto-compaction; null means auto. */
+  auto_compact_threshold?: number | null;
+  /** Optional explicit per-call retry count (0..999) across model wires; null means protocol defaults. */
+  model_max_retries?: number | null;
+  model_retry_budget_s?: number | null;
   /**
    * URL of the JSON search endpoint for the built-in `websearch` tool. It stands in for
    * `NEXON_SEARCH_URL` when that is unset; the key lives in the credential store, never here.
@@ -943,7 +948,7 @@ export interface Settings {
 const SETTINGS_KEYS = new Set([
   "notify", "web_theme", "progress_updates", "next_question",
   "model", "provider", "worker_model", "worker_provider", "worker_effort", "language", "reasoning_effort", "scheduled_mode",
-  "terminal_shell", "terminal_prompt", "auto_compact", "search_url", "websearch_enabled", "disabled_tools",
+  "terminal_shell", "terminal_prompt", "auto_compact", "auto_compact_threshold", "model_max_retries", "model_retry_budget_s", "search_url", "websearch_enabled", "disabled_tools",
   "enabled_skills", "show_thinking", "send_while_running", "font_scale", "keybindings", "update_channel", "update_url", "subagents", "subagent_overrides",
   "permission_rules", "computer_enabled", "browser_enabled",
 ]);

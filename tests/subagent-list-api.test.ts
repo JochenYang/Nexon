@@ -211,3 +211,26 @@ test("a hand-edited settings file reads as the validated list", async () => {
     await h.close();
   }
 });
+
+test("GET /api/subagents lists user custom sub-agents before built-ins without leaking instructions", async () => {
+  const h = await openHarness();
+  try {
+    const save = await h.call("POST", "/api/settings", {
+      key: "subagents",
+      value: [{ name: "code-reviewer", description: "Reviews diffs", instructions: "secret prompt" }],
+    });
+    assert.equal(save.status, 200, save.text);
+
+    const listed = await h.call("GET", "/api/subagents");
+    assert.equal(listed.status, 200, listed.text);
+    const rows = listed.body.subagents as Array<{ name: string; description: string; source: string; instructions?: unknown }>;
+    assert.equal(rows[0].name, "code-reviewer");
+    assert.equal(rows[0].source, "user");
+    assert.equal(rows[0].description, "Reviews diffs");
+    assert.equal("instructions" in rows[0], false);
+    assert.ok(rows.some((row) => row.name === "general-purpose" && row.source === "builtin"));
+    assert.ok(rows.some((row) => row.name === "explore" && row.source === "builtin"));
+  } finally {
+    await h.close();
+  }
+});

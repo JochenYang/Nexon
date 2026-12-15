@@ -165,6 +165,8 @@ export interface ProviderViewProps {
   onChange: (id: string, changes: ProviderChanges) => Promise<boolean>;
   /** May answer with a promise: a key typed and left is still being written when a button is clicked. */
   onSetKey: (id: string, key: string) => void | Promise<void>;
+  /** Loads the stored credential on explicit user click so the Eye toggle can reveal saved keys. */
+  onRevealKey?: (id: string) => Promise<string>;
   onClearKey: (id: string) => void;
   onProbe: (id: string) => void;
   /** Asks one of the profile's models a shortest question and says what came back. */
@@ -184,10 +186,11 @@ export interface ProviderViewProps {
   broken?: string;
 }
 
-function keyWord(key: KeyDescription, t: (key: string) => string): string {
+function keyPlaceholder(key: KeyDescription, t: (key: string) => string): string {
   if (!key.configured) return t("providersKeyMissing");
   if (key.source === "env") return t("providersKeyEnv");
-  return key.masked ? `${t("providersKeySet")} · ${key.masked}` : t("providersKeySet");
+  // Keep saved store keys visually masked by default instead of showing partial characters.
+  return "••••••••••••";
 }
 
 export function ProviderView({
@@ -199,6 +202,7 @@ export function ProviderView({
   onCreateCustom,
   onChange,
   onSetKey,
+  onRevealKey,
   onClearKey,
   onProbe,
   onTestModel,
@@ -216,55 +220,61 @@ export function ProviderView({
   const [creating, setCreating] = useState(false);
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border border-border md:flex-row">
-      <aside className="shrink-0 border-b border-border md:w-56 md:overflow-y-auto md:border-b-0 md:border-r">
-        <ul className="p-2">
-          {providers.map((row) => (
-            <li key={row.id}>
-              <Button
-                variant="ghost"
-                data-testid={`provider-row-${row.id}`}
-                aria-current={row.id === selectedId ? "true" : undefined}
-                onClick={() => { setCreating(false); onSelect(row.id); }}
-                className={cn(
-                  ROW,
-                  "gap-2 text-foreground",
-                  row.id === selectedId && !creating && "bg-muted",
-                )}
-              >
-                <ProviderLogo logoKey={row.logoKey} name={row.name} />
-                <span className="min-w-0 flex-1 truncate text-caption">{row.name}</span>
-                {row.id === defaultId ? (
-                  <span className="shrink-0 text-caption text-tertiary">{t("providersDefaultTag")}</span>
-                ) : null}
-                <span
-                  aria-hidden="true"
-                  className={cn("size-1.5 shrink-0 rounded-full", row.key.configured ? "bg-pen-green" : "bg-pen-orange")}
-                />
-                <span className="sr-only" data-testid="provider-key-state">{keyWord(row.key, t)}</span>
-              </Button>
-            </li>
-          ))}
-          <li>
-            <Button
-              variant="ghost"
-              data-testid="provider-add"
-              aria-current={!selected && !creating ? "true" : undefined}
-              onClick={() => { setCreating(false); onSelect(null); }}
-              // The row rests on `muted`, which is close to the hover colour: a hairline in the
-              // hover border colour makes the step under the pointer unmistakable.
-              className={cn(ROW, "gap-2 text-foreground", !selected && !creating && "bg-muted hover:shadow-[inset_0_0_0_1px_var(--border-hover)]")}
-            >
-              <span className="grid size-6 shrink-0 place-items-center rounded-md border border-border text-tertiary">
-                <Plus className="size-icon-xs" aria-hidden="true" />
-              </span>
-              <span className="min-w-0 flex-1 truncate text-caption">{t("providersAdd")}</span>
-            </Button>
-          </li>
+    <div className="flex flex-col overflow-hidden rounded-lg border border-border bg-background md:flex-row">
+      <aside className="flex shrink-0 flex-col justify-between border-b border-border bg-muted/20 md:w-56 md:border-b-0 md:border-r">
+        <ul className="space-y-0.5 p-2">
+          {providers.map((row) => {
+            const active = row.id === selectedId && !creating;
+            return (
+              <li key={row.id}>
+                <Button
+                  variant="ghost"
+                  data-testid={`provider-row-${row.id}`}
+                  aria-current={row.id === selectedId ? "true" : undefined}
+                  onClick={() => { setCreating(false); onSelect(row.id); }}
+                  className={cn(
+                    ROW,
+                    "gap-2 text-foreground transition-colors",
+                    active
+                      ? "bg-card font-medium shadow-xs ring-1 ring-border"
+                      : "hover:bg-muted/60",
+                  )}
+                >
+                  <ProviderLogo logoKey={row.logoKey} name={row.name} />
+                  <span className="min-w-0 flex-1 truncate text-caption">{row.name}</span>
+                  {row.id === defaultId ? (
+                    <span className="shrink-0 rounded bg-primary/10 px-1.5 py-0.5 text-[11px] font-medium text-primary">
+                      {t("providersDefaultTag")}
+                    </span>
+                  ) : null}
+                  <span
+                    aria-hidden="true"
+                    className={cn("size-1.5 shrink-0 rounded-full", row.key.configured ? "bg-pen-green" : "bg-pen-orange")}
+                  />
+                  <span className="sr-only" data-testid="provider-key-state">
+                    {row.key.configured ? (row.key.source === "env" ? t("providersKeyEnv") : t("providersKeySet")) : t("providersKeyMissing")}
+                  </span>
+                </Button>
+              </li>
+            );
+          })}
         </ul>
+        <div className="border-t border-border p-2">
+          <Button
+            variant={!selected && !creating ? "secondary" : "outline"}
+            size="sm"
+            data-testid="provider-add"
+            aria-current={!selected && !creating ? "true" : undefined}
+            onClick={() => { setCreating(false); onSelect(null); }}
+            className="w-full justify-start gap-2 text-caption font-normal"
+          >
+            <Plus className="size-icon-xs shrink-0 text-muted-foreground" aria-hidden="true" />
+            <span className="truncate">{t("providersAdd")}</span>
+          </Button>
+        </div>
       </aside>
 
-      <section className="min-w-0 flex-1 p-4 md:min-h-0 md:overflow-y-auto">
+      <section className="min-w-0 flex-1 p-5">
         {broken ? (
           <p data-testid="providers-broken" className="pb-3 text-caption text-pen-pink">{broken}</p>
         ) : null}
@@ -280,6 +290,7 @@ export function ProviderView({
             isDefault={selected.id === defaultId}
             onChange={(changes) => onChange(selected.id, changes)}
             onSetKey={(key) => onSetKey(selected.id, key)}
+            onRevealKey={onRevealKey ? () => onRevealKey(selected.id) : undefined}
             onClearKey={() => onClearKey(selected.id)}
             onProbe={() => onProbe(selected.id)}
             onTestModel={(model) => onTestModel(selected.id, model)}
@@ -354,6 +365,102 @@ function ProviderCatalog({ presets, onPick, onCustom }: {
   );
 }
 
+const ENDPOINT_SUFFIXES: ReadonlyArray<{ suffix: string; stripChars: number }> = [
+  { suffix: "/chat/completions", stripChars: "/chat/completions".length },
+  { suffix: "/responses", stripChars: "/responses".length },
+  { suffix: "/v1/messages", stripChars: "/messages".length },
+  { suffix: "/messages", stripChars: "/messages".length },
+];
+
+function detectBaseSuffix(raw: string): { suffix: string; suggestedBase: string } | null {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+  for (const row of ENDPOINT_SUFFIXES) {
+    if (lower.endsWith(row.suffix) && trimmed.length > row.stripChars) {
+      return {
+        suffix: trimmed.slice(trimmed.length - row.suffix.length),
+        suggestedBase: trimmed.slice(0, trimmed.length - row.stripChars),
+      };
+    }
+  }
+  return null;
+}
+
+function resolvedEndpointUrl(raw: string, protocol: ProviderProtocol): string {
+  const base = raw.trim().replace(/\/+$/, "");
+  if (!base) return "";
+  if (protocol === "anthropic") {
+    const root = /\/v1$/i.test(base) ? base : `${base}/v1`;
+    return `${root}/messages`;
+  }
+  if (protocol === "openai-responses") return `${base}/responses`;
+  return `${base}/chat/completions`;
+}
+
+function BaseUrlHint({
+  apiBase,
+  protocol,
+  onFix,
+}: {
+  apiBase: string;
+  protocol: ProviderProtocol;
+  onFix: (nextBase: string) => void;
+}) {
+  const { t } = useSettingsStrings();
+  const resolved = resolvedEndpointUrl(apiBase, protocol);
+  if (!resolved) return null;
+  const suffixHit = detectBaseSuffix(apiBase);
+  return (
+    <div className="space-y-1 pt-1">
+      <p className="truncate font-mono text-[11px] text-tertiary" title={resolved}>
+        {t("providersEndpointResolved", { url: resolved })}
+      </p>
+      {suffixHit ? (
+        <div className="flex flex-wrap items-center gap-2 text-caption text-pen-amber" data-testid="provider-base-suffix-warning">
+          <span className="min-w-0 flex-1">{t("providersBaseSuffixHint", { suffix: suffixHit.suffix })}</span>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-6 px-2 text-[11px]"
+            data-testid="provider-base-suffix-fix"
+            onClick={() => onFix(suffixHit.suggestedBase)}
+          >
+            {t("providersBaseSuffixFix")}
+          </Button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function KeyEyeToggle({
+  shown,
+  disabled,
+  onToggle,
+}: {
+  shown: boolean;
+  disabled: boolean;
+  onToggle: () => void;
+}) {
+  const { t } = useSettingsStrings();
+  return (
+    <TooltipButton
+      label={shown ? t("providersHideKey") : t("providersShowKey")}
+      variant="ghost"
+      size="icon"
+      disabled={disabled}
+      className="size-7 text-tertiary"
+      // Prevent blurring the key input before toggle fires; otherwise `onBlur={commitKey}` saves and wipes `keyText`.
+      onMouseDown={(event) => event.preventDefault()}
+      onClick={onToggle}
+    >
+      {shown ? <EyeOff className="size-icon-s" /> : <Eye className="size-icon-s" />}
+    </TooltipButton>
+  );
+}
+
 /** A profile with nothing preset behind it: the person names it and says where it is. */
 function CustomProviderForm({ onCreate, onCancel }: {
   onCreate: (draft: { name: string; protocol: ProviderProtocol; apiBase: string; key: string }) => void;
@@ -364,6 +471,7 @@ function CustomProviderForm({ onCreate, onCancel }: {
   const [protocol, setProtocol] = useState<ProviderProtocol>("openai-chat");
   const [apiBase, setApiBase] = useState("");
   const [key, setKey] = useState("");
+  const [showKey, setShowKey] = useState(false);
   const ready = name.trim() !== "" && apiBase.trim() !== "";
   return (
     <div className="space-y-3">
@@ -373,6 +481,7 @@ function CustomProviderForm({ onCreate, onCancel }: {
       </Field>
       <Field label={t("providersBaseUrl")}>
         <Input data-testid="provider-endpoint" value={apiBase} onChange={setApiBase} placeholder="https://api.example.com/v1" />
+        <BaseUrlHint apiBase={apiBase} protocol={protocol} onFix={setApiBase} />
       </Field>
       <Field label={t("providersProtocol")}>
         <Select value={protocol} onValueChange={(value) => setProtocol(value as ProviderProtocol)}>
@@ -387,7 +496,20 @@ function CustomProviderForm({ onCreate, onCancel }: {
         </Select>
       </Field>
       <Field label={t("providersKey")}>
-        <Input type="password" data-testid="provider-new-key" value={key} onChange={setKey} />
+        <Input
+          type={showKey ? "text" : "password"}
+          data-testid="provider-new-key"
+          value={key}
+          onChange={setKey}
+          classNames={{ input: "font-mono text-caption tracking-normal pr-10" }}
+          rightIcon={
+            <KeyEyeToggle
+              shown={showKey}
+              disabled={key.length === 0}
+              onToggle={() => setShowKey((current) => !current)}
+            />
+          }
+        />
       </Field>
       <p className="text-caption text-tertiary">{t("providersKeyHint")}</p>
       <div className="flex gap-2">
@@ -414,6 +536,7 @@ function ProviderDetail({
   isDefault,
   onChange,
   onSetKey,
+  onRevealKey,
   onClearKey,
   onProbe,
   onTestModel,
@@ -427,6 +550,7 @@ function ProviderDetail({
   isDefault: boolean;
   onChange: (changes: ProviderChanges) => Promise<boolean>;
   onSetKey: (key: string) => void;
+  onRevealKey?: () => Promise<string>;
   onClearKey: () => void;
   onProbe: () => void;
   onTestModel: (model: string) => Promise<ModelProbe>;
@@ -439,6 +563,7 @@ function ProviderDetail({
   const reduce = useReducedMotion();
   const [apiBase, setApiBase] = useState(row.apiBase);
   const [keyText, setKeyText] = useState("");
+  const [revealedKey, setRevealedKey] = useState<string | null>(null);
   const [showKey, setShowKey] = useState(false);
   const [editing, setEditing] = useState<string | "new" | null>(null);
   const [askDelete, setAskDelete] = useState(false);
@@ -475,6 +600,7 @@ function ProviderDetail({
   useEffect(() => {
     setApiBase(row.apiBase);
     setKeyText("");
+    setRevealedKey(null);
     setShowKey(false);
     setEditing(null);
     setAskDelete(false);
@@ -504,6 +630,30 @@ function ProviderDetail({
     if (!keyText.trim()) return;
     keySave.current = Promise.resolve(onSetKey(keyText.trim())).catch(() => undefined);
     setKeyText("");
+    setRevealedKey(null);
+    setShowKey(false);
+  };
+  const toggleShowKey = async () => {
+    if (keyText.length > 0) {
+      setShowKey((shown) => !shown);
+      return;
+    }
+    if (showKey) {
+      setShowKey(false);
+      setRevealedKey(null);
+      return;
+    }
+    if (!row.key.configured || row.key.source !== "store" || !onRevealKey) return;
+    const targetId = row.id;
+    try {
+      await keySave.current;
+      const secret = await onRevealKey();
+      if (profileRef.current !== targetId) return;
+      setRevealedKey(secret);
+      setShowKey(true);
+    } catch {
+      // Ignore transient lookup failures; saved placeholder remains hidden.
+    }
   };
   /** A probe or a model list must not run against the key that is still being written. */
   const afterKey = (work: () => void) => () => { void keySave.current.then(work); };
@@ -724,42 +874,62 @@ function ProviderDetail({
 
   return (
     <div className="space-y-4">
-      <header className="flex items-center gap-3">
+      <header className="flex flex-wrap items-center gap-2.5 border-b border-border pb-3">
         <ProviderLogo logoKey={row.logoKey} name={row.name} />
-        <h3 className="min-w-0 flex-1 truncate text-body font-medium text-foreground">{row.name}</h3>
-        <Switch
-          checked={row.enabled !== false}
-          onCheckedChange={(enabled) => onChange({ enabled })}
-          ariaLabel={t("providersEnabled")}
-        />
-        <DropdownMenu>
-          <DropdownMenuTrigger>
-            <TooltipButton label={t("providersMore")} variant="ghost" size="icon" data-testid="provider-menu">
-              <MoreHorizontal className="size-icon-s" aria-hidden="true" />
-            </TooltipButton>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="w-52">
-            <DropdownMenuItem data-testid="provider-menu-pin" onSelect={() => onChange({ pinned: !row.pinned })}>
-              {row.pinned ? t("providersUnpin") : t("providersPin")}
-            </DropdownMenuItem>
-            <DropdownMenuItem data-testid="provider-menu-default" disabled={isDefault} onSelect={onMakeDefault}>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <h3 className="min-w-0 truncate text-body font-medium text-foreground">{row.name}</h3>
+            {isDefault ? (
+              <span className="shrink-0 rounded bg-primary/10 px-1.5 py-0.5 text-[11px] font-medium text-primary">
+                {t("providersDefaultTag")}
+              </span>
+            ) : null}
+          </div>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          {!isDefault ? (
+            <Button variant="outline" size="sm" className="h-7 px-2.5 text-caption" onClick={onMakeDefault}>
               {t("providersMakeDefault")}
-            </DropdownMenuItem>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem
-              data-testid="provider-menu-clear-key"
-              disabled={!row.key.configured || row.key.source === "env"}
-              onSelect={onClearKey}
-            >
-              {t("providersClearKey")}
-            </DropdownMenuItem>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem data-testid="provider-menu-delete" tone="destructive" onSelect={() => setAskDelete(true)}>
-              {t("providersDelete")}
-            </DropdownMenuItem>
-          </DropdownMenuContent>
-        </DropdownMenu>
+            </Button>
+          ) : null}
+          <Button variant="outline" size="sm" className="h-7 px-2.5 text-caption" data-testid="provider-test" onClick={afterKey(onProbe)}>
+            {t("providersProbe")}
+          </Button>
+          <Switch
+            checked={row.enabled !== false}
+            onCheckedChange={(enabled) => onChange({ enabled })}
+            ariaLabel={t("providersEnabled")}
+          />
+          <DropdownMenu>
+            <DropdownMenuTrigger>
+              <TooltipButton label={t("providersMore")} variant="ghost" size="icon" data-testid="provider-menu">
+                <MoreHorizontal className="size-icon-s" aria-hidden="true" />
+              </TooltipButton>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-52">
+              <DropdownMenuItem data-testid="provider-menu-pin" onSelect={() => onChange({ pinned: !row.pinned })}>
+                {row.pinned ? t("providersUnpin") : t("providersPin")}
+              </DropdownMenuItem>
+              <DropdownMenuItem data-testid="provider-menu-default" disabled={isDefault} onSelect={onMakeDefault}>
+                {t("providersMakeDefault")}
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem
+                data-testid="provider-menu-clear-key"
+                disabled={!row.key.configured || row.key.source === "env"}
+                onSelect={onClearKey}
+              >
+                {t("providersClearKey")}
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem data-testid="provider-menu-delete" tone="destructive" onSelect={() => setAskDelete(true)}>
+                {t("providersDelete")}
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
       </header>
+      {note ? <p data-testid="provider-note" className="text-caption text-tertiary">{note}</p> : null}
 
       {askDelete ? (
         <div className="flex flex-wrap items-center gap-2 rounded-md border border-border px-3 py-2" data-testid="provider-delete-ask">
@@ -775,25 +945,40 @@ function ProviderDetail({
         </div>
       ) : null}
 
-      <Field label={t("providersDefaultModel")} hint={t("providersDefaultModelHint")}>
-        <Select
-          value={defaultModel || FIRST_LISTED}
-          onValueChange={(value) => onChange({ defaultModel: value === FIRST_LISTED ? null : value })}
-          disabled={offered.length === 0}
-        >
-          <SelectTrigger compact className="w-full" data-testid="provider-default-model" aria-label={t("providersDefaultModel")}>
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value={FIRST_LISTED}>
-              {offered.length > 0 ? t("providersDefaultModelAuto") : t("providersModelsEmpty")}
-            </SelectItem>
-            {choices.map((model) => (
-              <SelectItem key={model.id} value={model.id} disabled={model.enabled === false}>{model.id}</SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </Field>
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <Field label={t("providersDefaultModel")} hint={t("providersDefaultModelHint")}>
+          <Select
+            value={defaultModel || FIRST_LISTED}
+            onValueChange={(value) => onChange({ defaultModel: value === FIRST_LISTED ? null : value })}
+            disabled={offered.length === 0}
+          >
+            <SelectTrigger compact className="w-full" data-testid="provider-default-model" aria-label={t("providersDefaultModel")}>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value={FIRST_LISTED}>
+                {offered.length > 0 ? t("providersDefaultModelAuto") : t("providersModelsEmpty")}
+              </SelectItem>
+              {choices.map((model) => (
+                <SelectItem key={model.id} value={model.id} disabled={model.enabled === false}>{model.id}</SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </Field>
+
+        <Field label={t("providersProtocol")}>
+          <Select value={row.protocol} onValueChange={(value) => onChange({ protocol: value as ProviderProtocol })}>
+            <SelectTrigger compact className="w-full" data-testid="provider-protocol" aria-label={t("providersProtocol")}><SelectValue /></SelectTrigger>
+            <SelectContent>
+              {PROTOCOLS.map((option) => (
+                <SelectItem key={option.value} value={option.value} label={option.label}>
+                  {option.label} <span className="text-tertiary">({option.path})</span>
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </Field>
+      </div>
 
       <Field label={t("providersBaseUrl")}>
         <Input
@@ -801,20 +986,20 @@ function ProviderDetail({
           value={apiBase}
           onChange={setApiBase}
           onBlur={() => { if (apiBase.trim() && apiBase.trim() !== row.apiBase) onChange({ apiBase: apiBase.trim() }); }}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && apiBase.trim() && apiBase.trim() !== row.apiBase) {
+              void onChange({ apiBase: apiBase.trim() });
+            }
+          }}
         />
-      </Field>
-
-      <Field label={t("providersProtocol")}>
-        <Select value={row.protocol} onValueChange={(value) => onChange({ protocol: value as ProviderProtocol })}>
-          <SelectTrigger compact className="w-full" data-testid="provider-protocol" aria-label={t("providersProtocol")}><SelectValue /></SelectTrigger>
-          <SelectContent>
-            {PROTOCOLS.map((option) => (
-              <SelectItem key={option.value} value={option.value} label={option.label}>
-                {option.label} <span className="text-tertiary">({option.path})</span>
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+        <BaseUrlHint
+          apiBase={apiBase}
+          protocol={row.protocol}
+          onFix={(nextBase) => {
+            setApiBase(nextBase);
+            if (nextBase && nextBase !== row.apiBase) void onChange({ apiBase: nextBase });
+          }}
+        />
       </Field>
 
       <div className="space-y-1">
@@ -830,22 +1015,23 @@ function ProviderDetail({
         <Input
           type={showKey ? "text" : "password"}
           data-testid="provider-key-input"
-          value={keyText}
-          onChange={setKeyText}
+          value={keyText === "" && showKey && revealedKey !== null ? revealedKey : keyText}
+          onChange={(next) => {
+            if (next === "" && revealedKey !== null) setShowKey(false);
+            setRevealedKey(null);
+            setKeyText(next);
+          }}
           aria-label={t("providersKey")}
-          placeholder={keyWord(row.key, t)}
+          placeholder={keyPlaceholder(row.key, t)}
+          classNames={{ input: "font-mono text-caption tracking-normal pr-10" }}
           onBlur={commitKey}
           onKeyDown={(event) => { if (event.key === "Enter") commitKey(); }}
           rightIcon={
-            <TooltipButton
-              label={showKey ? t("providersHideKey") : t("providersShowKey")}
-              variant="ghost"
-              size="icon"
-              className="size-6 text-tertiary"
-              onClick={() => setShowKey((shown) => !shown)}
-            >
-              {showKey ? <EyeOff className="size-icon-s" /> : <Eye className="size-icon-s" />}
-            </TooltipButton>
+            <KeyEyeToggle
+              shown={showKey}
+              disabled={keyText.length === 0 && (!row.key.configured || row.key.source !== "store" || !onRevealKey)}
+              onToggle={() => void toggleShowKey()}
+            />
           }
         />
       </div>
@@ -865,7 +1051,7 @@ function ProviderDetail({
         {shown.length === 0 ? (
           <p className="text-caption text-tertiary">{t("providersModelsEmpty")}</p>
         ) : null}
-        <ul ref={listRef} className="divide-y divide-border rounded-md border border-border" data-testid="provider-model-list">
+        <ul ref={listRef} className="divide-y divide-border rounded-lg border border-border bg-card/30" data-testid="provider-model-list">
           {shown.map((model, index) => {
             const test = tests[model.id];
             const off = model.enabled === false;
@@ -891,6 +1077,13 @@ function ProviderDetail({
                 <GripVertical className="size-icon-s" aria-hidden="true" />
               </span>
             );
+            const hasMeta = Boolean(
+              model.contextWindow
+              || model.maxOutput
+              || inputsOf(model).includes("image")
+              || (model.efforts && model.efforts.length > 0)
+              || (model.efforts && model.efforts.length === 0),
+            );
             return (
               <motion.li
                 key={model.id}
@@ -900,7 +1093,7 @@ function ProviderDetail({
                 className={cn(
                   // A row is dragged by pressing on it, so its text must not turn into a selection
                   // that follows the pointer instead.
-                  "select-none px-3 py-2",
+                  "group select-none px-3 py-2.5 transition-colors hover:bg-muted/35",
                   // The whole row is the drag source; its own buttons keep their clicks. A row
                   // that is dragged follows the pointer at once, the others slide aside.
                   lifted ? "relative z-10 cursor-grabbing bg-card shadow-elevation-high" : "cursor-grab",
@@ -909,7 +1102,7 @@ function ProviderDetail({
                 style={drag ? { transform: `translateY(${rowShift(index)}px)` } : undefined}
                 onPointerDown={startRowDrag(index)}
               >
-                <div className="flex items-center gap-2" data-testid="provider-model-row">
+                <div className="flex items-center gap-2.5" data-testid="provider-model-row">
                   {/* The grip is the handle for the keyboard: the arrow keys move the row. The
                       pointer drags the row itself, which the grip only marks. The tooltip's
                       wrapper stays mounted for the whole drag, and only its label is left out
@@ -918,42 +1111,42 @@ function ProviderDetail({
                     <TooltipTrigger asChild>{handle}</TooltipTrigger>
                     {drag === null ? <TooltipContent side="bottom" interactive={false}>{t("providersModelDrag")}</TooltipContent> : null}
                   </Tooltip>
-                  <span className={cn("min-w-0 flex-1 truncate font-mono text-caption", off ? "text-tertiary" : "text-foreground")}>{model.id}</span>
-                  <span className="flex shrink-0 items-center gap-1">
-                    {off ? (
-                      <span data-testid="provider-model-off-tag" className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-caption text-tertiary">{t("providersModelOff")}</span>
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex items-center gap-1.5">
+                      <span className={cn("min-w-0 truncate font-mono text-caption font-medium", off ? "text-tertiary" : "text-foreground")}>{model.id}</span>
+                      {off ? (
+                        <span data-testid="provider-model-off-tag" className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[11px] text-tertiary">{t("providersModelOff")}</span>
+                      ) : null}
+                      {model.id === defaultModel || leaving[model.id]?.wasDefault === true ? (
+                        <span data-testid="provider-model-default-tag" className="shrink-0 rounded bg-primary/10 px-1.5 py-0.5 text-[11px] font-medium text-primary">
+                          {t("providersDefaultTag")}
+                        </span>
+                      ) : null}
+                    </div>
+                    {hasMeta ? (
+                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-tertiary">
+                        {model.contextWindow ? (
+                          <span data-testid="provider-model-context-tag">{compactTokens(model.contextWindow)}</span>
+                        ) : null}
+                        {model.maxOutput ? (
+                          <span data-testid="provider-model-output-tag">{t("providersModelOutput")} {compactTokens(model.maxOutput)}</span>
+                        ) : null}
+                        {inputsOf(model).includes("image") ? (
+                          <span data-testid="provider-model-image-tag">{t("inputImage")}</span>
+                        ) : null}
+                        {model.efforts && model.efforts.length > 0 ? (
+                          <span data-testid="provider-model-efforts-tag">
+                            {MODEL_EFFORTS.filter((level) => model.efforts?.includes(level)).map((level) => t(EFFORT_LABEL[level])).join(" · ")}
+                          </span>
+                        ) : null}
+                        {model.efforts && model.efforts.length === 0 ? (
+                          <span data-testid="provider-model-no-reasoning-tag">{t("providersModelNoReasoning")}</span>
+                        ) : null}
+                      </div>
                     ) : null}
-                    {model.id === defaultModel || leaving[model.id]?.wasDefault === true ? (
-                      <span data-testid="provider-model-default-tag" className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-caption text-tertiary">
-                        {t("providersDefaultTag")}
-                      </span>
-                    ) : null}
-                    {model.contextWindow ? (
-                      <span data-testid="provider-model-context-tag" className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-caption text-tertiary">
-                        {compactTokens(model.contextWindow)}
-                      </span>
-                    ) : null}
-                    {model.maxOutput ? (
-                      <span data-testid="provider-model-output-tag" className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-caption text-tertiary">
-                        {t("providersModelOutput")} {compactTokens(model.maxOutput)}
-                      </span>
-                    ) : null}
-                    {inputsOf(model).includes("image") ? (
-                      <span data-testid="provider-model-image-tag" className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-caption text-tertiary">{t("inputImage")}</span>
-                    ) : null}
-                    {model.efforts && model.efforts.length > 0 ? (
-                      <span data-testid="provider-model-efforts-tag" className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-caption text-tertiary">
-                        {MODEL_EFFORTS.filter((level) => model.efforts?.includes(level)).map((level) => t(EFFORT_LABEL[level])).join("·")}
-                      </span>
-                    ) : null}
-                    {model.efforts && model.efforts.length === 0 ? (
-                      <span data-testid="provider-model-no-reasoning-tag" className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-caption text-tertiary">
-                        {t("providersModelNoReasoning")}
-                      </span>
-                    ) : null}
-                  </span>
+                  </div>
                   {/* The three actions sit at the row's right edge, so they line up in every row. */}
-                  <span className="ml-auto flex shrink-0 items-center justify-end gap-1">
+                  <span className="ml-auto flex shrink-0 items-center justify-end gap-1 opacity-75 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
                     {/* A row on its way out is already gone from the profile: testing it would ask
                         about a model that is not there, and saving an edit would put it back. */}
                     <TooltipButton label={test?.running ? t("providersTesting") : t("providersTestModel")} variant="ghost" size="icon"
@@ -1028,11 +1221,6 @@ function ProviderDetail({
           />
         ) : null}
       </div>
-
-      <footer className="flex flex-wrap items-center gap-2">
-        <Button variant="outline" size="sm" data-testid="provider-test" onClick={afterKey(onProbe)}>{t("providersProbe")}</Button>
-        {note ? <span data-testid="provider-note" className="text-caption text-tertiary">{note}</span> : null}
-      </footer>
     </div>
   );
 }

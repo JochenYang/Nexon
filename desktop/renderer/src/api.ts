@@ -779,6 +779,8 @@ export const api = {
   reloadMcpWithoutSession: () => request<{ ok: true }>("/api/mcp/reload", {}),
   skillsWithoutSession: () =>
     request<{ skills: { name: string; description: string; path: string; source: string; error?: string; tier?: "always" | "default_false" }[] }>("/api/skills"),
+  subagentChoices: () =>
+    request<{ subagents: { name: string; description: string; source: "builtin" | "plugin" | "user"; plugin?: string }[] }>("/api/subagents"),
   hooksWithoutSession: () =>
     request<{ specs: { event: string; matcher?: string; command: string; source: string }[]; error?: string }>("/api/hooks/specs"),
   // The user's own MCP servers, written to `~/.nexon/mcp.json` only. A server this folder brings
@@ -886,6 +888,8 @@ export const api = {
     ),
   setProviderKey: (id: string, key: string) =>
     request<{ key: KeyDescription }>(`/api/providers/${encodeURIComponent(id)}/key`, { key }),
+  revealProviderKey: (id: string) =>
+    request<{ key: string }>(`/api/providers/${encodeURIComponent(id)}/key`),
   clearProviderKey: (id: string) =>
     request<{ key: KeyDescription }>(`/api/providers/${encodeURIComponent(id)}/key`, {}, "DELETE"),
   /** Whether the built-in search is on, which source answers first, and which engines hold a key. */

@@ -49,6 +49,7 @@ export function Input({ classNames, ...props }: InputProps) {
         ...classNames,
         field: cn("h-8 rounded-lg ring-0", classNames?.field),
         input: cn("text-body", classNames?.input),
+        rightIcon: cn("pr-1 [&_button]:size-7", classNames?.rightIcon),
       }}
       {...props}
     />

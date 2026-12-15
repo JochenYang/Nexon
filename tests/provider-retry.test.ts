@@ -336,3 +336,29 @@ test("Chat Completions: a spent retry budget stops the call with the last error"
   );
   assert.equal(scripted.calls(), 1, "the streaming line honours the same budget");
 });
+
+test("maxRetries overrides retry count across Chat, Anthropic, and Responses (including 0)", async (t) => {
+  const anthropicZero = script(t, [() => new Response("down", { status: 503 })]);
+  await assert.rejects(
+    new AnthropicProvider({ apiKey: "k", baseUrl: "http://127.0.0.1:1/v1" })
+      .chat(messages, [], baseCfg, () => undefined, { maxRetries: 0 }),
+    /HTTP 503/,
+  );
+  assert.equal(anthropicZero.calls(), 1);
+
+  const responsesZero = script(t, [() => new Response("down", { status: 503 })]);
+  await assert.rejects(
+    new OpenAIResponsesProvider({ apiKey: "k", baseUrl: "http://127.0.0.1:1/v1" })
+      .chat(messages, [], baseCfg, () => undefined, { maxRetries: 0 }),
+    /HTTP 503/,
+  );
+  assert.equal(responsesZero.calls(), 1);
+
+  const chatZero = script(t, [() => new Response("down", { status: 503 })]);
+  await assert.rejects(
+    new OpenAIChatProvider({ apiKey: "k", baseUrl: "http://127.0.0.1:1/v1" })
+      .chat(messages, [], baseCfg, () => undefined, { maxRetries: 0 }),
+    /HTTP 503/,
+  );
+  assert.equal(chatZero.calls(), 1);
+});

@@ -121,6 +121,22 @@ const NEEDS_SESSION: ReadonlySet<PanelId> = new Set(["context", "mcp", "trace", 
 /** The panels that read the open folder. */
 const NEEDS_FOLDER: ReadonlySet<PanelId> = new Set(["files", "git"]);
 
+export function PersistentBrowserPanel({
+  onClose,
+  tabs,
+  hidden = false,
+}: {
+  onClose: () => void;
+  tabs?: ReactNode;
+  hidden?: boolean;
+}): JSX.Element {
+  return (
+    <Suspense fallback={null}>
+      <BrowserPanel onClose={onClose} tabs={tabs} hidden={hidden} />
+    </Suspense>
+  );
+}
+
 export function SidePanel({
   panel,
   sessionId,

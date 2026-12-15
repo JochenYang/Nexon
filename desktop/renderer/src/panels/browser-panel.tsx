@@ -15,7 +15,7 @@
  */
 
 import { createElement, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { ChevronLeft, ChevronRight, ExternalLink, Globe, RefreshCw } from "lucide-react";
+import { ChevronLeft, ChevronRight, Code2, ExternalLink, Globe, RefreshCw } from "lucide-react";
 import { Button } from "@/components/motion/button";
 import { Input } from "@/components/motion/input";
 import { TooltipButton } from "@/components/tooltip-button";
@@ -34,16 +34,46 @@ interface WebviewElement extends HTMLElement {
   getTitle: () => string;
   canGoBack: () => boolean;
   canGoForward: () => boolean;
+  openDevTools: () => void;
+  closeDevTools: () => void;
+  isDevToolsOpened: () => boolean;
 }
 
 interface DesktopBridge {
   openExternal?: (url: string) => Promise<boolean>;
-  importBrowserCookies?: () => Promise<{
-    ok: boolean;
-    results?: Array<{ browser: string; imported: number; skipped: number; reason?: string | null }>;
-    reason?: string;
-  }>;
   clearBrowserData?: () => Promise<{ ok: boolean; reason?: string }>;
+}
+
+interface RecentSite {
+  url: string;
+  title: string;
+}
+
+const RECENT_SITES_KEY = "nexon.browser.recentSites";
+const MAX_RECENT_SITES = 6;
+
+function readRecentSites(): RecentSite[] {
+  try {
+    const raw = typeof localStorage !== "undefined" ? localStorage.getItem(RECENT_SITES_KEY) : null;
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((row): row is RecentSite => Boolean(row && typeof row.url === "string" && typeof row.title === "string"))
+      .slice(0, MAX_RECENT_SITES);
+  } catch {
+    return [];
+  }
+}
+
+function writeRecentSites(rows: RecentSite[]): void {
+  try {
+    if (typeof localStorage !== "undefined") localStorage.setItem(RECENT_SITES_KEY, JSON.stringify(rows));
+  } catch { /* storage disabled */ }
+}
+
+function hostOfUrl(raw: string): string {
+  try { return new URL(raw).host || raw; } catch { return raw; }
 }
 
 /** The shell's bridge, or null when this page is not running inside the desktop app. */
@@ -78,7 +108,7 @@ function eventData(event: Event): Record<string, unknown> {
   return event as unknown as Record<string, unknown>;
 }
 
-export function BrowserPanel({ onClose, tabs }: { onClose: () => void; tabs?: ReactNode }) {
+export function BrowserPanel({ onClose, tabs, hidden = false }: { onClose: () => void; tabs?: ReactNode; hidden?: boolean }) {
   const { t } = usePanelStrings();
   const bridge = desktopBridge();
   const viewRef = useRef<WebviewElement | null>(null);
@@ -88,8 +118,24 @@ export function BrowserPanel({ onClose, tabs }: { onClose: () => void; tabs?: Re
   const [failure, setFailure] = useState<string | null>(null);
   const [canBack, setCanBack] = useState(false);
   const [canForward, setCanForward] = useState(false);
-  const [importNote, setImportNote] = useState<string | null>(null);
-  const [importBusy, setImportBusy] = useState(false);
+  const [recentSites, setRecentSites] = useState<RecentSite[]>(readRecentSites);
+
+  const rememberSite = useCallback((url: string, title: string) => {
+    const clean = targetAddress(url);
+    if (!clean) return;
+    const label = title.trim() || hostOfUrl(clean);
+    setRecentSites((current) => {
+      const origin = (() => { try { return new URL(clean).origin; } catch { return clean; } })();
+      const next = [
+        { url: clean, title: label },
+        ...current.filter((row) => {
+          try { return new URL(row.url).origin !== origin; } catch { return row.url !== clean; }
+        }),
+      ].slice(0, MAX_RECENT_SITES);
+      writeRecentSites(next);
+      return next;
+    });
+  }, []);
 
   const sync = useCallback(() => {
     const view = viewRef.current;
@@ -129,6 +175,13 @@ export function BrowserPanel({ onClose, tabs }: { onClose: () => void; tabs?: Re
     const onStop = () => {
       setLoading(false);
       sync();
+      const view = viewRef.current;
+      if (view) {
+        try {
+          const url = view.getURL();
+          if (url && url !== "about:blank") rememberSite(url, view.getTitle());
+        } catch { /* view not attached yet */ }
+      }
     };
     const onNavigate = (event: Event) => {
       const url = eventData(event).url;
@@ -155,11 +208,11 @@ export function BrowserPanel({ onClose, tabs }: { onClose: () => void; tabs?: Re
       view.removeEventListener("did-start-loading", onStart);
       view.removeEventListener("did-stop-loading", onStop);
       view.removeEventListener("did-navigate", onNavigate);
-    view.removeEventListener("did-navigate-in-page", onNavigate);
-    view.removeEventListener("did-fail-load", onFail);
+      view.removeEventListener("did-navigate-in-page", onNavigate);
+      view.removeEventListener("did-fail-load", onFail);
       view.removeEventListener("dom-ready", onReady);
     };
-  }, [bridge, sync, t]);
+  }, [bridge, rememberSite, sync, t]);
 
   const goBack = () => viewRef.current?.goBack();
   const goForward = () => viewRef.current?.goForward();
@@ -167,12 +220,21 @@ export function BrowserPanel({ onClose, tabs }: { onClose: () => void; tabs?: Re
     if (loading) viewRef.current?.stop();
     else viewRef.current?.reload();
   };
+  const toggleDevTools = () => {
+    const view = viewRef.current;
+    if (!view || !ready) return;
+    try {
+      if (view.isDevToolsOpened()) view.closeDevTools();
+      else view.openDevTools();
+    } catch { /* devTools unavailable before load */ }
+  };
   const openOutside = () => {
     if (address === "") return;
     void bridge?.openExternal?.(address);
   };
 
   return (
+    <div className={hidden ? "hidden" : "flex min-h-0 flex-1 flex-col"}>
     <PanelShell
       title={t("browser")}
       onClose={onClose}
@@ -187,7 +249,7 @@ export function BrowserPanel({ onClose, tabs }: { onClose: () => void; tabs?: Re
           <ChevronRight className="size-icon-s" aria-hidden="true" />
         </ToolButton>
         {/* While the page loads the same button turns, and a press stops the load. */}
-        <ToolButton label={loading ? t("browserStop") : t("browserReload")} onClick={reload} testId="browser-reload">
+        <ToolButton label={loading ? t("browserStop") : t("browserReload")} onClick={reload} disabled={!loading && address === ""} testId="browser-reload">
           <RefreshCw className={cn("size-icon-s", loading && "animate-spin")} aria-hidden="true" />
         </ToolButton>
         <Input
@@ -197,16 +259,22 @@ export function BrowserPanel({ onClose, tabs }: { onClose: () => void; tabs?: Re
           value={address}
           onChange={setAddress}
           spellCheck={false}
+          onFocus={(event) => event.currentTarget.select()}
           onKeyDown={(event) => {
             if (event.key === "Enter") navigate(address);
             if (event.key === "Escape") {
-              const view = viewRef.current;
-              setAddress(view ? view.getURL() : "");
+              const url = viewRef.current?.getURL() ?? "";
+              setAddress(url && url !== "about:blank" ? url : "");
             }
           }}
           className="min-w-0 flex-1"
           classNames={{ field: "h-8 bg-card", input: "text-body" }}
         />
+        {bridge !== null ? (
+          <ToolButton label={t("browserDevtools")} onClick={toggleDevTools} disabled={!ready || address === ""} testId="browser-devtools">
+            <Code2 className="size-icon-s" aria-hidden="true" />
+          </ToolButton>
+        ) : null}
         <ToolButton label={t("browserOpenExternal")} onClick={openOutside} disabled={address === ""} testId="browser-external">
           <ExternalLink className="size-icon-s" aria-hidden="true" />
         </ToolButton>
@@ -216,42 +284,6 @@ export function BrowserPanel({ onClose, tabs }: { onClose: () => void; tabs?: Re
         <p data-testid="browser-failure" role="alert" className="shrink-0 px-3 pb-2 text-caption text-pen-pink">
           {failure}
         </p>
-      ) : null}
-
-      {/* The system browsers' sign-in state, offered once: importing copies the cookie store
-          and decrypts it into this browser's own partition; nothing is asked again after. */}
-      {bridge !== null ? (
-        <div data-testid="browser-import" className="flex shrink-0 items-center gap-2 border-y border-border px-3 py-2">
-          <p className="min-w-0 flex-1 text-caption text-tertiary">
-            {importNote ?? t("browserImportHint")}
-          </p>
-          <Button
-            size="sm"
-            data-testid="browser-import-button"
-            disabled={importBusy}
-            onClick={() => {
-              setImportBusy(true);
-              void bridge.importBrowserCookies?.()
-                .then((answer) => {
-                  if (!answer?.ok || !answer.results?.length) {
-                    setImportNote(answer?.reason ?? t("browserImportNone"));
-                    return;
-                  }
-                  const parts = answer.results.map((row) => row.reason
-                    ? t("browserImportFailed", { browser: row.browser, reason: row.reason })
-                    : t("browserImportDone", { browser: row.browser, imported: row.imported, skipped: row.skipped }));
-                  setImportNote(parts.join(" "));
-                })
-                .catch((error: unknown) => {
-                  setImportNote(t("browserImportFailed", { browser: "", reason: error instanceof Error ? error.message : String(error) }));
-                })
-                .finally(() => setImportBusy(false));
-            }}
-            className="h-7 shrink-0 rounded-md px-2.5 text-caption"
-          >
-            {t("browserImport")}
-          </Button>
-        </div>
       ) : null}
 
       <div className="relative min-h-0 flex-1 bg-white">
@@ -271,15 +303,45 @@ export function BrowserPanel({ onClose, tabs }: { onClose: () => void; tabs?: Re
         )}
         {bridge !== null && address === "" ? (
           <div data-testid="browser-empty" className="absolute inset-0 z-10 flex items-center justify-center bg-card px-6">
-            <div className="flex max-w-sm flex-col items-center pb-10 text-center">
-              <Globe className="mb-6 size-16 text-foreground opacity-30" aria-hidden="true" />
+            <div className="flex w-full max-w-sm flex-col items-center pb-8 text-center">
+              <Globe className="mb-5 size-14 text-foreground opacity-30" aria-hidden="true" />
               <h3 className="text-body font-medium text-foreground">{t("browser")}</h3>
-              <p className="mt-2 text-caption text-tertiary">{t("browserEmpty")}</p>
+              <p className="mt-2 text-caption leading-relaxed text-tertiary">{t("browserEmpty")}</p>
+              {recentSites.length > 0 ? (
+                <div className="mt-6 w-full text-left" data-testid="browser-recent">
+                  <div className="mb-2 flex items-center justify-between px-1">
+                    <span className="text-caption font-medium text-muted-foreground">{t("browserRecent")}</span>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-6 px-2 text-[11px] text-tertiary"
+                      onClick={() => { setRecentSites([]); writeRecentSites([]); }}
+                    >
+                      {t("browserRecentClear")}
+                    </Button>
+                  </div>
+                  <ul className="divide-y divide-border rounded-lg border border-border bg-background/70">
+                    {recentSites.map((site) => (
+                      <li key={site.url}>
+                        <Button
+                          variant="ghost"
+                          className="h-auto w-full justify-between gap-2 rounded-none px-3 py-2 text-left font-normal"
+                          onClick={() => navigate(site.url)}
+                        >
+                          <span className="min-w-0 flex-1 truncate text-caption text-foreground">{site.title}</span>
+                          <span className="shrink-0 truncate font-mono text-[11px] text-tertiary">{hostOfUrl(site.url)}</span>
+                        </Button>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
             </div>
           </div>
         ) : null}
       </div>
     </PanelShell>
+    </div>
   );
 }
 
