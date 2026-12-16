@@ -4508,7 +4508,7 @@ function fileList(names: string[], t: Translate): string {
   return rest > 0 ? t("groupFilesMore", { files: shown, count: rest }) : shown;
 }
 
-/** What a finished group of calls did, in one line: explored these, searched for those, ran that many, edited those. */
+/** What a finished group of calls did, in one line: read these, searched for those, ran that many, edited those. */
 function groupSummary(tools: ToolRow[], t: Translate): string {
   const explored: string[] = [];
   const searched: string[] = [];
@@ -4527,18 +4527,29 @@ function groupSummary(tools: ToolRow[], t: Translate): string {
     else other += 1;
   }
   const parts: string[] = [];
-  // A file is named by its last part: the row above still shows where it is.
+  // A file is named by its last part: the row above still shows where it is. A large stretch
+  // keeps to counts per kind instead of naming every file or falling back to a bare step count.
   const short = (name: string) => name.split(/[\\/]/).pop() || name;
-  if (explored.length > 0) parts.push(t("groupExplored", { files: fileList(explored.map(short), t) }));
-  if (searched.length > 0) parts.push(t("groupSearched", { queries: fileList(searched, t) }));
+  const large = tools.length > 4;
+  if (explored.length > 0) {
+    parts.push(large
+      ? t("groupReadCount", { count: explored.length })
+      : t("groupExplored", { files: fileList(explored.map(short), t) }));
+  }
+  if (searched.length > 0) {
+    parts.push(large
+      ? t("groupSearchCount", { count: searched.length })
+      : t("groupSearched", { queries: fileList(searched, t) }));
+  }
   if (commands > 0) parts.push(commands === 1 ? t("groupRanOne") : t("groupRanMany", { count: commands }));
-  if (edited.length > 0) parts.push(t("groupEdited", { files: fileList(edited.map(short), t) }));
-  if (other > 0) parts.push(t("groupSteps", { count: other }));
+  if (edited.length > 0) {
+    parts.push(large
+      ? t("groupEditedCount", { count: edited.length })
+      : t("groupEdited", { files: fileList(edited.map(short), t) }));
+  }
+  if (other > 0) parts.push(t("groupOtherCount", { count: other }));
   if (parts.length === 0) return t("groupDone");
-  // Keep multi-category or large stretches compact in one scannable count instead of listing
-  // every category and filename in a single overflowing header line.
-  if (parts.length > 2 || tools.length > 4) return t("groupSteps", { count: tools.length });
-  return parts.join(" · ");
+  return parts.join(t("groupJoin"));
 }
 
 function StepIcon({ status }: { status: ToolStatus }) {
@@ -4799,16 +4810,6 @@ function StepGroup({ rows, onApprove, showThinking, active = false }: {
   const stoppedCount = tools.filter((tool) => tool.status === "stopped").length;
   const allFailed = tools.length > 0 && issueCount === tools.length;
   const current = [...tools].reverse().find((tool) => tool.status === "running");
-  const baseLabel = waiting
-    ? t("groupWaiting")
-    : current
-      ? stepPhrase(current, t, true)
-      : thinking || active
-        ? t("phaseThinking")
-        : groupSummary(tools, t);
-  const label = !waiting && !current && !thinking && !active && issueCount > 0
-    ? t("groupIssues", { summary: baseLabel, count: issueCount })
-    : baseLabel;
   // How long the whole stretch took: from the earliest thought or call's start to the latest
   // finished row's end (or the live clock while the stretch is still running).
   let first: number | undefined;
@@ -4825,6 +4826,18 @@ function StepGroup({ rows, onApprove, showThinking, active = false }: {
     : null;
   // What the line shows for the time: nothing for a run that was over at once.
   const elapsed = seconds !== null && seconds > 0 ? durationText(seconds, t) : null;
+  // A finished stretch leads with how long it worked, then what it did; a running one says what it
+  // is doing now. A stretch over at once has no time to lead with and leads with the summary.
+  const summary = working ? "" : groupSummary(tools, t);
+  const baseLabel = waiting
+    ? t("groupWaiting")
+    : current
+      ? stepPhrase(current, t, true)
+      : thinking || active
+        ? t("phaseThinking")
+        : !working && elapsed !== null
+          ? t("groupWorked", { duration: elapsed })
+          : summary;
   // Keep the group open smoothly across thinking <-> command steps within the same active stretch,
   // folding once when the stretch ends (a reply begins or the turn finishes).
   const [open, setOpen] = useStatusOpen({
@@ -4856,25 +4869,40 @@ function StepGroup({ rows, onApprove, showThinking, active = false }: {
         aria-expanded={open}
         onClick={handleToggle}
         className={cn(
-          STEP_LINE,
+          "group flex w-full min-w-0 flex-col rounded-lg px-1 text-left text-muted-foreground outline-none transition-colors hover:text-foreground",
           open && "sticky top-0 z-10 bg-background/95 backdrop-blur-sm",
         )}
       >
-        <span className="grid size-3.5 shrink-0 place-items-center">
-          {working
-            ? <LoaderCircle className={cn("size-3", !reduce && "animate-spin")} aria-hidden="true" />
-            : allFailed
-              ? <CircleX className="size-3 text-pen-pink" aria-hidden="true" />
-              : issueCount > 0
-                ? <CircleAlert className="size-3 text-pen-orange" aria-hidden="true" />
-                : stoppedCount === tools.length && tools.length > 0
-                  ? <Ban className="size-3" aria-hidden="true" />
-                  : <Check className="size-3" aria-hidden="true" />}
+        <span className="flex h-7 min-w-0 w-full items-center gap-1.5">
+          <span className="grid size-3.5 shrink-0 place-items-center">
+            {working
+              ? <LoaderCircle className={cn("size-3", !reduce && "animate-spin")} aria-hidden="true" />
+              : allFailed
+                ? <CircleX className="size-3 text-pen-pink" aria-hidden="true" />
+                : issueCount > 0
+                  ? <CircleAlert className="size-3 text-pen-orange" aria-hidden="true" />
+                  : stoppedCount === tools.length && tools.length > 0
+                    ? <Ban className="size-3" aria-hidden="true" />
+                    : <Check className="size-3" aria-hidden="true" />}
+          </span>
+          <span data-line className={cn("min-w-0 max-w-[min(38rem,100%)] truncate text-caption", working && !reduce && "animate-pulse")}>{baseLabel}</span>
+          <RowTriangle open={open} />
+          {/* The triangle and what follows both belong to the name: nothing of a step sits at the far end. */}
+          {working && elapsed !== null ? (
+            <span className="shrink-0 text-caption tabular-nums text-tertiary">{elapsed}</span>
+          ) : null}
+          {!working && issueCount > 0 ? (
+            <span data-testid="group-issues" className="shrink-0 text-caption text-pen-orange">{t("groupIssues", { count: issueCount })}</span>
+          ) : null}
         </span>
-        <span data-line className={cn("min-w-0 max-w-[min(38rem,100%)] truncate text-caption", working && !reduce && "animate-pulse")}>{label}</span>
-        <RowTriangle open={open} />
-        {/* The triangle and the time both belong to the name: nothing of a step sits at the far end. */}
-        {elapsed !== null ? <span className="shrink-0 text-caption tabular-nums text-tertiary">{elapsed}</span> : null}
+        {/* What the finished stretch did sits on its own line under the time, shown once the group
+            is opened: folded, the row stays one line and says only how long it worked. */}
+        {open && !working && elapsed !== null && summary ? (
+          <span className="flex min-w-0 w-full items-center gap-1.5 border-t border-border/60 pb-1 pl-[1.25rem] pt-1 text-caption text-tertiary">
+            <PenLine className="size-3 shrink-0" aria-hidden="true" />
+            <span data-testid="group-summary" className="min-w-0 truncate">{summary}</span>
+          </span>
+        ) : null}
       </button>
       <AgentDisclosure open={open} className="pl-3">
         <div className="grid min-w-0 grid-cols-1 gap-0.5">
