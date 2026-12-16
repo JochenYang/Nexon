@@ -67,6 +67,26 @@ function koffiTypes(koffi) {
   return KOFFI_TYPES;
 }
 
+/** Width and height, in screen pixels, of the box a settle check watches around the last action point. */
+export const SETTLE_REGION_W = 560;
+export const SETTLE_REGION_H = 420;
+
+/**
+ * The part of the screen a settle check watches: a fixed box centred on the last action point,
+ * clamped inside the screen. Null means watch the whole screen (no point, or the screen is no
+ * larger than the box). A change elsewhere on screen — a clock, a blinking caret in another
+ * window — then cannot make an action look like it changed something.
+ */
+export function settleRegion(point, screenW, screenH, regionW = SETTLE_REGION_W, regionH = SETTLE_REGION_H) {
+  if (!point || !(screenW > 0) || !(screenH > 0)) return null;
+  const w = Math.min(screenW, regionW);
+  const h = Math.min(screenH, regionH);
+  if (w >= screenW && h >= screenH) return null;
+  const x = Math.max(0, Math.min(screenW - w, Math.round(point.x - w / 2)));
+  const y = Math.max(0, Math.min(screenH - h, Math.round(point.y - h / 2)));
+  return { x, y, w, h };
+}
+
 /** Creates a persistent batch runner bound to the active (foreground) desktop. */
 function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}) {
   const user32 = koffi.load("user32.dll");
@@ -91,6 +111,7 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
   const OpenInputDesktop = user32.func("void* OpenInputDesktop(uint32_t dwFlags, int fInherit, uint32_t dwDesiredAccess)");
   const CloseDesktop = user32.func("int CloseDesktop(void* hDesktop)");
   const GetForegroundWindow = user32.func("void* GetForegroundWindow()");
+  const GetCursorPos = user32.func("int GetCursorPos(void* lpPoint)");
   const SetForegroundWindow = user32.func("int SetForegroundWindow(void* hWnd)");
   const GetDC = user32.func("void* GetDC(void* hWnd)");
   const ReleaseDC = user32.func("int ReleaseDC(void* hWnd, void* hDC)");
@@ -175,6 +196,8 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
   let lastTopHwnd = null;
   let lastTargetHwnd = null;
   let lastLaunchedPid = 0;
+  // The last element table this runner returned: element ids in a new batch resolve against it.
+  let lastTable = null;
 
   // Persistent UIA child process compiled on demand via Windows' built-in .NET Framework csc.exe.
   let uiaProc = null;
@@ -536,14 +559,27 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
       }
     };
 
-    const captureThumb = (thumbW = 160, thumbH = 90) => {
+    const cursorPoint = () => {
+      const buf = Buffer.alloc(8);
+      if (!Number(GetCursorPos(buf))) return null;
+      return { x: buf.readInt32LE(0), y: buf.readInt32LE(4) };
+    };
+
+    /** A small screen thumbnail for change detection: the whole screen, or the settle box. */
+    const captureThumb = (region = null) => {
+      const thumbW = region ? 140 : 160;
+      const thumbH = region ? 105 : 90;
+      const srcX = region ? region.x : 0;
+      const srcY = region ? region.y : 0;
+      const srcW = region ? region.w : screenW;
+      const srcH = region ? region.h : screenH;
       const screenDC = GetDC(null);
       const memDC = CreateCompatibleDC(screenDC);
       const bitmap = CreateCompatibleBitmap(screenDC, thumbW, thumbH);
       const old = SelectObject(memDC, bitmap);
       try {
         SetStretchBltMode(memDC, 3); // COLORONCOLOR (fast thumbnail)
-        StretchBlt(memDC, 0, 0, thumbW, thumbH, screenDC, 0, 0, screenW, screenH, 0x00CC0020 | 0x40000000);
+        StretchBlt(memDC, 0, 0, thumbW, thumbH, screenDC, srcX, srcY, srcW, srcH, 0x00CC0020 | 0x40000000);
         SelectObject(memDC, old);
         const info = Buffer.alloc(40);
         info.writeUInt32LE(40, 0);
@@ -621,8 +657,34 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
     let lastMutatingIndex = -1;
     actions.forEach((entry, index) => { if (MUTATING_KINDS.has(entry?.kind)) lastMutatingIndex = index; });
     let settleBaseline = null;
+    let settleRegionBox = null;
     let settleChanged = null;
     let settleSettled = null;
+    /** The screen point of the last mutating action, so the settle check watches around it. */
+    const actionPoint = (action) => {
+      const kind = action?.kind;
+      if (kind === "click" || kind === "double_click" || kind === "drag" || kind === "scroll") {
+        if (typeof action.x === "number" && typeof action.y === "number") return toScreen(action.x, action.y);
+      }
+      if (kind === "type" && typeof action.element_id === "string" && action.element_id.trim()) {
+        const focused = lastTable?.items?.find((item) => item.focused && item.x !== undefined && item.y !== undefined && item.w !== undefined && item.h !== undefined);
+        if (focused) return toScreen(focused.x + Math.round(focused.w / 2), focused.y + Math.round(focused.h / 2));
+      }
+      if (kind === "key") {
+        const chord = String(action.keys ?? "").toLowerCase().split("+").map((part) => part.trim()).sort().join("+");
+        if (chord === "enter" || chord === "return" || chord === "space") {
+          const focused = lastTable?.items?.find((item) => item.focused && item.x !== undefined && item.y !== undefined && item.w !== undefined && item.h !== undefined);
+          if (focused) return toScreen(focused.x + Math.round(focused.w / 2), focused.y + Math.round(focused.h / 2));
+        }
+      }
+      if (kind === "invoke" || kind === "set_value") {
+        const target = lastTable?.items?.find((item) => item.id.toLowerCase() === String(action.element_id ?? "").trim().toLowerCase());
+        if (target && target.x !== undefined && target.y !== undefined && target.w !== undefined && target.h !== undefined) {
+          return toScreen(target.x + Math.round(target.w / 2), target.y + Math.round(target.h / 2));
+        }
+      }
+      return cursorPoint();
+    };
 
     try {
       for (let actionIndex = 0; actionIndex < actions.length; actionIndex += 1) {
@@ -655,7 +717,10 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
           const pt = toScreen(action.x ?? 0, action.y ?? 0);
           hitWindow(pt.x, pt.y);
         }
-        if (actionIndex === lastMutatingIndex) settleBaseline = captureThumb();
+        if (actionIndex === lastMutatingIndex) {
+          settleRegionBox = settleRegion(actionPoint(action), screenW, screenH);
+          settleBaseline = captureThumb(settleRegionBox);
+        }
         if (foreground && kind !== "screenshot") {
           onOverlay?.({ kind: "action", action, screenW, screenH, outW, outH });
         }
@@ -871,7 +936,7 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
           closeOverlay({ kind: "takeover", reason: takeover });
           return { ok: false, error: `interrupted: user took over control (${takeover}); stopped remaining actions`, ran };
         }
-        const curr = captureThumb();
+        const curr = captureThumb(settleRegionBox);
         const total = diffRatio(settleBaseline, curr);
         const mean = diffMean(settleBaseline, curr);
         const delta = diffRatio(prev, curr);
@@ -904,6 +969,7 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
             truncated: tableRes.truncated === true,
             items: tableRes.items,
           };
+          lastTable = elements;
           lastTopHwnd = targetWin.hwnd;
         }
       }
@@ -941,6 +1007,8 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
     // carries no image dependency for one encoding.
     const { deflateSync } = await import("node:zlib");
     const png = encodePng(pixels, outW, outH, (buf) => deflateSync(buf));
+    const fgHwnd = GetForegroundWindow();
+    const fgTitle = fgHwnd ? readWide(GetWindowTextW, fgHwnd) : "";
     return {
       ok: true,
       desktop: "this desktop",
@@ -948,6 +1016,7 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
       height: outH,
       png: png.toString("base64"),
       ran,
+      context: { window: fgTitle, pointer: cursorPoint() },
       windows: drawn,
       ...(trees.length > 0 ? { tree: trees.join("\n\n"), treeTruncated } : {}),
       ...(elements ? { elements } : {}),

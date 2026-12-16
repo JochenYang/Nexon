@@ -478,6 +478,50 @@ export interface ComputerExecutorOptions {
   onOverlay?: (event: ComputerOverlayEvent) => void;
 }
 
+/** One action in a few words, for the "what ran / what was skipped" lines and the recent list. */
+function briefAction(action: ComputerAction): string {
+  const kind = action.kind;
+  if (kind === "click" || kind === "double_click" || kind === "move") {
+    return action.element_id ? `${kind} ${action.element_id}` : `${kind} (${action.x},${action.y})`;
+  }
+  if (kind === "drag") return `drag (${action.x},${action.y})->(${action.x2},${action.y2})`;
+  if (kind === "scroll") return `scroll (${action.x},${action.y}) ${action.delta ?? 3}`;
+  if (kind === "type") {
+    const text = JSON.stringify((action.text ?? "").slice(0, 24));
+    return action.element_id ? `type ${action.element_id} ${text}` : `type ${text}`;
+  }
+  if (kind === "key") return `key ${action.keys ?? ""}`;
+  if (kind === "wait") return `wait ${action.ms ?? 500}ms`;
+  if (kind === "launch") return `launch ${(action.path ?? "").split(/[\\/]/).pop() ?? action.path}`;
+  if (kind === "invoke" || kind === "set_value") return `${kind} ${action.element_id ?? ""}`;
+  return kind;
+}
+
+/** Actions that already ran on this desktop, newest last: the context header lists the last few. */
+let recentActions: string[] = [];
+const RECENT_LIMIT = 6;
+
+/** The context header: where the batch left the desktop and what was done before it. */
+function contextHeader(parsed: Record<string, unknown>): string {
+  const ctx = parsed.context && typeof parsed.context === "object" && !Array.isArray(parsed.context)
+    ? parsed.context as Record<string, unknown>
+    : null;
+  const parts: string[] = [];
+  const window = ctx && typeof ctx.window === "string" && ctx.window.trim() ? ctx.window.trim().slice(0, 120) : "";
+  if (window) parts.push(`front window ${JSON.stringify(window)}`);
+  const pointer = ctx && ctx.pointer && typeof ctx.pointer === "object" ? ctx.pointer as Record<string, unknown> : null;
+  const px = pointer ? finiteInt(pointer.x) : null;
+  const py = pointer ? finiteInt(pointer.y) : null;
+  if (px !== null && py !== null) parts.push(`pointer (${px},${py})`);
+  if (recentActions.length > 0) parts.push(`recent: ${recentActions.join(", ")}`);
+  return parts.length > 0 ? `[context] ${parts.join(" | ")}\n` : "";
+}
+
+function rememberActions(actions: ComputerAction[]): void {
+  for (const action of actions) recentActions.push(briefAction(action));
+  if (recentActions.length > RECENT_LIMIT) recentActions = recentActions.slice(-RECENT_LIMIT);
+}
+
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_TIMEOUT_MS = 120_000;
 const MAX_HELPER_OUTPUT = 1024 * 1024;
@@ -533,7 +577,26 @@ export async function runComputerBatch(
   const parsed = line.answer;
   if (parsed.ok !== true) {
     const why = typeof parsed.error === "string" && parsed.error ? parsed.error : "the helper refused the batch";
-    return { ok: false, text: `[computer] not run: ${why}` };
+    const ran = Array.isArray(parsed.ran)
+      ? parsed.ran.filter((kind): kind is string => typeof kind === "string").length
+      : null;
+    if (ran === null) return { ok: false, text: `[computer] not run: ${why}` };
+    const total = batch.actions.length;
+    if (ran === 0) {
+      return {
+        ok: false,
+        text: `[computer] not run: ${why}\n[computer] no action ran; all ${total} were skipped: ${batch.actions.map(briefAction).join(", ")}.`,
+      };
+    }
+    const ranActions = batch.actions.slice(0, ran);
+    const skipped = batch.actions.slice(ran);
+    rememberActions(ranActions);
+    return {
+      ok: false,
+      text: `[computer] stopped partway: ${why}\n`
+        + `[computer] ran ${ran} of ${total} action(s): ${ranActions.map(briefAction).join(", ")}.\n`
+        + `[computer] Skipped the remaining ${skipped.length}: ${skipped.map(briefAction).join(", ")}.`,
+    };
   }
   const width = finiteInt(parsed.width) ?? 0;
   const height = finiteInt(parsed.height) ?? 0;
@@ -547,7 +610,8 @@ export async function runComputerBatch(
   const changed = parsed.changed === true ? true : parsed.changed === false ? false : null;
   const mutatingKinds = new Set(["click", "double_click", "drag", "scroll", "type", "key", "invoke", "set_value", "launch"]);
   const lastMutating = [...batch.actions].reverse().find((action) => mutatingKinds.has(action.kind));
-  let text = `[computer] ${batch.actions.length} action(s) ran on ${desktop ?? "the desktop"}; the screenshot shows where they ended (${width}x${height})`
+  let text = contextHeader(parsed)
+    + `[computer] ${batch.actions.length} action(s) ran on ${desktop ?? "the desktop"}; the screenshot shows where they ended (${width}x${height})`
     + `${drawn === 0 ? ", with no window drawn: launch an app first if the frame is black" : ""}.`;
   if (changed === false && lastMutating !== undefined && lastMutating.kind !== "launch") {
     text += lastMutating.element_id
@@ -559,6 +623,7 @@ export async function runComputerBatch(
   }
   if (elements && elements.items.length > 0) text += `\n\n${elementTableText(elements)}`;
   if (tree) text += `\n\n[ui-tree]\n${tree}${treeTruncated ? "\n[tree truncated: increase max_elements/max_depth or filter by window]" : ""}`;
+  rememberActions(batch.actions);
   return {
     ok: true,
     text,
@@ -590,6 +655,7 @@ export function closeComputerHelper(): void {
   const current = session;
   session = null;
   lastElementTable = null;
+  recentActions = [];
   if (!current) return;
   try { current.child.stdin?.end(); } catch { /* closed */ }
   try { current.child.stdin?.destroy(); } catch { /* closed */ }
@@ -714,6 +780,7 @@ export const COMPUTER_TOOL = {
       + "and one call carries at most 100 actions; one turn makes at most 25 computer calls. "
       + "Batches drive the live desktop, so the cursor and keyboard belong to the batch while it runs: the helper refuses input while the person is using the mouse or keyboard, stops the batch if physical input or Esc arrives (takeover), and never touches Nexon's own window. It does not switch apps or windows on its own — use `launch` or the app's own UI. "
       + "After an action that changes the screen the helper waits briefly for it to react and settle; if nothing visibly changed the result says so — check the target and try another control instead of repeating the same action. "
+      + "Each result opens with a `[context]` line: the front window, the pointer position and the actions this conversation ran before. A batch that stops partway says which actions ran and which were skipped. "
       + "For `wait` after clicks/launches, set `until_stable: true` (with `ms` as max timeout, e.g. 2000) to return early once the UI finishes repainting. "
       + "Actions that target a control whose name says send/delete/pay/submit/confirm, type text containing a line break, or press close/quit/delete shortcuts ask for approval even in autonomous mode. "
       + "Never use it to type into a password or credential prompt, to run commands in a terminal by sight (use bash), or to answer a system security dialog: those are refused. "

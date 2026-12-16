@@ -370,6 +370,56 @@ test("a batch says when the screen did not change, and not for a launch", async 
   }
 });
 
+test("a batch stopped partway names what ran and what was skipped", async () => {
+  const stopped = fakeHelper(JSON.stringify({ ok: false, error: "interrupted: user took over control (mouse)", ran: ["click", "wait"] }));
+  try {
+    const outcome = await runComputerBatch({
+      actions: [
+        { kind: "click", x: 5, y: 5 },
+        { kind: "wait", ms: 100 },
+        { kind: "type", text: "hello" },
+        { kind: "screenshot" },
+      ],
+    }, { helperPath: stopped });
+    assert.equal(outcome.ok, false);
+    assert.match(outcome.text, /stopped partway: interrupted: user took over control \(mouse\)/);
+    assert.match(outcome.text, /ran 2 of 4 action\(s\): click \(5,5\), wait 100ms\./);
+    assert.match(outcome.text, /Skipped the remaining 2: type "hello", screenshot\./);
+  } finally {
+    closeComputerHelper();
+    fs.rmSync(path.dirname(stopped), { recursive: true, force: true });
+  }
+  const refused = fakeHelper(JSON.stringify({ ok: false, error: "the desktop is locked", ran: [] }));
+  try {
+    const outcome = await runComputerBatch({ actions: [{ kind: "click", x: 5, y: 5 }, { kind: "screenshot" }] }, { helperPath: refused });
+    assert.equal(outcome.ok, false);
+    assert.match(outcome.text, /not run: the desktop is locked/);
+    assert.match(outcome.text, /no action ran; all 2 were skipped/);
+  } finally {
+    closeComputerHelper();
+    fs.rmSync(path.dirname(refused), { recursive: true, force: true });
+  }
+});
+
+test("the result carries the front window, pointer and recent actions as a context header", async () => {
+  const helper = fakeHelper(JSON.stringify({
+    ok: true, desktop: "this desktop", width: 640, height: 360, windows: 1,
+    context: { window: "Chrome", pointer: { x: 110, y: 120 } },
+  }));
+  try {
+    const first = await runComputerBatch({ actions: [{ kind: "click", x: 110, y: 120 }] }, { helperPath: helper });
+    assert.equal(first.ok, true, first.text);
+    assert.match(first.text, /\[context\] front window "Chrome" \| pointer \(110,120\)/);
+    assert.doesNotMatch(first.text, /recent:/);
+    const second = await runComputerBatch({ actions: [{ kind: "type", text: "hello" }] }, { helperPath: helper });
+    assert.equal(second.ok, true, second.text);
+    assert.match(second.text, /\[context\] front window "Chrome" \| pointer \(110,120\) \| recent: click \(110,120\)/);
+  } finally {
+    closeComputerHelper();
+    fs.rmSync(path.dirname(helper), { recursive: true, force: true });
+  }
+});
+
 test("the approval gate asks in autonomous mode for a risky target and does not ask in full access", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-computer-risk-home-"));
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-computer-risk-cwd-"));

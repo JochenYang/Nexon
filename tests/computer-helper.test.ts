@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { deflateSync, inflateSync } from "node:zlib";
 
-import { encodePng, pngCrc32 } from "../src/computer-helper.mjs";
+import { encodePng, pngCrc32, settleRegion } from "../src/computer-helper.mjs";
 
 /**
  * The helper's picture framing, without a desktop: CRC-32 over chunk type+data, BGRA rows
@@ -40,6 +40,14 @@ test("encodePng frames BGRA pixels as a readable PNG", () => {
   assert.equal(ihdr[9], 6, "colour type RGBA");
   // The identity deflate leaves the raw rows: filter byte 0, then RGBA per pixel, alpha forced.
   assert.deepEqual([...chunks[1]!.data], [0, 255, 0, 0, 255, 30, 20, 10, 255]);
+});
+
+test("settleRegion centres a fixed box on the last action point and clamps it to the screen", () => {
+  assert.equal(settleRegion(null, 1920, 1080), null, "no point falls back to the whole screen");
+  assert.equal(settleRegion({ x: 100, y: 100 }, 400, 300), null, "a screen smaller than the box is the whole screen");
+  assert.deepEqual(settleRegion({ x: 960, y: 540 }, 1920, 1080), { x: 680, y: 330, w: 560, h: 420 });
+  assert.deepEqual(settleRegion({ x: 10, y: 5 }, 1920, 1080), { x: 0, y: 0, w: 560, h: 420 });
+  assert.deepEqual(settleRegion({ x: 1910, y: 1070 }, 1920, 1080), { x: 1360, y: 660, w: 560, h: 420 });
 });
 
 test("encodePng output inflates to the same rows with the real deflate", () => {
