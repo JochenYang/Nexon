@@ -870,6 +870,8 @@ export interface Settings {
   review_provider?: string | null;
   /** off | on_demand | auto. Absent or off means no review. */
   review_mode?: string | null;
+  /** Tool rounds between automatic periodic reviews (1..1000); absent means 10. */
+  review_every_steps?: number | null;
   model?: string | null;
   /** Default provider profile id, as listed by `GET /api/providers`. */
   provider?: string | null;
@@ -961,7 +963,7 @@ const SETTINGS_KEYS = new Set([
   "terminal_shell", "terminal_prompt", "auto_compact", "auto_compact_threshold", "model_max_retries", "model_retry_budget_s", "search_url", "websearch_enabled", "disabled_tools",
   "enabled_skills", "show_thinking", "send_while_running", "font_scale", "keybindings", "update_channel", "update_url", "subagents", "subagent_overrides",
   "permission_rules", "computer_enabled", "computer_foreground_enabled", "browser_enabled", "developer_mode",
-  "review_model", "review_provider", "review_mode",
+  "review_model", "review_provider", "review_mode", "review_every_steps",
 ]);
 
 export function settingsPath(home = nexonHome()): string {

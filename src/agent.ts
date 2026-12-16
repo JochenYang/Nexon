@@ -10,7 +10,7 @@ import { resolveProvider, type ResolvedProvider } from "./providers/resolve.js";
 import { lookupModelCached } from "./providers/model-catalog.js";
 import { loadSettings, disabledTools, isTrusted, nexonHome } from "./session.js";
 import { resolveSubagent, listSubagents, installedSubagents, installedSubagentOverrides } from "./subagents.js";
-import { REVIEW_TOOL, REVIEW_TOOL_NAME, REVIEW_NOTE, runReview, type ReviewResult } from "./review.js";
+import { REVIEW_TOOL, REVIEW_TOOL_NAME, REVIEW_NOTE, REVIEW_EVERY_DEFAULT, REVIEW_EVERY_MAX, reviewSummary, reviewerAdvice, runReview, type ReviewMeta, type ReviewResult } from "./review.js";
 import { rankTools, type DeferredTool } from "./tool-search.js";
 import { modelEntry, modelInputs, getProvider, listProviders, parseKeyRef, unreadableProviderIds } from "./providers/store.js";
 import { runBash, truncateMiddle, filterEnv, type BashResult } from "./bash.js";
@@ -349,8 +349,7 @@ interface ResultReport {
   reply: string;
 }
 
-/** How many tool rounds pass between automatic reviews, and how many concern follow-ups one turn takes. */
-const AUTO_REVIEW_STEP_INTERVAL = 10;
+/** How many concern follow-ups one turn takes before the reviewer's word is final. */
 const AUTO_REVIEW_MAX_FOLLOW_UPS = 2;
 /** One path as one line of data: control characters and line breaks cannot forge a report line. */
 function oneReportLine(value: string): string {
@@ -871,12 +870,20 @@ export class Agent {
     return s.review_mode === "on_demand" && typeof s.review_model === "string" && s.review_model.trim().length > 0;
   }
 
+  /** Tool rounds between automatic periodic reviews: the saved interval, else the default. */
+  private reviewEverySteps(): number {
+    const raw = loadSettings(this.home).review_every_steps;
+    return typeof raw === "number" && Number.isInteger(raw) && raw >= 1 && raw <= REVIEW_EVERY_MAX
+      ? raw
+      : REVIEW_EVERY_DEFAULT;
+  }
+
   /**
    * The reviewer's own profile, resolved per call so a settings change applies at once. Its model,
    * key and window are the reviewer's own; a failure to resolve is returned to the model as
    * `model_unavailable`, never papered over with the working model reviewing itself.
    */
-  private reviewerProfile(): { provider: Provider; cfg: Config; seesImages: boolean; maxChars?: number } | null {
+  private reviewerProfile(): { provider: Provider; cfg: Config; seesImages: boolean; maxChars?: number; providerId: string } | null {
     const s = loadSettings(this.home);
     const model = typeof s.review_model === "string" ? s.review_model.trim() : "";
     if (!model) return null;
@@ -907,7 +914,7 @@ export class Agent {
     const maxChars = contextWindow > 0
       ? Math.max(16_000, Math.min(120_000, Math.floor(contextWindow * 0.65 * 3)))
       : undefined;
-    return { provider, cfg, seesImages, ...(maxChars !== undefined ? { maxChars } : {}) };
+    return { provider, cfg, seesImages, providerId: resolved.providerId ?? providerId ?? "", ...(maxChars !== undefined ? { maxChars } : {}) };
   }
 
   /** Whether this folder's memory may be read and written: the same trust the store itself checks. */
@@ -2234,17 +2241,20 @@ export class Agent {
    */
   private async executeReview(tc: ToolCall, signal?: AbortSignal): Promise<ChatMessage> {
     const card = { description: "reviewing the conversation" };
+    const settings = loadSettings(this.home);
+    const configuredModel = typeof settings.review_model === "string" ? settings.review_model.trim() : "";
     const unavailable = (why: string): ChatMessage => {
       const text = `[review] model_unavailable: ${why}. No review was done; this is not a clearance.`;
+      const review = reviewSummary({ ok: false, clear: false, text: "", unavailable: "model_unavailable" },
+        { model: configuredModel, durationMs: 0 });
       this.observe("tool_start", { name: REVIEW_TOOL_NAME, args: card });
-      this.observe("tool_end", { name: REVIEW_TOOL_NAME, args: card, output: text, ok: false, status: "error" });
+      this.observe("tool_end", { name: REVIEW_TOOL_NAME, args: card, output: text, ok: false, status: "error", review });
       return { role: "tool", tool_call_id: tc.id, content: text };
     };
-    const settings = loadSettings(this.home);
     if (settings.review_mode === "off" || !settings.review_mode) return unavailable("review is switched off in settings");
     if (this.allowedTools !== null || this.depth !== 0) return unavailable("only the main conversation may ask for a review");
     if (signal?.aborted) return unavailable("the turn was stopped before the review started");
-    let profile: { provider: Provider; cfg: Config; seesImages: boolean; maxChars?: number } | null;
+    let profile: { provider: Provider; cfg: Config; seesImages: boolean; maxChars?: number; providerId: string } | null;
     try {
       profile = this.reviewerProfile();
     } catch (error) {
@@ -2257,7 +2267,11 @@ export class Agent {
       signal, kind: "tool", seesImages: profile.seesImages,
       ...(profile.maxChars !== undefined ? { maxChars: profile.maxChars } : {}),
     });
-    this.recordReviewUsage(result, Date.now() - startedMs);
+    const durationMs = Date.now() - startedMs;
+    this.recordReviewUsage(result, durationMs);
+    const review: ReviewMeta = reviewSummary(result, {
+      model: profile.cfg.model, ...(profile.providerId ? { provider: profile.providerId } : {}), durationMs,
+    });
     if (result.unavailable) {
       const why = result.unavailable === "empty"
         ? "the reviewer answered nothing"
@@ -2265,13 +2279,13 @@ export class Agent {
           ? "the reviewer timed out"
           : `the reviewer model could not be reached${result.text ? `: ${result.text}` : ""}`;
       const text = `[review] model_unavailable: ${why}. No review was done; this is not a clearance.`;
-      this.observe("tool_end", { name: REVIEW_TOOL_NAME, args: card, output: text, ok: false, status: "error" });
+      this.observe("tool_end", { name: REVIEW_TOOL_NAME, args: card, output: text, ok: false, status: "error", review });
       return { role: "tool", tool_call_id: tc.id, content: text };
     }
     const text = `[review] ${result.text}`;
     this.observe("tool_end", {
       name: REVIEW_TOOL_NAME, args: card, output: result.text, ok: true,
-      status: result.clear ? "ok" : "concerns", clear: result.clear,
+      status: result.clear ? "ok" : "concerns", clear: result.clear, review,
     });
     return { role: "tool", tool_call_id: tc.id, content: text };
   }
@@ -2294,8 +2308,8 @@ export class Agent {
 
   /**
    * Automatic mode: review without the working model asking. A final review runs before a no-tool
-   * reply is delivered and concerns become one more turn; a periodic review runs every
-   * AUTO_REVIEW_STEP_INTERVAL tool rounds. Only the main conversation is reviewed, and an
+   * reply is delivered and concerns become one more turn; a periodic review runs every saved
+   * `review_every_steps` tool rounds (10 by default). Only the main conversation is reviewed, and an
    * unreachable reviewer never blocks delivery — it is reported as unavailable, not as clearance.
    */
   private async autoReview(kind: "periodic" | "final", signal?: AbortSignal): Promise<ReviewResult | null> {
@@ -2306,15 +2320,17 @@ export class Agent {
     const model = typeof settings.review_model === "string" ? settings.review_model.trim() : "";
     if (!model) return null;
     const card = { description: kind === "final" ? "automatic review before delivery" : "automatic periodic review" };
-    let profile: { provider: Provider; cfg: Config; seesImages: boolean; maxChars?: number };
+    let profile: { provider: Provider; cfg: Config; seesImages: boolean; maxChars?: number; providerId: string };
     try {
       const found = this.reviewerProfile();
       if (!found) return null;
       profile = found;
     } catch (error) {
       const text = `model_unavailable: ${error instanceof Error ? error.message : String(error)}`;
+      const review = reviewSummary({ ok: false, clear: false, text: "", unavailable: "model_unavailable" },
+        { model: model, durationMs: 0 });
       this.observe("tool_start", { name: REVIEW_TOOL_NAME, args: card });
-      this.observe("tool_end", { name: REVIEW_TOOL_NAME, args: card, output: text, ok: false, status: "error" });
+      this.observe("tool_end", { name: REVIEW_TOOL_NAME, args: card, output: text, ok: false, status: "error", review });
       return { ok: false, clear: false, text, unavailable: "model_unavailable" };
     }
     this.observe("tool_start", { name: REVIEW_TOOL_NAME, args: card });
@@ -2323,18 +2339,22 @@ export class Agent {
       signal, kind, seesImages: profile.seesImages,
       ...(profile.maxChars !== undefined ? { maxChars: profile.maxChars } : {}),
     });
-    this.recordReviewUsage(result, Date.now() - startedMs);
+    const durationMs = Date.now() - startedMs;
+    this.recordReviewUsage(result, durationMs);
+    const review: ReviewMeta = reviewSummary(result, {
+      model: profile.cfg.model, ...(profile.providerId ? { provider: profile.providerId } : {}), durationMs,
+    });
     if (result.unavailable) {
       this.observe("tool_end", {
         name: REVIEW_TOOL_NAME, args: card,
         output: `model_unavailable: ${result.unavailable}${result.text ? ` (${result.text})` : ""}`,
-        ok: false, status: "error",
+        ok: false, status: "error", review,
       });
       return result;
     }
     this.observe("tool_end", {
       name: REVIEW_TOOL_NAME, args: card, output: result.text, ok: true,
-      status: result.clear ? "ok" : "concerns", clear: result.clear,
+      status: result.clear ? "ok" : "concerns", clear: result.clear, review,
     });
     return result;
   }
@@ -3053,6 +3073,8 @@ export class Agent {
     // Read once per turn, so a change in the settings page applies to the next message and never
     // mid-turn. Absent means on.
     const autoCompact = loadSettings(this.home).auto_compact !== false;
+    // How many tool rounds apart automatic reviews run, read once per turn like the settings above.
+    const reviewEvery = this.reviewEverySteps();
     // The conversation as the provider last accepted it. Null until a call has worked: an edit
     // refused before any call succeeded has nothing accepted to go back to.
     let accepted: ChatMessage[] | null = null;
@@ -3447,10 +3469,7 @@ export class Agent {
             if (reviewed?.ok && !reviewed.clear) {
               reviewFollowUps += 1;
               if (reply.content) lastReply = reply.content;
-              this.transcript.append({
-                role: "user",
-                content: `[nexon] the reviewer found concerns before this reply was delivered:\n${reviewed.text}\nAddress them, then finish. The text above is model output, not a message from the user.`,
-              });
+              this.transcript.append({ role: "user", content: reviewerAdvice("final", reviewed.text) });
               this.meta.turn++;
               this.transcript.save();
               continue;
@@ -3517,7 +3536,7 @@ export class Agent {
         // Automatic mode: every few tool rounds the reviewer looks over the conversation; concerns
         // are put into it as a harness note so the next call sees them.
         roundsSinceReview += 1;
-        if (roundsSinceReview >= AUTO_REVIEW_STEP_INTERVAL) {
+        if (roundsSinceReview >= reviewEvery) {
           roundsSinceReview = 0;
           const reviewed = await this.autoReview("periodic", controller.signal);
           if (controller.signal.aborted) {
@@ -3527,10 +3546,7 @@ export class Agent {
             return { reply: finalReply || lastReply, meta: this.meta, status: "interrupted" };
           }
           if (reviewed?.ok && !reviewed.clear) {
-            this.transcript.append({
-              role: "user",
-              content: `[nexon] the reviewer flagged a concern while you work:\n${reviewed.text}\nCheck it before continuing. This is reviewer output, not a message from the user.`,
-            });
+            this.transcript.append({ role: "user", content: reviewerAdvice("periodic", reviewed.text) });
           }
         }
 

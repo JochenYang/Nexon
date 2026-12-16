@@ -148,6 +148,11 @@ function defaultFormat(tokens: number) {
   return compactFormat.format(tokens).toLowerCase();
 }
 
+/** The meter's token format, shared with other rows that show token counts (a review step). */
+export function formatTokenCount(tokens: number): string {
+  return defaultFormat(tokens);
+}
+
 function shade(index: number) {
   return SHADES[Math.min(index, SHADES.length - 1)];
 }

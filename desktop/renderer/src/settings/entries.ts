@@ -105,6 +105,7 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["reviewProvider", ["provider", "供应商", "服务商"], "cardReview"],
     ["reviewModel", ["model", "reviewer", "模型", "复核"], "cardReview"],
     ["reviewMode", ["mode", "automatic", "on demand", "模式", "自动", "按需"], "cardReview"],
+    ["reviewEvery", ["steps", "interval", "frequency", "步数", "间隔", "频率"], "cardReview"],
   ]),
   ...page("models", "providers.tsx", [
     ["cardProviders", ["api", "key", "provider", "模型", "服务商"]],

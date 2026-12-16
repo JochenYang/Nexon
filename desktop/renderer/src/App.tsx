@@ -42,7 +42,7 @@ import {
 } from "lucide-react";
 import { AgentDisclosure } from "@/components/agents/agent-disclosure";
 import { type CitationItem } from "@/components/agents/citations";
-import { ContextMeter, type ContextSegment } from "@/components/agents/context-meter";
+import { ContextMeter, formatTokenCount, type ContextSegment } from "@/components/agents/context-meter";
 import { AgentProgress } from "@/components/agents/loading-states/agent-progress";
 import { ResponseAction, StreamingResponse } from "@/components/agents/streaming-response";
 import { Message, MessageBubble, MessageBubbleContent, MessageContent } from "@/components/agents/message";
@@ -166,6 +166,12 @@ type Item =
       callId?: string;
       /** A screenshot a computer batch came back with, as a data URL. */
       image?: string;
+      /** A review step's own facts: the model that answered, its tokens and verdict. */
+      review?: {
+        model?: string; provider?: string; durationMs?: number;
+        inputTokens?: number; cachedTokens?: number; outputTokens?: number;
+        verdict?: string;
+      };
       /** When the command began and ended, for how long it took. */
       startedAt?: number;
       endedAt?: number }
@@ -498,6 +504,7 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       const command = String(args.command ?? "");
       const row = callRow(items);
       const last = row < 0 ? undefined : items[row];
+      const review = reviewMetaOf(ev.review);
       if (last && last.kind === "tool") {
         return [...items.slice(0, row), {
           ...last,
@@ -506,6 +513,7 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
           output: String(ev.output ?? last.output),
           status,
           ...(typeof ev.image === "string" ? { image: ev.image } : {}),
+          ...(review ? { review } : {}),
           endedAt: at,
         }, ...items.slice(row + 1)];
       }
@@ -513,6 +521,7 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
         id: nextId("t"), kind: "tool", command,
         name: String(ev.name ?? "bash"), target: toolTarget(args),
         output: String(ev.output ?? ""), status, callId: ev.callId as string | undefined, endedAt: at,
+        ...(review ? { review } : {}),
       }];
     }
     case "tool": {
@@ -520,6 +529,7 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       const args = (ev.args ?? {}) as { command?: string; description?: string; query?: string; url?: string; path?: string; pattern?: string };
       const command = String(args.command ?? "");
       const status: ToolStatus = ev.ok === false ? "error" : "success";
+      const review = reviewMetaOf(ev.review);
       return [...items, {
         id: nextId("t"), kind: "tool",
         command,
@@ -528,6 +538,7 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
         description: args.description,
         output: String(ev.output ?? ""),
         status,
+        ...(review ? { review } : {}),
         // The journal keeps when the call began and ended, so a row read back from it can still
         // say how long it took.
         ...(typeof ev.startedAt === "number" ? { startedAt: ev.startedAt } : {}),
@@ -4323,6 +4334,22 @@ const markdownCodeLive = markdownComponents(true);
 type ToolRow = Extract<Item, { kind: "tool" }>;
 type ReasoningRow = Extract<Item, { kind: "reasoning" }>;
 
+/** The review facts of a tool event, if it carries any: only the known shapes travel to a row. */
+function reviewMetaOf(value: unknown): ToolRow["review"] | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const count = (key: string): number => (typeof record[key] === "number" && Number.isFinite(record[key]) ? record[key] as number : 0);
+  return {
+    ...(typeof record.model === "string" && record.model ? { model: record.model } : {}),
+    ...(typeof record.provider === "string" && record.provider ? { provider: record.provider } : {}),
+    durationMs: count("durationMs"),
+    inputTokens: count("inputTokens"),
+    cachedTokens: count("cachedTokens"),
+    outputTokens: count("outputTokens"),
+    ...(typeof record.verdict === "string" ? { verdict: record.verdict } : {}),
+  };
+}
+
 /** What kind of step a call is, from the tool's name. */
 type StepKind = "read" | "write" | "edit" | "command" | "search" | "fetch" | "web" | "mcp" | "review" | "other";
 
@@ -4517,6 +4544,17 @@ function StepRow({ item }: { item: ToolRow }) {
     ? Math.max(0, Math.round(item.endedAt - item.startedAt))
     : null;
   const line = stepLine(item, t);
+  // A review step also says which model answered and what it spent, when the call reported it.
+  const review = item.review;
+  const hasReviewTokens = review && ((review.inputTokens ?? 0) > 0 || (review.outputTokens ?? 0) > 0);
+  const reviewMeta = hasReviewTokens
+    ? t("reviewMeta", {
+        cached: formatTokenCount(review.cachedTokens ?? 0),
+        input: formatTokenCount(review.inputTokens ?? 0),
+        percent: (review.inputTokens ?? 0) > 0 ? Math.round(((review.cachedTokens ?? 0) / (review.inputTokens ?? 0)) * 100) : 0,
+        output: formatTokenCount(review.outputTokens ?? 0),
+      })
+    : null;
   // A call that was over at once says nothing about how long it took: "0s" on every quick step is
   // noise, and the group's own line still carries the time of the whole run.
   const elapsed = seconds !== null && seconds > 0 ? durationText(seconds, t) : null;
@@ -4565,12 +4603,18 @@ function StepRow({ item }: { item: ToolRow }) {
         <span className="grid size-3.5 shrink-0 place-items-center"><StepIcon status={item.status} /></span>
         <span data-line className="min-w-0 max-w-[min(34rem,100%)] truncate text-caption">{line}</span>
         {canOpen ? <RowTriangle open={open} /> : null}
+        {review?.model ? (
+          <span data-testid="review-model" className="min-w-0 shrink truncate text-caption text-tertiary">{review.model}</span>
+        ) : null}
         {/* The triangle and the time both belong to the name: nothing of a step sits at the far end. */}
         {elapsed !== null ? <span className="shrink-0 text-caption tabular-nums text-tertiary">{elapsed}</span> : null}
       </button>
       {canOpen ? (
         <AgentDisclosure open={open} className="px-1">
           <div className="max-h-56 min-w-0 overflow-y-auto overflow-x-hidden pb-1">
+            {reviewMeta ? (
+              <p data-testid="review-meta" className="px-2 pb-1 text-caption tabular-nums text-tertiary">{reviewMeta}</p>
+            ) : null}
             {wholeCommand ? <ToolResultOutput language="bash">{command}</ToolResultOutput> : null}
             {cut && !wholeCommand ? (
               <p className="break-all px-2 pb-1 text-caption text-tertiary">{line}</p>

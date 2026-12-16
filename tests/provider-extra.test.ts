@@ -383,7 +383,10 @@ test("Anthropic: non-streaming text reply, system split out, usage mapped", asyn
     assert.equal(body.model, "claude-test");
     assert.equal(body.system, "sys");
     assert.equal(body.stream, undefined, "no onEvent = non-streaming");
-    assert.deepEqual(body.messages, [{ role: "user", content: [{ type: "text", text: "hi" }] }]);
+    assert.deepEqual(body.messages, [{
+      role: "user",
+      content: [{ type: "text", text: "hi", cache_control: { type: "ephemeral" } }],
+    }], "the last content block carries the conversation's cache breakpoint");
   } finally {
     await server.close();
     restore();
@@ -448,8 +451,10 @@ test("Anthropic: tools, tool_use/tool_result blocks and image data URLs are conv
     assert.equal(body.messages[2].role, "user");
     assert.deepEqual(body.messages[2].content[0], { type: "tool_result", tool_use_id: "t1", content: "out" });
     assert.deepEqual(body.messages[3].content[1], {
-      type: "image", source: { type: "base64", media_type: "image/png", data: "AAAA" },
-    });
+      type: "image",
+      source: { type: "base64", media_type: "image/png", data: "AAAA" },
+      cache_control: { type: "ephemeral" },
+    }, "the last block of the last message carries the cache breakpoint");
   } finally {
     await server.close();
   }

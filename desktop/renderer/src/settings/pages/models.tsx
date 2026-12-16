@@ -199,6 +199,11 @@ function ReviewCard({ settings, change }: {
   const providerRows = providerId !== "" && !offered.some((row) => row.id === providerId)
     ? [...offered, { id: providerId, name: providerId }]
     : offered;
+  const savedSteps = settings.review_every_steps;
+  const steps = typeof savedSteps === "number" && Number.isInteger(savedSteps) && savedSteps >= 1 && savedSteps <= 1000
+    ? savedSteps
+    : 10;
+  const stepOptions = [...new Set([5, 10, 15, 20, 30, steps])].sort((a, b) => a - b);
   return (
     <Card title={t("cardReview")}>
       <div data-testid="review-card">
@@ -251,6 +256,18 @@ function ReviewCard({ settings, change }: {
                 </SelectContent>
               </Select>
             </Row>
+            {mode === "auto" ? (
+              <Row label={t("reviewEvery")} hint={t("reviewEveryHint")}>
+                <Select value={String(steps)} onValueChange={(value) => void change("review_every_steps", value === "10" ? null : Number(value))}>
+                  <SelectTrigger compact className="w-44" aria-label={t("reviewEvery")} data-testid="review-every"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    {stepOptions.map((count) => (
+                      <SelectItem key={count} value={String(count)}>{count}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </Row>
+            ) : null}
             {model === "" ? (
               <p className="px-4 pb-2.5 text-caption text-pen-orange" data-testid="review-model-needed">{t("reviewModelNeeded")}</p>
             ) : null}

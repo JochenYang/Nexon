@@ -604,6 +604,21 @@ function newStreamBlock(start: Block): StreamBlock {
 }
 
 /**
+ * One explicit cache breakpoint on the last content block of the conversation, so the next
+ * request reads the whole earlier prefix back from the provider's cache instead of paying for it
+ * again. A request that already carries a breakpoint (the reviewer marks its transcript prefix
+ * itself) is left as it is. The block is copied, never mutated: an echoed native block belongs to
+ * the transcript.
+ */
+function markConversationCache(messages: AnthropicMessage[]): void {
+  if (messages.some((message) => message.content.some((block) => "cache_control" in block))) return;
+  const last = messages[messages.length - 1];
+  if (!last || last.content.length === 0) return;
+  const tail = last.content[last.content.length - 1];
+  last.content = [...last.content.slice(0, -1), { ...tail, cache_control: { type: "ephemeral" } }];
+}
+
+/**
  * Anthropic Messages provider.
  *
  * Streams only when the caller passes `onEvent` (the harness passes one for live
@@ -749,6 +764,7 @@ export class AnthropicProvider implements Provider {
     stream: boolean,
   ): Record<string, unknown> {
     const converted = convertMessages(messages);
+    markConversationCache(converted.messages);
     const maxTokens = this.maxOutput ?? DEFAULT_MAX_TOKENS;
     const body: Record<string, unknown> = {
       model: this.model && this.model !== "" ? this.model : cfg.model,

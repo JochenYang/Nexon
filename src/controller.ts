@@ -1238,10 +1238,15 @@ export class SessionController {
         // another tool runs: only the tool that is actually live ends with this event.
         const endedName = String(d.name ?? "bash");
         if (this.liveTool && this.liveTool.name === endedName) this.liveTool = null;
+        // A review step's own facts (which model answered, tokens, cache, time, verdict).
+        const review = d.review && typeof d.review === "object" && !Array.isArray(d.review)
+          ? d.review as Record<string, unknown>
+          : null;
         this.emit({ type: "tool_end", name: String(d.name ?? "bash"), args, output: d.output ?? "",
           ok: d.ok !== false, status: String(d.status ?? ""),
           // A computer batch's screenshot, for the tool row to show what it saw.
-          ...(typeof d.image === "string" ? { image: d.image } : {}) });
+          ...(typeof d.image === "string" ? { image: d.image } : {}),
+          ...(review ? { review } : {}) });
         // The card a reload shows: the live card is drawn from tool_start/tool_end, the journal keeps the whole.
         this.write({
           type: "tool", name: String(d.name ?? "bash"), args, done: true,
@@ -1249,6 +1254,7 @@ export class SessionController {
           // When the tool began, for how long it took on a reload. Approvals come before the start,
           // so the time a person took to answer is not counted as the tool's.
           startedAt: this.liveToolStarted || undefined,
+          ...(review ? { review } : {}),
         });
         // The cache may have described the folder as it was before this call. A tool that can write
         // drops it whatever the result: a failed, refused or interrupted call may already have

@@ -1066,6 +1066,9 @@ export class WebHub {
         review_model: typeof s.review_model === "string" ? s.review_model : "",
         review_provider: typeof s.review_provider === "string" ? s.review_provider : "",
         review_mode: typeof s.review_mode === "string" ? s.review_mode : "off",
+        review_every_steps: typeof s.review_every_steps === "number" && Number.isInteger(s.review_every_steps)
+          ? s.review_every_steps
+          : null,
         developer_mode: s.developer_mode === true,
         next_question: s.next_question ?? false,
         language: s.language ?? "system",
@@ -2118,7 +2121,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       "model", "language", "reasoning_effort", "provider", "terminal_prompt", "auto_compact",
       "auto_compact_threshold", "model_max_retries", "model_retry_budget_s",
       "font_scale", "keybindings", "update_channel", "update_url", "computer_enabled", "computer_foreground_enabled", "browser_enabled", "developer_mode",
-      "review_model", "review_provider", "review_mode",
+      "review_model", "review_provider", "review_mode", "review_every_steps",
     ]);
     // A shell is chosen from what this machine has: an id that is not one of them would leave
     // every new terminal with a tab that cannot open. Clearing the choice (null) is always allowed.
@@ -2288,7 +2291,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       saveSettings({ [key]: saved }, hub.store.home);
       return json(res, 200, hub.settings());
     }
-    if (key === "review_model" || key === "review_provider" || key === "review_mode") {
+    if (key === "review_model" || key === "review_provider" || key === "review_mode" || key === "review_every_steps") {
       // The reviewer: a model of a stored, enabled profile, and when it is asked (off, on demand
       // by the tool, or automatic). A name is a bounded single line like a sub-agent's.
       if (value === null || value === "") {
@@ -2300,6 +2303,13 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
           return json(res, 400, { error: "review_mode must be off, on_demand or auto." });
         }
         saveSettings({ review_mode: value }, hub.store.home);
+        return json(res, 200, hub.settings());
+      }
+      if (key === "review_every_steps") {
+        if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 1000) {
+          return json(res, 400, { error: "review_every_steps must be an integer from 1 to 1000." });
+        }
+        saveSettings({ review_every_steps: value }, hub.store.home);
         return json(res, 200, hub.settings());
       }
       const name = typeof value === "string" ? singleLine(value) : "";
