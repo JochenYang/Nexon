@@ -933,6 +933,14 @@ export class McpRegistry {
             LIST_TOOLS_TIMEOUT_MS,
             `列出 MCP 服务器 "${runtime.config.name}" 的工具超时`,
           );
+          if (this.closed) {
+            // The registry was closed while the tool list was being fetched: stop the child now
+            // instead of attaching it to a registry that nobody will close again.
+            runtime.state = "failed";
+            runtime.error = "closed while starting";
+            await client.close().catch(() => undefined);
+            return;
+          }
           runtime.client = client;
           runtime.rawTools = rawTools;
           runtime.state = "ready";

@@ -1619,6 +1619,7 @@ export class Agent {
         computer: {
           budget: this.computerBudget,
           enabled: loadSettings(this.home).computer_enabled !== false,
+          scope: this.sessionDir,
         },
         ...(this.sshTarget() ? { ssh: { target: this.sshTarget()! } } : {}),
       });
@@ -2204,6 +2205,11 @@ export class Agent {
     appendTraceLine(entry.trace, "task", { text: message }, Date.now() / 1000);
     let status: SubagentStatus = "failed";
     let reply = "";
+    // A stop of this turn stops the sub-agent's run too: waiting for a completed report after the
+    // person said stop is not an outcome they asked for.
+    const onTurnAbort = (): void => { try { entry.child.interrupt(); } catch { /* already stopped */ } };
+    signal?.addEventListener("abort", onTurnAbort, { once: true });
+    if (signal?.aborted) onTurnAbort();
     try {
       const result = await entry.child.send(message);
       reply = result.reply;
@@ -2211,6 +2217,7 @@ export class Agent {
     } catch (err) {
       reply = `[nexon] the sub-agent stopped with an error: ${err instanceof Error ? err.message : String(err)}`;
     } finally {
+      signal?.removeEventListener("abort", onTurnAbort);
       entry.status = status;
       const endedMs = Date.now();
       writeRun(entry.folder, {
@@ -2540,7 +2547,7 @@ export class Agent {
   }
 
   /** One last tool-less call to obtain a real final answer from a stuck model. */
-  private async forceFinalAnswer(fallback: string): Promise<string> {
+  private async forceFinalAnswer(fallback: string, external?: AbortSignal): Promise<string> {
     if (!this.cfg.stallForceFinal) return fallback;
     const messages: ChatMessage[] = [
       ...this.transcript.get(),
@@ -2548,6 +2555,10 @@ export class Agent {
     ];
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.cfg.stallFinalTimeoutMs);
+    // The person's stop must end the wrap-up too: it is still a model call they asked to stop.
+    const onAbort = (): void => controller.abort();
+    external?.addEventListener("abort", onAbort, { once: true });
+    if (external?.aborted) controller.abort();
     try {
       const r = await this.provider.chat(messages, this.tools(), this.cfg, undefined, {
         toolChoice: "none",
@@ -2568,6 +2579,7 @@ export class Agent {
       return fallback;
     } finally {
       clearTimeout(timer);
+      external?.removeEventListener("abort", onAbort);
     }
   }
 
@@ -3060,6 +3072,10 @@ export class Agent {
   /** Run the loop until the model replies without a tool, or a cap is hit. */
   private async loop(external?: AbortSignal): Promise<RunResult> {
     this.syncSshPrompt();
+    // A new turn starts a fresh progress watch: the previous turn's streak or reminder must not
+    // stop or silence this one. What was seen stays seen (command shapes are per session).
+    this.progress.reset();
+    this.meta.emptyReplies = 0;
     let lastReply = "";       // latest narration, for error fallback only
     let finalReply = "";      // set ONLY by a real no-tool completion
     const controller = new AbortController();
@@ -3128,7 +3144,7 @@ export class Agent {
           const preUsage = preThreshold > 0 ? this.contextTokens() : 0;
           if (preThreshold > 0 && preUsage >= preThreshold) {
             if (await this.compactWhenUsageHigh(preUsage, this.tools())) {
-              if (accepted !== undefined) accepted = this.transcript.snapshot();
+              if (accepted !== null) accepted = this.transcript.snapshot();
               if (controller.signal.aborted) {
                 this.observe("interrupted", {});
                 this.writeResultReport("interrupted", finalReply || lastReply);
@@ -3497,7 +3513,16 @@ export class Agent {
             : describeToolCall(tc.name, tc.arguments ?? {});
           this.observe("tool", { name: tc.name, command: label });
           turnCommands.push(label);
-          const result = await this.executeTool(tc, controller.signal);
+          let result: ChatMessage;
+          try {
+            result = await this.executeTool(tc, controller.signal);
+          } catch (err) {
+            // One tool's unexpected exception is that tool's failure, not the end of the turn.
+            result = {
+              role: "tool", tool_call_id: tc.id,
+              content: `[nexon] tool failed: ${err instanceof Error ? err.message : String(err)}`,
+            };
+          }
           this.transcript.append(result);
           this.observe("tool_result", { id: tc.id, chars: contentChars(result.content) });
           if (controller.signal.aborted) {
@@ -3577,7 +3602,12 @@ export class Agent {
           this.transcript.save();
         } else if (verdict === "stop") {
           this.observe("stall_stop", { streak: this.progress.streak });
-          const modelFinal = await this.forceFinalAnswer(finalReply || lastReply);
+          const modelFinal = await this.forceFinalAnswer(finalReply || lastReply, controller.signal);
+          if (controller.signal.aborted) {
+            this.observe("interrupted", {});
+            this.writeResultReport("interrupted", finalReply || lastReply);
+            return { reply: finalReply || lastReply, meta: this.meta, status: "interrupted" };
+          }
           // Be honest: this summary came from a stall-guarded wrap-up, not a clean
           // model completion. Prefix it so the caller can tell the difference.
           const final = `[nexon/stalled after ${this.meta.turn} turns] ${modelFinal}`;

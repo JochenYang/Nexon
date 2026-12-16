@@ -20,6 +20,7 @@ import { Terminal } from "./terminal.js";
 import { PtyTerminal, listShells, ptyAvailable, type TerminalListener } from "./pty.js";
 import * as gitOps from "./git.js";
 import { insideRoot } from "./boundary.js";
+import { closeComputerHelper } from "./computer.js";
 import { McpRegistry, maskedServerConfig, readMcpConfig, mergeServerConfig, parseServerConfig, readMcpConfigFile, serverConfigEntry, updateUserMcpConfig, userMcpFile, DISABLED_SERVER_REASON, type McpTool } from "./mcp.js";
 import { networkAllowlist } from "./policy.js";
 import { SUBAGENT_ID } from "./subagent-runs.js";
@@ -543,6 +544,8 @@ export class WebHub {
   private closed = false;
   /** Serializes `startMcp()` so overlapping restarts cannot close each other's registry. */
   private mcpStart: Promise<void> = Promise.resolve();
+  /** Set by `startServer`: stops the HTTP listener as well as the hub for /api/shutdown. */
+  onShutdown: (() => void) | null = null;
   readonly cwd: string;
   /** How plugin sources are fetched and read; absent means the plugin module's git defaults. */
   readonly pluginClone?: PluginOptions["clone"];
@@ -642,6 +645,13 @@ export class WebHub {
     }
     this.controllers.get(id)?.close();
     this.controllers.delete(id);
+    // A shell opened for this conversation goes with it: leaving the terminal running would keep
+    // a process alive for a session the person deleted.
+    for (const [terminalId, terminal] of [...this.terminals]) {
+      if (terminal.owner !== id) continue;
+      try { terminal.close(); } catch { /* already closed */ }
+      this.terminals.delete(terminalId);
+    }
     this.store.remove(id);
     this.invalidateSessionFolders();
     return { ok: true };
@@ -1234,6 +1244,8 @@ export class WebHub {
     this.scheduler.stop();
     for (const c of this.controllers.values()) c.close();
     for (const t of this.terminals.values()) t.close();
+    // The desktop helper is a child process of this service: closing the hub stops it too.
+    closeComputerHelper();
     // A start that is still under way stops here too: its servers' children would otherwise keep
     // running until their connect timeout, after the app they belong to has gone.
     void this.mcpBooting?.close().catch(() => {});
@@ -1296,15 +1308,21 @@ function bodyOf(req: http.IncomingMessage, limit = 4_000_000): Promise<Record<st
     req.on("end", () => {
       if (tooLarge) return;
       if (!chunks.length) return resolve({});
+      const badRequest = (message: string): Error => {
+        const err = new Error(message);
+        (err as { status?: number }).status = 400;
+        return err;
+      };
+      let parsed: unknown;
       try {
-        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          return reject(new Error("The request body must be a JSON object."));
-        }
-        resolve(parsed as Record<string, unknown>);
+        parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
       } catch {
-        reject(new Error("The request body is not JSON."));
+        return reject(badRequest("The request body is not JSON."));
       }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return reject(badRequest("The request body must be a JSON object."));
+      }
+      resolve(parsed as Record<string, unknown>);
     });
     req.on("error", reject);
   });
@@ -1388,6 +1406,11 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
       });
     });
   });
+  hub.onShutdown = () => {
+    hub.close();
+    server.close();
+    server.closeAllConnections?.();
+  };
   let port = 0;
   for (let attempt = 0; attempt < 8; attempt += 1) {
     await new Promise<void>((resolve) => server.listen(opts.port ?? 0, "127.0.0.1", resolve));
@@ -2125,10 +2148,18 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       });
       return json(res, 200, { path: chosen, removed });
     }
-    updateProjects(hub.store.home, (rows) => (chosen && !rows.includes(chosen) ? [...rows, chosen] : rows));
+    // A project folder is checked before it is stored: an unresolvable path would block every
+    // later overview, and a folder overlapping NEXON_HOME is refused like opening it as a session.
+    const projectCheck = chosen ? checkWorkdirPath(chosen) : null;
+    if (projectCheck && !projectCheck.ok) return json(res, 400, { error: projectCheck.error });
+    if (projectCheck?.ok && workdirOverlapsHome(hub.store.home, projectCheck.cwd)) {
+      return json(res, 400, { error: overlapMessage(hub.store.home, projectCheck.cwd) });
+    }
+    const projectPath = projectCheck?.ok ? projectCheck.cwd : chosen;
+    updateProjects(hub.store.home, (rows) => (projectPath && !rows.includes(projectPath) ? [...rows, projectPath] : rows));
     // Choosing a project folder trusts it; see `trustOpenedFolder`.
-    if (chosen) hub.trustOpenedFolder(chosen);
-    return json(res, 200, { path: chosen });
+    if (projectPath) hub.trustOpenedFolder(projectPath);
+    return json(res, 200, { path: projectPath });
   }
   if (parts.join("/") === "api/trust") {
     const check = checkWorkdirPath(data.path);
@@ -2144,7 +2175,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     const folders = trustFolder(target, home);
     // Trusting the folder this hub serves lets its project MCP servers start.
     // A repeat call changes nothing, so it must not spawn another server set.
-    if (!already && path.resolve(target) === path.resolve(hub.cwd)) await hub.startMcp();
+    if (!already && sameFolder(target, hub.cwd)) await hub.startMcp();
     return json(res, 200, { ok: true, folders });
   }
   if (parts.join("/") === "api/settings") {
@@ -2442,7 +2473,9 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
   }
   if (parts.join("/") === "api/shutdown") {
     json(res, 200, { ok: true });
-    setTimeout(() => hub.close(), 50);
+    // Stop the listener too, not only the hub: a server left listening would make a restarting
+    // CLI think the old daemon is still there and start a second one beside it.
+    setTimeout(() => { if (hub.onShutdown) hub.onShutdown(); else hub.close(); }, 50);
     return;
   }
   if (parts.join("/") === "api/memory") {
@@ -2751,7 +2784,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       // The session's folder may be the one this hub serves: its project MCP
       // servers can start now, and open sessions adopt them. A repeat call must
       // not spawn another server set.
-      if (!already && path.resolve(c.cwd) === path.resolve(hub.cwd)) await hub.startMcp();
+      if (!already && sameFolder(c.cwd, hub.cwd)) await hub.startMcp();
       return json(res, 200, { state: c.state() });
     }
     if (action === "rewind-preview") {
@@ -4057,8 +4090,16 @@ function exportHtml(res: http.ServerResponse, c: SessionController): void {
 }
 
 async function workbenchGet(res: http.ServerResponse, hub: WebHub, action: string, q: URLSearchParams): Promise<void> {
-  const cwd = q.get("cwd") ?? hub.cwd;
   const sid = q.get("session") ?? "";
+  // The folder is checked like every other path from the page: an unresolvable path (UNC, device,
+  // volume GUID) would block the service, and a folder nobody opened or trusted is not readable.
+  const cwdCheck = checkWorkdirPath(q.get("cwd") ?? hub.cwd);
+  if (!cwdCheck.ok) return json(res, 400, { error: cwdCheck.error });
+  const cwd = cwdCheck.cwd;
+  const sessionRoot = q.get("root") === "session" && sid && hub.store.get(sid) ? hub.store.dir(sid) : null;
+  if (!sessionRoot && !readableFolder(hub, cwd)) {
+    return json(res, 403, { error: "This folder is outside the conversation and is not trusted; open it as a project or trust it before reading it." });
+  }
   if (action === "state") return json(res, 200, readUiState(hub.store.home));
   if (action === "files") {
     const base = q.get("root") === "session" && sid && hub.store.get(sid) ? hub.store.dir(sid) : cwd;

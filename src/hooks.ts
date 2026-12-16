@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { resolveTrustedBinary } from "./trusted-bin.js";
+import { filterEnv } from "./bash.js";
 import { listPluginsSafe, pluginContributions, type Plugin } from "./plugins.js";
 import { withFileLock } from "./session.js";
 import { atomicWriteJson, restrictFileToCurrentUser } from "./providers/store.js";
@@ -422,6 +423,9 @@ function runShell(shell: Shell, options: RunShellOptions): Promise<ShellAttempt>
       if (received > HARD_OUTPUT_CHARS && !overflow) {
         overflow = true;
         kill();
+        // Answer now rather than waiting for close: a grandchild holding the pipes open would
+        // otherwise keep this hook pending until its timeout.
+        finish({ kind: "ran", code: null, stdout, stderr, timedOut: false, aborted: false, overflow });
       }
     };
 
@@ -550,7 +554,13 @@ async function runOne(
     return failureResult(event, spec.command, "hook aborted before start", Date.now() - started);
   }
 
-  const env: NodeJS.ProcessEnv = { ...process.env, NEXON_HOOK_EVENT: event, NEXON_HOOK_CWD: cwd };
+  // Hooks run with the same secret-shaped variables dropped as the bash tool: a project hook is
+  // code from the repository, and it must not read API keys and tokens out of the environment.
+  const env: NodeJS.ProcessEnv = {
+    ...filterEnv(process.env, { inherit: "all", ignoreDefaultExcludes: false }),
+    NEXON_HOOK_EVENT: event,
+    NEXON_HOOK_CWD: cwd,
+  };
   const missing: string[] = [];
 
   for (const shell of shellCandidates(spec.command)) {

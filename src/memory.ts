@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
-import { isTrusted, nexonHome } from "./session.js";
+import { isTrusted, nexonHome, withFileLock } from "./session.js";
 
 /**
  * Cross-session memory, stored as one Markdown file per entry under
@@ -433,7 +433,8 @@ function oneLine(value: string, maxChars: number): string {
 }
 
 function writeAtomic(file: string, text: string): void {
-  const tmp = file + ".tmp";
+  // A unique temporary name: two processes saving at once must not write over each other's temp.
+  const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   fs.writeFileSync(tmp, text, "utf8");
   fs.renameSync(tmp, file);
 }
@@ -609,9 +610,11 @@ export class MemoryStore {
     }
 
     fs.mkdirSync(this.dir, { recursive: true });
-    writeAtomic(path.join(this.dir, `${name}.md`), content);
-    this.writeIndex();
-    const saved = this.list().find((row) => row.name === name);
+    const saved = withFileLock(path.join(this.dir, INDEX_FILE), () => {
+      writeAtomic(path.join(this.dir, `${name}.md`), content);
+      this.writeIndex();
+      return this.list().find((row) => row.name === name);
+    });
     if (!saved) throw new MemoryError("The entry could not be read back after saving.", 500);
     return saved;
   }
@@ -626,9 +629,12 @@ export class MemoryStore {
     }
     const file = path.join(this.dir, `${name}.md`);
     if (!fs.existsSync(file)) return false;
-    fs.rmSync(file, { force: false });
-    this.writeIndex();
-    return true;
+    return withFileLock(path.join(this.dir, INDEX_FILE), () => {
+      if (!fs.existsSync(file)) return false;
+      fs.rmSync(file, { force: false });
+      this.writeIndex();
+      return true;
+    });
   }
 
   /** Rewrite `MEMORY.md` from the entries actually on disk. */

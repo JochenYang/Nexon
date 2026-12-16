@@ -338,7 +338,7 @@ export async function runBuiltinTool(
       signal,
       ...(options.browser ?? { bridge: null }),
     });
-    return { ok: outcome.ok, text: outcome.text };
+    return { ok: outcome.ok, text: outcome.text, ...(outcome.parts?.length ? { parts: outcome.parts } : {}) };
   }
   if (name === "computer") {
     if (options.computer?.enabled === false) {
@@ -372,8 +372,15 @@ export async function runBuiltinTool(
     return {
       ok: outcome.ok,
       text: outcome.text,
+      // The text part carries the context header, element table and warnings: a result whose parts
+      // are only the image would drop all of that from what the model sees.
       ...(outcome.image
-        ? { parts: [{ type: "image_url", image_url: { url: `data:${outcome.image.mime};base64,${outcome.image.base64}`, detail: "auto" } }] }
+        ? {
+            parts: [
+              { type: "text", text: outcome.text },
+              { type: "image_url", image_url: { url: `data:${outcome.image.mime};base64,${outcome.image.base64}`, detail: "auto" } },
+            ],
+          }
         : {}),
     };
   }

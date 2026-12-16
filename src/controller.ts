@@ -13,7 +13,6 @@ import {
   type PermissionMode,
 } from "./policy.js";
 import { buildApprovalPreview, type ApprovalPreview } from "./approval-preview.js";
-import { computerBatchRisk } from "./computer.js";
 import { loadConfig } from "./config.js";
 import { listSkills, skillPrompt, expandSkill, type Skill } from "./skills.js";
 import { listSubagents } from "./subagents.js";
@@ -2740,16 +2739,9 @@ export class SessionController {
     // The built-in tools with a decision of their own; every other call is judged by its label as
     // shell-like text (a network read, an interpreter, an MCP tool).
     const gated = tool !== undefined && hasBuiltinVerdict(toolName);
-    let verdict = gated
-      ? decideBuiltinTool(toolName, tool.args, mode, this.cwd, this.approvalLedger, this.store.home)
+    const verdict = gated
+      ? decideBuiltinTool(toolName, tool.args, mode, this.cwd, this.approvalLedger, this.store.home, this.agent.sessionDir)
       : decide(command, mode, this.cwd, this.approvalLedger, this.store.home);
-    // A computer batch that targets a control whose name says send/delete/pay/submit, types a line
-    // break, or presses a close/quit/delete shortcut asks even in autonomous mode: the mode alone
-    // cannot see the control under a pixel click. Full access still asks nothing.
-    if (toolName === "computer" && verdict.action === "allow" && (mode === "confirm" || mode === "autonomous")
-      && computerBatchRisk(tool?.args)) {
-      verdict = { action: "ask", reason: "risky" };
-    }
     // The person's own rules sit on top of the mode's answer: a deny refuses in every mode, an ask
     // adds a question, an allow answers one the policy asked but could place.
     let ruled: { action: "allow" | "ask" | "deny"; message?: string } = verdict;

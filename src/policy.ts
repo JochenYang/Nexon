@@ -7,6 +7,7 @@ import path from "node:path";
 import { contentFingerprint, nexonHome, type FingerprintScope } from "./session.js";
 import { shellMountsDrivesAtSlash } from "./shell-kind.js";
 import { isBlockedAddress, isForbiddenTarget } from "./providers/probe.js";
+import { computerBatchForbidden, computerBatchRisk, parseComputerBatch } from "./computer.js";
 
 export type PermissionMode = "plan" | "confirm" | "autonomous" | "full";
 
@@ -3033,11 +3034,11 @@ export const BROWSER_OPEN_SCHEME = '"open" needs a url that starts with http:// 
 
 /**
  * The built-in tools that have a verdict of their own. Every other call — a network read, a
- * memory call, a server's tool — is judged by its text. The three gates (the window, the terminal
- * interface and a scheduled run) all ask this one question, so they cannot drift apart.
+ * server's tool — is judged by its text. The three gates (the window, the terminal interface and
+ * a scheduled run) all ask this one question, so they cannot drift apart.
  */
 const TOOLS_WITH_A_VERDICT: ReadonlySet<string> = new Set([
-  "read", "grep", "find", "session_search", "browser", "write", "edit", "schedule", "computer",
+  "read", "grep", "find", "session_search", "memory", "browser", "write", "edit", "schedule", "computer",
 ]);
 
 export function hasBuiltinVerdict(name: string | undefined): boolean {
@@ -3061,6 +3062,8 @@ export function decideBuiltinTool(
   cwd?: string,
   approvals?: ApprovalLedger,
   home: string = nexonHome(),
+  /** The conversation's scope (its session directory): computer risk reads that session's element table. */
+  scope?: string,
 ): Verdict {
   const row = args && typeof args === "object" && !Array.isArray(args)
     ? args as Record<string, unknown>
@@ -3070,6 +3073,10 @@ export function decideBuiltinTool(
     if (target && resolvesToCredential(target, cwd)) return { action: "deny", reason: "credential" };
     return { action: "allow" };
   }
+  // The memory tool can only read during a turn; reading is not a change in any mode.
+  if (name === "memory") return { action: "allow" };
+  // Listing schedules reads; creating or running one is a change and follows the write rule.
+  if (name === "schedule" && row.action === "list") return { action: "allow" };
   if (name === "browser") {
     // `read` looks at the page that is already open. Every navigating action can reach a new site
     // with the browser's cookies, so it asks like any other network read. Clicks and typing change
@@ -3089,11 +3096,18 @@ export function decideBuiltinTool(
     return { action: "allow" };
   }
   if (name === "computer") {
+    // A batch that cannot run or names something forbidden is refused before any approval card:
+    // the person is never asked to approve a batch the harness would refuse anyway.
+    const parsed = parseComputerBatch(args);
+    if (!parsed.ok || !parsed.batch) return { action: "deny", message: `the batch is not usable: ${parsed.reason ?? "bad shape"}` };
+    const forbidden = computerBatchForbidden(parsed.batch);
+    if (forbidden) return { action: "deny", message: forbidden };
     // Driving the desktop changes the outside world, so it follows the write rule: plan mode
     // refuses it, confirm asks every time (a grant covers one batch, never the next); batches
-    // that target risky controls or keys ask even in autonomous mode (controller's gate).
+    // that target risky controls or keys ask even in autonomous mode. Full access asks nothing.
     if (mode === "plan") return { action: "deny", reason: "plan" };
     if (mode === "confirm") return { action: "ask", reason: "confirm" };
+    if (mode === "autonomous" && computerBatchRisk(args, scope ?? "")) return { action: "ask", reason: "risky" };
     return { action: "allow" };
   }
   if (name === "write" || name === "edit" || name === "schedule") {

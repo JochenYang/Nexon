@@ -680,7 +680,10 @@ export class OpenAIJsonProvider implements Provider {
         ...reasoningField(cfg),
         ...maxTokensField(this.options.maxOutput),
       }),
-      signal: opts?.signal ?? AbortSignal.timeout(300_000),
+      // A caller's signal (the turn's stop) must not remove the timeout: combine both.
+      signal: opts?.signal
+        ? AbortSignal.any([opts.signal, AbortSignal.timeout(300_000)])
+        : AbortSignal.timeout(300_000),
       redirect: "manual",
     });
     if (!res.ok) {

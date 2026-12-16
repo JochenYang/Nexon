@@ -438,7 +438,7 @@ class Tui {
     if (typeof command !== "string" || !command.trim()) return "allow";
     const gated = tool !== undefined && hasBuiltinVerdict(tool.name);
     const verdict = gated
-      ? decideBuiltinTool(tool!.name, tool!.args, this.mode, this.cwd, undefined, this.home)
+      ? decideBuiltinTool(tool!.name, tool!.args, this.mode, this.cwd, undefined, this.home, this.agent.sessionDir)
       : decide(command, this.mode, this.cwd, undefined, this.home);
     // The person's own rules apply here exactly as they do in the window: a deny refuses, an
     // allow answers a question, and a list that cannot be read refuses rather than vanishing.

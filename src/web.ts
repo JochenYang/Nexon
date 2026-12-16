@@ -92,6 +92,11 @@ async function retireDaemon(record: WebRecord): Promise<void> {
     if (!(await listening(record))) return;
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
+  // Still answering after the polite request: end the recorded process so the fresh daemon does
+  // not run beside an old one that never let go of its port.
+  if (await listening(record)) {
+    try { process.kill(record.pid, "SIGTERM"); } catch { /* already gone */ }
+  }
 }
 
 /** The script that runs this CLI: dist/cli.js when built, src/cli.ts under tsx. */

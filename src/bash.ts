@@ -119,6 +119,18 @@ export function runBash(
       durationMs: 0,
     });
   }
+  // A turn stopped before the shell starts must not run the command: a spawn a few milliseconds
+  // later would still write files for a request the person already stopped.
+  if (signal?.aborted) {
+    return Promise.resolve({
+      output: "[nexon] the turn was interrupted; nothing was run.",
+      exitCode: 130,
+      truncated: false,
+      timedOut: false,
+      aborted: true,
+      durationMs: 0,
+    });
+  }
   // A `bash.exe` dropped in the workdir must never be the one that runs. The
   // absolute path is resolved from the process PATH, not from the model's cwd.
   let shell: string;

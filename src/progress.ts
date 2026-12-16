@@ -209,7 +209,9 @@ export class ProgressTracker {
       this.remindedFor = null;
       return "ok";
     }
-    if (signal === "repeat") {
+    // Both a repeated action and a read-only polling spiral count toward the hard stop: a model
+    // that only re-reads the same file must be able to be stopped too.
+    if (signal === "repeat" || signal === "polling") {
       if (this.count >= this.policy.hardStop) return "stop";
     }
     if (this.remindedFor === signal) return "ok";

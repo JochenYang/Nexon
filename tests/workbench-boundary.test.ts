@@ -6,7 +6,7 @@ import path from "node:path";
 import { test } from "node:test";
 import * as git from "../src/git.js";
 import { startServer } from "../src/server.js";
-import { SessionStore } from "../src/session.js";
+import { SessionStore, trustFolder } from "../src/session.js";
 
 /**
  * The second half of the folder boundary: the forms that do not name a file. A whole-folder stage
@@ -129,6 +129,8 @@ test("the workbench's file routes refuse a path that leads out of the folder", a
     return;
   }
 
+  // The workbench reads a folder the person opened (trusted); the boundary under test is the link.
+  trustFolder(project, home);
   const running = await startServer({ store: new SessionStore(home), mcp: false });
   const url = new URL(running.url);
   const headers = { Authorization: `Bearer ${url.searchParams.get("token")}` };

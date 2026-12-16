@@ -561,7 +561,9 @@ test("browser: screenshot, wait, and read controls validate cleanly", async () =
   const shot = await runBrowser({ action: "screenshot" }, { bridge, fetch: shotFetch });
   assert.equal(shot.ok, true, shot.text);
   assert.match(shot.text, /\[browser\] captured screenshot/);
-  assert.equal(shot.parts?.length, 1);
+  assert.equal(shot.parts?.length, 2);
+  assert.equal(shot.parts?.[0]?.type, "text", "the text part carries the result text the model must read");
+  assert.equal(shot.parts?.[1]?.type, "image_url");
 
   const { fetch: badShotFetch } = fakeFetch(() => Response.json({ ok: true, image: "javascript:alert(1)" }));
   const badShot = await runBrowser({ action: "screenshot" }, { bridge, fetch: badShotFetch });

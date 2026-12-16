@@ -404,10 +404,11 @@ export function unattendedVerdict(
   cwd: string,
   tool?: { name: string; args: unknown },
   home: string = nexonHome(),
+  scope?: string,
 ): "allow" | { deny: string } {
   const gated = tool !== undefined && hasBuiltinVerdict(tool.name);
   const verdict = gated
-    ? decideBuiltinTool(tool!.name, tool!.args, mode, cwd, undefined, home)
+    ? decideBuiltinTool(tool!.name, tool!.args, mode, cwd, undefined, home, scope)
     : decide(command, mode, cwd, undefined, home);
   if (verdict.reason === "credential") return { deny: "the unattended policy never reads credential files" };
   // A scheduled run must not be able to edit its own guard. For a tool the
@@ -437,8 +438,9 @@ export function unattendedGate(
   cwd: string,
   home: string,
   tool?: { name: string; args: unknown },
+  scope?: string,
 ): "allow" | { deny: string } {
-  const verdict = unattendedVerdict(command, mode, cwd, tool, home);
+  const verdict = unattendedVerdict(command, mode, cwd, tool, home, scope);
   // The person's own deny rules apply here as they do anywhere else; this host never asks, so an
   // allow rule has nothing to answer.
   const refused = storedDenyRule(
@@ -547,7 +549,7 @@ async function runWithAgent(
     // left alone; only silence stops it.
     onEvent: () => control?.alive(),
   });
-  agent.setGate(async (command, tool) => unattendedGate(command, mode, cwd, home, tool));
+  agent.setGate(async (command, tool) => unattendedGate(command, mode, cwd, home, tool, sessionDir));
   // The watchdog stops the run through the same interrupt a person would use.
   control?.signal.addEventListener("abort", () => agent?.interrupt(), { once: true });
   if (control?.signal.aborted) agent.interrupt();
@@ -718,7 +720,7 @@ export class Scheduler {
       this.noteSkip(id, this.clock());
       return { ok: true, started: false, skipped: true };
     }
-    void this.trigger(job);
+    void this.trigger(job).catch(() => undefined);
     return { ok: true, started: true, skipped: false };
   }
 
@@ -787,13 +789,14 @@ export class Scheduler {
     if (this.running.has(job.id)) return;
     this.running.add(job.id);
     const started = this.clock();
-    // At most once: the next occurrence is planned and written down before the run is dispatched,
-    // so a process that crashes mid-run cannot start the same occurrence again after a restart.
-    this.patch(job.id, { nextRun: this.nextAfter(job.cron, job.everyMinutes, started) });
     let outcome: ScheduleOutcome = "error";
     let detail = "";
     let ms = 0;
     try {
+      // At most once: the next occurrence is planned and written down before the run is dispatched,
+      // so a process that crashes mid-run cannot start the same occurrence again after a restart.
+      // Inside the try: a failed write must still release the running mark in finally.
+      this.patch(job.id, { nextRun: this.nextAfter(job.cron, job.everyMinutes, started) });
       const cwd = job.cwd ?? process.cwd();
       // A folder that can reach NEXON_HOME can rewrite the trust list and the settings this job
       // obeys, so it is refused with the same rule the CLI uses. An unresolvable path is refused
@@ -850,13 +853,18 @@ export class Scheduler {
       const tampered = err instanceof ScheduleTamperError;
       detail = errorMessage(err);
       outcome = "error";
-      this.patch(job.id, {
-        lastRun: finished,
-        // A tampered run stops the job: it must not re-pin the changed tree on its next occurrence.
-        nextRun: tampered ? null : this.nextAfter(job.cron, job.everyMinutes, finished),
-        lastError: summary(detail),
-        ...(tampered ? { enabled: false } : {}),
-      });
+      try {
+        this.patch(job.id, {
+          lastRun: finished,
+          // A tampered run stops the job: it must not re-pin the changed tree on its next occurrence.
+          nextRun: tampered ? null : this.nextAfter(job.cron, job.everyMinutes, finished),
+          lastError: summary(detail),
+          ...(tampered ? { enabled: false } : {}),
+        });
+      } catch (patchError) {
+        // A second failed write (the first one is what brought us here) must not escape the run.
+        detail = detail || errorMessage(patchError);
+      }
     } finally {
       this.appendLedger({ id: job.id, at: this.clock(), outcome, ms, ...(detail ? { error: summary(detail) } : {}) });
       this.running.delete(job.id);

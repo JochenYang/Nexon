@@ -220,6 +220,7 @@ export async function runRemoteEdit(target: RemoteFileTarget, args: unknown): Pr
   const remote = remotePathWithin(target.remoteCwd, asked);
   if (!remote) return refused(`[edit] refused: ${asked} is outside the connection's folder (${target.remoteCwd}).`);
   const rel = relativeTo(target.remoteCwd, remote);
+  if (CREDENTIAL_NAME.test(rel)) return refused(`[edit] refused: ${rel} looks like a credential file.`);
   let session: SftpSession | null = null;
   try {
     session = await openSftp(target);
@@ -233,7 +234,10 @@ export async function runRemoteEdit(target: RemoteFileTarget, args: unknown): Pr
       if (!oldText) return refused("[edit] each edit needs oldText.");
       const count = text.split(oldText).length - 1;
       if (count !== 1) return refused(`[edit] ${rel}: oldText occurs ${count} times; exactly once is required.`);
-      text = text.replace(oldText, newText);
+      // Slice rather than String.replace: a replacement string treats `$&`, `$1` and `$'` as
+      // patterns, which would silently change the text being written.
+      const at = text.indexOf(oldText);
+      text = text.slice(0, at) + newText + text.slice(at + oldText.length);
     }
     await session.writeFile(remote, Buffer.from(text, "utf8"));
     return { ok: true, text: `[edit] ${rel}: ${edits.length} replacement(s), ${Buffer.byteLength(text, "utf8")} bytes.` };

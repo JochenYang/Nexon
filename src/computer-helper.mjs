@@ -515,7 +515,8 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
       const cls = String(win.className || "");
       const title = String(win.title || "");
       return cls.startsWith("Chrome_WidgetWin")
-        && (title === "Nexon" || title.startsWith("Nexon —") || title === "Nexon Quick");
+        && (title === "Nexon" || title.startsWith("Nexon —") || title === "Nexon Quick"
+          || title === "Nexon notice" || title === "Nexon overlay");
     };
 
     const pointWindow = (sx, sy) => {
@@ -644,6 +645,7 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
     };
 
     const ran = [];
+    currentRan = ran;
     const trees = [];
     let treeTruncated = false;
     let overlayClosed = false;
@@ -771,8 +773,14 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
           // Taken after the batch; nothing to send.
         } else if (kind === "launch") {
           // Started on this desktop, so the window opens here and the following actions can drive
-          // it. Each word is quoted whole: an argument can never split into more arguments.
-          const quote = (word) => `"${String(word).replace(/"/g, "")}"`;
+          // it. Each word is quoted whole with the Windows argv rules: backslashes before a quote
+          // are doubled and the quote escaped, and trailing backslashes are doubled so they do not
+          // escape the closing quote.
+          const quote = (word) => {
+            const s = String(word);
+            const escaped = s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1");
+            return `"${escaped}"`;
+          };
           const commandLine = [quote(action.path), ...(Array.isArray(action.args) ? action.args : []).map(quote)].join(" ");
           const { STARTUPINFOW: LaunchInfo, PROCESS_INFORMATION: LaunchProcess } = types;
           const siPtr = koffi.alloc(LaunchInfo, 1);
@@ -787,6 +795,9 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
             return { ok: false, error: `launch could not start ${action.path}; the batch stopped there`, ran };
           }
           lastLaunchedPid = Number(pi.dwProcessId) || 0;
+          // The window a launch opens is the one this batch now works on, not the one clicked before.
+          lastTopHwnd = null;
+          lastTargetHwnd = null;
           try { if (pi.hThread) CloseHandle(pi.hThread); } catch { /* closed */ }
           try { if (pi.hProcess) CloseHandle(pi.hProcess); } catch { /* closed */ }
         } else if (kind === "tree") {
@@ -960,6 +971,7 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
       const wins = listTopWindows();
       let targetWin = lastTopHwnd ? wins.find((w) => hwndAddress(w.hwnd) === hwndAddress(lastTopHwnd)) ?? null : null;
       if (!targetWin && lastLaunchedPid) targetWin = wins.find((w) => w.pid === lastLaunchedPid) ?? null;
+      // (launch clears lastTopHwnd, so the window it opened is picked here, not an earlier one)
       if (!targetWin) targetWin = wins.find((w) => w.title && !isOwnNexonWindow(w)) ?? null;
       if (targetWin && !isOwnNexonWindow(targetWin)) {
         const tableRes = await requestUia({ op: "table", hwnd: hwndAddress(targetWin.hwnd), maxElements: 60, maxDepth: 10, scale });
@@ -1009,6 +1021,11 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
     const png = encodePng(pixels, outW, outH, (buf) => deflateSync(buf));
     const fgHwnd = GetForegroundWindow();
     const fgTitle = fgHwnd ? readWide(GetWindowTextW, fgHwnd) : "";
+    // The pointer in the same (screenshot) pixels as the element table and click coordinates.
+    const liveCursor = cursorPoint();
+    const pointerOut = liveCursor
+      ? { x: Math.round(liveCursor.x * scale), y: Math.round(liveCursor.y * scale) }
+      : null;
     return {
       ok: true,
       desktop: "this desktop",
@@ -1016,7 +1033,7 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
       height: outH,
       png: png.toString("base64"),
       ran,
-      context: { window: fgTitle, pointer: cursorPoint() },
+      context: { window: fgTitle, pointer: pointerOut },
       windows: drawn,
       ...(trees.length > 0 ? { tree: trees.join("\n\n"), treeTruncated } : {}),
       ...(elements ? { elements } : {}),
@@ -1024,7 +1041,9 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
     };
   };
 
-  return { runBatch, cleanup };
+  // The actions the batch in flight has already run: a batch that throws still reports them.
+  let currentRan = [];
+  return { runBatch, cleanup, currentRan: () => currentRan };
 }
 
 const CRC_TABLE = (() => {
@@ -1118,7 +1137,7 @@ async function parentMain() {
           const result = await runner.runBatch(Array.isArray(parsed.actions) ? parsed.actions : [], Number(parsed.maxWidth) || 1280);
           process.stdout.write(`${JSON.stringify(result)}\n`);
         } catch (error) {
-          process.stdout.write(`${JSON.stringify({ ok: false, error: `the helper failed: ${error instanceof Error ? error.message : String(error)}` })}\n`);
+          process.stdout.write(`${JSON.stringify({ ok: false, error: `the helper failed: ${error instanceof Error ? error.message : String(error)}`, ran: runner.currentRan() })}\n`);
         }
       });
     }

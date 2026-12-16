@@ -424,10 +424,14 @@ export async function runBrowser(args: unknown, options: BrowserOptions): Promis
       ? body.image
       : null;
     if (!dataUrl) return failure("the built-in browser did not return a valid screenshot image.");
+    const shotText = `[browser] captured screenshot of ${finalUrl || "current page"}${title ? `\n${title}` : ""}${note}${warning}`;
     return {
       ok: true,
-      text: `[browser] captured screenshot of ${finalUrl || "current page"}${title ? `\n${title}` : ""}${note}${warning}`,
-      parts: [{ type: "image_url", image_url: { url: dataUrl, detail: "auto" } }],
+      text: shotText,
+      parts: [
+        { type: "text", text: shotText },
+        { type: "image_url", image_url: { url: dataUrl, detail: "auto" } },
+      ],
     };
   }
   if (action === "wait") {

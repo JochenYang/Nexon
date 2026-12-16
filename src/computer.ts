@@ -118,22 +118,33 @@ const INVOKE_ACTIONS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Programs a launch may never start. Terminals first — driving one by sight is the bash tool's
- * job done properly — plus every interpreter or loader that can run a command from its
- * arguments (`wsl -e bash`, `python -c …`, `node -e …`, `mshta`, `rundll32`). GUI applications
- * are what launch is for; anything that executes text is the bash tool's, judged as shell text.
+ * Programs a launch may never start, matched by the file's name without its extension so a bare
+ * `powershell` or `cmd` (Windows appends `.exe`) is caught the same as `powershell.exe`. Terminals
+ * first — driving one by sight is the bash tool's job done properly — plus every interpreter or
+ * loader that can run a command from its arguments (`wsl -e bash`, `python -c …`, `node -e …`,
+ * `mshta`, `rundll32`). GUI applications are what launch is for; anything that executes text is
+ * the bash tool's, judged as shell text.
  */
 const TERMINAL_LAUNCH = new Set([
-  "cmd.exe", "powershell.exe", "pwsh.exe", "wt.exe", "windowsterminal.exe",
-  "bash.exe", "sh.exe", "zsh.exe", "terminal.exe", "gnome-terminal", "konsole", "xterm",
-  "wsl.exe", "wsl", "conhost.exe", "conhost",
-  "python.exe", "python3.exe", "python", "python3", "py.exe", "pyw.exe",
-  "node.exe", "node", "deno.exe", "deno", "bun.exe", "bun",
-  "ruby.exe", "ruby", "perl.exe", "perl", "php.exe", "php",
-  "java.exe", "javaw.exe", "java",
-  "mshta.exe", "mshta", "rundll32.exe", "rundll32", "regsvr32.exe", "regsvr32",
-  "curl.exe", "curl", "wget.exe", "wget", "msiexec.exe", "msiexec",
-  "cscript.exe", "cscript", "wscript.exe", "wscript",
+  "cmd", "powershell", "pwsh", "wt", "windowsterminal",
+  "bash", "sh", "zsh", "terminal", "gnome-terminal", "konsole", "xterm",
+  "wsl", "conhost",
+  "python", "python3", "py", "pyw",
+  "node", "deno", "bun",
+  "ruby", "perl", "php",
+  "java", "javaw",
+  "mshta", "rundll32", "regsvr32",
+  "curl", "wget", "msiexec",
+  "cscript", "wscript",
+]);
+
+/**
+ * File types a launch never starts: scripts and launcher shims run commands from their text or
+ * hand off to another program, so launching one is a terminal by another name.
+ */
+const SCRIPT_LAUNCH_EXTENSIONS = new Set([
+  ".bat", ".cmd", ".ps1", ".psm1", ".psd1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh",
+  ".hta", ".lnk", ".msc", ".scr", ".pif", ".com", ".reg",
 ]);
 
 /**
@@ -157,7 +168,7 @@ function finiteInt(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? Math.round(value) : null;
 }
 
-/** Reads one batch out of tool arguments, strictly: an unknown action or field is refused. */
+/** Reads one batch out of tool arguments, strictly: an unknown action kind or a retired field is refused; other extra fields are ignored. */
 export function parseComputerBatch(args: unknown): ComputerValidation {
   const row = args && typeof args === "object" && !Array.isArray(args) ? args as Record<string, unknown> : null;
   if (!row || !Array.isArray(row.actions)) return { ok: false, reason: "actions must be a list of actions" };
@@ -292,8 +303,14 @@ export function computerBatchForbidden(batch: ComputerBatch): string | null {
     }
     if (action.kind === "launch" && action.path) {
       const base = action.path.split(/[\\/]/).pop()?.toLowerCase() ?? "";
-      if (TERMINAL_LAUNCH.has(base)) {
+      const dot = base.lastIndexOf(".");
+      const stem = dot > 0 ? base.slice(0, dot) : base;
+      const ext = dot > 0 ? base.slice(dot) : "";
+      if (TERMINAL_LAUNCH.has(stem) || TERMINAL_LAUNCH.has(base)) {
         return `launching ${base} by sight is refused: run commands through the bash tool instead`;
+      }
+      if (SCRIPT_LAUNCH_EXTENSIONS.has(ext)) {
+        return `launching ${base} by sight is refused: scripts and launchers run commands, so use the bash tool instead`;
       }
     }
   }
@@ -372,12 +389,30 @@ function elementTableText(table: ComputerElementTable): string {
     + (table.truncated ? "\n[table truncated: run tree with a window for more]" : "");
 }
 
-/** The element table of the latest batch: the approval gate reads it to judge what a click targets. */
-let lastElementTable: ComputerElementTable | null = null;
+/**
+ * Per-conversation state: the element table of the latest batch (the approval gate reads it to
+ * judge what a click targets) and the actions that ran before. Keyed by a caller-chosen scope —
+ * the session directory — so one conversation's table never stands in for another's; the empty
+ * scope is the shared default used by callers that do not name one.
+ */
+interface ComputerScopeState {
+  table: ComputerElementTable | null;
+  recent: string[];
+}
+const scopeStates = new Map<string, ComputerScopeState>();
 
-/** The element table returned by the most recent batch, or null before one has run. */
-export function lastComputerElements(): ComputerElementTable | null {
-  return lastElementTable;
+function scopeState(scope: string): ComputerScopeState {
+  let state = scopeStates.get(scope);
+  if (!state) {
+    state = { table: null, recent: [] };
+    scopeStates.set(scope, state);
+  }
+  return state;
+}
+
+/** The element table returned by the most recent batch in this conversation, or null before one has run. */
+export function lastComputerElements(scope = ""): ComputerElementTable | null {
+  return scopeStates.get(scope)?.table ?? null;
 }
 
 /** Key chords that close, quit or delete without saying so: they ask for confirmation. */
@@ -398,7 +433,7 @@ const RISK_TARGET_WORDS = /\b(send|submit|delete|remove|pay|purchase|buy|transfe
  * or null when it is ordinary. The element names come from the last batch's table; without one,
  * only the batch's own keys and typed text are judged.
  */
-export function computerRisk(batch: ComputerBatch, table: ComputerElementTable | null = lastElementTable): string | null {
+export function computerRisk(batch: ComputerBatch, table: ComputerElementTable | null = scopeStates.get("")?.table ?? null): string | null {
   for (const action of batch.actions) {
     if (action.kind === "key" && action.keys && RISK_CHORDS.has(chordKey(action.keys))) {
       return `the key chord ${action.keys} can close, quit or delete`;
@@ -428,6 +463,8 @@ export function computerRisk(batch: ComputerBatch, table: ComputerElementTable |
     let target: ComputerElement | undefined;
     if (action.kind === "click" || action.kind === "double_click") {
       target = action.element_id ? byId(action.element_id) : atPoint(action.x, action.y);
+    } else if (action.kind === "invoke" || action.kind === "set_value") {
+      target = byId(action.element_id);
     } else if (action.kind === "type" && action.element_id) {
       target = byId(action.element_id);
     } else if (action.kind === "key" && action.keys) {
@@ -445,11 +482,11 @@ export function computerRisk(batch: ComputerBatch, table: ComputerElementTable |
   return null;
 }
 
-/** The risk a batch's arguments and the last element table show, for the approval gate. */
-export function computerBatchRisk(args: unknown): string | null {
+/** The risk a batch's arguments and this conversation's last element table show, for the approval gate. */
+export function computerBatchRisk(args: unknown, scope = ""): string | null {
   const parsed = parseComputerBatch(args);
   if (!parsed.ok || !parsed.batch) return null;
-  return computerRisk(parsed.batch, lastElementTable);
+  return computerRisk(parsed.batch, scopeStates.get(scope)?.table ?? null);
 }
 
 export interface ComputerOutcome {
@@ -476,6 +513,8 @@ export interface ComputerExecutorOptions {
   signal?: AbortSignal;
   /** Optional real-time overlay callback for batches (highlights & HUD). */
   onOverlay?: (event: ComputerOverlayEvent) => void;
+  /** Which conversation this batch belongs to (its session directory): keeps element tables apart. */
+  scope?: string;
 }
 
 /** One action in a few words, for the "what ran / what was skipped" lines and the recent list. */
@@ -487,8 +526,10 @@ function briefAction(action: ComputerAction): string {
   if (kind === "drag") return `drag (${action.x},${action.y})->(${action.x2},${action.y2})`;
   if (kind === "scroll") return `scroll (${action.x},${action.y}) ${action.delta ?? 3}`;
   if (kind === "type") {
-    const text = JSON.stringify((action.text ?? "").slice(0, 24));
-    return action.element_id ? `type ${action.element_id} ${text}` : `type ${text}`;
+    // The text itself is never echoed here: it may be private, and the model already knows what
+    // it typed. The approval card (describeComputerBatch) is the one place it is shown on purpose.
+    const size = `${(action.text ?? "").length} chars`;
+    return action.element_id ? `type ${action.element_id} (${size})` : `type (${size})`;
   }
   if (kind === "key") return `key ${action.keys ?? ""}`;
   if (kind === "wait") return `wait ${action.ms ?? 500}ms`;
@@ -497,12 +538,10 @@ function briefAction(action: ComputerAction): string {
   return kind;
 }
 
-/** Actions that already ran on this desktop, newest last: the context header lists the last few. */
-let recentActions: string[] = [];
 const RECENT_LIMIT = 6;
 
 /** The context header: where the batch left the desktop and what was done before it. */
-function contextHeader(parsed: Record<string, unknown>): string {
+function contextHeader(parsed: Record<string, unknown>, scope: string): string {
   const ctx = parsed.context && typeof parsed.context === "object" && !Array.isArray(parsed.context)
     ? parsed.context as Record<string, unknown>
     : null;
@@ -513,13 +552,15 @@ function contextHeader(parsed: Record<string, unknown>): string {
   const px = pointer ? finiteInt(pointer.x) : null;
   const py = pointer ? finiteInt(pointer.y) : null;
   if (px !== null && py !== null) parts.push(`pointer (${px},${py})`);
-  if (recentActions.length > 0) parts.push(`recent: ${recentActions.join(", ")}`);
+  const recent = scopeStates.get(scope)?.recent ?? [];
+  if (recent.length > 0) parts.push(`recent: ${recent.join(", ")}`);
   return parts.length > 0 ? `[context] ${parts.join(" | ")}\n` : "";
 }
 
-function rememberActions(actions: ComputerAction[]): void {
-  for (const action of actions) recentActions.push(briefAction(action));
-  if (recentActions.length > RECENT_LIMIT) recentActions = recentActions.slice(-RECENT_LIMIT);
+function rememberActions(scope: string, actions: ComputerAction[]): void {
+  const state = scopeState(scope);
+  for (const action of actions) state.recent.push(briefAction(action));
+  if (state.recent.length > RECENT_LIMIT) state.recent = state.recent.slice(-RECENT_LIMIT);
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -562,6 +603,7 @@ export async function runComputerBatch(
   if (!fs.existsSync(helper)) {
     return { ok: false, text: `[computer] the desktop helper is not installed (${helper}); nothing was run.` };
   }
+  const scope = options.scope ?? "";
   const timeoutMs = clampTimeout(options.timeoutMs);
   const helperDeadlineMs = Math.max(5_000, timeoutMs - 3_000);
   const request = JSON.stringify({
@@ -590,7 +632,7 @@ export async function runComputerBatch(
     }
     const ranActions = batch.actions.slice(0, ran);
     const skipped = batch.actions.slice(ran);
-    rememberActions(ranActions);
+    rememberActions(scope, ranActions);
     return {
       ok: false,
       text: `[computer] stopped partway: ${why}\n`
@@ -606,11 +648,11 @@ export async function runComputerBatch(
   const tree = typeof parsed.tree === "string" && parsed.tree ? parsed.tree : null;
   const treeTruncated = parsed.treeTruncated === true;
   const elements = asElementTable(parsed.elements);
-  if (elements) lastElementTable = elements;
+  if (elements) scopeState(scope).table = elements;
   const changed = parsed.changed === true ? true : parsed.changed === false ? false : null;
   const mutatingKinds = new Set(["click", "double_click", "drag", "scroll", "type", "key", "invoke", "set_value", "launch"]);
   const lastMutating = [...batch.actions].reverse().find((action) => mutatingKinds.has(action.kind));
-  let text = contextHeader(parsed)
+  let text = contextHeader(parsed, scope)
     + `[computer] ${batch.actions.length} action(s) ran on ${desktop ?? "the desktop"}; the screenshot shows where they ended (${width}x${height})`
     + `${drawn === 0 ? ", with no window drawn: launch an app first if the frame is black" : ""}.`;
   if (changed === false && lastMutating !== undefined && lastMutating.kind !== "launch") {
@@ -623,7 +665,7 @@ export async function runComputerBatch(
   }
   if (elements && elements.items.length > 0) text += `\n\n${elementTableText(elements)}`;
   if (tree) text += `\n\n[ui-tree]\n${tree}${treeTruncated ? "\n[tree truncated: increase max_elements/max_depth or filter by window]" : ""}`;
-  rememberActions(batch.actions);
+  rememberActions(scope, batch.actions);
   return {
     ok: true,
     text,
@@ -654,8 +696,7 @@ let session: HelperSession | null = null;
 export function closeComputerHelper(): void {
   const current = session;
   session = null;
-  lastElementTable = null;
-  recentActions = [];
+  scopeStates.clear();
   if (!current) return;
   try { current.child.stdin?.end(); } catch { /* closed */ }
   try { current.child.stdin?.destroy(); } catch { /* closed */ }
@@ -675,9 +716,11 @@ function helperSession(helperPath: string): { request: (line: string, timeoutMs:
       const waiter = created.pending;
       created.pending = null;
       created.onOverlay = null;
+      // A helper that dies after a newer one took its place must not clear the newer session.
+      if (session === created) session = null;
       waiter?.(JSON.stringify({ ok: false, error: why }));
-      session = null;
     };
+    let stderrTail = "";
     // The helper writes one readiness line when it is up, then optional overlay progress lines
     // followed by one result line per request.
     let sawReady = false;
@@ -692,9 +735,14 @@ function helperSession(helperPath: string): { request: (line: string, timeoutMs:
         if (!sawReady) {
           sawReady = true;
           let ready = false;
-          try { ready = (JSON.parse(line) as { ready?: unknown }).ready === true; } catch { ready = false; }
+          let why = "";
+          try {
+            const first = JSON.parse(line) as { ready?: unknown; error?: unknown };
+            ready = first.ready === true;
+            if (typeof first.error === "string" && first.error) why = first.error;
+          } catch { ready = false; }
           if (!ready) {
-            fail("the desktop helper did not report ready");
+            fail(why ? `the desktop helper could not start: ${why}` : "the desktop helper did not report ready");
             return;
           }
           continue;
@@ -714,46 +762,82 @@ function helperSession(helperPath: string): { request: (line: string, timeoutMs:
         waiter?.(line);
       }
     });
-    child.stderr?.on("data", () => { /* the reason is in the answer line */ });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      // Kept for the exit message: a helper that crashes before answering says why on stderr.
+      stderrTail = (stderrTail + chunk.toString("utf8")).slice(-400);
+    });
+    child.stdin?.on("error", () => { /* a closed pipe is reported through close */ });
     child.on("error", (error) => fail(`the desktop helper could not be started: ${error.message}`));
-    child.on("close", (code) => fail(`the desktop helper exited (code ${code ?? "none"})`));
+    child.on("close", (code) => fail(`the desktop helper exited (code ${code ?? "none"})${stderrTail.trim() ? `: ${stderrTail.trim()}` : ""}`));
     session = created;
   }
   const active = session;
   return {
     request: (line, timeoutMs, signal, onOverlay) => new Promise((resolve) => {
       let settled = false;
+      /** Whether this request's batch reached the helper; a queued one has not started. */
+      let started = false;
+      /** Ends the queue wait for this request so the next batch can run. */
+      let release: (() => void) | null = null;
+      let timer: ReturnType<typeof setTimeout> | null = null;
       const finish = (value: { ok: true; answer: Record<string, unknown> } | { ok: false; text: string }): void => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        if (timer) clearTimeout(timer);
         signal?.removeEventListener("abort", onAbort);
         resolve(value);
       };
-      const onAbort = (): void => {
-        // The batch may already be moving; the helper's own deadline ends it. The caller is told
-        // the truth: it was stopped, and early actions may have happened.
+      const stopHelper = (why: string): void => {
+        // A helper mid-batch is killed rather than left to finish work nobody is waiting for.
         active.onOverlay = null;
-        finish({ ok: false, text: "[computer] stopped before the batch finished; its early actions may already have happened." });
+        active.pending = null;
+        active.dead = why;
+        try { active.child.kill(); } catch { /* already gone */ }
+        const done = release;
+        release = null;
+        done?.();
       };
-      const timer = setTimeout(() => {
+      const onAbort = (): void => {
+        if (settled) return;
+        if (!started) {
+          // Still queued behind another batch: nothing of this batch reached the desktop.
+          finish({ ok: false, text: "[computer] stopped before the batch started; nothing was run." });
+          return;
+        }
+        stopHelper("the batch was stopped");
+        finish({ ok: false, text: "[computer] stopped while the batch was running; its early actions may already have happened." });
+      };
+      timer = setTimeout(() => {
+        if (!started) {
+          // Waiting behind another batch is not this batch's fault: leave that one running.
+          finish({ ok: false, text: `[computer] waited ${Math.round(timeoutMs / 1000)}s behind another batch; nothing was run.` });
+          return;
+        }
         // A helper that has not answered is restarted on the next request: its worker may be
         // stuck mid-batch, and a second batch must not queue behind it forever.
-        active.onOverlay = null;
-        try { active.child.kill(); } catch { /* already gone */ }
-        active.dead = "the helper did not answer in time";
+        stopHelper("the helper did not answer in time");
         finish({ ok: false, text: `[computer] the batch did not finish within ${Math.round(timeoutMs / 1000)}s, so it was stopped. Its early actions may already have happened.` });
       }, timeoutMs);
       signal?.addEventListener("abort", onAbort, { once: true });
       active.busy = active.busy.then(() => new Promise<void>((done) => {
+        if (settled || signal?.aborted) {
+          // Stopped while queued: the batch is never written to the helper.
+          finish({ ok: false, text: "[computer] stopped before the batch started; nothing was run." });
+          done();
+          return;
+        }
         if (active.dead) {
           finish({ ok: false, text: `[computer] not run: ${active.dead}.` });
           done();
           return;
         }
+        started = true;
+        release = done;
         active.onOverlay = onOverlay ?? null;
         active.pending = (answer) => {
           active.onOverlay = null;
+          started = false;
+          release = null;
           try {
             finish({ ok: true, answer: JSON.parse(answer) as Record<string, unknown> });
           } catch {
