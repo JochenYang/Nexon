@@ -1,4 +1,4 @@
-// Targeted single-window Windows UI Automation worker for Nexon's shadow desktop helper.
+// Targeted single-window Windows UI Automation worker for Nexon's computer use.
 // Compiled on demand with the built-in .NET Framework 4.x C# compiler so no external SDK is needed.
 using System;
 using System.Collections.Generic;
@@ -42,6 +42,110 @@ namespace Nexon.ComputerUia
 
         private static readonly Dictionary<string, AutomationElement> Snapshot =
             new Dictionary<string, AutomationElement>(StringComparer.Ordinal);
+
+        // What the tree/table read saw for each element, so an action by id can be checked against
+        // the live control before it runs: a control that moved, changed name or went away is
+        // reported as stale_target instead of being acted on blind.
+        private sealed class ElementRecord
+        {
+            public AutomationElement Element;
+            public string Role;
+            public string Name;
+            public Rect Bounds;
+            public bool Password;
+            public bool Enabled;
+        }
+
+        private static readonly Dictionary<string, ElementRecord> SnapshotRecords =
+            new Dictionary<string, ElementRecord>(StringComparer.Ordinal);
+
+        // The numbered interactive table returned with a batch (`#1`, `#2`, ...).
+        private static readonly Dictionary<string, ElementRecord> Table =
+            new Dictionary<string, ElementRecord>(StringComparer.Ordinal);
+
+        private static string RoleName(ControlType ct)
+        {
+            return ShortControlType(ct).ToLowerInvariant();
+        }
+
+        private static CacheRequest LiveCache()
+        {
+            // No properties cached: the element returned reads live values from the provider.
+            return new CacheRequest
+            {
+                AutomationElementMode = AutomationElementMode.Full,
+                TreeScope = TreeScope.Element,
+            };
+        }
+
+        private static bool Near(Rect a, Rect b)
+        {
+            if (a.IsEmpty && b.IsEmpty) return true;
+            if (a.IsEmpty || b.IsEmpty) return false;
+            return Math.Abs(a.X - b.X) <= 2 && Math.Abs(a.Y - b.Y) <= 2
+                && Math.Abs(a.Width - b.Width) <= 2 && Math.Abs(a.Height - b.Height) <= 2;
+        }
+
+        // Verify an element id (numbered table id or tree runtime id) against the live control.
+        // Returns the fresh element and its live bounds, or an error naming stale_target.
+        private static ElementRecord VerifyRecord(string elementId, string need, out AutomationElement fresh, out Rect liveBounds, out string error)
+        {
+            fresh = null;
+            liveBounds = Rect.Empty;
+            error = null;
+            var key = (elementId ?? "").Trim();
+            ElementRecord rec = null;
+            if (key.StartsWith("#"))
+            {
+                if (!Table.TryGetValue(key, out rec)) rec = null;
+            }
+            else if (!SnapshotRecords.TryGetValue(key, out rec))
+            {
+                rec = null;
+            }
+            if (rec == null)
+            {
+                error = "stale_target: unknown or expired element_id; read the screen again";
+                return null;
+            }
+            ControlType ct;
+            string name;
+            bool enabled;
+            bool password;
+            Rect bounds;
+            try
+            {
+                fresh = rec.Element.GetUpdatedCache(LiveCache());
+                ct = fresh.Current.ControlType;
+                name = fresh.Current.Name ?? "";
+                enabled = fresh.Current.IsEnabled;
+                password = fresh.Current.IsPassword;
+                bounds = fresh.Current.BoundingRectangle;
+            }
+            catch (Exception)
+            {
+                error = "stale_target: element is no longer available; read the screen again";
+                return null;
+            }
+            string role = RoleName(ct);
+            if (role != rec.Role || Clip(name, 64) != rec.Name || !Near(bounds, rec.Bounds))
+            {
+                error = "stale_target: element changed since the screen was read; read the screen again";
+                return null;
+            }
+            if (!enabled)
+            {
+                error = "element is disabled";
+                return null;
+            }
+            if (need == "type" && password)
+            {
+                error = "refused: target control is a password field";
+                return null;
+            }
+            liveBounds = bounds;
+            return rec;
+        }
 
         [MTAThread]
         private static void Main()
@@ -138,6 +242,32 @@ namespace Nexon.ComputerUia
                 double scale = ReadDouble(req, "scale", 1.0);
                 return ReadTree(new IntPtr(hwndLong), maxElements, maxDepth, scale);
             }
+            if (op == "table")
+            {
+                long hwndLong = 0;
+                object rawHwnd;
+                if (req.TryGetValue("hwnd", out rawHwnd) && rawHwnd != null)
+                {
+                    hwndLong = Convert.ToInt64(rawHwnd, CultureInfo.InvariantCulture);
+                }
+                if (hwndLong == 0) return Err("no target window handle");
+                int maxElements = ReadInt(req, "maxElements", 60, 1, 300);
+                int maxDepth = ReadInt(req, "maxDepth", 10, 1, MaxAllowedDepth);
+                double scale = ReadDouble(req, "scale", 1.0);
+                return ReadTable(new IntPtr(hwndLong), maxElements, maxDepth, scale);
+            }
+            if (op == "verify")
+            {
+                var elementId = ReadString(req, "elementId");
+                var need = ReadString(req, "need");
+                double scale = ReadDouble(req, "scale", 1.0);
+                return VerifyCommand(elementId, need, scale);
+            }
+            if (op == "focus")
+            {
+                var elementId = ReadString(req, "elementId");
+                return FocusCommand(elementId);
+            }
             if (op == "invoke")
             {
                 var elementId = ReadString(req, "elementId");
@@ -208,6 +338,7 @@ namespace Nexon.ComputerUia
             }
 
             Snapshot.Clear();
+            SnapshotRecords.Clear();
             var lines = new List<string>();
             var walker = TreeWalker.ControlViewWalker;
             int walked = 0;
@@ -223,6 +354,228 @@ namespace Nexon.ComputerUia
                 { "tree", string.Join("\n", lines) },
             };
             return result;
+        }
+
+        private sealed class TableEntry
+        {
+            public ElementRecord Rec;
+            public string Value;
+            public List<string> Actions;
+            public string State;
+            public bool Focused;
+        }
+
+        private static void WalkTable(
+            AutomationElement el,
+            int rawDepth,
+            int maxDepth,
+            CacheRequest cache,
+            TreeWalker walker,
+            List<TableEntry> entries,
+            ref int walked,
+            ref bool truncated)
+        {
+            if (walked >= MaxWalkedNodes || rawDepth > maxDepth) return;
+            walked++;
+            try
+            {
+                ControlType ct = el.GetCachedPropertyValue(AutomationElement.ControlTypeProperty, true) as ControlType;
+                string name = el.GetCachedPropertyValue(AutomationElement.NameProperty, true) as string ?? "";
+                string rid = RuntimeIdString(el);
+                bool enabled = BoolProp(el, AutomationElement.IsEnabledProperty, true);
+                bool password = BoolProp(el, AutomationElement.IsPasswordProperty, false);
+                bool focused = BoolProp(el, AutomationElement.HasKeyboardFocusProperty, false);
+                object rectObj = el.GetCachedPropertyValue(AutomationElement.BoundingRectangleProperty, true);
+                Rect bounds = rectObj is Rect ? (Rect)rectObj : Rect.Empty;
+                var actions = new List<string>();
+                string stateTag = null;
+                string valText = null;
+                bool hasVal = false;
+                if (BoolProp(el, AutomationElement.IsInvokePatternAvailableProperty, false)) actions.Add("invoke");
+                if (BoolProp(el, AutomationElement.IsTogglePatternAvailableProperty, false))
+                {
+                    actions.Add("toggle");
+                    object tsObj = el.GetCachedPropertyValue(TogglePattern.ToggleStateProperty, true);
+                    if (tsObj is ToggleState) stateTag = "toggle=" + ((ToggleState)tsObj).ToString().ToLowerInvariant();
+                }
+                if (BoolProp(el, AutomationElement.IsSelectionItemPatternAvailableProperty, false))
+                {
+                    actions.Add("select");
+                    object selObj = el.GetCachedPropertyValue(SelectionItemPattern.IsSelectedProperty, true);
+                    if (selObj is bool && (bool)selObj) stateTag = "selected";
+                }
+                if (BoolProp(el, AutomationElement.IsExpandCollapsePatternAvailableProperty, false))
+                {
+                    object ecsObj = el.GetCachedPropertyValue(ExpandCollapsePattern.ExpandCollapseStateProperty, true);
+                    if (ecsObj is ExpandCollapseState)
+                    {
+                        var ecs = (ExpandCollapseState)ecsObj;
+                        if (ecs == ExpandCollapseState.Collapsed) actions.Add("expand");
+                        else if (ecs == ExpandCollapseState.Expanded) actions.Add("collapse");
+                        else actions.Add("expand");
+                    }
+                    else
+                    {
+                        actions.Add("expand");
+                    }
+                }
+                if (BoolProp(el, AutomationElement.IsValuePatternAvailableProperty, false))
+                {
+                    hasVal = true;
+                    bool readOnly = BoolProp(el, ValuePattern.IsReadOnlyProperty, false);
+                    if (!readOnly && !password) actions.Add("set_value");
+                    valText = password ? null : el.GetCachedPropertyValue(ValuePattern.ValueProperty, true) as string;
+                }
+                // Password fields never enter the table, and the window root is not a control.
+                bool interesting = !password && rid != null && ct != ControlType.Window
+                    && (actions.Count > 0
+                        || (IsInteractiveType(ct) && (!string.IsNullOrWhiteSpace(name) || !string.IsNullOrWhiteSpace(valText) || ct == ControlType.Edit)));
+                if (interesting)
+                {
+                    var entry = new TableEntry();
+                    entry.Rec = new ElementRecord
+                    {
+                        Element = el,
+                        Role = RoleName(ct),
+                        Name = Clip(name, 64),
+                        Bounds = bounds,
+                        Password = password,
+                        Enabled = enabled,
+                    };
+                    entry.Value = hasVal && !string.IsNullOrEmpty(valText) ? Clip(valText, 48) : null;
+                    entry.Actions = actions;
+                    entry.State = stateTag;
+                    entry.Focused = focused;
+                    entries.Add(entry);
+                }
+            }
+            catch
+            {
+                return;
+            }
+            if (rawDepth >= maxDepth || walked >= MaxWalkedNodes) return;
+            AutomationElement child = null;
+            try { child = walker.GetFirstChild(el, cache); }
+            catch { child = null; }
+            while (child != null)
+            {
+                if (walked >= MaxWalkedNodes) { truncated = true; break; }
+                WalkTable(child, rawDepth + 1, maxDepth, cache, walker, entries, ref walked, ref truncated);
+                try { child = walker.GetNextSibling(child, cache); }
+                catch { child = null; }
+            }
+        }
+
+        private static Dictionary<string, object> ReadTable(IntPtr hwnd, int maxElements, int maxDepth, double scale)
+        {
+            var cache = new CacheRequest
+            {
+                AutomationElementMode = AutomationElementMode.Full,
+                TreeScope = TreeScope.Element,
+            };
+            foreach (var prop in CachedProperties) cache.Add(prop);
+            AutomationElement root;
+            try
+            {
+                root = AutomationElement.FromHandle(hwnd).GetUpdatedCache(cache);
+            }
+            catch (Exception ex)
+            {
+                return Err("could not inspect target window: " + ex.Message);
+            }
+            var entries = new List<TableEntry>();
+            var walker = TreeWalker.ControlViewWalker;
+            int walked = 0;
+            bool truncated = false;
+            WalkTable(root, 0, maxDepth, cache, walker, entries, ref walked, ref truncated);
+            // Enabled actionable controls first, then other enabled ones, then disabled ones; the
+            // model's attention follows the same order.
+            var ordered = new List<TableEntry>();
+            foreach (var entry in entries) if (entry.Rec.Enabled && entry.Actions.Count > 0) ordered.Add(entry);
+            foreach (var entry in entries) if (entry.Rec.Enabled && entry.Actions.Count == 0) ordered.Add(entry);
+            foreach (var entry in entries) if (!entry.Rec.Enabled) ordered.Add(entry);
+            if (ordered.Count > maxElements) { ordered.RemoveRange(maxElements, ordered.Count - maxElements); truncated = true; }
+            Table.Clear();
+            var items = new List<Dictionary<string, object>>();
+            for (int i = 0; i < ordered.Count; i++)
+            {
+                var entry = ordered[i];
+                string id = "#" + (i + 1).ToString(CultureInfo.InvariantCulture);
+                Table[id] = entry.Rec;
+                var item = new Dictionary<string, object>
+                {
+                    { "id", id },
+                    { "role", entry.Rec.Role },
+                    { "name", Clip(entry.Rec.Name, 48) },
+                    { "enabled", entry.Rec.Enabled },
+                    { "focused", entry.Focused },
+                };
+                if (!string.IsNullOrEmpty(entry.Value) && entry.Value != entry.Rec.Name) item["value"] = Clip(entry.Value, 40);
+                if (entry.Actions.Count > 0) item["actions"] = entry.Actions;
+                if (!string.IsNullOrEmpty(entry.State)) item["state"] = entry.State;
+                if (!entry.Rec.Bounds.IsEmpty && entry.Rec.Bounds.Width > 0 && entry.Rec.Bounds.Height > 0)
+                {
+                    item["x"] = (int)Math.Round(entry.Rec.Bounds.X * scale);
+                    item["y"] = (int)Math.Round(entry.Rec.Bounds.Y * scale);
+                    item["w"] = Math.Max(1, (int)Math.Round(entry.Rec.Bounds.Width * scale));
+                    item["h"] = Math.Max(1, (int)Math.Round(entry.Rec.Bounds.Height * scale));
+                }
+                items.Add(item);
+            }
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "count", items.Count },
+                { "truncated", truncated },
+                { "items", items },
+            };
+        }
+
+        private static Dictionary<string, object> VerifyCommand(string elementId, string need, double scale)
+        {
+            AutomationElement fresh;
+            Rect bounds;
+            string error;
+            var rec = VerifyRecord(elementId, need ?? "", out fresh, out bounds, out error);
+            if (rec == null) return Err(error);
+            var result = new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "role", rec.Role },
+                { "name", rec.Name },
+            };
+            if (!bounds.IsEmpty && bounds.Width > 0 && bounds.Height > 0)
+            {
+                result["x"] = (int)Math.Round(bounds.X * scale);
+                result["y"] = (int)Math.Round(bounds.Y * scale);
+                result["w"] = Math.Max(1, (int)Math.Round(bounds.Width * scale));
+                result["h"] = Math.Max(1, (int)Math.Round(bounds.Height * scale));
+                result["cx"] = (int)Math.Round((bounds.X + bounds.Width / 2.0) * scale);
+                result["cy"] = (int)Math.Round((bounds.Y + bounds.Height / 2.0) * scale);
+            }
+            return result;
+        }
+
+        private static Dictionary<string, object> FocusCommand(string elementId)
+        {
+            AutomationElement fresh;
+            Rect bounds;
+            string error;
+            var rec = VerifyRecord(elementId, "type", out fresh, out bounds, out error);
+            if (rec == null) return Err(error);
+            try
+            {
+                fresh.SetFocus();
+                return new Dictionary<string, object> { { "ok", true }, { "role", rec.Role }, { "name", rec.Name } };
+            }
+            catch (ElementNotAvailableException)
+            {
+                return Err("stale_target: element disappeared before focus; read the screen again");
+            }
+            catch (Exception ex)
+            {
+                return Err(ex.Message);
+            }
         }
 
         private static bool IsInteractiveType(ControlType ct)
@@ -350,6 +703,15 @@ namespace Nexon.ComputerUia
             if (meaningful && !string.IsNullOrEmpty(rid))
             {
                 Snapshot[rid] = el;
+                SnapshotRecords[rid] = new ElementRecord
+                {
+                    Element = el,
+                    Role = RoleName(ct),
+                    Name = Clip(name, 64),
+                    Bounds = bounds,
+                    Password = password,
+                    Enabled = enabled,
+                };
                 var sb = new StringBuilder();
                 if (emitDepth > 0) sb.Append(' ', Math.Min(emitDepth, 8) * 2);
                 sb.Append('[').Append(rid).Append("] ").Append(ShortControlType(ct));
@@ -407,27 +769,13 @@ namespace Nexon.ComputerUia
             }
         }
 
-        private static AutomationElement Lookup(string elementId)
-        {
-            AutomationElement el;
-            if (string.IsNullOrWhiteSpace(elementId) || !Snapshot.TryGetValue(elementId.Trim(), out el))
-                return null;
-            return el;
-        }
-
         private static Dictionary<string, object> InvokeElement(string elementId, string action)
         {
-            var el = Lookup(elementId);
-            if (el == null) return Err("unknown or stale element_id; run a tree action first");
-            try
-            {
-                if (el.Current.IsEnabled == false) return Err("element is disabled");
-            }
-            catch (ElementNotAvailableException)
-            {
-                return Err("element is no longer available; run a tree action again");
-            }
-
+            AutomationElement el;
+            Rect bounds;
+            string error;
+            var rec = VerifyRecord(elementId, action == "focus" ? "focus" : "invoke", out el, out bounds, out error);
+            if (rec == null) return Err(error);
             try
             {
                 if (action == "focus")
@@ -478,11 +826,11 @@ namespace Nexon.ComputerUia
                     else ecs.Expand();
                     return new Dictionary<string, object> { { "ok", true }, { "used", "expand_collapse" } };
                 }
-                return Err("element does not support invoke, toggle, select, or expand; use click @(x,y) instead");
+                return Err("element does not support invoke, toggle, select, or expand; use click with its element_id or @(x,y) instead");
             }
             catch (ElementNotAvailableException)
             {
-                return Err("element disappeared before action ran; run a tree action again");
+                return Err("stale_target: element disappeared before action ran; read the screen again");
             }
             catch (Exception ex)
             {
@@ -492,15 +840,17 @@ namespace Nexon.ComputerUia
 
         private static Dictionary<string, object> SetElementValue(string elementId, string text)
         {
-            var el = Lookup(elementId);
-            if (el == null) return Err("unknown or stale element_id; run a tree action first");
+            AutomationElement el;
+            Rect bounds;
+            string error;
+            var rec = VerifyRecord(elementId, "set_value", out el, out bounds, out error);
+            if (rec == null) return Err(error);
             try
             {
                 if (el.Current.IsPassword) return Err("refused: target control is a password field");
-                if (el.Current.IsEnabled == false) return Err("element is disabled");
                 object rawPat;
                 if (!el.TryGetCurrentPattern(ValuePattern.Pattern, out rawPat))
-                    return Err("element does not support set_value; click @(x,y) and use type instead");
+                    return Err("element does not support set_value; click with its element_id and use type instead");
                 var vp = (ValuePattern)rawPat;
                 if (vp.Current.IsReadOnly) return Err("element value is read-only");
                 vp.SetValue(text ?? "");
@@ -508,7 +858,7 @@ namespace Nexon.ComputerUia
             }
             catch (ElementNotAvailableException)
             {
-                return Err("element disappeared before set_value ran; run a tree action again");
+                return Err("stale_target: element disappeared before set_value ran; read the screen again");
             }
             catch (Exception ex)
             {

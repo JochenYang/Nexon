@@ -1598,8 +1598,7 @@ export class Agent {
     // changes the folder, and so can anything an MCP server offers — only the built-in tools that
     // read are known not to.
     if (!builtin || !isReadOnlyToolCall(tc.name, args)) await this.beforeWrite?.();
-    if (builtin && tc.name === "computer" && typeof args === "object" && args !== null
-      && (args as { foreground?: unknown }).foreground === true && this.browser.bridge) {
+    if (builtin && tc.name === "computer" && this.browser.bridge) {
       this.foregroundOverlayUsed = true;
     }
     let result: { ok: boolean; text: string; parts?: ContentPart[]; diff?: ToolDiff };
@@ -1620,7 +1619,6 @@ export class Agent {
         computer: {
           budget: this.computerBudget,
           enabled: loadSettings(this.home).computer_enabled !== false,
-          foregroundEnabled: loadSettings(this.home).computer_foreground_enabled !== false,
         },
         ...(this.sshTarget() ? { ssh: { target: this.sshTarget()! } } : {}),
       });

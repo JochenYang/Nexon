@@ -5710,7 +5710,8 @@ const ThreadItem = memo(function ThreadItem({ item, live, onApprove, fork, final
         : item.reason === "network" ? t("approvalReasonNetwork")
           : item.reason === "broad" ? t("approvalReasonBroad")
             : item.reason === "opaque" ? t("approvalReasonOpaque")
-              : item.reason === "dangerous" ? t("approvalReasonDangerous") : t("approvalReasonConfirm");
+              : item.reason === "risky" ? t("approvalReasonRisky")
+                : item.reason === "dangerous" ? t("approvalReasonDangerous") : t("approvalReasonConfirm");
     return (
       <ToolApproval
         // A question as short as its command: the card is as wide as what it asks, up to a cap

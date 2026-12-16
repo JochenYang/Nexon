@@ -5,16 +5,18 @@ import path from "node:path";
 import { after, test } from "node:test";
 
 import {
-  closeComputerHelper, MAX_COMPUTER_CALLS_PER_TURN, computerBatchForbidden, describeComputerBatch,
-  parseComputerBatch, runComputerBatch, type ComputerBatch,
+  closeComputerHelper, MAX_COMPUTER_CALLS_PER_TURN, computerBatchForbidden, computerRisk, describeComputerBatch,
+  lastComputerElements, parseComputerBatch, runComputerBatch, type ComputerBatch,
 } from "../src/computer.js";
 after(() => closeComputerHelper());
 import { decideBuiltinTool } from "../src/policy.js";
 import { runBuiltinTool } from "../src/tools/index.js";
+import { SessionController } from "../src/controller.js";
+import { SessionStore, trustFolder } from "../src/session.js";
 
 /**
  * The computer contract without a desktop: a batch is read strictly, the forbidden list holds,
- * the mode decides, and a fake helper stands in for the shadow desktop.
+ * the mode decides, and a fake helper stands in for the desktop.
  */
 
 /**
@@ -88,26 +90,22 @@ test("credential prompts, terminals by sight and the system key are refused", ()
       /bash tool/, exe,
     );
   }
-  assert.equal(computerBatchForbidden(batch([{ kind: "launch", path: "C:\\Apps\\music.exe", args: ["--flag"] }])), null, "an ordinary app may launch on the shadow desktop");
+  assert.equal(computerBatchForbidden(batch([{ kind: "launch", path: "C:\\Apps\\music.exe", args: ["--flag"] }])), null, "an ordinary app may launch on the desktop");
   assert.equal(parseComputerBatch({ actions: [{ kind: "launch" }] }).ok, false, "launch needs a path");
   assert.equal(computerBatchForbidden(batch([{ kind: "click", x: 1, y: 1 }], "open the settings page")), null);
 });
 
-test("the mode decides: plan refuses, confirm asks, the rest allow; foreground asks in autonomous too", () => {
+test("the mode decides: plan refuses, confirm asks, the rest allow; the old foreground field is refused", () => {
   const args = { actions: [{ kind: "click", x: 1, y: 1 }] };
   assert.equal(decideBuiltinTool("computer", args, "plan").action, "deny");
   assert.equal(decideBuiltinTool("computer", args, "confirm").action, "ask");
   assert.equal(decideBuiltinTool("computer", args, "autonomous").action, "allow");
   assert.equal(decideBuiltinTool("computer", args, "full").action, "allow");
 
-  const fgArgs = { actions: [{ kind: "click", x: 1, y: 1 }], foreground: true };
-  assert.equal(decideBuiltinTool("computer", fgArgs, "plan").action, "deny");
-  assert.equal(decideBuiltinTool("computer", fgArgs, "confirm").action, "ask");
-  assert.equal(decideBuiltinTool("computer", fgArgs, "autonomous").action, "ask");
-  assert.equal(decideBuiltinTool("computer", fgArgs, "full").action, "allow");
+  // There is only the real desktop now: a batch naming the retired field is refused, not ignored.
   assert.equal(parseComputerBatch({ actions: [{ kind: "screenshot" }], foreground: "yes" }).ok, false);
-  assert.equal(parseComputerBatch({ actions: [{ kind: "screenshot" }], foreground: true }).batch?.foreground, true);
-  assert.match(describeComputerBatch({ actions: [{ kind: "screenshot" }], foreground: true }), /\[foreground\]/);
+  assert.match(String(parseComputerBatch({ actions: [{ kind: "screenshot" }], foreground: true }).reason), /always drives the visible desktop/);
+  assert.equal(describeComputerBatch({ actions: [{ kind: "screenshot" }] }), "computer: 1 action(s), first screenshot");
 });
 
 test("a batch runs through the helper and its screenshot comes back as an image part", async () => {
@@ -182,16 +180,6 @@ test("the turn budget refuses the call after the limit, before any helper runs",
     assert.equal(outcome.ok, false);
     assert.match(outcome.text, /budget for one turn is spent/);
     assert.equal(fs.existsSync(path.join(path.dirname(helper), "seen.json")), false, "the helper never ran");
-
-    const disabledFg = await runBuiltinTool(
-      "computer",
-      { actions: [{ kind: "screenshot" }], foreground: true },
-      undefined,
-      { computer: { helperPath: helper, foregroundEnabled: false } },
-    );
-    assert.equal(disabledFg.ok, false);
-    assert.match(disabledFg.text, /foreground desktop input is turned off/);
-    assert.equal(fs.existsSync(path.join(path.dirname(helper), "seen.json")), false, "disabled foreground helper never ran");
   } finally {
     closeComputerHelper();
     fs.rmSync(path.dirname(helper), { recursive: true, force: true });
@@ -248,7 +236,6 @@ test("tree, invoke and set_value validate inputs, keep password checks, and forw
 test("until_stable wait flag parses cleanly and overlay stream events forward without breaking batch results", async () => {
   const parsed = parseComputerBatch({
     actions: [{ kind: "wait", ms: 2000, until_stable: true }, { kind: "screenshot" }],
-    foreground: true,
   });
   assert.equal(parsed.ok, true);
   assert.equal(parsed.batch?.actions[0]?.until_stable, true);
@@ -273,7 +260,7 @@ test("until_stable wait flag parses cleanly and overlay stream events forward wi
     const posted: unknown[] = [];
     const viaTool = await runBuiltinTool(
       "computer",
-      { actions: [{ kind: "click", x: 500, y: 300 }, { kind: "wait", ms: 1500, until_stable: true }], foreground: true },
+      { actions: [{ kind: "click", x: 500, y: 300 }, { kind: "wait", ms: 1500, until_stable: true }] },
       undefined,
       {
         browser: {
@@ -294,5 +281,143 @@ test("until_stable wait flag parses cleanly and overlay stream events forward wi
   } finally {
     closeComputerHelper();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("element ids: click, double_click and type accept an element_id instead of x/y", () => {
+  const batch = parseComputerBatch({
+    actions: [
+      { kind: "click", element_id: "#3" },
+      { kind: "double_click", element_id: " #4 " },
+      { kind: "type", element_id: "#5", text: "hello" },
+      { kind: "click", x: 10, y: 20 },
+    ],
+  });
+  assert.equal(batch.ok, true, JSON.stringify(batch));
+  assert.deepEqual(batch.batch?.actions.map((action) => [action.kind, action.element_id, action.x, action.y]), [
+    ["click", "#3", undefined, undefined],
+    ["double_click", "#4", undefined, undefined],
+    ["type", "#5", undefined, undefined],
+    ["click", undefined, 10, 20],
+  ]);
+  assert.match(String(parseComputerBatch({ actions: [{ kind: "click" }] }).reason), /element_id/);
+  assert.equal(parseComputerBatch({ actions: [{ kind: "type", element_id: "  ", text: "x" }] }).ok, false);
+  assert.match(describeComputerBatch(batch.batch!), /click #3/);
+});
+
+test("the element table comes back with the batch and drives the risk floor", async () => {
+  const elements = {
+    window: "Compose",
+    truncated: false,
+    items: [
+      { id: "#1", role: "button", name: "Send", x: 100, y: 20, w: 60, h: 24, enabled: true, focused: false, actions: ["invoke"] },
+      { id: "#2", role: "edit", name: "Subject", value: "hi", x: 10, y: 60, w: 200, h: 20, enabled: true, focused: true, actions: ["set_value"] },
+      { id: "#3", role: "button", name: "Delete", x: 200, y: 20, w: 60, h: 24, enabled: true, focused: false, actions: ["invoke"] },
+      { id: "#4", role: "button", name: "Attach", x: 300, y: 20, w: 60, h: 24, enabled: false, focused: false, actions: ["invoke"] },
+    ],
+  };
+  const helper = fakeHelper(JSON.stringify({
+    ok: true, desktop: "NexonShadow-1", width: 640, height: 360, windows: 1, elements, changed: true, settled: true,
+  }));
+  try {
+    const outcome = await runComputerBatch({ actions: [{ kind: "screenshot" }] }, { helperPath: helper });
+    assert.equal(outcome.ok, true, outcome.text);
+    assert.match(outcome.text, /\[ui-elements\] Window "Compose" \(4 interactive elements/);
+    assert.match(outcome.text, /#1 button "Send" @\(130,32\) \[invoke\]/);
+    assert.match(outcome.text, /#2 edit "Subject" val="hi" @\(110,70\) \[set_value\] \[focused\]/);
+    assert.match(outcome.text, /#4 button "Attach".*\[disabled\]/);
+    assert.equal(lastComputerElements()?.items.length, 4);
+
+    assert.match(String(computerRisk({ actions: [{ kind: "click", x: 130, y: 32 }] })), /Send/);
+    assert.match(String(computerRisk({ actions: [{ kind: "click", element_id: "#3" }] })), /Delete/);
+    assert.match(String(computerRisk({ actions: [{ kind: "click", element_id: "#1" }] })), /Send/);
+    assert.equal(computerRisk({ actions: [{ kind: "click", x: 110, y: 70 }] }), null, "an ordinary field is not risky");
+    assert.equal(computerRisk({ actions: [{ kind: "click", x: 320, y: 32 }] }), null, "a disabled ordinary button is not risky");
+    assert.equal(computerRisk({ actions: [{ kind: "click", x: 500, y: 300 }] }), null, "empty space is not risky");
+    assert.match(String(computerRisk({ actions: [{ kind: "type", text: "line one\nline two" }] })), /line break/);
+    assert.match(String(computerRisk({ actions: [{ kind: "key", keys: "alt+f4" }] })), /close, quit or delete/);
+    assert.equal(computerRisk({ actions: [{ kind: "key", keys: "ctrl+s" }] }), null);
+  } finally {
+    closeComputerHelper();
+    fs.rmSync(path.dirname(helper), { recursive: true, force: true });
+  }
+});
+
+test("a batch says when the screen did not change, and not for a launch", async () => {
+  const quiet = fakeHelper(JSON.stringify({
+    ok: true, desktop: "NexonShadow-1", width: 640, height: 360, windows: 1, changed: false, settled: true,
+  }));
+  try {
+    const clicked = await runComputerBatch({ actions: [{ kind: "click", x: 5, y: 5 }] }, { helperPath: quiet });
+    assert.equal(clicked.ok, true, clicked.text);
+    assert.match(clicked.text, /no visible change on screen after the last action/);
+    const launched = await runComputerBatch({ actions: [{ kind: "launch", path: "C:\\Apps\\slow.exe" }] }, { helperPath: quiet });
+    assert.equal(launched.ok, true, launched.text);
+    assert.doesNotMatch(launched.text, /no visible change/, "a slow launch does not claim nothing happened");
+  } finally {
+    closeComputerHelper();
+    fs.rmSync(path.dirname(quiet), { recursive: true, force: true });
+  }
+  const moving = fakeHelper(JSON.stringify({
+    ok: true, desktop: "NexonShadow-1", width: 640, height: 360, windows: 1, changed: true, settled: false,
+  }));
+  try {
+    const still = await runComputerBatch({ actions: [{ kind: "click", x: 5, y: 5 }] }, { helperPath: moving });
+    assert.match(still.text, /still changing when the screenshot was taken/);
+  } finally {
+    closeComputerHelper();
+    fs.rmSync(path.dirname(moving), { recursive: true, force: true });
+  }
+});
+
+test("the approval gate asks in autonomous mode for a risky target and does not ask in full access", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-computer-risk-home-"));
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-computer-risk-cwd-"));
+  const helper = fakeHelper(JSON.stringify({
+    ok: true, desktop: "NexonShadow-1", width: 640, height: 360, windows: 1,
+    elements: {
+      window: "Compose", truncated: false,
+      items: [{ id: "#1", role: "button", name: "Send", x: 100, y: 20, w: 60, h: 24, enabled: true, focused: false, actions: ["invoke"] }],
+    },
+  }));
+  const provider = { async chat() { return { content: "", toolCalls: [], usage: { promptTokens: 1, completionTokens: 1 } }; } };
+  let controller: SessionController | null = null;
+  try {
+    const store = new SessionStore(home);
+    trustFolder(cwd, home);
+    const record = store.create(cwd);
+    const outcome = await runComputerBatch({ actions: [{ kind: "screenshot" }] }, { helperPath: helper });
+    assert.equal(outcome.ok, true, outcome.text);
+    controller = new SessionController({ id: record.id, cwd, store, provider });
+    type Gate = (command: string, tool?: { name: string; args: unknown }) => Promise<string | { deny: string }>;
+    const gate = (controller as unknown as { gate: Gate }).gate.bind(controller);
+
+    controller.configure("mode", "autonomous");
+    const asked: Array<Record<string, unknown>> = [];
+    const off = controller.subscribe((event) => {
+      if (event.type !== "approval_request") return;
+      asked.push(event);
+      controller!.approve(String(event.id), false);
+    });
+    const risky = await gate("computer", { name: "computer", args: { actions: [{ kind: "click", x: 130, y: 32 }] } });
+    off();
+    assert.equal(asked.length, 1, "the Send button under the click asks");
+    assert.equal(asked[0]!.reason, "risky");
+    assert.notEqual(risky, "allow");
+    assert.equal(await gate("computer", { name: "computer", args: { actions: [{ kind: "click", x: 500, y: 300 }] } }), "allow");
+
+    controller.configure("mode", "full");
+    const fullAsked: Array<Record<string, unknown>> = [];
+    const offFull = controller.subscribe((event) => { if (event.type === "approval_request") fullAsked.push(event); });
+    const full = await gate("computer", { name: "computer", args: { actions: [{ kind: "click", x: 130, y: 32 }] } });
+    offFull();
+    assert.equal(full, "allow");
+    assert.equal(fullAsked.length, 0, "full access asks nothing");
+  } finally {
+    controller?.close();
+    closeComputerHelper();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(path.dirname(helper), { recursive: true, force: true });
   }
 });

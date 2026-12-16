@@ -1,20 +1,23 @@
 /**
- * `computer`: drive this computer's desktop on the person's behalf, one batch of actions at a
+ * `computer`: drive this computer's visible desktop on the person's behalf, one batch of actions
+ * at a time, with a screenshot and interactive element table back after each batch.
  *
- * The `koffi` dependency exists for this file and its helper alone: the shadow-desktop work
- * (CreateDesktopW, SendInput, CreateProcessW on a desktop) is Win32-only, and Node has no
- * built-in FFI. It is loaded dynamically by the helper so a missing native binding degrades to a
- * plain sentence instead of a service that will not start.
- * time, with a screenshot back after each batch.
+ * The `koffi` dependency exists for this file and its helper alone: the Win32 work
+ * (CreateDesktopW, SendInput, UIA) is Win32-only, and Node has no built-in FFI. It is loaded
+ * dynamically by the helper so a missing native binding degrades to a plain sentence instead of a
+ * service that will not start.
  *
  * The shape follows the contract the reference implementations settled on: a batch runs whole or
  * not at all, the harness approves it before anything moves, a step budget bounds one call, and
  * the answer carries a picture of where things ended so the next call starts from what is there
  * rather than from what was expected.
  *
- * What runs where: on Windows the actions run on a shadow desktop the helper creates, so the
- * person's own screen is never taken over; macOS and Linux get their own executors behind this
- * same contract. A platform with no executor answers for itself instead of pretending.
+ * What runs where: on Windows and Linux the actions drive the real desktop with the system mouse
+ * and keyboard (SendInput / XTest). A hidden shadow desktop was tried and removed: the OS drops
+ * mouse input there and browsers/custom-rendered apps do not paint into it, so some apps reacted
+ * and others silently did nothing. Because the real pointer is used, the helper refuses input
+ * while the person is using the mouse or keyboard, stops the batch on physical input or Esc
+ * (takeover), and never touches Nexon's own window. macOS has no executor yet and answers so.
  *
  * What is hard-refused here, whatever the mode: typing into a credential prompt the harness
  * cannot see, driving the terminal by sight, and touching Nexon's own windows. The gate in
@@ -57,7 +60,7 @@ export interface ComputerAction {
   path?: string;
   /** Arguments for a launch action, one array entry per argument. */
   args?: string[];
-  /** UI Automation element id from a `tree` result, for `invoke` or `set_value`. */
+  /** Element id from the interactive table returned with a batch (`#3`) or a `tree` runtime id, for `click`, `double_click`, `type`, `invoke` or `set_value`. */
   element_id?: string;
   /** Pattern action for `invoke` (defaults to "invoke"). */
   action?: ComputerInvokeAction;
@@ -73,8 +76,29 @@ export interface ComputerBatch {
   actions: ComputerAction[];
   /** Why this batch, in one line for the person who approves it. */
   rationale?: string;
-  /** Run on the visible foreground desktop instead of the shadow desktop (requires approval). */
-  foreground?: boolean;
+}
+
+/** One interactive control from the window a batch worked on, as the batch result lists it. */
+export interface ComputerElement {
+  id: string;
+  role: string;
+  name: string;
+  value?: string;
+  x?: number;
+  y?: number;
+  w?: number;
+  h?: number;
+  enabled: boolean;
+  focused: boolean;
+  actions?: string[];
+  state?: string;
+}
+
+/** The interactive element table a batch returns for its target window. */
+export interface ComputerElementTable {
+  window: string;
+  truncated: boolean;
+  items: ComputerElement[];
 }
 
 /** The most actions one call may carry. */
@@ -141,8 +165,9 @@ export function parseComputerBatch(args: unknown): ComputerValidation {
   if (row.actions.length > MAX_COMPUTER_ACTIONS) {
     return { ok: false, reason: `one call carries at most ${MAX_COMPUTER_ACTIONS} actions; split the work` };
   }
-  if (row.foreground !== undefined && typeof row.foreground !== "boolean") {
-    return { ok: false, reason: "foreground must be true or false" };
+  if (row.foreground !== undefined) {
+    // Older tool definitions named a second desktop; there is only the real one now.
+    return { ok: false, reason: "foreground is no longer a field: computer always drives the visible desktop" };
   }
   const rationale = typeof row.rationale === "string" ? row.rationale.trim().slice(0, 300) : "";
   const actions: ComputerAction[] = [];
@@ -160,7 +185,18 @@ export function parseComputerBatch(args: unknown): ComputerValidation {
       const value = finiteInt(entry[name]);
       return value !== null && value >= 0 && value <= 20_000 ? value : -1;
     };
-    if (kind === "click" || kind === "double_click" || kind === "move" || kind === "scroll") {
+    if (kind === "click" || kind === "double_click") {
+      const element = typeof entry.element_id === "string" ? entry.element_id.trim() : "";
+      if (element) {
+        if (element.length > 200) return { ok: false, reason: "element_id is too long" };
+        action.element_id = element;
+      } else {
+        const x = point("x"); const y = point("y");
+        if (x < 0 || y < 0) return { ok: false, reason: `${kind} needs x and y in screenshot pixels, or an element_id from the element table` };
+        action.x = x; action.y = y;
+      }
+    }
+    if (kind === "move" || kind === "scroll") {
       const x = point("x"); const y = point("y");
       if (x < 0 || y < 0) return { ok: false, reason: `${kind} needs x and y in screenshot pixels` };
       action.x = x; action.y = y;
@@ -181,9 +217,14 @@ export function parseComputerBatch(args: unknown): ComputerValidation {
       if (entry.text.length > 2_000) return { ok: false, reason: `one ${kind} action carries at most 2000 characters` };
       action.text = entry.text;
     }
+    if (kind === "type" && entry.element_id !== undefined) {
+      if (typeof entry.element_id !== "string" || !entry.element_id.trim()) return { ok: false, reason: "type element_id must be a non-empty string" };
+      if (entry.element_id.length > 200) return { ok: false, reason: "element_id is too long" };
+      action.element_id = entry.element_id.trim();
+    }
     if (kind === "invoke" || kind === "set_value") {
       if (typeof entry.element_id !== "string" || !entry.element_id.trim()) {
-        return { ok: false, reason: `${kind} needs element_id from a prior tree result` };
+        return { ok: false, reason: `${kind} needs element_id from a prior element table or tree result` };
       }
       if (entry.element_id.length > 200) return { ok: false, reason: "element_id is too long" };
       action.element_id = entry.element_id.trim();
@@ -230,7 +271,6 @@ export function parseComputerBatch(args: unknown): ComputerValidation {
     batch: {
       actions,
       ...(rationale ? { rationale } : {}),
-      ...(row.foreground === true ? { foreground: true } : {}),
     },
   };
 }
@@ -263,9 +303,153 @@ export function computerBatchForbidden(batch: ComputerBatch): string | null {
 /** One line for the approval card: what the batch does first, and how much of it there is. */
 export function describeComputerBatch(batch: ComputerBatch): string {
   const first = batch.actions[0];
-  const what = first ? `${first.kind}${first.text ? ` ${JSON.stringify(first.text.slice(0, 40))}` : ""}${first.keys ? ` ${first.keys}` : ""}` : "";
-  const where = batch.foreground ? " [foreground]" : "";
-  return `computer${where}: ${batch.actions.length} action(s)${what ? `, first ${what}` : ""}${batch.rationale ? ` — ${batch.rationale}` : ""}`;
+  const what = first
+    ? `${first.kind}${first.element_id ? ` ${first.element_id}` : ""}${first.text ? ` ${JSON.stringify(first.text.slice(0, 40))}` : ""}${first.keys ? ` ${first.keys}` : ""}`
+    : "";
+  return `computer: ${batch.actions.length} action(s)${what ? `, first ${what}` : ""}${batch.rationale ? ` — ${batch.rationale}` : ""}`;
+}
+
+function asElementTable(value: unknown): ComputerElementTable | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const row = value as Record<string, unknown>;
+  if (!Array.isArray(row.items)) return null;
+  const items: ComputerElement[] = [];
+  const whole = (raw: unknown): number | undefined => {
+    const value = finiteInt(raw);
+    return value !== null && value >= 0 ? value : undefined;
+  };
+  for (const raw of row.items) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const entry = raw as Record<string, unknown>;
+    if (typeof entry.id !== "string" || !/^#\d+$/.test(entry.id)) continue;
+    if (typeof entry.role !== "string" || !entry.role) continue;
+    const item: ComputerElement = {
+      id: entry.id,
+      role: entry.role.slice(0, 40),
+      name: typeof entry.name === "string" ? entry.name.slice(0, 200) : "",
+      enabled: entry.enabled !== false,
+      focused: entry.focused === true,
+    };
+    if (typeof entry.value === "string" && entry.value) item.value = entry.value.slice(0, 200);
+    const x = whole(entry.x), y = whole(entry.y), w = whole(entry.w), h = whole(entry.h);
+    if (x !== undefined && y !== undefined && w !== undefined && h !== undefined) {
+      item.x = x; item.y = y; item.w = w; item.h = h;
+    }
+    if (Array.isArray(entry.actions)) {
+      const actions = entry.actions.filter((action): action is string => typeof action === "string").slice(0, 8);
+      if (actions.length > 0) item.actions = actions;
+    }
+    if (typeof entry.state === "string" && entry.state) item.state = entry.state.slice(0, 40);
+    items.push(item);
+  }
+  return {
+    window: typeof row.window === "string" ? row.window.slice(0, 200) : "",
+    truncated: row.truncated === true,
+    items,
+  };
+}
+
+/** The element table as the tool result carries it: one line per control, with its centre. */
+function elementTableText(table: ComputerElementTable): string {
+  const lines = table.items.map((item) => {
+    let line = `${item.id} ${item.role}`;
+    if (item.name) line += ` ${JSON.stringify(item.name)}`;
+    if (item.value) line += ` val=${JSON.stringify(item.value)}`;
+    if (item.x !== undefined && item.y !== undefined) {
+      const cx = item.x + Math.round((item.w ?? 1) / 2);
+      const cy = item.y + Math.round((item.h ?? 1) / 2);
+      line += ` @(${cx},${cy})`;
+    }
+    if (item.actions?.length) line += ` [${item.actions.join(",")}]`;
+    if (item.state) line += ` ${item.state}`;
+    if (!item.enabled) line += " [disabled]";
+    if (item.focused) line += " [focused]";
+    return line;
+  });
+  const title = table.window ? `Window ${JSON.stringify(table.window)}` : "Current window";
+  return `[ui-elements] ${title} (${table.items.length} interactive elements; pass an id as element_id)\n`
+    + lines.join("\n")
+    + (table.truncated ? "\n[table truncated: run tree with a window for more]" : "");
+}
+
+/** The element table of the latest batch: the approval gate reads it to judge what a click targets. */
+let lastElementTable: ComputerElementTable | null = null;
+
+/** The element table returned by the most recent batch, or null before one has run. */
+export function lastComputerElements(): ComputerElementTable | null {
+  return lastElementTable;
+}
+
+/** Key chords that close, quit or delete without saying so: they ask for confirmation. */
+const RISK_CHORDS = new Set([
+  "alt+f4", "ctrl+w", "ctrl+q", "ctrl+shift+w", "ctrl+shift+q", "ctrl+f4", "ctrl+delete", "shift+delete",
+  "cmd+w", "cmd+q", "cmd+shift+w", "cmd+shift+q", "cmd+delete",
+]);
+
+function chordKey(keys: string): string {
+  return keys.toLowerCase().split("+").map((part) => part.trim()).filter(Boolean).sort().join("+");
+}
+
+/** A control whose own name says it might send, delete, pay or submit. */
+const RISK_TARGET_WORDS = /\b(send|submit|delete|remove|pay|purchase|buy|transfer|post|publish|confirm|erase|discard)\b|发送|提交|删除|移除|支付|付款|购买|转账|发布|确认/i;
+
+/**
+ * Why a batch should be confirmed even in a mode that would let ordinary batches run on their own,
+ * or null when it is ordinary. The element names come from the last batch's table; without one,
+ * only the batch's own keys and typed text are judged.
+ */
+export function computerRisk(batch: ComputerBatch, table: ComputerElementTable | null = lastElementTable): string | null {
+  for (const action of batch.actions) {
+    if (action.kind === "key" && action.keys && RISK_CHORDS.has(chordKey(action.keys))) {
+      return `the key chord ${action.keys} can close, quit or delete`;
+    }
+    if (action.kind === "type" && typeof action.text === "string" && /[\r\n]/.test(action.text)) {
+      return "the typed text contains a line break, which can submit or send";
+    }
+  }
+  const byId = (id: string | undefined): ComputerElement | undefined => {
+    if (!id || !table) return undefined;
+    const wanted = id.trim().toLowerCase();
+    return table.items.find((item) => item.id.toLowerCase() === wanted);
+  };
+  const atPoint = (x: number | undefined, y: number | undefined): ComputerElement | undefined => {
+    if (!table || x === undefined || y === undefined) return undefined;
+    let best: ComputerElement | undefined;
+    let bestArea = Number.POSITIVE_INFINITY;
+    for (const item of table.items) {
+      if (item.x === undefined || item.y === undefined || item.w === undefined || item.h === undefined) continue;
+      if (x < item.x || y < item.y || x >= item.x + item.w || y >= item.y + item.h) continue;
+      const area = item.w * item.h;
+      if (area < bestArea) { best = item; bestArea = area; }
+    }
+    return best;
+  };
+  for (const action of batch.actions) {
+    let target: ComputerElement | undefined;
+    if (action.kind === "click" || action.kind === "double_click") {
+      target = action.element_id ? byId(action.element_id) : atPoint(action.x, action.y);
+    } else if (action.kind === "type" && action.element_id) {
+      target = byId(action.element_id);
+    } else if (action.kind === "key" && action.keys) {
+      const chord = chordKey(action.keys);
+      if (chord === "enter" || chord === "return" || chord === "space") {
+        target = table?.items.find((item) => item.focused);
+      }
+    }
+    if (!target) continue;
+    const label = target.name || target.value || "";
+    if (label && RISK_TARGET_WORDS.test(label)) {
+      return `the target "${label}" may send, delete, pay or submit`;
+    }
+  }
+  return null;
+}
+
+/** The risk a batch's arguments and the last element table show, for the approval gate. */
+export function computerBatchRisk(args: unknown): string | null {
+  const parsed = parseComputerBatch(args);
+  if (!parsed.ok || !parsed.batch) return null;
+  return computerRisk(parsed.batch, lastElementTable);
 }
 
 export interface ComputerOutcome {
@@ -290,7 +474,7 @@ export interface ComputerExecutorOptions {
   /** How long one batch may run, milliseconds. Clamped to the bounds below. */
   timeoutMs?: number;
   signal?: AbortSignal;
-  /** Optional real-time overlay callback for foreground batches (highlights & HUD). */
+  /** Optional real-time overlay callback for batches (highlights & HUD). */
   onOverlay?: (event: ComputerOverlayEvent) => void;
 }
 
@@ -340,11 +524,10 @@ export async function runComputerBatch(
     actions: batch.actions,
     maxWidth: SCREENSHOT_MAX_WIDTH,
     deadlineMs: helperDeadlineMs,
-    ...(batch.foreground ? { foreground: true } : {}),
   });
   const line = await helperSession(helper).request(request, timeoutMs, options.signal, options.onOverlay);
   if (!line.ok) {
-    if (batch.foreground) options.onOverlay?.({ kind: "end" });
+    options.onOverlay?.({ kind: "end" });
     return { ok: false, text: line.text };
   }
   const parsed = line.answer;
@@ -359,11 +542,26 @@ export async function runComputerBatch(
   const drawn = finiteInt(parsed.windows);
   const tree = typeof parsed.tree === "string" && parsed.tree ? parsed.tree : null;
   const treeTruncated = parsed.treeTruncated === true;
+  const elements = asElementTable(parsed.elements);
+  if (elements) lastElementTable = elements;
+  const changed = parsed.changed === true ? true : parsed.changed === false ? false : null;
+  const mutatingKinds = new Set(["click", "double_click", "drag", "scroll", "type", "key", "invoke", "set_value", "launch"]);
+  const lastMutating = [...batch.actions].reverse().find((action) => mutatingKinds.has(action.kind));
+  let text = `[computer] ${batch.actions.length} action(s) ran on ${desktop ?? "the desktop"}; the screenshot shows where they ended (${width}x${height})`
+    + `${drawn === 0 ? ", with no window drawn: launch an app first if the frame is black" : ""}.`;
+  if (changed === false && lastMutating !== undefined && lastMutating.kind !== "launch") {
+    text += lastMutating.element_id
+      ? "\n[computer] no visible change on screen after the last action; check the element table or try another control instead of repeating it."
+      : "\n[computer] no visible change on screen after the last action; verify the target position or try a different control.";
+  }
+  if (changed === true && parsed.settled === false) {
+    text += "\n[computer] the screen was still changing when the screenshot was taken; wait or take another screenshot if needed.";
+  }
+  if (elements && elements.items.length > 0) text += `\n\n${elementTableText(elements)}`;
+  if (tree) text += `\n\n[ui-tree]\n${tree}${treeTruncated ? "\n[tree truncated: increase max_elements/max_depth or filter by window]" : ""}`;
   return {
     ok: true,
-    text: `[computer] ${batch.actions.length} action(s) ran on ${desktop ?? "the shadow desktop"}; the screenshot shows where they ended (${width}x${height})`
-      + `${drawn === 0 ? ", with no window drawn: launch an app first if the frame is black" : ""}.`
-      + `${tree ? `\n\n[ui-tree]\n${tree}${treeTruncated ? "\n[tree truncated: increase max_elements/max_depth or filter by window]" : ""}` : ""}`,
+    text,
     ...(png ? { image: { mime: "image/png", base64: png, width, height } } : {}),
     ...(desktop ? { desktop } : {}),
   };
@@ -371,8 +569,7 @@ export async function runComputerBatch(
 
 /**
  * The one helper process this service keeps, and the queue that gives it one batch at a time.
- * Starting it is the expensive part (a shadow desktop and a worker process); a batch after that
- * is a line in and a line out. Two batches at once would interleave input on one desktop, so
+ * Batches are a line in and a line out; two at once would interleave input on one desktop, so
  * requests queue here rather than inside the helper.
  */
 interface HelperSession {
@@ -392,6 +589,7 @@ let session: HelperSession | null = null;
 export function closeComputerHelper(): void {
   const current = session;
   session = null;
+  lastElementTable = null;
   if (!current) return;
   try { current.child.stdin?.end(); } catch { /* closed */ }
   try { current.child.stdin?.destroy(); } catch { /* closed */ }
@@ -414,8 +612,8 @@ function helperSession(helperPath: string): { request: (line: string, timeoutMs:
       waiter?.(JSON.stringify({ ok: false, error: why }));
       session = null;
     };
-    // The helper writes one readiness line when its shadow desktop and worker are up, then optional
-    // overlay progress lines followed by one result line per request.
+    // The helper writes one readiness line when it is up, then optional overlay progress lines
+    // followed by one result line per request.
     let sawReady = false;
     child.stdout?.on("data", (chunk: Buffer) => {
       created.buffer += chunk.toString("utf8");
@@ -430,7 +628,7 @@ function helperSession(helperPath: string): { request: (line: string, timeoutMs:
           let ready = false;
           try { ready = (JSON.parse(line) as { ready?: unknown }).ready === true; } catch { ready = false; }
           if (!ready) {
-            fail("the desktop helper did not start its shadow desktop");
+            fail("the desktop helper did not report ready");
             return;
           }
           continue;
@@ -508,15 +706,16 @@ export const COMPUTER_TOOL = {
   function: {
     name: "computer",
     description:
-      "Drive this computer's desktop: inspect UI Automation controls (`tree`), trigger controls (`invoke`, `set_value`), or run one batch of mouse, keyboard and wait actions, then read the returned tree and screenshot. "
-      + "For ordinary web pages or localhost URLs, prefer the `browser` tool when available; when the person asks to drive a desktop browser via `/computer` or `computer`, launch or target it on the shadow desktop (for Chrome/Edge, pass a dedicated `--user-data-dir` if that browser is already open on the main desktop so the window opens on the shadow desktop). "
+      "Drive this computer's visible desktop with the real mouse and keyboard: inspect UI Automation controls (`tree`), trigger controls (`invoke`, `set_value`), or run one batch of mouse, keyboard and wait actions, then read the returned element table, tree and screenshot. "
+      + "For ordinary web pages or localhost URLs, prefer the `browser` tool when available; use `computer` for native desktop apps and for a desktop browser the person asks you to drive. "
+      + "Every batch returns an interactive element table for the window it worked on (`[ui-elements]`): numbered ids `#N`, role, name, value and centre coordinates in screenshot pixels. Prefer acting on those ids (`click`/`double_click`/`type`/`invoke`/`set_value` with `element_id`) over guessed pixel coordinates; the helper re-checks the control before acting and refuses a changed or vanished one as `stale_target` — read the next table and retry. Password fields are left out of the table. "
       + "Prefer `tree` followed by `invoke` / `set_value` on Windows UI controls before falling back to raw pixel clicks; `tree` also reports `@(x,y)` coordinates in screenshot pixels from the last frame. "
       + "A batch runs whole or not at all, is approved by the person before anything moves, "
       + "and one call carries at most 100 actions; one turn makes at most 25 computer calls. "
-      + "On Windows, batches default to an invisible shadow desktop so the person's own screen is not taken over. "
-      + "Set `foreground: true` ONLY when a modern custom-rendered app (such as WeChat 4.0, QQ Music, or UWP/WinUI) exposes no clickable `tree` controls and ignores shadow-desktop clicks/typing: `foreground: true` asks the person for approval in autonomous/confirm mode, steps aside or yields immediately on Esc/physical mouse/keyboard takeover, never touches Nexon's own window, and runs compact batches (1-4 actions) via OS input on the live screen. "
-      + "CRITICAL when switching to `foreground: true`: ALWAYS capture a fresh `foreground: true` `screenshot` (or `tree` with `window` to restore/focus a minimized foreground window) FIRST before clicking coordinates — NEVER reuse shadow-desktop coordinates on the live screen. "
+      + "Batches drive the live desktop, so the cursor and keyboard belong to the batch while it runs: the helper refuses input while the person is using the mouse or keyboard, stops the batch if physical input or Esc arrives (takeover), and never touches Nexon's own window. It does not switch apps or windows on its own — use `launch` or the app's own UI. "
+      + "After an action that changes the screen the helper waits briefly for it to react and settle; if nothing visibly changed the result says so — check the target and try another control instead of repeating the same action. "
       + "For `wait` after clicks/launches, set `until_stable: true` (with `ms` as max timeout, e.g. 2000) to return early once the UI finishes repainting. "
+      + "Actions that target a control whose name says send/delete/pay/submit/confirm, type text containing a line break, or press close/quit/delete shortcuts ask for approval even in autonomous mode. "
       + "Never use it to type into a password or credential prompt, to run commands in a terminal by sight (use bash), or to answer a system security dialog: those are refused. "
       + "End every batch that needs to see its result with a screenshot action; a final screenshot is returned either way when one was taken.",
     parameters: {
@@ -529,22 +728,22 @@ export const COMPUTER_TOOL = {
             type: "object",
             properties: {
               kind: { type: "string", enum: ["tree", "invoke", "set_value", "click", "double_click", "move", "drag", "scroll", "type", "key", "wait", "screenshot", "launch"] },
-              element_id: { type: "string", description: "UI element id returned by `tree`, for `invoke` or `set_value`." },
+              element_id: { type: "string", description: "Element id from the batch's `[ui-elements]` table (`#3`) or a `tree` runtime id, for `click`, `double_click`, `type`, `invoke` or `set_value`." },
               action: { type: "string", enum: ["invoke", "toggle", "select", "expand", "collapse", "focus"], description: "Pattern action for `invoke` (defaults to invoke)." },
               window: { type: "string", description: "Optional window title substring for `tree`." },
               max_elements: { type: "number", description: "Max elements returned by `tree` (1..500, default 120)." },
               max_depth: { type: "number", description: "Max traversal depth for `tree` (1..30, default 14)." },
-              x: { type: "number", description: "Screenshot pixel, for click/move/scroll/drag start." },
-              y: { type: "number", description: "Screenshot pixel, for click/move/scroll/drag start." },
+              x: { type: "number", description: "Screenshot pixel, for click/move/scroll/drag start (omit when click/double_click uses element_id)." },
+              y: { type: "number", description: "Screenshot pixel, for click/move/scroll/drag start (omit when click/double_click uses element_id)." },
               x2: { type: "number", description: "Screenshot pixel, for drag end." },
               y2: { type: "number", description: "Screenshot pixel, for drag end." },
               button: { type: "string", enum: ["left", "right", "middle"] },
               delta: { type: "number", description: "Scroll lines; positive scrolls down." },
-              text: { type: "string", description: "Text for `type` or `set_value`." },
+              text: { type: "string", description: "Text for `type` or `set_value`; with `type` and element_id the control is focused first." },
               keys: { type: "string", description: "Key chord for a key action, e.g. ctrl+s, enter, alt+tab." },
               ms: { type: "number", description: "Milliseconds for a wait action (max timeout when `until_stable` is true)." },
               until_stable: { type: "boolean", description: "For `wait`: return as soon as the screen changes and finishes settling instead of sleeping the full `ms`." },
-              path: { type: "string", description: "Program path for a launch action, started on the shadow desktop." },
+              path: { type: "string", description: "Program path for a launch action, started on the desktop." },
               args: { type: "array", items: { type: "string" }, description: "Arguments for a launch action." },
             },
             required: ["kind"],
@@ -552,10 +751,6 @@ export const COMPUTER_TOOL = {
           },
         },
         rationale: { type: "string", description: "One line on why this batch, for the person approving it." },
-        foreground: {
-          type: "boolean",
-          description: "Optional (Windows). Default false uses the shadow desktop. Set true only when an app ignores shadow-desktop input and exposes no UIA controls (e.g. WeChat 4.0 / QQ Music); requires user approval and steps aside if the user is using the mouse/keyboard.",
-        },
       },
       required: ["actions"],
       additionalProperties: false,

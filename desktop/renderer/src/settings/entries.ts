@@ -186,7 +186,7 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
   ...page("computer", "computer.tsx", [
     ["cardComputer", ["computer", "desktop", "control", "电脑", "桌面"]],
     ["computerEnabled", ["computer", "desktop", "allow", "enable", "允许", "电脑控制"], "cardComputer"],
-    ["computerForegroundEnabled", ["computer", "foreground", "system input", "wechat", "qq", "前台", "键鼠", "接管"], "cardComputer"],
+    ["computerEnabledHint", ["computer", "desktop", "mouse", "keyboard", "takeover", "前台", "键鼠", "接管"], "cardComputer"],
     ["computerPlatform", ["computer", "platform", "windows", "平台"], "cardComputer"],
   ]),
   ...page("browser", "browser.tsx", [

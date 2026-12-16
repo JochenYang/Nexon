@@ -15,7 +15,7 @@ export const MODES: PermissionMode[] = ["plan", "confirm", "autonomous", "full"]
 export interface Verdict {
   action: "allow" | "ask" | "deny";
   /** A code the page translates, never a sentence. */
-  reason?: "plan" | "outside" | "confirm" | "network" | "credential" | "broad" | "sandbox" | "opaque" | "dangerous";
+  reason?: "plan" | "outside" | "confirm" | "network" | "credential" | "broad" | "sandbox" | "opaque" | "dangerous" | "risky";
   /**
    * Set only on an `ask`: the person had granted this same operation, but the content the grant was
    * given for changed, so the old answer no longer stands. The page can say that instead of showing
@@ -3090,11 +3090,9 @@ export function decideBuiltinTool(
   }
   if (name === "computer") {
     // Driving the desktop changes the outside world, so it follows the write rule: plan mode
-    // refuses it, confirm asks every time (a grant covers one batch, never the next), and
-    // foreground control (`foreground: true`) also asks in autonomous mode before touching the
-    // person's live screen.
+    // refuses it, confirm asks every time (a grant covers one batch, never the next); batches
+    // that target risky controls or keys ask even in autonomous mode (controller's gate).
     if (mode === "plan") return { action: "deny", reason: "plan" };
-    if (row.foreground === true && (mode === "confirm" || mode === "autonomous")) return { action: "ask", reason: "confirm" };
     if (mode === "confirm") return { action: "ask", reason: "confirm" };
     return { action: "allow" };
   }

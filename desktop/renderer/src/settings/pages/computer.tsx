@@ -25,14 +25,6 @@ export function ComputerPage({ settings, change }: {
             onCheckedChange={(on) => change("computer_enabled", on)}
           />
         </Row>
-        <Row label={t("computerForegroundEnabled")} hint={t("computerForegroundEnabledHint")}>
-          <Switch
-            checked={settings.computer_foreground_enabled !== false}
-            ariaLabel={t("computerForegroundEnabled")}
-            disabled={settings.computer_enabled === false}
-            onCheckedChange={(on) => change("computer_foreground_enabled", on)}
-          />
-        </Row>
         <p className="px-4 pb-3 text-caption text-tertiary">{t("computerPlatform")}</p>
       </div>
     </Card>

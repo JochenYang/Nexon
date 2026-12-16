@@ -212,7 +212,6 @@ function redactArgs(name: string, args: unknown): unknown {
     return {
       actions: actions.length,
       kinds: actions.map((a) => (a && typeof a === "object" && "kind" in a ? String((a as { kind?: unknown }).kind) : "?")).join(","),
-      ...(args.foreground === true ? { foreground: true } : {}),
       ...(launches.length ? { launches } : {}),
       ...(typeof args.rationale === "string" ? { rationale: args.rationale.slice(0, 120) } : {}),
     };
@@ -241,7 +240,7 @@ export interface BuiltinToolOptions {
    * The computer tool's executor seam and its per-turn budget box. The box is the caller's:
    * the agent holds one across a turn and zeroes it when the person's next message starts.
    */
-  computer?: ComputerExecutorOptions & { budget?: { used: number }; enabled?: boolean; foregroundEnabled?: boolean };
+  computer?: ComputerExecutorOptions & { budget?: { used: number }; enabled?: boolean };
   /** The SSH connection this session's files live on; absent means this disk. */
   ssh?: { target: RemoteFileTarget };
 }
@@ -354,15 +353,12 @@ export async function runBuiltinTool(
     }
     const parsed = parseComputerBatch(args);
     if (!parsed.ok || !parsed.batch) return { ok: false, text: `[computer] refused: ${parsed.reason ?? "the batch could not be read"}.` };
-    if (parsed.batch.foreground && options.computer?.foregroundEnabled === false) {
-      return { ok: false, text: "[computer] foreground desktop input is turned off in Settings; nothing was run." };
-    }
     const forbidden = computerBatchForbidden(parsed.batch);
     if (forbidden) return { ok: false, text: `[computer] refused: ${forbidden}.` };
     if (budget) budget.used += 1;
     const { budget: _box, ...executor } = options.computer ?? {};
     const bridge = options.browser?.bridge;
-    const onOverlay = executor.onOverlay ?? (bridge && parsed.batch.foreground
+    const onOverlay = executor.onOverlay ?? (bridge
       ? (event: ComputerOverlayEvent) => {
           void (options.browser?.fetch ?? fetch)(`${bridge.url}/api/browser`, {
             method: "POST",

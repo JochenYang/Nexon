@@ -1,21 +1,20 @@
 /**
  * The Windows desktop helper for the `computer` tool.
  *
- * One long-lived process, two halves. The parent creates a shadow desktop once, starts a worker
- * of itself on that desktop, and then serves batches over its own stdin/stdout: one JSON request
- * per line in, one JSON answer per line out. The worker lives on the shadow desktop and sends the
- * input there, because a thread that merely switches to a desktop cannot (ERROR_ACCESS_DENIED).
+ * One long-lived process serving batches over its own stdin/stdout: one JSON request per line in,
+ * one JSON answer per line out. Batches run on the person's real desktop with the system mouse
+ * and keyboard (SendInput): the live screen is captured directly (`StretchBlt`), so hardware
+ * accelerated apps, browsers and custom-drawn apps show and receive input the way the person
+ * sees them. A hidden shadow desktop cannot be used for this — the OS drops mouse input on a
+ * desktop that is not the active input desktop, and browsers/custom-rendered apps do not paint
+ * into it.
  *
- * Why the shadow desktop exists: the person's own screen keeps its cursor and its windows. The
- * desktop is *not* switched to — switching is what would take the screen over — so the desktop
- * has no live picture; the worker asks each window on it to draw itself (`PrintWindow`) and
- * captures what it drew. A desktop with no windows yet is therefore black, which is the honest
- * answer: nothing is there to see until a launch action puts something there.
+ * Because the real pointer and keyboard are used, every batch yields to the person: input is
+ * refused while they are using the mouse or keyboard, and physical input during a batch stops it
+ * (takeover). Actions on Nexon's own window are refused.
  *
  * Lifecycle: the service starts this process when the first batch is asked for and keeps it for
- * as long as the service lives. The first request pays for the desktop and the worker; every
- * later one is a few milliseconds. An idle helper exits after a long quiet period, and the next
- * request starts a new one.
+ * as long as the service lives. Later batches cost a few milliseconds.
  *
  * Input the OS will not deliver ends the batch as refused, naming the actions that did land.
  */
@@ -68,8 +67,8 @@ function koffiTypes(koffi) {
   return KOFFI_TYPES;
 }
 
-/** Creates a persistent desktop batch runner bound to either the shadow desktop or the active foreground desktop. */
-function createDesktopRunner(koffi, { foreground = false, onOverlay = null } = {}) {
+/** Creates a persistent batch runner bound to the active (foreground) desktop. */
+function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}) {
   const user32 = koffi.load("user32.dll");
   const gdi32 = koffi.load("gdi32.dll");
   const kernel32 = koffi.load("kernel32.dll");
@@ -337,7 +336,6 @@ function createDesktopRunner(koffi, { foreground = false, onOverlay = null } = {
     }
   };
   const checkUserTakeover = () => {
-    if (!foreground) return null;
     if ((Number(GetAsyncKeyState(0x1b)) & 0x8001) !== 0) return "Esc key pressed";
     const lastTick = readLastInputTick();
     if (lastTick !== null && lastTick !== agentSeenTick && !isTickByAgent(lastTick)) {
@@ -348,7 +346,7 @@ function createDesktopRunner(koffi, { foreground = false, onOverlay = null } = {
   };
   const sleepInterruptible = async (totalMs) => {
     const clamped = Math.min(Math.max(0, totalMs), 10_000);
-    if (!foreground || clamped <= 80) {
+    if (clamped <= 80) {
       await new Promise((resolve) => setTimeout(resolve, clamped));
       return checkUserTakeover();
     }
@@ -367,20 +365,18 @@ function createDesktopRunner(koffi, { foreground = false, onOverlay = null } = {
     try { koffi.free(liiPtr); } catch { /* freed */ }
   };
 
-  const runBatch = async (actions, maxWidth, desktopName) => {
+  const runBatch = async (actions, maxWidth) => {
     const screenW = GetSystemMetrics(0) || 1920;
     const screenH = GetSystemMetrics(1) || 1080;
     const scale = Math.min(1, maxWidth / Math.max(1, screenW));
     const outW = Math.max(1, Math.round(screenW * scale));
     const outH = Math.max(1, Math.round(screenH * scale));
-    if (foreground) {
-      // Clear any stale Esc press toggle from before this batch started.
-      GetAsyncKeyState(0x1b);
-      agentSeenTick = readLastInputTick() ?? (Number(GetTickCount()) >>> 0);
-      agentWinStart = 0;
-      agentWinEnd = 0;
-      onOverlay?.({ kind: "start", screenW, screenH, outW, outH, actionsCount: actions.length });
-    }
+    // Clear any stale Esc press toggle from before this batch started.
+    GetAsyncKeyState(0x1b);
+    agentSeenTick = readLastInputTick() ?? (Number(GetTickCount()) >>> 0);
+    agentWinStart = 0;
+    agentWinEnd = 0;
+    onOverlay?.({ kind: "start", screenW, screenH, outW, outH, actionsCount: actions.length });
 
     const toScreen = (x, y) => ({
       x: Math.max(0, Math.min(Math.round((Number(x) || 0) / scale), screenW - 1)),
@@ -522,13 +518,13 @@ function createDesktopRunner(koffi, { foreground = false, onOverlay = null } = {
       if (!topHwnd) return null;
       const targetTid = Number(GetWindowThreadProcessId(topHwnd, null));
       const curTid = Number(GetCurrentThreadId());
-      const fgHwnd = foreground ? GetForegroundWindow() : null;
+      const fgHwnd = GetForegroundWindow();
       const fgTid = fgHwnd ? Number(GetWindowThreadProcessId(fgHwnd, null)) : 0;
       const attachedTarget = targetTid && curTid && targetTid !== curTid ? AttachThreadInput(curTid, targetTid, 1) : 0;
       const attachedFg = fgTid && curTid && fgTid !== curTid && fgTid !== targetTid ? AttachThreadInput(curTid, fgTid, 1) : 0;
       try {
         if (IsIconic(topHwnd)) ShowWindow(topHwnd, 9);
-        if (foreground) SetForegroundWindow(topHwnd);
+        SetForegroundWindow(topHwnd);
         BringWindowToTop(topHwnd);
         SetWindowPos(topHwnd, 0, 0, 0, 0, 0, 0x0003); // HWND_TOP, SWP_NOSIZE | SWP_NOMOVE
         SetActiveWindow(topHwnd);
@@ -540,99 +536,6 @@ function createDesktopRunner(koffi, { foreground = false, onOverlay = null } = {
       }
     };
 
-    let lastDeliveryWhy = "";
-    const postMsg = (hwnd, msg, wp, lp) => {
-      const ok = Boolean(PostMessageW(hwnd, msg, wp, lp));
-      if (!ok && !lastDeliveryWhy) {
-        const err = Number(GetLastError());
-        lastDeliveryWhy = err === 5
-          ? "the target window rejected background input (UIPI elevation mismatch); try tree + invoke/set_value"
-          : `PostMessageW failed (code ${err})`;
-      }
-      return ok;
-    };
-
-    const deliverByMessage = (action) => {
-      lastDeliveryWhy = "";
-      const kind = action?.kind;
-      if (kind === "click" || kind === "double_click" || kind === "move" || kind === "drag" || kind === "scroll") {
-        const pt = toScreen(action.x ?? 0, action.y ?? 0);
-        const hit = hitWindow(pt.x, pt.y);
-        if (!hit) {
-          lastDeliveryWhy = "no visible window exists on the shadow desktop yet; wait or launch an app first (for Chrome/Edge already open on the main desktop, pass a separate --user-data-dir)";
-          return false;
-        }
-        focusWindow(hit.top, hit.target);
-        const c = clientPoint(hit.target, pt.x, pt.y);
-        const lp = packCoord(c.x, c.y);
-        if (kind === "move") return postMsg(hit.target, 0x0200, 0, lp);
-        if (kind === "scroll") {
-          const delta = typeof action.delta === "number" && action.delta !== 0 ? Math.trunc(action.delta) : 3;
-          const wp = (((-delta * 120) & 0xffff) << 16) >>> 0;
-          return postMsg(hit.target, 0x020a, wp, packCoord(pt.x, pt.y));
-        }
-        const btn = action.button === "right" ? [0x0204, 0x0205, 0x0002]
-          : action.button === "middle" ? [0x0207, 0x0208, 0x0010]
-            : [0x0201, 0x0202, 0x0001];
-        if (kind === "drag") {
-          const pt2 = toScreen(action.x2 ?? 0, action.y2 ?? 0);
-          const c2 = clientPoint(hit.target, pt2.x, pt2.y);
-          return (
-            postMsg(hit.target, 0x0200, 0, lp)
-            && postMsg(hit.target, btn[0], btn[2], lp)
-            && postMsg(hit.target, 0x0200, btn[2], packCoord(c2.x, c2.y))
-            && postMsg(hit.target, btn[1], 0, packCoord(c2.x, c2.y))
-          );
-        }
-        let ok = postMsg(hit.target, 0x0200, 0, lp) && postMsg(hit.target, btn[0], btn[2], lp) && postMsg(hit.target, btn[1], 0, lp);
-        if (ok && kind === "double_click") {
-          const dbl = action.button === "right" ? 0x0206 : action.button === "middle" ? 0x0209 : 0x0203;
-          ok = postMsg(hit.target, dbl, btn[2], lp) && postMsg(hit.target, btn[1], 0, lp);
-        }
-        return ok;
-      }
-      if (kind === "type" || kind === "key") {
-        if (!lastTopHwnd || !IsWindowVisible(lastTopHwnd)) {
-          lastTopHwnd = null;
-          lastTargetHwnd = null;
-          const top = listTopWindows()[0];
-          if (top) hitWindow(top.left + Math.floor(top.width / 2), top.top + Math.floor(top.height / 2));
-        }
-        const target = focusWindow(lastTopHwnd, lastTargetHwnd);
-        if (!target) {
-          lastDeliveryWhy = "no visible window exists on the shadow desktop yet; wait or launch an app first (for Chrome/Edge already open on the main desktop, pass a separate --user-data-dir)";
-          return false;
-        }
-        if (kind === "type") {
-          const text = String(action.text ?? "");
-          for (let i = 0; i < text.length; i += 1) {
-            const code = text.charCodeAt(i);
-            if (code === 10 || code === 13) {
-              if (!postMsg(target, 0x0100, 0x0d, 1) || !postMsg(target, 0x0102, 0x0d, 1) || !postMsg(target, 0x0101, 0x0d, 0xc0000001)) return false;
-            } else if (!postMsg(target, 0x0102, code, 1)) {
-              return false;
-            }
-          }
-          return true;
-        }
-        const parts = String(action.keys ?? "").toLowerCase().split("+").map((s) => s.trim()).filter(Boolean);
-        const codes = parts.map(keyCode).filter((code) => code > 0);
-        if (codes.length !== parts.length) {
-          lastDeliveryWhy = `unrecognized key in "${action.keys}"`;
-          return false;
-        }
-        for (const code of codes) {
-          if (!postMsg(target, 0x0100, code, 1)) return false;
-        }
-        if (codes.length === 1 && codes[0] === 0x0d) postMsg(target, 0x0102, 0x0d, 1);
-        for (const code of [...codes].reverse()) {
-          if (!postMsg(target, 0x0101, code, 0xc0000001)) return false;
-        }
-        return true;
-      }
-      return false;
-    };
-
     const captureThumb = (thumbW = 160, thumbH = 90) => {
       const screenDC = GetDC(null);
       const memDC = CreateCompatibleDC(screenDC);
@@ -640,31 +543,7 @@ function createDesktopRunner(koffi, { foreground = false, onOverlay = null } = {
       const old = SelectObject(memDC, bitmap);
       try {
         SetStretchBltMode(memDC, 3); // COLORONCOLOR (fast thumbnail)
-        if (foreground) {
-          StretchBlt(memDC, 0, 0, thumbW, thumbH, screenDC, 0, 0, screenW, screenH, 0x00CC0020 | 0x40000000);
-        } else {
-          BitBlt(memDC, 0, 0, thumbW, thumbH, screenDC, 0, 0, 0x00000042);
-          const wins = listTopWindows();
-          const tScale = Math.min(1, thumbW / Math.max(1, screenW));
-          for (const win of [...wins].reverse()) {
-            const winDC = CreateCompatibleDC(screenDC);
-            const winBmp = CreateCompatibleBitmap(screenDC, win.width, win.height);
-            const oldWin = SelectObject(winDC, winBmp);
-            try {
-              if (PrintWindow(win.hwnd, winDC, 2)) {
-                const dx = Math.round(win.left * tScale);
-                const dy = Math.round(win.top * (thumbH / Math.max(1, screenH)));
-                const dw = Math.max(1, Math.round(win.width * tScale));
-                const dh = Math.max(1, Math.round(win.height * (thumbH / Math.max(1, screenH))));
-                StretchBlt(memDC, dx, dy, dw, dh, winDC, 0, 0, win.width, win.height, 0x00CC0020);
-              }
-            } catch { /* skip */ } finally {
-              SelectObject(winDC, oldWin);
-              DeleteObject(winBmp);
-              DeleteDC(winDC);
-            }
-          }
-        }
+        StretchBlt(memDC, 0, 0, thumbW, thumbH, screenDC, 0, 0, screenW, screenH, 0x00CC0020 | 0x40000000);
         SelectObject(memDC, old);
         const info = Buffer.alloc(40);
         info.writeUInt32LE(40, 0);
@@ -691,6 +570,17 @@ function createDesktopRunner(koffi, { foreground = false, onOverlay = null } = {
         if (d > 24) changed += 1;
       }
       return total > 0 ? changed / total : 0;
+    };
+
+    /** Mean absolute channel difference, 0..255: catches a small text change a pixel ratio misses. */
+    const diffMean = (a, b) => {
+      if (!a || !b || a.length !== b.length) return 255;
+      let sum = 0;
+      const totals = (a.length >> 2) * 3;
+      for (let i = 0; i < a.length; i += 4) {
+        sum += Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]);
+      }
+      return totals > 0 ? sum / totals : 0;
     };
 
     const waitVisualSettle = async (maxMs) => {
@@ -727,14 +617,45 @@ function createDesktopRunner(koffi, { foreground = false, onOverlay = null } = {
       onOverlay?.(event ?? { kind: "end" });
     };
 
+    const MUTATING_KINDS = new Set(["click", "double_click", "drag", "scroll", "type", "key", "invoke", "set_value", "launch"]);
+    let lastMutatingIndex = -1;
+    actions.forEach((entry, index) => { if (MUTATING_KINDS.has(entry?.kind)) lastMutatingIndex = index; });
+    let settleBaseline = null;
+    let settleChanged = null;
+    let settleSettled = null;
+
     try {
-      for (const action of actions) {
+      for (let actionIndex = 0; actionIndex < actions.length; actionIndex += 1) {
+        const rawAction = actions[actionIndex];
+        const action = rawAction && typeof rawAction === "object" ? { ...rawAction } : {};
         const midTakeover = checkUserTakeover();
         if (midTakeover) {
           closeOverlay({ kind: "takeover", reason: midTakeover });
           return { ok: false, error: `interrupted: user took over control (${midTakeover}); stopped remaining actions`, ran };
         }
         const kind = action?.kind;
+        if ((kind === "click" || kind === "double_click") && typeof action.element_id === "string" && action.element_id.trim()) {
+          // An element click resolves the control's live centre: the check refuses an element that
+          // moved, changed or disappeared since the table was read (stale_target).
+          const res = await requestUia({ op: "verify", elementId: action.element_id.trim(), need: "click", scale });
+          if (!res.ok) return { ok: false, error: res.error || `element ${action.element_id} could not be verified`, ran };
+          if (typeof res.cx !== "number" || typeof res.cy !== "number") {
+            return { ok: false, error: `element ${action.element_id} has no visible position`, ran };
+          }
+          action.x = res.cx;
+          action.y = res.cy;
+        }
+        if (kind === "type" && typeof action.element_id === "string" && action.element_id.trim()) {
+          const res = await requestUia({ op: "focus", elementId: action.element_id.trim() });
+          if (!res.ok) return { ok: false, error: res.error || `element ${action.element_id} could not be focused`, ran };
+        }
+        if (kind === "click" || kind === "double_click" || kind === "drag" || kind === "scroll") {
+          // Remember which window the pointer was sent to, so the element table returned with
+          // this batch describes that window.
+          const pt = toScreen(action.x ?? 0, action.y ?? 0);
+          hitWindow(pt.x, pt.y);
+        }
+        if (actionIndex === lastMutatingIndex) settleBaseline = captureThumb();
         if (foreground && kind !== "screenshot") {
           onOverlay?.({ kind: "action", action, screenW, screenH, outW, outH });
         }
@@ -791,7 +712,7 @@ function createDesktopRunner(koffi, { foreground = false, onOverlay = null } = {
           const { STARTUPINFOW: LaunchInfo, PROCESS_INFORMATION: LaunchProcess } = types;
           const siPtr = koffi.alloc(LaunchInfo, 1);
           // encode writes into the allocation; a decode view is a snapshot and its writes are lost.
-          koffi.encode(siPtr, LaunchInfo, { cb: koffi.sizeof(LaunchInfo), ...(desktopName ? { lpDesktop: desktopName } : {}) });
+          koffi.encode(siPtr, LaunchInfo, { cb: koffi.sizeof(LaunchInfo) });
           const piPtr = koffi.alloc(LaunchProcess, 1);
           const created = CreateProcessW(null, commandLine, null, null, 0, 0x08000000, null, null, siPtr, piPtr);
           koffi.free(siPtr);
@@ -806,13 +727,7 @@ function createDesktopRunner(koffi, { foreground = false, onOverlay = null } = {
         } else if (kind === "tree") {
           const wins = listTopWindows();
           if (wins.length === 0) {
-            return {
-              ok: false,
-              error: foreground
-                ? "no visible window exists on the foreground desktop yet"
-                : "no visible window exists on the shadow desktop yet; wait or launch an app first (for Chrome/Edge already open on the main desktop, pass a separate --user-data-dir)",
-              ran,
-            };
+            return { ok: false, error: "no visible window exists on the desktop yet", ran };
           }
           let targetWin = null;
           if (typeof action.window === "string" && action.window.trim()) {
@@ -820,19 +735,19 @@ function createDesktopRunner(koffi, { foreground = false, onOverlay = null } = {
             targetWin = wins.find((w) => w.title.toLowerCase().includes(wanted)) ?? null;
             if (!targetWin) {
               const titles = wins.map((w) => w.title || "(untitled)").slice(0, 8).join(", ");
-              return { ok: false, error: `no ${foreground ? "foreground" : "shadow-desktop"} window matched "${action.window}"; visible windows: ${titles}`, ran };
+              return { ok: false, error: `no visible window matched "${action.window}"; visible windows: ${titles}`, ran };
             }
           } else {
             const lastAddr = lastTopHwnd ? hwndAddress(lastTopHwnd) : null;
-            const eligible = foreground ? wins.filter((w) => !isOwnNexonWindow(w)) : wins;
+            const eligible = wins.filter((w) => !isOwnNexonWindow(w));
             targetWin = (lastLaunchedPid ? eligible.find((w) => w.pid === lastLaunchedPid) : null)
               ?? (lastAddr ? eligible.find((w) => hwndAddress(w.hwnd) === lastAddr) : null)
               ?? eligible.find((w) => w.title.length > 0)
               ?? [...eligible].sort((a, b) => (b.width * b.height) - (a.width * a.height))[0]
               ?? wins[0];
           }
-          if (foreground && isOwnNexonWindow(targetWin)) {
-            return { ok: false, error: "refused: foreground computer use cannot target Nexon's own window", ran };
+          if (isOwnNexonWindow(targetWin)) {
+            return { ok: false, error: "refused: computer use cannot target Nexon's own window", ran };
           }
           lastTopHwnd = targetWin.hwnd;
           lastTargetHwnd = targetWin.hwnd;
@@ -865,47 +780,45 @@ function createDesktopRunner(koffi, { foreground = false, onOverlay = null } = {
           return { ok: false, error: `unknown action kind: ${String(kind)}`, ran };
         }
         if (inputs.length > 0) {
-          if (foreground) {
-            if (!isDesktopUnlocked()) {
-              return { ok: false, error: "the desktop is locked or showing a secure system prompt; unlock the screen before using foreground input", ran };
+          if (!isDesktopUnlocked()) {
+            return { ok: false, error: "the desktop is locked or showing a secure system prompt; unlock the screen before using computer input", ran };
+          }
+          if (kind === "click" || kind === "double_click" || kind === "move" || kind === "drag" || kind === "scroll") {
+            // On the live desktop, use native OS hit-testing (WindowFromPoint) solely
+            // to protect Nexon's own window — never focusWindow() before SendInput, or clicking
+            // the taskbar, tray, or popup menus would activate a background window underneath.
+            const pt = toScreen(action.x ?? 0, action.y ?? 0);
+            const pw = pointWindow(pt.x, pt.y);
+            if (pw && isOwnNexonWindow(pw)) {
+              return { ok: false, error: "refused: computer use cannot click Nexon's own window", ran };
             }
-            if (kind === "click" || kind === "double_click" || kind === "move" || kind === "drag" || kind === "scroll") {
-              // On the live foreground desktop, use native OS hit-testing (WindowFromPoint) solely
-              // to protect Nexon's own window — never focusWindow() before SendInput, or clicking
-              // the taskbar, tray, or popup menus would activate a background window underneath.
-              const pt = toScreen(action.x ?? 0, action.y ?? 0);
-              const pw = pointWindow(pt.x, pt.y);
-              if (pw && isOwnNexonWindow(pw)) {
-                return { ok: false, error: "refused: foreground computer use cannot click Nexon's own window", ran };
-              }
-              if (kind === "drag") {
-                const pt2 = toScreen(action.x2 ?? 0, action.y2 ?? 0);
-                const pw2 = pointWindow(pt2.x, pt2.y);
-                if (pw2 && isOwnNexonWindow(pw2)) {
-                  return { ok: false, error: "refused: foreground computer use cannot drag into Nexon's own window", ran };
-                }
-              }
-            } else if (kind === "type" || kind === "key") {
-              const fgHwnd = GetForegroundWindow();
-              if (fgHwnd) {
-                const fgWin = { title: readWide(GetWindowTextW, fgHwnd), className: readWide(GetClassNameW, fgHwnd) };
-                if (isOwnNexonWindow(fgWin)) {
-                  return { ok: false, error: "refused: foreground computer use cannot type into Nexon's own window", ran };
-                }
+            if (kind === "drag") {
+              const pt2 = toScreen(action.x2 ?? 0, action.y2 ?? 0);
+              const pw2 = pointWindow(pt2.x, pt2.y);
+              if (pw2 && isOwnNexonWindow(pw2)) {
+                return { ok: false, error: "refused: computer use cannot drag into Nexon's own window", ran };
               }
             }
-            const quiet = await waitInputQuiet();
-            if (!quiet.ok) {
-              if (quiet.reason?.includes("Esc")) {
-                closeOverlay({ kind: "takeover", reason: quiet.reason });
-                return { ok: false, error: `interrupted: user took over control (${quiet.reason}); stopped remaining actions`, ran };
+          } else if (kind === "type" || kind === "key") {
+            const fgHwnd = GetForegroundWindow();
+            if (fgHwnd) {
+              const fgWin = { title: readWide(GetWindowTextW, fgHwnd), className: readWide(GetClassNameW, fgHwnd) };
+              if (isOwnNexonWindow(fgWin)) {
+                return { ok: false, error: "refused: computer use cannot type into Nexon's own window", ran };
               }
-              return { ok: false, error: "the user is actively using the mouse or keyboard; foreground input stepped aside so nothing was hijacked", ran };
             }
           }
-          const sendStartTick = foreground ? (Number(GetTickCount()) >>> 0) : 0;
+          const quiet = await waitInputQuiet();
+          if (!quiet.ok) {
+            if (quiet.reason?.includes("Esc")) {
+              closeOverlay({ kind: "takeover", reason: quiet.reason });
+              return { ok: false, error: `interrupted: user took over control (${quiet.reason}); stopped remaining actions`, ran };
+            }
+            return { ok: false, error: "the user is actively using the mouse or keyboard; computer input stepped aside so nothing was hijacked", ran };
+          }
+          const sendStartTick = Number(GetTickCount()) >>> 0;
           let sent = 0;
-          if (foreground && (kind === "click" || kind === "double_click")) {
+          if (kind === "click" || kind === "double_click") {
             // Move cursor first, pause briefly so hover/hit-test settles in Qt/custom renderers, then click.
             sent += sendInputs([inputs[0]]);
             noteAgentInput(sendStartTick);
@@ -932,11 +845,10 @@ function createDesktopRunner(koffi, { foreground = false, onOverlay = null } = {
             }
           } else {
             sent = sendInputs(inputs);
-            if (foreground && sent > 0) noteAgentInput(sendStartTick);
+            if (sent > 0) noteAgentInput(sendStartTick);
           }
-          if (sent !== inputs.length && !deliverByMessage(action)) {
-            const detail = lastDeliveryWhy ? ` (${lastDeliveryWhy})` : "";
-            return { ok: false, error: `the OS delivered ${sent} of ${inputs.length} inputs for ${kind}${detail}; the batch stopped there`, ran };
+          if (sent !== inputs.length) {
+            return { ok: false, error: `the OS delivered ${sent} of ${inputs.length} inputs for ${kind}; the batch stopped there`, ran };
           }
         }
         ran.push(kind);
@@ -945,9 +857,62 @@ function createDesktopRunner(koffi, { foreground = false, onOverlay = null } = {
       closeOverlay({ kind: "end" });
     }
 
-    // The picture: the shadow desktop is not the visible one, so it is captured by asking each of
-    // its top-level windows to draw itself into a bitmap. A desktop with no windows draws nothing;
-    // the frame is then the desktop's own background, which is black.
+    // Wait for the screen to react to the last action that could change it, then for that change to
+    // settle. A click or key that changed nothing is reported so the model can check its target.
+    if (settleBaseline) {
+      const SETTLE_TIMEOUT_MS = 1500;
+      const deadline = Date.now() + SETTLE_TIMEOUT_MS;
+      let prev = settleBaseline;
+      let sawChange = false;
+      let stable = 0;
+      for (;;) {
+        const takeover = await sleepInterruptible(70);
+        if (takeover) {
+          closeOverlay({ kind: "takeover", reason: takeover });
+          return { ok: false, error: `interrupted: user took over control (${takeover}); stopped remaining actions`, ran };
+        }
+        const curr = captureThumb();
+        const total = diffRatio(settleBaseline, curr);
+        const mean = diffMean(settleBaseline, curr);
+        const delta = diffRatio(prev, curr);
+        const deltaMean = diffMean(prev, curr);
+        if (total > 0.0008 || mean > 0.04) sawChange = true;
+        if (sawChange) {
+          const quiet = delta <= 0.0008 && deltaMean <= 0.04;
+          stable = quiet ? stable + 1 : 0;
+          if (stable >= 2) { settleSettled = true; break; }
+        }
+        prev = curr;
+        if (Date.now() >= deadline) { settleSettled = !sawChange; break; }
+      }
+      settleChanged = sawChange;
+    }
+
+    // The interactive element table of the window this batch worked on, for element_id actions and
+    // confirmation checks. Best effort: no UIA or no window simply omits it.
+    let elements = null;
+    try {
+      const wins = listTopWindows();
+      let targetWin = lastTopHwnd ? wins.find((w) => hwndAddress(w.hwnd) === hwndAddress(lastTopHwnd)) ?? null : null;
+      if (!targetWin && lastLaunchedPid) targetWin = wins.find((w) => w.pid === lastLaunchedPid) ?? null;
+      if (!targetWin) targetWin = wins.find((w) => w.title && !isOwnNexonWindow(w)) ?? null;
+      if (targetWin && !isOwnNexonWindow(targetWin)) {
+        const tableRes = await requestUia({ op: "table", hwnd: hwndAddress(targetWin.hwnd), maxElements: 60, maxDepth: 10, scale });
+        if (tableRes.ok && Array.isArray(tableRes.items)) {
+          elements = {
+            window: targetWin.title || targetWin.className || "(untitled)",
+            truncated: tableRes.truncated === true,
+            items: tableRes.items,
+          };
+          lastTopHwnd = targetWin.hwnd;
+        }
+      }
+    } catch {
+      elements = null;
+    }
+
+    // The picture: the live composited desktop is captured directly, so hardware accelerated
+    // surfaces (Qt/Skia/DirectX/UWP), browsers and menus appear exactly as the person sees them.
     const windows = listTopWindows();
 
     const screenDC = GetDC(null);
@@ -955,39 +920,9 @@ function createDesktopRunner(koffi, { foreground = false, onOverlay = null } = {
     const bitmap = CreateCompatibleBitmap(screenDC, outW, outH);
     const old = SelectObject(memDC, bitmap);
     let drawn = 0;
-    if (foreground) {
-      // On the active visible desktop, capture the live composited screen directly so hardware
-      // accelerated surfaces (Qt/Skia/DirectX/UWP) and menus appear identically to what is shown.
-      SetStretchBltMode(memDC, 4); // HALFTONE
-      if (StretchBlt(memDC, 0, 0, outW, outH, screenDC, 0, 0, screenW, screenH, 0x00CC0020 | 0x40000000)) {
-        drawn = Math.max(1, windows.length);
-      }
-    } else {
-      // Start from black and draw windows back-to-front (reverse EnumWindows order) at their real
-      // scaled positions so visual overlap matches hitWindow Z-order and UIA coordinates pixel-for-pixel.
-      BitBlt(memDC, 0, 0, outW, outH, screenDC, 0, 0, 0x00000042); // BLACKNESS
-      SetStretchBltMode(memDC, 4); // HALFTONE
-      for (const win of [...windows].reverse()) {
-        const winDC = CreateCompatibleDC(screenDC);
-        const winBmp = CreateCompatibleBitmap(screenDC, win.width, win.height);
-        const oldWin = SelectObject(winDC, winBmp);
-        try {
-          if (PrintWindow(win.hwnd, winDC, 2)) {
-            const dx = Math.round(win.left * scale);
-            const dy = Math.round(win.top * scale);
-            const dw = Math.max(1, Math.round(win.width * scale));
-            const dh = Math.max(1, Math.round(win.height * scale));
-            StretchBlt(memDC, dx, dy, dw, dh, winDC, 0, 0, win.width, win.height, 0x00CC0020); // SRCCOPY
-            drawn += 1;
-          }
-        } catch {
-          // A window that refuses to draw is left out.
-        } finally {
-          SelectObject(winDC, oldWin);
-          DeleteObject(winBmp);
-          DeleteDC(winDC);
-        }
-      }
+    SetStretchBltMode(memDC, 4); // HALFTONE
+    if (StretchBlt(memDC, 0, 0, outW, outH, screenDC, 0, 0, screenW, screenH, 0x00CC0020 | 0x40000000)) {
+      drawn = Math.max(1, windows.length);
     }
     SelectObject(memDC, old);
     const info = Buffer.alloc(40);
@@ -1008,13 +943,15 @@ function createDesktopRunner(koffi, { foreground = false, onOverlay = null } = {
     const png = encodePng(pixels, outW, outH, (buf) => deflateSync(buf));
     return {
       ok: true,
-      desktop: foreground ? "the foreground desktop" : (desktopName ?? "the shadow desktop"),
+      desktop: "this desktop",
       width: outW,
       height: outH,
       png: png.toString("base64"),
       ran,
       windows: drawn,
       ...(trees.length > 0 ? { tree: trees.join("\n\n"), treeTruncated } : {}),
+      ...(elements ? { elements } : {}),
+      ...(settleChanged !== null ? { changed: settleChanged, settled: settleSettled === true } : {}),
     };
   };
 
@@ -1075,63 +1012,7 @@ export function encodePng(pixels, width, height, deflate) {
   ]);
 }
 
-/**
- * The worker half: lives on the shadow desktop and serves one batch per line on stdin. Its
- * answers go to stdout, which the parent reads and passes on.
- */
-async function workerMain(port, token) {
-  let koffi;
-  try {
-    koffi = (await import("koffi")).default;
-  } catch {
-    reply({ ok: false, error: "the desktop helper's native binding (koffi) is not installed on this computer" });
-    return;
-  }
-  const runner = createDesktopRunner(koffi);
-  const net = await import("node:net");
-  const socket = net.connect(Number(port), "127.0.0.1");
-  socket.setEncoding("utf8");
-  await new Promise((resolve, reject) => {
-    socket.once("connect", resolve);
-    socket.once("error", reject);
-  });
-  // The token proves the connection is this parent's, not another process that guessed the port.
-  socket.write(`${JSON.stringify({ token })}\n`);
-  let buffer = "";
-  // Batches run one at a time: two at once would interleave their input on one desktop.
-  let busy = Promise.resolve();
-  socket.on("data", (chunk) => {
-    buffer += chunk;
-    for (;;) {
-      const at = buffer.indexOf("\n");
-      if (at < 0) return;
-      const line = buffer.slice(0, at).trim();
-      buffer = buffer.slice(at + 1);
-      if (!line) continue;
-      busy = busy.then(async () => {
-        let request;
-        try {
-          request = JSON.parse(line);
-        } catch {
-          socket.write(`${JSON.stringify({ ok: false, error: "the batch was not readable JSON" })}\n`);
-          return;
-        }
-        try {
-          const result = await runner.runBatch(Array.isArray(request.actions) ? request.actions : [], request.maxWidth || 1280, request.desktopName ?? null);
-          socket.write(`${JSON.stringify(result)}\n`);
-        } catch (error) {
-          socket.write(`${JSON.stringify({ ok: false, error: `the worker failed: ${error instanceof Error ? error.message : String(error)}` })}\n`);
-        }
-      });
-    }
-  });
-  socket.on("close", () => {
-    runner.cleanup();
-    process.exit(0);
-  });
-}
-
-/** The parent half: owns the shadow desktop and the worker, and serves batches on stdout. */
+/** The helper process: one runner on the real desktop, one batch per stdin line. */
 async function parentMain() {
   let koffi;
   try {
@@ -1140,102 +1021,14 @@ async function parentMain() {
     reply({ ok: false, error: "the desktop helper's native binding (koffi) is not installed on this computer" });
     return;
   }
-  const user32 = koffi.load("user32.dll");
-  const kernel32 = koffi.load("kernel32.dll");
-  const CreateDesktopW = user32.func("void* CreateDesktopW(const wchar_t* lpszDesktop, const wchar_t* lpszDevice, void* pDevmode, uint32_t dwFlags, uint32_t dwAccessRights)");
-  const CloseDesktop = user32.func("int CloseDesktop(void* hDesktop)");
-  const CreateProcessW = kernel32.func("int CreateProcessW(const wchar_t* lpApplicationName, wchar_t* lpCommandLine, void* lpProcessAttributes, void* lpThreadAttributes, int bInheritHandles, uint32_t dwCreationFlags, void* lpEnvironment, const wchar_t* lpCurrentDirectory, void* lpStartupInfo, void* lpProcessInformation)");
-  const TerminateProcess = kernel32.func("int TerminateProcess(void* hProcess, uint32_t uExitCode)");
-  const CloseHandle = kernel32.func("int CloseHandle(void* hObject)");
-  const { STARTUPINFOW, PROCESS_INFORMATION } = koffiTypes(koffi);
-
-  const name = `NexonShadow-${process.pid}`;
-  const shadow = CreateDesktopW(name, null, null, 0, 0x01ff);
-  if (!shadow) {
-    reply({ ok: false, error: "the shadow desktop could not be created" });
-    return;
-  }
-  // The worker cannot inherit the caller's streams: those are the parent's own protocol. So the
-  // worker connects back over a loopback socket, and the parent relays one line at a time in
-  // both directions. It is still started with CreateProcessW, which is the only way to put a
-  // process on the shadow desktop.
-  const net = await import("node:net");
-  const token = crypto.randomBytes(16).toString("hex");
-  const sockets = [];
-  // Requests that arrive before the worker has connected wait here, in order, rather than being
-  // refused: the first request is exactly the one that paid for the worker's start.
-  const waiting = [];
-  const sendToWorker = (line) => {
-    const socket = sockets.find((s) => !s.destroyed);
-    if (socket) socket.write(`${line}\n`);
-    else waiting.push(line);
-  };
-  const server = net.createServer((socket) => {
-    let buffer = "";
-    let authed = false;
-    socket.setEncoding("utf8");
-    socket.on("data", (chunk) => {
-      buffer += chunk;
-      for (;;) {
-        const at = buffer.indexOf("\n");
-        if (at < 0) return;
-        const line = buffer.slice(0, at);
-        buffer = buffer.slice(at + 1);
-        if (!authed) {
-          // The first line is the worker's token; anything else is not this parent's worker.
-          authed = (() => { try { return JSON.parse(line)?.token === token; } catch { return false; } })();
-          if (!authed) { try { socket.destroy(); } catch { /* gone */ } return; }
-          sockets.push(socket);
-          // A request that arrived before this worker connected waits in `waiting`; send it now.
-          while (waiting.length > 0) {
-            const queued = waiting.shift();
-            socket.write(`${queued}\n`);
-          }
-          continue;
-        }
-        // The worker's answer goes straight to the caller, one line per batch.
-        if (line.trim()) process.stdout.write(`${line}\n`);
-      }
-    });
-    socket.on("error", () => { /* the worker went away; the caller's timer reports it */ });
-  });
-  await new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolve);
-  });
-  const port = server.address().port;
-
-  // Forward slashes throughout: CreateProcessW accepts them, and a backslash written into the
-  // command line through a wchar_t* is read as an escape, which silently mangles the path.
-  const self = fileURLToPath(import.meta.url).replace(/\\/g, "/");
-  const node = process.execPath.replace(/\\/g, "/");
-  const siPtr = koffi.alloc(STARTUPINFOW, 1);
-  koffi.encode(siPtr, STARTUPINFOW, { cb: koffi.sizeof(STARTUPINFOW), lpDesktop: name });
-  const piPtr = koffi.alloc(PROCESS_INFORMATION, 1);
-  const created = CreateProcessW(
-    null,
-    `"${node}" "${self}" --shadow-worker ${port} ${token}`,
-    null, null, 0, 0x08000000, null, null, siPtr, piPtr,
-  );
-  koffi.free(siPtr);
-  if (!created) {
-    koffi.free(piPtr);
-    reply({ ok: false, error: "the worker process could not be started on the shadow desktop" });
-    return;
-  }
-  const processInfo = koffi.decode(piPtr, PROCESS_INFORMATION);
-  koffi.free(piPtr);
-  // The desktop and the worker are up; the caller may send its first batch now.
-  reply({ ok: true, ready: true, desktop: name });
-
-  let fgRunner = null;
-  let fgBusy = Promise.resolve();
-  const getFgRunner = () => (fgRunner ??= createDesktopRunner(koffi, {
+  const runner = createDesktopRunner(koffi, {
     foreground: true,
     onOverlay: (overlay) => process.stdout.write(`${JSON.stringify({ overlay })}\n`),
-  }));
+  });
+  reply({ ok: true, ready: true, desktop: "this desktop" });
 
   let pending = "";
+  let busy = Promise.resolve();
   process.stdin.setEncoding("utf8");
   process.stdin.on("data", (chunk) => {
     pending += chunk;
@@ -1245,31 +1038,24 @@ async function parentMain() {
       const line = pending.slice(0, at).trim();
       pending = pending.slice(at + 1);
       if (!line) continue;
-      let parsed = null;
-      try { parsed = JSON.parse(line); } catch { /* forward to worker error path */ }
-      if (parsed && parsed.foreground === true) {
-        fgBusy = fgBusy.then(async () => {
-          try {
-            const result = await getFgRunner().runBatch(Array.isArray(parsed.actions) ? parsed.actions : [], parsed.maxWidth || 1280, null);
-            process.stdout.write(`${JSON.stringify(result)}\n`);
-          } catch (error) {
-            process.stdout.write(`${JSON.stringify({ ok: false, error: `foreground helper failed: ${error instanceof Error ? error.message : String(error)}` })}\n`);
-          }
-        });
-      } else {
-        sendToWorker(line);
-      }
+      busy = busy.then(async () => {
+        let parsed = null;
+        try { parsed = JSON.parse(line); } catch { /* reported below */ }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          process.stdout.write(`${JSON.stringify({ ok: false, error: "the batch was not readable JSON" })}\n`);
+          return;
+        }
+        try {
+          const result = await runner.runBatch(Array.isArray(parsed.actions) ? parsed.actions : [], Number(parsed.maxWidth) || 1280);
+          process.stdout.write(`${JSON.stringify(result)}\n`);
+        } catch (error) {
+          process.stdout.write(`${JSON.stringify({ ok: false, error: `the helper failed: ${error instanceof Error ? error.message : String(error)}` })}\n`);
+        }
+      });
     }
   });
-
   const shutdown = () => {
-    try { fgRunner?.cleanup(); } catch { /* cleaned */ }
-    try { if (processInfo.hProcess) TerminateProcess(processInfo.hProcess, 0); } catch { /* gone */ }
-    try { if (processInfo.hProcess) CloseHandle(processInfo.hProcess); } catch { /* closed */ }
-    try { if (processInfo.hThread) CloseHandle(processInfo.hThread); } catch { /* closed */ }
-    try { CloseDesktop(shadow); } catch { /* closed */ }
-    try { server.close(); } catch { /* closed */ }
-    for (const socket of sockets) { try { socket.destroy(); } catch { /* gone */ } }
+    try { runner.cleanup(); } catch { /* cleaned */ }
     process.exit(0);
   };
   process.on("SIGTERM", shutdown);
@@ -1277,14 +1063,11 @@ async function parentMain() {
   process.stdin.on("end", shutdown);
 }
 
-const argv = process.argv.slice(2);
 // Only run when executed as the program; an import (the tests) gets the pure helpers above
-// without a desktop being created as a side effect.
+// without a desktop being touched as a side effect.
 const entry = process.argv[1] ? path.resolve(process.argv[1]) : "";
 const isEntry = entry === fileURLToPath(import.meta.url) || entry.endsWith("computer-helper.mjs");
-if (isEntry && argv[0] === "--shadow-worker") {
-  await workerMain(argv[1], argv[2]);
-} else if (isEntry) {
+if (isEntry) {
   await parentMain().catch((error) => {
     reply({ ok: false, error: `the helper failed: ${error instanceof Error ? error.message : String(error)}` });
   });
