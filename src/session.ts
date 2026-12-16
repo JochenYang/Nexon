@@ -58,6 +58,12 @@ export interface SessionRecord {
    * read as this computer too, never as a dangling host.
    */
   ssh_connection_id?: string;
+  /** Extra writable directories this session may use besides its cwd (absolute paths). */
+  extra_dirs?: string[];
+  /** True for a session started in a managed git worktree; its cwd is that worktree. */
+  worktree?: boolean;
+  /** The branch the managed worktree was created on, when one was. */
+  worktree_branch?: string;
 }
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
@@ -870,6 +876,8 @@ export interface Settings {
   review_mode?: string | null;
   /** Tool rounds between automatic periodic reviews (1..1000); absent means 10. */
   review_every_steps?: number | null;
+  /** Whether approval questions are first judged by the reviewer model; absent means off. */
+  auto_review_approvals?: boolean | null;
   model?: string | null;
   /** Default provider profile id, as listed by `GET /api/providers`. */
   provider?: string | null;
@@ -906,6 +914,8 @@ export interface Settings {
   terminal_shell?: string | null;
   /** Whether Nexon's own coloured prompt is shown; absent or true means shown. */
   terminal_prompt?: boolean | null;
+  /** Session-wide token budget (input + output) in tokens; absent or null means unlimited. */
+  token_budget?: number | null;
   /** Fold the conversation early when usage nears the model's window; absent or true means on. */
   auto_compact?: boolean | null;
   /** Optional percentage (e.g. 80, 85, 90, 95) of the context window that triggers auto-compaction; null means auto. */
@@ -961,7 +971,8 @@ const SETTINGS_KEYS = new Set([
   "terminal_shell", "terminal_prompt", "auto_compact", "auto_compact_threshold", "model_max_retries", "model_retry_budget_s", "search_url", "websearch_enabled", "disabled_tools",
   "enabled_skills", "show_thinking", "send_while_running", "font_scale", "keybindings", "update_channel", "update_url", "subagents", "subagent_overrides",
   "permission_rules", "computer_enabled", "browser_enabled", "developer_mode",
-  "review_model", "review_provider", "review_mode", "review_every_steps",
+  "review_model", "review_provider", "review_mode", "review_every_steps", "auto_review_approvals",
+  "token_budget",
 ]);
 
 export function settingsPath(home = nexonHome()): string {

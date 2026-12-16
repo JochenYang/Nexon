@@ -93,6 +93,11 @@ export interface SessionState {
    * read from its cache. The context meter's cache-hit rate is `cached_tokens / input_tokens`.
    */
   input_tokens?: number;
+  output_tokens?: number;
+  /** Session-wide tokens used so far (input + output). */
+  tokens_used?: number;
+  /** Session-wide token budget; null or absent means unlimited. */
+  token_budget?: number | null;
   cached_tokens?: number;
   cost: string;
   model_calls: number;
@@ -119,6 +124,11 @@ export interface SessionState {
   goal?: GoalState | null;
   /** The global SSH connection this conversation runs through; null on this computer. */
   ssh_connection?: SshConnectionState | null;
+  /** Extra writable directories added to this session. */
+  extra_dirs?: string[];
+  /** True when this session runs in a managed git worktree. */
+  worktree?: boolean;
+  worktree_branch?: string;
 }
 
 export interface SshConnectionState {
@@ -203,6 +213,14 @@ export interface Settings {
   version: string;
 }
 
+/** The global AGENTS.md under Nexon's home, as the personalization page edits it. */
+export interface PersonalizationState {
+  path: string;
+  exists: boolean;
+  instructions: string;
+  maxChars: number;
+}
+
 /** One MCP server as the settings page lists it. */
 export interface McpServerRow {
   name: string;
@@ -254,10 +272,38 @@ export interface PluginManifest {
   agents?: string[];
 }
 
+/** Presentation metadata a plugin's manifest may declare under `interface`. */
+export interface AgentImportItem {
+  id: string;
+  kind: "mcp" | "skill" | "instructions";
+  name: string;
+  detail: string;
+}
+
+export interface AgentImportSource {
+  id: string;
+  label: string;
+  items: AgentImportItem[];
+}
+
+export interface PluginInterface {
+  displayName?: string;
+  shortDescription?: string;
+  description?: string;
+  category?: string;
+  capabilities?: string[];
+  defaultPrompt?: string;
+  composerIcon?: string;
+  logo?: string;
+  brandColor?: string;
+  developerName?: string;
+}
+
 export interface PluginRow {
   name: string;
   version: string;
   description?: string;
+  interface?: PluginInterface;
   enabled: boolean;
   scope: "user" | "project";
   /** Where it was installed from: a folder or a git address. */
@@ -285,6 +331,8 @@ export interface MarketplaceEntry {
   description: string;
   /** The address of the plugin's icon when the catalogue has one; https only. */
   icon?: string;
+  /** Presentation metadata of the installed plugin, when its manifest declares `interface`. */
+  interface?: PluginInterface;
   /** What the plugin is for; it is the group it sits in. Empty when unnamed. */
   category: string;
   /** What it brings: commands, agents, skills, MCP servers, hooks. */
@@ -309,6 +357,19 @@ export interface MarketplaceListing {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readPluginInterface(value: unknown): PluginInterface | undefined {
+  if (!isRecord(value)) return undefined;
+  const out: PluginInterface = {};
+  for (const field of ["displayName", "shortDescription", "description", "category", "defaultPrompt", "composerIcon", "logo", "brandColor", "developerName"] as const) {
+    if (typeof value[field] === "string" && value[field] !== "") out[field] = value[field];
+  }
+  if (Array.isArray(value.capabilities)) {
+    const caps = value.capabilities.filter((row): row is string => typeof row === "string");
+    if (caps.length > 0) out.capabilities = caps;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 /**
@@ -337,6 +398,7 @@ export function marketplaceListing(data: unknown): MarketplaceListing {
       name: typeof entry.name === "string" && entry.name !== "" ? entry.name : entry.id,
       description: typeof entry.description === "string" ? entry.description : "",
       ...(typeof entry.icon === "string" ? { icon: entry.icon } : {}),
+      ...(readPluginInterface(entry.interface) !== undefined ? { interface: readPluginInterface(entry.interface) } : {}),
       category: typeof entry.category === "string" ? entry.category : "",
       surfaces: Array.isArray(entry.surfaces) ? entry.surfaces.filter((surface): surface is string => typeof surface === "string") : [],
       segment: "public",
@@ -626,8 +688,17 @@ export const api = {
   /** `confirm` answers a refusal the service asks the person about; without it a refused save changes nothing. */
   saveSetting: (key: string, value: unknown, confirm = false) =>
     request<Settings>("/api/settings", confirm ? { key, value, confirm: true } : { key, value }),
-  createSession: (cwd?: string | null) =>
-    request<{ id: string }>("/api/sessions", cwd === null ? { no_project: true } : cwd ? { cwd } : {}),
+  /** The global AGENTS.md under Nexon's home; empty text removes the file. */
+  personalization: () => request<PersonalizationState>("/api/personalization"),
+  savePersonalization: (instructions: string) =>
+    request<PersonalizationState>("/api/personalization", { instructions }),
+  createSession: (cwd?: string | null, options?: { worktree?: boolean }) =>
+    request<{ id: string; cwd?: string; worktree?: boolean; worktree_branch?: string }>(
+      "/api/sessions",
+      cwd === null
+        ? { no_project: true }
+        : { ...(cwd ? { cwd } : {}), ...(options?.worktree ? { worktree: true } : {}) },
+    ),
   /** The fixed assistant conversation: made the first time it is asked for, never archived or deleted. */
   assistant: () => request<{ id: string }>("/api/assistant"),
   session: (id: string) => request<{ state: SessionState; history: UiEvent[]; seq: number }>(`/api/sessions/${id}`),
@@ -850,6 +921,17 @@ export const api = {
     request<{ ok: true }>(`/api/mcp/servers/${encodeURIComponent(name)}`, {}, "DELETE"),
   /** What is installed: the user's own plugins and the ones this folder brings. */
   plugins: () => request<{ plugins: PluginRow[] }>("/api/plugins"),
+  /** What other agents' config folders on this machine hold, ready to import. */
+  agentImports: () => request<{ sources: AgentImportSource[] }>("/api/import/agents"),
+  /** Replaces a session's extra writable directories; the page receives the new state. */
+  setExtraDirs: (id: string, dirs: string[]) =>
+    request<{ ok: true; extra_dirs: string[]; state: SessionState }>(`/api/sessions/${encodeURIComponent(id)}/extra-dirs`, { dirs }),
+  /** Imports the chosen items; the service rescans and matches them itself. */
+  applyAgentImports: (selections: Array<{ source: string; items: string[] }>) =>
+    request<{
+      imported: Array<{ kind: string; name: string; source: string }>;
+      skipped: Array<{ kind: string; name: string; source: string; reason: string }>;
+    }>("/api/import/agents/apply", { selections }),
   // The marketplace routes name an entry of the built-in list and never an address: where a plugin
   // comes from is the list's decision, not the page's. Names and descriptions come back in the
   // language the page is showing.

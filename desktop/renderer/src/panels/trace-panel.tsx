@@ -249,8 +249,10 @@ function endWord(status: string, t: Translate): string {
     case "stalled": return t("traceEndStalled");
     case "stopped_max_turns":
     case "stopped_max_cost":
+    case "stopped_token_budget":
     case "max_turns":
-    case "max_cost": return t("traceEndMaxTurns");
+    case "max_cost":
+    case "token_budget": return t("traceEndMaxTurns");
     default: return status;
   }
 }

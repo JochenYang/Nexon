@@ -268,6 +268,13 @@ function ReviewCard({ settings, change }: {
                 </Select>
               </Row>
             ) : null}
+            <Row label={t("reviewAutoApprove")} hint={t("reviewAutoApproveHint")}>
+              <Switch
+                checked={settings.auto_review_approvals === true}
+                ariaLabel={t("reviewAutoApprove")}
+                onCheckedChange={(next) => void change("auto_review_approvals", next)}
+              />
+            </Row>
             {model === "" ? (
               <p className="px-4 pb-2.5 text-caption text-pen-orange" data-testid="review-model-needed">{t("reviewModelNeeded")}</p>
             ) : null}

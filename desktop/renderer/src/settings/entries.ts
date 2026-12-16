@@ -37,12 +37,13 @@ function page(id: SettingsPageId, file: string, rows: Array<[SettingsStringKey, 
 
 /** The pages in the order the sidebar shows them; a search result follows it. */
 export const SETTINGS_PAGE_ORDER: readonly SettingsPageId[] = [
-  "general", "appearance", "shortcuts", "terminal", "models", "subagents", "memory", "tools", "remote", "computer", "browser", "extensions", "data",
+  "general", "personalization", "appearance", "shortcuts", "terminal", "models", "subagents", "memory", "tools", "remote", "computer", "browser", "extensions", "data",
 ];
 
 /** The title of each page, for a search that names a page rather than one of its settings. */
 export const SETTINGS_PAGE_TITLE: Record<SettingsPageId, SettingsStringKey> = {
   general: "pageGeneral",
+  personalization: "pagePersonalization",
   appearance: "pageAppearance",
   shortcuts: "pageShortcuts",
   terminal: "pageTerminal",
@@ -64,6 +65,7 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["nextQuestion", ["question", "suggest", "follow-up", "追问"]],
     ["autoCompact", ["compact", "context", "summar", "压缩", "上下文"]],
     ["autoCompactThreshold", ["compact", "threshold", "percent", "ratio", "80", "85", "90", "95", "压缩比", "阈值"]],
+    ["tokenBudget", ["budget", "tokens", "limit", "cost", "预算", "上限"]],
     ["modelMaxRetries", ["retry", "retries", "network", "reconnect", "429", "500", "重试", "次数"]],
     ["modelRetryBudget", ["retry", "budget", "timeout", "duration", "minutes", "重试", "时间", "超时"]],
     ["showThinking", ["thinking", "reasoning", "thought", "思考", "推理"]],
@@ -78,6 +80,9 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["cardDeveloper", ["developer", "devtools", "debug", "开发者", "调试"]],
     ["developerMode", ["developer", "devtools", "f12", "ctrl+shift+i", "开发者", "调试"]],
     ["openDevtools", ["devtools", "console", "inspector", "开发者工具", "控制台"]],
+  ]),
+  ...page("personalization", "personalization.tsx", [
+    ["cardPersonalization", ["personalization", "global", "instructions", "agents", "个性化", "全局", "说明"]],
   ]),
   ...page("appearance", "general.tsx", [
     ["cardTheme", ["color", "dark", "light", "主题"]],
@@ -106,6 +111,7 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["reviewModel", ["model", "reviewer", "模型", "复核"], "cardReview"],
     ["reviewMode", ["mode", "automatic", "on demand", "模式", "自动", "按需"], "cardReview"],
     ["reviewEvery", ["steps", "interval", "frequency", "步数", "间隔", "频率"], "cardReview"],
+    ["reviewAutoApprove", ["approval", "auto", "guardian", "审批", "自动", "复核"], "cardReview"],
   ]),
   ...page("models", "providers.tsx", [
     ["cardProviders", ["api", "key", "provider", "模型", "服务商"]],
@@ -123,6 +129,7 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["subagentTools", ["tools", "工具"]],
     ["subagentToolsOther", ["tools", "mcp", "工具"]],
     ["subagentInstructions", ["instructions", "prompt", "system", "指令"]],
+    ["subagentInheritInstructions", ["inherit", "instructions", "agents", "project", "继承", "说明"], "cardSubagentInstalled"],
     ["subagentRemove", ["delete", "uninstall", "删除"]],
   ]),
   ...page("memory", "memory.tsx", [
@@ -199,6 +206,10 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["cardArchived", ["archive", "conversation", "归档", "会话"]],
     ["cardWorkspaces", ["workspace", "folder", "工作区"]],
     ["cardAdvanced", ["advanced", "path", "高级", "路径"]],
+    ["cardImportAgents", ["import", "agents", "mcp", "skills", "导入", "迁移"]],
+    ["cardSessionDirs", ["session", "worktree", "extra directories", "add-dir", "目录", "工作树"]],
+    ["worktreeBranch", ["worktree", "branch", "git", "工作树", "分支"], "cardSessionDirs"],
+    ["extraDirsAdd", ["extra", "directory", "add-dir", "folder", "目录", "文件夹"], "cardSessionDirs"],
     ["dataFolder", ["data", "folder", "数据"]],
     ["configPath", ["config", "path", "配置"]],
     ["sessionsPath", ["sessions", "path", "history", "会话"]],

@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { RUNTIME_PROMPT, memoryContextText, AGENT_TOOL, AGENT_TOOL_NAME, GOAL_TOOL, GOAL_TOOL_NAME, BASH_TOOL, ON_DEMAND_TOOL_NOTE, SEND_MESSAGE_TOOL, SEND_MESSAGE_TOOL_NAME, TOOL_SEARCH_NAME, TOOL_SEARCH_TOOL, withLimits, withSshNote, type PromptLimits } from "./prompt.js";
+import { RUNTIME_PROMPT, memoryContextText, AGENT_TOOL, AGENT_TOOL_NAME, GOAL_TOOL, GOAL_TOOL_NAME, BASH_TOOL, ON_DEMAND_TOOL_NOTE, SEND_MESSAGE_TOOL, SEND_MESSAGE_TOOL_NAME, TOOL_SEARCH_NAME, TOOL_SEARCH_TOOL, SKILL_SEARCH_NAME, SKILL_SEARCH_TOOL, CODE_TOOL_NAME, CODE_TOOL, withLimits, withSshNote, type PromptLimits } from "./prompt.js";
+import { parseCodeArguments, runCodeProgram } from "./code-runner.js";
 import { addGoalUsage, budgetMessage, clearGoal, editGoal, goalBlock, goalBudgetReached, readGoal, sanitizeLimits, setGoalPaused, writeGoal } from "./goal.js";
 import { loadConfig, newMeta, costOf, statusLine } from "./config.js";
 import { FallbackProvider, OpenAIChatProvider, OpenAIJsonProvider, type Provider } from "./provider.js";
@@ -10,7 +11,7 @@ import { resolveProvider, type ResolvedProvider } from "./providers/resolve.js";
 import { lookupModelCached } from "./providers/model-catalog.js";
 import { loadSettings, disabledTools, isTrusted, nexonHome } from "./session.js";
 import { resolveSubagent, listSubagents, installedSubagents, installedSubagentOverrides } from "./subagents.js";
-import { REVIEW_TOOL, REVIEW_TOOL_NAME, REVIEW_NOTE, REVIEW_EVERY_DEFAULT, REVIEW_EVERY_MAX, reviewSummary, reviewerAdvice, runReview, type ReviewMeta, type ReviewResult } from "./review.js";
+import { REVIEW_TOOL, REVIEW_TOOL_NAME, REVIEW_NOTE, REVIEW_EVERY_DEFAULT, REVIEW_EVERY_MAX, reviewSummary, reviewerAdvice, reviewApproval, runReview, type ReviewMeta, type ReviewResult } from "./review.js";
 import type { ToolDiff } from "./diff.js";
 import { rankTools, type DeferredTool } from "./tool-search.js";
 import { modelEntry, modelInputs, getProvider, listProviders, parseKeyRef, unreadableProviderIds } from "./providers/store.js";
@@ -37,7 +38,7 @@ import type { WebsearchOptions } from "./tools/index.js";
 import type { BrowserBridge } from "./tools/browser.js";
 import { isReadOnlyToolCall } from "./policy.js";
 import { websearchEnabled } from "./tools/search/config.js";
-import type { Config, ChatMessage, ContentPart, Meta, ModelReply, RequestPrefix, RunResult, ToolCall } from "./types.js";
+import type { Config, ChatMessage, ContentPart, Meta, ModelReply, RequestPrefix, RunResult, ToolCall, Usage } from "./types.js";
 import type { MemoryScope, } from "./memory.js";
 import { redactSecrets } from "./memory.js";
 import {
@@ -108,6 +109,13 @@ export interface AgentOptions {
   /** Appended to the system prompt: the session's skills, for instance. */
   promptSuffix?: string;
   /**
+   * The project's instruction-file list (AGENTS.md / CLAUDE.md paths), kept apart from
+   * `promptSuffix` so a sub-agent can inherit it without inheriting the skills block.
+   */
+  instructionPrompt?: string;
+  /** The person's global instructions (their AGENTS.md), put into the system prompt as a block. */
+  globalInstructions?: string;
+  /**
    * Tool names this session may offer and run. Present means a sub-agent's own list: anything
    * outside it is left out of the definitions and refused at execution. Absent means every tool.
    */
@@ -176,6 +184,13 @@ export interface AgentOptions {
    * switch, so a tool loaded before is still offered after one.
    */
   lazyTools?: boolean;
+  /**
+   * Searches this session's skills and returns the matching instructions for the `skill_search`
+   * tool. Absent means this session has no skills to search and the tool is not offered.
+   */
+  skillSearch?: (query: { query?: string; name?: string }) => Promise<{ ok: boolean; text: string }> | { ok: boolean; text: string };
+  /** Extra writable directories this session may use besides its workdir (absolute paths). */
+  extraDirs?: string[];
 }
 
 /**
@@ -763,7 +778,11 @@ export class Agent {
   private readonly sessionKind: "assistant" | undefined;
   private readonly scheduler: Scheduler | undefined;
   private readonly browser: NonNullable<AgentOptions["browser"]>;
+  private skillSearch: AgentOptions["skillSearch"] | null;
   private readonly promptSuffixText: string;
+  private instructionPromptText: string;
+  private globalInstructionsText: string;
+  private extraDirs: string[] = [];
   private providerId: string | null = null;
   /** The config file's window, restored when a model entry does not declare one. */
   private readonly configuredContextWindow: number;
@@ -826,6 +845,48 @@ export class Agent {
   /** The page's permission modes answer here before a command runs. */
   setGate(gate: ToolGate | null): void {
     this.gate = gate;
+  }
+
+  /** Changes whether this session offers `skill_search`; the offered tool list follows at once. */
+  setSkillSearch(search: AgentOptions["skillSearch"] | null): void {
+    this.skillSearch = search ?? null;
+    this.toolsCache = null;
+  }
+
+  /** Changes the project instruction-file list a sub-agent inherits; the parent prompt is unchanged. */
+  setInstructionPrompt(text: string): void {
+    this.instructionPromptText = text.trim();
+  }
+
+  /** Changes the person's global instructions; an open conversation's system prompt follows at once. */
+  setGlobalInstructions(text: string): void {
+    this.globalInstructionsText = text.trim();
+    const items = this.transcript.get();
+    if (items.length > 0 && items[0]?.role === "system" && typeof items[0].content === "string") {
+      const next = this.buildSystemMessage(path.join(this.sessionDir, "transcript.json"));
+      this.transcript.replaceAll([next, ...items.slice(1)]);
+    }
+  }
+
+  /** The global instructions as the system prompt states them; empty when there is no file. */
+  private globalInstructionsNote(): string {
+    return this.globalInstructionsText ? `\n\n${this.globalInstructionsText}` : "";
+  }
+
+  /** Changes the extra writable directories; the system prompt's list follows at once. */
+  setExtraDirs(dirs: string[]): void {    this.extraDirs = Array.isArray(dirs) ? dirs.filter((dir): dir is string => typeof dir === "string" && dir.trim() !== "") : [];
+    const items = this.transcript.get();
+    if (items.length > 0 && items[0]?.role === "system" && typeof items[0].content === "string") {
+      const next = this.buildSystemMessage(path.join(this.sessionDir, "transcript.json"));
+      this.transcript.replaceAll([next, ...items.slice(1)]);
+    }
+  }
+
+  /** The extra writable directory list as the system prompt states it. */
+  private extraDirsNote(): string {
+    if (this.extraDirs.length === 0) return "";
+    return "\n\nAdditional writable directories (name files inside them by absolute path):\n"
+      + this.extraDirs.map((dir) => `- ${dir}`).join("\n");
   }
 
   /**
@@ -1033,6 +1094,8 @@ export class Agent {
       ...(this.allowAgentTool ? [this.agentTool, SEND_MESSAGE_TOOL()] : []),
       GOAL_TOOL(),
       this.bashTool,
+      CODE_TOOL(),
+      ...(this.skillSearch ? [SKILL_SEARCH_TOOL()] : []),
       ...(this.reviewOffered() ? [REVIEW_TOOL()] : []),
       ...this.builtinDefinitions().filter((definition) => {
         const name = toolDefinitionName(definition);
@@ -1295,6 +1358,8 @@ export class Agent {
     this.sessionKind = opts.sessionKind;
     this.scheduler = opts.scheduler;
     this.browser = opts.browser ?? { bridge: null };
+    this.skillSearch = opts.skillSearch ?? null;
+    this.extraDirs = Array.isArray(opts.extraDirs) ? opts.extraDirs.filter((dir): dir is string => typeof dir === "string" && dir.trim() !== "") : [];
     // The target is asked per bash call (see `sshTarget`); the static option is the fallback for
     // a caller that has no live record, such as a sub-agent or a test.
     this.sshTarget = opts.sshTarget ?? (() => opts.ssh ?? null);
@@ -1338,6 +1403,8 @@ export class Agent {
     const sshNow = this.sshTarget();
     const suffix = opts.promptSuffix?.trim() ? `\n\n${opts.promptSuffix.trim()}` : "";
     this.promptSuffixText = suffix;
+    this.instructionPromptText = opts.instructionPrompt?.trim() ?? "";
+    this.globalInstructionsText = opts.globalInstructions?.trim() ?? "";
     if (opts.resume && fs.existsSync(transcriptPath)) {
       // Resume: load the existing transcript rather than clobbering it.
       this.transcript = Transcript.load(transcriptPath);
@@ -1700,6 +1767,7 @@ export class Agent {
       const sshTarget = builtin ? this.sshTarget() : null;
       if (builtin) result = await runBuiltinTool(tc.name, args, signal, {
         workdir: this.cfg.workdir,
+        extraDirs: this.extraDirs,
         websearch: this.searchOptions(),
         memory: {
           home: this.home,
@@ -1784,6 +1852,118 @@ export class Agent {
       }
     }
     return { role: "tool", tool_call_id: tc.id, content };
+  }
+
+  /** Search this session's skills and return the matching instructions (read-only). */
+  private async executeSkillSearch(tc: ToolCall): Promise<ChatMessage> {
+    const card = { command: describeToolCall(tc.name, tc.arguments ?? {}), description: "Searches the available skills" };
+    const answer = (text: string, ok: boolean, status?: string): ChatMessage => {
+      this.observe("tool_start", { name: tc.name, args: card });
+      this.observe("tool_end", { name: tc.name, args: card, output: text, ok, status: status ?? (ok ? "ok" : "error") });
+      return { role: "tool", tool_call_id: tc.id, content: text };
+    };
+    if (!this.skillSearch) return answer(`[${SKILL_SEARCH_NAME}] no skills are available in this session.`, false);
+    const raw = (tc.arguments ?? {}) as Record<string, unknown>;
+    const query = typeof raw.query === "string" ? raw.query.trim() : "";
+    const name = typeof raw.name === "string" ? raw.name.trim() : "";
+    const label = describeToolCall(tc.name, tc.arguments ?? {});
+    if (this.hooks.preTool) {
+      const verdict = await this.hooks.preTool(label, tc.name);
+      if (verdict.blocked) {
+        return answer(`[nexon] ${SKILL_SEARCH_NAME} not run: a hook blocked it${verdict.reason ? `: ${verdict.reason}` : ""}`, false, "denied");
+      }
+    }
+    if (this.gate) {
+      const verdict = await this.gate(label, { name: tc.name, args: tc.arguments ?? {} });
+      if (verdict !== "allow") {
+        const why = typeof verdict === "string" ? "the session's permission mode stopped it" : verdict.deny;
+        return answer(`[nexon] ${SKILL_SEARCH_NAME} not run: ${why}`, false, "denied");
+      }
+    }
+    try {
+      const outcome = await this.skillSearch({ ...(query ? { query } : {}), ...(name ? { name } : {}) });
+      return answer(outcome.text, outcome.ok);
+    } catch (err) {
+      return answer(`[${SKILL_SEARCH_NAME}] could not search skills: ${err instanceof Error ? err.message : String(err)}`, false);
+    }
+  }
+
+  /**
+   * Code mode: run one JavaScript program whose `tools.*` calls go through the same built-in
+   * executors (and path/credential rules) as ordinary tool calls. The call follows the write rule
+   * at the gate and a checkpoint is taken before it; inner calls are read/write/edit/grep/find only.
+   */
+  private async executeCodeTool(tc: ToolCall, signal?: AbortSignal): Promise<ChatMessage> {
+    const parsed = parseCodeArguments(tc.arguments ?? {});
+    const card = {
+      command: parsed.ok ? `code: ${parsed.rationale ?? `${parsed.code.length} chars`}` : "code",
+      description: "Run a JavaScript program over the built-in tools",
+    };
+    const deny = (why: string): ChatMessage => {
+      this.observe("tool_start", { name: tc.name, args: card });
+      this.observe("tool_end", { name: tc.name, args: card, output: `Not run: ${why}.`, ok: false, status: "denied" });
+      return { role: "tool", tool_call_id: tc.id, content: `[nexon] code not run: ${why}.` };
+    };
+    if (!parsed.ok) return deny(parsed.reason);
+    const label = describeToolCall(tc.name, tc.arguments ?? {});
+    if (this.hooks.preTool) {
+      const verdict = await this.hooks.preTool(label, tc.name);
+      if (verdict.blocked) return deny(`a hook blocked it${verdict.reason ? `: ${verdict.reason}` : ""}`);
+    }
+    this.beforeCall?.();
+    if (this.gate) {
+      const verdict = await this.gate(label, { name: tc.name, args: tc.arguments ?? {} });
+      if (verdict !== "allow") return deny(typeof verdict === "string" ? "the session's permission mode stopped it" : verdict.deny);
+    }
+    this.observe("tool_start", { name: tc.name, args: card });
+    await this.beforeWrite?.();
+    const sshTarget = this.sshTarget();
+    const outcome = await runCodeProgram(parsed.code, {
+      workdir: this.cfg.workdir,
+      signal,
+      timeoutMs: Math.min(120_000, Math.max(5_000, this.cfg.bashTimeoutS * 1000)),
+      // The child needs no credentials or PATH: only what the Node runtime reads on Windows.
+      env: Object.fromEntries(
+        ["SystemRoot", "WINDIR", "SystemDrive", "TEMP", "TMP"]
+          .filter((key) => typeof process.env[key] === "string")
+          .map((key) => [key, process.env[key] as string]),
+      ),
+      runTool: async (name, args) => {
+        if (this.disabledToolNames().has(name)) {
+          return { ok: false, text: `[nexon] ${name} not run: "${name}" is disabled in settings (disabled_tools)` };
+        }
+        if (this.allowedTools !== null && !this.allowedTools.has(name)) {
+          return { ok: false, text: `[nexon] ${name} not run: "${name}" is not in this sub-agent's tool list` };
+        }
+        if (!this.offers(name)) {
+          return { ok: false, text: `[nexon] ${name} not run: this session does not offer it` };
+        }
+        const innerLabel = describeToolCall(name, args);
+        if (this.hooks.preTool) {
+          const verdict = await this.hooks.preTool(innerLabel, name);
+          if (verdict.blocked) return { ok: false, text: `[nexon] ${name} not run: a hook blocked it${verdict.reason ? `: ${verdict.reason}` : ""}` };
+        }
+        if (this.gate) {
+          const verdict = await this.gate(innerLabel, { name, args });
+          if (verdict !== "allow") {
+            const why = typeof verdict === "string" ? "the session's permission mode stopped it" : verdict.deny;
+            return { ok: false, text: `[nexon] ${name} not run: ${why}` };
+          }
+        }
+        const outcome = await runBuiltinTool(name, args, signal, {
+          workdir: this.cfg.workdir,
+          extraDirs: this.extraDirs,
+          ...(sshTarget ? { ssh: { target: sshTarget } } : {}),
+        });
+        if (this.hooks.postTool) await this.hooks.postTool(innerLabel, name, outcome.text, outcome.ok);
+        return outcome;
+      },
+    });
+    await this.hooks.postTool?.(label, tc.name, outcome.text, outcome.ok);
+    this.observe("tool_end", {
+      name: tc.name, args: card, output: outcome.text, ok: outcome.ok, status: outcome.ok ? "ok" : "error",
+    });
+    return { role: "tool", tool_call_id: tc.id, content: outcome.text };
   }
 
   /**
@@ -2116,19 +2296,26 @@ export class Agent {
         ...(profile.effort ? { reasoningEffort: profile.effort } : {}),
       };
     })();
+    const childSuffix = [
+      profile.inheritInstructions ? this.instructionPromptText : "",
+      profile.instructions.trim(),
+    ].filter(Boolean).join("\n\n");
     const child = new Agent({
       sessionDir: path.join(this.sessionDir, "subagents", id),
       task: prompt,
       home: this.home,
       configOverride: ownProvider ? ownCfg : childCfg,
       ...(ownProvider ? { providerId: profile.provider } : { provider: this.provider, maxOutput: this.modelMaxOutput }),
-      ...(profile.instructions.trim() ? { promptSuffix: profile.instructions } : {}),
+      ...(childSuffix ? { promptSuffix: childSuffix } : {}),
       ...(profile.tools !== null ? { allowedTools: profile.tools } : {}),
       hooks: this.hooks,
       progressUpdates: true,
       subagentFolder: folder,
       subagentId: id,
       depth,
+      extraDirs: this.extraDirs,
+      globalInstructions: this.globalInstructionsText,
+      ...(this.skillSearch ? { skillSearch: this.skillSearch } : {}),
       // A sub-agent does not start one of its own: depth is 1, as the reference harness has it.
       allowAgentTool: false,
       // It cannot see this conversation, and that includes reading it back through the search.
@@ -2417,7 +2604,7 @@ export class Agent {
    * still pays for them: its token and request caps cover the reviews done on its behalf, so a
    * capped goal cannot spend past its budget through a reviewer.
    */
-  private recordReviewUsage(result: ReviewResult, elapsedMs = 0): void {
+  private recordReviewUsage(result: { usage?: Usage }, elapsedMs = 0): void {
     this.meta.reviewCalls = (this.meta.reviewCalls ?? 0) + 1;
     if (!result.usage) return;
     const prompt = result.usage.promptTokens ?? 0;
@@ -2481,6 +2668,30 @@ export class Agent {
     return result;
   }
 
+  /**
+   * Automatic approval review: asks the reviewer model whether one approval request may run.
+   * A missing or unreachable reviewer answers `unavailable`, so the person is asked normally.
+   * Reviewer tokens are counted apart from the working session's, like the other review calls.
+   */
+  async reviewApproval(
+    request: { tool: string; command: string; reason?: string; detail?: string },
+    signal?: AbortSignal,
+  ): Promise<{ verdict: "approve" | "deny" | "unavailable"; reason: string }> {
+    if (signal?.aborted) return { verdict: "unavailable", reason: "the turn was stopped before the review started" };
+    let profile: { provider: Provider; cfg: Config; seesImages: boolean; maxChars?: number; providerId: string } | null;
+    try {
+      profile = this.reviewerProfile();
+    } catch (error) {
+      return { verdict: "unavailable", reason: error instanceof Error ? error.message : String(error) };
+    }
+    if (!profile) return { verdict: "unavailable", reason: "no reviewer model is set in settings" };
+    const startedMs = Date.now();
+    const result = await reviewApproval(profile.provider, profile.cfg, request, { signal, timeoutMs: 20_000 });
+    this.recordReviewUsage(result, Date.now() - startedMs);
+    if (!result.ok) return { verdict: "unavailable", reason: result.reason };
+    return { verdict: result.approve ? "approve" : "deny", reason: result.reason };
+  }
+
   private async executeTool(tc: ToolCall, signal?: AbortSignal): Promise<ChatMessage> {
     this.meta.toolCalls++;
     // A disabled tool is refused here as well as left out of the definitions: a model can still
@@ -2509,6 +2720,8 @@ export class Agent {
       return { role: "tool", tool_call_id: tc.id, content: `[nexon] tool not run: ${why}.` };
     }
     if (tc.name === TOOL_SEARCH_NAME) return this.executeToolSearch(tc);
+    if (tc.name === SKILL_SEARCH_NAME) return this.executeSkillSearch(tc);
+    if (tc.name === CODE_TOOL_NAME) return this.executeCodeTool(tc, signal);
     if (tc.name === GOAL_TOOL_NAME) return this.executeGoal(tc);
     if (tc.name === AGENT_TOOL_NAME) return this.executeAgentTool(tc, signal);
     if (tc.name === SEND_MESSAGE_TOOL_NAME) return this.executeSendMessage(tc, signal);
@@ -2790,7 +3003,7 @@ export class Agent {
     const shown = raw.trim();
     let key = shown;
     try {
-      key = resolvePath(this.cfg.workdir, shown).absolute;
+      key = resolvePath(this.cfg.workdir, shown, this.extraDirs).absolute;
     } catch {
       // The path no longer resolves; the words the tool accepted still identify it.
     }
@@ -2809,7 +3022,7 @@ export class Agent {
       ? (args as Record<string, unknown>).path
       : undefined;
     try {
-      this.recentFiles = recordRecentFile(this.recentFiles, resolvePath(this.cfg.workdir, raw).absolute);
+      this.recentFiles = recordRecentFile(this.recentFiles, resolvePath(this.cfg.workdir, raw, this.extraDirs).absolute);
     } catch {
       // The tool accepted it, but a path that no longer resolves is not worth restoring.
     }
@@ -3110,7 +3323,7 @@ export class Agent {
         this.loadingOn(),
         // Memory travels as the last context message (withMemory), not inside the system prompt.
         true,
-      ) + (this.reviewOffered() ? `\n\n${REVIEW_NOTE}` : "") + this.promptSuffixText, sshNow),
+      ) + (this.reviewOffered() ? `\n\n${REVIEW_NOTE}` : "") + this.globalInstructionsNote() + this.extraDirsNote() + this.promptSuffixText, sshNow),
     };
   }
 
@@ -3215,7 +3428,21 @@ export class Agent {
       : Number.POSITIVE_INFINITY;
     // Read once per turn, so a change in the settings page applies to the next message and never
     // mid-turn. Absent means on.
-    const autoCompact = loadSettings(this.home).auto_compact !== false;
+    const settings = loadSettings(this.home);
+    const autoCompact = settings.auto_compact !== false;
+    // A session-wide token budget, counted over everything this conversation has sent and received.
+    const rawBudget = settings.token_budget;
+    const tokenBudget = typeof rawBudget === "number" && Number.isInteger(rawBudget) && rawBudget > 0 ? rawBudget : null;
+    const tokensUsed = (): number => this.meta.inputTokens + this.meta.outputTokens;
+    const tokenBudgetReached = (): boolean => tokenBudget !== null && tokensUsed() >= tokenBudget;
+    const stopForTokenBudget = (): RunResult | null => {
+      if (tokenBudget === null || tokensUsed() < tokenBudget) return null;
+      const stopped = `[nexon] token budget reached: this session has used ${tokensUsed()} of ${tokenBudget} tokens. Raise or clear the token budget in Settings to continue.`;
+      this.observe("token_budget", { used: tokensUsed(), budget: tokenBudget });
+      this.observe("turn_end", { status: "token_budget" });
+      this.writeResultReport("failed", finalReply || lastReply);
+      return { reply: stopped, meta: this.meta, status: "token_budget" };
+    };
     // The memory block is read once per turn and sent as the last context message of each call.
     const memoryText = this.memoryText();
     // How many tool rounds apart automatic reviews run, read once per turn like the settings above.
@@ -3240,6 +3467,7 @@ export class Agent {
     // limits are checked at its top. A message put into the conversation with no call to read it
     // would get no answer, so it is left unread for the caller to pass on.
     const roomForAnotherCall = (): boolean => this.meta.turn + 1 < turnLimit
+      && !tokenBudgetReached()
       && (this.cfg.maxCostUsd === null || this.meta.costUsd < this.cfg.maxCostUsd);
     try {
       for (;;) {
@@ -3264,6 +3492,8 @@ export class Agent {
           this.writeResultReport("failed", finalReply || lastReply);
           return { reply: finalReply || lastReply, meta: this.meta, status: "max_cost" };
         }
+        const budgetStop = stopForTokenBudget();
+        if (budgetStop) return budgetStop;
 
         // If large tool results from an earlier round pushed the calibrated transcript size past
         // the fold threshold before the next call, compact upfront instead of hitting an overflow.
@@ -3328,6 +3558,12 @@ export class Agent {
               this.transcript.save();
               this.writeResultReport("failed", stopped);
               return { reply: stopped, meta: this.meta, status: "error" };
+            }
+            // Also checked on an output-limit continuation: no extra model call past the budget.
+            const innerBudgetStop = stopForTokenBudget();
+            if (innerBudgetStop) {
+              this.transcript.save();
+              return innerBudgetStop;
             }
             // The wait a person sees begins here, before the model's first word: the service times
             // the thought from this moment. A continuation restarts it, so the timings it reports

@@ -242,6 +242,9 @@ export function forkSession(
     if (typeof record.model === "string" && record.model) changes.model = record.model;
     if (typeof record.provider_id === "string" && record.provider_id) changes.provider_id = record.provider_id;
     if (typeof record.mode === "string" && record.mode) changes.mode = record.mode;
+    if (Array.isArray(record.extra_dirs) && record.extra_dirs.length > 0) changes.extra_dirs = [...record.extra_dirs];
+    if (record.worktree === true) changes.worktree = true;
+    if (typeof record.worktree_branch === "string" && record.worktree_branch) changes.worktree_branch = record.worktree_branch;
     // An open source keeps its effort in memory; a later fork of this fork still finds it here.
     const effort = reasoningEffort ?? record.reasoning_effort;
     if (typeof effort === "string" && effort) changes.reasoning_effort = effort;

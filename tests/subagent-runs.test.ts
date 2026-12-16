@@ -483,6 +483,7 @@ test("the agent tool hands a task to a fresh context and returns its report fram
   let h: Harness | null = null;
   try {
     fs.writeFileSync(path.join(project, "notes.txt"), "the probe\n", "utf8");
+    fs.writeFileSync(path.join(project, "AGENTS.md"), "# project rules\n", "utf8");
     h = await openHarness(home, provider);
     const sessionId = await openSession(h, project);
     const stream = until(h, sessionId, (event) => event.type === "idle");
@@ -502,6 +503,13 @@ test("the agent tool hands a task to a fresh context and returns its report fram
     const folder = path.join(new SessionStore(home).dir(sessionId), "log", "subagents");
     const run = readRuns(folder)[0];
     assert.equal(run.id, start.id);
+    // The child inherits the project's instruction-file list in its system prompt.
+    const childTranscript = JSON.parse(fs.readFileSync(
+      path.join(new SessionStore(home).dir(sessionId), "subagents", run.id, "transcript.json"),
+      "utf8",
+    )) as ChatMessage[];
+    const childSystem = childTranscript.find((message) => message.role === "system");
+    assert.match(String(childSystem?.content ?? ""), /AGENTS\.md/, "the project instruction file is named for the child");
     const trace = traceToUiEvents(readTrace(path.join(folder, `${run.id}.jsonl`), {}).records);
     assert.equal(trace[0].type, "user");
     assert.equal(trace[0].text, "Look at notes.txt");
@@ -548,6 +556,7 @@ test("a background sub-agent launches at once, and its report comes back as a tu
   let h: Harness | null = null;
   try {
     fs.writeFileSync(path.join(project, "notes.txt"), "the probe\n", "utf8");
+    fs.writeFileSync(path.join(project, "AGENTS.md"), "# project rules\n", "utf8");
     h = await openHarness(home, provider);
     const sessionId = await openSession(h, project);
     const first = until(h, sessionId, (event) => event.type === "idle");

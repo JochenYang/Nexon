@@ -7,7 +7,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { isPluginName, isRelativeInside } from "./plugins.js";
+import { isPluginName, isRelativeInside, type PluginInterface } from "./plugins.js";
 import { atomicWriteJson, restrictFileToCurrentUser } from "./providers/store.js";
 
 /** The public catalogue's address (the one allowed spelling of it in this code). */
@@ -38,6 +38,8 @@ export interface MarketplaceEntry {
   descriptionI18n?: Record<string, string>;
   /** Only an https address is kept. */
   icon?: string;
+  /** Presentation metadata of the installed plugin when its manifest declares `interface`. */
+  interface?: PluginInterface;
   /** The catalogue's own name for the group; "" when it gives none. */
   category: string;
   surfaces: Surface[];

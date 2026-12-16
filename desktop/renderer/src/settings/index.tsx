@@ -26,6 +26,7 @@ import {
   Server,
   Settings2,
   SquareTerminal,
+  UserRound,
   Wrench,
   type LucideIcon,
 } from "lucide-react";
@@ -45,11 +46,13 @@ import { DataPage, ToolsPage } from "./pages/tools";
 import { RemotePage } from "./pages/remote";
 import { ComputerPage } from "./pages/computer";
 import { BrowserPage } from "./pages/browser";
+import { PersonalizationPage } from "./pages/personalization";
 import { settingsCommands } from "./entries";
 import { useSettingsStrings } from "./use-settings-strings";
 
 export type SettingsPageId =
   | "general"
+  | "personalization"
   | "appearance"
   | "shortcuts"
   | "terminal"
@@ -65,6 +68,7 @@ export type SettingsPageId =
 
 /** The pages, in the order the sidebar shows them. */
 const PAGES: { id: SettingsPageId; title: string; lede: string; icon: LucideIcon }[] = [  { id: "general", title: "pageGeneral", lede: "pageGeneralLede", icon: Settings2 },
+  { id: "personalization", title: "pagePersonalization", lede: "pagePersonalizationLede", icon: UserRound },
   { id: "appearance", title: "pageAppearance", lede: "pageAppearanceLede", icon: Palette },
   { id: "shortcuts", title: "pageShortcuts", lede: "pageShortcutsLede", icon: Keyboard },
   { id: "terminal", title: "pageTerminal", lede: "pageTerminalLede", icon: SquareTerminal },
@@ -190,8 +194,9 @@ export function SettingsWindow({
           data-settings-scroll
           style={{ scrollbarGutter: "stable" }}
         >
-          <div className={cn("mx-auto flex w-full flex-col gap-4", page === "models" ? "md:min-h-[32rem] md:min-w-0 md:flex-1" : "max-w-3xl")}>
+          <div className={cn("mx-auto flex w-full flex-col gap-4", page === "models" || page === "personalization" ? "md:min-h-[32rem] md:min-w-0 md:flex-1" : "max-w-3xl")}>
             {page === "general" ? <GeneralPage settings={settings} change={change} /> : null}
+            {page === "personalization" ? <PersonalizationPage /> : null}
             {page === "appearance" ? <AppearancePage settings={settings} change={change} /> : null}
             {page === "shortcuts" ? <ShortcutsPage settings={settings} change={change} /> : null}
             {page === "terminal" ? <TerminalPage settings={settings} change={change} /> : null}
@@ -205,7 +210,7 @@ export function SettingsWindow({
             {page === "computer" ? <ComputerPage settings={settings} change={change} /> : null}
             {page === "browser" ? <BrowserPage settings={settings} change={change} /> : null}
             {page === "extensions" ? <ExtensionsPage /> : null}
-            {page === "data" ? <DataPage overview={overview} settings={settings} /> : null}
+            {page === "data" ? <DataPage overview={overview} settings={settings} session={session} /> : null}
           </div>
         </div>
       </div>

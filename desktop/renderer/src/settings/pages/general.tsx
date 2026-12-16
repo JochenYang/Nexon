@@ -21,6 +21,24 @@ export interface ChoicePageProps {
 export function GeneralPage({ settings, change }: ChoicePageProps) {
   const { t } = useSettingsStrings();
   const [note, setNote] = useState("");
+  const savedBudget = typeof settings.token_budget === "number" ? settings.token_budget : null;
+  const [budgetText, setBudgetText] = useState(() => (savedBudget !== null ? String(savedBudget) : ""));
+  useEffect(() => {
+    setBudgetText(savedBudget !== null ? String(savedBudget) : "");
+  }, [savedBudget]);
+  const commitBudget = () => {
+    const trimmed = budgetText.trim();
+    if (trimmed === "") {
+      if (savedBudget !== null) void change("token_budget", null);
+      return;
+    }
+    const parsed = /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 1_000_000_000) {
+      setBudgetText(savedBudget !== null ? String(savedBudget) : "");
+      return;
+    }
+    if (parsed !== savedBudget) void change("token_budget", parsed);
+  };
   const savedRetries = typeof settings.model_max_retries === "number" ? settings.model_max_retries : null;
   const [customRetriesMode, setCustomRetriesMode] = useState(
     () => savedRetries !== null && !RETRY_PRESETS.has(savedRetries),
@@ -91,6 +109,22 @@ export function GeneralPage({ settings, change }: ChoicePageProps) {
               <SelectItem value="95">95%</SelectItem>
             </SelectContent>
           </Select>
+        </Row>
+        <Row label={t("tokenBudget")} hint={t("tokenBudgetHint")}>
+          <Input
+            value={budgetText}
+            onChange={setBudgetText}
+            onBlur={commitBudget}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") commitBudget();
+              else if (event.key === "Escape") setBudgetText(savedBudget !== null ? String(savedBudget) : "");
+            }}
+            className="w-36"
+            inputMode="numeric"
+            aria-label={t("tokenBudget")}
+            placeholder={t("tokenBudgetUnlimited")}
+            data-testid="token-budget-input"
+          />
         </Row>
         <Row label={t("modelMaxRetries")} hint={t("modelMaxRetriesHint")}>
           <div className="flex items-center gap-2">

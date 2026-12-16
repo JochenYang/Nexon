@@ -67,6 +67,8 @@ export interface SubagentDefinition {
   /** Tool names it may use; null means every tool. */
   tools: string[] | null;
   instructions: string;
+  /** Whether the project's instruction files (AGENTS.md / CLAUDE.md) are listed in its prompt too. */
+  inheritInstructions?: boolean;
 }
 
 /**
@@ -79,6 +81,8 @@ export interface SubagentProfile extends SubagentDefinition {
   effort?: ReasoningEffort;
   builtIn: boolean;
   plugin?: string;
+  /** True unless the person turned project instruction inheritance off for this sub-agent. */
+  inheritInstructions: boolean;
 }
 
 /** One agent file of a plugin, as it turned out when read. */
@@ -102,6 +106,8 @@ export interface SubagentSetting {
   effort?: ReasoningEffort;
   tools?: string[];
   instructions?: string;
+  /** False stops the project's AGENTS.md / CLAUDE.md list from reaching this sub-agent. */
+  inherit_instructions?: boolean;
 }
 
 /** Where a built-in sub-agent sends to; every other field is fixed by the built-in. */
@@ -234,6 +240,11 @@ function parseSetting(row: unknown, home: string, requireProvider: boolean): Sub
   const effort = effortOf(record.effort);
   const tools = toolsOf(record.tools);
   const instructions = instructionsOf(record.instructions);
+  const inheritRaw = record.inherit_instructions;
+  if (inheritRaw !== undefined && typeof inheritRaw !== "boolean") {
+    throw new Error("A sub-agent's inherit_instructions must be a boolean.");
+  }
+  const inheritInstructions = inheritRaw === undefined ? true : inheritRaw;
   return {
     name,
     description,
@@ -242,6 +253,7 @@ function parseSetting(row: unknown, home: string, requireProvider: boolean): Sub
     ...(effort !== undefined ? { effort } : {}),
     ...(tools !== undefined ? { tools } : {}),
     ...(instructions !== undefined ? { instructions } : {}),
+    ...(inheritInstructions ? {} : { inherit_instructions: false }),
   };
 }
 
@@ -312,6 +324,7 @@ function profileOf(definition: SubagentDefinition, builtIn: boolean, override?: 
     description: definition.description,
     tools: definition.tools === null ? null : [...definition.tools],
     instructions: definition.instructions,
+    inheritInstructions: definition.inheritInstructions !== false,
     ...(override?.model !== undefined ? { model: override.model } : {}),
     ...(override?.provider !== undefined ? { provider: override.provider } : {}),
     ...(override?.effort !== undefined ? { effort: override.effort } : {}),
@@ -394,6 +407,7 @@ function readAgentFile(plugin: Plugin, file: string, taken: Set<string>): AgentF
       description,
       tools,
       instructions,
+      inheritInstructions: true,
       builtIn: false,
       plugin: plugin.name,
     },
@@ -477,7 +491,13 @@ export function listSubagents(home: string, opts?: { plugins?: Plugin[] }): Suba
   const list: SubagentProfile[] = [
     ...BUILTIN_SUBAGENTS.map((row) => profileOf(row, true, overrides[row.name])),
     ...readSettings(home).map((row) => profileOf(
-      { name: row.name, description: row.description, tools: row.tools ?? null, instructions: row.instructions ?? "" },
+      {
+        name: row.name,
+        description: row.description,
+        tools: row.tools ?? null,
+        instructions: row.instructions ?? "",
+        inheritInstructions: row.inherit_instructions !== false,
+      },
       false,
       { model: row.model, provider: row.provider, effort: row.effort },
     )),
@@ -502,7 +522,13 @@ export function resolveSubagent(home: string, name: string, opts?: { plugins?: P
   const installed = readSettings(home).find((row) => row.name === wanted);
   if (installed) {
     return profileOf(
-      { name: installed.name, description: installed.description, tools: installed.tools ?? null, instructions: installed.instructions ?? "" },
+      {
+        name: installed.name,
+        description: installed.description,
+        tools: installed.tools ?? null,
+        instructions: installed.instructions ?? "",
+        inheritInstructions: installed.inherit_instructions !== false,
+      },
       false,
       { model: installed.model, provider: installed.provider, effort: installed.effort },
     );

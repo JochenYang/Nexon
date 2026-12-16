@@ -200,6 +200,40 @@ test("a named sub-agent runs on its own provider, model, effort and instructions
   }
 });
 
+test("a sub-agent inherits the project's instruction files unless the profile turns it off", async () => {
+  const server = await modelServer();
+  const home = tempDir();
+  const work = tempDir("nexon-subagent-inherit-");
+  try {
+    fs.writeFileSync(path.join(work, "AGENTS.md"), "# project rules\n", "utf8");
+    const task = writeTask(home);
+    const config = writeConfig(home, server.url, "base-model");
+    saveProvider(home, {
+      id: "p-default", name: "Default", protocol: "openai-chat",
+      apiBase: `${server.url}/v1`, models: [{ id: "base-model" }],
+    });
+    saveSettings({
+      subagents: [
+        { name: "inherits", description: "Inherits project instructions" },
+        { name: "opts-out", description: "Does not inherit", inherit_instructions: false },
+      ],
+    }, home);
+
+    const baseArgs = ["--task-file", task, "--workdir", work, "--config", config, "--trust", "--quiet"];
+    const inherits = await runCli([...baseArgs, "--session", path.join(home, "s1"), "--subagent", "inherits"], home);
+    assert.equal(inherits.status, 0, inherits.stderr);
+    assert.match(systemText(server.bodies.at(-1) as Body), /AGENTS\.md/, "the instruction file is listed in the child's system prompt");
+
+    const optsOut = await runCli([...baseArgs, "--session", path.join(home, "s2"), "--subagent", "opts-out"], home);
+    assert.equal(optsOut.status, 0, optsOut.stderr);
+    assert.doesNotMatch(systemText(server.bodies.at(-1) as Body), /AGENTS\.md/, "the opt-out keeps the list out");
+  } finally {
+    cleanup(home);
+    cleanup(work);
+    await server.close();
+  }
+});
+
 test("an unknown --subagent is a one-line usage error with exit 2", async () => {
   const home = tempDir();
   try {

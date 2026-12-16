@@ -3038,7 +3038,7 @@ export const BROWSER_OPEN_SCHEME = '"open" needs a url that starts with http:// 
  * a scheduled run) all ask this one question, so they cannot drift apart.
  */
 const TOOLS_WITH_A_VERDICT: ReadonlySet<string> = new Set([
-  "read", "grep", "find", "session_search", "memory", "browser", "write", "edit", "schedule", "computer",
+  "read", "grep", "find", "session_search", "memory", "browser", "write", "edit", "schedule", "computer", "code", "skill_search",
 ]);
 
 export function hasBuiltinVerdict(name: string | undefined): boolean {
@@ -3068,6 +3068,7 @@ export function decideBuiltinTool(
   const row = args && typeof args === "object" && !Array.isArray(args)
     ? args as Record<string, unknown>
     : {};
+  if (name === "skill_search") return { action: "allow" };
   if (name === "read" || name === "grep" || name === "find" || name === "session_search") {
     const target = typeof row.path === "string" ? row.path : "";
     if (target && resolvesToCredential(target, cwd)) return { action: "deny", reason: "credential" };
@@ -3108,6 +3109,13 @@ export function decideBuiltinTool(
     if (mode === "plan") return { action: "deny", reason: "plan" };
     if (mode === "confirm") return { action: "ask", reason: "confirm" };
     if (mode === "autonomous" && computerBatchRisk(args, scope ?? "")) return { action: "ask", reason: "risky" };
+    return { action: "allow" };
+  }
+  if (name === "code") {
+    // A program that calls the file tools follows the write rule: plan refuses, confirm asks,
+    // autonomous and full let it run (its inner calls keep each tool's own path and credential rules).
+    if (mode === "plan") return { action: "deny", reason: "plan" };
+    if (mode === "confirm") return { action: "ask", reason: "confirm" };
     return { action: "allow" };
   }
   if (name === "write" || name === "edit" || name === "schedule") {

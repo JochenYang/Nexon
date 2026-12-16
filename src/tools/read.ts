@@ -61,6 +61,8 @@ export const READ_TOOL = {
 
 export interface ReadOptions {
   workdir: string;
+  /** Extra writable directories: absolute paths inside them are accepted too. */
+  extraDirs?: string[];
   /** The turn's abort signal: stops reading and truncating a large file. */
   signal?: AbortSignal;
 }
@@ -201,7 +203,7 @@ export function runRead(rawArgs: unknown, options: ReadOptions): ReadOutcome {
     if (options.signal?.aborted) {
       return { ok: false, text: "[read] the turn was interrupted." };
     }
-    const resolved = resolvePath(options.workdir, args.path);
+    const resolved = resolvePath(options.workdir, args.path, options.extraDirs);
     let stat: fs.Stats;
     try {
       stat = fs.statSync(resolved.absolute);

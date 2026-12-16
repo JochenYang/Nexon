@@ -248,6 +248,8 @@ export const GREP_TOOL = {
 
 export interface GrepOptions {
   workdir: string;
+  /** Extra writable directories: absolute paths inside them are accepted too. */
+  extraDirs?: string[];
   /** Test seam: how long one regex match may run before its worker is terminated (default 10s). */
   regexTimeoutMs?: number;
   /** Test seam: how long the whole search may run before partial results are returned (default 60s). */
@@ -377,7 +379,13 @@ export async function runGrep(rawArgs: unknown, options: GrepOptions): Promise<G
     if (signal?.aborted) {
       return { ok: false, text: "[grep] the turn was interrupted." };
     }
-    const root = resolvePath(options.workdir, args.path);
+    const root = resolvePath(options.workdir, args.path, options.extraDirs);
+    const relToWorkdir = path.relative(path.resolve(options.workdir), root.absolute);
+    const inWorkdir = relToWorkdir === "" || (!relToWorkdir.startsWith("..") && !path.isAbsolute(relToWorkdir));
+    const boundary = inWorkdir ? options.workdir : root.absolute;
+    const showFile = (absolutePath: string): string => (inWorkdir
+      ? displayPath(options.workdir, absolutePath)
+      : `${root.relative.replace(/\/+$/, "")}/${path.relative(root.absolute, absolutePath).split(path.sep).join("/")}`);
     let files: SearchFile[];
     let gitignore = true;
     let listingTruncated = false;
@@ -392,7 +400,7 @@ export async function runGrep(rawArgs: unknown, options: GrepOptions): Promise<G
     }
 
     if (stat.isFile()) {
-      const info = linkInfo(root.absolute, options.workdir);
+      const info = linkInfo(root.absolute, boundary);
       if (info.credential) {
         skippedCredential = 1;
         files = [];
@@ -405,7 +413,7 @@ export async function runGrep(rawArgs: unknown, options: GrepOptions): Promise<G
         files = [{ absolute: root.absolute, display: root.relative }];
       }
     } else if (stat.isDirectory()) {
-      const listing = await listFiles(root.absolute, options.workdir, signal, deadline);
+      const listing = await listFiles(root.absolute, boundary, signal, deadline);
       gitignore = listing.gitignore;
       listingTruncated = listing.truncated;
       // A listing that stopped because the overall limit passed is a partial result for that reason.
@@ -422,7 +430,7 @@ export async function runGrep(rawArgs: unknown, options: GrepOptions): Promise<G
       }
       files = filtered.kept.map((relative) => ({
         absolute: path.join(root.absolute, relative),
-        display: displayPath(options.workdir, path.join(root.absolute, relative)),
+        display: showFile(path.join(root.absolute, relative)),
       }));
     } else {
       return { ok: false, text: `[grep] ${root.relative}: not a regular file or directory.` };
@@ -462,7 +470,7 @@ export async function runGrep(rawArgs: unknown, options: GrepOptions): Promise<G
       // What the listing says about a tracked file is the index's mode from when it was added:
       // one swapped for a symlink since, or a folder swapped for a junction, still lists as an
       // ordinary file. The real path is what gets read, so it is checked again here.
-      const info = linkInfo(file.absolute, options.workdir);
+      const info = linkInfo(file.absolute, boundary);
       if (info.credential || info.outside) {
         if (info.credential) skippedCredential += 1;
         else skippedOutside += 1;

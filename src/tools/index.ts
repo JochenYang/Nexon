@@ -180,6 +180,14 @@ function redactArgs(name: string, args: unknown): unknown {
   if (name === "memory") {
     return { action: args.action, name: args.name, type: args.type, bytes: textBytes(args.body) };
   }
+  // A code program may hold anything the model read; the card states its size and rationale, while
+  // the approval reviewer receives the bounded source separately.
+  if (name === "code") {
+    return {
+      chars: typeof args.code === "string" ? args.code.length : 0,
+      ...(typeof args.rationale === "string" ? { rationale: args.rationale.slice(0, 120) } : {}),
+    };
+  }
   // Browser text typed into a page may be a password, so only its length is shown. Clicked text is
   // the page's own label and is what an approval card needs to say.
   if (name === "browser") {
@@ -228,6 +236,8 @@ export interface BuiltinToolOptions {
   websearch?: WebsearchOptions;
   /** The session workdir; required by the five file tools. */
   workdir?: string;
+  /** Extra writable directories: absolute paths inside them are accepted by the five file tools. */
+  extraDirs?: string[];
   /** Which home and folder the memory tool works in; trust is resolved from them. */
   memory?: MemoryOptions;
   /** Where `session_search` reads saved sessions from. */
@@ -277,23 +287,23 @@ export async function runBuiltinTool(
   }
   if (name === "read") {
     if (!options.workdir) return missingWorkdir(name);
-    return runRead(args, { workdir: options.workdir, signal });
+    return runRead(args, { workdir: options.workdir, extraDirs: options.extraDirs, signal });
   }
   if (name === "write") {
     if (!options.workdir) return missingWorkdir(name);
-    return runWrite(args, { workdir: options.workdir, signal });
+    return runWrite(args, { workdir: options.workdir, extraDirs: options.extraDirs, signal });
   }
   if (name === "edit") {
     if (!options.workdir) return missingWorkdir(name);
-    return runEdit(args, { workdir: options.workdir, signal });
+    return runEdit(args, { workdir: options.workdir, extraDirs: options.extraDirs, signal });
   }
   if (name === "grep") {
     if (!options.workdir) return missingWorkdir(name);
-    return runGrep(args, { workdir: options.workdir, signal });
+    return runGrep(args, { workdir: options.workdir, extraDirs: options.extraDirs, signal });
   }
   if (name === "find") {
     if (!options.workdir) return missingWorkdir(name);
-    return runFind(args, { workdir: options.workdir, signal });
+    return runFind(args, { workdir: options.workdir, extraDirs: options.extraDirs, signal });
   }
   if (name === "fetch") {
     // The gate hears the label, not these arguments, so the destination is checked again here:

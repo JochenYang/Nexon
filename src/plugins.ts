@@ -28,10 +28,81 @@ import { gitEnvironment, resolveTrustedBinary } from "./trusted-bin.js";
 
 export type PluginScope = "user" | "project";
 
+/**
+ * Presentation metadata a plugin may declare under `interface` in its manifest: what the
+ * extensions page shows about it and the prompt a person can put into the composer with one click.
+ * Every field is optional; unknown keys are ignored so newer manifests keep installing.
+ */
+export interface PluginInterface {
+  displayName?: string;
+  shortDescription?: string;
+  description?: string;
+  category?: string;
+  capabilities?: string[];
+  defaultPrompt?: string;
+  composerIcon?: string;
+  logo?: string;
+  brandColor?: string;
+  developerName?: string;
+}
+
+const MAX_INTERFACE_TEXT = 4000;
+const MAX_INTERFACE_SHORT = 240;
+const MAX_INTERFACE_IMAGE = 1000;
+const MAX_INTERFACE_CAPABILITIES = 24;
+
+function interfaceText(value: unknown, field: string, max: number): string {
+  if (typeof value !== "string" || value.trim() === "" || value.length > max) {
+    throw manifestError(`interface.${field}`, `must be a non-empty string of at most ${max} characters`);
+  }
+  return value.trim();
+}
+
+function parseInterface(raw: unknown): PluginInterface {
+  if (!isRecord(raw)) throw manifestError("interface", "must be an object");
+  const out: PluginInterface = {};
+  const strings: Array<[keyof PluginInterface, string, number]> = [
+    ["displayName", "displayName", MAX_INTERFACE_SHORT],
+    ["shortDescription", "shortDescription", MAX_INTERFACE_SHORT],
+    ["description", "description", MAX_INTERFACE_TEXT],
+    ["category", "category", MAX_INTERFACE_SHORT],
+    ["developerName", "developerName", MAX_INTERFACE_SHORT],
+    ["defaultPrompt", "defaultPrompt", MAX_INTERFACE_TEXT],
+    ["composerIcon", "composerIcon", MAX_INTERFACE_IMAGE],
+    ["logo", "logo", MAX_INTERFACE_IMAGE],
+  ];
+  for (const [key, field, max] of strings) {
+    if (raw[field] !== undefined) (out as Record<string, unknown>)[key] = interfaceText(raw[field], field, max);
+  }
+  if (raw.brandColor !== undefined) {
+    if (typeof raw.brandColor !== "string" || !/^#[0-9a-fA-F]{3,8}$/.test(raw.brandColor)) {
+      throw manifestError("interface.brandColor", "must be a hex colour such as #3366ff");
+    }
+    out.brandColor = raw.brandColor;
+  }
+  if (raw.capabilities !== undefined) {
+    if (!Array.isArray(raw.capabilities) || raw.capabilities.length > MAX_INTERFACE_CAPABILITIES) {
+      throw manifestError("interface.capabilities", `must be an array of at most ${MAX_INTERFACE_CAPABILITIES} strings`);
+    }
+    const caps: string[] = [];
+    raw.capabilities.forEach((value, index) => {
+      if (typeof value !== "string" || value.trim() === "" || value.length > 120) {
+        throw manifestError(`interface.capabilities[${index}]`, "must be a non-empty string of at most 120 characters");
+      }
+      const text = value.trim();
+      if (!caps.includes(text)) caps.push(text);
+    });
+    out.capabilities = caps;
+  }
+  return out;
+}
+
 export interface PluginManifest {
   name: string;
   version: string;
   description?: string;
+  /** Presentation metadata (display name, category, default prompt) from `interface`. */
+  interface?: PluginInterface;
   /**
    * The host surfaces this plugin uses. Absent means it is offered every surface the host has;
    * a name this host does not provide blocks the plugin, and the reason names the missing one.
@@ -319,6 +390,7 @@ export function validateManifest(raw: unknown): PluginManifest {
     }
     manifest.description = raw.description;
   }
+  if (raw.interface !== undefined) manifest.interface = parseInterface(raw.interface);
 
   if (raw.mcpServers !== undefined) {
     if (!isRecord(raw.mcpServers)) throw manifestError("mcpServers", "must be an object");

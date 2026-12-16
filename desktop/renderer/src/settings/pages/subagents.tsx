@@ -30,6 +30,9 @@ interface Profile {
   effort?: string;
   tools?: string[];
   instructions?: string;
+  inheritInstructions?: boolean;
+  /** The stored spelling of `inheritInstructions`, for the save request. */
+  inherit_instructions?: boolean;
 }
 
 /** One built-in sub-agent, as the service describes it. */
@@ -78,6 +81,7 @@ function readProfiles(value: unknown): Profile[] {
       ...(text(record.effort) ? { effort: text(record.effort) } : {}),
       ...(tools.length ? { tools } : {}),
       ...(text(record.instructions) ? { instructions: text(record.instructions) } : {}),
+      inheritInstructions: record.inherit_instructions !== false,
     });
   }
   return out;
@@ -167,7 +171,7 @@ export function SubagentsPage({ settings, change }: {
     setEditing(null);
     setError("");
     setArmed(false);
-    setDraft({ name: "", description: "" });
+    setDraft({ name: "", description: "", inheritInstructions: true });
   };
   const openEdit = (profile: Profile) => {
     setEditing(profile.name);
@@ -201,6 +205,7 @@ export function SubagentsPage({ settings, change }: {
       ...(draft.effort ? { effort: draft.effort } : {}),
       ...(draft.tools?.length ? { tools: draft.tools } : {}),
       ...(draft.instructions?.trim() ? { instructions: draft.instructions.trim() } : {}),
+      inherit_instructions: draft.inheritInstructions !== false,
     };
     // A list the service refuses stays open with its reason beside the button: closing here would
     // throw away what was typed, and the person would have to write it again to try once more.
@@ -514,6 +519,14 @@ function ProfileForm({ draft, setDraft, providers, modelsOf, error, armed, setAr
           className="text-body"
         />
       </Field>
+      <div className="space-y-1">
+        <Checkbox
+          checked={draft.inheritInstructions !== false}
+          onCheckedChange={(on) => setDraft({ ...draft, inheritInstructions: on })}
+          label={t("subagentInheritInstructions")}
+        />
+        <p className="text-caption text-tertiary" data-testid="subagent-inherit-instructions-hint">{t("subagentInheritInstructionsHint")}</p>
+      </div>
       {error ? <p className="text-caption text-pen-pink" data-testid="subagent-error">{error}</p> : null}
       <div className="flex items-center justify-between gap-2">
         <div>

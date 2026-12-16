@@ -61,6 +61,10 @@ function inside(root: string, candidate: string): boolean {
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
+function looksAbsolute(value: string): boolean {
+  return path.isAbsolute(value) || /^[A-Za-z]:[\\/]/.test(value) || /^[\\/]/.test(value);
+}
+
 /** Reject shapes that cannot be a workdir-relative path. */
 function relativeArgument(raw: unknown): string {
   if (typeof raw !== "string" || raw.trim() === "") {
@@ -71,7 +75,7 @@ function relativeArgument(raw: unknown): string {
   if (value.startsWith("~")) {
     toolError('paths starting with "~" are not allowed; use a path relative to the working directory');
   }
-  if (path.isAbsolute(value) || /^[A-Za-z]:[\\/]/.test(value) || /^[\\/]/.test(value)) {
+  if (looksAbsolute(value)) {
     toolError("absolute paths are not allowed; use a path relative to the working directory");
   }
   if (/(^|[\\/])\.\.([\\/]|$)/.test(value)) {
@@ -85,27 +89,104 @@ function relativeArgument(raw: unknown): string {
   return value;
 }
 
+/** The target with its deepest existing ancestor resolved, so an 8.3 or link spelling matches its root. */
+function canonicalizeTarget(absolute: string): string {
+  let current = absolute;
+  const tail: string[] = [];
+  for (;;) {
+    const real = canonical(current);
+    if (real !== null) return tail.length > 0 ? path.join(real, ...[...tail].reverse()) : real;
+    const parent = path.dirname(current);
+    if (parent === current) return absolute;
+    tail.push(path.basename(current));
+    current = parent;
+  }
+}
+
+/** An absolute argument may only name a file inside one of the session's added directories. */
+function absoluteRootFor(raw: string, extraDirs: readonly string[]): { lexical: string; root: string; absolute: string; walkTarget: string } {
+  if (raw.includes("\0")) toolError("the path contains a NUL byte");
+  if (raw.startsWith("~")) {
+    toolError('paths starting with "~" are not allowed; use a path inside an added directory');
+  }
+  if (process.platform === "win32") {
+    const rest = /^[A-Za-z]:[\\/]/.test(raw) ? raw.slice(2) : /^[\\/]/.test(raw) ? raw : raw;
+    if (rest.includes(":")) toolError('paths containing ":" are not allowed on Windows');
+  }
+  if (/(^|[\\/])\.\.([\\/]|$)/.test(raw)) {
+    toolError('paths containing ".." are not allowed; use a complete path');
+  }
+  const lexicalAbsolute = path.resolve(raw);
+  const walkTarget = canonicalizeTarget(lexicalAbsolute);
+  for (const extra of extraDirs) {
+    if (typeof extra !== "string" || extra.trim() === "") continue;
+    const lexical = path.resolve(extra);
+    const root = canonical(lexical) ?? lexical;
+    // Match by the resolved target: a junction inside the added folder that leads outside fails.
+    if (inside(root, walkTarget)) {
+      return { lexical, root, absolute: lexicalAbsolute, walkTarget };
+    }
+  }
+  toolError(extraDirs.some((extra) => typeof extra === "string" && extra.trim() !== "")
+    ? "absolute paths are only allowed inside an added directory"
+    : "absolute paths are not allowed; use a path relative to the working directory");
+}
+
+/** The components of `absolute` below the root, keeping the lexical spelling where possible so links stay visible. */
+function componentsBelow(lexical: string, root: string, absolute: string, target: string): string[] {
+  if (inside(lexical, absolute)) return path.relative(lexical, absolute).split(path.sep).filter(Boolean);
+  const parsed = path.parse(absolute);
+  const rest = absolute.slice(parsed.root.length).split(path.sep).filter(Boolean);
+  let prefix = parsed.root;
+  for (let index = 0; index < rest.length; index += 1) {
+    prefix = path.join(prefix, rest[index] ?? "");
+    const real = canonical(prefix);
+    const same = real !== null && (real === root || (process.platform === "win32" && real.toLowerCase() === root.toLowerCase()));
+    if (same) return rest.slice(index + 1);
+  }
+  return path.relative(root, target).split(path.sep).filter(Boolean);
+}
+
 /**
- * Resolve one model-supplied path against the workdir. The lexical check runs
- * before the disk is touched; the component walk then proves that every
- * existing link on the way stays inside.
+ * Resolve one model-supplied path against the workdir (or an added directory, for an absolute
+ * path). The lexical check runs before the disk is touched; the component walk then proves that
+ * every existing link on the way stays inside that same root.
  */
-export function resolvePath(workdir: string, raw: unknown): ResolvedPath {
+export function resolvePath(workdir: string, raw: unknown, extraDirs: readonly string[] = []): ResolvedPath {
   if (typeof workdir !== "string" || workdir.trim() === "") {
     toolError("the working directory is not configured");
   }
-  const value = relativeArgument(raw);
-  const lexicalRoot = path.resolve(workdir);
-  const root = canonical(lexicalRoot) ?? lexicalRoot;
-  const absolute = path.resolve(lexicalRoot, value);
-  if (!inside(lexicalRoot, absolute)) {
-    toolError("the path resolves outside the working directory");
+  if (typeof raw !== "string") toolError('a non-empty "path" is required');
+  const lexWorkdir = path.resolve(workdir);
+  const isAbsolute = looksAbsolute(raw);
+  let lexicalRoot: string;
+  let root: string;
+  let absolute: string;
+  let walkTarget = "";
+  if (isAbsolute) {
+    const chosen = absoluteRootFor(raw, extraDirs);
+    lexicalRoot = chosen.lexical;
+    root = chosen.root;
+    // The returned path keeps the spelling the model gave, so a link stays visible to the
+    // credential-link check and to what the approval card shows.
+    absolute = chosen.absolute;
+    walkTarget = chosen.walkTarget;
+  } else {
+    const value = relativeArgument(raw);
+    lexicalRoot = lexWorkdir;
+    root = canonical(lexicalRoot) ?? lexicalRoot;
+    absolute = path.resolve(lexicalRoot, value);
+    if (!inside(lexicalRoot, absolute)) {
+      toolError("the path resolves outside the working directory");
+    }
   }
 
   // Walk the components that exist, following a symlink only after its target
   // has been proven to stay inside. This catches junctions and 8.3 names, and
   // it also catches a broken symlink that a later mkdir would otherwise follow.
-  const parts = path.relative(lexicalRoot, absolute).split(path.sep).filter(Boolean);
+  const parts = isAbsolute
+    ? componentsBelow(lexicalRoot, root, absolute, walkTarget)
+    : path.relative(inside(lexicalRoot, absolute) ? lexicalRoot : root, absolute).split(path.sep).filter(Boolean);
   let current = root;
   for (const part of parts) {
     current = path.join(current, part);
@@ -129,7 +210,8 @@ export function resolvePath(workdir: string, raw: unknown): ResolvedPath {
   if (!inside(root, current)) {
     toolError("the path resolves outside the working directory");
   }
-  return { absolute, relative: displayPath(lexicalRoot, absolute) };
+  const relative = inside(lexWorkdir, absolute) ? displayPath(lexWorkdir, absolute) : absolute.split(path.sep).join("/");
+  return { absolute, relative };
 }
 
 /** A path for a label or a tool result: relative to the workdir, `/` separated. */
@@ -198,34 +280,36 @@ export function isCredentialTarget(absolute: string): boolean {
   return linkInfo(absolute).credential;
 }
 
-/** Whether any component of `absolute` below `root` is a symbolic link or a directory junction. */
-function goesThroughLink(root: string, absolute: string): boolean {
-  const parts = path.relative(root, absolute).split(path.sep).filter(Boolean);
-  let current = root;
-  for (const part of parts) {
-    current = path.join(current, part);
-    let stat: fs.Stats;
-    try {
-      stat = fs.lstatSync(current);
-    } catch {
-      return false; // The rest does not exist yet, so nothing there is a link.
-    }
-    if (stat.isSymbolicLink()) return true;
-  }
-  return false;
-}
-
 /**
  * Whether a path reaches a credential file through a link: `notes.txt` pointing at `.env`, a
  * folder link that leads to one, or a credential's own name that is a link to another one. `write`
  * and `edit` may still name a credential file directly — a person edits their own `.env` — but a
  * link would make the approval card show one path while another is read and written.
  */
-export function reachesCredentialThroughLink(absolute: string, workdir: string): boolean {
+export function reachesCredentialThroughLink(absolute: string, workdir: string, extraDirs: readonly string[] = []): boolean {
   const real = canonical(absolute);
   if (real === null || !isCredentialFile(real)) return false;
-  const root = canonical(path.resolve(workdir)) ?? path.resolve(workdir);
-  return goesThroughLink(root, absolute);
+  const abs = path.resolve(absolute);
+  const target = canonicalizeTarget(abs);
+  for (const candidate of [workdir, ...extraDirs]) {
+    if (typeof candidate !== "string" || candidate.trim() === "") continue;
+    const lexical = path.resolve(candidate);
+    const root = canonical(lexical) ?? lexical;
+    if (!inside(lexical, abs) && !inside(root, target) && !inside(lexical, target)) continue;
+    let current = root;
+    for (const part of componentsBelow(lexical, root, abs, target)) {
+      current = path.join(current, part);
+      let stat: fs.Stats;
+      try {
+        stat = fs.lstatSync(current);
+      } catch {
+        return false; // The rest does not exist yet, so nothing there is a link.
+      }
+      if (stat.isSymbolicLink()) return true;
+    }
+    return false;
+  }
+  return false;
 }
 
 export interface FileListing {

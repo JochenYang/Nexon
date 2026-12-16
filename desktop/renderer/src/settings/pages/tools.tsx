@@ -8,7 +8,7 @@
 
 import { Fragment, useEffect, useRef, useState } from "react";
 import { BookOpen, Server, Webhook, Wrench, type LucideIcon } from "lucide-react";
-import { api, type HookRow, type McpServerRow, type Overview, type SessionRow, type SessionState } from "../../api";
+import { api, type AgentImportSource, type HookRow, type McpServerRow, type Overview, type SessionRow, type SessionState } from "../../api";
 import { Button } from "@/components/motion/button";
 import { Alert, AlertContent, AlertDescription, AlertIcon, AlertTitle } from "@/components/motion/alert";
 import { Switch } from "@/components/motion/switch";
@@ -1186,9 +1186,179 @@ export function ToolsPage({ session, settings, change }: {
   );
 }
 
-export function DataPage({ overview, settings }: {
+/** Imports MCP servers, skills and instruction files found in other agents' config folders. */
+function ImportAgentsCard() {
+  const { t } = useSettingsStrings();
+  const [sources, setSources] = useState<AgentImportSource[] | null>(null);
+  const [picked, setPicked] = useState<Set<string>>(() => new Set());
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState<string | null>(null);
+  const [outcome, setOutcome] = useState<{ imported: number; skipped: number } | null>(null);
+  useEffect(() => {
+    let alive = true;
+    void api.agentImports()
+      .then((data) => { if (alive) { setSources(data.sources); setFailure(null); } })
+      .catch((error: unknown) => { if (alive) { setSources([]); setFailure(why(error)); } });
+    return () => { alive = false; };
+  }, []);
+  const toggle = (key: string) => setPicked((current) => {
+    const next = new Set(current);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    return next;
+  });
+  const apply = () => {
+    if (picked.size === 0) return;
+    const selections = new Map<string, string[]>();
+    for (const key of picked) {
+      const at = key.indexOf("\u0000");
+      const source = key.slice(0, at);
+      const item = key.slice(at + 1);
+      selections.set(source, [...(selections.get(source) ?? []), item]);
+    }
+    setBusy(true);
+    setFailure(null);
+    setOutcome(null);
+    void api.applyAgentImports([...selections.entries()].map(([source, items]) => ({ source, items })))
+      .then((result) => {
+        setOutcome({ imported: result.imported.length, skipped: result.skipped.length });
+        setPicked(new Set());
+        return api.agentImports().then((data) => setSources(data.sources));
+      })
+      .catch((error: unknown) => setFailure(why(error)))
+      .finally(() => setBusy(false));
+  };
+  const total = picked.size;
+  return (
+    <Card
+      title={t("cardImportAgents")}
+      actions={
+        <Button
+          size="sm"
+          variant="outline"
+          data-testid="import-agents-apply"
+          disabled={busy || total === 0}
+          onClick={apply}
+        >
+          {t("importSelected")}{total > 0 ? ` (${total})` : ""}
+        </Button>
+      }
+    >
+      <div className="px-4 py-3 text-caption text-muted-foreground">{t("importAgentsHint")}</div>
+      {failure ? (
+        <Alert data-testid="import-agents-failure" variant="destructive">
+          <AlertIcon />
+          <AlertContent>
+            <AlertTitle>{t("toolsReadFailed")}</AlertTitle>
+            <AlertDescription>{failure}</AlertDescription>
+          </AlertContent>
+        </Alert>
+      ) : null}
+      {outcome ? (
+        <div data-testid="import-agents-result" className="px-4 pb-2 text-caption text-pen-green">
+          {t("importResult", { imported: outcome.imported, skipped: outcome.skipped })}
+        </div>
+      ) : null}
+      {sources === null ? null : sources.length === 0 ? <Empty>{t("importAgentsNone")}</Empty> : sources.map((source) => (
+        <Fragment key={source.id}>
+          <div className="px-4 py-2 text-caption text-tertiary">{source.label}</div>
+          {source.items.map((item) => {
+            const key = `${source.id}\u0000${item.id}`;
+            return (
+              <Row
+                key={key}
+                label={item.name}
+                hint={`${item.kind} · ${item.detail}`}
+              >
+                <Switch
+                  checked={picked.has(key)}
+                  disabled={busy}
+                  ariaLabel={item.name}
+                  data-testid={`import-agent-${source.id}-${item.id}`}
+                  onCheckedChange={() => toggle(key)}
+                />
+              </Row>
+            );
+          })}
+        </Fragment>
+      ))}
+    </Card>
+  );
+}
+
+/** Extra writable directories and worktree details of the open conversation. */
+function SessionDirsCard({ session }: { session: SessionState | null }) {
+  const { t } = useSettingsStrings();
+  const [dirs, setDirs] = useState<string[]>(() => session?.extra_dirs ?? []);
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState<string | null>(null);
+  useEffect(() => {
+    setDirs(session?.extra_dirs ?? []);
+  }, [session?.id, session?.extra_dirs]);
+  const apply = (next: string[]) => {
+    if (!session) return;
+    setBusy(true);
+    setFailure(null);
+    void api.setExtraDirs(session.id, next)
+      .then((result) => setDirs(result.extra_dirs))
+      .catch((error: unknown) => setFailure(why(error)))
+      .finally(() => setBusy(false));
+  };
+  const add = () => {
+    const dir = text.trim();
+    if (!dir) return;
+    setText("");
+    apply([...dirs, dir]);
+  };
+  if (!session) return <Card title={t("cardSessionDirs")}><Empty>{t("extraDirsNoSession")}</Empty></Card>;
+  return (
+    <Card title={t("cardSessionDirs")}>
+      {session.worktree ? (
+        <Row label={t("worktreeBranch")} hint={session.cwd}>
+          <Value>{session.worktree_branch || "worktree"}</Value>
+        </Row>
+      ) : null}
+      <Row label={t("extraDirsAdd")} hint={t("extraDirsHint")}>
+        <div className="flex items-center gap-2">
+          <Input
+            value={text}
+            onChange={setText}
+            onKeyDown={(event) => { if (event.key === "Enter") add(); }}
+            className="w-72"
+            aria-label={t("extraDirsAdd")}
+            placeholder={t("extraDirsPlaceholder")}
+            data-testid="extra-dirs-input"
+          />
+          <Button size="sm" variant="outline" data-testid="extra-dirs-add" disabled={busy || text.trim() === ""} onClick={add}>
+            {t("extraDirsAdd")}
+          </Button>
+        </div>
+      </Row>
+      {failure ? (
+        <Alert data-testid="extra-dirs-failure" variant="destructive">
+          <AlertIcon />
+          <AlertContent>
+            <AlertTitle>{t("toolsReadFailed")}</AlertTitle>
+            <AlertDescription>{failure}</AlertDescription>
+          </AlertContent>
+        </Alert>
+      ) : null}
+      {dirs.map((dir) => (
+        <Row key={dir} label={dir}>
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => apply(dirs.filter((row) => row !== dir))}>
+            {t("extraDirsRemove")}
+          </Button>
+        </Row>
+      ))}
+    </Card>
+  );
+}
+
+export function DataPage({ overview, settings, session }: {
   overview: Overview | null;
   settings: Record<string, unknown>;
+  session: SessionState | null;
 }) {
   const { t } = useSettingsStrings();
   const projects = overview?.projects ?? [];
@@ -1206,6 +1376,18 @@ export function DataPage({ overview, settings }: {
   // A conversation leaves the list only once the service has done what was asked of it; when that
   // fails the row stays and the card says why.
   const [failure, setFailure] = useState<string | null>(null);
+  const [worktreeBusy, setWorktreeBusy] = useState<string | null>(null);
+  const [worktreeFailure, setWorktreeFailure] = useState<string | null>(null);
+  const makeWorktree = (folder: string) => {
+    setWorktreeBusy(folder);
+    setWorktreeFailure(null);
+    void api.createSession(folder, { worktree: true })
+      .then((made) => {
+        window.dispatchEvent(new CustomEvent("nexon:open-session", { detail: { id: made.id } }));
+      })
+      .catch((error: unknown) => setWorktreeFailure(why(error)))
+      .finally(() => setWorktreeBusy(null));
+  };
   const act = (id: string, action: () => Promise<unknown>) => {
     setFailure(null);
     void action()
@@ -1248,12 +1430,36 @@ export function DataPage({ overview, settings }: {
         )}
       </Card>
       <Card title={t("cardWorkspaces")}>
+        {worktreeFailure ? (
+          <Alert data-testid="worktree-failure" variant="destructive">
+            <AlertIcon />
+            <AlertContent>
+              <AlertTitle>{t("toolsReadFailed")}</AlertTitle>
+              <AlertDescription>{worktreeFailure}</AlertDescription>
+            </AlertContent>
+          </Alert>
+        ) : null}
         {projects.length === 0 ? <Empty>{t("workspacesEmpty")}</Empty> : projects.map((project) => (
           <Row key={project.path ?? project.name} label={project.name} hint={project.path ?? undefined}>
-            <Value>{t("sessionsCount", { count: project.count })}</Value>
+            <div className="flex items-center gap-2">
+              <Value>{t("sessionsCount", { count: project.count })}</Value>
+              {project.path ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  data-testid={`project-worktree-${project.name}`}
+                  disabled={worktreeBusy !== null}
+                  onClick={() => makeWorktree(project.path as string)}
+                >
+                  {t("worktreeNew")}
+                </Button>
+              ) : null}
+            </div>
           </Row>
         ))}
       </Card>
+      <SessionDirsCard session={session} />
+      <ImportAgentsCard />
       <Card title={t("cardAdvanced")}>
         <Row label={t("dataFolder")}><Value>{String(settings.home ?? "")}</Value></Row>
         <Row label={t("configPath")}><Value>{paths.config ?? ""}</Value></Row>

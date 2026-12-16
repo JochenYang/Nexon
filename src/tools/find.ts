@@ -65,6 +65,8 @@ export const FIND_TOOL = {
 
 export interface FindOptions {
   workdir: string;
+  /** Extra writable directories: absolute paths inside them are accepted too. */
+  extraDirs?: string[];
   /** The turn's abort signal: stops the file walk. */
   signal?: AbortSignal;
 }
@@ -100,7 +102,13 @@ export async function runFind(rawArgs: unknown, options: FindOptions): Promise<F
     const pathValue = typeof args.path === "string" && args.path.trim() ? args.path : ".";
     const limit = integerInRange(args.limit, DEFAULT_FIND_LIMIT, 1, MAX_FIND_LIMIT);
     const offset = integerInRange(args.offset, 0, 0, MAX_FIND_OFFSET);
-    const root = resolvePath(options.workdir, pathValue);
+    const root = resolvePath(options.workdir, pathValue, options.extraDirs);
+    const relToWorkdir = path.relative(path.resolve(options.workdir), root.absolute);
+    const inWorkdir = relToWorkdir === "" || (!relToWorkdir.startsWith("..") && !path.isAbsolute(relToWorkdir));
+    const boundary = inWorkdir ? options.workdir : root.absolute;
+    const showFile = (absolutePath: string): string => (inWorkdir
+      ? displayPath(options.workdir, absolutePath)
+      : `${root.relative.replace(/\/+$/, "")}/${path.relative(root.absolute, absolutePath).split(path.sep).join("/")}`);
     const deadline = Date.now() + DEFAULT_FIND_TIMEOUT_MS;
 
     let stat: fs.Stats;
@@ -116,7 +124,7 @@ export async function runFind(rawArgs: unknown, options: FindOptions): Promise<F
     let skippedOutside = 0;
     let candidates: string[];
     if (stat.isFile()) {
-      const info = linkInfo(root.absolute, options.workdir);
+      const info = linkInfo(root.absolute, boundary);
       if (info.credential) {
         skippedCredential = 1;
         candidates = [];
@@ -127,7 +135,7 @@ export async function runFind(rawArgs: unknown, options: FindOptions): Promise<F
         candidates = matches(root.relative) ? [root.relative] : [];
       }
     } else if (stat.isDirectory()) {
-      const listing = await listFiles(root.absolute, options.workdir, options.signal, deadline);
+      const listing = await listFiles(root.absolute, boundary, options.signal, deadline);
       gitignore = listing.gitignore;
       listingTruncated = listing.truncated || listing.deadlineHit;
       skippedCredential = listing.skippedCredentials;
@@ -139,7 +147,7 @@ export async function runFind(rawArgs: unknown, options: FindOptions): Promise<F
         if (options.signal?.aborted) return { ok: false, text: "[find] the turn was interrupted." };
         listingTruncated = true;
       }
-      candidates = filtered.kept.map((relative) => displayPath(options.workdir, path.join(root.absolute, relative)));
+      candidates = filtered.kept.map((relative) => showFile(path.join(root.absolute, relative)));
     } else {
       return { ok: false, text: `[find] ${root.relative}: not a regular file or directory.` };
     }

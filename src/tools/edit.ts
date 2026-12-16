@@ -60,6 +60,8 @@ export const EDIT_TOOL = {
 
 export interface EditOptions {
   workdir: string;
+  /** Extra writable directories: absolute paths inside them are accepted too. */
+  extraDirs?: string[];
   /** The turn's abort signal: stops before the file is written. */
   signal?: AbortSignal;
 }
@@ -163,11 +165,11 @@ export async function runEdit(rawArgs: unknown, options: EditOptions): Promise<E
     if (options.signal?.aborted) {
       return { ok: false, text: "[edit] the turn was interrupted; nothing was written." };
     }
-    const resolved = resolvePath(options.workdir, args.path);
+    const resolved = resolvePath(options.workdir, args.path, options.extraDirs);
     // Reading the file is part of `edit`: a link from an ordinary name onto a credential file would
     // turn "oldText was not found" into a way to read it. Naming a credential file directly is
     // still allowed; reaching one through a link is not.
-    if (reachesCredentialThroughLink(resolved.absolute, options.workdir)) {
+    if (reachesCredentialThroughLink(resolved.absolute, options.workdir, options.extraDirs)) {
       return { ok: false, text: `[edit] ${resolved.relative}: this path reaches a credential file through a link; nothing was written.` };
     }
     const parsed = parseEdits(args.edits);
@@ -181,8 +183,8 @@ export async function runEdit(rawArgs: unknown, options: EditOptions): Promise<E
       }
       // Resolve once more under the lock: a link swapped after the first check
       // must not move the edit outside the workdir.
-      const target = resolvePath(options.workdir, args.path);
-      if (reachesCredentialThroughLink(target.absolute, options.workdir)) {
+      const target = resolvePath(options.workdir, args.path, options.extraDirs);
+      if (reachesCredentialThroughLink(target.absolute, options.workdir, options.extraDirs)) {
         return { ok: false, text: `[edit] ${resolved.relative}: this path reaches a credential file through a link; nothing was written.` };
       }
       let stat: fs.Stats;

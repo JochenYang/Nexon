@@ -3,11 +3,11 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
   SessionStore, atomicWriteJson, checkWorkdirPath, loadSettings, saveSettings, nexonHome, isQuarantined, isTrusted,
-  isScratch, sameFolder, trustFolder, withFileLock, disabledTools, enabledSkills,
+  isScratch, sameFolder, trustFolder, withFileLock, disabledTools, enabledSkills, canonicalPath,
 } from "./session.js";
 import { forkSession, ForkError } from "./fork.js";
 import { Transcript } from "./transcript.js";
@@ -16,6 +16,7 @@ import { MemoryStore, MemoryError } from "./memory.js";
 import { ASSISTANT_NAME } from "./prompt.js";
 import { Scheduler, ScheduleError, type ScheduledRunDelivery } from "./scheduler.js";
 import { SessionController, formatScheduledRunContext, gitRoot } from "./controller.js";
+import { readGlobalInstructions, writeGlobalInstructions } from "./instructions.js";
 import { Terminal } from "./terminal.js";
 import { PtyTerminal, listShells, ptyAvailable, type TerminalListener } from "./pty.js";
 import * as gitOps from "./git.js";
@@ -67,6 +68,8 @@ import {
   takenSubagentNames, validateSubagentOverrides, validateSubagents,
 } from "./subagents.js";
 import { lastQuotaFailure } from "./tools/search/quota.js";
+import { gitEnvironment, resolveTrustedBinary } from "./trusted-bin.js";
+import { discoverAgentImports, importAgentItems, type ImportSelection } from "./import-agents.js";
 import { searchKeyOf, websearchEnabled } from "./tools/search/config.js";
 import { credentialName } from "./tools/search/endpoint.js";
 import { lastSearchFailure } from "./tools/search/outcome.js";
@@ -375,6 +378,8 @@ export interface ServerOptions {
   marketplaceCurated?: readonly MarketplaceEntry[] | null;
   /** How a browser tool call is forwarded to the desktop bridge (tests, embedding). */
   browserFetch?: typeof fetch;
+  /** The user's home folder scanned for other agents' configs; defaults to os.homedir(). */
+  userHome?: string;
 }
 
 interface SessionRow {
@@ -568,10 +573,12 @@ export class WebHub {
   pluginCheck: Promise<PluginUpdateCheckPayload> | null = null;
   /** Scheduled prompts for this home folder; runs inside the service process. */
   readonly scheduler: Scheduler;
+  readonly userHome: string;
   lastActive = Date.now();
 
   constructor(opts: ServerOptions = {}) {
     this.store = opts.store ?? new SessionStore();
+    this.userHome = opts.userHome ?? os.homedir();
     this.provider = opts.provider;
     this.pluginClone = opts.pluginClone;
     this.pluginRevision = opts.pluginRevision;
@@ -652,6 +659,7 @@ export class WebHub {
       try { terminal.close(); } catch { /* already closed */ }
       this.terminals.delete(terminalId);
     }
+    this.cleanupWorktree(record);
     this.store.remove(id);
     this.invalidateSessionFolders();
     return { ok: true };
@@ -803,6 +811,7 @@ export class WebHub {
         configuredContextWindow: this.configOverride.contextWindow ?? 0,
         ...(this.mcp ? { mcp: this.mcp } : {}),
         scheduler: this.scheduler,
+        enableMcpServers: (names) => this.enableMcpServersForSkill(names),
         browser: {
           bridge: this.browserBridge,
           ...(this.browserFetch ? { fetch: this.browserFetch } : {}),
@@ -899,6 +908,49 @@ export class WebHub {
    */
   startMcpInBackground(): void {
     void this.startMcp().catch(() => undefined);
+  }
+
+  /** The global instructions changed: every open conversation updates its system prompt. */
+  refreshPersonalization(): void {
+    for (const controller of this.controllers.values()) controller.refreshGlobalInstructions();
+  }
+
+  /**
+   * Switches on user-level MCP servers a skill declared it needs, for servers that are configured
+   * but disabled, and restarts the server set in the background. Names that are not configured or
+   * belong to a project/plugin stay missing: those entries are read-only from here.
+   */
+  async enableMcpServersForSkill(names: string[]): Promise<{ enabled: string[]; missing: string[] }> {
+    const wanted = [...new Set(names.filter((name) => typeof name === "string" && name.trim()).map((name) => name.trim()))].slice(0, 16);
+    const enabled: string[] = [];
+    if (wanted.length === 0) return { enabled, missing: [] };
+    const statuses = new Map((this.mcp?.registry.status() ?? []).map((row) => [row.name, row]));
+    const toEnable: string[] = [];
+    for (const name of wanted) {
+      const status = statuses.get(name);
+      if (status && status.enabled && status.state !== "stopped" && status.state !== "failed") { enabled.push(name); continue; }
+      // Only a server this registry already knows as the person's own may be switched on; a
+      // missing status or a project/plugin entry is left for the person to enable.
+      if (!status || status.scope !== "user") continue;
+      toEnable.push(name);
+    }
+    if (toEnable.length > 0) {
+      try {
+        updateUserMcpConfig(this.store.home, (servers) => {
+          for (const name of toEnable) {
+            const row = servers[name];
+            if (row && typeof row === "object" && !Array.isArray(row)) {
+              servers[name] = { ...(row as Record<string, unknown>), enabled: true };
+              enabled.push(name);
+            }
+          }
+        });
+      } catch {
+        // A config that cannot be written leaves the servers missing; the caller reports them.
+      }
+      if (enabled.length > 0) this.startMcpInBackground();
+    }
+    return { enabled, missing: wanted.filter((name) => !enabled.includes(name)) };
   }
 
   /**
@@ -1108,6 +1160,10 @@ export class WebHub {
         review_every_steps: typeof s.review_every_steps === "number" && Number.isInteger(s.review_every_steps)
           ? s.review_every_steps
           : null,
+        auto_review_approvals: s.auto_review_approvals === true,
+        token_budget: typeof s.token_budget === "number" && Number.isInteger(s.token_budget) && s.token_budget > 0
+          ? s.token_budget
+          : null,
         developer_mode: s.developer_mode === true,
         next_question: s.next_question ?? false,
         language: s.language ?? "system",
@@ -1192,19 +1248,164 @@ export class WebHub {
     return listSshAliases();
   }
 
-  create(cwd: string | null): { id: string } {
+  create(cwd: string | null, opts: { worktree?: boolean } = {}): { id: string; cwd: string; worktree?: boolean; worktree_branch?: string } {
     // The record keeps an absolute path; the routes validate it before this point.
     let workdir = cwd === null ? "" : path.resolve(cwd);
+    let worktree: { branch: string; dir: string; project: string } | null = null;
     if (cwd === null) {
       workdir = path.join(this.store.home, "workspaces", `${Date.now().toString(36)}-${crypto.randomBytes(2).toString("hex")}`);
       fs.mkdirSync(workdir, { recursive: true });
+    } else if (opts.worktree === true) {
+      // The repository folder is opened like any other session before a worktree is made from it.
+      this.trustOpenedFolder(workdir);
+      if (isQuarantined(workdir, this.store.home)) {
+        throw httpError(400, "This folder is quarantined; a worktree cannot be created from it until it is trusted again.");
+      }
+      worktree = this.createWorktree(workdir);
+      workdir = worktree.dir;
+      try { trustFolder(workdir, this.store.home); } catch { /* the session still opens untrusted */ }
     } else {
       // Starting a conversation in a folder trusts it; see `trustOpenedFolder`.
       this.trustOpenedFolder(workdir);
     }
-    const record = this.store.create(workdir, cwd === null ? null : workdir);
+    const record = this.store.create(workdir, worktree ? worktree.project : cwd === null ? null : workdir);
+    if (worktree) this.store.patch(record.id, { worktree: true, worktree_branch: worktree.branch });
     this.invalidateSessionFolders();
-    return { id: record.id };
+    return {
+      id: record.id,
+      cwd: workdir,
+      ...(worktree ? { worktree: true, worktree_branch: worktree.branch } : {}),
+    };
+  }
+
+  /**
+   * Removes a session's managed worktree when it is clean; dirty or unmerged work is left alone so
+   * deleting a conversation can never throw away uncommitted changes. Shared worktrees (a fork)
+   * stay until the last session using them is gone.
+   */
+  private cleanupWorktree(record: { id: string; cwd: string; worktree?: boolean; worktree_branch?: string }): void {
+    if (record.worktree !== true) return;
+    try {
+      const dir = path.resolve(record.cwd);
+      const root = path.resolve(this.store.home, "workspaces", "worktrees");
+      const rel = path.relative(root, dir);
+      if (rel === "" || rel.startsWith("..") || path.isAbsolute(rel)) return;
+      const shared = this.store.list().some((other) => other.id !== record.id && other.worktree === true
+        && path.resolve(other.cwd) === dir);
+      if (shared) return;
+      const git = resolveTrustedBinary("git", dir);
+      if (!git) return;
+      const env = this.isolatedGitEnv(dir);
+      const prefix = this.gitSafetyPrefix(git, dir, env);
+      const listing = execFileSync(git, [...prefix, "-C", dir, "worktree", "list", "--porcelain"], {
+        encoding: "utf8", env, windowsHide: true, timeout: 15_000, stdio: ["ignore", "pipe", "pipe"],
+      });
+      const main = listing.split(/\r?\n/).find((line) => line.startsWith("worktree "))?.slice("worktree ".length).trim() ?? "";
+      if (!main) return;
+      const mainEnv = this.isolatedGitEnv(main);
+      const mainPrefix = this.gitSafetyPrefix(git, main, mainEnv);
+      execFileSync(git, [...mainPrefix, "-C", main, "worktree", "remove", dir], {
+        encoding: "utf8", env: mainEnv, windowsHide: true, timeout: 30_000, stdio: ["ignore", "pipe", "pipe"],
+      });
+      const branch = record.worktree_branch ?? "";
+      if (/^nexon\/[A-Za-z0-9._-]+$/.test(branch)) {
+        try {
+          // Without --force: a branch with unmerged commits is kept for the person.
+          execFileSync(git, [...mainPrefix, "-C", main, "branch", "-d", branch], {
+            encoding: "utf8", env: mainEnv, windowsHide: true, timeout: 15_000, stdio: ["ignore", "pipe", "pipe"],
+          });
+        } catch { /* unmerged or already gone: keep it */ }
+      }
+    } catch {
+      // Dirty, unlocked, or already gone: the worktree stays where it is.
+    }
+  }
+
+  /** A git environment isolated from the person's global/system config, with hooks off. */
+  private isolatedGitEnv(root: string): NodeJS.ProcessEnv {
+    const parent = path.join(this.store.home, "workspaces", "worktrees");
+    const emptyHooks = path.join(parent, ".empty-hooks");
+    const emptyConfig = path.join(parent, ".empty-gitconfig");
+    fs.mkdirSync(emptyHooks, { recursive: true });
+    if (!fs.existsSync(emptyConfig)) fs.writeFileSync(emptyConfig, "", "utf8");
+    return {
+      ...gitEnvironment({}, root),
+      GIT_CONFIG_GLOBAL: emptyConfig,
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_ATTR_NOSYSTEM: "1",
+    };
+  }
+
+  /** Options that keep a repository's own hooks and checkout filters from running for git commands. */
+  private gitSafetyPrefix(git: string, root: string, env: NodeJS.ProcessEnv): string[] {
+    const parent = path.join(this.store.home, "workspaces", "worktrees");
+    const emptyHooks = path.join(parent, ".empty-hooks");
+    const prefix = [
+      "-c", `core.hooksPath=${emptyHooks}`,
+      "-c", "core.fsmonitor=false",
+      "-c", "protocol.ext.allow=never",
+      "-c", "submodule.recurse=false",
+    ];
+    // Neutralize every filter driver the repository's local config defines: its smudge/process
+    // commands would otherwise run while a worktree is checked out.
+    let listing = "";
+    try {
+      listing = execFileSync(git, ["-C", root, "config", "--local", "--get-regexp", "^filter\\."], {
+        encoding: "utf8", env, windowsHide: true, timeout: 15_000, stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch {
+      listing = "";
+    }
+    const drivers = new Set<string>();
+    for (const line of listing.split(/\r?\n/)) {
+      const key = line.trim().split(/\s+/)[0] ?? "";
+      const match = /^filter\.(.+)\.(smudge|clean|process|required)$/.exec(key);
+      if (match?.[1]) drivers.add(match[1]);
+    }
+    for (const driver of drivers) {
+      prefix.push(
+        "-c", `filter.${driver}.smudge=`,
+        "-c", `filter.${driver}.clean=`,
+        "-c", `filter.${driver}.process=`,
+        "-c", `filter.${driver}.required=false`,
+      );
+    }
+    return prefix;
+  }
+
+  /** Creates a managed git worktree under Nexon's workspace root, on its own branch, for one session. */
+  private createWorktree(folder: string): { branch: string; dir: string; project: string } {
+    const git = resolveTrustedBinary("git", folder);
+    if (!git) throw httpError(400, "Git was not found, so a worktree cannot be created.");
+    const parent = path.join(this.store.home, "workspaces", "worktrees");
+    fs.mkdirSync(parent, { recursive: true });
+    const baseEnv = this.isolatedGitEnv(folder);
+    const basePrefix = this.gitSafetyPrefix(git, folder, baseEnv);
+    let root = "";
+    try {
+      root = execFileSync(git, [...basePrefix, "-C", folder, "rev-parse", "--show-toplevel"], {
+        encoding: "utf8", env: baseEnv, windowsHide: true, timeout: 15_000, stdio: ["ignore", "pipe", "pipe"],
+      }).trim();
+    } catch {
+      throw httpError(400, "The folder is not inside a git repository; a worktree needs one.");
+    }
+    if (!root) throw httpError(400, "The folder is not inside a git repository; a worktree needs one.");
+    const name = `${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
+    const branch = `nexon/${name}`;
+    const dir = path.join(parent, name);
+    const env = this.isolatedGitEnv(root);
+    const prefix = this.gitSafetyPrefix(git, root, env);
+    try {
+      execFileSync(git, [...prefix, "-C", root, "worktree", "add", "-b", branch, dir, "HEAD"], {
+        encoding: "utf8", env, windowsHide: true, timeout: 30_000, stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (err) {
+      const stderr = (err as { stderr?: unknown }).stderr;
+      const reason = typeof stderr === "string" && stderr.trim() ? stderr.trim().split(/\r?\n/)[0] : "git worktree add failed";
+      try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* nothing to clean */ }
+      throw httpError(400, `Could not create the git worktree: ${reason.slice(0, 200)}`);
+    }
+    return { branch, dir: path.resolve(dir), project: path.resolve(folder) };
   }
 
   /**
@@ -1738,6 +1939,7 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   // The assistant's fixed entry point: the one session, created on first use. Safe on every load.
   if (parts.join("/") === "api/assistant") return json(res, 200, hub.assistant());
   if (parts.join("/") === "api/settings") return json(res, 200, hub.settings());
+  if (parts.join("/") === "api/personalization") return json(res, 200, readGlobalInstructions(hub.store.home));
   if (parts.join("/") === "api/permission-rules") {
     // The reason a list could not be read travels with it: the gate refuses on it, so the page must
     // be able to say why rather than show an empty list that looks like "no rules".
@@ -1760,6 +1962,10 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   // What this folder's configuration holds, for the settings page when no conversation is open:
   // the servers, the skills and the hooks are read from the files, and nothing is started.
   if (parts.join("/") === "api/mcp") return json(res, 200, mcpPayloadWithoutSession(hub));
+  // What other agents' config folders on this machine hold, for the data page's import card.
+  if (parts.join("/") === "api/import/agents") {
+    return json(res, 200, { sources: discoverAgentImports({ userHome: hub.userHome }) });
+  }
   if (parts.join("/") === "api/skills") {
     const opts = pluginOptions(hub);
     return json(res, 200, { skills: listSkills(opts) });
@@ -2019,6 +2225,25 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     return c;
   };
 
+  // Imports selected items from another agent's config folders. The service rescans and matches
+  // selections itself; the page never supplies a file path to read.
+  if (parts.join("/") === "api/import/agents/apply") {
+    if (!Array.isArray(data.selections) || data.selections.length > 200) {
+      return json(res, 400, { error: "selections must be an array of at most 200 source selections." });
+    }
+    const selections: ImportSelection[] = [];
+    for (const row of data.selections) {
+      if (!plainObject(row) || typeof row.source !== "string" || !Array.isArray(row.items)
+        || row.items.some((item: unknown) => typeof item !== "string") || row.items.length > 500) {
+        return json(res, 400, { error: "each selection needs a source string and an items string array." });
+      }
+      selections.push({ source: row.source, items: row.items as string[] });
+    }
+    const outcome = importAgentItems({ home: hub.store.home, userHome: hub.userHome, selections });
+    if (outcome.imported.some((row) => row.kind === "mcp")) hub.startMcpInBackground();
+    return json(res, 200, outcome);
+  }
+
   // The desktop app registers its built-in browser here after the service starts. The address is
   // loopback only and the token is kept in memory; a restart drops it and the desktop registers again.
   if (parts.join("/") === "api/browser/bridge") {
@@ -2133,7 +2358,15 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       if (workdirOverlapsHome(home, check.cwd)) {
         return json(res, 400, { error: overlapMessage(home, check.cwd) });
       }
-      return json(res, 200, hub.create(check.cwd));
+      if (data.worktree !== undefined && typeof data.worktree !== "boolean") {
+        return json(res, 400, { error: "worktree must be a boolean." });
+      }
+      try {
+        return json(res, 200, hub.create(check.cwd, { worktree: data.worktree === true }));
+      } catch (err) {
+        const status = (err as { status?: unknown }).status;
+        return json(res, typeof status === "number" ? status : 500, { error: err instanceof Error ? err.message : String(err) });
+      }
     }
     return json(res, 200, hub.create(null));
   }
@@ -2178,6 +2411,18 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     if (!already && sameFolder(target, hub.cwd)) await hub.startMcp();
     return json(res, 200, { ok: true, folders });
   }
+  if (parts.join("/") === "api/personalization") {
+    if (typeof data.instructions !== "string") {
+      return json(res, 400, { error: "instructions must be a string." });
+    }
+    try {
+      const state = writeGlobalInstructions(hub.store.home, data.instructions);
+      hub.refreshPersonalization();
+      return json(res, 200, state);
+    } catch (err) {
+      return json(res, 400, { error: err instanceof Error ? err.message : String(err) });
+    }
+  }
   if (parts.join("/") === "api/settings") {
     const key = String(data.key ?? "");
     const value = data.value ?? null;
@@ -2186,8 +2431,21 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       "model", "language", "reasoning_effort", "provider", "terminal_prompt", "auto_compact",
       "auto_compact_threshold", "model_max_retries", "model_retry_budget_s",
       "font_scale", "keybindings", "update_channel", "update_url", "computer_enabled", "browser_enabled", "developer_mode",
-      "review_model", "review_provider", "review_mode", "review_every_steps",
+      "review_model", "review_provider", "review_mode", "review_every_steps", "auto_review_approvals",
+      "token_budget",
     ]);
+    if (key === "token_budget") {
+      if (value === null || value === "" || value === "unlimited") {
+        saveSettings({ token_budget: null }, hub.store.home);
+        return json(res, 200, hub.settings());
+      }
+      const parsed = typeof value === "number" ? value : Number(value);
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 1_000_000_000) {
+        return json(res, 400, { error: "token_budget must be a positive integer number of tokens." });
+      }
+      saveSettings({ token_budget: parsed }, hub.store.home);
+      return json(res, 200, hub.settings());
+    }
     // A shell is chosen from what this machine has: an id that is not one of them would leave
     // every new terminal with a tab that cannot open. Clearing the choice (null) is always allowed.
     if (key === "terminal_shell") {
@@ -2285,6 +2543,14 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
         return json(res, 400, { error: "websearch_enabled must be a boolean." });
       }
       saveSettings({ websearch_enabled: value }, hub.store.home);
+      return json(res, 200, hub.settings());
+    }
+    if (key === "auto_review_approvals") {
+      // Automatic approval review: a boolean switch, off when cleared.
+      if (value !== null && typeof value !== "boolean") {
+        return json(res, 400, { error: "auto_review_approvals must be a boolean." });
+      }
+      saveSettings({ auto_review_approvals: value === true ? true : null }, hub.store.home);
       return json(res, 200, hub.settings());
     }
     if (key === "auto_compact_threshold") {
@@ -2653,6 +2919,16 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       : result.code === "not-stopped" ? "The sub-agent was asked to stop and has not said it has; it may still be running."
         : "No such sub-agent.";
     return json(res, result.code === "not-found" ? 404 : 409, { error: reason, code: result.code });
+  }
+
+  // Extra writable directories for one session: absolute folders outside the workdir the file tools
+  // may read and write, validated here and enforced again by the tools themselves.
+  if (parts[0] === "api" && parts[1] === "sessions" && parts.length === 4 && parts[3] === "extra-dirs") {
+    const c = session(parts[2]);
+    const dirs = normalizeExtraDirs(hub.store.home, data.dirs);
+    if (!dirs.ok) return json(res, 400, { error: dirs.error });
+    c.setExtraDirs(dirs.dirs);
+    return json(res, 200, { ok: true, extra_dirs: dirs.dirs, state: c.state() });
   }
 
   if (parts[0] === "api" && parts[1] === "sessions" && parts.length === 4) {
@@ -3089,6 +3365,35 @@ function httpError(status: 400 | 404 | 409 | 413 | 500, message: string): Error 
   return Object.assign(new Error(message), { status });
 }
 
+/** Validates the extra writable directories a session may add: absolute, existing, separate folders. */
+function normalizeExtraDirs(home: string, raw: unknown): { ok: true; dirs: string[] } | { ok: false; error: string } {
+  if (!Array.isArray(raw)) return { ok: false, error: "dirs must be an array of directory paths." };
+  if (raw.length > 16) return { ok: false, error: "A session may add at most 16 directories." };
+  const dirs: string[] = [];
+  const seen = new Set<string>();
+  for (const value of raw) {
+    const check = checkWorkdirPath(value);
+    if (!check.ok) return { ok: false, error: check.error };
+    let isFolder = false;
+    try {
+      isFolder = fs.statSync(check.cwd).isDirectory();
+    } catch {
+      isFolder = false;
+    }
+    if (!isFolder) return { ok: false, error: `Not a readable directory: ${check.cwd.slice(0, 200)}` };
+    if (workdirOverlapsHome(home, check.cwd)) {
+      return { ok: false, error: overlapMessage(home, check.cwd) };
+    }
+    let canonical = check.cwd;
+    try { canonical = canonicalPath(check.cwd); } catch { canonical = check.cwd; }
+    const key = process.platform === "win32" ? canonical.toLowerCase() : canonical;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    dirs.push(canonical);
+  }
+  return { ok: true, dirs };
+}
+
 /** One server as the files configure it, for a row the running registry does not have yet. */
 function configuredServerRow(config: ReturnType<typeof readMcpConfig>[number], state: string): Record<string, unknown> {
   return {
@@ -3305,6 +3610,7 @@ function pluginRows(hub: WebHub): Array<Record<string, unknown>> {
       name: plugin.name,
       version: plugin.version,
       ...(plugin.description !== undefined ? { description: plugin.description } : {}),
+      ...(plugin.manifest.interface !== undefined ? { interface: plugin.manifest.interface } : {}),
       // The surfaces the plugin asked for; absent in its manifest means the host offered all of
       // them, which is what the page shows rather than an empty list.
       capabilities: declaredCapabilities(plugin.manifest),
@@ -3593,6 +3899,7 @@ function marketplacePayloadFrom(
       origin: item.source.kind === "git" ? ("pick" as const) : ("catalogue" as const),
       installed: installed ? { version: installed.version, enabled: installed.enabled } : null,
       update: installed?.update ?? null,
+      ...(installed?.manifest.interface !== undefined ? { interface: installed.manifest.interface } : {}),
     };
   });
   return {

@@ -40,6 +40,8 @@ export const WRITE_TOOL = {
 
 export interface WriteOptions {
   workdir: string;
+  /** Extra writable directories: absolute paths inside them are accepted too. */
+  extraDirs?: string[];
   /** The turn's abort signal: stops before the file is written. */
   signal?: AbortSignal;
 }
@@ -62,8 +64,8 @@ export async function runWrite(rawArgs: unknown, options: WriteOptions): Promise
     if (options.signal?.aborted) {
       return { ok: false, text: "[write] the turn was interrupted; nothing was written." };
     }
-    const resolved = resolvePath(options.workdir, args.path);
-    if (reachesCredentialThroughLink(resolved.absolute, options.workdir)) {
+    const resolved = resolvePath(options.workdir, args.path, options.extraDirs);
+    if (reachesCredentialThroughLink(resolved.absolute, options.workdir, options.extraDirs)) {
       return { ok: false, text: `[write] ${resolved.relative}: this path reaches a credential file through a link; nothing was written.` };
     }
     if (typeof args.content !== "string") {
@@ -96,8 +98,8 @@ export async function runWrite(rawArgs: unknown, options: WriteOptions): Promise
       }
       // Resolve once more under the lock: a link swapped after the first check
       // must not move the write outside the workdir, nor onto a credential file.
-      const checked = resolvePath(options.workdir, args.path);
-      if (reachesCredentialThroughLink(checked.absolute, options.workdir)) {
+      const checked = resolvePath(options.workdir, args.path, options.extraDirs);
+      if (reachesCredentialThroughLink(checked.absolute, options.workdir, options.extraDirs)) {
         reachedCredential = true;
         return;
       }

@@ -31,10 +31,10 @@ test("the person's own instructions are listed; a folder's own only within the f
   try {
     const { root } = makeRepo(home);
     write(path.join(root, "AGENTS.md"));
-    write(path.join(home, ".nexon", "AGENTS.md"), "# mine\n");
+    write(path.join(home, "AGENTS.md"), "# mine\n");
     // The caller names the folder that is trusted. Without one, only the person's own file applies.
     const files = listInstructions(root, { trustedRoot: path.join(home, "somewhere-else"), home });
-    assert.deepEqual(files.map((file) => file.path), [path.join(home, ".nexon", "AGENTS.md")],
+    assert.deepEqual(files.map((file) => file.path), [path.join(home, "AGENTS.md")],
       "only the person's own instructions apply in a folder that is not trusted yet");
   } finally {
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
@@ -78,10 +78,13 @@ test("a `.git` in a folder above does not widen the boundary", () => {
     write(path.join(loose, "AGENTS.md"), "# mine\n");
     fs.writeFileSync(path.join(home, ".git"), "", "utf8");
     write(path.join(home, "AGENTS.md"), "# not meant for this either\n");
-    const listed = listInstructions(loose, { trustedRoot: loose, home }).map((file) => file.path);
+    // The Nexon home holding global instructions is separate from the folder above the work.
+    const nexonHome = path.join(home, ".nexon");
+    fs.mkdirSync(nexonHome, { recursive: true });
+    const listed = listInstructions(loose, { trustedRoot: loose, home: nexonHome }).map((file) => file.path);
     assert.deepEqual(listed, [path.join(loose, "AGENTS.md")], "only the trusted folder's own file");
     // A working folder outside the trusted folder is not covered by that trust.
-    assert.deepEqual(listInstructions(outer, { trustedRoot: loose, home }).map((file) => file.path), []);
+    assert.deepEqual(listInstructions(outer, { trustedRoot: loose, home: nexonHome }).map((file) => file.path), []);
   } finally {
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }

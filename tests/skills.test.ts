@@ -173,6 +173,22 @@ test("skills: frontmatter is parsed and one broken entry does not hide the other
   assert.equal(skills.filter((skill) => skill.name === "good").length, 1, "the valid entry is unaffected");
 });
 
+test("skills: frontmatter requires_mcp lists the MCP servers a skill needs", () => {
+  const home = tmpDir("skills-mcp-home");
+  const root = path.join(home, "skills");
+  writeSkill(root, "needs", "NEEDS_BODY", {
+    frontmatter: "---\nname: needs\ndescription: uses servers\nrequires_mcp:\n  - github\n  - playwright\n---\n",
+  });
+  writeSkill(root, "csv", "CSV_BODY", {
+    frontmatter: "---\nname: csv\ndescription: short form\nmcp: one, two\n---\n",
+  });
+  writeSkill(root, "plain", "PLAIN_BODY", { description: "no servers" });
+  const skills = listSkills({ home, cwd: tmpDir("skills-mcp-cwd") });
+  assert.deepEqual(skills.find((skill) => skill.name === "needs")?.mcpServers, ["github", "playwright"]);
+  assert.deepEqual(skills.find((skill) => skill.name === "csv")?.mcpServers, ["one", "two"]);
+  assert.equal(skills.find((skill) => skill.name === "plain")?.mcpServers, undefined);
+});
+
 test("skills: a symlink escaping its root is rejected", (t) => {
   const home = tmpDir("skills-symlink-home");
   const outside = tmpDir("skills-symlink-outside");
@@ -206,7 +222,7 @@ test("skillPrompt: names, descriptions and paths only, never the body", () => {
   assert.match(prompt, /reviewer/);
   assert.match(prompt, /Check a diff before shipping/);
   assert.ok(prompt.includes(path.join(home, "skills", "reviewer", "SKILL.md")));
-  assert.match(prompt, /bash/);
+  assert.match(prompt, /skill_search/);
   assert.ok(!prompt.includes("UNIQUE_BODY_TOKEN_9F3"), "the body must not be inlined");
 
   const clamped = skillPrompt(skills, { maxChars: 80 });

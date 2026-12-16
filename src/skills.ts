@@ -34,8 +34,22 @@ export interface Skill {
   body: string;
   /** `frontmatter.tier`; absent or unrecognized means `always`, so existing skills keep showing. */
   tier: SkillTier;
+  /** `frontmatter.requires_mcp` (or `mcp`): MCP server names this skill relies on. Empty when none. */
+  mcpServers?: string[];
   /** Human-readable reason the entry could not be used. The entry is still listed. */
   error?: string;
+}
+
+/** MCP server names a skill declares it needs: a YAML list or a comma-separated string. */
+function listedMcpServers(value: unknown): string[] {
+  const raw = Array.isArray(value) ? value : typeof value === "string" ? value.split(",") : [];
+  const names: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== "string") continue;
+    const name = entry.trim();
+    if (name && !names.includes(name)) names.push(name);
+  }
+  return names.slice(0, 32);
 }
 
 /** Where to look, and whether the folder's own configuration counts as the person's. */
@@ -132,6 +146,7 @@ function readSkillFile(input: ReadSkillInput): Skill {
   // other than the one known name is not an error: a skill written before tiers existed has none,
   // and those must keep being listed exactly as they were.
   const tier: SkillTier = frontmatter.data.tier === "default_false" ? "default_false" : "always";
+  const mcpServers = listedMcpServers(frontmatter.data.requires_mcp ?? frontmatter.data.mcp);
   return {
     ...base,
     // Keep frontmatter `name` when it is a usable skill token (or when the directory itself is not);
@@ -140,6 +155,7 @@ function readSkillFile(input: ReadSkillInput): Skill {
     description,
     body: frontmatter.body,
     tier,
+    ...(mcpServers.length > 0 ? { mcpServers } : {}),
     ...(frontmatter.error ? { error: frontmatter.error } : {}),
   };
 }
@@ -333,8 +349,53 @@ export function skillPrompt(skills: Skill[], opts?: SkillPromptOptions): string 
     return `- ${oneLine(skill.name, 120)}: ${description} (${skill.path})`;
   });
   const text = [
-    "Skills: when a description matches the task, read that file with bash before following it. Do not assume its contents.",
+    "Skills: when a description matches the task, call skill_search with its name (or read that file) before following it. Do not assume its contents.",
     ...lines,
   ].join("\n");
   return clampText(text, maxChars);
+}
+
+export interface SkillSearchOptions {
+  /** Words matched against name, description and body. */
+  query?: string;
+  /** Exact skill name to load directly. */
+  name?: string;
+  /** `default_false` skills the person turned on; the rest stay out unless named directly. */
+  enabled?: string[];
+}
+
+/**
+ * Finds skills for the `skill_search` tool: an exact name returns that skill, otherwise words rank
+ * name, description and body matches. `default_false` skills are hidden unless the person enabled
+ * them or the caller named the skill exactly.
+ */
+export function searchSkills(skills: Skill[], opts: SkillSearchOptions = {}): Skill[] {
+  const enabled = new Set(opts.enabled ?? []);
+  const usable = skills.filter((skill) => !skill.error);
+  const name = (opts.name ?? "").trim().toLowerCase();
+  if (name) {
+    const exact = usable.find((skill) => skill.name.toLowerCase() === name);
+    if (exact) return [exact];
+  }
+  const visible = usable.filter((skill) => skill.tier !== "default_false" || enabled.has(skill.name));
+  const query = (opts.query ?? "").trim().toLowerCase();
+  if (!query) return visible.slice(0, 20);
+  const terms = query.split(/\s+/).filter(Boolean).slice(0, 8);
+  const scored: Array<{ skill: Skill; score: number }> = [];
+  for (const skill of visible) {
+    const nameLower = skill.name.toLowerCase();
+    const description = skill.description.toLowerCase();
+    const body = skill.body.toLowerCase();
+    let score = 0;
+    for (const term of terms) {
+      if (nameLower === term) score += 12;
+      else if (nameLower.includes(term)) score += 8;
+      if (description.includes(term)) score += 4;
+      if (body.includes(term)) score += 1;
+    }
+    if (nameLower === query) score += 20;
+    if (score > 0) scored.push({ skill, score });
+  }
+  scored.sort((a, b) => b.score - a.score || a.skill.name.localeCompare(b.skill.name));
+  return scored.slice(0, 5).map((row) => row.skill);
 }

@@ -218,5 +218,5 @@ export interface Meta {
 export interface RunResult {
   reply: string;
   meta: Meta;
-  status: "done" | "max_turns" | "max_cost" | "stalled" | "empty_replies" | "error" | "interrupted";
+  status: "done" | "max_turns" | "max_cost" | "token_budget" | "stalled" | "empty_replies" | "error" | "interrupted";
 }

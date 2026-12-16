@@ -77,6 +77,31 @@ test("malformed installed sub-agents are dropped, duplicates keep the first, and
   }
 });
 
+test("project instruction inheritance defaults on and can be turned off per sub-agent", () => {
+  const dir = home();
+  try {
+    saveSettings({
+      subagents: [
+        { name: "inherits", description: "Default on" },
+        { name: "opted-out", description: "Turned off", inherit_instructions: false },
+        { name: "bad-type", description: "Not a boolean", inherit_instructions: "yes" },
+      ],
+    }, dir);
+    assert.equal(resolveSubagent(dir, "inherits")?.inheritInstructions, true, "absent means inherit");
+    assert.equal(resolveSubagent(dir, "opted-out")?.inheritInstructions, false);
+    assert.equal(resolveSubagent(dir, "explore")?.inheritInstructions, true, "built-ins inherit too");
+    assert.equal(resolveSubagent(dir, "bad-type"), null, "an invalid flag makes the entry unusable");
+    assert.throws(
+      () => validateSubagents([{ name: "bad-flag", description: "x", inherit_instructions: 1 }], dir),
+      /boolean/,
+    );
+    const saved = validateSubagents([{ name: "no-inherit", description: "x", inherit_instructions: false }], dir);
+    assert.equal(saved?.[0]?.inherit_instructions, false, "an opt-out survives the settings round trip");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("a built-in name resolves regardless of case", () => {
   const dir = home();
   try {

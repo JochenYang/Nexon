@@ -485,20 +485,44 @@ export function ExtensionsPage() {
   const folderPlugins = (plugins ?? []).filter((row) => row.scope === "project");
   const pluginRow = (row: PluginRow) => {
     const own = row.scope !== "project";
+    const meta = row.interface;
+    const shownName = meta?.displayName ?? row.name;
+    const brand = meta?.brandColor && /^#[0-9a-fA-F]{3,8}$/.test(meta.brandColor) ? meta.brandColor : undefined;
     // An address an older install recorded may still carry credentials: it is shown without them.
     const source = withoutAddressSecrets(row.source) ?? row.source;
-    const hint = [row.blocked || row.description || source, own ? null : t("sourceProject")]
+    const hint = [
+      row.blocked || meta?.shortDescription || meta?.description || row.description || source,
+      meta?.developerName || meta?.category
+        ? [meta.developerName, meta.category].filter(Boolean).join(" · ")
+        : null,
+      own ? null : t("sourceProject"),
+    ]
       .filter((part): part is string => Boolean(part))
       .join(" · ");
     return (
       <Row key={`${row.scope}:${row.name}`} hint={hint} label={
         <span className="flex items-center gap-2">
-          <PluginIcon name={row.name} icon={pluginIconByName.get(row.name)} size="row" />
-          <span>{row.name} <span className="text-caption text-tertiary">{row.version}</span></span>
+          {brand ? <span className="h-6 w-1 shrink-0 rounded-full" style={{ backgroundColor: brand }} aria-hidden="true" /> : null}
+          <PluginIcon name={row.name} icon={meta?.logo ?? meta?.composerIcon ?? pluginIconByName.get(row.name)} size="row" />
+          <span className="flex flex-wrap items-baseline gap-1.5">
+            <span>{shownName}</span>
+            {shownName !== row.name ? <span className="text-caption text-tertiary">{row.name}</span> : null}
+            <span className="text-caption text-tertiary">{row.version}</span>
+          </span>
         </span>
       }>
         <div className="flex flex-col items-end gap-2">
           <div className="flex items-center gap-2">
+            {meta?.defaultPrompt ? (
+              <Button
+                size="sm"
+                variant="outline"
+                data-testid={`plugin-use-prompt-${row.name}`}
+                onClick={() => window.dispatchEvent(new CustomEvent("nexon:composer-fill", { detail: { prompt: meta.defaultPrompt } }))}
+              >
+                {t("pluginsUsePrompt")}
+              </Button>
+            ) : null}
             {/* The counts are what is loaded right now, and a plugin that is switched off loads
                 nothing: to count it here would read as a plugin that brings nothing at all. */}
             <Value>{row.blocked ? t("stateBlocked") : !row.enabled ? t("marketplaceStateOff") : counts(row.contributes, t)}</Value>

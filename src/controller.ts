@@ -14,9 +14,9 @@ import {
 } from "./policy.js";
 import { buildApprovalPreview, type ApprovalPreview } from "./approval-preview.js";
 import { costOf, loadConfig } from "./config.js";
-import { listSkills, skillPrompt, expandSkill, type Skill } from "./skills.js";
+import { listSkills, skillPrompt, expandSkill, searchSkills, type Skill } from "./skills.js";
 import { listSubagents } from "./subagents.js";
-import { instructionPrompt, listInstructions, type InstructionFile } from "./instructions.js";
+import { globalInstructionsPrompt, instructionPrompt, listInstructions, type InstructionFile } from "./instructions.js";
 import { listHooks, runHooks, type HookSpec } from "./hooks.js";
 import { listCommands, expandCommand, type UserCommand } from "./commands.js";
 import { SnapshotStore, type RetractChange, type Snapshot } from "./snapshots.js";
@@ -114,6 +114,12 @@ export interface ControllerOptions {
   scheduler?: Scheduler;
   /** The desktop app's browser bridge; null or absent means this service has no browser. */
   browser?: { bridge: BrowserBridge | null; fetch?: typeof fetch };
+  /**
+   * Enables user-level MCP servers a skill declared it needs, for servers that are configured but
+   * switched off. Returns which were enabled and which are still missing (not configured or not
+   * user-level). Absent means skill dependencies are only reported.
+   */
+  enableMcpServers?: (names: string[]) => Promise<{ enabled: string[]; missing: string[] }> | { enabled: string[]; missing: string[] };
 }
 
 const HISTORY_TYPES = new Set([
@@ -140,6 +146,37 @@ const NON_WRITING_TOOLS = new Set(["read", "grep", "find", "session_search", "fe
  * which is what the answer resolves against and what the tool then runs — so this is applied to
  * the live event and to every replay of the record, never to what is stored.
  */
+/** Bounded actual arguments for the approval reviewer; the UI label keeps hiding file contents. */
+function approvalReviewDetail(tool: { name: string; args: unknown } | undefined): string | undefined {
+  if (!tool) return undefined;
+  const args = tool.args && typeof tool.args === "object" && !Array.isArray(tool.args)
+    ? tool.args as Record<string, unknown>
+    : {};
+  if (tool.name === "write") {
+    return JSON.stringify({
+      path: typeof args.path === "string" ? args.path : "",
+      content: typeof args.content === "string" ? args.content.slice(0, 4000) : "",
+    });
+  }
+  if (tool.name === "edit") {
+    const edits = Array.isArray(args.edits) ? args.edits.slice(0, 10).map((edit) => {
+      const row = edit && typeof edit === "object" ? edit as Record<string, unknown> : {};
+      return {
+        oldText: typeof row.oldText === "string" ? row.oldText.slice(0, 1500) : "",
+        newText: typeof row.newText === "string" ? row.newText.slice(0, 1500) : "",
+      };
+    }) : [];
+    return JSON.stringify({ path: typeof args.path === "string" ? args.path : "", edits });
+  }
+  if (tool.name === "code") {
+    return JSON.stringify({
+      ...(typeof args.rationale === "string" ? { rationale: args.rationale.slice(0, 300) } : {}),
+      code: typeof args.code === "string" ? args.code.slice(0, 4000) : "",
+    });
+  }
+  return undefined;
+}
+
 function approvalForPage(event: UiEvent): UiEvent {
   const command = redactSecretsWithCount(String(event.command ?? ""));
   const description = redactSecretsWithCount(String(event.description ?? ""));
@@ -464,6 +501,7 @@ export class SessionController {
    */
   private readonly overlap: boolean;
   private mcp: { registry: McpRegistry; tools: McpTool[] } | undefined;
+  private readonly enableMcpServers: ControllerOptions["enableMcpServers"];
   /** SessionStart fires once, before this session's first turn. */
   private started = false;
   private skills: Skill[] = [];
@@ -539,6 +577,7 @@ export class SessionController {
     this.scheduler = opts.scheduler;
     this.provider = opts.provider;
     this.mcp = opts.mcp;
+    this.enableMcpServers = opts.enableMcpServers;
     const dir = opts.store.dir(opts.id);
     const home = opts.store.home;
     this.subagentFolder = path.join(dir, "log", "subagents");
@@ -640,7 +679,11 @@ export class SessionController {
       progressUpdates: loadSettings(home).progress_updates !== false,
       // Every bash call tells a spawned run where to register; the page reads those registrations.
       subagentFolder: this.subagentFolder,
-      promptSuffix: [this.skillPromptBlock(this.skills), instructionPrompt(this.instructions)].filter(Boolean).join("\n\n"),
+      promptSuffix: [this.skillPromptBlock(this.skills), instructionPrompt(this.projectInstructions())].filter(Boolean).join("\n\n"),
+      instructionPrompt: instructionPrompt(this.projectInstructions()),
+      globalInstructions: globalInstructionsPrompt(this.store.home),
+      skillSearch: this.skillSearchHandler(),
+      extraDirs: record?.extra_dirs ?? [],
       extraTools: opts.mcp ? mcpToolDefinitions(opts.mcp.tools) : [],
       callTool: opts.mcp
         ? (name, args, signal) => opts.mcp!.registry.callTool(name, args, { signal })
@@ -864,9 +907,12 @@ export class SessionController {
     const skill = /^\$([A-Za-z0-9._-]+)(?:\s+([\s\S]*))?$/.exec(text.trim());
     if (skill) {
       try {
-        return expandSkill(skill[1], skill[2] ?? "", {
+        const expanded = expandSkill(skill[1], skill[2] ?? "", {
           cwd: this.cwd, home: this.store.home, trusted: this.trusted(),
         }) ?? text;
+        const known = this.skills.find((row) => row.name === skill[1]);
+        const note = this.skillMcpNote(known);
+        return note ? `${expanded}\n\n${note}` : expanded;
       } catch {
         // A skill lookup that fails must not swallow the message.
         return text;
@@ -1415,6 +1461,12 @@ export class SessionController {
       /** Session-wide cache-hit pair: everything this conversation has sent, and how much of it
           the provider read from its cache. The context meter's rate is the ratio of the two. */
       input_tokens: m.inputTokens,
+      output_tokens: m.outputTokens,
+      tokens_used: m.inputTokens + m.outputTokens,
+      token_budget: (() => {
+        const raw = loadSettings(this.store.home).token_budget;
+        return typeof raw === "number" && Number.isInteger(raw) && raw > 0 ? raw : null;
+      })(),
       cached_tokens: m.cachedTokens,
       cost: m.inputTokens ? `$${m.costUsd.toFixed(2)}` : "",
       model_calls: m.modelCalls,
@@ -1439,6 +1491,9 @@ export class SessionController {
       todos: this.agent.todos,
       goal: readGoal(this.agent.sessionDir),
       ssh_connection: info?.ssh_connection_id ? getSshConnection(this.store.home, info.ssh_connection_id) : null,
+      extra_dirs: info?.extra_dirs ?? [],
+      worktree: info?.worktree === true,
+      worktree_branch: info?.worktree_branch ?? "",
       pending: this.pending,
       trace: this.trace.list().length,
     };
@@ -1926,6 +1981,83 @@ export class SessionController {
       contextWindowTokens: this.contextWindowTokens,
       enabled: enabledSkills(this.store.home),
     });
+  }
+
+  /** Which of a skill's declared MCP servers are neither running nor enabled right now. */
+  private missingSkillServers(skill: Skill | undefined): string[] {
+    const required = skill?.mcpServers ?? [];
+    if (required.length === 0) return [];
+    const statuses = this.mcp?.registry.status() ?? [];
+    const ready = new Set(statuses.filter((row) => row.enabled && row.state !== "stopped" && row.state !== "failed").map((row) => row.name));
+    return required.filter((name) => !ready.has(name));
+  }
+
+  /** Only the person's own skills may switch on servers they configured; folder/plugin content never does. */
+  private skillMayEnableServers(skill: Skill | undefined): boolean {
+    return skill !== undefined && (skill.source === "nexon" || skill.source === "agents");
+  }
+
+  /** A one-line note for a skill whose MCP dependencies are missing; starts enabling when possible. */
+  private skillMcpNote(skill: Skill | undefined): string {
+    const missing = this.missingSkillServers(skill);
+    if (missing.length === 0) return "";
+    const auto = this.enableMcpServers !== undefined && this.skillMayEnableServers(skill);
+    if (auto) {
+      try { void Promise.resolve(this.enableMcpServers!(missing)).catch(() => undefined); } catch { /* reported as missing */ }
+    }
+    return `[nexon] this skill needs MCP servers that are not enabled: ${missing.join(", ")}${auto ? " (enabling them now; retry after the server starts)" : " (enable them in Settings > MCP)"}.`;
+  }
+
+  /** `skill_search` is offered only when this session actually has a usable skill to find. */
+  private skillSearchHandler(): ((query: { query?: string; name?: string }) => Promise<{ ok: boolean; text: string }>) | undefined {
+    return this.skills.some((skill) => !skill.error) ? (query) => this.searchSkills(query) : undefined;
+  }
+
+  /** The `skill_search` tool's answer: matching skills' full instructions and their MCP needs. */
+  private async searchSkills(input: { query?: string; name?: string }): Promise<{ ok: boolean; text: string }> {
+    const enabled = enabledSkills(this.store.home);
+    const matches = searchSkills(this.skills, {
+      ...(input.query ? { query: input.query } : {}),
+      ...(input.name ? { name: input.name } : {}),
+      enabled,
+    });
+    if (matches.length === 0) {
+      const listed = searchSkills(this.skills, { enabled }).slice(0, 20)
+        .map((row) => `- ${row.name}: ${row.description || "(no description)"}`);
+      return {
+        ok: true,
+        text: `[skill_search] no skill matches ${JSON.stringify(input.name || input.query || "")}.\n`
+          + (listed.length ? `Available skills:\n${listed.join("\n")}` : "No skills are available in this session."),
+      };
+    }
+    const blocks: string[] = [];
+    for (const skill of matches.slice(0, 3)) {
+      const body = skill.body.length > 12_000 ? `${skill.body.slice(0, 12_000)}\n… (truncated)` : skill.body;
+      const missing = this.missingSkillServers(skill);
+      let note = "";
+      if (missing.length > 0) {
+        if (this.enableMcpServers && this.skillMayEnableServers(skill)) {
+          try {
+            const result = await this.enableMcpServers(missing);
+            if (result.enabled.length > 0) note += `Enabled the MCP servers this skill needs: ${result.enabled.join(", ")}.\n`;
+            if (result.missing.length > 0) note += `Needs MCP servers that are not configured or could not be enabled: ${result.missing.join(", ")}. Tell the person to add or enable them in Settings > MCP.\n`;
+          } catch {
+            note += `Needs MCP servers that are not enabled: ${missing.join(", ")}.\n`;
+          }
+        } else {
+          note += `Needs MCP servers that are not enabled: ${missing.join(", ")}. Tell the person to enable them in Settings > MCP.\n`;
+        }
+      }
+      blocks.push([
+        `[skill] ${skill.name}`,
+        `Description: ${skill.description || "(none)"}`,
+        `Path: ${skill.path}`,
+        ...(note ? [note.trimEnd()] : []),
+        "",
+        body,
+      ].join("\n"));
+    }
+    return { ok: true, text: blocks.join("\n\n---\n\n") };
   }
 
   /** The `/name` commands the composer can complete. */
@@ -2558,6 +2690,7 @@ export class SessionController {
     // prompt. A running turn owns the transcript, so the block waits for the turn to end.
     const known = new Set(this.skills.map((skill) => `${skill.name}\u0000${skill.description}\u0000${skill.path}`));
     this.skills = listSkills({ cwd: this.cwd, home: this.store.home, trusted: true });
+    this.agent.setSkillSearch(this.skillSearchHandler() ?? null);
     const block = this.skillPromptBlock(this.skills.filter(
       (skill) => !known.has(`${skill.name}\u0000${skill.description}\u0000${skill.path}`),
     ));
@@ -2565,13 +2698,34 @@ export class SessionController {
     // The same for the folder's instruction files: none were named while it was untrusted, so the
     // whole list is new. It goes in with the skills' block, or on its own when there are no new ones.
     this.instructions = listInstructions(this.cwd, { trustedRoot: this.cwd, home: this.store.home });
-    const instructions = instructionPrompt(this.instructions);
+    this.agent.setInstructionPrompt(instructionPrompt(this.projectInstructions()));
+    const instructions = instructionPrompt(this.projectInstructions());
     if (instructions) {
       this.pendingSkillBlock = this.pendingSkillBlock ? `${this.pendingSkillBlock}\n\n${instructions}` : instructions;
     }
     this.flushSkillBlock();
     this.emit({ type: "trust", cwd: this.cwd, state: this.state() });
     return { state: this.state() };
+  }
+
+  /** The project's instruction files; the global one is injected as content instead of listed. */
+  private projectInstructions(): InstructionFile[] {
+    return this.instructions.filter((file) => file.scope !== "every folder");
+  }
+
+  /** Re-reads the person's global instructions; an open conversation's prompt follows at once. */
+  refreshGlobalInstructions(): void {
+    this.agent.setGlobalInstructions(globalInstructionsPrompt(this.store.home));
+  }
+
+  /** Replaces this session's extra writable directories. The store keeps them for reopen and fork;
+   * the live agent reads the new list at once, and the page receives the new state.
+   */
+  setExtraDirs(dirs: string[]): void {
+    const clean = [...new Set(dirs.filter((dir) => typeof dir === "string" && dir.trim() !== ""))];
+    this.store.patch(this.id, { extra_dirs: clean.length > 0 ? clean : undefined });
+    this.agent.setExtraDirs(clean);
+    this.emit({ type: "state", state: this.state() });
   }
 
   /**
@@ -2595,6 +2749,7 @@ export class SessionController {
     try {
       this.skills = listSkills({ cwd: this.cwd, home: this.store.home, trusted: this.trusted() });
       this.userCommands = listCommands({ cwd: this.cwd, home: this.store.home, trusted: this.trusted() });
+      this.agent.setSkillSearch(this.skillSearchHandler() ?? null);
       this.agent.refreshSubagents();
     } catch {
       // A plugin store that cannot be read must not take an open session down; the extensions page
@@ -2767,13 +2922,28 @@ export class SessionController {
       : decide(command, mode, this.cwd, this.approvalLedger, this.store.home);
     // The person's own rules sit on top of the mode's answer: a deny refuses in every mode, an ask
     // adds a question, an allow answers one the policy asked but could place.
-    let ruled: { action: "allow" | "ask" | "deny"; message?: string } = verdict;
+    let ruled: { action: "allow" | "ask" | "deny"; message?: string; reason?: string } = verdict;
     const args = tool && typeof tool.args === "object" && tool.args !== null && !Array.isArray(tool.args)
       ? tool.args as Record<string, unknown>
       : {};
     const decided = storedRuleVerdict(this.store.home, mode, toolName, command, args, verdict);
     if (decided) ruled = decided;
     if (ruled.action === "allow") return "allow";
+    // Automatic approval review: an ask may be handed to the reviewer model when the person
+    // switched it on. Plan mode's refusals never reach here; unavailable falls through to asking.
+    if (ruled.action === "ask" && mode !== "plan" && loadSettings(this.store.home).auto_review_approvals === true) {
+      const detail = approvalReviewDetail(tool ? { name: toolName, args: tool.args } : undefined);
+      const reviewed = await this.agent.reviewApproval({
+        tool: toolName,
+        command,
+        ...(detail !== undefined ? { detail } : {}),
+        ...(ruled.reason ? { reason: String(ruled.reason) } : {}),
+      });
+      if (reviewed.verdict === "approve") return "allow";
+      if (reviewed.verdict === "deny") {
+        return { deny: `auto review denied: ${reviewed.reason || "the reviewer did not give a reason"}` };
+      }
+    }
     if (ruled.action === "deny") {
       if (ruled.message) return { deny: ruled.message };
       // A policy refusal that names the way forward says it; the credential case keeps its own
@@ -3050,9 +3220,10 @@ export class SessionController {
       status = result.status === "done" ? "done"
         : result.status === "interrupted" ? "interrupted"
           : result.status === "max_turns" ? "stopped_max_turns"
-            : result.status === "max_cost" ? "stopped_max_cost" : "error";
-      const summary = status === "error" ? result.reply : "";
-      this.lastTurnOutcome = status === "error" ? "error" : "done";
+            : result.status === "max_cost" ? "stopped_max_cost"
+              : result.status === "token_budget" ? "stopped_token_budget" : "error";
+      const summary = status === "error" || status === "stopped_token_budget" ? result.reply : "";
+      this.lastTurnOutcome = status === "error" || status === "stopped_token_budget" ? "error" : "done";
       this.emit({ type: "turn_end", status, summary, at: Date.now() / 1000, state: this.state() });
       // A finished turn is when the model has enough to name the conversation. The call is started
       // without awaiting so the next queued message does not wait on it.

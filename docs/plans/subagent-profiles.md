@@ -19,7 +19,7 @@
   - 服务：`/api/settings` 读出 `subagents`、`subagent_overrides`、`subagent_builtins`，保存前整表校验（数量、名称格式与唯一、长度、供应商存在且启用、effort 合法、工具名合法、说明长度）
   - 界面：设置 → 子智能体：「已安装」组（标题旁「添加子智能体」，行内就地编辑/移除）与「内置」组（两行，就地改供应商与模型）；表单字段：名称、说明、供应商、模型、推理强度、工具（全部/自选）、其它工具名、附加说明
   - 测试：解析与优先级、白名单、未知名称、接口校验、提示词契约
-- Out of scope: 项目级文件定义；按子代理注入技能；每个子代理单独的 MCP 服务器；子代理外观（颜色、头像）；设备/项目作用域菜单；列表搜索；按子代理注入 `AGENTS.md`；子代理自己的 `maxTurns`
+- Out of scope: 项目级文件定义；按子代理注入技能；每个子代理单独的 MCP 服务器；子代理外观（颜色、头像）；设备/项目作用域菜单；列表搜索；子代理自己的 `maxTurns`
 
 ## Ruled out
 | 方案 | 为什么排除 |
@@ -94,6 +94,7 @@
 | 17 (W14) | home model 兜底 | 无档案 + home 端点/密钥/模型；`--json-provider`；档案无可用模型；档案有默认模型 | 前三种请求带 home 的模型；第四种仍是档案默认 | 新增用例（`tests/home-config-task.test.ts`） | PASS |
 | 18 (W14) | 页面三处 | 空供应商时列哪个供应商的模型；逐字输入 `mcp__alpha, mcp__beta`；换供应商后旧模型 | 列默认子智能体供应商的模型；逗号保留且两个名字都保存；旧模型被清掉 | 探针 | PASS（33/33） |
 | 19 (W14) | Select 注册合并 | 声明式选项 + 由组件渲染的选项混用；关闭后触发器标签 | 两类都在键盘行里；关闭后标签仍在 | 读代码 + 下拉探针（键盘与落盘正确） | PASS |
+| 20 | 按子代理继承项目说明（2026-12-16 补） | 子智能体表单开/关「继承项目说明文件」；`--subagent` 与 `agent` 工具两条路径；项目里有 `AGENTS.md` | 开启时子智能体的系统提示列出 `AGENTS.md`；关闭时不列；非法布尔被拒绝；默认开启 | `tests/subagent-profiles.test.ts`、`tests/subagent-cli.test.ts`、`tests/subagent-runs.test.ts` | PASS |
 
 ## Verification commands
 - `npx tsc --noEmit -p .`
@@ -126,3 +127,4 @@
 |------|------|------|------|
 | 1 | 2026-12-09 | `npx tsc --noEmit -p .` 0；`npm test` 1039 项 0 失败（5 跳过）；`npm run build:core` 0 | 通过 |
 | 2 | 2026-12-09 | 渲染层 `tsc -b` / `oxlint` / `vite build` 0；真机探针 33/33；下拉探针首帧 13–18 ms、无长任务、键盘与落盘正确 | 通过 |
+| 3 | 2026-12-16 | 按子代理继承项目说明：`inherit_instructions` 默认开；`tests/subagent-profiles.test.ts`、`tests/subagent-cli.test.ts`、`tests/subagent-runs.test.ts` 通过；`npx tsc --noEmit -p tsconfig.json` 0、`npx tsc -b desktop/renderer` 0 | 通过 |

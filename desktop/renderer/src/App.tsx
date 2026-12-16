@@ -1050,6 +1050,17 @@ function Workbench({ settings, changeSetting }: {
   const itemsRef = useRef<Item[]>([]);
   useEffect(() => { itemsRef.current = items; }, [items]);
   const [draft, setDraft] = useState("");
+  // A plugin's default prompt reaches the composer through this event, with settings closed.
+  useEffect(() => {
+    const fill = (event: Event) => {
+      const prompt = (event as CustomEvent<{ prompt?: unknown }>).detail?.prompt;
+      if (typeof prompt !== "string" || !prompt.trim()) return;
+      setDraft(prompt);
+      setSettingsOpen(false);
+    };
+    window.addEventListener("nexon:composer-fill", fill);
+    return () => window.removeEventListener("nexon:composer-fill", fill);
+  }, []);
   const [mode, setMode] = useState<PermissionMode>("confirm");
   /**
    * The right-hand column: the panels open as tabs, the one showing, and whether the launcher is.
@@ -1312,6 +1323,10 @@ function Workbench({ settings, changeSetting }: {
    */
   const change = useCallback(async (key: string, value: unknown, quiet = false) => {
     const reason = await changeSetting(key, value);
+    if (!reason && key === "token_budget") {
+      const next = typeof value === "number" && Number.isInteger(value) && value > 0 ? value : null;
+      setSession((current) => (current ? { ...current, token_budget: next } : current));
+    }
     if (reason && !quiet) showToast({ title: t("settingNotSaved"), description: reason, status: "error" });
     return reason;
   }, [changeSetting, showToast, t]);
@@ -2297,6 +2312,18 @@ function Workbench({ settings, changeSetting }: {
     location.hash = id;
     setSessionId(id);
   }, []);
+
+  // Settings asks for a freshly created conversation (for example a worktree session) to open.
+  useEffect(() => {
+    const open = (event: Event) => {
+      const id = (event as CustomEvent<{ id?: unknown }>).detail?.id;
+      if (typeof id !== "string" || !id) return;
+      setSettingsOpen(false);
+      void openSession(id);
+    };
+    window.addEventListener("nexon:open-session", open);
+    return () => window.removeEventListener("nexon:open-session", open);
+  }, [openSession]);
 
   /**
    * Opens the assistant's conversation. The service is asked for it again here, so a press works
@@ -3671,6 +3698,15 @@ function Workbench({ settings, changeSetting }: {
                             className="shrink-0 @max-[420px]:hidden"
                           />
                         )}
+                        {session && typeof session.token_budget === "number" && session.token_budget > 0 ? (
+                          <span
+                            data-testid="token-budget-usage"
+                            title={t("tokenBudget")}
+                            className="shrink-0 rounded-full border border-border bg-muted/40 px-2 py-0.5 text-caption text-tertiary tabular-nums"
+                          >
+                            {formatTokenCount(session.tokens_used ?? ((session.input_tokens ?? 0) + (session.output_tokens ?? 0)))} / {formatTokenCount(session.token_budget)}
+                          </span>
+                        ) : null}
                         <div className="relative" ref={sshPickerRef}>
                           <Button
                             variant="ghost"

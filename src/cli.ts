@@ -7,6 +7,7 @@ import { isReasoningEffort } from "./provider.js";
 import { listHooks, type HookSpec } from "./hooks.js";
 import { loadSettings, nexonHome, recordTamper, trustedFile } from "./session.js";
 import { resolveSubagent } from "./subagents.js";
+import { globalInstructionsPrompt, instructionPrompt, listInstructions } from "./instructions.js";
 import { scheduledMode, unattendedGate } from "./scheduler.js";
 import {
   pinNexonDir,
@@ -408,6 +409,12 @@ async function runTask(task: string): Promise<void> {
     appendTraceLine(traceFile, "reasoning", { delta: redactSecrets(whole) }, thoughtStartedAt);
   };
   try {
+    const inheritedInstructions = subagent?.inheritInstructions && trust.trusted
+      ? instructionPrompt(listInstructions(cwd, { trustedRoot: cwd, home }).filter((file) => file.scope !== "every folder"))
+      : "";
+    const subagentSuffix = subagent
+      ? [inheritedInstructions, subagent.instructions.trim()].filter(Boolean).join("\n\n")
+      : "";
     agent = new Agent({
       sessionDir,
       task,
@@ -415,7 +422,8 @@ async function runTask(task: string): Promise<void> {
       configOverride: override,
       ...(fallbackModel ? { fallbackModel } : {}),
       ...(workerProvider ? { providerId: workerProvider } : {}),
-      ...(subagent && subagent.instructions.trim() ? { promptSuffix: subagent.instructions } : {}),
+      ...(subagentSuffix ? { promptSuffix: subagentSuffix } : {}),
+      globalInstructions: globalInstructionsPrompt(home),
       ...(subagent && subagent.tools !== null ? { allowedTools: subagent.tools } : {}),
       // A registered run shows its long command's output while it runs: that is the progress the
       // parent's page draws. A plain one-off run keeps the environment it always had.

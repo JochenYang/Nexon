@@ -127,6 +127,54 @@ export const ASSISTANT_NAME = "Nex Sprite";
 
 /** The meta-tool that loads a tool the first request leaves out. */
 export const TOOL_SEARCH_NAME = "tool_search";
+/** The tool searching the session's skills and returning one when its instructions apply. */
+export const SKILL_SEARCH_NAME = "skill_search";
+/** The tool running one JavaScript program that calls built-in tools in code. */
+export const CODE_TOOL_NAME = "code";
+
+/** Read available skills on demand: a query returns matching skill instructions. */
+export function SKILL_SEARCH_TOOL(): Record<string, unknown> {
+  return {
+    type: "function",
+    function: {
+      name: SKILL_SEARCH_NAME,
+      description:
+        "Find an available skill and read its full instructions. A query matches skill names, descriptions and bodies; a name loads that skill directly. Use it when the task matches a skill, instead of reading the skill file through bash.",
+      parameters: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "Words to search for in the skills, or a skill name to load it." },
+          name: { type: "string", description: "Exact skill name to load." },
+        },
+        additionalProperties: false,
+      },
+    },
+  };
+}
+
+/** One JavaScript program that calls the built-in file and search tools as functions. */
+export function CODE_TOOL(): Record<string, unknown> {
+  return {
+    type: "function",
+    function: {
+      name: CODE_TOOL_NAME,
+      description:
+        "Run one JavaScript program in a fresh child process to combine the built-in read, write, edit, grep and find tools in code: loops, filters, branching and multiple calls happen inside one tool call. "
+        + "The program body may use await; `tools.read`, `tools.grep`, `tools.find`, `tools.write` and `tools.edit` take the same arguments as those tools and return their text as a string (throwing on failure). "
+        + "Set `result = value` (or use `return value`) for what comes back; `console.log` output goes to the console section, all capped. Only these tools exist inside code; shell commands still go through bash. "
+        + "The program is not offered raw filesystem or network APIs; use the tools for every effect.",
+      parameters: {
+        type: "object",
+        properties: {
+          code: { type: "string", description: "JavaScript program body; `tools` and `console` are available and `await` may be used." },
+          rationale: { type: "string", description: "One line on why this program, for the person approving it." },
+        },
+        required: ["code"],
+        additionalProperties: false,
+      },
+    },
+  };
+}
 /** The tool a task is handed to a fresh-context sub-agent with. */
 export const AGENT_TOOL_NAME = "agent";
 /** The conversation's own objective, kept across turns with its caps. */

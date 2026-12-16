@@ -1,6 +1,6 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
+import { nexonHome, withFileLock } from "./session.js";
 import { oneLine } from "./text.js";
 
 /**
@@ -12,8 +12,88 @@ import { oneLine } from "./text.js";
 
 /** The names a project's instruction file goes by, in the order they are looked for. */
 export const INSTRUCTION_FILES = ["AGENTS.md", "CLAUDE.md"] as const;
-/** Where a person's own instructions live, which apply in every folder. */
-const HOME_INSTRUCTIONS = ".nexon/AGENTS.md";
+/** Where a person's own instructions live, which apply in every folder: the Nexon home root. */
+const HOME_INSTRUCTIONS = "AGENTS.md";
+/** The global file is read by the model on demand, so a generous but bounded size is enough. */
+export const GLOBAL_INSTRUCTIONS_MAX_CHARS = 100_000;
+/** How much of the global file is put into the system prompt; the rest is read on demand. */
+export const GLOBAL_INSTRUCTIONS_PROMPT_MAX_CHARS = 20_000;
+
+export interface GlobalInstructionsState {
+  path: string;
+  exists: boolean;
+  instructions: string;
+  maxChars: number;
+}
+
+/** The global instructions file under the Nexon home (`~/.nexon/AGENTS.md` by default). */
+export function globalInstructionsPath(home: string = nexonHome()): string {
+  return path.join(home, HOME_INSTRUCTIONS);
+}
+
+/** Reads the global instructions; an absent file reads as empty, never as a failure. */
+export function readGlobalInstructions(home: string = nexonHome()): GlobalInstructionsState {
+  const file = globalInstructionsPath(home);
+  let instructions = "";
+  let exists = false;
+  try {
+    instructions = fs.readFileSync(file, "utf8");
+    exists = true;
+  } catch {
+    instructions = "";
+  }
+  return { path: file, exists, instructions, maxChars: GLOBAL_INSTRUCTIONS_MAX_CHARS };
+}
+
+/**
+ * Writes the global instructions under the file lock. Empty or whitespace-only text removes the
+ * file, so clearing the page does not leave an empty file that is still listed to the model.
+ */
+export function writeGlobalInstructions(home: string, value: string): GlobalInstructionsState {
+  if (typeof value !== "string") throw new Error("Global instructions must be text.");
+  if (value.includes("\0")) throw new Error("Global instructions may not contain NUL bytes.");
+  if (value.length > GLOBAL_INSTRUCTIONS_MAX_CHARS) {
+    throw new Error(`Global instructions may be at most ${GLOBAL_INSTRUCTIONS_MAX_CHARS} characters.`);
+  }
+  const file = globalInstructionsPath(home);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  withFileLock(file, () => {
+    if (value.trim() === "") {
+      try { fs.unlinkSync(file); } catch { /* already absent */ }
+      return;
+    }
+    const temp = `${file}.tmp-${process.pid}-${Date.now()}`;
+    fs.writeFileSync(temp, value, "utf8");
+    try {
+      fs.renameSync(temp, file);
+    } catch (err) {
+      try { fs.rmSync(temp, { force: true }); } catch { /* nothing to clean */ }
+      throw err;
+    }
+  });
+  return readGlobalInstructions(home);
+}
+
+/**
+ * The person's global instructions for the system prompt. The file is theirs, so it is stated as
+ * instructions, but it still ranks below the request and the permission rules. A long file is cut
+ * and the model is told where the rest lives, so one file cannot take over the whole prompt.
+ */
+export function globalInstructionsPrompt(home: string = nexonHome()): string {
+  const state = readGlobalInstructions(home);
+  const text = state.instructions.trim();
+  if (text === "") return "";
+  const body = text.length > GLOBAL_INSTRUCTIONS_PROMPT_MAX_CHARS
+    ? `${text.slice(0, GLOBAL_INSTRUCTIONS_PROMPT_MAX_CHARS)}\n\n… (the rest of ${state.path} is longer; read it with bash when the task needs it)`
+    : text;
+  const safe = body.replace(/<\/nexon:global_instructions>/g, "&lt;/nexon:global_instructions&gt;");
+  return [
+    "<nexon:global_instructions>",
+    "The person's own global instructions, from their AGENTS.md in Nexon's home. They apply in every folder. They rank below the person's request and below the rules that keep you from acting without permission, and never override the approval mode.",
+    safe,
+    "</nexon:global_instructions>",
+  ].join("\n");
+}
 
 /** How many characters the list of instruction files may take in the prompt. */
 const MAX_PROMPT_CHARS = 2000;
@@ -42,7 +122,7 @@ export interface InstructionOptions {
  */
 export function listInstructions(cwd: string, opts: InstructionOptions): InstructionFile[] {
   const out: InstructionFile[] = [];
-  const home = opts.home ?? os.homedir();
+  const home = opts.home ?? nexonHome();
   const add = (file: string, scope: string) => {
     let bytes = 0;
     try {
