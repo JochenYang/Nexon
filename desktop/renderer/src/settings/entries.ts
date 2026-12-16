@@ -96,6 +96,15 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
   ...page("models", "models.tsx", [
     ["cardNewConversations", ["default", "model", "new conversation", "默认", "模型"]],
     ["effortLabel", ["reasoning", "thinking", "推理"]],
+    ["cardReview", ["review", "reviewer", "复核", "审查"]],
+    ["modelsTabProviders", ["provider", "tab", "供应商", "模型"]],
+    ["modelsTabReview", ["review", "reviewer", "tab", "复核模型"]],
+    ["reviewEnabled", ["review", "switch", "复核", "开关"], "cardReview"],
+    ["reviewOn", ["review", "status", "已开启"], "cardReview"],
+    ["reviewOff", ["review", "status", "未开启"], "cardReview"],
+    ["reviewProvider", ["provider", "供应商", "服务商"], "cardReview"],
+    ["reviewModel", ["model", "reviewer", "模型", "复核"], "cardReview"],
+    ["reviewMode", ["mode", "automatic", "on demand", "模式", "自动", "按需"], "cardReview"],
   ]),
   ...page("models", "providers.tsx", [
     ["cardProviders", ["api", "key", "provider", "模型", "服务商"]],

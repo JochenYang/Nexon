@@ -230,7 +230,7 @@ export function RadioGroupItem({
           "disabled:cursor-not-allowed disabled:opacity-60",
           selected
             ? "border-primary"
-            : "border-muted-foreground/50 hover:border-muted-foreground",
+            : "border-muted-foreground/50 hover:border-border-hover",
         )}
       >
         {selected ? (

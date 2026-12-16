@@ -655,6 +655,7 @@ function stateToReply(state: StreamState): ModelReply {
 }
 
 export class OpenAIResponsesProvider implements Provider {
+  readonly promptCache = "automatic" as const;
   private readonly apiKey: string | null | undefined;
   private readonly baseUrl: string | undefined;
   private readonly model: string | undefined;

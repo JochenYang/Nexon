@@ -1532,6 +1532,14 @@ function Workbench({ settings, changeSetting }: {
           const nextContextWindow = typeof event.context_window === "number" && Number.isFinite(event.context_window)
             ? event.context_window
             : null;
+          // The session-wide totals the call reports, after it was counted: the meter's cache-hit
+          // rate is this whole conversation's average, not this request's.
+          const sessionInput = typeof event.session_input_tokens === "number" && Number.isFinite(event.session_input_tokens)
+            ? event.session_input_tokens
+            : null;
+          const sessionCached = typeof event.session_cached_tokens === "number" && Number.isFinite(event.session_cached_tokens)
+            ? event.session_cached_tokens
+            : null;
           setSession((current) => {
             if (!current) return current;
             const nextCache = input > 0
@@ -1541,6 +1549,8 @@ function Workbench({ settings, changeSetting }: {
               ...current,
               ...(event.goal !== undefined ? { goal: (event.goal ?? null) as SessionState["goal"] } : {}),
               ...(nextCache !== undefined ? { context_cache: nextCache } : {}),
+              ...(sessionInput !== null ? { input_tokens: sessionInput } : {}),
+              ...(sessionCached !== null ? { cached_tokens: sessionCached } : {}),
               ...(nextContextTokens !== null ? { context_tokens: nextContextTokens } : {}),
               ...(nextContextWindow !== null ? { context_window: nextContextWindow } : {}),
               ...(nextContextWindow && nextContextTokens !== null
@@ -3520,7 +3530,12 @@ function Workbench({ settings, changeSetting }: {
                           <ContextMeter
                             segments={contextSegments}
                             limit={contextLimit}
-                            cacheHit={session?.context_cache ?? undefined}
+                            cacheHit={session && (session.input_tokens ?? 0) > 0
+                              ? {
+                                  cached: Math.min(session.input_tokens ?? 0, Math.max(0, session.cached_tokens ?? 0)),
+                                  input: session.input_tokens ?? 0,
+                                }
+                              : undefined}
                             labels={{ cacheHit: t("contextCacheHit") }}
                             side="top"
                             align="end"
@@ -4309,7 +4324,7 @@ type ToolRow = Extract<Item, { kind: "tool" }>;
 type ReasoningRow = Extract<Item, { kind: "reasoning" }>;
 
 /** What kind of step a call is, from the tool's name. */
-type StepKind = "read" | "write" | "edit" | "command" | "search" | "fetch" | "web" | "mcp" | "other";
+type StepKind = "read" | "write" | "edit" | "command" | "search" | "fetch" | "web" | "mcp" | "review" | "other";
 
 function stepKind(name: string): StepKind {
   if (name === "read") return "read";
@@ -4319,6 +4334,7 @@ function stepKind(name: string): StepKind {
   if (name === "grep" || name === "find") return "search";
   if (name === "fetch") return "fetch";
   if (name === "websearch") return "web";
+  if (name === "review") return "review";
   if (name.startsWith("mcp__")) return "mcp";
   return "other";
 }
@@ -4366,6 +4382,7 @@ function stepPhrase(item: ToolRow, t: Translate, running: boolean): string {
     return t(running ? "stepMcpRunning" : "stepMcp", { server, tool });
   }
   if (kind === "other") return t(running ? "stepOtherRunning" : "stepOther", { tool: name });
+  if (kind === "review") return t(running ? "stepReviewRunning" : "stepReview");
   const suffix = running ? "Running" : "";
   const key = { read: "Read", write: "Write", edit: "Edit", command: "Command", search: "Search", fetch: "Fetch", web: "Web" }[kind];
   return t(`step${key}${suffix}`, { target: stepTarget(item) });

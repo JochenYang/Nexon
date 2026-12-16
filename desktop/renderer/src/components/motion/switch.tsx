@@ -107,7 +107,7 @@ export function Switch({
             animated && "transition-colors duration-200",
             "   ",
             "disabled:cursor-not-allowed disabled:opacity-60",
-            checked ? "bg-primary" : "bg-muted-foreground/60",
+            checked ? "bg-primary hover:bg-primary/90" : "bg-muted-foreground/60 hover:bg-muted-foreground/75",
           )}
         >
           {/* Nexon addition: the thumb travels by its own `x`, not by `layout`. With `layout`, every

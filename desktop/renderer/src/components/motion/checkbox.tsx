@@ -98,7 +98,7 @@ export function Checkbox({
           "disabled:cursor-not-allowed disabled:opacity-60",
           showMark
             ? "border-primary bg-primary text-primary-foreground"
-            : "border-muted-foreground/50 bg-background hover:border-muted-foreground",
+            : "border-muted-foreground/50 bg-background hover:border-border-hover",
         )}
       >
         <AnimatePresence initial={false}>

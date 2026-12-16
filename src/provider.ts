@@ -137,6 +137,11 @@ export interface Provider {
    * `websearch` is then not offered: the model already has a search, and its own sees the results.
    */
   readonly searchesItself?: boolean;
+  /**
+   * How a repeated prompt prefix is cached: `"explicit"` needs a `cache_control` breakpoint on
+   * a content block; `"automatic"` reuses the matching prefix by itself. Absent means unknown.
+   */
+  readonly promptCache?: "explicit" | "automatic";
 }
 
 function credentialOf(cfg: Config, explicitKey?: string | null): string | undefined {
@@ -531,7 +536,12 @@ function chatWireMessages(messages: ChatMessage[]): unknown[] {
     }
     const images = message.content.filter((part) => part.type === "image_url");
     if (!images.length) {
-      out.push(message);
+      // Text-only parts join back into one string: every relay accepts a string, and a cache
+      // breakpoint belongs to the provider that asked for it, never on this wire.
+      out.push({
+        ...message,
+        content: message.content.filter((part) => part.type === "text").map((part) => part.text).join(""),
+      });
       continue;
     }
     const text = message.content
@@ -546,6 +556,7 @@ function chatWireMessages(messages: ChatMessage[]): unknown[] {
 }
 
 export class OpenAIChatProvider implements Provider {
+  readonly promptCache = "automatic" as const;
   private readonly options: OpenAIProviderOptions;
 
   constructor(options: OpenAIProviderOptions = {}) {
@@ -647,6 +658,7 @@ export class OpenAIChatProvider implements Provider {
 
 /** Non-streaming provider, used as a fallback when a relay dislikes SSE. */
 export class OpenAIJsonProvider implements Provider {
+  readonly promptCache = "automatic" as const;
   private readonly options: OpenAIProviderOptions;
 
   constructor(options: OpenAIProviderOptions = {}) {
@@ -741,6 +753,11 @@ function providerLabel(provider: Provider): string {
  */
 export class FallbackProvider implements Provider {
   constructor(private readonly primary: Provider, private readonly secondary: Provider) {}
+
+  /** Both transports of a profile share the same caching rule; the primary's answer decides. */
+  get promptCache(): "explicit" | "automatic" | undefined {
+    return this.primary.promptCache ?? this.secondary.promptCache;
+  }
 
   async chat(
     messages: ChatMessage[],

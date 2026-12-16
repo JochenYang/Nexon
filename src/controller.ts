@@ -663,35 +663,71 @@ export class SessionController {
     });
     this.agent.setGate((command, tool) => this.gate(command, tool));
     this.agent.meta.turn = record?.turns ?? 0;
-    this.adoptLastMeasurement();
+    this.adoptJournalUsage();
     this.reconcileSubagentsOnOpen();
   }
 
   /**
-   * What the last call of an earlier run really weighed. The measurement lives in the agent's
-   * memory, so without this a session that is reopened would fall back to the raw estimate and
-   * say that nothing had ever been answered.
+   * What the session's recorded calls have used, summed from the journal: every model call the
+   * journal keeps carries its usage, so a reopened session shows the same session-wide totals as
+   * the run that wrote them. The last call with a positive prompt is returned apart: it is the
+   * measurement of the current context, which calibration adopts.
    */
-  private adoptLastMeasurement(): void {
+  private journalUsage(): {
+    inputTokens: number;
+    cachedTokens: number;
+    outputTokens: number;
+    last: { promptTokens: number; cachedPromptTokens: number; estimateTokens: number } | null;
+  } {
+    let inputTokens = 0;
+    let cachedTokens = 0;
+    let outputTokens = 0;
+    let last: { promptTokens: number; cachedPromptTokens: number; estimateTokens: number } | null = null;
     try {
       const lines = fs.readFileSync(this.journal, "utf8").split("\n");
-      for (let at = lines.length - 1; at >= 0; at -= 1) {
-        const line = lines[at].trim();
+      for (const raw of lines) {
+        const line = raw.trim();
         if (!line) continue;
-        const entry = JSON.parse(line) as { type?: string; usage?: { promptTokens?: number; cachedPromptTokens?: number }; estimateTokens?: number };
+        let entry: {
+          type?: string;
+          usage?: { promptTokens?: number; completionTokens?: number; cachedPromptTokens?: number };
+          estimateTokens?: number;
+        };
+        try {
+          entry = JSON.parse(line) as typeof entry;
+        } catch {
+          continue; // a half-written last line from a turn still running
+        }
         if (entry.type !== "model_call") continue;
         const promptTokens = Number(entry.usage?.promptTokens ?? 0);
-        if (!(promptTokens > 0)) continue;
-        this.agent.adoptMeasurement(
-          promptTokens,
-          Number(entry.estimateTokens ?? 0),
-          Number(entry.usage?.cachedPromptTokens ?? 0),
-        );
-        return;
+        const cachedPromptTokens = Number(entry.usage?.cachedPromptTokens ?? 0);
+        const completionTokens = Number(entry.usage?.completionTokens ?? 0);
+        if (!Number.isFinite(promptTokens) || promptTokens <= 0) continue;
+        const cached = Number.isFinite(cachedPromptTokens) && cachedPromptTokens > 0 ? cachedPromptTokens : 0;
+        const completion = Number.isFinite(completionTokens) && completionTokens > 0 ? completionTokens : 0;
+        inputTokens += promptTokens;
+        cachedTokens += cached;
+        outputTokens += completion;
+        last = { promptTokens, cachedPromptTokens: cached, estimateTokens: Number(entry.estimateTokens ?? 0) };
       }
     } catch {
-      // No journal, or one that cannot be read: the session simply has no measurement to adopt.
+      // No journal, or one that cannot be read: the session simply has no usage to adopt.
     }
+    return { inputTokens, cachedTokens, outputTokens, last };
+  }
+
+  /**
+   * Adopt the journal's session-wide token totals (what the context meter's cache-hit rate is
+   * taken from) and its last measurement of the context.
+   */
+  private adoptJournalUsage(): void {
+    const usage = this.journalUsage();
+    if (usage.last) {
+      this.agent.adoptMeasurement(usage.last.promptTokens, usage.last.estimateTokens, usage.last.cachedPromptTokens);
+    }
+    this.agent.meta.inputTokens = usage.inputTokens;
+    this.agent.meta.cachedTokens = usage.cachedTokens;
+    this.agent.meta.outputTokens = usage.outputTokens;
   }
 
   /**
@@ -709,6 +745,7 @@ export class SessionController {
       // The answer is read on every call, because a provider that finds its endpoint does not know
       // the server tool stops searching on its own side after that refusal.
       get searchesItself() { return raw.searchesItself === true; },
+      get promptCache() { return raw.promptCache; },
       chat: (messages, tools, cfg, onEvent, opts) => withTrace(
         this.trace,
         {
@@ -1148,6 +1185,10 @@ export class SessionController {
         this.emit({
           type: "model_call", turn: this.agent.meta.turn, at: Date.now() / 1000,
           usage: d.usage ?? null, durationMs: Number(d.durationMs ?? 0), toolCalls: Number(d.toolCalls ?? 0),
+          // Session-wide totals after this call, so the context meter shows the whole
+          // conversation's average cache-hit rate rather than this one request's.
+          session_input_tokens: this.agent.meta.inputTokens,
+          session_cached_tokens: this.agent.meta.cachedTokens,
           estimateTokens: typeof d.estimateTokens === "number" && Number.isFinite(d.estimateTokens) ? d.estimateTokens : 0,
           context_tokens: this.agent.contextTokens(),
           context_window: this.agent.cfg.contextWindow,
@@ -1334,8 +1375,8 @@ export class SessionController {
       context_actual: this.agent.lastRequestTokens(),
       /** Latest request cache-hit pair `{ cached, input }`, matching the current context snapshot. */
       context_cache: this.agent.lastRequestCacheHit(),
-      // What the conversation has sent and read from the provider's cache, for the meter's
-      // cache-hit line: the same ratio the turn footer shows, at the session's scale.
+      /** Session-wide cache-hit pair: everything this conversation has sent, and how much of it
+          the provider read from its cache. The context meter's rate is the ratio of the two. */
       input_tokens: m.inputTokens,
       cached_tokens: m.cachedTokens,
       cost: m.inputTokens ? `$${m.costUsd.toFixed(2)}` : "",
@@ -2425,6 +2466,9 @@ export class SessionController {
     // The cut may have taken away a sub-agent's ending and left its card saying running: as the
     // record now stands, every card says what its run came to.
     this.mendSubagentCards();
+    // The calls of the messages taken back are gone from the record: the session-wide totals the
+    // meter shows are read from the record again.
+    this.adoptJournalUsage();
     this.emit({
       type: "retract", n, ok: true, restored, removed, files, wrote,
       ...(takeFiles ? {} : { keptFiles: true }),

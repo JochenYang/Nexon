@@ -88,7 +88,10 @@ export interface SessionState {
   context_actual?: number | null;
   /** Latest model request's cache hit vs prompt size; null until a call has been answered. */
   context_cache?: { cached: number; input: number } | null;
-  /** What this conversation has sent, and how much of it the provider read from its cache. */
+  /**
+   * Session-wide totals: everything this conversation has sent, and how much of it the provider
+   * read from its cache. The context meter's cache-hit rate is `cached_tokens / input_tokens`.
+   */
   input_tokens?: number;
   cached_tokens?: number;
   cost: string;

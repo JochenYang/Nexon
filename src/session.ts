@@ -864,6 +864,12 @@ export interface Settings {
   computer_foreground_enabled?: boolean | null;
   /** Master switch for the built-in browser tool; absent or true means offered when attached. */
   browser_enabled?: boolean | null;
+  /** The model that reviews the conversation: a model of a provider profile, or none. */
+  review_model?: string | null;
+  /** The provider profile the reviewer runs on; absent means the default profile. */
+  review_provider?: string | null;
+  /** off | on_demand | auto. Absent or off means no review. */
+  review_mode?: string | null;
   model?: string | null;
   /** Default provider profile id, as listed by `GET /api/providers`. */
   provider?: string | null;
@@ -955,6 +961,7 @@ const SETTINGS_KEYS = new Set([
   "terminal_shell", "terminal_prompt", "auto_compact", "auto_compact_threshold", "model_max_retries", "model_retry_budget_s", "search_url", "websearch_enabled", "disabled_tools",
   "enabled_skills", "show_thinking", "send_while_running", "font_scale", "keybindings", "update_channel", "update_url", "subagents", "subagent_overrides",
   "permission_rules", "computer_enabled", "computer_foreground_enabled", "browser_enabled", "developer_mode",
+  "review_model", "review_provider", "review_mode",
 ]);
 
 export function settingsPath(home = nexonHome()): string {

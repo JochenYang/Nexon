@@ -1063,6 +1063,9 @@ export class WebHub {
         computer_enabled: s.computer_enabled !== false,
         computer_foreground_enabled: s.computer_foreground_enabled !== false,
         browser_enabled: s.browser_enabled !== false,
+        review_model: typeof s.review_model === "string" ? s.review_model : "",
+        review_provider: typeof s.review_provider === "string" ? s.review_provider : "",
+        review_mode: typeof s.review_mode === "string" ? s.review_mode : "off",
         developer_mode: s.developer_mode === true,
         next_question: s.next_question ?? false,
         language: s.language ?? "system",
@@ -2115,6 +2118,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       "model", "language", "reasoning_effort", "provider", "terminal_prompt", "auto_compact",
       "auto_compact_threshold", "model_max_retries", "model_retry_budget_s",
       "font_scale", "keybindings", "update_channel", "update_url", "computer_enabled", "computer_foreground_enabled", "browser_enabled", "developer_mode",
+      "review_model", "review_provider", "review_mode",
     ]);
     // A shell is chosen from what this machine has: an id that is not one of them would leave
     // every new terminal with a tab that cannot open. Clearing the choice (null) is always allowed.
@@ -2282,6 +2286,38 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
         return json(res, 400, { error: errorText(err) });
       }
       saveSettings({ [key]: saved }, hub.store.home);
+      return json(res, 200, hub.settings());
+    }
+    if (key === "review_model" || key === "review_provider" || key === "review_mode") {
+      // The reviewer: a model of a stored, enabled profile, and when it is asked (off, on demand
+      // by the tool, or automatic). A name is a bounded single line like a sub-agent's.
+      if (value === null || value === "") {
+        saveSettings({ [key]: null }, hub.store.home);
+        return json(res, 200, hub.settings());
+      }
+      if (key === "review_mode") {
+        if (value !== "off" && value !== "on_demand" && value !== "auto") {
+          return json(res, 400, { error: "review_mode must be off, on_demand or auto." });
+        }
+        saveSettings({ review_mode: value }, hub.store.home);
+        return json(res, 200, hub.settings());
+      }
+      const name = typeof value === "string" ? singleLine(value) : "";
+      if (!name || name.length > 200) {
+        return json(res, 400, { error: `The reviewer's ${key === "review_model" ? "model" : "provider"} must be a name of at most 200 characters.` });
+      }
+      if (key === "review_provider") {
+        let profile: ReturnType<typeof getProvider> = null;
+        try {
+          profile = getProvider(hub.store.home, name);
+        } catch (err) {
+          return json(res, 400, { error: errorText(err) });
+        }
+        if (profile === null || profile.enabled === false) {
+          return json(res, 400, { error: "The reviewer's provider must be a provider that is stored and switched on." });
+        }
+      }
+      saveSettings({ [key]: name }, hub.store.home);
       return json(res, 200, hub.settings());
     }
     if (key === "worker_model" || key === "worker_provider" || key === "worker_effort") {

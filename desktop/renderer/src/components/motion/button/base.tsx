@@ -55,11 +55,8 @@ export interface ButtonLinkProps extends Omit<
 
 type Ripple = { id: number; x: number; y: number; size: number };
 
-// A hover is `--hover` and, on an outlined control, `--border-hover`: both are a clear step away
-// from every resting surface of the theme. A fraction of `muted`, the earlier hover, was within
-// three L* steps of the page and read as "nothing happens" (measured 2026-12-12). A bordered
-// button takes the deeper `--hover-strong`: nine steps on the marketplace's install button were
-// still read as nothing happening, so it is seventeen.
+// A hover is a soft ink wash (`--hover`), never a beige fill; a bordered control takes the deeper
+// wash (`--hover-strong`) and a middle-weight border (`--border-hover`).
 const VARIANT_CLASS: Record<ButtonVariant, string> = {
   primary: "bg-primary text-primary-foreground hover:bg-primary/90",
   secondary:

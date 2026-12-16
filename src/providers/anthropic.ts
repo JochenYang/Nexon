@@ -107,7 +107,13 @@ function contentBlocks(content: ChatMessage["content"]): Block[] {
   const blocks: Block[] = [];
   for (const part of content) {
     if (part.type === "text") {
-      if (part.text) blocks.push({ type: "text", text: part.text });
+      if (part.text) {
+        blocks.push({
+          type: "text",
+          text: part.text,
+          ...(part.cache_control ? { cache_control: part.cache_control } : {}),
+        });
+      }
     } else if (part.type === "image_url") {
       const url = part.image_url?.url;
       if (typeof url === "string" && url) blocks.push(imageBlock(url));
@@ -604,6 +610,8 @@ function newStreamBlock(start: Block): StreamBlock {
  * output); otherwise it uses the simpler non-streaming JSON response.
  */
 export class AnthropicProvider implements Provider {
+  /** Anthropic caches a prefix only where a content block carries `cache_control`. */
+  readonly promptCache = "explicit" as const;
   private readonly apiKeyEnv: string;
   private readonly apiKey: string | null | undefined;
   private readonly baseUrl: string;

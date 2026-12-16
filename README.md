@@ -245,10 +245,13 @@ in config — it is read from the env var named by `apiKeyEnv`.
   "apiKeyEnv": "HERMES_MAGPIE_API_KEY",
   "workdir": "/tmp",
   "contextWindow": 983040,
-  "maxTurns": 30,
+  "maxTurns": 0,
   "pricing": { "input": 0, "output": 0 }
 }
 ```
+
+`maxTurns` is an optional cap on one message's model loop; `0` (the default) means no cap — a long
+task runs until it finishes, stalls, or hits a budget you set (`--max-turns N` sets it per run).
 
 ## Tests
 

@@ -53,7 +53,7 @@ Task options:
   --model NAME        Model name (overrides config)
   --subagent NAME     Run this task as the named sub-agent: its model, provider, effort, tools and instructions
   --workdir DIR       Bash working directory
-  --max-turns N       Max loop iterations
+  --max-turns N       Max loop iterations per message (0 = no limit)
   --json-provider     Use non-streaming Chat Completions (for relays without SSE)
   --resume            Continue an existing session (default: refuse to overwrite)
   --trust             Trust the working directory and continue without asking
@@ -293,10 +293,10 @@ async function runTask(task: string): Promise<void> {
   if (subagentEffort) override.reasoningEffort = subagentEffort;
   else if (workerEffort && isReasoningEffort(workerEffort)) override.reasoningEffort = workerEffort;
   if (val("--workdir")) override.workdir = val("--workdir");
-  if (val("--max-turns")) {
+  if (val("--max-turns") !== undefined) {
     const n = Number(val("--max-turns"));
-    if (!Number.isFinite(n) || n < 1) {
-      console.error("nexon: --max-turns must be a positive integer");
+    if (!Number.isInteger(n) || n < 0) {
+      console.error("nexon: --max-turns must be a non-negative integer (0 = no limit)");
       process.exitCode = 2;
       return;
     }

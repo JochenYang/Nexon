@@ -10,7 +10,9 @@ const DEFAULTS: Config = {
   bashTimeoutS: 120,
   toolOutputMaxChars: 40000,
   contextWindow: 0,
-  maxTurns: 60,
+  // No loop-iteration cap by default: a long task runs until it finishes, stalls, or hits a
+  // budget the person set. An explicit maxTurns (config or --max-turns) still bounds a run.
+  maxTurns: 0,
   maxCostUsd: null,
   stallThreshold: 3,
   stallHardStop: 0, // derived: max(threshold+1, threshold*2)
@@ -122,6 +124,10 @@ export function newMeta(): Meta {
     startedAt: Date.now(),
     modelLatencyMs: 0,
     modelCalls: 0,
+    reviewCalls: 0,
+    reviewInputTokens: 0,
+    reviewCachedTokens: 0,
+    reviewOutputTokens: 0,
   };
 }
 

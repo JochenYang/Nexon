@@ -115,7 +115,7 @@ function CaptionButton({ label, onClick, destructive, children }: {
       data-testid="caption-button"
       onClick={onClick}
       className={cn(
-        "h-full w-11 rounded-none text-muted-foreground hover:bg-muted",
+        "h-full w-11 rounded-none text-muted-foreground hover:bg-hover",
         destructive && "hover:bg-destructive hover:text-white",
       )}
     >
@@ -245,7 +245,7 @@ export function TitleBar({ onCommand, sidebarOpen, panelOpen, terminalOpen, keyb
           data-testid="titlebar-sidebar-toggle"
           aria-expanded={sidebarOpen}
           onClick={() => onCommand("sidebar")}
-          className="group relative size-7 overflow-hidden rounded-md text-ink transition-colors hover:bg-muted [app-region:no-drag] dark:text-paper"
+          className="group relative size-7 overflow-hidden rounded-md text-ink transition-colors hover:bg-hover [app-region:no-drag] dark:text-paper"
         >
           <span
             aria-hidden="true"

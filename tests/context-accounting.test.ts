@@ -7,11 +7,13 @@ import path from "node:path";
 import { test } from "node:test";
 
 import { Agent } from "../src/agent.js";
+import { SessionController, type UiEvent } from "../src/controller.js";
 import { OpenAIChatProvider, type Provider } from "../src/provider.js";
 import { AnthropicProvider } from "../src/providers/anthropic.js";
 import { WebHub } from "../src/server.js";
 import { SessionStore } from "../src/session.js";
 import type { ChatMessage, Config, ModelReply } from "../src/types.js";
+import { isControllerCall } from "./fixtures/naming.js";
 
 /**
  * The size of the context, and what a long task keeps between calls. The figure the meter shows
@@ -234,6 +236,8 @@ test("a reopened session still knows what its last call weighed", () => {
     try {
       assert.equal(controller.state().context_actual, 30_000, "the measurement survives the reopen");
       assert.deepEqual(controller.state().context_cache, { cached: 29_700, input: 30_000 });
+      assert.equal(controller.state().input_tokens, 30_000, "session-wide input is restored from the journal");
+      assert.equal(controller.state().cached_tokens, 29_700, "session-wide cached tokens are restored too");
       assert.equal(controller.agent.lastRequestTokens(), 30_000);
       // The ratio that measurement gives is applied to the conversation as it is now.
       const estimate = controller.agent.transcript.estimateTokens();
@@ -404,6 +408,8 @@ test("reopening a session restores calibration from estimateTokens and skips zer
     try {
       assert.equal(controller.state().context_actual, 40_000);
       assert.deepEqual(controller.state().context_cache, { cached: 32_000, input: 40_000 });
+      assert.equal(controller.state().input_tokens, 40_000, "the zero-usage entry adds nothing to the totals");
+      assert.equal(controller.state().cached_tokens, 32_000);
       const estimate = controller.agent.transcript.estimateTokens();
       assert.equal(controller.agent.contextTokens(), Math.round(estimate * 4));
     } finally {
@@ -412,5 +418,61 @@ test("reopening a session restores calibration from estimateTokens and skips zer
   } finally {
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("the context meter's cache-hit rate is the session-wide average, reported after each call", async () => {
+  const dir = tmp();
+  const home = path.join(dir, "home");
+  const cwd = path.join(dir, "cwd");
+  fs.mkdirSync(cwd, { recursive: true });
+  try {
+    const store = new SessionStore(home);
+    const record = store.create(cwd);
+    // Call 1: 90% cached. Call 2: 40% cached. The session average is 2,100 / 4,000 = 52.5% —
+    // neither the latest request's rate (40%) nor the first call's (90%).
+    const replies: ModelReply[] = [
+      {
+        content: "checking", toolCalls: [{ id: "g1", name: "goal", arguments: { action: "get" } }],
+        usage: { promptTokens: 1_000, completionTokens: 10, cachedPromptTokens: 900 },
+      },
+      {
+        content: "done", toolCalls: [],
+        usage: { promptTokens: 3_000, completionTokens: 20, cachedPromptTokens: 1_200 },
+      },
+    ];
+    let at = 0;
+    const provider: Provider = {
+      async chat(messages: ChatMessage[]): Promise<ModelReply> {
+        if (isControllerCall(messages)) return { content: "", toolCalls: [], usage: { promptTokens: 1, completionTokens: 1 } };
+        return replies[Math.min(at++, replies.length - 1)];
+      },
+    };
+    const controller = new SessionController({ id: record.id, cwd, store, provider });
+    try {
+      const calls: UiEvent[] = [];
+      const idle = new Promise<void>((resolve) => {
+        const off = controller.subscribe((event) => {
+          if (event.type === "model_call") calls.push(event);
+          if (event.type === "idle") { off(); resolve(); }
+        });
+      });
+      assert.equal(controller.send("go").result, "sent");
+      await idle;
+      assert.equal(calls.length, 2, "two model calls in the turn");
+      assert.deepEqual(
+        calls.map((call) => [call.session_input_tokens, call.session_cached_tokens]),
+        [[1_000, 900], [4_000, 2_100]],
+        "each call event carries the session totals after that call was counted",
+      );
+      const state = controller.state();
+      assert.equal(state.input_tokens, 4_000, "the session's input is the sum of every call");
+      assert.equal(state.cached_tokens, 2_100, "the session's cached tokens are the sum of every call");
+      assert.deepEqual(state.context_cache, { cached: 1_200, input: 3_000 }, "the latest call keeps its own pair");
+    } finally {
+      controller.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

@@ -46,6 +46,9 @@ test("runtime prompt stays concise and names the tools", () => {
   assert.match(p, /Tools: agent, send_message, goal, computer, bash, read, write, edit, grep, find, fetch, websearch, session_search\./);
   assert.ok(!p.includes("Memory:"), "a folder that is not trusted is told nothing about memory");
   assert.match(p, /transcript\.json/);
+  assert.match(p, /never use mkdir, touch, tee, heredocs or shell redirection/, "files are made with write, not the shell");
+  assert.match(String((BASH_TOOL() as { function: { description: string } }).function.description), /use write or edit/,
+    "the bash tool says not to create files with the shell");
   assert.equal((BASH_TOOL() as { function: { name: string } }).function.name, "bash");
 });
 
@@ -178,6 +181,31 @@ test("agent loop: respects maxTurns when model keeps calling tools", async () =>
   assert.equal(result.meta.turn, 3);
   assert.equal(result.meta.bashCalls, 3);
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("agent loop: no turn cap by default, so a long task is not stopped by an iteration count", async () => {
+  assert.equal(loadConfig().maxTurns, 0, "the default config sets no loop cap");
+  const dir = tmp();
+  try {
+    const call = { id: "g", name: "goal", arguments: { action: "get" } };
+    // 70 tool-calling replies: more than the old default cap of 60.
+    const provider = new ScriptProvider([
+      ...Array.from({ length: 70 }, () => reply(null, [call])),
+      reply("finally done"),
+    ]);
+    const agent = new Agent({
+      sessionDir: path.join(dir, "s"),
+      task: "long task",
+      provider,
+      configOverride: { workdir: dir, stallThreshold: 0 },
+    });
+    const result = await agent.run();
+    assert.equal(result.status, "done", "the long task ran to completion");
+    assert.equal(result.meta.turn, 71, "every model call ran; none was cut off at 60");
+    assert.equal(result.reply, "finally done");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("agent loop: adopts a transcript edit made via the bash tool (model manages its own context)", async () => {

@@ -456,9 +456,8 @@ export function SelectTrigger({ className, children, compact = false, ...aria }:
       }}
       className={cn(
         "relative z-10 flex w-full items-center justify-between gap-2 border border-border bg-background text-foreground outline-none transition-colors",
-        // `--border-strong` is lighter than the resting border on the paper theme, so a hover that
-        // named it changed nothing; the hover border is a step darker than the resting one.
-        "hover:border-border-hover disabled:pointer-events-none disabled:opacity-50",
+        // A hover is the same soft ink wash as a button's, with a middle-weight border.
+        "hover:border-border-hover hover:bg-hover disabled:pointer-events-none disabled:opacity-50",
         compact
           ? "h-8 px-2.5 text-body  "
           : "h-10 px-4 text-sm  ",
@@ -539,6 +538,8 @@ export function SelectContent({ className, children }: SelectContentProps) {
   const ctx = useSelectContext("SelectContent");
   const panelRef = useRef<HTMLDivElement>(null);
   const [height, setHeight] = useState(0);
+  /** The most height the panel may take on the side it opened: the room inside the nearest clipping container. */
+  const [room, setRoom] = useState(256);
   const { open, progress, reduce, setPlacement } = ctx;
   const { activeId, onKeyDown, moveTo } = useListbox({
     open,
@@ -578,18 +579,34 @@ export function SelectContent({ className, children }: SelectContentProps) {
     return () => observer.disconnect();
   }, [present]);
 
-  // On open, flip upward when there isn't room below and there's more above.
+  // On open, pick the side with more room and cap the panel to the room that actually exists there.
+  // A scroll container (the settings page, for one) clips a panel that reaches past its edge, so
+  // checking the window alone is not enough: flip up when below is short, and let a long list
+  // scroll inside whatever room the chosen side has.
   useLayoutEffect(() => {
     if (!open) return;
     const trigger = document.getElementById(ctx.triggerId);
     const node = panelRef.current;
     if (!trigger || !node) return;
     const rect = trigger.getBoundingClientRect();
-    const h = node.offsetHeight;
-    const below = window.innerHeight - rect.bottom;
-    const above = rect.top;
-    setPlacement(below < h + 16 && above > below ? "top" : "bottom");
-  }, [open, ctx.triggerId, setPlacement]);
+    let top = 0;
+    let bottom = window.innerHeight;
+    for (let el = trigger.parentElement; el; el = el.parentElement) {
+      const style = getComputedStyle(el);
+      if (style.overflowY !== "visible") {
+        const box = el.getBoundingClientRect();
+        top = Math.max(top, box.top);
+        bottom = Math.min(bottom, box.bottom);
+        break;
+      }
+    }
+    const natural = Math.min(node.scrollHeight || node.offsetHeight, 256);
+    const below = Math.max(0, bottom - rect.bottom - GAP - 8);
+    const above = Math.max(0, rect.top - top - GAP - 8);
+    const next = below < natural + 16 && above > below ? "top" : "bottom";
+    setPlacement(next);
+    setRoom(Math.max(48, Math.min(256, Math.floor(next === "top" ? above : below))));
+  }, [open, ctx.triggerId, setPlacement, setRoom]);
 
   const isTop = ctx.placement === "top";
   const plain = ctx.rows.length >= PLAIN_ROWS_FROM;
@@ -646,7 +663,7 @@ export function SelectContent({ className, children }: SelectContentProps) {
       }}
       style={{
         visibility: present ? undefined : "hidden",
-        maxHeight: present ? undefined : 0,
+        maxHeight: present ? room : 0,
         borderWidth: present ? undefined : 0,
         y,
         clipPath,
@@ -663,7 +680,7 @@ export function SelectContent({ className, children }: SelectContentProps) {
       className={cn(
         // The same soft shadow as the menus, so floating lists read as one family.
         "absolute left-0 right-0 z-20 overflow-y-auto overscroll-contain border border-border bg-background shadow-[0_8px_24px_-8px_rgb(0_0_0/0.16)]",
-        "max-h-[min(16rem,calc(100vh-1.5rem))] [-ms-overflow-style:none] scrollbar-none [&::-webkit-scrollbar]:hidden",
+        "[-ms-overflow-style:none] scrollbar-none [&::-webkit-scrollbar]:hidden",
         isTop ? "bottom-full" : "top-full",
         className,
       )}

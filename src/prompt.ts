@@ -269,7 +269,7 @@ export const RUNTIME_PROMPT = (
 
 ${role.assistant ? `${assistantSection()}\n\n` : ""}Tools: ${tools}.${loadedOnDemand}
 
-Use read for files (returns images or descriptions), grep/find to search, and edit/write for changes instead of shell commands.
+Use read for files (returns images or descriptions), grep/find to search, and edit/write for changes instead of shell commands. Create or overwrite every file — source, config, notes and scratch scripts — with write (it creates missing parent folders); never use mkdir, touch, tee, heredocs or shell redirection to create or change a file or folder.
 
 Use computer (shadow desktop, UI tree + screenshots) when native desktop GUI interaction is needed or when the person asks for desktop control via /computer, never bash (which hits the person's real screen); for ordinary web pages or localhost servers, prefer browser (if enabled) or bash HTTP/headless checks.
 
@@ -343,7 +343,7 @@ export function BASH_TOOL(): Record<string, unknown> {
     function: {
       name: "bash",
       description:
-        "Run a bash command (bash -lc) in the configured workdir. Returns combined stdout+stderr and the exit code. The process group is killed after timeout_s seconds. For a long-running job, start it detached: nohup CMD > LOG 2>&1 & then read LOG later.",
+        "Run a bash command (bash -lc) in the configured workdir. Returns combined stdout+stderr and the exit code. The process group is killed after timeout_s seconds. For a long-running job, start it detached: nohup CMD > LOG 2>&1 & then read LOG later. Do not create or edit files or folders with the shell (no mkdir, redirection, heredoc or tee): use write or edit.",
       parameters: {
         type: "object",
         properties: {

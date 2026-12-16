@@ -10,6 +10,7 @@ import { resolveProvider, type ResolvedProvider } from "./providers/resolve.js";
 import { lookupModelCached } from "./providers/model-catalog.js";
 import { loadSettings, disabledTools, isTrusted, nexonHome } from "./session.js";
 import { resolveSubagent, listSubagents, installedSubagents, installedSubagentOverrides } from "./subagents.js";
+import { REVIEW_TOOL, REVIEW_TOOL_NAME, REVIEW_NOTE, runReview, type ReviewResult } from "./review.js";
 import { rankTools, type DeferredTool } from "./tool-search.js";
 import { modelEntry, modelInputs, getProvider, listProviders, parseKeyRef, unreadableProviderIds } from "./providers/store.js";
 import { runBash, truncateMiddle, filterEnv, type BashResult } from "./bash.js";
@@ -348,6 +349,9 @@ interface ResultReport {
   reply: string;
 }
 
+/** How many tool rounds pass between automatic reviews, and how many concern follow-ups one turn takes. */
+const AUTO_REVIEW_STEP_INTERVAL = 10;
+const AUTO_REVIEW_MAX_FOLLOW_UPS = 2;
 /** One path as one line of data: control characters and line breaks cannot forge a report line. */
 function oneReportLine(value: string): string {
   return value
@@ -860,6 +864,52 @@ export class Agent {
     return this.lazyTools && !this.disabledToolNames().has(TOOL_SEARCH_NAME);
   }
 
+  /** Whether the conversation has a reviewer to call: only the main run, only when set to on demand. */
+  private reviewOffered(): boolean {
+    if (this.allowedTools !== null || this.depth !== 0) return false;
+    const s = loadSettings(this.home);
+    return s.review_mode === "on_demand" && typeof s.review_model === "string" && s.review_model.trim().length > 0;
+  }
+
+  /**
+   * The reviewer's own profile, resolved per call so a settings change applies at once. Its model,
+   * key and window are the reviewer's own; a failure to resolve is returned to the model as
+   * `model_unavailable`, never papered over with the working model reviewing itself.
+   */
+  private reviewerProfile(): { provider: Provider; cfg: Config; seesImages: boolean; maxChars?: number } | null {
+    const s = loadSettings(this.home);
+    const model = typeof s.review_model === "string" ? s.review_model.trim() : "";
+    if (!model) return null;
+    const providerId = typeof s.review_provider === "string" && s.review_provider.trim() ? s.review_provider.trim() : undefined;
+    const resolved = resolveProvider({
+      home: this.home,
+      ...(providerId ? { providerId } : {}),
+      model,
+      fallback: { apiBase: this.cfg.apiBase, model, contextWindow: this.configuredContextWindow },
+    });
+    const provider = this.providerWrapper(providerForResolved(resolved));
+    // The working session's effort belongs to its own model; the reviewer runs with its provider's
+    // default rather than a level the reviewer model may not accept.
+    const { reasoningEffort: _effort, reasoningEfforts: _efforts, ...base } = this.cfg;
+    const contextWindow = resolved.contextWindow ?? this.configuredContextWindow;
+    const cfg: Config = {
+      ...base,
+      model: resolved.model,
+      apiBase: resolved.apiBase,
+      contextWindow,
+    };
+    // Image support is a property of the reviewer model, so the prompt stays the same for every
+    // review of a session and its cached prefix holds.
+    const inputs = resolved.providerId ? modelInputs(modelEntry(this.home, resolved.providerId, resolved.model)) : undefined;
+    const seesImages = inputs === undefined || inputs.includes("image");
+    // The transcript may take a share of the reviewer's own window, leaving room for the prompt and
+    // its answer; without a declared window the module's default cap applies.
+    const maxChars = contextWindow > 0
+      ? Math.max(16_000, Math.min(120_000, Math.floor(contextWindow * 0.65 * 3)))
+      : undefined;
+    return { provider, cfg, seesImages, ...(maxChars !== undefined ? { maxChars } : {}) };
+  }
+
   /** Whether this folder's memory may be read and written: the same trust the store itself checks. */
   private memoryTrusted(): boolean {
     // The global store belongs to no folder, so no folder's trust gate applies to it.
@@ -908,6 +958,7 @@ export class Agent {
       ...(this.allowAgentTool ? [this.agentTool, SEND_MESSAGE_TOOL()] : []),
       GOAL_TOOL(),
       this.bashTool,
+      ...(this.reviewOffered() ? [REVIEW_TOOL()] : []),
       ...this.builtinDefinitions().filter((definition) => {
         const name = toolDefinitionName(definition);
         if (name === null) return true;
@@ -2176,6 +2227,118 @@ export class Agent {
     };
   }
 
+  /**
+   * The zero-argument `review` tool: ask the separate reviewer model to look over this
+   * conversation. Its tokens are counted apart from the working session's, and a reviewer that
+   * cannot be reached is reported as `model_unavailable` — never replaced by the working model.
+   */
+  private async executeReview(tc: ToolCall, signal?: AbortSignal): Promise<ChatMessage> {
+    const card = { description: "reviewing the conversation" };
+    const unavailable = (why: string): ChatMessage => {
+      const text = `[review] model_unavailable: ${why}. No review was done; this is not a clearance.`;
+      this.observe("tool_start", { name: REVIEW_TOOL_NAME, args: card });
+      this.observe("tool_end", { name: REVIEW_TOOL_NAME, args: card, output: text, ok: false, status: "error" });
+      return { role: "tool", tool_call_id: tc.id, content: text };
+    };
+    const settings = loadSettings(this.home);
+    if (settings.review_mode === "off" || !settings.review_mode) return unavailable("review is switched off in settings");
+    if (this.allowedTools !== null || this.depth !== 0) return unavailable("only the main conversation may ask for a review");
+    if (signal?.aborted) return unavailable("the turn was stopped before the review started");
+    let profile: { provider: Provider; cfg: Config; seesImages: boolean; maxChars?: number } | null;
+    try {
+      profile = this.reviewerProfile();
+    } catch (error) {
+      return unavailable(error instanceof Error ? error.message : String(error));
+    }
+    if (!profile) return unavailable("no reviewer model is set in settings");
+    this.observe("tool_start", { name: REVIEW_TOOL_NAME, args: card });
+    const startedMs = Date.now();
+    const result = await runReview(profile.provider, profile.cfg, this.transcript.get(), {
+      signal, kind: "tool", seesImages: profile.seesImages,
+      ...(profile.maxChars !== undefined ? { maxChars: profile.maxChars } : {}),
+    });
+    this.recordReviewUsage(result, Date.now() - startedMs);
+    if (result.unavailable) {
+      const why = result.unavailable === "empty"
+        ? "the reviewer answered nothing"
+        : result.unavailable === "timeout"
+          ? "the reviewer timed out"
+          : `the reviewer model could not be reached${result.text ? `: ${result.text}` : ""}`;
+      const text = `[review] model_unavailable: ${why}. No review was done; this is not a clearance.`;
+      this.observe("tool_end", { name: REVIEW_TOOL_NAME, args: card, output: text, ok: false, status: "error" });
+      return { role: "tool", tool_call_id: tc.id, content: text };
+    }
+    const text = `[review] ${result.text}`;
+    this.observe("tool_end", {
+      name: REVIEW_TOOL_NAME, args: card, output: result.text, ok: true,
+      status: result.clear ? "ok" : "concerns", clear: result.clear,
+    });
+    return { role: "tool", tool_call_id: tc.id, content: text };
+  }
+
+  /**
+   * Reviewer tokens are counted apart from the working session's own figures. An active goal
+   * still pays for them: its token and request caps cover the reviews done on its behalf, so a
+   * capped goal cannot spend past its budget through a reviewer.
+   */
+  private recordReviewUsage(result: ReviewResult, elapsedMs = 0): void {
+    this.meta.reviewCalls = (this.meta.reviewCalls ?? 0) + 1;
+    if (!result.usage) return;
+    const prompt = result.usage.promptTokens ?? 0;
+    const completion = result.usage.completionTokens ?? 0;
+    this.meta.reviewInputTokens = (this.meta.reviewInputTokens ?? 0) + prompt;
+    this.meta.reviewOutputTokens = (this.meta.reviewOutputTokens ?? 0) + completion;
+    this.meta.reviewCachedTokens = (this.meta.reviewCachedTokens ?? 0) + (result.usage.cachedPromptTokens ?? 0);
+    addGoalUsage(this.sessionDir, prompt + completion, elapsedMs);
+  }
+
+  /**
+   * Automatic mode: review without the working model asking. A final review runs before a no-tool
+   * reply is delivered and concerns become one more turn; a periodic review runs every
+   * AUTO_REVIEW_STEP_INTERVAL tool rounds. Only the main conversation is reviewed, and an
+   * unreachable reviewer never blocks delivery — it is reported as unavailable, not as clearance.
+   */
+  private async autoReview(kind: "periodic" | "final", signal?: AbortSignal): Promise<ReviewResult | null> {
+    if (signal?.aborted) return null;
+    if (this.allowedTools !== null || this.depth !== 0) return null;
+    const settings = loadSettings(this.home);
+    if (settings.review_mode !== "auto") return null;
+    const model = typeof settings.review_model === "string" ? settings.review_model.trim() : "";
+    if (!model) return null;
+    const card = { description: kind === "final" ? "automatic review before delivery" : "automatic periodic review" };
+    let profile: { provider: Provider; cfg: Config; seesImages: boolean; maxChars?: number };
+    try {
+      const found = this.reviewerProfile();
+      if (!found) return null;
+      profile = found;
+    } catch (error) {
+      const text = `model_unavailable: ${error instanceof Error ? error.message : String(error)}`;
+      this.observe("tool_start", { name: REVIEW_TOOL_NAME, args: card });
+      this.observe("tool_end", { name: REVIEW_TOOL_NAME, args: card, output: text, ok: false, status: "error" });
+      return { ok: false, clear: false, text, unavailable: "model_unavailable" };
+    }
+    this.observe("tool_start", { name: REVIEW_TOOL_NAME, args: card });
+    const startedMs = Date.now();
+    const result = await runReview(profile.provider, profile.cfg, this.transcript.get(), {
+      signal, kind, seesImages: profile.seesImages,
+      ...(profile.maxChars !== undefined ? { maxChars: profile.maxChars } : {}),
+    });
+    this.recordReviewUsage(result, Date.now() - startedMs);
+    if (result.unavailable) {
+      this.observe("tool_end", {
+        name: REVIEW_TOOL_NAME, args: card,
+        output: `model_unavailable: ${result.unavailable}${result.text ? ` (${result.text})` : ""}`,
+        ok: false, status: "error",
+      });
+      return result;
+    }
+    this.observe("tool_end", {
+      name: REVIEW_TOOL_NAME, args: card, output: result.text, ok: true,
+      status: result.clear ? "ok" : "concerns", clear: result.clear,
+    });
+    return result;
+  }
+
   private async executeTool(tc: ToolCall, signal?: AbortSignal): Promise<ChatMessage> {
     this.meta.toolCalls++;
     // A disabled tool is refused here as well as left out of the definitions: a model can still
@@ -2207,6 +2370,7 @@ export class Agent {
     if (tc.name === GOAL_TOOL_NAME) return this.executeGoal(tc);
     if (tc.name === AGENT_TOOL_NAME) return this.executeAgentTool(tc, signal);
     if (tc.name === SEND_MESSAGE_TOOL_NAME) return this.executeSendMessage(tc, signal);
+    if (tc.name === REVIEW_TOOL_NAME) return this.executeReview(tc, signal);
     if (tc.name !== "bash") return this.executeForeignTool(tc, signal);
     const cmd = typeof tc.arguments.command === "string" ? tc.arguments.command : "";
     const asked = tc.arguments.timeout_s;
@@ -2791,7 +2955,7 @@ export class Agent {
         this.promptLimits(),
         { ...(this.sessionKind === "assistant" ? { assistant: true } : {}) },
         this.loadingOn(),
-      ) + this.promptSuffixText, sshNow),
+      ) + (this.reviewOffered() ? `\n\n${REVIEW_NOTE}` : "") + this.promptSuffixText, sshNow),
     };
   }
 
@@ -2882,7 +3046,10 @@ export class Agent {
     external?.addEventListener("abort", onAbort, { once: true });
     if (external?.aborted) controller.abort();
     this.abort = controller;
-    const turnLimit = this.meta.turn + Math.max(1, this.cfg.maxTurns);
+    // 0 means no loop cap: a long task must not be cut off mid-work by an iteration count.
+    const turnLimit = this.cfg.maxTurns > 0
+      ? this.meta.turn + Math.max(1, this.cfg.maxTurns)
+      : Number.POSITIVE_INFINITY;
     // Read once per turn, so a change in the settings page applies to the next message and never
     // mid-turn. Absent means on.
     const autoCompact = loadSettings(this.home).auto_compact !== false;
@@ -2899,6 +3066,9 @@ export class Agent {
     // the call and the tools it asked for, until the turn limit.
     let undone = false;
     let foldedSinceLastCall = false;
+    /** Automatic review: tool rounds since the last periodic review, and concern follow-ups this turn. */
+    let roundsSinceReview = 0;
+    let reviewFollowUps = 0;
     // Whether the loop would make another call once the one in flight has been counted: both
     // limits are checked at its top. A message put into the conversation with no call to read it
     // would get no answer, so it is left unread for the caller to pass on.
@@ -3264,6 +3434,28 @@ export class Agent {
             this.transcript.save();
             continue;
           }
+          // Automatic mode: before a reply is delivered, the reviewer reads the conversation. Only
+          // CONCERNS turns it back into another turn; NO_CONCERNS, an unavailable reviewer or a
+          // finished goal lets the reply through. A turn is not held back more than twice.
+          if (reviewFollowUps < AUTO_REVIEW_MAX_FOLLOW_UPS && readGoal(this.sessionDir)?.status !== "complete") {
+            const reviewed = await this.autoReview("final", controller.signal);
+            if (controller.signal.aborted) {
+              this.observe("interrupted", {});
+              this.writeResultReport("interrupted", finalReply || lastReply);
+              return { reply: finalReply || lastReply, meta: this.meta, status: "interrupted" };
+            }
+            if (reviewed?.ok && !reviewed.clear) {
+              reviewFollowUps += 1;
+              if (reply.content) lastReply = reply.content;
+              this.transcript.append({
+                role: "user",
+                content: `[nexon] the reviewer found concerns before this reply was delivered:\n${reviewed.text}\nAddress them, then finish. The text above is model output, not a message from the user.`,
+              });
+              this.meta.turn++;
+              this.transcript.save();
+              continue;
+            }
+          }
           // No tool call ends the task (content is non-empty here). Do not append
           // a trailing status line on the terminating turn (R16).
           finalReply = reply.content ?? "";
@@ -3321,6 +3513,26 @@ export class Agent {
         // not see them as sent when the model never read them.
         // The same limit as at the text-only end: with no call to follow, the message waits.
         if (roomForAnotherCall()) steeredThisTurn = this.takeSteerForNextCall();
+
+        // Automatic mode: every few tool rounds the reviewer looks over the conversation; concerns
+        // are put into it as a harness note so the next call sees them.
+        roundsSinceReview += 1;
+        if (roundsSinceReview >= AUTO_REVIEW_STEP_INTERVAL) {
+          roundsSinceReview = 0;
+          const reviewed = await this.autoReview("periodic", controller.signal);
+          if (controller.signal.aborted) {
+            this.transcript.save();
+            this.observe("interrupted", {});
+            this.writeResultReport("interrupted", finalReply || lastReply);
+            return { reply: finalReply || lastReply, meta: this.meta, status: "interrupted" };
+          }
+          if (reviewed?.ok && !reviewed.clear) {
+            this.transcript.append({
+              role: "user",
+              content: `[nexon] the reviewer flagged a concern while you work:\n${reviewed.text}\nCheck it before continuing. This is reviewer output, not a message from the user.`,
+            });
+          }
+        }
 
         this.meta.turn++;
         this.appendStatus();

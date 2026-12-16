@@ -14,7 +14,10 @@ export interface Config {
   toolOutputMaxChars: number;
   /** Model context window in tokens (0 = unknown / not shown). */
   contextWindow: number;
-  /** Safety caps. */
+  /**
+   * Optional safety cap on model loop iterations for one message. 0 (the default) means no cap:
+   * a long task is bounded by the stall guard, a goal budget or a model/cost limit instead.
+   */
   maxTurns: number;
   maxCostUsd: number | null;
   /** Consecutive no-progress tool turns before the harness nudges the model to wrap up. 0 disables. */
@@ -126,7 +129,15 @@ export interface Usage {
 
 /** Text content, or a multimodal parts array (OpenAI Chat Completions shape). */
 export type ContentPart =
-  | { type: "text"; text: string }
+  | {
+      type: "text";
+      text: string;
+      /**
+       * A provider cache breakpoint for this block. Only providers with explicit prompt caching
+       * read it; the others drop it before sending the request.
+       */
+      cache_control?: { type: "ephemeral" };
+    }
   | { type: "image_url"; image_url: { url: string; detail?: "auto" | "low" | "high" } };
 
 export interface ChatMessage {
@@ -197,6 +208,11 @@ export interface Meta {
   startedAt: number;
   modelLatencyMs: number;
   modelCalls: number;
+  /** Reviewer calls and their tokens, kept apart from the working session's own figures. */
+  reviewCalls?: number;
+  reviewInputTokens?: number;
+  reviewCachedTokens?: number;
+  reviewOutputTokens?: number;
 }
 
 export interface RunResult {

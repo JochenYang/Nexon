@@ -102,7 +102,10 @@ Nexon 是一个「给模型一个 shell、其余交给模型」的极简 agent �
 | `surface-default`（`--background`） | `--paper-200` | `--night-900` | 页面底 |
 | `surface-raised`（`--card` / `--popover`） | `--paper-100` | `--night-700` | 卡片、浮层、对话框 |
 | `surface-sunken`（`--sidebar`） | `--paper-300` | `--night-800` | 侧栏、面板底 |
-| `surface-active`（`--sidebar-accent`） | `--paper-400` | `--night-600` | 选中项、悬停底 |
+| `surface-active`（`--sidebar-accent`） | `--paper-400` | `--night-600` | 选中项 |
+| `surface-hover`（`--hover`） | `rgb(35 38 45 / .055)` | `rgb(245 242 232 / .075)` | 行、幽灵按钮悬停底 |
+| `surface-hover-strong`（`--hover-strong`） | `rgb(35 38 45 / .10)` | `rgb(245 242 232 / .13)` | 描边按钮、选择框悬停底 |
+| `border-hover`（`--border-hover`） | `rgb(35 38 45 / .32)` | `rgb(245 242 232 / .34)` | 描边控件悬停边 |
 | `text-primary`（`--foreground`） | `--ink-900` | `--night-ink` | 正文 |
 | `text-secondary`（`--muted-foreground`） | `--ink-700` | `--night-ink-soft` | 次要文字 |
 | `text-tertiary` | `--ink-500` | `--night-ink-soft` | 占位、禁用、时间戳 |

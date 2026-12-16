@@ -19,7 +19,8 @@ export const WRITE_TOOL = {
     name: "write",
     description:
       "Write a whole file as UTF-8, creating missing parent directories. Use it for a new file or a complete rewrite; "
-      + "use edit for a small change inside an existing file. "
+      + "use edit for a small change inside an existing file. Parent directories are created automatically, so do not run mkdir first, "
+      + "and use this tool instead of shell redirection or a heredoc to create any file, including scratch scripts. "
       + `The content must be at most ${MAX_WRITE_BYTES / (1024 * 1024)} MB; a larger request is refused and the file is not touched. `
       + "Returns the path and the number of bytes written. Paths are relative to the working directory; "
       + "absolute paths and paths containing .. are refused.",

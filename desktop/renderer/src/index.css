@@ -205,15 +205,13 @@ textarea,
     --sidebar-accent-foreground: #23262d;
     --sidebar-border: #d5dbe4;
     --sidebar-ring: #2563eb;
-    /* What a pointer rests on. A hover has to be seen at a glance, so it sits a clear step below
-       every resting surface it is laid on — the page, a card, the sidebar — and the border of an
-       outlined control sharpens with it. `muted` at a fraction is too close to those surfaces.
-       A bordered button is an action, and its hover is read as "this is live": nine steps were
-       still read as nothing happening on the marketplace's install button (2026-12-12), so a
-       button takes the deep step. */
-    --hover: #e9e4d7;
-    --hover-strong: #d3cdbd;
-    --border-hover: rgb(35 38 45 / 0.7);
+    /* What a pointer rests on: a soft wash of ink rather than a beige fill, so a hover never
+       reads as a muddy khaki block on the paper surfaces (2026-12-15). `--hover` is the plain
+       wash for rows and ghosts, `--hover-strong` one step deeper for bordered buttons and select
+       triggers, and `--border-hover` the middle-weight border that goes with it (not near-black). */
+    --hover: rgb(35 38 45 / 0.055);
+    --hover-strong: rgb(35 38 45 / 0.1);
+    --border-hover: rgb(35 38 45 / 0.32);
     --border-strong: rgb(35 38 45 / 0.16);
     --neon: #0b8f47;
     --success: #0b8f47;
@@ -315,9 +313,9 @@ textarea,
     --sidebar-accent-foreground: #f5f2e8;
     --sidebar-border: #2f343d;
     --sidebar-ring: #f5f2e8;
-    --hover: #323842;
-    --hover-strong: #434b58;
-    --border-hover: rgb(245 242 232 / 0.6);
+    --hover: rgb(245 242 232 / 0.075);
+    --hover-strong: rgb(245 242 232 / 0.13);
+    --border-hover: rgb(245 242 232 / 0.34);
     --border-strong: rgb(245 242 232 / 0.12);
     --neon: #5ad68f;
     --success: #5ad68f;
