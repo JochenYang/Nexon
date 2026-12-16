@@ -20,6 +20,8 @@ import { instructionPrompt, listInstructions, type InstructionFile } from "./ins
 import { listHooks, runHooks, type HookSpec } from "./hooks.js";
 import { listCommands, expandCommand, type UserCommand } from "./commands.js";
 import { SnapshotStore, type RetractChange, type Snapshot } from "./snapshots.js";
+import { backfillFileDiffs, diffCachePath, loadDiffCache, saveDiffCache } from "./diff-backfill.js";
+import type { ToolDiff } from "./diff.js";
 import type { McpRegistry, McpServerStatus, McpTool } from "./mcp.js";
 import { mcpToolDefinitions } from "./mcp.js";
 import { AttachmentStore, type Attachment } from "./attachments.js";
@@ -1242,11 +1244,16 @@ export class SessionController {
         const review = d.review && typeof d.review === "object" && !Array.isArray(d.review)
           ? d.review as Record<string, unknown>
           : null;
+        // A write/edit step's bounded diff, drawn inside the step row.
+        const diff = d.diff && typeof d.diff === "object" && !Array.isArray(d.diff)
+          ? d.diff as Record<string, unknown>
+          : null;
         this.emit({ type: "tool_end", name: String(d.name ?? "bash"), args, output: d.output ?? "",
           ok: d.ok !== false, status: String(d.status ?? ""),
           // A computer batch's screenshot, for the tool row to show what it saw.
           ...(typeof d.image === "string" ? { image: d.image } : {}),
-          ...(review ? { review } : {}) });
+          ...(review ? { review } : {}),
+          ...(diff ? { diff } : {}) });
         // The card a reload shows: the live card is drawn from tool_start/tool_end, the journal keeps the whole.
         this.write({
           type: "tool", name: String(d.name ?? "bash"), args, done: true,
@@ -1255,6 +1262,7 @@ export class SessionController {
           // so the time a person took to answer is not counted as the tool's.
           startedAt: this.liveToolStarted || undefined,
           ...(review ? { review } : {}),
+          ...(diff ? { diff } : {}),
         });
         // The cache may have described the folder as it was before this call. A tool that can write
         // drops it whatever the result: a failed, refused or interrupted call may already have
@@ -1600,7 +1608,33 @@ export class SessionController {
         // A half-written last line, from a turn still running.
       }
     }
+    this.fillLegacyToolDiffs(out);
     return out;
+  }
+
+  /** Rebuilt diffs for old `write`/`edit` rows, loaded once per controller. */
+  private legacyDiffCache: Map<string, ToolDiff> | null = null;
+
+  /**
+   * Journals written before a tool step carried its diff still hold only the call's result text.
+   * Rebuild those rows' diffs from the transcript once, then keep them beside the journal, so an
+   * older conversation shows the same inline diff and line counts as one recorded now.
+   */
+  private fillLegacyToolDiffs(events: UiEvent[]): void {
+    const needs = events.some((event) => event.type === "tool" && (event.name === "edit" || event.name === "write")
+      && event.diff === undefined && event.ok !== false);
+    if (!needs) return;
+    const file = diffCachePath(this.journal);
+    if (!this.legacyDiffCache) this.legacyDiffCache = loadDiffCache(file);
+    const cache = this.legacyDiffCache;
+    let added = false;
+    try {
+      added = backfillFileDiffs(events, this.agent.transcript.get(), cache);
+    } catch {
+      // A transcript that cannot be read now leaves the rows as the journal recorded them.
+      return;
+    }
+    if (added) saveDiffCache(file, cache);
   }
 
   /**
@@ -2812,6 +2846,8 @@ export class SessionController {
     clearGoal(this.agent.sessionDir);
     this.agent.resetTranscript();
     try { fs.writeFileSync(this.journal, "", "utf8"); } catch { /* cleared */ }
+    try { fs.rmSync(diffCachePath(this.journal), { force: true }); } catch { /* stale cache only */ }
+    this.legacyDiffCache = null;
     this.seq = 0;
     this.asked = 0;
     this.turnMessage = 0;

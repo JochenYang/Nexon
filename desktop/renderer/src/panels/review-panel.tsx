@@ -741,7 +741,15 @@ function FileBlock({ file, cwd, open, mode, readOnly, restorable, busy, stagedSo
   const hunkWritable = !readOnly && !file.untracked && !file.binary;
   return (
     <div className="border-b border-border" data-testid="review-file" data-path={file.path}>
-      <div className={cn("group flex h-8 items-center gap-1.5 px-3 transition-colors", open ? "bg-muted/60" : "hover:bg-hover")}>
+      {/* While this file's diff scrolls under the list's top edge, its own row stays there to name
+          the file and to fold it with one press. A solid background keeps the diff from showing
+          through the bar, and the row is still the same toggle button. */}
+      <div
+        className={cn(
+          "group sticky top-0 z-10 flex h-8 items-center gap-1.5 px-3 transition-colors",
+          open ? "bg-muted" : "bg-background hover:bg-hover",
+        )}
+      >
         <button
           type="button"
           onClick={onToggle}

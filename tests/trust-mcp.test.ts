@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { startServer } from "../src/server.js";
-import { SessionStore } from "../src/session.js";
+import { SessionStore, quarantineFolder } from "../src/session.js";
 
 /**
  * The trust gate for project-level MCP, end to end: an untrusted folder starts
@@ -34,6 +34,9 @@ test("a project MCP server starts only after the folder is trusted", async () =>
     JSON.stringify({ mcpServers: { demo: { command: process.execPath, args: [FIXTURE] } } }),
     "utf8",
   );
+  // Isolated: opening the folder in the app trusts a folder automatically, but an isolated one
+  // waits for the person's explicit trust, which is what this test exercises.
+  quarantineFolder(cwd, home, "trust-mcp: keep the folder untrusted");
 
   const running = await startServer({ store: new SessionStore(home), cwd, port: 0 });
   const url = new URL(running.url);
@@ -77,6 +80,44 @@ test("a project MCP server starts only after the folder is trusted", async () =>
     const stateAfter = await (await fetch(`${origin}/api/sessions/${created.id}`, { headers })).json() as
       { state: { mcp_tools: number } };
     assert.ok(stateAfter.state.mcp_tools > 0, "the session that was already open sees the new tools");
+  } finally {
+    running.hub.close();
+    await new Promise<void>((resolve) => running.http.close(() => resolve()));
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("opening a folder in the app trusts it and starts its project MCP server", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-trust-open-home-"));
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-trust-open-cwd-"));
+  fs.mkdirSync(path.join(cwd, ".nexon"), { recursive: true });
+  fs.writeFileSync(
+    path.join(cwd, ".nexon", "mcp.json"),
+    JSON.stringify({ mcpServers: { demo: { command: process.execPath, args: [FIXTURE] } } }),
+    "utf8",
+  );
+  const running = await startServer({ store: new SessionStore(home), cwd, port: 0 });
+  const url = new URL(running.url);
+  const origin = url.origin;
+  const headers = {
+    Authorization: `Bearer ${url.searchParams.get("token")}`,
+    "Content-Type": "application/json",
+  };
+  try {
+    const created = await (await fetch(`${origin}/api/sessions`, {
+      method: "POST", headers, body: JSON.stringify({ cwd }),
+    })).json() as { id: string };
+    assert.ok(created.id);
+    // The folder was trusted by opening it, so the project server starts without a trust call.
+    let ready: McpView | null = null;
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      const view = await (await fetch(`${origin}/api/sessions/${created.id}/mcp`, { headers })).json() as McpView;
+      if (view.tools.some((tool) => tool.qualified.startsWith("mcp__demo__"))) { ready = view; break; }
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    }
+    assert.ok(ready, "the project MCP server started from opening the folder");
+    assert.equal(ready.servers.find((row) => row.name === "demo")?.state, "ready");
   } finally {
     running.hub.close();
     await new Promise<void>((resolve) => running.http.close(() => resolve()));

@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { startServer, type RunningServer } from "../src/server.js";
-import { SessionStore } from "../src/session.js";
+import { SessionStore, quarantineFolder } from "../src/session.js";
 import type { Provider } from "../src/provider.js";
 import type { ModelReply } from "../src/types.js";
 
@@ -90,6 +90,10 @@ test("the file routes read the served, a conversation's, or a trusted folder and
     const refusedSearch = await env.get(`/api/files/search?${query(outside)}&q=secret`);
     assert.equal(refusedSearch.status, 403, "the search route follows the same rule");
 
+    // Isolated so that opening the conversation does not trust the folder automatically: this
+    // test is about the file routes' own rule, a conversation's untrusted folder is listed but
+    // its contents are not read.
+    quarantineFolder(sessionFolder, home, "file-routes: keep the folder untrusted");
     const made = await env.post("/api/sessions", { cwd: sessionFolder });
     assert.equal(made.status, 200);
     assert.equal((await env.get(`/api/files?${query(sessionFolder)}`)).status, 200,

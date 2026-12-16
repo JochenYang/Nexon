@@ -8,6 +8,7 @@
  */
 
 import type { ContentPart } from "../types.js";
+import type { ToolDiff } from "../diff.js";
 import { sanitizeUrl } from "../trace.js";
 import { blockedNetworkUrl } from "../policy.js";
 import { AGENT_TOOL, BASH_TOOL, SEND_MESSAGE_TOOL, TOOL_SEARCH_TOOL } from "../prompt.js";
@@ -250,6 +251,8 @@ export interface BuiltinToolOutcome {
   text: string;
   /** Image parts a tool returns next to its text (read of an image). */
   parts?: ContentPart[];
+  /** For write/edit: a bounded diff of what changed, shown in the conversation's step row. */
+  diff?: ToolDiff;
 }
 
 function missingWorkdir(name: string): BuiltinToolOutcome {

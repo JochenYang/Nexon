@@ -43,6 +43,8 @@ import {
 import { AgentDisclosure } from "@/components/agents/agent-disclosure";
 import { type CitationItem } from "@/components/agents/citations";
 import { ContextMeter, formatTokenCount, type ContextSegment } from "@/components/agents/context-meter";
+import { FileDiff, type FileDiffLine } from "@/components/agents/file-diff";
+import { languageOf } from "@/lib/patch";
 import { AgentProgress } from "@/components/agents/loading-states/agent-progress";
 import { ResponseAction, StreamingResponse } from "@/components/agents/streaming-response";
 import { Message, MessageBubble, MessageBubbleContent, MessageContent } from "@/components/agents/message";
@@ -172,6 +174,11 @@ type Item =
         inputTokens?: number; cachedTokens?: number; outputTokens?: number;
         verdict?: string;
       };
+      /** A write/edit step's bounded diff: the hunks and line counts shown inside its panel. */
+      diff?: {
+        path?: string; additions: number; deletions: number; truncated: boolean;
+        hunks: Array<{ oldStart: number; oldLines: number; newStart: number; newLines: number; lines: string[] }>;
+      };
       /** When the command began and ended, for how long it took. */
       startedAt?: number;
       endedAt?: number }
@@ -263,9 +270,15 @@ function toolTarget(args: { query?: string; url?: string; path?: string; pattern
   return named || undefined;
 }
 
-/** The last row of a kind, or -1. */
-function lastIndexOfKind(items: Item[], kind: Item["kind"]): number {
-  for (let index = items.length - 1; index >= 0; index -= 1) if (items[index].kind === kind) return index;
+/**
+ * The line of the message that opened the current turn, or -1. A message steered into a running
+ * turn is a row inside it, so it does not move the turn's start.
+ */
+function lastTurnStart(items: Item[]): number {
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const item = items[index];
+    if (item.kind === "user" && item.steer !== true) return index;
+  }
   return -1;
 }
 
@@ -281,7 +294,7 @@ function callRow(items: Item[]): number {
 
 /** Marks the turn's totals as finished; the line under its reply shows only once the turn is over. */
 function closeStats(items: Item[], endedAt: number): Item[] {
-  const since = lastIndexOfKind(items, "user");
+  const since = lastTurnStart(items);
   // The turn is over, so nothing it wrote is still arriving. A reply that came after the last
   // model call was recorded would otherwise stay marked as streaming for good, and what only
   // shows once a reply has ended — the tail of a plan fence the model left open — would stay
@@ -458,7 +471,7 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
         // A call whose prefix changed cannot read what the previous one wrote into the cache.
         diverged: ev.prefix === "diverged" ? 1 : 0,
       };
-      const since = lastIndexOfKind(settled, "user");
+      const since = lastTurnStart(settled);
       const index = settled.findIndex((item, position) => item.kind === "stats" && position > since);
       const stats = index < 0 ? null : settled[index];
       if (!stats || stats.kind !== "stats") return [...settled, { id: nextId("s"), kind: "stats", ...added }];
@@ -505,6 +518,7 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       const row = callRow(items);
       const last = row < 0 ? undefined : items[row];
       const review = reviewMetaOf(ev.review);
+      const diff = diffMetaOf(ev.diff);
       if (last && last.kind === "tool") {
         return [...items.slice(0, row), {
           ...last,
@@ -514,6 +528,7 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
           status,
           ...(typeof ev.image === "string" ? { image: ev.image } : {}),
           ...(review ? { review } : {}),
+          ...(diff ? { diff } : {}),
           endedAt: at,
         }, ...items.slice(row + 1)];
       }
@@ -522,6 +537,7 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
         name: String(ev.name ?? "bash"), target: toolTarget(args),
         output: String(ev.output ?? ""), status, callId: ev.callId as string | undefined, endedAt: at,
         ...(review ? { review } : {}),
+        ...(diff ? { diff } : {}),
       }];
     }
     case "tool": {
@@ -530,6 +546,7 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       const command = String(args.command ?? "");
       const status: ToolStatus = ev.ok === false ? "error" : "success";
       const review = reviewMetaOf(ev.review);
+      const diff = diffMetaOf(ev.diff);
       return [...items, {
         id: nextId("t"), kind: "tool",
         command,
@@ -539,6 +556,7 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
         output: String(ev.output ?? ""),
         status,
         ...(review ? { review } : {}),
+        ...(diff ? { diff } : {}),
         // The journal keeps when the call began and ended, so a row read back from it can still
         // say how long it took.
         ...(typeof ev.startedAt === "number" ? { startedAt: ev.startedAt } : {}),
@@ -1776,9 +1794,14 @@ function Workbench({ settings, changeSetting }: {
       // the composer until that turn is over.
       if (!(session?.busy && chosen === "queue")) {
         const names = pendingItems.map((row) => row.name);
+        // A message steered into the running turn is known from the moment it is sent to belong
+        // to that turn: without the flag the row would open a turn of its own for a moment and
+        // then jump back into the running one when the service echoed it.
+        const steering = session?.busy === true && chosen === "steer";
         setItems((current) => [...current, {
           id: nextId("u"), kind: "user", text: clean, at: nowSeconds(), fresh: true, optimistic: true,
           ...(names.length ? { attachments: names } : {}),
+          ...(steering ? { steer: true, steerPending: true } : {}),
         }]);
       }
       clearSent();
@@ -3248,7 +3271,6 @@ function Workbench({ settings, changeSetting }: {
                 <TurnBlock
                   key={turn.user?.id ?? `turn-${turnIndex}`}
                   turn={turn}
-                  cwd={session?.cwd ?? ""}
                   sessionId={sessionId}
                   busy={busy}
                   current={turnIndex === turns.length - 1}
@@ -4350,6 +4372,60 @@ function reviewMetaOf(value: unknown): ToolRow["review"] | undefined {
   };
 }
 
+/** The diff facts of a write/edit tool event, if it carries any: only known shapes reach the row. */
+function diffMetaOf(value: unknown): ToolRow["diff"] | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  if (!Array.isArray(record.hunks)) return undefined;
+  const count = (key: string): number => (typeof record[key] === "number" && Number.isFinite(record[key]) && record[key] as number > 0 ? Math.floor(record[key] as number) : 0);
+  const hunks: NonNullable<ToolRow["diff"]>["hunks"] = [];
+  for (const raw of record.hunks) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const hunk = raw as Record<string, unknown>;
+    const lines = Array.isArray(hunk.lines) ? hunk.lines.filter((line): line is string => typeof line === "string") : [];
+    if (!lines.length) continue;
+    hunks.push({
+      oldStart: count("oldStart"), oldLines: count("oldLines"),
+      newStart: count("newStart"), newLines: count("newLines"),
+      lines,
+    });
+  }
+  if (!hunks.length) return undefined;
+  return {
+    ...(typeof record.path === "string" && record.path ? { path: record.path } : {}),
+    additions: count("additions"), deletions: count("deletions"),
+    truncated: record.truncated === true, hunks,
+  };
+}
+
+/** A bounded tool diff flattened into the lines `FileDiff` draws, with old/new line numbers. */
+function diffLinesOf(diff: NonNullable<ToolRow["diff"]>): FileDiffLine[] {
+  const lines: FileDiffLine[] = [];
+  let oldLine = 0;
+  let newLine = 0;
+  diff.hunks.forEach((hunk, hunkIndex) => {
+    oldLine = hunk.oldStart;
+    newLine = hunk.newStart;
+    hunk.lines.forEach((raw, lineIndex) => {
+      const marker = raw[0];
+      const content = raw.slice(1);
+      const id = `${hunkIndex}:${lineIndex}`;
+      if (marker === "+") {
+        lines.push({ id, type: "added", newLine, content });
+        newLine += 1;
+      } else if (marker === "-") {
+        lines.push({ id, type: "removed", oldLine, content });
+        oldLine += 1;
+      } else {
+        lines.push({ id, type: "context", oldLine, newLine, content });
+        oldLine += 1;
+        newLine += 1;
+      }
+    });
+  });
+  return lines;
+}
+
 /** What kind of step a call is, from the tool's name. */
 type StepKind = "read" | "write" | "edit" | "command" | "search" | "fetch" | "web" | "mcp" | "review" | "other";
 
@@ -4546,6 +4622,9 @@ function StepRow({ item }: { item: ToolRow }) {
   const line = stepLine(item, t);
   // A review step also says which model answered and what it spent, when the call reported it.
   const review = item.review;
+  const diff = item.diff;
+  const openReview = useContext(OpenReviewContext);
+  const diffLines = useMemo<FileDiffLine[]>(() => (diff ? diffLinesOf(diff) : []), [diff]);
   const hasReviewTokens = review && ((review.inputTokens ?? 0) > 0 || (review.outputTokens ?? 0) > 0);
   const reviewMeta = hasReviewTokens
     ? t("reviewMeta", {
@@ -4581,7 +4660,7 @@ function StepRow({ item }: { item: ToolRow }) {
   // the row carries its first line, and the rest would otherwise be unread.
   const command = stepKind(item.name ?? "bash") === "command" ? item.command : "";
   const wholeCommand = command !== "" && (cut || command.includes("\n"));
-  const canOpen = hasOutput || cut || wholeCommand;
+  const canOpen = hasOutput || cut || wholeCommand || diffLines.length > 0;
   const [open, setOpen] = useStatusOpen({
     status: running ? "running" : "done",
     initialStatus: "done",
@@ -4606,34 +4685,75 @@ function StepRow({ item }: { item: ToolRow }) {
         {review?.model ? (
           <span data-testid="review-model" className="min-w-0 shrink truncate text-caption text-tertiary">{review.model}</span>
         ) : null}
+        {diff ? (
+          <span data-testid="step-diff-stat" className="shrink-0 text-caption font-medium tabular-nums">
+            <span className="text-emerald-600 dark:text-emerald-400">+{diff.additions}</span>
+            {" "}
+            <span className="text-rose-600 dark:text-rose-400">-{diff.deletions}</span>
+          </span>
+        ) : null}
         {/* The triangle and the time both belong to the name: nothing of a step sits at the far end. */}
         {elapsed !== null ? <span className="shrink-0 text-caption tabular-nums text-tertiary">{elapsed}</span> : null}
       </button>
       {canOpen ? (
         <AgentDisclosure open={open} className="px-1">
-          <div className="max-h-56 min-w-0 overflow-y-auto overflow-x-hidden pb-1">
+          {/* The diff scrolls inside its own viewport with its own scrollbar; the panel around it
+              only scrolls the remaining output, so a wheel over the diff never moves an outer box. */}
+          <div className="min-w-0 pb-1">
             {reviewMeta ? (
               <p data-testid="review-meta" className="px-2 pb-1 text-caption tabular-nums text-tertiary">{reviewMeta}</p>
             ) : null}
-            {wholeCommand ? <ToolResultOutput language="bash">{command}</ToolResultOutput> : null}
-            {cut && !wholeCommand ? (
-              <p className="break-all px-2 pb-1 text-caption text-tertiary">{line}</p>
-            ) : null}
-            {hasOutput ? (
-              <ToolResultOutput language={(item.name ?? "bash") === "bash" ? "bash" : "text"}>{output}</ToolResultOutput>
-            ) : null}
-            {/* A picture the tool came back with — a computer batch's screenshot, or a file the
-                read tool opened — where the row stands. A press opens it full size, like a
-                picture in the conversation. */}
-            {item.image ? (
-              <div className="mt-1" data-testid="tool-image">
-                <PreviewImage src={item.image} alt={t("toolImage")} path={item.target} className="max-h-24 w-auto max-w-48 rounded-md border border-border bg-muted object-contain" />
+            {diff ? (
+              <div data-testid="step-diff" className="pb-1">
+                <FileDiff
+                  file={diff.path ?? item.target ?? ""}
+                  lines={diffLines}
+                  status="complete"
+                  open
+                  hideHeader
+                  visibleScrollbar
+                  language={languageOf(diff.path ?? item.target ?? "")}
+                  maxHeight={200}
+                />
+                {diff.truncated ? (
+                  <p className="px-2 pb-1 text-caption text-tertiary" data-testid="step-diff-truncated">{t("toolDiffTruncated")}</p>
+                ) : null}
+                <button
+                  type="button"
+                  data-testid="step-diff-review"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    openReview("turn", diff.path ?? item.target);
+                  }}
+                  className="mt-0.5 px-2 text-caption text-tertiary underline-offset-2 hover:text-foreground hover:underline"
+                >
+                  {t("toolDiffReview")}
+                </button>
               </div>
-            ) : (
-              // A read of a picture from before the row carried its bytes: the file is still on
-              // disk, so the row asks for it when opened instead of showing only the header.
-              <ReadImageFallback item={item} />
-            )}
+            ) : null}
+            {wholeCommand || (cut && !wholeCommand) || hasOutput || item.image ? (
+              <div className="max-h-56 min-w-0 overflow-y-auto overflow-x-hidden scrollbar-visible">
+                {wholeCommand ? <ToolResultOutput language="bash">{command}</ToolResultOutput> : null}
+                {cut && !wholeCommand ? (
+                  <p className="break-all px-2 pb-1 text-caption text-tertiary">{line}</p>
+                ) : null}
+                {hasOutput ? (
+                  <ToolResultOutput language={(item.name ?? "bash") === "bash" ? "bash" : "text"}>{output}</ToolResultOutput>
+                ) : null}
+                {/* A picture the tool came back with — a computer batch's screenshot, or a file the
+                    read tool opened — where the row stands. A press opens it full size, like a
+                    picture in the conversation. */}
+                {item.image ? (
+                  <div className="mt-1" data-testid="tool-image">
+                    <PreviewImage src={item.image} alt={t("toolImage")} path={item.target} className="max-h-24 w-auto max-w-48 rounded-md border border-border bg-muted object-contain" />
+                  </div>
+                ) : (
+                  // A read of a picture from before the row carried its bytes: the file is still on
+                  // disk, so the row asks for it when opened instead of showing only the header.
+                  <ReadImageFallback item={item} />
+                )}
+              </div>
+            ) : null}
           </div>
         </AgentDisclosure>
       ) : null}
@@ -4652,7 +4772,9 @@ function isActiveStepRun(items: readonly Item[], run: { at: number; rows: readon
   if (!activeTurn) return false;
   const after = (run.rows[run.rows.length - 1]?.index ?? run.at - 1) + 1;
   for (let i = after; i < items.length; i += 1) {
-    if (items[i].kind !== "stats") return false;
+    // A steered message is a marker inside the running turn, like the totals: it does not end the
+    // stretch of work the turn is still doing.
+    if (items[i].kind !== "stats" && items[i].kind !== "user") return false;
   }
   return true;
 }
@@ -4921,6 +5043,101 @@ function SubagentCard({ item }: { item: SubagentRow }) {
 }
 
 /**
+ * One message of the person's: its bubble, the pictures it carried, and the actions that belong to
+ * it. Drawn for the message that opens a turn and, inside that turn, for a message steered into it
+ * while it was running.
+ */
+const PersonMessage = memo(function PersonMessage({ user, attachments, sessionId, busy, onRetract }: {
+  user: Extract<Item, { kind: "user" }>;
+  /** Every attachment of the conversation, for the pictures a message carried. */
+  attachments: Attachment[];
+  sessionId: string | null;
+  /** Whether the conversation is running a turn: a message cannot be taken back then. */
+  busy: boolean;
+  /** Takes this message back, when it is one that can be taken back on its own. */
+  onRetract?: (n: number) => void;
+}) {
+  const { t } = useI18n();
+  // The person's own message can be kept as text, the way a reply can.
+  const messageText = user.text;
+  const { copied, copy: copyMessage } = useCopy({
+    text: messageText,
+    onCopy: () => bridge()?.clipboardWriteText?.(messageText) ?? Promise.reject(new Error("no clipboard")),
+  });
+  // The pictures the person's message carried, looked up by the name the service kept.
+  const pictures = useMemo(() => {
+    if (!user.attachments?.length || !sessionId) return [];
+    return user.attachments
+      .map((name) => attachments.find((row) => row.name === name && row.kind === "image"))
+      .filter((row): row is Attachment => row !== undefined);
+  }, [user, attachments, sessionId]);
+  // The message and its own actions under it, flush with the bubble's right edge. The wrapper is
+  // what the hover is on: the actions show while the pointer is on the bubble or in the row right
+  // under it, which is where it has to be to press one.
+  return (
+    <div className="group/msg flex w-full flex-col items-end">
+      <Message from="user" animateIn={user.fresh === true}>
+        <MessageBubble variant="solid" animateIn={user.fresh === true}>
+          {/* The bubble's own surface and text colour come from its content: without it the
+              message is plain text on the page, with no bubble in either theme. */}
+          <MessageBubbleContent>
+            {pictures.length > 0 ? (
+              <div className="mb-1.5 flex flex-wrap gap-1.5">
+                {pictures.map((row) => (
+                  <PreviewImage
+                    key={row.id}
+                    src={`/api/sessions/${sessionId}/attachments/${encodeURIComponent(row.id)}`}
+                    alt={row.name}
+                    className="max-h-40 max-w-56 rounded-lg border border-border object-cover"
+                  />
+                ))}
+              </div>
+            ) : null}
+            <MessageContent><UserMessageBody text={user.text} /></MessageContent>
+          </MessageBubbleContent>
+        </MessageBubble>
+      </Message>
+      {/* A message sent into the running turn says so under its bubble: what it is, and until
+          the model has it, when it will be read. The line stays after that, so nothing moves
+          when the message stops waiting. */}
+      {user.steer === true ? (
+        <p data-testid="steer-status" className="mt-1 text-caption text-tertiary">
+          {user.steerPending === true ? t("steerPending") : t("steerLabel")}
+        </p>
+      ) : null}
+      {/* What a person can do to their own message: keep its words, or take it back. Both are
+          the message's own, so they appear with it and nowhere else; the row keeps its height
+          while hidden, so nothing moves when the pointer arrives. A turn that is running must
+          be stopped before a message can be taken back, so that one is not offered then.
+          Starting again is not here: it belongs to the end of the turn, under its reply. */}
+      <div className="flex items-center gap-0.5 opacity-0 transition-opacity focus-within:opacity-100 group-hover/msg:opacity-100">
+        <TooltipButton
+          label={copied ? t("copiedMessage") : t("copyMessage")}
+          variant="ghost"
+          size="icon"
+          data-testid="message-copy"
+          onClick={() => void copyMessage()}
+        >
+          {copied ? <Check className="size-icon-xs" aria-hidden="true" /> : <Copy className="size-icon-xs" aria-hidden="true" />}
+        </TooltipButton>
+        {onRetract && typeof user.n === "number" ? (
+          <TooltipButton
+            label={t("retractMessage")}
+            variant="ghost"
+            size="icon"
+            data-testid="message-retract"
+            disabled={busy}
+            onClick={() => onRetract(user.n as number)}
+          >
+            <Undo2 className="size-icon-xs" aria-hidden="true" />
+          </TooltipButton>
+        ) : null}
+      </div>
+    </div>
+  );
+});
+
+/**
  * One turn of the conversation: the person's message, then one message of the agent's holding
  * everything the turn produced in the order it happened — the calls, the approvals, the changes,
  * the reply. Each row is drawn by `ThreadItem`; calls that ran one after another are drawn
@@ -4929,9 +5146,8 @@ function SubagentCard({ item }: { item: SubagentRow }) {
  * It is memoized on its own props, and `threadTurns` hands back the same turn while nothing in it
  * changed: a long conversation is not redrawn from the top because its last reply grew.
  */
-const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current, attachments, onApprove, onRetract, onFork, lastUserMessage, showThinking }: {
+const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, attachments, onApprove, onRetract, onFork, lastUserMessage, showThinking }: {
   turn: ThreadTurn<Item>;
-  cwd: string;
   sessionId: string | null;
   /** Whether the conversation is running a turn. */
   busy: boolean;
@@ -4949,22 +5165,8 @@ const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current,
   /** Whether a finished thought stays in the conversation as a line that opens. */
   showThinking: boolean;
 }) {
-  const { t } = useI18n();
   const user = turn.user;
-  // The person's own message can be kept as text, the way a reply can.
-  const messageText = user?.kind === "user" ? user.text : "";
-  const { copied, copy: copyMessage } = useCopy({
-    text: messageText,
-    onCopy: () => bridge()?.clipboardWriteText?.(messageText) ?? Promise.reject(new Error("no clipboard")),
-  });
   const shown = turn.rows;
-  // The pictures the person's message carried, looked up by the name the service kept.
-  const pictures = useMemo(() => {
-    if (user?.kind !== "user" || !user.attachments?.length || !sessionId) return [];
-    return user.attachments
-      .map((name) => attachments.find((row) => row.name === name && row.kind === "image"))
-      .filter((row): row is Attachment => row !== undefined);
-  }, [user, attachments, sessionId]);
   // The line under the reply: what this turn's calls used. Only the turn's last reply carries it,
   // and only once the turn is over.
   const stats = shown.find((row): row is StatsRow => row.kind === "stats");
@@ -4979,14 +5181,20 @@ const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current,
   const startedAt = user?.kind === "user" ? user.at : undefined;
   const hasChanges = shown.some((row) => row.kind === "changes" && row.files.length > 0);
   const lastReplyItem = lastReply >= 0 ? shown[lastReply] : undefined;
-  // The files this turn wrote or edited, at its end. A path named twice is one row.
+  // The files this turn wrote or edited, by the change card's shape, for a turn the folder had no
+  // snapshot for (an older conversation, or one whose snapshots are not kept): the card still names
+  // them and opens the same review. A path named twice is one row, its lines added up from the
+  // per-step diffs when those were recorded.
   const turnFiles = useMemo(() => {
-    const seen = new Map<string, { path: string; name: string }>();
+    const seen = new Map<string, { path: string; added: number; deleted: number }>();
     for (const row of shown) {
       // Only what a call actually changed: a refused or failed write changed nothing, and a path
       // it named may lead anywhere.
       if (row.kind !== "tool" || (row.name !== "write" && row.name !== "edit") || !row.target || row.status !== "success") continue;
-      seen.set(row.target, { path: row.target, name: row.target.split(/[\\/]/).pop() || row.target });
+      const held = seen.get(row.target) ?? { path: row.target, added: 0, deleted: 0 };
+      held.added += row.diff?.additions ?? 0;
+      held.deleted += row.diff?.deletions ?? 0;
+      seen.set(row.target, held);
     }
     return [...seen.values()];
   }, [shown]);
@@ -5016,68 +5224,7 @@ const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current,
       style={current ? undefined : { contentVisibility: "auto", containIntrinsicSize: "auto 260px" }}
     >
       {user?.kind === "user" ? (
-        // The message and its own actions under it, flush with the bubble's right edge. The
-        // wrapper is what the hover is on: the actions show while the pointer is on the bubble or
-        // in the row right under it, which is where it has to be to press one.
-        <div className="group/msg flex w-full flex-col items-end">
-          <Message from="user" animateIn={user.fresh === true}>
-            <MessageBubble variant="solid" animateIn={user.fresh === true}>
-              {/* The bubble's own surface and text colour come from its content: without it the
-                  message is plain text on the page, with no bubble in either theme. */}
-              <MessageBubbleContent>
-                {pictures.length > 0 ? (
-                  <div className="mb-1.5 flex flex-wrap gap-1.5">
-                    {pictures.map((row) => (
-                      <PreviewImage
-                        key={row.id}
-                        src={`/api/sessions/${sessionId}/attachments/${encodeURIComponent(row.id)}`}
-                        alt={row.name}
-                        className="max-h-40 max-w-56 rounded-lg border border-border object-cover"
-                      />
-                    ))}
-                  </div>
-                ) : null}
-                <MessageContent><UserMessageBody text={user.text} /></MessageContent>
-              </MessageBubbleContent>
-            </MessageBubble>
-          </Message>
-          {/* A message sent into the running turn says so under its bubble: what it is, and until
-              the model has it, when it will be read. The line stays after that, so nothing moves
-              when the message stops waiting. */}
-          {user.steer === true ? (
-            <p data-testid="steer-status" className="mt-1 text-caption text-tertiary">
-              {user.steerPending === true ? t("steerPending") : t("steerLabel")}
-            </p>
-          ) : null}
-          {/* What a person can do to their own message: keep its words, or take it back. Both are
-              the message's own, so they appear with it and nowhere else; the row keeps its height
-              while hidden, so nothing moves when the pointer arrives. A turn that is running must
-              be stopped before a message can be taken back, so that one is not offered then.
-              Starting again is not here: it belongs to the end of the turn, under its reply. */}
-          <div className="flex items-center gap-0.5 opacity-0 transition-opacity focus-within:opacity-100 group-hover/msg:opacity-100">
-            <TooltipButton
-              label={copied ? t("copiedMessage") : t("copyMessage")}
-              variant="ghost"
-              size="icon"
-              data-testid="message-copy"
-              onClick={() => void copyMessage()}
-            >
-              {copied ? <Check className="size-icon-xs" aria-hidden="true" /> : <Copy className="size-icon-xs" aria-hidden="true" />}
-            </TooltipButton>
-            {onRetract && typeof user.n === "number" ? (
-              <TooltipButton
-                label={t("retractMessage")}
-                variant="ghost"
-                size="icon"
-                data-testid="message-retract"
-                disabled={busy}
-                onClick={() => onRetract(user.n as number)}
-              >
-                <Undo2 className="size-icon-xs" aria-hidden="true" />
-              </TooltipButton>
-            ) : null}
-          </div>
-        </div>
+        <PersonMessage user={user} attachments={attachments} sessionId={sessionId} busy={busy} onRetract={onRetract} />
       ) : null}
       {shown.length > 0 ? (
         // A turn's rows arrive one after another, each with its own entrance, and a reply that is
@@ -5087,6 +5234,16 @@ const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current,
         <Message from="assistant" animateIn={false}>
           <MessageContent className="w-full gap-2">
             {shown.map((item, index) => {
+              // A message steered into the running turn stays inside the turn it was sent into,
+              // drawn where it was sent. Taking it back on its own is refused: it goes with the
+              // message that opened the turn.
+              if (item.kind === "user") {
+                return (
+                  <div key={item.id} className="w-full min-w-0">
+                    <PersonMessage user={item} attachments={attachments} sessionId={sessionId} busy={busy} />
+                  </div>
+                );
+              }
               // The last row of the last turn is the one the turn is still producing.
               const live = busy && current && index === shown.length - 1;
               const run = runAt.get(index);
@@ -5112,8 +5269,9 @@ const TurnBlock = memo(function TurnBlock({ turn, cwd, sessionId, busy, current,
                 </div>
               );
             })}
-            {/* Fallback file list only when no change card already summarizes the turn's edits. */}
-            {turnOver && !hasChanges && turnFiles.length > 0 ? <TurnFiles files={turnFiles} cwd={cwd} /> : null}
+            {/* A turn the folder had no snapshot for (an older conversation, say) still gets the
+                same change card from the files its calls changed, so a file opens in Review. */}
+            {turnOver && !hasChanges && turnFiles.length > 0 ? <ChangesCard files={turnFiles} /> : null}
             {moveActionsToTurnEnd && lastReplyItem?.kind === "assistant" ? (
               <TurnEndActions text={lastReplyItem.text} fork={endFork} />
             ) : null}
@@ -5392,99 +5550,6 @@ function SubagentTrace({ sessionId, agentId }: { sessionId: string | null; agent
 }
 
 /**
- * The files one turn wrote or edited, at the end of the turn: a row each, with a way to read it
- * here and a menu to open it in an editor this machine has. A turn that wrote nothing draws
- * nothing.
- */
-function TurnFiles({ files, cwd }: { files: { path: string; name: string }[]; cwd: string }) {
-  const { t } = useI18n();
-  const openPicture = useContext(ImagePreviewContext);
-  const [failure, setFailure] = useState<string | null>(null);
-  const read = async (path: string, name: string): Promise<void> => {
-    if (isImageFilePath(path)) {
-      openPicture("", path, path);
-      return;
-    }
-    setFailure(null);
-    try {
-      const file = await api.file(cwd, path);
-      if (file.kind !== "text" || !file.text) {
-        // A picture or a file too large to read here still opens where the system or an editor
-        // would: the row names the path, and the menu is right beside it.
-        await api.openWith(cwd, "code", path);
-        return;
-      }
-      const opened = await Promise.resolve(bridge()?.openFileWindow?.({
-        title: name, text: file.text,
-        dark: document.documentElement.classList.contains("dark"),
-      }));
-      if (opened && opened.ok === false) setFailure(t("turnFilesFailed", { error: "the window refused it" }));
-    } catch (error) {
-      setFailure(t("turnFilesFailed", { error: error instanceof Error ? error.message : String(error) }));
-    }
-  };
-  const openWith = async (editor: string, path: string): Promise<void> => {
-    setFailure(null);
-    try {
-      await api.openWith(cwd, editor, path);
-    } catch (error) {
-      setFailure(t("turnFilesFailed", { error: error instanceof Error ? error.message : String(error) }));
-    }
-  };
-  return (
-    <div data-testid="turn-files" className="w-full overflow-hidden rounded-xl border border-border bg-card/70">
-      <div className="border-b border-border/70 px-3 py-2">
-        <p className="text-body-s font-medium text-foreground">{t("turnFiles", { count: files.length })}</p>
-      </div>
-      <ul className="flex flex-col gap-0.5 px-1.5 py-1.5">
-        {files.map((file) => {
-          const { dir, ext } = splitFilePath(file.path);
-          return (
-            <li key={file.path} className="flex min-w-0 items-center gap-2 rounded-lg px-2 py-1 hover:bg-hover/70">
-              <FileTypeIcon ext={ext} isImage={isImageFilePath(file.path)} />
-              <button
-                type="button"
-                data-testid="turn-file"
-                data-path={file.path}
-                onClick={() => void read(file.path, file.name)}
-                className="flex min-w-0 flex-1 items-baseline gap-2 text-left outline-none"
-              >
-                <span className="shrink-0 text-caption font-medium text-foreground">{file.name}</span>
-                {dir ? <span className="min-w-0 truncate text-caption text-tertiary">{dir}</span> : null}
-              </button>
-              <Button variant="ghost" size="sm" className="h-6 shrink-0 px-2 text-caption" onClick={() => void read(file.path, file.name)}>
-                {t("turnFilesOpen")}
-              </Button>
-              <DropdownMenu>
-                <DropdownMenuTrigger>
-                  <Button variant="ghost" size="sm" className="h-6 shrink-0 gap-0.5 px-1.5 text-caption" data-testid="turn-file-open-with">
-                    <span>{t("turnFilesOpenWith")}</span>
-                    <ChevronDown className="size-3 text-tertiary" aria-hidden="true" />
-                  </Button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="end" sideOffset={6} className="min-w-36">
-                  {[["code", "VS Code"], ["cursor", "Cursor"], ["windsurf", "Windsurf"], ["zed", "Zed"]].map(([editor, label]) => (
-                    <DropdownMenuItem
-                      key={editor}
-                      onSelect={() => void openWith(editor, file.path)}
-                      textValue={label}
-                      data-testid={`turn-file-editor-${editor}`}
-                    >
-                      {label}
-                    </DropdownMenuItem>
-                  ))}
-                </DropdownMenuContent>
-              </DropdownMenu>
-            </li>
-          );
-        })}
-      </ul>
-      {failure ? <p className="px-3 pb-2 text-caption text-pen-pink">{failure}</p> : null}
-    </div>
-  );
-}
-
-/**
  * The text a streaming reply shows. What has arrived is shown a little at a time, at a pace that
  * keeps up with what is waiting, so the text grows steadily and the tail keeps filling in after
  * the last piece has arrived (see `nextReveal`). Nothing is held back when the person asked for
@@ -5678,7 +5743,8 @@ const ThreadItem = memo(function ThreadItem({ item, live, onApprove, fork, final
   if (item.kind === "note") {
     return <ThreadNote item={item} />;
   }
-  // The person's message is drawn by the turn that holds it (`TurnBlock`); no other row is left.
+  // The person's messages — the one that opens a turn and any steered into it — are drawn by the
+  // turn that holds them (`TurnBlock`); no other row is left.
   if (item.kind !== "receipt") return null;
   // A turn that ended without a reply says which way it ended, in the page's language. A person
   // stopping it is not a failure and is not drawn as one; the harness's own reason follows in a

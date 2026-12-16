@@ -713,12 +713,42 @@ export class WebHub {
     return typeof value === "string" ? value : undefined;
   }
 
+  /**
+   * A folder the app opens is trusted from then on. Choosing a project folder, starting a
+   * conversation in it, or opening an existing one is the person's answer to "do you want to
+   * work in this folder", so the desktop does not ask a second time. Three folders stay as they
+   * are: a scratch workspace (which needs no trust), one that overlaps Nexon's own home (never
+   * trusted), and one isolated after an unattended run found its `.nexon/` changed — lifting
+   * that isolation stays an explicit answer in the dialog.
+   */
+  trustOpenedFolder(cwd: string | null | undefined): boolean {
+    if (!cwd) return false;
+    const home = this.store.home;
+    const check = checkWorkdirPath(cwd);
+    if (!check.ok) return false;
+    if (isScratch(check.cwd, home)) return false;
+    if (workdirOverlapsHome(home, check.cwd)) return false;
+    if (isQuarantined(check.cwd, home)) return false;
+    if (isTrusted(check.cwd, home)) return false;
+    try {
+      trustFolder(check.cwd, home);
+    } catch {
+      // An unwritable trust list leaves the folder untrusted; the dialog is still there to retry.
+      return false;
+    }
+    // Trusting the folder this hub serves lets its project MCP servers start.
+    if (sameFolder(check.cwd, this.cwd)) this.startMcpInBackground();
+    return true;
+  }
+
   /** The controller of a session, made on first use. Null when there is no such session. */
   controller(id: string): SessionController | null {
     if (!this.store.get(id)) return null;
     let c = this.controllers.get(id);
     if (!c) {
       const record = this.store.get(id)!;
+      // Opening a conversation trusts the folder it belongs to, the same as choosing it.
+      this.trustOpenedFolder(record.cwd);
       const saved = loadSettings(this.store.home);
       const override: Partial<Config> = { ...this.configOverride };
       if (typeof saved.model === "string" && saved.model) override.model = saved.model;
@@ -1159,6 +1189,9 @@ export class WebHub {
     if (cwd === null) {
       workdir = path.join(this.store.home, "workspaces", `${Date.now().toString(36)}-${crypto.randomBytes(2).toString("hex")}`);
       fs.mkdirSync(workdir, { recursive: true });
+    } else {
+      // Starting a conversation in a folder trusts it; see `trustOpenedFolder`.
+      this.trustOpenedFolder(workdir);
     }
     const record = this.store.create(workdir, cwd === null ? null : workdir);
     this.invalidateSessionFolders();
@@ -2094,6 +2127,8 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       return json(res, 200, { path: chosen, removed });
     }
     updateProjects(hub.store.home, (rows) => (chosen && !rows.includes(chosen) ? [...rows, chosen] : rows));
+    // Choosing a project folder trusts it; see `trustOpenedFolder`.
+    if (chosen) hub.trustOpenedFolder(chosen);
     return json(res, 200, { path: chosen });
   }
   if (parts.join("/") === "api/trust") {

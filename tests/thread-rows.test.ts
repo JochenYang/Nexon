@@ -33,6 +33,19 @@ test("a turn is the person's message and the rows after it, up to the next messa
   ], "each turn holds its own rows only, in order");
 });
 
+test("a message steered into a running turn stays in that turn and does not start another", () => {
+  const rows = [
+    row("user", "u1"), row("tool", "t1"),
+    { kind: "user", name: "u2", steer: true },
+    row("tool", "t2"), row("changes", "files"), row("reply", "r1"),
+  ];
+  const turns = threadTurns(rows);
+  assert.deepEqual(turns.map((turn) => [turn.user?.name ?? null, names(turn.rows)]), [
+    ["u1", "t1 u2 t2 files r1"],
+  ], "the steered message is a row of the turn it was sent into");
+  assert.equal(turns[0]!.rows.some((item) => (item as { steer?: boolean }).steer === true), true);
+});
+
 test("rows before the first message form a turn of their own, with no message", () => {
   const turns = threadTurns([row("tool", "t0"), row("user", "u"), row("reply", "r")]);
   assert.deepEqual(turns.map((turn) => [turn.user?.name ?? null, names(turn.rows)]), [[null, "t0"], ["u", "r"]]);

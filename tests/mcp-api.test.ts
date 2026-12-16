@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { startServer, type RunningServer } from "../src/server.js";
-import { SessionStore } from "../src/session.js";
+import { SessionStore, trustFolder } from "../src/session.js";
 import { McpRegistry } from "../src/mcp.js";
 
 const tempDirs: string[] = [];
@@ -572,6 +572,9 @@ test("mcp api: builtin and tools rows carry the disabled state; disabled_tools i
   const { home, cwd } = sandbox();
   const env = await start(home, cwd);
   try {
+    // Trusted up front so creating the conversation below does not restart the hub's MCP set
+    // (which this test stands in with its own registry).
+    trustFolder(cwd, home);
     const registry = new McpRegistry([{
       name: "demo",
       type: "stdio",

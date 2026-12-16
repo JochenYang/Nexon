@@ -13,7 +13,8 @@
 import fs from "node:fs";
 import { isUtf8 } from "node:buffer";
 
-import { errorText, reachesCredentialThroughLink, resolvePath, withFileLock } from "./paths.js";
+import { lineDiff, type ToolDiff } from "../diff.js";
+import { errorText, isCredentialFile, reachesCredentialThroughLink, resolvePath, withFileLock } from "./paths.js";
 
 export const MAX_EDITS = 50;
 // shortcut: the file is held in memory for the all-or-nothing replacement, so a file over 5 MB is
@@ -66,6 +67,8 @@ export interface EditOptions {
 export interface EditOutcome {
   ok: boolean;
   text: string;
+  /** The lines this call changed, for the step row; absent when unknown or withheld. */
+  diff?: ToolDiff;
 }
 
 interface EditInput {
@@ -268,7 +271,10 @@ export async function runEdit(rawArgs: unknown, options: EditOptions): Promise<E
         return { ok: false, text: "[edit] the turn was interrupted; nothing was written." };
       }
       await fs.promises.writeFile(target.absolute, updated, "utf8");
-      return { ok: true, text: `[edit] ${resolved.relative}: ${ranges.length} replacement(s), ${bytes} bytes.` };
+      const diff = isCredentialFile(target.relative)
+        ? undefined
+        : lineDiff(target.relative, content, updated) ?? undefined;
+      return { ok: true, text: `[edit] ${resolved.relative}: ${ranges.length} replacement(s), ${bytes} bytes.`, ...(diff ? { diff } : {}) };
     });
   } catch (err) {
     return { ok: false, text: `[edit] ${errorText(err)}` };

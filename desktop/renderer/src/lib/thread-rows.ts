@@ -16,14 +16,18 @@ export interface ThreadTurn<T> {
  * whatever kind it is. Rows that come before any message of the person's form a turn of their own,
  * with no message.
  *
+ * A message steered into a running turn (`steer: true`) belongs to that turn and does not start
+ * another: it stays a row where it was sent, the same way the service records it. Only a message
+ * sent outside a running turn opens a new turn.
+ *
  * `previous` is the cut this replaces. A turn whose message and rows are the same objects as
  * before is handed back as the same turn, so a turn that did not change is not drawn again when
  * the one after it grows.
  */
-export function threadTurns<T extends { kind: string }>(items: T[], previous?: ThreadTurn<T>[]): ThreadTurn<T>[] {
+export function threadTurns<T extends { kind: string; steer?: boolean }>(items: T[], previous?: ThreadTurn<T>[]): ThreadTurn<T>[] {
   const turns: ThreadTurn<T>[] = [];
   for (const item of items) {
-    if (item.kind === "user") {
+    if (item.kind === "user" && item.steer !== true) {
       turns.push({ user: item, rows: [] });
       continue;
     }

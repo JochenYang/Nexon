@@ -84,6 +84,11 @@ export interface FileDiffProps {
   labels?: Partial<FileDiffMessages>;
   /** Hide the built-in file header when embedded inside an outer file row. */
   hideHeader?: boolean;
+  /**
+   * Local: draw the viewport's own scrollbar instead of hiding it. The step panel's diff is its
+   * own scroll area, so the bar has to belong to the diff rather than to an outer box.
+   */
+  visibleScrollbar?: boolean;
   /** Classes merged onto the root element. */
   className?: string;
 }
@@ -144,6 +149,7 @@ export function FileDiff({
   onCopy,
   labels,
   hideHeader = false,
+  visibleScrollbar = false,
   className,
 }: FileDiffProps) {
   const t = useMessages("fileDiff", fileDiffMessages, labels);
@@ -254,7 +260,7 @@ export function FileDiff({
               ref={viewportRef}
               data-slot="file-diff-viewport"
               aria-live="polite"
-              className="scrollbar-hide overflow-auto"
+              className={cn(visibleScrollbar ? "scrollbar-visible" : "scrollbar-hide", "overflow-auto")}
               style={{ maxHeight }}
             >
               <div className="font-mono text-xs leading-5">

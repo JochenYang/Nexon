@@ -188,16 +188,17 @@ the same folder-trust gate: in a folder nobody has trusted it refuses to run (ex
 An approval is a card in the conversation: allow once, or deny. While it waits, stopping the
 turn cancels the command. The classifier is deliberately conservative — anything it does not
 recognise as read-only counts as a change. MCP tools answer to the same modes, and a
-`PreToolUse` hook that fails or times out blocks the call. A folder nobody has trusted yet runs
-no commands at all until the person trusts it (`~/.nexon/trusted.json`): the agent's tools are
-refused, and the configuration that came *with* the repository stays inert — a project-level
-`.nexon/mcp.json` does not start (and cannot replace or disable a server from your own
-`~/.nexon/mcp.json`), and a project-level `.nexon/hooks.json` is listed but never executed. A
-project MCP server also never sees the parent environment: it gets the SDK's safe defaults plus
-the literal values in its own config, and `$VAR` references are refused there. Trusting the
-folder starts its servers and hands them to the sessions that are already open. Nexon has no
-sandbox: these modes are a guardrail against accidents, not a security boundary; run untrusted
-work in a container.
+`PreToolUse` hook that fails or times out blocks the call. A folder the app opens for a project or
+conversation is trusted at once and recorded in `~/.nexon/trusted.json`, so the desktop does not
+ask again; the CLI's one-off run and scheduled runs still require the folder to be trusted. A
+folder nobody has trusted yet runs no commands at all: the agent's tools are refused, and the
+configuration that came *with* the repository stays inert — a project-level `.nexon/mcp.json` does
+not start (and cannot replace or disable a server from your own `~/.nexon/mcp.json`), and a
+project-level `.nexon/hooks.json` is listed but never executed. A project MCP server also never
+sees the parent environment: it gets the SDK's safe defaults plus the literal values in its own
+config, and `$VAR` references are refused there. Trusting the folder starts its servers and hands
+them to the sessions that are already open. Nexon has no sandbox: these modes are a guardrail
+against accidents, not a security boundary; run untrusted work in a container.
 
 ### Skills, hooks and commands
 
@@ -413,8 +414,8 @@ pinned (SHA-256 per file, links refused) before the run starts and re-checked be
 an add, remove or content change stops the whole run — the CLI exits 1, and a scheduled job is
 disabled with the reason in `lastError`. The folder is also un-trusted and quarantined, so the next
 CLI run (exit code 3) and the next scheduled run refuse it until the person trusts it again
-(`--trust`, the terminal prompt, or the desktop banner): a tampered tree never becomes the next
-run's baseline. `NEXON_HOME` must not be inside the working directory (or contain it), because a
+(`--trust`, the terminal prompt, or the dialog shown when the desktop opens the isolated folder):
+a tampered tree never becomes the next run's baseline. `NEXON_HOME` must not be inside the working directory (or contain it), because a
 model could otherwise rewrite the trust and settings files; such a run is refused with exit code 3.
 Nexon's own scratch folders (`$NEXON_HOME/workspaces/...`) are the one exception to the "home
 contains the workdir" half of that rule: they live under `NEXON_HOME` by construction, hold nothing

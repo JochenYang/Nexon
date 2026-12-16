@@ -7,7 +7,7 @@ import { startServer, type RunningServer } from "../src/server.js";
 import { isTrusted, SessionStore } from "../src/session.js";
 import type { Provider } from "../src/provider.js";
 import type { ChatMessage, Config, ModelReply } from "../src/types.js";
-import { isNamingCall } from "./fixtures/naming.js";
+import { isControllerCall } from "./fixtures/naming.js";
 
 const usage = { promptTokens: 1, completionTokens: 1, cachedPromptTokens: 0 };
 
@@ -18,7 +18,7 @@ class Scripted implements Provider {
     this.answers = answers.length ? answers : ["Done."];
   }
   async chat(messages: ChatMessage[], _tools: unknown[], _cfg: Config, onEvent?: (event: unknown) => void): Promise<ModelReply> {
-    if (isNamingCall(messages)) return { content: "", toolCalls: [], usage };
+    if (isControllerCall(messages)) return { content: "", toolCalls: [], usage };
     const text = this.answers.shift() ?? "Done.";
     if (onEvent) onEvent({ type: "delta", text });
     return { content: text, toolCalls: [], usage };
@@ -33,7 +33,7 @@ class Gated implements Provider {
     this.open();
   }
   async chat(messages: ChatMessage[], _tools: unknown[], _cfg: Config, onEvent?: (event: unknown) => void): Promise<ModelReply> {
-    if (isNamingCall(messages)) return { content: "", toolCalls: [], usage };
+    if (isControllerCall(messages)) return { content: "", toolCalls: [], usage };
     await this.gate;
     if (onEvent) onEvent({ type: "delta", text: "released" });
     return { content: "released", toolCalls: [], usage };

@@ -13,7 +13,7 @@ import { SessionStore, saveSettings } from "../src/session.js";
 import { FallbackProvider } from "../src/provider.js";
 import type { Provider } from "../src/provider.js";
 import type { ChatMessage, Config, ContentPart, ModelReply } from "../src/types.js";
-import { isNamingCall } from "./fixtures/naming.js";
+import { isControllerCall } from "./fixtures/naming.js";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const usage = { promptTokens: 10, completionTokens: 5, cachedPromptTokens: 0 };
@@ -32,8 +32,9 @@ class Scripted implements Provider {
   seen: ChatMessage[][] = [];
   constructor(private script: Array<(onEvent?: (e: unknown) => void) => ModelReply>) {}
   async chat(messages: ChatMessage[], _tools: unknown[], _cfg: unknown, onEvent?: (e: unknown) => void): Promise<ModelReply> {
-    // Naming is the controller's own call, not a scripted turn: it must not consume a reply.
-    if (isNamingCall(messages)) return { content: "", toolCalls: [], usage };
+    // Naming and memory extraction are the controller's own calls, not scripted turns: they must
+    // not consume a reply or stand in for the turn's messages.
+    if (isControllerCall(messages)) return { content: "", toolCalls: [], usage };
     this.seen.push(structuredClone(messages));
     const step = this.script[Math.min(this.calls, this.script.length - 1)];
     this.calls++;

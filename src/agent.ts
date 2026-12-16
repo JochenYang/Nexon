@@ -11,6 +11,7 @@ import { lookupModelCached } from "./providers/model-catalog.js";
 import { loadSettings, disabledTools, isTrusted, nexonHome } from "./session.js";
 import { resolveSubagent, listSubagents, installedSubagents, installedSubagentOverrides } from "./subagents.js";
 import { REVIEW_TOOL, REVIEW_TOOL_NAME, REVIEW_NOTE, REVIEW_EVERY_DEFAULT, REVIEW_EVERY_MAX, reviewSummary, reviewerAdvice, runReview, type ReviewMeta, type ReviewResult } from "./review.js";
+import type { ToolDiff } from "./diff.js";
 import { rankTools, type DeferredTool } from "./tool-search.js";
 import { modelEntry, modelInputs, getProvider, listProviders, parseKeyRef, unreadableProviderIds } from "./providers/store.js";
 import { runBash, truncateMiddle, filterEnv, type BashResult } from "./bash.js";
@@ -1601,7 +1602,7 @@ export class Agent {
       && (args as { foreground?: unknown }).foreground === true && this.browser.bridge) {
       this.foregroundOverlayUsed = true;
     }
-    let result: { ok: boolean; text: string; parts?: ContentPart[] };
+    let result: { ok: boolean; text: string; parts?: ContentPart[]; diff?: ToolDiff };
     try {
       if (builtin) result = await runBuiltinTool(tc.name, args, signal, {
         workdir: this.cfg.workdir,
@@ -1649,6 +1650,8 @@ export class Agent {
     this.observe("tool_end", {
       name: tc.name, args: card, output: result.text, ok: result.ok, status: result.ok ? "ok" : "error",
       ...(thumb && thumb.length <= 900_000 ? { image: thumb } : {}),
+      // A file write/edit's own diff, for the step row to show what changed inside its panel.
+      ...(result.diff ? { diff: result.diff } : {}),
     });
     await this.hooks.postTool?.(label, tc.name, result.text, result.ok);
     let content: ChatMessage["content"] = result.text;

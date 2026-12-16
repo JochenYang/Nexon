@@ -8,8 +8,10 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { isUtf8 } from "node:buffer";
 
-import { errorText, reachesCredentialThroughLink, resolvePath, withFileLock } from "./paths.js";
+import { lineDiff, type ToolDiff } from "../diff.js";
+import { errorText, isCredentialFile, reachesCredentialThroughLink, resolvePath, withFileLock } from "./paths.js";
 
 export const MAX_WRITE_BYTES = 5 * 1024 * 1024;
 
@@ -45,6 +47,8 @@ export interface WriteOptions {
 export interface WriteOutcome {
   ok: boolean;
   text: string;
+  /** What the file changed from and to, for the step row; absent when unknown or withheld. */
+  diff?: ToolDiff;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -83,6 +87,8 @@ export async function runWrite(rawArgs: unknown, options: WriteOptions): Promise
 
     let interrupted = false;
     let reachedCredential = false;
+    /** The file's bytes before this write, when it existed and could be read for a diff. */
+    let before: string | null = null;
     await withFileLock(resolved.absolute, async () => {
       if (options.signal?.aborted) {
         interrupted = true;
@@ -95,6 +101,13 @@ export async function runWrite(rawArgs: unknown, options: WriteOptions): Promise
         reachedCredential = true;
         return;
       }
+      if (!isCredentialFile(checked.relative)) {
+        try {
+          const old = fs.readFileSync(checked.absolute);
+          // Binary or non-UTF-8 content is replaced, not diffed: a line diff of it is noise.
+          before = old.includes(0) || !isUtf8(old) ? null : old.toString("utf8");
+        } catch { before = null; }
+      }
       await fs.promises.mkdir(path.dirname(checked.absolute), { recursive: true });
       await fs.promises.writeFile(checked.absolute, args.content as string, "utf8");
     });
@@ -104,7 +117,12 @@ export async function runWrite(rawArgs: unknown, options: WriteOptions): Promise
     if (reachedCredential) {
       return { ok: false, text: `[write] ${resolved.relative}: this path reaches a credential file through a link; nothing was written.` };
     }
-    return { ok: true, text: `[write] ${resolved.relative}: wrote ${bytes} bytes.` };
+    // What the step row draws inside its panel: the lines this write added and removed. A file
+    // that holds a credential shows no diff at all — the change card does not show it either.
+    const diff = isCredentialFile(resolved.relative)
+      ? undefined
+      : lineDiff(resolved.relative, before ?? "", args.content as string) ?? undefined;
+    return { ok: true, text: `[write] ${resolved.relative}: wrote ${bytes} bytes.`, ...(diff ? { diff } : {}) };
   } catch (err) {
     return { ok: false, text: `[write] ${errorText(err)}` };
   }

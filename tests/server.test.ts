@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { chooseEditorLauncher, startServer } from "../src/server.js";
-import { saveSettings, loadSettings, SessionStore } from "../src/session.js";
+import { saveSettings, loadSettings, SessionStore, quarantineFolder } from "../src/session.js";
 import { lookupModel } from "../src/providers/model-catalog.js";
 import { saveProvider } from "../src/providers/store.js";
 import type { Provider } from "../src/provider.js";
@@ -167,41 +167,62 @@ test("server: a tool call runs bash and its card is in the history", async () =>
   }
 });
 
-test("server: an untrusted folder runs no command until the person trusts it", async () => {
+test("server: opening a folder in the app trusts it, while an isolated folder waits for the person", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-trust-"));
   const project = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-project-"));
+  const isolated = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-project-isolated-"));
   const store = new SessionStore(home);
-  const file = path.join(project, "trusted.txt");
+  let file = path.join(project, "trusted.txt");
   const write = () => ({
     content: "writing",
     toolCalls: [{ id: `c${Math.random().toString(36).slice(2, 7)}`, name: "bash", arguments: { command: `echo x > "${file}"`, description: "write a file" } }],
     usage,
   });
-  const provider = new Scripted([write, (onEvent) => say("done", onEvent), write, (onEvent) => say("done", onEvent)]);
+  const provider = new Scripted([
+    write, (onEvent) => say("done", onEvent),
+    write, (onEvent) => say("done", onEvent),
+    write, (onEvent) => say("done", onEvent),
+  ]);
   const running = await startServer({ store, provider });
   const url = new URL(running.url);
   const origin = url.origin;
   const token = url.searchParams.get("token")!;
   const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
   try {
+    // Starting a conversation in a folder is the person choosing it: the folder is trusted at
+    // once and the command runs without a further trust call.
     const made = await (await fetch(`${origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: project }) })).json() as { id: string };
     await fetch(`${origin}/api/sessions/${made.id}/config`, { method: "POST", headers, body: JSON.stringify({ key: "mode", value: "autonomous" }) });
     const state = await (await fetch(`${origin}/api/sessions/${made.id}`, { headers })).json() as { state: { trusted: boolean } };
-    assert.equal(state.state.trusted, false, "a folder nobody trusted starts untrusted");
-
+    assert.equal(state.state.trusted, true, "a folder opened for a conversation is trusted");
     const first = sseUntil(`${origin}/api/sessions/${made.id}/events`, token, (ev) => ev.type === "idle");
     await new Promise((r) => setTimeout(r, 150));
     await fetch(`${origin}/api/sessions/${made.id}/message`, { method: "POST", headers, body: JSON.stringify({ text: "write it" }) });
-    const denied = (await first).find((e) => e.type === "tool_end") as Record<string, unknown>;
+    await first;
+    assert.equal(fs.existsSync(file), true, "the opened folder runs the command");
+
+    // A folder isolated after an unattended run stays untrusted until the person answers the
+    // dialog: opening it trusts nothing automatically.
+    quarantineFolder(isolated, home, "changed during an unattended run");
+    file = path.join(isolated, "isolated.txt");
+    const other = await (await fetch(`${origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: isolated }) })).json() as { id: string };
+    await fetch(`${origin}/api/sessions/${other.id}/config`, { method: "POST", headers, body: JSON.stringify({ key: "mode", value: "autonomous" }) });
+    const qState = await (await fetch(`${origin}/api/sessions/${other.id}`, { headers })).json() as { state: { trusted: boolean; quarantined: boolean } };
+    assert.equal(qState.state.trusted, false, "an isolated folder stays untrusted");
+    assert.equal(qState.state.quarantined, true, "and says it was isolated");
+    const second = sseUntil(`${origin}/api/sessions/${other.id}/events`, token, (ev) => ev.type === "idle");
+    await new Promise((r) => setTimeout(r, 150));
+    await fetch(`${origin}/api/sessions/${other.id}/message`, { method: "POST", headers, body: JSON.stringify({ text: "write it" }) });
+    const denied = (await second).find((e) => e.type === "tool_end") as Record<string, unknown>;
     assert.equal(denied.status, "denied");
     assert.match(String(denied.output), /not trusted/);
     assert.equal(fs.existsSync(file), false, "nothing was written");
 
-    await fetch(`${origin}/api/sessions/${made.id}/trust`, { method: "POST", headers, body: "{}" });
-    const second = sseUntil(`${origin}/api/sessions/${made.id}/events`, token, (ev) => ev.type === "idle");
+    await fetch(`${origin}/api/sessions/${other.id}/trust`, { method: "POST", headers, body: "{}" });
+    const third = sseUntil(`${origin}/api/sessions/${other.id}/events`, token, (ev) => ev.type === "idle");
     await new Promise((r) => setTimeout(r, 150));
-    await fetch(`${origin}/api/sessions/${made.id}/message`, { method: "POST", headers, body: JSON.stringify({ text: "write it again" }) });
-    await second;
+    await fetch(`${origin}/api/sessions/${other.id}/message`, { method: "POST", headers, body: JSON.stringify({ text: "write it again" }) });
+    await third;
     assert.equal(fs.existsSync(file), true, "the trusted folder runs the command");
   } finally {
     running.hub.close();

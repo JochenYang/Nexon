@@ -111,12 +111,15 @@ test("the names looked for are the two in use", () => {
 
 test("end to end: the model's prompt names the folder's instruction file once the folder is trusted, in the same conversation", { timeout: 30_000 }, async () => {
   const { startServer } = await import("../src/server.js");
-  const { SessionStore } = await import("../src/session.js");
+  const { SessionStore, quarantineFolder } = await import("../src/session.js");
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-instr-e2e-"));
   // A folder of its own: the service refuses a working directory that overlaps its home.
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-instr-work-"));
   fs.mkdirSync(path.join(work, ".git"), { recursive: true });
   write(path.join(work, "AGENTS.md"), "# project rules\n");
+  // Opened folders are trusted automatically; an isolated one waits for the person, which is the
+  // only way an untrusted folder is still reached through the service.
+  quarantineFolder(work, home, "instructions: keep the folder untrusted until the test trusts it");
   // What the model is given as its instructions, kept from each call.
   const prompts: string[] = [];
   const provider = {
