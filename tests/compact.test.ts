@@ -51,6 +51,34 @@ test("compactTranscript: the mechanical summary leaves out what an earlier fold 
   assert.ok(!summary.includes("re-read from disk"), "and neither is its wording");
 });
 
+test("compactTranscript: keeps only the newest two images in the kept tail and replaces older ones", async () => {
+  const image = (url: string) => ({ type: "image_url" as const, image_url: { url } });
+  const items: ChatMessage[] = [sys];
+  for (let i = 0; i < 10; i++) items.push({ role: i % 2 ? "assistant" : "user", content: `older ${i}` });
+  items.push({ role: "user", content: [{ type: "text", text: "first" }, image("img-1")] });
+  items.push({ role: "assistant", content: [image("img-2")] });
+  items.push({ role: "user", content: [{ type: "text", text: "third" }, image("img-3"), image("img-4")] });
+  items.push({ role: "assistant", content: [image("img-5")] });
+  const snapshot = JSON.parse(JSON.stringify(items)) as ChatMessage[];
+  const r = await compactTranscript(items, 5, async () => "A short summary.");
+  assert.ok(r, "compaction happened");
+  assert.deepEqual(items, snapshot, "the input items are not mutated");
+  const kept = r!.items.slice(2);
+  const images = kept.flatMap((m) => (Array.isArray(m.content) ? m.content.filter((p) => p.type === "image_url") : []));
+  assert.equal(images.length, 2, "at most two images stay in the kept tail");
+  assert.deepEqual(
+    images.map((p) => (p.type === "image_url" ? p.image_url.url : "")),
+    ["img-4", "img-5"],
+    "the newest images are the ones kept",
+  );
+  const placeholders = kept.flatMap((m) => (Array.isArray(m.content)
+    ? m.content.filter((p) => p.type === "text" && p.text === "[image omitted during compaction]")
+    : []));
+  assert.equal(placeholders.length, 3, "the three older images became text placeholders");
+  const serialized = JSON.stringify(kept);
+  for (const old of ["img-1", "img-2", "img-3"]) assert.ok(!serialized.includes(old), `${old} is gone`);
+});
+
 test("compactTranscript: returns null when nothing to compact", async () => {
   const items: ChatMessage[] = [sys, { role: "user", content: "hi" }];
   assert.equal(await compactTranscript(items, 12), null);

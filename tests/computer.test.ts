@@ -370,6 +370,28 @@ test("the element table comes back with the batch and drives the risk floor", as
     assert.match(String(computerRisk({ actions: [{ kind: "type", text: "line one\nline two" }] })), /line break/);
     assert.match(String(computerRisk({ actions: [{ kind: "key", keys: "alt+f4" }] })), /close, quit or delete/);
     assert.equal(computerRisk({ actions: [{ kind: "key", keys: "ctrl+s" }] }), null);
+
+    // High-risk target names (permission, install, sign-in, upload and similar categories) ask for
+    // approval too, while ordinary labels like Save/Close/Cancel/Attach stay ordinary.
+    const labelTable = (name: string) => ({
+      window: "Actions",
+      truncated: false,
+      items: [{ id: "#1", role: "button", name, x: 10, y: 10, w: 100, h: 30, enabled: true, focused: false, actions: ["invoke"] }],
+    });
+    for (const label of ["安装", "验证码", "Captcha", "reCAPTCHA", "hCaptcha", "登录", "登陆", "Sign in", "Log in", "Login", "Allow", "允许", "Upload", "上传", "同意", "Agree", "Change password", "修改密码", "保存密码"]) {
+      assert.match(
+        String(computerRisk({ actions: [{ kind: "click", element_id: "#1" }] }, labelTable(label))),
+        new RegExp(label),
+        label,
+      );
+    }
+    for (const label of ["Save", "Close", "Cancel", "Attach"]) {
+      assert.equal(
+        computerRisk({ actions: [{ kind: "click", element_id: "#1" }] }, labelTable(label)),
+        null,
+        label,
+      );
+    }
   } finally {
     closeComputerHelper();
     fs.rmSync(path.dirname(helper), { recursive: true, force: true });

@@ -45,6 +45,8 @@ export class Transcript {
   readonly file: string;
   private items: ChatMessage[];
   private lastWrittenHash = "";
+  /** Quarter-token counts per message object; unchanged messages are counted once. */
+  private readonly messageQuarters = new WeakMap<ChatMessage, number>();
 
   constructor(file: string, initial: ChatMessage[] = []) {
     this.file = file;
@@ -168,19 +170,33 @@ export class Transcript {
    * on this number would come too late. Over-counting a little is the safe direction.
    */
   estimateTokens(): number {
-    let tokens = 0;
-    const walk = (v: unknown): void => {
-      if (typeof v === "string") {
-        for (const character of v) tokens += (character.codePointAt(0) ?? 0) < 0x80 ? 0.25 : 1;
-      } else if (Array.isArray(v)) v.forEach(walk);
-      else if (v && typeof v === "object") {
-        for (const [k, val] of Object.entries(v)) {
-          if (k === "image_url" || k === "image") continue;
-          walk(val);
+    // Counted in quarter-tokens (integers): ASCII is one quarter, any other code point four.
+    // Each message is counted once and kept by its object; a changed message is a new object.
+    const countMessage = (message: ChatMessage): number => {
+      let quarters = 0;
+      const walk = (v: unknown): void => {
+        if (typeof v === "string") {
+          for (const character of v) quarters += (character.codePointAt(0) ?? 0) < 0x80 ? 1 : 4;
+        } else if (Array.isArray(v)) v.forEach(walk);
+        else if (v && typeof v === "object") {
+          for (const [k, val] of Object.entries(v)) {
+            if (k === "image_url" || k === "image") continue;
+            walk(val);
+          }
         }
-      }
+      };
+      walk(message);
+      return quarters;
     };
-    walk(this.items);
-    return Math.round(tokens);
+    let quarters = 0;
+    for (const message of this.items) {
+      let counted = this.messageQuarters.get(message);
+      if (counted === undefined) {
+        counted = countMessage(message);
+        this.messageQuarters.set(message, counted);
+      }
+      quarters += counted;
+    }
+    return Math.round(quarters / 4);
   }
 }

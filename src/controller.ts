@@ -13,7 +13,7 @@ import {
   type PermissionMode,
 } from "./policy.js";
 import { buildApprovalPreview, type ApprovalPreview } from "./approval-preview.js";
-import { loadConfig } from "./config.js";
+import { costOf, loadConfig } from "./config.js";
 import { listSkills, skillPrompt, expandSkill, type Skill } from "./skills.js";
 import { listSubagents } from "./subagents.js";
 import { instructionPrompt, listInstructions, type InstructionFile } from "./instructions.js";
@@ -28,7 +28,7 @@ import { AttachmentStore, type Attachment } from "./attachments.js";
 import { suggestNext, type Suggestion } from "./suggestions.js";
 import { TraceCollector, withTrace, sanitizeUrl, type TraceEntry } from "./trace.js";
 import { compactTranscript } from "./compact.js";
-import { clearGoal, readGoal, setGoalPaused } from "./goal.js";
+import { addGoalUsage, clearGoal, readGoal, setGoalPaused } from "./goal.js";
 import { listSshAliases, describeSshAlias } from "./ssh-config.js";
 import { isRemoteCwd, probeSshHost } from "./ssh-transport.js";
 import { ensureSshConnection, getSshConnection, listSshConnections, removeSshConnection, verifySshConnection } from "./ssh-connections.js";
@@ -656,6 +656,14 @@ export class SessionController {
           await runHooks("PostToolUse", { tool, input: { command }, output, ok },
             { cwd: this.cwd, home, matcher: tool, trusted: this.trusted() });
         },
+        preCompact: async (reason) => {
+          await runHooks("PreCompact", { session: this.id, reason },
+            { cwd: this.cwd, home, trusted: this.trusted() });
+        },
+        subagentStop: async (info) => {
+          await runHooks("SubagentStop", { session: this.id, ...info },
+            { cwd: this.cwd, home, trusted: this.trusted() });
+        },
       },
       summarizer: (older, previous) => this.writeSummary(older, previous),
       imageInput: () => this.modelTakesImages(),
@@ -807,9 +815,24 @@ export class SessionController {
     ].filter(Boolean).join("\n");
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 60_000);
+    const startedAt = Date.now();
     try {
       const reply = await provider.chat([{ role: "user", content: prompt }], [], this.agent.cfg, undefined,
         { signal: controller.signal });
+      // A summary is a model call the person pays for: count it like the main loop does (session
+      // totals, cost and the goal's budget), so a repeated fold cannot spend past a limit unseen.
+      const usage = reply.usage;
+      this.agent.meta.modelCalls += 1;
+      this.agent.meta.inputTokens += usage.promptTokens;
+      this.agent.meta.cachedTokens += usage.cachedPromptTokens ?? 0;
+      this.agent.meta.outputTokens += usage.completionTokens;
+      this.agent.meta.costUsd += costOf(
+        usage.promptTokens,
+        usage.completionTokens,
+        usage.cachedPromptTokens ?? 0,
+        this.agent.cfg.pricing,
+      );
+      addGoalUsage(this.agent.sessionDir, usage.promptTokens + usage.completionTokens, Date.now() - startedAt);
       // A reply that asked for a tool, that was cut at the output limit, or that is only a sentence
       // of preamble, is not a summary. Returning nothing makes the fold fall back to the mechanical
       // one, rather than replacing the conversation with "Let me read the file first."
@@ -2817,6 +2840,8 @@ export class SessionController {
     if (this.busy) return null;
     // The page shows the same pending line it shows for an automatic fold.
     this.emit({ type: "compaction_start", at: Date.now() / 1000 });
+    await runHooks("PreCompact", { session: this.id, reason: "manual" },
+      { cwd: this.cwd, home: this.store.home, trusted: this.trusted() });
     const result = await compactTranscript(this.agent.transcript.get(), this.agent.cfg.compactionKeepRecent);
     if (!result) {
       this.emit({ type: "compaction_skipped", at: Date.now() / 1000 });
@@ -2981,6 +3006,12 @@ export class SessionController {
     // one back must name the one the person pointed at.
     const userLine = notice ? undefined : this.journalLineCount() - 1;
     this.emit({ type: "title", title: this.info()?.title ?? "" });
+    if (!notice) {
+      // Every prompt the person submits, before the model is asked. Non-blocking like SessionStart:
+      // hooks here observe or prepare (a note, a notification), they do not refuse the message.
+      await runHooks("UserPromptSubmit", { session: this.id, prompt: text.slice(0, 4000), cwd: this.cwd },
+        { cwd: this.cwd, home: this.store.home, trusted: this.trusted() });
+    }
     if (!this.started) {
       // SessionStart runs once, before this session's first turn, and after the message is on
       // screen: a hook that takes its time must not hold back the turn's first sign of life.
@@ -3482,6 +3513,9 @@ export class SessionController {
 
   close(): void {
     this.closed = true;
+    // SessionEnd is fire-and-forget: close() is synchronous and its callers are shutting down.
+    void runHooks("SessionEnd", { session: this.id, cwd: this.cwd },
+      { cwd: this.cwd, home: this.store.home, trusted: this.trusted() }).catch(() => undefined);
     if (this.subagentTimer !== null) {
       clearInterval(this.subagentTimer);
       this.subagentTimer = null;

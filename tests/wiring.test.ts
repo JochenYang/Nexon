@@ -152,11 +152,12 @@ test("wiring: an uploaded attachment travels with the message and can be removed
     const echoed = events.find((event) => event.type === "user") as { attachments?: string[] };
     assert.deepEqual(echoed.attachments, ["note.txt"]);
 
-    // The provider sees the attachment as a content part beside the message text.
+    // The provider sees the attachment as a content part beside the message text. (The memory
+    // context block, when the folder has memory, is a later plain user message.)
     const lastCall = provider.seen.at(-1)!;
-    const lastUser = [...lastCall].reverse().find((message) => message.role === "user")!;
-    assert.ok(Array.isArray(lastUser.content), "a message with an attachment is a parts array");
-    const parts = lastUser.content as ContentPart[];
+    const attached = [...lastCall].reverse().find((message) => message.role === "user" && Array.isArray(message.content));
+    assert.ok(attached, "a message with an attachment is a parts array");
+    const parts = attached.content as ContentPart[];
     assert.ok(parts.some((part) => part.type === "text" && part.text.startsWith("File note.txt:")));
     assert.ok(parts.some((part) => part.type === "text" && part.text.includes("hello attachment")));
 

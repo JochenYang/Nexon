@@ -413,6 +413,14 @@ export function unattendedHooks(opts: UnattendedHooksOptions): AgentHooks {
         specs,
       });
     },
+    preCompact: async (reason) => {
+      if (!guard().ok) return;
+      await runHooks("PreCompact", { reason }, { cwd: opts.cwd, home: opts.home, trusted: true, specs });
+    },
+    subagentStop: async (info) => {
+      if (!guard().ok) return;
+      await runHooks("SubagentStop", info, { cwd: opts.cwd, home: opts.home, trusted: true, specs });
+    },
   };
 }
 

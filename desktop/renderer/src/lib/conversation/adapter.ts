@@ -71,6 +71,9 @@ export function place(event: WireEvent, track: Track): Placement {
   }
 
   if (event.type === "user") {
+    // A message steered into a running turn (`steer: true`) is a row inside that turn, not the
+    // start of a new one: it does not bump the turn and does not close a tool call still running.
+    if (event.steer === true) return placed;
     next.turn += 1;
     next.tool = null;
     next.calls = 0;
@@ -110,7 +113,53 @@ const THOUGHT_ENDERS: ReadonlySet<string> = new Set([
  * Whether an event ends the thought being streamed. Only what the model and the turn produce, and
  * the person's own next message: a message they queue, a file they add or a setting they change
  * while the model thinks arrives between two pieces of the same thought and must not cut it in two.
+ * A message steered into the running turn is read on the model's next call; the thought in flight
+ * finishes first, so it does not end the thought either.
  */
-export function endsThought(type: string): boolean {
+export function endsThought(type: string, steer = false): boolean {
+  if (type === "user" && steer) return false;
   return THOUGHT_ENDERS.has(type);
+}
+
+/** The least a thread row needs to decide which block a streamed piece belongs to. */
+export interface StreamRow {
+  kind: string;
+  live?: boolean;
+  steer?: boolean;
+  endedAt?: number;
+}
+
+/**
+ * Index of the live assistant block a streamed piece belongs to, or -1. A steered message the
+ * person sent while the block was still being written is drawn after it; the block keeps
+ * receiving its own text until the model call ends, so the interjection never splits the reply.
+ */
+export function liveAssistantIndex<T extends StreamRow>(items: readonly T[]): number {
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const item = items[index];
+    if (item.kind === "user" && item.steer === true) continue;
+    return item.kind === "assistant" && item.live === true ? index : -1;
+  }
+  return -1;
+}
+
+/** Index of the thought still being streamed, skipping steered message rows drawn after it. */
+export function openReasoningIndex<T extends StreamRow>(items: readonly T[]): number {
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const item = items[index];
+    if (item.kind === "user" && item.steer === true) continue;
+    return item.kind === "reasoning" && item.endedAt === undefined ? index : -1;
+  }
+  return -1;
+}
+
+/** The model call that just ended settles the assistant block it was writing, before any steer row. */
+export function settleLiveAssistant<T extends StreamRow>(items: readonly T[]): T[] {
+  const at = liveAssistantIndex(items);
+  if (at < 0) return items as T[];
+  const row = items[at];
+  if (row.kind !== "assistant") return items as T[];
+  const copy = items.slice();
+  copy[at] = { ...row, live: false };
+  return copy;
 }

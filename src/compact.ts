@@ -265,6 +265,42 @@ function summarize(items: ChatMessage[], verbatim = true): string {
   return lines.join("\n");
 }
 
+/** Images kept verbatim in the kept tail of a fold; older ones become a text placeholder. */
+const COMPACT_IMAGE_BUDGET = 2;
+const IMAGE_OMITTED_TEXT = "[image omitted during compaction]";
+
+/**
+ * Keep only the newest `COMPACT_IMAGE_BUDGET` image parts across the kept messages; older image
+ * parts in array content are replaced by a text placeholder. Scans from the end and copies any
+ * message/content array it changes, so the input items are never mutated.
+ */
+function pruneKeptImages(items: ChatMessage[]): ChatMessage[] {
+  let seen = 0;
+  const out = new Array<ChatMessage>(items.length);
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i];
+    if (!Array.isArray(item.content)) {
+      out[i] = item;
+      continue;
+    }
+    const replaced = new Set<number>();
+    for (let j = item.content.length - 1; j >= 0; j -= 1) {
+      if (item.content[j].type !== "image_url") continue;
+      seen += 1;
+      if (seen > COMPACT_IMAGE_BUDGET) replaced.add(j);
+    }
+    if (replaced.size === 0) {
+      out[i] = item;
+      continue;
+    }
+    out[i] = {
+      ...item,
+      content: item.content.map((part, j) => (replaced.has(j) ? { type: "text" as const, text: IMAGE_OMITTED_TEXT } : part)),
+    };
+  }
+  return out;
+}
+
 /** Find the last safe cut index: never split an assistant tool_call group. */
 function safeCut(items: ChatMessage[], keepRecent: number): number {
   let cut = Math.max(1, items.length - keepRecent);
@@ -346,7 +382,7 @@ export function compactTranscript(
   if (items.length <= keepRecent + 2) return Promise.resolve(null);
   const cut = safeCut(items, keepRecent);
   const older = items.slice(1, cut);
-  const kept = items.slice(cut);
+  const kept = pruneKeptImages(items.slice(cut));
   if (older.length === 0) return Promise.resolve(null);
 
   // What an earlier fold left behind, for a model-written summary to fold in. It sits at index 1,

@@ -29,7 +29,10 @@ const STATE_LABELS: Record<string, string> = {
 };
 
 /** The events a hook can run on; the service ignores any other name. */
-const HOOK_EVENTS = ["SessionStart", "PreToolUse", "PostToolUse", "TurnEnd"] as const;
+const HOOK_EVENTS = [
+  "SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "TurnEnd",
+  "SubagentStop", "PreCompact", "SessionEnd",
+] as const;
 
 /** The reason a request gave, as one line for a card to show. */
 function why(error: unknown): string {

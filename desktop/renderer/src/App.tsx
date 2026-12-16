@@ -82,7 +82,7 @@ import { durationText } from "@/lib/duration";
 import { useNowSeconds } from "@/lib/clock";
 import { generationRate, tokensPerSecond } from "@/lib/rate";
 import { nextReveal, startReveal } from "@/lib/reveal";
-import { endsThought, newTrack, place, type Track } from "@/lib/conversation/adapter";
+import { endsThought, liveAssistantIndex, newTrack, openReasoningIndex, place, settleLiveAssistant, type Track } from "@/lib/conversation/adapter";
 import { Button } from "@/components/motion/button";
 import { CenterMorphModal, CenterMorphModalContent } from "@/components/motion/center-morph-modal";
 import { Input } from "@/components/motion/input";
@@ -249,11 +249,17 @@ const APPENDS: ReadonlySet<string> = new Set(["text", "reasoning_delta", "tool_o
 
 /** Closes the thought being streamed, if the turn still has one open, at `at`. */
 function endThought(items: Item[], at: number): Item[] {
-  const last = items[items.length - 1];
-  if (!last || last.kind !== "reasoning" || last.endedAt !== undefined) return items;
+  // A steered message can sit after the thought while its call is still streaming; the open
+  // thought behind those rows is still the one to close.
+  const atIndex = openReasoningIndex(items);
+  if (atIndex < 0) return items;
+  const last = items[atIndex];
+  if (last.kind !== "reasoning") return items;
   // A wait the model never filled with a thought leaves nothing to read, so it leaves no block.
-  if (!last.text.trim()) return items.slice(0, -1);
-  return [...items.slice(0, -1), { ...last, endedAt: at }];
+  if (!last.text.trim()) return [...items.slice(0, atIndex), ...items.slice(atIndex + 1)];
+  const copy = items.slice();
+  copy[atIndex] = { ...last, endedAt: at };
+  return copy;
 }
 
 /** Seconds since the epoch, the unit the event stream stamps its events with. */
@@ -288,7 +294,13 @@ function lastTurnStart(items: Item[]): number {
  * card stands between the call's row and the call's end; the end still belongs to the call.
  */
 function callRow(items: Item[]): number {
-  for (let index = items.length - 1; index >= 0; index -= 1) if (items[index].kind !== "subagent") return index;
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const item = items[index];
+    // A steered message written while a tool runs is drawn before the tool's end/output: it is
+    // not the call's row.
+    if (item.kind === "user" && item.steer === true) continue;
+    if (item.kind !== "subagent") return index;
+  }
   return -1;
 }
 
@@ -333,7 +345,7 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
   const at = typeof ev.at === "number" ? ev.at : nowSeconds();
   // What the model or the turn does next ends the thought being streamed: its time is kept for its
   // title. A message queued or a setting changed meanwhile does not.
-  if (endsThought(ev.type)) items = endThought(items, at);
+  if (endsThought(ev.type, ev.steer === true)) items = endThought(items, at);
   switch (ev.type) {
     case "user": {
       const names = Array.isArray(ev.attachments) ? ev.attachments.map((name) => String(name)) : undefined;
@@ -412,20 +424,29 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       // will be, so the conversation says what the status line says; what the model thinks then
       // streams into this block. A thought from the call before is over once the model is asked
       // again, so it ends here and a new one starts.
-      const last = items[items.length - 1];
-      if (last && last.kind === "reasoning" && last.endedAt === undefined) {
-        if (!last.text) return items;
-        return [...items.slice(0, -1), { ...last, endedAt: at },
-          { id: nextId("th"), kind: "reasoning", text: "", at, streamStart: at, streamEnd: at }];
+      const open = openReasoningIndex(items);
+      if (open >= 0) {
+        const row = items[open];
+        if (row.kind !== "reasoning" || !row.text) return items;
+        const copy = items.slice();
+        copy[open] = { ...row, endedAt: at };
+        copy.push({ id: nextId("th"), kind: "reasoning", text: "", at, streamStart: at, streamEnd: at });
+        return copy;
       }
       return [...items, { id: nextId("th"), kind: "reasoning", text: "", at, streamStart: at, streamEnd: at }];
     }
     case "reasoning_delta": {
-      // The thought arrives in pieces; they make one block where the thought happened.
+      // The thought arrives in pieces; they make one block where the thought happened. A steered
+      // message drawn after the block does not take its pieces: the call in flight finishes first.
       const delta = String(ev.delta ?? "");
-      const last = items[items.length - 1];
-      if (last && last.kind === "reasoning" && last.endedAt === undefined) {
-        return [...items.slice(0, -1), { ...last, text: last.text + delta, streamEnd: at }];
+      const open = openReasoningIndex(items);
+      if (open >= 0) {
+        const row = items[open];
+        if (row.kind === "reasoning") {
+          const copy = items.slice();
+          copy[open] = { ...row, text: row.text + delta, streamEnd: at };
+          return copy;
+        }
       }
       return [...items, { id: nextId("th"), kind: "reasoning", text: delta, at, streamStart: at, streamEnd: at }];
     }
@@ -435,19 +456,20 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       return [...items, { id: nextId("th"), kind: "reasoning", text: String(ev.text ?? ""), at: typeof ev.startedAt === "number" ? ev.startedAt : ev.at, endedAt: ev.at }];
     case "text": {
       const delta = String(ev.delta ?? "");
-      const last = items[items.length - 1];
-      if (last && last.kind === "assistant" && last.live) {
-        const copy = items.slice(0, -1);
-        return [...copy, { ...last, text: last.text + delta, streamEnd: at }];
+      const open = liveAssistantIndex(items);
+      if (open >= 0) {
+        const row = items[open];
+        if (row.kind === "assistant") {
+          const copy = items.slice();
+          copy[open] = { ...row, text: row.text + delta, streamEnd: at };
+          return copy;
+        }
       }
       // A new block of prose is one more thing the turn did, in the place it happened.
       return [...items, { id: nextId("a"), kind: "assistant", text: delta, live: true, fresh: live, streamStart: at, streamEnd: at }];
     }
     case "model_call": {
-      const last = items[items.length - 1];
-      const settled = last && last.kind === "assistant" && last.live
-        ? [...items.slice(0, -1), { ...last, live: false }]
-        : items;
+      const settled = settleLiveAssistant(items);
       // What the call used belongs to the turn the person's last message started.
       const usage = (ev.usage ?? {}) as { promptTokens?: unknown; completionTokens?: unknown; cachedPromptTokens?: unknown };
       const count = (value: unknown) => (typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0);
@@ -1078,6 +1100,7 @@ function Workbench({ settings, changeSetting }: {
    */
   const [columnClosing, setColumnClosing] = useState(false);
   const closeColumn = useCallback(() => {
+    browserAutoOpened.current = false;
     setRightOpen(false);
     setColumnClosing(true);
   }, []);
@@ -1161,6 +1184,13 @@ function Workbench({ settings, changeSetting }: {
   }), [subagentRows, subagentSelected, openSubagent, stopSubagent, subagentTrace]);
   /** Close one tab: its neighbour takes over, and the column folds once the last one is gone. */
   const closeTab = useCallback((id: PanelId) => {
+    if (id === "browser") {
+      browserAutoOpened.current = false;
+      browserManual.current = false;
+    } else {
+      browserAutoOpened.current = false;
+      if (openPanelsRef.current.includes("browser")) browserManual.current = true;
+    }
     const index = openPanels.indexOf(id);
     if (index < 0) return;
     const next = openPanels.filter((row) => row !== id);
@@ -1171,12 +1201,17 @@ function Workbench({ settings, changeSetting }: {
       closeColumn();
     }
   }, [activePanel, closeColumn, openPanels]);
+  /** The newest closeTab, for the stream's turn_end handler which must not reopen the stream. */
+  const closeTabRef = useRef(closeTab);
+  closeTabRef.current = closeTab;
   /** What the column showed for each conversation, so switching away and back keeps its tabs. */
   const columnMemory = useRef(new Map<string, { tabs: PanelId[]; active: PanelId | null }>());
   const columnKey = sessionId ?? "";
   const columnKeyRef = useRef(columnKey);
   useEffect(() => {
     if (columnKeyRef.current === columnKey) return;
+    browserAutoOpened.current = false;
+    browserManual.current = false;
     columnMemory.current.set(columnKeyRef.current, { tabs: openPanels, active: activePanel });
     const saved = columnMemory.current.get(columnKey);
     setOpenPanels(saved?.tabs ?? []);
@@ -1218,6 +1253,16 @@ function Workbench({ settings, changeSetting }: {
   const [placement, setPlacement] = useState(0);
   /** The conversation whose rows were placed last; a read of another one places again. */
   const placedFor = useRef<string | null>(null);
+  /**
+   * The browser panel was opened by the model's tool, not by the person. It closes when the turn
+   * that opened it ends; any manual panel action takes it over and leaves it open.
+   */
+  const browserAutoOpened = useRef(false);
+  /** The browser tab was opened or taken over by the person: the tool's turn end leaves it open. */
+  const browserManual = useRef(false);
+  /** The tabs as they are after the latest render, for handlers that must not reopen effects. */
+  const openPanelsRef = useRef<PanelId[]>([]);
+  openPanelsRef.current = openPanels;
   /** The hidden input the plus panel's file row opens: a click shows the system picker at once. */
   const fileInput = useRef<HTMLInputElement>(null);
   // The panel the composer's plus opens: what this prompt can be given, beyond the text.
@@ -1384,6 +1429,9 @@ function Workbench({ settings, changeSetting }: {
   }, []);
 
   useEffect(() => {
+    // The plan belongs to one conversation: a blank page or another conversation must never show
+    // the rows of the one that was left while its own state is on the way.
+    setTodos(null);
     if (!sessionId) {
       setSession(null);
       setItems([]);
@@ -1613,6 +1661,12 @@ function Workbench({ settings, changeSetting }: {
           // A turn may have written to the folder in ways no change card names.
           setFolderRefresh((value) => value + 1);
           void loadOverview();
+          // The browser panel the tool opened belongs to the turn that used it: it folds away with
+          // the turn. A panel the person opened (or took over by switching to) stays where it is.
+          if (browserAutoOpened.current) {
+            browserAutoOpened.current = false;
+            closeTabRef.current("browser");
+          }
           // What the page was set to when the event arrived, not when the stream was opened.
           const { t, locale, nextQuestion } = streamRef.current;
           if (event.status === "done" && nextQuestion === true) {
@@ -2427,6 +2481,9 @@ function Workbench({ settings, changeSetting }: {
       case "workbench": {
         const key = String(value ?? "") as PanelId;
         if (!PANELS.some((row) => row.id === key)) return;
+        // The person chose this panel; the browser is theirs to keep from here on.
+        browserAutoOpened.current = false;
+        if (openPanelsRef.current.includes("browser")) browserManual.current = true;
         if (key === "terminal") {
           // The terminal is a dock at the bottom of the session page, not a column panel; its
           // shortcut opens it, and the dock's own close button or the title bar's toggle hides it.
@@ -2454,7 +2511,11 @@ function Workbench({ settings, changeSetting }: {
       }
       case "browser-show": {
         // The browser tool needs the panel to exist; this is not the column's toggle, which would
-        // close a column that was already showing the browser.
+        // close a column that was already showing the browser. A panel the person opened is theirs
+        // and stays; one opened here (or already the tool's) closes when the turn ends.
+        const hasTab = openPanelsRef.current.includes("browser");
+        if (!hasTab) browserManual.current = false;
+        if (!hasTab || !browserManual.current) browserAutoOpened.current = true;
         openPanel("browser");
         return;
       }
@@ -2582,6 +2643,9 @@ function Workbench({ settings, changeSetting }: {
       active={activePanel}
       launcher={launcher}
       onSelect={(id) => {
+        // The person picked this tab: the column is theirs from here on, the browser included.
+        browserAutoOpened.current = false;
+        if (openPanelsRef.current.includes("browser")) browserManual.current = true;
         setActivePanel(id);
         setLauncher(false);
         setRightOpen(true);
@@ -3744,6 +3808,9 @@ function Workbench({ settings, changeSetting }: {
                 active={activePanel}
                 tabs={tabs}
                 onOpen={(id) => {
+                  // Chosen by the person from the launcher, not opened for a tool call.
+                  browserAutoOpened.current = false;
+                  if (openPanelsRef.current.includes("browser") || id === "browser") browserManual.current = true;
                   if (id === "terminal") {
                     // The terminal is the dock at the bottom, not a column panel: it opens there,
                     // and the column folds away.

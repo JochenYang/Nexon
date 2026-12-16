@@ -24,10 +24,10 @@ function toolPerTurn(): Provider {
       calls += 1;
       // Even calls are the answer after the turn's tool result; odd calls start a turn.
       if (calls % 2 === 0) return { content: "done", toolCalls: [], usage };
-      const lastUser = messages.map((message) => message.role).lastIndexOf("user");
-      const text = lastUser >= 0 && typeof messages[lastUser].content === "string"
-        ? String(messages[lastUser].content)
-        : "";
+      // The person's message is the last user message before the trailing memory context block.
+      const users = messages.filter((message) => message.role === "user"
+        && typeof message.content === "string" && !String(message.content).includes("<nexon:memory>"));
+      const text = users.length ? String(users[users.length - 1].content) : "";
       if (text.includes("write")) {
         return {
           content: null,

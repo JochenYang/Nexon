@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { RUNTIME_PROMPT, AGENT_TOOL, AGENT_TOOL_NAME, GOAL_TOOL, GOAL_TOOL_NAME, BASH_TOOL, ON_DEMAND_TOOL_NOTE, SEND_MESSAGE_TOOL, SEND_MESSAGE_TOOL_NAME, TOOL_SEARCH_NAME, TOOL_SEARCH_TOOL, withLimits, withSshNote, type PromptLimits } from "./prompt.js";
+import { RUNTIME_PROMPT, memoryContextText, AGENT_TOOL, AGENT_TOOL_NAME, GOAL_TOOL, GOAL_TOOL_NAME, BASH_TOOL, ON_DEMAND_TOOL_NOTE, SEND_MESSAGE_TOOL, SEND_MESSAGE_TOOL_NAME, TOOL_SEARCH_NAME, TOOL_SEARCH_TOOL, withLimits, withSshNote, type PromptLimits } from "./prompt.js";
 import { addGoalUsage, budgetMessage, clearGoal, editGoal, goalBlock, goalBudgetReached, readGoal, sanitizeLimits, setGoalPaused, writeGoal } from "./goal.js";
 import { loadConfig, newMeta, costOf, statusLine } from "./config.js";
 import { FallbackProvider, OpenAIChatProvider, OpenAIJsonProvider, type Provider } from "./provider.js";
@@ -60,6 +60,10 @@ export interface AgentHooks {
   /** Before a tool runs. A blocked verdict stops it and the reason goes back to the model. */
   preTool?: (command: string, tool: string) => Promise<{ blocked: boolean; reason?: string }>;
   postTool?: (command: string, tool: string, output: string, ok: boolean) => Promise<void>;
+  /** Before a fold rewrites the transcript (`automatic` or `overflow`). */
+  preCompact?: (reason: string) => Promise<void> | void;
+  /** A sub-agent run ended: a foreground run, a background run's completion, or a continued run. */
+  subagentStop?: (info: { agentId: string; name: string; status: string }) => Promise<void> | void;
 }
 
 export interface AgentOptions {
@@ -427,16 +431,44 @@ export function outputFileName(callId: string): string {
   return `${stem}.txt`;
 }
 
+/** One message's fingerprint: its short hash, and its JSON only when it is a system message. */
+interface MessageFingerprint {
+  hash: string;
+  json?: string;
+}
+const messageFingerprints = new WeakMap<ChatMessage, MessageFingerprint>();
+const toolsFingerprints = new WeakMap<object, string>();
+
+function messageFingerprint(message: ChatMessage): MessageFingerprint {
+  let seen = messageFingerprints.get(message);
+  if (seen === undefined) {
+    const json = JSON.stringify(message);
+    seen = message.role === "system" ? { hash: shortHash(json), json } : { hash: shortHash(json) };
+    messageFingerprints.set(message, seen);
+  }
+  return seen;
+}
+
 /** Fingerprint a request without keeping its text: only the short hashes survive the call. */
 export function fingerprintRequest(messages: ChatMessage[], tools: unknown[]): RequestFingerprint {
-  const system = messages
-    .filter((message) => message.role === "system")
-    .map((message) => JSON.stringify(message))
-    .join("\n");
+  // A message is hashed once and kept by its object; the transcript reuses unchanged messages
+  // between calls, so a long conversation only hashes what this turn added.
+  const system: string[] = [];
+  const hashes: string[] = [];
+  for (const message of messages) {
+    const seen = messageFingerprint(message);
+    if (message.role === "system" && seen.json !== undefined) system.push(seen.json);
+    hashes.push(seen.hash);
+  }
+  let toolsHash = toolsFingerprints.get(tools);
+  if (toolsHash === undefined) {
+    toolsHash = shortHash(JSON.stringify(tools));
+    toolsFingerprints.set(tools, toolsHash);
+  }
   return {
-    system: shortHash(system),
-    tools: shortHash(JSON.stringify(tools)),
-    messages: messages.map((message) => shortHash(JSON.stringify(message))),
+    system: shortHash(system.join("\n")),
+    tools: toolsHash,
+    messages: hashes,
   };
 }
 
@@ -749,6 +781,10 @@ export class Agent {
   private readonly injectedProvider: boolean;
   /** The fingerprint of the last main request, for classifying the next one's prefix. */
   private lastPrefix: RequestFingerprint | null = null;
+  /** Settings that decide which tools a turn offers, read once per turn; null until first read. */
+  private toolSettingsCache: { disabled: Set<string>; websearchSwitch: boolean; review: boolean; browser: boolean; computer: boolean } | null = null;
+  /** The tool list built with those settings; rebuilt when the loaded set or the model changes. */
+  private toolsCache: { key: string; value: unknown[] } | null = null;
   /** The plan as of the last reply that carried a valid ```todo block. */  private currentTodos: TodoItem[] = [];
   /** Files this session successfully read or changed, newest first; restored after a fold. */
   private recentFiles: RecentFile[] = [];
@@ -816,6 +852,7 @@ export class Agent {
   setForeignTools(extraTools: unknown[], callTool: ToolRunner | null): void {
     this.extraTools = withoutLoaderName(extraTools);
     this.callTool = callTool;
+    this.toolsCache = null;
   }
 
   /**
@@ -829,6 +866,7 @@ export class Agent {
    */
   setLazyTools(on: boolean): void {
     this.lazyTools = on && this.allowedTools === null;
+    this.toolsCache = null;
   }
 
   /**
@@ -844,15 +882,39 @@ export class Agent {
    * endpoint or key is needed; only the person's switch and the model's own search can remove it.
    */
   private websearchConfigured(): boolean {
+    // A model that searches by itself removes the tool; ask the provider every time, because the
+    // endpoint can take that ability away mid-conversation. The settings switch is read per turn.
     if (this.provider?.searchesItself === true) return false;
     // One rule for every reader of the switch (the page, the service routes and the model): only
     // a boolean `true` or no value turns it on.
-    return websearchEnabled(loadSettings(this.home).websearch_enabled);
+    return this.toolSettings().websearchSwitch;
   }
 
-  /** The names `settings.json` disables right now; read per call so a save applies to the next one. */
+  /**
+   * The tool-related settings, read once per turn: a save applies from the next turn, like the
+   * other per-turn settings. Reading `settings.json` on every `tools()`/`offers()` call was a
+   * synchronous disk read for each tool round.
+   */
+  private toolSettings(): { disabled: Set<string>; websearchSwitch: boolean; review: boolean; browser: boolean; computer: boolean } {
+    if (this.toolSettingsCache !== null) return this.toolSettingsCache;
+    const s = loadSettings(this.home);
+    const raw = s.disabled_tools;
+    const disabled = new Set(Array.isArray(raw) ? raw.filter((entry): entry is string => typeof entry === "string") : []);
+    const cache = {
+      disabled,
+      websearchSwitch: websearchEnabled(s.websearch_enabled),
+      review: this.allowedTools === null && this.depth === 0 && s.review_mode === "on_demand"
+        && typeof s.review_model === "string" && s.review_model.trim().length > 0,
+      browser: this.browser.bridge !== null && s.browser_enabled !== false,
+      computer: s.computer_enabled !== false,
+    };
+    this.toolSettingsCache = cache;
+    return cache;
+  }
+
+  /** The names `settings.json` disables for this turn. */
   private disabledToolNames(): Set<string> {
-    return new Set(disabledTools(this.home));
+    return this.toolSettings().disabled;
   }
 
   /**
@@ -867,8 +929,7 @@ export class Agent {
   /** Whether the conversation has a reviewer to call: only the main run, only when set to on demand. */
   private reviewOffered(): boolean {
     if (this.allowedTools !== null || this.depth !== 0) return false;
-    const s = loadSettings(this.home);
-    return s.review_mode === "on_demand" && typeof s.review_model === "string" && s.review_model.trim().length > 0;
+    return this.toolSettings().review;
   }
 
   /** Tool rounds between automatic periodic reviews: the saved interval, else the default. */
@@ -931,6 +992,7 @@ export class Agent {
 
   /** The built-in definitions this session could offer, with the session's flags applied. */
   private builtinDefinitions(): unknown[] {
+    const tools = this.toolSettings();
     return builtinToolDefinitions({
       websearch: this.websearchConfigured(),
       memory: this.memoryTrusted(),
@@ -939,8 +1001,8 @@ export class Agent {
       sessionSearch: true,
       schedule: this.sessionKind === "assistant",
       // Only the desktop app attaches a browser: elsewhere every call could only fail.
-      browser: this.browser.bridge !== null && loadSettings(this.home).browser_enabled !== false,
-      computer: loadSettings(this.home).computer_enabled !== false,
+      browser: tools.browser,
+      computer: tools.computer,
     });
   }
 
@@ -959,10 +1021,15 @@ export class Agent {
   private tools(): unknown[] {
     const off = this.disabledToolNames();
     const allowed = this.allowedTools;
+    // The list only changes when tool_search loads a tool (or the session's model/settings
+    // change, which clears the cache). The same array is reused so the request's tools keep one
+    // identity for the prefix fingerprint too.
+    const key = [...this.loadedTools].sort().join("\u0000");
+    if (this.toolsCache !== null && this.toolsCache.key === key) return this.toolsCache.value;
     // Switching the loader off in settings must not leave the tools it loads unreachable: with no
     // loader to call, the full set is offered, exactly as if loading were off.
     const lazy = this.loadingOn();
-    return [
+    const value = [
       ...(this.allowAgentTool ? [this.agentTool, SEND_MESSAGE_TOOL()] : []),
       GOAL_TOOL(),
       this.bashTool,
@@ -988,6 +1055,8 @@ export class Agent {
         // A sub-agent's list is also the offer: a tool it may not run is not shown in the first place.
         return allowed === null || allowed.has(name);
       });
+    this.toolsCache = { key, value };
+    return value;
   }
 
   /** Whether this session offers the model a built-in tool by this name. */
@@ -1007,6 +1076,10 @@ export class Agent {
   setModel(model: string): void {
     const next = String(model ?? "").trim();
     if (!next) return;
+    // The offered tools depend on the model (a model that searches by itself has no websearch
+    // tool): read the settings and rebuild the list on the next use, even on this legacy path.
+    this.toolSettingsCache = null;
+    this.toolsCache = null;
     if (this.providerId === null) {
       this.cfg.model = next;
       return;
@@ -1061,6 +1134,10 @@ export class Agent {
       this.lastRequest = null;
       this.lastCache = null;
     }
+    // The offered tools depend on the model (a model that searches by itself has no websearch
+    // tool): read the settings and rebuild the list on the next use.
+    this.toolSettingsCache = null;
+    this.toolsCache = null;
     // The model the session sends to has just changed, and its output limit with it.
     this.refreshLimits();
   }
@@ -1269,16 +1346,24 @@ export class Agent {
       // markers is replaced, everything else the message carries stays as it is.
       const first = this.transcript.get()[0];
       if (first?.role === "system" && typeof first.content === "string") {
-        const withSuffix = suffix && !first.content.includes(suffix.trim()) ? first.content + suffix : first.content;
-        let refreshed = withSshNote(withLimits(withSuffix, this.promptLimits()), sshNow);
-        // A prompt written before on-demand loading existed lists tools this request no longer
-        // carries. Say how they come back once, so a resumed conversation is not a silent change.
-        if (this.loadingOn() && !refreshed.includes(TOOL_SEARCH_NAME)) {
-          refreshed = `${refreshed}\n\n${ON_DEMAND_TOOL_NOTE}`;
-        }
-        if (refreshed !== first.content) {
-          this.transcript.replaceAll([{ ...first, content: refreshed }, ...this.transcript.get().slice(1)]);
+        if (first.content.includes("<nexon:memory>")) {
+          // An older transcript kept the memory block inside the system prompt; the prompt is
+          // rebuilt without it (memory now travels as the trailing context message), so the old
+          // copy does not stand beside a fresh one.
+          this.transcript.replaceAll([this.buildSystemMessage(transcriptPath, sshNow), ...this.transcript.get().slice(1)]);
           this.transcript.save();
+        } else {
+          const withSuffix = suffix && !first.content.includes(suffix.trim()) ? first.content + suffix : first.content;
+          let refreshed = withSshNote(withLimits(withSuffix, this.promptLimits()), sshNow);
+          // A prompt written before on-demand loading existed lists tools this request no longer
+          // carries. Say how they come back once, so a resumed conversation is not a silent change.
+          if (this.loadingOn() && !refreshed.includes(TOOL_SEARCH_NAME)) {
+            refreshed = `${refreshed}\n\n${ON_DEMAND_TOOL_NOTE}`;
+          }
+          if (refreshed !== first.content) {
+            this.transcript.replaceAll([{ ...first, content: refreshed }, ...this.transcript.get().slice(1)]);
+            this.transcript.save();
+          }
         }
       }
     } else {
@@ -1487,8 +1572,15 @@ export class Agent {
    * the names for itself, so this is what tells the model they exist.
    */
   refreshSubagents(): void {
-    this.bashTool = BASH_TOOL();
-    this.agentTool = AGENT_TOOL(listSubagents(this.home));
+    const bash = BASH_TOOL();
+    const agentTool = AGENT_TOOL(listSubagents(this.home));
+    // Called around tool events: only a different tool list invalidates the cached one, so an
+    // unchanged list keeps the same array (and its request fingerprint).
+    if (JSON.stringify(bash) !== JSON.stringify(this.bashTool) || JSON.stringify(agentTool) !== JSON.stringify(this.agentTool)) {
+      this.bashTool = bash;
+      this.agentTool = agentTool;
+      this.toolsCache = null;
+    }
   }
 
   /** A message sent while the model works: it is read on the model's next call. */
@@ -1603,6 +1695,9 @@ export class Agent {
     }
     let result: { ok: boolean; text: string; parts?: ContentPart[]; diff?: ToolDiff };
     try {
+      // The SSH target is read once per call: two reads (for the check and the value) could
+      // disagree, and each one touches the session store and the connection record.
+      const sshTarget = builtin ? this.sshTarget() : null;
       if (builtin) result = await runBuiltinTool(tc.name, args, signal, {
         workdir: this.cfg.workdir,
         websearch: this.searchOptions(),
@@ -1615,13 +1710,13 @@ export class Agent {
         schedule: this.sessionKind === "assistant"
           ? { scheduler: this.scheduler, home: this.home, defaultWorkdir: this.cfg.workdir }
           : undefined,
-        browser: { ...this.browser, enabled: loadSettings(this.home).browser_enabled !== false },
+        browser: { ...this.browser, enabled: this.toolSettings().browser },
         computer: {
           budget: this.computerBudget,
-          enabled: loadSettings(this.home).computer_enabled !== false,
+          enabled: this.toolSettings().computer,
           scope: this.sessionDir,
         },
-        ...(this.sshTarget() ? { ssh: { target: this.sshTarget()! } } : {}),
+        ...(sshTarget ? { ssh: { target: sshTarget } } : {}),
       });
       else if (foreignRunner) result = await foreignRunner(tc.name, args, signal);
       else result = { ok: false, text: `[nexon] unknown tool: ${tc.name}` };
@@ -1915,6 +2010,23 @@ export class Agent {
     }
     return [...messages, { role: "user", content: block }];
   }
+
+  /**
+   * The memory block as its own last context message: the system prompt and the history before it
+   * stay byte-stable between turns, so a memory update only changes the tail of the next request.
+   */
+  private withMemory(messages: ChatMessage[], memoryText: string): ChatMessage[] {
+    return memoryText ? [...messages, { role: "user", content: memoryText }] : messages;
+  }
+
+  /** The memory block for this session, read fresh; empty when the folder is not trusted. */
+  private memoryText(): string {
+    return memoryContextText(path.join(this.sessionDir, "transcript.json"), {
+      home: this.home,
+      cwd: this.cfg.workdir,
+      ...(this.memoryScope === "global" ? { scope: "global" as const } : {}),
+    });
+  }
   /**
    * Hand a task to a fresh-context sub-agent and bring its report back. The child runs in this
    * process with its own session folder, the agent type's own instructions, and this task as its
@@ -2084,6 +2196,7 @@ export class Agent {
           toolCalls: child.meta.toolCalls,
           modelCalls: child.meta.modelCalls,
         });
+        await this.hooks.subagentStop?.({ agentId: id, name: profile.name, status });
       }
     };
     /**
@@ -2225,6 +2338,7 @@ export class Agent {
         durationMs: Math.max(0, endedMs - entry.startedMs),
         toolCalls: entry.child.meta.toolCalls, modelCalls: entry.child.meta.modelCalls,
       });
+      await this.hooks.subagentStop?.({ agentId: id, name: entry.run.name, status });
     }
     const report = reply.trim() || "(the sub-agent finished without a report)";
     const indented = truncateMiddle(report, 120_000).text.split("\n").map((line) => `  ${line}`).join("\n");
@@ -2799,12 +2913,12 @@ export class Agent {
    * transcript and no stream event reaches the page. It uses the tool list captured for this turn,
    * so a settings change cannot make the prefix differ from the main request's.
    */
-  private foldPrefixSummarizer(offered: unknown[]): FoldPrefixSummarizer | undefined {
+  private foldPrefixSummarizer(offered: unknown[], memoryText: string): FoldPrefixSummarizer | undefined {
     if (!this.injectedProvider) return undefined;
-    return (instruction) => this.writeSummaryOnPrefix(instruction, offered);
+    return (instruction) => this.writeSummaryOnPrefix(instruction, offered, memoryText);
   }
 
-  private async writeSummaryOnPrefix(instruction: string, offered: unknown[]): Promise<string> {
+  private async writeSummaryOnPrefix(instruction: string, offered: unknown[], memoryText: string): Promise<string> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 60_000);
     const forward = () => controller.abort();
@@ -2814,9 +2928,10 @@ export class Agent {
       return "";
     }
     external?.addEventListener("abort", forward, { once: true });
+    const startedAt = Date.now();
     try {
       const messages: ChatMessage[] = [
-        ...this.withGoal(this.transcript.get()),
+        ...this.withMemory(this.withGoal(this.transcript.get()), memoryText),
         { role: "user", content: instruction },
       ];
       const maxRetries = this.configuredMaxRetries();
@@ -2826,6 +2941,7 @@ export class Agent {
       });
       // This is a model call the person pays for, even when its answer is unusable. Counting it
       // like the main loop does keeps a spend limit from being bypassed by repeated folds.
+      this.meta.modelCalls += 1;
       this.meta.inputTokens += reply.usage.promptTokens;
       this.meta.cachedTokens += reply.usage.cachedPromptTokens ?? 0;
       this.meta.outputTokens += reply.usage.completionTokens;
@@ -2835,6 +2951,7 @@ export class Agent {
         reply.usage.cachedPromptTokens ?? 0,
         this.cfg.pricing,
       );
+      addGoalUsage(this.sessionDir, reply.usage.promptTokens + reply.usage.completionTokens, Date.now() - startedAt);
       const text = String(reply.content ?? "").trim();
       // A tool call is not a summary, neither is a sentence too short to carry the work, and a
       // reply the provider cut at the output limit stops mid-sentence: it cannot replace the
@@ -2859,8 +2976,10 @@ export class Agent {
    * Fingerprint the request about to be sent, classify it against the previous one, and keep it as
    * the one the next request is compared with. Only the last fingerprint is kept.
    */
-  private requestPrefix(sent: ChatMessage[], tools: unknown[]): { prefix: RequestPrefix; prefixDiff: string | null } {
-    const current = fingerprintRequest(sent, tools);
+  private requestPrefix(sent: ChatMessage[], tools: unknown[], dropTail = 0): { prefix: RequestPrefix; prefixDiff: string | null } {
+    // A trailing injected context message (memory) is not part of the transcript: leaving it out
+    // keeps the classification about the conversation itself, which is what the cache reads.
+    const current = fingerprintRequest(dropTail > 0 ? sent.slice(0, -dropTail) : sent, tools);
     const answer = classifyRequestPrefix(this.lastPrefix, current);
     this.lastPrefix = current;
     return answer;
@@ -2940,15 +3059,16 @@ export class Agent {
    * starts below it. This is the same fold overflow recovery uses. The page is told when the fold
    * starts and how it ended — done, nothing to fold, or failed — so its line never stays pending.
    */
-  private async compactWhenUsageHigh(usage: number, offered: unknown[]): Promise<boolean> {
+  private async compactWhenUsageHigh(usage: number, offered: unknown[], memoryText: string): Promise<boolean> {
     const window = this.cfg.contextWindow;
     const threshold = this.compactThreshold();
     if (threshold <= 0 || usage < threshold) return false;
     this.observe("compaction_start", { automatic: true, usage, window, threshold });
+    await this.hooks.preCompact?.("automatic");
     let result: Awaited<ReturnType<typeof compactTranscript>>;
     try {
       const prefixSummarizer = window > 0 && usage < window
-        ? this.foldPrefixSummarizer(offered)
+        ? this.foldPrefixSummarizer(offered, memoryText)
         : undefined;
       result = await compactTranscript(
         this.transcript.get(), this.cfg.compactionKeepRecent, this.summarizer, prefixSummarizer,
@@ -2988,6 +3108,8 @@ export class Agent {
         this.promptLimits(),
         { ...(this.sessionKind === "assistant" ? { assistant: true } : {}) },
         this.loadingOn(),
+        // Memory travels as the last context message (withMemory), not inside the system prompt.
+        true,
       ) + (this.reviewOffered() ? `\n\n${REVIEW_NOTE}` : "") + this.promptSuffixText, sshNow),
     };
   }
@@ -3002,6 +3124,7 @@ export class Agent {
     this.recentFiles = [];
     this.changedFiles = [];
     this.loadedTools.clear();
+    this.toolsCache = null;
     this.computerBudget.used = 0;
     this.lastRequest = null;
     this.lastCache = null;
@@ -3076,6 +3199,9 @@ export class Agent {
     // stop or silence this one. What was seen stays seen (command shapes are per session).
     this.progress.reset();
     this.meta.emptyReplies = 0;
+    // Tool settings are read once per turn, like the other per-turn settings.
+    this.toolSettingsCache = null;
+    this.toolsCache = null;
     let lastReply = "";       // latest narration, for error fallback only
     let finalReply = "";      // set ONLY by a real no-tool completion
     const controller = new AbortController();
@@ -3090,6 +3216,8 @@ export class Agent {
     // Read once per turn, so a change in the settings page applies to the next message and never
     // mid-turn. Absent means on.
     const autoCompact = loadSettings(this.home).auto_compact !== false;
+    // The memory block is read once per turn and sent as the last context message of each call.
+    const memoryText = this.memoryText();
     // How many tool rounds apart automatic reviews run, read once per turn like the settings above.
     const reviewEvery = this.reviewEverySteps();
     // The conversation as the provider last accepted it. Null until a call has worked: an edit
@@ -3143,7 +3271,7 @@ export class Agent {
           const preThreshold = this.compactThreshold();
           const preUsage = preThreshold > 0 ? this.contextTokens() : 0;
           if (preThreshold > 0 && preUsage >= preThreshold) {
-            if (await this.compactWhenUsageHigh(preUsage, this.tools())) {
+            if (await this.compactWhenUsageHigh(preUsage, this.tools(), memoryText)) {
               if (accepted !== null) accepted = this.transcript.snapshot();
               if (controller.signal.aborted) {
                 this.observe("interrupted", {});
@@ -3214,10 +3342,10 @@ export class Agent {
             firstContentMs = undefined;
             estimateAtCall = this.transcript.estimateTokens();
             thought = "";
-            const sent = this.withGoal(this.transcript.get());
+            const sent = this.withMemory(this.withGoal(this.transcript.get()), memoryText);
             const offered = this.tools();
             offeredTools = offered;
-            prefixInfo = this.requestPrefix(sent, offered);
+            prefixInfo = this.requestPrefix(sent, offered, memoryText ? 1 : 0);
             const maxRetries = this.configuredMaxRetries();
             const retryBudgetMs = this.configuredRetryBudgetMs();
             reply = await this.provider.chat(sent, offered, this.cfg, (e) => {
@@ -3364,6 +3492,7 @@ export class Agent {
               // Overflow recovery must not use the shared-prefix request: it would send the same
               // oversized conversation again. Step down keepRecent when the default tail cannot
               // shrink further (for example when oversized tool output sits inside keepRecent).
+              await this.hooks.preCompact?.("overflow");
               const items = this.transcript.get();
               let keep = Math.max(2, Math.floor(this.cfg.compactionKeepRecent / (2 ** compactedThisCall)));
               let result: Awaited<ReturnType<typeof compactTranscript>> = null;
@@ -3412,6 +3541,7 @@ export class Agent {
         if (autoCompact && await this.compactWhenUsageHigh(
           reply.usage.promptTokens > 0 ? reply.usage.promptTokens : this.contextTokens(),
           offeredTools,
+          memoryText,
         )) {
           foldedSinceLastCall = true;
           // The fold is this harness's own doing, so a conversation the provider later refuses goes

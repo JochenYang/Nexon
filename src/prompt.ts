@@ -254,6 +254,9 @@ export const RUNTIME_PROMPT = (
   // No default that promises a loader: a caller that forgets to say gets the full-list prompt,
   // which is true, rather than a sentence about a tool its request may not carry.
   lazyTools = false,
+  // Keep the memory block out of the system prompt: the caller sends it as a trailing context
+  // message instead (`memoryContextText`), so the system prompt stays byte-stable between turns.
+  omitMemory = false,
 ): string => {
   const index = memoryIndexText({ ...memory, cwd: memory.cwd ?? sessionFolder(transcriptPath) });
   const global = memory.scope === "global";
@@ -280,9 +283,20 @@ Plan: for multi-step or agreed plans, emit a \`\`\`todo JSON array of {"title": 
 Your editable context is in ${transcriptPath}, rewritten after every turn. Edit it to remove, shorten or reorganize anything; your version is what gets sent next. Trim what no longer matters. To view an image, edit a message's "content" there into an array of parts and add {"type":"image_url","image_url":{"url":"<data-uri-or-http-url>"}}; you will see it next turn.
 
 Each turn appends turn, context, token, cost, and elapsed status. Do not stop to ask whether to go on; keep working until done. If a tool fails, read what it said and try another way. When done, reply without calling tools and state what was produced and where.`;
-  const withMemory = index.trusted ? `${base}\n\n${memorySection(index, global)}` : base;
+  const withMemory = index.trusted && !omitMemory ? `${base}\n\n${memorySection(index, global)}` : base;
   return limits ? withLimits(withMemory, limits) : withMemory;
 };
+
+/**
+ * The memory block on its own, for a caller that keeps it out of the system prompt. Sent as the
+ * last context message of the request, it leaves the system prompt and the history before it
+ * byte-stable, so a memory update only changes the very end of the next request.
+ */
+export function memoryContextText(transcriptPath: string, memory: MemoryOptions = {}): string {
+  const index = memoryIndexText({ ...memory, cwd: memory.cwd ?? sessionFolder(transcriptPath) });
+  if (!index.trusted) return "";
+  return memorySection(index, memory.scope === "global");
+}
 
 /** One sub-agent as the agent tool describes it to the model: the name and what it is for. */
 export interface SubagentChoice {

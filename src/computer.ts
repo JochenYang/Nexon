@@ -425,8 +425,8 @@ function chordKey(keys: string): string {
   return keys.toLowerCase().split("+").map((part) => part.trim()).filter(Boolean).sort().join("+");
 }
 
-/** A control whose own name says it might send, delete, pay or submit. */
-const RISK_TARGET_WORDS = /\b(send|submit|delete|remove|pay|purchase|buy|transfer|post|publish|confirm|erase|discard)\b|发送|提交|删除|移除|支付|付款|购买|转账|发布|确认/i;
+/** A control whose own name says it might send, delete, pay, submit or grant access. */
+const RISK_TARGET_WORDS = /\b(send|submit|delete|remove|pay|purchase|buy|transfer|post|publish|confirm|erase|discard|captcha|recaptcha|hcaptcha|install|login|sign\s+in|log\s+in|allow|agree|upload|change\s+password)\b|发送|提交|删除|移除|支付|付款|购买|转账|发布|确认|验证码|安装|登录|登陆|允许|同意|上传|保存密码|修改密码/i;
 
 /**
  * Why a batch should be confirmed even in a mode that would let ordinary batches run on their own,

@@ -224,7 +224,7 @@ export interface McpServerRow {
 
 /** One hook of the person's own `hooks.json`, as the settings page edits it. */
 export interface HookRow {
-  /** `SessionStart`, `PreToolUse`, `PostToolUse` or `TurnEnd`. */
+  /** `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `TurnEnd`, `SubagentStop`, `PreCompact` or `SessionEnd`. */
   event: string;
   /** Tool name a tool hook applies to; absent means every tool. */
   matcher?: string;

@@ -19,7 +19,9 @@ import { atomicWriteJson, restrictFileToCurrentUser } from "./providers/store.js
  * passes `trusted: true`. Listing (`listHooks`) still shows them, with their
  * scope, so a guard the user expects is never silently missing.
  */
-export type HookEvent = "SessionStart" | "PreToolUse" | "PostToolUse" | "TurnEnd";
+export type HookEvent =
+  | "SessionStart" | "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "TurnEnd"
+  | "SubagentStop" | "PreCompact" | "SessionEnd";
 
 /** Where a hook came from; project hooks are gated on folder trust. */
 export type HookScope = "user" | "project";
@@ -58,7 +60,10 @@ export interface HookResult {
   reason?: string;
 }
 
-const HOOK_EVENTS: readonly HookEvent[] = ["SessionStart", "PreToolUse", "PostToolUse", "TurnEnd"];
+const HOOK_EVENTS: readonly HookEvent[] = [
+  "SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "TurnEnd",
+  "SubagentStop", "PreCompact", "SessionEnd",
+];
 const DEFAULT_TIMEOUT_MS = 10_000;
 /** The longest a hook may hold a turn; a larger value in a config is refused, not clamped. */
 const MAX_TIMEOUT_MS = 10 * 60_000;

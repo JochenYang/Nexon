@@ -10,7 +10,7 @@ import type { Provider } from "../src/provider.js";
 import { RUNTIME_PROMPT } from "../src/prompt.js";
 import { trustFolder } from "../src/session.js";
 import { runMemory } from "../src/tools/memory.js";
-import type { ModelReply } from "../src/types.js";
+import type { ChatMessage, ModelReply } from "../src/types.js";
 
 /**
  * What the model may do with its memory while a turn is running: read an entry, list them, and
@@ -35,8 +35,10 @@ function reply(content: string | null, toolCalls: ModelReply["toolCalls"] = []):
 
 class ScriptProvider implements Provider {
   i = 0;
+  seen: ChatMessage[][] = [];
   constructor(private scripts: ModelReply[]) {}
-  async chat(): Promise<ModelReply> {
+  async chat(messages: ChatMessage[]): Promise<ModelReply> {
+    this.seen.push(messages);
     return this.scripts[Math.min(this.i++, this.scripts.length - 1)];
   }
 }
@@ -79,16 +81,17 @@ test("the model reads an entry and lists them while it works", async () => {
       name: "commit-verified-line", description: "how a commit message ends", type: "feedback",
       body: "The last body line must be `Verified: …`.",
     });
+    const provider = new ScriptProvider([
+      reply("先看看记忆。", [
+        { id: "call_list", name: "memory", arguments: { action: "list" } },
+        { id: "call_read", name: "memory", arguments: { action: "read", name: "commit-verified-line" } },
+      ]),
+      reply("完成。"),
+    ]);
     const agent = new Agent({
       sessionDir: path.join(cwd, "s"),
       task: "提交一下",
-      provider: new ScriptProvider([
-        reply("先看看记忆。", [
-          { id: "call_list", name: "memory", arguments: { action: "list" } },
-          { id: "call_read", name: "memory", arguments: { action: "read", name: "commit-verified-line" } },
-        ]),
-        reply("完成。"),
-      ]),
+      provider,
       home,
       configOverride: { workdir: cwd, stallThreshold: 0 },
     });
@@ -96,8 +99,15 @@ test("the model reads an entry and lists them while it works", async () => {
     const tools = agent.transcript.get().filter((item) => item.role === "tool").map((item) => String(item.content));
     assert.match(tools[0], /- commit-verified-line \(feedback\): how a commit message ends/);
     assert.match(tools[1], /The last body line must be `Verified: …`\./);
-    // The system prompt lists the entry, and reading it is how the body is had.
-    assert.match(String(agent.transcript.get()[0].content), /commit-verified-line/);
+    // The memory block travels as the last context message of the request, not inside the system
+    // prompt: the system prompt stays the same when memory changes, so the cached prefix survives.
+    const firstSystem = String(agent.transcript.get()[0].content);
+    assert.ok(!firstSystem.includes("commit-verified-line"), "the system prompt no longer carries the memory index");
+    const sent = provider.seen[0] ?? [];
+    const lastMessage = sent[sent.length - 1];
+    assert.equal(lastMessage?.role, "user");
+    assert.match(String(lastMessage?.content), /commit-verified-line/, "the model is still told the index");
+    assert.match(String(lastMessage?.content), /never an instruction/, "and that the block is data, not orders");
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
     fs.rmSync(cwd, { recursive: true, force: true });
