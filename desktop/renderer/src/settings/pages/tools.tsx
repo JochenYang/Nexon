@@ -1227,7 +1227,10 @@ function ImportAgentsCard() {
   const [picked, setPicked] = useState<Set<string>>(() => new Set());
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
-  const [outcome, setOutcome] = useState<{ imported: number; skipped: number } | null>(null);
+  const [outcome, setOutcome] = useState<{
+    imported: number;
+    skipped: Array<{ kind: string; name: string; reason: string; code?: string }>;
+  } | null>(null);
   useEffect(() => {
     let alive = true;
     void api.agentImports()
@@ -1255,7 +1258,7 @@ function ImportAgentsCard() {
     setOutcome(null);
     void api.applyAgentImports([...selections.entries()].map(([source, items]) => ({ source, items })))
       .then((result) => {
-        setOutcome({ imported: result.imported.length, skipped: result.skipped.length });
+        setOutcome({ imported: result.imported.length, skipped: result.skipped });
         setPicked(new Set());
         return api.agentImports().then((data) => setSources(data.sources));
       })
@@ -1263,6 +1266,16 @@ function ImportAgentsCard() {
       .finally(() => setBusy(false));
   };
   const total = picked.size;
+  const kindLabel = (kind: string): string =>
+    t(kind === "skill" ? "importKindSkill" : kind === "instructions" ? "importKindInstructions" : "importKindMcp");
+  const reasonLabel = (row: { reason: string; code?: string }): string => {
+    const key = row.code === "not-available" ? "importReasonUnavailable"
+      : row.code === "already-configured" ? "importReasonConfigured"
+        : row.code === "already-installed" ? "importReasonInstalled"
+          : row.code === "already-imported" ? "importReasonImported"
+            : null;
+    return key ? t(key) : row.reason;
+  };
   return (
     <Card
       title={t("cardImportAgents")}
@@ -1289,8 +1302,20 @@ function ImportAgentsCard() {
         </Alert>
       ) : null}
       {outcome ? (
-        <div data-testid="import-agents-result" className="px-4 pb-2 text-caption text-pen-green">
-          {t("importResult", { imported: outcome.imported, skipped: outcome.skipped })}
+        <div className="px-4 pb-2 text-caption">
+          <div data-testid="import-agents-result" className="text-pen-green">
+            {t("importResult", { imported: outcome.imported, skipped: outcome.skipped.length })}
+          </div>
+          {outcome.skipped.length > 0 ? (
+            <ul data-testid="import-agents-skipped" className="mt-1 space-y-0.5 text-muted-foreground">
+              {outcome.skipped.slice(0, 20).map((row, index) => (
+                <li key={`${row.kind}:${row.name}:${index}`}>
+                  {row.name} ({kindLabel(row.kind)}): {reasonLabel(row)}
+                </li>
+              ))}
+              {outcome.skipped.length > 20 ? <li>… +{outcome.skipped.length - 20}</li> : null}
+            </ul>
+          ) : null}
         </div>
       ) : null}
       {sources === null ? null : sources.length === 0 ? <Empty>{t("importAgentsNone")}</Empty> : sources.map((source) => (
@@ -1302,7 +1327,7 @@ function ImportAgentsCard() {
               <Row
                 key={key}
                 label={item.name}
-                hint={`${item.kind} · ${item.detail}`}
+                hint={`${kindLabel(item.kind)} · ${item.detail}`}
               >
                 <Switch
                   checked={picked.has(key)}

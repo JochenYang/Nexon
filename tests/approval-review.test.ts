@@ -174,6 +174,70 @@ test("auto review on: a write's actual content reaches the reviewer before APPRO
   }
 });
 
+test("auto review on: content too long to show the reviewer whole falls back to the approval card", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-approval-review-long-"));
+  const home = path.join(dir, "home");
+  const work = path.join(dir, "work");
+  fs.mkdirSync(work, { recursive: true });
+  const store = new SessionStore(home);
+  const record = store.create(work);
+  trustFolder(work, home);
+  store.patch(record.id, { mode: "confirm" });
+  const content = "x".repeat(9_000);
+  let calls = 0;
+  const provider: Provider = {
+    async chat(messages: ChatMessage[]): Promise<ModelReply> {
+      if (isControllerCall(messages)) return { content: "", toolCalls: [], usage };
+      calls += 1;
+      if (calls === 1) {
+        return { content: null, toolCalls: [{ id: "w1", name: "write", arguments: { path: "long.txt", content } }], usage };
+      }
+      return { content: "done", toolCalls: [], usage };
+    },
+  };
+  const controller = new SessionController({ id: record.id, cwd: record.cwd, store, provider });
+  const events: UiEvent[] = [];
+  const unsubscribe = controller.subscribe((event) => events.push(event));
+  const stub = await reviewerStub([{ content: "APPROVE the write." }]);
+  configureReviewer(home, stub.url);
+  saveSettings({ auto_review_approvals: true }, home);
+  try {
+    controller.send("write a long file");
+    const asks = () => events.filter((event) => event.type === "approval_request");
+    await waitFor(() => asks().length === 1, "the approval card");
+    assert.equal(stub.hits.length, 0, "the reviewer is not asked to approve what it cannot see in full");
+    controller.approve(String((asks()[0] as UiEvent).id), true);
+    await waitFor(() => events.some((event) => event.type === "idle"), "the turn to end");
+    assert.equal(fs.readFileSync(path.join(work, "long.txt"), "utf8"), content);
+  } finally {
+    unsubscribe();
+    controller.close();
+    await stub.close();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("auto review on: a command longer than the reviewer can see in full falls back to the approval card", async () => {
+  const command = `mkdir -p target-dir${" ".repeat(4_500)}`;
+  const { home, dir, controller, events, unsubscribe } = setup(command);
+  const stub = await reviewerStub([{ content: "APPROVE the command." }]);
+  configureReviewer(home, stub.url);
+  saveSettings({ auto_review_approvals: true }, home);
+  try {
+    controller.send("go");
+    const asks = () => events.filter((event) => event.type === "approval_request");
+    await waitFor(() => asks().length === 1, "the approval card");
+    assert.equal(stub.hits.length, 0, "the reviewer is not asked to approve a command it cannot see in full");
+    controller.approve(String((asks()[0] as UiEvent).id), true);
+    await waitFor(() => events.some((event) => event.type === "idle"), "the turn to end");
+  } finally {
+    unsubscribe();
+    controller.close();
+    await stub.close();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
 test("auto review off: an ask still opens the approval card", async () => {
   const { home, dir, controller, events, unsubscribe } = setup("mkdir -p target-dir");
   const stub = await reviewerStub([{ content: "APPROVE because echo is harmless." }]);

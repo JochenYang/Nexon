@@ -55,7 +55,13 @@ export function PersonalizationPage() {
     <Card
       title={t("cardPersonalization")}
       actions={(
-        <Button size="sm" variant="outline" data-testid="personalization-save" disabled={busy || !loaded} onClick={() => void save()}>
+        <Button
+          size="sm"
+          variant="outline"
+          data-testid="personalization-save"
+          disabled={busy || !loaded || Boolean(data && (data.truncated || data.problem))}
+          onClick={() => void save()}
+        >
           {t("personalizationSave")}
         </Button>
       )}
@@ -75,6 +81,15 @@ export function PersonalizationPage() {
         />
         {data && !data.exists ? (
           <p data-testid="personalization-empty" className="text-caption text-tertiary">{t("personalizationEmpty")}</p>
+        ) : null}
+        {data && (data.truncated || data.problem) ? (
+          <Alert data-testid="personalization-blocked" variant="destructive">
+            <AlertIcon />
+            <AlertContent>
+              <AlertTitle>{t("cardPersonalization")}</AlertTitle>
+              <AlertDescription>{t("personalizationBlocked")}</AlertDescription>
+            </AlertContent>
+          </Alert>
         ) : null}
         {saved ? (
           <p data-testid="personalization-saved" className="text-caption text-pen-green">{t("personalizationSaved")}</p>

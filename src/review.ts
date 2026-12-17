@@ -306,7 +306,7 @@ export interface ApprovalReviewResult {
   approve: boolean;
   reason: string;
   usage?: Usage;
-  unavailable?: "model_unavailable" | "timeout" | "empty";
+  unavailable?: "model_unavailable" | "timeout" | "empty" | "detail_too_long";
 }
 
 /** The approval request the reviewer reads; the action is redacted and bounded before it is sent. */
@@ -319,6 +319,7 @@ export interface ApprovalReviewRequest {
 }
 
 const APPROVAL_MAX_ACTION_CHARS = 4_000;
+const APPROVAL_MAX_DETAIL_CHARS = 16_000;
 const APPROVAL_MAX_REASON_CHARS = 300;
 
 /** The system prompt for judging one approval request. */
@@ -365,12 +366,27 @@ export async function reviewApproval(
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;");
   const escapeAttribute = (value: string): string => escapeData(value).replace(/"/g, "&quot;");
-  const action = escapeData(redactSecrets(String(request.command ?? "")).slice(0, APPROVAL_MAX_ACTION_CHARS));
+  const rawAction = redactSecrets(String(request.command ?? ""));
+  // The action is never cut: an APPROVE must cover all of it, so an oversized one is handed to
+  // the person instead.
+  if (rawAction.length > APPROVAL_MAX_ACTION_CHARS) {
+    return { ok: false, approve: false, reason: "the request is too long to review in full", unavailable: "detail_too_long" };
+  }
+  const action = escapeData(rawAction);
+  let detail = "";
+  if (request.detail) {
+    detail = redactSecrets(String(request.detail));
+    // A reviewer cannot approve what it was not shown in full: rather than cut the content and
+    // risk an APPROVE for the unseen remainder, report unavailable so the person is asked.
+    if (detail.length > APPROVAL_MAX_DETAIL_CHARS) {
+      return { ok: false, approve: false, reason: "the request is too long to review in full", unavailable: "detail_too_long" };
+    }
+  }
   const lines = [
     `<approval_request tool="${escapeAttribute(redactSecrets(String(request.tool ?? "bash")).slice(0, 100))}">`,
     `Action:\n${action}`,
   ];
-  if (request.detail) lines.push(`Details:\n${escapeData(redactSecrets(String(request.detail)).slice(0, APPROVAL_MAX_ACTION_CHARS))}`);
+  if (detail) lines.push(`Details:\n${escapeData(detail)}`);
   if (request.reason) lines.push(`Why it was asked:\n${escapeData(redactSecrets(String(request.reason)).slice(0, 500))}`);
   lines.push("</approval_request>");
   const messages: ChatMessage[] = [

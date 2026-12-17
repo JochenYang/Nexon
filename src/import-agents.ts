@@ -12,7 +12,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { INSTRUCTION_FILES } from "./instructions.js";
+import { INSTRUCTION_FILES, updateGlobalInstructions } from "./instructions.js";
 import { redactSecrets } from "./memory.js";
 import {
   parseServerConfig,
@@ -22,6 +22,8 @@ import {
 } from "./mcp.js";
 
 export type ImportKind = "mcp" | "skill" | "instructions";
+/** Known skip reasons the page can translate; other skips carry a backend message only. */
+export type ImportReasonCode = "not-available" | "already-configured" | "already-installed" | "already-imported";
 
 export interface ImportItem {
   /** Stable within its source: `<kind>:<name>`. */
@@ -46,7 +48,7 @@ export interface ImportSelection {
 
 export interface ImportOutcome {
   imported: Array<{ kind: ImportKind; name: string; source: string }>;
-  skipped: Array<{ kind: ImportKind; name: string; source: string; reason: string }>;
+  skipped: Array<{ kind: ImportKind; name: string; source: string; reason: string; code?: ImportReasonCode }>;
 }
 
 interface RawItem extends ImportItem {
@@ -71,6 +73,10 @@ const MAX_INSTRUCTION_BYTES = 512 * 1024;
 const MAX_COPY_FILES = 200;
 const MAX_COPY_BYTES = 5 * 1024 * 1024;
 const MAX_COPY_DEPTH = 8;
+/** Across every candidate folder: how many config/skill files one scan may read and how big. */
+const SCAN_MAX_FILES = 160;
+const SCAN_MAX_BYTES = 8 * 1024 * 1024;
+const SCAN_MAX_FILES_PER_ROOT = 40;
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const MCP_FILES = ["mcp.json", ".mcp.json", "mcp_servers.json", "settings.json", "config.json"];
 
@@ -86,6 +92,53 @@ function regularFile(file: string, maxBytes: number): fs.Stats | null {
     return stat;
   } catch {
     return null;
+  }
+}
+
+interface ScanBudget {
+  files: number;
+  bytes: number;
+}
+
+/**
+ * Reads a small regular text file for scanning. The lstat never follows links, and the opened
+ * handle is checked with fstat and compared with that lstat so a path swapped for a link between
+ * the two is not followed either. `budget` caps the total files and bytes one scan may read.
+ */
+function readBoundedText(file: string, maxBytes: number, budget?: ScanBudget): string | null {
+  if (budget && (budget.files >= SCAN_MAX_FILES || budget.bytes >= SCAN_MAX_BYTES)) return null;
+  let before: fs.Stats;
+  try {
+    before = fs.lstatSync(file);
+    if (!before.isFile() || before.isSymbolicLink() || before.size > maxBytes) return null;
+  } catch {
+    return null;
+  }
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(file, "r");
+    const opened = fs.fstatSync(fd);
+    if (!opened.isFile() || opened.size > maxBytes) return null;
+    if (before.ino !== 0 && opened.ino !== 0 && opened.ino !== before.ino) return null;
+    if (budget) {
+      if (budget.bytes + opened.size > SCAN_MAX_BYTES) return null;
+      budget.files += 1;
+      budget.bytes += opened.size;
+    }
+    const buffer = Buffer.allocUnsafe(opened.size);
+    let read = 0;
+    while (read < opened.size) {
+      const n = fs.readSync(fd, buffer, read, opened.size - read, read);
+      if (n <= 0) break;
+      read += n;
+    }
+    return buffer.subarray(0, read).toString("utf8");
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch { /* already closed */ }
+    }
   }
 }
 
@@ -136,7 +189,7 @@ function skillDescription(text: string): string {
   return "Skill";
 }
 
-function scanRoot(root: string, id: string, label: string): RawSource | null {
+function scanRoot(root: string, id: string, label: string, budget: ScanBudget): RawSource | null {
   const items: RawItem[] = [];
   const seen = new Set<string>();
   const push = (item: RawItem): void => {
@@ -145,12 +198,33 @@ function scanRoot(root: string, id: string, label: string): RawSource | null {
     items.push(item);
   };
 
-  for (const name of MCP_FILES) {
+  // Well-known file names first, then any other direct JSON file in the folder (a tool's own
+  // single-file config, hidden or not). Only an object with `mcpServers` counts; the rest is
+  // ignored, and both the name count and the actual reads are capped.
+  const configNames: string[] = [];
+  const addConfig = (name: string): void => {
+    if (configNames.length >= SCAN_MAX_FILES_PER_ROOT || configNames.includes(name)) return;
+    if (regularFile(path.join(root, name), MAX_CONFIG_BYTES) === null) return;
+    configNames.push(name);
+  };
+  for (const name of MCP_FILES) addConfig(name);
+  try {
+    const direct = fs.readdirSync(root, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && !entry.isSymbolicLink() && entry.name.toLowerCase().endsWith(".json"))
+      .map((entry) => entry.name)
+      .sort();
+    for (const name of direct) addConfig(name);
+  } catch {
+    // An unreadable folder still contributes its well-known files checked above.
+  }
+
+  for (const name of configNames) {
     const file = path.join(root, name);
-    if (regularFile(file, MAX_CONFIG_BYTES) === null) continue;
+    const text = readBoundedText(file, MAX_CONFIG_BYTES, budget);
+    if (text === null) continue;
     let parsed: unknown;
     try {
-      parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+      parsed = JSON.parse(text);
     } catch {
       continue;
     }
@@ -174,12 +248,8 @@ function scanRoot(root: string, id: string, label: string): RawSource | null {
       const dir = path.join(skillRoot, entry.name);
       const file = path.join(dir, "SKILL.md");
       if (regularFile(file, MAX_SKILL_FILE_BYTES) === null) continue;
-      let text = "";
-      try {
-        text = fs.readFileSync(file, "utf8");
-      } catch {
-        continue;
-      }
+      const text = readBoundedText(file, MAX_SKILL_FILE_BYTES, budget);
+      if (text === null) continue;
       push({ id: `skill:${entry.name}`, kind: "skill", name: entry.name, detail: skillDescription(text), file: dir });
     }
   }
@@ -210,7 +280,8 @@ function candidateRoots(userHome: string): Array<{ dir: string; id: string; labe
     entries = [];
   }
   const hidden = entries
-    .filter((entry) => entry.isDirectory() && !entry.isSymbolicLink() && entry.name.startsWith(".") && entry.name !== ".nexon" && entry.name !== ".git")
+    .filter((entry) => entry.isDirectory() && !entry.isSymbolicLink() && entry.name.startsWith(".")
+      && entry.name !== ".nexon" && entry.name !== ".git" && entry.name !== ".agents")
     .map((entry) => entry.name)
     .sort();
   for (const name of hidden) add(path.join(userHome, name), name, name);
@@ -230,8 +301,9 @@ function candidateRoots(userHome: string): Array<{ dir: string; id: string; labe
 
 function scan(userHome: string): RawSource[] {
   const out: RawSource[] = [];
+  const budget: ScanBudget = { files: 0, bytes: 0 };
   for (const root of candidateRoots(userHome)) {
-    const source = scanRoot(root.dir, root.id, root.label);
+    const source = scanRoot(root.dir, root.id, root.label, budget);
     if (source) out.push(source);
   }
   return out;
@@ -274,13 +346,39 @@ function copySkillDir(srcDir: string, target: string): void {
   walk(srcDir, target, 0);
 }
 
-function appendInstructions(target: string, sourceLabel: string, content: string): boolean {
-  const existing = fs.existsSync(target) ? fs.readFileSync(target, "utf8") : "";
-  if (existing.includes(content.trim())) return false;
-  fs.mkdirSync(path.dirname(target), { recursive: true });
-  const block = `<!-- imported from ${sourceLabel} -->\n${content.trim()}\n`;
-  fs.writeFileSync(target, existing.trim() === "" ? block : `${existing.trimEnd()}\n\n${block}`, "utf8");
-  return true;
+/**
+ * Appends one source's instructions to the person's global AGENTS.md through the same validated,
+ * locked, atomic write the personalization page uses. An exact earlier block from the same source
+ * is not repeated; the same words appearing incidentally elsewhere do not count.
+ */
+function appendInstructions(home: string, sourceLabel: string, content: string): boolean {
+  const marker = `<!-- imported from ${sourceLabel.replace(/[\r\n]+/g, " ").replace(/--+/g, "-")} -->`;
+  // Line endings are normalized before the block is written and compared, so a CRLF source file
+  // deduplicates against the LF file read back.
+  const trimmed = content.replace(/\r\n?/g, "\n").trim();
+  let changed = false;
+  updateGlobalInstructions(home, (state) => {
+    if (state.problem) {
+      throw new Error(`the existing AGENTS.md cannot be updated because ${state.problem}; edit it directly`);
+    }
+    if (state.truncated) {
+      throw new Error(`the existing AGENTS.md is longer than ${state.maxChars} characters; shorten it to at most ${state.maxChars} characters before importing`);
+    }
+    const block = `${marker}\n${trimmed}\n`;
+    if (!state.exists) {
+      changed = true;
+      return block;
+    }
+    const existing = state.instructions.replace(/\r\n?/g, "\n");
+    const needle = `${marker}\n${trimmed}`;
+    for (let at = existing.indexOf(needle); at >= 0; at = existing.indexOf(needle, at + 1)) {
+      const after = existing.charAt(at + needle.length);
+      if (after === "" || after === "\n") return null;
+    }
+    changed = true;
+    return existing.trim() === "" ? block : `${existing.trimEnd()}\n\n${block}`;
+  });
+  return changed;
 }
 
 /** Applies the selected items. Selections are matched against a fresh scan, never raw paths. */
@@ -309,7 +407,7 @@ export function importAgentItems(opts: {
       const fallbackName = colon >= 0 ? wanted.slice(colon + 1) : wanted;
       const base = { source: selection.source, ...(item ? { kind: item.kind, name: item.name } : { kind: fallbackKind, name: fallbackName }) };
       if (!source || !item) {
-        outcome.skipped.push({ ...base, reason: "no longer available" });
+        outcome.skipped.push({ ...base, reason: "no longer available", code: "not-available" });
         continue;
       }
       try {
@@ -324,13 +422,13 @@ export function importAgentItems(opts: {
             added = true;
           });
           if (added) outcome.imported.push(base);
-          else outcome.skipped.push({ ...base, reason: "already configured in Nexon" });
+          else outcome.skipped.push({ ...base, reason: "already configured in Nexon", code: "already-configured" });
         } else if (item.kind === "skill") {
           if (!NAME_RE.test(item.name) || !item.file) throw new Error("the skill name is not usable");
           const skillsRoot = path.join(home, "skills");
           const target = path.join(skillsRoot, item.name);
           if (fs.existsSync(target)) {
-            outcome.skipped.push({ ...base, reason: "already installed" });
+            outcome.skipped.push({ ...base, reason: "already installed", code: "already-installed" });
             continue;
           }
           fs.mkdirSync(skillsRoot, { recursive: true });
@@ -342,7 +440,7 @@ export function importAgentItems(opts: {
           } catch (err) {
             try { fs.rmSync(temp, { recursive: true, force: true }); } catch { /* gone */ }
             if (isRecord(err) && (err as { alreadyThere?: unknown }).alreadyThere === true) {
-              outcome.skipped.push({ ...base, reason: "already installed" });
+              outcome.skipped.push({ ...base, reason: "already installed", code: "already-installed" });
               continue;
             }
             throw err;
@@ -352,9 +450,9 @@ export function importAgentItems(opts: {
           if (!item.file) throw new Error("the instruction file is missing");
           const content = fs.readFileSync(item.file, "utf8");
           if (content.trim() === "") throw new Error("the instruction file is empty");
-          const changed = appendInstructions(path.join(home, "AGENTS.md"), source.label, content);
+          const changed = appendInstructions(home, source.label, content);
           if (changed) outcome.imported.push(base);
-          else outcome.skipped.push({ ...base, reason: "already imported" });
+          else outcome.skipped.push({ ...base, reason: "already imported", code: "already-imported" });
         }
       } catch (err) {
         outcome.skipped.push({ ...base, reason: err instanceof Error ? err.message : String(err) });

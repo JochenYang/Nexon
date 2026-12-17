@@ -12,6 +12,7 @@ import { providerForResolved } from "./providers/factory.js";
 import { resolveProvider, type ResolvedProvider } from "./providers/resolve.js";
 import { lookupModelCached } from "./providers/model-catalog.js";
 import { loadSettings, disabledTools, isTrusted, nexonHome } from "./session.js";
+import { storedToolPolicies, toolPolicyFor } from "./tool-policies.js";
 import { resolveSubagent, listSubagents, installedSubagents, installedSubagentOverrides } from "./subagents.js";
 import { REVIEW_TOOL, REVIEW_TOOL_NAME, REVIEW_NOTE, REVIEW_EVERY_DEFAULT, REVIEW_EVERY_MAX, reviewSummary, reviewerAdvice, reviewApproval, runReview, type ReviewMeta, type ReviewResult } from "./review.js";
 import type { ToolDiff } from "./diff.js";
@@ -105,6 +106,12 @@ export interface AgentOptions {
   /** Explicit provider profile. An unknown id fails instead of borrowing another key. */
   providerId?: string;
   onEvent?: (kind: string, data: unknown) => void;
+  /**
+   * Whether a read-only call may run in parallel with its siblings in one reply. Absent means yes;
+   * a session whose policy would ask about the read returns false so approval cards stay one at a
+   * time.
+   */
+  concurrentAllowed?: (call: { name: string }) => boolean;
   /** Resume an existing session instead of overwriting its transcript. */
   resume?: boolean;
   /** Tool specs (OpenAI function shape) offered next to bash, e.g. MCP tools. */
@@ -750,6 +757,7 @@ export class Agent {
   private steerQueue: SteeredMessage[] = [];
   private abort: AbortController | null = null;
   private gate: ToolGate | null = null;
+  private concurrentAllowed: AgentOptions["concurrentAllowed"] | null = null;
   /** Where bash runs when this session was assigned to an SSH host; null is this computer. */
   private readonly sshTarget: () => { alias: string; remoteCwd: string; port?: number; identityFile?: string; password?: string } | null;
   private extraTools: unknown[];
@@ -1452,6 +1460,7 @@ export class Agent {
     if (opts.maxOutput !== undefined) this.modelMaxOutput = opts.maxOutput;
     this.extraTools = withoutLoaderName(opts.extraTools ?? []);
     this.callTool = opts.callTool ?? null;
+    this.concurrentAllowed = opts.concurrentAllowed ?? null;
     this.hooks = opts.hooks ?? {};
     this.summarizer = opts.summarizer;
     this.imageInput = opts.imageInput
@@ -2421,6 +2430,7 @@ export class Agent {
       ...(childSuffix ? { promptSuffix: childSuffix } : {}),
       ...(profile.tools !== null ? { allowedTools: profile.tools } : {}),
       hooks: this.hooks,
+      ...(this.concurrentAllowed ? { concurrentAllowed: this.concurrentAllowed } : {}),
       progressUpdates: true,
       subagentFolder: folder,
       subagentId: id,
@@ -2806,9 +2816,15 @@ export class Agent {
     return { verdict: result.approve ? "approve" : "deny", reason: result.reason };
   }
 
-  /** Read-only built-ins that never need approval, safe to run together in one model reply. */
+  /** Read-only built-ins that normally need no approval, safe to run together in one model reply. */
   private runsConcurrently(tc: ToolCall): boolean {
-    return tc.name === "read" || tc.name === "grep" || tc.name === "find" || tc.name === "session_search";
+    if (tc.name !== "read" && tc.name !== "grep" && tc.name !== "find" && tc.name !== "session_search") return false;
+    if (this.concurrentAllowed) return this.concurrentAllowed(tc);
+    // Sub-agents and the terminal client build an Agent without the session's callback; the
+    // stored policy still bounds them: a read that always asks must not open cards together.
+    const saved = storedToolPolicies(this.home);
+    if (saved.error) return false;
+    return toolPolicyFor(saved.policies, tc.name) !== "always_ask";
   }
 
   private async executeTool(tc: ToolCall, signal?: AbortSignal): Promise<ChatMessage> {
@@ -4058,6 +4074,7 @@ export class Agent {
         if (lastStep) {
           // Tools were disabled for the final step; a model that still asked for one gets a result
           // for every call (the conversation stays well-formed) and the turn ends at the cap.
+          if (reply.content) lastReply = reply.content;
           for (const tc of reply.toolCalls) {
             this.transcript.append({
               role: "tool", tool_call_id: tc.id,

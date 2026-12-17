@@ -64,6 +64,8 @@ test("searchSkills: exact name loads a skill, queries rank name over description
   assert.deepEqual(searchSkills(skills, { query: "hidden" }).map((row) => row.name), [], "default_false stays hidden from queries");
   assert.deepEqual(searchSkills(skills, { query: "hidden", enabled: ["secret"] }).map((row) => row.name), ["secret"]);
   assert.equal(searchSkills(skills, {}).length, 2, "no query lists visible skills");
+  assert.deepEqual(searchSkills(skills, { name: "not-a-skill" }), [], "an unknown exact name matches nothing instead of every skill");
+  assert.deepEqual(searchSkills(skills, { name: "not-a-skill", query: "deploy" }).map((row) => row.name), ["deploy-app", "pdf-tools"], "a query still ranks when the name is unknown");
 });
 
 test("skill_search tool is offered only when the session has a search callback and returns its text", async () => {

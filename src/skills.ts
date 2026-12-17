@@ -349,7 +349,7 @@ export function skillPrompt(skills: Skill[], opts?: SkillPromptOptions): string 
     return `- ${oneLine(skill.name, 120)}: ${description} (${skill.path})`;
   });
   const text = [
-    "Skills: when a description matches the task, call skill_search with its name (or read that file) before following it. Do not assume its contents.",
+    "Skills: when a description matches the task, call skill_search with its name when that tool is offered, or read that file, before following it. Do not assume its contents.",
     ...lines,
   ].join("\n");
   return clampText(text, maxChars);
@@ -373,12 +373,14 @@ export function searchSkills(skills: Skill[], opts: SkillSearchOptions = {}): Sk
   const enabled = new Set(opts.enabled ?? []);
   const usable = skills.filter((skill) => !skill.error);
   const name = (opts.name ?? "").trim().toLowerCase();
+  const query = (opts.query ?? "").trim().toLowerCase();
   if (name) {
     const exact = usable.find((skill) => skill.name.toLowerCase() === name);
     if (exact) return [exact];
+    // A name that is not a skill is not a request for every skill: with no query, nothing matches.
+    if (!query) return [];
   }
   const visible = usable.filter((skill) => skill.tier !== "default_false" || enabled.has(skill.name));
-  const query = (opts.query ?? "").trim().toLowerCase();
   if (!query) return visible.slice(0, 20);
   const terms = query.split(/\s+/).filter(Boolean).slice(0, 8);
   const scored: Array<{ skill: Skill; score: number }> = [];

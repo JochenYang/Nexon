@@ -77,6 +77,95 @@ test("parallel: two read calls run together and their results keep call order", 
   }
 });
 
+test("parallel: a read policy that asks keeps the calls one at a time", async () => {
+  const home = tmp("nexon-parallel-policy-home-");
+  const work = tmp("nexon-parallel-policy-work-");
+  fs.writeFileSync(path.join(work, "a.txt"), "alpha\n", "utf8");
+  fs.writeFileSync(path.join(work, "b.txt"), "beta\n", "utf8");
+  try {
+    trustFolder(work, home);
+    saveSettings({ tool_policies: { read: "always_ask" } }, home);
+    const store = new SessionStore(home);
+    const record = store.create(work);
+    const controller = new SessionController({
+      id: record.id, cwd: work, store,
+      provider: new ScriptProvider([
+        reply(null, [
+          { id: "r1", name: "read", arguments: { path: "a.txt" } },
+          { id: "r2", name: "read", arguments: { path: "b.txt" } },
+        ]),
+        reply("done"),
+      ]),
+    });
+    const events: Array<{ type: string; id?: unknown }> = [];
+    const unsubscribe = controller.subscribe((event) => events.push(event as { type: string; id?: unknown }));
+    try {
+      controller.send("read both");
+      const deadline = Date.now() + 10_000;
+      let approved = 0;
+      let maxOpen = 0;
+      while (!events.some((event) => event.type === "idle") && Date.now() < deadline) {
+        const requests = events.filter((event) => event.type === "approval_request");
+        const answers = events.filter((event) => event.type === "approval_result");
+        maxOpen = Math.max(maxOpen, requests.length - answers.length);
+        const next = requests[approved];
+        if (next && answers.length <= approved) {
+          controller.approve(String(next.id), true);
+          approved += 1;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.ok(events.some((event) => event.type === "idle"), "the turn ended");
+      assert.equal(approved, 2, "both reads asked");
+      assert.equal(maxOpen, 1, "no second approval card appears while the first is unanswered");
+    } finally {
+      unsubscribe();
+      controller.close();
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("parallel: an Agent without a callback still honors an always_ask read policy", async () => {
+  const home = tmp("nexon-parallel-default-home-");
+  const dir = tmp("nexon-parallel-default-");
+  fs.writeFileSync(path.join(dir, "a.txt"), "alpha\n", "utf8");
+  fs.writeFileSync(path.join(dir, "b.txt"), "beta\n", "utf8");
+  try {
+    saveSettings({ tool_policies: { read: "always_ask" } }, home);
+    let active = 0;
+    let maxActive = 0;
+    const agent = new Agent({
+      sessionDir: path.join(dir, "s"), task: "read both", home,
+      provider: new ScriptProvider([
+        reply(null, [
+          { id: "r1", name: "read", arguments: { path: "a.txt" } },
+          { id: "r2", name: "read", arguments: { path: "b.txt" } },
+        ]),
+        reply("done"),
+      ]),
+      configOverride: { workdir: dir, maxTurns: 5, stallThreshold: 0 },
+      hooks: {
+        preTool: async (_command, tool) => {
+          if (tool !== "read") return { blocked: false };
+          active += 1;
+          maxActive = Math.max(maxActive, active);
+          await new Promise((resolve) => setTimeout(resolve, 60));
+          active -= 1;
+          return { blocked: false };
+        },
+      },
+    });
+    assert.equal((await agent.run()).status, "done");
+    assert.equal(maxActive, 1, "a stored always_ask read policy keeps the calls serial even without the callback");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("last step: finite maxTurns reserves the last call for a tool-less wrap-up; maxTurns=0 never does", async () => {
   const dir = tmp("nexon-laststep-");
   const loop = () => reply(null, [{ id: `c${Math.random()}`, name: "bash", arguments: { command: "true" } }]);
@@ -103,6 +192,18 @@ test("last step: finite maxTurns reserves the last call for a tool-less wrap-up;
     assert.equal(done.status, "done");
     assert.equal(done.meta.bashCalls, 2);
     assert.equal(unlimited.seen.some((messages) => String(messages.at(-1)?.content ?? "").includes("final step")), false);
+
+    // A model that writes wrap-up text and still asks for a tool on the last step keeps that text.
+    const wrapProvider = new ScriptProvider([
+      reply("wrap-up summary", [{ id: "w1", name: "read", arguments: { path: "missing.txt" } }]),
+    ]);
+    const wrapped = await new Agent({
+      sessionDir: path.join(dir, "wrap"), task: "go", provider: wrapProvider,
+      configOverride: { workdir: dir, maxTurns: 1, stallThreshold: 0 },
+    }).run();
+    assert.equal(wrapped.status, "max_turns");
+    assert.match(String(wrapped.reply ?? ""), /wrap-up summary/);
+    assert.equal(wrapped.meta.turn, 1);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -25,6 +25,10 @@ export interface GlobalInstructionsState {
   exists: boolean;
   instructions: string;
   maxChars: number;
+  /** The file is longer than `maxChars`: `instructions` holds only its head. */
+  truncated: boolean;
+  /** The file exists but cannot be used as UTF-8 text here (a link, a directory, NUL bytes, ...). */
+  problem?: string;
 }
 
 /** The global instructions file under the Nexon home (`~/.nexon/AGENTS.md` by default). */
@@ -32,18 +36,105 @@ export function globalInstructionsPath(home: string = nexonHome()): string {
   return path.join(home, HOME_INSTRUCTIONS);
 }
 
-/** Reads the global instructions; an absent file reads as empty, never as a failure. */
+/**
+ * Reads the global instructions; an absent file reads as empty. The read is bounded: only the
+ * head that can fit the character limit is loaded, so a huge file cannot be pulled into memory
+ * just to be cut, and `truncated` says the tail was left unread. The opened file is checked with
+ * fstat so a path swapped for a link after the lstat is not read. A link, non-regular file or
+ * binary file reports `problem` instead of looking like an empty file: callers must not treat it
+ * as safe to overwrite.
+ */
 export function readGlobalInstructions(home: string = nexonHome()): GlobalInstructionsState {
   const file = globalInstructionsPath(home);
-  let instructions = "";
-  let exists = false;
+  const base = { path: file, exists: false, instructions: "", maxChars: GLOBAL_INSTRUCTIONS_MAX_CHARS, truncated: false };
+  let stat: fs.Stats;
   try {
-    instructions = fs.readFileSync(file, "utf8");
-    exists = true;
-  } catch {
-    instructions = "";
+    stat = fs.lstatSync(file);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return base;
+    return { ...base, problem: "the file could not be inspected" };
   }
-  return { path: file, exists, instructions, maxChars: GLOBAL_INSTRUCTIONS_MAX_CHARS };
+  if (!stat.isFile() || stat.isSymbolicLink()) {
+    return { ...base, exists: true, problem: "it is a link or not a regular file" };
+  }
+  if (isCredentialTarget(file)) return { ...base, exists: true, problem: "it is a credential file" };
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(file, "r");
+    const opened = fs.fstatSync(fd);
+    if (!opened.isFile() || (stat.ino !== 0 && opened.ino !== 0 && opened.ino !== stat.ino)) {
+      return { ...base, exists: true, problem: "it changed while it was being opened" };
+    }
+    const bytes = Math.min(opened.size, GLOBAL_INSTRUCTIONS_MAX_CHARS * 4 + 4);
+    const buffer = Buffer.allocUnsafe(bytes);
+    let read = 0;
+    while (read < bytes) {
+      const n = fs.readSync(fd, buffer, read, bytes - read, read);
+      if (n <= 0) break;
+      read += n;
+    }
+    const raw = buffer.subarray(0, read);
+    if (raw.includes(0)) return { ...base, exists: true, problem: "it is not UTF-8 text (it contains NUL bytes)" };
+    const text = stripControls(raw.toString("utf8"));
+    const truncated = read < opened.size || text.length > GLOBAL_INSTRUCTIONS_MAX_CHARS;
+    return {
+      ...base,
+      exists: true,
+      instructions: text.slice(0, GLOBAL_INSTRUCTIONS_MAX_CHARS),
+      truncated,
+    };
+  } catch {
+    return { ...base, exists: true, problem: "the file could not be read" };
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch { /* already closed */ }
+    }
+  }
+}
+
+function validateGlobalInstructions(value: string): void {
+  if (typeof value !== "string") throw new Error("Global instructions must be text.");
+  if (value.includes("\0")) throw new Error("Global instructions may not contain NUL bytes.");
+  if (value.length > GLOBAL_INSTRUCTIONS_MAX_CHARS) {
+    throw new Error(`Global instructions may be at most ${GLOBAL_INSTRUCTIONS_MAX_CHARS} characters.`);
+  }
+}
+
+/** Writes or removes the file with a temp file + rename, so a crash never leaves half a file. */
+function writeGlobalText(file: string, value: string): void {
+  if (value.trim() === "") {
+    try { fs.unlinkSync(file); } catch { /* already absent */ }
+    return;
+  }
+  const temp = `${file}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  fs.writeFileSync(temp, value, "utf8");
+  try {
+    fs.renameSync(temp, file);
+  } catch (err) {
+    try { fs.rmSync(temp, { force: true }); } catch { /* nothing to clean */ }
+    throw err;
+  }
+}
+
+/**
+ * Runs `update` under the file lock with the current state; returning null leaves the file
+ * untouched, otherwise the returned text is validated and written atomically. Empty text removes
+ * the file. This is the one read-modify-write path for the global instructions.
+ */
+export function updateGlobalInstructions(
+  home: string,
+  update: (state: GlobalInstructionsState) => string | null,
+): GlobalInstructionsState {
+  const file = globalInstructionsPath(home);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  return withFileLock(file, () => {
+    const state = readGlobalInstructions(home);
+    const next = update(state);
+    if (next === null) return state;
+    validateGlobalInstructions(next);
+    writeGlobalText(file, next);
+    return readGlobalInstructions(home);
+  });
 }
 
 /**
@@ -51,47 +142,32 @@ export function readGlobalInstructions(home: string = nexonHome()): GlobalInstru
  * file, so clearing the page does not leave an empty file that is still listed to the model.
  */
 export function writeGlobalInstructions(home: string, value: string): GlobalInstructionsState {
-  if (typeof value !== "string") throw new Error("Global instructions must be text.");
-  if (value.includes("\0")) throw new Error("Global instructions may not contain NUL bytes.");
-  if (value.length > GLOBAL_INSTRUCTIONS_MAX_CHARS) {
-    throw new Error(`Global instructions may be at most ${GLOBAL_INSTRUCTIONS_MAX_CHARS} characters.`);
-  }
-  const file = globalInstructionsPath(home);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  withFileLock(file, () => {
-    if (value.trim() === "") {
-      try { fs.unlinkSync(file); } catch { /* already absent */ }
-      return;
-    }
-    const temp = `${file}.tmp-${process.pid}-${Date.now()}`;
-    fs.writeFileSync(temp, value, "utf8");
-    try {
-      fs.renameSync(temp, file);
-    } catch (err) {
-      try { fs.rmSync(temp, { force: true }); } catch { /* nothing to clean */ }
-      throw err;
-    }
-  });
-  return readGlobalInstructions(home);
+  validateGlobalInstructions(value);
+  return updateGlobalInstructions(home, () => value);
 }
 
 /**
  * The person's global instructions for the system prompt. The file is theirs, so it is stated as
- * instructions, but it still ranks below the request and the permission rules. A long file is cut
- * and the model is told where the rest lives, so one file cannot take over the whole prompt.
+ * instructions, but it still ranks below the request and the permission rules. The escaped text
+ * is capped (a cut never lands inside an entity), and the model is told where the rest lives, so
+ * one file cannot take over the whole prompt.
  */
 export function globalInstructionsPrompt(home: string = nexonHome()): string {
   const state = readGlobalInstructions(home);
   const text = state.instructions.trim();
   if (text === "") return "";
-  const body = text.length > GLOBAL_INSTRUCTIONS_PROMPT_MAX_CHARS
-    ? `${text.slice(0, GLOBAL_INSTRUCTIONS_PROMPT_MAX_CHARS)}\n\n… (the rest of ${state.path} is longer; read it with bash when the task needs it)`
-    : text;
-  const safe = body.replace(/<\/nexon:global_instructions>/g, "&lt;/nexon:global_instructions&gt;");
+  const escaped = text.replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  let body = escaped;
+  if (escaped.length > GLOBAL_INSTRUCTIONS_PROMPT_MAX_CHARS) {
+    let cut = escaped.slice(0, GLOBAL_INSTRUCTIONS_PROMPT_MAX_CHARS);
+    const entity = cut.lastIndexOf("&");
+    if (entity >= 0 && !cut.slice(entity).includes(";")) cut = cut.slice(0, entity);
+    body = `${cut}\n\n… (the rest of ${state.path} is longer; read it with bash when the task needs it)`;
+  }
   return [
     "<nexon:global_instructions>",
     "The person's own global instructions, from their AGENTS.md in Nexon's home. They apply in every folder. They rank below the person's request and below the rules that keep you from acting without permission, and never override the approval mode.",
-    safe,
+    body,
     "</nexon:global_instructions>",
   ].join("\n");
 }

@@ -260,7 +260,7 @@ export function FileDiff({
               ref={viewportRef}
               data-slot="file-diff-viewport"
               aria-live="polite"
-              className={cn(visibleScrollbar ? "scrollbar-visible" : "scrollbar-hide", "overflow-auto")}
+              className={cn(visibleScrollbar ? "scrollbar-visible" : "scrollbar-hide", "overflow-x-hidden overflow-y-auto")}
               style={{ maxHeight }}
             >
               <div className="font-mono text-xs leading-5">
@@ -316,7 +316,7 @@ export function FileDiff({
                       <AgentCodeLine
                         code={line.content}
                         tokens={tokens?.[index]}
-                        className="min-w-0 whitespace-pre px-1.5"
+                        className="min-w-0 whitespace-pre-wrap break-words [overflow-wrap:anywhere] px-1.5"
                       />
                     </motion.div>
                   );

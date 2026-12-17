@@ -221,6 +221,10 @@ export interface PersonalizationState {
   exists: boolean;
   instructions: string;
   maxChars: number;
+  /** The file is longer than `maxChars`; `instructions` is only its head and cannot be saved here. */
+  truncated?: boolean;
+  /** The file cannot be used as UTF-8 text here (a link, a directory, NUL bytes, ...). */
+  problem?: string;
 }
 
 /** One MCP server as the settings page lists it. */
@@ -932,7 +936,7 @@ export const api = {
   applyAgentImports: (selections: Array<{ source: string; items: string[] }>) =>
     request<{
       imported: Array<{ kind: string; name: string; source: string }>;
-      skipped: Array<{ kind: string; name: string; source: string; reason: string }>;
+      skipped: Array<{ kind: string; name: string; source: string; reason: string; code?: string }>;
     }>("/api/import/agents/apply", { selections }),
   // The marketplace routes name an entry of the built-in list and never an address: where a plugin
   // comes from is the list's decision, not the page's. Names and descriptions come back in the

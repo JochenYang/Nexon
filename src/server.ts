@@ -16,7 +16,7 @@ import { MemoryStore, MemoryError } from "./memory.js";
 import { ASSISTANT_NAME } from "./prompt.js";
 import { Scheduler, ScheduleError, type ScheduledRunDelivery } from "./scheduler.js";
 import { SessionController, formatScheduledRunContext, gitRoot } from "./controller.js";
-import { readGlobalInstructions, writeGlobalInstructions } from "./instructions.js";
+import { readGlobalInstructions, updateGlobalInstructions } from "./instructions.js";
 import { Terminal } from "./terminal.js";
 import { PtyTerminal, listShells, ptyAvailable, type TerminalListener } from "./pty.js";
 import * as gitOps from "./git.js";
@@ -2290,7 +2290,10 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       selections.push({ source: row.source, items: row.items as string[] });
     }
     const outcome = importAgentItems({ home: hub.store.home, userHome: hub.userHome, selections });
-    if (outcome.imported.some((row) => row.kind === "mcp")) hub.startMcpInBackground();
+    const imported = (kind: string): boolean => outcome.imported.some((row) => row.kind === kind);
+    if (imported("mcp")) hub.startMcpInBackground();
+    if (imported("skill")) hub.refreshExtensions();
+    if (imported("instructions")) hub.refreshPersonalization();
     return json(res, 200, outcome);
   }
 
@@ -2465,8 +2468,19 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     if (typeof data.instructions !== "string") {
       return json(res, 400, { error: "instructions must be a string." });
     }
+    const text = data.instructions;
     try {
-      const state = writeGlobalInstructions(hub.store.home, data.instructions);
+      // The check and write share the lock: a file that changed or is not editable text since the
+      // page loaded is refused rather than overwritten with a shorter or empty copy.
+      const state = updateGlobalInstructions(hub.store.home, (current) => {
+        if (current.truncated) {
+          throw new Error(`The file is longer than ${current.maxChars} characters; edit it directly or shorten it before saving here.`);
+        }
+        if (current.problem) {
+          throw new Error(`The file cannot be edited here because ${current.problem}; edit it directly on disk.`);
+        }
+        return text;
+      });
       hub.refreshPersonalization();
       return json(res, 200, state);
     } catch (err) {

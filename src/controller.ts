@@ -148,35 +148,55 @@ const NON_WRITING_TOOLS = new Set(["read", "grep", "find", "session_search", "fe
  * which is what the answer resolves against and what the tool then runs — so this is applied to
  * the live event and to every replay of the record, never to what is stored.
  */
-/** Bounded actual arguments for the approval reviewer; the UI label keeps hiding file contents. */
-function approvalReviewDetail(tool: { name: string; args: unknown } | undefined): string | undefined {
-  if (!tool) return undefined;
+const APPROVAL_REVIEW_DETAIL_LIMIT = 10_000;
+
+/**
+ * Actual arguments for the approval reviewer, with the body capped for the request. `complete` is
+ * false whenever anything was left out (a long body, many edits): the caller then skips automatic
+ * approval and asks the person, because an APPROVE must cover the whole action, not its prefix.
+ */
+function approvalReviewDetail(tool: { name: string; args: unknown } | undefined): { detail?: string; complete: boolean } {
+  if (!tool) return { complete: true };
   const args = tool.args && typeof tool.args === "object" && !Array.isArray(tool.args)
     ? tool.args as Record<string, unknown>
     : {};
+  let truncated = false;
+  let payload: Record<string, unknown>;
   if (tool.name === "write") {
-    return JSON.stringify({
-      path: typeof args.path === "string" ? args.path : "",
-      content: typeof args.content === "string" ? args.content.slice(0, 4000) : "",
-    });
-  }
-  if (tool.name === "edit") {
-    const edits = Array.isArray(args.edits) ? args.edits.slice(0, 10).map((edit) => {
+    const content = typeof args.content === "string" ? args.content : "";
+    if (content.length > 8_000) truncated = true;
+    payload = { path: typeof args.path === "string" ? args.path : "", content: content.slice(0, 8_000) };
+  } else if (tool.name === "edit") {
+    const rawEdits = Array.isArray(args.edits) ? args.edits : [];
+    if (rawEdits.length > 10) truncated = true;
+    const edits = rawEdits.slice(0, 10).map((edit) => {
       const row = edit && typeof edit === "object" ? edit as Record<string, unknown> : {};
-      return {
-        oldText: typeof row.oldText === "string" ? row.oldText.slice(0, 1500) : "",
-        newText: typeof row.newText === "string" ? row.newText.slice(0, 1500) : "",
-      };
-    }) : [];
-    return JSON.stringify({ path: typeof args.path === "string" ? args.path : "", edits });
-  }
-  if (tool.name === "code") {
-    return JSON.stringify({
-      ...(typeof args.rationale === "string" ? { rationale: args.rationale.slice(0, 300) } : {}),
-      code: typeof args.code === "string" ? args.code.slice(0, 4000) : "",
+      const oldText = typeof row.oldText === "string" ? row.oldText : "";
+      const newText = typeof row.newText === "string" ? row.newText : "";
+      if (oldText.length > 2_000 || newText.length > 2_000) truncated = true;
+      return { oldText: oldText.slice(0, 2_000), newText: newText.slice(0, 2_000) };
     });
+    payload = { path: typeof args.path === "string" ? args.path : "", edits };
+  } else if (tool.name === "code") {
+    const code = typeof args.code === "string" ? args.code : "";
+    if (code.length > 8_000) truncated = true;
+    payload = {
+      ...(typeof args.rationale === "string" ? { rationale: args.rationale.slice(0, 300) } : {}),
+      code: code.slice(0, 8_000),
+    };
+  } else if (tool.name === "bash") {
+    // The command is the whole action for bash, and reviewApproval refuses it when it is too long.
+    return { complete: true };
+  } else {
+    // Any other tool is described by a bounded summary here (an MCP call, a browser or computer
+    // batch), which does not carry the full action: leave it to the person rather than approve a
+    // summary for unseen arguments.
+    return { complete: false };
   }
-  return undefined;
+  const detail = JSON.stringify(payload);
+  return detail.length <= APPROVAL_REVIEW_DETAIL_LIMIT
+    ? { detail, complete: !truncated }
+    : { detail, complete: false };
 }
 
 function approvalForPage(event: UiEvent): UiEvent {
@@ -686,6 +706,11 @@ export class SessionController {
       instructionFiles: this.projectInstructions().map((file) => file.path),
       globalInstructions: globalInstructionsPrompt(this.store.home),
       skillSearch: this.skillSearchHandler(),
+      // Parallel read-only calls skip the card; a read policy that always asks must run alone.
+      concurrentAllowed: (call) => {
+        const saved = storedToolPolicies(this.store.home);
+        return !saved.error && toolPolicyFor(saved.policies, call.name) !== "always_ask";
+      },
       extraDirs: record?.extra_dirs ?? [],
       extraTools: opts.mcp ? mcpToolDefinitions(opts.mcp.tools) : [],
       callTool: opts.mcp
@@ -2956,18 +2981,21 @@ export class SessionController {
     // mode's own network question is kept: the mode is the person's read-only promise.
     if (ruled.action === "ask" && toolPolicy === "always_allow" && mode !== "plan") return "allow";
     // Automatic approval review: an ask may be handed to the reviewer model when the person
-    // switched it on. Plan mode's refusals never reach here; unavailable falls through to asking.
+    // switched it on. Plan mode's refusals never reach here; unavailable falls through to asking,
+    // and so does an action whose content cannot be shown to the reviewer whole.
     if (ruled.action === "ask" && toolPolicy !== "always_ask" && mode !== "plan" && loadSettings(this.store.home).auto_review_approvals === true) {
       const detail = approvalReviewDetail(tool ? { name: toolName, args: tool.args } : undefined);
-      const reviewed = await this.agent.reviewApproval({
-        tool: toolName,
-        command,
-        ...(detail !== undefined ? { detail } : {}),
-        ...(ruled.reason ? { reason: String(ruled.reason) } : {}),
-      });
-      if (reviewed.verdict === "approve") return "allow";
-      if (reviewed.verdict === "deny") {
-        return { deny: `auto review denied: ${reviewed.reason || "the reviewer did not give a reason"}` };
+      if (detail.complete) {
+        const reviewed = await this.agent.reviewApproval({
+          tool: toolName,
+          command,
+          ...(detail.detail !== undefined ? { detail: detail.detail } : {}),
+          ...(ruled.reason ? { reason: String(ruled.reason) } : {}),
+        });
+        if (reviewed.verdict === "approve") return "allow";
+        if (reviewed.verdict === "deny") {
+          return { deny: `auto review denied: ${reviewed.reason || "the reviewer did not give a reason"}` };
+        }
       }
     }
     if (ruled.action === "deny") {
