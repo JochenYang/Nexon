@@ -522,6 +522,8 @@ export class WebHub {
   readonly build = BUILD_ID;
   readonly webDir: string;
   private controllers = new Map<string, SessionController>();
+  private readonly sessionWatchers = new Map<string, number>();
+  private idleSweep?: ReturnType<typeof setInterval>;
   readonly terminals = new Map<string, ShellTerminal>();
   private provider?: Provider;
   /** Applied on top of `loadConfig()` for every session this hub opens. */
@@ -618,6 +620,7 @@ export class WebHub {
       archiveWorkerSession: (id) => this.archiveWorkerSession(id),
       deleteSession: (id) => this.deleteSession(id),
       peekController: (id) => this.controllers.get(id) ?? null,
+      releaseController: (id) => this.releaseController(id),
       notifyTeamChanged: (team, sessionIds) => {
         for (const id of sessionIds) {
           this.controllers.get(id)?.recordEvent({
@@ -629,6 +632,32 @@ export class WebHub {
       },
     });
     this.teams.restartReconcile();
+    // Idle Worker controllers are released after the configured quiet minutes; unref keeps the
+    // timer from holding a test process open.
+    this.idleSweep = setInterval(() => {
+      try { this.teams.sweepIdleWorkers(); } catch { /* best effort */ }
+    }, 60_000);
+    this.idleSweep.unref?.();
+  }
+
+  watchSession(id: string): void {
+    this.sessionWatchers.set(id, (this.sessionWatchers.get(id) ?? 0) + 1);
+  }
+
+  unwatchSession(id: string): void {
+    const next = (this.sessionWatchers.get(id) ?? 0) - 1;
+    if (next > 0) this.sessionWatchers.set(id, next);
+    else this.sessionWatchers.delete(id);
+  }
+
+  /** Release an idle Worker's controller when no page is watching it and it has no active turn. */
+  private releaseController(id: string): boolean {
+    if ((this.sessionWatchers.get(id) ?? 0) > 0) return false;
+    const controller = this.controllers.get(id);
+    if (!controller || controller.hasActiveWork()) return false;
+    try { controller.close(); } catch { /* already closed */ }
+    this.controllers.delete(id);
+    return true;
   }
 
   /** Re-read the team context for one session after its membership or teammates changed. */
@@ -689,6 +718,7 @@ export class WebHub {
     try { this.teams.onSessionRemoved(id); } catch { /* best effort */ }
     this.controllers.get(id)?.close();
     this.controllers.delete(id);
+    this.teams?.forgetController(id);
     // A shell opened for this conversation goes with it: leaving the terminal running would keep
     // a process alive for a session the person deleted.
     for (const [terminalId, terminal] of [...this.terminals]) {
@@ -1336,6 +1366,7 @@ export class WebHub {
     if (controller) {
       try { controller.close(); } catch { /* already closed */ }
       this.controllers.delete(id);
+      this.teams?.forgetController(id);
     }
     for (const [terminalId, terminal] of [...this.terminals]) {
       if (terminal.owner !== id) continue;
@@ -1549,6 +1580,7 @@ export class WebHub {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    if (this.idleSweep) { clearInterval(this.idleSweep); this.idleSweep = undefined; }
     this.scheduler.stop();
     this.teams?.close();
     for (const c of this.controllers.values()) c.close();
@@ -1905,13 +1937,14 @@ function staticFile(res: http.ServerResponse, webDir: string, pathname: string):
   res.end(body);
 }
 
-function sse(req: http.IncomingMessage, res: http.ServerResponse, controller: SessionController): void {
+function sse(req: http.IncomingMessage, res: http.ServerResponse, controller: SessionController, onClose?: () => void): void {
   res.writeHead(200, {
     "Content-Type": "text/event-stream; charset=utf-8",
     "Cache-Control": "no-store",
     Connection: "keep-alive",
   });
   res.write(`data: ${JSON.stringify({ type: "hello", state: controller.state(), resumed: false, seq: 0 })}\n\n`);
+  let closed = false;
   const unsubscribe = controller.subscribe((ev) => {
     res.write(`id: ${ev.seq}\ndata: ${JSON.stringify(ev)}\n\n`);
   });
@@ -1919,9 +1952,14 @@ function sse(req: http.IncomingMessage, res: http.ServerResponse, controller: Se
   const close = () => {
     clearInterval(ping);
     unsubscribe();
+    if (!closed) {
+      closed = true;
+      onClose?.();
+    }
   };
   req.on("close", close);
   req.on("error", close);
+  res.on("close", close);
 }
 
 /**
@@ -2091,6 +2129,14 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   // The assistant's fixed entry point: the one session, created on first use. Safe on every load.
   if (parts.join("/") === "api/assistant") return json(res, 200, hub.assistant());
   if (parts.join("/") === "api/teams") return json(res, 200, hub.teams.readTeamsPayload());
+  if (parts.join("/") === "api/teams/templates/export") {
+    try {
+      return json(res, 200, hub.teams.exportTemplates());
+    } catch (err) {
+      if (err instanceof TeamError) return json(res, err.status, { ok: false, error: err.message, code: err.code });
+      throw err;
+    }
+  }
   if (parts.join("/") === "api/settings") return json(res, 200, hub.settings());
   if (parts.join("/") === "api/personalization") return json(res, 200, readGlobalInstructions(hub.store.home));
   if (parts.join("/") === "api/permission-rules") {
@@ -2275,7 +2321,15 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
     return json(res, 200, { state: c.state(), history: read.events, seq: read.seq });
   }
   if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "events" && parts.length === 4) {
-    return sse(req, res, session(parts[2]));
+    const id = parts[2];
+    const c = session(id);
+    hub.watchSession(id);
+    try {
+      return sse(req, res, c, () => hub.unwatchSession(id));
+    } catch (err) {
+      hub.unwatchSession(id);
+      throw err;
+    }
   }
   if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "changes" && parts.length === 4) {
     return json(res, 200, session(parts[2]).changes());
@@ -2397,6 +2451,18 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     return value;
   };
 
+  if (parts.join("/") === "api/teams/templates/import") {
+    try {
+      const result = hub.teams.importTemplates(data);
+      return json(res, 200, { ok: true, ...result });
+    } catch (err) {
+      if (err instanceof TeamError) {
+        return json(res, err.status, { ok: false, error: err.message, code: err.code, ...err.extra });
+      }
+      throw err;
+    }
+  }
+
   if (parts.join("/") === "api/teams/start") {
     return teamReply(() => {
       const sessionId = teamText(data.session_id, "session_id");
@@ -2471,10 +2537,27 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       if (data.queue_id !== undefined && typeof data.queue_id !== "string") {
         throw new TeamError(400, "queue_id must be a string.", "team-invalid");
       }
+      if (data.queue_ids !== undefined && (!Array.isArray(data.queue_ids) || data.queue_ids.length > 50
+        || data.queue_ids.some((id: unknown) => typeof id !== "string" || id === ""))) {
+        throw new TeamError(400, "queue_ids must be an array of at most 50 non-empty strings.", "team-invalid");
+      }
+      if (data.message !== undefined && (typeof data.message !== "string" || data.message.length > 50_000)) {
+        throw new TeamError(400, "message must be a string of at most 50000 characters.", "team-invalid");
+      }
+      if (data.direction !== undefined && !["up", "down", "top", "bottom"].includes(String(data.direction))) {
+        throw new TeamError(400, "direction must be up, down, top or bottom.", "team-invalid");
+      }
+      if (data.position !== undefined && (typeof data.position !== "number" || !Number.isFinite(data.position))) {
+        throw new TeamError(400, "position must be a finite number.", "team-invalid");
+      }
       return hub.teams.control(sessionId, action, {
         ...(typeof data.worker === "string" ? { worker: data.worker } : {}),
         ...(data.changes !== undefined ? { changes: data.changes } : {}),
         ...(typeof data.queue_id === "string" ? { queueId: data.queue_id } : {}),
+        ...(Array.isArray(data.queue_ids) ? { queueIds: data.queue_ids as string[] } : {}),
+        ...(typeof data.message === "string" ? { message: data.message } : {}),
+        ...(typeof data.direction === "string" ? { direction: data.direction } : {}),
+        ...(typeof data.position === "number" ? { position: data.position } : {}),
       });
     });
   }

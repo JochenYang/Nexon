@@ -6,7 +6,7 @@
  * own dialog from a dedicated button, so the page itself stays a list of settings.
  */
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import { Button } from "@/components/motion/button";
 import { CenterMorphModal, CenterMorphModalContent } from "@/components/motion/center-morph-modal";
@@ -17,7 +17,7 @@ import { TEAM_DEFAULT_MODES } from "@/lib/team-ui";
 import { Card, ConfirmButton, Empty, Field, Input, Row } from "../shared";
 import { useSettingsStrings } from "../use-settings-strings";
 
-const DEFAULT_SETTINGS: TeamSettings = { worker_soft_limit: 5, worker_hard_limit: 8, default_worker_mode: "inherit" };
+const DEFAULT_SETTINGS: TeamSettings = { worker_soft_limit: 5, worker_hard_limit: 8, default_worker_mode: "inherit", worker_idle_release_minutes: 30 };
 
 function uniqueLabel(base: string, used: readonly string[]): string {
   const clean = base.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 24) || "worker";
@@ -57,6 +57,7 @@ export function TeamPage() {
   const [templatesNotice, setTemplatesNotice] = useState<string | null>(null);
   const [armedId, setArmedId] = useState<string | null>(null);
   const [templatesBusy, setTemplatesBusy] = useState(false);
+  const importInput = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -92,6 +93,7 @@ export function TeamPage() {
         worker_soft_limit: Math.floor(Number(settings.worker_soft_limit)),
         worker_hard_limit: Math.floor(Number(settings.worker_hard_limit)),
         default_worker_mode: settings.default_worker_mode,
+        worker_idle_release_minutes: Math.floor(Number(settings.worker_idle_release_minutes)),
       });
       setSettings(result.settings);
       setSettingsSaved(true);
@@ -124,6 +126,48 @@ export function TeamPage() {
       setTemplatesBusy(false);
     }
   };
+  const exportTemplates = async () => {
+    setTemplatesError(null);
+    setTemplatesNotice(null);
+    try {
+      const data = await api.exportTeamTemplates();
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "nexon-team-templates.json";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) {
+      setTemplatesError(error instanceof Error ? error.message : String(error));
+    }
+  };
+  const importTemplates = async (file: File) => {
+    setTemplatesError(null);
+    setTemplatesNotice(null);
+    try {
+      let parsed: unknown;
+      try { parsed = JSON.parse(await file.text()); } catch { parsed = null; }
+      const rows = parsed && typeof parsed === "object" && Array.isArray((parsed as { templates?: unknown }).templates)
+        ? (parsed as { templates: Array<{ name: string; members: TeamWorkerSpec[] }> }).templates
+        : null;
+      if (!rows) {
+        setTemplatesError(t("teamTemplateImportError"));
+        return;
+      }
+      setTemplatesBusy(true);
+      const result = await api.importTeamTemplates(rows);
+      setTemplates(result.templates);
+      setTemplatesNotice(t("teamTemplateImported", { count: result.imported }));
+    } catch (error) {
+      setTemplatesError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setTemplatesBusy(false);
+    }
+  };
+
   const openNew = () => {
     setEditing(null);
     setEditorName("");
@@ -271,6 +315,20 @@ export function TeamPage() {
             data-testid="team-hard-limit"
           />
         </Row>
+        <Row label={t("teamIdleRelease")} hint={t("teamIdleReleaseHint")}>
+          <Input
+            type="number"
+            min={0}
+            max={1440}
+            value={String(settings.worker_idle_release_minutes)}
+            onChange={(value) => {
+              setSettings((current) => ({ ...current, worker_idle_release_minutes: Number(value) }));
+              setSettingsSaved(false);
+            }}
+            className="w-24"
+            data-testid="team-idle-release"
+          />
+        </Row>
         {settingsError ? <p className="px-4 py-2 text-caption text-pen-pink" data-testid="team-settings-error">{settingsError}</p> : null}
         {settingsSaved ? <p className="px-4 py-2 text-caption text-pen-green" data-testid="team-settings-saved">{t("teamSettingsSaved")}</p> : null}
       </Card>
@@ -278,10 +336,30 @@ export function TeamPage() {
       <Card
         title={t("cardTeamTemplates")}
         actions={(
-          <Button size="sm" variant="outline" data-testid="team-template-add" disabled={templatesBusy} onClick={openNew}>
-            <Plus className="size-icon-xs" aria-hidden="true" />
-            {t("teamTemplateAdd")}
-          </Button>
+          <div className="flex items-center gap-1">
+            <Button size="sm" variant="ghost" data-testid="team-template-export" disabled={templatesBusy || templates.length === 0} onClick={() => void exportTemplates()}>
+              {t("teamTemplateExport")}
+            </Button>
+            <Button size="sm" variant="ghost" data-testid="team-template-import" disabled={templatesBusy} onClick={() => importInput.current?.click()}>
+              {t("teamTemplateImport")}
+            </Button>
+            <input
+              ref={importInput}
+              type="file"
+              accept="application/json,.json"
+              className="hidden"
+              data-testid="team-template-import-file"
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                event.target.value = "";
+                if (file) void importTemplates(file);
+              }}
+            />
+            <Button size="sm" variant="outline" data-testid="team-template-add" disabled={templatesBusy} onClick={openNew}>
+              <Plus className="size-icon-xs" aria-hidden="true" />
+              {t("teamTemplateAdd")}
+            </Button>
+          </div>
         )}
       >
         {templatesError ? <p className="px-4 py-2 text-caption text-pen-pink" data-testid="team-templates-error">{templatesError}</p> : null}

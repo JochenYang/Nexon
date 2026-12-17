@@ -29,6 +29,8 @@ export interface TeamSettings {
   worker_soft_limit: number;
   worker_hard_limit: number;
   default_worker_mode: TeamWorkerDefaultMode;
+  /** Close an idle Worker's controller after this many minutes; 0 keeps it open. */
+  worker_idle_release_minutes: number;
 }
 
 /** A worker as a caller names it (internal camelCase shape is converted to JSON snake_case). */
@@ -119,6 +121,7 @@ export const DEFAULT_TEAM_SETTINGS: TeamSettings = {
   worker_soft_limit: 5,
   worker_hard_limit: 8,
   default_worker_mode: "inherit",
+  worker_idle_release_minutes: 30,
 };
 
 export const MAX_TEAMS = 200;
@@ -207,6 +210,8 @@ export function validateTeamSettings(input: unknown): TeamSettings {
   const rawSoft = input.worker_soft_limit === undefined ? DEFAULT_TEAM_SETTINGS.worker_soft_limit : input.worker_soft_limit;
   const rawHard = input.worker_hard_limit === undefined ? DEFAULT_TEAM_SETTINGS.worker_hard_limit : input.worker_hard_limit;
   const rawMode = input.default_worker_mode === undefined ? DEFAULT_TEAM_SETTINGS.default_worker_mode : input.default_worker_mode;
+  const rawIdle = input.worker_idle_release_minutes === undefined
+    ? DEFAULT_TEAM_SETTINGS.worker_idle_release_minutes : input.worker_idle_release_minutes;
   if (typeof rawSoft !== "number" || !Number.isInteger(rawSoft) || rawSoft < 1 || rawSoft > 16) {
     throw new TeamError(400, "worker_soft_limit must be an integer from 1 to 16.", "team-settings-invalid");
   }
@@ -223,10 +228,14 @@ export function validateTeamSettings(input: unknown): TeamSettings {
       "team-settings-invalid",
     );
   }
+  if (typeof rawIdle !== "number" || !Number.isInteger(rawIdle) || rawIdle < 0 || rawIdle > 1440) {
+    throw new TeamError(400, "worker_idle_release_minutes must be an integer from 0 to 1440.", "team-settings-invalid");
+  }
   return {
     worker_soft_limit: rawSoft,
     worker_hard_limit: rawHard,
     default_worker_mode: rawMode,
+    worker_idle_release_minutes: rawIdle,
   };
 }
 

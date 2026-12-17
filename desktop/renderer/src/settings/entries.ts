@@ -141,6 +141,7 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["teamDefaultMode", ["team", "worker", "mode", "permission", "默认", "权限"]],
     ["teamSoftLimit", ["team", "worker", "soft", "limit", "软上限"]],
     ["teamHardLimit", ["team", "worker", "hard", "limit", "硬上限"]],
+    ["teamIdleRelease", ["team", "worker", "idle", "release", "空闲", "释放"]],
     ["teamTemplateName", ["team", "template", "name", "模板", "名称"]],
     ["teamTemplateDelete", ["team", "template", "delete", "remove", "模板", "删除"]],
   ]),

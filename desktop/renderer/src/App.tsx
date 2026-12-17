@@ -1406,7 +1406,9 @@ function Workbench({ settings, changeSetting }: {
   }, [loadTeams, loadOverview]);
   useEffect(() => { void loadTeams(); }, [loadTeams, sessionId]);
   useEffect(() => {
-    const timer = window.setInterval(() => void loadTeams(), 3000);
+    // SSE `team_changed` refreshes on every real change; this is only a slow fallback for a
+    // dropped stream or a change made in another window, so idle pages do not read the store often.
+    const timer = window.setInterval(() => void loadTeams(), 15_000);
     return () => window.clearInterval(timer);
   }, [loadTeams]);
 
@@ -5311,9 +5313,19 @@ function TeamMessageRow({ user }: { user: Extract<Item, { kind: "user" }> }) {
           </Button>
         ) : null}
       </div>
-      <div className="mt-1 whitespace-pre-wrap break-words text-body leading-relaxed text-foreground">{user.text}</div>
+      <div className="prose prose-sm mt-1 max-w-none break-words text-body leading-relaxed text-foreground [overflow-wrap:anywhere] dark:prose-invert">
+        <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownCode}>
+          {teamMessageBody(user.text)}
+        </ReactMarkdown>
+      </div>
     </div>
   );
+}
+
+/** The host prefix already appears in the row header; drop it from the rendered body. */
+function teamMessageBody(text: string): string {
+  const stripped = text.replace(/^\[From (?:Lead|Worker)[^\]]*\]\s*/, "");
+  return stripped.trim() ? stripped : text;
 }
 
 const PersonMessage = memo(function PersonMessage({ user, attachments, sessionId, busy, onRetract }: {

@@ -9,12 +9,17 @@
 import { useMemo, useState } from "react";
 import {
   Archive,
+  ArrowDown,
+  ArrowUp,
+  CheckSquare,
+  ChevronsUp,
   CircleAlert,
   Clock3,
   FolderGit2,
   MessageSquareText,
   PauseCircle,
   Pencil,
+  Square,
   Trash2,
   UserPlus,
   UsersRound,
@@ -29,6 +34,7 @@ import { cn } from "@/lib/utils";
 import { useSettingsStrings } from "@/settings/use-settings-strings";
 import { TeamMemberFields } from "@/components/teams/team-member-fields";
 import { TeamCreateDialog } from "@/components/teams/team-create-dialog";
+import { TeamSplitDialog } from "@/components/teams/team-split-dialog";
 
 export interface TeamPanelProps {
   sessionId: string | null;
@@ -64,6 +70,10 @@ export function TeamPanel({
   const [message, setMessage] = useState("");
   const [delivery, setDelivery] = useState<"queue" | "steer">("queue");
   const [editSpec, setEditSpec] = useState<TeamWorkerSpec>({ role: "developer", label: "" });
+  const [queueSelection, setQueueSelection] = useState<Record<string, string[]>>({});
+  const [queueEdit, setQueueEdit] = useState<{ worker: TeamWorkerView; item: { id: string; text: string } } | null>(null);
+  const [queueText, setQueueText] = useState("");
+  const [splitWorker, setSplitWorker] = useState<TeamWorkerView | null>(null);
   const leadId = team?.lead_session_id ?? (sessionId ?? null);
 
   const running = useMemo(() => team?.workers.filter((worker) => worker.status === "running").length ?? 0, [team]);
@@ -111,6 +121,23 @@ export function TeamPanel({
       }
       setDialog(null);
       setMessage("");
+    });
+  };
+  const submitQueueEdit = async () => {
+    if (!queueEdit || !leadId || !queueText.trim()) return;
+    await run("queue-edit", async () => {
+      await api.controlTeamWorker(leadId, "queue_edit", {
+        worker: queueEdit.worker.id,
+        queue_id: queueEdit.item.id,
+        message: queueText.trim(),
+      });
+      setQueueEdit(null);
+    });
+  };
+  const toggleQueueSelection = (workerId: string, queueId: string) => {
+    setQueueSelection((current) => {
+      const list = current[workerId] ?? [];
+      return { ...current, [workerId]: list.includes(queueId) ? list.filter((id) => id !== queueId) : [...list, queueId] };
     });
   };
   const submitEdit = async () => {
@@ -188,6 +215,8 @@ export function TeamPanel({
       ) : team.workers.map((worker) => {
         const current = worker.session_id === sessionId;
         const queue = worker.queued ?? [];
+        const selected = queueSelection[worker.id] ?? [];
+        const selectedIds = queue.filter((item) => selected.includes(item.id)).map((item) => item.id);
         return (
           <article
             key={worker.id}
@@ -232,31 +261,86 @@ export function TeamPanel({
             </div>
             {queue.length > 0 ? (
               <ul className="mt-2 space-y-1 border-t border-border/70 pt-1.5" data-testid={`team-queue-${worker.id}`}>
-                {queue.map((item) => (
-                  <li key={item.id} className="flex items-center gap-1.5 text-caption text-muted-foreground">
-                    <span className="min-w-0 flex-1 truncate" title={item.text}>{item.text}</span>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      data-testid={`team-queue-promote-${item.id}`}
-                      disabled={Boolean(busy)}
-                      onClick={() => void run(`promote-${item.id}`, () => api.controlTeamWorker(team.lead_session_id, "queue_promote", { worker: worker.id, queue_id: item.id }))}
-                    >
-                      {t("teamQueuePromote")}
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      aria-label={t("teamQueueCancel")}
-                      title={t("teamQueueCancel")}
-                      data-testid={`team-queue-cancel-${item.id}`}
-                      disabled={Boolean(busy)}
-                      onClick={() => void run(`cancel-${item.id}`, () => api.controlTeamWorker(team.lead_session_id, "queue_cancel", { worker: worker.id, queue_id: item.id }))}
-                    >
-                      <Trash2 className="size-icon-xs" aria-hidden="true" />
+                {queue.map((item) => {
+                  const chosen = selected.includes(item.id);
+                  return (
+                    <li key={item.id} className="flex flex-wrap items-center gap-1 text-caption text-muted-foreground">
+                      <Button
+                        size="sm"
+                        variant={chosen ? "secondary" : "ghost"}
+                        aria-label={t("teamQueueSelect")}
+                        aria-pressed={chosen}
+                        title={t("teamQueueSelect")}
+                        data-testid={`team-queue-select-${item.id}`}
+                        disabled={Boolean(busy)}
+                        onClick={() => toggleQueueSelection(worker.id, item.id)}
+                      >
+                        {chosen
+                          ? <CheckSquare className="size-icon-xs" aria-hidden="true" />
+                          : <Square className="size-icon-xs" aria-hidden="true" />}
+                      </Button>
+                      <span className="min-w-0 flex-1 truncate" title={item.text}>{item.text}</span>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        aria-label={t("teamQueueEdit")}
+                        title={t("teamQueueEdit")}
+                        data-testid={`team-queue-edit-${item.id}`}
+                        disabled={Boolean(busy)}
+                        onClick={() => { setQueueEdit({ worker, item }); setQueueText(item.text); setFailure(null); }}
+                      >
+                        <Pencil className="size-icon-xs" aria-hidden="true" />
+                      </Button>
+                      <Button size="sm" variant="ghost" aria-label={t("teamQueueUp")} title={t("teamQueueUp")}
+                        data-testid={`team-queue-up-${item.id}`} disabled={Boolean(busy)}
+                        onClick={() => void run(`q-up-${item.id}`, () => api.controlTeamWorker(team.lead_session_id, "queue_move", { worker: worker.id, queue_id: item.id, direction: "up" }))}>
+                        <ArrowUp className="size-icon-xs" aria-hidden="true" />
+                      </Button>
+                      <Button size="sm" variant="ghost" aria-label={t("teamQueueDown")} title={t("teamQueueDown")}
+                        data-testid={`team-queue-down-${item.id}`} disabled={Boolean(busy)}
+                        onClick={() => void run(`q-down-${item.id}`, () => api.controlTeamWorker(team.lead_session_id, "queue_move", { worker: worker.id, queue_id: item.id, direction: "down" }))}>
+                        <ArrowDown className="size-icon-xs" aria-hidden="true" />
+                      </Button>
+                      <Button size="sm" variant="ghost" aria-label={t("teamQueueTop")} title={t("teamQueueTop")}
+                        data-testid={`team-queue-top-${item.id}`} disabled={Boolean(busy)}
+                        onClick={() => void run(`q-top-${item.id}`, () => api.controlTeamWorker(team.lead_session_id, "queue_top", { worker: worker.id, queue_id: item.id }))}>
+                        <ChevronsUp className="size-icon-xs" aria-hidden="true" />
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        data-testid={`team-queue-promote-${item.id}`}
+                        disabled={Boolean(busy)}
+                        onClick={() => void run(`promote-${item.id}`, () => api.controlTeamWorker(team.lead_session_id, "queue_promote", { worker: worker.id, queue_id: item.id }))}
+                      >
+                        {t("teamQueuePromote")}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        aria-label={t("teamQueueCancel")}
+                        title={t("teamQueueCancel")}
+                        data-testid={`team-queue-cancel-${item.id}`}
+                        disabled={Boolean(busy)}
+                        onClick={() => void run(`cancel-${item.id}`, () => api.controlTeamWorker(team.lead_session_id, "queue_cancel", { worker: worker.id, queue_id: item.id }))}
+                      >
+                        <Trash2 className="size-icon-xs" aria-hidden="true" />
+                      </Button>
+                    </li>
+                  );
+                })}
+                {selectedIds.length >= 2 ? (
+                  <li className="flex items-center justify-between gap-2 pt-1">
+                    <span className="text-caption text-tertiary">{t("teamQueueMergeHint")}</span>
+                    <Button size="sm" variant="outline" data-testid={`team-queue-merge-${worker.id}`} disabled={Boolean(busy)}
+                      onClick={() => void run(`q-merge-${worker.id}`, async () => {
+                        await api.controlTeamWorker(team.lead_session_id, "queue_merge", { worker: worker.id, queue_ids: selectedIds });
+                        setQueueSelection((state) => ({ ...state, [worker.id]: [] }));
+                      })}>
+                      {t("teamQueueMerge")}
                     </Button>
                   </li>
-                ))}
+                ) : null}
               </ul>
             ) : null}
             <div className="mt-2 flex flex-wrap items-center gap-1">
@@ -279,6 +363,9 @@ export function TeamPanel({
               <Button size="sm" variant="ghost" data-testid={`team-worker-edit-${worker.id}`} disabled={Boolean(busy)} onClick={() => openEdit(worker)}>
                 <Pencil className="size-icon-xs" aria-hidden="true" />
                 {t("teamEdit")}
+              </Button>
+              <Button size="sm" variant="ghost" data-testid={`team-worker-split-${worker.id}`} disabled={Boolean(busy)} onClick={() => setSplitWorker(worker)}>
+                {t("teamSplit")}
               </Button>
               {!worker.focused && team.workers.length > 1 ? (
                 <Button size="sm" variant="ghost" data-testid={`team-worker-focus-${worker.id}`} disabled={Boolean(busy)}
@@ -382,6 +469,38 @@ export function TeamPanel({
           </div>
         </CenterMorphModalContent>
       </CenterMorphModal>
+      <CenterMorphModal open={queueEdit !== null} onOpenChange={(next) => { if (!next) setQueueEdit(null); }}>
+        <CenterMorphModalContent
+          ariaLabel={t("teamQueueEditTitle")}
+          className="w-full max-w-lg border border-border bg-card p-0 shadow-elevation-high"
+        >
+          <div className="space-y-3 p-5" data-testid="team-queue-edit-dialog">
+            <h2 className="font-serif text-title">{t("teamQueueEditTitle")}</h2>
+            <Textarea
+              data-testid="team-queue-edit-input"
+              value={queueText}
+              onChange={setQueueText}
+              className="[&_textarea]:min-h-24 [&_textarea]:text-body"
+              autoFocus
+            />
+            {failure ? <p className="text-caption text-pen-pink" data-testid="team-dialog-error">{failure}</p> : null}
+            <div className="flex justify-end gap-2">
+              <Button size="sm" variant="ghost" disabled={Boolean(busy)} onClick={() => setQueueEdit(null)}>{t("teamCancel")}</Button>
+              <Button size="sm" variant="outline" data-testid="team-queue-edit-submit" disabled={Boolean(busy) || !queueText.trim()} onClick={() => void submitQueueEdit()}>
+                {t("teamQueueSave")}
+              </Button>
+            </div>
+          </div>
+        </CenterMorphModalContent>
+      </CenterMorphModal>
+      <TeamSplitDialog
+        open={splitWorker !== null}
+        onOpenChange={(next) => { if (!next) setSplitWorker(null); }}
+        leadSessionId={team.lead_session_id}
+        leadTitle={session?.team?.role === "worker" ? "" : (session?.title ?? "")}
+        worker={splitWorker}
+        onOpenSession={(id) => { setSplitWorker(null); onOpenSession(id); }}
+      />
     </div>
   );
 }

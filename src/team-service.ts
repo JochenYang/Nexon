@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import { oneLine } from "./text.js";
 import { teamPromptText } from "./prompt.js";
@@ -9,6 +10,7 @@ import { getProvider } from "./providers/store.js";
 import type { TeamMessageSender } from "./agent.js";
 import {
   MAX_TEAMS,
+  MAX_SAVED_TEMPLATES,
   TeamError,
   newTeamId,
   newWorkerId,
@@ -52,6 +54,8 @@ export interface TeamServiceDeps {
   refreshTeamContext?(sessionId: string): void;
   /** An already-open controller, without creating one (restart reconciliation). */
   peekController?(id: string): SessionController | null;
+  /** Close and forget an idle Worker's controller when nothing is viewing it; false if busy/viewed. */
+  releaseController?(id: string): boolean;
 }
 
 export interface CreateWorkerResult {
@@ -175,6 +179,8 @@ export class TeamService {
   private readonly unsubscribes = new Map<string, () => void>();
   /** Worker ids that already sent an explicit report in the current turn. */
   private readonly explicitReports = new Set<string>();
+  /** In-memory last-activity clock per open controller, for idle release. */
+  private readonly lastActivity = new Map<string, number>();
 
   constructor(deps: TeamServiceDeps) {
     this.deps = deps;
@@ -186,6 +192,46 @@ export class TeamService {
       try { off(); } catch { /* already closed */ }
     }
     this.unsubscribes.clear();
+    this.lastActivity.clear();
+  }
+
+  /** Forget a controller that was closed by idle release; the next use opens a fresh one. */
+  forgetController(sessionId: string): void {
+    const off = this.unsubscribes.get(sessionId);
+    if (off) {
+      try { off(); } catch { /* already closed */ }
+      this.unsubscribes.delete(sessionId);
+    }
+    this.lastActivity.delete(sessionId);
+  }
+
+  /**
+   * Close idle Worker controllers after the configured quiet minutes (0 keeps them open). The
+   * session, transcript and worktree stay; only the in-memory controller is dropped, so the next
+   * message opens it again. A busy or currently viewed Worker is never released.
+   */
+  sweepIdleWorkers(now = Date.now()): number {
+    const read = this.readData();
+    if (read.error) return 0;
+    const minutes = read.data.settings.worker_idle_release_minutes;
+    if (typeof minutes !== "number" || minutes <= 0) return 0;
+    if (!this.deps.releaseController) return 0;
+    const cutoff = now - minutes * 60_000;
+    let released = 0;
+    for (const team of read.data.teams) {
+      if (team.status !== "active") continue;
+      for (const worker of team.workers) {
+        const controller = this.deps.peekController?.(worker.session_id) ?? null;
+        if (!controller || controller.hasActiveWork()) continue;
+        const last = this.lastActivity.get(worker.session_id);
+        if (last === undefined || last > cutoff) continue;
+        if (this.deps.releaseController(worker.session_id)) {
+          this.forgetController(worker.session_id);
+          released += 1;
+        }
+      }
+    }
+    return released;
   }
 
   // ---------------------------------------------------------------- lookups
@@ -363,6 +409,10 @@ export class TeamService {
           worker: typeof row.worker === "string" ? row.worker : undefined,
           changes: row.changes,
           queueId: typeof row.queue_id === "string" ? row.queue_id : undefined,
+          queueIds: Array.isArray(row.queue_ids) ? row.queue_ids.filter((id): id is string => typeof id === "string") : undefined,
+          message: typeof row.message === "string" ? row.message : undefined,
+          direction: typeof row.direction === "string" ? row.direction : undefined,
+          position: typeof row.position === "number" ? row.position : undefined,
         });
       } else {
         return { ok: false, text: `[nexon] unknown team tool "${name}".` };
@@ -381,39 +431,51 @@ export class TeamService {
    */
   private describeLeadTool(name: string, args: unknown): string | undefined {
     const row = isRecord(args) ? args : {};
+    const clean = (value: unknown, max = 80): string => oneLine(String(value ?? "")).slice(0, max);
     const specText = (raw: unknown, index: number): string => {
       if (!isRecord(raw)) return `#${index + 1}`;
-      const bits = [`role=${String(raw.role ?? "")}`, `label=${String(raw.label ?? "")}`];
-      if (typeof raw.mode === "string" && raw.mode) bits.push(`mode=${raw.mode}`);
+      const bits = [`role=${clean(raw.role)}`, `label=${clean(raw.label)}`];
+      if (typeof raw.mode === "string" && raw.mode) bits.push(`mode=${clean(raw.mode, 20)}`);
       if (raw.worktree === true) {
-        bits.push(`worktree${typeof raw.source_branch === "string" && raw.source_branch ? `(${raw.source_branch})` : ""}`);
+        bits.push(`worktree${typeof raw.source_branch === "string" && raw.source_branch ? `(${clean(raw.source_branch)})` : ""}`);
       }
-      if (typeof raw.working_dir === "string" && raw.working_dir) bits.push(`dir=${raw.working_dir}`);
-      if (typeof raw.model === "string" && raw.model) bits.push(`model=${raw.model}`);
+      if (typeof raw.working_dir === "string" && raw.working_dir) bits.push(`dir=${clean(raw.working_dir, 200)}`);
+      if (typeof raw.model === "string" && raw.model) bits.push(`model=${clean(raw.model)}`);
       if (typeof raw.initial_task === "string" && raw.initial_task.trim()) {
-        bits.push(`task="${raw.initial_task.trim().slice(0, 60)}"`);
+        bits.push(`task="${clean(raw.initial_task.trim(), 60)}"`);
       }
       return `#${index + 1} ${bits.join(" ")}`;
     };
     if (name === "start_team" || name === "create_workers") {
       const bits: string[] = [];
       if (typeof row.default_worker_mode === "string" && row.default_worker_mode) {
-        bits.push(`default_mode=${row.default_worker_mode}`);
+        bits.push(`default_mode=${clean(row.default_worker_mode, 20)}`);
       }
       const saved = typeof row.saved_team_id === "string" ? row.saved_team_id.trim() : "";
       if (saved) {
         const read = this.readData();
         const template = read.error ? undefined : read.data.saved_teams.find((entry) => entry.id === saved);
         bits.push(template
-          ? `template "${template.name}": ${template.members.map(specText).join("; ")}`
-          : `template ${saved}`);
+          ? `template "${clean(template.name)}": ${template.members.slice(0, 50).map(specText).join("; ")}`
+          : `template ${clean(saved)}`);
       }
-      if (Array.isArray(row.workers)) bits.push(`workers: ${row.workers.map(specText).join("; ")}`);
+      if (Array.isArray(row.workers)) bits.push(`workers: ${row.workers.slice(0, 50).map(specText).join("; ")}`);
       return bits.length ? `${name}: ${bits.join(" | ")}` : undefined;
     }
     if (name === "team_control" && row.action === "update" && typeof row.worker === "string" && isRecord(row.changes)) {
-      return `team_control update ${row.worker}: ${Object.entries(row.changes)
-        .map(([key, value]) => `${key}=${String(value).slice(0, 80)}`).join(", ")}`;
+      return `team_control update ${clean(row.worker)}: ${Object.entries(row.changes)
+        .map(([key, value]) => `${clean(key, 30)}=${clean(value, 80)}`).join(", ")}`;
+    }
+    if (name === "team_control" && (row.action === "queue_edit" || row.action === "queue_merge" || row.action === "queue_top" || row.action === "queue_move")) {
+      const target = typeof row.worker === "string" ? clean(row.worker) : "";
+      const extra = row.action === "queue_edit" && typeof row.message === "string"
+        ? ` text="${clean(row.message)}"`
+        : row.action === "queue_merge" && Array.isArray(row.queue_ids)
+          ? ` ids=${row.queue_ids.slice(0, 20).map((id) => clean(id, 64)).join(",")}`
+          : row.action === "queue_move"
+            ? ` direction=${clean(row.direction ?? row.position ?? "", 20)}`
+            : "";
+      return `team_control ${row.action} ${target}${extra}`;
     }
     return undefined;
   }
@@ -428,6 +490,85 @@ export class TeamService {
     }
     const row = isRecord(args) ? args : {};
     try {
+      if (name === "read_lead") {
+        const location = this.workerLocationForSession(workerSessionId);
+        if (!location) throw new TeamError(409, "This conversation is not an active Worker.", "worker-not-found");
+        const lead = this.deps.getRecord(location.team.lead_session_id);
+        if (!lead) throw new TeamError(404, "The Lead session no longer exists.", "lead-not-found");
+        const rawLimit = typeof row.limit === "number" && Number.isFinite(row.limit) ? Math.trunc(row.limit) : 12;
+        const limit = Math.max(1, Math.min(30, rawLimit));
+        const history: Array<{ role: string; text: string; at?: number; from?: string; sender?: unknown }> = [];
+        const controller = this.deps.peekController?.(lead.id) ?? null;
+        try {
+          const journal = path.join(this.deps.store.dir(lead.id), "log", "journal.jsonl");
+          // Read only the tail of a possibly large journal: the bounded result must not cost a
+          // whole-file synchronous parse on every Worker call.
+          const size = fs.statSync(journal).size;
+          const maxBytes = 256 * 1024;
+          const start = Math.max(0, size - maxBytes);
+          const length = size - start;
+          const buffer = Buffer.alloc(length);
+          const fd = fs.openSync(journal, "r");
+          try { fs.readSync(fd, buffer, 0, length, start); } finally { fs.closeSync(fd); }
+          let raw = buffer.toString("utf8");
+          if (start > 0) {
+            const newline = raw.indexOf("\n");
+            raw = newline >= 0 ? raw.slice(newline + 1) : "";
+          }
+          const rows: Array<{ role: string; text: string; at?: number; n?: number }> = [];
+          const teamCreatedAt = location.team.created_at / 1000;
+          const withdrawn = new Set<number>();
+          for (const line of raw.split(/\r?\n/)) {
+            if (!line.trim()) continue;
+            let event: Record<string, unknown>;
+            try { event = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
+            if (event.type === "steer_withdrawn" && typeof event.n === "number") {
+              withdrawn.add(event.n);
+              continue;
+            }
+            // Only the Lead's own visible replies after this team was opened: the person's private
+            // messages and other Workers' reports are not the Worker's to read.
+            if (event.type !== "assistant") continue;
+            if (typeof event.at === "number" && event.at + 1 < teamCreatedAt) continue;
+            const text = typeof event.text === "string" ? event.text.trim() : "";
+            if (!text) continue;
+            rows.push({
+              role: "assistant",
+              text: text.length > 1500 ? `${text.slice(0, 1497)}...` : text,
+              ...(typeof event.at === "number" && Number.isFinite(event.at) ? { at: event.at } : {}),
+            });
+          }
+          history.push(...rows.filter((row) => row.n === undefined || !withdrawn.has(row.n)).slice(-limit));
+        } catch { /* a Lead without a journal yet has no history to read */ }
+        if (history.length === 0) {
+          // A provider that answered without streaming leaves no assistant journal row; the
+          // controller still holds its last reply in memory, so the Worker sees that instead.
+          const reply = controller?.lastTurnReply().trim() ?? "";
+          if (reply) history.push({ role: "assistant", text: reply.length > 1500 ? `${reply.slice(0, 1497)}...` : reply });
+        }
+        const queue = { total: 0, from_worker: 0, from_lead: 0 };
+        if (controller) {
+          const state = controller.state();
+          const raw = Array.isArray(state.queued_messages) ? state.queued_messages as Array<Record<string, unknown>> : [];
+          for (const entry of raw) {
+            if (entry.source === "worker") { queue.from_worker += 1; queue.total += 1; }
+            else if (entry.source === "lead") { queue.from_lead += 1; queue.total += 1; }
+          }
+        }
+        const text = JSON.stringify({
+          lead: {
+            session_id: lead.id,
+            title: lead.title ?? "",
+            mode: lead.mode ?? "confirm",
+            cwd: lead.cwd,
+            archived: lead.archived === true,
+            busy: controller?.busy === true,
+          },
+          history,
+          queue,
+        });
+        return { ok: true, text: text.length > MAX_MESSAGE_CHARS * 2 ? `${text.slice(0, MAX_MESSAGE_CHARS * 2)}...` : text };
+      }
       if (typeof row.message !== "string" || !row.message.trim()) {
         throw new TeamError(400, "send_to_lead needs a non-empty message.", "team-invalid");
       }
@@ -607,7 +748,15 @@ export class TeamService {
         results.push({ ok: false, role: spec.role, label: spec.label, error: "That working directory is not trusted; the person must open or trust it first." });
         continue;
       }
-      if (opts.fromTool && !candidate.fromTemplate && spec.mode === "full") {
+      if (candidate.fromTemplate && spec.workdir && !isTrusted(spec.workdir, this.home)) {
+        results.push({ ok: false, role: spec.role, label: spec.label, error: "That template working directory is not trusted; open or trust it first." });
+        continue;
+      }
+      const mode = resolveWorkerMode(
+        spec.mode, candidate.fromTemplate, opts.allowFullFromTemplate === true,
+        team.default_worker_mode, lead.mode ?? "confirm",
+      );
+      if (opts.fromTool && mode === "full") {
         results.push({ ok: false, role: spec.role, label: spec.label, error: "Full access cannot be granted by a model tool; the person must set it in the team panel." });
         continue;
       }
@@ -625,14 +774,6 @@ export class TeamService {
       }
       const sessionId = sessionInfo.id;
       const workerId = newWorkerId();
-      const mode = resolveWorkerMode(
-        spec.mode, candidate.fromTemplate, opts.allowFullFromTemplate === true,
-        team.default_worker_mode, lead.mode ?? "confirm",
-      );
-      if (opts.fromTool && mode === "full") {
-        results.push({ ok: false, role: spec.role, label: spec.label, error: "Full access cannot be granted by a model tool; the person must set it in the team panel." });
-        continue;
-      }
       let worker: TeamWorkerView;
       let initialTask: { result: string; queueId?: string; error?: string } | undefined;
       try {
@@ -978,7 +1119,10 @@ export class TeamService {
   control(
     leadSessionId: string,
     action: string,
-    args: { worker?: string; changes?: unknown; queueId?: string } = {},
+    args: {
+      worker?: string; changes?: unknown; queueId?: string; queueIds?: string[];
+      message?: string; direction?: string; position?: number;
+    } = {},
   ): Record<string, unknown> {
     if (typeof action !== "string" || action === "") throw new TeamError(400, "An action is required.", "team-invalid");
     const team = this.requireOpenTeam(leadSessionId);
@@ -1115,6 +1259,88 @@ export class TeamService {
       this.notifyChanged(updated);
       return { team: updated, worker: this.workerFromStore(currentTeam.id, worker.id) ?? worker };
     }
+    const queueInput = (): string => {
+      if (typeof args.queueId !== "string" || args.queueId === "") {
+        throw new TeamError(400, "queue_id is required.", "team-invalid");
+      }
+      return args.queueId;
+    };
+    if (action === "queue_edit" || action === "queue_merge" || action === "queue_top" || action === "queue_move") {
+      const { team: currentTeam, worker } = this.resolveWorker(leadSessionId, workerTarget);
+      const controller = this.deps.controller(worker.session_id);
+      if (!controller) throw new TeamError(409, "The Worker session is not available.", "worker-session-unavailable");
+      const queued = this.queuedSnapshot(controller.state());
+      const refresh = () => {
+        this.syncWorkerQueue(currentTeam.id, worker.id, controller, false);
+        const refreshedTeam = this.teamFromStore(currentTeam.id) ?? currentTeam;
+        const refreshed = this.workerFromStore(currentTeam.id, worker.id) ?? worker;
+        this.notifyChanged(refreshedTeam);
+        return { refreshedTeam, refreshed };
+      };
+      if (action === "queue_edit") {
+        const id = queueInput();
+        if (!queued.some((row) => row.id === id)) throw new TeamError(404, "That message is not queued for this Worker.", "queue-not-found");
+        const existing = queued.find((row) => row.id === id)!;
+        const clean = String(args.message ?? "").trim();
+        if (!clean) throw new TeamError(400, "The replacement text is required.", "team-invalid");
+        const prefix = /^\[From (?:Lead|Worker)[^\]]*\]\s*/.exec(existing.text)?.[0] ?? "";
+        const finalText = prefix && !clean.startsWith(prefix) ? `${prefix}${clean}` : clean;
+        if (finalText.length > MAX_MESSAGE_CHARS) throw new TeamError(400, `The message exceeds ${MAX_MESSAGE_CHARS} characters.`, "team-invalid");
+        const edited = controller.editExternalQueued(id, finalText);
+        if (!edited.ok) throw new TeamError(edited.code === "queue-not-found" ? 404 : 409, edited.error, edited.code);
+        const { refreshedTeam, refreshed } = refresh();
+        return { team: refreshedTeam, worker: refreshed, edited: id, text: edited.entry.text };
+      }
+      if (action === "queue_merge") {
+        const ids = Array.isArray(args.queueIds) ? args.queueIds : [];
+        if (ids.length < 2 || ids.some((id) => typeof id !== "string" || id === "")) {
+          throw new TeamError(400, "queue_ids must name at least two queued messages.", "team-invalid");
+        }
+        if (ids.some((id) => !queued.some((row) => row.id === id))) {
+          throw new TeamError(404, "A message named for merging is not queued for this Worker.", "queue-not-found");
+        }
+        const merged = controller.mergeExternalQueued(ids as string[], MAX_MESSAGE_CHARS);
+        if (!merged.ok) throw new TeamError(merged.code === "queue-not-found" ? 404 : 409, merged.error, merged.code);
+        const { refreshedTeam, refreshed } = refresh();
+        return { team: refreshedTeam, worker: refreshed, merged: merged.id, removed: merged.removed };
+      }
+      const id = queueInput();
+      if (!queued.some((row) => row.id === id)) throw new TeamError(404, "That message is not queued for this Worker.", "queue-not-found");
+      const state = controller.state();
+      const raw = Array.isArray(state.queued_messages) ? state.queued_messages as Array<{ id?: unknown }> : [];
+      const allIds = raw.map((row) => typeof row.id === "string" ? row.id : "").filter(Boolean);
+      // Reorder only the team's own queued entries inside the slots they already occupy, so a
+      // person's hidden queued messages keep their exact positions and relative order.
+      const visibleIds = queued.map((row) => row.id);
+      const at = visibleIds.indexOf(id);
+      if (at < 0) throw new TeamError(404, "That message is not queued for this Worker.", "queue-not-found");
+      let target = at;
+      if (action === "queue_top") target = 0;
+      else {
+        const direction = typeof args.direction === "string" ? args.direction : "";
+        if (direction === "top") target = 0;
+        else if (direction === "bottom") target = visibleIds.length - 1;
+        else if (direction === "up") target = Math.max(0, at - 1);
+        else if (direction === "down") target = Math.min(visibleIds.length - 1, at + 1);
+        else if (typeof args.position === "number" && Number.isFinite(args.position)) {
+          target = Math.max(0, Math.min(visibleIds.length - 1, Math.trunc(args.position)));
+        } else {
+          throw new TeamError(400, "queue_move needs a direction (up, down, top, bottom) or position.", "team-invalid");
+        }
+      }
+      if (target !== at) {
+        const nextVisible = [...visibleIds];
+        nextVisible.splice(at, 1);
+        nextVisible.splice(target, 0, id);
+        const visibleSet = new Set(visibleIds);
+        let visibleIndex = 0;
+        const next = allIds.map((entry) => visibleSet.has(entry) ? nextVisible[visibleIndex++] : entry);
+        const moved = controller.reorderQueue(next);
+        if (!moved.ok) throw new TeamError(moved.code === "queue-mismatch" ? 409 : 400, moved.error, moved.code);
+      }
+      const { refreshedTeam, refreshed } = refresh();
+      return { team: refreshedTeam, worker: refreshed, moved: id, position: target };
+    }
     if (action === "queue_cancel" || action === "queue_promote") {
       if (typeof args.queueId !== "string" || args.queueId === "") {
         throw new TeamError(400, "queue_id is required.", "team-invalid");
@@ -1193,6 +1419,7 @@ export class TeamService {
   attachController(controller: SessionController): void {
     if (this.attached.has(controller)) return;
     this.attached.add(controller);
+    this.lastActivity.set(controller.id, Date.now());
     const previous = this.unsubscribes.get(controller.id);
     if (previous) {
       try { previous(); } catch { /* already closed */ }
@@ -1210,6 +1437,7 @@ export class TeamService {
   private onControllerEvent(controller: SessionController, event: { type?: string; [key: string]: unknown }): void {
     const type = typeof event.type === "string" ? event.type : "";
     if (!RELEVANT_EVENTS.has(type)) return;
+    this.lastActivity.set(controller.id, Date.now());
     const located = this.workerLocationForSession(controller.id);
     if (!located) return;
     const { team, worker } = located;
@@ -1554,5 +1782,58 @@ export class TeamService {
       return next;
     });
     return saved.map((row) => savedTeamToJson(row));
+  }
+
+  /** Portable snapshot of saved team templates for moving between projects or machines. */
+  exportTemplates(): { version: 1; templates: Array<{ name: string; members: unknown }> } {
+    const read = this.readData();
+    if (read.error) throw new TeamError(500, `${read.error}; refusing to read the team store.`, "team-store-corrupt");
+    return {
+      version: 1,
+      templates: read.data.saved_teams.map((row) => ({
+        name: row.name,
+        // Local folders and provider ids are machine-specific; a portable export leaves them out
+        // so importing elsewhere inherits the local defaults instead of failing on a foreign path.
+        members: (savedTeamToJson(row).members as Array<Record<string, unknown>>).map((member) => {
+          const clean = { ...member };
+          delete clean.working_dir;
+          delete clean.provider_id;
+          return clean;
+        }),
+      })),
+    };
+  }
+
+  /** Import portable templates as new entries; duplicate names get a numeric suffix. */
+  importTemplates(input: unknown): { templates: Record<string, unknown>[]; imported: number } {
+    if (!isRecord(input) || !Array.isArray(input.templates)) {
+      throw new TeamError(400, "Import needs a templates array.", "team-template-invalid");
+    }
+    if (input.templates.length === 0) throw new TeamError(400, "No templates to import.", "team-template-invalid");
+    if (input.templates.length > 100) throw new TeamError(400, "At most 100 templates can be imported at once.", "team-template-invalid");
+    const raw = input.templates;
+    const saved = mutateTeamStore(this.home, (data) => {
+      const existing = data.saved_teams;
+      if (existing.length + raw.length > MAX_SAVED_TEMPLATES) {
+        throw new TeamError(400, `At most ${MAX_SAVED_TEMPLATES} saved team templates may be stored.`, "team-limit");
+      }
+      const names = new Set(existing.map((row) => row.name.toLowerCase()));
+      const inputs: Array<{ name: string; members: unknown }> = [];
+      raw.forEach((row, index) => {
+        if (!isRecord(row)) throw new TeamError(400, `template ${index + 1}: must be an object.`, "team-template-invalid");
+        const name = typeof row.name === "string" && row.name.trim() ? row.name.trim().slice(0, 80) : "";
+        if (!name) throw new TeamError(400, `template ${index + 1}: name is required.`, "team-template-invalid");
+        if (!Array.isArray(row.members)) throw new TeamError(400, `template ${index + 1}: members must be an array.`, "team-template-invalid");
+        let unique = name;
+        for (let n = 2; names.has(unique.toLowerCase()); n += 1) unique = `${name.slice(0, 70)} (${n})`;
+        names.add(unique.toLowerCase());
+        inputs.push({ name: unique, members: row.members });
+      });
+      const added = validateSavedTemplates(inputs, this.home, []);
+      const next = [...existing, ...added];
+      data.saved_teams = next;
+      return { next, count: added.length };
+    });
+    return { templates: saved.next.map(savedTeamToJson), imported: saved.count };
   }
 }

@@ -131,12 +131,13 @@ test("team store: defaults, validation, atomic mutations and corrupt-file guard"
   const initial = readTeamStore(home);
   assert.equal(initial.error, undefined);
   assert.deepEqual(initial.data.settings, {
-    worker_soft_limit: 5, worker_hard_limit: 8, default_worker_mode: "inherit",
+    worker_soft_limit: 5, worker_hard_limit: 8, default_worker_mode: "inherit", worker_idle_release_minutes: 30,
   });
 
   assert.deepEqual(validateTeamSettings({ worker_soft_limit: 3, worker_hard_limit: 4, default_worker_mode: "full" }), {
-    worker_soft_limit: 3, worker_hard_limit: 4, default_worker_mode: "full",
+    worker_soft_limit: 3, worker_hard_limit: 4, default_worker_mode: "full", worker_idle_release_minutes: 30,
   });
+  assert.throws(() => validateTeamSettings({ worker_soft_limit: 5, worker_hard_limit: 8, default_worker_mode: "inherit", worker_idle_release_minutes: -1 }), /worker_idle_release_minutes/);
   assert.throws(() => validateTeamSettings({ worker_soft_limit: 0, worker_hard_limit: 8, default_worker_mode: "inherit" }), /worker_soft_limit/);
   assert.throws(() => validateTeamSettings({ worker_soft_limit: 5, worker_hard_limit: 33, default_worker_mode: "inherit" }), /worker_hard_limit/);
   assert.throws(() => validateTeamSettings({ worker_soft_limit: 9, worker_hard_limit: 8, default_worker_mode: "inherit" }), /must not exceed/);
@@ -278,7 +279,7 @@ test("team service: start, workers, modes, queue/steer/interrupt, auto report, a
 
     // Worker context only exposes send_to_lead and refuses Lead tools / nesting.
     const workerContext = hub.teams.teamContextFor(dev.session_id)!;
-    assert.deepEqual(toolNames(workerContext.definitions), ["send_to_lead"]);
+    assert.deepEqual(toolNames(workerContext.definitions), ["send_to_lead", "read_lead"]);
     const denied = await workerContext.call("start_team", {});
     assert.equal(denied.ok, false);
     assert.match(denied.text, /not available to a Worker/);
@@ -792,6 +793,36 @@ test("team routes: start, create, send, settings, templates conflict and control
     assert.equal(conflictBody.code, "revision-conflict");
     assert.equal(conflictBody.templates[0].revision, 1);
 
+    const exported = await fetch(`${base}/api/teams/templates/export`, { headers });
+    assert.equal(exported.status, 200);
+    const exportBody = await exported.json() as { templates: Array<{ name: string; members: Array<Record<string, unknown>> }> };
+    assert.equal(exportBody.templates[0].name, "ship");
+    assert.equal(Object.hasOwn(exportBody.templates[0].members[0], "working_dir"), false);
+    const imported = await fetch(`${base}/api/teams/templates/import`, {
+      method: "POST", headers,
+      body: JSON.stringify({ templates: [{ name: "ship", members: [{ role: "tester", label: "qa" }] }] }),
+    });
+    assert.equal(imported.status, 200);
+    const importedBody = await imported.json() as { imported: number; templates: Array<{ name: string }> };
+    assert.equal(importedBody.imported, 1);
+    assert.ok(importedBody.templates.some((row) => row.name === "ship (2)"));
+
+    const badEdit = await fetch(`${base}/api/teams/workers/control`, {
+      method: "POST", headers,
+      body: JSON.stringify({ session_id: lead, action: "queue_edit", worker: "rev", queue_id: "missing", message: "edited" }),
+    });
+    assert.equal(badEdit.status, 404);
+    const badMerge = await fetch(`${base}/api/teams/workers/control`, {
+      method: "POST", headers,
+      body: JSON.stringify({ session_id: lead, action: "queue_merge", worker: "rev", queue_ids: ["a", "b"] }),
+    });
+    assert.equal(badMerge.status, 404);
+    const badMove = await fetch(`${base}/api/teams/workers/control`, {
+      method: "POST", headers,
+      body: JSON.stringify({ session_id: lead, action: "queue_move", worker: "rev", queue_id: "missing", direction: "up" }),
+    });
+    assert.equal(badMove.status, 404);
+
     const control = await fetch(`${base}/api/teams/workers/control`, {
       method: "POST", headers, body: JSON.stringify({ session_id: lead, action: "focus", worker: "rev" }),
     });
@@ -897,6 +928,165 @@ test("team service: model tools refuse full access and untrusted or credential d
     const inheritedResults = (JSON.parse(inherited.text) as { results: Array<{ ok: boolean; error?: string }> }).results;
     assert.equal(inheritedResults[0].ok, false, "a model tool cannot inherit full from team defaults");
     assert.match(String(inheritedResults[0].error), /Full access/);
+  } finally {
+    hub.close();
+  }
+});
+
+test("team service: queue edit, merge, top and move act only on team messages", async () => {
+  const home = tmpDir("team-queue-ops-home");
+  const cwd = tmpDir("team-queue-ops-cwd");
+  const provider = new Scripted();
+  const { hub, store } = makeHub(home, cwd, provider);
+  try {
+    const lead = hub.create(cwd).id;
+    hub.teams.startTeam(lead);
+    const worker = hub.teams.createWorkers(lead, [{ role: "developer", label: "qw" } as TeamWorkerSpec]).results[0].worker!;
+    provider.holdNext();
+    assert.equal(hub.teams.sendToWorker(lead, "qw", "first").receipt.wake_kind, "started");
+    await until(() => hub.isBusy(worker.session_id), "worker busy");
+    const second = hub.teams.sendToWorker(lead, "qw", "second").receipt.queued_message_id!;
+    const third = hub.teams.sendToWorker(lead, "qw", "third").receipt.queued_message_id!;
+    const fourth = hub.teams.sendToWorker(lead, "qw", "fourth").receipt.queued_message_id!;
+    assert.ok(second && third && fourth);
+
+    const edited = hub.teams.control(lead, "queue_edit", { worker: "qw", queueId: second, message: "second edited" });
+    assert.equal(edited.edited, second);
+    assert.match(String(edited.text), /^\[From Lead\] second edited$/);
+    assert.match(hub.teams.resolveWorker(lead, "qw").worker.queued.find((row) => row.id === second)!.text, /second edited/);
+
+    hub.teams.control(lead, "queue_merge", { worker: "qw", queueIds: [second, third] });
+    let queue = hub.teams.resolveWorker(lead, "qw").worker.queued;
+    assert.deepEqual(queue.map((row) => row.id), [second, fourth]);
+    assert.match(queue[0].text, /second edited\n\n\[From Lead\] third/);
+
+    hub.teams.control(lead, "queue_top", { worker: "qw", queueId: fourth });
+    queue = hub.teams.resolveWorker(lead, "qw").worker.queued;
+    assert.deepEqual(queue.map((row) => row.id), [fourth, second]);
+    hub.teams.control(lead, "queue_move", { worker: "qw", queueId: fourth, direction: "down" });
+    queue = hub.teams.resolveWorker(lead, "qw").worker.queued;
+    assert.deepEqual(queue.map((row) => row.id), [second, fourth]);
+    hub.teams.control(lead, "queue_move", { worker: "qw", queueId: fourth, position: 0 });
+    queue = hub.teams.resolveWorker(lead, "qw").worker.queued;
+    assert.deepEqual(queue.map((row) => row.id), [fourth, second]);
+
+    // A person's own queued message is invisible and cannot be edited or merged from the team.
+    const controller = hub.controller(worker.session_id);
+    assert.equal(controller.send("private note", "queue").result, "queued");
+    const privateRow = (controller.state().queued_messages as Array<{ id: string; text: string }>)
+      .find((row) => row.text === "private note")!;
+    assert.throws(() => hub.teams.control(lead, "queue_edit", { worker: "qw", queueId: privateRow.id, message: "x" }), /not queued/);
+    assert.throws(() => hub.teams.control(lead, "queue_merge", { worker: "qw", queueIds: [privateRow.id, fourth] }), /not queued/);
+    const beforeMove = (controller.state().queued_messages as Array<{ id: string }>).map((row) => row.id);
+    const privateIndex = beforeMove.indexOf(privateRow.id);
+    const topResult = hub.teams.control(lead, "queue_top", { worker: "qw", queueId: second });
+    assert.equal(topResult.position, 0, "position is the visible team queue index");
+    hub.teams.control(lead, "queue_move", { worker: "qw", queueId: second, direction: "down" });
+    const afterMove = (controller.state().queued_messages as Array<{ id: string }>).map((row) => row.id);
+    assert.equal(afterMove.indexOf(privateRow.id), privateIndex, "a person's queued message keeps its position");
+    assert.deepEqual(afterMove.filter((id) => id !== privateRow.id), [fourth, second]);
+    controller.unqueue("", privateRow.id);
+
+    provider.release();
+    await until(() => !hub.busy(), "worker settles");
+    const journalRows = journal(path.join(store.dir(worker.session_id), "log", "journal.jsonl"))
+      .filter((row) => row.type === "user" && row.source === "lead")
+      .map((row) => String(row.text));
+    assert.ok(journalRows.some((text) => /fourth/.test(text)));
+    assert.ok(journalRows.some((text) => /second edited/.test(text) && /third/.test(text)));
+  } finally {
+    hub.close();
+  }
+});
+
+test("team service: a Worker reads bounded Lead history and Lead queue status", async () => {
+  const home = tmpDir("team-read-lead-home");
+  const cwd = tmpDir("team-read-lead-cwd");
+  const provider = new Scripted();
+  const { hub } = makeHub(home, cwd, provider);
+  try {
+    const lead = hub.create(cwd).id;
+    const leadController = hub.controller(lead);
+    hub.teams.startTeam(lead);
+    leadController.send("hello lead history", "queue");
+    await until(() => !hub.busy(), "lead settles");
+    const worker = hub.teams.createWorkers(lead, [{ role: "developer", label: "reader" } as TeamWorkerSpec]).results[0].worker!;
+    const workerContext = hub.teams.teamContextFor(worker.session_id)!;
+    const read = await workerContext.call("read_lead", { limit: 5 });
+    assert.equal(read.ok, true);
+    const body = JSON.parse(read.text) as {
+      lead: { session_id: string; mode: string };
+      history: Array<{ role: string; text: string }>;
+      queue: { total: number; from_worker: number };
+    };
+    assert.equal(body.lead.session_id, lead);
+    assert.ok(body.history.some((row) => row.role === "assistant" && row.text.includes("ok")));
+    assert.equal(body.history.some((row) => row.role === "user" && row.text.includes("hello lead history")), false,
+      "the person's private messages are not exposed to the Worker");
+    assert.equal(body.queue.total, 0);
+
+    provider.holdNext();
+    leadController.send("busy lead turn", "queue");
+    await until(() => hub.isBusy(lead), "lead busy");
+    const report = await workerContext.call("send_to_lead", { message: "queued worker report" });
+    assert.equal(report.ok, true);
+    const queued = JSON.parse((await workerContext.call("read_lead", {})).text) as {
+      queue: { total: number; from_worker: number };
+    };
+    assert.equal(queued.queue.total, 1);
+    assert.equal(queued.queue.from_worker, 1);
+    provider.release();
+    await until(() => !hub.busy(), "lead settles again");
+  } finally {
+    hub.close();
+  }
+});
+
+test("team service: idle Worker controllers release after the configured minutes and reopen on use", async () => {
+  const home = tmpDir("team-idle-home");
+  const cwd = tmpDir("team-idle-cwd");
+  const provider = new Scripted();
+  const { hub } = makeHub(home, cwd, provider);
+  try {
+    const lead = hub.create(cwd).id;
+    hub.teams.startTeam(lead);
+    const worker = hub.teams.createWorkers(lead, [{ role: "developer", label: "idler" } as TeamWorkerSpec]).results[0].worker!;
+    hub.teams.sendToWorker(lead, "idler", "do it");
+    await until(() => !hub.busy() && hub.teams.resolveWorker(lead, "idler").worker.status === "done", "worker done");
+    const opened = hub.controller(worker.session_id);
+    assert.equal(hub.teams.sweepIdleWorkers(Date.now() + 10 * 60_000), 0, "ten minutes is not idle yet");
+    assert.equal(hub.teams.sweepIdleWorkers(Date.now() + 31 * 60_000), 1, "idle past thirty minutes releases");
+    assert.notEqual(hub.controller(worker.session_id), opened, "the next use opens a fresh controller");
+    hub.teams.saveSettings({ worker_soft_limit: 5, worker_hard_limit: 8, default_worker_mode: "inherit", worker_idle_release_minutes: 0 });
+    assert.equal(hub.teams.sweepIdleWorkers(Date.now() + 10 * 60 * 60_000), 0, "zero disables idle release");
+  } finally {
+    hub.close();
+  }
+});
+
+test("team service: templates export and import as new entries with unique names", () => {
+  const home = tmpDir("team-transfer-home");
+  const cwd = tmpDir("team-transfer-cwd");
+  const provider = new Scripted();
+  const { hub } = makeHub(home, cwd, provider);
+  try {
+    hub.teams.startTeam(hub.create(cwd).id);
+    hub.teams.saveTemplates([{ name: "ship", members: [{ role: "developer", label: "dev" }, { role: "reviewer", label: "rev" }] }]);
+    const exported = hub.teams.exportTemplates();
+    assert.equal(exported.version, 1);
+    assert.equal(exported.templates[0].name, "ship");
+    const imported = hub.teams.importTemplates({
+      templates: [
+        { name: "ship", members: [{ role: "tester", label: "qa" }] },
+        { name: "ship", members: [{ role: "developer", label: "dev2" }] },
+      ],
+    });
+    assert.equal(imported.imported, 2);
+    const names = imported.templates.map((row) => String(row.name));
+    assert.ok(names.includes("ship (2)"));
+    assert.ok(names.includes("ship (3)"));
+    assert.throws(() => hub.teams.importTemplates({ templates: [{ name: "", members: [] }] }), /name is required/);
+    assert.throws(() => hub.teams.importTemplates({ templates: "nope" }), /templates array/);
   } finally {
     hub.close();
   }

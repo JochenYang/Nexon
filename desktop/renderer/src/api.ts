@@ -177,6 +177,7 @@ export interface TeamSettings {
   worker_soft_limit: number;
   worker_hard_limit: number;
   default_worker_mode: TeamDefaultWorkerMode;
+  worker_idle_release_minutes: number;
 }
 
 export interface TeamWorkerQueueItem {
@@ -1041,6 +1042,8 @@ export const api = {
       ok: true;
       team: TeamView;
       results: Array<{ ok: boolean; role: string; label: string; worker?: TeamWorkerView; error?: string }>;
+      soft_limit?: number;
+      hard_limit?: number;
     }>("/api/teams/workers/create", {
       session_id: sessionId,
       workers,
@@ -1055,18 +1058,28 @@ export const api = {
     request<{ ok: true; team: TeamView; receipt: { worker_id: string; session_id: string; queued_message_id?: string; stop_outcome: string } }>("/api/teams/workers/interrupt", {
       session_id: sessionId, worker, message,
     }),
-  controlTeamWorker: (sessionId: string, action: "idle" | "archive" | "update" | "end" | "focus" | "queue_cancel" | "queue_promote", args?: {
+  controlTeamWorker: (sessionId: string, action:
+    "idle" | "archive" | "update" | "end" | "focus"
+    | "queue_cancel" | "queue_promote" | "queue_edit" | "queue_merge" | "queue_top" | "queue_move", args?: {
     worker?: string;
     queue_id?: string;
+    queue_ids?: string[];
+    message?: string;
+    direction?: "up" | "down" | "top" | "bottom";
+    position?: number;
     changes?: { role?: string; label?: string; model?: string; provider_id?: string; effort?: string; mode?: TeamPermissionMode | "" };
   }) =>
-    request<{ ok: true; team: TeamView | null; result?: unknown; results?: unknown }>("/api/teams/workers/control", {
+    request<{ ok: true; team: TeamView | null; result?: unknown; results?: unknown; worker?: TeamWorkerView; merged?: string; removed?: string[]; edited?: string; text?: string; moved?: string; position?: number }>("/api/teams/workers/control", {
       session_id: sessionId, action, ...(args ?? {}),
     }),
   saveTeamSettings: (settings: TeamSettings) =>
     request<{ ok: true; settings: TeamSettings }>("/api/teams/settings", { settings }, "PUT"),
   saveTeamTemplates: (templates: Array<{ id?: string; name: string; revision?: number; members: TeamWorkerSpec[] }>) =>
     request<{ ok: true; templates: SavedTeamView[] }>("/api/teams/templates", { templates }, "PUT"),
+  exportTeamTemplates: () =>
+    request<{ version: number; templates: Array<{ name: string; members: TeamWorkerSpec[] }> }>("/api/teams/templates/export"),
+  importTeamTemplates: (templates: Array<{ name: string; members: TeamWorkerSpec[] }>) =>
+    request<{ ok: true; templates: SavedTeamView[]; imported: number }>("/api/teams/templates/import", { templates }),
   /** Replaces a session's extra writable directories; the page receives the new state. */
   setExtraDirs: (id: string, dirs: string[]) =>
     request<{ ok: true; extra_dirs: string[]; state: SessionState }>(`/api/sessions/${encodeURIComponent(id)}/extra-dirs`, { dirs }),

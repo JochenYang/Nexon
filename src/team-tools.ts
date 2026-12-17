@@ -14,7 +14,7 @@ export const TEAM_LEAD_TOOL_NAMES = [
   "team_control",
 ] as const;
 
-export const TEAM_WORKER_TOOL_NAMES = ["send_to_lead"] as const;
+export const TEAM_WORKER_TOOL_NAMES = ["send_to_lead", "read_lead"] as const;
 
 export const TEAM_TOOL_ORDER: readonly string[] = [...TEAM_LEAD_TOOL_NAMES, ...TEAM_WORKER_TOOL_NAMES];
 
@@ -163,13 +163,16 @@ function teamControlTool(): Record<string, unknown> {
     function: {
       name: "team_control",
       description:
-        "Manage the team or one Worker. Actions: idle (stop the Worker's current turn and keep it idle), archive (remove one Worker from the team and archive its session), update (change role, label, model, provider_id, effort or mode), end (archive every Worker; the Lead stays), focus (mark one Worker as focused), queue_cancel (remove a queued message of that Worker), queue_promote (send a queued message into the Worker's running turn now). Worker is resolved by worker_id or unique label/role.",
+        "Manage the team or one Worker. Actions: idle (stop the Worker's current turn and keep it idle), archive (remove one Worker from the team and archive its session), update (change role, label, model, provider_id, effort or mode), end (archive every Worker; the Lead stays), focus (mark one Worker as focused), queue_cancel (remove a queued message of that Worker), queue_promote (send a queued message into the Worker's running turn now), queue_edit (rewrite one queued message the Lead sent), queue_merge (combine two or more queued messages into the first named one), queue_top (move a queued message to the front), queue_move (move a queued message by direction or position). Worker is resolved by worker_id or unique label/role; only messages from the Lead/Worker are visible and editable, never the person's own queued messages.",
       parameters: {
         type: "object",
         properties: {
           action: {
             type: "string",
-            enum: ["idle", "archive", "update", "end", "focus", "queue_cancel", "queue_promote"],
+            enum: [
+              "idle", "archive", "update", "end", "focus", "queue_cancel", "queue_promote",
+              "queue_edit", "queue_merge", "queue_top", "queue_move",
+            ],
             description: "The control action to perform.",
           },
           worker: { type: "string", description: "Worker id, or a unique label or role in this team. Not needed for end." },
@@ -186,7 +189,19 @@ function teamControlTool(): Record<string, unknown> {
             additionalProperties: false,
             description: "Fields to change for action update.",
           },
-          queue_id: { type: "string", description: "Queued message id for queue_cancel or queue_promote." },
+          queue_id: { type: "string", description: "Queued message id for queue_cancel, queue_promote, queue_edit, queue_top or queue_move." },
+          queue_ids: {
+            type: "array",
+            items: { type: "string" },
+            description: "Queued message ids in merge order for queue_merge (at least two).",
+          },
+          message: { type: "string", description: "Replacement text for queue_edit." },
+          direction: {
+            type: "string",
+            enum: ["up", "down", "top", "bottom"],
+            description: "Movement for queue_move.",
+          },
+          position: { type: "number", description: "Zero-based target position for queue_move, as an alternative to direction." },
         },
         required: ["action"],
         additionalProperties: false,
@@ -219,10 +234,28 @@ function sendToLeadTool(): Record<string, unknown> {
   };
 }
 
+function readLeadTool(): Record<string, unknown> {
+  return {
+    type: "function",
+    function: {
+      name: "read_lead",
+      description:
+        "Read a bounded view of the Lead's recent visible replies (from after this team was opened) and the team's queue counts for this Worker's own Lead. The person's private messages and other Workers' reports are not returned. Read-only; a Worker still cannot start teams, create Workers or change the Lead.",
+      parameters: {
+        type: "object",
+        properties: {
+          limit: { type: "integer", minimum: 1, maximum: 30, description: "How many recent messages of the Lead to read (default 12)." },
+        },
+        additionalProperties: false,
+      },
+    },
+  };
+}
+
 export function teamLeadToolDefinitions(): unknown[] {
   return [startTeamTool(), createWorkersTool(), sendToWorkerTool(), interruptWorkerTool(), listWorkersTool(), teamControlTool()];
 }
 
 export function teamWorkerToolDefinitions(): unknown[] {
-  return [sendToLeadTool()];
+  return [sendToLeadTool(), readLeadTool()];
 }

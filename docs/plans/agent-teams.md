@@ -1,6 +1,6 @@
 # Agent Teams（Lead + 持久 Worker 协作）
 
-- Status: done（W1–W6 已实现并验证；W7/W8 部分增强与 W9 未做，见 Phase log；两轮独立审查无阻塞项）
+- Status: done（W1–W9 已实现并验证；两轮独立审查无阻塞项，第三轮修复队列隔离/导入/有界读取/idle 安全后复审通过）
 - Plan date: 2026-12-17
 - Risk: high（新增跨会话编排、消息注入、权限边界、worktree 生命周期与团队界面；需独立安全审查与真实窗口验证）
 
@@ -247,9 +247,9 @@ Agent Teams 补上第三层：**Lead 会话带一队持久的 Worker 会话**。
 
 | # | 类目 | 内容 | 状态 |
 |---|---|---|---|
-| W7 | P1 | Worker 队列管理工具与界面（查看/改写/撤回/合并/置顶/移动/插入当前回合） | [~] |
-| W8 | P1 | 运行时变更与查看：Worker 换模型/供应商/强度、改角色/标签、聚焦/分屏、Worker 读取 Lead 历史与 Lead 队列状态 | [~] |
-| W9 | P2 | 空闲释放、性能与长会话打磨、模板导入/导出（若需要） | [~] |
+| W7 | P1 | Worker 队列管理工具与界面（查看/改写/撤回/合并/置顶/移动/插入当前回合） | [x] |
+| W8 | P1 | 运行时变更与查看：Worker 换模型/供应商/强度、改角色/标签、聚焦/分屏、Worker 读取 Lead 历史与 Lead 队列状态 | [x] |
+| W9 | P2 | 空闲释放、性能与长会话打磨、模板导入/导出（若需要） | [x] |
 
 ## 验收标准（第一批）
 
@@ -293,3 +293,6 @@ Agent Teams 补上第三层：**Lead 会话带一队持久的 Worker 会话**。
 - 2026-12-17：验证结果：`npx tsc -p tsconfig.json --noEmit` 0；`npx tsc -b desktop/renderer` 0；`npm run build:core` / `npm run build:renderer` 0；核心全量（排除 computer，`--test-force-exit`）1610 tests / 1604 pass / 0 fail / 6 skipped；`tests/computer.test.ts` 15 pass；最终改动定向文件集 157 tests / 156 pass / 0 fail / 1 skipped；真实窗口探针 11/11。
 - 2026-12-17：全量测试未加 `--test-force-exit` 时曾两次在分别不同的无关文件上出现文件级失败（`skills.test.ts` 25 个用例全部通过但进程不退出、`retract.test.ts` 单独 26/26 通过）；按计划命令加 `--test-force-exit` 后全量通过。
 - 2026-12-17：独立 reviewer + guard 审查（Round 1）发现 reviewer 1 条 P1、guard 3 条 P1 及若干 P2/P3，已修复并补测试；Round 2 复审发现的 steer 外部消息框定、团队默认 full 继承、凭据路径 cwd 遍历、共享 worktree 比较、审批摘要/不可记忆等已继续修复，结果记入 `.devflow/agent-teams/review-round1.md`。未做的 P3 残余（报告乒乓/队列长度上限、`MAX_TEAMS` 累积、团队面板在 Worker 会话下的 Lead 标题）留在该文件。
+- 2026-12-17：第二批 W7–W9 落地：队列改写/合并/置顶/移动（仅团队来源，保持人员消息位置）、Worker `read_lead`（有界尾部读取、仅 Lead 团队创建后的可见回复与团队队列计数）、分屏查看弹窗、Worker 空闲释放（默认 30 分钟、0 关闭，SSE watcher 与活跃工作保护）、模板跨项目导出/导入（剥离本机路径与 provider_id、导入仅校验新条目）、轮询降频与创建对话框上限读取；补充六语言与设置搜索条目。
+- 2026-12-17：第二批验证：`npx tsc -p tsconfig.json --noEmit` 0、`npx tsc -b desktop/renderer` 0、`npm run build:core` / `build:renderer` 0；核心全量（排除 computer，`--test-force-exit`）1614 tests / 1608 pass / 0 fail / 6 skipped；`tests/computer.test.ts` 15 pass；真实窗口探针 13/13；Round 3 复审问题已修复。
+- 2026-12-17：真实应用端到端验证（隔离 NEXON_HOME + 复制的真实供应商配置/凭据，真实模型，临时项目）：通过桌面窗口创建 Lead 会话与 Worker，Worker 实际创建 `hello.txt`（内容 `Hello from Worker`），报告自动回到 Lead；团队面板/分屏/打开 Worker/返回 Lead 正常；从团队面板发后续任务实际创建 `second.txt`（内容 `Second from Worker`）；结束团队后 Worker 会话归档、团队 completed。11/11 检查通过，退出码 0；测试进程已关闭、临时目录与凭据副本已删除。

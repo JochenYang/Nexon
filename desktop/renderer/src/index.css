@@ -508,3 +508,192 @@ html[data-font-scale="large"] {
     --font-size-title: 22px;
     --font-size-display: 30px;
 }
+
+/*
+ * Markdown documents (assistant replies, Worker/Lead reports, scheduled replies and the split
+ * view). The app has no typography plugin, so the `.prose` wrapper needs its own tokens: the
+ * heading scale, paragraph rhythm, real list markers and indentation, inline code, links and
+ * blockquotes, plus wrapping for long paths and URLs so no document widens the conversation.
+ */
+.prose {
+    color: inherit;
+    font-size: var(--text-body);
+    line-height: var(--text-body--line-height);
+    overflow-wrap: anywhere;
+    word-break: break-word;
+}
+
+.prose > :first-child {
+    margin-top: 0;
+}
+
+.prose > :last-child {
+    margin-bottom: 0;
+}
+
+.prose p {
+    margin-block: 0.65em;
+}
+
+.prose h1,
+.prose h2,
+.prose h3,
+.prose h4,
+.prose h5,
+.prose h6 {
+    margin: 1.05em 0 0.45em;
+    color: var(--color-foreground);
+    font-weight: 600;
+    line-height: 1.35;
+    letter-spacing: -0.01em;
+}
+
+.prose h1 {
+    padding-bottom: 0.28em;
+    border-bottom: 1px solid var(--color-border);
+    font-size: 1.38em;
+}
+
+.prose h2 {
+    font-size: 1.2em;
+}
+
+.prose h3 {
+    font-size: 1.08em;
+}
+
+.prose h4,
+.prose h5,
+.prose h6 {
+    font-size: 1em;
+}
+
+.prose h5,
+.prose h6 {
+    color: var(--color-muted-foreground);
+}
+
+.prose ul,
+.prose ol {
+    margin: 0.55em 0;
+    padding-left: 1.5em;
+}
+
+.prose ul {
+    list-style: disc;
+}
+
+.prose ol {
+    list-style: decimal;
+}
+
+.prose ul ul {
+    list-style: circle;
+}
+
+.prose ul ul ul {
+    list-style: square;
+}
+
+.prose li {
+    margin: 0.28em 0;
+    padding-left: 0.15em;
+}
+
+.prose li > p {
+    margin-block: 0.3em;
+}
+
+.prose li > ul,
+.prose li > ol {
+    margin-block: 0.25em;
+}
+
+.prose li::marker {
+    color: var(--color-tertiary);
+}
+
+.prose li:has(> input[type="checkbox"]) {
+    margin-left: -1.35em;
+    list-style: none;
+}
+
+.prose input[type="checkbox"] {
+    margin-right: 0.4em;
+    vertical-align: middle;
+}
+
+.prose blockquote {
+    margin: 0.8em 0;
+    padding: 0.15em 0.85em;
+    border-left: 3px solid var(--color-border-strong);
+    color: var(--color-muted-foreground);
+}
+
+.prose blockquote > :first-child {
+    margin-top: 0;
+}
+
+.prose blockquote > :last-child {
+    margin-bottom: 0;
+}
+
+.prose a {
+    color: var(--color-pen-blue);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+}
+
+.prose strong {
+    color: var(--color-foreground);
+    font-weight: 600;
+}
+
+.prose em {
+    font-style: italic;
+}
+
+.prose del {
+    opacity: 0.7;
+}
+
+.prose :not(pre) > code {
+    padding: 0.12em 0.35em;
+    border-radius: 4px;
+    background: var(--color-muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.9em;
+    overflow-wrap: anywhere;
+}
+
+.prose pre {
+    margin-block: 0.75em;
+}
+
+.prose pre code {
+    font-size: inherit;
+}
+
+.prose table {
+    border-collapse: collapse;
+}
+
+.prose th {
+    background: color-mix(in srgb, var(--color-muted) 55%, transparent);
+    font-weight: 600;
+}
+
+.prose td,
+.prose th {
+    overflow-wrap: anywhere;
+}
+
+.prose img {
+    max-width: 100%;
+    height: auto;
+    border-radius: 8px;
+}
+
+.prose hr {
+    margin-block: 1em;
+}

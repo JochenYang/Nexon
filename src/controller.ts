@@ -522,6 +522,8 @@ export class SessionController {
   /** The tool that is running right now, for a read taken while it runs. */
   private liveTool: { name: string; args: unknown } | null = null;
   busy = false;
+  /** True while the turn's finally block is still finishing hooks and handing over the queue. */
+  private finishing = false;
   stopping = false;
   since: number | null = null;
   private queue: QueuedMessage[] = [];
@@ -1968,6 +1970,22 @@ export class SessionController {
   }
 
   /**
+   * Whether the controller still has work that must not be thrown away by closing it: an active
+   * turn (including its finishing hooks), queued or pending reports, a waiting approval, or
+   * background sub-agents still running.
+   */
+  hasActiveWork(): boolean {
+    return this.busy
+      || this.finishing
+      || this.queue.length > 0
+      || this.pendingAgentReports.length > 0
+      || this.approvals.size > 0
+      || this.subagents.size > 0
+      || this.detachedSubagents.size > 0
+      || Date.now() < this.subagentGraceUntil;
+  }
+
+  /**
    * Send a message that came from outside this conversation (a Lead or Worker). It uses the same
    * queue/steer path as the person's messages but never counts as one: `asked` and automatic naming
    * are untouched and the event carries the host-supplied source instead of a person message
@@ -2971,6 +2989,53 @@ export class SessionController {
   }
 
   /**
+   * Replace the text of one queued message that came from a Lead or Worker. A message the person
+   * typed stays theirs: the team layer may not rewrite it. Returns the entry and fresh state.
+   */
+  editExternalQueued(queueId: string, text: string):
+    | { ok: true; entry: { id: string; text: string }; state: Record<string, unknown> }
+    | { ok: false; code: string; error: string } {
+    const entry = this.queue.find((row) => row.id === queueId);
+    if (!entry) return { ok: false, code: "queue-not-found", error: "That message is not in the queue." };
+    if (entry.source === undefined) {
+      return { ok: false, code: "queue-user", error: "A message the person queued cannot be edited from the team." };
+    }
+    const clean = String(text ?? "").trim();
+    if (!clean) return { ok: false, code: "queue-invalid", error: "The edited message must not be empty." };
+    entry.text = clean;
+    const state = this.state();
+    this.emit({ type: "queue_changed", state });
+    return { ok: true, entry: { id: entry.id, text: entry.text }, state };
+  }
+
+  /**
+   * Merge two or more queued Lead/Worker messages into the first named one, in the order given.
+   * The other entries leave the queue; a message the person queued is never touched.
+   */
+  mergeExternalQueued(queueIds: string[], maxLength = 50_000):
+    | { ok: true; id: string; text: string; removed: string[]; state: Record<string, unknown> }
+    | { ok: false; code: string; error: string } {
+    const unique = [...new Set(queueIds)];
+    if (unique.length < 2) return { ok: false, code: "queue-invalid", error: "Pick at least two queued messages to merge." };
+    if (unique.length > 50) return { ok: false, code: "queue-invalid", error: "Too many queued messages to merge." };
+    const entries = unique.map((id) => this.queue.find((row) => row.id === id));
+    if (entries.some((entry) => !entry)) return { ok: false, code: "queue-not-found", error: "A message named for merging is no longer queued." };
+    if (entries.some((entry) => entry!.source === undefined)) {
+      return { ok: false, code: "queue-user", error: "A message the person queued cannot be merged from the team." };
+    }
+    if (entries.some((entry) => entry!.parts !== undefined && entry!.parts.length > 0)) {
+      return { ok: false, code: "queue-attachments", error: "A queued message with attachments cannot be merged; take it back and send it again." };
+    }
+    const [first, ...rest] = entries as QueuedMessage[];
+    const restIds = new Set(rest.map((entry) => entry.id));
+    first.text = [first, ...rest].map((entry) => entry.text).join("\n\n").slice(0, Math.max(1, maxLength));
+    this.queue = this.queue.filter((entry) => !restIds.has(entry.id));
+    const state = this.state();
+    this.emit({ type: "queue_changed", state });
+    return { ok: true, id: first.id, text: first.text, removed: rest.map((entry) => entry.id), state };
+  }
+
+  /**
    * Put the queued messages in the order given. The list must name exactly the messages that are
    * queued — every one, once — so a page that read a stale state is refused instead of reordering
    * a queue that is no longer there. Nothing runs and no message is added or dropped: only the
@@ -3441,6 +3506,7 @@ export class SessionController {
       const changes = this.changes();
       if (changes.files.length) this.emit({ type: "changes", files: changes.files, label: changes.label, commit: null, to: null });
     } finally {
+      this.finishing = true;
       this.busy = false;
       this.stopping = false;
       this.since = null;
@@ -3465,7 +3531,10 @@ export class SessionController {
         { cwd: this.cwd, home: this.store.home, trusted: this.trusted() });
       // A message that arrived while the hooks ran has started its own turn. This one is over and
       // must not take the queue or the unread steers out from under it.
-      if (this.busy) return;
+      if (this.busy) {
+        this.finishing = false;
+        return;
+      }
       // What was said into this turn and has not been read is not lost: it waits as a queued
       // message, and runs as the next turn.
       const unread = this.agent.takeSteer();
@@ -3485,12 +3554,14 @@ export class SessionController {
       // thing the model sees, as a turn of its own.
       const report = this.pendingAgentReports.shift();
       if (report !== undefined) {
+        this.finishing = false;
         void this.runTurn(report, undefined, [], undefined, true);
         return;
       }
       const next = this.queue.shift();
       if (next) {
         this.emit({ type: "queue_changed", state: this.state() });
+        this.finishing = false;
         void this.runTurn(
           next.text, next.parts, next.names ?? [], next.steerN, false,
           next.source !== undefined
@@ -3503,6 +3574,7 @@ export class SessionController {
       // its own next turn, as an external notice rather than words in the person's mouth. The
       // budget cap still ends it from inside the turn; the count here bounds the chain itself.
       if (status === "done") this.maybeContinueGoal();
+      this.finishing = false;
     }
   }
 

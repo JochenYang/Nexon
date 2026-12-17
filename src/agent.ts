@@ -1924,7 +1924,7 @@ export class Agent {
         return deny(typeof verdict === "string" ? "the session's permission mode stopped it" : verdict.deny);
       }
     }
-    const readOnly = tc.name === "list_workers";
+    const readOnly = ["list_workers", "read_lead", "send_to_worker", "send_to_lead"].includes(tc.name);
     if (!readOnly) {
       this.beforeCall?.();
       await this.beforeWrite?.();

@@ -60,6 +60,7 @@ export function TeamCreateDialog({
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [limits, setLimits] = useState({ soft: 5, hard: MAX_DRAFTS });
   const wasOpen = useRef(false);
 
   useEffect(() => {
@@ -68,6 +69,9 @@ export function TeamCreateDialog({
       setFailure(null);
       setNotice(null);
       setBusy(false);
+      void api.teams().then((payload) => {
+        setLimits({ soft: payload.settings.worker_soft_limit, hard: payload.settings.worker_hard_limit });
+      }).catch(() => { /* defaults stay */ });
     }
     wasOpen.current = open;
   }, [open]);
@@ -82,7 +86,7 @@ export function TeamCreateDialog({
     setNotice(null);
   };
   const addBlank = () => {
-    if (drafts.length >= MAX_DRAFTS) return;
+    if (drafts.length >= limits.hard) return;
     const spec = blankSpec("developer", existingLabels);
     setDrafts((current) => [...current, { id: newDraftId(), spec }]);
     setNotice(null);
@@ -95,7 +99,7 @@ export function TeamCreateDialog({
       const next = [...current];
       const labels = [...(team?.workers.map((worker) => worker.label) ?? []), ...next.map((draft) => draft.spec.label)];
       for (const role of roles) {
-        if (next.length >= MAX_DRAFTS) break;
+        if (next.length >= limits.hard) break;
         const label = defaultWorkerLabel(role, labels);
         labels.push(label);
         next.push({ id: newDraftId(), spec: { role, label } });
@@ -109,7 +113,7 @@ export function TeamCreateDialog({
       const next = [...current];
       const labels = [...(team?.workers.map((worker) => worker.label) ?? []), ...next.map((draft) => draft.spec.label)];
       for (const member of template.members) {
-        if (next.length >= MAX_DRAFTS) break;
+        if (next.length >= limits.hard) break;
         const label = defaultWorkerLabel(member.label || member.role, labels);
         labels.push(label);
         // A saved template's full access never takes effect implicitly: it starts as confirm and
@@ -210,7 +214,7 @@ export function TeamCreateDialog({
                   size="sm"
                   variant="outline"
                   data-testid={`team-preset-${preset.id}`}
-                  disabled={busy || drafts.length >= MAX_DRAFTS}
+                  disabled={busy || drafts.length >= limits.hard}
                   onClick={() => appendRoles(preset.roles)}
                 >
                   {t(preset.id === "developmentReview" ? "teamPresetDevReview" : preset.id === "developmentTest" ? "teamPresetDevTest" : "teamPresetDelivery")}
@@ -222,7 +226,7 @@ export function TeamCreateDialog({
                   size="sm"
                   variant="outline"
                   data-testid={`team-template-${template.id}`}
-                  disabled={busy || drafts.length >= MAX_DRAFTS}
+                  disabled={busy || drafts.length >= limits.hard}
                   onClick={() => appendTemplate(template)}
                 >
                   {t("teamFromTemplate", { name: template.name })}
@@ -250,12 +254,12 @@ export function TeamCreateDialog({
               </section>
             ))}
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <Button size="sm" variant="outline" data-testid="team-add-member" disabled={busy || drafts.length >= MAX_DRAFTS} onClick={addBlank}>
+              <Button size="sm" variant="outline" data-testid="team-add-member" disabled={busy || drafts.length >= limits.hard} onClick={addBlank}>
                 <Plus className="size-icon-xs" aria-hidden="true" />
                 {t("teamAddMember")}
               </Button>
               <span className="text-caption text-tertiary">
-                {t("teamLimitHint", { soft: team?.workers.length ?? 0, hard: 8 })}
+                {t("teamLimitHint", { soft: team?.workers.length ?? 0, hard: limits.hard })}
               </span>
             </div>
             {failure ? <p data-testid="team-create-error" className="text-caption text-pen-pink">{failure}</p> : null}
