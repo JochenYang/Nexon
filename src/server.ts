@@ -1235,7 +1235,8 @@ export class WebHub {
           ? s.token_budget
           : null,
         developer_mode: s.developer_mode === true,
-        next_question: s.next_question ?? false,
+        next_question: s.prompt_prediction === true ? false : (s.next_question ?? false),
+        prompt_prediction: s.prompt_prediction === true,
         language: s.language ?? "system",
         reasoning_effort: s.reasoning_effort ?? cfg.reasoningEffort ?? "",
         model: cfg.model,
@@ -2372,6 +2373,12 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
     if (loadSettings(hub.store.home).next_question !== true) return json(res, 200, { suggestions: [] });
     return json(res, 200, { suggestions: await c.suggest(3) });
   }
+  if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "prediction" && parts.length === 4) {
+    const c = session(parts[2]);
+    // Prompt prediction is optional per-user: off by default, and never fatal.
+    if (loadSettings(hub.store.home).prompt_prediction !== true) return json(res, 200, { prediction: "" });
+    return json(res, 200, { prediction: await c.predictPrompt() });
+  }
   if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "export" && parts.length === 4) {
     const c = session(parts[2]);
     if (q.get("format") === "md") return exportMarkdown(res, c);
@@ -2778,7 +2785,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     const key = String(data.key ?? "");
     const value = data.value ?? null;
     const allowed = new Set([
-      "notify", "web_theme", "progress_updates", "next_question",
+      "notify", "web_theme", "progress_updates", "next_question", "prompt_prediction",
       "model", "language", "reasoning_effort", "provider", "terminal_prompt", "auto_compact",
       "auto_compact_threshold", "model_max_retries", "model_retry_budget_s",
       "font_scale", "keybindings", "update_channel", "update_url", "computer_enabled", "browser_enabled", "developer_mode",

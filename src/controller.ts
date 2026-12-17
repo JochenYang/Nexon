@@ -30,6 +30,7 @@ import type { McpRegistry, McpServerStatus, McpTool } from "./mcp.js";
 import { mcpToolDefinitions } from "./mcp.js";
 import { AttachmentStore, type Attachment } from "./attachments.js";
 import { suggestNext, type Suggestion } from "./suggestions.js";
+import { predictNextPrompt } from "./prediction.js";
 import { TraceCollector, withTrace, sanitizeUrl, type TraceEntry } from "./trace.js";
 import { compactTranscript } from "./compact.js";
 import { addGoalUsage, clearGoal, readGoal, setGoalPaused } from "./goal.js";
@@ -2138,6 +2139,18 @@ export class SessionController {
       });
     } catch {
       return [];
+    }
+  }
+
+  /** The person's likely next prompt, or "" on any failure. */
+  async predictPrompt(): Promise<string> {
+    if (!this.provider) return "";
+    try {
+      return await predictNextPrompt(this.provider, this.agent.cfg, this.agent.transcript.get(), {
+        timeoutMs: 8000,
+      });
+    } catch {
+      return "";
     }
   }
 

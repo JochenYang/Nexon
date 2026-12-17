@@ -14,6 +14,7 @@ import { Fragment, useMemo, useRef, useState, type JSX } from "react";
 import {
   Archive,
   ArrowLeft,
+  BookOpen,
   Bot,
   Brain,
   Cpu,
@@ -73,6 +74,7 @@ export type SettingsPageId =
   | "remote"
   | "mcp"
   | "tools"
+  | "skills"
   | "hooks"
   | "permissions"
   | "web"
@@ -102,6 +104,7 @@ const PAGES: { id: SettingsPageId; title: string; lede: string; icon: LucideIcon
 
   { id: "mcp", title: "pageMcp", lede: "pageMcpLede", icon: Server, section: "sectionTools" },
   { id: "tools", title: "pageTools", lede: "pageToolsLede", icon: Wrench, section: "sectionTools" },
+  { id: "skills", title: "pageSkills", lede: "pageSkillsLede", icon: BookOpen, section: "sectionTools" },
   { id: "hooks", title: "pageHooks", lede: "pageHooksLede", icon: Webhook, section: "sectionTools" },
   { id: "permissions", title: "pagePermissions", lede: "pagePermissionsLede", icon: ShieldCheck, section: "sectionTools" },
   { id: "web", title: "pageWeb", lede: "pageWebLede", icon: Globe, section: "sectionTools" },
@@ -119,6 +122,7 @@ export interface SettingsWindowProps {
   session: SessionState | null;
   overview: Overview | null;
   onClose: () => void;
+  onSessionPatch?: (patch: Partial<SessionState>) => void;
 }
 
 export function SettingsWindow({
@@ -127,6 +131,7 @@ export function SettingsWindow({
   session,
   overview,
   onClose,
+  onSessionPatch,
 }: SettingsWindowProps): JSX.Element {
   const { t } = useSettingsStrings();
   const [page, setPage] = useState<SettingsPageId>("general");
@@ -243,7 +248,7 @@ export function SettingsWindow({
             {page === "appearance" ? <AppearancePage settings={settings} change={change} /> : null}
             {page === "shortcuts" ? <ShortcutsPage settings={settings} change={change} /> : null}
             {page === "terminal" ? <TerminalPage settings={settings} change={change} /> : null}
-            {page === "models" ? <ModelsPage settings={settings} change={change} session={session} /> : null}
+            {page === "models" ? <ModelsPage settings={settings} change={change} session={session} onSessionPatch={onSessionPatch} /> : null}
             {page === "subagents" ? <SubagentsPage settings={settings} change={change} /> : null}
             {page === "team" ? <TeamPage /> : null}
             {page === "memory" ? (
@@ -251,6 +256,7 @@ export function SettingsWindow({
             ) : null}
             {page === "mcp" ? <ToolsPage session={session} settings={settings} change={change} section="mcp" /> : null}
             {page === "tools" ? <ToolsPage session={session} settings={settings} change={change} section="tools" /> : null}
+            {page === "skills" ? <ToolsPage session={session} settings={settings} change={change} section="skills" /> : null}
             {page === "hooks" ? <ToolsPage session={session} settings={settings} change={change} section="hooks" /> : null}
             {page === "permissions" ? <ToolsPage session={session} settings={settings} change={change} section="permissions" /> : null}
             {page === "remote" ? <RemotePage /> : null}

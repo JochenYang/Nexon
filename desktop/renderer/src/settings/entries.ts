@@ -41,7 +41,7 @@ export const SETTINGS_PAGE_ORDER: readonly SettingsPageId[] = [
   "models", "subagents", "team",
   "personalization", "memory",
   "browser", "computer", "remote",
-  "mcp", "tools", "hooks", "permissions", "web", "plugins",
+  "mcp", "tools", "skills", "hooks", "permissions", "web", "plugins",
   "sessions", "import", "advanced",
 ];
 
@@ -62,6 +62,7 @@ export const SETTINGS_PAGE_TITLE: Record<SettingsPageId, SettingsStringKey> = {
   remote: "pageRemote",
   mcp: "pageMcp",
   tools: "pageTools",
+  skills: "pageSkills",
   hooks: "pageHooks",
   permissions: "pagePermissions",
   web: "pageWeb",
@@ -76,6 +77,7 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["cardConversation", ["chat", "对话"]],
     ["progressUpdates", ["progress", "live", "进度"]],
     ["nextQuestion", ["question", "suggest", "follow-up", "追问"]],
+    ["promptPrediction", ["prediction", "predict", "ghost", "tab", "composer", "提示词预测", "补全"]],
     ["autoCompact", ["compact", "context", "summar", "压缩", "上下文"]],
     ["autoCompactThreshold", ["compact", "threshold", "percent", "ratio", "80", "85", "90", "95", "压缩比", "阈值"]],
     ["tokenBudget", ["budget", "tokens", "limit", "cost", "预算", "上限"]],
@@ -119,6 +121,10 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["modelsTabDefault", ["default", "model", "new conversation", "默认", "模型"]],
     ["modelsTabDefaultHint", ["default", "model", "new conversation", "默认", "模型"]],
     ["cardNewConversations", ["default", "model", "new conversation", "默认", "模型"]],
+    ["defaultProvider", ["default", "provider", "供应商", "默认"]],
+    ["defaultProviderHint", ["default", "provider", "供应商", "默认"]],
+    ["defaultModel", ["default", "model", "新会话", "默认模型"]],
+    ["defaultModelHint", ["default", "model", "新会话", "默认模型"]],
     ["effortLabel", ["reasoning", "thinking", "推理"]],
     ["cardReview", ["review", "reviewer", "复核", "审查"]],
     ["modelsTabProviders", ["provider", "tab", "供应商", "模型"]],
@@ -191,6 +197,8 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
   ]),
   ...page("tools", "tools.tsx", [
     ["cardTools", ["tool", "disable", "enable", "工具"]],
+  ]),
+  ...page("skills", "tools.tsx", [
     ["cardSkills", ["skill", "技能"]],
   ]),
   ...page("hooks", "tools.tsx", [

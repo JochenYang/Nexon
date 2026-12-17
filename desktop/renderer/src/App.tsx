@@ -1091,6 +1091,13 @@ function Workbench({ settings, changeSetting }: {
   const itemsRef = useRef<Item[]>([]);
   useEffect(() => { itemsRef.current = items; }, [items]);
   const [draft, setDraft] = useState("");
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  // Where the caret is in the draft (in the text the prompt draws) and a one-shot request to
+  // place it after a menu pick; the `/` panel reads the token before the caret.
+  const [draftCaret, setDraftCaret] = useState(0);
+  const [selectionRequest, setSelectionRequest] = useState<{ start: number; end: number; nonce: number } | null>(null);
+  const selectionNonce = useRef(0);
   // A plugin's default prompt reaches the composer through this event, with settings closed.
   useEffect(() => {
     const fill = (event: Event) => {
@@ -1288,6 +1295,15 @@ function Workbench({ settings, changeSetting }: {
   });
   const [commands, setCommands] = useState<SlashCommand[]>([]);
   const [suggestions, setSuggestions] = useState<string[]>([]);
+  // The predicted next prompt, drawn as ghost text in the composer while the draft is empty or a
+  // prefix of it. Cleared on send, on switching conversations and when the feature is turned off.
+  const [prediction, setPrediction] = useState("");
+  // Bumped when a message is sent, so the transcript returns to its end even after scrolling up.
+  const [followTick, setFollowTick] = useState(0);
+  // Bumped when a turn ends, which asks for a fresh prediction.
+  const [predictionTurn, setPredictionTurn] = useState(0);
+  const predictionSeq = useRef(0);
+  const predictionKeyRef = useRef("");
   // The files waiting to go out with the next message; the service owns that list and this mirrors it.
   const [pendingItems, setPendingItems] = useState<Attachment[]>([]);
   /** Every attachment of the conversation, so that a message that carried one can show it. */
@@ -1383,8 +1399,46 @@ function Workbench({ settings, changeSetting }: {
   const [compacting, setCompacting] = useState(false);
   useEffect(() => { notifyRef.current = settings.notify; }, [settings.notify]);
   /** What an event's handler reads at the moment the event arrives; the stream is not reopened when these change. */
-  const streamRef = useRef({ nextQuestion: settings.next_question, locale, t });
-  streamRef.current = { nextQuestion: settings.next_question, locale, t };
+  const streamRef = useRef({ nextQuestion: settings.next_question, promptPrediction: settings.prompt_prediction, locale, t });
+  streamRef.current = { nextQuestion: settings.next_question, promptPrediction: settings.prompt_prediction, locale, t };
+
+  const clearPrediction = useCallback(() => {
+    predictionSeq.current += 1;
+    setPrediction("");
+  }, []);
+
+  /** Ask for the next-prompt prediction once per conversation/turn key; stale answers are dropped. */
+  const requestPrediction = useCallback((id: string, key: string) => {
+    if (predictionKeyRef.current === key) return;
+    predictionKeyRef.current = key;
+    const seq = ++predictionSeq.current;
+    setPrediction("");
+    void api.prediction(id)
+      .then((data) => {
+        if (seq !== predictionSeq.current || id !== sessionIdRef.current) return;
+        if (draftRef.current.trim() !== "") return;
+        setPrediction(typeof data.prediction === "string" ? data.prediction : "");
+      })
+      .catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    predictionKeyRef.current = "";
+    clearPrediction();
+  }, [sessionId, clearPrediction]);
+
+  // Predict after a turn ends, and on opening an idle conversation when the feature is on. While
+  // the person has typed something the prediction is not requested; the composer hides it anyway.
+  useEffect(() => {
+    if (settings.prompt_prediction !== true) {
+      clearPrediction();
+      predictionKeyRef.current = "";
+      return;
+    }
+    if (!sessionId || session?.busy || items.length === 0) return;
+    if (draft.trim() !== "") return;
+    requestPrediction(sessionId, `${sessionId}:${placement}:${predictionTurn}`);
+  }, [clearPrediction, draft, items.length, placement, predictionTurn, requestPrediction, session?.busy, sessionId, settings.prompt_prediction]);
 
   const loadOverview = useCallback(async () => {
     try {
@@ -1752,8 +1806,13 @@ function Workbench({ settings, changeSetting }: {
             closeTabRef.current("browser");
           }
           // What the page was set to when the event arrived, not when the stream was opened.
-          const { t, locale, nextQuestion } = streamRef.current;
-          if (event.status === "done" && nextQuestion === true) {
+          // Prediction and next-question both ask the model what comes next, so only one runs:
+          // prediction wins when both were saved on.
+          const { t, locale, nextQuestion, promptPrediction } = streamRef.current;
+          if (event.status === "done" && promptPrediction === true) {
+            setSuggestions([]);
+            setPredictionTurn((count) => count + 1);
+          } else if (event.status === "done" && nextQuestion === true) {
             void api.suggestions(sessionId)
               .then((data) => setSuggestions(data.suggestions.map((row) => row.text)))
               .catch(() => setSuggestions([]));
@@ -1912,6 +1971,7 @@ function Workbench({ settings, changeSetting }: {
   const send = useCallback(async (text: string, sendMode?: "steer" | "queue") => {
     const clean = text.trim();
     if (!clean) return;
+    clearPrediction();
     const chosen = sendMode ?? runningMode;
     const open = sessionId;
     let id = open;
@@ -1941,6 +2001,8 @@ function Workbench({ settings, changeSetting }: {
           ...(names.length ? { attachments: names } : {}),
           ...(steering ? { steer: true, steerPending: true } : {}),
         }]);
+        // Sending is the person asking to see the new message: return to the end and follow again.
+        setFollowTick((count) => count + 1);
       }
       clearSent();
       setSuggestions([]);
@@ -1974,7 +2036,7 @@ function Workbench({ settings, changeSetting }: {
     // while the request was on its way — a message queued, a title — must not be overwritten by
     // the state this call started with.
     setSession((current) => (current ? { ...current, busy: true } : current));
-  }, [sessionId, session, create, mode, pendingItems, runningMode, showToast, t]);
+  }, [sessionId, session, create, mode, pendingItems, runningMode, showToast, t, clearPrediction]);
 
   /** The plus panel's file row, and a picture pasted into the prompt: what comes back goes to the service. */
   const uploadAttachments = useCallback(async (files: File[]) => {
@@ -2230,11 +2292,29 @@ function Workbench({ settings, changeSetting }: {
   }, [change, sessionId]);
 
   /**
-   * The `/` panel is open while the prompt is a slash and the start of one word. What follows the
-   * slash narrows both groups; the arrow keys and Enter work from the prompt, which keeps the focus.
+   * The `/` panel is open while the token before the caret is a slash and the start of one word:
+   * the slash may follow any text as long as it stands at a word start (start of the draft or
+   * after whitespace), so a URL or a path segment does not open it. What follows the slash
+   * narrows both groups; the arrow keys and Enter work from the prompt, which keeps the focus.
    */
-  const slashQuery = /^\/([\w.-]*)$/.exec(draft)?.[1] ?? null;
-  const slashOpen = slashQuery !== null;
+  const slashMatch = useMemo(() => {
+    // The caret is reported in the displayed text, which leaves out a leading chip's prefix. The
+    // head is a chip only when it names a known skill, sub-agent or command (same test as below).
+    let chipPrefixLength = 0;
+    const skill = /^\$([A-Za-z0-9._-]+) /.exec(draft);
+    if (skill && skills.some((entry) => entry.name === skill[1])) chipPrefixLength = skill[0].length;
+    const subagent = /^@agent:([A-Za-z0-9-]+) /.exec(draft);
+    if (!chipPrefixLength && subagent && subagents.some((entry) => entry.name === subagent[1])) chipPrefixLength = subagent[0].length;
+    const command = /^\/([A-Za-z0-9._-]+) /.exec(draft);
+    if (!chipPrefixLength && command && commands.some((entry) => entry.value === command[1])) chipPrefixLength = command[0].length;
+    const caret = Math.max(0, Math.min(draft.length, draftCaret + chipPrefixLength));
+    const before = draft.slice(0, caret);
+    const found = /(?:^|\s)\/([\w.-]*)$/.exec(before);
+    if (!found) return null;
+    return { query: found[1] ?? "", start: found.index + found[0].indexOf("/"), end: caret };
+  }, [draft, draftCaret, skills, subagents, commands]);
+  const slashQuery = slashMatch ? slashMatch.query : null;
+  const slashOpen = slashMatch !== null;
   const localizedCommands = useMemo(
     () => commands.map((row) => ({
       ...row,
@@ -2378,19 +2458,41 @@ function Workbench({ settings, changeSetting }: {
     return undefined;
   }, [draft, commands, skills, subagents]);
 
+  /** Replaces the draft and places the caret, counting in the full draft. */
+  const placeDraft = (next: string, caret: number) => {
+    setDraft(next);
+    setDraftCaret(caret);
+    selectionNonce.current += 1;
+    setSelectionRequest({ start: caret, end: caret, nonce: selectionNonce.current });
+  };
+
+  /**
+   * A picked slash token replaces the token being typed wherever it sits. A token picked after
+   * other text moves to the head of the draft, because the service expands `/name`, `$skill`
+   * and `@agent:name` only at the head; the text already written follows it as its arguments.
+   */
+  const insertSlashToken = (token: string) => {
+    if (!slashMatch) return;
+    const before = draft.slice(0, slashMatch.start);
+    const after = draft.slice(slashMatch.end);
+    const rest = `${before}${after}`.trim();
+    const next = rest ? `${token}${rest}` : token;
+    placeDraft(next, next.length);
+  };
+
   const pickSlash = (index: number) => {
     const command = slashCommands[index];
     if (command) {
-      setDraft(`/${command.value} `);
+      insertSlashToken(`/${command.value} `);
       return;
     }
     const skill = slashSkills[index - slashCommands.length];
     if (skill) {
-      setDraft(`$${skill.name} `);
+      insertSlashToken(`$${skill.name} `);
       return;
     }
     const subagent = slashSubagents[index - slashCommands.length - slashSkills.length];
-    if (subagent) setDraft(`@agent:${subagent.name} `);
+    if (subagent) insertSlashToken(`@agent:${subagent.name} `);
   };
 
   /**
@@ -3362,6 +3464,7 @@ function Workbench({ settings, changeSetting }: {
             // too, and following stays instant until frames have run since then.
             smooth={!busy && placed}
             placementKey={placement}
+            followKey={followTick}
             busy={busy}
             jumpButton
             // The navigation rail sits on the left edge clear of the right scrollbar, with a preview card on hover.
@@ -3512,10 +3615,13 @@ function Workbench({ settings, changeSetting }: {
                 setAddOpen(false);
                 setPickerOpen(false);
                 // The `/` panel follows the prompt: it closes when the slash is taken back out.
-                if (slashOpen) setDraft(draft.replace(/\/[\w.-]*$/, ""));
+                if (slashOpen && slashMatch) {
+                  const next = draft.slice(0, slashMatch.start) + draft.slice(slashMatch.end);
+                  placeDraft(next, slashMatch.start);
+                }
               }
             }}>
-              {suggestions.length > 0 && !session?.busy && (
+              {suggestions.length > 0 && !session?.busy && settings.prompt_prediction !== true && (
                 <div className="mb-2 flex flex-wrap items-center gap-2">
                   <span className="flex items-center gap-1 text-caption text-tertiary">
                     <Sparkles className="size-icon-xs" /> {t("suggestionsTitle")}
@@ -3690,9 +3796,9 @@ function Workbench({ settings, changeSetting }: {
                     project: t("slashProject"),
                     plugin: t("slashPlugin"),
                   }}
-                  onPickCommand={(name) => setDraft(`/${name} `)}
-                  onPickSkill={(name) => setDraft(`$${name} `)}
-                  onPickSubagent={(name) => setDraft(`@agent:${name} `)}
+                  onPickCommand={(name) => insertSlashToken(`/${name} `)}
+                  onPickSkill={(name) => insertSlashToken(`$${name} `)}
+                  onPickSubagent={(name) => insertSlashToken(`@agent:${name} `)}
                 />
               ) : null}
               {teamPickerOpen ? (
@@ -3752,6 +3858,10 @@ function Workbench({ settings, changeSetting }: {
                 <PromptInput
                   value={draft}
                   onValueChange={setDraft}
+                  onCaretChange={setDraftCaret}
+                  selectionRequest={selectionRequest}
+                  prediction={prediction}
+                  onPredictionAccept={clearPrediction}
                   leadingChip={leadingChip?.chip}
                   leadingChipPrefix={leadingChip?.prefix}
                   // While a turn runs the composer still sends: Enter steers it, Ctrl+Enter queues
@@ -4041,6 +4151,7 @@ function Workbench({ settings, changeSetting }: {
             session={session}
             overview={overview}
             onClose={closeSettings}
+            onSessionPatch={(patch) => setSession((current) => (current ? { ...current, ...patch } : current))}
           />
         </Suspense>
       )}
@@ -5414,8 +5525,8 @@ const PersonMessage = memo(function PersonMessage({ user, attachments, sessionId
   // under it, which is where it has to be to press one.
   return (
     <div className="group/msg flex w-full flex-col items-end">
-      <Message from="user" animateIn={user.fresh === true}>
-        <MessageBubble variant="solid" animateIn={user.fresh === true}>
+      <Message from="user">
+        <MessageBubble variant="solid">
           {/* The bubble's own surface and text colour come from its content: without it the
               message is plain text on the page, with no bubble in either theme. */}
           <MessageBubbleContent>

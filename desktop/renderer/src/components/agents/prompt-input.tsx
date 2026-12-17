@@ -144,6 +144,18 @@ export interface PromptInputProps extends Omit<
   leadingChip?: ReactNode;
   /** The exact head the chip replaces in what the prompt draws; absent, no chip is drawn. */
   leadingChipPrefix?: string;
+  /**
+   * Added by this app: a predicted next prompt drawn after the draft as ghost text. When the
+   * draft is empty the whole prediction shows; when it is a prefix of the prediction the rest
+   * shows. Tab at the end of the draft accepts it.
+   */
+  prediction?: string;
+  /** Called once the prediction has been accepted into the draft. */
+  onPredictionAccept?: () => void;
+  /** Reports the caret position (in the displayed text) after edits and selection changes. */
+  onCaretChange?: (caret: number) => void;
+  /** Places the caret after a programmatic draft change; positions count the full draft. */
+  selectionRequest?: { start: number; end: number; nonce: number } | null;
   /** Override any built-in string. */
   labels?: Partial<PromptInputMessages>;
   /** Classes merged onto the form element. */
@@ -171,6 +183,10 @@ export function PromptInput({
   leadingAction,
   leadingChip,
   leadingChipPrefix,
+  prediction = "",
+  onPredictionAccept,
+  onCaretChange,
+  selectionRequest,
   labels,
   className,
   disabled,
@@ -208,9 +224,18 @@ export function PromptInput({
   // Added by this app: while the agent works the button is the stop button until something is
   // typed; from then on it is the send button alone, so the next message is the one thing it does.
   const showStop = blocked || (running && !hasText);
-
   // Slash commands: the word before the caret, when it starts with `/`.
   const [caret, setCaret] = useState(currentValue.length);
+  // Ghost prediction: shown only while the draft is still a prefix of what was predicted, the
+  // caret sits at the end (where Tab accepts it), and never over a chip or while disabled.
+  const predicted = !disabled && !chipActive ? prediction.trim() : "";
+  const atDraftEnd = caret >= displayValue.length;
+  const ghost = atDraftEnd && predicted
+    && (!displayValue || predicted.toLowerCase().startsWith(displayValue.toLowerCase()))
+    ? predicted.slice(displayValue.length)
+    : "";
+  const [inputScrollTop, setInputScrollTop] = useState(0);
+
   // Escape closes the list for the slash it was opened by, until another one.
   const [dismissedAt, setDismissedAt] = useState(-1);
   const baseId = useId();
@@ -273,6 +298,22 @@ export function PromptInput({
     resizeTextarea();
   }, [resizeTextarea]);
 
+  // A draft replaced by a menu pick places the caret where the pick asks, counting from the full
+  // draft; the displayed text leaves out the chip prefix.
+  const appliedSelectionRef = useRef(0);
+  useLayoutEffect(() => {
+    if (!selectionRequest || appliedSelectionRef.current === selectionRequest.nonce) return;
+    appliedSelectionRef.current = selectionRequest.nonce;
+    const textarea = textareaRef.current;
+    if (!textarea) return;
+    const max = textarea.value.length;
+    const start = Math.max(0, Math.min(max, selectionRequest.start - chipPrefix.length));
+    const end = Math.max(0, Math.min(max, selectionRequest.end - chipPrefix.length));
+    textarea.focus({ preventScroll: true });
+    textarea.setSelectionRange(start, end);
+    setCaret(end);
+  }, [selectionRequest, chipPrefix.length]);
+
   useEffect(() => {
     const textarea = textareaRef.current;
     if (!textarea || typeof ResizeObserver === "undefined") return;
@@ -301,6 +342,19 @@ export function PromptInput({
     textareaRef.current?.focus({ preventScroll: true });
   };
 
+  const acceptPrediction = () => {
+    if (!ghost) return;
+    const nextShown = displayValue + ghost;
+    setValue(chipPrefix + nextShown);
+    setCaret(nextShown.length);
+    onCaretChange?.(nextShown.length);
+    onPredictionAccept?.();
+    requestAnimationFrame(() => {
+      textareaRef.current?.focus({ preventScroll: true });
+      textareaRef.current?.setSelectionRange(nextShown.length, nextShown.length);
+    });
+  };
+
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     onKeyDown?.(event);
     if (slashOpen && !event.defaultPrevented && !event.nativeEvent.isComposing) {
@@ -320,6 +374,19 @@ export function PromptInput({
         setDismissedAt(slashAt);
         return;
       }
+    }
+    if (
+      !event.defaultPrevented &&
+      !event.nativeEvent.isComposing &&
+      event.key === "Tab" &&
+      !event.shiftKey &&
+      ghost &&
+      event.currentTarget.selectionStart === displayValue.length &&
+      event.currentTarget.selectionEnd === displayValue.length
+    ) {
+      event.preventDefault();
+      acceptPrediction();
+      return;
     }
     if (
       event.defaultPrevented ||
@@ -362,7 +429,7 @@ export function PromptInput({
             ref={textareaRef}
             value={displayValue}
             disabled={disabled}
-            placeholder={placeholder ?? t("placeholder")}
+            placeholder={ghost ? "" : (placeholder ?? t("placeholder"))}
             aria-label={ariaLabel ?? t("label")}
             rows={minRows}
             {...textareaProps}
@@ -372,8 +439,13 @@ export function PromptInput({
             onChange={(event) => {
               setValue(chipPrefix + event.target.value);
               setCaret(event.target.selectionStart);
+              onCaretChange?.(event.target.selectionStart);
             }}
-            onSelect={(event) => setCaret(event.currentTarget.selectionStart)}
+            onSelect={(event) => {
+              setCaret(event.currentTarget.selectionStart);
+              onCaretChange?.(event.currentTarget.selectionStart);
+            }}
+            onScroll={(event) => setInputScrollTop(event.currentTarget.scrollTop)}
             onKeyDown={(event) => {
               // Backspace at the head of the text after the chip takes the whole chip with it:
               // the command leaves at once, instead of shrinking back into typed letters.
@@ -387,6 +459,21 @@ export function PromptInput({
             }}
             className="scrollbar-hide block w-full resize-none overflow-y-auto bg-transparent px-0 pt-1.5 text-sm leading-6 text-foreground outline-none placeholder:text-muted-foreground/55"
           />
+          {/* The predicted remainder sits exactly where the text would continue; the draft itself
+              is drawn by the textarea, so only the ghost text is painted here. */}
+          {ghost ? (
+            <div
+              aria-hidden="true"
+              data-testid="prompt-prediction"
+              className="pointer-events-none absolute inset-0 overflow-hidden px-0 pt-1.5 text-sm leading-6"
+            >
+              <div style={{ transform: `translateY(-${inputScrollTop}px)` }} className="whitespace-pre-wrap [overflow-wrap:break-word]">
+                <span className="invisible">{displayValue}</span>
+                <span className="text-muted-foreground/55">{ghost}</span>
+                <kbd className="ml-1.5 inline-flex h-4 shrink-0 items-center rounded border border-border bg-muted px-1 align-middle font-sans text-[10px] leading-none text-muted-foreground">Tab</kbd>
+              </div>
+            </div>
+          ) : null}
         </div>
       </div>      {/* The list rises a few px out of the input as it fades in, and drops
           back faster. Focus stays in the input, which drives it with the arrow

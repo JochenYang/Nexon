@@ -108,6 +108,11 @@ export interface MessageScrollerProps extends ComponentPropsWithRef<"div"> {
    * reader was following belongs to the conversation that was left, not to this one.
    */
   placementKey?: string | number;
+  /**
+   * Nexon: bumped when the person sends a message, so the transcript returns to its end and
+   * follows the new turn even if they had scrolled up to read.
+   */
+  followKey?: number;
   /** Reports when the reader leaves or returns to the live edge. */
   onFollowChange?: (following: boolean) => void;
   /** Accessible label for the scrollable transcript. */
@@ -154,6 +159,7 @@ export function MessageScroller({
   followThreshold = 56,
   smooth = true,
   placementKey,
+  followKey,
   onFollowChange,
   label,
   busy,
@@ -447,6 +453,21 @@ export function MessageScroller({
     scrollToEnd("auto");
   }, [placementKey, scrollToEnd]);
 
+  // Nexon: sending a message is the person asking to see it, so the transcript returns to its
+  // end and following starts again even when they had scrolled up to read. It lands at once:
+  // animating the trip from the top of a long conversation reads as the whole thread moving.
+  // The first render passes the initial key and must not clear the placement hold.
+  const followKeyRef = useRef(followKey);
+  useLayoutEffect(() => {
+    if (followKey === undefined) return;
+    if (followKeyRef.current === followKey) return;
+    followKeyRef.current = followKey;
+    followingRef.current = true;
+    placingRef.current = false;
+    setAtLiveEdge(true);
+    scrollToEnd("auto");
+  }, [followKey, scrollToEnd]);
+
   useEffect(() => {
     const content = contentRef.current;
     const viewport = viewportRef.current;
@@ -548,24 +569,30 @@ export function MessageScroller({
       const target = railTargetsRef.current.get(item.id);
       if (!viewport || !target) return;
 
-      const lastItem = railItems.at(-1)?.id === item.id;
+      // A rail click is the reader choosing a position: the hold that keeps a freshly placed
+      // conversation at its end must end here, or the next content resize would pull the view
+      // back to the bottom instead of leaving it on the message that was clicked.
+      placingRef.current = false;
       setActiveRailId(item.id);
-      if (lastItem) {
-        setFollowing(true);
-        scrollToEnd(reduce || !smooth ? "auto" : "smooth");
-        return;
-      }
-
-      setFollowing(false);
       programmaticScrollRef.current = true;
       const viewportRect = viewport.getBoundingClientRect();
       const targetRect = target.getBoundingClientRect();
-      const top =
-        viewport.scrollTop +
-        targetRect.top -
-        viewportRect.top -
-        (viewport.clientHeight - targetRect.height) / 2;
-      const behavior = reduce || !smooth ? "auto" : "smooth";
+      const targetTop = viewport.scrollTop + targetRect.top - viewportRect.top;
+      const padding = 24;
+      // A message shorter than the viewport is centred; one taller than the viewport is aligned
+      // near its top, so the start of the message is readable instead of its middle.
+      const desired = targetRect.height >= viewport.clientHeight - padding * 2
+        ? targetTop - padding
+        : targetTop - (viewport.clientHeight - targetRect.height) / 2;
+      const maxTop = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
+      const top = Math.max(0, Math.min(maxTop, desired));
+      // Landing exactly on the message matters more than animating the trip: a smooth scroll from
+      // far away can still be in flight, and a second tick pressed before it ends used to leave
+      // the view away from the message that was asked for.
+      const behavior: ScrollBehavior = "auto";
+      // Only a target that lands at the end keeps following; anything above it hands the position
+      // to the reader, so streaming output does not pull the view away from what they chose.
+      setFollowing(top >= maxTop - followThreshold);
 
       if (typeof viewport.scrollTo === "function") {
         viewport.scrollTo({ top, behavior });
@@ -574,7 +601,7 @@ export function MessageScroller({
       }
       releaseAfterScroll(viewport, behavior);
     },
-    [railItems, reduce, releaseAfterScroll, scrollToEnd, setFollowing, smooth],
+    [followThreshold, releaseAfterScroll, setFollowing],
   );
 
   const railLeft = navigationSide === "left";

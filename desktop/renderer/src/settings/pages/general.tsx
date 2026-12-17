@@ -79,7 +79,26 @@ export function GeneralPage({ settings, change }: ChoicePageProps) {
           <Switch
             checked={settings.next_question === true}
             ariaLabel={t("nextQuestion")}
-            onCheckedChange={(on) => change("next_question", on)}
+            onCheckedChange={(on) => {
+              // Both helpers ask the model what comes next, so they never run together: turning
+              // either on turns the other off, one save after the other so a refusal stops here.
+              void (async () => {
+                if (on && settings.prompt_prediction === true) await change("prompt_prediction", false);
+                await change("next_question", on);
+              })();
+            }}
+          />
+        </Row>
+        <Row label={t("promptPrediction")} hint={t("promptPredictionHint")}>
+          <Switch
+            checked={settings.prompt_prediction === true}
+            ariaLabel={t("promptPrediction")}
+            onCheckedChange={(on) => {
+              void (async () => {
+                if (on && settings.next_question === true) await change("next_question", false);
+                await change("prompt_prediction", on);
+              })();
+            }}
           />
         </Row>
         {/* On unless it was turned off: a conversation that fills the context would otherwise fail

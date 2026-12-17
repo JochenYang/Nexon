@@ -35,15 +35,70 @@ const NOT_EVERYWHERE = new Set<string>(["xhigh", "max"]);
 
 type ModelsTab = "default" | "providers" | "review";
 
-export function ModelsPage({ settings, change, session }: {
+export function ModelsPage({ settings, change, session, onSessionPatch }: {
   settings: Record<string, unknown>;
   change: (key: string, value: unknown, quiet?: boolean) => Promise<string | null>;
   session: SessionState | null;
+  onSessionPatch?: (patch: Partial<SessionState>) => void;
 }) {
   const { t } = useSettingsStrings();
   const effort = String(settings.reasoning_effort ?? "");
   const [tab, setTab] = useState<ModelsTab>("default");
   const reviewOn = String(settings.review_mode ?? "off") !== "off";
+  const [providers, setProviders] = useState<ProviderRow[]>([]);
+  const [fallbackProvider, setFallbackProvider] = useState("");
+  useEffect(() => {
+    if (tab !== "default") return;
+    let alive = true;
+    void api.providers()
+      .then((data) => {
+        if (!alive) return;
+        setProviders(data.providers.filter((row) => row.enabled !== false));
+        setFallbackProvider(data.default);
+      })
+      .catch(() => undefined);
+    return () => { alive = false; };
+  }, [tab]);
+  const savedProvider = String(settings.provider ?? "") || fallbackProvider;
+  const provider = providers.find((row) => row.id === savedProvider) ?? providers[0];
+  const savedModel = String(settings.model ?? "");
+  // New conversations start on the profile's own default model when it names one; `settings.model`
+  // is the fallback, matching how the service resolves a new conversation.
+  const model = provider?.defaultModel
+    || savedModel
+    || provider?.models?.find((row) => row.enabled !== false)?.id
+    || "";
+  const modelIds = (provider?.models ?? [])
+    .filter((row) => row.enabled !== false)
+    .map((row) => row.id);
+  if (model && !modelIds.includes(model)) modelIds.unshift(model);
+
+  const applyDefaultModel = async (providerId: string, modelId: string) => {
+    try {
+      const data = await api.setDefaultModel(providerId, modelId || null);
+      // The list this page reads carries each profile's default; keep it in step with the save.
+      setProviders((current) => current.map((row) => (row.id === providerId ? { ...row, defaultModel: data.provider.defaultModel } : row)));
+    } catch {
+      // The saved setting below still carries the choice; a provider that was removed meanwhile
+      // simply keeps no default of its own.
+    }
+    await Promise.all([
+      change("provider", providerId),
+      change("model", modelId || null),
+    ]);
+    if (!session) return;
+    try {
+      const data = await api.config(session.id, "model", { providerId, model: modelId });
+      onSessionPatch?.({
+        model: data.state.model,
+        provider_id: data.state.provider_id,
+        context_window: data.state.context_window,
+        context_share: data.state.context_share,
+      });
+    } catch {
+      // The default is saved; an open conversation that refused the switch stays as it was.
+    }
+  };
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-4">
@@ -84,6 +139,43 @@ export function ModelsPage({ settings, change, session }: {
         className={cn("min-h-0 min-w-0 flex-1 flex-col gap-4", tab === "default" ? "flex" : "hidden")}
       >
         <Card title={t("cardNewConversations")}>
+          <Row label={t("defaultProvider")} hint={t("defaultProviderHint")}>
+            <Select
+              value={provider?.id ?? ""}
+              disabled={providers.length === 0}
+              onValueChange={(providerId) => {
+                const next = providers.find((row) => row.id === providerId);
+                const nextModel = next?.defaultModel
+                  || next?.models?.find((row) => row.enabled !== false)?.id
+                  || "";
+                void applyDefaultModel(providerId, nextModel);
+              }}
+            >
+              <SelectTrigger compact className="w-56" aria-label={t("defaultProvider")} data-testid="default-provider-select"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                {providers.map((row) => (
+                  <SelectItem key={row.id} value={row.id}>{row.name}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </Row>
+          <Row label={t("defaultModel")} hint={t("defaultModelHint")}>
+            <Select
+              value={model}
+              disabled={!provider || modelIds.length === 0}
+              onValueChange={(modelId) => {
+                if (!provider) return;
+                void applyDefaultModel(provider.id, modelId);
+              }}
+            >
+              <SelectTrigger compact className="w-56" aria-label={t("defaultModel")} data-testid="default-model-select"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                {modelIds.map((modelId) => (
+                  <SelectItem key={modelId} value={modelId}>{modelId}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </Row>
           <Row label={t("effortLabel")} hint={t("effortHint")}>
             <Select
               value={effort}

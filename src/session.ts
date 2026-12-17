@@ -870,6 +870,8 @@ export interface Settings {
   web_theme?: string | null;
   progress_updates?: boolean | null;
   next_question?: boolean | null;
+  /** Predict the person's next prompt in the composer; off by default. */
+  prompt_prediction?: boolean | null;
   /** Master switch for the computer tool; absent or true means offered. */
   computer_enabled?: boolean | null;
   /** Master switch for the built-in browser tool; absent or true means offered when attached. */
@@ -974,7 +976,7 @@ export interface Settings {
 }
 
 const SETTINGS_KEYS = new Set([
-  "notify", "web_theme", "progress_updates", "next_question",
+  "notify", "web_theme", "progress_updates", "next_question", "prompt_prediction",
   "model", "provider", "worker_model", "worker_provider", "worker_effort", "language", "reasoning_effort", "scheduled_mode",
   "terminal_shell", "terminal_prompt", "auto_compact", "auto_compact_threshold", "model_max_retries", "model_retry_budget_s", "search_url", "websearch_enabled", "disabled_tools",
   "enabled_skills", "show_thinking", "send_while_running", "font_scale", "keybindings", "update_channel", "update_url", "subagents", "subagent_overrides",
@@ -1050,6 +1052,12 @@ export function saveSettings(changes: Record<string, unknown>, home = nexonHome(
       if (!SETTINGS_KEYS.has(k)) continue;
       if (v === null || v === undefined) delete next[k];
       else next[k] = v;
+    }
+    // Prompt prediction and next-question both ask the model what comes next and never run
+    // together. A settings write is the single place the rule holds, whatever client made it.
+    if (next.prompt_prediction === true && next.next_question === true) {
+      if (changes.prompt_prediction === true) delete next.next_question;
+      else delete next.prompt_prediction;
     }
     atomicWriteJson(file, next);
     return next as Settings;

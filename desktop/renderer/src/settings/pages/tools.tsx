@@ -1064,7 +1064,7 @@ function RulesCard() {
   );
 }
 
-export type ToolPageSection = "mcp" | "tools" | "hooks" | "permissions";
+export type ToolPageSection = "mcp" | "tools" | "skills" | "hooks" | "permissions";
 
 export function ToolsPage({ session, settings, change, section }: {
   session: SessionState | null;
@@ -1215,14 +1215,11 @@ export function ToolsPage({ session, settings, change, section }: {
         <McpCard sessionId={session?.id ?? null} servers={servers} failure={failures.mcp ?? data?.mcp?.error ?? null} reload={reload} />
       ) : null}
       {active === "tools" ? (
-        <>
-          {data?.mcp
-            ? <ToolsCard mcp={data.mcp} change={change} note={session ? undefined : t("toolsNoSessionMcp")}
-                policies={settings.tool_policies && typeof settings.tool_policies === "object" && !Array.isArray(settings.tool_policies)
-                  ? settings.tool_policies as Record<string, string> : {}} />
-            : <Card title={t("cardTools")}><Empty>{t("toolsNone")}</Empty></Card>}
-          {skillsCard}
-        </>
+        data?.mcp
+          ? <ToolsCard mcp={data.mcp} change={change} note={session ? undefined : t("toolsNoSessionMcp")}
+              policies={settings.tool_policies && typeof settings.tool_policies === "object" && !Array.isArray(settings.tool_policies)
+                ? settings.tool_policies as Record<string, string> : {}} />
+          : <Card title={t("cardTools")}><Empty>{t("toolsNone")}</Empty></Card>
       ) : null}
       {active === "skills" ? skillsCard : null}
       {active === "hooks" ? (

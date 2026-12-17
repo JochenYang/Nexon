@@ -241,6 +241,47 @@ test("wiring: suggestions follow next_question and degrade to an empty list", as
   }
 });
 
+test("wiring: prompt prediction follows prompt_prediction, needs history and degrades silently", async () => {
+  const provider = new Scripted([
+    say("The tests are written."),
+    () => ({ content: "Run the test suite now", toolCalls: [], usage }),
+  ]);
+  const s = await openServer(provider);
+  try {
+    const id = await createSession(s);
+    saveSettings({ prompt_prediction: true }, s.home);
+    // A conversation with no assistant reply yet has nothing to predict from.
+    const empty = await (await fetch(`${s.origin}/api/sessions/${id}/prediction`, { headers: s.headers })).json() as { prediction: string };
+    assert.equal(empty.prediction, "");
+    assert.equal(provider.calls, 0, "the model is not asked without history");
+
+    await sendAndWait(s, id, "Write the tests");
+    const callsBefore = provider.calls;
+    const on = await (await fetch(`${s.origin}/api/sessions/${id}/prediction`, { headers: s.headers })).json() as { prediction: string };
+    assert.equal(on.prediction, "Run the test suite now");
+    assert.equal(provider.calls, callsBefore + 1);
+
+    saveSettings({ prompt_prediction: false }, s.home);
+    const off = await (await fetch(`${s.origin}/api/sessions/${id}/prediction`, { headers: s.headers })).json() as { prediction: string };
+    assert.equal(off.prediction, "");
+    assert.equal(provider.calls, callsBefore + 1, "the model is not asked when the setting is off");
+  } finally {
+    s.close();
+  }
+
+  const failing: Provider = { async chat() { throw new Error("provider down"); } };
+  const broken = await openServer(failing);
+  try {
+    const id = await createSession(broken);
+    saveSettings({ prompt_prediction: true }, broken.home);
+    const res = await fetch(`${broken.origin}/api/sessions/${id}/prediction`, { headers: broken.headers });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { prediction: "" });
+  } finally {
+    broken.close();
+  }
+});
+
 // ---------------------------------------------------------------------------
 // trace
 // ---------------------------------------------------------------------------

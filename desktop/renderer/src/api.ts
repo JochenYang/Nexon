@@ -1164,6 +1164,8 @@ export const api = {
     request<{ ok: boolean }>(`/api/sessions/${id}/attachments`, { id: attachmentId }, "DELETE"),
   suggestions: (id: string) =>
     request<{ suggestions: { text: string }[] }>(`/api/sessions/${id}/suggestions`),
+  prediction: (id: string) =>
+    request<{ prediction: string }>(`/api/sessions/${id}/prediction`),
   trace: (id: string) =>
     request<{ entries: { at: number; provider: string; model: string; url: string; status: number | null;
       stream: boolean; attempts: number; durationMs: number; promptTokens: number; completionTokens: number;
