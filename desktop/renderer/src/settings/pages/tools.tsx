@@ -16,6 +16,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Textarea } from "@/components/motion/textarea";
 import { cn } from "@/lib/utils";
 import { Card, ConfirmButton, Empty, Field, Input, Row, useScrollRestore, Value } from "../shared";
+import { DeveloperCard } from "./general";
 import { useSettingsStrings, type SettingsTranslate } from "../use-settings-strings";
 
 type McpData = Awaited<ReturnType<typeof api.mcp>>;
@@ -1063,13 +1064,18 @@ function RulesCard() {
   );
 }
 
-export function ToolsPage({ session, settings, change }: {
+export type ToolPageSection = "mcp" | "tools" | "hooks" | "permissions";
+
+export function ToolsPage({ session, settings, change, section }: {
   session: SessionState | null;
   settings: Record<string, unknown>;
   change: (key: string, value: unknown) => void;
+  /** When set, renders only that capability's page content without the old in-page tabs. */
+  section?: ToolPageSection;
 }) {
   const { t } = useSettingsStrings();
   const [tab, setTab] = useState<ToolTab>("mcp");
+  const active: ToolTab | "permissions" = section === "permissions" ? "permissions" : section ?? tab;
   const [data, setData] = useState<{ mcp: McpData | null; skills: SkillsData | null; hooks: HooksData | null } | null>(null);
   /** Why one of the three reads failed; a card whose read failed says so instead of showing nothing. */
   const [failures, setFailures] = useState<{ mcp: string | null; skills: string | null; hooks: string | null }>({ mcp: null, skills: null, hooks: null });
@@ -1164,58 +1170,66 @@ export function ToolsPage({ session, settings, change }: {
     { id: "hooks", label: t("cardHooks"), icon: Webhook, count: count(hooks.length, failures.hooks !== null) },
   ];
 
+  const skillsCard = (
+    <Card title={t("cardSkills")}>
+      {failures.skills ? <ReadFailed reason={failures.skills} /> : skills.length === 0 ? <Empty>{t("skillsEmpty")}</Empty> : skills.map((skill) => (
+        <Row key={skill.path} label={skill.name} hint={skill.description || skill.error}>
+          <div className="flex items-center gap-3">
+            <Value>{sourceLabel(skill.source, t)}</Value>
+            {/* A skill that is off by default is the only kind the person can switch: the others
+                are always listed, so a switch on them would be one that cannot be turned off. */}
+            {skill.tier === "default_false" ? (
+              <Switch
+                checked={enabledSkills.includes(skill.name)}
+                ariaLabel={t("skillsUse", { name: skill.name })}
+                onCheckedChange={(on) => switchSkill(skill.name, on)}
+              />
+            ) : null}
+          </div>
+        </Row>
+      ))}
+      {skills.some((skill) => skill.tier === "default_false") ? (
+        <p className="px-4 pb-3 text-caption text-tertiary" data-testid="skills-note">{t("skillsDefaultOff")}</p>
+      ) : null}
+    </Card>
+  );
+
   return (
     <>
-      <div role="tablist" aria-label={t("pageTools")} className="grid grid-cols-4 gap-2">
-        {tabs.map((row) => (
-          <TabCard
-            key={row.id}
-            icon={row.icon}
-            label={row.label}
-            count={row.count}
-            active={tab === row.id}
-            onClick={() => setTab(row.id)}
-            testId={`tools-tab-${row.id}`}
-          />
-        ))}
-      </div>
-      {tab === "mcp" ? (
+      {section === undefined ? (
+        <div role="tablist" aria-label={t("pageTools")} className="grid grid-cols-4 gap-2">
+          {tabs.map((row) => (
+            <TabCard
+              key={row.id}
+              icon={row.icon}
+              label={row.label}
+              count={row.count}
+              active={tab === row.id}
+              onClick={() => setTab(row.id)}
+              testId={`tools-tab-${row.id}`}
+            />
+          ))}
+        </div>
+      ) : null}
+      {active === "mcp" ? (
         <McpCard sessionId={session?.id ?? null} servers={servers} failure={failures.mcp ?? data?.mcp?.error ?? null} reload={reload} />
       ) : null}
-      {tab === "tools" ? (
-        data?.mcp
-          ? <ToolsCard mcp={data.mcp} change={change} note={session ? undefined : t("toolsNoSessionMcp")}
-              policies={settings.tool_policies && typeof settings.tool_policies === "object" && !Array.isArray(settings.tool_policies)
-                ? settings.tool_policies as Record<string, string> : {}} />
-          : <Card title={t("cardTools")}><Empty>{t("toolsNone")}</Empty></Card>
+      {active === "tools" ? (
+        <>
+          {data?.mcp
+            ? <ToolsCard mcp={data.mcp} change={change} note={session ? undefined : t("toolsNoSessionMcp")}
+                policies={settings.tool_policies && typeof settings.tool_policies === "object" && !Array.isArray(settings.tool_policies)
+                  ? settings.tool_policies as Record<string, string> : {}} />
+            : <Card title={t("cardTools")}><Empty>{t("toolsNone")}</Empty></Card>}
+          {skillsCard}
+        </>
       ) : null}
-      {tab === "skills" ? (
-        <Card title={t("cardSkills")}>
-          {failures.skills ? <ReadFailed reason={failures.skills} /> : skills.length === 0 ? <Empty>{t("skillsEmpty")}</Empty> : skills.map((skill) => (
-            <Row key={skill.path} label={skill.name} hint={skill.description || skill.error}>
-              <div className="flex items-center gap-3">
-                <Value>{sourceLabel(skill.source, t)}</Value>
-                {/* A skill that is off by default is the only kind the person can switch: the others
-                    are always listed, so a switch on them would be one that cannot be turned off. */}
-                {skill.tier === "default_false" ? (
-                  <Switch
-                    checked={enabledSkills.includes(skill.name)}
-                    ariaLabel={t("skillsUse", { name: skill.name })}
-                    onCheckedChange={(on) => switchSkill(skill.name, on)}
-                  />
-                ) : null}
-              </div>
-            </Row>
-          ))}
-          {skills.some((skill) => skill.tier === "default_false") ? (
-            <p className="px-4 pb-3 text-caption text-tertiary" data-testid="skills-note">{t("skillsDefaultOff")}</p>
-          ) : null}
-        </Card>
-      ) : null}
-      {tab === "hooks" ? (
+      {active === "skills" ? skillsCard : null}
+      {active === "hooks" ? (
         <HooksCard others={data?.hooks ?? null} othersFailed={failures.hooks} reload={reload} />
       ) : null}
-      <RulesCard />
+      {active === "permissions" ? <RulesCard /> : null}
+      {section === undefined && active !== "permissions" ? <RulesCard /> : null}
     </>
   );
 }
@@ -1414,12 +1428,17 @@ function SessionDirsCard({ session }: { session: SessionState | null }) {
   );
 }
 
-export function DataPage({ overview, settings, session }: {
+export type DataPageSection = "sessions" | "import" | "advanced";
+
+export function DataPage({ overview, settings, session, change, section }: {
   overview: Overview | null;
   settings: Record<string, unknown>;
   session: SessionState | null;
+  change?: (key: string, value: unknown) => void;
+  section?: DataPageSection;
 }) {
   const { t } = useSettingsStrings();
+  const show = (part: DataPageSection) => section === undefined || section === part;
   const projects = overview?.projects ?? [];
   const paths = (settings.paths ?? {}) as Record<string, string>;
   // The conversations put away: each can be brought back to its project or deleted for good.
@@ -1455,7 +1474,9 @@ export function DataPage({ overview, settings, session }: {
   };
   return (
     <>
-      <Card title={t("cardArchived")}>
+      {show("sessions") ? (
+        <>
+          <Card title={t("cardArchived")}>
         {archived === null ? null : archived.length === 0 ? <Empty>{t("archivedEmpty")}</Empty> : archived.map((row) => (
           <Row key={row.id} label={row.title || t("archivedUntitled")} hint={row.project}>
             <div className="flex gap-2">
@@ -1517,13 +1538,20 @@ export function DataPage({ overview, settings, session }: {
           </Row>
         ))}
       </Card>
-      <SessionDirsCard session={session} />
-      <ImportAgentsCard />
-      <Card title={t("cardAdvanced")}>
-        <Row label={t("dataFolder")}><Value>{String(settings.home ?? "")}</Value></Row>
-        <Row label={t("configPath")}><Value>{paths.config ?? ""}</Value></Row>
-        <Row label={t("sessionsPath")}><Value>{paths.sessions ?? ""}</Value></Row>
-      </Card>
+          <SessionDirsCard session={session} />
+        </>
+      ) : null}
+      {show("import") ? <ImportAgentsCard /> : null}
+      {show("advanced") ? (
+        <>
+          <Card title={t("cardAdvanced")}>
+            <Row label={t("dataFolder")}><Value>{String(settings.home ?? "")}</Value></Row>
+            <Row label={t("configPath")}><Value>{paths.config ?? ""}</Value></Row>
+            <Row label={t("sessionsPath")}><Value>{paths.sessions ?? ""}</Value></Row>
+          </Card>
+          <DeveloperCard settings={settings} change={change ?? (() => undefined)} />
+        </>
+      ) : null}
     </>
   );
 }

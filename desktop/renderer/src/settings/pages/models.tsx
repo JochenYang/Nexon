@@ -10,7 +10,7 @@
  */
 
 import { useEffect, useState } from "react";
-import { Cpu, ScanSearch } from "lucide-react";
+import { Cpu, ScanSearch, SlidersHorizontal } from "lucide-react";
 import { Button } from "@/components/motion/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/motion/select";
 import { Switch } from "@/components/motion/switch";
@@ -33,7 +33,7 @@ export const EFFORT_LABELS: Record<(typeof EFFORTS)[number], string> = {
 /** The levels that exist on some models only; choosing one says so under the list. */
 const NOT_EVERYWHERE = new Set<string>(["xhigh", "max"]);
 
-type ModelsTab = "providers" | "review";
+type ModelsTab = "default" | "providers" | "review";
 
 export function ModelsPage({ settings, change, session }: {
   settings: Record<string, unknown>;
@@ -42,12 +42,20 @@ export function ModelsPage({ settings, change, session }: {
 }) {
   const { t } = useSettingsStrings();
   const effort = String(settings.reasoning_effort ?? "");
-  const [tab, setTab] = useState<ModelsTab>("providers");
+  const [tab, setTab] = useState<ModelsTab>("default");
   const reviewOn = String(settings.review_mode ?? "off") !== "off";
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-4">
       <div role="tablist" aria-label={t("pageModels")} className="flex flex-col gap-3 sm:flex-row">
+        <TabCard
+          selected={tab === "default"}
+          testId="models-tab-default"
+          icon={<SlidersHorizontal className="size-icon-s" aria-hidden="true" />}
+          title={t("modelsTabDefault")}
+          hint={t("modelsTabDefaultHint")}
+          onClick={() => setTab("default")}
+        />
         <TabCard
           selected={tab === "providers"}
           testId="models-tab-providers"
@@ -67,15 +75,14 @@ export function ModelsPage({ settings, change, session }: {
           onClick={() => setTab("review")}
         />
       </div>
-      {/* Both panes stay mounted while the other tab is selected, so an open provider editor keeps
-          what was typed when the person looks at the reviewer and comes back. */}
+      {/* The panes stay mounted while another tab is selected, so an open provider editor keeps
+          what was typed when the person looks at another model setting and comes back. */}
       <div
         role="tabpanel"
-        aria-labelledby="models-tab-providers"
-        data-testid="models-panel-providers"
-        className={cn("min-h-0 min-w-0 flex-1 flex-col gap-4", tab === "providers" ? "flex" : "hidden")}
+        aria-labelledby="models-tab-default"
+        data-testid="models-panel-default"
+        className={cn("min-h-0 min-w-0 flex-1 flex-col gap-4", tab === "default" ? "flex" : "hidden")}
       >
-        <ProvidersCard settings={settings} change={change} />
         <Card title={t("cardNewConversations")}>
           <Row label={t("effortLabel")} hint={t("effortHint")}>
             <Select
@@ -98,6 +105,14 @@ export function ModelsPage({ settings, change, session }: {
             <p data-testid="effort-unsupported-hint" className="px-4 py-2.5 text-caption text-pen-orange">{t("effortUnsupportedHint")}</p>
           ) : null}
         </Card>
+      </div>
+      <div
+        role="tabpanel"
+        aria-labelledby="models-tab-providers"
+        data-testid="models-panel-providers"
+        className={cn("min-h-0 min-w-0 flex-1 flex-col gap-4", tab === "providers" ? "flex" : "hidden")}
+      >
+        <ProvidersCard settings={settings} change={change} />
       </div>
       <div
         role="tabpanel"

@@ -37,26 +37,38 @@ function page(id: SettingsPageId, file: string, rows: Array<[SettingsStringKey, 
 
 /** The pages in the order the sidebar shows them; a search result follows it. */
 export const SETTINGS_PAGE_ORDER: readonly SettingsPageId[] = [
-  "general", "personalization", "appearance", "shortcuts", "terminal", "models", "subagents", "team", "memory", "tools", "remote", "computer", "browser", "extensions", "data",
+  "general", "appearance", "shortcuts", "terminal", "updates",
+  "models", "subagents", "team",
+  "personalization", "memory",
+  "browser", "computer", "remote",
+  "mcp", "tools", "hooks", "permissions", "web", "plugins",
+  "sessions", "import", "advanced",
 ];
 
 /** The title of each page, for a search that names a page rather than one of its settings. */
 export const SETTINGS_PAGE_TITLE: Record<SettingsPageId, SettingsStringKey> = {
   general: "pageGeneral",
-  personalization: "pagePersonalization",
   appearance: "pageAppearance",
   shortcuts: "pageShortcuts",
   terminal: "pageTerminal",
+  updates: "pageUpdates",
   models: "pageModels",
   subagents: "pageSubagents",
   team: "pageTeam",
+  personalization: "pagePersonalization",
   memory: "pageMemory",
-  tools: "pageTools",
-  remote: "pageRemote",
-  computer: "pageComputer",
   browser: "pageBrowser",
-  extensions: "pageExtensions",
-  data: "pageData",
+  computer: "pageComputer",
+  remote: "pageRemote",
+  mcp: "pageMcp",
+  tools: "pageTools",
+  hooks: "pageHooks",
+  permissions: "pagePermissions",
+  web: "pageWeb",
+  plugins: "pagePlugins",
+  sessions: "pageSessions",
+  import: "pageImport",
+  advanced: "pageAdvanced",
 };
 
 export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
@@ -75,9 +87,13 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["notify", ["notification", "toast", "flash", "通知"]],
     ["cardLanguage", ["locale", "语言"]],
     ["language", ["locale", "english", "中文", "语言"]],
+  ]),
+  ...page("updates", "general.tsx", [
     ["cardUpdates", ["upgrade", "version", "更新"]],
     ["updateChannel", ["stable", "beta", "release", "更新"]],
     ["checkUpdates", ["version", "upgrade", "更新", "检查"]],
+  ]),
+  ...page("advanced", "general.tsx", [
     ["cardDeveloper", ["developer", "devtools", "debug", "开发者", "调试"]],
     ["developerMode", ["developer", "devtools", "f12", "ctrl+shift+i", "开发者", "调试"]],
     ["openDevtools", ["devtools", "console", "inspector", "开发者工具", "控制台"]],
@@ -100,6 +116,8 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["terminalPrompt", ["prompt", "color", "提示符"]],
   ]),
   ...page("models", "models.tsx", [
+    ["modelsTabDefault", ["default", "model", "new conversation", "默认", "模型"]],
+    ["modelsTabDefaultHint", ["default", "model", "new conversation", "默认", "模型"]],
     ["cardNewConversations", ["default", "model", "new conversation", "默认", "模型"]],
     ["effortLabel", ["reasoning", "thinking", "推理"]],
     ["cardReview", ["review", "reviewer", "复核", "审查"]],
@@ -157,7 +175,7 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["memoryBody", ["text", "内容"]],
     ["memoryAdd", ["new", "add", "添加"]],
   ]),
-  ...page("tools", "tools.tsx", [
+  ...page("mcp", "tools.tsx", [
     ["cardMcp", ["mcp", "server", "服务器"]],
     ["mcpName", ["mcp", "server", "name", "名称"], "cardMcp"],
     ["mcpConfig", ["mcp", "server", "json", "config", "配置"], "cardMcp"],
@@ -170,8 +188,12 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["mcpHeaders", ["mcp", "server", "header", "auth", "请求头"], "cardMcp"],
     ["mcpImport", ["mcp", "server", "import", "导入"], "cardMcp"],
     ["mcpDelete", ["mcp", "server", "remove", "delete", "删除"], "cardMcp"],
+  ]),
+  ...page("tools", "tools.tsx", [
     ["cardTools", ["tool", "disable", "enable", "工具"]],
     ["cardSkills", ["skill", "技能"]],
+  ]),
+  ...page("hooks", "tools.tsx", [
     ["cardHooks", ["hook", "钩子"]],
     ["hooksMine", ["hook", "user", "mine"]],
     ["hooksImport", ["import", "导入"], "hooksMine"],
@@ -181,6 +203,8 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["hooksCommand", ["command", "命令"], "hooksMine"],
     ["hooksTimeout", ["timeout", "超时"], "hooksMine"],
     ["hooksOthers", ["project", "plugin", "folder", "项目", "插件"]],
+  ]),
+  ...page("permissions", "tools.tsx", [
     ["cardRules", ["permission", "rule", "allow", "deny", "权限", "规则"]],
   ]),
   ...page("remote", "remote.tsx", [
@@ -218,30 +242,37 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["browserEnabledHint", ["browser", "login", "登录态"], "cardBrowser"],
     ["browserClearData", ["browser", "clear", "cache", "data", "清除", "缓存"], "cardBrowser"],
   ]),
-  ...page("data", "tools.tsx", [
+  ...page("sessions", "tools.tsx", [
     ["cardArchived", ["archive", "conversation", "归档", "会话"]],
     ["cardWorkspaces", ["workspace", "folder", "工作区"]],
-    ["cardAdvanced", ["advanced", "path", "高级", "路径"]],
-    ["cardImportAgents", ["import", "agents", "mcp", "skills", "导入", "迁移"]],
     ["cardSessionDirs", ["session", "worktree", "extra directories", "add-dir", "目录", "工作树"]],
     ["worktreeBranch", ["worktree", "branch", "git", "工作树", "分支"], "cardSessionDirs"],
     ["extraDirsAdd", ["extra", "directory", "add-dir", "folder", "目录", "文件夹"], "cardSessionDirs"],
+  ]),
+  ...page("import", "tools.tsx", [
+    ["cardImportAgents", ["import", "agents", "mcp", "skills", "导入", "迁移"]],
+  ]),
+  ...page("advanced", "tools.tsx", [
+    ["cardAdvanced", ["advanced", "path", "高级", "路径"]],
     ["dataFolder", ["data", "folder", "数据"]],
     ["configPath", ["config", "path", "配置"]],
     ["sessionsPath", ["sessions", "path", "history", "会话"]],
   ]),
-  ...page("extensions", "extensions.tsx", [
+  ...page("web", "extensions.tsx", [
+    ["cardWebSearch", ["web", "search", "搜索", "联网"]],
+    ["cardBuiltin", ["built-in", "builtin", "内置"]],
     ["webSearchEnabled", ["web", "search", "搜索", "联网"]],
     ["webSearchSource", ["web", "search", "answers", "搜索"]],
     ["networkTitle", ["network", "allowlist", "proxy", "firewall", "网络", "白名单"]],
     ["webSearchQuotaEndpoint", ["endpoint", "url", "search", "端点"]],
     ["webSearchQuota", ["quota", "free", "search", "额度"]],
     ["webSearchTest", ["test", "search", "测试"]],
+  ]),
+  ...page("plugins", "extensions.tsx", [
     ["pluginsUninstall", ["plugin", "remove", "uninstall", "卸载"]],
     ["marketplaceRefresh", ["marketplace", "catalogue", "refresh", "市场", "刷新"]],
     ["marketplaceSearch", ["marketplace", "plugin", "search", "市场", "搜索"]],
     ["cardPlugins", ["plugin", "插件"]],
-    ["cardBuiltin", ["built-in", "builtin", "内置"]],
   ]),
 ];
 

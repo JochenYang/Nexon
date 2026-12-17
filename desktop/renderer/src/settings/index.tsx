@@ -10,24 +10,29 @@
  * walks out of the page into the title bar and back in, as it does across any two regions.
  */
 
-import { useMemo, useRef, useState, type JSX } from "react";
+import { Fragment, useMemo, useRef, useState, type JSX } from "react";
 import {
+  Archive,
   ArrowLeft,
   Bot,
   Brain,
   Cpu,
-  Database,
   Globe,
   Keyboard,
   MonitorSmartphone,
   Palette,
   Puzzle,
+  RefreshCw,
   Search,
   Server,
   Settings2,
+  ShieldCheck,
+  SlidersHorizontal,
   SquareTerminal,
+  Upload,
   UserRound,
   UsersRound,
+  Webhook,
   Wrench,
   type LucideIcon,
 } from "lucide-react";
@@ -37,8 +42,8 @@ import { TooltipButton } from "@/components/tooltip-button";
 import { useFocusReturn } from "@/lib/hooks/use-focus-return";
 import { cn } from "@/lib/utils";
 import type { Overview, SessionState } from "../api";
-import { GeneralPage, AppearancePage, ShortcutsPage } from "./pages/general";
-import { ExtensionsPage } from "./pages/extensions";
+import { GeneralPage, UpdatesPage, AppearancePage, ShortcutsPage } from "./pages/general";
+import { ExtensionsPage, WebNetworkPage } from "./pages/extensions";
 import { MemoryPage } from "./pages/memory";
 import { ModelsPage } from "./pages/models";
 import { SubagentsPage } from "./pages/subagents";
@@ -54,37 +59,57 @@ import { useSettingsStrings } from "./use-settings-strings";
 
 export type SettingsPageId =
   | "general"
-  | "personalization"
   | "appearance"
   | "shortcuts"
   | "terminal"
+  | "updates"
   | "models"
   | "subagents"
   | "team"
+  | "personalization"
   | "memory"
-  | "tools"
-  | "remote"
-  | "computer"
   | "browser"
-  | "extensions"
-  | "data";
+  | "computer"
+  | "remote"
+  | "mcp"
+  | "tools"
+  | "hooks"
+  | "permissions"
+  | "web"
+  | "plugins"
+  | "sessions"
+  | "import"
+  | "advanced";
 
-/** The pages, in the order the sidebar shows them. */
-const PAGES: { id: SettingsPageId; title: string; lede: string; icon: LucideIcon }[] = [  { id: "general", title: "pageGeneral", lede: "pageGeneralLede", icon: Settings2 },
-  { id: "personalization", title: "pagePersonalization", lede: "pagePersonalizationLede", icon: UserRound },
-  { id: "appearance", title: "pageAppearance", lede: "pageAppearanceLede", icon: Palette },
-  { id: "shortcuts", title: "pageShortcuts", lede: "pageShortcutsLede", icon: Keyboard },
-  { id: "terminal", title: "pageTerminal", lede: "pageTerminalLede", icon: SquareTerminal },
-  { id: "models", title: "pageModels", lede: "pageModelsLede", icon: Cpu },
-  { id: "subagents", title: "pageSubagents", lede: "pageSubagentsLede", icon: Bot },
-  { id: "team", title: "pageTeam", lede: "pageTeamLede", icon: UsersRound },
-  { id: "memory", title: "pageMemory", lede: "pageMemoryLede", icon: Brain },
-  { id: "tools", title: "pageTools", lede: "pageToolsLede", icon: Wrench },
-  { id: "remote", title: "pageRemote", lede: "pageRemoteLede", icon: Server },
-  { id: "computer", title: "pageComputer", lede: "pageComputerLede", icon: MonitorSmartphone },
-  { id: "browser", title: "pageBrowser", lede: "pageBrowserLede", icon: Globe },
-  { id: "extensions", title: "pageExtensions", lede: "pageExtensionsLede", icon: Puzzle },
-  { id: "data", title: "pageData", lede: "pageDataLede", icon: Database },
+/** The pages, in the order the sidebar shows them, grouped under section titles. */
+const PAGES: { id: SettingsPageId; title: string; lede: string; icon: LucideIcon; section: string }[] = [
+  { id: "general", title: "pageGeneral", lede: "pageGeneralLede", icon: Settings2, section: "sectionBasics" },
+  { id: "appearance", title: "pageAppearance", lede: "pageAppearanceLede", icon: Palette, section: "sectionBasics" },
+  { id: "shortcuts", title: "pageShortcuts", lede: "pageShortcutsLede", icon: Keyboard, section: "sectionBasics" },
+  { id: "terminal", title: "pageTerminal", lede: "pageTerminalLede", icon: SquareTerminal, section: "sectionBasics" },
+  { id: "updates", title: "pageUpdates", lede: "pageUpdatesLede", icon: RefreshCw, section: "sectionBasics" },
+
+  { id: "models", title: "pageModels", lede: "pageModelsLede", icon: Cpu, section: "sectionModels" },
+  { id: "subagents", title: "pageSubagents", lede: "pageSubagentsLede", icon: Bot, section: "sectionModels" },
+  { id: "team", title: "pageTeam", lede: "pageTeamLede", icon: UsersRound, section: "sectionModels" },
+
+  { id: "personalization", title: "pagePersonalization", lede: "pagePersonalizationLede", icon: UserRound, section: "sectionContext" },
+  { id: "memory", title: "pageMemory", lede: "pageMemoryLede", icon: Brain, section: "sectionContext" },
+
+  { id: "browser", title: "pageBrowser", lede: "pageBrowserLede", icon: Globe, section: "sectionCapabilities" },
+  { id: "computer", title: "pageComputer", lede: "pageComputerLede", icon: MonitorSmartphone, section: "sectionCapabilities" },
+  { id: "remote", title: "pageRemote", lede: "pageRemoteLede", icon: Server, section: "sectionCapabilities" },
+
+  { id: "mcp", title: "pageMcp", lede: "pageMcpLede", icon: Server, section: "sectionTools" },
+  { id: "tools", title: "pageTools", lede: "pageToolsLede", icon: Wrench, section: "sectionTools" },
+  { id: "hooks", title: "pageHooks", lede: "pageHooksLede", icon: Webhook, section: "sectionTools" },
+  { id: "permissions", title: "pagePermissions", lede: "pagePermissionsLede", icon: ShieldCheck, section: "sectionTools" },
+  { id: "web", title: "pageWeb", lede: "pageWebLede", icon: Globe, section: "sectionTools" },
+  { id: "plugins", title: "pagePlugins", lede: "pagePluginsLede", icon: Puzzle, section: "sectionTools" },
+
+  { id: "sessions", title: "pageSessions", lede: "pageSessionsLede", icon: Archive, section: "sectionData" },
+  { id: "import", title: "pageImport", lede: "pageImportLede", icon: Upload, section: "sectionData" },
+  { id: "advanced", title: "pageAdvanced", lede: "pageAdvancedLede", icon: SlidersHorizontal, section: "sectionData" },
 ];
 
 export interface SettingsWindowProps {
@@ -163,20 +188,33 @@ export function SettingsWindow({
           <Search className="size-icon-s" aria-hidden="true" />
           <span className="truncate">{t("settingsSearchPlaceholder")}</span>
         </Button>
-        {PAGES.map((row) => (
-          <Button
-            key={row.id}
-            variant="ghost"
-            size="sm"
-            data-testid={`settings-page-${row.id}`}
-            aria-current={page === row.id ? "page" : undefined}
-            className={cn("w-full justify-start gap-2", page === row.id && "bg-sidebar-accent text-foreground")}
-            onClick={() => setPage(row.id)}
-          >
-            <row.icon className="size-icon-s" aria-hidden="true" />
-            <span className="truncate">{t(row.title)}</span>
-          </Button>
-        ))}
+        {PAGES.map((row, index) => {
+          const previous = index > 0 ? PAGES[index - 1] : null;
+          const showSection = previous === null || previous.section !== row.section;
+          return (
+            <Fragment key={row.id}>
+              {showSection ? (
+                <p
+                  className="mt-2 px-2 pb-0.5 text-caption font-medium uppercase tracking-wide text-tertiary first:mt-0"
+                  data-testid={`settings-section-${row.section}`}
+                >
+                  {t(row.section)}
+                </p>
+              ) : null}
+              <Button
+                variant="ghost"
+                size="sm"
+                data-testid={`settings-page-${row.id}`}
+                aria-current={page === row.id ? "page" : undefined}
+                className={cn("w-full justify-start gap-2", page === row.id && "bg-sidebar-accent text-foreground")}
+                onClick={() => setPage(row.id)}
+              >
+                <row.icon className="size-icon-s" aria-hidden="true" />
+                <span className="truncate">{t(row.title)}</span>
+              </Button>
+            </Fragment>
+          );
+        })}
       </nav>
 
       <div className="flex min-w-0 flex-1 flex-col">
@@ -200,6 +238,7 @@ export function SettingsWindow({
         >
           <div className={cn("mx-auto flex w-full flex-col gap-4", page === "models" || page === "personalization" ? "md:min-h-[32rem] md:min-w-0 md:flex-1" : "max-w-3xl")}>
             {page === "general" ? <GeneralPage settings={settings} change={change} /> : null}
+            {page === "updates" ? <UpdatesPage settings={settings} change={change} /> : null}
             {page === "personalization" ? <PersonalizationPage /> : null}
             {page === "appearance" ? <AppearancePage settings={settings} change={change} /> : null}
             {page === "shortcuts" ? <ShortcutsPage settings={settings} change={change} /> : null}
@@ -210,12 +249,18 @@ export function SettingsWindow({
             {page === "memory" ? (
               <MemoryPage projects={overview?.projects ?? []} current={session?.cwd ?? overview?.cwd ?? ""} />
             ) : null}
-            {page === "tools" ? <ToolsPage session={session} settings={settings} change={change} /> : null}
+            {page === "mcp" ? <ToolsPage session={session} settings={settings} change={change} section="mcp" /> : null}
+            {page === "tools" ? <ToolsPage session={session} settings={settings} change={change} section="tools" /> : null}
+            {page === "hooks" ? <ToolsPage session={session} settings={settings} change={change} section="hooks" /> : null}
+            {page === "permissions" ? <ToolsPage session={session} settings={settings} change={change} section="permissions" /> : null}
             {page === "remote" ? <RemotePage /> : null}
             {page === "computer" ? <ComputerPage settings={settings} change={change} /> : null}
             {page === "browser" ? <BrowserPage settings={settings} change={change} /> : null}
-            {page === "extensions" ? <ExtensionsPage /> : null}
-            {page === "data" ? <DataPage overview={overview} settings={settings} session={session} /> : null}
+            {page === "web" ? <WebNetworkPage /> : null}
+            {page === "plugins" ? <ExtensionsPage /> : null}
+            {page === "sessions" ? <DataPage overview={overview} settings={settings} session={session} section="sessions" /> : null}
+            {page === "import" ? <DataPage overview={overview} settings={settings} session={session} section="import" /> : null}
+            {page === "advanced" ? <DataPage overview={overview} settings={settings} session={session} change={change} section="advanced" /> : null}
           </div>
         </div>
       </div>

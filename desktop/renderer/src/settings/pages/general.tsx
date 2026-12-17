@@ -20,7 +20,6 @@ export interface ChoicePageProps {
 
 export function GeneralPage({ settings, change }: ChoicePageProps) {
   const { t } = useSettingsStrings();
-  const [note, setNote] = useState("");
   const savedBudget = typeof settings.token_budget === "number" ? settings.token_budget : null;
   const [budgetText, setBudgetText] = useState(() => (savedBudget !== null ? String(savedBudget) : ""));
   useEffect(() => {
@@ -240,50 +239,65 @@ export function GeneralPage({ settings, change }: ChoicePageProps) {
           </Select>
         </Row>
       </Card>
-      <Card title={t("cardUpdates")}>
-        <Row label={t("updateChannel")} hint={t("updateChannelHint")}>
-          <Select value={String(settings.update_channel ?? "stable")} onValueChange={(value) => change("update_channel", value)}>
-            <SelectTrigger compact className="w-44" aria-label={t("updateChannel")} data-testid="update-channel"><SelectValue /></SelectTrigger>
-            <SelectContent>
-              <SelectItem value="stable">{t("updateChannelStable")}</SelectItem>
-              <SelectItem value="beta">{t("updateChannelBeta")}</SelectItem>
-            </SelectContent>
-          </Select>
-        </Row>
-        <Row label={t("checkUpdates")} hint={note || undefined}>
-          <Button variant="secondary" size="sm" data-testid="check-updates" onClick={async () => {
-            try {
-              const answer = await bridge()?.checkUpdates?.();
-              setNote(String((answer as { message?: string } | undefined)?.message ?? ""));
-            } catch (failure) {
-              // The check itself failed: the reason is shown, and the last note does not stay as
-              // though it were this one's answer.
-              setNote(failure instanceof Error ? failure.message : String(failure));
-            }
-          }}>{t("checkUpdates")}</Button>
-        </Row>
-      </Card>
-      <Card title={t("cardDeveloper")}>
-        <Row label={t("developerMode")} hint={t("developerModeHint")}>
-          <Switch
-            checked={settings.developer_mode === true}
-            ariaLabel={t("developerMode")}
-            onCheckedChange={(on) => change("developer_mode", on)}
-          />
-        </Row>
-        <Row label={t("openDevtools")} hint={t("openDevtoolsHint")}>
-          <Button
-            variant="secondary"
-            size="sm"
-            data-testid="open-devtools"
-            disabled={settings.developer_mode !== true}
-            onClick={() => void bridge()?.pageCommand?.("devtools")}
-          >
-            {t("openDevtools")}
-          </Button>
-        </Row>
-      </Card>
     </>
+  );
+}
+
+/** Update channel and the manual update check, on their own page. */
+export function UpdatesPage({ settings, change }: ChoicePageProps) {
+  const { t } = useSettingsStrings();
+  const [note, setNote] = useState("");
+  return (
+    <Card title={t("cardUpdates")}>
+      <Row label={t("updateChannel")} hint={t("updateChannelHint")}>
+        <Select value={String(settings.update_channel ?? "stable")} onValueChange={(value) => change("update_channel", value)}>
+          <SelectTrigger compact className="w-44" aria-label={t("updateChannel")} data-testid="update-channel"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value="stable">{t("updateChannelStable")}</SelectItem>
+            <SelectItem value="beta">{t("updateChannelBeta")}</SelectItem>
+          </SelectContent>
+        </Select>
+      </Row>
+      <Row label={t("checkUpdates")} hint={note || undefined}>
+        <Button variant="secondary" size="sm" data-testid="check-updates" onClick={async () => {
+          try {
+            const answer = await bridge()?.checkUpdates?.();
+            setNote(String((answer as { message?: string } | undefined)?.message ?? ""));
+          } catch (failure) {
+            // The check itself failed: the reason is shown, and the last note does not stay as
+            // though it were this one's answer.
+            setNote(failure instanceof Error ? failure.message : String(failure));
+          }
+        }}>{t("checkUpdates")}</Button>
+      </Row>
+    </Card>
+  );
+}
+
+/** Developer options, shown on the Advanced page under Data and advanced. */
+export function DeveloperCard({ settings, change }: ChoicePageProps) {
+  const { t } = useSettingsStrings();
+  return (
+    <Card title={t("cardDeveloper")}>
+      <Row label={t("developerMode")} hint={t("developerModeHint")}>
+        <Switch
+          checked={settings.developer_mode === true}
+          ariaLabel={t("developerMode")}
+          onCheckedChange={(on) => change("developer_mode", on)}
+        />
+      </Row>
+      <Row label={t("openDevtools")} hint={t("openDevtoolsHint")}>
+        <Button
+          variant="secondary"
+          size="sm"
+          data-testid="open-devtools"
+          disabled={settings.developer_mode !== true}
+          onClick={() => void bridge()?.pageCommand?.("devtools")}
+        >
+          {t("openDevtools")}
+        </Button>
+      </Row>
+    </Card>
   );
 }
 

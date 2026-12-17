@@ -779,14 +779,6 @@ export function ExtensionsPage() {
         </Card>
       </div>
 
-      {/* Everything Nexon ships with lives under this one heading, so that what cannot be removed
-          is never mistaken for a package the person installed. A new built-in is one more named
-          part inside this card. */}
-      <Card title={t("cardBuiltin")} actions={<span className="text-caption text-tertiary">{t("builtinNote")}</span>}>
-        <div className="px-4 py-2 text-caption font-medium text-muted-foreground">{t("cardWebSearch")}</div>
-        <WebSearchRows />
-      </Card>
-
       {detail ? (
         <CenterMorphModal open onOpenChange={(next) => { if (!next) closeDetail(); }}>
           <CenterMorphModalContent
@@ -865,5 +857,16 @@ export function ExtensionsPage() {
         </Alert>
       )}
     </>
+  );
+}
+
+/** Web search and the network allowlist, on their own capability page. */
+export function WebNetworkPage() {
+  const { t } = useSettingsStrings();
+  return (
+    <Card title={t("cardWebSearch")}>
+      <div className="px-4 py-2 text-caption font-medium text-muted-foreground">{t("cardBuiltin")}</div>
+      <WebSearchRows />
+    </Card>
   );
 }

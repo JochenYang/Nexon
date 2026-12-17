@@ -68,6 +68,7 @@ export function TeamPage() {
   const [settingsSaved, setSettingsSaved] = useState(false);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [builtinBusy, setBuiltinBusy] = useState(false);
+  const [templateTab, setTemplateTab] = useState<"mine" | "builtin">("mine");
   const [editing, setEditing] = useState<SavedTeamView | null | undefined>(undefined);
   const [editorName, setEditorName] = useState("");
   const [editorCommand, setEditorCommand] = useState("");
@@ -411,6 +412,26 @@ export function TeamPage() {
         {settingsSaved ? <p className="px-4 py-2 text-caption text-pen-green" data-testid="team-settings-saved">{t("teamSettingsSaved")}</p> : null}
       </Card>
 
+      <div role="tablist" aria-label={t("cardTeamTemplates")} className="flex items-center gap-1">
+        <Button
+          size="sm"
+          variant={templateTab === "mine" ? "secondary" : "ghost"}
+          data-testid="team-templates-tab-mine"
+          onClick={() => setTemplateTab("mine")}
+        >
+          {t("teamTemplatePickerMine")}
+        </Button>
+        <Button
+          size="sm"
+          variant={templateTab === "builtin" ? "secondary" : "ghost"}
+          data-testid="team-templates-tab-builtin"
+          onClick={() => setTemplateTab("builtin")}
+        >
+          {t("teamTemplatePickerBuiltin")}
+        </Button>
+      </div>
+
+      {templateTab === "builtin" ? (
       <Card title={t("cardTeamBuiltinTemplates")}>
         {builtinTemplates.length === 0 ? <Empty>{t("teamTemplatePickerEmpty")}</Empty> : builtinTemplates.map((template) => (
           <Row
@@ -439,7 +460,9 @@ export function TeamPage() {
           </Row>
         ))}
       </Card>
+      ) : null}
 
+      {templateTab === "mine" ? (
       <Card
         title={t("cardTeamTemplates")}
         actions={(
@@ -509,6 +532,7 @@ export function TeamPage() {
           </Row>
         ))}
       </Card>
+      ) : null}
 
       <CenterMorphModal open={usageOpen} onOpenChange={setUsageOpen}>
         <CenterMorphModalContent
