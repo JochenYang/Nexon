@@ -4,6 +4,7 @@ import crypto from "node:crypto";
 import { oneLine } from "./text.js";
 import { isReasoningEffort } from "./provider.js";
 import { getProvider } from "./providers/store.js";
+import { isBuiltinTemplateCommand, isBuiltinTemplateId } from "./team-templates.js";
 import { overlapMessage, workdirOverlapsHome } from "./unattended.js";
 import {
   atomicWriteJson,
@@ -31,6 +32,8 @@ export interface TeamSettings {
   default_worker_mode: TeamWorkerDefaultMode;
   /** Close an idle Worker's controller after this many minutes; 0 keeps it open. */
   worker_idle_release_minutes: number;
+  /** Built-in team templates the person switched on; every preset starts disabled. */
+  enabled_builtin_templates: string[];
 }
 
 /** A worker as a caller names it (internal camelCase shape is converted to JSON snake_case). */
@@ -45,6 +48,8 @@ export interface TeamWorkerSpec {
   worktree?: boolean;
   sourceBranch?: string;
   initialTask?: string;
+  /** Optional role guidance appended to this Worker's team prompt (never core rules). */
+  rolePrompt?: string;
 }
 
 /** One member saved in a reusable team template: the same fields as a worker spec. */
@@ -73,6 +78,8 @@ export interface TeamWorkerView {
   cwd: string;
   worktree: boolean;
   worktree_branch: string;
+  /** Role guidance from the template or Worker form; optional for older stored teams. */
+  role_prompt?: string;
   last_report_at?: number;
   created_at: number;
   updated_at: number;
@@ -92,6 +99,9 @@ export interface SavedTeamView {
   id: string;
   name: string;
   revision: number;
+  /** Optional `/team <command>` alias; unique among user and built-in templates. */
+  command?: string;
+  description?: string;
   members: SavedTeamMember[];
   created_at: number;
   updated_at: number;
@@ -105,6 +115,8 @@ export interface TeamLink {
   worker_id?: string;
   role_name?: string;
   label?: string;
+  /** Optional role guidance copied from the Worker spec into the session link. */
+  role_prompt?: string;
 }
 
 export interface TeamStoreData {
@@ -122,6 +134,7 @@ export const DEFAULT_TEAM_SETTINGS: TeamSettings = {
   worker_hard_limit: 8,
   default_worker_mode: "inherit",
   worker_idle_release_minutes: 30,
+  enabled_builtin_templates: [],
 };
 
 export const MAX_TEAMS = 200;
@@ -133,6 +146,9 @@ const LABEL = /^[a-z0-9_-]{1,32}$/i;
 const SINGLE_LINE_MAX = { model: 200, provider: 128, effort: 32, branch: 200 } as const;
 const INITIAL_TASK_MAX = 20_000;
 const TEMPLATE_NAME_MAX = 80;
+const TEMPLATE_COMMAND = /^[a-z0-9_-]{1,24}$/;
+const TEMPLATE_DESCRIPTION_MAX = 240;
+const ROLE_PROMPT_MAX = 2000;
 
 /** An error with an HTTP status and stable code, so routes and tools answer the same thing. */
 export class TeamError extends Error {
@@ -162,7 +178,7 @@ export function teamStorePath(home = nexonHome()): string {
 }
 
 export function defaultTeamSettings(): TeamSettings {
-  return { ...DEFAULT_TEAM_SETTINGS };
+  return { ...DEFAULT_TEAM_SETTINGS, enabled_builtin_templates: [...DEFAULT_TEAM_SETTINGS.enabled_builtin_templates] };
 }
 
 export function defaultTeamStoreData(): TeamStoreData {
@@ -231,11 +247,19 @@ export function validateTeamSettings(input: unknown): TeamSettings {
   if (typeof rawIdle !== "number" || !Number.isInteger(rawIdle) || rawIdle < 0 || rawIdle > 1440) {
     throw new TeamError(400, "worker_idle_release_minutes must be an integer from 0 to 1440.", "team-settings-invalid");
   }
+  const rawEnabled = input.enabled_builtin_templates === undefined
+    ? DEFAULT_TEAM_SETTINGS.enabled_builtin_templates : input.enabled_builtin_templates;
+  if (!Array.isArray(rawEnabled) || rawEnabled.length > 64
+    || rawEnabled.some((id) => typeof id !== "string" || !isBuiltinTemplateId(id))) {
+    throw new TeamError(400, "enabled_builtin_templates must contain known built-in template ids.", "team-settings-invalid");
+  }
+  const enabled = [...new Set(rawEnabled as string[])];
   return {
     worker_soft_limit: rawSoft,
     worker_hard_limit: rawHard,
     default_worker_mode: rawMode,
     worker_idle_release_minutes: rawIdle,
+    enabled_builtin_templates: enabled,
   };
 }
 
@@ -308,6 +332,20 @@ export function normalizeWorkerSpec(input: unknown, home: string, label = "worke
     }
     if (task !== "") initialTask = task;
   }
+  const rawRolePrompt = input.role_prompt !== undefined ? input.role_prompt : input.rolePrompt;
+  let rolePrompt: string | undefined;
+  if (rawRolePrompt !== undefined && rawRolePrompt !== null) {
+    if (typeof rawRolePrompt !== "string") {
+      throw new TeamError(400, `${label}: role_prompt must be a string.`, "team-invalid");
+    }
+    const clean = rawRolePrompt.replace(/\r\n?/g, "\n")
+      .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "");
+    if (clean.length > ROLE_PROMPT_MAX) {
+      throw new TeamError(400, `${label}: role_prompt must be at most ${ROLE_PROMPT_MAX} characters.`, "team-invalid");
+    }
+    const trimmed = clean.trim();
+    if (trimmed !== "") rolePrompt = trimmed;
+  }
   return {
     role,
     label: normalizedLabel,
@@ -319,6 +357,7 @@ export function normalizeWorkerSpec(input: unknown, home: string, label = "worke
     ...(worktree !== undefined ? { worktree } : {}),
     ...(sourceBranch !== undefined ? { sourceBranch } : {}),
     ...(initialTask !== undefined ? { initialTask } : {}),
+    ...(rolePrompt !== undefined ? { rolePrompt } : {}),
   };
 }
 
@@ -339,6 +378,7 @@ export function workerSpecToJson(spec: TeamWorkerSpec): Record<string, unknown> 
     ...(spec.worktree !== undefined ? { worktree: spec.worktree } : {}),
     ...(spec.sourceBranch !== undefined ? { source_branch: spec.sourceBranch } : {}),
     ...(spec.initialTask !== undefined ? { initial_task: spec.initialTask } : {}),
+    ...(spec.rolePrompt !== undefined ? { role_prompt: spec.rolePrompt } : {}),
   };
 }
 
@@ -353,6 +393,8 @@ export function savedTeamToJson(view: SavedTeamView): Record<string, unknown> {
     id: view.id,
     name: view.name,
     revision: view.revision,
+    ...(view.command !== undefined ? { command: view.command } : {}),
+    ...(view.description !== undefined ? { description: view.description } : {}),
     members: view.members.map(memberToJson),
     created_at: view.created_at,
     updated_at: view.updated_at,
@@ -367,7 +409,9 @@ function normalizeSavedInput(
   input: unknown,
   home: string,
   label: string,
-): { id?: string; name: string; revision?: number; members: SavedTeamMember[] } {
+): {
+  id?: string; name: string; revision?: number; command?: string; description?: string; members: SavedTeamMember[];
+} {
   if (!isRecord(input)) throw new TeamError(400, `${label}: a template must be an object.`, "team-template-invalid");
   const rawName = input.name;
   if (typeof rawName !== "string" || oneLine(rawName) === "" || oneLine(rawName).length > TEMPLATE_NAME_MAX) {
@@ -379,6 +423,9 @@ function normalizeSavedInput(
     if (typeof input.id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(input.id)) {
       throw new TeamError(400, `${label}: id is not valid.`, "team-template-invalid");
     }
+    if (input.id.startsWith("builtin-") || isBuiltinTemplateId(input.id)) {
+      throw new TeamError(400, `${label}: built-in template ids are read-only.`, "team-template-invalid");
+    }
     id = input.id;
   }
   let revision: number | undefined;
@@ -387,6 +434,24 @@ function normalizeSavedInput(
       throw new TeamError(400, `${label}: revision must be a positive integer.`, "team-template-invalid");
     }
     revision = input.revision;
+  }
+  let command: string | undefined;
+  if (input.command !== undefined && input.command !== null && input.command !== "") {
+    if (typeof input.command !== "string" || !TEMPLATE_COMMAND.test(input.command.trim().toLowerCase())) {
+      throw new TeamError(400, `${label}: command must be 1 to 24 letters, digits, "_" or "-".`, "team-template-invalid");
+    }
+    command = input.command.trim().toLowerCase();
+  }
+  let description: string | undefined;
+  if (input.description !== undefined && input.description !== null && input.description !== "") {
+    if (typeof input.description !== "string") {
+      throw new TeamError(400, `${label}: description must be a string.`, "team-template-invalid");
+    }
+    const clean = oneLine(input.description);
+    if (clean.length > TEMPLATE_DESCRIPTION_MAX) {
+      throw new TeamError(400, `${label}: description must be at most ${TEMPLATE_DESCRIPTION_MAX} characters.`, "team-template-invalid");
+    }
+    if (clean !== "") description = clean;
   }
   const rawMembers = input.members;
   if (!Array.isArray(rawMembers)) {
@@ -417,7 +482,14 @@ function normalizeSavedInput(
     labels.add(normalized.label);
     members.push(normalized);
   });
-  return { ...(id !== undefined ? { id } : {}), name, ...(revision !== undefined ? { revision } : {}), members };
+  return {
+    ...(id !== undefined ? { id } : {}),
+    name,
+    ...(revision !== undefined ? { revision } : {}),
+    ...(command !== undefined ? { command } : {}),
+    ...(description !== undefined ? { description } : {}),
+    members,
+  };
 }
 
 /**
@@ -440,6 +512,7 @@ export function validateSavedTemplates(
   const existingById = new Map(current.map((row) => [row.id, row]));
   const seenIds = new Set<string>();
   const seenNames = new Set<string>();
+  const seenCommands = new Set<string>();
   const out: SavedTeamView[] = [];
   input.forEach((raw, index) => {
     const label = `template ${index + 1}`;
@@ -455,6 +528,15 @@ export function validateSavedTemplates(
       throw new TeamError(400, `${label}: duplicate template name "${parsed.name}".`, "team-template-invalid");
     }
     seenNames.add(parsed.name.toLowerCase());
+    if (parsed.command !== undefined) {
+      if (isBuiltinTemplateCommand(parsed.command)) {
+        throw new TeamError(400, `${label}: command "${parsed.command}" belongs to a built-in template.`, "team-template-invalid");
+      }
+      if (seenCommands.has(parsed.command)) {
+        throw new TeamError(400, `${label}: duplicate template command "${parsed.command}".`, "team-template-invalid");
+      }
+      seenCommands.add(parsed.command);
+    }
     if (existing) {
       if (parsed.revision !== existing.revision) {
         throw new TeamError(
@@ -465,10 +547,14 @@ export function validateSavedTemplates(
         );
       }
       const unchanged = existing.name === parsed.name
+        && (existing.command ?? "") === (parsed.command ?? "")
+        && (existing.description ?? "") === (parsed.description ?? "")
         && JSON.stringify(existing.members) === JSON.stringify(parsed.members);
       out.push({
         id: existing.id,
         name: parsed.name,
+        ...(parsed.command !== undefined ? { command: parsed.command } : {}),
+        ...(parsed.description !== undefined ? { description: parsed.description } : {}),
         revision: unchanged ? existing.revision : existing.revision + 1,
         members: parsed.members,
         created_at: existing.created_at,
@@ -489,6 +575,8 @@ export function validateSavedTemplates(
     out.push({
       id: parsed.id ?? newSavedTeamId(),
       name: parsed.name,
+      ...(parsed.command !== undefined ? { command: parsed.command } : {}),
+      ...(parsed.description !== undefined ? { description: parsed.description } : {}),
       revision: 1,
       members: parsed.members,
       created_at: now,

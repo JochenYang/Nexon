@@ -102,7 +102,7 @@ import {
 import { SPRING_SWAP } from "@/lib/ease";
 import { useStatusOpen } from "@/lib/hooks/use-status-open";
 import { cn } from "@/lib/utils";
-import { api, eventSource, type Attachment, type Overview, type ProviderRow, type ReviewSource, type SessionRow, type SessionState, type TeamsPayload, type UiEvent } from "./api";
+import { api, eventSource, type Attachment, type Overview, type ProviderRow, type ReviewSource, type SavedTeamView, type SessionRow, type SessionState, type TeamsPayload, type UiEvent } from "./api";
 import { I18nProvider, resolveLocale, useI18n, type Locale } from "./i18n";
 import { BrandMark, Splash } from "./Brand";
 import { TitleBar, bridge } from "./TitleBar";
@@ -122,7 +122,8 @@ import { HelpModal } from "./components/help-modal";
 import { normalizeBase } from "@/lib/utils";
 import { TooltipButton } from "./components/tooltip-button";
 import { TeamControlButton } from "./components/teams/team-control";
-import { roleLabel } from "./lib/team-ui";
+import { TeamTemplatePanel } from "./components/teams/team-template-panel";
+import { roleLabel, selectableTemplates } from "./lib/team-ui";
 import { useSettingsStrings } from "./settings/use-settings-strings";
 
 type PermissionMode = "plan" | "confirm" | "autonomous" | "full";
@@ -2234,9 +2235,18 @@ function Workbench({ settings, changeSetting }: {
    */
   const slashQuery = /^\/([\w.-]*)$/.exec(draft)?.[1] ?? null;
   const slashOpen = slashQuery !== null;
+  const localizedCommands = useMemo(
+    () => commands.map((row) => ({
+      ...row,
+      description: row.source === "builtin" && BUILTIN_COMMAND_DESC[row.value]
+        ? t(BUILTIN_COMMAND_DESC[row.value])
+        : (row.description ?? ""),
+    })),
+    [commands, t],
+  );
   const slashCommands = useMemo(
-    () => commands.filter((row) => slashMatches(slashQuery ?? "", row.value, row.description ?? "")),
-    [commands, slashQuery],
+    () => localizedCommands.filter((row) => slashMatches(slashQuery ?? "", row.value, row.description ?? "")),
+    [localizedCommands, slashQuery],
   );
   const slashSkills = useMemo(
     () => skills.filter((row) => slashMatches(slashQuery ?? "", row.name, row.description)),
@@ -2248,6 +2258,26 @@ function Workbench({ settings, changeSetting }: {
   );
   const [slashActive, setSlashActive] = useState(0);
   useEffect(() => { setSlashActive(0); }, [slashQuery]);
+  // `/team ` opens the template picker: its first row lets the Lead assemble a team, followed by
+  // the person's own templates and the enabled built-in presets. Typing a task closes it.
+  const [teamPickerActive, setTeamPickerActive] = useState(0);
+  const [teamPickerDismissed, setTeamPickerDismissed] = useState(false);
+  const teamPickerOpen = draft === "/team " && !teamPickerDismissed;
+  const teamPickerUserTemplates = teamsPayload?.templates ?? [];
+  const teamPickerBuiltinTemplates = (teamsPayload?.builtin_templates ?? []).filter((row) => row.enabled === true);
+  const teamPickerTemplates: Array<SavedTeamView | null> = [
+    null,
+    ...teamPickerUserTemplates,
+    ...teamPickerBuiltinTemplates,
+  ];
+  useEffect(() => { if (draft !== "/team ") setTeamPickerDismissed(false); }, [draft]);
+  useEffect(() => { setTeamPickerActive(0); }, [teamPickerOpen, teamPickerUserTemplates.length, teamPickerBuiltinTemplates.length]);
+  const pickTeamTemplate = (template: SavedTeamView | null) => {
+    if (template?.command) setDraft(`/team ${template.command} `);
+    else if (template) setDraft(`/team "${template.name}" `);
+    else setDraft("/team ");
+    setTeamPickerDismissed(true);
+  };
   // A retry, conversation switch, or trust change reads the available skills afresh.
   useEffect(() => {
     skillsLoaded.current = false;
@@ -3665,11 +3695,29 @@ function Workbench({ settings, changeSetting }: {
                   onPickSubagent={(name) => setDraft(`@agent:${name} `)}
                 />
               ) : null}
+              {teamPickerOpen ? (
+                <TeamTemplatePanel
+                  userTemplates={teamPickerUserTemplates}
+                  builtinTemplates={teamPickerBuiltinTemplates}
+                  active={teamPickerActive}
+                  onPick={pickTeamTemplate}
+                />
+              ) : null}
             </div>
               <div className="@container" onKeyDownCapture={(event) => {
                 // While the `/` panel is open its rows take the arrow keys, Enter and Tab; the
                 // prompt keeps the focus and shows what was picked.
                 const rows = slashCommands.length + slashSkills.length + slashSubagents.length;
+                if (teamPickerOpen && ["ArrowDown", "ArrowUp", "Enter", "Tab", "Escape"].includes(event.key)) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  if (event.key === "Escape") { setTeamPickerDismissed(true); return; }
+                  const count = teamPickerTemplates.length;
+                  if (event.key === "ArrowDown") setTeamPickerActive((at) => (at + 1) % count);
+                  else if (event.key === "ArrowUp") setTeamPickerActive((at) => (at - 1 + count) % count);
+                  else pickTeamTemplate(teamPickerTemplates[Math.min(count - 1, teamPickerActive)] ?? null);
+                  return;
+                }
                 if (slashOpen && rows > 0 && ["ArrowDown", "ArrowUp", "Enter", "Tab"].includes(event.key)) {
                   event.preventDefault();
                   event.stopPropagation();
@@ -3737,7 +3785,7 @@ function Workbench({ settings, changeSetting }: {
                         sessionId={sessionId}
                         sessionTeam={session?.id === sessionId ? session.team : null}
                         teams={teamsPayload?.teams ?? []}
-                        templates={teamsPayload?.templates ?? []}
+                        templates={selectableTemplates(teamsPayload)}
                         providers={providerRows}
                         onOpenSession={(id) => void openSession(id)}
                         onOpenPanel={() => openPanel("team")}
@@ -3977,7 +4025,7 @@ function Workbench({ settings, changeSetting }: {
                 imageSource={panelImage}
                 teams={teamsPayload?.teams ?? []}
                 teamProviders={providerRows}
-                teamTemplates={teamsPayload?.templates ?? []}
+                teamTemplates={selectableTemplates(teamsPayload)}
                 onTeamChanged={refreshTeams}
               />
             ) : null}
@@ -4444,6 +4492,15 @@ const BUILTIN_COMMAND_LABEL: Record<string, string> = {
   goal: "cmdGoal",
   compact: "cmdCompact",
   init: "cmdInit",
+};
+
+const BUILTIN_COMMAND_DESC: Record<string, string> = {
+  browser: "cmdBrowserDesc",
+  team: "cmdTeamDesc",
+  computer: "cmdComputerDesc",
+  goal: "cmdGoalDesc",
+  compact: "cmdCompactDesc",
+  init: "cmdInitDesc",
 };
 
 function UserMessageBody({ text }: { text: string }) {

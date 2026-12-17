@@ -8,6 +8,7 @@
 import { useEffect, useState } from "react";
 import { Archive, ExternalLink, Plus, UsersRound } from "lucide-react";
 import { Button } from "@/components/motion/button";
+import { TooltipButton } from "@/components/tooltip-button";
 import { MorphPopover, MorphPopoverContent, MorphPopoverTrigger } from "@/components/motion/popover-morph";
 import type { ProviderRow, SavedTeamView, TeamLink, TeamView } from "@/api";
 import { api } from "@/api";
@@ -153,27 +154,25 @@ export function TeamControlButton({
                       {worker.queued_count > 0 ? ` · ${t("teamQueueCount", { count: worker.queued_count })}` : ""}
                     </p>
                   </div>
-                  <Button
+                  <TooltipButton
+                    label={t("teamOpenWorker")}
                     size="sm"
                     variant="ghost"
-                    aria-label={t("teamOpenWorker")}
-                    title={t("teamOpenWorker")}
                     data-testid={`team-popover-open-${worker.id}`}
                     onClick={() => { setOpen(false); onOpenSession(worker.session_id); }}
                   >
                     <ExternalLink className="size-icon-xs" aria-hidden="true" />
-                  </Button>
-                  <Button
+                  </TooltipButton>
+                  <TooltipButton
+                    label={t("teamArchiveWorker")}
                     size="sm"
                     variant="ghost"
-                    aria-label={t("teamArchiveWorker")}
-                    title={t("teamArchiveWorker")}
                     data-testid={`team-popover-archive-${worker.id}`}
                     disabled={busy}
                     onClick={() => void archive(worker.id)}
                   >
                     <Archive className="size-icon-xs" aria-hidden="true" />
-                  </Button>
+                  </TooltipButton>
                 </div>
               ))}
               <div className="flex items-center justify-between gap-2 border-t border-border pt-2">

@@ -3,9 +3,50 @@
  * places that show a Worker describe its role, status, permission mode and workspace the same way.
  */
 
-import type { TeamDefaultWorkerMode, TeamPermissionMode, TeamView, TeamWorkerView } from "../api";
+import type { SavedTeamView, TeamDefaultWorkerMode, TeamPermissionMode, TeamView, TeamWorkerView } from "../api";
 
-export const TEAM_ROLES = ["developer", "reviewer", "tester"] as const;
+export const TEAM_ROLES = ["developer", "reviewer", "tester", "product", "designer", "researcher", "analyst", "writer", "editor"] as const;
+
+/** Default role guidance offered in the Worker form; it is appended to the generic team prompt. */
+export const ROLE_RESPONSIBILITY_DEFAULTS: Record<string, string> = {
+  product: "Clarify the goal, users, requirements and acceptance criteria, then give a concise product brief and priorities. Do not change code unless the Lead explicitly asks.",
+  designer: "Propose concrete interface, interaction and content decisions from the requirements, including states, edge cases and accessibility. Do not change code unless the Lead explicitly asks.",
+  developer: "Implement the requested change with focused, maintainable code, follow the project's conventions, and report the files changed and any checks run.",
+  tester: "Derive tests from the requirements, run the project's test command, and report exact commands, failures and uncovered risks. Do not change production code unless asked.",
+  reviewer: "Inspect the implementation and tests against the requirements and report concrete issues with file and line references. Do not modify files; a read-only review reports evidence only.",
+  researcher: "Gather relevant facts from the project and available sources, separate evidence from assumptions, and present a concise summary with sources or locations.",
+  analyst: "Inspect the data or codebase, calculate and verify results, and report the method, findings and limitations with reproducible evidence.",
+  writer: "Produce clear, well-structured prose for the requested audience, keep facts accurate, and report what was produced and where it was saved.",
+  editor: "Improve structure, clarity, consistency and accuracy without changing the intended meaning; report the edits made and any open questions.",
+  verifier: "Independently check the fix or output against the stated requirements, reproduce the relevant path, and report evidence for whether it passes.",
+};
+
+export function defaultRolePrompt(role: string): string {
+  return ROLE_RESPONSIBILITY_DEFAULTS[role.trim().toLowerCase()] ?? "";
+}
+
+/** A template's display name; built-in presets carry a localization key. */
+export function templateName(template: Pick<SavedTeamView, "name" | "name_key">, t: (key: string) => string): string {
+  return template.name_key ? t(template.name_key) : template.name;
+}
+
+export function templateDescription(
+  template: Pick<SavedTeamView, "description" | "description_key">,
+  t: (key: string) => string,
+): string {
+  if (template.description_key) return t(template.description_key);
+  return template.description ?? "";
+}
+
+/** Enabled built-in presets in the same shape as user templates, for pickers and creation dialogs. */
+export function selectableTemplates(
+  payload: { templates?: readonly SavedTeamView[]; builtin_templates?: readonly SavedTeamView[] } | null | undefined,
+): SavedTeamView[] {
+  return [
+    ...(payload?.templates ?? []),
+    ...((payload?.builtin_templates ?? []).filter((row) => row.enabled === true)),
+  ];
+}
 
 export const TEAM_PERMISSION_MODES: readonly TeamPermissionMode[] = ["plan", "confirm", "autonomous", "full"];
 export const TEAM_DEFAULT_MODES: readonly TeamDefaultWorkerMode[] = ["inherit", ...TEAM_PERMISSION_MODES];
@@ -17,6 +58,12 @@ export function roleLabel(role: string, t: (key: string) => string): string {
   if (role === "developer") return t("teamRoleDeveloper");
   if (role === "reviewer") return t("teamRoleReviewer");
   if (role === "tester") return t("teamRoleTester");
+  if (role === "product") return t("teamRoleProduct");
+  if (role === "designer") return t("teamRoleDesigner");
+  if (role === "researcher") return t("teamRoleResearcher");
+  if (role === "analyst") return t("teamRoleAnalyst");
+  if (role === "writer") return t("teamRoleWriter");
+  if (role === "editor") return t("teamRoleEditor");
   return role;
 }
 

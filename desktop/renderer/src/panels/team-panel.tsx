@@ -25,6 +25,8 @@ import {
   UsersRound,
 } from "lucide-react";
 import { Button } from "@/components/motion/button";
+import { Tooltip } from "@/components/motion/tooltip";
+import { TooltipButton } from "@/components/tooltip-button";
 import { CenterMorphModal, CenterMorphModalContent } from "@/components/motion/center-morph-modal";
 import { Textarea } from "@/components/motion/textarea";
 import type { ProviderRow, SavedTeamView, SessionState, TeamPermissionMode, TeamView, TeamWorkerSpec, TeamWorkerView } from "@/api";
@@ -106,6 +108,7 @@ export function TeamPanel({
       ...(worker.provider_id ? { provider_id: worker.provider_id } : {}),
       ...(worker.effort ? { effort: worker.effort } : {}),
       ...(worker.mode ? { mode: worker.mode as TeamPermissionMode } : {}),
+      ...(worker.role_prompt ? { role_prompt: worker.role_prompt } : {}),
     });
     setDialog({ kind: "edit", worker });
     setFailure(null);
@@ -154,6 +157,7 @@ export function TeamPanel({
           provider_id: editSpec.provider_id ?? "",
           effort: editSpec.effort ?? "",
           mode: editSpec.mode ?? "",
+          role_prompt: editSpec.role_prompt ?? "",
         },
       });
       setDialog(null);
@@ -192,15 +196,15 @@ export function TeamPanel({
   return (
     <div className="flex flex-col gap-2 p-2" data-testid="team-panel">
       <div className="flex items-center justify-between gap-2 px-1" data-testid="team-panel-header">
-        <div className="min-w-0">
+        <div className="min-w-0 flex-1">
           <p className="truncate text-caption font-medium text-foreground">{t("teamPanelLead", { title: session?.title || t("newConversation") })}</p>
           <p className="text-caption text-tertiary">
             {t("teamPanelSummary", { count: team.workers.length, running })}
           </p>
         </div>
-        <Button size="sm" variant="outline" data-testid="team-panel-add" disabled={Boolean(busy)}
+        <Button size="sm" variant="outline" className="shrink-0 whitespace-nowrap" data-testid="team-panel-add" disabled={Boolean(busy)}
           onClick={() => setDialog({ kind: "create" })}>
-          <UserPlus className="size-icon-xs" aria-hidden="true" />
+          <UserPlus className="size-icon-xs shrink-0" aria-hidden="true" />
           {t("teamAddMember")}
         </Button>
       </div>
@@ -230,15 +234,16 @@ export function TeamPanel({
             <div className="flex items-start gap-2">
               <span className={cn("mt-1.5 size-2 shrink-0 rounded-full", STATUS_DOT[worker.status])} aria-hidden="true" />
               <div className="min-w-0 flex-1">
-                <button
-                  type="button"
-                  data-testid={`team-worker-open-${worker.id}`}
-                  onClick={() => onOpenSession(worker.session_id)}
-                  className="block max-w-full truncate text-left text-body font-medium text-foreground outline-none hover:underline"
-                  title={workerTitle(worker.role, worker.label)}
-                >
-                  {roleLabel(worker.role, t)} <span className="font-mono text-caption text-muted-foreground">{worker.label}</span>
-                </button>
+                <Tooltip content={workerTitle(worker.role, worker.label)} side="top">
+                  <button
+                    type="button"
+                    data-testid={`team-worker-open-${worker.id}`}
+                    onClick={() => onOpenSession(worker.session_id)}
+                    className="block max-w-full truncate text-left text-body font-medium text-foreground outline-none hover:underline"
+                  >
+                    {roleLabel(worker.role, t)} <span className="font-mono text-caption text-muted-foreground">{worker.label}</span>
+                  </button>
+                </Tooltip>
                 <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-caption text-tertiary">
                   <span>{statusLabel(worker.status, t)}</span>
                   {worker.queued_count > 0 ? <span>{t("teamQueueCount", { count: worker.queued_count })}</span> : null}
@@ -247,9 +252,11 @@ export function TeamPanel({
                 </div>
                 <div className="mt-1 flex items-center gap-1.5 text-caption text-tertiary">
                   <FolderGit2 className="size-3 shrink-0" aria-hidden="true" />
-                  <span className="min-w-0 truncate" title={worker.cwd}>
-                    {worker.worktree ? `${t("teamWorktreeTag")} ${worker.worktree_branch || ""} · ` : ""}{worker.cwd}
-                  </span>
+                  <Tooltip content={worker.cwd} side="top" align="start">
+                    <span className="min-w-0 truncate">
+                      {worker.worktree ? `${t("teamWorktreeTag")} ${worker.worktree_branch || ""} · ` : ""}{worker.cwd}
+                    </span>
+                  </Tooltip>
                 </div>
                 {worker.last_report_at ? (
                   <div className="mt-0.5 flex items-center gap-1.5 text-caption text-tertiary">
@@ -265,12 +272,11 @@ export function TeamPanel({
                   const chosen = selected.includes(item.id);
                   return (
                     <li key={item.id} className="flex flex-wrap items-center gap-1 text-caption text-muted-foreground">
-                      <Button
+                      <TooltipButton
+                        label={t("teamQueueSelect")}
                         size="sm"
                         variant={chosen ? "secondary" : "ghost"}
-                        aria-label={t("teamQueueSelect")}
                         aria-pressed={chosen}
-                        title={t("teamQueueSelect")}
                         data-testid={`team-queue-select-${item.id}`}
                         disabled={Boolean(busy)}
                         onClick={() => toggleQueueSelection(worker.id, item.id)}
@@ -278,34 +284,35 @@ export function TeamPanel({
                         {chosen
                           ? <CheckSquare className="size-icon-xs" aria-hidden="true" />
                           : <Square className="size-icon-xs" aria-hidden="true" />}
-                      </Button>
-                      <span className="min-w-0 flex-1 truncate" title={item.text}>{item.text}</span>
-                      <Button
+                      </TooltipButton>
+                      <Tooltip content={item.text} side="top" align="start">
+                        <span className="min-w-0 flex-1 truncate">{item.text}</span>
+                      </Tooltip>
+                      <TooltipButton
+                        label={t("teamQueueEdit")}
                         size="sm"
                         variant="ghost"
-                        aria-label={t("teamQueueEdit")}
-                        title={t("teamQueueEdit")}
                         data-testid={`team-queue-edit-${item.id}`}
                         disabled={Boolean(busy)}
                         onClick={() => { setQueueEdit({ worker, item }); setQueueText(item.text); setFailure(null); }}
                       >
                         <Pencil className="size-icon-xs" aria-hidden="true" />
-                      </Button>
-                      <Button size="sm" variant="ghost" aria-label={t("teamQueueUp")} title={t("teamQueueUp")}
+                      </TooltipButton>
+                      <TooltipButton label={t("teamQueueUp")} size="sm" variant="ghost"
                         data-testid={`team-queue-up-${item.id}`} disabled={Boolean(busy)}
                         onClick={() => void run(`q-up-${item.id}`, () => api.controlTeamWorker(team.lead_session_id, "queue_move", { worker: worker.id, queue_id: item.id, direction: "up" }))}>
                         <ArrowUp className="size-icon-xs" aria-hidden="true" />
-                      </Button>
-                      <Button size="sm" variant="ghost" aria-label={t("teamQueueDown")} title={t("teamQueueDown")}
+                      </TooltipButton>
+                      <TooltipButton label={t("teamQueueDown")} size="sm" variant="ghost"
                         data-testid={`team-queue-down-${item.id}`} disabled={Boolean(busy)}
                         onClick={() => void run(`q-down-${item.id}`, () => api.controlTeamWorker(team.lead_session_id, "queue_move", { worker: worker.id, queue_id: item.id, direction: "down" }))}>
                         <ArrowDown className="size-icon-xs" aria-hidden="true" />
-                      </Button>
-                      <Button size="sm" variant="ghost" aria-label={t("teamQueueTop")} title={t("teamQueueTop")}
+                      </TooltipButton>
+                      <TooltipButton label={t("teamQueueTop")} size="sm" variant="ghost"
                         data-testid={`team-queue-top-${item.id}`} disabled={Boolean(busy)}
                         onClick={() => void run(`q-top-${item.id}`, () => api.controlTeamWorker(team.lead_session_id, "queue_top", { worker: worker.id, queue_id: item.id }))}>
                         <ChevronsUp className="size-icon-xs" aria-hidden="true" />
-                      </Button>
+                      </TooltipButton>
                       <Button
                         size="sm"
                         variant="ghost"
@@ -315,17 +322,16 @@ export function TeamPanel({
                       >
                         {t("teamQueuePromote")}
                       </Button>
-                      <Button
+                      <TooltipButton
+                        label={t("teamQueueCancel")}
                         size="sm"
                         variant="ghost"
-                        aria-label={t("teamQueueCancel")}
-                        title={t("teamQueueCancel")}
                         data-testid={`team-queue-cancel-${item.id}`}
                         disabled={Boolean(busy)}
                         onClick={() => void run(`cancel-${item.id}`, () => api.controlTeamWorker(team.lead_session_id, "queue_cancel", { worker: worker.id, queue_id: item.id }))}
                       >
                         <Trash2 className="size-icon-xs" aria-hidden="true" />
-                      </Button>
+                      </TooltipButton>
                     </li>
                   );
                 })}

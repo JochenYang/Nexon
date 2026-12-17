@@ -12,6 +12,8 @@ import { decideBuiltinTool, hasBuiltinVerdict } from "../src/policy.js";
 import { teamPromptText } from "../src/prompt.js";
 import { teamLeadToolDefinitions, teamWorkerToolDefinitions } from "../src/team-tools.js";
 import { TeamService } from "../src/team-service.js";
+import { BUILTIN_TEAM_TEMPLATES } from "../src/team-templates.js";
+import { resolveTeamCommand, teamCommandInstruction } from "../src/team-command.js";
 import {
   TeamError,
   mutateTeamStore,
@@ -132,11 +134,14 @@ test("team store: defaults, validation, atomic mutations and corrupt-file guard"
   assert.equal(initial.error, undefined);
   assert.deepEqual(initial.data.settings, {
     worker_soft_limit: 5, worker_hard_limit: 8, default_worker_mode: "inherit", worker_idle_release_minutes: 30,
+    enabled_builtin_templates: [],
   });
 
   assert.deepEqual(validateTeamSettings({ worker_soft_limit: 3, worker_hard_limit: 4, default_worker_mode: "full" }), {
     worker_soft_limit: 3, worker_hard_limit: 4, default_worker_mode: "full", worker_idle_release_minutes: 30,
+    enabled_builtin_templates: [],
   });
+  assert.throws(() => validateTeamSettings({ enabled_builtin_templates: ["builtin-nope"] }), /enabled_builtin_templates/);
   assert.throws(() => validateTeamSettings({ worker_soft_limit: 5, worker_hard_limit: 8, default_worker_mode: "inherit", worker_idle_release_minutes: -1 }), /worker_idle_release_minutes/);
   assert.throws(() => validateTeamSettings({ worker_soft_limit: 0, worker_hard_limit: 8, default_worker_mode: "inherit" }), /worker_soft_limit/);
   assert.throws(() => validateTeamSettings({ worker_soft_limit: 5, worker_hard_limit: 33, default_worker_mode: "inherit" }), /worker_hard_limit/);
@@ -1087,6 +1092,66 @@ test("team service: templates export and import as new entries with unique names
     assert.ok(names.includes("ship (3)"));
     assert.throws(() => hub.teams.importTemplates({ templates: [{ name: "", members: [] }] }), /name is required/);
     assert.throws(() => hub.teams.importTemplates({ templates: "nope" }), /templates array/);
+  } finally {
+    hub.close();
+  }
+});
+
+test("team templates: built-ins start disabled, enable explicitly, and resolve /team aliases", async () => {
+  const home = tmpDir("team-builtin-home");
+  const cwd = tmpDir("team-builtin-cwd");
+  const provider = new Scripted();
+  const { hub } = makeHub(home, cwd, provider);
+  try {
+    const initial = hub.teams.readTeamsPayload();
+    const builtins = initial.builtin_templates as Array<{ id: string; command: string; enabled: boolean; source: string }>;
+    assert.equal(builtins.length, BUILTIN_TEAM_TEMPLATES.length);
+    assert.ok(builtins.every((row) => row.enabled === false && row.source === "builtin"));
+    assert.equal(initial.settings.enabled_builtin_templates.length, 0);
+    assert.equal(resolveTeamCommand(home, "design build a landing page").template, undefined, "disabled built-in is not matched");
+    assert.equal(teamCommandInstruction(resolveTeamCommand(home, "design build a landing page")).includes("create_workers"), true);
+
+    const lead = hub.create(cwd).id;
+    hub.teams.startTeam(lead);
+    assert.throws(
+      () => hub.teams.createWorkers(lead, [], { savedTeamId: "builtin-design" }),
+      (err: unknown) => err instanceof TeamError && err.code === "team-template-disabled",
+    );
+
+    hub.teams.saveSettings({ ...initial.settings, enabled_builtin_templates: ["builtin-design"] });
+    const enabled = hub.teams.readTeamsPayload().builtin_templates as Array<{ id: string; enabled: boolean }>;
+    assert.equal(enabled.find((row) => row.id === "builtin-design")?.enabled, true);
+    assert.equal(enabled.find((row) => row.id === "builtin-dev")?.enabled, false);
+    const match = resolveTeamCommand(home, "design design a settings page");
+    assert.equal(match.template?.id, "builtin-design");
+    assert.equal(match.task, "design a settings page");
+    assert.match(teamCommandInstruction(match), /saved_team_id: builtin-design/);
+
+    const created = hub.teams.createWorkers(lead, [], { savedTeamId: "builtin-design" });
+    assert.equal(created.results.length, 3);
+    assert.ok(created.results.every((row) => row.ok), JSON.stringify(created.results));
+    const pm = created.results[0].worker!;
+    assert.equal(pm.role, "product");
+    assert.match(hub.teams.teamContextFor(pm.session_id)!.prompt, /Role responsibilities/);
+    assert.match(hub.teams.teamContextFor(pm.session_id)!.prompt, /product lead/i);
+
+    // A user template can carry an alias and a role prompt; builtin ids and aliases are reserved.
+    assert.throws(() => hub.teams.saveTemplates([{ id: "builtin-design", name: "x", members: [{ role: "developer", label: "dev" }] }]), /read-only/);
+    assert.throws(() => hub.teams.saveTemplates([{ name: "x", command: "design", members: [{ role: "developer", label: "dev" }] }]), /built-in/);
+    const saved = hub.teams.saveTemplates([{
+      name: "我的评审", command: "review-team", description: "custom review",
+      members: [{ role: "reviewer", label: "rev", role_prompt: "Only review." }],
+    }]);
+    assert.equal(saved[0].command, "review-team");
+    const quoted = resolveTeamCommand(home, "\"我的评审\" check the API");
+    assert.equal((quoted.template as { id?: string } | undefined)?.id, saved[0].id);
+    assert.equal(quoted.task, "check the API");
+    const alias = resolveTeamCommand(home, "review-team check the API");
+    assert.equal((alias.template as { id?: string } | undefined)?.id, saved[0].id);
+
+    const updated = hub.teams.control(lead, "update", { worker: pm.id, changes: { role_prompt: "Focus on user flows." } });
+    assert.equal((updated.worker as { role_prompt?: string }).role_prompt, "Focus on user flows.");
+    assert.match(hub.teams.teamContextFor(pm.session_id)!.prompt, /Focus on user flows/);
   } finally {
     hub.close();
   }

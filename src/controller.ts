@@ -22,6 +22,7 @@ import { listSubagents } from "./subagents.js";
 import { globalInstructionsPrompt, instructionPrompt, listInstructions, type InstructionFile } from "./instructions.js";
 import { listHooks, runHooks, type HookSpec } from "./hooks.js";
 import { listCommands, expandCommand, type UserCommand } from "./commands.js";
+import { resolveTeamCommand, teamCommandInstruction } from "./team-command.js";
 import { SnapshotStore, type RetractChange, type Snapshot } from "./snapshots.js";
 import { backfillFileDiffs, diffCachePath, loadDiffCache, saveDiffCache } from "./diff-backfill.js";
 import type { ToolDiff } from "./diff.js";
@@ -968,7 +969,12 @@ export class SessionController {
       const command = this.userCommands.find((row) => row.name === match[1]);
       if (command) {
         try {
-          return expandCommand(command, match[2] ?? "");
+          const args = match[2] ?? "";
+          const expanded = expandCommand(command, args);
+          if (command.name === "team" && command.source === "builtin") {
+            return `${expanded}\n\n${teamCommandInstruction(resolveTeamCommand(this.store.home, args))}`;
+          }
+          return expanded;
         } catch {
           return text;
         }

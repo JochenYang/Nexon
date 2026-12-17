@@ -185,6 +185,7 @@ function teamControlTool(): Record<string, unknown> {
               provider_id: { type: "string" },
               effort: { type: "string" },
               mode: { type: "string", enum: ["plan", "confirm", "autonomous", "full"] },
+              role_prompt: { type: "string", description: "Optional role responsibilities for this Worker; empty clears it." },
             },
             additionalProperties: false,
             description: "Fields to change for action update.",

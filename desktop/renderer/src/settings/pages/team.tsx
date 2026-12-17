@@ -11,13 +11,20 @@ import { Plus, Trash2 } from "lucide-react";
 import { Button } from "@/components/motion/button";
 import { CenterMorphModal, CenterMorphModalContent } from "@/components/motion/center-morph-modal";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/motion/select";
+import { Switch } from "@/components/motion/switch";
 import { api, type ProviderRow, type SavedTeamView, type TeamDefaultWorkerMode, type TeamSettings, type TeamWorkerSpec } from "@/api";
 import { TeamMemberFields } from "@/components/teams/team-member-fields";
-import { TEAM_DEFAULT_MODES } from "@/lib/team-ui";
+import { defaultRolePrompt, TEAM_DEFAULT_MODES, templateDescription, templateName } from "@/lib/team-ui";
 import { Card, ConfirmButton, Empty, Field, Input, Row } from "../shared";
 import { useSettingsStrings } from "../use-settings-strings";
 
-const DEFAULT_SETTINGS: TeamSettings = { worker_soft_limit: 5, worker_hard_limit: 8, default_worker_mode: "inherit", worker_idle_release_minutes: 30 };
+const DEFAULT_SETTINGS: TeamSettings = {
+  worker_soft_limit: 5,
+  worker_hard_limit: 8,
+  default_worker_mode: "inherit",
+  worker_idle_release_minutes: 30,
+  enabled_builtin_templates: [],
+};
 
 function uniqueLabel(base: string, used: readonly string[]): string {
   const clean = base.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 24) || "worker";
@@ -32,7 +39,18 @@ function uniqueLabel(base: string, used: readonly string[]): string {
 }
 
 function blankMember(): TeamWorkerSpec {
-  return { role: "developer", label: "developer" };
+  const prompt = defaultRolePrompt("developer");
+  return { role: "developer", label: "developer", ...(prompt ? { role_prompt: prompt } : {}) };
+}
+
+function uniqueTemplateName(base: string, existing: readonly SavedTeamView[]): string {
+  const taken = new Set(existing.map((row) => row.name.toLowerCase()));
+  if (!taken.has(base.toLowerCase())) return base;
+  for (let n = 2; n < 1000; n += 1) {
+    const candidate = `${base.slice(0, 70)} (${n})`;
+    if (!taken.has(candidate.toLowerCase())) return candidate;
+  }
+  return base;
 }
 
 const USAGE_SECTIONS = ["teamUsageWhat", "teamUsageCreate", "teamUsageDispatch", "teamUsageReport", "teamUsageWorkspace", "teamUsageSlash"] as const;
@@ -41,6 +59,7 @@ export function TeamPage() {
   const { t } = useSettingsStrings();
   const [settings, setSettings] = useState<TeamSettings>(DEFAULT_SETTINGS);
   const [templates, setTemplates] = useState<SavedTeamView[]>([]);
+  const [builtinTemplates, setBuiltinTemplates] = useState<SavedTeamView[]>([]);
   const [providers, setProviders] = useState<ProviderRow[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -48,8 +67,11 @@ export function TeamPage() {
   const [settingsBusy, setSettingsBusy] = useState(false);
   const [settingsSaved, setSettingsSaved] = useState(false);
   const [settingsError, setSettingsError] = useState<string | null>(null);
+  const [builtinBusy, setBuiltinBusy] = useState(false);
   const [editing, setEditing] = useState<SavedTeamView | null | undefined>(undefined);
   const [editorName, setEditorName] = useState("");
+  const [editorCommand, setEditorCommand] = useState("");
+  const [editorDescription, setEditorDescription] = useState("");
   const [editorMembers, setEditorMembers] = useState<TeamWorkerSpec[]>([]);
   const [editorError, setEditorError] = useState<string | null>(null);
   const [editorBusy, setEditorBusy] = useState(false);
@@ -65,6 +87,7 @@ export function TeamPage() {
       if (!alive) return;
       setSettings(data.settings ?? DEFAULT_SETTINGS);
       setTemplates(data.templates ?? []);
+      setBuiltinTemplates(data.builtin_templates ?? []);
       setLoadError(data.error ?? null);
     }).catch((error: unknown) => { if (alive) setLoadError(error instanceof Error ? error.message : String(error)); })
       .finally(() => { if (alive) setLoaded(true); });
@@ -94,6 +117,7 @@ export function TeamPage() {
         worker_hard_limit: Math.floor(Number(settings.worker_hard_limit)),
         default_worker_mode: settings.default_worker_mode,
         worker_idle_release_minutes: Math.floor(Number(settings.worker_idle_release_minutes)),
+        enabled_builtin_templates: settings.enabled_builtin_templates,
       });
       setSettings(result.settings);
       setSettingsSaved(true);
@@ -101,6 +125,25 @@ export function TeamPage() {
       setSettingsError(error instanceof Error ? error.message : String(error));
     } finally {
       setSettingsBusy(false);
+    }
+  };
+
+  const toggleBuiltinTemplate = async (template: SavedTeamView, enabled: boolean) => {
+    setBuiltinBusy(true);
+    setSettingsError(null);
+    setSettingsSaved(false);
+    const nextEnabled = enabled
+      ? [...settings.enabled_builtin_templates.filter((id) => id !== template.id), template.id]
+      : settings.enabled_builtin_templates.filter((id) => id !== template.id);
+    try {
+      const result = await api.saveTeamSettings({ ...settings, enabled_builtin_templates: nextEnabled });
+      setSettings(result.settings);
+      setBuiltinTemplates((current) => current.map((row) => (row.id === template.id ? { ...row, enabled } : row)));
+      setSettingsSaved(true);
+    } catch (error) {
+      setSettingsError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBuiltinBusy(false);
     }
   };
 
@@ -112,6 +155,8 @@ export function TeamPage() {
       const result = await api.saveTeamTemplates(next.map((row) => ({
         ...(row.id ? { id: row.id } : {}), name: row.name,
         ...(row.revision > 0 ? { revision: row.revision } : {}),
+        command: row.command ?? "",
+        description: row.description ?? "",
         members: row.members,
       })));
       setTemplates(result.templates);
@@ -171,6 +216,8 @@ export function TeamPage() {
   const openNew = () => {
     setEditing(null);
     setEditorName("");
+    setEditorCommand("");
+    setEditorDescription("");
     setEditorMembers([blankMember()]);
     setEditorError(null);
     setTemplatesNotice(null);
@@ -178,6 +225,17 @@ export function TeamPage() {
   const openEdit = (template: SavedTeamView) => {
     setEditing(template);
     setEditorName(template.name);
+    setEditorCommand(template.command ?? "");
+    setEditorDescription(template.description ?? "");
+    setEditorMembers(template.members.map((member) => ({ ...member })));
+    setEditorError(null);
+    setTemplatesNotice(null);
+  };
+  const openCopyBuiltin = (template: SavedTeamView) => {
+    setEditing(null);
+    setEditorName(uniqueTemplateName(templateName(template, t), templates));
+    setEditorCommand("");
+    setEditorDescription(templateDescription(template, t));
     setEditorMembers(template.members.map((member) => ({ ...member })));
     setEditorError(null);
     setTemplatesNotice(null);
@@ -185,6 +243,8 @@ export function TeamPage() {
   const closeEditor = () => {
     setEditing(undefined);
     setEditorName("");
+    setEditorCommand("");
+    setEditorDescription("");
     setEditorMembers([]);
     setEditorError(null);
   };
@@ -202,6 +262,19 @@ export function TeamPage() {
       setEditorError(t("teamTemplateNameDuplicate"));
       return;
     }
+    const command = editorCommand.trim().toLowerCase();
+    if (command) {
+      if (!/^[a-z0-9_-]{1,24}$/.test(command)) {
+        setEditorError(t("teamTemplateCommandInvalid"));
+        return;
+      }
+      if (templates.some((row) => row.id !== editing?.id && row.command?.toLowerCase() === command)
+        || builtinTemplates.some((row) => row.command?.toLowerCase() === command)) {
+        setEditorError(t("teamTemplateCommandDuplicate"));
+        return;
+      }
+    }
+    const description = editorDescription.trim();
     if (editorMembers.length === 0) {
       setEditorError(t("teamTemplateMembersRequired"));
       return;
@@ -235,12 +308,17 @@ export function TeamPage() {
         ...(member.worktree ? { worktree: true } : {}),
         ...(member.source_branch ? { source_branch: member.source_branch.trim() } : {}),
         ...(member.initial_task ? { initial_task: member.initial_task.trim() } : {}),
+        ...(member.role_prompt ? { role_prompt: member.role_prompt.trim() } : {}),
       };
       return clean;
     });
     const next: SavedTeamView[] = editing
-      ? templates.map((row) => (row.id === editing.id ? { ...row, name, members } : row))
-      : [...templates, { id: "", name, revision: 0, members }]; // id "" marks a new template to the save mapper
+      ? templates.map((row) => (row.id === editing.id ? {
+          ...row, name, ...(command ? { command } : { command: undefined }), ...(description ? { description } : { description: undefined }), members,
+        } : row))
+      : [...templates, {
+          id: "", name, revision: 0, ...(command ? { command } : {}), ...(description ? { description } : {}), members,
+        }]; // id "" marks a new template to the save mapper
     setEditorBusy(true);
     const ok = await persist(next, t("teamTemplateSaved"));
     setEditorBusy(false);
@@ -333,6 +411,35 @@ export function TeamPage() {
         {settingsSaved ? <p className="px-4 py-2 text-caption text-pen-green" data-testid="team-settings-saved">{t("teamSettingsSaved")}</p> : null}
       </Card>
 
+      <Card title={t("cardTeamBuiltinTemplates")}>
+        {builtinTemplates.length === 0 ? <Empty>{t("teamTemplatePickerEmpty")}</Empty> : builtinTemplates.map((template) => (
+          <Row
+            key={template.id}
+            label={(
+              <span className="flex flex-wrap items-center gap-2">
+                <span data-testid={`team-builtin-name-${template.id}`}>{templateName(template, t)}</span>
+                {template.command ? <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-caption text-tertiary">/{template.command}</span> : null}
+              </span>
+            )}
+            hint={`${templateDescription(template, t)} · ${t("teamTemplateSummary", { count: template.members.length, roles: template.members.map((member) => member.role).join(", ") })}`}
+          >
+            <div className="flex shrink-0 items-center gap-2">
+              <span data-testid={`team-builtin-toggle-${template.id}`}>
+                <Switch
+                  checked={template.enabled === true}
+                  onCheckedChange={(checked) => void toggleBuiltinTemplate(template, checked)}
+                  disabled={!loaded || builtinBusy}
+                  ariaLabel={t("teamBuiltinEnabled")}
+                />
+              </span>
+              <Button size="sm" variant="ghost" data-testid={`team-builtin-copy-${template.id}`} disabled={builtinBusy} onClick={() => openCopyBuiltin(template)}>
+                {t("teamBuiltinCopy")}
+              </Button>
+            </div>
+          </Row>
+        ))}
+      </Card>
+
       <Card
         title={t("cardTeamTemplates")}
         actions={(
@@ -367,8 +474,18 @@ export function TeamPage() {
         {templates.length === 0 ? <Empty>{t("teamTemplatesEmpty")}</Empty> : templates.map((template) => (
           <Row
             key={template.id}
-            label={<span data-testid={`team-template-name-${template.id}`}>{template.name}</span>}
-            hint={t("teamTemplateSummary", { count: template.members.length, roles: template.members.map((member) => member.role).join(", ") })}
+            label={(
+              <span className="flex flex-wrap items-center gap-2">
+                <span data-testid={`team-template-name-${template.id}`}>{template.name}</span>
+                {template.command ? <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-caption text-tertiary">/{template.command}</span> : null}
+              </span>
+            )}
+            hint={[
+              t("teamTemplateSummary", { count: template.members.length, roles: template.members.map((member) => member.role).join(", ") }),
+              template.command
+                ? t("teamTemplateUsageCommand", { command: template.command })
+                : t("teamTemplateUsageQuoted", { name: template.name }),
+            ].join(" · ")}
           >
             <div className="flex items-center gap-1">
               <Button size="sm" variant="ghost" data-testid={`team-template-edit-${template.id}`} disabled={templatesBusy} onClick={() => openEdit(template)}>
@@ -398,13 +515,14 @@ export function TeamPage() {
           ariaLabel={t("teamUsageTitle")}
           className="w-full max-w-lg border border-border bg-card p-0 shadow-elevation-high"
         >
-          <div className="max-h-[36rem] space-y-3 overflow-y-auto p-6" data-testid="team-usage-dialog">
-            <h2 className="font-serif text-title">{t("teamUsageTitle")}</h2>
-            {USAGE_SECTIONS.map((key) => (
-              <p key={key} className="text-body leading-relaxed text-muted-foreground">{t(key)}</p>
-            ))}
-            <div className="flex justify-end pt-2">
-              <Button size="sm" variant="outline" data-testid="team-usage-close" onClick={() => setUsageOpen(false)}>{t("teamClose")}</Button>
+          <div className="flex max-h-[36rem] flex-col" data-testid="team-usage-dialog">
+            <div className="shrink-0 border-b border-border px-6 py-4 pr-14">
+              <h2 className="font-serif text-title">{t("teamUsageTitle")}</h2>
+            </div>
+            <div className="scrollbar-visible min-h-0 flex-1 space-y-3 overflow-y-auto px-6 py-4">
+              {USAGE_SECTIONS.map((key) => (
+                <p key={key} className="text-body leading-relaxed text-muted-foreground">{t(key)}</p>
+              ))}
             </div>
           </div>
         </CenterMorphModalContent>
@@ -426,6 +544,24 @@ export function TeamPage() {
                   onChange={(value) => { setEditorName(value); setEditorError(null); }}
                   placeholder={t("teamTemplateNamePlaceholder")}
                   data-testid="team-template-name"
+                  disabled={editorBusy}
+                />
+              </Field>
+              <Field label={t("teamTemplateCommand")} hint={t("teamTemplateCommandHint")}>
+                <Input
+                  value={editorCommand}
+                  onChange={(value) => { setEditorCommand(value); setEditorError(null); }}
+                  placeholder={t("teamTemplateCommandPlaceholder")}
+                  data-testid="team-template-command"
+                  disabled={editorBusy}
+                />
+              </Field>
+              <Field label={t("teamTemplateDescription")}>
+                <Input
+                  value={editorDescription}
+                  onChange={(value) => { setEditorDescription(value); setEditorError(null); }}
+                  placeholder={t("teamTemplateDescriptionPlaceholder")}
+                  data-testid="team-template-description"
                   disabled={editorBusy}
                 />
               </Field>
@@ -457,7 +593,7 @@ export function TeamPage() {
                   />
                 </section>
               ))}
-              <Button size="sm" variant="outline" data-testid="team-template-member-add" disabled={editorBusy || editorMembers.length >= 8} onClick={addEditorMember}>
+              <Button size="sm" variant="outline" data-testid="team-template-member-add" disabled={editorBusy || editorMembers.length >= settings.worker_hard_limit} onClick={addEditorMember}>
                 <Plus className="size-icon-xs" aria-hidden="true" />
                 {t("teamAddMember")}
               </Button>

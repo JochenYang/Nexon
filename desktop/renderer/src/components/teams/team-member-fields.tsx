@@ -6,14 +6,14 @@
  * folder, or a new managed worktree) and an optional first task.
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Checkbox } from "@/components/motion/checkbox";
 import { Input } from "@/components/motion/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/motion/select";
 import { Textarea } from "@/components/motion/textarea";
 import type { ProviderRow, TeamPermissionMode, TeamWorkerSpec } from "@/api";
 import { useSettingsStrings } from "@/settings/use-settings-strings";
-import { TEAM_EFFORTS, TEAM_PERMISSION_MODES, TEAM_ROLES } from "@/lib/team-ui";
+import { TEAM_EFFORTS, TEAM_PERMISSION_MODES, TEAM_ROLES, defaultRolePrompt, roleLabel } from "@/lib/team-ui";
 import { cn } from "@/lib/utils";
 
 export interface TeamMemberFieldsProps {
@@ -45,10 +45,12 @@ export function TeamMemberFields({
   const change = (patch: Partial<TeamWorkerSpec>) => onChange({ ...value, ...patch });
   const isBuiltinRole = (role: string) => (TEAM_ROLES as readonly string[]).includes(role);
   const [customMode, setCustomMode] = useState(() => value.role !== "" && !isBuiltinRole(value.role));
+  /** True after the person picks "custom", so typing a role name that matches a preset keeps the custom field. */
+  const customLocked = useRef(value.role !== "" && !isBuiltinRole(value.role));
   useEffect(() => {
     // A template or an edited Worker loaded into the form decides the role kind; an empty role
     // keeps the custom field the person just opened.
-    if (value.role !== "") setCustomMode(!isBuiltinRole(value.role));
+    if (value.role !== "" && !customLocked.current) setCustomMode(!isBuiltinRole(value.role));
   }, [value.role]);
   const providerValue = value.provider_id ?? "";
   const effortValue = value.effort ?? "";
@@ -72,11 +74,20 @@ export function TeamMemberFields({
           onValueChange={(next) => {
             if (next === "custom") {
               setCustomMode(true);
+              customLocked.current = true;
               change({ role: isBuiltinRole(value.role) ? "" : value.role });
               return;
             }
+            customLocked.current = false;
             setCustomMode(false);
-            change({ role: next, ...(value.label.trim() === "" || isBuiltinRole(value.label) ? { label: next } : {}) });
+            const priorDefault = defaultRolePrompt(value.role);
+            const nextDefault = defaultRolePrompt(next);
+            const keepPrompt = value.role_prompt && value.role_prompt !== priorDefault ? value.role_prompt : nextDefault;
+            change({
+              role: next,
+              ...(value.label.trim() === "" || isBuiltinRole(value.label) ? { label: next } : {}),
+              role_prompt: keepPrompt || undefined,
+            });
           }}
         >
           <SelectTrigger compact className="w-full" aria-label={t("teamFieldRole")} data-testid={`${testIdPrefix}-role`}>
@@ -84,7 +95,7 @@ export function TeamMemberFields({
           </SelectTrigger>
           <SelectContent>
             {TEAM_ROLES.map((role) => (
-              <SelectItem key={role} value={role}>{t(role === "developer" ? "teamRoleDeveloper" : role === "reviewer" ? "teamRoleReviewer" : "teamRoleTester")}</SelectItem>
+              <SelectItem key={role} value={role}>{roleLabel(role, t)}</SelectItem>
             ))}
             <SelectItem value="custom">{t("teamRoleCustom")}</SelectItem>
           </SelectContent>
@@ -95,7 +106,7 @@ export function TeamMemberFields({
           <span className="text-caption text-tertiary">{t("teamFieldCustomRole")}</span>
           <Input
             value={value.role}
-            onChange={(next) => change({ role: next })}
+            onChange={(next) => { customLocked.current = true; change({ role: next }); }}
             placeholder={t("teamFieldCustomRolePlaceholder")}
             disabled={disabled}
             data-testid={`${testIdPrefix}-custom-role`}
@@ -226,6 +237,18 @@ export function TeamMemberFields({
           />
         </label>
       ) : null}
+      <label className="flex min-w-0 flex-col gap-1 sm:col-span-2">
+        <span className="text-caption text-tertiary">{t("teamFieldRolePrompt")}</span>
+        <Textarea
+          value={value.role_prompt ?? ""}
+          onChange={(next) => change({ role_prompt: next || undefined })}
+          placeholder={t("teamFieldRolePromptPlaceholder")}
+          disabled={disabled}
+          data-testid={`${testIdPrefix}-role-prompt`}
+          className="[&_textarea]:min-h-20 [&_textarea]:text-body"
+        />
+        <span className="text-caption text-tertiary">{t("teamFieldRolePromptHint")}</span>
+      </label>
     </div>
   );
 }

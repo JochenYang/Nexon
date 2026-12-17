@@ -160,6 +160,7 @@ export interface TeamWorkerSpec {
   worktree?: boolean;
   source_branch?: string;
   initial_task?: string;
+  role_prompt?: string;
 }
 
 export interface SavedTeamMember extends TeamWorkerSpec {}
@@ -168,9 +169,16 @@ export interface SavedTeamView {
   id: string;
   name: string;
   revision: number;
+  command?: string;
+  description?: string;
   members: SavedTeamMember[];
   created_at?: number;
   updated_at?: number;
+  /** Present on built-in presets returned by the service; never stored as a user template. */
+  name_key?: string;
+  description_key?: string;
+  source?: "builtin" | "user";
+  enabled?: boolean;
 }
 
 export interface TeamSettings {
@@ -178,6 +186,7 @@ export interface TeamSettings {
   worker_hard_limit: number;
   default_worker_mode: TeamDefaultWorkerMode;
   worker_idle_release_minutes: number;
+  enabled_builtin_templates: string[];
 }
 
 export interface TeamWorkerQueueItem {
@@ -203,6 +212,7 @@ export interface TeamWorkerView {
   cwd: string;
   worktree: boolean;
   worktree_branch: string;
+  role_prompt?: string;
   last_report_at?: number;
   created_at: number;
   updated_at: number;
@@ -221,6 +231,7 @@ export interface TeamView {
 export interface TeamsPayload {
   teams: TeamView[];
   templates: SavedTeamView[];
+  builtin_templates?: SavedTeamView[];
   settings: TeamSettings;
   error?: string;
 }
@@ -1067,14 +1078,14 @@ export const api = {
     message?: string;
     direction?: "up" | "down" | "top" | "bottom";
     position?: number;
-    changes?: { role?: string; label?: string; model?: string; provider_id?: string; effort?: string; mode?: TeamPermissionMode | "" };
+    changes?: { role?: string; label?: string; model?: string; provider_id?: string; effort?: string; mode?: TeamPermissionMode | ""; role_prompt?: string };
   }) =>
     request<{ ok: true; team: TeamView | null; result?: unknown; results?: unknown; worker?: TeamWorkerView; merged?: string; removed?: string[]; edited?: string; text?: string; moved?: string; position?: number }>("/api/teams/workers/control", {
       session_id: sessionId, action, ...(args ?? {}),
     }),
   saveTeamSettings: (settings: TeamSettings) =>
     request<{ ok: true; settings: TeamSettings }>("/api/teams/settings", { settings }, "PUT"),
-  saveTeamTemplates: (templates: Array<{ id?: string; name: string; revision?: number; members: TeamWorkerSpec[] }>) =>
+  saveTeamTemplates: (templates: Array<{ id?: string; name: string; revision?: number; command?: string; description?: string; members: TeamWorkerSpec[] }>) =>
     request<{ ok: true; templates: SavedTeamView[] }>("/api/teams/templates", { templates }, "PUT"),
   exportTeamTemplates: () =>
     request<{ version: number; templates: Array<{ name: string; members: TeamWorkerSpec[] }> }>("/api/teams/templates/export"),

@@ -40,6 +40,14 @@ import {
   teamLeadToolDefinitions,
   teamWorkerToolDefinitions,
 } from "./team-tools.js";
+import {
+  BUILTIN_TEAM_TEMPLATES,
+  builtinTeamTemplate,
+  builtinTemplateToSaved,
+  enabledBuiltinTemplateIds,
+  isBuiltinTemplateCommand,
+  type BuiltinTeamTemplate,
+} from "./team-templates.js";
 
 export interface TeamServiceDeps {
   home: string;
@@ -248,9 +256,31 @@ export class TeamService {
     return clone(team);
   }
 
-  /** The active team this session is Lead or Worker of; null outside a team or after it ended. */
-  activeTeamFor(sessionId: string): TeamView | null {
-    const read = this.readData();
+  /** Resolve a template id from the user's table first, then the enabled built-in catalog. */
+  private templateFor(id: string, data: TeamStoreData): { template: SavedTeamView; builtin: boolean } {
+    const user = data.saved_teams.find((row) => row.id === id);
+    if (user) return { template: user, builtin: false };
+    const builtin = builtinTeamTemplate(id);
+    if (!builtin) throw new TeamError(404, "No saved team template with that id.", "team-template-not-found");
+    if (!enabledBuiltinTemplateIds(data.settings).includes(id)) {
+      throw new TeamError(409, "This built-in team template is disabled; enable it in Settings → Team first.", "team-template-disabled");
+    }
+    return { template: builtinTemplateToSaved(builtin), builtin: true };
+  }
+
+  /** The built-in catalog with each preset's current enabled flag for Settings → Team. */
+  private builtinTemplatesPayload(settings: TeamSettings): Record<string, unknown>[] {
+    const enabled = new Set(enabledBuiltinTemplateIds(settings));
+    return BUILTIN_TEAM_TEMPLATES.map((row: BuiltinTeamTemplate) => ({
+      ...savedTeamToJson(builtinTemplateToSaved(row)),
+      name_key: row.nameKey,
+      description_key: row.descriptionKey,
+      source: "builtin",
+      enabled: enabled.has(row.id),
+    }));
+  }
+
+  /** The active team this session is Lead or Worker of; null outside a team or after it ended. */  activeTeamFor(sessionId: string): TeamView | null {    const read = this.readData();
     if (read.error) return null;
     const team = read.data.teams.find((row) => row.status === "active"
       && (row.lead_session_id === sessionId || row.workers.some((worker) => worker.session_id === sessionId)));
@@ -331,6 +361,9 @@ export class TeamService {
       worker_id: worker.id,
       role_name: worker.role,
       label: worker.label,
+      ...(worker.role_prompt ?? record.team?.role_prompt
+        ? { role_prompt: worker.role_prompt ?? record.team?.role_prompt }
+        : {}),
     };
     return {
       link: workerLink,
@@ -364,10 +397,7 @@ export class TeamService {
         if (saved) {
           const read = this.readData();
           if (read.error) throw new TeamError(500, `${read.error}; refusing to change the team store.`, "team-store-corrupt");
-          const template = read.data.saved_teams.find((row) => row.id === saved);
-          if (!template) {
-            throw new TeamError(404, "No saved team template with that id.", "team-template-not-found");
-          }
+          const template = this.templateFor(saved, read.data).template;
           if (template.members.length > read.data.settings.worker_hard_limit) {
             throw new TeamError(409, `This template has ${template.members.length} member(s) and the hard limit is ${read.data.settings.worker_hard_limit}.`, "team-worker-limit");
           }
@@ -663,11 +693,8 @@ export class TeamService {
     if (!team) throw new TeamError(409, "No active team for this Lead session.", "team-not-active");
     const settings = read.data.settings;
     const template = opts.savedTeamId
-      ? read.data.saved_teams.find((row) => row.id === opts.savedTeamId)
+      ? this.templateFor(opts.savedTeamId, read.data).template
       : undefined;
-    if (opts.savedTeamId && !template) {
-      throw new TeamError(404, "No saved team template with that id.", "team-template-not-found");
-    }
     const candidates: Array<{ spec: TeamWorkerSpec; fromTemplate: boolean }> = [];
     const results: CreateWorkerResult[] = [];
     const usedLabels = new Set(team.workers.map((worker) => worker.label.toLowerCase()));
@@ -791,6 +818,7 @@ export class TeamService {
             worker_id: workerId,
             role_name: spec.role,
             label: spec.label,
+            ...(spec.rolePrompt !== undefined ? { role_prompt: spec.rolePrompt } : {}),
           },
         };
         if (spec.worktree !== true && path.resolve(sessionInfo.cwd) === path.resolve(lead.cwd) && lead.extra_dirs?.length) {
@@ -817,6 +845,7 @@ export class TeamService {
           cwd: sessionInfo.cwd,
           worktree: sessionInfo.worktree === true,
           worktree_branch: sessionInfo.worktree_branch ?? "",
+          ...(spec.rolePrompt !== undefined ? { role_prompt: spec.rolePrompt } : {}),
           created_at: now,
           updated_at: now,
         };
@@ -1192,7 +1221,7 @@ export class TeamService {
       const { team: currentTeam, worker } = this.resolveWorker(leadSessionId, workerTarget);
       const changes = args.changes;
       if (!isRecord(changes)) throw new TeamError(400, "update needs a changes object.", "team-invalid");
-      const allowed = new Set(["role", "label", "model", "provider_id", "effort", "mode"]);
+      const allowed = new Set(["role", "label", "model", "provider_id", "effort", "mode", "role_prompt"]);
       for (const key of Object.keys(changes)) {
         if (!allowed.has(key)) throw new TeamError(400, `changes.${key} is not an editable Worker field.`, "team-invalid");
       }
@@ -1203,6 +1232,7 @@ export class TeamService {
         ...(worker.model ? { model: worker.model } : {}),
         ...(worker.provider_id ? { provider_id: worker.provider_id } : {}),
         ...(worker.effort ? { effort: worker.effort } : {}),
+        ...(worker.role_prompt ? { role_prompt: worker.role_prompt } : {}),
       };
       if (!("mode" in changes)) {
         merged.mode = isTeamPermissionMode(worker.mode) ? worker.mode : "confirm";
@@ -1220,13 +1250,14 @@ export class TeamService {
       }
       const previousRole = worker.role;
       const previousLabel = worker.label;
+      const previousRolePrompt = worker.role_prompt ?? "";
       const patch: Partial<SessionRecord> = {
         ...("mode" in changes ? { mode: resolvedMode } : {}),
         ...("model" in changes ? { model: finalSpec.model } : {}),
         ...("provider_id" in changes ? { provider_id: finalSpec.providerId } : {}),
         ...("effort" in changes ? { reasoning_effort: finalSpec.effort } : {}),
       };
-      if (finalSpec.role !== previousRole || finalSpec.label !== previousLabel) {
+      if (finalSpec.role !== previousRole || finalSpec.label !== previousLabel || (finalSpec.rolePrompt ?? "") !== previousRolePrompt) {
         patch.title = workerTitle(finalSpec.role, finalSpec.label);
         patch.titleLocked = true;
         patch.team = {
@@ -1236,6 +1267,7 @@ export class TeamService {
           worker_id: worker.id,
           role_name: finalSpec.role,
           label: finalSpec.label,
+          ...(finalSpec.rolePrompt !== undefined ? { role_prompt: finalSpec.rolePrompt } : {}),
         };
       }
       if (Object.keys(patch).length > 0 && !this.deps.patchSession(worker.session_id, patch)) {
@@ -1252,6 +1284,7 @@ export class TeamService {
         row.provider_id = finalSpec.providerId ?? "";
         row.effort = finalSpec.effort ?? "";
         row.mode = resolvedMode ?? row.mode;
+        row.role_prompt = finalSpec.rolePrompt ?? "";
         row.updated_at = Date.now();
         current.updated_at = row.updated_at;
         return clone(current);
@@ -1756,11 +1789,12 @@ export class TeamService {
 
   // ---------------------------------------------------------------- settings / templates
 
-  readTeamsPayload(): { teams: TeamView[]; templates: Record<string, unknown>[]; settings: TeamSettings; error?: string } {
+  readTeamsPayload(): { teams: TeamView[]; templates: Record<string, unknown>[]; builtin_templates: Record<string, unknown>[]; settings: TeamSettings; error?: string } {
     const read = this.readData();
     return {
       teams: read.data.teams,
       templates: savedTeamsToJson(read.data.saved_teams),
+      builtin_templates: this.builtinTemplatesPayload(read.data.settings),
       settings: read.data.settings,
       ...(read.error ? { error: read.error } : {}),
     };
@@ -1785,13 +1819,15 @@ export class TeamService {
   }
 
   /** Portable snapshot of saved team templates for moving between projects or machines. */
-  exportTemplates(): { version: 1; templates: Array<{ name: string; members: unknown }> } {
+  exportTemplates(): { version: 1; templates: Array<{ name: string; command?: string; description?: string; members: unknown }> } {
     const read = this.readData();
     if (read.error) throw new TeamError(500, `${read.error}; refusing to read the team store.`, "team-store-corrupt");
     return {
       version: 1,
       templates: read.data.saved_teams.map((row) => ({
         name: row.name,
+        ...(row.command !== undefined ? { command: row.command } : {}),
+        ...(row.description !== undefined ? { description: row.description } : {}),
         // Local folders and provider ids are machine-specific; a portable export leaves them out
         // so importing elsewhere inherits the local defaults instead of failing on a foreign path.
         members: (savedTeamToJson(row).members as Array<Record<string, unknown>>).map((member) => {
@@ -1818,7 +1854,11 @@ export class TeamService {
         throw new TeamError(400, `At most ${MAX_SAVED_TEMPLATES} saved team templates may be stored.`, "team-limit");
       }
       const names = new Set(existing.map((row) => row.name.toLowerCase()));
-      const inputs: Array<{ name: string; members: unknown }> = [];
+      const commands = new Set<string>([
+        ...BUILTIN_TEAM_TEMPLATES.map((row) => row.command),
+        ...existing.flatMap((row) => (row.command ? [row.command.toLowerCase()] : [])),
+      ]);
+      const inputs: Array<{ name: string; command?: string; description?: string; members: unknown }> = [];
       raw.forEach((row, index) => {
         if (!isRecord(row)) throw new TeamError(400, `template ${index + 1}: must be an object.`, "team-template-invalid");
         const name = typeof row.name === "string" && row.name.trim() ? row.name.trim().slice(0, 80) : "";
@@ -1827,7 +1867,22 @@ export class TeamService {
         let unique = name;
         for (let n = 2; names.has(unique.toLowerCase()); n += 1) unique = `${name.slice(0, 70)} (${n})`;
         names.add(unique.toLowerCase());
-        inputs.push({ name: unique, members: row.members });
+        let command: string | undefined;
+        if (typeof row.command === "string") {
+          const candidate = row.command.trim().toLowerCase();
+          if (/^[a-z0-9_-]{1,24}$/.test(candidate) && !commands.has(candidate) && !isBuiltinTemplateCommand(candidate)) {
+            command = candidate;
+            commands.add(candidate);
+          }
+        }
+        const description = typeof row.description === "string" && row.description.trim()
+          ? row.description.trim().slice(0, 240) : undefined;
+        inputs.push({
+          name: unique,
+          ...(command ? { command } : {}),
+          ...(description ? { description } : {}),
+          members: row.members,
+        });
       });
       const added = validateSavedTemplates(inputs, this.home, []);
       const next = [...existing, ...added];

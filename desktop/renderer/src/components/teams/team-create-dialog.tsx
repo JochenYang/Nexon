@@ -9,10 +9,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import { Button } from "@/components/motion/button";
+import { Tooltip } from "@/components/motion/tooltip";
 import { CenterMorphModal, CenterMorphModalContent } from "@/components/motion/center-morph-modal";
 import type { ProviderRow, SavedTeamView, TeamDefaultWorkerMode, TeamView, TeamWorkerSpec } from "@/api";
 import { api } from "@/api";
-import { defaultWorkerLabel, TEAM_DEFAULT_MODES } from "@/lib/team-ui";
+import { defaultRolePrompt, defaultWorkerLabel, TEAM_DEFAULT_MODES, templateDescription, templateName } from "@/lib/team-ui";
 import { useSettingsStrings } from "@/settings/use-settings-strings";
 import { TeamMemberFields } from "./team-member-fields";
 
@@ -32,7 +33,8 @@ let draftCounter = 0;
 const newDraftId = () => `draft-${Date.now().toString(36)}-${draftCounter++}`;
 
 function blankSpec(role = "developer", existing: readonly string[] = []): TeamWorkerSpec {
-  return { role, label: defaultWorkerLabel(role, existing) };
+  const prompt = defaultRolePrompt(role);
+  return { role, label: defaultWorkerLabel(role, existing), ...(prompt ? { role_prompt: prompt } : {}) };
 }
 
 export interface TeamCreateDialogProps {
@@ -102,7 +104,8 @@ export function TeamCreateDialog({
         if (next.length >= limits.hard) break;
         const label = defaultWorkerLabel(role, labels);
         labels.push(label);
-        next.push({ id: newDraftId(), spec: { role, label } });
+        const prompt = defaultRolePrompt(role);
+        next.push({ id: newDraftId(), spec: { role, label, ...(prompt ? { role_prompt: prompt } : {}) } });
       }
       return next;
     });
@@ -221,16 +224,17 @@ export function TeamCreateDialog({
                 </Button>
               ))}
               {templates.map((template) => (
-                <Button
-                  key={template.id}
-                  size="sm"
-                  variant="outline"
-                  data-testid={`team-template-${template.id}`}
-                  disabled={busy || drafts.length >= limits.hard}
-                  onClick={() => appendTemplate(template)}
-                >
-                  {t("teamFromTemplate", { name: template.name })}
-                </Button>
+                <Tooltip key={template.id} content={templateDescription(template, t) || null} side="top">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    data-testid={`team-template-${template.id}`}
+                    disabled={busy || drafts.length >= limits.hard}
+                    onClick={() => appendTemplate(template)}
+                  >
+                    {t("teamFromTemplate", { name: templateName(template, t) })}
+                  </Button>
+                </Tooltip>
               ))}
             </div>
             {drafts.map((draft, index) => (
