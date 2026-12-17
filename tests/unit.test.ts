@@ -180,7 +180,8 @@ test("agent loop: respects maxTurns when model keeps calling tools", async () =>
   const result = await agent.run();
   assert.equal(result.status, "max_turns");
   assert.equal(result.meta.turn, 3);
-  assert.equal(result.meta.bashCalls, 3);
+  // Three model calls: two tool rounds, then the final tool-less wrap-up step.
+  assert.equal(result.meta.bashCalls, 2, "the last allowed call is a wrap-up, not another tool round");
   fs.rmSync(dir, { recursive: true, force: true });
 });
 

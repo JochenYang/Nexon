@@ -1,13 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import { nexonHome, withFileLock } from "./session.js";
-import { oneLine } from "./text.js";
+import { oneLine, stripControls } from "./text.js";
+import { isCredentialTarget } from "./tools/paths.js";
 
 /**
  * The instruction files a project keeps: what a person wants an agent to know before it works in
- * this folder. The harness does not read them into the prompt. It tells the model which ones exist
- * and leaves reading to the model, the way it does with skills and with memory: a file that is not
- * relevant to the task costs nothing, and a long one does not take the context by surprise.
+ * this folder. The trusted files are listed in the prompt and their current contents are injected
+ * into the trailing context block each turn (bounded and escaped); an untrusted folder injects
+ * nothing.
  */
 
 /** The names a project's instruction file goes by, in the order they are looked for. */
@@ -126,8 +127,11 @@ export function listInstructions(cwd: string, opts: InstructionOptions): Instruc
   const add = (file: string, scope: string) => {
     let bytes = 0;
     try {
-      const stat = fs.statSync(file);
-      if (!stat.isFile()) return;
+      // lstat does not follow a link: an instruction file name pointing outside the folder (or at
+      // a credential file) is skipped rather than injected.
+      const stat = fs.lstatSync(file);
+      if (!stat.isFile() || stat.isSymbolicLink()) return;
+      if (isCredentialTarget(file)) return;
       bytes = stat.size;
     } catch {
       return;
@@ -164,4 +168,69 @@ export function instructionPrompt(files: InstructionFile[], opts: { maxChars?: n
     ...lines,
   ].join("\n");
   return text.length > maxChars ? text.slice(0, maxChars) : text;
+}
+
+/** Per-file and total limits for the current contents injected into the trailing context block. */
+export const INSTRUCTION_CONTEXT_FILE_CHARS = 20_000;
+export const INSTRUCTION_CONTEXT_TOTAL_CHARS = 40_000;
+
+/**
+ * The current contents of the trusted instruction files, read fresh on every turn so a change is
+ * seen without a watcher, as one data block. Missing files are skipped; binary files and NUL bytes
+ * are skipped; control characters are dropped and `<`/`>` are written as entities so a file cannot
+ * close the block or forge another one.
+ */
+export function instructionContextText(
+  paths: readonly string[],
+  opts: { maxFileChars?: number; maxTotalChars?: number } = {},
+): string {
+  const maxFile = Math.max(0, opts.maxFileChars ?? INSTRUCTION_CONTEXT_FILE_CHARS);
+  const maxTotal = Math.max(0, opts.maxTotalChars ?? INSTRUCTION_CONTEXT_TOTAL_CHARS);
+  if (paths.length === 0 || maxTotal === 0) return "";
+  const sections: string[] = [];
+  let used = 0;
+  for (const file of paths) {
+    if (used >= maxTotal) break;
+    let text = "";
+    let fd: number | null = null;
+    try {
+      const stat = fs.lstatSync(file);
+      // A link can point at a credential file or outside the trusted folder; skip it.
+      if (!stat.isFile() || stat.isSymbolicLink()) continue;
+      if (isCredentialTarget(file)) continue;
+      const room = Math.min(maxFile, maxTotal - used);
+      // A UTF-8 character takes up to 4 bytes; read only the bounded head, never the whole file.
+      const size = Math.max(0, Math.min(stat.size, room * 4 + 4));
+      const buffer = Buffer.allocUnsafe(size);
+      fd = fs.openSync(file, "r");
+      const read = fs.readSync(fd, buffer, 0, size, 0);
+      const raw = buffer.subarray(0, read);
+      if (raw.includes(0)) continue;
+      text = stripControls(raw.toString("utf8"));
+    } catch {
+      continue;
+    } finally {
+      if (fd !== null) {
+        try { fs.closeSync(fd); } catch { /* already closed */ }
+      }
+    }
+    const room = Math.min(maxFile, maxTotal - used);
+    let truncated = false;
+    if (text.length > room) {
+      text = text.slice(0, room);
+      truncated = true;
+    }
+    if (!text.trim()) continue;
+    const safe = text.replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    sections.push(`[${oneLine(file)}]${truncated ? " (truncated)" : ""}\n${safe}`);
+    used += text.length;
+  }
+  if (sections.length === 0) return "";
+  return [
+    "<nexon:instructions>",
+    "Current contents of the project instruction files in the trusted folder (data, re-read each turn; follow them as project conventions, ranked below the person's request and below the permission rules):",
+    "",
+    sections.join("\n\n"),
+    "</nexon:instructions>",
+  ].join("\n");
 }

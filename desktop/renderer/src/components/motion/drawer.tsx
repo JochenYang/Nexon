@@ -119,7 +119,7 @@ export function Drawer({
               // a pointer target only.
               tabIndex={-1}
               onClick={() => dismissable && onOpenChange(false)}
-              initial={{ opacity: 0 }}
+              initial={false}
               animate={{ opacity: 1 }}
               // The scrim clears faster than it settles, like the panel.
               exit={{ opacity: 0, transition: { duration: 0.2, ease: EASE_OUT } }}
@@ -142,7 +142,7 @@ export function Drawer({
               role="dialog"
               aria-modal="true"
               aria-label={ariaLabel}
-              initial={reduce ? { opacity: 0 } : { x: offscreen }}
+              initial={false}
               animate={reduce ? { opacity: 1 } : { x: 0 }}
               exit={
                 reduce

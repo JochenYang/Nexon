@@ -84,20 +84,24 @@ export function place(event: WireEvent, track: Track): Placement {
 
   if (event.type === "tool_start") {
     next.calls += 1;
-    next.tool = `${next.turn}:${next.calls}`;
-    placed.toolCall = next.tool;
+    const id = typeof event.callId === "string" && event.callId ? event.callId : `${next.turn}:${next.calls}`;
+    next.tool = id;
+    placed.toolCall = id;
     placed.toolOpened = true;
     return placed;
   }
 
   if (event.type === "tool_end") {
-    placed.toolCall = next.tool;
-    placed.toolClosed = next.tool !== null;
-    next.tool = null;
+    const id = typeof event.callId === "string" && event.callId ? event.callId : next.tool;
+    placed.toolCall = id;
+    placed.toolClosed = id !== null;
+    if (next.tool === id) next.tool = null;
     return placed;
   }
 
-  if (event.type === "tool_output") placed.toolCall = next.tool;
+  if (event.type === "tool_output") {
+    placed.toolCall = typeof event.callId === "string" && event.callId ? event.callId : next.tool;
+  }
   // A turn that ends leaves no call open, whatever became of it.
   if (event.type === "turn_end" || event.type === "interrupt") next.tool = null;
   return placed;

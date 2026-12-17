@@ -267,7 +267,7 @@ export function AgentActivity({
             transition={reduce ? { duration: 0 } : SPRING_LAYOUT}
             className={cn("space-y-0.5 py-2", contentClassName)}
           >
-            <AnimatePresence mode="popLayout">
+            <AnimatePresence initial={false} mode="popLayout">
               {items.map((item) => (
                 <motion.div
                   layout="position"

@@ -31,6 +31,7 @@ import { listSkills } from "./skills.js";
 import { listCommands } from "./commands.js";
 import { listHooks, readHookSpecs, readUserHookRows, validateHookRows, writeUserHookRows } from "./hooks.js";
 import { parsePermissionRules, storedPermissionRules } from "./permission-rules.js";
+import { parseToolPolicies } from "./tool-policies.js";
 import { listSshAliases } from "./ssh-config.js";
 import { ensureSshConnection, getSshConnection, listSshConnections, removeSshConnection, updateSshConnection } from "./ssh-connections.js";
 import { deleteStoredSecret, getStoredSecret, putStoredSecret } from "./providers/store.js";
@@ -1214,6 +1215,10 @@ export class WebHub {
         disabled_tools: Array.isArray(s.disabled_tools)
           ? s.disabled_tools.filter((name): name is string => typeof name === "string")
           : [],
+        // Per-tool permission policies; a hand-edited invalid map reads as empty.
+        tool_policies: (() => {
+          try { return parseToolPolicies(s.tool_policies); } catch { return {}; }
+        })(),
         // The `default_false` skills the person turned on; a name that no longer matches an
         // installed skill is harmless and stays listed, so the switch can survive a reinstall.
         enabled_skills: enabledSkills(this.store.home),
@@ -2477,8 +2482,17 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       "auto_compact_threshold", "model_max_retries", "model_retry_budget_s",
       "font_scale", "keybindings", "update_channel", "update_url", "computer_enabled", "browser_enabled", "developer_mode",
       "review_model", "review_provider", "review_mode", "review_every_steps", "auto_review_approvals",
-      "token_budget",
+      "token_budget", "tool_policies",
     ]);
+    if (key === "tool_policies") {
+      try {
+        const policies = parseToolPolicies(value);
+        saveSettings({ tool_policies: Object.keys(policies).length > 0 ? policies : null }, hub.store.home);
+        return json(res, 200, hub.settings());
+      } catch (err) {
+        return json(res, 400, { error: errorText(err) });
+      }
+    }
     if (key === "token_budget") {
       if (value === null || value === "" || value === "unlimited") {
         saveSettings({ token_budget: null }, hub.store.home);

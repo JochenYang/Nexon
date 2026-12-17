@@ -388,7 +388,7 @@ export function CommandPalette({
             <motion.button
               type="button"
               aria-label={t("close")}
-              initial={{ opacity: 0 }}
+              initial={false}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0, transition: PANEL_OUT }}
               transition={PANEL_IN}
@@ -417,7 +417,7 @@ export function CommandPalette({
                 role="dialog"
                 aria-modal="true"
                 aria-label={t("dialog")}
-                initial={{ opacity: 0, y: reduce ? 0 : -DROP_PX }}
+                initial={false}
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: reduce ? 0 : -DROP_PX, transition: PANEL_OUT }}
                 transition={PANEL_IN}

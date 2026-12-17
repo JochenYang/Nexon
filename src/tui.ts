@@ -20,6 +20,7 @@ import { Agent } from "./agent.js";
 import { MODES, decide, decideBuiltinTool, hasBuiltinVerdict, type PermissionMode } from "./policy.js";
 import { nexonHome } from "./session.js";
 import { storedRuleVerdict } from "./permission-rules.js";
+import { storedToolPolicies, toolPolicyFor } from "./tool-policies.js";
 import { buildApprovalPreview, formatApprovalPreview, type ApprovalPreview } from "./approval-preview.js";
 import { commandShape } from "./progress.js";
 import { isFileTool } from "./tools/index.js";
@@ -442,7 +443,7 @@ class Tui {
       : decide(command, this.mode, this.cwd, undefined, this.home);
     // The person's own rules apply here exactly as they do in the window: a deny refuses, an
     // allow answers a question, and a list that cannot be read refuses rather than vanishing.
-    const ruled = storedRuleVerdict(
+    let ruled: { action: "allow" | "ask" | "deny"; message?: string; reason?: string } = storedRuleVerdict(
       this.home,
       this.mode,
       tool?.name ?? "bash",
@@ -452,7 +453,18 @@ class Tui {
         : {},
       verdict,
     ) ?? verdict;
-    if (ruled.action === "allow") return "allow";
+    const savedPolicy = storedToolPolicies(this.home);
+    if (savedPolicy.error) {
+      this.info(`未运行（工具策略无法读取：${savedPolicy.error}）: ${command}`);
+      this.renderNow();
+      return "deny";
+    }
+    const toolPolicy = toolPolicyFor(savedPolicy.policies, tool?.name ?? "bash");
+    if (ruled.action === "allow") {
+      if (toolPolicy === "always_ask") ruled = { action: "ask", reason: "confirm" };
+      else return "allow";
+    }
+    if (ruled.action === "ask" && toolPolicy === "always_allow" && this.mode !== "plan") return "allow";
     if (ruled.action === "deny") {
       // A credential read is refused by policy in every mode; the mode's own name would mislead.
       this.info(ruled.message

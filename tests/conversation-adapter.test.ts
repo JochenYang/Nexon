@@ -37,6 +37,19 @@ test("an event without a number, as the journal sends them, is always kept", () 
   assert.equal(b.gap, false);
 });
 
+test("parallel tool events keep their service call ids instead of a synthetic sequence", () => {
+  const placed = run([
+    { type: "user", seq: 1 },
+    { type: "tool_start", seq: 2, callId: "r1" },
+    { type: "tool_start", seq: 3, callId: "r2" },
+    { type: "tool_end", seq: 4, callId: "r1" },
+    { type: "tool_end", seq: 5, callId: "r2" },
+  ]);
+  assert.deepEqual(placed.slice(1).map((row) => row.toolCall), ["r1", "r2", "r1", "r2"]);
+  assert.equal(placed[3].toolClosed, true);
+  assert.equal(placed[4].toolClosed, true);
+});
+
 test("the person's message starts a turn; what the agent does belongs to that turn", () => {
   const placed = run([
     { type: "text", seq: 1 },

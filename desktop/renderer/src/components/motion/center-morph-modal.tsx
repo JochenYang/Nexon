@@ -270,7 +270,7 @@ export function CenterMorphModalContent({
                 aria-label={t("dismiss")}
                 tabIndex={-1}
                 disabled={!dismissible}
-                initial={{ opacity: 0 }}
+                initial={false}
                 animate={{ opacity: 1 }}
                 // The scrim clears faster than it settles, like the panel.
                 exit={{
@@ -307,11 +307,7 @@ export function CenterMorphModalContent({
                     aria-label={ariaLabel}
                     aria-describedby={ariaDescribedBy}
                     tabIndex={-1}
-                    initial={
-                      reduce
-                        ? { opacity: 0, clipPath: CENTER_OPEN_CLIP }
-                        : { opacity: 1, clipPath: CENTER_FOLDED_CLIP }
-                    }
+                    initial={false}
                     animate={{
                       opacity: 1,
                       clipPath: CENTER_OPEN_CLIP,

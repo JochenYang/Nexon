@@ -304,6 +304,21 @@ function callRow(items: Item[]): number {
   return -1;
 }
 
+/**
+ * The row a tool event belongs to: by its call id when the event carries one (parallel read-only
+ * calls finish out of order), otherwise the last open row as before.
+ */
+function toolRow(items: Item[], ev: UiEvent): number {
+  const callId = typeof ev.callId === "string" ? ev.callId : "";
+  if (callId) {
+    for (let index = items.length - 1; index >= 0; index -= 1) {
+      const item = items[index];
+      if (item.kind === "tool" && item.callId === callId) return index;
+    }
+  }
+  return callRow(items);
+}
+
 /** Marks the turn's totals as finished; the line under its reply shows only once the turn is over. */
 function closeStats(items: Item[], endedAt: number): Item[] {
   const since = lastTurnStart(items);
@@ -523,7 +538,7 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       }];
     }
     case "tool_output": {
-      const row = callRow(items);
+      const row = toolRow(items, ev);
       const last = row < 0 ? undefined : items[row];
       if (last && last.kind === "tool") {
         return [...items.slice(0, row), { ...last, output: last.output + String(ev.delta ?? "") }, ...items.slice(row + 1)];
@@ -537,7 +552,7 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
           : ev.ok === false ? "error" : "success";
       const args = (ev.args ?? {}) as { command?: string; description?: string; query?: string; url?: string; path?: string; pattern?: string };
       const command = String(args.command ?? "");
-      const row = callRow(items);
+      const row = toolRow(items, ev);
       const last = row < 0 ? undefined : items[row];
       const review = reviewMetaOf(ev.review);
       const diff = diffMetaOf(ev.diff);
@@ -577,6 +592,7 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
         description: args.description,
         output: String(ev.output ?? ""),
         status,
+        ...(typeof ev.callId === "string" ? { callId: ev.callId } : {}),
         ...(review ? { review } : {}),
         ...(diff ? { diff } : {}),
         // The journal keeps when the call began and ended, so a row read back from it can still
@@ -1514,7 +1530,10 @@ function Workbench({ settings, changeSetting }: {
           merged.push({ ...row });
         }
         setItems((current) => merged.reduce(
-          (rows, row) => reduceEvent(rows, { ...row.event, callId: row.callId }, row.live), current,
+          (rows, row) => reduceEvent(rows, {
+            ...row.event,
+            callId: typeof row.event.callId === "string" ? row.event.callId : row.callId,
+          }, row.live), current,
         ));
       }
       // A missed event leaves the conversation out of step: it is read again, and what came after

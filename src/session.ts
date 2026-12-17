@@ -961,6 +961,8 @@ export interface Settings {
    * written; read on every tool call, so a long list costs the gate, not the request.
    */
   permission_rules?: PermissionRule[] | null;
+  /** Per-tool permission policy: auto, always_ask or always_allow; absent means auto. */
+  tool_policies?: Record<string, "auto" | "always_ask" | "always_allow"> | null;
   /** Whether developer tools shortcuts and panel entry are enabled in packaged builds. */
   developer_mode?: boolean | null;
 }
@@ -970,7 +972,7 @@ const SETTINGS_KEYS = new Set([
   "model", "provider", "worker_model", "worker_provider", "worker_effort", "language", "reasoning_effort", "scheduled_mode",
   "terminal_shell", "terminal_prompt", "auto_compact", "auto_compact_threshold", "model_max_retries", "model_retry_budget_s", "search_url", "websearch_enabled", "disabled_tools",
   "enabled_skills", "show_thinking", "send_while_running", "font_scale", "keybindings", "update_channel", "update_url", "subagents", "subagent_overrides",
-  "permission_rules", "computer_enabled", "browser_enabled", "developer_mode",
+  "permission_rules", "tool_policies", "computer_enabled", "browser_enabled", "developer_mode",
   "review_model", "review_provider", "review_mode", "review_every_steps", "auto_review_approvals",
   "token_budget",
 ]);

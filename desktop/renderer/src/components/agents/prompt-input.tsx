@@ -393,11 +393,11 @@ export function PromptInput({
           keys. As you filter, its top edge glides (the list is anchored at its
           bottom, above the input), leaving rows fade and the rest slide into
           place, instead of the edge and rows jumping. */}
-      <AnimatePresence>
+      <AnimatePresence initial={false}>
         {slashOpen ? (
           <motion.div
             key="commands"
-            initial={reduce ? { opacity: 0 } : { opacity: 0, y: 6, scale: 0.98 }}
+            initial={false}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={
               reduce
@@ -421,7 +421,7 @@ export function PromptInput({
               return (
                 <motion.button
                   layout={reduce ? false : "position"}
-                  initial={{ opacity: 0 }}
+                  initial={false}
                   animate={{ opacity: 1 }}
                   exit={{ opacity: 0, transition: ROW_OUT }}
                   transition={ROW_MOVE}

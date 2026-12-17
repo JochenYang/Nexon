@@ -12,6 +12,7 @@ import { api, type AgentImportSource, type HookRow, type McpServerRow, type Over
 import { Button } from "@/components/motion/button";
 import { Alert, AlertContent, AlertDescription, AlertIcon, AlertTitle } from "@/components/motion/alert";
 import { Switch } from "@/components/motion/switch";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/motion/select";
 import { Textarea } from "@/components/motion/textarea";
 import { cn } from "@/lib/utils";
 import { Card, ConfirmButton, Empty, Field, Input, Row, useScrollRestore, Value } from "../shared";
@@ -27,6 +28,9 @@ const STATE_LABELS: Record<string, string> = {
   failed: "stateFailed",
   stopped: "stateStopped",
 };
+
+/** Tools that do not pass the permission gate, so a per-tool permission policy does not apply. */
+const NON_GATED_TOOLS = new Set(["agent", "send_message", "goal", "review", "tool_search"]);
 
 /** The events a hook can run on; the service ignores any other name. */
 const HOOK_EVENTS = [
@@ -570,13 +574,27 @@ function McpCard({ sessionId, servers, failure, reload }: {
  * Every tool this conversation offers the model, with a switch for each. The switches show what
  * the service applies, so a save it refused leaves the tool as it was.
  */
-function ToolsCard({ mcp, change, note }: {
+function ToolsCard({ mcp, change, note, policies }: {
   mcp: McpData;
   change: (key: string, value: unknown) => void;
   /** Said under the rows when the list is not the whole story, as it is with no conversation open. */
   note?: string;
+  policies: Record<string, string>;
 }) {
   const { t } = useSettingsStrings();
+  const pendingPolicies = useRef<Record<string, string>>({});
+  useEffect(() => {
+    // The map now comes from the service, so what was pending has landed or been refused.
+    pendingPolicies.current = {};
+  }, [policies]);
+  const setPolicy = (name: string, policy: string) => {
+    pendingPolicies.current[name] = policy;
+    const next: Record<string, string> = { ...policies, ...pendingPolicies.current };
+    for (const [key, value] of Object.entries(next)) {
+      if (value === "auto") delete next[key];
+    }
+    change("tool_policies", next);
+  };
   const rows = [
     ...(mcp.builtin ?? []).map((tool) => ({ name: tool.name, description: tool.description, disabled: tool.disabled })),
     ...mcp.tools.map((tool) => ({
@@ -610,11 +628,25 @@ function ToolsCard({ mcp, change, note }: {
     <Card title={t("cardTools")}>
       {rows.length === 0 ? <Empty>{t("toolsNone")}</Empty> : rows.map((row) => (
         <Row key={row.name} label={row.name} hint={row.description}>
-          <Switch
-            checked={!row.disabled}
-            ariaLabel={t("toolsUse", { name: row.name })}
-            onCheckedChange={(on) => switchTool(row.name, on)}
-          />
+          <div className="flex items-center gap-2">
+            {NON_GATED_TOOLS.has(row.name.toLowerCase()) ? null : (
+              <Select value={policies[row.name] ?? "auto"} onValueChange={(next) => setPolicy(row.name, next)}>
+                <SelectTrigger compact className="w-44" aria-label={t("toolsPolicyLabel", { name: row.name })} data-testid={`tool-policy-${row.name}`}>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="auto">{t("toolsPolicyAuto")}</SelectItem>
+                  <SelectItem value="always_ask">{t("toolsPolicyAsk")}</SelectItem>
+                  <SelectItem value="always_allow">{t("toolsPolicyAllow")}</SelectItem>
+                </SelectContent>
+              </Select>
+            )}
+            <Switch
+              checked={!row.disabled}
+              ariaLabel={t("toolsUse", { name: row.name })}
+              onCheckedChange={(on) => switchTool(row.name, on)}
+            />
+          </div>
         </Row>
       ))}
       {note ? <p className="px-4 pb-3 text-caption text-tertiary" data-testid="tools-note">{note}</p> : null}
@@ -1152,7 +1184,9 @@ export function ToolsPage({ session, settings, change }: {
       ) : null}
       {tab === "tools" ? (
         data?.mcp
-          ? <ToolsCard mcp={data.mcp} change={change} note={session ? undefined : t("toolsNoSessionMcp")} />
+          ? <ToolsCard mcp={data.mcp} change={change} note={session ? undefined : t("toolsNoSessionMcp")}
+              policies={settings.tool_policies && typeof settings.tool_policies === "object" && !Array.isArray(settings.tool_policies)
+                ? settings.tool_policies as Record<string, string> : {}} />
           : <Card title={t("cardTools")}><Empty>{t("toolsNone")}</Empty></Card>
       ) : null}
       {tab === "skills" ? (

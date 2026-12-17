@@ -142,7 +142,7 @@ export function RetractDialog({ ask, onCancel, onConfirm }: {
                 aria-label={t("retractConfirmDismiss")}
                 tabIndex={-1}
                 disabled={working}
-                initial={{ opacity: 0 }}
+                initial={false}
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0, transition: { duration: reduce ? 0.1 : 0.16, ease: EASE_OUT } }}
                 {...gate}
@@ -161,7 +161,7 @@ export function RetractDialog({ ask, onCancel, onConfirm }: {
                   aria-label={t("retractConfirmTitle")}
                   tabIndex={-1}
                   data-testid="retract-dialog"
-                  initial={{ opacity: 0, y: reduce ? 0 : 12 }}
+                  initial={false}
                   animate={{ opacity: 1, y: 0 }}
                   exit={{ opacity: 0, y: reduce ? 0 : 8, transition: { duration: reduce ? 0.1 : 0.14, ease: EASE_OUT } }}
                   {...gate}

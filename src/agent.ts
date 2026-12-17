@@ -3,6 +3,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { RUNTIME_PROMPT, memoryContextText, AGENT_TOOL, AGENT_TOOL_NAME, GOAL_TOOL, GOAL_TOOL_NAME, BASH_TOOL, ON_DEMAND_TOOL_NOTE, SEND_MESSAGE_TOOL, SEND_MESSAGE_TOOL_NAME, TOOL_SEARCH_NAME, TOOL_SEARCH_TOOL, SKILL_SEARCH_NAME, SKILL_SEARCH_TOOL, CODE_TOOL_NAME, CODE_TOOL, withLimits, withSshNote, type PromptLimits } from "./prompt.js";
 import { environmentContextText } from "./environment.js";
+import { instructionContextText } from "./instructions.js";
 import { parseCodeArguments, runCodeProgram } from "./code-runner.js";
 import { addGoalUsage, budgetMessage, clearGoal, editGoal, goalBlock, goalBudgetReached, readGoal, sanitizeLimits, setGoalPaused, writeGoal } from "./goal.js";
 import { loadConfig, newMeta, costOf, statusLine } from "./config.js";
@@ -27,6 +28,9 @@ import { compactTranscript, insertRestoredMessage, isRestoredMessage, isSummaryM
 const RESTORE_HEADROOM = 0.6;
 import { resolvePath } from "./tools/paths.js";
 import { isMalformedConversation, isOverflow } from "./provider.js";
+import { validateToolArguments, toolParameters } from "./tool-args.js";
+import { parsePermissionRules } from "./permission-rules.js";
+import { stopReasonFor } from "./stop-reason.js";
 import {
   builtinToolDefinitions,
   describeToolCall,
@@ -114,6 +118,8 @@ export interface AgentOptions {
    * `promptSuffix` so a sub-agent can inherit it without inheriting the skills block.
    */
   instructionPrompt?: string;
+  /** Trusted project instruction files whose current contents are injected into trailing context. */
+  instructionFiles?: string[];
   /** The person's global instructions (their AGENTS.md), put into the system prompt as a block. */
   globalInstructions?: string;
   /**
@@ -354,6 +360,12 @@ const CHANGED_FILES_MAX = 200;
  * the work. The threshold is shared by the fold's two model-written paths so neither accepts one.
  */
 const SUMMARY_MIN_CHARS = 40;
+/** The last model call under a finite turn cap: no tools, a final report instead. */
+const LAST_STEP_NOTE = "[nexon] This is your final step: tools will not run now. Reply with what you did, what is left, and what to do next.";
+/** Harness-control tools that do not go through the permission gate and stay offered. */
+const HARNESS_CONTROL_TOOLS = new Set(["agent", "send_message", "goal", "tool_search", "review"]);
+/** A fold keeps this note about background sub-agents that are still running. */
+const RUNNING_WORK_PREFIX = "[nexon] work still running after compaction:";
 
 type ResultStatus = "running" | "done" | "interrupted" | "failed";
 
@@ -780,8 +792,11 @@ export class Agent {
   private readonly scheduler: Scheduler | undefined;
   private readonly browser: NonNullable<AgentOptions["browser"]>;
   private skillSearch: AgentOptions["skillSearch"] | null;
-  private readonly promptSuffixText: string;
+  private promptSuffixText: string;
+  private promptDirty = false;
+  private promptToolsKey: string | null = null;
   private instructionPromptText: string;
+  private instructionFiles: string[];
   private globalInstructionsText: string;
   private extraDirs: string[] = [];
   private providerId: string | null = null;
@@ -802,7 +817,7 @@ export class Agent {
   /** The fingerprint of the last main request, for classifying the next one's prefix. */
   private lastPrefix: RequestFingerprint | null = null;
   /** Settings that decide which tools a turn offers, read once per turn; null until first read. */
-  private toolSettingsCache: { disabled: Set<string>; websearchSwitch: boolean; review: boolean; browser: boolean; computer: boolean } | null = null;
+  private toolSettingsCache: { disabled: Set<string>; wholeDenied: Set<string>; websearchSwitch: boolean; review: boolean; browser: boolean; computer: boolean } | null = null;
   /** The tool list built with those settings; rebuilt when the loaded set or the model changes. */
   private toolsCache: { key: string; value: unknown[] } | null = null;
   /** The plan as of the last reply that carried a valid ```todo block. */  private currentTodos: TodoItem[] = [];
@@ -854,9 +869,22 @@ export class Agent {
     this.toolsCache = null;
   }
 
-  /** Changes the project instruction-file list a sub-agent inherits; the parent prompt is unchanged. */
+  /** Changes the project instruction-file list a sub-agent inherits; the system prompt follows next turn. */
   setInstructionPrompt(text: string): void {
     this.instructionPromptText = text.trim();
+    this.promptDirty = true;
+  }
+
+  /** Replaces the appended prompt suffix (skills and instruction-file list); the system prompt follows next turn. */
+  setPromptSuffix(text: string): void {
+    const trimmed = text.trim();
+    this.promptSuffixText = trimmed ? `\n\n${trimmed}` : "";
+    this.promptDirty = true;
+  }
+
+  /** Changes which trusted instruction files' current contents are injected each turn. */
+  setInstructionFiles(paths: string[]): void {
+    this.instructionFiles = Array.isArray(paths) ? paths.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "") : [];
   }
 
   /** Changes the person's global instructions; an open conversation's system prompt follows at once. */
@@ -957,13 +985,25 @@ export class Agent {
    * other per-turn settings. Reading `settings.json` on every `tools()`/`offers()` call was a
    * synchronous disk read for each tool round.
    */
-  private toolSettings(): { disabled: Set<string>; websearchSwitch: boolean; review: boolean; browser: boolean; computer: boolean } {
+  private toolSettings(): { disabled: Set<string>; wholeDenied: Set<string>; websearchSwitch: boolean; review: boolean; browser: boolean; computer: boolean } {
     if (this.toolSettingsCache !== null) return this.toolSettingsCache;
     const s = loadSettings(this.home);
     const raw = s.disabled_tools;
     const disabled = new Set(Array.isArray(raw) ? raw.filter((entry): entry is string => typeof entry === "string") : []);
+    // A deny rule with no match refuses the whole tool in every mode; such a tool is not offered.
+    // Rules with a match are call-level and the tool stays, because another call may be allowed.
+    const wholeDenied = new Set<string>();
+    try {
+      const rules = parsePermissionRules(s.permission_rules);
+      for (const rule of rules) {
+        if (rule.decision === "deny" && !rule.match && rule.tool !== "*") wholeDenied.add(rule.tool.toLowerCase());
+      }
+    } catch {
+      // A broken rule list is refused at the gate; it does not silently hide tools here.
+    }
     const cache = {
       disabled,
+      wholeDenied,
       websearchSwitch: websearchEnabled(s.websearch_enabled),
       review: this.allowedTools === null && this.depth === 0 && s.review_mode === "on_demand"
         && typeof s.review_model === "string" && s.review_model.trim().length > 0,
@@ -1070,18 +1110,21 @@ export class Agent {
 
   private loadableToolNames(): Set<string> {
     const off = this.disabledToolNames();
+    const denied = this.toolSettings().wholeDenied;
     const allowed = this.allowedTools;
     return new Set(this.builtinDefinitions()
       .map((definition) => toolDefinitionName(definition))
       .filter((name): name is string => name !== null
         && LAZY_TOOL_NAMES.has(name)
         && !off.has(name)
+        && !denied.has(name.toLowerCase())
         && (allowed === null || allowed.has(name))));
   }
 
   /** bash plus the built-in tools and whatever else this session offers (MCP tools). */
   private tools(): unknown[] {
     const off = this.disabledToolNames();
+    const denied = this.toolSettings().wholeDenied;
     const allowed = this.allowedTools;
     // The list only changes when tool_search loads a tool (or the session's model/settings
     // change, which clears the cache). The same array is reused so the request's tools keep one
@@ -1116,6 +1159,9 @@ export class Agent {
         const name = toolDefinitionName(definition);
         if (name === null) return true;
         if (off.has(name)) return false;
+        // A whole-tool deny rule hides a gated tool; harness-control tools stay visible because
+        // they are not run through the gate.
+        if (denied.has(name.toLowerCase()) && !HARNESS_CONTROL_TOOLS.has(name.toLowerCase())) return false;
         // A sub-agent's list is also the offer: a tool it may not run is not shown in the first place.
         return allowed === null || allowed.has(name);
       });
@@ -1126,6 +1172,32 @@ export class Agent {
   /** Whether this session offers the model a built-in tool by this name. */
   private offers(name: string): boolean {
     return this.tools().some((definition) => toolDefinitionName(definition) === name);
+  }
+
+  /**
+   * The tool names the prompt should state, in a stable order: what this request really offers,
+   * plus the on-demand tools while the loader is available. Tools left out by settings, sub-agent
+   * lists, a mode or a whole-tool deny rule are not named.
+   */
+  private promptOnDemandNames(): string[] {
+    if (!this.loadingOn()) return [];
+    const loadable = this.loadableToolNames();
+    return ["fetch", "websearch", "session_search", ...(this.sessionKind === "assistant" ? ["schedule"] : [])]
+      .filter((name) => loadable.has(name) && !(this.denySessionSearch && name === "session_search"));
+  }
+
+  private promptToolNames(): string[] {
+    const names = new Set(this.tools().map(toolDefinitionName).filter((name): name is string => name !== null));
+    for (const name of this.promptOnDemandNames()) names.add(name);
+    const order = [
+      "agent", "send_message", "goal", "computer", "browser", "bash", "code", "read", "write", "edit",
+      "grep", "find", "fetch", "websearch", "memory", "skill_search", "session_search", "schedule",
+      "review", "tool_search",
+    ];
+    return [
+      ...order.filter((name) => names.has(name)),
+      ...[...names].filter((name) => !order.includes(name)).sort(),
+    ];
   }
 
   /**
@@ -1405,6 +1477,9 @@ export class Agent {
     const suffix = opts.promptSuffix?.trim() ? `\n\n${opts.promptSuffix.trim()}` : "";
     this.promptSuffixText = suffix;
     this.instructionPromptText = opts.instructionPrompt?.trim() ?? "";
+    this.instructionFiles = Array.isArray(opts.instructionFiles)
+      ? opts.instructionFiles.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "")
+      : [];
     this.globalInstructionsText = opts.globalInstructions?.trim() ?? "";
     if (opts.resume && fs.existsSync(transcriptPath)) {
       // Resume: load the existing transcript rather than clobbering it.
@@ -1590,6 +1665,10 @@ export class Agent {
         this.turnFailures.push({ name: row.name, text: String(row.output ?? "") });
       }
     }
+    if (kind === "turn_end" && data && typeof data === "object" && !Array.isArray(data)) {
+      const row = data as Record<string, unknown>;
+      data = { ...row, stop_reason: row.stop_reason ?? stopReasonFor(String(row.status ?? "")) };
+    }
     this.onEvent(kind, data);
   }
 
@@ -1727,9 +1806,18 @@ export class Agent {
       description: `${builtin ? "Built-in" : "MCP"} tool ${tc.name}`,
       ...(path ? { path } : {}),
     };
+    if (!builtin) {
+      const definition = this.tools().find((entry) => toolDefinitionName(entry) === tc.name);
+      const problem = validateToolArguments(tc.name, toolParameters(definition), args);
+      if (problem) {
+        this.observe("tool_start", { name: tc.name, args: card, callId: tc.id });
+        this.observe("tool_end", { name: tc.name, args: card, callId: tc.id, output: problem, ok: false, status: "error" });
+        return { role: "tool", tool_call_id: tc.id, content: `[nexon] tool not run: ${problem}` };
+      }
+    }
     const deny = async (why: string): Promise<ChatMessage> => {
-      this.observe("tool_start", { name: tc.name, args: card });
-      this.observe("tool_end", { name: tc.name, args: card, output: `Not run: ${why}.`, ok: false, status: "denied" });
+      this.observe("tool_start", { name: tc.name, args: card, callId: tc.id });
+      this.observe("tool_end", { name: tc.name, args: card, callId: tc.id, output: `Not run: ${why}.`, ok: false, status: "denied" });
       return { role: "tool", tool_call_id: tc.id, content: `[nexon] tool not run: ${why}.` };
     };
     if (this.hooks.preTool) {
@@ -1753,7 +1841,7 @@ export class Agent {
         return deny(typeof verdict === "string" ? "the session's permission mode stopped it" : verdict.deny);
       }
     }
-    this.observe("tool_start", { name: tc.name, args: card });
+    this.observe("tool_start", { name: tc.name, args: card, callId: tc.id });
     // The checkpoint that makes this turn's writes undoable is taken here: a file write or edit
     // changes the folder, and so can anything an MCP server offers — only the built-in tools that
     // read are known not to.
@@ -1811,7 +1899,7 @@ export class Agent {
     const shot = result.parts?.find((part) => part.type === "image_url") as { image_url?: { url?: string } } | undefined;
     const thumb = typeof shot?.image_url?.url === "string" ? shot.image_url.url : "";
     this.observe("tool_end", {
-      name: tc.name, args: card, output: result.text, ok: result.ok, status: result.ok ? "ok" : "error",
+      name: tc.name, args: card, callId: tc.id, output: result.text, ok: result.ok, status: result.ok ? "ok" : "error",
       ...(thumb && thumb.length <= 900_000 ? { image: thumb } : {}),
       // A file write/edit's own diff, for the step row to show what changed inside its panel.
       ...(result.diff ? { diff: result.diff } : {}),
@@ -2229,7 +2317,7 @@ export class Agent {
     const environment = ssh
       ? environmentContextText({ workdir: ssh.remoteCwd, remote: ssh.alias })
       : environmentContextText({ workdir: this.cfg.workdir });
-    return [environment, this.memoryText()].filter(Boolean).join("\n\n");
+    return [environment, instructionContextText(this.instructionFiles), this.memoryText()].filter(Boolean).join("\n\n");
   }
   /**
    * Hand a task to a fresh-context sub-agent and bring its report back. The child runs in this
@@ -2718,6 +2806,11 @@ export class Agent {
     return { verdict: result.approve ? "approve" : "deny", reason: result.reason };
   }
 
+  /** Read-only built-ins that never need approval, safe to run together in one model reply. */
+  private runsConcurrently(tc: ToolCall): boolean {
+    return tc.name === "read" || tc.name === "grep" || tc.name === "find" || tc.name === "session_search";
+  }
+
   private async executeTool(tc: ToolCall, signal?: AbortSignal): Promise<ChatMessage> {
     this.meta.toolCalls++;
     // A disabled tool is refused here as well as left out of the definitions: a model can still
@@ -3103,14 +3196,35 @@ export class Agent {
    * back is dropped: the conversation is folded again, so the files are read again.
    */
   restoreAfterFold(items: ChatMessage[], roomChars?: number): { items: ChatMessage[]; restored: number } {
-    const withoutOld = items.filter((item) => !isRestoredMessage(item));
+    const withoutOld = items.filter((item) =>
+      !isRestoredMessage(item)
+      && !(typeof item.content === "string" && item.content.startsWith(RUNNING_WORK_PREFIX)));
     const room = roomChars ?? Math.max(0, this.roomUnder(withoutOld) - RESTORE_OVERHEAD_CHARS);
     const fresh = recentFilesMessage(this.recentFiles, this.cfg.workdir, room);
-    if (!fresh) return { items: withoutOld, restored: 0 };
-    const next = insertRestoredMessage(withoutOld, fresh.text);
-    // The message's own words are sent as well: if they still do not fit, nothing is put back.
-    if (roomChars === undefined && this.roomUnder(next) < 0) return { items: withoutOld, restored: 0 };
-    return { items: next, restored: fresh.restored };
+    let next = fresh ? insertRestoredMessage(withoutOld, fresh.text) : withoutOld;
+    // A fold keeps the newest messages, but a running background sub-agent may have started long
+    // before them. Keep a short note about it beside the summary so the model does not repeat it.
+    const running = this.runningWorkMessage();
+    if (running) {
+      next = insertRestoredMessage(next, running);
+      if (roomChars === undefined && this.roomUnder(next) < 0) next = withoutOld;
+    }
+    return { items: next, restored: fresh && next !== withoutOld ? fresh.restored : 0 };
+  }
+
+  /** Background sub-agents still running when a fold happens, as a short context note. */
+  private runningWorkMessage(): string | null {
+    const safe = (value: string): string => value.replace(/[\r\n\t]+/g, " ").replace(/</g, "&lt;").replace(/>/g, "&gt;").slice(0, 300);
+    const running = [...this.liveAgents.entries()]
+      .filter(([, entry]) => entry.status === "running")
+      .map(([id, entry]) => `- ${safe(id)} (${safe(entry.run.name)}): ${safe(entry.description)}${entry.background ? " (background)" : ""}`);
+    if (running.length === 0) return null;
+    return [
+      `${RUNNING_WORK_PREFIX} these sub-agents are still running; do not start them again. Wait for a report, or use send_message with the id.`,
+      "<nexon:running_work>",
+      ...running,
+      "</nexon:running_work>",
+    ].join("\n");
   }
 
   /**
@@ -3338,6 +3452,28 @@ export class Agent {
     return true;
   }
 
+  /**
+   * Keeps the system message's tool list and guidance in step when a setting, a loaded tool or an
+   * instruction-file list changes between turns. The first turn adopts the prompt built at
+   * construction without rewriting it; a model's own edits to it are left alone while nothing moved.
+   */
+  private syncSystemPrompt(): void {
+    const items = this.transcript.get();
+    if (!items[0] || items[0].role !== "system" || typeof items[0].content !== "string") return;
+    const key = JSON.stringify([
+      this.promptToolNames(), this.promptOnDemandNames(), this.loadingOn(),
+      this.reviewOffered(), this.memoryTrusted(),
+    ]);
+    const changed = this.promptDirty || (this.promptToolsKey !== null && this.promptToolsKey !== key);
+    this.promptToolsKey = key;
+    this.promptDirty = false;
+    if (!changed) return;
+    const next = this.buildSystemMessage(path.join(this.sessionDir, "transcript.json"));
+    if (next.content === items[0].content) return;
+    this.transcript.replaceAll([next, ...items.slice(1)]);
+    this.transcript.save();
+  }
+
   private buildSystemMessage(transcriptPath: string, sshNow = this.sshTarget()): ChatMessage {
     return {
       role: "system",
@@ -3349,6 +3485,8 @@ export class Agent {
         this.loadingOn(),
         // Environment and memory travel as the last context message (withContext), not inside the system prompt.
         true,
+        this.promptToolNames(),
+        this.promptOnDemandNames(),
       ) + (this.reviewOffered() ? `\n\n${REVIEW_NOTE}` : "") + this.globalInstructionsNote() + this.extraDirsNote() + this.promptSuffixText, sshNow),
     };
   }
@@ -3441,6 +3579,7 @@ export class Agent {
     // Tool settings are read once per turn, like the other per-turn settings.
     this.toolSettingsCache = null;
     this.toolsCache = null;
+    this.syncSystemPrompt();
     let lastReply = "";       // latest narration, for error fallback only
     let finalReply = "";      // set ONLY by a real no-tool completion
     const controller = new AbortController();
@@ -3486,6 +3625,8 @@ export class Agent {
     // the call and the tools it asked for, until the turn limit.
     let undone = false;
     let foldedSinceLastCall = false;
+    /** True on the one call a finite maxTurns allows for a final answer. */
+    let lastStep = false;
     /** Automatic review: tool rounds since the last periodic review, and concern follow-ups this turn. */
     let roundsSinceReview = 0;
     let reviewFollowUps = 0;
@@ -3520,6 +3661,9 @@ export class Agent {
         }
         const budgetStop = stopForTokenBudget();
         if (budgetStop) return budgetStop;
+        // A finite maxTurns reserves its final call for a tool-less wrap-up. maxTurns=0 is unlimited
+        // (Infinity here), so a long task managed by context size never enters this branch.
+        lastStep = Number.isFinite(turnLimit) && this.meta.turn + 1 >= turnLimit;
 
         // If large tool results from an earlier round pushed the calibrated transcript size past
         // the fold threshold before the next call, compact upfront instead of hitting an overflow.
@@ -3604,10 +3748,12 @@ export class Agent {
             firstContentMs = undefined;
             estimateAtCall = this.transcript.estimateTokens();
             thought = "";
-            const sent = this.withGoal(this.withContext(this.transcript.get(), contextText));
+            const beforeStep = this.withGoal(this.withContext(this.transcript.get(), contextText));
+            const finalNote: ChatMessage = { role: "user", content: LAST_STEP_NOTE };
+            const sent: ChatMessage[] = lastStep ? [...beforeStep, finalNote] : beforeStep;
             const offered = this.tools();
             offeredTools = offered;
-            prefixInfo = this.requestPrefix(sent, offered, contextText ? 1 : 0);
+            prefixInfo = this.requestPrefix(sent, offered, (contextText ? 1 : 0) + (lastStep ? 1 : 0));
             const maxRetries = this.configuredMaxRetries();
             const retryBudgetMs = this.configuredRetryBudgetMs();
             reply = await this.provider.chat(sent, offered, this.cfg, (e) => {
@@ -3635,9 +3781,18 @@ export class Agent {
               // A server-side search is executed by the provider; it is reported through the same
               // tool events a local tool uses, so the page draws one card for it either way.
               if (ev?.type === "tool_start" || ev?.type === "tool_end") this.observe(ev.type, e);
+              if (ev?.type === "retry") {
+                const retry = e as { reason?: unknown; attempt?: unknown; maxRetries?: unknown };
+                this.observe("retry", {
+                  reason: String(retry.reason ?? "error"),
+                  attempt: Number(retry.attempt ?? 0),
+                  maxRetries: Number(retry.maxRetries ?? 0),
+                });
+              }
               this.observe("stream", e);
             }, {
               signal: controller.signal,
+              ...(lastStep ? { toolChoice: "none" as const } : {}),
               ...(maxRetries !== undefined ? { maxRetries } : {}),
               ...(retryBudgetMs !== undefined ? { retryBudgetMs } : {}),
             });
@@ -3753,16 +3908,20 @@ export class Agent {
             if (this.cfg.compactionEnabled && isOverflow(err) && compactedThisCall < this.cfg.compactionMaxAttempts) {
               // Overflow recovery must not use the shared-prefix request: it would send the same
               // oversized conversation again. Step down keepRecent when the default tail cannot
-              // shrink further (for example when oversized tool output sits inside keepRecent).
+              // shrink further (for example when oversized tool output sits inside keepRecent),
+              // and clip what goes into the summary more tightly on each attempt.
               await this.hooks.preCompact?.("overflow");
               const items = this.transcript.get();
-              let keep = Math.max(2, Math.floor(this.cfg.compactionKeepRecent / (2 ** compactedThisCall)));
+              const shrinkSteps = [1, 0.5, 0.35, 0.25, 0.2];
+              let keep = Math.max(2, Math.floor(this.cfg.compactionKeepRecent * shrinkSteps[Math.min(compactedThisCall, shrinkSteps.length - 1)]));
+              let aggression = Math.min(4, compactedThisCall);
               let result: Awaited<ReturnType<typeof compactTranscript>> = null;
               for (;;) {
-                result = await compactTranscript(items, keep, this.summarizer);
+                result = await compactTranscript(items, keep, this.summarizer, undefined, { aggression });
                 if (result && (result.removed > 0 || keep <= 2)) break;
                 if (keep <= 2) break;
                 keep = Math.max(2, Math.floor(keep / 2));
+                aggression = Math.min(4, aggression + 1);
               }
               if (result) {
                 // Overflow recovery is the one fold that must make the conversation smaller, not
@@ -3868,7 +4027,7 @@ export class Agent {
           // Automatic mode: before a reply is delivered, the reviewer reads the conversation. Only
           // CONCERNS turns it back into another turn; NO_CONCERNS, an unavailable reviewer or a
           // finished goal lets the reply through. A turn is not held back more than twice.
-          if (reviewFollowUps < AUTO_REVIEW_MAX_FOLLOW_UPS && readGoal(this.sessionDir)?.status !== "complete") {
+          if (!lastStep && reviewFollowUps < AUTO_REVIEW_MAX_FOLLOW_UPS && readGoal(this.sessionDir)?.status !== "complete") {
             const reviewed = await this.autoReview("final", controller.signal);
             if (controller.signal.aborted) {
               this.observe("interrupted", {});
@@ -3896,42 +4055,82 @@ export class Agent {
           return { reply: finalReply, meta: this.meta, status: "done" };
         }
 
+        if (lastStep) {
+          // Tools were disabled for the final step; a model that still asked for one gets a result
+          // for every call (the conversation stays well-formed) and the turn ends at the cap.
+          for (const tc of reply.toolCalls) {
+            this.transcript.append({
+              role: "tool", tool_call_id: tc.id,
+              content: "[nexon] not run: this was the final step under the turn limit, so tools were disabled.",
+            });
+            this.observe("tool_result", { id: tc.id, chars: 78 });
+          }
+          this.meta.turn++;
+          this.transcript.save();
+          continue;
+        }
+
         const tokensBefore = this.transcript.estimateTokens();
         this.turnFailures = [];
         const turnCommands: string[] = [];
-        for (const [at, tc] of reply.toolCalls.entries()) {
-          const label = tc.name === "bash"
-            ? String(tc.arguments?.command ?? "")
-            : describeToolCall(tc.name, tc.arguments ?? {});
-          this.observe("tool", { name: tc.name, command: label });
-          turnCommands.push(label);
-          let result: ChatMessage;
+        const callLabel = (tc: ToolCall): string => tc.name === "bash"
+          ? String(tc.arguments?.command ?? "")
+          : describeToolCall(tc.name, tc.arguments ?? {});
+        const runOne = async (tc: ToolCall): Promise<ChatMessage> => {
           try {
-            result = await this.executeTool(tc, controller.signal);
+            return await this.executeTool(tc, controller.signal);
           } catch (err) {
             // One tool's unexpected exception is that tool's failure, not the end of the turn.
-            result = {
+            return {
               role: "tool", tool_call_id: tc.id,
               content: `[nexon] tool failed: ${err instanceof Error ? err.message : String(err)}`,
             };
           }
-          this.transcript.append(result);
-          this.observe("tool_result", { id: tc.id, chars: contentChars(result.content) });
+        };
+        const parallel = reply.toolCalls.length > 1 && reply.toolCalls.every((tc) => this.runsConcurrently(tc));
+        if (parallel) {
+          // Read-only calls in one reply run together; results still enter the transcript in the
+          // order the model made the calls, so providers and the page keep that order.
+          for (const tc of reply.toolCalls) {
+            const label = callLabel(tc);
+            this.observe("tool", { name: tc.name, command: label });
+            turnCommands.push(label);
+          }
+          const results = await Promise.all(reply.toolCalls.map(runOne));
+          for (const [at, result] of results.entries()) {
+            this.transcript.append(result);
+            this.observe("tool_result", { id: result.tool_call_id ?? String(at), chars: contentChars(result.content) });
+          }
           if (controller.signal.aborted) {
-            // The model asked for several things and the person stopped the turn after the first
-            // of them. A tool call with no result of its own leaves the conversation in a shape a
-            // provider refuses to take: the next request would fail on it. Each call that never
-            // ran gets a result saying so, which is also the truth of what happened.
-            for (const rest of reply.toolCalls.slice(at + 1)) {
-              this.transcript.append({
-                role: "tool", tool_call_id: rest.id,
-                content: "[nexon] not run: the turn was stopped before this call.",
-              });
-            }
             this.transcript.save();
             this.observe("interrupted", {});
             this.writeResultReport("interrupted", finalReply || lastReply);
             return { reply: finalReply || lastReply, meta: this.meta, status: "interrupted" };
+          }
+        } else {
+          for (const [at, tc] of reply.toolCalls.entries()) {
+            const label = callLabel(tc);
+            this.observe("tool", { name: tc.name, command: label });
+            turnCommands.push(label);
+            const result = await runOne(tc);
+            this.transcript.append(result);
+            this.observe("tool_result", { id: tc.id, chars: contentChars(result.content) });
+            if (controller.signal.aborted) {
+              // The model asked for several things and the person stopped the turn after the first
+              // of them. A tool call with no result of its own leaves the conversation in a shape a
+              // provider refuses to take: the next request would fail on it. Each call that never
+              // ran gets a result saying so, which is also the truth of what happened.
+              for (const rest of reply.toolCalls.slice(at + 1)) {
+                this.transcript.append({
+                  role: "tool", tool_call_id: rest.id,
+                  content: "[nexon] not run: the turn was stopped before this call.",
+                });
+              }
+              this.transcript.save();
+              this.observe("interrupted", {});
+              this.writeResultReport("interrupted", finalReply || lastReply);
+              return { reply: finalReply || lastReply, meta: this.meta, status: "interrupted" };
+            }
           }
         }
 

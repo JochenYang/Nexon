@@ -236,6 +236,47 @@ function textOf(m: ChatMessage): string {
   return "";
 }
 
+/** Clip text to a bounded head and tail, naming what was left out. */
+function clipText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const head = Math.floor(maxChars / 2);
+  const tail = Math.max(0, maxChars - head);
+  return `${text.slice(0, head)}\n…[${text.length - head - tail} characters omitted to fit the summary]…\n${text.slice(text.length - tail)}`;
+}
+
+/**
+ * The older messages as a summary request may carry them at an aggression level: 0 whole;
+ * 1 long tool outputs and messages clipped; 2 tool outputs omitted and call arguments cleared;
+ * 3 only the person's own words; 4 one placeholder. Higher levels never make a fold larger.
+ */
+export function clipMessagesForSummary(items: ChatMessage[], aggression = 0): ChatMessage[] {
+  const level = Math.max(0, Math.min(4, Math.floor(aggression)));
+  if (level === 0) return items;
+  if (level >= 4) return [{ role: "user", content: "(earlier conversation omitted to fit the available context)" }];
+  if (level === 3) {
+    return items
+      .filter((m) => m.role === "user" && !textOf(m).startsWith("[nexon]"))
+      .map((m) => ({ role: "user", content: clipText(textOf(m), 2_000) }));
+  }
+  return items.map((m) => {
+    if (m.role === "tool") {
+      if (level >= 2) return { role: "tool", tool_call_id: m.tool_call_id, content: "[tool output omitted to fit the summary]" };
+      return { role: "tool", tool_call_id: m.tool_call_id, content: clipText(textOf(m), 2_000) };
+    }
+    if (m.role === "assistant" && m.tool_calls?.length) {
+      return {
+        role: "assistant",
+        content: clipText(textOf(m), level >= 2 ? 500 : 2_000),
+        tool_calls: m.tool_calls.map((call) => ({
+          ...call,
+          arguments: level >= 2 ? {} : call.arguments,
+        })),
+      };
+    }
+    return { ...m, content: clipText(textOf(m), level >= 2 ? 1_000 : 2_000) };
+  });
+}
+
 function summarize(items: ChatMessage[], verbatim = true): string {
   const lines: string[] = [];
   let userBudget = verbatim ? USER_WORDS_TOTAL : 0;
@@ -378,12 +419,15 @@ export function compactTranscript(
   keepRecent = 12,
   summarizer?: (older: ChatMessage[], previous: string) => Promise<string>,
   prefixSummarizer?: FoldPrefixSummarizer,
+  options: { aggression?: number } = {},
 ): Promise<CompactResult | null> {
   if (items.length <= keepRecent + 2) return Promise.resolve(null);
   const cut = safeCut(items, keepRecent);
   const older = items.slice(1, cut);
   const kept = pruneKeptImages(items.slice(cut));
   if (older.length === 0) return Promise.resolve(null);
+  const aggression = Math.max(0, Math.min(4, Math.floor(options.aggression ?? 0)));
+  const clipped = clipMessagesForSummary(older, aggression);
 
   // What an earlier fold left behind, for a model-written summary to fold in. It sits at index 1,
   // right after the system prompt, and it is part of `older` as well: the mechanical summary
@@ -395,12 +439,14 @@ export function compactTranscript(
       ? previousText.slice(SUM_PREFIX.length)
       : previousText.slice(LEGACY_SUM_PREFIX.length));
   const build = async (verbatim: boolean): Promise<string> => {
-    const base = summarize(older, verbatim);
+    const base = summarize(clipped, verbatim);
     // The shared-prefix request comes first: it is the one the provider can answer from the cache
     // the main request just left. A refusal, an empty answer or a tool call is not a summary, and
     // the older-message path below still has its chance. The short-form fallback is a second ask
     // with the messages shortened, so it cannot reuse that request's prefix and skips this path.
-    if (prefixSummarizer && verbatim) {
+    // An aggressive fold (overflow recovery) skips it too: the shared prefix is the oversized
+    // request that just failed, and the clipped older messages are what must be sent instead.
+    if (prefixSummarizer && verbatim && aggression === 0) {
       try {
         const shared = (await prefixSummarizer(foldInstruction(keepRecent))).trim();
         if (shared) return SUM_PREFIX + shared;
@@ -410,7 +456,7 @@ export function compactTranscript(
     }
     if (!summarizer) return SUM_PREFIX + base;
     try {
-      const llm = await summarizer(older, previous);
+      const llm = await summarizer(clipped, previous);
       return SUM_PREFIX + (llm && llm.trim() ? llm.trim() : base);
     } catch {
       return SUM_PREFIX + base; // fall back to mechanical

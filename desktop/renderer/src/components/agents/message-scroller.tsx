@@ -684,11 +684,11 @@ export function MessageScroller({
         viewport
       )}
       {/* Back to the live edge, once the reader has scrolled away from it. */}
-      <AnimatePresence>
+      <AnimatePresence initial={false}>
         {showJump ? (
           <motion.div
             key="jump"
-            initial={reduce ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.95 }}
+            initial={false}
             animate={{ opacity: 1, y: 0, scale: 1, transition: JUMP_IN }}
             exit={reduce ? { opacity: 0, transition: JUMP_OUT } : { opacity: 0, y: 8, scale: 0.95, transition: JUMP_OUT }}
             className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center"

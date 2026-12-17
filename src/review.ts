@@ -458,7 +458,7 @@ export function reviewSummary(
  * the same points, so a session that turned the setting on mid-way still sees them.
  */
 export const REVIEW_NOTE =
-  "A reviewer is available through the `review` tool: call it before a substantive edit or decision, before you say the work is done (take a screenshot first if the result is visible), and when you are stuck, looping or about to change approach. It reads the conversation itself; do not summarise it. A result starting NO_CONCERNS clears the work; CONCERNS names what to fix before delivering. If it answers model_unavailable, no review happened — never treat that as a clearance.";
+  "A stronger reviewer model is available as a mid-turn advisor through the `review` tool: consult it before a substantive edit or decision, before you say the work is done (take a screenshot first if the result is visible), when you are stuck, looping, or about to change approach. It reads the conversation itself; do not summarise it. A result starting NO_CONCERNS clears the work; CONCERNS names what to fix before delivering. If it answers model_unavailable, no review happened — never treat that as a clearance.";
 
 /** The zero-argument tool the working model calls when a review is on demand. */
 export function REVIEW_TOOL(): Record<string, unknown> {
@@ -467,8 +467,8 @@ export function REVIEW_TOOL(): Record<string, unknown> {
     function: {
       name: REVIEW_TOOL_NAME,
       description:
-        "Ask a reviewer model to look over this conversation and flag what is wrong before you go on. "
-        + "Call it before making a substantive change, before you say the task is done (take a screenshot first if the result is visible), and when you are stuck or about to change approach. "
+        "Consult a stronger reviewer model mid-turn about this conversation before you commit to an approach or finish. "
+        + "Call it before making a substantive change or decision, before you say the task is done (take a screenshot first if the result is visible), and when you are stuck or about to change approach. "
         + "It reads the conversation itself; you do not summarise it. The answer either clears the work or names what to fix.",
       parameters: { type: "object", properties: {}, additionalProperties: false },
     },

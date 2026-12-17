@@ -5,6 +5,8 @@ import { spawnSync } from "node:child_process";
 import { Agent, type GateVerdict } from "./agent.js";
 import { SessionStore, enabledSkills, isQuarantined, isScratch, isTrusted, loadSettings, trustFolder, type SessionRecord } from "./session.js";
 import { storedRuleVerdict } from "./permission-rules.js";
+import { storedToolPolicies, toolPolicyFor } from "./tool-policies.js";
+import { stopReasonFor } from "./stop-reason.js";
 import { overlapMessage, workdirOverlapsHome } from "./unattended.js";
 import { runBash, filterEnv } from "./bash.js";
 import { gitEnvironment, resolveTrustedBinary } from "./trusted-bin.js";
@@ -681,6 +683,7 @@ export class SessionController {
       subagentFolder: this.subagentFolder,
       promptSuffix: [this.skillPromptBlock(this.skills), instructionPrompt(this.projectInstructions())].filter(Boolean).join("\n\n"),
       instructionPrompt: instructionPrompt(this.projectInstructions()),
+      instructionFiles: this.projectInstructions().map((file) => file.path),
       globalInstructions: globalInstructionsPrompt(this.store.home),
       skillSearch: this.skillSearchHandler(),
       extraDirs: record?.extra_dirs ?? [],
@@ -1284,10 +1287,21 @@ export class SessionController {
         this.patch({ turns: this.agent.meta.modelCalls });
         break;
       }
+      case "retry":
+        // A provider retry is observable on the event stream; it is not part of the conversation.
+        this.emit({
+          type: "retry",
+          reason: String(d.reason ?? "error"),
+          attempt: Number(d.attempt ?? 0),
+          maxRetries: Number(d.maxRetries ?? 0),
+          at: Date.now() / 1000,
+        });
+        break;
       case "tool_start":
         this.liveToolStarted = Date.now() / 1000;
         this.liveTool = { name: String(d.name ?? "bash"), args: d.args ?? {} };
-        this.emit({ type: "tool_start", name: String(d.name ?? "bash"), args: d.args ?? {} });
+        this.emit({ type: "tool_start", name: String(d.name ?? "bash"), args: d.args ?? {},
+          ...(typeof d.callId === "string" ? { callId: d.callId } : {}) });
         // A sub-agent started by this call registers while it runs. Reading now lets its card
         // appear before the call ends; the timer keeps reading until it does.
         if (this.liveTool.name === "bash" || this.liveTool.name === "agent") {
@@ -1319,6 +1333,7 @@ export class SessionController {
           : null;
         this.emit({ type: "tool_end", name: String(d.name ?? "bash"), args, output: d.output ?? "",
           ok: d.ok !== false, status: String(d.status ?? ""),
+          ...(typeof d.callId === "string" ? { callId: d.callId } : {}),
           // A computer batch's screenshot, for the tool row to show what it saw.
           ...(typeof d.image === "string" ? { image: d.image } : {}),
           ...(review ? { review } : {}),
@@ -1327,6 +1342,7 @@ export class SessionController {
         this.write({
           type: "tool", name: String(d.name ?? "bash"), args, done: true,
           ok: d.ok !== false, status: String(d.status ?? ""), output: String(d.output ?? ""), at: Date.now() / 1000,
+          ...(typeof d.callId === "string" ? { callId: d.callId } : {}),
           // When the tool began, for how long it took on a reload. Approvals come before the start,
           // so the time a person took to answer is not counted as the tool's.
           startedAt: this.liveToolStarted || undefined,
@@ -2699,6 +2715,7 @@ export class SessionController {
     // whole list is new. It goes in with the skills' block, or on its own when there are no new ones.
     this.instructions = listInstructions(this.cwd, { trustedRoot: this.cwd, home: this.store.home });
     this.agent.setInstructionPrompt(instructionPrompt(this.projectInstructions()));
+    this.agent.setInstructionFiles(this.projectInstructions().map((file) => file.path));
     const instructions = instructionPrompt(this.projectInstructions());
     if (instructions) {
       this.pendingSkillBlock = this.pendingSkillBlock ? `${this.pendingSkillBlock}\n\n${instructions}` : instructions;
@@ -2928,10 +2945,19 @@ export class SessionController {
       : {};
     const decided = storedRuleVerdict(this.store.home, mode, toolName, command, args, verdict);
     if (decided) ruled = decided;
-    if (ruled.action === "allow") return "allow";
+    const savedPolicy = storedToolPolicies(this.store.home);
+    if (savedPolicy.error) return { deny: `the saved tool policies could not be read (${savedPolicy.error})` };
+    const toolPolicy = toolPolicyFor(savedPolicy.policies, toolName);
+    if (ruled.action === "allow") {
+      if (toolPolicy === "always_ask") ruled = { action: "ask", reason: "confirm" };
+      else return "allow";
+    }
+    // Hard refusals above (deny) are never turned into an allow by a per-tool policy, and plan
+    // mode's own network question is kept: the mode is the person's read-only promise.
+    if (ruled.action === "ask" && toolPolicy === "always_allow" && mode !== "plan") return "allow";
     // Automatic approval review: an ask may be handed to the reviewer model when the person
     // switched it on. Plan mode's refusals never reach here; unavailable falls through to asking.
-    if (ruled.action === "ask" && mode !== "plan" && loadSettings(this.store.home).auto_review_approvals === true) {
+    if (ruled.action === "ask" && toolPolicy !== "always_ask" && mode !== "plan" && loadSettings(this.store.home).auto_review_approvals === true) {
       const detail = approvalReviewDetail(tool ? { name: toolName, args: tool.args } : undefined);
       const reviewed = await this.agent.reviewApproval({
         tool: toolName,
@@ -3142,6 +3168,15 @@ export class SessionController {
       this.emit({ type: "error", message: this.overlapReason(), state: this.state() });
       return;
     }
+    // Instruction files can be created, edited or removed between turns in a trusted folder:
+    // refresh the list and let the agent read the current contents for this turn's context.
+    if (this.trusted()) {
+      this.instructions = listInstructions(this.cwd, { trustedRoot: this.cwd, home: this.store.home });
+      this.agent.setInstructionFiles(this.projectInstructions().map((file) => file.path));
+      const listed = instructionPrompt(this.projectInstructions());
+      this.agent.setInstructionPrompt(listed);
+      this.agent.setPromptSuffix([this.skillPromptBlock(this.skills), listed].filter(Boolean).join("\n\n"));
+    }
     this.busy = true;
     this.stopping = false;
     this.lastTurnOutcome = null;
@@ -3224,7 +3259,7 @@ export class SessionController {
               : result.status === "token_budget" ? "stopped_token_budget" : "error";
       const summary = status === "error" || status === "stopped_token_budget" ? result.reply : "";
       this.lastTurnOutcome = status === "error" || status === "stopped_token_budget" ? "error" : "done";
-      this.emit({ type: "turn_end", status, summary, at: Date.now() / 1000, state: this.state() });
+      this.emit({ type: "turn_end", status, stop_reason: stopReasonFor(status), summary, at: Date.now() / 1000, state: this.state() });
       // A finished turn is when the model has enough to name the conversation. The call is started
       // without awaiting so the next queued message does not wait on it.
       if (status === "done") {

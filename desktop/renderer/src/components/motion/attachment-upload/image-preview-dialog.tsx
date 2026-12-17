@@ -52,7 +52,7 @@ export function ImagePreviewDialog({
               aria-label={t("closePreview")}
               tabIndex={-1}
               className="pointer-events-auto fixed inset-0 size-full cursor-default bg-black/45 backdrop-blur-xl"
-              initial={{ opacity: 0 }}
+              initial={false}
               animate={{ opacity: 1 }}
               exit={reduce ? undefined : { opacity: 0 }}
               transition={{ duration: reduce ? 0.1 : 0.2, ease: EASE_OUT }}
@@ -67,7 +67,7 @@ export function ImagePreviewDialog({
                 role="dialog"
                 aria-modal="true"
                 aria-label={t("previewOf", { name: item.name })}
-                initial={{ opacity: 0 }}
+                initial={false}
                 animate={{ opacity: 1 }}
                 exit={reduce ? undefined : { opacity: 0 }}
                 transition={ITEM_TRANSITION}
@@ -85,7 +85,7 @@ export function ImagePreviewDialog({
                   type="button"
                   aria-label={t("closePreview")}
                   onClick={onClose}
-                  initial={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.8 }}
+                  initial={false}
                   animate={{ opacity: 1, scale: 1 }}
                   exit={
                     reduce ? undefined : { opacity: 0, scale: 0.8 }

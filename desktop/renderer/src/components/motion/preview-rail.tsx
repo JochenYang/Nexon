@@ -223,6 +223,7 @@ export function PreviewRail({
               <motion.span
                 data-slot="preview-rail-tick"
                 aria-hidden="true"
+                initial={false}
                 animate={isHorizontal ? { scaleY: scale } : { scaleX: scale }}
                 transition={reduce ? { duration: 0 } : SPRING_LAYOUT}
                 className={cn(
@@ -370,16 +371,13 @@ export function PreviewRail({
                 >
                   <motion.div
                     layoutId={`preview-rail-card-${uid}`}
+                    initial={false}
                     transition={reduce ? { duration: 0 } : SPRING_LAYOUT}
                   >
                     <AnimatePresence mode="wait" initial={false}>
                       <motion.div
                         key={item.id}
-                        initial={
-                          reduce
-                            ? { opacity: 0 }
-                            : { opacity: 0, y: 4, filter: "blur(6px)" }
-                        }
+                        initial={false}
                         animate={
                           reduce
                             ? { opacity: 1 }

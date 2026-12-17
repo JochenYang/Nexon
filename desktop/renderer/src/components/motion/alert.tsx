@@ -157,7 +157,7 @@ export function Alert({
                 data-slot="alert"
                 data-variant={variant}
                 data-state={isPresent ? "open" : "closed"}
-                initial={{ opacity: 0, transform: reduce ? "none" : "translateY(-6px)" }}
+                initial={false}
                 animate={{ opacity: 1, transform: "none" }}
                 exit={{ opacity: 0, transform: reduce ? "none" : "translateY(-6px)", transition: { duration: 0.12, ease: EASE_OUT } }}
                 layout={!reduce}

@@ -392,6 +392,10 @@ const en = {
   cardTools: "Tools",
   toolsNone: "This conversation offers the model no tools.",
   toolsUse: "Let the model use {name}",
+  toolsPolicyLabel: "Permission policy for {name}",
+  toolsPolicyAuto: "Use the permission mode",
+  toolsPolicyAsk: "Always ask",
+  toolsPolicyAllow: "Allow without asking",
 
   // Extensions
   cardPlugins: "Plugins",
@@ -998,6 +1002,10 @@ const zhCN: Record<SettingsStringKey, string> = {
   cardTools: "工具",
   toolsNone: "这个会话没有给模型提供任何工具。",
   toolsUse: "允许模型使用 {name}",
+  toolsPolicyLabel: "{name} 的权限策略",
+  toolsPolicyAuto: "跟随权限模式",
+  toolsPolicyAsk: "每次询问",
+  toolsPolicyAllow: "无需询问直接允许",
 
   cardPlugins: "插件",
   cardBuiltin: "内置",
@@ -1595,6 +1603,10 @@ const ja: Record<SettingsStringKey, string> = {
   cardTools: "ツール",
   toolsNone: "この会話がモデルに提供するツールはありません。",
   toolsUse: "モデルに {name} の使用を許可する",
+  toolsPolicyLabel: "{name} の権限ポリシー",
+  toolsPolicyAuto: "権限モードに従う",
+  toolsPolicyAsk: "毎回確認する",
+  toolsPolicyAllow: "確認なしで許可する",
 
   cardPlugins: "プラグイン",
   cardBuiltin: "内蔵",
@@ -2192,6 +2204,10 @@ const ko: Record<SettingsStringKey, string> = {
   cardTools: "도구",
   toolsNone: "이 대화가 모델에 제공하는 도구가 없습니다.",
   toolsUse: "모델이 {name}을(를) 사용하게 허용",
+  toolsPolicyLabel: "{name} 권한 정책",
+  toolsPolicyAuto: "권한 모드 따르기",
+  toolsPolicyAsk: "항상 묻기",
+  toolsPolicyAllow: "묻지 않고 허용",
 
   cardPlugins: "플러그인",
   cardBuiltin: "내장",
@@ -2789,6 +2805,10 @@ const fr: Record<SettingsStringKey, string> = {
   cardTools: "Outils",
   toolsNone: "Cette conversation n'offre aucun outil au modèle.",
   toolsUse: "Laisser le modèle utiliser {name}",
+  toolsPolicyLabel: "Politique d'autorisation pour {name}",
+  toolsPolicyAuto: "Suivre le mode d'autorisation",
+  toolsPolicyAsk: "Toujours demander",
+  toolsPolicyAllow: "Autoriser sans demander",
 
   cardPlugins: "Extensions",
   cardBuiltin: "Intégré",
@@ -3386,6 +3406,10 @@ const es: Record<SettingsStringKey, string> = {
   cardTools: "Herramientas",
   toolsNone: "Esta conversación no ofrece herramientas al modelo.",
   toolsUse: "Permitir que el modelo use {name}",
+  toolsPolicyLabel: "Política de permisos para {name}",
+  toolsPolicyAuto: "Seguir el modo de permisos",
+  toolsPolicyAsk: "Preguntar siempre",
+  toolsPolicyAllow: "Permitir sin preguntar",
 
   cardPlugins: "Extensiones",
   cardBuiltin: "Integrado",
