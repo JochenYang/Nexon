@@ -521,19 +521,45 @@ test("server: the boot script names the saved theme and language and nothing els
     const fresh = await script();
     assert.match(fresh, /var theme = "system";/, "no saved theme follows the system");
     assert.match(fresh, /var language = "system";/, "no saved language follows the browser");
-    saveSettings({ web_theme: "light", language: "zh-CN" }, home);
+    assert.match(fresh, /var preset = "warm";/, "the default palette is the original warm one");
+    saveSettings({ web_theme: "light", language: "zh-CN", theme_preset: "frost" }, home);
     const saved = await script();
     assert.match(saved, /var theme = "light";/);
     assert.match(saved, /var language = "zh-CN";/);
+    assert.match(saved, /var preset = "frost";/);
+    assert.match(saved, /document\.documentElement\.dataset\.theme = preset;/, "the palette is set before the first frame");
     assert.match(saved, /document\.documentElement\.lang = language;/, "the page's language is set before its first frame");
+    // The appearance page's other choices are validated the same way when the page reads them back.
+    saveSettings({
+      theme_preset: "moss", message_width: "wide", message_line_height: "relaxed",
+      code_font: "fira", code_font_size: "large", terminal_font: "jetbrains", reduce_motion: "always", density: "compact",
+    }, home);
+    const values = running.hub.settings().values as Record<string, unknown>;
+    assert.equal(values.theme_preset, "moss");
+    assert.equal(values.message_width, "wide");
+    assert.equal(values.message_line_height, "relaxed");
+    assert.equal(values.code_font, "fira");
+    assert.equal(values.code_font_size, "large");
+    assert.equal(values.terminal_font, "jetbrains");
+    assert.equal(values.reduce_motion, "always");
+    assert.equal(values.density, "compact");
+    saveSettings({ theme_preset: "neon", message_width: "huge", code_font: "comic", terminal_font: "comic", density: "tiny", reduce_motion: "off" }, home);
+    const fallback = running.hub.settings().values as Record<string, unknown>;
+    assert.equal(fallback.theme_preset, "warm");
+    assert.equal(fallback.message_width, "standard");
+    assert.equal(fallback.code_font, "system");
+    assert.equal(fallback.terminal_font, "system");
+    assert.equal(fallback.reduce_motion, "system");
+    assert.equal(fallback.density, "comfortable");
     // The service's port is new at every start, so the page keeps nothing from the last one: this
     // script is what stops the startup screen from showing the system's theme and the browser's
     // language until the settings arrive. Its values are one of three words and one of the page's
     // own languages, or nothing.
-    saveSettings({ web_theme: 'light"; alert(1); "', language: 'zh-CN"; alert(2); "' }, home);
+    saveSettings({ web_theme: 'light"; alert(1); "', language: 'zh-CN"; alert(2); "', theme_preset: 'frost"; alert(3); "' }, home);
     const smuggled = await script();
     assert.match(smuggled, /var theme = "system";/, "a value that is not one of the three words is not passed on");
     assert.match(smuggled, /var language = "system";/, "a value that is not one of the page's languages is not passed on");
+    assert.match(smuggled, /var preset = "warm";/, "a palette outside the built-in list is not passed on");
     assert.doesNotMatch(smuggled, /alert/);
   } finally {
     running.hub.close();

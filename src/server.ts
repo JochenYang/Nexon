@@ -1299,6 +1299,16 @@ export class WebHub {
         // The page's own scales and keys. Read back here, or a saved choice would fall back to the
         // default on the next render.
         font_scale: s.font_scale === "small" || s.font_scale === "large" ? s.font_scale : "default",
+        theme_preset: s.theme_preset === "frost" || s.theme_preset === "moss" || s.theme_preset === "dusk" ? s.theme_preset : "warm",
+        message_width: s.message_width === "narrow" || s.message_width === "wide" ? s.message_width : "standard",
+        message_line_height: s.message_line_height === "compact" || s.message_line_height === "relaxed" ? s.message_line_height : "default",
+        code_font: s.code_font === "cascadia" || s.code_font === "jetbrains" || s.code_font === "fira" ? s.code_font : "system",
+        code_font_size: s.code_font_size === "small" || s.code_font_size === "large" ? s.code_font_size : "default",
+        terminal_font: s.terminal_font === "code" || s.terminal_font === "cascadia" || s.terminal_font === "jetbrains" || s.terminal_font === "fira"
+          ? s.terminal_font
+          : "system",
+        reduce_motion: s.reduce_motion === "always" ? "always" : "system",
+        density: s.density === "compact" || s.density === "spacious" ? s.density : "comfortable",
         keybindings: s.keybindings && typeof s.keybindings === "object" && !Array.isArray(s.keybindings)
           ? s.keybindings
           : {},
@@ -1820,13 +1830,18 @@ const SEARCH_TEST_QUERY = "what is the Model Context Protocol";
 function bootScript(hub: WebHub): string {
   const saved = loadSettings(hub.store.home);
   const theme = saved.web_theme === "light" || saved.web_theme === "dark" ? saved.web_theme : "system";
+  const preset = saved.theme_preset === "frost" || saved.theme_preset === "moss" || saved.theme_preset === "dusk"
+    ? saved.theme_preset
+    : "warm";
   const language = typeof saved.language === "string" && PAGE_LANGUAGES.has(saved.language) ? saved.language : "system";
   return [
     "(function () {",
     `  var theme = ${JSON.stringify(theme)};`,
     `  var language = ${JSON.stringify(language)};`,
+    `  var preset = ${JSON.stringify(preset)};`,
     "  var dark = theme === \"dark\" || (theme === \"system\" && window.matchMedia(\"(prefers-color-scheme: dark)\").matches);",
-    "  window.__nexonBoot = { theme: theme, language: language };",
+    "  window.__nexonBoot = { theme: theme, language: language, preset: preset };",
+    "  if (preset !== \"warm\") document.documentElement.dataset.theme = preset;",
     "  document.documentElement.classList.toggle(\"dark\", dark);",
     "  document.documentElement.style.colorScheme = dark ? \"dark\" : \"light\";",
     "  if (language !== \"system\") document.documentElement.lang = language;",
@@ -2788,7 +2803,9 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       "notify", "web_theme", "progress_updates", "next_question", "prompt_prediction",
       "model", "language", "reasoning_effort", "provider", "terminal_prompt", "auto_compact",
       "auto_compact_threshold", "model_max_retries", "model_retry_budget_s",
-      "font_scale", "keybindings", "update_channel", "update_url", "computer_enabled", "browser_enabled", "developer_mode",
+      "font_scale", "theme_preset", "message_width", "message_line_height", "code_font",
+      "code_font_size", "terminal_font", "reduce_motion", "density",
+      "keybindings", "update_channel", "update_url", "computer_enabled", "browser_enabled", "developer_mode",
       "review_model", "review_provider", "review_mode", "review_every_steps", "auto_review_approvals",
       "token_budget", "tool_policies",
     ]);

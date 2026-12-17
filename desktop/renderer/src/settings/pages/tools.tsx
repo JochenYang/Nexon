@@ -7,9 +7,10 @@
  */
 
 import { Fragment, useEffect, useRef, useState } from "react";
-import { BookOpen, Server, Webhook, Wrench, type LucideIcon } from "lucide-react";
+import { BookOpen, ChevronRight, Server, Webhook, Wrench, type LucideIcon } from "lucide-react";
 import { api, type AgentImportSource, type HookRow, type McpServerRow, type Overview, type SessionRow, type SessionState } from "../../api";
 import { Button } from "@/components/motion/button";
+import { CenterMorphModal, CenterMorphModalContent } from "@/components/motion/center-morph-modal";
 import { Alert, AlertContent, AlertDescription, AlertIcon, AlertTitle } from "@/components/motion/alert";
 import { Switch } from "@/components/motion/switch";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/motion/select";
@@ -21,6 +22,7 @@ import { useSettingsStrings, type SettingsTranslate } from "../use-settings-stri
 
 type McpData = Awaited<ReturnType<typeof api.mcp>>;
 type SkillsData = Awaited<ReturnType<typeof api.skills>>;
+type SkillRow = SkillsData["skills"][number];
 type HooksData = Awaited<ReturnType<typeof api.hooks>>;
 
 const STATE_LABELS: Record<string, string> = {
@@ -1081,6 +1083,8 @@ export function ToolsPage({ session, settings, change, section }: {
   const [failures, setFailures] = useState<{ mcp: string | null; skills: string | null; hooks: string | null }>({ mcp: null, skills: null, hooks: null });
   /** Bumped to read the three again, after a change to a server. */
   const [again, setAgain] = useState(0);
+  /** The skill whose details dialog is open, if any. */
+  const [skillDetail, setSkillDetail] = useState<SkillRow | null>(null);
   const reload = () => setAgain((count) => count + 1);
   // The list of tools follows the saved setting: when it changes the page asks the service what
   // it applies now, and a refused save shows up as the tools it kept.
@@ -1173,11 +1177,26 @@ export function ToolsPage({ session, settings, change, section }: {
   const skillsCard = (
     <Card title={t("cardSkills")}>
       {failures.skills ? <ReadFailed reason={failures.skills} /> : skills.length === 0 ? <Empty>{t("skillsEmpty")}</Empty> : skills.map((skill) => (
-        <Row key={skill.path} label={skill.name} hint={skill.description || skill.error}>
-          <div className="flex items-center gap-3">
+        <div key={skill.path} className="flex items-center gap-4 px-4 py-3 transition-colors hover:bg-hover">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            data-testid={`skill-row-${skill.name}`}
+            aria-label={t("skillDetailsOpen", { name: skill.name })}
+            onClick={() => setSkillDetail(skill)}
+            className="h-auto min-w-0 flex-1 flex-col items-start justify-start gap-0 rounded-md px-0 py-0 text-left font-normal"
+          >
+            <span className="text-body text-foreground">{skill.name}</span>
+            {skill.description || skill.error ? (
+              <span className="text-caption font-normal text-tertiary">{skill.description || skill.error}</span>
+            ) : null}
+          </Button>
+          <div className="flex shrink-0 items-center gap-3">
             <Value>{sourceLabel(skill.source, t)}</Value>
             {/* A skill that is off by default is the only kind the person can switch: the others
-                are always listed, so a switch on them would be one that cannot be turned off. */}
+                are always listed, so a switch on them would be one that cannot be turned off.
+                The switch is a sibling of the details button, never nested inside it. */}
             {skill.tier === "default_false" ? (
               <Switch
                 checked={enabledSkills.includes(skill.name)}
@@ -1185,13 +1204,65 @@ export function ToolsPage({ session, settings, change, section }: {
                 onCheckedChange={(on) => switchSkill(skill.name, on)}
               />
             ) : null}
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              aria-label={t("skillDetails")}
+              data-testid={`skill-details-${skill.name}`}
+              onClick={() => setSkillDetail(skill)}
+              className="size-7"
+            >
+              <ChevronRight className="size-icon-s text-tertiary" aria-hidden="true" />
+            </Button>
           </div>
-        </Row>
+        </div>
       ))}
       {skills.some((skill) => skill.tier === "default_false") ? (
         <p className="px-4 pb-3 text-caption text-tertiary" data-testid="skills-note">{t("skillsDefaultOff")}</p>
       ) : null}
     </Card>
+  );
+
+  const skillDetailDialog = (
+    <CenterMorphModal open={skillDetail !== null} onOpenChange={(open) => { if (!open) setSkillDetail(null); }}>
+      <CenterMorphModalContent
+        ariaLabel={t("skillDetails")}
+        className="w-full max-w-lg border border-border bg-card p-0 shadow-elevation-high"
+      >
+        {skillDetail ? (
+          <div className="flex max-h-[32rem] flex-col" data-testid="skill-detail-dialog">
+            <div className="shrink-0 border-b border-border px-6 py-4 pr-14">
+              <h2 className="truncate font-serif text-title">{skillDetail.name}</h2>
+              <p className="mt-0.5 text-caption text-tertiary">{sourceLabel(skillDetail.source, t)}</p>
+            </div>
+            <div className="scrollbar-visible min-h-0 flex-1 space-y-4 overflow-y-auto px-6 py-4">
+              <div>
+                <p className="text-caption font-medium text-muted-foreground">{t("skillDescription")}</p>
+                <p className="mt-1 whitespace-pre-wrap break-words text-body text-foreground" data-testid="skill-detail-description">
+                  {skillDetail.description || skillDetail.error || "—"}
+                </p>
+              </div>
+              <div>
+                <p className="text-caption font-medium text-muted-foreground">{t("skillPath")}</p>
+                <p className="mt-1 break-all font-mono text-caption text-foreground" data-testid="skill-detail-path">
+                  {skillDetail.path || "—"}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                <span className="text-caption font-medium text-muted-foreground">{t("skillSource")}</span>
+                <span className="text-body text-foreground">{sourceLabel(skillDetail.source, t)}</span>
+                <span className="mx-1 text-tertiary" aria-hidden="true">·</span>
+                <span className="text-caption font-medium text-muted-foreground">{t("skillStatus")}</span>
+                <span className="text-body text-foreground">
+                  {skillDetail.tier === "default_false" ? t("skillDefaultOffStatus") : t("skillAlwaysOn")}
+                </span>
+              </div>
+            </div>
+          </div>
+        ) : null}
+      </CenterMorphModalContent>
+    </CenterMorphModal>
   );
 
   return (
@@ -1227,6 +1298,7 @@ export function ToolsPage({ session, settings, change, section }: {
       ) : null}
       {active === "permissions" ? <RulesCard /> : null}
       {section === undefined && active !== "permissions" ? <RulesCard /> : null}
+      {skillDetailDialog}
     </>
   );
 }

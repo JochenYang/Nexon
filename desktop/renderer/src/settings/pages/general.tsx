@@ -3,9 +3,11 @@
 /** General, Appearance and Shortcuts: the pages whose settings are a handful of choices. */
 
 import { useEffect, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { Check } from "lucide-react";
 import { Button } from "@/components/motion/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/motion/select";
 import { Switch } from "@/components/motion/switch";
+import { cn } from "@/lib/utils";
 import { LOCALES, LOCALE_NAMES } from "../../i18n";
 import { bridge } from "../../TitleBar";
 import { Card, Input, Keys, Row } from "../shared";
@@ -320,31 +322,167 @@ export function DeveloperCard({ settings, change }: ChoicePageProps) {
   );
 }
 
+/** The built-in palettes, each shown as a light half and a dark half in its swatch. */
+const PALETTES: {
+  id: string;
+  label: "paletteWarm" | "paletteFrost" | "paletteMoss" | "paletteDusk";
+  light: { bg: string; side: string; accent: string };
+  dark: { bg: string; side: string; accent: string };
+}[] = [
+  { id: "warm", label: "paletteWarm", light: { bg: "#fbfaf5", side: "#f6f3ea", accent: "#ffe24a" }, dark: { bg: "#16181c", side: "#191c21", accent: "#ffe24a" } },
+  { id: "frost", label: "paletteFrost", light: { bg: "#f7f9fc", side: "#eef3fa", accent: "#9fd4ff" }, dark: { bg: "#0f151d", side: "#111923", accent: "#9fd4ff" } },
+  { id: "moss", label: "paletteMoss", light: { bg: "#f4f8f3", side: "#e9f2e8", accent: "#c8e6a3" }, dark: { bg: "#101711", side: "#121b13", accent: "#c8e6a3" } },
+  { id: "dusk", label: "paletteDusk", light: { bg: "#faf7fb", side: "#f3ecf6", accent: "#e7c6f2" }, dark: { bg: "#15111c", side: "#181320", accent: "#e7c6f2" } },
+];
+
 export function AppearancePage({ settings, change }: ChoicePageProps) {
   const { t } = useSettingsStrings();
+  const palette = typeof settings.theme_preset === "string" && PALETTES.some((row) => row.id === settings.theme_preset)
+    ? String(settings.theme_preset)
+    : "warm";
   return (
-    <Card title={t("cardTheme")}>
-      <Row label={t("theme")} hint={t("themeHint")}>
-        <Select value={String(settings.web_theme ?? "system")} onValueChange={(value) => change("web_theme", value)}>
-          <SelectTrigger compact className="w-44" aria-label={t("theme")}><SelectValue /></SelectTrigger>
-          <SelectContent>
-            <SelectItem value="system">{t("themeSystem")}</SelectItem>
-            <SelectItem value="light">{t("themeLight")}</SelectItem>
-            <SelectItem value="dark">{t("themeDark")}</SelectItem>
-          </SelectContent>
-        </Select>
-      </Row>
-      <Row label={t("fontSize")} hint={t("fontSizeHint")}>
-        <Select value={String(settings.font_scale ?? "default")} onValueChange={(value) => change("font_scale", value)}>
-          <SelectTrigger compact className="w-44" aria-label={t("fontSize")} data-testid="font-scale-select"><SelectValue /></SelectTrigger>
-          <SelectContent>
-            <SelectItem value="small">{t("fontSizeSmall")}</SelectItem>
-            <SelectItem value="default">{t("fontSizeDefault")}</SelectItem>
-            <SelectItem value="large">{t("fontSizeLarge")}</SelectItem>
-          </SelectContent>
-        </Select>
-      </Row>
-    </Card>
+    <>
+      <Card title={t("cardTheme")}>
+        <Row label={t("theme")} hint={t("themeHint")}>
+          <Select value={String(settings.web_theme ?? "system")} onValueChange={(value) => change("web_theme", value)}>
+            <SelectTrigger compact className="w-44" aria-label={t("theme")}><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="system">{t("themeSystem")}</SelectItem>
+              <SelectItem value="light">{t("themeLight")}</SelectItem>
+              <SelectItem value="dark">{t("themeDark")}</SelectItem>
+            </SelectContent>
+          </Select>
+        </Row>
+        <Row label={t("fontSize")} hint={t("fontSizeHint")}>
+          <Select value={String(settings.font_scale ?? "default")} onValueChange={(value) => change("font_scale", value)}>
+            <SelectTrigger compact className="w-44" aria-label={t("fontSize")} data-testid="font-scale-select"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="small">{t("fontSizeSmall")}</SelectItem>
+              <SelectItem value="default">{t("fontSizeDefault")}</SelectItem>
+              <SelectItem value="large">{t("fontSizeLarge")}</SelectItem>
+            </SelectContent>
+          </Select>
+        </Row>
+      </Card>
+
+      <Card title={t("cardPalette")}>
+        <div className="grid grid-cols-2 gap-2 p-4 sm:grid-cols-4" role="group" aria-label={t("cardPalette")}>
+          {PALETTES.map((row) => {
+            const selected = palette === row.id;
+            return (
+              <Button
+                key={row.id}
+                variant="outline"
+                size="sm"
+                data-testid={`palette-${row.id}`}
+                aria-pressed={selected}
+                className={cn("h-auto w-full flex-col items-stretch gap-2 rounded-lg px-2 py-2 font-normal", selected && "border-foreground")}
+                onClick={() => change("theme_preset", row.id)}
+              >
+                <span className="flex h-10 flex-col overflow-hidden rounded-md border border-border" aria-hidden="true">
+                  <span className="flex h-1/2">
+                    <span className="flex-1" style={{ background: row.light.bg }} />
+                    <span className="w-4" style={{ background: row.light.side }} />
+                    <span className="w-3" style={{ background: row.light.accent }} />
+                  </span>
+                  <span className="flex h-1/2">
+                    <span className="flex-1" style={{ background: row.dark.bg }} />
+                    <span className="w-4" style={{ background: row.dark.side }} />
+                    <span className="w-3" style={{ background: row.dark.accent }} />
+                  </span>
+                </span>
+                <span className="flex items-center justify-between gap-1 text-caption">
+                  <span className="truncate">{t(row.label)}</span>
+                  {selected ? <Check className="size-icon-xs shrink-0" aria-hidden="true" /> : null}
+                </span>
+              </Button>
+            );
+          })}
+        </div>
+        <p className="px-4 pb-3 text-caption text-tertiary">{t("paletteHint")}</p>
+      </Card>
+
+      <Card title={t("cardConversationLayout")}>
+        <Row label={t("messageWidth")} hint={t("messageWidthHint")}>
+          <Select value={String(settings.message_width ?? "standard")} onValueChange={(value) => change("message_width", value)}>
+            <SelectTrigger compact className="w-44" aria-label={t("messageWidth")} data-testid="message-width-select"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="narrow">{t("messageWidthNarrow")}</SelectItem>
+              <SelectItem value="standard">{t("messageWidthStandard")}</SelectItem>
+              <SelectItem value="wide">{t("messageWidthWide")}</SelectItem>
+            </SelectContent>
+          </Select>
+        </Row>
+        <Row label={t("messageLineHeight")} hint={t("messageLineHeightHint")}>
+          <Select value={String(settings.message_line_height ?? "default")} onValueChange={(value) => change("message_line_height", value)}>
+            <SelectTrigger compact className="w-44" aria-label={t("messageLineHeight")} data-testid="message-line-height-select"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="compact">{t("messageLineHeightCompact")}</SelectItem>
+              <SelectItem value="default">{t("messageLineHeightDefault")}</SelectItem>
+              <SelectItem value="relaxed">{t("messageLineHeightRelaxed")}</SelectItem>
+            </SelectContent>
+          </Select>
+        </Row>
+      </Card>
+
+      <Card title={t("cardCode")}>
+        <Row label={t("codeFont")} hint={t("codeFontHint")}>
+          <Select value={String(settings.code_font ?? "system")} onValueChange={(value) => change("code_font", value)}>
+            <SelectTrigger compact className="w-52" aria-label={t("codeFont")} data-testid="code-font-select"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="system">{t("codeFontSystem")}</SelectItem>
+              <SelectItem value="cascadia">{t("codeFontCascadia")}</SelectItem>
+              <SelectItem value="jetbrains">{t("codeFontJetBrains")}</SelectItem>
+              <SelectItem value="fira">{t("codeFontFira")}</SelectItem>
+            </SelectContent>
+          </Select>
+        </Row>
+        <Row label={t("codeFontSize")} hint={t("codeFontSizeHint")}>
+          <Select value={String(settings.code_font_size ?? "default")} onValueChange={(value) => change("code_font_size", value)}>
+            <SelectTrigger compact className="w-44" aria-label={t("codeFontSize")} data-testid="code-font-size-select"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="small">{t("fontSizeSmall")}</SelectItem>
+              <SelectItem value="default">{t("fontSizeDefault")}</SelectItem>
+              <SelectItem value="large">{t("fontSizeLarge")}</SelectItem>
+            </SelectContent>
+          </Select>
+        </Row>
+        <Row label={t("terminalFont")} hint={t("terminalFontHint")}>
+          <Select value={String(settings.terminal_font ?? "system")} onValueChange={(value) => change("terminal_font", value)}>
+            <SelectTrigger compact className="w-52" aria-label={t("terminalFont")} data-testid="terminal-font-select"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="system">{t("codeFontSystem")}</SelectItem>
+              <SelectItem value="code">{t("terminalFontCode")}</SelectItem>
+              <SelectItem value="cascadia">{t("codeFontCascadia")}</SelectItem>
+              <SelectItem value="jetbrains">{t("codeFontJetBrains")}</SelectItem>
+              <SelectItem value="fira">{t("codeFontFira")}</SelectItem>
+            </SelectContent>
+          </Select>
+        </Row>
+      </Card>
+
+      <Card title={t("cardMotionLayout")}>
+        <Row label={t("reduceMotion")} hint={t("reduceMotionHint")}>
+          <Select value={String(settings.reduce_motion ?? "system")} onValueChange={(value) => change("reduce_motion", value)}>
+            <SelectTrigger compact className="w-48" aria-label={t("reduceMotion")} data-testid="reduce-motion-select"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="system">{t("themeSystem")}</SelectItem>
+              <SelectItem value="always">{t("reduceMotionAlways")}</SelectItem>
+            </SelectContent>
+          </Select>
+        </Row>
+        <Row label={t("density")} hint={t("densityHint")}>
+          <Select value={String(settings.density ?? "comfortable")} onValueChange={(value) => change("density", value)}>
+            <SelectTrigger compact className="w-44" aria-label={t("density")} data-testid="density-select"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="compact">{t("densityCompact")}</SelectItem>
+              <SelectItem value="comfortable">{t("densityComfortable")}</SelectItem>
+              <SelectItem value="spacious">{t("densitySpacious")}</SelectItem>
+            </SelectContent>
+          </Select>
+        </Row>
+      </Card>
+    </>
   );
 }
 

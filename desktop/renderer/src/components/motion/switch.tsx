@@ -2,7 +2,7 @@
 // beui.dev/components/motion/switch
 
 import { animate, motion, MotionConfig, useReducedMotion } from "motion/react";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { useSound } from "@/lib/sound";
 import { toggleOffSound, toggleOnSound } from "@/lib/sounds/toggle";
 import { cn } from "@/lib/utils";
@@ -42,6 +42,10 @@ export function Switch({
   const playOn = useSound(toggleOnSound, { enabled: sound });
   const playOff = useSound(toggleOffSound, { enabled: sound });
   const thumbRef = useRef<HTMLDivElement>(null);
+  const trackRef = useRef<HTMLButtonElement>(null);
+  // The travel is measured from the real boxes, so a density that scales the track and thumb
+  // together still lands the thumb at the far edge instead of overshooting or stopping short.
+  const [travel, setTravel] = useState(THUMB_TRAVEL);
   const reduce = useReducedMotion();
   const [isPressed, setIsPressed] = useState(false);
   /**
@@ -64,19 +68,36 @@ export function Switch({
     ownClick.current = false;
   }
 
+  useLayoutEffect(() => {
+    const track = trackRef.current;
+    const thumb = thumbRef.current;
+    if (!track || !thumb) return;
+    const measure = () => {
+      const style = getComputedStyle(track);
+      const padding = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
+      const next = Math.max(0, track.getBoundingClientRect().width - padding - thumb.getBoundingClientRect().width);
+      setTravel((current) => (Math.abs(current - next) > 0.25 ? next : current));
+    };
+    measure();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    observer?.observe(track);
+    observer?.observe(thumb);
+    return () => observer?.disconnect();
+  }, []);
+
   // Disabled shake feedback when pressed. The shake is an offset from where the thumb rests, so it
   // ends where it began whatever the switch's state.
   useEffect(() => {
     if (!thumbRef.current || reduce) return;
     if (disabled && isPressed) {
-      const rest = checked ? THUMB_TRAVEL : 0;
+      const rest = checked ? travel : 0;
       animate(
         thumbRef.current,
         { x: [rest, rest - 2, rest + 2, rest - 1, rest] },
         { delay: 0.2, duration: 0.6 },
       );
     }
-  }, [disabled, isPressed, reduce, checked]);
+  }, [disabled, isPressed, reduce, checked, travel]);
 
   const squish = !disabled && isPressed && !reduce;
 
@@ -84,6 +105,7 @@ export function Switch({
     <MotionConfig transition={reduce ? { duration: 0 } : THUMB_SPRING}>
       <span className={cn("inline-flex items-center gap-3", className)}>
         <motion.button
+          ref={trackRef}
           id={id}
           type="button"
           role="switch"
@@ -119,7 +141,7 @@ export function Switch({
             ref={thumbRef}
             initial={false}
             animate={{
-              x: checked ? THUMB_TRAVEL : 0,
+              x: checked ? travel : 0,
               scale: squish ? 0.9 : 1,
               // A value that arrived rather than being clicked is drawn where it belongs at once.
               ...(animated ? {} : { transition: { duration: 0 } }),

@@ -40,6 +40,17 @@ import { usePanelStrings } from "./use-panel-strings";
 const POLL_MS = 400;
 const FONT_SIZE = 12;
 
+/** The faces the Appearance page offers for the terminal; "code" is resolved by the app before it gets here. */
+function terminalFontFamily(font: string | undefined): string {
+  const stacks: Record<string, string> = {
+    system: "ui-monospace, 'SF Mono', 'Cascadia Mono', Menlo, Consolas, monospace",
+    cascadia: "'Cascadia Code', 'Cascadia Mono', ui-monospace, Menlo, Consolas, monospace",
+    jetbrains: "'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace",
+    fira: "'Fira Code', ui-monospace, Menlo, Consolas, monospace",
+  };
+  return stacks[font ?? "system"] ?? stacks.system;
+}
+
 /** The page may not read the clipboard itself: both directions go through the shell bridge. */
 const bridgeClipboard: IClipboardProvider = {
   readText: () => bridge()?.clipboardReadText?.() ?? Promise.resolve(""),
@@ -118,6 +129,7 @@ function TerminalView({
   cwd,
   shell,
   run,
+  font,
   onStarted,
   onReady,
   onRestart,
@@ -127,6 +139,8 @@ function TerminalView({
   cwd: string;
   shell: string;
   run: number;
+  /** The terminal face chosen in Appearance (system, cascadia, jetbrains or fira). */
+  font?: string;
   /** Tells the dock which shell the service started, so the tab is named after it. */
   onStarted: (shell: string, folder: string) => void;
   /** Hands the dock this terminal's clear action; `null` once the terminal is gone. */
@@ -137,6 +151,8 @@ function TerminalView({
 }) {
   const { t } = usePanelStrings();
   const hostRef = useRef<HTMLDivElement>(null);
+  const termRef = useRef<Terminal | null>(null);
+  const fitRef = useRef<(() => void) | null>(null);
   const [starting, setStarting] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [exit, setExit] = useState<number | null>(null);
@@ -172,9 +188,10 @@ function TerminalView({
       convertEol: true,
       cursorBlink: true,
       fontSize: FONT_SIZE,
-      fontFamily: "ui-monospace, 'SF Mono', 'Cascadia Mono', Menlo, Consolas, monospace",
+      fontFamily: terminalFontFamily(font),
       theme: readTheme(),
     });
+    termRef.current = term;
     const fit = new FitAddon();
     term.loadAddon(fit);
     // OSC 52 (a program writing or asking for the clipboard) also goes through the bridge.
@@ -184,6 +201,7 @@ function TerminalView({
       // A hidden tab has no box; fitting it would size the shell to nothing.
       if (surface.clientWidth > 0 && surface.clientHeight > 0) fit.fit();
     };
+    fitRef.current = fitNow;
     fitNow();
     term.textarea?.setAttribute("aria-label", t("terminal"));
     onReady(() => term.clear());
@@ -332,6 +350,8 @@ function TerminalView({
       theme.disconnect();
       onData.dispose();
       onResize.dispose();
+      termRef.current = null;
+      fitRef.current = null;
       term.dispose();
       surface.remove();
       onReady(null);
@@ -342,6 +362,14 @@ function TerminalView({
     // dependencies.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId, cwd, shell, run]);
+
+  // A font picked in Appearance changes the running terminal without restarting its shell.
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    term.options.fontFamily = terminalFontFamily(font);
+    fitRef.current?.();
+  }, [font]);
 
   // The shell's own surface fills the tab. Only what the person must act on shows above it: a
   // shell that failed to start, one that is still starting, and one that has ended and can be
@@ -370,13 +398,15 @@ function TerminalView({
   );
 }
 
-export function TerminalPanel({ sessionId, cwd, open = true, onClose }: {
+export function TerminalPanel({ sessionId, cwd, open = true, onClose, font }: {
   sessionId: string;
   cwd: string;
   /** Whether the dock is showing; a hidden dock starts no shell in a folder it has not opened one for. */
   open?: boolean;
   /** Hides the dock the terminal sits in; the shells keep running. */
   onClose?: () => void;
+  /** The terminal face chosen in Appearance. */
+  font?: string;
 }) {
   const { t } = usePanelStrings();
   const [shells, setShells] = useState<ShellOption[]>([]);
@@ -523,6 +553,7 @@ export function TerminalPanel({ sessionId, cwd, open = true, onClose }: {
             cwd={cwd}
             shell={tab.shell}
             run={tab.run}
+            font={font}
             onStarted={(shellId, folder) => setStarted((current) => ({ ...current, [tab.key]: { shell: shellId, cwd: folder } }))}
             onReady={(clear) => {
               // Every tab keeps its own clear action, so the menu clears the tab it was opened on.

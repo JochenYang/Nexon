@@ -1,7 +1,7 @@
 import { createContext, lazy, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { motion, useReducedMotion } from "motion/react";
+import { MotionConfig, motion, useReducedMotion } from "motion/react";
 import {
   Archive,
   Ban,
@@ -960,11 +960,42 @@ function useFontScale(scale: string | undefined) {
   }, [scale]);
 }
 
+/**
+ * The Appearance page's other choices: palette preset, conversation measure and line spacing,
+ * code face and size, motion preference and interface density. Each is one `data-*` attribute on
+ * <html>; the CSS tokens keyed on them do the rest. A default value removes its attribute.
+ */
+function useAppearance(settings: Record<string, unknown>) {
+  useEffect(() => {
+    const root = document.documentElement;
+    const apply = (name: string, value: unknown, choices: readonly string[], fallback: string) => {
+      if (typeof value === "string" && value !== fallback && choices.includes(value)) root.dataset[name] = value;
+      else delete root.dataset[name];
+    };
+    apply("theme", settings.theme_preset, ["frost", "moss", "dusk"], "warm");
+    apply("messageWidth", settings.message_width, ["narrow", "wide"], "standard");
+    apply("messageLineHeight", settings.message_line_height, ["compact", "relaxed"], "default");
+    apply("codeFont", settings.code_font, ["cascadia", "jetbrains", "fira"], "system");
+    apply("codeFontSize", settings.code_font_size, ["small", "large"], "default");
+    apply("reduceMotion", settings.reduce_motion, ["always"], "system");
+    apply("density", settings.density, ["compact", "spacious"], "comfortable");
+  }, [
+    settings.theme_preset,
+    settings.message_width,
+    settings.message_line_height,
+    settings.code_font,
+    settings.code_font_size,
+    settings.reduce_motion,
+    settings.density,
+  ]);
+}
+
 /** What `/api/boot.js` applied before the first frame: the theme when it named one of the three, and the language. */
-function initialBoot(): { theme?: string; language?: string } {
-  const boot = (window as unknown as { __nexonBoot?: { theme?: unknown; language?: unknown } }).__nexonBoot;
+function initialBoot(): { theme?: string; language?: string; preset?: string } {
+  const boot = (window as unknown as { __nexonBoot?: { theme?: unknown; language?: unknown; preset?: unknown } }).__nexonBoot;
   return {
     ...(boot?.theme === "light" || boot?.theme === "dark" || boot?.theme === "system" ? { theme: boot.theme } : {}),
+    ...(boot?.preset === "frost" || boot?.preset === "moss" || boot?.preset === "dusk" ? { preset: boot.preset } : {}),
     ...(typeof boot?.language === "string" && boot.language !== "system" ? { language: boot.language } : {}),
   };
 }
@@ -973,8 +1004,11 @@ export default function App() {
   // The first render uses the theme and the language the page already has, so the startup screen
   // never shows the system's or the browser's while the saved ones are on their way.
   const [settings, setSettings] = useState<Record<string, unknown>>(() => {
-    const { theme } = initialBoot();
-    return theme === undefined ? {} : { web_theme: theme };
+    const { theme, preset } = initialBoot();
+    return {
+      ...(theme === undefined ? {} : { web_theme: theme }),
+      ...(preset === undefined ? {} : { theme_preset: preset }),
+    };
   });
   const [locale, setLocale] = useState<Locale>(() => resolveLocale(initialBoot().language));
   const [splashed, setSplashed] = useState(() => sessionStorage.getItem("nexon.splashed") === "1");
@@ -992,6 +1026,8 @@ export default function App() {
 
   useTheme(settings.web_theme as string | undefined);
   useFontScale(settings.font_scale as string | undefined);
+  useAppearance(settings);
+  const motionPreference = settings.reduce_motion === "always" ? "always" : "user";
 
   const changeSetting = useCallback(async (key: string, value: unknown): Promise<string | null> => {
     setSettings((current) => ({ ...current, [key]: value }));
@@ -1019,7 +1055,8 @@ export default function App() {
   // with `?window=quick`, and that view takes the workspace's place. An approval is never a window.
   const windowKind = new URLSearchParams(window.location.search).get("window");
   return (
-    <I18nProvider locale={locale}>
+    <MotionConfig reducedMotion={motionPreference}>
+      <I18nProvider locale={locale}>
       {windowKind === "quick" ? (
         <Suspense fallback={null}>
           <QuickWindow />
@@ -1033,7 +1070,8 @@ export default function App() {
           <Workbench settings={settings} changeSetting={changeSetting} />
         </>
       )}
-    </I18nProvider>
+      </I18nProvider>
+    </MotionConfig>
   );
 }
 
@@ -3455,7 +3493,7 @@ function Workbench({ settings, changeSetting }: {
             className="min-h-0 flex-1"
             viewportRef={threadViewportRef}
             viewportClassName="scrollbar-visible px-5"
-            contentClassName="mx-auto flex min-h-full w-full max-w-5xl select-text flex-col gap-3 py-6"
+            contentClassName="mx-auto flex min-h-full w-full max-w-[var(--conversation-width)] select-text flex-col gap-3 py-6"
             followOutput
             // While a turn runs the content grows on every frame, so a smooth scroll is started
             // again before the last one has finished and the scrollbar moves back and forth. The
@@ -3608,7 +3646,7 @@ function Workbench({ settings, changeSetting }: {
                 it from a panel's own search box as well as from the prompt. The composer is wider
                 than the thread above it: a prompt is read and written here, and the room matters
                 more than the measure of the replies. */}
-            <div className="relative mx-auto max-w-5xl" onKeyDownCapture={(event) => {
+            <div className="relative mx-auto max-w-[var(--conversation-width)]" onKeyDownCapture={(event) => {
               if (event.key === "Escape" && (addOpen || pickerOpen || slashOpen)) {
                 event.preventDefault();
                 event.stopPropagation();
@@ -4072,6 +4110,7 @@ function Workbench({ settings, changeSetting }: {
                 // The session state is still the previous one until the new one loads; an empty folder
                 // starts no shell, so a switch never opens one in the folder that was left.
                 cwd={session?.id === sessionId ? session.cwd : ""}
+                font={String(settings.terminal_font === "code" ? (settings.code_font ?? "system") : (settings.terminal_font ?? "system"))}
                 onClose={() => setTerminalOpen(false)}
               />
             </Suspense>

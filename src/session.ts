@@ -973,13 +973,31 @@ export interface Settings {
   tool_policies?: Record<string, "auto" | "always_ask" | "always_allow"> | null;
   /** Whether developer tools shortcuts and panel entry are enabled in packaged builds. */
   developer_mode?: boolean | null;
+  /** Built-in colour palette: warm (default), frost, moss or dusk; light/dark stays in web_theme. */
+  theme_preset?: string | null;
+  /** Conversation width: narrow, standard (default) or wide. */
+  message_width?: string | null;
+  /** Reply line spacing: compact, default or relaxed. */
+  message_line_height?: string | null;
+  /** Code face: system (default), cascadia, jetbrains or fira. */
+  code_font?: string | null;
+  /** Code size: small, default or large. */
+  code_font_size?: string | null;
+  /** Terminal face: system (default), code (follow the code face), cascadia, jetbrains or fira. */
+  terminal_font?: string | null;
+  /** Motion preference: system (default), always or off. */
+  reduce_motion?: string | null;
+  /** Interface density: compact, comfortable (default) or spacious. */
+  density?: string | null;
 }
 
 const SETTINGS_KEYS = new Set([
   "notify", "web_theme", "progress_updates", "next_question", "prompt_prediction",
   "model", "provider", "worker_model", "worker_provider", "worker_effort", "language", "reasoning_effort", "scheduled_mode",
   "terminal_shell", "terminal_prompt", "auto_compact", "auto_compact_threshold", "model_max_retries", "model_retry_budget_s", "search_url", "websearch_enabled", "disabled_tools",
-  "enabled_skills", "show_thinking", "send_while_running", "font_scale", "keybindings", "update_channel", "update_url", "subagents", "subagent_overrides",
+  "enabled_skills", "show_thinking", "send_while_running", "font_scale", "theme_preset", "message_width",
+  "message_line_height", "code_font", "code_font_size", "terminal_font", "reduce_motion", "density",
+  "keybindings", "update_channel", "update_url", "subagents", "subagent_overrides",
   "permission_rules", "tool_policies", "computer_enabled", "browser_enabled", "developer_mode",
   "review_model", "review_provider", "review_mode", "review_every_steps", "auto_review_approvals",
   "token_budget",

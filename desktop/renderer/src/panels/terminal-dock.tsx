@@ -28,6 +28,8 @@ export interface TerminalDockProps {
   open: boolean;
   sessionId: string;
   cwd: string;
+  /** The terminal face chosen in Appearance. */
+  font?: string;
   /** Hides the dock; the shells keep running. */
   onClose: () => void;
 }
@@ -39,7 +41,7 @@ export function clampDock(height: number, viewport: number): number {
   return Math.round(Math.min(max, Math.max(MIN_DOCK_HEIGHT, height)));
 }
 
-export function TerminalDock({ open, sessionId, cwd, onClose }: TerminalDockProps) {
+export function TerminalDock({ open, sessionId, cwd, font, onClose }: TerminalDockProps) {
   const { t } = usePanelStrings();
   const reduce = useReducedMotion() ?? false;
   const [height, setHeight] = useLayoutSize("terminalHeight", DEFAULT_DOCK_HEIGHT);
@@ -68,7 +70,7 @@ export function TerminalDock({ open, sessionId, cwd, onClose }: TerminalDockProp
         />
       ) : null}
       <div className="flex h-full min-h-0 flex-col">
-        <TerminalPanel sessionId={sessionId} cwd={cwd} open={open} onClose={onClose} />
+        <TerminalPanel sessionId={sessionId} cwd={cwd} open={open} onClose={onClose} font={font} />
       </div>
     </motion.section>
   );

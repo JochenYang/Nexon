@@ -77,7 +77,7 @@ test("a query finds a setting by its label in either language, and by the words 
   assert.deepEqual(found("theme").slice(0, 2).sort(), ["cardTheme", "theme"]);
   assert.deepEqual(found("THEME").slice(0, 2).sort(), ["cardTheme", "theme"], "the match does not depend on case");
   assert.deepEqual(found("text size"), ["fontSize"]);
-  assert.deepEqual(found("字体", "zh-CN"), ["fontSize"]);
+  assert.deepEqual(found("字体", "zh-CN").sort(), ["codeFont", "fontSize", "terminalFont"]);
   assert.deepEqual(found("快捷键", "zh-CN"), ["cardShortcuts"], "a word the label does not contain still finds it");
   // The English label is a keyword, so an English query finds a setting shown in another language.
   assert.deepEqual(found("theme", "zh-CN").slice(0, 2).sort(), ["cardTheme", "theme"]);
@@ -93,9 +93,12 @@ test("a query finds a setting by its label in either language, and by the words 
 test("a query that names a page lists that page's settings, each grouped under the page", () => {
   const items = searchCommands(commands("zh-CN"), "终端");
   assert.ok(items.length > 0);
-  assert.ok(items.every((item) => item.page === "terminal"), "a query naming the Terminal page lists that page");
-  assert.ok(items.every((item) => item.group === SETTINGS_STRINGS["zh-CN"].pageTerminal), "the group is the page's name");
-  assert.ok(items.slice(0, 2).every((item) => item.key === "cardTerminalShell" || item.key === "terminalShell"),
+  const terminalItems = items.filter((item) => item.page === "terminal");
+  assert.ok(terminalItems.length > 0, "a query naming the Terminal page lists that page");
+  assert.ok(terminalItems.every((item) => item.group === SETTINGS_STRINGS["zh-CN"].pageTerminal), "the group is the page's name");
+  assert.ok(items.every((item) => item.page === "terminal" || item.key === "terminalFont"),
+    "the appearance page's terminal font is the only other setting naming the terminal");
+  assert.ok(terminalItems.slice(0, 2).every((item) => item.key === "cardTerminalShell" || item.key === "terminalShell"),
     "the settings that carry the word come first");
 });
 
