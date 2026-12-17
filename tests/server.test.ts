@@ -532,15 +532,15 @@ test("server: the boot script names the saved theme and language and nothing els
     // The appearance page's other choices are validated the same way when the page reads them back.
     saveSettings({
       theme_preset: "moss", message_width: "wide", message_line_height: "relaxed",
-      code_font: "fira", code_font_size: "large", terminal_font: "jetbrains", reduce_motion: "always", density: "compact",
+      code_font: "jetbrains", code_font_size: "large", terminal_font: "cascadia", reduce_motion: "always", density: "compact",
     }, home);
     const values = running.hub.settings().values as Record<string, unknown>;
     assert.equal(values.theme_preset, "moss");
     assert.equal(values.message_width, "wide");
     assert.equal(values.message_line_height, "relaxed");
-    assert.equal(values.code_font, "fira");
+    assert.equal(values.code_font, "jetbrains");
     assert.equal(values.code_font_size, "large");
-    assert.equal(values.terminal_font, "jetbrains");
+    assert.equal(values.terminal_font, "cascadia");
     assert.equal(values.reduce_motion, "always");
     assert.equal(values.density, "compact");
     saveSettings({ theme_preset: "neon", message_width: "huge", code_font: "comic", terminal_font: "comic", density: "tiny", reduce_motion: "off" }, home);
@@ -548,7 +548,7 @@ test("server: the boot script names the saved theme and language and nothing els
     assert.equal(fallback.theme_preset, "warm");
     assert.equal(fallback.message_width, "standard");
     assert.equal(fallback.code_font, "system");
-    assert.equal(fallback.terminal_font, "system");
+    assert.equal(fallback.terminal_font, "jetbrains");
     assert.equal(fallback.reduce_motion, "system");
     assert.equal(fallback.density, "comfortable");
     // The service's port is new at every start, so the page keeps nothing from the last one: this

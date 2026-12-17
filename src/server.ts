@@ -1302,11 +1302,11 @@ export class WebHub {
         theme_preset: s.theme_preset === "frost" || s.theme_preset === "moss" || s.theme_preset === "dusk" ? s.theme_preset : "warm",
         message_width: s.message_width === "narrow" || s.message_width === "wide" ? s.message_width : "standard",
         message_line_height: s.message_line_height === "compact" || s.message_line_height === "relaxed" ? s.message_line_height : "default",
-        code_font: s.code_font === "cascadia" || s.code_font === "jetbrains" || s.code_font === "fira" ? s.code_font : "system",
+        code_font: s.code_font === "cascadia" || s.code_font === "jetbrains" ? s.code_font : "system",
         code_font_size: s.code_font_size === "small" || s.code_font_size === "large" ? s.code_font_size : "default",
-        terminal_font: s.terminal_font === "code" || s.terminal_font === "cascadia" || s.terminal_font === "jetbrains" || s.terminal_font === "fira"
+        terminal_font: s.terminal_font === "code" || s.terminal_font === "cascadia" || s.terminal_font === "system" || s.terminal_font === "jetbrains"
           ? s.terminal_font
-          : "system",
+          : "jetbrains",
         reduce_motion: s.reduce_motion === "always" ? "always" : "system",
         density: s.density === "compact" || s.density === "spacious" ? s.density : "comfortable",
         keybindings: s.keybindings && typeof s.keybindings === "object" && !Array.isArray(s.keybindings)

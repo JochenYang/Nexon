@@ -983,7 +983,7 @@ export interface Settings {
   code_font?: string | null;
   /** Code size: small, default or large. */
   code_font_size?: string | null;
-  /** Terminal face: system (default), code (follow the code face), cascadia, jetbrains or fira. */
+  /** Terminal face: jetbrains (default), cascadia, system, or code (follow the code face). */
   terminal_font?: string | null;
   /** Motion preference: system (default), always or off. */
   reduce_motion?: string | null;

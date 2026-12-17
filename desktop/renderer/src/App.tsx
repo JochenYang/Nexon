@@ -975,7 +975,7 @@ function useAppearance(settings: Record<string, unknown>) {
     apply("theme", settings.theme_preset, ["frost", "moss", "dusk"], "warm");
     apply("messageWidth", settings.message_width, ["narrow", "wide"], "standard");
     apply("messageLineHeight", settings.message_line_height, ["compact", "relaxed"], "default");
-    apply("codeFont", settings.code_font, ["cascadia", "jetbrains", "fira"], "system");
+    apply("codeFont", settings.code_font, ["cascadia", "jetbrains"], "system");
     apply("codeFontSize", settings.code_font_size, ["small", "large"], "default");
     apply("reduceMotion", settings.reduce_motion, ["always"], "system");
     apply("density", settings.density, ["compact", "spacious"], "comfortable");
@@ -4110,7 +4110,7 @@ function Workbench({ settings, changeSetting }: {
                 // The session state is still the previous one until the new one loads; an empty folder
                 // starts no shell, so a switch never opens one in the folder that was left.
                 cwd={session?.id === sessionId ? session.cwd : ""}
-                font={String(settings.terminal_font === "code" ? (settings.code_font ?? "system") : (settings.terminal_font ?? "system"))}
+                font={String(settings.terminal_font === "code" ? (settings.code_font ?? "system") : (settings.terminal_font ?? "jetbrains"))}
                 onClose={() => setTerminalOpen(false)}
               />
             </Suspense>

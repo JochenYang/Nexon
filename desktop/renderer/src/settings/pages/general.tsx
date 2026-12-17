@@ -433,7 +433,6 @@ export function AppearancePage({ settings, change }: ChoicePageProps) {
               <SelectItem value="system">{t("codeFontSystem")}</SelectItem>
               <SelectItem value="cascadia">{t("codeFontCascadia")}</SelectItem>
               <SelectItem value="jetbrains">{t("codeFontJetBrains")}</SelectItem>
-              <SelectItem value="fira">{t("codeFontFira")}</SelectItem>
             </SelectContent>
           </Select>
         </Row>
@@ -448,14 +447,13 @@ export function AppearancePage({ settings, change }: ChoicePageProps) {
           </Select>
         </Row>
         <Row label={t("terminalFont")} hint={t("terminalFontHint")}>
-          <Select value={String(settings.terminal_font ?? "system")} onValueChange={(value) => change("terminal_font", value)}>
+          <Select value={String(settings.terminal_font ?? "jetbrains")} onValueChange={(value) => change("terminal_font", value)}>
             <SelectTrigger compact className="w-52" aria-label={t("terminalFont")} data-testid="terminal-font-select"><SelectValue /></SelectTrigger>
             <SelectContent>
+              <SelectItem value="jetbrains">{t("codeFontJetBrains")}</SelectItem>
+              <SelectItem value="cascadia">{t("codeFontCascadia")}</SelectItem>
               <SelectItem value="system">{t("codeFontSystem")}</SelectItem>
               <SelectItem value="code">{t("terminalFontCode")}</SelectItem>
-              <SelectItem value="cascadia">{t("codeFontCascadia")}</SelectItem>
-              <SelectItem value="jetbrains">{t("codeFontJetBrains")}</SelectItem>
-              <SelectItem value="fira">{t("codeFontFira")}</SelectItem>
             </SelectContent>
           </Select>
         </Row>

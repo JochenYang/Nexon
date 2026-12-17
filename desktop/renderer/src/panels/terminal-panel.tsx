@@ -46,7 +46,6 @@ function terminalFontFamily(font: string | undefined): string {
     system: "ui-monospace, 'SF Mono', 'Cascadia Mono', Menlo, Consolas, monospace",
     cascadia: "'Cascadia Code', 'Cascadia Mono', ui-monospace, Menlo, Consolas, monospace",
     jetbrains: "'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace",
-    fira: "'Fira Code', ui-monospace, Menlo, Consolas, monospace",
   };
   return stacks[font ?? "system"] ?? stacks.system;
 }
@@ -139,7 +138,7 @@ function TerminalView({
   cwd: string;
   shell: string;
   run: number;
-  /** The terminal face chosen in Appearance (system, cascadia, jetbrains or fira). */
+  /** The terminal face chosen in Appearance (jetbrains, cascadia or system; "code" is resolved by the app). */
   font?: string;
   /** Tells the dock which shell the service started, so the tab is named after it. */
   onStarted: (shell: string, folder: string) => void;
@@ -463,14 +462,24 @@ export function TerminalPanel({ sessionId, cwd, open = true, onClose, font }: {
   }, []);
 
   const closeTab = useCallback((key: string) => {
-    setTabs((list) => {
-      const at = list.findIndex((tab) => tab.key === key);
-      const next = list.filter((tab) => tab.key !== key);
-      // Closing the shown tab moves the selection to its neighbour.
-      setActive((current) => (current === key ? next[Math.min(at, next.length - 1)]?.key ?? "" : current));
-      return next;
-    });
-  }, []);
+    const list = tabsRef.current;
+    const at = list.findIndex((tab) => tab.key === key);
+    if (at < 0) return;
+    const next = list.filter((tab) => tab.key !== key);
+    delete clears.current[key];
+    // Closing the last terminal closes the dock; there is no empty panel to leave behind. The
+    // owner is cleared with it, so opening the terminal again starts a fresh shell.
+    if (next.length === 0) {
+      owner.current = "";
+      setTabs([]);
+      setActive("");
+      onClose?.();
+      return;
+    }
+    setTabs(next);
+    // Closing the shown tab moves the selection to its neighbour.
+    setActive((current) => (current === key ? next[Math.min(at, next.length - 1)]?.key ?? "" : current));
+  }, [onClose]);
 
   const restartTab = useCallback((key: string) => {
     setTabs((list) => list.map((tab) => (tab.key === key ? { ...tab, run: tab.run + 1 } : tab)));
@@ -563,26 +572,14 @@ export function TerminalPanel({ sessionId, cwd, open = true, onClose, font }: {
             onRestart={() => restartTab(tab.key)}
             onExit={(code) => {
               // A clean exit (the person typed `exit`, or closed the shell's input) ends the
-              // terminal: its tab goes, and the last one takes the dock with it. A shell that died
-              // with an error keeps its tab and the reason on screen.
+              // terminal: its tab goes, and the last one closes the dock with it. A shell that
+              // died with an error keeps its tab and the reason on screen.
               if (code !== 0) return;
-              const remaining = tabsRef.current.filter((entry) => entry.key !== tab.key);
               closeTab(tab.key);
-              if (remaining.length === 0) onClose?.();
             }}
           />
         </div>
       ))}
-
-      {tabs.length === 0 ? (
-        <div className="flex flex-1 items-center justify-center gap-2 text-caption text-tertiary">
-          <span>{t("terminalHint")}</span>
-          <Button variant="secondary" size="sm" onClick={addTab} className="gap-1">
-            <Play className="size-icon-xs" aria-hidden="true" />
-            {t("terminalStart")}
-          </Button>
-        </div>
-      ) : null}
     </div>
   );
 }

@@ -877,10 +877,6 @@ html[data-code-font="jetbrains"] {
     --font-code: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
-html[data-code-font="fira"] {
-    --font-code: "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-}
-
 html[data-code-font-size="small"] {
     --code-size-factor: 0.92;
 }
