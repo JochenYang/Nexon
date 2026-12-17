@@ -16,6 +16,8 @@ import { MemoryStore, MemoryError } from "./memory.js";
 import { ASSISTANT_NAME } from "./prompt.js";
 import { Scheduler, ScheduleError, type ScheduledRunDelivery } from "./scheduler.js";
 import { SessionController, formatScheduledRunContext, gitRoot } from "./controller.js";
+import { TeamService } from "./team-service.js";
+import { TeamError, type TeamLink } from "./team.js";
 import { readGlobalInstructions, updateGlobalInstructions } from "./instructions.js";
 import { Terminal } from "./terminal.js";
 import { PtyTerminal, listShells, ptyAvailable, type TerminalListener } from "./pty.js";
@@ -398,6 +400,8 @@ interface SessionRow {
   archived: boolean;
   /** Present only on the assistant session, so a page can tell it apart. */
   kind?: "assistant";
+  /** Team membership link, when this session is a Lead or Worker. */
+  team?: TeamLink;
 }
 
 function projectsFile(home: string): string {
@@ -574,6 +578,8 @@ export class WebHub {
   pluginCheck: Promise<PluginUpdateCheckPayload> | null = null;
   /** Scheduled prompts for this home folder; runs inside the service process. */
   readonly scheduler: Scheduler;
+  /** Agent Teams: persistent Workers, dispatch, reports and saved templates. */
+  readonly teams: TeamService;
   readonly userHome: string;
   lastActive = Date.now();
 
@@ -601,6 +607,34 @@ export class WebHub {
       // A job that asks for it leaves its prompt and final reply in the assistant conversation.
       deliver: (event) => this.deliverScheduledRun(event),
     });
+    this.teams = new TeamService({
+      home: this.store.home,
+      store: this.store,
+      createSession: (cwd, createOpts) => this.create(cwd, createOpts),
+      getRecord: (id) => this.store.get(id),
+      patchSession: (id, changes) => this.store.patch(id, changes),
+      controller: (id) => this.controller(id),
+      refreshTeamContext: (id) => this.refreshTeamContext(id),
+      archiveWorkerSession: (id) => this.archiveWorkerSession(id),
+      deleteSession: (id) => this.deleteSession(id),
+      peekController: (id) => this.controllers.get(id) ?? null,
+      notifyTeamChanged: (team, sessionIds) => {
+        for (const id of sessionIds) {
+          this.controllers.get(id)?.recordEvent({
+            type: "team_changed",
+            team_id: team?.id ?? null,
+            at: Date.now() / 1000,
+          });
+        }
+      },
+    });
+    this.teams.restartReconcile();
+  }
+
+  /** Re-read the team context for one session after its membership or teammates changed. */
+  refreshTeamContext(sessionId: string): void {
+    const controller = this.controllers.get(sessionId);
+    if (controller) controller.setTeamContext(this.teams.teamContextFor(sessionId));
   }
 
   /** Push fresh state to the open sessions of one folder after a scheduled run quarantined it. */
@@ -651,6 +685,8 @@ export class WebHub {
     if (record.kind === "assistant") {
       return { ok: false, code: "assistant-immutable", error: "The assistant session cannot be deleted." };
     }
+    // Drop team membership (or end the Lead's team) while the record is still readable.
+    try { this.teams.onSessionRemoved(id); } catch { /* best effort */ }
     this.controllers.get(id)?.close();
     this.controllers.delete(id);
     // A shell opened for this conversation goes with it: leaving the terminal running would keep
@@ -818,6 +854,8 @@ export class WebHub {
           ...(this.browserFetch ? { fetch: this.browserFetch } : {}),
         } });
       this.controllers.set(id, c);
+      this.teams?.attachController(c);
+      c.setTeamContext(this.teams?.teamContextFor(id) ?? null);
     }
     return c;
   }
@@ -1061,6 +1099,7 @@ export class WebHub {
       pinned: Boolean(record.pinned),
       archived: Boolean(record.archived),
       ...(record.kind === "assistant" ? { kind: "assistant" as const } : {}),
+      ...(record.team ? { team: record.team } : {}),
     };
   }
 
@@ -1253,7 +1292,7 @@ export class WebHub {
     return listSshAliases();
   }
 
-  create(cwd: string | null, opts: { worktree?: boolean } = {}): { id: string; cwd: string; worktree?: boolean; worktree_branch?: string } {
+  create(cwd: string | null, opts: { worktree?: boolean; sourceBranch?: string } = {}): { id: string; cwd: string; worktree?: boolean; worktree_branch?: string } {
     // The record keeps an absolute path; the routes validate it before this point.
     let workdir = cwd === null ? "" : path.resolve(cwd);
     let worktree: { branch: string; dir: string; project: string } | null = null;
@@ -1266,7 +1305,7 @@ export class WebHub {
       if (isQuarantined(workdir, this.store.home)) {
         throw httpError(400, "This folder is quarantined; a worktree cannot be created from it until it is trusted again.");
       }
-      worktree = this.createWorktree(workdir);
+      worktree = this.createWorktree(workdir, opts.sourceBranch);
       workdir = worktree.dir;
       try { trustFolder(workdir, this.store.home); } catch { /* the session still opens untrusted */ }
     } else {
@@ -1284,29 +1323,65 @@ export class WebHub {
   }
 
   /**
+   * Archive one Worker session: stop its turn, release its controller and terminals, mark the
+   * record archived, clear the team link and clean its managed worktree when safe. A dirty tree or
+   * unmerged branch is left in place and reported.
+   */
+  archiveWorkerSession(id: string): { ok: boolean; error?: string; worktree?: { kept: boolean; reason?: string } } {
+    const record = this.store.get(id);
+    if (!record) return { ok: false, error: "No such session." };
+    if (record.kind === "assistant") return { ok: false, error: "The assistant session cannot be archived." };
+    const controller = this.controllers.get(id);
+    if (controller?.busy) controller.interrupt();
+    if (controller) {
+      try { controller.close(); } catch { /* already closed */ }
+      this.controllers.delete(id);
+    }
+    for (const [terminalId, terminal] of [...this.terminals]) {
+      if (terminal.owner !== id) continue;
+      try { terminal.close(); } catch { /* already closed */ }
+      this.terminals.delete(terminalId);
+    }
+    const patched = this.store.patch(id, { archived: true, pinned: false, team: undefined });
+    if (!patched) return { ok: false, error: "The session record could not be updated." };
+    this.invalidateSessionFolders();
+    const worktree = this.cleanupWorktree(record);
+    return { ok: true, worktree };
+  }
+
+  /**
    * Removes a session's managed worktree when it is clean; dirty or unmerged work is left alone so
    * deleting a conversation can never throw away uncommitted changes. Shared worktrees (a fork)
-   * stay until the last session using them is gone.
+   * stay until the last session using them is gone. Returns whether the tree was kept and why.
    */
-  private cleanupWorktree(record: { id: string; cwd: string; worktree?: boolean; worktree_branch?: string }): void {
-    if (record.worktree !== true) return;
+  private cleanupWorktree(record: { id: string; cwd: string; worktree?: boolean; worktree_branch?: string }): { kept: boolean; reason?: string } {
+    if (record.worktree !== true) return { kept: false };
+    let dir = "";
     try {
-      const dir = path.resolve(record.cwd);
-      const root = path.resolve(this.store.home, "workspaces", "worktrees");
+      // Resolve links and junctions: a session folder replaced by a junction pointing outside the
+      // managed root must not let `git worktree remove` act on the target.
+      const root = canonicalPath(path.resolve(this.store.home, "workspaces", "worktrees"));
+      dir = canonicalPath(path.resolve(record.cwd));
       const rel = path.relative(root, dir);
-      if (rel === "" || rel.startsWith("..") || path.isAbsolute(rel)) return;
-      const shared = this.store.list().some((other) => other.id !== record.id && other.worktree === true
-        && path.resolve(other.cwd) === dir);
-      if (shared) return;
+      if (rel === "" || rel.startsWith("..") || path.isAbsolute(rel)) {
+        return fs.existsSync(dir) ? { kept: true, reason: "the folder is outside Nexon's managed worktree root" } : { kept: false };
+      }
+      const shared = this.store.list().some((other) => {
+        if (other.id === record.id || other.worktree !== true) return false;
+        try { return sameFolder(other.cwd, dir); } catch { return true; } // unreadable: play safe
+      });
+      if (shared) return { kept: true, reason: "the worktree is shared with another session" };
       const git = resolveTrustedBinary("git", dir);
-      if (!git) return;
+      if (!git) {
+        return fs.existsSync(dir) ? { kept: true, reason: "git was not found, so the worktree was left in place" } : { kept: false };
+      }
       const env = this.isolatedGitEnv(dir);
       const prefix = this.gitSafetyPrefix(git, dir, env);
       const listing = execFileSync(git, [...prefix, "-C", dir, "worktree", "list", "--porcelain"], {
         encoding: "utf8", env, windowsHide: true, timeout: 15_000, stdio: ["ignore", "pipe", "pipe"],
       });
       const main = listing.split(/\r?\n/).find((line) => line.startsWith("worktree "))?.slice("worktree ".length).trim() ?? "";
-      if (!main) return;
+      if (!main) return { kept: true, reason: "the worktree root could not be determined" };
       const mainEnv = this.isolatedGitEnv(main);
       const mainPrefix = this.gitSafetyPrefix(git, main, mainEnv);
       execFileSync(git, [...mainPrefix, "-C", main, "worktree", "remove", dir], {
@@ -1322,7 +1397,15 @@ export class WebHub {
         } catch { /* unmerged or already gone: keep it */ }
       }
     } catch {
-      // Dirty, unlocked, or already gone: the worktree stays where it is.
+      // Dirty, unlocked, or already gone: the check below reports what remains.
+    }
+    try {
+      if (dir && fs.existsSync(dir)) {
+        return { kept: true, reason: "uncommitted changes, an unmerged branch or a lock kept the worktree" };
+      }
+      return { kept: false };
+    } catch {
+      return { kept: true, reason: "the worktree could not be checked" };
     }
   }
 
@@ -1379,7 +1462,7 @@ export class WebHub {
   }
 
   /** Creates a managed git worktree under Nexon's workspace root, on its own branch, for one session. */
-  private createWorktree(folder: string): { branch: string; dir: string; project: string } {
+  private createWorktree(folder: string, sourceBranch?: string): { branch: string; dir: string; project: string } {
     const git = resolveTrustedBinary("git", folder);
     if (!git) throw httpError(400, "Git was not found, so a worktree cannot be created.");
     const parent = path.join(this.store.home, "workspaces", "worktrees");
@@ -1400,8 +1483,26 @@ export class WebHub {
     const dir = path.join(parent, name);
     const env = this.isolatedGitEnv(root);
     const prefix = this.gitSafetyPrefix(git, root, env);
+    let startPoint = "HEAD";
+    const requested = sourceBranch?.trim();
+    if (requested) {
+      // A branch name is data, never an option: refuse option-like input, then let git resolve the
+      // ref to a commit hash before it is passed to `worktree add`.
+      if (requested.startsWith("-") || /[\s\x00-\x1f]/.test(requested)) {
+        throw httpError(400, "The source branch name is not valid.");
+      }
+      try {
+        const resolved = execFileSync(git, [...prefix, "-C", root, "rev-parse", "--verify", "--quiet", `${requested}^{commit}`], {
+          encoding: "utf8", env, windowsHide: true, timeout: 15_000, stdio: ["ignore", "pipe", "pipe"],
+        }).trim();
+        if (!/^[0-9a-f]{7,64}$/i.test(resolved)) throw new Error("not a commit");
+        startPoint = resolved;
+      } catch {
+        throw httpError(400, `The source branch "${requested.slice(0, 80)}" does not exist in this repository.`);
+      }
+    }
     try {
-      execFileSync(git, [...prefix, "-C", root, "worktree", "add", "-b", branch, dir, "HEAD"], {
+      execFileSync(git, [...prefix, "-C", root, "worktree", "add", "-b", branch, dir, startPoint], {
         encoding: "utf8", env, windowsHide: true, timeout: 30_000, stdio: ["ignore", "pipe", "pipe"],
       });
     } catch (err) {
@@ -1449,6 +1550,7 @@ export class WebHub {
     if (this.closed) return;
     this.closed = true;
     this.scheduler.stop();
+    this.teams?.close();
     for (const c of this.controllers.values()) c.close();
     for (const t of this.terminals.values()) t.close();
     // The desktop helper is a child process of this service: closing the hub stops it too.
@@ -1988,6 +2090,7 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   if (parts.join("/") === "api/archived") return json(res, 200, { sessions: hub.archived() });
   // The assistant's fixed entry point: the one session, created on first use. Safe on every load.
   if (parts.join("/") === "api/assistant") return json(res, 200, hub.assistant());
+  if (parts.join("/") === "api/teams") return json(res, 200, hub.teams.readTeamsPayload());
   if (parts.join("/") === "api/settings") return json(res, 200, hub.settings());
   if (parts.join("/") === "api/personalization") return json(res, 200, readGlobalInstructions(hub.store.home));
   if (parts.join("/") === "api/permission-rules") {
@@ -2274,6 +2377,107 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     if (!c) throw Object.assign(new Error("No such session."), { status: 404 });
     return c;
   };
+  // Team routes share one error shape: a TeamError carries the status, stable code and any
+  // conflict payload (the current templates); anything unexpected keeps the service's 500 path.
+  const teamReply = (fn: () => Record<string, unknown>): void => {
+    try {
+      json(res, 200, { ok: true, ...fn() });
+    } catch (err) {
+      if (err instanceof TeamError) {
+        json(res, err.status, { ok: false, error: err.message, code: err.code, ...err.extra });
+        return;
+      }
+      throw err;
+    }
+  };
+  const teamText = (value: unknown, field: string): string => {
+    if (typeof value !== "string" || value.trim() === "") {
+      throw new TeamError(400, `${field} is required.`, "team-invalid");
+    }
+    return value;
+  };
+
+  if (parts.join("/") === "api/teams/start") {
+    return teamReply(() => {
+      const sessionId = teamText(data.session_id, "session_id");
+      if (data.default_worker_mode !== undefined && typeof data.default_worker_mode !== "string") {
+        throw new TeamError(400, "default_worker_mode must be a string.", "team-invalid");
+      }
+      const team = hub.teams.startTeam(sessionId, data.default_worker_mode !== undefined
+        ? { default_worker_mode: data.default_worker_mode } : {});
+      return { team };
+    });
+  }
+
+  if (parts.join("/") === "api/teams/workers/create") {
+    return teamReply(() => {
+      const sessionId = teamText(data.session_id, "session_id");
+      const workers = data.workers === undefined ? [] : data.workers;
+      if (!Array.isArray(workers)) throw new TeamError(400, "workers must be an array.", "team-invalid");
+      if (data.saved_team_id !== undefined && typeof data.saved_team_id !== "string") {
+        throw new TeamError(400, "saved_team_id must be a string.", "team-invalid");
+      }
+      if (data.allow_full_from_template !== undefined && typeof data.allow_full_from_template !== "boolean") {
+        throw new TeamError(400, "allow_full_from_template must be a boolean.", "team-invalid");
+      }
+      const savedTeamId = typeof data.saved_team_id === "string" && data.saved_team_id.trim()
+        ? data.saved_team_id.trim() : undefined;
+      const result = hub.teams.createWorkers(sessionId, workers, {
+        ...(savedTeamId ? { savedTeamId } : {}),
+        ...(data.allow_full_from_template === true ? { allowFullFromTemplate: true } : {}),
+      });
+      const settings = hub.teams.readTeamsPayload().settings;
+      return {
+        team: result.team,
+        results: result.results,
+        soft_limit: settings.worker_soft_limit,
+        hard_limit: settings.worker_hard_limit,
+        ...(result.softWarning ? { soft_warning: result.softWarning } : {}),
+      };
+    });
+  }
+
+  if (parts.join("/") === "api/teams/workers/send") {
+    return teamReply(() => {
+      const sessionId = teamText(data.session_id, "session_id");
+      const worker = teamText(data.worker, "worker");
+      if (typeof data.message !== "string") throw new TeamError(400, "message is required.", "team-invalid");
+      if (data.delivery !== undefined && data.delivery !== "queue" && data.delivery !== "steer") {
+        throw new TeamError(400, "delivery must be queue or steer.", "team-invalid");
+      }
+      const result = hub.teams.sendToWorker(sessionId, worker, data.message, {
+        delivery: data.delivery === "steer" ? "steer" : "queue",
+      });
+      return result;
+    });
+  }
+
+  if (parts.join("/") === "api/teams/workers/interrupt") {
+    return teamReply(() => {
+      const sessionId = teamText(data.session_id, "session_id");
+      const worker = teamText(data.worker, "worker");
+      if (typeof data.message !== "string") throw new TeamError(400, "message is required.", "team-invalid");
+      return hub.teams.interruptWorker(sessionId, worker, data.message);
+    });
+  }
+
+  if (parts.join("/") === "api/teams/workers/control") {
+    return teamReply(() => {
+      const sessionId = teamText(data.session_id, "session_id");
+      const action = teamText(data.action, "action");
+      if (data.worker !== undefined && typeof data.worker !== "string") {
+        throw new TeamError(400, "worker must be a string.", "team-invalid");
+      }
+      if (data.queue_id !== undefined && typeof data.queue_id !== "string") {
+        throw new TeamError(400, "queue_id must be a string.", "team-invalid");
+      }
+      return hub.teams.control(sessionId, action, {
+        ...(typeof data.worker === "string" ? { worker: data.worker } : {}),
+        ...(data.changes !== undefined ? { changes: data.changes } : {}),
+        ...(typeof data.queue_id === "string" ? { queueId: data.queue_id } : {}),
+      });
+    });
+  }
 
   // Imports selected items from another agent's config folders. The service rescans and matches
   // selections itself; the page never supplies a file path to read.
@@ -3080,9 +3284,25 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
           error: "The assistant session cannot be pinned or archived.",
         });
       }
+      const archivedRecord = hub.store.get(parts[2]);
+      if (name === "archived" && data.on === true && archivedRecord?.team?.role === "worker") {
+        // Archiving a Worker through the ordinary route goes through the same stop/cleanup path as
+        // the team control action: its clean managed worktree is removed, dirty trees stay.
+        hub.archiveWorkerSession(parts[2]);
+        try { hub.teams.onSessionRemoved(parts[2]); } catch { /* best effort */ }
+        return json(res, 200, { state: c.state() });
+      }
       const patch: Record<string, unknown> = { [name]: data.on === true };
       if (name === "archived" && data.on === true) patch.pinned = false;
       hub.store.patch(parts[2], patch);
+      if (name === "archived" && data.on === true) {
+        // Archiving a Worker removes it from its team; archiving a Lead ends the team.
+        try { hub.teams.onSessionRemoved(parts[2]); } catch { /* best effort */ }
+      }
+      if (name === "archived" && data.on !== true && hub.store.get(parts[2])?.team) {
+        // A restored session is a plain conversation again.
+        hub.store.patch(parts[2], { team: undefined });
+      }
       return json(res, 200, { state: c.state() });
     }
     if (action === "config") {
@@ -3299,6 +3519,26 @@ async function patch(req: http.IncomingMessage, res: http.ServerResponse, hub: W
 
 async function put(req: http.IncomingMessage, res: http.ServerResponse, hub: WebHub, _url: URL, parts: string[]): Promise<void> {
   const data = await bodyOf(req);
+  if (parts.join("/") === "api/teams/settings") {
+    try {
+      return json(res, 200, { ok: true, settings: hub.teams.saveSettings(data.settings) });
+    } catch (err) {
+      if (err instanceof TeamError) {
+        return json(res, err.status, { ok: false, error: err.message, code: err.code, ...err.extra });
+      }
+      throw err;
+    }
+  }
+  if (parts.join("/") === "api/teams/templates") {
+    try {
+      return json(res, 200, { ok: true, templates: hub.teams.saveTemplates(data.templates) });
+    } catch (err) {
+      if (err instanceof TeamError) {
+        return json(res, err.status, { ok: false, error: err.message, code: err.code, ...err.extra });
+      }
+      throw err;
+    }
+  }
   if (parts.join("/") === "api/hooks") {
     return json(res, 200, putUserHooks(hub, data));
   }

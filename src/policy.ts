@@ -947,7 +947,7 @@ function namesCredentialOnDisk(absolute: string, base: string): boolean {
  * a relative value is not resolved, since resolving it against the wrong base could name another
  * file.
  */
-function resolvesToCredential(value: string, cwd?: string): boolean {
+export function resolvesToCredential(value: string, cwd?: string): boolean {
   const candidate = strippedTarget(value);
   if (!candidate || candidate.includes("\0")) return false;
   if (credentialShaped(candidate)) return true;
@@ -3039,6 +3039,9 @@ export const BROWSER_OPEN_SCHEME = '"open" needs a url that starts with http:// 
  */
 const TOOLS_WITH_A_VERDICT: ReadonlySet<string> = new Set([
   "read", "grep", "find", "session_search", "memory", "browser", "write", "edit", "schedule", "computer", "code", "skill_search",
+  // Team tools: read-only list/send and Worker reports are allowed; creating, dispatching interrupts
+  // and managing members follow the permission mode (plan denies, confirm asks).
+  "start_team", "create_workers", "send_to_worker", "interrupt_worker", "list_workers", "team_control", "send_to_lead",
 ]);
 
 export function hasBuiltinVerdict(name: string | undefined): boolean {
@@ -3069,6 +3072,20 @@ export function decideBuiltinTool(
     ? args as Record<string, unknown>
     : {};
   if (name === "skill_search") return { action: "allow" };
+  if (name === "list_workers") return { action: "allow" };
+  if (name === "send_to_lead" || name === "send_to_worker") {
+    // Sending starts a Worker turn or wakes the Lead, so plan mode stays read-only.
+    if (mode === "plan") return { action: "deny", reason: "plan" };
+    return { action: "allow" };
+  }
+  if (name === "start_team" || name === "create_workers" || name === "interrupt_worker" || name === "team_control") {
+    // Opening a team, creating Workers and changing/interrupting them write state or start
+    // sessions; plan mode refuses, confirm asks, autonomous/full allow. A Worker never reaches
+    // this branch: its request only carries `send_to_lead`, and the service refuses Lead tools.
+    if (mode === "plan") return { action: "deny", reason: "plan" };
+    if (mode === "confirm") return { action: "ask", reason: "confirm" };
+    return { action: "allow" };
+  }
   if (name === "read" || name === "grep" || name === "find" || name === "session_search") {
     const target = typeof row.path === "string" ? row.path : "";
     if (target && resolvesToCredential(target, cwd)) return { action: "deny", reason: "credential" };

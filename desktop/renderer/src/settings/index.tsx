@@ -27,6 +27,7 @@ import {
   Settings2,
   SquareTerminal,
   UserRound,
+  UsersRound,
   Wrench,
   type LucideIcon,
 } from "lucide-react";
@@ -41,6 +42,7 @@ import { ExtensionsPage } from "./pages/extensions";
 import { MemoryPage } from "./pages/memory";
 import { ModelsPage } from "./pages/models";
 import { SubagentsPage } from "./pages/subagents";
+import { TeamPage } from "./pages/team";
 import { TerminalPage } from "./pages/terminal";
 import { DataPage, ToolsPage } from "./pages/tools";
 import { RemotePage } from "./pages/remote";
@@ -58,6 +60,7 @@ export type SettingsPageId =
   | "terminal"
   | "models"
   | "subagents"
+  | "team"
   | "memory"
   | "tools"
   | "remote"
@@ -74,6 +77,7 @@ const PAGES: { id: SettingsPageId; title: string; lede: string; icon: LucideIcon
   { id: "terminal", title: "pageTerminal", lede: "pageTerminalLede", icon: SquareTerminal },
   { id: "models", title: "pageModels", lede: "pageModelsLede", icon: Cpu },
   { id: "subagents", title: "pageSubagents", lede: "pageSubagentsLede", icon: Bot },
+  { id: "team", title: "pageTeam", lede: "pageTeamLede", icon: UsersRound },
   { id: "memory", title: "pageMemory", lede: "pageMemoryLede", icon: Brain },
   { id: "tools", title: "pageTools", lede: "pageToolsLede", icon: Wrench },
   { id: "remote", title: "pageRemote", lede: "pageRemoteLede", icon: Server },
@@ -202,6 +206,7 @@ export function SettingsWindow({
             {page === "terminal" ? <TerminalPage settings={settings} change={change} /> : null}
             {page === "models" ? <ModelsPage settings={settings} change={change} session={session} /> : null}
             {page === "subagents" ? <SubagentsPage settings={settings} change={change} /> : null}
+            {page === "team" ? <TeamPage /> : null}
             {page === "memory" ? (
               <MemoryPage projects={overview?.projects ?? []} current={session?.cwd ?? overview?.cwd ?? ""} />
             ) : null}

@@ -5,6 +5,7 @@ import crypto from "node:crypto";
 import { oneLine } from "./text.js";
 import type { SubagentOverride, SubagentSetting } from "./subagents.js";
 import type { PermissionRule } from "./permission-rules.js";
+import type { TeamLink } from "./team.js";
 
 /** Where Nexon keeps sessions and settings: `NEXON_HOME`, normally `~/.nexon`. */
 export function nexonHome(): string {
@@ -64,6 +65,11 @@ export interface SessionRecord {
   worktree?: boolean;
   /** The branch the managed worktree was created on, when one was. */
   worktree_branch?: string;
+  /**
+   * The minimal team link: which team this session belongs to and its role in it. Runtime queue
+   * and status live in `teams.json`; this field is what the sidebar, prompt and restart look at.
+   */
+  team?: TeamLink;
 }
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;

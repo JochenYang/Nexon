@@ -44,6 +44,8 @@ export interface SessionRow {
   archived: boolean;
   /** Only the assistant's own conversation carries this: it is the sidebar's fixed entry, not a row of the list. */
   kind?: "assistant";
+  /** Team membership of this session, when it is a Lead or Worker. */
+  team?: TeamLink;
 }
 
 export interface ProjectGroup {
@@ -129,6 +131,104 @@ export interface SessionState {
   /** True when this session runs in a managed git worktree. */
   worktree?: boolean;
   worktree_branch?: string;
+  /** Team membership of this session, when it is a Lead or Worker. */
+  team?: TeamLink;
+}
+
+/** Team membership of one session. A Lead has `role: "lead"`; a Worker names its team and lead. */
+export interface TeamLink {
+  team_id: string;
+  role: "lead" | "worker";
+  lead_session_id?: string;
+  worker_id?: string;
+  role_name?: string;
+  label?: string;
+}
+
+export type TeamPermissionMode = "plan" | "confirm" | "autonomous" | "full";
+export type TeamDefaultWorkerMode = "inherit" | TeamPermissionMode;
+
+/** One Worker as the team settings / creation form describes it. */
+export interface TeamWorkerSpec {
+  role: string;
+  label: string;
+  model?: string;
+  provider_id?: string;
+  effort?: string;
+  mode?: TeamPermissionMode;
+  working_dir?: string;
+  worktree?: boolean;
+  source_branch?: string;
+  initial_task?: string;
+}
+
+export interface SavedTeamMember extends TeamWorkerSpec {}
+
+export interface SavedTeamView {
+  id: string;
+  name: string;
+  revision: number;
+  members: SavedTeamMember[];
+  created_at?: number;
+  updated_at?: number;
+}
+
+export interface TeamSettings {
+  worker_soft_limit: number;
+  worker_hard_limit: number;
+  default_worker_mode: TeamDefaultWorkerMode;
+}
+
+export interface TeamWorkerQueueItem {
+  id: string;
+  text: string;
+  mode: string;
+  source?: string;
+}
+
+export interface TeamWorkerView {
+  id: string;
+  session_id: string;
+  role: string;
+  label: string;
+  status: "idle" | "running" | "done" | "error";
+  focused: boolean;
+  queued_count: number;
+  queued?: TeamWorkerQueueItem[];
+  model: string;
+  provider_id: string;
+  effort: string;
+  mode: string;
+  cwd: string;
+  worktree: boolean;
+  worktree_branch: string;
+  last_report_at?: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface TeamView {
+  id: string;
+  lead_session_id: string;
+  status: "active" | "completed" | "cancelled";
+  default_worker_mode: TeamDefaultWorkerMode;
+  created_at: number;
+  updated_at: number;
+  workers: TeamWorkerView[];
+}
+
+export interface TeamsPayload {
+  teams: TeamView[];
+  templates: SavedTeamView[];
+  settings: TeamSettings;
+  error?: string;
+}
+
+export interface TeamWorkerReceipt {
+  worker_id: string;
+  session_id: string;
+  wake_kind: "started" | "queued" | "steered";
+  queued_message_id?: string;
 }
 
 export interface SshConnectionState {
@@ -929,6 +1029,44 @@ export const api = {
   plugins: () => request<{ plugins: PluginRow[] }>("/api/plugins"),
   /** What other agents' config folders on this machine hold, ready to import. */
   agentImports: () => request<{ sources: AgentImportSource[] }>("/api/import/agents"),
+  // Agent Teams: active teams, saved team templates and defaults.
+  teams: () => request<TeamsPayload>("/api/teams"),
+  startTeam: (sessionId: string, defaultWorkerMode?: TeamDefaultWorkerMode) =>
+    request<{ ok: true; team: TeamView }>("/api/teams/start", {
+      session_id: sessionId,
+      ...(defaultWorkerMode ? { default_worker_mode: defaultWorkerMode } : {}),
+    }),
+  createTeamWorkers: (sessionId: string, workers: TeamWorkerSpec[], opts?: { savedTeamId?: string; allowFullFromTemplate?: boolean }) =>
+    request<{
+      ok: true;
+      team: TeamView;
+      results: Array<{ ok: boolean; role: string; label: string; worker?: TeamWorkerView; error?: string }>;
+    }>("/api/teams/workers/create", {
+      session_id: sessionId,
+      workers,
+      ...(opts?.savedTeamId ? { saved_team_id: opts.savedTeamId } : {}),
+      ...(opts?.allowFullFromTemplate ? { allow_full_from_template: true } : {}),
+    }),
+  sendTeamWorker: (sessionId: string, worker: string, message: string, delivery?: "queue" | "steer") =>
+    request<{ ok: true; team: TeamView; worker: TeamWorkerView; receipt: TeamWorkerReceipt }>("/api/teams/workers/send", {
+      session_id: sessionId, worker, message, ...(delivery ? { delivery } : {}),
+    }),
+  interruptTeamWorker: (sessionId: string, worker: string, message: string) =>
+    request<{ ok: true; team: TeamView; receipt: { worker_id: string; session_id: string; queued_message_id?: string; stop_outcome: string } }>("/api/teams/workers/interrupt", {
+      session_id: sessionId, worker, message,
+    }),
+  controlTeamWorker: (sessionId: string, action: "idle" | "archive" | "update" | "end" | "focus" | "queue_cancel" | "queue_promote", args?: {
+    worker?: string;
+    queue_id?: string;
+    changes?: { role?: string; label?: string; model?: string; provider_id?: string; effort?: string; mode?: TeamPermissionMode | "" };
+  }) =>
+    request<{ ok: true; team: TeamView | null; result?: unknown; results?: unknown }>("/api/teams/workers/control", {
+      session_id: sessionId, action, ...(args ?? {}),
+    }),
+  saveTeamSettings: (settings: TeamSettings) =>
+    request<{ ok: true; settings: TeamSettings }>("/api/teams/settings", { settings }, "PUT"),
+  saveTeamTemplates: (templates: Array<{ id?: string; name: string; revision?: number; members: TeamWorkerSpec[] }>) =>
+    request<{ ok: true; templates: SavedTeamView[] }>("/api/teams/templates", { templates }, "PUT"),
   /** Replaces a session's extra writable directories; the page receives the new state. */
   setExtraDirs: (id: string, dirs: string[]) =>
     request<{ ok: true; extra_dirs: string[]; state: SessionState }>(`/api/sessions/${encodeURIComponent(id)}/extra-dirs`, { dirs }),

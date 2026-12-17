@@ -11,7 +11,7 @@
  */
 
 import { useEffect, useRef } from "react";
-import { Bot, Command, FilePlus2, Info, Monitor, Scissors, Search, Sparkles, Target } from "lucide-react";
+import { Bot, Command, FilePlus2, Globe, Info, Monitor, Scissors, Search, Sparkles, Target, UsersRound } from "lucide-react";
 import { AgentDisclosure } from "@/components/agents/agent-disclosure";
 import { Button } from "@/components/motion/button";
 import { cn } from "@/lib/utils";
@@ -92,6 +92,8 @@ export function SlashKindIcon({
   if (subagent) return <Bot className={cls} aria-hidden="true" />;
   if (skill) return <Sparkles className={cls} aria-hidden="true" />;
   if (name === "goal") return <Target className={cls} aria-hidden="true" />;
+  if (name === "team") return <UsersRound className={cls} aria-hidden="true" />;
+  if (name === "browser") return <Globe className={cls} aria-hidden="true" />;
   if (name === "computer") return <Monitor className={cls} aria-hidden="true" />;
   if (name === "compact") return <Scissors className={cls} aria-hidden="true" />;
   if (name === "init") return <FilePlus2 className={cls} aria-hidden="true" />;

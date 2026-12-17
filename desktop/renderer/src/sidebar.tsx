@@ -358,6 +358,24 @@ export function Sidebar({
     const projects: { id: string; group: ProjectGroup; sessions: SessionRow[]; summary: WorkspaceSummary }[] = [];
     const tasks: SessionRow[] = [];
     let allTasks: SessionRow[] = [];
+    // Workers stay right under their Lead in the list; a Worker whose Lead is not in the same
+    // list (archived or filtered out) stays where it is instead of disappearing.
+    const withWorkers = (list: SessionRow[]): SessionRow[] => {
+      const present = new Set(list.map((row) => row.id));
+      const byLead = new Map<string, SessionRow[]>();
+      const top: SessionRow[] = [];
+      for (const row of list) {
+        const lead = row.team?.role === "worker" ? row.team.lead_session_id : undefined;
+        if (lead && lead !== row.id && present.has(lead)) {
+          byLead.set(lead, [...(byLead.get(lead) ?? []), row]);
+        } else {
+          top.push(row);
+        }
+      }
+      const ordered: SessionRow[] = [];
+      for (const row of top) ordered.push(row, ...(byLead.get(row.id) ?? []));
+      return ordered;
+    };
 
     if (overview) {
       const listed = (list: SessionRow[]) => list.filter((row) => row.kind !== "assistant");
@@ -373,7 +391,7 @@ export function Sidebar({
         projects.push({
           id,
           group,
-          sessions: filtered,
+          sessions: withWorkers(filtered),
           summary: summarizeWorkspace(allSessions),
         });
       }
@@ -384,6 +402,8 @@ export function Sidebar({
         if (needle && !row.title.toLowerCase().includes(needle) && !heading.includes(needle)) continue;
         tasks.push(row);
       }
+      const orderedTasks = withWorkers(tasks);
+      tasks.splice(0, tasks.length, ...orderedTasks);
     }
     return { projects, tasks, tasksSummary: summarizeWorkspace(allTasks), parentOf, taskIds };
   }, [overview, needle, t]);
@@ -1300,6 +1320,7 @@ function SessionTreeRow({
       tabIndex={focused ? 0 : -1}
       data-testid={`session-row-${row.id}`}
       data-status={status}
+      data-team-worker={row.team?.role === "worker" ? "true" : undefined}
       data-menu-open={menuOpen || undefined}
       onFocus={onFocus}
       onKeyDown={onKeyDown}
@@ -1320,6 +1341,7 @@ function SessionTreeRow({
       onMouseLeave={() => setHovered(false)}
       className={cn(
         "group/resource relative flex min-h-8 min-w-0 cursor-pointer items-center gap-2 rounded-xl px-2 text-body outline-none transition-colors",
+        row.team?.role === "worker" && "ml-4 w-[calc(100%-1rem)] text-caption",
         "text-muted-foreground hover:bg-hover hover:text-foreground focus-visible:bg-hover/80 focus-visible:ring-1 focus-visible:ring-ring/60",
         "data-[menu-open=true]:bg-surface-active data-[menu-open=true]:text-foreground",
         active && "bg-surface-active font-medium text-foreground",

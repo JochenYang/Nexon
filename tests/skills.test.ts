@@ -525,7 +525,7 @@ test("commands: project commands override user commands and expose frontmatter",
 
   const commands = listCommands({ home, cwd });
   const names = commands.map((command) => command.name);
-  assert.deepEqual(names, ["compact", "computer", "goal", "hint", "init", "review"], "commands are sorted by name, Nexon's own among them");
+  assert.deepEqual(names, ["browser", "compact", "computer", "goal", "hint", "init", "review", "team"], "commands are sorted by name, Nexon's own among them");
 
   const review = commands.find((command) => command.name === "review");
   assert.equal(review?.source, "project");
@@ -543,7 +543,7 @@ test("commands: Nexon's own are offered in an empty folder, and a file of the sa
   const cwd = tmpDir("commands-builtin-cwd");
 
   const empty = listCommands({ home, cwd });
-  assert.deepEqual(empty.map((command) => command.name), ["compact", "computer", "goal", "init"]);
+  assert.deepEqual(empty.map((command) => command.name), ["browser", "compact", "computer", "goal", "init", "team"]);
   assert.ok(empty.every((command) => command.source === "builtin" && command.path === "" && command.body.length > 0));
   // The goal command is a prompt for the goal tool: it says what to set, what to read, and that a
   // cap comes only from a number the person stated.
@@ -627,10 +627,24 @@ test("builtin /goal and /computer commands are listed and expand $ARGUMENTS", ()
   const commands = listCommands({ cwd, home });
   const goal = commands.find((c) => c.name === "goal");
   const computer = commands.find((c) => c.name === "computer");
+  const team = commands.find((c) => c.name === "team");
+  const browser = commands.find((c) => c.name === "browser");
   assert.ok(goal && goal.source === "builtin");
   assert.ok(computer && computer.source === "builtin");
+  assert.ok(team && team.source === "builtin");
+  assert.ok(browser && browser.source === "builtin");
   assert.match(expandCommand(goal, "ship release in 2 hours"), /ship release in 2 hours/);
   assert.match(expandCommand(computer, "open notepad and type hello"), /open notepad and type hello/);
+  const teamBody = expandCommand(team, "release-check fix the failing tests");
+  assert.match(teamBody, /release-check fix the failing tests/);
+  assert.match(teamBody, /start_team/);
+  assert.match(teamBody, /create_workers/);
+  assert.match(teamBody, /persistent/i);
+  assert.match(teamBody, /saved_team_id/);
+  const browserBody = expandCommand(browser, "https://example.com");
+  assert.match(browserBody, /https:\/\/example\.com/);
+  assert.match(browserBody, /browser/);
+  assert.match(browserBody, /computer/);
 });
 
 test("skills: frontmatter display name with spaces falls back to valid directory slug", () => {

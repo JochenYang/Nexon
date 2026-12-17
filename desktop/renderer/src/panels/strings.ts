@@ -42,6 +42,8 @@ const en = {
   subagents: "Sub-agents",
   subagentsDesc: "The sub-agents this conversation started, and what each of them did.",
   subagentsEmpty: "No sub-agent has been started in this conversation.",
+  team: "Team",
+  teamDesc: "The Lead's Workers: status, models, queues and workspaces.",
 
   // The column's tab strip, and what a panel says when it has nothing to show.
   panelTabs: "Panels",
@@ -361,6 +363,8 @@ const zhCN: Record<PanelStringKey, string> = {
   subagents: "子智能体",
   subagentsDesc: "这个对话派出的子智能体，以及它们各自做了什么。",
   subagentsEmpty: "这个对话还没有派出子智能体。",
+  team: "团队",
+  teamDesc: "Lead 的 Worker：状态、模型、队列和工作目录。",
 
   // 列顶的标签条，以及面板没有内容时说的话。
   panelTabs: "面板",
@@ -669,6 +673,8 @@ const ja: Record<PanelStringKey, string> = {
   subagents: "サブエージェント",
   subagentsDesc: "この会話が起動したサブエージェントと、それぞれの作業内容。",
   subagentsEmpty: "この会話ではサブエージェントはまだ起動されていません。",
+  team: "チーム",
+  teamDesc: "Lead の Worker：状態、モデル、待ち行列、作業場所。",
 
   // カラム上部のタブと、パネルに表示するものが無いときの言葉。
   panelTabs: "パネル",
@@ -977,6 +983,8 @@ const ko: Record<PanelStringKey, string> = {
   subagents: "하위 에이전트",
   subagentsDesc: "이 대화가 시작한 하위 에이전트와 각각 한 일.",
   subagentsEmpty: "이 대화에서 시작된 하위 에이전트가 없습니다.",
+  team: "팀",
+  teamDesc: "Lead의 Worker: 상태, 모델, 대기열, 작업 공간.",
 
   // 열 상단의 탭과, 패널에 보여 줄 것이 없을 때의 문구.
   panelTabs: "패널",
@@ -1285,6 +1293,8 @@ const fr: Record<PanelStringKey, string> = {
   subagents: "Sous-agents",
   subagentsDesc: "Les sous-agents lancés par cette conversation, et ce que chacun a fait.",
   subagentsEmpty: "Aucun sous-agent n’a été lancé dans cette conversation.",
+  team: "Équipe",
+  teamDesc: "Les Workers du Lead : état, modèles, files et espaces de travail.",
 
   // La barre d'onglets de la colonne, et ce qu'un panneau dit quand il n'a rien à montrer.
   panelTabs: "Panneaux",
@@ -1593,6 +1603,8 @@ const es: Record<PanelStringKey, string> = {
   subagents: "Subagentes",
   subagentsDesc: "Los subagentes que inició esta conversación y lo que hizo cada uno.",
   subagentsEmpty: "Esta conversación no ha iniciado ningún subagente.",
+  team: "Equipo",
+  teamDesc: "Los Workers del Lead: estado, modelos, colas y espacios de trabajo.",
 
   // La barra de pestañas de la columna, y lo que dice un panel cuando no tiene nada que mostrar.
   panelTabs: "Paneles",

@@ -36,6 +36,7 @@ import {
   Trash2,
   Undo2,
   Unlock,
+  UsersRound,
   X,
   Zap,
   type LucideIcon,
@@ -101,7 +102,7 @@ import {
 import { SPRING_SWAP } from "@/lib/ease";
 import { useStatusOpen } from "@/lib/hooks/use-status-open";
 import { cn } from "@/lib/utils";
-import { api, eventSource, type Attachment, type Overview, type ProviderRow, type ReviewSource, type SessionRow, type SessionState, type UiEvent } from "./api";
+import { api, eventSource, type Attachment, type Overview, type ProviderRow, type ReviewSource, type SessionRow, type SessionState, type TeamsPayload, type UiEvent } from "./api";
 import { I18nProvider, resolveLocale, useI18n, type Locale } from "./i18n";
 import { BrandMark, Splash } from "./Brand";
 import { TitleBar, bridge } from "./TitleBar";
@@ -120,6 +121,9 @@ import { SlashKindIcon, SlashPanel, slashMatches, type SlashPanelSubagent } from
 import { HelpModal } from "./components/help-modal";
 import { normalizeBase } from "@/lib/utils";
 import { TooltipButton } from "./components/tooltip-button";
+import { TeamControlButton } from "./components/teams/team-control";
+import { roleLabel } from "./lib/team-ui";
+import { useSettingsStrings } from "./settings/use-settings-strings";
 
 type PermissionMode = "plan" | "confirm" | "autonomous" | "full";
 const MODES: PermissionMode[] = ["plan", "confirm", "autonomous", "full"];
@@ -150,7 +154,10 @@ type Item =
       /** Sent while a turn was running, to be read on the model's next call. */
       steer?: boolean;
       /** Said by the service once that call has it; until then the row says it is waiting. */
-      steerPending?: boolean }
+      steerPending?: boolean;
+      /** Team messages come from a Lead or Worker, not the person: drawn as an attributed note. */
+      from?: "lead" | "worker";
+      sender?: { workerId?: string; sessionId?: string; role?: string; label?: string } }
   // `streamStart` / `streamEnd` are when the first and the last piece of this block arrived.
   | { id: string; kind: "assistant"; text: string; live?: boolean; at?: number; fresh?: boolean;
       streamStart?: number; streamEnd?: number }
@@ -365,6 +372,22 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
     case "user": {
       const names = Array.isArray(ev.attachments) ? ev.attachments.map((name) => String(name)) : undefined;
       const text = String(ev.text ?? "");
+      const from = ev.source === "lead" || ev.source === "worker" ? ev.source : undefined;
+      const rawSender = ev.sender && typeof ev.sender === "object" && !Array.isArray(ev.sender)
+        ? ev.sender as Record<string, unknown>
+        : null;
+      const sender = rawSender ? {
+        ...(typeof rawSender.workerId === "string" ? { workerId: rawSender.workerId } : {}),
+        ...(typeof rawSender.sessionId === "string" ? { sessionId: rawSender.sessionId } : {}),
+        ...(typeof rawSender.role === "string" ? { role: rawSender.role } : {}),
+        ...(typeof rawSender.label === "string" ? { label: rawSender.label } : {}),
+      } : undefined;
+      if (from) {
+        return [...items, {
+          id: nextId("tm"), kind: "user", text, at: ev.at, fresh: live, from,
+          ...(sender ? { sender } : {}),
+        }];
+      }
       // A message steered into a turn that ended without reading it comes back as the message that
       // starts the next turn. Its earlier row goes, and the message is drawn where that turn is:
       // the turn may not be the next one — messages queued before it ran first.
@@ -397,6 +420,7 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
           // What the service says it is, not what the page guessed when the message was sent.
           steer: ev.steer === true,
           steerPending: ev.steer === true,
+          ...(from ? { from, ...(sender ? { sender } : {}) } : {}),
         };
         return copy;
       }
@@ -1318,6 +1342,8 @@ function Workbench({ settings, changeSetting }: {
   /** Bumped by "try again" on a conversation that could not be read: it is opened again from its first request. */
   const [reconnect, setReconnect] = useState(0);
   const [providerRows, setProviderRows] = useState<ProviderRow[]>([]);
+  const { t: settingsT } = useSettingsStrings();
+  const [teamsPayload, setTeamsPayload] = useState<TeamsPayload | null>(null);
   const [skills, setSkills] = useState<AddContextSkill[]>([]);
   const [subagents, setSubagents] = useState<SlashPanelSubagent[]>([]);
   /** Whether this conversation's skills were asked for, so the `/` panel does not ask twice. */
@@ -1366,6 +1392,23 @@ function Workbench({ settings, changeSetting }: {
       // The sidebar keeps its last list.
     }
   }, []);
+
+  const loadTeams = useCallback(async () => {
+    try {
+      setTeamsPayload(await api.teams());
+    } catch {
+      // The team panel keeps its last roster; a later refresh reads it again.
+    }
+  }, []);
+  /** A team change also adds, archives, or renames sessions, so the sidebar list is read again. */
+  const refreshTeams = useCallback(async () => {
+    await Promise.all([loadTeams(), loadOverview()]);
+  }, [loadTeams, loadOverview]);
+  useEffect(() => { void loadTeams(); }, [loadTeams, sessionId]);
+  useEffect(() => {
+    const timer = window.setInterval(() => void loadTeams(), 3000);
+    return () => window.clearInterval(timer);
+  }, [loadTeams]);
 
   // The data page can bring a conversation back or delete one: the list behind the settings is
   // read again on the way out, whichever way it is closed.
@@ -1614,6 +1657,9 @@ function Workbench({ settings, changeSetting }: {
         if (event.type === "attachments_changed") {
           void refreshAttachments(sessionId);
         }
+        if (event.type === "team_changed") {
+          void loadTeams();
+        }
         if (event.type === "title") {
           // The title follows the task: the header and the list show it as soon as it changes.
           const title = String(event.title ?? "");
@@ -1695,6 +1741,7 @@ function Workbench({ settings, changeSetting }: {
           // A turn may have written to the folder in ways no change card names.
           setFolderRefresh((value) => value + 1);
           void loadOverview();
+          void loadTeams();
           // The browser panel the tool opened belongs to the turn that used it: it folds away with
           // the turn. A panel the person opened (or took over by switching to) stays where it is.
           if (browserAutoOpened.current) {
@@ -3021,7 +3068,7 @@ function Workbench({ settings, changeSetting }: {
     : SHORTCUTS.filter((shortcut) => shortcut.keys !== "Ctrl+Enter");
 
   const invocationCatalog = useMemo(() => ({
-    commands: new Set(["init", "compact", "goal", "computer", ...commands.map((row) => row.value)]),
+    commands: new Set(["init", "compact", "goal", "computer", "browser", "team", ...commands.map((row) => row.value)]),
     skills: new Set(skills.map((row) => row.name)),
     subagents: new Set(subagents.map((row) => row.name)),
   }), [commands, skills, subagents]);
@@ -3121,6 +3168,15 @@ function Workbench({ settings, changeSetting }: {
                   <h1 className="truncate font-serif text-body">
                     {assistantOpen ? t("assistantTitle") : session?.title || t("newConversation")}
                   </h1>
+                  {session?.team?.role === "worker" ? (
+                    <span
+                      data-testid="worker-badge"
+                      className="inline-flex shrink-0 items-center gap-1 rounded-full border border-border bg-muted/60 px-2 py-0.5 text-caption text-muted-foreground"
+                    >
+                      <UsersRound className="size-3" aria-hidden="true" />
+                      {t("workerBadge")} · {roleLabel(session.team.role_name ?? "", settingsT)}{session.team.label ? ` · ${session.team.label}` : ""}
+                    </span>
+                  ) : null}
                   {!sessionId && !assistantOpen ? (
                     <span
                       data-testid="new-task-scope-badge"
@@ -3150,6 +3206,17 @@ function Workbench({ settings, changeSetting }: {
               >
                 <ShieldAlert className="size-icon-xs" aria-hidden="true" />
                 {session.overlap ? t("trustOverlapTitle") : t("trustAction")}
+              </Button>
+            ) : null}
+            {session?.team?.role === "worker" && session.team.lead_session_id ? (
+              <Button
+                size="sm"
+                variant="ghost"
+                data-testid="worker-back-lead"
+                className="h-7 shrink-0 gap-1.5 px-2 text-caption text-muted-foreground"
+                onClick={() => void openSession(session.team!.lead_session_id!)}
+              >
+                {t("backToLead")}
               </Button>
             ) : null}
             {session && (
@@ -3664,6 +3731,16 @@ function Workbench({ settings, changeSetting }: {
                         if (next === "full" && mode !== "full") setAskFullAccess(true);
                         else applyMode(next);
                       }} />
+                      <TeamControlButton
+                        sessionId={sessionId}
+                        sessionTeam={session?.id === sessionId ? session.team : null}
+                        teams={teamsPayload?.teams ?? []}
+                        templates={teamsPayload?.templates ?? []}
+                        providers={providerRows}
+                        onOpenSession={(id) => void openSession(id)}
+                        onOpenPanel={() => openPanel("team")}
+                        onTeamChanged={refreshTeams}
+                      />
                       {/* The context meter and the model menu are one group pushed to the right, so the
                           model sits next to the send button in every state: with a conversation, and
                           on the empty page where there is no context to meter yet. */}
@@ -3896,6 +3973,10 @@ function Workbench({ settings, changeSetting }: {
                 reviewFocus={reviewFocus}
                 onOpenPanel={openPanel}
                 imageSource={panelImage}
+                teams={teamsPayload?.teams ?? []}
+                teamProviders={providerRows}
+                teamTemplates={teamsPayload?.templates ?? []}
+                onTeamChanged={refreshTeams}
               />
             ) : null}
           </RightColumn>
@@ -4349,12 +4430,14 @@ const InvocationCatalogContext = createContext<{
   skills: ReadonlySet<string>;
   subagents: ReadonlySet<string>;
 }>({
-  commands: new Set(["init", "compact", "goal", "computer"]),
+  commands: new Set(["init", "compact", "goal", "computer", "browser", "team"]),
   skills: new Set(),
   subagents: new Set(),
 });
 
 const BUILTIN_COMMAND_LABEL: Record<string, string> = {
+  browser: "cmdBrowser",
+  team: "cmdTeam",
   computer: "cmdComputer",
   goal: "cmdGoal",
   compact: "cmdCompact",
@@ -5198,6 +5281,41 @@ function SubagentCard({ item }: { item: SubagentRow }) {
  * it. Drawn for the message that opens a turn and, inside that turn, for a message steered into it
  * while it was running.
  */
+/** A message from a Lead or Worker: attributed, not the person's own bubble, and openable. */
+function TeamMessageRow({ user }: { user: Extract<Item, { kind: "user" }> }) {
+  const { t } = useI18n();
+  const sender = user.sender ?? {};
+  const who = [sender.role, sender.label && sender.label.toLowerCase() !== String(sender.role ?? "").toLowerCase() ? sender.label : ""]
+    .filter(Boolean).join(" · ");
+  const openSessionId = sender.sessionId;
+  return (
+    <div
+      data-testid={`team-message-${user.from ?? "team"}`}
+      data-from={user.from}
+      className="w-full min-w-0 rounded-xl border border-border bg-muted/40 px-3 py-2"
+    >
+      <div className="flex min-w-0 items-center gap-2 text-caption text-tertiary">
+        <UsersRound className="size-3.5 shrink-0" aria-hidden="true" />
+        <span className="min-w-0 flex-1 truncate">
+          {user.from === "worker" ? t("teamFromWorker", { who: who || t("teamWorker") }) : t("teamFromLead")}
+        </span>
+        {openSessionId && user.from === "worker" ? (
+          <Button
+            size="sm"
+            variant="ghost"
+            data-testid="team-message-open-worker"
+            className="h-6 shrink-0 px-1.5 text-caption"
+            onClick={() => window.dispatchEvent(new CustomEvent("nexon:open-session", { detail: { id: openSessionId } }))}
+          >
+            {t("teamOpenWorker")}
+          </Button>
+        ) : null}
+      </div>
+      <div className="mt-1 whitespace-pre-wrap break-words text-body leading-relaxed text-foreground">{user.text}</div>
+    </div>
+  );
+}
+
 const PersonMessage = memo(function PersonMessage({ user, attachments, sessionId, busy, onRetract }: {
   user: Extract<Item, { kind: "user" }>;
   /** Every attachment of the conversation, for the pictures a message carried. */
@@ -5375,7 +5493,9 @@ const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, atta
       style={current ? undefined : { contentVisibility: "auto", containIntrinsicSize: "auto 260px" }}
     >
       {user?.kind === "user" ? (
-        <PersonMessage user={user} attachments={attachments} sessionId={sessionId} busy={busy} onRetract={onRetract} />
+        user.from
+          ? <TeamMessageRow user={user} />
+          : <PersonMessage user={user} attachments={attachments} sessionId={sessionId} busy={busy} onRetract={onRetract} />
       ) : null}
       {shown.length > 0 ? (
         // A turn's rows arrive one after another, each with its own entrance, and a reply that is
@@ -5391,7 +5511,9 @@ const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, atta
               if (item.kind === "user") {
                 return (
                   <div key={item.id} className="w-full min-w-0">
-                    <PersonMessage user={item} attachments={attachments} sessionId={sessionId} busy={busy} />
+                    {item.from
+                      ? <TeamMessageRow user={item} />
+                      : <PersonMessage user={item} attachments={attachments} sessionId={sessionId} busy={busy} />}
                   </div>
                 );
               }

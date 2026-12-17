@@ -2,7 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { Agent, type GateVerdict } from "./agent.js";
+import { Agent, type GateVerdict, type TeamMessageSender, type TeamMessageSource } from "./agent.js";
+import type { TeamLink } from "./team.js";
 import { SessionStore, enabledSkills, isQuarantined, isScratch, isTrusted, loadSettings, trustFolder, type SessionRecord } from "./session.js";
 import { storedRuleVerdict } from "./permission-rules.js";
 import { storedToolPolicies, toolPolicyFor } from "./tool-policies.js";
@@ -122,6 +123,32 @@ export interface ControllerOptions {
    * user-level). Absent means skill dependencies are only reported.
    */
   enableMcpServers?: (names: string[]) => Promise<{ enabled: string[]; missing: string[] }> | { enabled: string[]; missing: string[] };
+  /** Team tools, prompt block and link while this session is part of a team. */
+  team?: TeamContext;
+}
+
+/** What a team session (Lead or Worker) gives its controller. */
+export interface TeamContext {
+  definitions: unknown[];
+  call: (name: string, args: unknown, signal?: AbortSignal) => Promise<{ ok: boolean; text: string }>;
+  prompt: string;
+  link: TeamLink;
+  describe?: (name: string, args: unknown) => string | undefined;
+}
+
+/** Host-supplied origin of a message that was not typed into this session. */
+export interface ExternalSendOptions {
+  source: TeamMessageSource;
+  sender?: TeamMessageSender;
+  mode?: "queue" | "steer";
+  /** Put a queued message at the front (an interrupt replacement runs before older queued work). */
+  priority?: boolean;
+}
+
+export interface ExternalSendResult {
+  result: "started" | "queued" | "steered" | "blocked" | "empty";
+  queueId?: string;
+  error?: string;
 }
 
 const HISTORY_TYPES = new Set([
@@ -385,6 +412,9 @@ interface QueuedMessage {
   names?: string[];
   /** Set when the message was steered into a turn that ended without reading it: the record's number of that steer. */
   steerN?: number;
+  /** Present when the message came from a Lead or Worker rather than the person. */
+  source?: TeamMessageSource;
+  sender?: TeamMessageSender;
 }
 
 
@@ -581,6 +611,9 @@ export class SessionController {
   private interruptedAt = 0;
   /** Outcome of the most recent completed turn in this process, cleared once a new turn begins. */
   private lastTurnOutcome: "done" | "error" | null = null;
+  /** Final reply text of the last turn; set before its `turn_end` event is emitted. */
+  private lastTurnReplyText = "";
+  private teamCtx: TeamContext | null = null;
 
   /** Number of unresolved approval requests currently waiting on this session. */
   get approvalPending(): number {
@@ -665,7 +698,14 @@ export class SessionController {
       this.snapshots = null;
       this.snapshotError = error instanceof Error ? error.message : String(error);
     }
+    this.teamCtx = opts.team ?? null;
     this.agent = new Agent({
+      team: this.teamCtx ? {
+        definitions: this.teamCtx.definitions,
+        call: this.teamCtx.call,
+        prompt: this.teamCtx.prompt,
+        signature: this.teamSignature(this.teamCtx),
+      } : undefined,
       sessionDir: dir,
       configPath: opts.configPath,
       configOverride: { workdir: opts.cwd, ...(opts.configOverride ?? {}) },
@@ -1528,13 +1568,18 @@ export class SessionController {
       skills: this.skills.length,
       undo_off: this.snapshots ? "" : "Nexon keeps no file checkpoints in this session",
       queued: this.queue.map((q) => q.text),
-      queued_messages: this.queue.map((q) => ({ id: q.id, text: q.text, mode: q.mode })),
+      queued_messages: this.queue.map((q) => ({
+        id: q.id, text: q.text, mode: q.mode,
+        ...(q.source ? { source: q.source } : {}),
+        ...(q.sender ? { sender: q.sender } : {}),
+      })),
       todos: this.agent.todos,
       goal: readGoal(this.agent.sessionDir),
       ssh_connection: info?.ssh_connection_id ? getSshConnection(this.store.home, info.ssh_connection_id) : null,
       extra_dirs: info?.extra_dirs ?? [],
       worktree: info?.worktree === true,
       worktree_branch: info?.worktree_branch ?? "",
+      team: info?.team ?? null,
       pending: this.pending,
       trace: this.trace.list().length,
     };
@@ -1890,6 +1935,76 @@ export class SessionController {
     this.goalContinuations = 0;
     void this.runTurn(clean, [...(parts ?? []), ...attached.parts], attached.names);
     return { result: "sent" };
+  }
+
+  /** Replace the team tools, prompt block and link for this session; null leaves the team. */
+  setTeamContext(ctx: TeamContext | null): void {
+    const nextSig = ctx ? this.teamSignature(ctx) : null;
+    const prevSig = this.teamCtx ? this.teamSignature(this.teamCtx) : null;
+    if (nextSig === prevSig) return;
+    this.teamCtx = ctx;
+    this.agent.setTeam(ctx ? {
+      definitions: ctx.definitions,
+      call: ctx.call,
+      prompt: ctx.prompt,
+      ...(ctx.describe ? { describe: ctx.describe } : {}),
+      signature: nextSig ?? undefined,
+    } : null);
+  }
+
+  private teamSignature(ctx: TeamContext): string {
+    const names = ctx.definitions.map((definition) => {
+      const fn = definition && typeof definition === "object"
+        ? (definition as { function?: { name?: unknown } }).function
+        : undefined;
+      return typeof fn?.name === "string" ? fn.name : "";
+    });
+    return JSON.stringify([names, ctx.prompt, ctx.link]);
+  }
+
+  /** The final reply text of the last turn (available before `turn_end` is emitted). */
+  lastTurnReply(): string {
+    return this.lastTurnReplyText;
+  }
+
+  /**
+   * Send a message that came from outside this conversation (a Lead or Worker). It uses the same
+   * queue/steer path as the person's messages but never counts as one: `asked` and automatic naming
+   * are untouched and the event carries the host-supplied source instead of a person message
+   * number, so it cannot be retracted as one.
+   */
+  sendExternal(text: string, opts: ExternalSendOptions): ExternalSendResult {
+    const clean = String(text ?? "");
+    if (!clean.trim()) return { result: "empty" };
+    if (this.overlapsHome()) return { result: "blocked", error: this.overlapReason() };
+    const mode = opts.mode === "steer" ? "steer" : "queue";
+    const source = opts.source;
+    const sender = opts.sender;
+    if (this.busy) {
+      if (mode === "steer") {
+        // No person message number: an external steer is never a retractable person message.
+        this.agent.steer(this.expand(clean), undefined, { source, ...(sender ? { sender } : {}) });
+        this.emit({
+          type: "user", text: clean, steer: true, source, at: Date.now() / 1000,
+          ...(sender ? { sender } : {}),
+        });
+        return { result: "steered" };
+      }
+      const entry: QueuedMessage = {
+        id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+        text: clean, mode: "queue", source,
+        ...(sender ? { sender } : {}),
+      };
+      if (opts.priority === true) this.queue.unshift(entry);
+      else this.queue.push(entry);
+      this.emit({ type: "queue_changed", state: this.state() });
+      return { result: "queued", queueId: entry.id };
+    }
+    this.goalContinuations = 0;
+    void this.runTurn(clean, [], [], undefined, false, {
+      external: { source, ...(sender ? { sender } : {}) },
+    });
+    return { result: "started" };
   }
 
   /** The attachments saved for this session, and which ones the next message carries. */
@@ -2911,12 +3026,21 @@ export class SessionController {
       return { ok: false, code: "queue-attachments", error: "A message with attachments cannot be sent into the running turn; take it back and send it as the next message." };
     }
     this.queue.splice(at, 1);
-    this.asked += 1;
+    const external = entry.source !== undefined;
+    if (!external) {
+      this.asked += 1;
+      this.patch({ asked: this.asked });
+    }
     const n = this.asked;
-    this.patch({ asked: this.asked });
-    this.agent.steer(this.expand(entry.text), n);
+    this.agent.steer(
+      this.expand(entry.text),
+      external ? undefined : n,
+      external ? { source: entry.source!, ...(entry.sender ? { sender: entry.sender } : {}) } : undefined,
+    );
     this.emit({
-      type: "user", text: entry.text, n, at: Date.now() / 1000, steer: true, promoted: true,
+      type: "user", text: entry.text, ...(external ? {} : { n }), at: Date.now() / 1000, steer: true, promoted: true,
+      ...(external ? { source: entry.source } : {}),
+      ...(external && entry.sender ? { sender: entry.sender } : {}),
       // The row an earlier steer drew is the same message: the page takes it as this one.
       ...(entry.steerN !== undefined ? { replaces: entry.steerN } : {}),
     });
@@ -3035,7 +3159,11 @@ export class SessionController {
     };
     this.emit(request, approvalForPage(request));
     const allowed = await answer;
-    if (allowed && rememberableReason(verdict.reason)) {
+    // A team tool can create sessions or change permissions; its approval is for this one call,
+    // never a standing grant the next call would reuse unseen.
+    const teamMutating = tool !== undefined
+      && ["start_team", "create_workers", "interrupt_worker", "team_control"].includes(tool.name);
+    if (allowed && rememberableReason(verdict.reason) && !teamMutating) {
       // Remember the grant against the content it was given for. The same operation on unchanged
       // content then runs without a card; a change drops the grant, and the next attempt says so.
       // A network call or a broad read is never remembered, so its answer is not even fingerprinted.
@@ -3188,7 +3316,10 @@ export class SessionController {
   private async runTurn(
     text: string, parts?: ContentPart[], attachmentNames: string[] = [], replaces?: number, notice = false,
     /** `continuation` marks the harness's own goal continuation, not the person's message. */
-    extra: { continuation?: boolean } = {},
+    extra: {
+      continuation?: boolean;
+      external?: { source: TeamMessageSource; sender?: TeamMessageSender };
+    } = {},
   ): Promise<void> {
     // Before `busy`, before the checkpoint and before SessionStart: a queued turn can reach this
     // method after a previous one, and an overlapping folder must never run a tool or a hook.
@@ -3196,6 +3327,10 @@ export class SessionController {
       this.emit({ type: "error", message: this.overlapReason(), state: this.state() });
       return;
     }
+    const external = extra.external;
+    // Only a message the person typed counts as theirs: reports, continuations and team messages
+    // spend no number and never name the conversation.
+    const counted = !notice && !external;
     // Instruction files can be created, edited or removed between turns in a trusted folder:
     // refresh the list and let the agent read the current contents for this turn's context.
     if (this.trusted()) {
@@ -3209,25 +3344,28 @@ export class SessionController {
     this.stopping = false;
     this.lastTurnOutcome = null;
     this.since = Date.now() / 1000;
-    if (!notice) {
+    if (counted) {
       this.asked += 1;
       this.patch({ asked: this.asked });
     }
     const info = this.info();
     // The first message gets a cleaned placeholder; the model then names the conversation once
     // and later messages leave that name alone. A name the person typed is kept (`titleLocked`),
-    // and clearing it lets the next message name the session again. A sub-agent's report is not a
-    // message that names anything.
-    if (!notice && info && !info.title && !info.titleLocked) this.patch({ title: this.titleFrom(text) });
+    // and clearing it lets the next message name the session again. A sub-agent's report and a
+    // team message are not messages that name anything.
+    if (counted && info && !info.title && !info.titleLocked) this.patch({ title: this.titleFrom(text) });
     if (notice) {
       this.emit({ type: "subagent_notice", at: this.since, state: this.state() });
     } else {
     this.emit({
-      type: "user", text, n: this.asked, at: this.since,
+      type: "user", text,
+      ...(counted ? { n: this.asked } : {}),
+      at: this.since,
       ...(attachmentNames.length ? { attachments: attachmentNames } : {}),
       // The message was already said in the record as a steer into a turn that ended without
       // reading it: the page takes that row as this one instead of showing the words twice.
       ...(replaces !== undefined ? { replaces } : {}),
+      ...(external ? { source: external.source, ...(external.sender ? { sender: external.sender } : {}) } : {}),
       // The state as the turn begins, busy already: an interface showing this session learns that
       // the turn is running from its first moment, whoever or whatever started it, and can offer
       // to stop it before the model has said anything.
@@ -3236,10 +3374,10 @@ export class SessionController {
     }
     // The line the journal just took for this message is its identity (the record counts lines
     // from zero, the way `locateRetract` reads them): the same words may be sent again, and taking
-    // one back must name the one the person pointed at.
-    const userLine = notice ? undefined : this.journalLineCount() - 1;
+    // one back must name the one the person pointed at. External messages stay out of that set.
+    const userLine = counted ? this.journalLineCount() - 1 : undefined;
     this.emit({ type: "title", title: this.info()?.title ?? "" });
-    if (!notice) {
+    if (counted) {
       // Every prompt the person submits, before the model is asked. Non-blocking like SessionStart:
       // hooks here observe or prepare (a note, a notification), they do not refuse the message.
       await runHooks("UserPromptSubmit", { session: this.id, prompt: text.slice(0, 4000), cwd: this.cwd },
@@ -3268,8 +3406,10 @@ export class SessionController {
       // A sub-agent's report is not the person's words: it goes in as a tool result, so nothing in
       // it can be read as their consent or instruction.
       const result = await this.agent.send(this.expand(text), {
-        parts, line: userLine,
+        parts,
+        ...(userLine !== undefined ? { line: userLine } : {}),
         ...(notice ? { external: true } : {}),
+        ...(external ? { external: true, externalSource: external.source } : {}),
         ...(extra.continuation ? { continuation: true } : {}),
       });
       // The service keeps running when a session's report cannot be written, but the failure must
@@ -3280,6 +3420,8 @@ export class SessionController {
           + oneLine(this.agent.reportFailure),
         );
       }
+      // Captured before `turn_end` so subscribers reading the event already see the final reply.
+      this.lastTurnReplyText = typeof result.reply === "string" ? result.reply : "";
       status = result.status === "done" ? "done"
         : result.status === "interrupted" ? "interrupted"
           : result.status === "max_turns" ? "stopped_max_turns"
@@ -3291,7 +3433,7 @@ export class SessionController {
       // A finished turn is when the model has enough to name the conversation. The call is started
       // without awaiting so the next queued message does not wait on it.
       if (status === "done") {
-        this.startNaming(text, result.reply);
+        if (counted) this.startNaming(text, result.reply);
         this.scheduleMemoryExtraction();
       }
       // The label says where the list was read from, so the page knows where to ask for each
@@ -3333,6 +3475,8 @@ export class SessionController {
             id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
             text: item.text, mode: "steer",
             ...(item.n !== undefined ? { steerN: item.n } : {}),
+            ...(item.source !== undefined ? { source: item.source } : {}),
+            ...(item.sender !== undefined ? { sender: item.sender } : {}),
           });
         }
         this.emit({ type: "queue_changed", state: this.state() });
@@ -3347,7 +3491,12 @@ export class SessionController {
       const next = this.queue.shift();
       if (next) {
         this.emit({ type: "queue_changed", state: this.state() });
-        void this.runTurn(next.text, next.parts, next.names ?? [], next.steerN);
+        void this.runTurn(
+          next.text, next.parts, next.names ?? [], next.steerN, false,
+          next.source !== undefined
+            ? { external: { source: next.source, ...(next.sender ? { sender: next.sender } : {}) } }
+            : {},
+        );
         return;
       }
       // Nothing the person said is waiting, and no sub-agent reported in: an active goal carries

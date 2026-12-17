@@ -37,7 +37,7 @@ function page(id: SettingsPageId, file: string, rows: Array<[SettingsStringKey, 
 
 /** The pages in the order the sidebar shows them; a search result follows it. */
 export const SETTINGS_PAGE_ORDER: readonly SettingsPageId[] = [
-  "general", "personalization", "appearance", "shortcuts", "terminal", "models", "subagents", "memory", "tools", "remote", "computer", "browser", "extensions", "data",
+  "general", "personalization", "appearance", "shortcuts", "terminal", "models", "subagents", "team", "memory", "tools", "remote", "computer", "browser", "extensions", "data",
 ];
 
 /** The title of each page, for a search that names a page rather than one of its settings. */
@@ -49,6 +49,7 @@ export const SETTINGS_PAGE_TITLE: Record<SettingsPageId, SettingsStringKey> = {
   terminal: "pageTerminal",
   models: "pageModels",
   subagents: "pageSubagents",
+  team: "pageTeam",
   memory: "pageMemory",
   tools: "pageTools",
   remote: "pageRemote",
@@ -131,6 +132,17 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["subagentInstructions", ["instructions", "prompt", "system", "指令"]],
     ["subagentInheritInstructions", ["inherit", "instructions", "agents", "project", "继承", "说明"], "cardSubagentInstalled"],
     ["subagentRemove", ["delete", "uninstall", "删除"]],
+  ]),
+  ...page("team", "team.tsx", [
+    ["cardTeamUsage", ["team", "usage", "guide", "help", "团队", "使用说明"]],
+    ["cardTeamDefaults", ["team", "default", "worker", "limit", "permission", "团队", "默认"]],
+    ["cardTeamTemplates", ["team", "template", "saved", "member", "团队", "模板"]],
+    ["teamUsageRow", ["team", "usage", "guide", "help", "使用说明"]],
+    ["teamDefaultMode", ["team", "worker", "mode", "permission", "默认", "权限"]],
+    ["teamSoftLimit", ["team", "worker", "soft", "limit", "软上限"]],
+    ["teamHardLimit", ["team", "worker", "hard", "limit", "硬上限"]],
+    ["teamTemplateName", ["team", "template", "name", "模板", "名称"]],
+    ["teamTemplateDelete", ["team", "template", "delete", "remove", "模板", "删除"]],
   ]),
   ...page("memory", "memory.tsx", [
     ["cardMemory", ["memory", "remember", "记忆"]],
