@@ -8,6 +8,7 @@ import { Agent } from "../src/agent.js";
 import { isMalformedConversation } from "../src/provider.js";
 import type { Provider } from "../src/provider.js";
 import type { ChatMessage, ModelReply } from "../src/types.js";
+import { isInjectedContext } from "./fixtures/messages.js";
 
 /**
  * The model may edit its own context file. An edit the provider then refuses, because of the shape
@@ -191,7 +192,7 @@ test("a message the person queued during the turn survives the undo of a refused
   const provider: Provider = {
     async chat(messages: ChatMessage[]): Promise<ModelReply> {
       calls += 1;
-      seen.push(messages.filter((m) => m.role === "user").map((m) => String(m.content)));
+      seen.push(messages.filter((m) => m.role === "user" && !isInjectedContext(m)).map((m) => String(m.content)));
       const answered = new Set(messages.filter((m) => m.role === "tool").map((m) => m.tool_call_id));
       const unanswered = messages.some((m) => m.role === "assistant" && (m.tool_calls ?? []).some((tc) => !answered.has(tc.id)));
       if (unanswered) throw malformed();

@@ -18,6 +18,7 @@ import {
 } from "../src/subagent-runs.js";
 import type { Provider } from "../src/provider.js";
 import type { ChatMessage, ModelReply, Usage } from "../src/types.js";
+import { lastPersonText } from "./fixtures/messages.js";
 import { isControllerCall } from "./fixtures/naming.js";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
@@ -543,8 +544,7 @@ test("a background sub-agent launches at once, and its report comes back as a tu
   const provider: Provider = {
     async chat(messages: ChatMessage[]): Promise<ModelReply> {
       if (isControllerCall(messages)) return { content: "", toolCalls: [], usage };
-      const lastUser = [...messages].reverse().find((message) => message.role === "user");
-      const text = typeof lastUser?.content === "string" ? lastUser.content : "";
+      const text = lastPersonText(messages);
       if (text === "Look at notes.txt") return { content: "the child found it", toolCalls: [], usage };
       if (text.includes("[Subagent hand-back]")) return { content: "I have the report", toolCalls: [], usage };
       if (messages.some((message) => message.role === "tool")) return { content: "launched; waiting", toolCalls: [], usage };

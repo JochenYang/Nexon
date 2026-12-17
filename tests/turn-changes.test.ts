@@ -10,6 +10,7 @@ import { SessionStore, trustFolder } from "../src/session.js";
 import type { Provider } from "../src/provider.js";
 import type { ChatMessage, ModelReply } from "../src/types.js";
 import { isControllerCall } from "./fixtures/naming.js";
+import { isInjectedContext } from "./fixtures/messages.js";
 
 const usage = { promptTokens: 1, completionTokens: 1 };
 
@@ -24,9 +25,8 @@ function toolPerTurn(): Provider {
       calls += 1;
       // Even calls are the answer after the turn's tool result; odd calls start a turn.
       if (calls % 2 === 0) return { content: "done", toolCalls: [], usage };
-      // The person's message is the last user message before the trailing memory context block.
-      const users = messages.filter((message) => message.role === "user"
-        && typeof message.content === "string" && !String(message.content).includes("<nexon:memory>"));
+      // The person's message is the last user message before the trailing context block.
+      const users = messages.filter((message) => message.role === "user" && !isInjectedContext(message));
       const text = users.length ? String(users[users.length - 1].content) : "";
       if (text.includes("write")) {
         return {

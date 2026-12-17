@@ -3683,6 +3683,7 @@ export class SessionController {
   }
 
   close(): void {
+    if (this.closed) return;
     this.closed = true;
     // SessionEnd is fire-and-forget: close() is synchronous and its callers are shutting down.
     void runHooks("SessionEnd", { session: this.id, cwd: this.cwd },

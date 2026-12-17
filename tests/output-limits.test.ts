@@ -16,6 +16,7 @@ import { saveProvider } from "../src/providers/store.js";
 import { WebHub } from "../src/server.js";
 import { SessionStore, saveSettings } from "../src/session.js";
 import type { ChatMessage, Config, ModelReply } from "../src/types.js";
+import { personMessages } from "./fixtures/messages.js";
 
 /**
  * How much one reply may carry. A model whose output limit nothing states used to be sent 8192
@@ -276,7 +277,7 @@ test("agent: a reply cut with no tool call keeps what was written and asks to co
     const second = provider.seen[1];
     const assistant = second.find((message) => message.role === "assistant" && message.content === "First half.");
     assert.ok(assistant, "the part that arrived is in the conversation");
-    const note = String(second[second.length - 1]?.content ?? "");
+    const note = String(personMessages(second).at(-1)?.content ?? "");
     assert.match(note, /cut off at the output limit/);
     assert.match(note, /Continue from exactly where it stopped/);
     assert.match(note, /do not repeat what you already wrote/);
@@ -311,7 +312,7 @@ test("agent: a truncated tool call is dropped and asked for again in full, never
     const assistant = second.find((message) => message.role === "assistant" && message.content === "Starting the command.");
     assert.ok(assistant, "the text that did arrive is kept");
     assert.equal(assistant!.tool_calls, undefined, "the truncated call is not carried");
-    const note = String(second[second.length - 1]?.content ?? "");
+    const note = String(personMessages(second).at(-1)?.content ?? "");
     assert.match(note, /while writing a tool call/);
     assert.match(note, /dropped/);
     assert.match(note, /send them again in full/);

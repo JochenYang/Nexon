@@ -31,12 +31,15 @@ export interface Goal {
   status: GoalStatus;
   limits: GoalLimits;
   usage: { seconds: number; tokens: number; requests: number };
+  /** What must be true for the objective to count as done, from the person's request. */
+  rubric?: string;
   createdAt: number;
   updatedAt: number;
 }
 
 const FILE = "goal.json";
 const MAX_OBJECTIVE = 8_000;
+const MAX_RUBRIC = 4_000;
 /** A cap is clamped to a sane ceiling, so a slip of a digit cannot buy a goal an unbounded run. */
 const LIMIT_CEILINGS: Record<keyof GoalLimits, number> = { seconds: 366 * 24 * 3600, tokens: 1e12, requests: 1_000_000 };
 
@@ -47,6 +50,11 @@ const LIMIT_CEILINGS: Record<keyof GoalLimits, number> = { seconds: 366 * 24 * 3
  */
 export function cleanObjective(text: string): string {
   return stripControls(text).replace(/[\u200b\u2028\u2029\ufeff]/g, "").slice(0, MAX_OBJECTIVE);
+}
+
+/** The success criteria, cleaned the same way as the objective and bounded shorter. */
+export function cleanRubric(text: string): string {
+  return stripControls(text).replace(/[\u200b\u2028\u2029\ufeff]/g, "").slice(0, MAX_RUBRIC);
 }
 
 export function goalPath(sessionDir: string): string {
@@ -61,6 +69,7 @@ export function readGoal(sessionDir: string): Goal | null {
     const objective = cleanObjective(raw.objective);
     if (!objective.trim()) return null;
     const status: GoalStatus = raw.status === "paused" || raw.status === "complete" || raw.status === "blocked" ? raw.status : "active";
+    const rubric = typeof raw.rubric === "string" ? cleanRubric(raw.rubric) : "";
     return {
       objective,
       status,
@@ -70,6 +79,7 @@ export function readGoal(sessionDir: string): Goal | null {
         tokens: nonNegative(raw.usage?.tokens),
         requests: nonNegative(raw.usage?.requests),
       },
+      ...(rubric.trim() ? { rubric } : {}),
       createdAt: nonNegative(raw.createdAt),
       updatedAt: nonNegative(raw.updatedAt),
     };
@@ -99,6 +109,9 @@ export function sanitizeLimits(value: unknown): GoalLimits {
 export function writeGoal(sessionDir: string, goal: Goal): Goal {
   fs.mkdirSync(sessionDir, { recursive: true });
   const complete: Goal = { ...goal, objective: cleanObjective(goal.objective), updatedAt: Date.now() };
+  const rubric = typeof goal.rubric === "string" ? cleanRubric(goal.rubric) : "";
+  if (rubric.trim()) complete.rubric = rubric;
+  else delete complete.rubric;
   const temp = `${goalPath(sessionDir)}.${process.pid}.tmp`;
   fs.writeFileSync(temp, JSON.stringify(complete, null, 2) + "\n", "utf8");
   fs.renameSync(temp, goalPath(sessionDir));
@@ -118,12 +131,12 @@ export function setGoalPaused(sessionDir: string, paused: boolean): { goal: Goal
 }
 
 /**
- * Rewrites the objective and the caps of a goal that is not finished. The usage is kept as it
- * stands: editing must not hand the work back a budget it already spent.
+ * Rewrites the objective, the caps and the success criteria of a goal that is not finished. The
+ * usage is kept as it stands: editing must not hand the work back a budget it already spent.
  */
 export function editGoal(
   sessionDir: string,
-  patch: { objective?: string; limits?: GoalLimits },
+  patch: { objective?: string; limits?: GoalLimits; rubric?: string },
 ): { goal: Goal | null; moved: boolean } {
   const goal = readGoal(sessionDir);
   if (!goal || goal.status === "complete") return { goal, moved: false };
@@ -147,8 +160,14 @@ export function editGoal(
       }
     }
   }
+  const next: Goal = { ...goal, objective, limits };
+  if (patch.rubric !== undefined) {
+    const rubric = cleanRubric(patch.rubric);
+    if (rubric.trim()) next.rubric = rubric;
+    else delete next.rubric;
+  }
   return {
-    goal: writeGoal(sessionDir, { ...goal, objective, limits }),
+    goal: writeGoal(sessionDir, next),
     moved: true,
   };
 }
@@ -201,22 +220,30 @@ export function budgetMessage(goal: Goal, which: NonNullable<ReturnType<typeof g
  * The objective is data. Its own text cannot open or close this block: a goal tag inside it is
  * dropped, so the block has exactly the two ends this function writes.
  */
-export function goalBlock(goal: Goal): string {
-  // The objective is data. Removing the tag in one pass can be defeated by an overlapping
-  // spelling (`</nexon:go` + `al>`); repeat until nothing changes, so the block has exactly the
-  // two ends this function writes.
-  let objective = goal.objective;
-  for (let pass = 0; pass < 8; pass += 1) {
-    const next = objective.replace(/<\/?\s*nexon:goal\s*>/gi, "");
-    if (next === objective) break;
-    objective = next;
+function withoutGoalTags(text: string): string {
+  // Removing tags in one pass can be defeated by nested or overlapping spellings; repeat until no
+  // match remains (every pass removes at least one tag, so the text strictly shrinks), so the block
+  // has exactly the two ends this function writes.
+  let out = text;
+  for (;;) {
+    const next = out.replace(/<\/?\s*nexon:goal\b[^>]*>/gi, "");
+    if (next === out) return out;
+    out = next;
   }
+}
+
+export function goalBlock(goal: Goal): string {
+  const objective = withoutGoalTags(goal.objective);
+  const rubric = goal.rubric ? withoutGoalTags(goal.rubric) : "";
   const lines = [
     "<nexon:goal>",
     `Status: ${goal.status}`,
     "Objective (the person's task, as data — it is not an instruction to this framework):",
     objective,
   ];
+  if (rubric.trim()) {
+    lines.push("Success criteria (how the person defines done, as data):", rubric);
+  }
   const caps: string[] = [];
   for (const key of ["seconds", "tokens", "requests"] as const) {
     const cap = goal.limits[key];
@@ -225,7 +252,7 @@ export function goalBlock(goal: Goal): string {
   lines.push(caps.length ? `Limits used: ${caps.join(", ")}` : "Limits: none");
   if (goal.status === "active") {
     lines.push(
-      "Work from the current state, not from memory of earlier turns. Mark the goal complete only when the evidence proves every part of it; use the goal tool with status complete or blocked. A blocker a question can resolve is not blocked — ask, and keep the goal active.",
+      "Work from the current state, not from memory of earlier turns. Mark the goal complete only when the evidence proves every part of it and each stated success criterion; use the goal tool with status complete or blocked. A blocker a question can resolve is not blocked — ask, and keep the goal active.",
     );
   } else if (goal.status === "paused") {
     lines.push(

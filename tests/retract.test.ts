@@ -11,6 +11,7 @@ import { startServer } from "../src/server.js";
 import type { Provider } from "../src/provider.js";
 import type { ChatMessage, Config, ModelReply } from "../src/types.js";
 import { isControllerCall } from "./fixtures/naming.js";
+import { isInjectedContext } from "./fixtures/messages.js";
 
 const usage = { promptTokens: 10, completionTokens: 5, cachedPromptTokens: 0 };
 
@@ -204,7 +205,7 @@ test("retract: the next message does not see what was taken back", async () => {
   assert.equal((await f.controller.retract(n)).ok, true);
   const events = await turn(f, "three");
   const last = f.provider.seen.at(-1) ?? [];
-  assert.deepEqual(last.filter((m) => m.role === "user").map((m) => String(m.content ?? "")), ["three"],
+  assert.deepEqual(last.filter((m) => m.role === "user" && !isInjectedContext(m)).map((m) => String(m.content ?? "")), ["three"],
     "the taken-back messages are not in the next call");
   assert.ok(askedIn(events) > n, "the next message gets a number of its own");
   cleanup(f);

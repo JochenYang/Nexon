@@ -1441,6 +1441,7 @@ export class WebHub {
   }
 
   close(): void {
+    if (this.closed) return;
     this.closed = true;
     this.scheduler.stop();
     for (const c of this.controllers.values()) c.close();
@@ -1477,6 +1478,29 @@ function json(res: http.ServerResponse, status: number, body: unknown): void {
 function text(res: http.ServerResponse, status: number, body: string, type = "text/plain; charset=utf-8", headers: Record<string, string> = {}): void {
   res.writeHead(status, { "Content-Type": type, "Cache-Control": "no-store", ...headers });
   res.end(body);
+}
+
+/** The Host header of a request this service should accept: loopback on either supported name. */
+function localHostHeader(value: string | undefined): boolean {
+  if (typeof value !== "string") return false;
+  const match = /^(127\.0\.0\.1|localhost)(?::(\d{1,5}))?$/i.exec(value.trim());
+  if (!match) return false;
+  if (match[2] !== undefined) {
+    const port = Number(match[2]);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+  }
+  return true;
+}
+
+/** Whether an Origin header names this same local service, host and port included. */
+function localOriginHeader(origin: string, host: string | undefined): boolean {
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== "http:") return false;
+    return parsed.host.toLowerCase() === String(host ?? "").trim().toLowerCase();
+  } catch {
+    return false;
+  }
 }
 
 function cookieToken(req: http.IncomingMessage): string | null {
@@ -1673,6 +1697,11 @@ function bootScript(hub: WebHub): string {
 
 async function handle(req: http.IncomingMessage, res: http.ServerResponse, hub: WebHub): Promise<void> {
   hub.lastActive = Date.now();
+  // Only this machine's loopback names may address the service: a request that arrived under a
+  // rebound DNS name is refused before its token is even looked at.
+  if (!localHostHeader(req.headers.host)) {
+    return text(res, 403, "This service only answers requests addressed to this machine.\n");
+  }
   const url = new URL(req.url ?? "/", "http://127.0.0.1");
   const parts = url.pathname.split("/").filter(Boolean);
 
@@ -1685,9 +1714,25 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, hub: 
     });
   }
 
-  const token = cookieToken(req) ?? (req.headers.authorization?.replace(/^Bearer /, "") ?? null);
+  const cookieAuth = cookieToken(req);
+  const bearerAuth = req.headers.authorization?.startsWith("Bearer ") ? req.headers.authorization.slice("Bearer ".length) : null;
+  const token = cookieAuth ?? bearerAuth;
   if (token !== hub.token) {
     return text(res, 403, "Open Nexon with the address `nexon web` printed; this one carries no sign-in.\n");
+  }
+  // A write must come from this page. A browser sends Origin on every state-changing request; a
+  // cookie-signed request without it is exactly what a cross-site form post looks like. Scripts
+  // and the desktop's main process carry an explicit Bearer token instead and need no Origin.
+  const writeMethod = req.method === "POST" || req.method === "PUT" || req.method === "PATCH" || req.method === "DELETE";
+  if (writeMethod) {
+    const origin = req.headers.origin;
+    if (origin !== undefined) {
+      if (!localOriginHeader(origin, req.headers.host)) {
+        return text(res, 403, "This request comes from another site.\n");
+      }
+    } else if (cookieAuth === hub.token) {
+      return text(res, 403, "A request signed in by cookie must name this site in Origin.\n");
+    }
   }
 
   if (req.method === "GET" && parts.length === 0) return staticFile(res, hub.webDir, "/index.html");

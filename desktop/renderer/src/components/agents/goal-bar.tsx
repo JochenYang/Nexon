@@ -14,6 +14,8 @@ import { cn } from "@/lib/utils";
 export interface GoalBarGoal {
   objective: string;
   status: "active" | "paused" | "complete" | "blocked";
+  /** What must be true for the goal to count as done, when the goal states it. */
+  rubric?: string;
   /** Usage against each stated cap, already worded for the page. */
   usage: string[];
 }
@@ -21,6 +23,7 @@ export interface GoalBarGoal {
 export function GoalBar({
   goal,
   title,
+  criteriaLabel,
   statusLabel,
   pauseLabel,
   resumeLabel,
@@ -30,6 +33,8 @@ export function GoalBar({
   goal: GoalBarGoal;
   /** The word for the goal itself, above the objective. */
   title: string;
+  /** The label before the goal's success criteria when expanded. */
+  criteriaLabel: string;
   /** How the goal's status reads, in the page's words. */
   statusLabel: string;
   pauseLabel: string;
@@ -51,7 +56,7 @@ export function GoalBar({
       <button
         type="button"
         onClick={() => setExpanded((open) => !open)}
-        title={goal.objective}
+        title={goal.rubric ? `${goal.objective}\n\n${criteriaLabel}: ${goal.rubric}` : goal.objective}
         aria-expanded={expanded}
         className="min-w-0 flex-1 text-left outline-none"
       >
@@ -63,6 +68,12 @@ export function GoalBar({
           {statusLabel}
           {goal.usage.length > 0 ? ` · ${goal.usage.join(" · ")}` : ""}
         </div>
+        {expanded && goal.rubric ? (
+          <div className="mt-1 whitespace-pre-wrap break-words text-xs text-muted-foreground">
+            <span className="font-medium text-foreground">{criteriaLabel}: </span>
+            {goal.rubric}
+          </div>
+        ) : null}
       </button>
       {goal.status === "active" ? (
         <TooltipButton label={pauseLabel} onClick={() => onAction("pause")} className="shrink-0">

@@ -121,11 +121,11 @@ const holdsOn = (contents) => (contents ? heldNavigations.get(contents) ?? 0 : 0
 
 // How to run the CLI: NEXON_BIN names an entry file; a built checkout uses dist/cli.js; a source checkout uses tsx.
 function findNexon() {
-  if (process.env.NEXON_BIN) return { command: process.execPath, args: [process.env.NEXON_BIN, "web", "--background"] };
+  if (process.env.NEXON_BIN) return { command: process.execPath, args: [process.env.NEXON_BIN, "web", "--background", "--exit-with-parent"] };
   const root = path.join(__dirname, "..");
   const compiled = path.join(root, "dist", "cli.js");
-  if (fs.existsSync(compiled)) return { command: process.execPath, args: [compiled, "web", "--background"] };
-  return { command: process.execPath, args: ["--import", "tsx", path.join(root, "src", "cli.ts"), "web", "--background"] };
+  if (fs.existsSync(compiled)) return { command: process.execPath, args: [compiled, "web", "--background", "--exit-with-parent"] };
+  return { command: process.execPath, args: ["--import", "tsx", path.join(root, "src", "cli.ts"), "web", "--background", "--exit-with-parent"] };
 }
 
 const statePath = () => path.join(app.getPath("userData"), "state.json");
@@ -365,7 +365,9 @@ function startServer(bin) {
   return new Promise((resolve, reject) => {
     let out = "", err = "";
     const run = spawn(bin.command, bin.args, {
-      cwd: lastFolder(), stdio: ["ignore", "pipe", "pipe"],
+      // stdin is the pipe the service watches: when this app goes away, even by being killed, the
+      // pipe closes and the service exits instead of staying behind holding the record.
+      cwd: lastFolder(), stdio: ["pipe", "pipe", "pipe"],
       // In a packaged app process.execPath is Electron itself; this makes it run the CLI as Node.
       env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
     });

@@ -146,6 +146,8 @@ export interface SshConnectionState {
 export interface GoalState {
   objective: string;
   status: "active" | "paused" | "complete" | "blocked";
+  /** What must be true for the goal to count as done, when the goal states it. */
+  rubric?: string;
   limits: { seconds?: number; tokens?: number; requests?: number };
   usage: { seconds: number; tokens: number; requests: number };
 }

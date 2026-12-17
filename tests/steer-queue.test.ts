@@ -10,6 +10,7 @@ import { SessionStore } from "../src/session.js";
 import type { Provider } from "../src/provider.js";
 import type { ChatMessage, Config, ModelReply } from "../src/types.js";
 import { isControllerCall } from "./fixtures/naming.js";
+import { isInjectedContext } from "./fixtures/messages.js";
 
 /**
  * What the person says while the model works is never lost. It is read on the next call; when the
@@ -28,7 +29,7 @@ function tmp(): string {
 }
 
 const userTexts = (messages: ChatMessage[]): string[] =>
-  messages.filter((m) => m.role === "user").map((m) => String(m.content ?? ""));
+  messages.filter((m) => m.role === "user" && !isInjectedContext(m)).map((m) => String(m.content ?? ""));
 
 test("a message steered while the last answer is written is read by one more call", async () => {
   const dir = tmp();

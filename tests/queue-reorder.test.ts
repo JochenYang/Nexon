@@ -10,6 +10,7 @@ import { startServer, type RunningServer } from "../src/server.js";
 import type { Provider } from "../src/provider.js";
 import type { ChatMessage, ModelReply } from "../src/types.js";
 import { isControllerCall } from "./fixtures/naming.js";
+import { isInjectedContext } from "./fixtures/messages.js";
 
 /**
  * The queue while a turn runs can be reordered, and one message can be sent into the current turn
@@ -37,7 +38,8 @@ function tmp(prefix: string): string {
 }
 
 function userTexts(messages: ChatMessage[]): string[] {
-  return messages.filter((message) => message.role === "user").map((message) => String(message.content ?? ""));
+  return messages.filter((message) => message.role === "user" && !isInjectedContext(message))
+    .map((message) => String(message.content ?? ""));
 }
 
 /** A provider that holds its first turn until the test has finished arranging the queue. */

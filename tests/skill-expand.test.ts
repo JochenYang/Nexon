@@ -9,6 +9,7 @@ import { SessionStore } from "../src/session.js";
 import type { Provider } from "../src/provider.js";
 import type { ChatMessage, ModelReply } from "../src/types.js";
 import { isNamingCall } from "./fixtures/naming.js";
+import { lastPersonText } from "./fixtures/messages.js";
 
 const usage = { promptTokens: 1, completionTokens: 1, cachedPromptTokens: 0 };
 
@@ -26,8 +27,7 @@ function recordingProvider(seen: ChatMessage[][]): Provider {
 
 /** The message the model is being asked to answer now: the last one the person wrote. */
 function lastUserText(messages: ChatMessage[]): string {
-  const users = messages.filter((row) => row.role === "user");
-  return String(users[users.length - 1]?.content ?? "");
+  return lastPersonText(messages);
 }
 
 test("a leading $skill is expanded before the model sees the message; an unknown one is not", async () => {

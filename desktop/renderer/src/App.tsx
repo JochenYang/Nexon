@@ -3457,8 +3457,9 @@ function Workbench({ settings, changeSetting }: {
               {sessionGoal ? (
                 <div className="mb-2 w-full">
                   <GoalBar
-                    goal={{ objective: sessionGoal.objective, status: sessionGoal.status, usage: goalUsage }}
+                    goal={{ objective: sessionGoal.objective, status: sessionGoal.status, rubric: sessionGoal.rubric, usage: goalUsage }}
                     title={t("goalTitle")}
+                    criteriaLabel={t("goalCriteria")}
                     statusLabel={t(sessionGoal.status === "active" ? "goalStatusActive"
                       : sessionGoal.status === "paused" ? "goalStatusPaused"
                         : sessionGoal.status === "complete" ? "goalStatusComplete" : "goalStatusBlocked")}
@@ -5342,12 +5343,12 @@ const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, atta
       }
     : undefined;
   // What the turn did, as stretches of work: the calls it ran without an answer between them, with
-  // the thoughts they had. Two or more calls fold into one line — a thought between them does not
-  // cut the fold in two — while a lone call is drawn as itself, so it is never hidden behind a
-  // summary. Everything else (the notes, the changed files, the reply) stays where it happened.
+  // the thoughts they had. Any stretch with more than one row — two calls, or a call with the
+  // thought that led to it — folds into one line, so the same work never changes shape just
+  // because it happened to contain one call. A lone call with no thought is drawn as itself.
   const runs = stepRuns(shown);
   const runAt = new Map(runs
-    .filter((run) => run.tools > 1)
+    .filter((run) => run.rows.length > 1)
     .flatMap((run) => run.rows.map((row) => [row.index, run] as const)));
   return (
     <div
@@ -5633,7 +5634,7 @@ function SubagentTrace({ sessionId, agentId }: { sessionId: string | null; agent
   );
   const runs = stepRuns(settled);
   const runAt = new Map(runs
-    .filter((run) => run.tools > 1)
+    .filter((run) => run.rows.length > 1)
     .flatMap((run) => run.rows.map((row) => [row.index, run] as const)));
   const task = settled.find((row) => row.kind === "user");
   return (

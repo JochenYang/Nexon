@@ -174,14 +174,17 @@ async function reusable(home: string, record: WebRecord | null): Promise<WebRead
   return { record, warning: null };
 }
 
+async function existingBackground(home: string): Promise<Background | null> {
+  const running = await reusable(home, storedRecord(home));
+  if (running.warning) process.stderr.write(running.warning + "\n");
+  if (!running.record) return null;
+  return { url: running.record.url, stale: running.stale === true, started: false, pid: Number(running.record.pid) || 0 };
+}
+
 async function ensureBackground(): Promise<Background> {
   const home = nexonHome();
-  const existing = storedRecord(home);
-  const running = await reusable(home, existing);
-  if (running.warning) process.stderr.write(running.warning + "\n");
-  if (running.record) {
-    return { url: running.record.url, stale: running.stale === true, started: false, pid: Number(running.record.pid) || 0 };
-  }
+  const reused = await existingBackground(home);
+  if (reused) return reused;
   const run = entry();
   // The daemon's stdout carries its address to this process alone, over a pipe no other account can
   // write to: the address is taken from there, never from `web.json`, which anyone who can write the
@@ -249,6 +252,20 @@ async function ensureBackground(): Promise<Background> {
   );
 }
 
+/**
+ * Removes the record when it still belongs to this daemon. A file another process wrote is left
+ * alone: stopping this process must never delete the address of a service that is still running.
+ */
+export function removeWebRecord(home: string, pid: number = process.pid): void {
+  try {
+    const record = storedRecord(home);
+    if (record && Number(record.pid) !== pid) return;
+    fs.unlinkSync(webFile(home));
+  } catch {
+    // Already gone, or written by somebody else.
+  }
+}
+
 /** Write `web.json` with its ACL applied before the token is written. Exported for tests. */
 export function writeWebRecord(home: string, url: string): void {
   const record: WebRecord = { url, pid: process.pid, started: Date.now() };
@@ -283,6 +300,43 @@ export async function runWeb(args: string[]): Promise<void> {
     return at >= 0 ? args[at + 1] : undefined;
   };
   if (flag("--background")) {
+    if (flag("--exit-with-parent")) {
+      // The desktop starts this process with a pipe on stdin and keeps its end open. When the
+      // window is killed that pipe closes, and this process exits without leaving an orphan.
+      surviveClosedPipe(process.stdout);
+      surviveClosedPipe(process.stderr);
+      const home = nexonHome();
+      let service: Background | null;
+      try {
+        service = await existingBackground(home);
+      } catch (err) {
+        console.error(`nexon web: ${err instanceof Error ? err.message : String(err)}`);
+        process.exitCode = 1;
+        return;
+      }
+      if (service) {
+        // Another service answered; this handshake process has no reason to stay alive.
+        await new Promise<void>((resolve) => process.stdout.write(JSON.stringify(service) + "\n", () => resolve()));
+        process.exit(process.exitCode ?? 0);
+      }
+      let running: Awaited<ReturnType<typeof startServer>> | null = null;
+      try {
+        running = await startServer({ port: 0 });
+        writeWebRecord(home, running.url);
+      } catch (err) {
+        if (running) {
+          running.hub.close();
+          running.http.close();
+        }
+        console.error(`nexon web: ${err instanceof Error ? err.message : String(err)}`);
+        process.exitCode = 1;
+        return;
+      }
+      const started: Background = { url: running.url, stale: false, started: true, pid: process.pid };
+      await new Promise<void>((resolve) => process.stdout.write(JSON.stringify(started) + "\n", () => resolve()));
+      keepServing(running, home, { watchParent: true });
+      return;
+    }
     let service: Background;
     try {
       service = await ensureBackground();
@@ -336,21 +390,52 @@ export async function runWeb(args: string[]): Promise<void> {
     }
   }
 
-  // The background service ends by itself once nothing has asked for it for ten minutes.
-  const idle = setInterval(() => {
-    if (Date.now() - running.hub.lastActive < 10 * 60_000 || running.hub.busy()) return;
-    clearInterval(idle);
-    running.hub.close();
-    running.http.close(() => process.exit(0));
-    setTimeout(() => process.exit(0), 2000).unref();
-  }, 30_000);
-  idle.unref();
+  keepServing(running, nexonHome(), { watchParent: flag("--exit-with-parent") });
+}
 
+/**
+ * Runs a server started in this process until it is stopped: /api/shutdown, a signal, the idle
+ * limit, or — with `watchParent` — the closing of the stdin pipe the desktop started it with.
+ */
+function keepServing(
+  running: Awaited<ReturnType<typeof startServer>>,
+  home: string,
+  opts: { watchParent?: boolean } = {},
+): void {
+  let stopped = false;
   const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    clearInterval(idle);
+    removeWebRecord(home, process.pid);
     running.hub.close();
     running.http.close(() => process.exit(0));
     setTimeout(() => process.exit(0), 2000).unref();
   };
+  // The desktop asks the service to close through /api/shutdown; the process must exit too, or
+  // the stdin pipe would keep it alive after its record is gone.
+  const shutdown = running.hub.onShutdown;
+  running.hub.onShutdown = () => {
+    shutdown?.();
+    stop();
+  };
+  // The background service ends by itself once nothing has asked for it for ten minutes.
+  const idle = setInterval(() => {
+    if (Date.now() - running.hub.lastActive < 10 * 60_000 || running.hub.busy()) return;
+    stop();
+  }, 30_000);
+  idle.unref();
+  if (opts.watchParent) {
+    // stdin is the pipe the parent (the desktop shell) holds open. Its closing is the parent gone.
+    try {
+      process.stdin.resume();
+      process.stdin.on("end", stop);
+      process.stdin.on("close", stop);
+      process.stdin.on("error", stop);
+    } catch {
+      stop();
+    }
+  }
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
 }

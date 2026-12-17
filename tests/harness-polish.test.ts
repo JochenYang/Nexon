@@ -206,6 +206,18 @@ test("controller turns fire UserPromptSubmit and SessionEnd, and an overflow fol
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
     assert.match(fs.readFileSync(marker, "utf8"), /SessionEnd/, "closing the session fires SessionEnd");
+    // A second close is a no-op: /api/shutdown can reach close through both the hub and the process stop.
+    const again = new SessionController({ id: record.id, cwd, store, provider });
+    await (again as unknown as { runTurn: (text: string) => Promise<void> }).runTurn("hello");
+    const before = (fs.readFileSync(marker, "utf8").match(/SessionEnd/g) ?? []).length;
+    again.close();
+    again.close();
+    for (let wait = 0; wait < 100; wait += 1) {
+      if ((fs.readFileSync(marker, "utf8").match(/SessionEnd/g) ?? []).length > before) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.equal((fs.readFileSync(marker, "utf8").match(/SessionEnd/g) ?? []).length, before + 1,
+      "a repeated close fires SessionEnd once");
   } finally {
     controller?.close();
     fs.rmSync(home, { recursive: true, force: true });

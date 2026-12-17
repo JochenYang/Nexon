@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { RUNTIME_PROMPT, memoryContextText, AGENT_TOOL, AGENT_TOOL_NAME, GOAL_TOOL, GOAL_TOOL_NAME, BASH_TOOL, ON_DEMAND_TOOL_NOTE, SEND_MESSAGE_TOOL, SEND_MESSAGE_TOOL_NAME, TOOL_SEARCH_NAME, TOOL_SEARCH_TOOL, SKILL_SEARCH_NAME, SKILL_SEARCH_TOOL, CODE_TOOL_NAME, CODE_TOOL, withLimits, withSshNote, type PromptLimits } from "./prompt.js";
+import { environmentContextText } from "./environment.js";
 import { parseCodeArguments, runCodeProgram } from "./code-runner.js";
 import { addGoalUsage, budgetMessage, clearGoal, editGoal, goalBlock, goalBudgetReached, readGoal, sanitizeLimits, setGoalPaused, writeGoal } from "./goal.js";
 import { loadConfig, newMeta, costOf, statusLine } from "./config.js";
@@ -2102,17 +2103,22 @@ export class Agent {
       }
     } else if (action === "edit") {
       const objective = typeof args.objective === "string" ? args.objective.trim() : undefined;
+      const rubricProvided = args.rubric !== undefined;
+      const rubric = typeof args.rubric === "string" ? args.rubric : "";
       const patchLimits = args.seconds !== undefined || args.tokens !== undefined || args.requests !== undefined
         ? sanitizeLimits({ seconds: args.seconds, tokens: args.tokens, requests: args.requests })
         : undefined;
       if (!current) {
         text = `[${GOAL_TOOL_NAME}] no goal is set; nothing changed.`;
         ok = false;
-      } else if (objective === undefined && patchLimits === undefined) {
-        text = `[${GOAL_TOOL_NAME}] edit needs a new objective or a cap to change.`;
+      } else if (rubricProvided && typeof args.rubric !== "string") {
+        text = `[${GOAL_TOOL_NAME}] rubric must be a string; nothing changed.`;
+        ok = false;
+      } else if (objective === undefined && patchLimits === undefined && !rubricProvided) {
+        text = `[${GOAL_TOOL_NAME}] edit needs a new objective, success criteria or a cap to change.`;
         ok = false;
       } else {
-        const { goal, moved } = editGoal(this.sessionDir, { objective, limits: patchLimits });
+        const { goal, moved } = editGoal(this.sessionDir, { objective, limits: patchLimits, ...(rubricProvided ? { rubric } : {}) });
         if (!moved) {
           text = `[${GOAL_TOOL_NAME}] this goal is ${current.status}; a finished goal cannot be edited.`;
           ok = false;
@@ -2137,6 +2143,9 @@ export class Agent {
       if (!objective) {
         text = `[${GOAL_TOOL_NAME}] set needs the objective, in the person's own words.`;
         ok = false;
+      } else if (args.rubric !== undefined && typeof args.rubric !== "string") {
+        text = `[${GOAL_TOOL_NAME}] rubric must be a string; nothing changed.`;
+        ok = false;
       } else if (current && current.status !== "complete") {
         // A goal that is still unfinished keeps its usage: setting it again must not hand the
         // work back its whole budget. Only a completed goal is replaced.
@@ -2144,11 +2153,13 @@ export class Agent {
         ok = false;
       } else {
         const now = Date.now();
+        const rubric = typeof args.rubric === "string" ? args.rubric.trim() : "";
         const goal = writeGoal(this.sessionDir, {
           objective,
           status: "active",
           limits: sanitizeLimits({ seconds: args.seconds, tokens: args.tokens, requests: args.requests }),
           usage: { seconds: 0, tokens: 0, requests: 0 },
+          ...(rubric ? { rubric } : {}),
           createdAt: now,
           updatedAt: now,
         });
@@ -2192,11 +2203,12 @@ export class Agent {
   }
 
   /**
-   * The memory block as its own last context message: the system prompt and the history before it
-   * stay byte-stable between turns, so a memory update only changes the tail of the next request.
+   * The context blocks (environment, memory) as one last message: the system prompt and the
+   * history before them stay byte-stable between turns, so a changed block only moves the tail of
+   * the next request.
    */
-  private withMemory(messages: ChatMessage[], memoryText: string): ChatMessage[] {
-    return memoryText ? [...messages, { role: "user", content: memoryText }] : messages;
+  private withContext(messages: ChatMessage[], contextText: string): ChatMessage[] {
+    return contextText ? [...messages, { role: "user", content: contextText }] : messages;
   }
 
   /** The memory block for this session, read fresh; empty when the folder is not trusted. */
@@ -2206,6 +2218,18 @@ export class Agent {
       cwd: this.cfg.workdir,
       ...(this.memoryScope === "global" ? { scope: "global" as const } : {}),
     });
+  }
+
+  /**
+   * The trailing context for one turn: environment first, then memory when the folder is trusted.
+   * Read once per turn so every call in that turn shares the same tail.
+   */
+  private contextText(): string {
+    const ssh = this.sshTarget();
+    const environment = ssh
+      ? environmentContextText({ workdir: ssh.remoteCwd, remote: ssh.alias })
+      : environmentContextText({ workdir: this.cfg.workdir });
+    return [environment, this.memoryText()].filter(Boolean).join("\n\n");
   }
   /**
    * Hand a task to a fresh-context sub-agent and bring its report back. The child runs in this
@@ -2574,6 +2598,7 @@ export class Agent {
     const startedMs = Date.now();
     const result = await runReview(profile.provider, profile.cfg, this.transcript.get(), {
       signal, kind: "tool", seesImages: profile.seesImages,
+      goal: readGoal(this.sessionDir),
       ...(profile.maxChars !== undefined ? { maxChars: profile.maxChars } : {}),
     });
     const durationMs = Date.now() - startedMs;
@@ -2646,6 +2671,7 @@ export class Agent {
     const startedMs = Date.now();
     const result = await runReview(profile.provider, profile.cfg, this.transcript.get(), {
       signal, kind, seesImages: profile.seesImages,
+      goal: readGoal(this.sessionDir),
       ...(profile.maxChars !== undefined ? { maxChars: profile.maxChars } : {}),
     });
     const durationMs = Date.now() - startedMs;
@@ -3126,12 +3152,12 @@ export class Agent {
    * transcript and no stream event reaches the page. It uses the tool list captured for this turn,
    * so a settings change cannot make the prefix differ from the main request's.
    */
-  private foldPrefixSummarizer(offered: unknown[], memoryText: string): FoldPrefixSummarizer | undefined {
+  private foldPrefixSummarizer(offered: unknown[], contextText: string): FoldPrefixSummarizer | undefined {
     if (!this.injectedProvider) return undefined;
-    return (instruction) => this.writeSummaryOnPrefix(instruction, offered, memoryText);
+    return (instruction) => this.writeSummaryOnPrefix(instruction, offered, contextText);
   }
 
-  private async writeSummaryOnPrefix(instruction: string, offered: unknown[], memoryText: string): Promise<string> {
+  private async writeSummaryOnPrefix(instruction: string, offered: unknown[], contextText: string): Promise<string> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 60_000);
     const forward = () => controller.abort();
@@ -3144,7 +3170,7 @@ export class Agent {
     const startedAt = Date.now();
     try {
       const messages: ChatMessage[] = [
-        ...this.withMemory(this.withGoal(this.transcript.get()), memoryText),
+        ...this.withGoal(this.withContext(this.transcript.get(), contextText)),
         { role: "user", content: instruction },
       ];
       const maxRetries = this.configuredMaxRetries();
@@ -3272,7 +3298,7 @@ export class Agent {
    * starts below it. This is the same fold overflow recovery uses. The page is told when the fold
    * starts and how it ended — done, nothing to fold, or failed — so its line never stays pending.
    */
-  private async compactWhenUsageHigh(usage: number, offered: unknown[], memoryText: string): Promise<boolean> {
+  private async compactWhenUsageHigh(usage: number, offered: unknown[], contextText: string): Promise<boolean> {
     const window = this.cfg.contextWindow;
     const threshold = this.compactThreshold();
     if (threshold <= 0 || usage < threshold) return false;
@@ -3281,7 +3307,7 @@ export class Agent {
     let result: Awaited<ReturnType<typeof compactTranscript>>;
     try {
       const prefixSummarizer = window > 0 && usage < window
-        ? this.foldPrefixSummarizer(offered, memoryText)
+        ? this.foldPrefixSummarizer(offered, contextText)
         : undefined;
       result = await compactTranscript(
         this.transcript.get(), this.cfg.compactionKeepRecent, this.summarizer, prefixSummarizer,
@@ -3321,7 +3347,7 @@ export class Agent {
         this.promptLimits(),
         { ...(this.sessionKind === "assistant" ? { assistant: true } : {}) },
         this.loadingOn(),
-        // Memory travels as the last context message (withMemory), not inside the system prompt.
+        // Environment and memory travel as the last context message (withContext), not inside the system prompt.
         true,
       ) + (this.reviewOffered() ? `\n\n${REVIEW_NOTE}` : "") + this.globalInstructionsNote() + this.extraDirsNote() + this.promptSuffixText, sshNow),
     };
@@ -3443,8 +3469,8 @@ export class Agent {
       this.writeResultReport("failed", finalReply || lastReply);
       return { reply: stopped, meta: this.meta, status: "token_budget" };
     };
-    // The memory block is read once per turn and sent as the last context message of each call.
-    const memoryText = this.memoryText();
+    // Environment and memory are read once per turn and sent as the last context message of each call.
+    const contextText = this.contextText();
     // How many tool rounds apart automatic reviews run, read once per turn like the settings above.
     const reviewEvery = this.reviewEverySteps();
     // The conversation as the provider last accepted it. Null until a call has worked: an edit
@@ -3501,7 +3527,7 @@ export class Agent {
           const preThreshold = this.compactThreshold();
           const preUsage = preThreshold > 0 ? this.contextTokens() : 0;
           if (preThreshold > 0 && preUsage >= preThreshold) {
-            if (await this.compactWhenUsageHigh(preUsage, this.tools(), memoryText)) {
+            if (await this.compactWhenUsageHigh(preUsage, this.tools(), contextText)) {
               if (accepted !== null) accepted = this.transcript.snapshot();
               if (controller.signal.aborted) {
                 this.observe("interrupted", {});
@@ -3578,10 +3604,10 @@ export class Agent {
             firstContentMs = undefined;
             estimateAtCall = this.transcript.estimateTokens();
             thought = "";
-            const sent = this.withMemory(this.withGoal(this.transcript.get()), memoryText);
+            const sent = this.withGoal(this.withContext(this.transcript.get(), contextText));
             const offered = this.tools();
             offeredTools = offered;
-            prefixInfo = this.requestPrefix(sent, offered, memoryText ? 1 : 0);
+            prefixInfo = this.requestPrefix(sent, offered, contextText ? 1 : 0);
             const maxRetries = this.configuredMaxRetries();
             const retryBudgetMs = this.configuredRetryBudgetMs();
             reply = await this.provider.chat(sent, offered, this.cfg, (e) => {
@@ -3777,7 +3803,7 @@ export class Agent {
         if (autoCompact && await this.compactWhenUsageHigh(
           reply.usage.promptTokens > 0 ? reply.usage.promptTokens : this.contextTokens(),
           offeredTools,
-          memoryText,
+          contextText,
         )) {
           foldedSinceLastCall = true;
           // The fold is this harness's own doing, so a conversation the provider later refuses goes

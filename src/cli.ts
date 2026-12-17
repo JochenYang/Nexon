@@ -145,8 +145,9 @@ if (args[0] === "web") {
   const { runWeb } = await import("./web.js");
   await runWeb(args.slice(1));
   // The background mode prints an address and ends; the page's own server keeps running in its own process.
+  // With --exit-with-parent this process itself is the server the desktop holds, so it stays alive.
   // A handshake that failed has already said why, and must not leave exit status 0 behind.
-  if (args.includes("--background")) process.exit(process.exitCode ?? 0);
+  if (args.includes("--background") && !args.includes("--exit-with-parent")) process.exit(process.exitCode ?? 0);
 } else if (args[0] === "stats" || args[0] === "doctor" || args[0] === "gc" || args[0] === "update") {
   if (help) {
     console.log(usage());
