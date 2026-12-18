@@ -408,9 +408,18 @@ function keepServing(
     stopped = true;
     clearInterval(idle);
     removeWebRecord(home, process.pid);
-    running.hub.close();
-    running.http.close(() => process.exit(0));
-    setTimeout(() => process.exit(0), 2000).unref();
+    // Close the hub first (background tasks, terminals, the computer helper and MCP children), then
+    // the listener. The old path exited on the HTTP callback before MCP transports finished
+    // closing, which could leave their child processes behind.
+    const closing = Promise.resolve(running.hub.close()).catch(() => undefined);
+    try {
+      running.http.close(() => {});
+      running.http.closeAllConnections?.();
+    } catch { /* already closed */ }
+    // A hard deadline: a child that refuses to close must not keep the app open.
+    const deadline = setTimeout(() => process.exit(0), 2000);
+    deadline.unref();
+    void closing.then(() => process.exit(0));
   };
   // The desktop asks the service to close through /api/shutdown; the process must exit too, or
   // the stdin pipe would keep it alive after its record is gone.

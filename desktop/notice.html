@@ -81,8 +81,8 @@ const LIFE = 7000, MOST = 3;
 const stack = document.getElementById("stack");
 const bridge = window.nexonNotice;
 const WORDS = {
-  en: { done: "Reply is ready", now: "now", close: "Dismiss", stopped: "Stopped" },
-  zh: { done: "回复已完成", now: "刚刚", close: "关闭", stopped: "已停止" },
+  en: { done: "Reply is ready", task: "Background task finished", now: "now", close: "Dismiss", stopped: "Stopped" },
+  zh: { done: "回复已完成", task: "后台任务已完成", now: "刚刚", close: "关闭", stopped: "已停止" },
 };
 const CHECK = '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"'
   + ' stroke-linejoin="round"><path d="M3 6.4 5.1 8.4 9 3.9"/></svg>';
@@ -168,7 +168,8 @@ function show(note) {
   art.append(icon, mark);
   const text = el("div", "text"), head = el("div", "head"), status = el("div", "status");
   head.append(el("span", "title", note.title || "Nexon"), el("span", "when", words.now));
-  status.append(el("span", "body", note.ok ? words.done : (note.body || words.stopped)));
+  const doneText = note.kind === "task" ? (words.task || words.done) : words.done;
+  status.append(el("span", "body", note.ok ? doneText : (note.body || words.stopped)));
   text.append(head, status);
   const close = el("button", "close");
   close.dataset.tip = words.close;

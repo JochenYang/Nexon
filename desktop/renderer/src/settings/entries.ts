@@ -37,7 +37,7 @@ function page(id: SettingsPageId, file: string, rows: Array<[SettingsStringKey, 
 
 /** The pages in the order the sidebar shows them; a search result follows it. */
 export const SETTINGS_PAGE_ORDER: readonly SettingsPageId[] = [
-  "general", "appearance", "shortcuts", "terminal", "updates",
+  "general", "appearance", "shortcuts", "terminal", "updates", "notifications",
   "models", "subagents", "team",
   "personalization", "memory",
   "browser", "computer", "remote",
@@ -52,6 +52,7 @@ export const SETTINGS_PAGE_TITLE: Record<SettingsPageId, SettingsStringKey> = {
   shortcuts: "pageShortcuts",
   terminal: "pageTerminal",
   updates: "pageUpdates",
+  notifications: "pageNotifications",
   models: "pageModels",
   subagents: "pageSubagents",
   team: "pageTeam",
@@ -86,8 +87,6 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["modelRetryBudget", ["retry", "budget", "timeout", "duration", "minutes", "重试", "时间", "超时"]],
     ["showThinking", ["thinking", "reasoning", "thought", "思考", "推理"]],
     ["runningSend", ["steer", "queue", "interrupt", "while running", "运行"]],
-    ["cardAttention", ["attention", "提醒"]],
-    ["notify", ["notification", "toast", "flash", "通知"]],
     ["cardLanguage", ["locale", "语言"]],
     ["language", ["locale", "english", "中文", "语言"]],
   ]),
@@ -99,6 +98,12 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["updateStatus", ["status", "download", "状态", "下载"]],
     ["checkUpdates", ["version", "upgrade", "更新", "检查"]],
     ["updateLastChecked", ["checked", "time", "检查", "时间"]],
+  ]),
+  ...page("notifications", "notifications.tsx", [
+    ["cardAttention", ["attention", "notice", "提醒", "通知"]],
+    ["notify", ["notification", "toast", "flash", "通知"]],
+    ["notifyTasks", ["task", "background", "后台", "任务"]],
+    ["notifySound", ["sound", "chime", "audio", "声音", "提示音"]],
   ]),
   ...page("advanced", "general.tsx", [
     ["cardDeveloper", ["developer", "devtools", "debug", "开发者", "调试"]],

@@ -79,8 +79,10 @@ export interface ModelPickerProps {
 }
 
 /** The composer's button for the menu: the model in use, and the arrow that says it opens upward. */
-export function ModelPickerButton({ model, open, label, effort, onClick, children }: {
+export function ModelPickerButton({ model, placeholder, open, label, effort, onClick, children }: {
   model: string;
+  /** Shown when no model is configured yet, before a provider is set up. */
+  placeholder?: string;
   open: boolean;
   label: string;
   /** The reasoning level the request carries, shown after the model's name; none when it carries none. */
@@ -89,12 +91,13 @@ export function ModelPickerButton({ model, open, label, effort, onClick, childre
   /** The panel that opens from the button; it places itself against this row. */
   children?: ReactNode;
 }) {
+  const shown = model || placeholder || "";
   return (
     <div className="relative">
-      <Button variant="ghost" size="sm" data-testid="model-picker" aria-label={`${label}: ${model}${effort ? ` · ${effort}` : ""}`} aria-expanded={open}
+      <Button variant="ghost" size="sm" data-testid="model-picker" aria-label={`${label}: ${shown}${effort ? ` · ${effort}` : ""}`} aria-expanded={open}
         onClick={onClick}
         className="h-8 min-w-0 max-w-[18rem] gap-1.5 rounded-full px-2.5 text-xs text-muted-foreground hover:text-foreground">
-        <span className="min-w-0 truncate font-mono">{model}</span>
+        <span className={cn("min-w-0 truncate", model && "font-mono")}>{shown}</span>
         {effort ? <span data-testid="model-picker-effort" className="shrink-0 text-tertiary">{effort}</span> : null}
         <ChevronDown className={cn("size-icon-s shrink-0 text-tertiary transition-transform duration-200", open && "rotate-180")} aria-hidden="true" />
       </Button>

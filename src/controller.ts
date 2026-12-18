@@ -12,6 +12,7 @@ import { storedToolPolicies, toolPolicyFor } from "./tool-policies.js";
 import { stopReasonFor } from "./stop-reason.js";
 import { overlapMessage, workdirOverlapsHome } from "./unattended.js";
 import { runBash, filterEnv } from "./bash.js";
+import { BackgroundTaskManager, formatTaskNotice, type BackgroundTaskRecord } from "./tasks.js";
 import { gitEnvironment, resolveTrustedBinary } from "./trusted-bin.js";
 import {
   ApprovalLedger, approvalKey, approvalScope, decide, decideBuiltinTool, hasBuiltinVerdict, rememberableReason,
@@ -690,6 +691,10 @@ export class SessionController {
   private lastTurnOutcome: "done" | "error" | null = null;
   /** Final reply text of the last turn; set before its `turn_end` event is emitted. */
   private lastTurnReplyText = "";
+  /** Whether the turn now running is the harness's own notice (a report or task notice). */
+  private currentTurnNotice = false;
+  /** This conversation's background commands (bash run_in_background) and the `task` tool. */
+  private readonly backgroundTasks: BackgroundTaskManager;
   private teamCtx: TeamContext | null = null;
 
   /** Number of unresolved approval or interactive question requests waiting on this session. */
@@ -713,6 +718,15 @@ export class SessionController {
     const dir = opts.store.dir(opts.id);
     const home = opts.store.home;
     this.subagentFolder = path.join(dir, "log", "subagents");
+    this.backgroundTasks = new BackgroundTaskManager({
+      sessionId: opts.id,
+      sessionDir: dir,
+      workdir: opts.cwd,
+      onEvent: (event) => {
+        this.emit({ type: "tasks_changed", at: Date.now() / 1000 });
+        if (event.type === "ended") this.deliverBackgroundTaskEnd(event.task);
+      },
+    });
     this.overlap = workdirOverlapsHome(home, opts.cwd);
     this.journal = path.join(dir, "log", "journal.jsonl");
     this.mediaDir = path.join(dir, "log", "media");
@@ -801,6 +815,7 @@ export class SessionController {
       // A background sub-agent's report comes back when the conversation is free; a busy one takes
       // it on its next call, the way a steered message is read.
       onBackgroundAgentDone: (text: string) => this.deliverSubagentReport(text),
+      tasks: this.backgroundTasks,
       // A long command's output while it runs, when the page asked for progress updates (on by default).
       progressUpdates: loadSettings(home).progress_updates !== false,
       // Every bash call tells a spawned run where to register; the page reads those registrations.
@@ -3666,6 +3681,12 @@ export class SessionController {
    * no number is spent, nothing about the conversation's name changes, and the page draws a line
    * saying the sub-agent finished rather than a message bubble.
    */
+  /** A background command ended: tell the model on its next free moment, with the tail of its log. */
+  private deliverBackgroundTaskEnd(task: BackgroundTaskRecord): void {
+    const out = this.backgroundTasks.output(task.id, 2000);
+    this.deliverSubagentReport(formatTaskNotice(task, out.text === "(no output yet)" ? "" : out.text));
+  }
+
   private deliverSubagentReport(text: string): void {
     // A conversation that is gone has no one to read a report: its runs end with it.
     if (this.closed || this.overlapsHome()) return;
@@ -3709,6 +3730,7 @@ export class SessionController {
     }
     this.busy = true;
     this.stopping = false;
+    this.currentTurnNotice = notice;
     this.lastTurnOutcome = null;
     this.since = Date.now() / 1000;
     if (counted) {
@@ -3796,7 +3818,7 @@ export class SessionController {
               : result.status === "token_budget" ? "stopped_token_budget" : "error";
       const summary = status === "error" || status === "stopped_token_budget" ? result.reply : "";
       this.lastTurnOutcome = status === "error" || status === "stopped_token_budget" ? "error" : "done";
-      this.emit({ type: "turn_end", status, stop_reason: stopReasonFor(status), summary, at: Date.now() / 1000, state: this.state() });
+      this.emit({ type: "turn_end", status, stop_reason: stopReasonFor(status), summary, ...(this.currentTurnNotice ? { notice: true } : {}), at: Date.now() / 1000, state: this.state() });
       // A finished turn is when the model has enough to name the conversation. The call is started
       // without awaiting so the next queued message does not wait on it.
       // A turn that produced a reply or was stopped mid-work still deserves a concise summary title;
@@ -4195,6 +4217,21 @@ export class SessionController {
    * `subagentsInListOrder`): those still running first, oldest first; then those that have ended,
    * latest first.
    */
+  /** The background commands this conversation started, running first, then newest ended. */
+  taskList(): BackgroundTaskRecord[] {
+    return this.backgroundTasks.list();
+  }
+
+  /** Output/status of one background task; the page reads the same log the model reads. */
+  taskOutput(id: string, maxChars = 16_000): { ok: boolean; task?: BackgroundTaskRecord; text: string } {
+    return this.backgroundTasks.output(id, maxChars);
+  }
+
+  /** Stop one background task from the page (the user's own stop, not the model's). */
+  stopTask(id: string): Promise<{ ok: boolean; task?: BackgroundTaskRecord; text: string }> {
+    return this.backgroundTasks.stop(id, "user");
+  }
+
   subagentSummaries(): SubagentSummary[] {
     return readRuns(this.subagentFolder)
       .map(summaryOf)
@@ -4276,6 +4313,8 @@ export class SessionController {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    // Background commands belong to this service: stop them so no dev server outlives the app.
+    this.backgroundTasks.shutdown();
     // SessionEnd is fire-and-forget: close() is synchronous and its callers are shutting down.
     void runHooks("SessionEnd", { session: this.id, cwd: this.cwd },
       { cwd: this.cwd, home: this.store.home, trusted: this.trusted() }).catch(() => undefined);

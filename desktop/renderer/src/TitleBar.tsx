@@ -65,7 +65,7 @@ export interface DesktopBridge {
   /** The folder the service was started in: where a conversation from the empty page begins. */
   lastFolder?: () => Promise<string | null>;
   onCommand?: (listener: (name: string, value?: unknown) => void) => void;
-  notify?: (title: string, body: string, id: string, look?: { ok?: boolean; dark?: boolean; lang?: string }) => void;
+  notify?: (title: string, body: string, id: string, look?: { ok?: boolean; dark?: boolean; lang?: string; kind?: "reply" | "task"; sound?: boolean }) => void;
   attention?: () => void;
   checkUpdates?: () => Promise<UpdateState>;
   getUpdateState?: () => Promise<UpdateState>;

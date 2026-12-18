@@ -867,6 +867,10 @@ export class SessionStore {
 /** The settings the page shows. Kept in `<home>/settings.json`; unknown keys are ignored. */
 export interface Settings {
   notify?: string | null;
+  /** Whether background task completion turns show a desktop notice. */
+  notify_tasks?: boolean | null;
+  /** Whether desktop notices play a chime. */
+  notify_sound?: boolean | null;
   web_theme?: string | null;
   progress_updates?: boolean | null;
   next_question?: boolean | null;
@@ -994,7 +998,7 @@ export interface Settings {
 }
 
 const SETTINGS_KEYS = new Set([
-  "notify", "web_theme", "progress_updates", "next_question", "prompt_prediction",
+  "notify", "notify_tasks", "notify_sound", "web_theme", "progress_updates", "next_question", "prompt_prediction",
   "model", "provider", "worker_model", "worker_provider", "worker_effort", "language", "reasoning_effort", "scheduled_mode",
   "terminal_shell", "terminal_prompt", "auto_compact", "auto_compact_threshold", "model_max_retries", "model_retry_budget_s", "search_url", "websearch_enabled", "disabled_tools",
   "enabled_skills", "show_thinking", "send_while_running", "font_scale", "theme_preset", "message_width",

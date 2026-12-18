@@ -873,6 +873,18 @@ async function request<T>(path: string, body?: unknown, method?: string): Promis
   return data;
 }
 
+export interface BackgroundTaskRow {
+  id: string;
+  command: string;
+  description: string;
+  logPath: string;
+  startedAt: number;
+  endedAt?: number;
+  exitCode?: number;
+  status: "running" | "exited" | "stopped" | "failed" | "interrupted";
+  stopReason?: string;
+}
+
 export const api = {
   overview: (cwd?: string | null) =>
     request<Overview>(`/api/state${cwd === null ? "?no_project=1" : cwd ? `?cwd=${encodeURIComponent(cwd)}` : ""}`),
@@ -1271,6 +1283,16 @@ export const api = {
   /** Ends one running sub-agent; the service refuses one it did not see start, or that has ended. */
   stopSubagent: (id: string, agentId: string) =>
     request<{ ok: true }>(`/api/sessions/${id}/subagents/${agentId}/stop`, {}),
+  /** The background commands this conversation started (bash run_in_background). */
+  tasks: (id: string) => request<{ tasks: BackgroundTaskRow[] }>(`/api/sessions/${id}/tasks`),
+  taskOutput: (id: string, taskId: string, maxChars = 16000) =>
+    request<{ task: BackgroundTaskRow; output: string }>(
+      `/api/sessions/${id}/tasks/${encodeURIComponent(taskId)}/output?maxChars=${maxChars}`,
+    ),
+  stopTask: (id: string, taskId: string) =>
+    request<{ ok: true; task?: BackgroundTaskRow }>(
+      `/api/sessions/${id}/tasks/${encodeURIComponent(taskId)}/stop`, {},
+    ),
   models: () =>
     request<{ models: string[]; current: string; models_scope: string }>("/api/models"),
   // Providers: profiles never carry a key; `key` is what the service will say about one.

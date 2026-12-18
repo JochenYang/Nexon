@@ -242,17 +242,6 @@ export function GeneralPage({ settings, change }: ChoicePageProps) {
           </Select>
         </Row>
       </Card>
-      <Card title={t("cardAttention")}>
-        <Row label={t("notify")} hint={t("notifyHint")}>
-          <Select value={String(settings.notify ?? "system")} onValueChange={(value) => change("notify", value)}>
-            <SelectTrigger compact className="w-44" aria-label={t("notify")}><SelectValue /></SelectTrigger>
-            <SelectContent>
-              <SelectItem value="system">{t("notifySystem")}</SelectItem>
-              <SelectItem value="off">{t("notifyOff")}</SelectItem>
-            </SelectContent>
-          </Select>
-        </Row>
-      </Card>
       <Card title={t("cardLanguage")}>
         <Row label={t("language")} hint={t("languageHint")}>
           <Select value={String(settings.language ?? "system")} onValueChange={(value) => change("language", value)}>

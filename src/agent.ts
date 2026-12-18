@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { RUNTIME_PROMPT, memoryContextText, AGENT_TOOL, AGENT_TOOL_NAME, GOAL_TOOL, GOAL_TOOL_NAME, BASH_TOOL, ON_DEMAND_TOOL_NOTE, SEND_MESSAGE_TOOL, SEND_MESSAGE_TOOL_NAME, TOOL_SEARCH_NAME, TOOL_SEARCH_TOOL, SKILL_SEARCH_NAME, SKILL_SEARCH_TOOL, CODE_TOOL_NAME, CODE_TOOL, withLimits, withSshNote, type PromptLimits } from "./prompt.js";
+import { RUNTIME_PROMPT, memoryContextText, AGENT_TOOL, AGENT_TOOL_NAME, GOAL_TOOL, GOAL_TOOL_NAME, BASH_TOOL, TASK_TOOL, TASK_TOOL_NAME, ON_DEMAND_TOOL_NOTE, SEND_MESSAGE_TOOL, SEND_MESSAGE_TOOL_NAME, TOOL_SEARCH_NAME, TOOL_SEARCH_TOOL, SKILL_SEARCH_NAME, SKILL_SEARCH_TOOL, CODE_TOOL_NAME, CODE_TOOL, withLimits, withSshNote, type PromptLimits } from "./prompt.js";
+import type { BackgroundTaskManager } from "./tasks.js";
 import { environmentContextText } from "./environment.js";
 import { instructionContextText } from "./instructions.js";
 import { parseCodeArguments, runCodeProgram } from "./code-runner.js";
@@ -236,6 +237,8 @@ export interface AgentOptions {
   ask?: AskHandler;
   /** Offer `render_widget` for sandboxed inline HTML widgets in interactive UI sessions. */
   renderWidget?: boolean;
+  /** The conversation's background tasks (bash run_in_background); enables the `task` tool. */
+  tasks?: BackgroundTaskManager;
 }
 
 /**
@@ -837,6 +840,7 @@ export class Agent {
   private readonly browser: NonNullable<AgentOptions["browser"]>;
   private readonly askHandler: AskHandler | undefined;
   private readonly renderWidgetEnabled: boolean;
+  private readonly backgroundTasks: BackgroundTaskManager | undefined;
   private skillSearch: AgentOptions["skillSearch"] | null;
   private promptSuffixText: string;
   private promptDirty = false;
@@ -1231,6 +1235,7 @@ export class Agent {
       ...(this.allowAgentTool ? [this.agentTool, SEND_MESSAGE_TOOL()] : []),
       GOAL_TOOL(),
       this.bashTool,
+      ...(this.backgroundTasks ? [TASK_TOOL()] : []),
       CODE_TOOL(),
       ...(this.skillSearch ? [SKILL_SEARCH_TOOL()] : []),
       ...(reviewOnDemand ? [REVIEW_TOOL()] : []),
@@ -1286,7 +1291,7 @@ export class Agent {
     const names = new Set(this.tools().map(toolDefinitionName).filter((name): name is string => name !== null));
     for (const name of this.promptOnDemandNames()) names.add(name);
     const order = [
-      "agent", "send_message", "goal", "ask", "render_widget", "computer", "browser", "bash", "code", "read", "write", "edit",
+      "agent", "send_message", "goal", "task", "ask", "render_widget", "computer", "browser", "bash", "code", "read", "write", "edit",
       "grep", "find", "fetch", "websearch", "memory", "skill_search", "session_search", "schedule",
       "review", "tool_search",
       ...TEAM_TOOL_ORDER,
@@ -1530,6 +1535,7 @@ export class Agent {
     this.browser = opts.browser ?? { bridge: null };
     this.askHandler = opts.ask;
     this.renderWidgetEnabled = opts.renderWidget === true;
+    this.backgroundTasks = opts.tasks;
     this.skillSearch = opts.skillSearch ?? null;
     this.extraDirs = Array.isArray(opts.extraDirs) ? opts.extraDirs.filter((dir): dir is string => typeof dir === "string" && dir.trim() !== "") : [];
     // The target is asked per bash call (see `sshTarget`); the static option is the fallback for
@@ -2534,6 +2540,42 @@ export class Agent {
    * The report comes back framed: the child's words are model output, and the frame says so, with
    * every line indented, so a line at column zero cannot pretend to be this harness speaking.
    */
+  /** The `task` tool: list, read/wait and stop this conversation's background commands. */
+  private async executeTaskTool(tc: ToolCall, signal?: AbortSignal): Promise<ChatMessage> {
+    const args = (tc.arguments ?? {}) as Record<string, unknown>;
+    const action = typeof args.action === "string" ? args.action : "";
+    const card = { command: describeToolCall(tc.name, args), description: "Manage background tasks" };
+    const answer = async (text: string, ok: boolean): Promise<ChatMessage> => {
+      this.observe("tool_start", { name: tc.name, args: card, callId: tc.id });
+      this.observe("tool_end", { name: tc.name, args: card, callId: tc.id, output: text, ok, status: ok ? "ok" : "error" });
+      await this.hooks.postTool?.(card.command, tc.name, text, ok);
+      return { role: "tool", tool_call_id: tc.id, content: text };
+    };
+    if (!this.backgroundTasks) return answer("[task] background tasks are not available in this session.", false);
+    if (action === "list") {
+      const rows = this.backgroundTasks.list();
+      if (rows.length === 0) return answer("[task] no background tasks in this conversation.", true);
+      const lines = rows.map((row) => `- ${row.id} · ${row.status}${row.exitCode !== undefined ? ` (exit ${row.exitCode})` : ""} · ${row.description || "(no description)"}\n  command: ${row.command.slice(0, 160)}\n  log: ${row.logPath}`);
+      return answer(`[task] background tasks:\n${lines.join("\n")}`, true);
+    }
+    const id = typeof args.task_id === "string" ? args.task_id.trim() : "";
+    if (!id) return answer(`[task] action=${action || "(missing)"} needs task_id; use action=list to see task IDs.`, false);
+    if (action === "output") {
+      const block = args.block === true;
+      const timeoutS = typeof args.timeout_s === "number" && args.timeout_s > 0 ? Math.min(args.timeout_s, 600) : 30;
+      if (block) await this.backgroundTasks.wait(id, timeoutS * 1000, signal);
+      const out = this.backgroundTasks.output(id);
+      if (!out.ok || !out.task) return answer(out.text, false);
+      const t = out.task;
+      return answer(`[task] ${t.id} · ${t.status}${t.exitCode !== undefined ? ` (exit ${t.exitCode})` : ""} · ${t.description}\nlog: ${t.logPath}\n${out.text}`, true);
+    }
+    if (action === "stop") {
+      const stopped = await this.backgroundTasks.stop(id, "model");
+      return answer(stopped.text, stopped.ok);
+    }
+    return answer("[task] unknown action; use list, output or stop.", false);
+  }
+
   private async executeAgentTool(tc: ToolCall, signal?: AbortSignal): Promise<ChatMessage> {
     const prompt = (typeof tc.arguments.prompt === "string" ? tc.arguments.prompt.trim() : "").slice(0, 100_000);
     const asked = typeof tc.arguments.subagent_type === "string" ? tc.arguments.subagent_type.trim() : "";
@@ -3054,6 +3096,7 @@ export class Agent {
     if (tc.name === SKILL_SEARCH_NAME) return this.executeSkillSearch(tc);
     if (tc.name === CODE_TOOL_NAME) return this.executeCodeTool(tc, signal);
     if (tc.name === GOAL_TOOL_NAME) return this.executeGoal(tc);
+    if (tc.name === TASK_TOOL_NAME) return this.executeTaskTool(tc, signal);
     if (tc.name === AGENT_TOOL_NAME) return this.executeAgentTool(tc, signal);
     if (tc.name === SEND_MESSAGE_TOOL_NAME) return this.executeSendMessage(tc, signal);
     if (tc.name === REVIEW_TOOL_NAME
@@ -3065,6 +3108,7 @@ export class Agent {
     const cmd = typeof tc.arguments.command === "string" ? tc.arguments.command : "";
     const asked = tc.arguments.timeout_s;
     const timeout = typeof asked === "number" && asked > 0 ? Math.min(asked, 600) : this.cfg.bashTimeoutS;
+    const wantsBackground = tc.arguments.run_in_background === true;
 
     if (!cmd) {
       return { role: "tool", tool_call_id: tc.id, content: "[nexon] bash: missing command; nothing was run" };
@@ -3128,6 +3172,26 @@ export class Agent {
     // anything, and it is about to run.
     await this.beforeWrite?.();
     this.observe("tool_start", { name: "bash", args: { command: cmd, description: tc.arguments.description } });
+    if (wantsBackground) {
+      const description = String(tc.arguments.description ?? "");
+      const fail = async (text: string): Promise<ChatMessage> => {
+        this.observe("tool_end", { name: "bash", args: { command: cmd, description }, output: text, ok: false, status: "error" });
+        await this.hooks.postTool?.(cmd, "bash", text, false);
+        return { role: "tool", tool_call_id: tc.id, content: text };
+      };
+      if (!this.backgroundTasks) return fail("[nexon] background tasks are not available in this session.");
+      if (this.sshTarget()) return fail("[nexon] background tasks are local only; this session runs commands on an SSH host, so run the command in the foreground instead.");
+      const started = this.backgroundTasks.start(cmd, description, env);
+      this.observe("tool_end", {
+        name: "bash",
+        args: { command: cmd, description, ...(started.task ? { task_id: started.task.id } : {}) },
+        output: started.text,
+        ok: started.ok,
+        status: started.ok ? "ok" : "error",
+      });
+      await this.hooks.postTool?.(cmd, "bash", started.text, started.ok);
+      return { role: "tool", tool_call_id: tc.id, content: started.text };
+    }
     // What the page is shown while the command runs: only with the setting on, only after the
     // command has been running a moment, and then in throttled bursts instead of per read.
     const startedAt = Date.now();
@@ -3431,17 +3495,21 @@ export class Agent {
     return { items: next, restored: fresh && next !== withoutOld ? fresh.restored : 0 };
   }
 
-  /** Background sub-agents still running when a fold happens, as a short context note. */
+  /** Background sub-agents and background tasks still running when a fold happens, as a short context note. */
   private runningWorkMessage(): string | null {
     const safe = (value: string): string => value.replace(/[\r\n\t]+/g, " ").replace(/</g, "&lt;").replace(/>/g, "&gt;").slice(0, 300);
     const running = [...this.liveAgents.entries()]
       .filter(([, entry]) => entry.status === "running")
       .map(([id, entry]) => `- ${safe(id)} (${safe(entry.run.name)}): ${safe(entry.description)}${entry.background ? " (background)" : ""}`);
-    if (running.length === 0) return null;
+    const tasks = (this.backgroundTasks?.list() ?? [])
+      .filter((row) => row.status === "running")
+      .map((row) => `- task ${safe(row.id)}: ${safe(row.description || row.command.slice(0, 80))} (running; use the task tool to read or stop it)`);
+    if (running.length === 0 && tasks.length === 0) return null;
     return [
-      `${RUNNING_WORK_PREFIX} these sub-agents are still running; do not start them again. Wait for a report, or use send_message with the id.`,
+      `${RUNNING_WORK_PREFIX} these sub-agents and background tasks are still running; do not start them again. Wait for a report, or use send_message with the id; for a background task use the task tool to read or stop it.`,
       "<nexon:running_work>",
       ...running,
+      ...tasks,
       "</nexon:running_work>",
     ].join("\n");
   }

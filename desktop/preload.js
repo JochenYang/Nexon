@@ -25,7 +25,8 @@ contextBridge.exposeInMainWorld("nexonDesktop", {
   attention: () => ipcRenderer.send("attention"),
   focus: () => ipcRenderer.send("focus"),
   notify: (title, body, id, look) => ipcRenderer.send("notify", String(title || ""), String(body || ""),
-    String(id || ""), { ok: Boolean(look?.ok), dark: Boolean(look?.dark), lang: String(look?.lang || "") }),
+    String(id || ""), { ok: Boolean(look?.ok), dark: Boolean(look?.dark), lang: String(look?.lang || ""),
+      kind: String(look?.kind || "reply"), sound: look?.sound !== false }),
   // a file dropped on the page or picked: its path on disk ("" for one that has none, such as pasted data)
   pathFor: (file) => { try { return webUtils.getPathForFile(file) || ""; } catch { return ""; } },
   thumbnailFor: async (file) => {

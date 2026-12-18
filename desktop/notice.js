@@ -129,6 +129,13 @@ function createNotices({ BrowserWindow, screen, platform = process.platform, onO
     clear() {                                         // the person is back in the app: they see it there
       if (win && !win.isDestroyed()) win.webContents.send("clear");
     },
+    dispose() {                                       // a quit takes the notice window with it
+      stopWatch();
+      if (win && !win.isDestroyed()) { try { win.destroy(); } catch { /* gone */ } }
+      win = null;
+      ready = null;
+      rects = [];
+    },
     get window() { return win; },
   };
 }

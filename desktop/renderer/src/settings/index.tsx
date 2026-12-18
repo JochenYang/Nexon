@@ -15,6 +15,7 @@ import {
   Archive,
   ArrowLeft,
   BarChart3,
+  Bell,
   BookOpen,
   Bot,
   Brain,
@@ -45,6 +46,7 @@ import { useFocusReturn } from "@/lib/hooks/use-focus-return";
 import { cn } from "@/lib/utils";
 import type { Overview, SessionState } from "../api";
 import { GeneralPage, UpdatesPage, AppearancePage, ShortcutsPage } from "./pages/general";
+import { NotificationsPage } from "./pages/notifications";
 import { ExtensionsPage, WebNetworkPage } from "./pages/extensions";
 import { MemoryPage } from "./pages/memory";
 import { ModelsPage } from "./pages/models";
@@ -66,6 +68,7 @@ export type SettingsPageId =
   | "shortcuts"
   | "terminal"
   | "updates"
+  | "notifications"
   | "models"
   | "subagents"
   | "team"
@@ -93,6 +96,7 @@ const PAGES: { id: SettingsPageId; title: string; lede: string; icon: LucideIcon
   { id: "shortcuts", title: "pageShortcuts", lede: "pageShortcutsLede", icon: Keyboard, section: "sectionBasics" },
   { id: "terminal", title: "pageTerminal", lede: "pageTerminalLede", icon: SquareTerminal, section: "sectionBasics" },
   { id: "updates", title: "pageUpdates", lede: "pageUpdatesLede", icon: RefreshCw, section: "sectionBasics" },
+  { id: "notifications", title: "pageNotifications", lede: "pageNotificationsLede", icon: Bell, section: "sectionBasics" },
 
   { id: "models", title: "pageModels", lede: "pageModelsLede", icon: Cpu, section: "sectionModels" },
   { id: "subagents", title: "pageSubagents", lede: "pageSubagentsLede", icon: Bot, section: "sectionModels" },
@@ -250,6 +254,7 @@ export function SettingsWindow({
           <div className={cn("mx-auto flex w-full flex-col gap-4", page === "models" || page === "personalization" ? "md:min-h-[32rem] md:min-w-0 md:flex-1" : page === "usage" ? "max-w-4xl" : "max-w-3xl")}>
             {page === "general" ? <GeneralPage settings={settings} change={change} /> : null}
             {page === "updates" ? <UpdatesPage settings={settings} change={change} /> : null}
+            {page === "notifications" ? <NotificationsPage settings={settings} change={change} /> : null}
             {page === "personalization" ? <PersonalizationPage /> : null}
             {page === "appearance" ? <AppearancePage settings={settings} change={change} /> : null}
             {page === "shortcuts" ? <ShortcutsPage settings={settings} change={change} /> : null}

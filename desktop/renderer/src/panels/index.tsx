@@ -23,6 +23,7 @@ import {
   Globe,
   History,
   Image as ImageIcon,
+  ListTodo,
   ListTree,
   Route,
   Server,
@@ -46,6 +47,7 @@ const McpPanel = lazy(() => import("./mcp-panel").then((m) => ({ default: m.McpP
 const ReviewPanel = lazy(() => import("./review-panel").then((m) => ({ default: m.ReviewPanel })));
 const SnapshotsPanel = lazy(() => import("./snapshots-panel").then((m) => ({ default: m.SnapshotsPanel })));
 const SubagentsPanel = lazy(() => import("./subagents-panel").then((m) => ({ default: m.SubagentsPanel })));
+const TasksPanel = lazy(() => import("./tasks-panel").then((m) => ({ default: m.TasksPanel })));
 const TeamPanel = lazy(() => import("./team-panel").then((m) => ({ default: m.TeamPanel })));
 const TracePanel = lazy(() => import("./trace-panel").then((m) => ({ default: m.TracePanel })));
 
@@ -60,6 +62,7 @@ export type PanelId =
   | "trace"
   | "snapshots"
   | "subagents"
+  | "tasks"
   | "team"
   | "browser"
   | "image";
@@ -93,6 +96,7 @@ export const PANELS: PanelRow[] = [
   // panels before it, so it has no key of its own: a list shows none for it rather than take
   // Alt+0 from the browser.
   { id: "subagents", label: "subagents", description: "subagentsDesc", icon: Users },
+  { id: "tasks", label: "tasks", description: "tasksDesc", icon: ListTodo },
   { id: "team", label: "team", description: "teamDesc", icon: UsersRound },
 ];
 
@@ -128,7 +132,7 @@ export interface SidePanelProps {
 }
 
 /** The panels that read one conversation; without one they have nothing to show. */
-const NEEDS_SESSION: ReadonlySet<PanelId> = new Set(["context", "mcp", "trace", "snapshots", "subagents", "team"]);
+const NEEDS_SESSION: ReadonlySet<PanelId> = new Set(["context", "mcp", "trace", "snapshots", "subagents", "tasks", "team"]);
 /** The panels that read the open folder. */
 const NEEDS_FOLDER: ReadonlySet<PanelId> = new Set(["files", "git"]);
 
@@ -213,6 +217,7 @@ export function SidePanel({
         {panel === "trace" && sessionId ? <TracePanel sessionId={sessionId} /> : null}
         {panel === "snapshots" && sessionId ? <SnapshotsPanel sessionId={sessionId} refreshKey={refreshKey} /> : null}
         {panel === "subagents" && sessionId ? <SubagentsPanel /> : null}
+        {panel === "tasks" && sessionId ? <TasksPanel sessionId={sessionId} /> : null}
         {panel === "team" && sessionId ? (
           <TeamPanel
             sessionId={sessionId}

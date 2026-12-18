@@ -517,6 +517,9 @@ function startServer(bin) {
       // stdin is the pipe the service watches: when this app goes away, even by being killed, the
       // pipe closes and the service exits instead of staying behind holding the record.
       cwd: lastFolder(), stdio: ["pipe", "pipe", "pipe"],
+      // On POSIX the service leads its own process group so a hard stop can end its whole tree;
+      // Windows uses taskkill /T for the same thing.
+      detached: process.platform !== "win32",
       // In a packaged app process.execPath is Electron itself; this makes it run the CLI as Node.
       env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
     });
@@ -1564,6 +1567,9 @@ function createWindow(url) {
   win.on("maximize", () => win?.webContents.send("window-maximized", true));
   win.on("unmaximize", () => win?.webContents.send("window-maximized", false));
   win.on("close", () => { if (!SMOKE && !win.isFullScreen()) remember({ bounds: win.getNormalBounds() }); });
+  // A hidden notice window is still a window: if it survived the main window, window-all-closed
+  // would never fire and the app would keep running with nothing visible left to close.
+  win.on("closed", () => { try { notices.dispose(); } catch { /* quitting */ } });
   win.on("focus", () => {
     notices.clear();
     unseenTurns = 0;
@@ -2108,7 +2114,9 @@ ipcMain.on("notify", (event, title, body, id, look) => {
   look = look && typeof look === "object" ? look : {};
   void notices.show({ title: String(title || "Nexon").slice(0, 200), body: String(body || "").slice(0, 500),
     id: String(id || ""), ok: Boolean(look.ok), dark: Boolean(look.dark),
-    lang: String(look.lang || "en").slice(0, 16) });
+    lang: String(look.lang || "en").slice(0, 16),
+    kind: String(look.kind || "reply") === "task" ? "task" : "reply",
+    sound: look.sound !== false });
 });
 ipcMain.on("notice-resize", (event, height) => notices.resized(event.sender, height));
 ipcMain.on("notice-open", (event, id) => notices.clicked(event.sender, id));
@@ -2198,6 +2206,9 @@ if (!app.requestSingleInstanceLock()) {
       if (startingService) await startingService.catch(() => {});
       if (restarting) await restarting.catch(() => {});
       await stopService();
+      // Last resort: if a window or child keeps Electron alive after cleanup, exit after a moment.
+      const force = setTimeout(() => app.exit(0), 4000);
+      force.unref?.();
       app.quit();
     })();
   });
@@ -2209,6 +2220,7 @@ if (!app.requestSingleInstanceLock()) {
     diagnostics.clearFrame(lastFramePath);
     try { globalShortcut.unregisterAll(); } catch { /* already gone */ }
     try { computerOverlay.close(); } catch { /* quitting */ }
+    try { notices.dispose(); } catch { /* quitting */ }
     for (const child of [approvalWin, quickWin, ...fileWindows]) {
       try { if (child && !child.isDestroyed()) child.destroy(); } catch { /* quitting */ }
     }

@@ -1,4 +1,5 @@
 import http from "node:http";
+import { isBackgroundTaskId } from "./tasks.js";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -570,6 +571,8 @@ export class WebHub {
   private mcpGeneration = 0;
   /** Whether the hub has been closed: a start still under way must not hand out what it builds. */
   private closed = false;
+  /** Settles when the asynchronous closes (MCP transports) this hub started have finished. */
+  private closing: Promise<void> = Promise.resolve();
   /** Serializes `startMcp()` so overlapping restarts cannot close each other's registry. */
   private mcpStart: Promise<void> = Promise.resolve();
   /** Set by `startServer`: stops the HTTP listener as well as the hub for /api/shutdown. */
@@ -1259,6 +1262,8 @@ export class WebHub {
       connection_credential: null,
       values: {
         notify: s.notify ?? "system",
+        notify_tasks: s.notify_tasks !== false,
+        notify_sound: s.notify_sound !== false,
         web_theme: s.web_theme ?? "light",
         progress_updates: s.progress_updates ?? true,
         computer_enabled: s.computer_enabled !== false,
@@ -1628,8 +1633,8 @@ export class WebHub {
     this.sessionFolderCache = null;
   }
 
-  close(): void {
-    if (this.closed) return;
+  close(): Promise<void> {
+    if (this.closed) return this.closing;
     this.closed = true;
     if (this.idleSweep) { clearInterval(this.idleSweep); this.idleSweep = undefined; }
     this.scheduler.stop();
@@ -1640,10 +1645,13 @@ export class WebHub {
     closeComputerHelper();
     // A start that is still under way stops here too: its servers' children would otherwise keep
     // running until their connect timeout, after the app they belong to has gone.
-    void this.mcpBooting?.close().catch(() => {});
-    void this.mcp?.registry.close().catch(() => {});
-    for (const registry of this.retired) void registry.close().catch(() => {});
+    const pending: Array<Promise<unknown>> = [];
+    if (this.mcpBooting) pending.push(this.mcpBooting.close());
+    if (this.mcp) pending.push(this.mcp.registry.close());
+    for (const registry of this.retired) pending.push(registry.close());
     this.retired = [];
+    this.closing = Promise.allSettled(pending).then(() => undefined);
+    return this.closing;
   }
 }
 
@@ -2482,6 +2490,19 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "subagents" && parts.length === 4) {
     return json(res, 200, { subagents: session(parts[2]).subagentSummaries() });
   }
+  // Background commands this conversation started. Task IDs are checked before touching the manager.
+  if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "tasks" && parts.length === 4) {
+    return json(res, 200, { tasks: session(parts[2]).taskList() });
+  }
+  if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "tasks" && parts.length === 6 && parts[5] === "output") {
+    const taskId = parts[4];
+    if (!isBackgroundTaskId(taskId)) return json(res, 404, { error: "No such task." });
+    const rawMax = Number(q.get("maxChars") ?? 16000);
+    const maxChars = Number.isFinite(rawMax) ? Math.max(200, Math.min(16_000, Math.trunc(rawMax))) : 16_000;
+    const out = session(parts[2]).taskOutput(taskId, maxChars);
+    if (!out.ok) return json(res, 404, { error: out.text });
+    return json(res, 200, { task: out.task, output: out.text });
+  }
   if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "subagents" && parts.length === 6 && parts[5] === "trace") {
     const agentId = parts[4];
     if (!SUBAGENT_ID.test(agentId)) return json(res, 404, { error: "No such sub-agent." });
@@ -2878,7 +2899,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     const key = String(data.key ?? "");
     const value = data.value ?? null;
     const allowed = new Set([
-      "notify", "web_theme", "progress_updates", "next_question", "prompt_prediction",
+      "notify", "notify_tasks", "notify_sound", "web_theme", "progress_updates", "next_question", "prompt_prediction",
       "model", "language", "reasoning_effort", "provider", "terminal_prompt", "auto_compact",
       "auto_compact_threshold", "model_max_retries", "model_retry_budget_s",
       "font_scale", "theme_preset", "message_width", "message_line_height", "code_font",
@@ -3368,6 +3389,15 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       return json(res, 200, result);
     }
     return json(res, 404, { error: "Not found." });
+  }
+
+  // Stop one background command of this conversation (the person's own stop from the Tasks panel).
+  if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "tasks" && parts.length === 6 && parts[5] === "stop") {
+    const taskId = parts[4];
+    if (!isBackgroundTaskId(taskId)) return json(res, 404, { error: "No such task." });
+    const result = await session(parts[2]).stopTask(taskId);
+    if (result.ok) return json(res, 200, { ok: true, task: result.task });
+    return json(res, 404, { error: result.text });
   }
 
   // Stop one sub-agent of this conversation. Only a run this service saw start is asked, and only

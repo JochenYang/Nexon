@@ -82,6 +82,7 @@ import {
   type SubagentsApi,
 } from "@/lib/subagents";
 import { SubagentMark, SubagentStatusChip } from "@/components/subagents";
+import { BackgroundTasksStatusChip } from "@/components/background-tasks";
 import { compactDurationText, durationText } from "@/lib/duration";
 import { useNowSeconds } from "@/lib/clock";
 import { generationRate, tokensPerSecond } from "@/lib/rate";
@@ -1530,6 +1531,10 @@ function Workbench({ settings, changeSetting }: {
     return reason;
   }, [changeSetting, showToast, t]);
   const notifyRef = useRef<unknown>(settings.notify);
+  const notifyTasksRef = useRef<unknown>(settings.notify_tasks);
+  const notifySoundRef = useRef<unknown>(settings.notify_sound);
+  const sessionTitleRef = useRef("");
+  useEffect(() => { sessionTitleRef.current = session?.title ?? ""; }, [session?.title]);
   // The plan the model keeps; `null` until a session state or a `todo` event carries one.
   const [todos, setTodos] = useState<TodoRow[] | null>(null);
   // What the transcript is made of, for the context meter's segments.
@@ -1538,6 +1543,8 @@ function Workbench({ settings, changeSetting }: {
   // its own context. The turn's end clears it.
   const [compacting, setCompacting] = useState(false);
   useEffect(() => { notifyRef.current = settings.notify; }, [settings.notify]);
+  useEffect(() => { notifyTasksRef.current = settings.notify_tasks; }, [settings.notify_tasks]);
+  useEffect(() => { notifySoundRef.current = settings.notify_sound; }, [settings.notify_sound]);
   /** What an event's handler reads at the moment the event arrives; the stream is not reopened when these change. */
   const streamRef = useRef({ nextQuestion: settings.next_question, promptPrediction: settings.prompt_prediction, locale, t });
   streamRef.current = { nextQuestion: settings.next_question, promptPrediction: settings.prompt_prediction, locale, t };
@@ -1957,10 +1964,19 @@ function Workbench({ settings, changeSetting }: {
               .then((data) => setSuggestions(data.suggestions.map((row) => row.text)))
               .catch(() => setSuggestions([]));
           }
-          if (document.hidden && notifyRef.current !== "off") {
+          const taskNotice = event.notice === true;
+          if (document.hidden && notifyRef.current !== "off" && (!taskNotice || notifyTasksRef.current !== false)) {
             bridge()?.notify?.(
-              t("newConversation"), String(event.summary || ""), sessionId,
-              { ok: event.status === "done", dark: document.documentElement.classList.contains("dark"), lang: locale },
+              // The completed conversation's own name is the card's title; the generic placeholder is
+              // only a fallback for a conversation that has not been named yet.
+              sessionTitleRef.current || t("newConversation"), String(event.summary || ""), sessionId,
+              {
+                ok: event.status === "done",
+                dark: document.documentElement.classList.contains("dark"),
+                lang: locale,
+                kind: taskNotice ? "task" : "reply",
+                sound: notifySoundRef.current !== false,
+              },
             );
             bridge()?.attention?.();
           }
@@ -4222,6 +4238,7 @@ function Workbench({ settings, changeSetting }: {
                         </div>
                         <ModelPickerButton
                           model={liveSession?.model || overview?.model || savedModel}
+                          placeholder={t("modelNotConfigured")}
                           open={pickerOpen}
                           label={t("modelMenu")}
                           effort={effortLabel}
@@ -4263,6 +4280,7 @@ function Workbench({ settings, changeSetting }: {
                 {/* The sub-agents still running, after the hints: an item of this row, so it takes
                     its place in it and covers nothing. */}
                 <SubagentStatusChip />
+                <BackgroundTasksStatusChip sessionId={sessionId} onOpen={() => openPanel("tasks")} />
               </ul>
             </div>
           </div>

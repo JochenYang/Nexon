@@ -287,6 +287,26 @@ request the run itself acts on: the card says stopped only once the run has said
 no process is ever ended by a number taken from a registration, which is a file a command can
 write.
 
+### Background tasks
+
+`bash` takes `run_in_background: true` for long-running commands (dev servers, watchers). It starts
+the command in its own process group without a timeout and returns a task id (`bg-…`), a short
+description, status and the log path under `<session>/log/tasks/<id>.log` (capped at 8 MB); the
+run is still subject to the same permission gate, hooks and environment filtering as a foreground
+command. A single `task` tool lists, reads/waits on and stops tasks of the same session; stopping
+only acts on the runtime handle, never on a PID read from disk. On exit a task emits one
+`background_task_end` event (reason `exited`, `stopped_by_model`, `stopped_by_user` or
+`interrupted`); when the session is idle the event opens a turn in the same way a sub-agent
+report does, and a running turn queues it for the turn's end. Running tasks stay in the
+compaction summary and are ended when the service shuts down; a crashed service leaves entries
+marked `interrupted`. The desktop shell shows a running count chip under the composer, opens a
+**Tasks** panel (list, status, expandable log tail, stop) and raises a completion notice whose
+title is the conversation's name and whose body says a background task finished. Notification
+preferences (mode, task notices, sound) live on the separate **Notifications** settings page
+(`notify`, `notify_tasks`, `notify_sound`). Closing the main window disposes any hidden notice
+window and awaits service shutdown (with a force-exit deadline), so Electron and the local
+service exit cleanly even after a notice was shown.
+
 ### Provider resilience & context management
 
 **Streaming reconnection.** If an SSE stream drops mid-response, the accumulated text and

@@ -500,12 +500,16 @@ export function BASH_TOOL(): Record<string, unknown> {
     function: {
       name: "bash",
       description:
-        "Run a bash command (bash -lc) in the configured workdir. Returns combined stdout+stderr and the exit code. The process group is killed after timeout_s seconds. For a long-running job, start it detached: nohup CMD > LOG 2>&1 & then read LOG later. Do not create or edit files or folders with the shell (no mkdir, redirection, heredoc or tee): use write or edit.",
+        "Run a bash command (bash -lc) in the configured workdir. Returns combined stdout+stderr and the exit code. The process group is killed after timeout_s seconds. For a long-running job (dev server, watcher, background service), pass run_in_background: true instead of writing nohup or &: the call returns a task ID at once, the command keeps running across turns, and you are notified when it exits. Do not poll a background task with sleep or repeated reads; use the task tool to read its output or stop it when no longer needed. Do not create or edit files or folders with the shell (no mkdir, redirection, heredoc or tee): use write or edit.",
       parameters: {
         type: "object",
         properties: {
           command: { type: "string", description: "The shell command to run." },
-          timeout_s: { type: "integer", description: "Seconds before the command is killed." },
+          timeout_s: { type: "integer", description: "Seconds before a foreground command is killed. Ignored with run_in_background." },
+          run_in_background: {
+            type: "boolean",
+            description: "Run the command detached as a background task and return its task ID immediately. Use for dev servers, watchers and other long-running jobs.",
+          },
           description: {
             type: "string",
             description:
@@ -513,6 +517,32 @@ export function BASH_TOOL(): Record<string, unknown> {
           },
         },
         required: ["command", "description"],
+        additionalProperties: false,
+      },
+    },
+  };
+}
+
+export const TASK_TOOL_NAME = "task";
+
+/** List, read, wait for and stop the background tasks this conversation started. */
+export function TASK_TOOL(): Record<string, unknown> {
+  return {
+    type: "function",
+    function: {
+      name: TASK_TOOL_NAME,
+      description:
+        "Manage background tasks started with bash run_in_background: true. action=list lists this conversation's tasks; action=output reads a task's output and status (block=true waits up to timeout_s seconds for it to finish); action=stop stops a running task. Stop dev servers and other long-running tasks you started when they are no longer needed, before finishing.",
+      parameters: {
+        type: "object",
+        properties: {
+          action: { type: "string", enum: ["list", "output", "stop"], description: "What to do." },
+          task_id: { type: "string", description: "The background task ID (required for output and stop)." },
+          block: { type: "boolean", description: "For output: wait for the task to finish (default false)." },
+          timeout_s: { type: "integer", description: "For output with block: maximum seconds to wait (default 30)." },
+          description: { type: "string", description: "A short description of this task action." },
+        },
+        required: ["action"],
         additionalProperties: false,
       },
     },
