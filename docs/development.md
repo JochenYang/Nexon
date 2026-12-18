@@ -102,37 +102,57 @@ before publishing a build.
 
 ### How to ship a release
 
-The release is driven by a version tag. `package.json` is the single version source: the service
-reads it (`src/server.ts`), electron-builder names artifacts and the update feed from it, and the
-workflow refuses a tag that does not match it. `npm run version:bump -- <version>` updates
-`package.json`, `desktop/package.json` and `desktop/renderer/package.json` together.
+The release is driven by a version tag (`vX.Y.Z`). `package.json` is the single version source:
+the service reads it (`src/server.ts`), electron-builder names artifacts and the update feed from it,
+and the workflow refuses a tag that does not match it.
+
+Versioning and release notes follow **Semantic Versioning 2.0.0** (`X.Y.Z`, no leading zeros) and
+**Keep a Changelog 1.1.0**:
+
+| Change group in `## [Unreleased]` | SemVer increment (`X > 0`) | Command |
+|---|---|---|
+| `Fixed` (backward-compatible bug fixes) | `Z + 1` (`patch`) | `npm run version:bump -- patch` |
+| `Added` / `Changed` / `Deprecated` (backward-compatible) | `Y + 1`, `Z = 0` (`minor`) | `npm run version:bump -- minor` |
+| `Removed` or breaking `Changed` (`BREAKING`) | `X + 1`, `Y = 0`, `Z = 0` (`major`) | `npm run version:bump -- major` |
+| Beta pre-release (`X.Y.Z-beta.N`) | `-beta.1` → `-beta.2` | `npm run version:bump -- preminor --pre beta` / `prerelease` |
+| Auto-infer from `CHANGELOG.md` `## [Unreleased]` | Mapped from groups above | `npm run version:bump -- auto` |
+
+`npm run version:bump -- <target>` updates `package.json`, `desktop/package.json` and
+`desktop/renderer/package.json` together, rejects downgrades, and promotes non-empty
+`## [Unreleased]` entries in `CHANGELOG.md` into `## [<version>] - YYYY-MM-DD` (plus bottom
+compare links). An explicit SemVer string (e.g. `1.1.0` or `1.1.0-beta.1`) also works; pass
+`--dry-run` to preview first, and run `npm run version:check -- v<version>` to verify all
+manifests, strict SemVer syntax, tag match, and bilingual `CHANGELOG.md` entries.
 
 #### 1. Prepare the change
 
 - [ ] The change is committed on `main`, tests pass (`npm test`; targeted tests + `npm run build`
       are enough while iterating) and the desktop app has been checked in a real window for UI
       changes.
-- [ ] Bump the version: `npm run version:bump -- 1.1.0` (use a `-beta.N` suffix for a beta tag,
-      e.g. `1.1.0-beta.1`).
-- [ ] Add the bilingual section to `CHANGELOG.md` (newest first). Both sections are required;
-      `scripts/gen-release-notes.mjs` fails the release when one is missing. The release notes are
-      the body of the GitHub Release.
+- [ ] Record user-visible changes under `## [Unreleased]` in `CHANGELOG.md` using bilingual
+      subsections (`### 中文` / `### English`, optionally grouped by `#### Added`, `#### Changed`,
+      `#### Deprecated`, `#### Removed`, `#### Fixed`, `#### Security`). Both sections are required;
+      `scripts/gen-release-notes.mjs` fails the release when one is missing.
+- [ ] Bump the version (and promote `[Unreleased]`): `npm run version:bump -- auto` (or pass
+      `patch` / `minor` / `major` / `preminor --pre beta` / `1.1.0`).
 
 ```markdown
-## [v1.1.0] - 2026-12-20
+## [1.1.0] - 2026-12-20
 
 ### 中文
 
-- 一句话说明本次对用户可见的变化。
+#### Added
+- 一句话说明本次对用户可见的新增能力。
 
 ### English
 
-- One sentence describing the user-visible change.
+#### Added
+- One sentence describing the user-visible addition.
 ```
 
-- [ ] Preview the notes locally: `node scripts/gen-release-notes.mjs v1.1.0` writes
-      `release-notes.md` (gitignored). It renders Chinese open and English folded under
-      `<details>`.
+- [ ] Verify locally and preview the notes: `npm run version:check -- v1.1.0` and
+      `node scripts/gen-release-notes.mjs v1.1.0` (`release-notes.md`, gitignored). It renders
+      Chinese open and English folded under `<details>`.
 
 #### 2. Tag and let CI build
 
@@ -146,8 +166,10 @@ git push origin v1.1.0
 
 The tag push starts `.github/workflows/release.yml`:
 
-1. `prepare` checks the tag equals `package.json`'s version, regenerates `release-notes.md` and
-   creates (or updates) a **draft** GitHub Release with those notes as its body.
+1. `prepare` runs `node scripts/bump-version.mjs --check "${GITHUB_REF_NAME}"` (all three
+   package manifests match the tag, strict SemVer, valid `CHANGELOG.md` entry), regenerates
+   `release-notes.md`, and creates (or updates) a **draft** GitHub Release with those notes as its
+   body.
 2. `windows`, `macos` and `linux` build in parallel and upload their assets to the draft; a final
    `checksums` job downloads them and uploads one `SHA256SUMS`.
    - Windows: NSIS exe + `.blockmap` + zip + `latest.yml`; `scripts/release-check.cjs` runs first.

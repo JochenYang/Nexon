@@ -14,6 +14,7 @@ import { Fragment, useMemo, useRef, useState, type JSX } from "react";
 import {
   Archive,
   ArrowLeft,
+  BarChart3,
   BookOpen,
   Bot,
   Brain,
@@ -55,6 +56,7 @@ import { RemotePage } from "./pages/remote";
 import { ComputerPage } from "./pages/computer";
 import { BrowserPage } from "./pages/browser";
 import { PersonalizationPage } from "./pages/personalization";
+import { UsagePage } from "./pages/usage";
 import { settingsCommands } from "./entries";
 import { useSettingsStrings } from "./use-settings-strings";
 
@@ -79,6 +81,7 @@ export type SettingsPageId =
   | "permissions"
   | "web"
   | "plugins"
+  | "usage"
   | "sessions"
   | "import"
   | "advanced";
@@ -110,6 +113,7 @@ const PAGES: { id: SettingsPageId; title: string; lede: string; icon: LucideIcon
   { id: "web", title: "pageWeb", lede: "pageWebLede", icon: Globe, section: "sectionTools" },
   { id: "plugins", title: "pagePlugins", lede: "pagePluginsLede", icon: Puzzle, section: "sectionTools" },
 
+  { id: "usage", title: "pageUsage", lede: "pageUsageLede", icon: BarChart3, section: "sectionData" },
   { id: "sessions", title: "pageSessions", lede: "pageSessionsLede", icon: Archive, section: "sectionData" },
   { id: "import", title: "pageImport", lede: "pageImportLede", icon: Upload, section: "sectionData" },
   { id: "advanced", title: "pageAdvanced", lede: "pageAdvancedLede", icon: SlidersHorizontal, section: "sectionData" },
@@ -123,6 +127,7 @@ export interface SettingsWindowProps {
   overview: Overview | null;
   onClose: () => void;
   onSessionPatch?: (patch: Partial<SessionState>) => void;
+  onOpenSession?: (id: string) => void;
 }
 
 export function SettingsWindow({
@@ -132,6 +137,7 @@ export function SettingsWindow({
   overview,
   onClose,
   onSessionPatch,
+  onOpenSession,
 }: SettingsWindowProps): JSX.Element {
   const { t } = useSettingsStrings();
   const [page, setPage] = useState<SettingsPageId>("general");
@@ -241,7 +247,7 @@ export function SettingsWindow({
           data-settings-scroll
           style={{ scrollbarGutter: "stable" }}
         >
-          <div className={cn("mx-auto flex w-full flex-col gap-4", page === "models" || page === "personalization" ? "md:min-h-[32rem] md:min-w-0 md:flex-1" : "max-w-3xl")}>
+          <div className={cn("mx-auto flex w-full flex-col gap-4", page === "models" || page === "personalization" ? "md:min-h-[32rem] md:min-w-0 md:flex-1" : page === "usage" ? "max-w-4xl" : "max-w-3xl")}>
             {page === "general" ? <GeneralPage settings={settings} change={change} /> : null}
             {page === "updates" ? <UpdatesPage settings={settings} change={change} /> : null}
             {page === "personalization" ? <PersonalizationPage /> : null}
@@ -264,6 +270,7 @@ export function SettingsWindow({
             {page === "browser" ? <BrowserPage settings={settings} change={change} /> : null}
             {page === "web" ? <WebNetworkPage /> : null}
             {page === "plugins" ? <ExtensionsPage /> : null}
+            {page === "usage" ? <UsagePage onOpenSession={onOpenSession} /> : null}
             {page === "sessions" ? <DataPage overview={overview} settings={settings} session={session} section="sessions" /> : null}
             {page === "import" ? <DataPage overview={overview} settings={settings} session={session} section="import" /> : null}
             {page === "advanced" ? <DataPage overview={overview} settings={settings} session={session} change={change} section="advanced" /> : null}

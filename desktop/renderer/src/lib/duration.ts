@@ -22,3 +22,17 @@ export function durationText(seconds: number, t: DurationTranslate): string {
   if (minutes < 60) return t("tookMinutesSeconds", { minutes, seconds: whole % 60 });
   return t("tookHours", { hours: Math.floor(minutes / 60), minutes: minutes % 60, seconds: whole % 60 });
 }
+
+/** Short tabular duration (`6s`, `3m 11s`, `1h 2m`) for the compact turn footer; hover shows full text. */
+export function compactDurationText(seconds: number): string {
+  const whole = Number.isFinite(seconds) && seconds > 0 ? Math.max(1, Math.round(seconds)) : 0;
+  if (whole < 60) return `${whole}s`;
+  const minutes = Math.floor(whole / 60);
+  if (minutes < 60) {
+    const remSec = whole % 60;
+    return remSec > 0 ? `${minutes}m ${remSec}s` : `${minutes}m`;
+  }
+  const hours = Math.floor(minutes / 60);
+  const remMin = minutes % 60;
+  return remMin > 0 ? `${hours}h ${remMin}m` : `${hours}h`;
+}

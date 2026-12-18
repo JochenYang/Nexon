@@ -12,6 +12,7 @@ import {
   CenterMorphModal,
   CenterMorphModalContent,
 } from "@/components/motion/center-morph-modal";
+import { Tooltip } from "@/components/motion/tooltip";
 import { useTilt } from "@/components/motion/tilt-card";
 
 /** Where the source lives; the row is left out while this is empty. */
@@ -63,22 +64,29 @@ export function AboutModal({ open, onOpenChange, version }: {
         <p data-testid="about-headline" className="mt-5 font-serif text-display leading-tight text-foreground">{t("aboutHeadline")}</p>
         <p className="mt-4 text-body text-muted-foreground">{t("aboutText")}</p>
         <p className="mt-2 text-body text-muted-foreground">{t("aboutIdea")}</p>
-        {REPOSITORY_URL ? (
-          <a
-            href={REPOSITORY_URL}
-            target="_blank"
-            rel="noreferrer"
-            data-testid="about-repository"
-            className="mt-4 inline-flex items-center gap-1.5 text-caption text-tertiary underline-offset-2 hover:text-foreground hover:underline"
-          >
-            <GitHubMark className="size-icon-s" />
-            <span>{REPOSITORY_URL.replace(/^https?:\/\//, "")}</span>
-          </a>
-        ) : null}
-        {/* The sign-off sits on its own at the bottom, centred: who made it, then the name and version. */}
+        {/* The sign-off sits on its own at the bottom, centred: who made it, then the name, version and repository mark. */}
         <div data-testid="about-signoff" className="mt-6 flex flex-col items-center gap-1 border-t border-border pt-4 text-center text-caption text-tertiary">
           <span>{t("aboutMaker", { name: MAKER })}</span>
-          <span>© {years} Nexon{version ? ` · v${version}` : ""}</span>
+          <span className="inline-flex items-center gap-1.5">
+            <span>© {years} Nexon{version ? ` · v${version}` : ""}</span>
+            {REPOSITORY_URL ? (
+              <>
+                <span aria-hidden="true">·</span>
+                <Tooltip content="GitHub" side="top">
+                  <a
+                    href={REPOSITORY_URL}
+                    target="_blank"
+                    rel="noreferrer"
+                    aria-label="GitHub"
+                    data-testid="about-repository"
+                    className="inline-flex items-center text-tertiary transition-colors hover:text-foreground"
+                  >
+                    <GitHubMark className="size-3.5" />
+                  </a>
+                </Tooltip>
+              </>
+            ) : null}
+          </span>
           {/* The MiSans licence asks for a notice inside the software, not only in the repository. */}
           <span data-testid="about-fonts">Fonts: MiSans · MiSans Latin © Xiaomi</span>
         </div>

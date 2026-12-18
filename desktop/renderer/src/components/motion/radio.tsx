@@ -1,6 +1,6 @@
 "use client";
 
-import { motion, MotionConfig, useReducedMotion } from "motion/react";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
   createContext,
   type KeyboardEvent,
@@ -12,13 +12,12 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { SPRING_LAYOUT, SPRING_PRESS } from "@/lib/ease";
+import { EASE_OUT } from "@/lib/ease";
 import { cn } from "@/lib/utils";
 
 type RadioCtx = {
   value: string;
   setValue: (value: string) => void;
-  layoutId: string;
   /**
    * The one option Tab reaches: the selected option, or the first enabled one
    * when nothing enabled is selected. `null` until the options have
@@ -68,8 +67,6 @@ export function RadioGroup({
   "aria-labelledby": ariaLabelledBy,
 }: RadioGroupProps) {
   const [internal, setInternal] = useState(defaultValue);
-  const layoutId = useId();
-  const reduce = useReducedMotion();
   const controlled = value !== undefined;
   const current = controlled ? value : internal;
   const setValue = useCallback(
@@ -103,27 +100,25 @@ export function RadioGroup({
       : (enabled[0]?.[0] ?? "");
   }
   const contextValue = useMemo(
-    () => ({ value: current, setValue, layoutId, tabStop, register, unregister }),
-    [current, layoutId, setValue, tabStop, register, unregister],
+    () => ({ value: current, setValue, tabStop, register, unregister }),
+    [current, setValue, tabStop, register, unregister],
   );
 
   return (
-    <MotionConfig transition={reduce ? { duration: 0 } : SPRING_LAYOUT}>
-      <RadioCtx.Provider value={contextValue}>
-        <div
-          role="radiogroup"
-          aria-label={ariaLabel}
-          aria-labelledby={ariaLabelledBy}
-          className={cn(
-            "flex gap-3",
-            orientation === "vertical" ? "flex-col" : "flex-row flex-wrap",
-            className,
-          )}
-        >
-          {children}
-        </div>
-      </RadioCtx.Provider>
-    </MotionConfig>
+    <RadioCtx.Provider value={contextValue}>
+      <div
+        role="radiogroup"
+        aria-label={ariaLabel}
+        aria-labelledby={ariaLabelledBy}
+        className={cn(
+          "flex gap-3",
+          orientation === "vertical" ? "flex-col" : "flex-row flex-wrap",
+          className,
+        )}
+      >
+        {children}
+      </div>
+    </RadioCtx.Provider>
   );
 }
 
@@ -153,7 +148,6 @@ export function RadioGroupItem({
   const {
     value: groupValue,
     setValue,
-    layoutId,
     tabStop,
     register,
     unregister,
@@ -210,7 +204,7 @@ export function RadioGroupItem({
         className,
       )}
     >
-      <motion.button
+      <button
         id={id}
         type="button"
         role="radio"
@@ -221,26 +215,28 @@ export function RadioGroupItem({
         tabIndex={reachable ? 0 : -1}
         onClick={() => !disabled && setValue(value)}
         onKeyDown={onKeyDown}
-        whileTap={reduce || disabled ? undefined : { scale: 0.92 }}
-        transition={SPRING_PRESS}
         data-state={selected ? "checked" : "unchecked"}
         className={cn(
-          "relative inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-2 outline-none transition-colors duration-200",
-          "   ",
+          "relative inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-2 bg-background outline-none transition-colors duration-200",
           "disabled:cursor-not-allowed disabled:opacity-60",
           selected
             ? "border-primary"
             : "border-muted-foreground/50 hover:border-border-hover",
         )}
       >
-        {selected ? (
-          <motion.span
-            layoutId={layoutId}
-            className="absolute inset-1 rounded-full bg-primary"
-            transition={reduce ? { duration: 0 } : SPRING_LAYOUT}
-          />
-        ) : null}
-      </motion.button>
+        <AnimatePresence initial={false}>
+          {selected ? (
+            <motion.span
+              key="dot"
+              initial={reduce ? { opacity: 1 } : { opacity: 0, scale: 0.4 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.4 }}
+              transition={reduce ? { duration: 0 } : { duration: 0.14, ease: EASE_OUT }}
+              className="h-2.5 w-2.5 rounded-full bg-primary"
+            />
+          ) : null}
+        </AnimatePresence>
+      </button>
       {label || description ? (
         <span className={cn("flex min-w-0 flex-col gap-0.5 select-none", disabled && "opacity-60")}>
           {label ? (

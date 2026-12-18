@@ -7,7 +7,7 @@ import { WebHub } from "../src/server.js";
 import { SessionStore } from "../src/session.js";
 import type { SessionController, UiEvent } from "../src/controller.js";
 import type { Provider } from "../src/provider.js";
-import type { ChatMessage, ModelReply } from "../src/types.js";
+import type { ChatMessage, Config, ModelReply } from "../src/types.js";
 
 /** The sentence the controller's own naming prompt starts with; a scripted provider keys on it. */
 const NAMING = "Give this conversation a short name.";
@@ -22,12 +22,14 @@ function answer(text: string): ModelReply {
 class Scripted implements Provider {
   readonly prompts: string[] = [];
   readonly naming: string[] = [];
+  readonly namingEfforts: Array<Config["reasoningEffort"]> = [];
   constructor(private name: string) {}
-  async chat(messages: ChatMessage[]): Promise<ModelReply> {
+  async chat(messages: ChatMessage[], _tools?: unknown, cfg?: Config): Promise<ModelReply> {
     const prompt = messages.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n");
     this.prompts.push(prompt);
     if (prompt.includes(NAMING)) {
       this.naming.push(prompt);
+      this.namingEfforts.push(cfg?.reasoningEffort);
       return answer(this.name);
     }
     return answer("Done.");
@@ -117,9 +119,12 @@ test("the placeholder is a cleaned name, not the prompt", () => {
     // 30 characters, no ellipsis: the page truncates its own display.
     assert.equal(at("a".repeat(80)), "a".repeat(30));
 
-    // The picker's skill syntax becomes the skill's name, or the text after it.
+    // The picker's skill and command syntax strips cleanly while file paths stay untouched.
     assert.equal(at("$review"), "review");
     assert.equal(at("$review 请帮我检查这个改动"), "检查这个改动");
+    assert.equal(at("/browser 打开谷歌邮箱"), "打开谷歌邮箱");
+    assert.equal(at("/browser"), "browser");
+    assert.equal(at("/Users/demo/app 检查构建"), "/Users/demo/app 检查构建");
 
     // A message that cleans down to nothing still leaves the session named.
     assert.equal(at("```ts\nconst x = 1;\n```"), "```ts const x = 1; ```");
@@ -221,6 +226,50 @@ test("a later message leaves a named title alone", async () => {
 
     assert.equal(h.store.get(h.id)?.title, "Login repair", "the name stays");
     assert.equal(provider.naming.length, 1, "no second naming call");
+  } finally {
+    h.hub.close();
+  }
+});
+
+test("model naming strips <think>/labels, lowers reasoningEffort, and runs even after an interrupted turn", async () => {
+  const provider = new Scripted("<think>internal thought</think>\n标题：\n**重构登录验证逻辑**。");
+  const h = open(provider);
+  try {
+    h.controller.configure("reasoning_effort", "high");
+    let chatStarted!: () => void;
+    const waitChat = new Promise<void>((resolve) => { chatStarted = resolve; });
+    // Simulate a slow turn that gets interrupted before returning `done`.
+    const slow: Provider = {
+      async chat(messages, tools, cfg, _onEvent, callOpts) {
+        const prompt = messages.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n");
+        if (prompt.includes(NAMING)) return provider.chat(messages, tools, cfg);
+        chatStarted();
+        if (!callOpts?.signal?.aborted) {
+          await new Promise((resolve) => {
+            callOpts?.signal?.addEventListener("abort", () => resolve(undefined), { once: true });
+          });
+        }
+        return answer("");
+      },
+    };
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-title-int-"));
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-title-int-cwd-"));
+    const store = new SessionStore(home);
+    const hub = new WebHub({ store, provider: slow });
+    const id = store.create(cwd).id;
+    const controller = hub.controller(id)!;
+    controller.configure("reasoning_effort", "high");
+    try {
+      controller.send("/browser 请帮我重构登录验证逻辑");
+      await waitChat;
+      controller.interrupt();
+      await until(() => store.get(id)?.titleNamed === true, "interrupted turn still named");
+      assert.equal(store.get(id)?.title, "重构登录验证逻辑");
+      assert.deepEqual(provider.namingEfforts, ["low"]);
+      assert.ok(provider.naming[0].includes("请帮我重构登录验证逻辑"));
+    } finally {
+      hub.close();
+    }
   } finally {
     h.hub.close();
   }

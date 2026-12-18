@@ -42,7 +42,7 @@ export const SETTINGS_PAGE_ORDER: readonly SettingsPageId[] = [
   "personalization", "memory",
   "browser", "computer", "remote",
   "mcp", "tools", "skills", "hooks", "permissions", "web", "plugins",
-  "sessions", "import", "advanced",
+  "usage", "sessions", "import", "advanced",
 ];
 
 /** The title of each page, for a search that names a page rather than one of its settings. */
@@ -67,6 +67,7 @@ export const SETTINGS_PAGE_TITLE: Record<SettingsPageId, SettingsStringKey> = {
   permissions: "pagePermissions",
   web: "pageWeb",
   plugins: "pagePlugins",
+  usage: "pageUsage",
   sessions: "pageSessions",
   import: "pageImport",
   advanced: "pageAdvanced",
@@ -265,6 +266,12 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["extensionTitle", ["extension", "chrome", "edge", "扩展", "浏览器"]],
     ["extensionChrome", ["chrome", "extension", "扩展"], "extensionTitle"],
     ["extensionEdge", ["edge", "extension", "扩展"], "extensionTitle"],
+  ]),
+  ...page("usage", "usage.tsx", [
+    ["usageCardHeatmap", ["usage", "heatmap", "activity", "统计", "热力图", "活跃"]],
+    ["usageCardTrend", ["usage", "trend", "daily", "tokens", "趋势", "消耗"]],
+    ["usageCardModels", ["usage", "model", "tokens", "模型", "分布"]],
+    ["usageCardSessions", ["usage", "session", "tokens", "会话", "消耗"]],
   ]),
   ...page("sessions", "tools.tsx", [
     ["cardArchived", ["archive", "conversation", "归档", "会话"]],

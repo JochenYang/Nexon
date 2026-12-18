@@ -6,7 +6,8 @@ import {
   useEffect,
   useState,
 } from "react";
-import { createHighlighter, type Highlighter } from "shiki";
+import { createHighlighterCore, type HighlighterCore } from "shiki/core";
+import { createJavaScriptRegexEngine } from "shiki/engine/javascript";
 import { cn } from "@/lib/utils";
 
 export type AgentCodeLanguage =
@@ -40,12 +41,17 @@ export interface AgentCodeLineProps {
 
 const LIGHT_THEME = "github-light-high-contrast";
 const DARK_THEME = "github-dark-high-contrast";
-let agentCodeHighlighter: Promise<Highlighter> | null = null;
+let agentCodeHighlighter: Promise<HighlighterCore> | null = null;
 
 // Streamed code changes on every chunk, and each version is a new key, so the
 // cache keeps only the most recently used entries.
-const TOKEN_CACHE_LIMIT = 50;
+const TOKEN_CACHE_LIMIT = 40;
 const tokenCache = new Map<string, AgentCodeTokenLines>();
+
+/** Drop cached highlighted lines when leaving a conversation so old ASTs do not accumulate. */
+export function clearAgentCodeCache(): void {
+  tokenCache.clear();
+}
 
 function readTokens(key: string) {
   const lines = tokenCache.get(key);
@@ -68,10 +74,23 @@ function storeTokens(key: string, lines: AgentCodeTokenLines) {
 
 function getAgentCodeHighlighter() {
   if (!agentCodeHighlighter) {
-    agentCodeHighlighter = createHighlighter({
-      themes: [LIGHT_THEME, DARK_THEME],
-      langs: ["bash", "diff", "json", "tsx", "typescript"],
-    });
+    // Dynamically load only the 5 grammars and 2 themes Nexon actually renders, using the
+    // pure-JS RegExp engine (no WASM runtime, and zero initial-bundle cost until code appears).
+    agentCodeHighlighter = Promise.all([
+      import("shiki/langs/bash.mjs"),
+      import("shiki/langs/diff.mjs"),
+      import("shiki/langs/json.mjs"),
+      import("shiki/langs/tsx.mjs"),
+      import("shiki/langs/typescript.mjs"),
+      import("shiki/themes/github-light-high-contrast.mjs"),
+      import("shiki/themes/github-dark-high-contrast.mjs"),
+    ]).then(([bash, diff, json, tsx, typescript, light, dark]) =>
+      createHighlighterCore({
+        themes: [light.default, dark.default],
+        langs: [bash.default, diff.default, json.default, tsx.default, typescript.default],
+        engine: createJavaScriptRegexEngine({ forgiving: true }),
+      }),
+    );
     // A failed load is not kept, so the next block tries again.
     agentCodeHighlighter.catch(() => {
       agentCodeHighlighter = null;
@@ -97,9 +116,11 @@ function tokenCacheKey(code: string, language: AgentCodeLanguage) {
 export function useAgentCodeTokens(
   code: string,
   language: AgentCodeLanguage,
+  enabled = true,
 ) {
+  const active = enabled && language !== "text";
   const key = tokenCacheKey(code, language);
-  const cached = tokenCache.get(key);
+  const cached = active ? tokenCache.get(key) : undefined;
   const [result, setResult] = useState<{
     key: string;
     code: string;
@@ -108,6 +129,7 @@ export function useAgentCodeTokens(
   } | null>(cached ? { key, code, language, lines: cached } : null);
 
   useEffect(() => {
+    if (!active) return;
     const current = readTokens(key);
     if (current) {
       setResult({ key, code, language, lines: current });
@@ -145,8 +167,9 @@ export function useAgentCodeTokens(
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [code, key, language]);
+  }, [active, code, key, language]);
 
+  if (!active) return null;
   if (result?.key === key) return result.lines;
   if (result?.language === language && code.startsWith(result.code)) {
     return result.lines;

@@ -4,12 +4,12 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
-import { SessionController } from "../src/controller.js";
+import { GLOBAL_MEMORY_EXTRACTION_PROMPT, SessionController } from "../src/controller.js";
 import { MemoryStore } from "../src/memory.js";
 import type { Provider } from "../src/provider.js";
 import { RUNTIME_PROMPT } from "../src/prompt.js";
 import { SessionStore, trustFolder } from "../src/session.js";
-import type { ChatMessage, ModelReply } from "../src/types.js";
+import type { ChatMessage, Config, ModelReply } from "../src/types.js";
 
 /**
  * What happens after a finished turn: one call asks the model what is worth keeping, and what it
@@ -30,13 +30,15 @@ function usage(): ModelReply["usage"] {
 /** Answers the turn with `turn`, and the extraction with whatever `extraction` returns. */
 class TurnProvider implements Provider {
   prompts: string[] = [];
+  extractionEfforts: Array<Config["reasoningEffort"]> = [];
   extractionCalls = 0;
   constructor(private turn: () => ModelReply, private extraction: () => Promise<ModelReply> | ModelReply) {}
-  async chat(messages: ChatMessage[]): Promise<ModelReply> {
+  async chat(messages: ChatMessage[], _tools?: unknown, cfg?: Config): Promise<ModelReply> {
     const text = messages.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n");
     this.prompts.push(text);
     if (text.startsWith(EXTRACTION_PREFIX)) {
       this.extractionCalls += 1;
+      this.extractionEfforts.push(cfg?.reasoningEffort);
       return this.extraction();
     }
     return this.turn();
@@ -243,5 +245,73 @@ test("a turn that ends while an extraction runs leaves the newer turn to the nex
     assert.ok(await untilSaved(f.store, "second-turn"), "the newer turn was not dropped");
   } finally {
     f.cleanup();
+  }
+});
+
+test("a third turn ending while the second extraction runs still drains cleanly", async () => {
+  let release1!: () => void;
+  let release2!: () => void;
+  let secondStarted!: () => void;
+  const gate1 = new Promise<void>((resolve) => { release1 = resolve; });
+  const gate2 = new Promise<void>((resolve) => { release2 = resolve; });
+  const waitSecond = new Promise<void>((resolve) => { secondStarted = resolve; });
+  let call = 0;
+  const provider = new TurnProvider(
+    () => ({ content: "好。", toolCalls: [], usage: usage() }),
+    async () => {
+      call += 1;
+      if (call === 1) { await gate1; return json({ save: [], remove: [] }); }
+      if (call === 2) { secondStarted(); await gate2; return json({ save: [], remove: [] }); }
+      return json({ save: [{ name: "third-turn", description: "from the third turn", type: "project", body: "Third turn fact." }], remove: [] });
+    },
+  );
+  const f = fixture(true, provider);
+  try {
+    await turn(f.controller, "第一轮");
+    await turn(f.controller, "第二轮");
+    release1();
+    await waitSecond;
+    await turn(f.controller, "第三轮");
+    release2();
+    assert.ok(await untilSaved(f.store, "third-turn"), "the third turn was not dropped while the second ran");
+    assert.equal(provider.extractionCalls, 3);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("global assistant extraction uses the global prompt, dedup rule, and lowered reasoning effort", async () => {
+  const dir = temp("nexon-memext-global-");
+  const home = path.join(dir, "home");
+  const cwd = path.join(dir, "work");
+  fs.mkdirSync(cwd, { recursive: true });
+  const session = new SessionStore(home);
+  const record = session.create(cwd, null, { kind: "assistant" });
+  const provider = new TurnProvider(
+    () => ({ content: "记住啦。", toolCalls: [], usage: usage() }),
+    () => json({
+      save: [{ name: "user-city", description: "user city", type: "user", body: "Lives in Shenzhen." }],
+      remove: [],
+    }),
+  );
+  const controller = new SessionController({
+    id: record.id,
+    cwd: record.cwd,
+    store: session,
+    provider,
+    configOverride: { reasoningEffort: "high" },
+  });
+  const store = new MemoryStore({ home, scope: "global" });
+  try {
+    await turn(controller, "我在深圳");
+    assert.ok(await untilSaved(store, "user-city"));
+    const prompt = provider.prompts.find((text) => text.startsWith(EXTRACTION_PREFIX)) ?? "";
+    assert.ok(prompt.startsWith(GLOBAL_MEMORY_EXTRACTION_PROMPT));
+    assert.doesNotMatch(prompt, /repository already records/);
+    assert.match(prompt, /do not re-emit unchanged entries/);
+    assert.deepEqual(provider.extractionEfforts, ["low"]);
+  } finally {
+    controller.close();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

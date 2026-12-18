@@ -191,6 +191,10 @@ export function MessageScroller({
   const placingRef = useRef(false);
   const programmaticScrollRef = useRef(false);
   const scrollTimerRef = useRef<number | undefined>(undefined);
+  const releaseFrameRef = useRef<number | undefined>(undefined);
+  const lastScrollTopRef = useRef(0);
+  const lastScrollHeightRef = useRef(0);
+  const lastClientHeightRef = useRef(0);
   const frameRef = useRef<number | undefined>(undefined);
   const railFrameRef = useRef<number | undefined>(undefined);
   const railIdRef = useRef(new WeakMap<HTMLElement, string>());
@@ -363,13 +367,23 @@ export function MessageScroller({
   const releaseAfterScroll = useCallback(
     (viewport: HTMLElement, behavior: ScrollBehavior) => {
       if (scrollTimerRef.current) window.clearTimeout(scrollTimerRef.current);
+      if (releaseFrameRef.current) cancelAnimationFrame(releaseFrameRef.current);
       const release = () => {
         programmaticScrollRef.current = false;
         viewport.removeEventListener("scrollend", release);
         if (scrollTimerRef.current) window.clearTimeout(scrollTimerRef.current);
+        if (releaseFrameRef.current) cancelAnimationFrame(releaseFrameRef.current);
       };
       if (behavior !== "smooth") {
-        scrollTimerRef.current = window.setTimeout(release, 0);
+        // Keep `programmaticScrollRef` guarded across the current rendering frame so any async
+        // browser `scroll` event queued by an instant `scrollTo` cannot falsely clear `following`.
+        if (typeof requestAnimationFrame === "function") {
+          releaseFrameRef.current = requestAnimationFrame(() => {
+            scrollTimerRef.current = window.setTimeout(release, 0);
+          });
+        } else {
+          scrollTimerRef.current = window.setTimeout(release, 0);
+        }
         return;
       }
       const hasScrollEnd = "onscrollend" in window;
@@ -390,6 +404,9 @@ export function MessageScroller({
       } else {
         viewport.scrollTop = viewport.scrollHeight;
       }
+      lastScrollTopRef.current = viewport.scrollTop;
+      lastScrollHeightRef.current = viewport.scrollHeight;
+      lastClientHeightRef.current = viewport.clientHeight;
       releaseAfterScroll(viewport, behavior);
     },
     [releaseAfterScroll],
@@ -400,21 +417,45 @@ export function MessageScroller({
     // Ignore scroll events while the viewport has zero height (e.g. minimized window).
     if (!viewport || programmaticScrollRef.current || viewport.clientHeight === 0) return;
 
-    // Nexon: while a conversation that was just put on screen is still being held at its end, a
-    // scroll event says nothing about what the reader wants. The browser moves the box on its own
-    // when the content shrinks, when a picture finishes loading or when the viewport changes
-    // height, and each of those used to switch following off for good. A registry sync would drop
-    // this; it is why the lines are written out here.
+    const nextTop = viewport.scrollTop;
+    const nextHeight = viewport.scrollHeight;
+    const nextClientHeight = viewport.clientHeight;
+    const prevTop = lastScrollTopRef.current;
+    const prevHeight = lastScrollHeightRef.current;
+    const prevClientHeight = lastClientHeightRef.current;
+    lastScrollTopRef.current = nextTop;
+    lastScrollHeightRef.current = nextHeight;
+    lastClientHeightRef.current = nextClientHeight;
+
+    const distance = nextHeight - nextTop - nextClientHeight;
+    const scrolledUp = nextTop < prevTop - 1;
+
+    // Nexon: while a conversation that was just placed or jumped on send is held at its end,
+    // browser layout/anchoring scroll events without upward movement must not switch following off.
     if (placingRef.current) {
+      if (!scrolledUp) {
+        updateActiveRailItem();
+        return;
+      }
+      placingRef.current = false;
+    }
+
+    // Content growing below (e.g. TurnProgress or reply mounting) or viewport shrinking before
+    // ResizeObserver runs must not detach following when the reader did not scroll up.
+    if (
+      distance > followThreshold
+      && !scrolledUp
+      && followingRef.current
+      && (nextHeight > prevHeight + 1 || nextClientHeight < prevClientHeight - 1)
+    ) {
+      scrollToEnd("auto");
       updateActiveRailItem();
       return;
     }
 
-    const distance =
-      viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight;
     setFollowing(distance <= followThreshold);
     updateActiveRailItem();
-  }, [followThreshold, setFollowing, updateActiveRailItem]);
+  }, [followThreshold, scrollToEnd, setFollowing, updateActiveRailItem]);
 
   const leaveLiveEdge = useCallback(
     (pauseFollowing = false) => {
@@ -451,6 +492,11 @@ export function MessageScroller({
     placingRef.current = true;
     setAtLiveEdge(true);
     scrollToEnd("auto");
+    if (typeof requestAnimationFrame !== "function") return;
+    const settle = requestAnimationFrame(() => {
+      if (placingRef.current || followingRef.current) scrollToEnd("auto");
+    });
+    return () => cancelAnimationFrame(settle);
   }, [placementKey, scrollToEnd]);
 
   // Nexon: sending a message is the person asking to see it, so the transcript returns to its
@@ -463,9 +509,18 @@ export function MessageScroller({
     if (followKeyRef.current === followKey) return;
     followKeyRef.current = followKey;
     followingRef.current = true;
-    placingRef.current = false;
+    // Hold at the end across immediate layout/anchoring adjustments (e.g. offscreen turn sizing
+    // or TurnProgress mounting right after send) until the reader scrolls away.
+    placingRef.current = true;
     setAtLiveEdge(true);
     scrollToEnd("auto");
+    if (typeof requestAnimationFrame !== "function") return;
+    // Re-verify once after paint in case clearing the composer or `content-visibility: auto`
+    // turns expanded the scrollable height right after the commit.
+    const settle = requestAnimationFrame(() => {
+      if (placingRef.current || followingRef.current) scrollToEnd("auto");
+    });
+    return () => cancelAnimationFrame(settle);
   }, [followKey, scrollToEnd]);
 
   useEffect(() => {
@@ -476,10 +531,10 @@ export function MessageScroller({
     const observer = new ResizeObserver(() => {
       scheduleRailSync();
       if (!followOutput || (!followingRef.current && !placingRef.current)) return;
-      // Nexon: a conversation that is still being held at its end is placed at once. A smooth
-      // scroll from wherever the box happens to be is exactly the small flight the reader sees
-      // after switching back to a conversation.
-      scrollToEnd(reduce || !smooth || placingRef.current ? "auto" : "smooth");
+      // Nexon: automatic edge-following on resize is always instant so sending a message,
+      // clearing the composer, or layout settling never triggers a smooth scroll animation.
+      // Smooth scrolling is reserved strictly for explicit user clicks on the jump button.
+      scrollToEnd("auto");
     });
     observer.observe(content);
     // Nexon: the viewport's own height is watched as well. The terminal dock, the right column and
@@ -487,35 +542,50 @@ export function MessageScroller({
     if (viewport) observer.observe(viewport);
 
     return () => observer.disconnect();
-  }, [followOutput, reduce, scheduleRailSync, scrollToEnd, smooth]);
+  }, [followOutput, scheduleRailSync, scrollToEnd]);
 
   // Nexon: while output is being written the content grows on every frame, and the resize
   // observer's answer can land a frame after the growth: for that frame the box is taller while
-  // its top has not moved, so the scrollbar is seen going up and then back down. Only track real
-  // content growth here so user scroll-up is never snapped back to the bottom.
+  // its top has not moved, so the scrollbar is seen going up and then back down. Skip layout
+  // reads entirely when scrolled away or when the document is hidden to avoid idle CPU burn.
   useEffect(() => {
     if (!busy || !followOutput) return;
     let frame = 0;
     let lastScrollHeight = viewportRef.current?.scrollHeight ?? 0;
     const hold = () => {
+      frame = 0;
+      if (document.hidden) return;
       const viewport = viewportRef.current;
-      if (viewport) {
+      if (viewport && (followingRef.current || placingRef.current)) {
         const nextScrollHeight = viewport.scrollHeight;
         if (
           nextScrollHeight > lastScrollHeight &&
-          followingRef.current &&
           nextScrollHeight - viewport.scrollTop - viewport.clientHeight > 0
         ) {
           programmaticScrollRef.current = true;
           viewport.scrollTop = nextScrollHeight;
+          lastScrollTopRef.current = viewport.scrollTop;
+          lastScrollHeightRef.current = nextScrollHeight;
+          lastClientHeightRef.current = viewport.clientHeight;
           releaseAfterScroll(viewport, "auto");
         }
         lastScrollHeight = nextScrollHeight;
       }
       frame = requestAnimationFrame(hold);
     };
-    frame = requestAnimationFrame(hold);
-    return () => cancelAnimationFrame(frame);
+    const onVisibility = () => {
+      if (document.hidden) {
+        if (frame) { cancelAnimationFrame(frame); frame = 0; }
+        return;
+      }
+      if (!frame) frame = requestAnimationFrame(hold);
+    };
+    if (!document.hidden) frame = requestAnimationFrame(hold);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      if (frame) cancelAnimationFrame(frame);
+    };
   }, [busy, followOutput, releaseAfterScroll]);
 
   useEffect(() => {
@@ -557,6 +627,7 @@ export function MessageScroller({
   useEffect(
     () => () => {
       if (scrollTimerRef.current) window.clearTimeout(scrollTimerRef.current);
+      if (releaseFrameRef.current) cancelAnimationFrame(releaseFrameRef.current);
       if (frameRef.current) cancelAnimationFrame(frameRef.current);
       if (railFrameRef.current) cancelAnimationFrame(railFrameRef.current);
     },
@@ -599,6 +670,9 @@ export function MessageScroller({
       } else {
         viewport.scrollTop = top;
       }
+      lastScrollTopRef.current = viewport.scrollTop;
+      lastScrollHeightRef.current = viewport.scrollHeight;
+      lastClientHeightRef.current = viewport.clientHeight;
       releaseAfterScroll(viewport, behavior);
     },
     [followThreshold, releaseAfterScroll, setFollowing],

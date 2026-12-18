@@ -1,5 +1,42 @@
 # Changelog
 
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [1.0.1] - 2026-12-18
+
+### 中文
+
+#### Added
+- 设置页新增「使用统计」（数据与高级）：支持历史累计总 Tokens、52 周活动热力图（悬停气泡与单日下钻）、按日堆叠趋势、模型分布筛选与高活跃会话跳转，并支持增量日志缓存。
+- 新增全模式交互式 `ask` 提问卡（基于 beUI `ApprovalCard` 支持单选/多选/自定义输入与分步提问）及沙盒隔离的 `render_widget` 内联 HTML 交互视图。
+
+#### Changed
+- 重构回复底部状态栏：将复制与分叉操作前置到左侧，右侧收拢为相对时间、紧凑耗时与可点击展开明细的诊断胶囊。
+- 优化发版流水线与版本管理脚本，全面对齐 SemVer 2.0.0 与 Keep a Changelog 1.1.0 规范；在「关于」弹窗版本号行加入仓库图标入口。
+
+#### Fixed
+- 修复消息列表发送后偶发向上滚动动画或未停在最底的问题，并优化代码高亮按需加载、会话流式扫描与日志读取时的桌面端 CPU/内存占用。
+- 修复 `Radio` 控件点击跳动、会话自动命名逻辑偏弱（直接截断提示词或中断轮次未命名）以及异步记忆提取队列竞争。
+
+### English
+
+#### Added
+- Added a **Usage statistics** page under Settings (`Data & advanced`) showing all-time cumulative tokens, a 52-week activity heatmap with floating tooltips and daily drill-down, daily stacked trends, per-model filtering, and top sessions with incremental log caching.
+- Added the built-in `ask` interactive question card (powered by beUI `ApprovalCard`, available across all permission modes) and sandboxed `render_widget` inline HTML views.
+
+#### Changed
+- Redesigned the turn bottom status bar with leading Copy/Fork actions, compact relative time/duration, and a click-to-expand diagnostics pill.
+- Standardized the release pipeline and version scripts around SemVer 2.0.0 and Keep a Changelog 1.1.0; added the repository icon link on the About modal version line.
+
+#### Fixed
+- Fixed spurious upward scroll animations on message send, lazy-loaded Shiki languages, streamed journal scans, and trimmed background memory/CPU usage.
+- Fixed Radio selection bounce, improved automatic session title generation (including interrupted/capped turns), and serialized background memory extraction queues.
+
 ## [v1.0.0] - 2026-12-18
 
 ### 中文
@@ -23,3 +60,7 @@
 - Extensions: sub-agents, Agent Teams, skills, hooks, commands, MCP servers and a plugin marketplace.
 - More: SSH connections, built-in browser with an optional Chrome / Edge extension bridge, and automatic updates via GitHub Releases and a ModelScope mirror.
 - Documentation: multilingual READMEs, documentation index, architecture and development guides, design system and plan index.
+
+[Unreleased]: https://github.com/JochenYang/Nexon/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/JochenYang/Nexon/compare/v1.0.0...v1.0.1
+[v1.0.0]: https://github.com/JochenYang/Nexon/releases/tag/v1.0.0

@@ -16,6 +16,7 @@ import { MemoryStore, MemoryError } from "./memory.js";
 import { ASSISTANT_NAME } from "./prompt.js";
 import { Scheduler, ScheduleError, type ScheduledRunDelivery } from "./scheduler.js";
 import { SessionController, formatScheduledRunContext, gitRoot } from "./controller.js";
+import { aggregateUsage, normalizeUsageRange } from "./usage.js";
 import { TeamService } from "./team-service.js";
 import { TeamError, type TeamLink } from "./team.js";
 import { readGlobalInstructions, updateGlobalInstructions } from "./instructions.js";
@@ -679,8 +680,8 @@ export class WebHub {
 
   /** Keep the hottest controllers warm in memory while reclaiming long-idle ones. */
   private sweepIdleControllers(now = Date.now()): number {
-    const KEEP_RECENT = 6;
-    const IDLE_TTL_MS = 10 * 60_000;
+    const KEEP_RECENT = 2;
+    const IDLE_TTL_MS = 3 * 60_000;
     const candidates: Array<{ id: string; touched: number }> = [];
     for (const [id, controller] of this.controllers) {
       if ((this.sessionWatchers.get(id) ?? 0) > 0) continue;
@@ -2191,6 +2192,17 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
     return json(res, 200, hub.overview(cwd));
   }
   if (parts.join("/") === "api/archived") return json(res, 200, { sessions: hub.archived() });
+  if (parts.join("/") === "api/usage") {
+    return json(
+      res,
+      200,
+      aggregateUsage(hub.store, {
+        range: normalizeUsageRange(q.get("range")),
+        model: q.get("model") ?? undefined,
+        date: q.get("date") ?? undefined,
+      }),
+    );
+  }
   // The assistant's fixed entry point: the one session, created on first use. Safe on every load.
   if (parts.join("/") === "api/assistant") return json(res, 200, hub.assistant());
   if (parts.join("/") === "api/teams") return json(res, 200, hub.teams.readTeamsPayload());
@@ -2420,6 +2432,19 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
     if (!found || found.item.kind !== "image") return text(res, 404, "Not found.");
     res.writeHead(200, {
       "Content-Type": found.item.mime || "application/octet-stream",
+      "Content-Length": found.bytes.length,
+      "Cache-Control": "private, max-age=3600",
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "sandbox; default-src 'none'",
+    });
+    res.end(found.bytes);
+    return;
+  }
+  if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "media" && parts.length === 5) {
+    const found = session(parts[2]).mediaBytes(decodeSegment(parts[4]) ?? "");
+    if (!found) return text(res, 404, "Not found.");
+    res.writeHead(200, {
+      "Content-Type": found.mime,
       "Content-Length": found.bytes.length,
       "Cache-Control": "private, max-age=3600",
       "X-Content-Type-Options": "nosniff",
@@ -3404,6 +3429,23 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     }
     if (action === "approve") {
       return json(res, 200, { ok: c.approve(String(data.id ?? ""), data.allow === true) });
+    }
+    if (action === "ask") {
+      const id = typeof data.id === "string" ? data.id : "";
+      const cancelled = data.cancelled === true;
+      const rawAnswers = Array.isArray(data.answers) ? data.answers : [];
+      const answers = rawAnswers
+        .filter((row): row is Record<string, unknown> => Boolean(row) && typeof row === "object" && !Array.isArray(row))
+        .slice(0, 8)
+        .map((row) => ({
+          ...(typeof row.id === "string" && row.id.trim() ? { id: row.id.trim().slice(0, 64) } : {}),
+          question: typeof row.question === "string" ? row.question.slice(0, 500) : "",
+          selected: Array.isArray(row.selected)
+            ? row.selected.filter((item): item is string => typeof item === "string").map((s) => s.slice(0, 120)).slice(0, 10)
+            : [],
+          ...(typeof row.other === "string" && row.other.trim() ? { other: row.other.trim().slice(0, 500) } : {}),
+        }));
+      return json(res, 200, { ok: c.answerAsk(id, answers, cancelled) });
     }
     if (action === "compact") {
       const result = await c.compact();
@@ -4989,7 +5031,17 @@ async function workbenchGet(res: http.ServerResponse, hub: WebHub, action: strin
   if (action === "scripts") return json(res, 200, { items: [] });
   if (action === "trash") return json(res, 200, { items: [] });
   if (action === "workspaces") return json(res, 200, { items: [], free: 0 });
-  if (action === "usage") return json(res, 200, { rows: [] });
+  if (action === "usage") {
+    return json(
+      res,
+      200,
+      aggregateUsage(hub.store, {
+        range: normalizeUsageRange(q.get("range")),
+        model: q.get("model") ?? undefined,
+        date: q.get("date") ?? undefined,
+      }),
+    );
+  }
   json(res, 404, { error: "Not found." });
 }
 

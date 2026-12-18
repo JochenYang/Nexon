@@ -110,7 +110,7 @@ export function place(event: WireEvent, track: Track): Placement {
 /** The events with which the model, the turn or the person moves on from the thought being streamed. */
 const THOUGHT_ENDERS: ReadonlySet<string> = new Set([
   "user", "text", "assistant", "reasoning", "tool_start", "tool_output", "tool_end", "tool",
-  "model_call", "approval_request", "turn_end", "interrupt", "stopping", "error",
+  "model_call", "approval_request", "ask_request", "turn_end", "interrupt", "stopping", "error",
 ]);
 
 /**

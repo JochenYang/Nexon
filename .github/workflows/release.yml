@@ -33,11 +33,7 @@ jobs:
           cache: npm
       - name: Verify tag and generate release notes
         run: |
-          pkg="v$(node -p "require('./package.json').version")"
-          if [ "$pkg" != "${GITHUB_REF_NAME}" ]; then
-            echo "::error::tag ${GITHUB_REF_NAME} does not match package.json version ${pkg}"
-            exit 1
-          fi
+          node scripts/bump-version.mjs --check "${GITHUB_REF_NAME}"
           node scripts/gen-release-notes.mjs "${GITHUB_REF_NAME}"
       - name: Create draft release
         run: |

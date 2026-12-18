@@ -85,7 +85,7 @@ export function CodeBlock({
   const viewportRef = useRef<HTMLDivElement>(null);
   const { copied, copy: handleCopy } = useCopy({ text: code, onCopy });
   const streaming = status === "streaming";
-  const tokens = useAgentCodeTokens(code, language);
+  const tokens = useAgentCodeTokens(code, language, !streaming);
   const highlighted = useMemo(
     () => new Set(highlightLines),
     [highlightLines],

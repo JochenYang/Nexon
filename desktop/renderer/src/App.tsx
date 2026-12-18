@@ -43,6 +43,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { AgentDisclosure } from "@/components/agents/agent-disclosure";
+import { clearAgentCodeCache } from "@/components/agents/agent-code";
 import { type CitationItem } from "@/components/agents/citations";
 import { ContextMeter, formatTokenCount, type ContextSegment } from "@/components/agents/context-meter";
 import { FileDiff, type FileDiffLine } from "@/components/agents/file-diff";
@@ -58,6 +59,8 @@ import { TodoList, type TodoItem as TodoRow } from "@/components/agents/todo-lis
 import { GoalBar } from "@/components/agents/goal-bar";
 import { SshPicker } from "@/components/agents/ssh-picker";
 import { ToolApproval, ToolApprovalCode } from "@/components/agents/tool-approval";
+import { AskCard, type AskCardAnswer, type AskCardQuestion } from "@/components/agents/ask-card";
+import { WidgetFrame } from "@/components/agents/widget-frame";
 import { ToolResultOutput } from "@/components/agents/tool-result";
 import { RetractDialog, type RetractAsk } from "@/components/retract-dialog";
 import { AnimatedSidebarProvider } from "@/components/motion/animated-sidebar";
@@ -79,12 +82,13 @@ import {
   type SubagentsApi,
 } from "@/lib/subagents";
 import { SubagentMark, SubagentStatusChip } from "@/components/subagents";
-import { durationText } from "@/lib/duration";
+import { compactDurationText, durationText } from "@/lib/duration";
 import { useNowSeconds } from "@/lib/clock";
 import { generationRate, tokensPerSecond } from "@/lib/rate";
 import { nextReveal, startReveal } from "@/lib/reveal";
 import { endsThought, liveAssistantIndex, newTrack, openReasoningIndex, place, settleLiveAssistant, type Track } from "@/lib/conversation/adapter";
 import { Button } from "@/components/motion/button";
+import { MorphPopover, MorphPopoverContent, MorphPopoverTrigger } from "@/components/motion/popover-morph";
 import { CenterMorphModal, CenterMorphModalContent } from "@/components/motion/center-morph-modal";
 import { Input } from "@/components/motion/input";
 import { Loader } from "@/components/motion/loader";
@@ -215,6 +219,9 @@ type Item =
       redacted?: number;
       /** The person had allowed this operation before, but what it covered has changed since. */
       stale?: true }
+  | { id: string; kind: "ask"; askId: string; questions: AskCardQuestion[];
+      status: "pending" | "answered" | "dismissed"; answers?: AskCardAnswer[] }
+  | { id: string; kind: "widget"; title: string; html: string; height?: number }
   // What a scheduled task left in the assistant's conversation when it ran: the prompt it was
   // given, and the reply it came back with. Nothing here was said by the person in this turn.
   | { id: string; kind: "scheduled"; scheduleId: string; prompt: string; reply: string;
@@ -283,6 +290,60 @@ function toolTarget(args: { query?: string; url?: string; path?: string; pattern
   if (path && pattern) return `${pattern} · ${path}`;
   const named = path || pattern || pick(args.query) || pick(args.url);
   return named || undefined;
+}
+
+function askQuestionsOf(raw: unknown): AskCardQuestion[] {
+  if (!Array.isArray(raw)) return [];
+  const out: AskCardQuestion[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const row = entry as Record<string, unknown>;
+    const question = typeof row.question === "string" ? row.question.trim() : "";
+    const optionsRaw = Array.isArray(row.options) ? row.options : [];
+    const options = optionsRaw.flatMap((opt) => {
+      if (!opt || typeof opt !== "object" || Array.isArray(opt)) return [];
+      const o = opt as Record<string, unknown>;
+      const label = typeof o.label === "string" ? o.label.trim() : "";
+      if (!label) return [];
+      const description = typeof o.description === "string" && o.description.trim() ? o.description.trim() : undefined;
+      return [{ label, ...(description ? { description } : {}) }];
+    });
+    if (!question || options.length === 0) continue;
+    const id = typeof row.id === "string" && row.id.trim() ? row.id.trim() : undefined;
+    out.push({
+      ...(id ? { id } : {}),
+      question,
+      options,
+      ...(typeof row.multiSelect === "boolean" ? { multiSelect: row.multiSelect } : {}),
+      ...(typeof row.allowOther === "boolean" ? { allowOther: row.allowOther } : {}),
+    });
+  }
+  return out;
+}
+
+function askAnswersOf(raw: unknown): AskCardAnswer[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((entry) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return [];
+    const row = entry as Record<string, unknown>;
+    const question = typeof row.question === "string" ? row.question : "";
+    const selected = Array.isArray(row.selected)
+      ? row.selected.filter((item): item is string => typeof item === "string")
+      : [];
+    const other = typeof row.other === "string" && row.other.trim() ? row.other.trim() : undefined;
+    const id = typeof row.id === "string" && row.id.trim() ? row.id.trim() : undefined;
+    return [{ ...(id ? { id } : {}), question, selected, ...(other ? { other } : {}) }];
+  });
+}
+
+function widgetOf(raw: unknown): { title: string; html: string; height?: number } | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const row = raw as Record<string, unknown>;
+  const title = typeof row.title === "string" ? row.title.trim() : "";
+  const html = typeof row.html === "string" ? row.html.trim() : "";
+  if (!title || !html) return null;
+  const height = typeof row.height === "number" && Number.isFinite(row.height) ? row.height : undefined;
+  return { title, html, ...(height !== undefined ? { height } : {}) };
 }
 
 /**
@@ -579,12 +640,14 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       const last = row < 0 ? undefined : items[row];
       const review = reviewMetaOf(ev.review);
       const diff = diffMetaOf(ev.diff);
+      const widget = String(ev.name ?? "") === "render_widget" ? widgetOf(ev.widget) : null;
       const status: ToolStatus = ev.status === "denied" ? "denied"
         : ev.status === "stopped" ? "stopped"
           : ev.ok === false ? "error"
             : (ev.status === "concerns" || review?.verdict === "concerns") ? "concerns" : "success";
+      let nextItems: Item[];
       if (last && last.kind === "tool") {
-        return [...items.slice(0, row), {
+        nextItems = [...items.slice(0, row), {
           ...last,
           name: last.name ?? String(ev.name ?? "bash"),
           target: last.target ?? toolTarget(args),
@@ -595,14 +658,18 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
           ...(diff ? { diff } : {}),
           endedAt: at,
         }, ...items.slice(row + 1)];
+      } else {
+        nextItems = [...items, {
+          id: nextId("t"), kind: "tool", command,
+          name: String(ev.name ?? "bash"), target: toolTarget(args),
+          output: String(ev.output ?? ""), status, callId: ev.callId as string | undefined, endedAt: at,
+          ...(review ? { review } : {}),
+          ...(diff ? { diff } : {}),
+        }];
       }
-      return [...items, {
-        id: nextId("t"), kind: "tool", command,
-        name: String(ev.name ?? "bash"), target: toolTarget(args),
-        output: String(ev.output ?? ""), status, callId: ev.callId as string | undefined, endedAt: at,
-        ...(review ? { review } : {}),
-        ...(diff ? { diff } : {}),
-      }];
+      return widget
+        ? [...nextItems, { id: nextId("w"), kind: "widget", ...widget }]
+        : nextItems;
     }
     case "tool": {
       if (ev.name === "agent") return items;
@@ -610,11 +677,12 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       const command = String(args.command ?? "");
       const review = reviewMetaOf(ev.review);
       const diff = diffMetaOf(ev.diff);
+      const widget = String(ev.name ?? "") === "render_widget" ? widgetOf(ev.widget) : null;
       const status: ToolStatus = ev.status === "denied" ? "denied"
         : ev.status === "stopped" ? "stopped"
           : ev.ok === false ? "error"
             : (ev.status === "concerns" || review?.verdict === "concerns") ? "concerns" : "success";
-      return [...items, {
+      const nextItems: Item[] = [...items, {
         id: nextId("t"), kind: "tool",
         command,
         name: String(ev.name ?? "bash"),
@@ -630,6 +698,9 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
         ...(typeof ev.startedAt === "number" ? { startedAt: ev.startedAt } : {}),
         ...(typeof ev.at === "number" ? { endedAt: ev.at } : {}),
       }];
+      return widget
+        ? [...nextItems, { id: nextId("w"), kind: "widget", ...widget }]
+        : nextItems;
     }
     case "changes":
       return [...items, {
@@ -682,8 +753,11 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
     case "turn_end": {
       const status = String(ev.status ?? "");
       // A question that was never answered cannot be answered now that the turn is over, so it does
-      // not stay on the screen either.
-      const closed = closeStats(items.filter((item) => !(item.kind === "approval" && item.status === "pending")), at);
+      // not stay on the screen either (or settles as dismissed for interactive ask cards).
+      const settledPending = items
+        .filter((item) => !(item.kind === "approval" && item.status === "pending"))
+        .map((item) => (item.kind === "ask" && item.status === "pending" ? { ...item, status: "dismissed" as const } : item));
+      const closed = closeStats(settledPending, at);
       if (status === "interrupted") {
         return [...closed, { id: nextId("r"), kind: "receipt", text: "", stopped: true }];
       }
@@ -737,6 +811,24 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       // The answer ends the question. What the command then did is the tool row's own story, so
       // the card does not stay in the conversation for good.
       return items.filter((item) => !(item.kind === "approval" && item.approvalId === id));
+    }
+    case "ask_request": {
+      const askId = String(ev.id ?? "");
+      const questions = askQuestionsOf(ev.questions);
+      if (!askId || questions.length === 0) return items;
+      return [...items, {
+        id: nextId("q"), kind: "ask", askId, questions, status: "pending",
+      }];
+    }
+    case "ask_result": {
+      const id = String(ev.id ?? "");
+      const cancelled = ev.cancelled === true;
+      const answers = askAnswersOf(ev.answers);
+      return items.map((item) => (
+        item.kind === "ask" && item.askId === id
+          ? { ...item, status: cancelled ? "dismissed" : "answered", answers }
+          : item
+      ));
     }
     default:
       return items;
@@ -873,7 +965,7 @@ type TurnPhase = "thinking" | "executing" | "approval" | "writing";
  * these the model is thinking.
  */
 function turnPhase(rows: Item[]): TurnPhase {
-  if (rows.some((row) => row.kind === "approval" && row.status === "pending")) return "approval";
+  if (rows.some((row) => (row.kind === "approval" || row.kind === "ask") && row.status === "pending")) return "approval";
   if (rows.some((row) => row.kind === "tool" && row.status === "running")) return "executing";
   if (rows.some((row) => row.kind === "assistant" && row.live === true)) return "writing";
   return "thinking";
@@ -1508,8 +1600,10 @@ function Workbench({ settings, changeSetting }: {
   useEffect(() => { void loadTeams(); }, [loadTeams, sessionId]);
   useEffect(() => {
     // SSE `team_changed` refreshes on every real change; this is only a slow fallback for a
-    // dropped stream or a change made in another window, so idle pages do not read the store often.
-    const timer = window.setInterval(() => void loadTeams(), 15_000);
+    // dropped stream or a change made in another window, so idle/hidden pages do not poll often.
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void loadTeams();
+    }, 20_000);
     return () => window.clearInterval(timer);
   }, [loadTeams]);
 
@@ -1533,8 +1627,14 @@ function Workbench({ settings, changeSetting }: {
 
   useEffect(() => {
     if (!session?.busy && !hasActiveBackground) return;
-    const timer = setInterval(() => void loadOverview(), 3000);
-    return () => clearInterval(timer);
+    const poll = () => { if (!document.hidden) void loadOverview(); };
+    const timer = setInterval(poll, 8_000);
+    const onVisible = () => { if (!document.hidden) void loadOverview(); };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [session?.busy, hasActiveBackground, loadOverview]);
 
   useEffect(() => {
@@ -1596,6 +1696,8 @@ function Workbench({ settings, changeSetting }: {
   }, []);
 
   useEffect(() => {
+    // Drop cached syntax-highlighted token trees when switching sessions so V8 heap stays bounded.
+    clearAgentCodeCache();
     // The plan belongs to one conversation: a blank page or another conversation must never show
     // the rows of the one that was left while its own state is on the way.
     setTodos(null);
@@ -3053,6 +3155,13 @@ function Workbench({ settings, changeSetting }: {
     if (!sessionId) return;
     await api.approve(sessionId, id, allow);
   }, [sessionId]);
+  const answerAsk = useCallback(async (askId: string, answers: AskCardAnswer[], cancelled = false) => {
+    if (!sessionId) return;
+    await api.ask(sessionId, askId, answers, cancelled);
+  }, [sessionId]);
+  const sendWidgetPrompt = useCallback((text: string) => {
+    setDraft(text);
+  }, []);
 
   /**
    * Fills the open confirmation with what the service says a retraction would write back and
@@ -3265,6 +3374,8 @@ function Workbench({ settings, changeSetting }: {
     <ImagePreviewContext.Provider value={openPicture}>
     <ConversationCwdContext.Provider value={session?.cwd ?? ""}>
     <OpenReviewContext.Provider value={openReview}>
+    <AskAnswerContext.Provider value={answerAsk}>
+    <WidgetSendContext.Provider value={sendWidgetPrompt}>
     <SubagentsContext.Provider value={subagentsApi}>
     <div className="flex h-dvh select-none flex-col overflow-hidden bg-background text-foreground">
       <TitleBar onCommand={(name, value) => void runCommand(name, value)}
@@ -4239,6 +4350,10 @@ function Workbench({ settings, changeSetting }: {
             overview={overview}
             onClose={closeSettings}
             onSessionPatch={(patch) => setSession((current) => (current ? { ...current, ...patch } : current))}
+            onOpenSession={(id) => {
+              closeSettings();
+              void openSession(id);
+            }}
           />
         </Suspense>
       )}
@@ -4283,6 +4398,8 @@ function Workbench({ settings, changeSetting }: {
       <AnimatedToastStack toasts={toasts} onDismiss={dismissToast} position="top-center" fixed />
     </div>
     </SubagentsContext.Provider>
+    </WidgetSendContext.Provider>
+    </AskAnswerContext.Provider>
     </OpenReviewContext.Provider>
     </ConversationCwdContext.Provider>
     </ImagePreviewContext.Provider>
@@ -4671,6 +4788,10 @@ const ConversationCwdContext = createContext<string>("");
  * one thing it needs from the page is this.
  */
 const OpenReviewContext = createContext<(source: ReviewSource, focusPath?: string) => void>(() => {});
+const AskAnswerContext = createContext<(askId: string, answers: AskCardAnswer[], cancelled?: boolean) => Promise<void>>(
+  async () => {},
+);
+const WidgetSendContext = createContext<(text: string) => void>(() => {});
 
 /** Known command, skill, and sub-agent names so sent pills match the composer's chip. */
 const InvocationCatalogContext = createContext<{
@@ -4766,7 +4887,7 @@ function PreviewImage({ src, alt, path, className }: { src: string; alt: string;
     >
       {/* The page's own policy does not let a reply's picture come from outside the app. Should
           that ever change, the picture is at least asked for without a referrer. */}
-      <img src={src} alt={alt} referrerPolicy="no-referrer" className={className} />
+      <img src={src} alt={alt} loading="lazy" decoding="async" referrerPolicy="no-referrer" className={className} />
     </button>
   );
 }
@@ -5731,9 +5852,6 @@ const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, atta
   // and only once the turn is over.
   const stats = shown.find((row): row is StatsRow => row.kind === "stats");
   const lastReply = shown.reduce((last, row, index) => (row.kind === "assistant" ? index : last), -1);
-  // The last row that is content: a turn's totals are a row of their own and end nothing, and so is
-  // a sub-agent's card — a delegation started in the background reports after the reply it follows.
-  const lastRow = shown.reduce((last, row, index) => (row.kind === "stats" || row.kind === "subagent" ? last : index), -1);
   // What can be done to a reply belongs to the end of a turn: while the turn is running its newest
   // reply is not the end of it, and a row of actions under it would stand between that message and
   // whatever the turn does next.
@@ -5741,10 +5859,6 @@ const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, atta
   const startedAt = user?.kind === "user" ? user.at : undefined;
   const hasChanges = shown.some((row) => row.kind === "changes" && row.files.length > 0);
   const lastReplyItem = lastReply >= 0 ? shown[lastReply] : undefined;
-  // The files this turn wrote or edited, by the change card's shape, for a turn the folder had no
-  // snapshot for (an older conversation, or one whose snapshots are not kept): the card still names
-  // them and opens the same review. A path named twice is one row, its lines added up from the
-  // per-step diffs when those were recorded.
   const turnFiles = useMemo(() => {
     const seen = new Map<string, { path: string; added: number; deleted: number }>();
     for (const row of shown) {
@@ -5758,11 +5872,8 @@ const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, atta
     }
     return [...seen.values()];
   }, [shown]);
-  // When changed files or trailing items follow the final reply, keep copy/fork and turn stats
-  // together at the very end of the turn (under the change card) instead of splitting them above it.
-  const moveActionsToTurnEnd = turnOver
-    && lastReplyItem?.kind === "assistant"
-    && (lastReply < lastRow || (!hasChanges && turnFiles.length > 0));
+  const showTurnActions = turnOver && lastReplyItem?.kind === "assistant";
+  const showTurnStats = Boolean(stats && stats.endedAt !== undefined);
   const endFork = onFork && turnOver && user?.kind === "user" && typeof user.n === "number"
     ? {
         before: user.n < lastUserMessage ? user.n + 1 : undefined,
@@ -5834,8 +5945,6 @@ const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, atta
                     live={live}
                     onApprove={onApprove}
                     showThinking={showThinking}
-                    final={turnOver && index === lastReply && !moveActionsToTurnEnd}
-                    fork={!moveActionsToTurnEnd && index === lastReply ? endFork : undefined}
                   />
                 </div>
               );
@@ -5843,15 +5952,13 @@ const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, atta
             {/* A turn the folder had no snapshot for (an older conversation, say) still gets the
                 same change card from the files its calls changed, so a file opens in Review. */}
             {turnOver && !hasChanges && turnFiles.length > 0 ? <ChangesCard files={turnFiles} /> : null}
-            {turnOver && ((moveActionsToTurnEnd && lastReplyItem?.kind === "assistant") || (stats && stats.endedAt !== undefined)) ? (
-              <div className="mt-1.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
-                {moveActionsToTurnEnd && lastReplyItem?.kind === "assistant" ? (
-                  <TurnEndActions text={lastReplyItem.text} fork={endFork} />
-                ) : null}
-                {stats && stats.endedAt !== undefined ? (
-                  <TurnFooter stats={stats} startedAt={startedAt} inline={moveActionsToTurnEnd && lastReplyItem?.kind === "assistant"} />
-                ) : null}
-              </div>
+            {turnOver && (showTurnActions || showTurnStats) ? (
+              <TurnBottomBar
+                stats={showTurnStats ? stats : undefined}
+                startedAt={startedAt}
+                replyText={showTurnActions ? lastReplyItem.text : undefined}
+                fork={showTurnActions ? endFork : undefined}
+              />
             ) : null}
           </MessageContent>
         </Message>
@@ -5860,10 +5967,38 @@ const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, atta
   );
 });
 
-/** Turn-level reply actions shown below trailing cards (e.g. ChangesCard) at the end of a turn. */
-function TurnEndActions({ text, fork }: {
+/** Unified turn-end status bar (Plan A): copy/fork actions first on the left, then compact time/duration and diagnostic popover pill. */
+function TurnBottomBar({ stats, startedAt, replyText, fork }: {
+  stats?: StatsRow;
+  startedAt?: number;
+  replyText?: string;
+  fork?: { before: number | undefined; disabled: boolean; onFork: (before?: number) => Promise<string | null> };
+}) {
+  const { t } = useI18n();
+  const [forkReason, setForkReason] = useState<string | null>(null);
+  return (
+    <div className="mt-1 flex flex-col gap-1">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+        {replyText !== undefined ? (
+          <TurnEndActions text={replyText} fork={fork} onForkError={setForkReason} />
+        ) : null}
+        {stats && replyText !== undefined ? (
+          <span aria-hidden="true" className="mx-0.5 h-3.5 w-px bg-border" />
+        ) : null}
+        {stats ? <TurnFooter stats={stats} startedAt={startedAt} inline /> : null}
+      </div>
+      {forkReason ? (
+        <p data-testid="reply-fork-failed" className="text-caption text-pen-pink">{t("forkFailed", { error: forkReason })}</p>
+      ) : null}
+    </div>
+  );
+}
+
+/** Turn-level reply actions placed inline at the end of the bottom status bar. */
+function TurnEndActions({ text, fork, onForkError }: {
   text: string;
   fork?: { before: number | undefined; disabled: boolean; onFork: (before?: number) => Promise<string | null> };
+  onForkError?: (reason: string | null) => void;
 }) {
   const { t } = useI18n();
   const plain = useMemo(() => withoutPlanFence(text, false), [text]);
@@ -5871,29 +6006,23 @@ function TurnEndActions({ text, fork }: {
     text: plain,
     onCopy: () => bridge()?.clipboardWriteText?.(plain) ?? Promise.reject(new Error("no clipboard")),
   });
-  const [forkReason, setForkReason] = useState<string | null>(null);
   return (
-    <div className="flex flex-col gap-1 pt-0.5">
-      <div className="flex items-center gap-0.5">
+    <div className="inline-flex items-center gap-0.5 text-tertiary">
+      <ResponseAction
+        label={copied ? t("copiedMessage") : t("copyMessage")}
+        onClick={() => void copy()}
+      >
+        {copied ? <Check className="size-3.5" aria-hidden="true" /> : <Copy className="size-3.5" aria-hidden="true" />}
+      </ResponseAction>
+      {fork ? (
         <ResponseAction
-          label={copied ? t("copiedMessage") : t("copyMessage")}
-          onClick={() => void copy()}
+          label={t("forkMessage")}
+          testId="reply-fork"
+          disabled={fork.disabled}
+          onClick={() => { void fork.onFork(fork.before).then((reason) => onForkError?.(reason)); }}
         >
-          {copied ? <Check className="size-3.5" aria-hidden="true" /> : <Copy className="size-3.5" aria-hidden="true" />}
+          <GitBranch className="size-3.5" aria-hidden="true" />
         </ResponseAction>
-        {fork ? (
-          <ResponseAction
-            label={t("forkMessage")}
-            testId="reply-fork"
-            disabled={fork.disabled}
-            onClick={() => { void fork.onFork(fork.before).then((reason) => setForkReason(reason)); }}
-          >
-            <GitBranch className="size-3.5" aria-hidden="true" />
-          </ResponseAction>
-        ) : null}
-      </div>
-      {forkReason ? (
-        <p data-testid="reply-fork-failed" className="text-caption text-pen-pink">{t("forkFailed", { error: forkReason })}</p>
       ) : null}
     </div>
   );
@@ -5987,6 +6116,12 @@ function TurnFooter({ stats, startedAt, inline = false }: { stats: StatsRow; sta
   const cached = stats.inputTokens > 0 ? Math.round((stats.cachedTokens / stats.inputTokens) * 100) : null;
   const relativeTime = ended > 0 ? formatTurnRelativeTime(ended, nowMs, locale, t("turnJustNow")) : null;
   const fullTime = ended > 0 ? formatTurnFullTime(ended, locale) : "";
+  const compactPill: string[] = [];
+  if (stats.outputTokens > 0) compactPill.push(formatTokenCount(stats.outputTokens));
+  if (cached !== null) compactPill.push(`${cached}%`);
+  if (compactPill.length === 0 && rate !== null) compactPill.push(`${rate} tok/s`);
+  const hasDiagnostics = stats.outputTokens > 0 || rate !== null || cached !== null || stats.diverged > 0;
+
   const items: ReactNode[] = [];
   if (relativeTime) {
     items.push(
@@ -5997,22 +6132,87 @@ function TurnFooter({ stats, startedAt, inline = false }: { stats: StatsRow; sta
       </Tooltip>,
     );
   }
-  if (seconds !== null) items.push(<span key="took">{t("turnTook", { duration: durationText(seconds, t) })}</span>);
-  if (stats.outputTokens > 0) items.push(<span key="tokens">{t("turnTokens", { count: stats.outputTokens })}</span>);
-  if (rate !== null) {
+  if (seconds !== null) {
     items.push(
-      <span
-        key="speed"
-        data-testid="turn-speed"
-        data-approx={stats.rateApprox ? "true" : undefined}
-        title={stats.rateApprox ? t("turnSpeedApproxHint") : undefined}
-      >
-        {stats.rateApprox ? t("turnSpeedApprox", { rate }) : t("turnSpeed", { rate })}
-      </span>,
+      <Tooltip key="took" content={t("turnTook", { duration: durationText(seconds, t) })} side="top">
+        <span data-testid="turn-duration" className="cursor-default transition-colors hover:text-foreground">
+          {compactDurationText(seconds)}
+        </span>
+      </Tooltip>,
     );
   }
-  if (cached !== null) items.push(<span key="cache" data-testid="turn-cache">{t("turnCacheHit", { percent: cached })}</span>);
-  if (stats.diverged > 0) items.push(<span key="prefix" data-testid="turn-prefix-changed">{t("turnPrefixChanged", { count: stats.diverged })}</span>);
+  if (hasDiagnostics) {
+    const speedNode = rate !== null ? (
+      <span
+        data-testid="turn-speed"
+        data-approx={stats.rateApprox ? "true" : undefined}
+        className="text-foreground"
+      >
+        {stats.rateApprox ? t("turnSpeedApprox", { rate }) : t("turnSpeed", { rate })}
+      </span>
+    ) : null;
+    items.push(
+      <MorphPopover key="diagnostics" className="inline-flex">
+        <MorphPopoverTrigger>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            data-testid="turn-diagnostics-trigger"
+            className="h-5 gap-1.5 rounded-full border-border/80 bg-background/60 px-2 py-0 text-caption font-normal text-tertiary hover:text-foreground"
+          >
+            {compactPill.length > 0 ? <span>{compactPill.join(" · ")}</span> : null}
+            {stats.diverged > 0 ? (
+              <span className="font-medium text-pen-orange">!{stats.diverged}</span>
+            ) : null}
+          </Button>
+        </MorphPopoverTrigger>
+        <MorphPopoverContent side="top" align="start" sideOffset={6} className="w-60 p-2.5 text-caption">
+          <p className="mb-1.5 font-medium text-foreground">{t("turnDiagnostics")}</p>
+          <dl className="flex flex-col gap-1 tabular-nums">
+            {seconds !== null ? (
+              <div className="flex items-center justify-between gap-2">
+                <dt className="text-tertiary">{t("turnStatDuration")}</dt>
+                <dd className="text-foreground">{durationText(seconds, t)}</dd>
+              </div>
+            ) : null}
+            {stats.outputTokens > 0 ? (
+              <div className="flex items-center justify-between gap-2">
+                <dt className="text-tertiary">{t("turnStatTokens")}</dt>
+                <dd data-testid="turn-tokens" className="text-foreground">{t("turnTokens", { count: stats.outputTokens })}</dd>
+              </div>
+            ) : null}
+            {speedNode ? (
+              <div className="flex items-center justify-between gap-2">
+                <dt className="text-tertiary">{t("turnStatSpeed")}</dt>
+                <dd>
+                  {stats.rateApprox ? (
+                    <Tooltip content={t("turnSpeedApproxHint")} side="left">
+                      <span className="cursor-default underline decoration-dotted underline-offset-2">{speedNode}</span>
+                    </Tooltip>
+                  ) : speedNode}
+                </dd>
+              </div>
+            ) : null}
+            {cached !== null ? (
+              <div className="flex items-center justify-between gap-2">
+                <dt className="text-tertiary">{t("turnStatCache")}</dt>
+                <dd data-testid="turn-cache" className="text-foreground">{t("turnCacheHit", { percent: cached })}</dd>
+              </div>
+            ) : null}
+            {stats.diverged > 0 ? (
+              <div className="flex items-center justify-between gap-2">
+                <dt className="text-tertiary">{t("turnStatPrefix")}</dt>
+                <dd data-testid="turn-prefix-changed" className="font-medium text-pen-orange">
+                  {t("turnPrefixChanged", { count: stats.diverged })}
+                </dd>
+              </div>
+            ) : null}
+          </dl>
+        </MorphPopoverContent>
+      </MorphPopover>,
+    );
+  }
   return (
     <div
       data-testid="turn-footer"
@@ -6147,9 +6347,18 @@ function SubagentTrace({ sessionId, agentId }: { sessionId: string | null; agent
     };
     void read();
     // The last read is the one that follows the ending: it brings whatever the run wrote last.
-    if (running) timer = window.setInterval(() => void read(), 800);
+    if (running) {
+      timer = window.setInterval(() => {
+        if (!document.hidden) void read();
+      }, 800);
+    }
+    const onVisible = () => {
+      if (running && !document.hidden) void read();
+    };
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
       alive = false;
+      document.removeEventListener("visibilitychange", onVisible);
       window.clearInterval(timer);
     };
   }, [sessionId, agentId, running]);
@@ -6229,6 +6438,7 @@ function useRevealed(text: string, live: boolean): string {
   const reduce = useReducedMotion() ?? false;
   const [shown, setShown] = useState(live ? "" : text);
   const revealRef = useRef(startReveal(live ? 0 : text.length));
+  const lastEmitRef = useRef(0);
   useEffect(() => {
     const whole = () => { revealRef.current = startReveal(text.length); setShown(text); };
     if (reduce || document.hidden || text.length <= revealRef.current.shown) { whole(); return; }
@@ -6236,8 +6446,14 @@ function useRevealed(text: string, live: boolean): string {
     const tick = (now: number) => {
       const next = nextReveal(revealRef.current, text.length, now);
       revealRef.current = next;
-      setShown(text.slice(0, next.shown));
-      frame = next.shown < text.length ? requestAnimationFrame(tick) : 0;
+      // For longer streaming replies, pace React state commits slightly (~33ms) so the tail
+      // does not trigger redundant 60Hz AST allocations when a reply spans thousands of chars.
+      const done = next.shown >= text.length;
+      if (done || text.length <= 1200 || now - lastEmitRef.current >= 33) {
+        lastEmitRef.current = now;
+        setShown(text.slice(0, next.shown));
+      }
+      frame = !done ? requestAnimationFrame(tick) : 0;
     };
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
@@ -6246,77 +6462,162 @@ function useRevealed(text: string, live: boolean): string {
 }
 
 /**
- * A reply, with what its Markdown makes of it. Parsing the Markdown is the costly part of drawing
- * a reply, so it is done once per text rather than once per render: while a reply streams, every
- * frame re-parses only the reply that grew.
+ * Split a streaming Markdown document into completed top-level blocks and a trailing active tail.
+ * Keeping completed paragraphs/code blocks frozen prevents ReactMarkdown from re-parsing the
+ * entire conversation reply on every streaming token.
  */
-function ReplyRow({ item, fork, final = false }: {
+function splitStableMarkdownBlocks(markdown: string): { stable: string[]; tail: string } {
+  if (markdown.length < 480) return { stable: [], tail: markdown };
+  if (/\[[^\]]+\]\[[^\]]*\]/.test(markdown) || /^\s*\[[^\]]+\]:\s+\S+/m.test(markdown)) {
+    return { stable: [], tail: markdown };
+  }
+  const lines = markdown.split("\n");
+  const stable: string[] = [];
+  let blockStart = 0;
+  let fenceChar = "";
+  let fenceLen = 0;
+  let prevNonEmpty = "";
+  for (let i = 0; i < lines.length - 1; i++) {
+    const line = lines[i];
+    if (fenceChar) {
+      const closeMatch = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(line);
+      if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+        fenceChar = "";
+        fenceLen = 0;
+      }
+      prevNonEmpty = line;
+      continue;
+    }
+    const openMatch = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+    if (openMatch) {
+      fenceChar = openMatch[1][0];
+      fenceLen = openMatch[1].length;
+      prevNonEmpty = line;
+      continue;
+    }
+    if (line.trim() !== "") {
+      prevNonEmpty = line;
+      continue;
+    }
+    // Look ahead past consecutive blank lines to inspect the start of the next block.
+    let nextIdx = i + 1;
+    while (nextIdx < lines.length && lines[nextIdx].trim() === "") nextIdx += 1;
+    if (nextIdx >= lines.length) break;
+    const nextLine = lines[nextIdx];
+    const indented = /^(?: {2,}|\t)/.test(nextLine);
+    const sameList = /^\s*(?:[-*+]|\d+[.)])\s/.test(prevNonEmpty) && /^\s*(?:[-*+]|\d+[.)])\s/.test(nextLine);
+    const sameQuote = /^\s*>/.test(prevNonEmpty) && /^\s*>/.test(nextLine);
+    const sameTable = /^\s*\|/.test(prevNonEmpty) && /^\s*\|/.test(nextLine);
+    if (!indented && !sameList && !sameQuote && !sameTable) {
+      const chunk = lines.slice(blockStart, i).join("\n").trim();
+      if (chunk) stable.push(chunk);
+      blockStart = nextIdx;
+      i = nextIdx - 1;
+    }
+  }
+  if (stable.length === 0) return { stable: [], tail: markdown };
+  return { stable, tail: lines.slice(blockStart).join("\n") };
+}
+
+const StableMarkdownBlock = memo(function StableMarkdownBlock({ text }: { text: string }) {
+  return <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownCode}>{text}</ReactMarkdown>;
+});
+
+/**
+ * A reply, with what its Markdown makes of it. Parsing the Markdown is the costly part of drawing
+ * a reply, so it is done once per text rather than once per render: while a reply streams, only
+ * the trailing unclosed block is re-parsed while completed top-level blocks stay memoized.
+ */
+function ReplyRow({ item }: {
   item: Extract<Item, { kind: "assistant" }>;
-  /** What starting again from the end of this turn takes: only the last reply of a turn carries it. */
-  fork?: { before: number | undefined; disabled: boolean; onFork: (before?: number) => Promise<string | null> };
-  /** Whether this reply ends its turn. What can be done to a reply belongs to the end of a turn: a
-   *  reply that more of the turn follows carries no row of actions, which would stand between the
-   *  message and what came after it. */
-  final?: boolean;
 }) {
-  const { t } = useI18n();
   const text = useRevealed(item.text, item.live === true);
   const { plain, citations } = useMemo(
     () => ({ plain: withoutPlanFence(text, item.live === true), citations: answerCitations(text) }),
     [text, item.live],
   );
-  const body = useMemo(() => (
+  const body = useMemo(() => {
     // Nexon: a reply is prose, and prose wraps. An address, a path or an unbroken run of characters
     // in it used to push the whole reply sideways into a scrollbar of its own; a fenced block keeps
     // its own lines (`white-space: pre`), so it still scrolls inside its own box.
-    <div className="prose prose-sm max-w-none break-words [overflow-wrap:anywhere] dark:prose-invert">
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={item.live ? markdownCodeLive : markdownCode}>{plain}</ReactMarkdown>
-    </div>
-  ), [plain, item.live]);
-  const onCopy = useCallback(
-    () => bridge()?.clipboardWriteText?.(plain) ?? Promise.reject(new Error("no clipboard")),
-    [plain],
-  );
-  /** Why starting again from here was refused; said under the reply the press was made on. */
-  const [forkReason, setForkReason] = useState<string | null>(null);
+    if (item.live) {
+      const { stable, tail } = splitStableMarkdownBlocks(plain);
+      if (stable.length > 0) {
+        return (
+          <div className="prose prose-sm max-w-none break-words [overflow-wrap:anywhere] dark:prose-invert [&>*+p]:mt-3">
+            {stable.map((block, index) => (
+              <StableMarkdownBlock key={index} text={block} />
+            ))}
+            {tail ? (
+              <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownCodeLive}>{tail}</ReactMarkdown>
+            ) : null}
+          </div>
+        );
+      }
+    }
+    return (
+      <div className="prose prose-sm max-w-none break-words [overflow-wrap:anywhere] dark:prose-invert">
+        <ReactMarkdown remarkPlugins={[remarkGfm]} components={item.live ? markdownCodeLive : markdownCode}>{plain}</ReactMarkdown>
+      </div>
+    );
+  }, [plain, item.live]);
   return (
-    <div className="group/reply w-full" data-testid="reply-row">
-      {/* The library's reply container: the text while it streams, then a copy action and the
-          sources, so a reply can be kept without selecting it by hand. The container marks its
-          own state with `data-state`; it takes no other attribute. */}
+    <div className="w-full" data-testid="reply-row">
+      {/* Turn-level copy and fork actions live in `TurnBottomBar` at the end of the turn status row;
+          here `StreamingResponse` only shows a footer row when citations exist. */}
       <StreamingResponse
         status={item.live === true ? "streaming" : "complete"}
-        // Only the reply that ends the turn can be kept or branched from; a reply in the middle of
-        // a turn has neither, and no row is drawn for it. Its sources stay: they are part of what
-        // it says, so a reply that cites something keeps its row for them alone.
-        copyText={final ? plain : undefined}
-        onCopy={final ? onCopy : undefined}
         sources={citations}
-        showActions={final || citations.length > 0}
-        // Starting again belongs to the end of a turn: a new conversation that keeps everything up
-        // to and including this reply. It sits with the reply's other actions, and a turn that is
-        // running cannot be branched from.
-        extraActions={final && fork ? (
-          <ResponseAction
-            label={t("forkMessage")}
-            testId="reply-fork"
-            disabled={fork.disabled}
-            onClick={() => { void fork.onFork(fork.before).then((reason) => setForkReason(reason)); }}
-          >
-            <GitBranch className="size-3.5" aria-hidden="true" />
-          </ResponseAction>
-        ) : null}
-        // What can be done to a reply belongs to that reply: the actions show while the pointer is
-        // on it or a keyboard reaches them, and the row keeps its height while hidden, so nothing
-        // moves when they appear.
-        actionsClassName="opacity-0 transition-opacity focus-within:opacity-100 group-hover/reply:opacity-100"
+        showActions={citations.length > 0}
       >
         {body}
       </StreamingResponse>
-      {forkReason ? (
-        <p data-testid="reply-fork-failed" className="mt-1 text-caption text-pen-pink">{t("forkFailed", { error: forkReason })}</p>
-      ) : null}
     </div>
+  );
+}
+
+function AskThreadItem({ item }: { item: Extract<Item, { kind: "ask" }> }) {
+  const { t } = useI18n();
+  const answerAsk = useContext(AskAnswerContext);
+  return (
+    <AskCard
+      askId={item.askId}
+      questions={item.questions}
+      status={item.status}
+      answers={item.answers}
+      labels={{
+        title: t("askCardTitle"),
+        submit: t("askSubmit"),
+        dismiss: t("askDismiss"),
+        otherPlaceholder: t("askOtherPlaceholder"),
+        answeredLabel: t("askAnswered"),
+        dismissedLabel: t("askDismissed"),
+        skippedLabel: t("askSkipped"),
+        submittingLabel: t("askSubmitting"),
+        previousQuestion: t("askPreviousQuestion"),
+        nextQuestion: t("askNextQuestion"),
+        questionProgress: t("askQuestionProgress"),
+      }}
+      onSubmit={(id, answers) => answerAsk(id, answers, false)}
+      onDismiss={(id) => answerAsk(id, [], true)}
+    />
+  );
+}
+
+function WidgetThreadItem({ item }: { item: Extract<Item, { kind: "widget" }> }) {
+  const { t } = useI18n();
+  const sendWidgetPrompt = useContext(WidgetSendContext);
+  return (
+    <WidgetFrame
+      title={item.title}
+      html={item.html}
+      height={item.height}
+      onSendPrompt={sendWidgetPrompt}
+      labels={{
+        interactiveBadge: t("widgetInteractive"),
+        reset: t("widgetReset"),
+      }}
+    />
   );
 }
 
@@ -6325,24 +6626,26 @@ function ReplyRow({ item, fork, final = false }: {
  * It is memoized on its own props, so a turn whose reply is still streaming does not redraw the
  * rows above it.
  */
-const ThreadItem = memo(function ThreadItem({ item, live, onApprove, fork, final = false, showThinking = false }: {
+const ThreadItem = memo(function ThreadItem({ item, live, onApprove, showThinking = false }: {
   item: Item;
   /** Whether this is the row the running turn is producing right now. */
   live: boolean;
   onApprove: (id: string, allow: boolean) => Promise<void>;
-  /** What starting again from the end of this turn takes; only the turn's last reply carries it. */
-  fork?: { before: number | undefined; disabled: boolean; onFork: (before?: number) => Promise<string | null> };
-  /** Whether this reply ends its turn, and so is the one whose actions are offered. */
-  final?: boolean;
   /** Whether a finished thought stays in the conversation as a line that opens. */
   showThinking?: boolean;
 }) {
   const { t } = useI18n();
   if (item.kind === "reasoning") return <ThoughtRow item={item} current={live} show={showThinking} />;
-  if (item.kind === "assistant") return <ReplyRow item={item} fork={fork} final={final} />;
+  if (item.kind === "assistant") return <ReplyRow item={item} />;
   if (item.kind === "tool") return <StepRow item={item} />;
   if (item.kind === "scheduled") return <ScheduledRow item={item} />;
   if (item.kind === "subagent") return <SubagentCard item={item} />;
+  if (item.kind === "ask") {
+    return <AskThreadItem item={item} />;
+  }
+  if (item.kind === "widget") {
+    return <WidgetThreadItem item={item} />;
+  }
   if (item.kind === "approval") {
     const reason = item.reason === "plan" ? t("approvalReasonPlan")
       : item.reason === "outside" ? t("approvalReasonOutside")

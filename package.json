@@ -1,6 +1,6 @@
 {
   "name": "nexon",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "A minimal agent harness that leaves the decisions to the model.",
   "type": "module",
   "license": "MIT",
@@ -14,6 +14,7 @@
     "build:renderer": "npm --prefix desktop/renderer run build",
     "setup": "npm install && npm --prefix desktop/renderer install",
     "version:bump": "node scripts/bump-version.mjs",
+    "version:check": "node scripts/bump-version.mjs --check",
     "test": "tsx --import ./tests/fixtures/loopback-port.ts --test tests/*.test.ts",
     "test:unit": "tsx --test tests/unit.test.ts",
     "test:server": "tsx --test tests/server.test.ts",

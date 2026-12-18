@@ -3039,6 +3039,7 @@ export const BROWSER_OPEN_SCHEME = '"open" needs a url that starts with http:// 
  */
 const TOOLS_WITH_A_VERDICT: ReadonlySet<string> = new Set([
   "read", "grep", "find", "session_search", "memory", "browser", "write", "edit", "schedule", "computer", "code", "skill_search",
+  "ask", "render_widget",
   // Team tools: read-only list/send and Worker reports are allowed; creating, dispatching interrupts
   // and managing members follow the permission mode (plan denies, confirm asks).
   "start_team", "create_workers", "send_to_worker", "interrupt_worker", "list_workers", "team_control", "send_to_lead", "read_lead",
@@ -3072,6 +3073,9 @@ export function decideBuiltinTool(
     ? args as Record<string, unknown>
     : {};
   if (name === "skill_search") return { action: "allow" };
+  // Interactive UI prompts and sandboxed inline widgets neither modify files nor touch the network,
+  // so they stay directly usable across every mode (including plan mode).
+  if (name === "ask" || name === "render_widget") return { action: "allow" };
   if (name === "list_workers" || name === "read_lead") return { action: "allow" };
   if (name === "send_to_lead" || name === "send_to_worker") {
     // Sending starts a Worker turn or wakes the Lead, so plan mode stays read-only.
@@ -3169,7 +3173,7 @@ export function isBrowserReadAction(action: unknown): boolean {
  * to write, so the session takes its checkpoint before the first of them runs.
  */
 const READ_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set([
-  "read", "grep", "find", "fetch", "websearch", "session_search", "schedule",
+  "read", "grep", "find", "fetch", "websearch", "session_search", "schedule", "ask", "render_widget",
 ]);
 
 /**

@@ -23,6 +23,8 @@ import { MEMORY_TOOL, runMemory, type MemoryToolOutcome } from "./memory.js";
 import { SESSION_SEARCH_TOOL, runSessionSearch, type SessionSearchOptions, type SessionSearchOutcome } from "./session-search.js";
 import { SCHEDULE_TOOL, runScheduleTool, type ScheduleToolOptions, type ScheduleToolOutcome } from "./schedule.js";
 import { BROWSER_TOOL, runBrowser, type BrowserBridge, type BrowserOutcome } from "./browser.js";
+import { ASK_TOOL, runAsk, type AskHandler, type AskOutcome } from "./ask.js";
+import { RENDER_WIDGET_TOOL, runRenderWidget, type RenderWidgetOutcome, type RenderWidgetPayload } from "./render-widget.js";
 import {
   COMPUTER_TOOL, MAX_COMPUTER_CALLS_PER_TURN, computerBatchForbidden, parseComputerBatch,
   runComputerBatch, type ComputerExecutorOptions, type ComputerOverlayEvent,
@@ -44,6 +46,10 @@ export { MEMORY_TOOL, runMemory } from "./memory.js";
 export { SESSION_SEARCH_TOOL, runSessionSearch } from "./session-search.js";
 export { SCHEDULE_TOOL, runScheduleTool } from "./schedule.js";
 export { BROWSER_TOOL, runBrowser } from "./browser.js";
+export { ASK_TOOL, parseAskArgs, runAsk } from "./ask.js";
+export { MAX_WIDGET_HTML_BYTES, RENDER_WIDGET_TOOL, runRenderWidget } from "./render-widget.js";
+export type { AskAnswerRow, AskHandler, AskOption, AskOutcome, AskQuestion, AskRequestPayload, AskResultPayload } from "./ask.js";
+export type { RenderWidgetOutcome, RenderWidgetPayload } from "./render-widget.js";
 export type { MemoryToolOutcome } from "./memory.js";
 export type { SessionSearchOptions, SessionSearchOutcome } from "./session-search.js";
 export type { ScheduleToolOptions, ScheduleToolOutcome } from "./schedule.js";
@@ -81,6 +87,8 @@ export const BUILTIN_TOOL_DEFINITIONS: readonly unknown[] = [
   // Always offered like browser: the executor answers for itself where it cannot run, instead
   // of the tool vanishing on the platforms and installs that have no desktop helper yet.
   COMPUTER_TOOL,
+  ASK_TOOL,
+  RENDER_WIDGET_TOOL,
 ];
 
 /**
@@ -98,6 +106,8 @@ export function builtinToolDefinitions(opts: {
   schedule?: boolean;
   browser?: boolean;
   computer?: boolean;
+  ask?: boolean;
+  renderWidget?: boolean;
 } = {}): unknown[] {
   return BUILTIN_TOOL_DEFINITIONS.filter((definition) => {
     const fn = definition && typeof definition === "object"
@@ -109,6 +119,8 @@ export function builtinToolDefinitions(opts: {
     if (fn?.name === "schedule") return opts.schedule === true;
     if (fn?.name === "browser") return opts.browser !== false;
     if (fn?.name === "computer") return opts.computer !== false;
+    if (fn?.name === "ask") return opts.ask === true;
+    if (fn?.name === "render_widget") return opts.renderWidget === true;
     return true;
   });
 }
@@ -116,7 +128,8 @@ export function builtinToolDefinitions(opts: {
 /** Whether a name belongs to a built-in tool. */
 export function isBuiltinTool(name: string): boolean {
   return isFileTool(name) || name === "fetch" || name === "websearch" || name === "memory"
-    || name === "session_search" || name === "schedule" || name === "browser" || name === "computer";
+    || name === "session_search" || name === "schedule" || name === "browser" || name === "computer"
+    || name === "ask" || name === "render_widget";
 }
 
 /** The model-facing name of one tool definition, or null for a shape we do not recognize. */
@@ -224,6 +237,20 @@ function redactArgs(name: string, args: unknown): unknown {
       ...(typeof args.rationale === "string" ? { rationale: args.rationale.slice(0, 120) } : {}),
     };
   }
+  if (name === "ask") {
+    const questions = Array.isArray(args.questions) ? args.questions : [];
+    const first = isRecord(questions[0]) && typeof questions[0].question === "string"
+      ? questions[0].question.slice(0, 120)
+      : undefined;
+    return { count: questions.length, ...(first ? { question: first } : {}) };
+  }
+  if (name === "render_widget") {
+    return {
+      ...(typeof args.title === "string" ? { title: args.title.slice(0, 120) } : {}),
+      bytes: textBytes(args.html),
+      ...(typeof args.height === "number" ? { height: args.height } : {}),
+    };
+  }
   if (name !== "fetch") return args;
   if (typeof args.url !== "string") return args;
   // The card keeps the parameter's name: a fetch that carries data out under `?key=` has to be
@@ -253,6 +280,10 @@ export interface BuiltinToolOptions {
   computer?: ComputerExecutorOptions & { budget?: { used: number }; enabled?: boolean };
   /** The SSH connection this session's files live on; absent means this disk. */
   ssh?: { target: RemoteFileTarget };
+  /** Interactive question handler (desktop/web sessions only). */
+  ask?: AskHandler;
+  /** Whether inline HTML widgets are enabled for this session (desktop/web sessions only). */
+  renderWidget?: boolean;
 }
 
 export interface BuiltinToolOutcome {
@@ -262,6 +293,8 @@ export interface BuiltinToolOutcome {
   parts?: ContentPart[];
   /** For write/edit: a bounded diff of what changed, shown in the conversation's step row. */
   diff?: ToolDiff;
+  /** For render_widget: the self-contained HTML widget rendered inline in the conversation. */
+  widget?: RenderWidgetPayload;
 }
 
 function missingWorkdir(name: string): BuiltinToolOutcome {
@@ -393,6 +426,14 @@ export async function runBuiltinTool(
           }
         : {}),
     };
+  }
+  if (name === "ask") {
+    const outcome: AskOutcome = await runAsk(args, { ask: options.ask, signal });
+    return { ok: outcome.ok, text: outcome.text };
+  }
+  if (name === "render_widget") {
+    const outcome: RenderWidgetOutcome = runRenderWidget(args, { enabled: options.renderWidget !== false });
+    return { ok: outcome.ok, text: outcome.text, ...(outcome.widget ? { widget: outcome.widget } : {}) };
   }
   return { ok: false, text: `[nexon] unknown tool: ${name}` };
 }

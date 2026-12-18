@@ -5,6 +5,7 @@
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { findChangelogEntry, versionFromTag } from "./semver.mjs";
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const changelogPath = path.join(root, "CHANGELOG.md");
@@ -12,57 +13,37 @@ const outPath = path.join(process.cwd(), "release-notes.md");
 
 const versionArg = process.argv[2];
 if (!versionArg) {
-  console.error("usage: node scripts/gen-release-notes.mjs <version>   e.g. v1.0.0");
+  console.error("usage: node scripts/gen-release-notes.mjs <version>   e.g. v1.0.0 or 1.1.0");
   process.exit(1);
 }
-const tag = versionArg.startsWith("v") ? versionArg : `v${versionArg}`;
+
+const semver = versionFromTag(versionArg);
+if (!semver) {
+  console.error(`invalid version "${versionArg}": expected SemVer X.Y.Z[-prerelease] (optional v prefix)`);
+  process.exit(1);
+}
+const tag = `v${semver}`;
 
 const src = await readFile(changelogPath, "utf8");
-const lines = src.split(/\r?\n/);
-
-// Locate the "## [vX.Y.Z]" block and read until the next "## " heading.
-let start = -1;
-for (let i = 0; i < lines.length; i++) {
-  const m = /^##\s+\[v([^\]]+)\]/.exec(lines[i]);
-  if (m && `v${m[1]}` === tag) {
-    start = i;
-    break;
-  }
-}
-if (start === -1) {
-  console.error(`CHANGELOG.md has no entry for ${tag}`);
+const entry = findChangelogEntry(src, tag);
+if (!entry) {
+  console.error(`CHANGELOG.md has no entry for ${semver} or ${tag}`);
   process.exit(1);
 }
-let end = lines.length;
-for (let i = start + 1; i < lines.length; i++) {
-  if (/^##\s/.test(lines[i])) {
-    end = i;
-    break;
-  }
-}
-
-// Slice one sub-section ("### 中文" / "### English") out of the version block.
-function sliceSub(blockLines, title) {
-  const idx = blockLines.findIndex((l) => l.trim() === title);
-  if (idx === -1) return null;
-  const body = [];
-  for (let i = idx + 1; i < blockLines.length; i++) {
-    if (/^#{2,5}\s/.test(blockLines[i])) break;
-    body.push(blockLines[i]);
-  }
-  const text = body.join("\n").trim();
-  return text === "" ? null : text;
-}
-
-const block = lines.slice(start + 1, end);
-const zh = sliceSub(block, "### 中文");
-const en = sliceSub(block, "### English");
-if (!zh) {
-  console.error(`entry ${tag} is missing a non-empty "### 中文" section`);
+if (entry.yanked) {
+  console.error(`CHANGELOG.md marks [${entry.rawLabel}] as [YANKED]`);
   process.exit(1);
 }
-if (!en) {
-  console.error(`entry ${tag} is missing a non-empty "### English" section`);
+if (!entry.validDate) {
+  console.error(`entry [${entry.rawLabel}] is missing a valid YYYY-MM-DD release date`);
+  process.exit(1);
+}
+if (!entry.zh) {
+  console.error(`entry [${entry.rawLabel}] is missing a non-empty "### 中文" section`);
+  process.exit(1);
+}
+if (!entry.en) {
+  console.error(`entry [${entry.rawLabel}] is missing a non-empty "### English" section`);
   process.exit(1);
 }
 
@@ -70,19 +51,19 @@ const notes = `## 🚀 Nexon ${tag} 更新说明 / Release Notes
 
 <details open><summary>🇨🇳 中文</summary>
 
-${zh}
+${entry.zh}
 
 </details>
 
 <details><summary>🇬🇧 English</summary>
 
-${en}
+${entry.en}
 
 </details>
 
 ---
-安装包见下方 Release 附件（Windows）。
-Installers are attached below (Windows).
+安装包见下方 Release 附件（Windows / macOS / Linux），校验文件见 \`SHA256SUMS\`。
+Installers for Windows / macOS / Linux and \`SHA256SUMS\` are attached below.
 `;
 
 await writeFile(outPath, notes, "utf8");

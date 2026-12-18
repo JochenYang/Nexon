@@ -35,9 +35,17 @@ if (fs.existsSync(asar)) {
 const exe = fs.existsSync(path.join(unpacked, "Nexon.exe")) ? path.join(unpacked, "Nexon.exe") : null;
 check(Boolean(exe), "Nexon.exe exists");
 if (exe) {
+  const pkgVersion = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8")).version || "";
+  const pkgCore = String(pkgVersion).split(/[-+]/)[0];
   const version = execFileSync("powershell", ["-NoProfile", "-Command",
     `(Get-Item '${exe.replace(/'/g, "''")}').VersionInfo.ProductVersion`], { encoding: "utf8" }).trim();
   check(version.length > 0, `the exe carries a product version: ${version || "(none)"}`);
+  if (version.length > 0 && pkgVersion) {
+    check(
+      version === pkgVersion || version === pkgCore,
+      `the exe product version (${version}) matches package.json (${pkgVersion})`,
+    );
+  }
 }
 
 if (failures.length > 0) {

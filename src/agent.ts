@@ -39,6 +39,8 @@ import {
   isFileTool,
   runBuiltinTool,
   toolDefinitionName,
+  type AskHandler,
+  type RenderWidgetPayload,
 } from "./tools/index.js";
 import type { WebsearchOptions } from "./tools/index.js";
 import type { BrowserBridge } from "./tools/browser.js";
@@ -230,6 +232,10 @@ export interface AgentOptions {
   extraDirs?: string[];
   /** Team tools and the identity block offered while this session is part of an active team. */
   team?: TeamToolBridge;
+  /** Interactive question handler (set only by interactive UI sessions). */
+  ask?: AskHandler;
+  /** Offer `render_widget` for sandboxed inline HTML widgets in interactive UI sessions. */
+  renderWidget?: boolean;
 }
 
 /**
@@ -829,6 +835,8 @@ export class Agent {
   private readonly sessionKind: "assistant" | undefined;
   private readonly scheduler: Scheduler | undefined;
   private readonly browser: NonNullable<AgentOptions["browser"]>;
+  private readonly askHandler: AskHandler | undefined;
+  private readonly renderWidgetEnabled: boolean;
   private skillSearch: AgentOptions["skillSearch"] | null;
   private promptSuffixText: string;
   private promptDirty = false;
@@ -1187,6 +1195,8 @@ export class Agent {
       // Only the desktop app attaches a browser: elsewhere every call could only fail.
       browser: tools.browser,
       computer: tools.computer,
+      ask: this.askHandler !== undefined,
+      renderWidget: this.renderWidgetEnabled,
     });
   }
 
@@ -1276,7 +1286,7 @@ export class Agent {
     const names = new Set(this.tools().map(toolDefinitionName).filter((name): name is string => name !== null));
     for (const name of this.promptOnDemandNames()) names.add(name);
     const order = [
-      "agent", "send_message", "goal", "computer", "browser", "bash", "code", "read", "write", "edit",
+      "agent", "send_message", "goal", "ask", "render_widget", "computer", "browser", "bash", "code", "read", "write", "edit",
       "grep", "find", "fetch", "websearch", "memory", "skill_search", "session_search", "schedule",
       "review", "tool_search",
       ...TEAM_TOOL_ORDER,
@@ -1518,6 +1528,8 @@ export class Agent {
     this.sessionKind = opts.sessionKind;
     this.scheduler = opts.scheduler;
     this.browser = opts.browser ?? { bridge: null };
+    this.askHandler = opts.ask;
+    this.renderWidgetEnabled = opts.renderWidget === true;
     this.skillSearch = opts.skillSearch ?? null;
     this.extraDirs = Array.isArray(opts.extraDirs) ? opts.extraDirs.filter((dir): dir is string => typeof dir === "string" && dir.trim() !== "") : [];
     // The target is asked per bash call (see `sshTarget`); the static option is the fallback for
@@ -2039,7 +2051,7 @@ export class Agent {
     if (builtin && tc.name === "computer" && this.browser.bridge) {
       this.foregroundOverlayUsed = true;
     }
-    let result: { ok: boolean; text: string; parts?: ContentPart[]; diff?: ToolDiff };
+    let result: { ok: boolean; text: string; parts?: ContentPart[]; diff?: ToolDiff; widget?: RenderWidgetPayload };
     try {
       // The SSH target is read once per call: two reads (for the check and the value) could
       // disagree, and each one touches the session store and the connection record.
@@ -2063,6 +2075,8 @@ export class Agent {
           enabled: this.toolSettings().computer,
           scope: this.sessionDir,
         },
+        ...(this.askHandler ? { ask: this.askHandler } : {}),
+        renderWidget: this.renderWidgetEnabled,
         ...(sshTarget ? { ssh: { target: sshTarget } } : {}),
       });
       else if (foreignRunner) result = await foreignRunner(tc.name, args, signal);
@@ -2093,6 +2107,7 @@ export class Agent {
       ...(thumb && thumb.length <= 900_000 ? { image: thumb } : {}),
       // A file write/edit's own diff, for the step row to show what changed inside its panel.
       ...(result.diff ? { diff: result.diff } : {}),
+      ...(result.widget ? { widget: result.widget } : {}),
     });
     await this.hooks.postTool?.(label, tc.name, result.text, result.ok);
     let content: ChatMessage["content"] = result.text;

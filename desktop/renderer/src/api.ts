@@ -30,6 +30,80 @@ export interface ModelProbe {
   error?: string;
 }
 
+export type UsageRange = "7" | "30" | "90" | "365" | "all";
+
+export interface UsageBucket {
+  calls: number;
+  inputTokens: number;
+  cachedTokens: number;
+  freshTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  durationMs: number;
+  rateTokens: number;
+  streamMs: number;
+}
+
+export interface UsageDayRow extends UsageBucket {
+  date: string;
+}
+
+export interface UsageModelRow extends UsageBucket {
+  model: string;
+  providerId?: string;
+  cacheHitRate: number;
+  avgSpeed: number | null;
+  share: number;
+}
+
+export interface UsageSessionRow extends UsageBucket {
+  id: string;
+  title: string;
+  cwd: string;
+  model: string;
+  providerId?: string;
+  kind?: "assistant";
+  archived: boolean;
+  cacheHitRate: number;
+  lastAt: number;
+  lastDate: string;
+}
+
+export interface UsageReport {
+  cumulative: {
+    totalTokens: number;
+    inputTokens: number;
+    cachedTokens: number;
+    freshTokens: number;
+    outputTokens: number;
+    cacheHitRate: number;
+    calls: number;
+    sessions: number;
+    activeDays: number;
+  };
+  summary: {
+    totalTokens: number;
+    inputTokens: number;
+    cachedTokens: number;
+    freshTokens: number;
+    outputTokens: number;
+    cacheHitRate: number;
+    calls: number;
+    activeDays: number;
+    windowDays: number;
+    streakDays: number;
+    topModel: string | null;
+    topModelShare: number;
+    topModelCalls: number;
+    topModelSpeed: number | null;
+  };
+  availableModels: string[];
+  heatmap: UsageDayRow[];
+  daily: UsageDayRow[];
+  models: UsageModelRow[];
+  sessions: UsageSessionRow[];
+}
+
 export interface SessionRow {
   id: string;
   title: string;
@@ -880,6 +954,12 @@ export const api = {
     ),
   approve: (id: string, approvalId: string, allow: boolean) =>
     request<{ ok: true }>(`/api/sessions/${id}/approve`, { id: approvalId, allow }),
+  ask: (
+    id: string,
+    askId: string,
+    answers: Array<{ id?: string; question: string; selected: string[]; other?: string }>,
+    cancelled = false,
+  ) => request<{ ok: boolean }>(`/api/sessions/${id}/ask`, { id: askId, answers, cancelled }),
   config: (id: string, key: string, value: unknown) =>
     request<{ state: SessionState }>(`/api/sessions/${id}/config`, { key, value }),
   title: (id: string, title: string) => request<{ state: SessionState }>(`/api/sessions/${id}/title`, { title }),
@@ -887,6 +967,14 @@ export const api = {
     request<{ state: SessionState }>(`/api/sessions/${id}/flag`, { name, on }),
   /** The conversations put away, for the settings page to restore or delete. */
   archived: () => request<{ sessions: SessionRow[] }>("/api/archived"),
+  usage: (params?: { range?: "7" | "30" | "90" | "365" | "all"; model?: string; date?: string }) => {
+    const q = new URLSearchParams();
+    if (params?.range) q.set("range", params.range);
+    if (params?.model && params.model !== "all") q.set("model", params.model);
+    if (params?.date) q.set("date", params.date);
+    const qs = q.toString();
+    return request<UsageReport>(`/api/usage${qs ? `?${qs}` : ""}`);
+  },
   /**
    * A new conversation that starts from this one: everything before the `beforeUserMessage`-th
    * message the person sent, or the whole conversation when that is left out.

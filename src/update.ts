@@ -55,14 +55,17 @@ function readOwnPackage(): { name: string; version: string } {
   return { name: "nexon", version: "0.0.0" };
 }
 
-/** Strict `major.minor.patch[-prerelease][+build]`, with a leading `v` allowed. */
+/** Strict `major.minor.patch[-prerelease][+build]`, with a leading `v` allowed and no leading zeros. */
 function parseVersion(input: string): ParsedVersion | null {
   const text = input.trim().replace(/^v/i, "").split("+")[0];
-  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(text);
+  const match =
+    /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?$/.exec(
+      text,
+    );
   if (!match) return null;
   return {
     parts: [Number(match[1]), Number(match[2]), Number(match[3])],
-    pre: match[4] ? match[4].split(".").filter((part) => part.length > 0) : [],
+    pre: match[4] ? match[4].split(".") : [],
   };
 }
 
