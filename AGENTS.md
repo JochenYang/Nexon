@@ -59,6 +59,7 @@ node scripts/release-check.cjs release/win-unpacked   # 打包产物自检
 - 提交：`<type>(<scope>): <subject>`（英文祈使、小写、≤50 字符）；body 每条一行 `-`；最后一行必须是 `Verified: <验证结论>`。
 - 未经用户当次授权，不执行 commit / push / tag / merge / 历史重写。
 - 改 `src/` 后必须 `npm run build:core`，改渲染层后 `npm run build:renderer`；桌面应用重启后才会加载新构建。
+- 发版见 [docs/development.md](docs/development.md#how-to-ship-a-release)：`npm run version:bump -- <version>` 改三处版本，补 `CHANGELOG.md` 双语条目，推送 `v<version>` tag。
 - 密钥、令牌、Cookie 不写入代码、日志、文档或测试；必需密钥缺失时安全失败。
 - 新增桌面壳模块必须同步 `electron-builder.yml` 的 `files` 白名单。
 - 不新增运行时依赖，除非用户明确同意。
