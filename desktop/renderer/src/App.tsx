@@ -68,7 +68,6 @@ import { onExtensionsChanged } from "@/lib/extensions-changed";
 import { useCopy } from "@/lib/hooks/use-copy";
 import { FileTypeIcon, isImageFilePath, splitFilePath } from "@/lib/file-badge";
 import { createMarkdownComponents } from "@/lib/markdown";
-import { warmAgentCode } from "@/components/agents/agent-code";
 import { stepRuns, threadTurns, type ThreadTurn } from "@/lib/thread-rows";
 import {
   SubagentsContext,
@@ -121,6 +120,7 @@ import { ModelPicker, ModelPickerButton } from "./components/model-picker";
 import { SlashKindIcon, SlashPanel, slashMatches, type SlashPanelSubagent } from "./components/slash-panel";
 import { HelpModal } from "./components/help-modal";
 import { normalizeBase } from "@/lib/utils";
+import { Tooltip } from "@/components/motion/tooltip";
 import { TooltipButton } from "./components/tooltip-button";
 import { TeamControlButton } from "./components/teams/team-control";
 import { TeamTemplatePanel } from "./components/teams/team-template-panel";
@@ -1523,16 +1523,6 @@ function Workbench({ settings, changeSetting }: {
   useEffect(() => {
     if (overview) (window as unknown as { __nexonReady?: boolean }).__nexonReady = true;
   }, [overview]);
-  // The first code block of a reply would otherwise load and compile the highlighter in the middle
-  // of the stream; it is loaded here, while the page has nothing to draw.
-  useEffect(() => {
-    const idle = window.requestIdleCallback?.(() => warmAgentCode());
-    const timer = idle ? 0 : window.setTimeout(warmAgentCode, 1500);
-    return () => {
-      if (idle) window.cancelIdleCallback?.(idle);
-      if (timer) window.clearTimeout(timer);
-    };
-  }, []);
   const hasActiveBackground = useMemo(() => {
     if (!overview) return false;
     const active = (row: SessionRow) => row.busy || row.status === "approval" || (row.pending_approvals ?? 0) > 0;
@@ -5312,7 +5302,7 @@ function StepGroup({ rows, onApprove, showThinking, active = false }: {
         onClick={handleToggle}
         className={cn(
           "group flex w-full min-w-0 flex-col rounded-lg px-1 text-left text-muted-foreground outline-none transition-colors hover:text-foreground",
-          open && "sticky top-0 z-10 bg-background/95 backdrop-blur-sm",
+          open && cn("sticky top-0 z-10", reduce ? "bg-background" : "bg-background/95 backdrop-blur-sm"),
         )}
       >
         <span className="flex h-7 min-w-0 w-full items-center gap-1.5">
@@ -5791,11 +5781,15 @@ const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, atta
             {/* A turn the folder had no snapshot for (an older conversation, say) still gets the
                 same change card from the files its calls changed, so a file opens in Review. */}
             {turnOver && !hasChanges && turnFiles.length > 0 ? <ChangesCard files={turnFiles} /> : null}
-            {moveActionsToTurnEnd && lastReplyItem?.kind === "assistant" ? (
-              <TurnEndActions text={lastReplyItem.text} fork={endFork} />
-            ) : null}
-            {turnOver && stats && stats.endedAt !== undefined ? (
-              <TurnFooter stats={stats} startedAt={startedAt} />
+            {turnOver && ((moveActionsToTurnEnd && lastReplyItem?.kind === "assistant") || (stats && stats.endedAt !== undefined)) ? (
+              <div className="mt-1.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+                {moveActionsToTurnEnd && lastReplyItem?.kind === "assistant" ? (
+                  <TurnEndActions text={lastReplyItem.text} fork={endFork} />
+                ) : null}
+                {stats && stats.endedAt !== undefined ? (
+                  <TurnFooter stats={stats} startedAt={startedAt} inline={moveActionsToTurnEnd && lastReplyItem?.kind === "assistant"} />
+                ) : null}
+              </div>
             ) : null}
           </MessageContent>
         </Message>
@@ -5847,38 +5841,130 @@ function TurnEndActions({ text, fork }: {
 type StatsRow = Extract<Item, { kind: "stats" }>;
 
 /**
- * The quiet line under a reply: when the turn ended, how long it took, and what it produced. The
- * speed is the pace of the answer itself — the tokens of the words and tool arguments the model
- * wrote over the time between the first and the last of them, with the wait before it said anything,
- * the thought it did not show and the tools' own time left out. A conversation read back from its
- * journal has no such times, and then says no speed at all.
+ * Shared 60-second visibility-aware clock for relative timestamps in `TurnFooter`: one timer for
+ * the whole window, paused whenever the window is hidden so idle backgrounds wake zero timers.
  */
-function TurnFooter({ stats, startedAt }: { stats: StatsRow; startedAt?: number }) {
-  const { t } = useI18n();
+const minuteListeners = new Set<() => void>();
+let minuteTimer: number | null = null;
+let visibilityBound = false;
+
+function notifyMinuteListeners(): void {
+  for (const listener of minuteListeners) listener();
+}
+
+function syncMinuteTimer(): void {
+  if (typeof window === "undefined" || typeof document === "undefined") return;
+  const shouldRun = minuteListeners.size > 0 && document.visibilityState === "visible";
+  if (shouldRun && minuteTimer === null) {
+    minuteTimer = window.setInterval(notifyMinuteListeners, 60_000);
+  } else if (!shouldRun && minuteTimer !== null) {
+    window.clearInterval(minuteTimer);
+    minuteTimer = null;
+  }
+}
+
+function useMinuteTick(): number {
+  const [tick, setTick] = useState(() => Date.now());
+  useEffect(() => {
+    const update = () => setTick(Date.now());
+    minuteListeners.add(update);
+    if (!visibilityBound && typeof document !== "undefined") {
+      visibilityBound = true;
+      document.addEventListener("visibilitychange", () => {
+        syncMinuteTimer();
+        if (document.visibilityState === "visible") notifyMinuteListeners();
+      });
+    }
+    syncMinuteTimer();
+    return () => {
+      minuteListeners.delete(update);
+      syncMinuteTimer();
+    };
+  }, []);
+  return tick;
+}
+
+function formatTurnRelativeTime(endedSec: number, nowMs: number, locale: string, justNowText: string): string {
+  const endedMs = endedSec * 1000;
+  const diffSec = Math.max(0, Math.floor((nowMs - endedMs) / 1000));
+  if (diffSec < 60) return justNowText;
+  try {
+    const rtf = new Intl.RelativeTimeFormat(locale, { numeric: "auto", style: locale === "fr" ? "short" : "narrow" });
+    const diffMin = Math.floor(diffSec / 60);
+    if (diffMin < 60) return rtf.format(-diffMin, "minute");
+    const diffHour = Math.floor(diffMin / 60);
+    if (diffHour < 24) return rtf.format(-diffHour, "hour");
+    const diffDay = Math.floor(diffHour / 24);
+    if (diffDay < 7) return rtf.format(-diffDay, "day");
+    return new Intl.DateTimeFormat(locale, { month: "short", day: "numeric" }).format(endedMs);
+  } catch {
+    return new Date(endedMs).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+  }
+}
+
+function formatTurnFullTime(endedSec: number, locale: string): string {
+  const endedMs = endedSec * 1000;
+  try {
+    return new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(endedMs);
+  } catch {
+    return new Date(endedMs).toLocaleString();
+  }
+}
+
+/**
+ * The quiet line under a reply: when the turn ended (relative time with full date-time on hover),
+ * how long it took, and what it produced.
+ */
+function TurnFooter({ stats, startedAt, inline = false }: { stats: StatsRow; startedAt?: number; inline?: boolean }) {
+  const { t, locale } = useI18n();
+  const nowMs = useMinuteTick();
   const ended = stats.endedAt ?? 0;
   const seconds = startedAt !== undefined ? Math.max(0, ended - startedAt) : null;
   const rate = tokensPerSecond(stats.rateTokens, stats.streamMs);
   // How much of what this turn sent was read from the provider's cache rather than paid for again.
   const cached = stats.inputTokens > 0 ? Math.round((stats.cachedTokens / stats.inputTokens) * 100) : null;
-  const time = ended > 0
-    ? new Date(ended * 1000).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })
-    : null;
-  return (
-    <div data-testid="turn-footer" className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 px-1 text-caption text-tertiary">
-      {time ? <span>{time}</span> : null}
-      {seconds !== null ? <span>{t("turnTook", { duration: durationText(seconds, t) })}</span> : null}
-      {stats.outputTokens > 0 ? <span>{t("turnTokens", { count: stats.outputTokens })}</span> : null}
-      {rate !== null ? (
-        <span
-          data-testid="turn-speed"
-          data-approx={stats.rateApprox ? "true" : undefined}
-          title={stats.rateApprox ? t("turnSpeedApproxHint") : undefined}
-        >
-          {stats.rateApprox ? t("turnSpeedApprox", { rate }) : t("turnSpeed", { rate })}
+  const relativeTime = ended > 0 ? formatTurnRelativeTime(ended, nowMs, locale, t("turnJustNow")) : null;
+  const fullTime = ended > 0 ? formatTurnFullTime(ended, locale) : "";
+  const items: ReactNode[] = [];
+  if (relativeTime) {
+    items.push(
+      <Tooltip key="time" content={fullTime} side="top">
+        <span data-testid="turn-time" className="cursor-default transition-colors hover:text-foreground">
+          {relativeTime}
         </span>
-      ) : null}
-      {cached !== null ? <span data-testid="turn-cache">{t("turnCacheHit", { percent: cached })}</span> : null}
-      {stats.diverged > 0 ? <span data-testid="turn-prefix-changed">{t("turnPrefixChanged", { count: stats.diverged })}</span> : null}
+      </Tooltip>,
+    );
+  }
+  if (seconds !== null) items.push(<span key="took">{t("turnTook", { duration: durationText(seconds, t) })}</span>);
+  if (stats.outputTokens > 0) items.push(<span key="tokens">{t("turnTokens", { count: stats.outputTokens })}</span>);
+  if (rate !== null) {
+    items.push(
+      <span
+        key="speed"
+        data-testid="turn-speed"
+        data-approx={stats.rateApprox ? "true" : undefined}
+        title={stats.rateApprox ? t("turnSpeedApproxHint") : undefined}
+      >
+        {stats.rateApprox ? t("turnSpeedApprox", { rate }) : t("turnSpeed", { rate })}
+      </span>,
+    );
+  }
+  if (cached !== null) items.push(<span key="cache" data-testid="turn-cache">{t("turnCacheHit", { percent: cached })}</span>);
+  if (stats.diverged > 0) items.push(<span key="prefix" data-testid="turn-prefix-changed">{t("turnPrefixChanged", { count: stats.diverged })}</span>);
+  return (
+    <div
+      data-testid="turn-footer"
+      className={cn(
+        "flex flex-wrap items-center gap-x-1.5 gap-y-1 text-caption tabular-nums text-tertiary",
+        !inline && "px-1",
+      )}
+    >
+      {items.map((node, idx) => (
+        <span key={idx} className="inline-flex items-center gap-1.5">
+          {idx > 0 ? <span aria-hidden="true" className="text-quaternary">·</span> : null}
+          {node}
+        </span>
+      ))}
     </div>
   );
 }

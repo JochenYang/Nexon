@@ -115,31 +115,35 @@ export function useAgentCodeTokens(
     }
 
     let cancelled = false;
-    getAgentCodeHighlighter().then((highlighter) => {
+    const timer = window.setTimeout(() => {
       if (cancelled) return;
-      const lines = highlighter
-        .codeToTokensWithThemes(code, {
-          lang: language,
-          themes: {
-            light: LIGHT_THEME,
-            dark: DARK_THEME,
-          },
-        })
-        .map((line) =>
-          line.map((token) => ({
-            content: token.content,
-            offset: token.offset,
-            light: token.variants.light?.color,
-            dark: token.variants.dark?.color,
-          })),
-      );
-      storeTokens(key, lines);
-      setResult({ key, code, language, lines });
-    }, () => {
-      // Highlighting is decoration: the code still renders as plain text.
-    });
+      getAgentCodeHighlighter().then((highlighter) => {
+        if (cancelled) return;
+        const lines = highlighter
+          .codeToTokensWithThemes(code, {
+            lang: language,
+            themes: {
+              light: LIGHT_THEME,
+              dark: DARK_THEME,
+            },
+          })
+          .map((line) =>
+            line.map((token) => ({
+              content: token.content,
+              offset: token.offset,
+              light: token.variants.light?.color,
+              dark: token.variants.dark?.color,
+            })),
+        );
+        storeTokens(key, lines);
+        setResult({ key, code, language, lines });
+      }, () => {
+        // Highlighting is decoration: the code still renders as plain text.
+      });
+    }, 90);
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
   }, [code, key, language]);
 

@@ -1,5 +1,6 @@
 import type { Provider } from "./provider.js";
-import type { ChatMessage, Config, ModelReply } from "./types.js";
+import type { ChatMessage, Config } from "./types.js";
+import { chatNoToolsWithTimeout, messageText, recentTextContext } from "./prompt-context.js";
 
 /**
  * "What could I ask next?" suggestions. This is a convenience path: every
@@ -29,17 +30,6 @@ function validTimeout(value: unknown): number {
   return Math.floor(value);
 }
 
-function messageText(message: ChatMessage): string {
-  const content = message.content;
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  const pieces: string[] = [];
-  for (const part of content) {
-    if (part.type === "text" && typeof part.text === "string") pieces.push(part.text);
-  }
-  return pieces.join("\n");
-}
-
 function lastUserText(messages: ChatMessage[]): string {
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const message = messages[i];
@@ -48,21 +38,6 @@ function lastUserText(messages: ChatMessage[]): string {
     if (text) return text;
   }
   return "";
-}
-
-/** Recent conversation, text-only and bounded, so the call stays cheap. */
-function recentContext(messages: ChatMessage[]): ChatMessage[] {
-  const out: ChatMessage[] = [];
-  for (const message of messages) {
-    if (message.role !== "user" && message.role !== "assistant") continue;
-    const text = messageText(message).trim();
-    if (!text) continue;
-    out.push({
-      role: message.role,
-      content: text.length > MAX_CONTEXT_CHARS ? `${text.slice(0, MAX_CONTEXT_CHARS)}…` : text,
-    });
-  }
-  return out.slice(-MAX_CONTEXT_MESSAGES);
 }
 
 function systemPrompt(count: number, lastUser: string): string {
@@ -121,26 +96,6 @@ function parseSuggestions(content: ChatMessage["content"]): string[] {
   return out;
 }
 
-function toolUnsupported(err: unknown): boolean {
-  const message = err instanceof Error ? err.message : String(err);
-  let body = "";
-  if (typeof err === "object" && err !== null && "body" in err) {
-    try { body = JSON.stringify((err as { body: unknown }).body); } catch { body = ""; }
-  }
-  return /tool_choice|tools?[^.]{0,40}(not supported|unsupported|unknown|invalid)|invalid[^.]{0,20}tool/i.test(`${message} ${body}`);
-}
-
-function abortReason(): never {
-  const err = new Error("suggestNext aborted.");
-  err.name = "AbortError";
-  throw err;
-}
-
-/**
- * Ask the model for a few follow-up questions. Never throws: returns [] on
- * abort, timeout, a malformed reply, or any provider error. `tools` is empty
- * and `tool_choice` is "none" so the model cannot start side effects here.
- */
 export async function suggestNext(
   provider: Provider,
   cfg: Config,
@@ -148,59 +103,26 @@ export async function suggestNext(
   opts: { count?: number; timeoutMs?: number; signal?: AbortSignal } = {},
 ): Promise<Suggestion[]> {
   try {
-    if (!provider || typeof provider.chat !== "function") return [];
     if (opts.signal?.aborted) return [];
     const count = validCount(opts.count);
     const timeoutMs = validTimeout(opts.timeoutMs);
     const lastUser = lastUserText(messages);
-    const request: ChatMessage[] = [{ role: "system", content: systemPrompt(count, lastUser) }, ...recentContext(messages)];
+    const context = recentTextContext(messages, {
+      maxMessages: MAX_CONTEXT_MESSAGES,
+      maxUserChars: MAX_CONTEXT_CHARS,
+      maxAssistantChars: MAX_CONTEXT_CHARS,
+    });
+    const request: ChatMessage[] = [{ role: "system", content: systemPrompt(count, lastUser) }, ...context];
     if (!request.some((message) => message.role === "user")) {
       request.push({ role: "user", content: "Suggest what I could ask next." });
     }
 
-    const controller = new AbortController();
-    const onAbort = (): void => controller.abort();
-    opts.signal?.addEventListener("abort", onAbort, { once: true });
-    let timer: NodeJS.Timeout | undefined;
-    const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        controller.abort();
-        reject(new Error(`suggestNext timed out after ${timeoutMs}ms.`));
-      }, timeoutMs);
+    const reply = await chatNoToolsWithTimeout(provider, cfg, request, {
+      timeoutMs,
+      signal: opts.signal,
+      label: "suggestNext",
     });
-    // A race loser must not surface as an unhandled rejection.
-    timeout.catch(() => undefined);
-
-    const attempt = async (toolChoice: "none" | undefined): Promise<ModelReply> => {
-      const chat = provider.chat(
-        request,
-        [],
-        cfg,
-        undefined,
-        toolChoice ? { toolChoice, signal: controller.signal } : { signal: controller.signal },
-      );
-      chat.catch(() => undefined);
-      return Promise.race([chat, timeout]);
-    };
-
-    let reply: ModelReply;
-    try {
-      try {
-        reply = await attempt("none");
-      } catch (err) {
-        if (opts.signal?.aborted || controller.signal.aborted) return [];
-        if (!toolUnsupported(err)) return [];
-        // Some relays reject tool_choice on a tools=[] request; retry plainly.
-        reply = await attempt(undefined);
-      }
-    } catch {
-      return [];
-    } finally {
-      if (timer) clearTimeout(timer);
-      opts.signal?.removeEventListener("abort", onAbort);
-    }
-
-    if (opts.signal?.aborted) return [];
+    if (!reply || opts.signal?.aborted) return [];
     const parsed = parseSuggestions(reply.content);
     const blocked = lastUser ? normalize(lastUser) : "";
     const seen = new Set<string>();

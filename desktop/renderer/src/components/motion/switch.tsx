@@ -2,15 +2,24 @@
 // beui.dev/components/motion/switch
 
 import { animate, motion, MotionConfig, useReducedMotion } from "motion/react";
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useSound } from "@/lib/sound";
 import { toggleOffSound, toggleOnSound } from "@/lib/sounds/toggle";
 import { cn } from "@/lib/utils";
 
 // Heavy, deliberate thumb - high mass keeps the travel weighty without wobble.
 const THUMB_SPRING = { type: "spring", stiffness: 800, damping: 80, mass: 4 } as const;
-// How far the thumb travels: the track is `w-12 px-1` and the thumb `w-5`, so 48 - 8 - 20.
+// How far the thumb travels: the track is `w-12 px-1` and the thumb `w-5`, so 48 - 8 - 20 at
+// default density. Compact (`--spacing: 0.21875rem`) scales by 0.875 and spacious (`0.28125rem`) by 1.125.
 const THUMB_TRAVEL = 20;
+
+function readDensityTravel(): number {
+  if (typeof document === "undefined") return THUMB_TRAVEL;
+  const density = document.documentElement.dataset.density;
+  if (density === "compact") return 17.5;
+  if (density === "spacious") return 22.5;
+  return THUMB_TRAVEL;
+}
 
 export interface SwitchProps {
   /** Whether the switch is on. */
@@ -42,10 +51,7 @@ export function Switch({
   const playOn = useSound(toggleOnSound, { enabled: sound });
   const playOff = useSound(toggleOffSound, { enabled: sound });
   const thumbRef = useRef<HTMLDivElement>(null);
-  const trackRef = useRef<HTMLButtonElement>(null);
-  // The travel is measured from the real boxes, so a density that scales the track and thumb
-  // together still lands the thumb at the far edge instead of overshooting or stopping short.
-  const [travel, setTravel] = useState(THUMB_TRAVEL);
+  const travel = readDensityTravel();
   const reduce = useReducedMotion();
   const [isPressed, setIsPressed] = useState(false);
   /**
@@ -68,23 +74,6 @@ export function Switch({
     ownClick.current = false;
   }
 
-  useLayoutEffect(() => {
-    const track = trackRef.current;
-    const thumb = thumbRef.current;
-    if (!track || !thumb) return;
-    const measure = () => {
-      const style = getComputedStyle(track);
-      const padding = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
-      const next = Math.max(0, track.getBoundingClientRect().width - padding - thumb.getBoundingClientRect().width);
-      setTravel((current) => (Math.abs(current - next) > 0.25 ? next : current));
-    };
-    measure();
-    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
-    observer?.observe(track);
-    observer?.observe(thumb);
-    return () => observer?.disconnect();
-  }, []);
-
   // Disabled shake feedback when pressed. The shake is an offset from where the thumb rests, so it
   // ends where it began whatever the switch's state.
   useEffect(() => {
@@ -105,7 +94,6 @@ export function Switch({
     <MotionConfig transition={reduce ? { duration: 0 } : THUMB_SPRING}>
       <span className={cn("inline-flex items-center gap-3", className)}>
         <motion.button
-          ref={trackRef}
           id={id}
           type="button"
           role="switch"

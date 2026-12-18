@@ -187,9 +187,24 @@ function TerminalView({
     // OSC 52 (a program writing or asking for the clipboard) also goes through the bridge.
     term.loadAddon(new ClipboardAddon(undefined, bridgeClipboard));
     term.open(surface);
+    let themeDirty = false;
+    let fitRaf: number | null = null;
     const fitNow = () => {
       // A hidden tab has no box; fitting it would size the shell to nothing.
-      if (surface.clientWidth > 0 && surface.clientHeight > 0) fit.fit();
+      if (surface.clientWidth > 0 && surface.clientHeight > 0) {
+        if (themeDirty) {
+          themeDirty = false;
+          term.options.theme = readTheme();
+        }
+        fit.fit();
+      }
+    };
+    const scheduleFit = () => {
+      if (fitRaf !== null) return;
+      fitRaf = window.requestAnimationFrame(() => {
+        fitRaf = null;
+        if (alive) fitNow();
+      });
     };
     fitRef.current = fitNow;
     fitNow();
@@ -228,11 +243,16 @@ function TerminalView({
 
     // The panel is a flex child, so its box changes with the window, with the
     // panels around it and with a tab switch; xterm only knows a size it is told.
-    const box = new ResizeObserver(fitNow);
+    const box = new ResizeObserver(scheduleFit);
     box.observe(surface);
 
-    // The app switches theme by toggling a class on <html>; follow it.
+    // The app switches theme by toggling a class on <html>; follow it when visible.
     const theme = new MutationObserver(() => {
+      if (surface.clientWidth === 0 || surface.clientHeight === 0) {
+        themeDirty = true;
+        return;
+      }
+      themeDirty = false;
       term.options.theme = readTheme();
     });
     theme.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "style"] });
@@ -334,6 +354,7 @@ function TerminalView({
 
     return () => {
       alive = false;
+      if (fitRaf !== null) window.cancelAnimationFrame(fitRaf);
       stream?.close();
       if (timer !== null) window.clearInterval(timer);
       box.disconnect();

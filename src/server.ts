@@ -522,6 +522,7 @@ export class WebHub {
   readonly build = BUILD_ID;
   readonly webDir: string;
   private controllers = new Map<string, SessionController>();
+  private readonly controllerLastUsed = new Map<string, number>();
   private readonly sessionWatchers = new Map<string, number>();
   private idleSweep?: ReturnType<typeof setInterval>;
   readonly terminals = new Map<string, ShellTerminal>();
@@ -636,6 +637,7 @@ export class WebHub {
     // timer from holding a test process open.
     this.idleSweep = setInterval(() => {
       try { this.teams.sweepIdleWorkers(); } catch { /* best effort */ }
+      try { this.sweepIdleControllers(); } catch { /* best effort */ }
     }, 60_000);
     this.idleSweep.unref?.();
   }
@@ -650,14 +652,35 @@ export class WebHub {
     else this.sessionWatchers.delete(id);
   }
 
-  /** Release an idle Worker's controller when no page is watching it and it has no active turn. */
+  /** Release an idle controller when no page is watching it and it has no active turn. */
   private releaseController(id: string): boolean {
     if ((this.sessionWatchers.get(id) ?? 0) > 0) return false;
     const controller = this.controllers.get(id);
     if (!controller || controller.hasActiveWork()) return false;
     try { controller.close(); } catch { /* already closed */ }
     this.controllers.delete(id);
+    this.controllerLastUsed.delete(id);
     return true;
+  }
+
+  /** Keep the hottest controllers warm in memory while reclaiming long-idle ones. */
+  private sweepIdleControllers(now = Date.now()): number {
+    const KEEP_RECENT = 6;
+    const IDLE_TTL_MS = 10 * 60_000;
+    const candidates: Array<{ id: string; touched: number }> = [];
+    for (const [id, controller] of this.controllers) {
+      if ((this.sessionWatchers.get(id) ?? 0) > 0) continue;
+      if (controller.hasActiveWork()) continue;
+      candidates.push({ id, touched: this.controllerLastUsed.get(id) ?? 0 });
+    }
+    if (candidates.length <= KEEP_RECENT) return 0;
+    candidates.sort((a, b) => b.touched - a.touched);
+    let released = 0;
+    for (const row of candidates.slice(KEEP_RECENT)) {
+      if (now - row.touched < IDLE_TTL_MS) continue;
+      if (this.releaseController(row.id)) released += 1;
+    }
+    return released;
   }
 
   /** Re-read the team context for one session after its membership or teammates changed. */
@@ -887,6 +910,7 @@ export class WebHub {
       this.teams?.attachController(c);
       c.setTeamContext(this.teams?.teamContextFor(id) ?? null);
     }
+    this.controllerLastUsed.set(id, Date.now());
     return c;
   }
 
@@ -1818,7 +1842,7 @@ const PAGE_LANGUAGES = new Set(["en", "zh-CN", "ja", "ko", "fr", "es"]);
 /** The one query the settings page's "test" button sends, so a result is comparable over time. */
 const SEARCH_TEST_QUERY = "what is the Model Context Protocol";
 
-const CUSTOM_FONT_VALUE = /^font:[\p{L}\p{N}][\p{L}\p{N} ._+-]{0,79}$/u;
+const CUSTOM_FONT_VALUE = /^font:[\p{L}\p{N}][\p{L}\p{N} ._+\-&,()]{0,79}$/u;
 
 /** A font setting: a known built-in word or an installed family stored as `font:<Family>`. */
 function fontChoice(value: unknown, allowed: readonly string[], fallback: string): string {
@@ -2394,13 +2418,17 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
     const c = session(parts[2]);
     // Suggestions are optional per-user: off by default, and never fatal.
     if (loadSettings(hub.store.home).next_question !== true) return json(res, 200, { suggestions: [] });
-    return json(res, 200, { suggestions: await c.suggest(3) });
+    const ac = new AbortController();
+    req.on("close", () => ac.abort());
+    return json(res, 200, { suggestions: await c.suggest(3, ac.signal) });
   }
   if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "prediction" && parts.length === 4) {
     const c = session(parts[2]);
     // Prompt prediction is optional per-user: off by default, and never fatal.
     if (loadSettings(hub.store.home).prompt_prediction !== true) return json(res, 200, { prediction: "" });
-    return json(res, 200, { prediction: await c.predictPrompt() });
+    const ac = new AbortController();
+    req.on("close", () => ac.abort());
+    return json(res, 200, { prediction: await c.predictPrompt(ac.signal) });
   }
   if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "export" && parts.length === 4) {
     const c = session(parts[2]);

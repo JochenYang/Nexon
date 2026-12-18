@@ -2131,11 +2131,11 @@ export class SessionController {
   }
 
   /** A few follow-up questions from the model; an empty list on any failure. */
-  async suggest(count = 3): Promise<Suggestion[]> {
+  async suggest(count = 3, signal?: AbortSignal): Promise<Suggestion[]> {
     if (!this.provider) return [];
     try {
       return await suggestNext(this.provider, this.agent.cfg, this.agent.transcript.get(), {
-        count, timeoutMs: 8000,
+        count, timeoutMs: 8000, signal,
       });
     } catch {
       return [];
@@ -2143,11 +2143,11 @@ export class SessionController {
   }
 
   /** The person's likely next prompt, or "" on any failure. */
-  async predictPrompt(): Promise<string> {
+  async predictPrompt(signal?: AbortSignal): Promise<string> {
     if (!this.provider) return "";
     try {
       return await predictNextPrompt(this.provider, this.agent.cfg, this.agent.transcript.get(), {
-        timeoutMs: 8000,
+        timeoutMs: 8000, signal,
       });
     } catch {
       return "";
@@ -3886,15 +3886,17 @@ export class SessionController {
    * sub-agent is running (it may end without saying so). With neither, the timer is stopped.
    */
   private ensureSubagentTimer(): void {
+    const hasTrackedSubagent = [...this.subagents.values()].some((tracked) => !tracked.endEmitted && tracked.status === "running");
     const watching = this.liveTool !== null
-      || [...this.subagents.values()].some((tracked) => !tracked.endEmitted && tracked.status === "running")
+      || hasTrackedSubagent
       || Date.now() < this.subagentGraceUntil
       || this.detachedSubagents.size > 0;
     if (watching && this.subagentTimer === null) {
+      const intervalMs = hasTrackedSubagent ? 1_000 : 2_000;
       this.subagentTimer = setInterval(() => {
         this.refreshSubagents();
         this.ensureSubagentTimer();
-      }, 1_000);
+      }, intervalMs);
       this.subagentTimer.unref?.();
     } else if (!watching && this.subagentTimer !== null) {
       clearInterval(this.subagentTimer);

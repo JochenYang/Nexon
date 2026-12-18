@@ -1,5 +1,6 @@
 import type { Provider } from "./provider.js";
-import type { ChatMessage, Config, ModelReply } from "./types.js";
+import type { ChatMessage, Config } from "./types.js";
+import { chatNoToolsWithTimeout, messageText, recentTextContext } from "./prompt-context.js";
 
 /**
  * Predicts the person's next prompt from the recent conversation so the composer can show it as
@@ -12,25 +13,6 @@ const MAX_CONTEXT_MESSAGES = 12;
 const MAX_MESSAGE_CHARS = 2_000;
 const MAX_ASSISTANT_CHARS = 4_000;
 const MAX_PREDICTION_CHARS = 180;
-
-function textOf(message: ChatMessage): string {
-  const content = message.content;
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content.map((part) => (part.type === "text" && typeof part.text === "string" ? part.text : "")).join("\n");
-}
-
-function recentContext(messages: ChatMessage[]): ChatMessage[] {
-  const out: ChatMessage[] = [];
-  for (const message of messages) {
-    if (message.role !== "user" && message.role !== "assistant") continue;
-    const text = textOf(message).trim();
-    if (!text) continue;
-    const limit = message.role === "assistant" ? MAX_ASSISTANT_CHARS : MAX_MESSAGE_CHARS;
-    out.push({ role: message.role, content: text.length > limit ? `${text.slice(0, limit)}…` : text });
-  }
-  return out.slice(-MAX_CONTEXT_MESSAGES);
-}
 
 function systemPrompt(): string {
   return [
@@ -55,19 +37,6 @@ function cleanPrediction(raw: string): string {
   return text;
 }
 
-function toolUnsupported(err: unknown): boolean {
-  const message = err instanceof Error ? err.message : String(err);
-  let body = "";
-  if (typeof err === "object" && err !== null && "body" in err) {
-    try { body = JSON.stringify((err as { body: unknown }).body); } catch { body = ""; }
-  }
-  return /tool_choice|tools?[^.]{0,40}(not supported|unsupported|unknown|invalid)|invalid[^.]{0,20}tool/i.test(`${message} ${body}`);
-}
-
-/**
- * Ask the model for the person's likely next prompt. Never throws: returns "" on abort, timeout,
- * an empty or malformed reply, or any provider error. `tools` is empty so this cannot act.
- */
 export async function predictNextPrompt(
   provider: Provider,
   cfg: Config,
@@ -75,59 +44,27 @@ export async function predictNextPrompt(
   opts: { timeoutMs?: number; signal?: AbortSignal } = {},
 ): Promise<string> {
   try {
-    if (!provider || typeof provider.chat !== "function") return "";
     if (opts.signal?.aborted) return "";
     const timeoutMs = typeof opts.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
       ? Math.floor(opts.timeoutMs) : DEFAULT_TIMEOUT_MS;
-    const context = recentContext(messages);
+    const context = recentTextContext(messages, {
+      maxMessages: MAX_CONTEXT_MESSAGES,
+      maxUserChars: MAX_MESSAGE_CHARS,
+      maxAssistantChars: MAX_ASSISTANT_CHARS,
+    });
     if (!context.some((message) => message.role === "assistant")) return "";
     const request: ChatMessage[] = [{ role: "system", content: systemPrompt() }, ...context];
     const last = context[context.length - 1];
     if (last.role !== "user") {
       request.push({ role: "user", content: "Predict my next prompt." });
     }
-
-    const controller = new AbortController();
-    const onAbort = (): void => controller.abort();
-    opts.signal?.addEventListener("abort", onAbort, { once: true });
-    let timer: NodeJS.Timeout | undefined;
-    const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        controller.abort();
-        reject(new Error("prediction timed out"));
-      }, timeoutMs);
+    const reply = await chatNoToolsWithTimeout(provider, cfg, request, {
+      timeoutMs,
+      signal: opts.signal,
+      label: "prediction",
     });
-    timeout.catch(() => undefined);
-
-    const attempt = async (toolChoice: "none" | undefined): Promise<ModelReply> => {
-      const chat = provider.chat(
-        request,
-        [],
-        cfg,
-        undefined,
-        toolChoice ? { toolChoice, signal: controller.signal } : { signal: controller.signal },
-      );
-      chat.catch(() => undefined);
-      return Promise.race([chat, timeout]);
-    };
-
-    let reply: ModelReply;
-    try {
-      try {
-        reply = await attempt("none");
-      } catch (err) {
-        if (opts.signal?.aborted || controller.signal.aborted) return "";
-        if (!toolUnsupported(err)) return "";
-        reply = await attempt(undefined);
-      }
-    } catch {
-      return "";
-    } finally {
-      if (timer) clearTimeout(timer);
-      opts.signal?.removeEventListener("abort", onAbort);
-    }
-    if (opts.signal?.aborted) return "";
-    const prediction = cleanPrediction(textOf({ role: "assistant", content: reply.content }));
+    if (!reply || opts.signal?.aborted) return "";
+    const prediction = cleanPrediction(messageText({ role: "assistant", content: reply.content }));
     const lastUser = [...context].reverse().find((message) => message.role === "user");
     if (lastUser && prediction && prediction.toLowerCase() === String(lastUser.content).trim().toLowerCase()) return "";
     return prediction;
