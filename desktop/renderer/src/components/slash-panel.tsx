@@ -11,7 +11,7 @@
  */
 
 import { useEffect, useRef } from "react";
-import { Bot, Command, FilePlus2, Globe, Info, Monitor, Scissors, Search, Sparkles, Target, UsersRound } from "lucide-react";
+import { Bot, Command, FilePlus2, GitBranch, Globe, Info, Monitor, Scissors, Search, Sparkles, Target, UsersRound } from "lucide-react";
 import { AgentDisclosure } from "@/components/agents/agent-disclosure";
 import { Button } from "@/components/motion/button";
 import { cn } from "@/lib/utils";
@@ -93,6 +93,7 @@ export function SlashKindIcon({
   if (skill) return <Sparkles className={cls} aria-hidden="true" />;
   if (name === "goal") return <Target className={cls} aria-hidden="true" />;
   if (name === "team") return <UsersRound className={cls} aria-hidden="true" />;
+  if (name === "worktree") return <GitBranch className={cls} aria-hidden="true" />;
   if (name === "browser") return <Globe className={cls} aria-hidden="true" />;
   if (name === "computer") return <Monitor className={cls} aria-hidden="true" />;
   if (name === "compact") return <Scissors className={cls} aria-hidden="true" />;
@@ -135,82 +136,84 @@ export function SlashPanel({
 
         {commands.length === 0 && skills.length === 0 && subagents.length === 0 ? (
           <p className="px-2 py-3 text-caption text-tertiary">{labels.noMatches}</p>
-        ) : null}
+        ) : (
+          <div className="scrollbar-visible max-h-[min(24rem,50vh)] overflow-y-auto pr-0.5">
+            {commands.length > 0 ? (
+              <>
+                <p className="px-2 pt-1 text-caption text-tertiary">{labels.commands}</p>
+                <ul data-testid="slash-commands">
+                  {commands.map((command, index) => (
+                    <li key={command.name}>
+                      <Button variant="ghost" data-testid={`slash-command-${command.name}`} data-active={index === active || undefined}
+                        onClick={() => onPickCommand(command.name)}
+                        className={cn(ROW, index === active && "bg-muted")}>
+                        <span className="flex shrink-0 items-center gap-1.5 font-mono text-caption font-semibold text-foreground">
+                          <SlashKindIcon name={command.name} className="size-icon-s shrink-0 text-muted-foreground" />
+                          /{command.name}
+                        </span>
+                        <span className="min-w-0 flex-1 truncate text-caption text-tertiary">
+                          {sourceWord(command.source, labels)} · {command.description}
+                        </span>
+                      </Button>
+                    </li>
+                  ))}
+                </ul>
+              </>
+            ) : null}
 
-        {commands.length > 0 ? (
-          <>
-            <p className="px-2 pt-1 text-caption text-tertiary">{labels.commands}</p>
-            <ul data-testid="slash-commands">
-              {commands.map((command, index) => (
-                <li key={command.name}>
-                  <Button variant="ghost" data-testid={`slash-command-${command.name}`} data-active={index === active || undefined}
-                    onClick={() => onPickCommand(command.name)}
-                    className={cn(ROW, index === active && "bg-muted")}>
-                    <span className="flex shrink-0 items-center gap-1.5 font-mono text-caption font-semibold text-foreground">
-                      <SlashKindIcon name={command.name} className="size-icon-s shrink-0 text-muted-foreground" />
-                      /{command.name}
-                    </span>
-                    <span className="min-w-0 flex-1 truncate text-caption text-tertiary">
-                      {sourceWord(command.source, labels)} · {command.description}
-                    </span>
-                  </Button>
-                </li>
-              ))}
-            </ul>
-          </>
-        ) : null}
+            {skills.length > 0 ? (
+              <>
+                <p className="px-2 pt-2 text-caption text-tertiary">{labels.skills} · {skills.length}</p>
+                <ul data-testid="slash-skills">
+                  {skills.map((skill, index) => {
+                    const at = commands.length + index;
+                    return (
+                      <li key={`${skill.source ?? ""}:${skill.name}`}>
+                        <Button variant="ghost" data-testid={`slash-skill-${skill.name}`} data-active={at === active || undefined}
+                          onClick={() => onPickSkill(skill.name)}
+                          className={cn(ROW, at === active && "bg-muted")}>
+                          <span className="flex shrink-0 items-center gap-1.5 font-mono text-caption font-semibold text-foreground">
+                            <SlashKindIcon name={skill.name} skill className="size-icon-s shrink-0 text-muted-foreground" />
+                            ${skill.name}
+                          </span>
+                          <span className="min-w-0 flex-1 truncate text-caption text-tertiary">
+                            {sourceWord(skill.source, labels)} · {skill.description}
+                          </span>
+                        </Button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </>
+            ) : null}
 
-        {skills.length > 0 ? (
-          <>
-            <p className="px-2 pt-2 text-caption text-tertiary">{labels.skills} · {skills.length}</p>
-            <ul className="scrollbar-visible max-h-64 overflow-y-auto" data-testid="slash-skills">
-              {skills.map((skill, index) => {
-                const at = commands.length + index;
-                return (
-                  <li key={`${skill.source ?? ""}:${skill.name}`}>
-                    <Button variant="ghost" data-testid={`slash-skill-${skill.name}`} data-active={at === active || undefined}
-                      onClick={() => onPickSkill(skill.name)}
-                      className={cn(ROW, at === active && "bg-muted")}>
-                      <span className="flex shrink-0 items-center gap-1.5 font-mono text-caption font-semibold text-foreground">
-                        <SlashKindIcon name={skill.name} skill className="size-icon-s shrink-0 text-muted-foreground" />
-                        ${skill.name}
-                      </span>
-                      <span className="min-w-0 flex-1 truncate text-caption text-tertiary">
-                        {sourceWord(skill.source, labels)} · {skill.description}
-                      </span>
-                    </Button>
-                  </li>
-                );
-              })}
-            </ul>
-          </>
-        ) : null}
-
-        {subagents.length > 0 ? (
-          <>
-            <p className="px-2 pt-2 text-caption text-tertiary">{labels.subagents} · {subagents.length}</p>
-            <ul className="scrollbar-visible max-h-52 overflow-y-auto" data-testid="slash-subagents">
-              {subagents.map((agent, index) => {
-                const at = commands.length + skills.length + index;
-                return (
-                  <li key={`${agent.source ?? ""}:${agent.plugin ?? ""}:${agent.name}`}>
-                    <Button variant="ghost" data-testid={`slash-subagent-${agent.name}`} data-active={at === active || undefined}
-                      onClick={() => onPickSubagent?.(agent.name)}
-                      className={cn(ROW, at === active && "bg-muted")}>
-                      <span className="flex shrink-0 items-center gap-1.5 font-mono text-caption font-semibold text-foreground">
-                        <SlashKindIcon name={agent.name} subagent className="size-icon-s shrink-0 text-muted-foreground" />
-                        @agent:{agent.name}
-                      </span>
-                      <span className="min-w-0 flex-1 truncate text-caption text-tertiary">
-                        {sourceWord(agent.source, labels, agent.plugin)}{agent.description ? ` · ${agent.description}` : ""}
-                      </span>
-                    </Button>
-                  </li>
-                );
-              })}
-            </ul>
-          </>
-        ) : null}
+            {subagents.length > 0 ? (
+              <>
+                <p className="px-2 pt-2 text-caption text-tertiary">{labels.subagents} · {subagents.length}</p>
+                <ul data-testid="slash-subagents">
+                  {subagents.map((agent, index) => {
+                    const at = commands.length + skills.length + index;
+                    return (
+                      <li key={`${agent.source ?? ""}:${agent.plugin ?? ""}:${agent.name}`}>
+                        <Button variant="ghost" data-testid={`slash-subagent-${agent.name}`} data-active={at === active || undefined}
+                          onClick={() => onPickSubagent?.(agent.name)}
+                          className={cn(ROW, at === active && "bg-muted")}>
+                          <span className="flex shrink-0 items-center gap-1.5 font-mono text-caption font-semibold text-foreground">
+                            <SlashKindIcon name={agent.name} subagent className="size-icon-s shrink-0 text-muted-foreground" />
+                            @agent:{agent.name}
+                          </span>
+                          <span className="min-w-0 flex-1 truncate text-caption text-tertiary">
+                            {sourceWord(agent.source, labels, agent.plugin)}{agent.description ? ` · ${agent.description}` : ""}
+                          </span>
+                        </Button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </>
+            ) : null}
+          </div>
+        )}
 
         <footer className="flex items-center gap-1.5 px-2 pt-2 text-caption text-tertiary">
           <Info className="size-icon-xs shrink-0" aria-hidden="true" />

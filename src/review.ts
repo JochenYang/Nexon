@@ -191,7 +191,7 @@ export function flattenTranscript(messages: readonly ChatMessage[], options: Fla
 /** How the reviewer reads images, or why it cannot. Fixed per reviewer model, not per review. */
 function visionRule(seesImages: boolean): string {
   return seesImages
-    ? "When images appear in the conversation, study the most recent ones before you answer. Images of the result are stronger evidence than the working model's own description: check for truncated or overlapping text, blank areas, missing assets, the wrong language, or a layout that does not fit the request, and count each mismatch even when the working model says the work is done."
+    ? "When images appear in the conversation, study the most recent ones before you answer. Images of the result are stronger evidence than the working model's own description: check for truncated or overlapping text, blank areas, missing assets, low contrast, skewed proportions, broken alignment, incomplete visual/drawing output, the wrong language, or a layout that does not fit the request, and count each mismatch even when the working model says the work is done."
     : "Images do not reach you in this review; any image markers were replaced by placeholders. Judge only from the text and tool results, and never ask the working model to take or show a screenshot.";
 }
 

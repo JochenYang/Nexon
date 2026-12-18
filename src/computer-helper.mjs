@@ -655,7 +655,7 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
       onOverlay?.(event ?? { kind: "end" });
     };
 
-    const MUTATING_KINDS = new Set(["click", "double_click", "drag", "scroll", "type", "key", "invoke", "set_value", "launch"]);
+    const MUTATING_KINDS = new Set(["click", "double_click", "drag", "stroke", "scroll", "type", "key", "invoke", "set_value", "launch"]);
     let lastMutatingIndex = -1;
     actions.forEach((entry, index) => { if (MUTATING_KINDS.has(entry?.kind)) lastMutatingIndex = index; });
     let settleBaseline = null;
@@ -665,7 +665,7 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
     /** The screen point of the last mutating action, so the settle check watches around it. */
     const actionPoint = (action) => {
       const kind = action?.kind;
-      if (kind === "click" || kind === "double_click" || kind === "drag" || kind === "scroll") {
+      if (kind === "click" || kind === "double_click" || kind === "drag" || kind === "stroke" || kind === "scroll") {
         if (typeof action.x === "number" && typeof action.y === "number") return toScreen(action.x, action.y);
       }
       if (kind === "type" && typeof action.element_id === "string" && action.element_id.trim()) {
@@ -713,7 +713,7 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
           const res = await requestUia({ op: "focus", elementId: action.element_id.trim() });
           if (!res.ok) return { ok: false, error: res.error || `element ${action.element_id} could not be focused`, ran };
         }
-        if (kind === "click" || kind === "double_click" || kind === "drag" || kind === "scroll") {
+        if (kind === "click" || kind === "double_click" || kind === "drag" || kind === "stroke" || kind === "scroll") {
           // Remember which window the pointer was sent to, so the element table returned with
           // this batch describes that window.
           const pt = toScreen(action.x ?? 0, action.y ?? 0);
@@ -743,6 +743,30 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
             moveTo(action.x2, action.y2),
             mouse(buttonFlag(action.button, false)),
           ];
+        } else if (kind === "stroke") {
+          const pts = Array.isArray(action.points) ? action.points : [];
+          if (pts.length < 2) return { ok: false, error: "stroke needs at least 2 points", ran };
+          // Interpolate between consecutive waypoints so paint/canvas apps receive smooth WM_MOUSEMOVE events.
+          const MAX_INTERP_MOVES = 600;
+          const totalDist = pts.slice(1).reduce((sum, p, i) => sum + Math.hypot(p.x - pts[i].x, p.y - pts[i].y), 0);
+          const stepPx = Math.max(6, totalDist / MAX_INTERP_MOVES);
+          const moves = [];
+          for (let i = 1; i < pts.length; i += 1) {
+            const a = pts[i - 1];
+            const b = pts[i];
+            const dist = Math.hypot(b.x - a.x, b.y - a.y);
+            const steps = Math.max(1, Math.ceil(dist / stepPx));
+            for (let s = 1; s <= steps; s += 1) {
+              const t = s / steps;
+              moves.push(moveTo(Math.round(a.x + (b.x - a.x) * t), Math.round(a.y + (b.y - a.y) * t)));
+            }
+          }
+          inputs = [
+            moveTo(pts[0].x, pts[0].y),
+            mouse(buttonFlag(action.button, true)),
+            ...moves,
+            mouse(buttonFlag(action.button, false)),
+          ];
         } else if (kind === "scroll") {
           const delta = typeof action.delta === "number" && action.delta !== 0 ? Math.trunc(action.delta) : 3;
           inputs = [moveTo(action.x ?? 0, action.y ?? 0), mouse(MOUSEEVENTF_WHEEL, 0, 0, -delta * 120)];
@@ -762,6 +786,26 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
               closeOverlay({ kind: "takeover", reason: settled.takeover });
               return { ok: false, error: `interrupted: user took over control (${settled.takeover}); stopped remaining actions`, ran };
             }
+          } else if (kind === "stroke") {
+            const upInput = inputs[inputs.length - 1];
+            sent += sendInputs([inputs[0], inputs[1]]);
+            noteAgentInput(sendStartTick);
+            const CHUNK = 6;
+            for (let idx = 2; idx < inputs.length - 1; idx += CHUNK) {
+              const slice = inputs.slice(idx, Math.min(idx + CHUNK, inputs.length - 1));
+              const stepTick = Number(GetTickCount()) >>> 0;
+              sent += sendInputs(slice);
+              noteAgentInput(stepTick);
+              const taken = await sleepInterruptible(4);
+              if (taken) {
+                sendInputs([upInput]); // always release held mouse button on takeover
+                closeOverlay({ kind: "takeover", reason: taken });
+                return { ok: false, error: `interrupted: user took over control (${taken}); stopped remaining actions`, ran };
+              }
+            }
+            const upTick = Number(GetTickCount()) >>> 0;
+            sent += sendInputs([upInput]);
+            noteAgentInput(upTick);
           } else {
             const takeover = await sleepInterruptible(action.ms ?? 0);
             if (takeover) {
@@ -813,6 +857,26 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
               const titles = wins.map((w) => w.title || "(untitled)").slice(0, 8).join(", ");
               return { ok: false, error: `no visible window matched "${action.window}"; visible windows: ${titles}`, ran };
             }
+          } else if (kind === "stroke") {
+            const upInput = inputs[inputs.length - 1];
+            sent += sendInputs([inputs[0], inputs[1]]);
+            noteAgentInput(sendStartTick);
+            const CHUNK = 6;
+            for (let idx = 2; idx < inputs.length - 1; idx += CHUNK) {
+              const slice = inputs.slice(idx, Math.min(idx + CHUNK, inputs.length - 1));
+              const stepTick = Number(GetTickCount()) >>> 0;
+              sent += sendInputs(slice);
+              noteAgentInput(stepTick);
+              const taken = await sleepInterruptible(4);
+              if (taken) {
+                sendInputs([upInput]); // always release held mouse button on takeover
+                closeOverlay({ kind: "takeover", reason: taken });
+                return { ok: false, error: `interrupted: user took over control (${taken}); stopped remaining actions`, ran };
+              }
+            }
+            const upTick = Number(GetTickCount()) >>> 0;
+            sent += sendInputs([upInput]);
+            noteAgentInput(upTick);
           } else {
             const lastAddr = lastTopHwnd ? hwndAddress(lastTopHwnd) : null;
             const eligible = wins.filter((w) => !isOwnNexonWindow(w));
@@ -859,7 +923,7 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
           if (!isDesktopUnlocked()) {
             return { ok: false, error: "the desktop is locked or showing a secure system prompt; unlock the screen before using computer input", ran };
           }
-          if (kind === "click" || kind === "double_click" || kind === "move" || kind === "drag" || kind === "scroll") {
+          if (kind === "click" || kind === "double_click" || kind === "move" || kind === "drag" || kind === "stroke" || kind === "scroll") {
             // On the live desktop, use native OS hit-testing (WindowFromPoint) solely
             // to protect Nexon's own window — never focusWindow() before SendInput, or clicking
             // the taskbar, tray, or popup menus would activate a background window underneath.
@@ -873,6 +937,15 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
               const pw2 = pointWindow(pt2.x, pt2.y);
               if (pw2 && isOwnNexonWindow(pw2)) {
                 return { ok: false, error: "refused: computer use cannot drag into Nexon's own window", ran };
+              }
+            }
+            if (kind === "stroke") {
+              for (const rawPt of action.points ?? []) {
+                const spt = toScreen(rawPt.x, rawPt.y);
+                const spw = pointWindow(spt.x, spt.y);
+                if (spw && isOwnNexonWindow(spw)) {
+                  return { ok: false, error: "refused: computer use cannot stroke into Nexon's own window", ran };
+                }
               }
             }
           } else if (kind === "type" || kind === "key") {
@@ -919,6 +992,26 @@ function createDesktopRunner(koffi, { foreground = true, onOverlay = null } = {}
                 noteAgentInput(upTick);
               }
             }
+          } else if (kind === "stroke") {
+            const upInput = inputs[inputs.length - 1];
+            sent += sendInputs([inputs[0], inputs[1]]);
+            noteAgentInput(sendStartTick);
+            const CHUNK = 6;
+            for (let idx = 2; idx < inputs.length - 1; idx += CHUNK) {
+              const slice = inputs.slice(idx, Math.min(idx + CHUNK, inputs.length - 1));
+              const stepTick = Number(GetTickCount()) >>> 0;
+              sent += sendInputs(slice);
+              noteAgentInput(stepTick);
+              const taken = await sleepInterruptible(4);
+              if (taken) {
+                sendInputs([upInput]); // always release held mouse button on takeover
+                closeOverlay({ kind: "takeover", reason: taken });
+                return { ok: false, error: `interrupted: user took over control (${taken}); stopped remaining actions`, ran };
+              }
+            }
+            const upTick = Number(GetTickCount()) >>> 0;
+            sent += sendInputs([upInput]);
+            noteAgentInput(upTick);
           } else {
             sent = sendInputs(inputs);
             if (sent > 0) noteAgentInput(sendStartTick);

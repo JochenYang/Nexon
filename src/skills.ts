@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { parseFrontmatter } from "./frontmatter.js";
 import { listPluginsSafe, pluginContributions, type Plugin } from "./plugins.js";
+import { builtinSkills } from "./builtin-skills.js";
 
 /**
  * Skills are prompt-time instructions discovered on disk. They are deliberately
@@ -12,7 +13,7 @@ import { listPluginsSafe, pluginContributions, type Plugin } from "./plugins.js"
  * A project's own skills are its configuration, like its hooks: their names and descriptions reach
  * the model's context, so an untrusted folder's skills are not read at all.
  */
-export type SkillSource = "nexon" | "agents" | "plugin" | "project";
+export type SkillSource = "builtin" | "nexon" | "agents" | "plugin" | "project";
 
 /**
  * How a skill is offered to the model. `always` entries are listed in the system prompt;
@@ -60,6 +61,8 @@ export interface SkillOptions {
   trusted?: boolean;
   /** A snapshot to use instead of reading the plugins again. */
   plugins?: Plugin[];
+  /** Include Nexon's built-in skills (user/plugin/project skills still take precedence on name collisions). */
+  includeBuiltin?: boolean;
 }
 
 interface ScanRoot {
@@ -249,6 +252,13 @@ export function listSkills(opts?: SkillOptions): Skill[] {
     byName.add(skill.name);
     result.push(skill);
   }
+  if (opts?.includeBuiltin === true) {
+    for (const skill of builtinSkills()) {
+      if (byName.has(skill.name)) continue;
+      byName.add(skill.name);
+      result.push(skill);
+    }
+  }
   return result;
 }
 
@@ -267,7 +277,7 @@ export function expandSkill(
   args: string,
   opts?: SkillOptions,
 ): string | null {
-  const skill = readSkill(name, opts);
+  const skill = readSkill(name, { ...opts, includeBuiltin: opts?.includeBuiltin ?? true });
   if (!skill) return null;
   // Typing `$name` is the person naming this skill directly, so a `default_false` entry is listed
   // even though it stays out of the standing prompt.

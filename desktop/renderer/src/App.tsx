@@ -1141,6 +1141,7 @@ function Workbench({ settings, changeSetting }: {
   // Where the caret is in the draft (in the text the prompt draws) and a one-shot request to
   // place it after a menu pick; the `/` panel reads the token before the caret.
   const [draftCaret, setDraftCaret] = useState(0);
+  const [worktreeMode, setWorktreeMode] = useState(false);
   const [selectionRequest, setSelectionRequest] = useState<{ start: number; end: number; nonce: number } | null>(null);
   const selectionNonce = useRef(0);
   // A plugin's default prompt reaches the composer through this event, with settings closed.
@@ -1952,7 +1953,7 @@ function Workbench({ settings, changeSetting }: {
     if (session?.id === sessionId && session.cwd) setLastCwd(session.cwd);
   }, [session, sessionId]);
 
-  const create = useCallback(async (): Promise<string | null> => {
+  const create = useCallback(async (opts?: { worktree?: boolean }): Promise<string | null> => {
     setView("chat");
     // A task started while a conversation is open belongs to that conversation's folder. One started
     // from the blank page belongs to the folder chosen for it; with nothing chosen it continues in
@@ -1963,11 +1964,13 @@ function Workbench({ settings, changeSetting }: {
       : nextCwd === undefined
         ? (lastCwd || appFolder || overview?.cwd || null)
         : nextCwd;
+    const useWorktree = opts?.worktree ?? worktreeMode;
     try {
-      const made = await api.createSession(here);
+      const made = await api.createSession(here, useWorktree ? { worktree: true } : undefined);
       location.hash = made.id;
       setSessionId(made.id);
       setNextCwd(undefined);
+      setWorktreeMode(false);
       await loadOverview();
       return made.id;
     } catch (failure) {
@@ -1980,7 +1983,7 @@ function Workbench({ settings, changeSetting }: {
       });
       return null;
     }
-  }, [overview?.cwd, appFolder, session, sessionId, nextCwd, lastCwd, loadOverview, showToast, t]);
+  }, [overview?.cwd, appFolder, session, sessionId, nextCwd, lastCwd, worktreeMode, loadOverview, showToast, t]);
 
   /**
    * A new task starts on the blank page with the logo, as the app does when it opens, in the folder
@@ -1989,6 +1992,7 @@ function Workbench({ settings, changeSetting }: {
    */
   const newTask = useCallback((cwd?: string | null) => {
     setNextCwd(cwd === undefined ? undefined : cwd);
+    setWorktreeMode(false);
     setNewTaskOpen(false);
     setView("chat");
     location.hash = "";
@@ -2007,18 +2011,21 @@ function Workbench({ settings, changeSetting }: {
     const clean = text.trim();
     if (!clean) return;
     clearPrediction();
+    const worktreeMatch = /^\/worktree(?:\s+([\s\S]*))?$/i.exec(clean);
     const chosen = sendMode ?? runningMode;
-    const open = sessionId;
+    const open = worktreeMatch ? null : sessionId;
+    const outbound = worktreeMatch ? (worktreeMatch[1] ?? "").trim() : clean;
     let id = open;
     // The words leave the composer once, when they are sent, and only if they are still what was
     // sent: nothing that comes back later may clear what the person has typed since.
     const clearSent = () => setDraft((current) => (current.trim() === clean ? "" : current));
     if (!id) {
-      id = await create();
+      id = await create(worktreeMatch ? { worktree: true } : undefined);
       if (!id) return;
       // A conversation made by this message: its words leave the composer once it exists.
       clearSent();
       setSuggestions([]);
+      if (!outbound) return;
     }
     // The person's own message is on screen from the moment it is sent. Waiting for the service to
     // echo it back would show the working state before the message that started it.
@@ -2044,7 +2051,7 @@ function Workbench({ settings, changeSetting }: {
     }
     try {
       await api.config(id, "mode", mode);
-      const answer = await api.message(id, clean, chosen);
+      const answer = await api.message(id, outbound, chosen);
       // The page thought nothing was running and drew the message at once; the service had a turn
       // running and queued it. It waits above the composer, so its row comes off the conversation
       // until the turn that follows says it. What the service answers settles it, not what the
@@ -2341,7 +2348,7 @@ function Workbench({ settings, changeSetting }: {
     const subagent = /^@agent:([A-Za-z0-9-]+) /.exec(draft);
     if (!chipPrefixLength && subagent && subagents.some((entry) => entry.name === subagent[1])) chipPrefixLength = subagent[0].length;
     const command = /^\/([A-Za-z0-9._-]+) /.exec(draft);
-    if (!chipPrefixLength && command && commands.some((entry) => entry.value === command[1])) chipPrefixLength = command[0].length;
+    if (!chipPrefixLength && command && (command[1] === "worktree" || commands.some((entry) => entry.value === command[1]))) chipPrefixLength = command[0].length;
     const caret = Math.max(0, Math.min(draft.length, draftCaret + chipPrefixLength));
     const before = draft.slice(0, caret);
     const found = /(?:^|\s)\/([\w.-]*)$/.exec(before);
@@ -2350,15 +2357,23 @@ function Workbench({ settings, changeSetting }: {
   }, [draft, draftCaret, skills, subagents, commands]);
   const slashQuery = slashMatch ? slashMatch.query : null;
   const slashOpen = slashMatch !== null;
-  const localizedCommands = useMemo(
-    () => commands.map((row) => ({
+  const localizedCommands = useMemo(() => {
+    const base = commands.map((row) => ({
       ...row,
       description: row.source === "builtin" && BUILTIN_COMMAND_DESC[row.value]
         ? t(BUILTIN_COMMAND_DESC[row.value])
         : (row.description ?? ""),
-    })),
-    [commands, t],
-  );
+    }));
+    if (!base.some((row) => row.value === "worktree")) {
+      base.push({
+        value: "worktree",
+        label: t("composerWorktree"),
+        description: t("composerWorktreeHint"),
+        source: "builtin",
+      });
+    }
+    return base;
+  }, [commands, t]);
   const slashCommands = useMemo(
     () => localizedCommands.filter((row) => slashMatches(slashQuery ?? "", row.value, row.description ?? "")),
     [localizedCommands, slashQuery],
@@ -2478,7 +2493,7 @@ function Workbench({ settings, changeSetting }: {
     }
     const command = /^\/([A-Za-z0-9._-]+) /.exec(draft);
     if (command) {
-      const row = commands.find((entry) => entry.value === command[1]);
+      const row = localizedCommands.find((entry) => entry.value === command[1]);
       if (!row) return undefined;
       return {
         prefix: command[0],
@@ -2491,7 +2506,7 @@ function Workbench({ settings, changeSetting }: {
       };
     }
     return undefined;
-  }, [draft, commands, skills, subagents]);
+  }, [draft, localizedCommands, skills, subagents]);
 
   /** Replaces the draft and places the caret, counting in the full draft. */
   const placeDraft = (next: string, caret: number) => {
@@ -3377,6 +3392,16 @@ function Workbench({ settings, changeSetting }: {
                 {session.overlap ? t("trustOverlapTitle") : t("trustAction")}
               </Button>
             ) : null}
+            {session?.worktree ? (
+              <span
+                data-testid="session-worktree-badge"
+                title={session.worktree_branch || t("composerWorktree")}
+                className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-border/70 bg-muted/60 px-2 text-caption text-secondary-foreground"
+              >
+                <GitBranch className="size-icon-xs" aria-hidden="true" />
+                <span className="max-w-36 truncate">{session.worktree_branch || t("composerWorktree")}</span>
+              </span>
+            ) : null}
             {session?.team?.role === "worker" && session.team.lead_session_id ? (
               <Button
                 size="sm"
@@ -3807,6 +3832,13 @@ function Workbench({ settings, changeSetting }: {
                   pick: t("addContextPick"),
                   slash: t("addContextSlash"),
                 }}
+                sourceLabels={{
+                  builtin: t("slashBuiltin"),
+                  user: t("slashUser"),
+                  project: t("slashProject"),
+                  plugin: t("slashPlugin"),
+                }}
+                onClose={() => setAddOpen(false)}
                 onAttach={() => {
                   setAddOpen(false);
                   fileInput.current?.click();
@@ -3936,6 +3968,25 @@ function Workbench({ settings, changeSetting }: {
                         onOpenPanel={() => openPanel("team")}
                         onTeamChanged={refreshTeams}
                       />
+                      {!sessionId ? (
+                        <Tooltip content={t("composerWorktreeHint")} side="top">
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant={worktreeMode ? "secondary" : "ghost"}
+                            data-testid="composer-worktree"
+                            aria-pressed={worktreeMode}
+                            onClick={() => setWorktreeMode((prev) => !prev)}
+                            className={cn(
+                              "h-7 gap-1 px-2 text-caption",
+                              worktreeMode ? "border border-border text-foreground" : "text-muted-foreground",
+                            )}
+                          >
+                            <GitBranch className="size-icon-xs" aria-hidden="true" />
+                            <span>{t("composerWorktree")}</span>
+                          </Button>
+                        </Tooltip>
+                      ) : null}
                       {/* The context meter and the model menu are one group pushed to the right, so the
                           model sits next to the send button in every state: with a conversation, and
                           on the empty page where there is no context to meter yet. */}

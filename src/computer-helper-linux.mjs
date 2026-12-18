@@ -120,6 +120,25 @@ async function main() {
         XTestFakeButtonEvent(display, buttonNumber(action.button), 1, 0);
         XTestFakeMotionEvent(display, 0, to.x, to.y, 0);
         XTestFakeButtonEvent(display, buttonNumber(action.button), 0, 0);
+      } else if (kind === "stroke") {
+        const pts = Array.isArray(action.points) ? action.points : [];
+        if (pts.length >= 2) {
+          const p0 = toScreen(pts[0].x, pts[0].y);
+          XTestFakeMotionEvent(display, 0, p0.x, p0.y, 0);
+          XTestFakeButtonEvent(display, buttonNumber(action.button), 1, 0);
+          for (let i = 1; i < pts.length; i += 1) {
+            const a = pts[i - 1];
+            const b = pts[i];
+            const dist = Math.hypot(b.x - a.x, b.y - a.y);
+            const steps = Math.max(1, Math.min(40, Math.ceil(dist / 6)));
+            for (let s = 1; s <= steps; s += 1) {
+              const t = s / steps;
+              const p = toScreen(Math.round(a.x + (b.x - a.x) * t), Math.round(a.y + (b.y - a.y) * t));
+              XTestFakeMotionEvent(display, 0, p.x, p.y, 0);
+            }
+          }
+          XTestFakeButtonEvent(display, buttonNumber(action.button), 0, 0);
+        }
       } else if (kind === "scroll") {
         const p = toScreen(action.x ?? 0, action.y ?? 0);
         XTestFakeMotionEvent(display, 0, p.x, p.y, 0);

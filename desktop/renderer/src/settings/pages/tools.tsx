@@ -52,6 +52,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 /** The name of a source as the page shows it: the user's own, or this folder's. */
 function sourceLabel(source: string, t: SettingsTranslate): string {
+  if (source === "builtin") return t("sourceBuiltin");
   return source === "project" ? t("sourceProject") : t("sourceUser");
 }
 

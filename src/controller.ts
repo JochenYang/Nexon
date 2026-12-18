@@ -687,7 +687,7 @@ export class SessionController {
     this.attachmentStore = new AttachmentStore(dir);
     // Read once per session: `~/.nexon/skills`, then `~/.agents/skills`, then the project's own —
     // the last only when the folder's configuration is the person's.
-    this.skills = listSkills({ cwd: opts.cwd, home, trusted: this.trusted() });
+    this.skills = listSkills({ cwd: opts.cwd, home, trusted: this.trusted(), includeBuiltin: true });
     // The instruction files that apply in this folder, named in the prompt for the model to read
     // when it needs them; the project's own only once the folder is trusted.
     this.instructions = this.trusted() ? listInstructions(opts.cwd, { trustedRoot: opts.cwd, home }) : [];
@@ -2882,7 +2882,7 @@ export class SessionController {
     // left out while it was untrusted; read them again and add what is new or changed to the system
     // prompt. A running turn owns the transcript, so the block waits for the turn to end.
     const known = new Set(this.skills.map((skill) => `${skill.name}\u0000${skill.description}\u0000${skill.path}`));
-    this.skills = listSkills({ cwd: this.cwd, home: this.store.home, trusted: true });
+    this.skills = listSkills({ cwd: this.cwd, home: this.store.home, trusted: true, includeBuiltin: true });
     this.agent.setSkillSearch(this.skillSearchHandler() ?? null);
     const block = this.skillPromptBlock(this.skills.filter(
       (skill) => !known.has(`${skill.name}\u0000${skill.description}\u0000${skill.path}`),
@@ -2941,7 +2941,7 @@ export class SessionController {
   refreshExtensions(): void {
     const known = new Set(this.skills.map((skill) => `${skill.name}\u0000${skill.description}\u0000${skill.path}`));
     try {
-      this.skills = listSkills({ cwd: this.cwd, home: this.store.home, trusted: this.trusted() });
+      this.skills = listSkills({ cwd: this.cwd, home: this.store.home, trusted: this.trusted(), includeBuiltin: true });
       this.userCommands = listCommands({ cwd: this.cwd, home: this.store.home, trusted: this.trusted() });
       this.agent.setSkillSearch(this.skillSearchHandler() ?? null);
       this.agent.refreshSubagents();

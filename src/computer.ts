@@ -30,7 +30,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 export type ComputerActionKind =
-  | "click" | "double_click" | "move" | "drag" | "scroll"
+  | "click" | "double_click" | "move" | "drag" | "stroke" | "scroll"
   | "type" | "key" | "wait" | "screenshot" | "launch"
   | "tree" | "invoke" | "set_value";
 
@@ -44,6 +44,8 @@ export interface ComputerAction {
   /** Drag end point, in screenshot pixels. */
   x2?: number;
   y2?: number;
+  /** Ordered points in screenshot pixels for a continuous `stroke` path. */
+  points?: Array<{ x: number; y: number }>;
   /** Mouse button for click/drag/scroll: left (default), right or middle. */
   button?: "left" | "right" | "middle";
   /** Scroll lines; positive scrolls down. */
@@ -109,7 +111,7 @@ export const MAX_COMPUTER_CALLS_PER_TURN = 25;
 export const SCREENSHOT_MAX_WIDTH = 1280;
 
 const KINDS: ReadonlySet<string> = new Set([
-  "click", "double_click", "move", "drag", "scroll", "type", "key", "wait", "screenshot", "launch",
+  "click", "double_click", "move", "drag", "stroke", "scroll", "type", "key", "wait", "screenshot", "launch",
   "tree", "invoke", "set_value",
 ]);
 
@@ -216,6 +218,27 @@ export function parseComputerBatch(args: unknown): ComputerValidation {
       const x = point("x"); const y = point("y"); const x2 = point("x2"); const y2 = point("y2");
       if (x < 0 || y < 0 || x2 < 0 || y2 < 0) return { ok: false, reason: "drag needs x, y, x2 and y2" };
       action.x = x; action.y = y; action.x2 = x2; action.y2 = y2;
+    }
+    if (kind === "stroke") {
+      if (!Array.isArray(entry.points) || entry.points.length < 2 || entry.points.length > 200) {
+        return { ok: false, reason: "stroke needs 2..200 points [{x, y}, ...]" };
+      }
+      const pts: Array<{ x: number; y: number }> = [];
+      for (const rawPt of entry.points) {
+        if (!rawPt || typeof rawPt !== "object" || Array.isArray(rawPt)) {
+          return { ok: false, reason: "each stroke point must be an object {x, y}" };
+        }
+        const pt = rawPt as Record<string, unknown>;
+        const px = finiteInt(pt.x);
+        const py = finiteInt(pt.y);
+        if (px === null || py === null || px < 0 || py < 0) {
+          return { ok: false, reason: "each stroke point needs non-negative integer x and y" };
+        }
+        pts.push({ x: px, y: py });
+      }
+      action.points = pts;
+      action.x = pts[0].x;
+      action.y = pts[0].y;
     }
     if (kind === "scroll") {
       const delta = finiteInt(entry.delta);
@@ -524,6 +547,12 @@ function briefAction(action: ComputerAction): string {
     return action.element_id ? `${kind} ${action.element_id}` : `${kind} (${action.x},${action.y})`;
   }
   if (kind === "drag") return `drag (${action.x},${action.y})->(${action.x2},${action.y2})`;
+  if (kind === "stroke") {
+    const pts = action.points ?? [];
+    return pts.length >= 2
+      ? `stroke (${pts[0].x},${pts[0].y})->...(${pts.length} pts)->(${pts[pts.length - 1].x},${pts[pts.length - 1].y})`
+      : "stroke";
+  }
   if (kind === "scroll") return `scroll (${action.x},${action.y}) ${action.delta ?? 3}`;
   if (kind === "type") {
     // The text itself is never echoed here: it may be private, and the model already knows what
@@ -650,7 +679,7 @@ export async function runComputerBatch(
   const elements = asElementTable(parsed.elements);
   if (elements) scopeState(scope).table = elements;
   const changed = parsed.changed === true ? true : parsed.changed === false ? false : null;
-  const mutatingKinds = new Set(["click", "double_click", "drag", "scroll", "type", "key", "invoke", "set_value", "launch"]);
+  const mutatingKinds = new Set(["click", "double_click", "drag", "stroke", "scroll", "type", "key", "invoke", "set_value", "launch"]);
   const lastMutating = [...batch.actions].reverse().find((action) => mutatingKinds.has(action.kind));
   let text = contextHeader(parsed, scope)
     + `[computer] ${batch.actions.length} action(s) ran on ${desktop ?? "the desktop"}; the screenshot shows where they ended (${width}x${height})`
@@ -878,7 +907,7 @@ export const COMPUTER_TOOL = {
           items: {
             type: "object",
             properties: {
-              kind: { type: "string", enum: ["tree", "invoke", "set_value", "click", "double_click", "move", "drag", "scroll", "type", "key", "wait", "screenshot", "launch"] },
+              kind: { type: "string", enum: ["tree", "invoke", "set_value", "click", "double_click", "move", "drag", "stroke", "scroll", "type", "key", "wait", "screenshot", "launch"] },
               element_id: { type: "string", description: "Element id from the batch's `[ui-elements]` table (`#3`) or a `tree` runtime id, for `click`, `double_click`, `type`, `invoke` or `set_value`." },
               action: { type: "string", enum: ["invoke", "toggle", "select", "expand", "collapse", "focus"], description: "Pattern action for `invoke` (defaults to invoke)." },
               window: { type: "string", description: "Optional window title substring for `tree`." },
@@ -888,6 +917,19 @@ export const COMPUTER_TOOL = {
               y: { type: "number", description: "Screenshot pixel, for click/move/scroll/drag start (omit when click/double_click uses element_id)." },
               x2: { type: "number", description: "Screenshot pixel, for drag end." },
               y2: { type: "number", description: "Screenshot pixel, for drag end." },
+              points: {
+                type: "array",
+                description: "Ordered screenshot-pixel points [{x, y}, ...] for a continuous `stroke` path (2..200 points); smoothly interpolates mouse drag without releasing between segments.",
+                items: {
+                  type: "object",
+                  properties: {
+                    x: { type: "number" },
+                    y: { type: "number" },
+                  },
+                  required: ["x", "y"],
+                  additionalProperties: false,
+                },
+              },
               button: { type: "string", enum: ["left", "right", "middle"] },
               delta: { type: "number", description: "Scroll lines; positive scrolls down." },
               text: { type: "string", description: "Text for `type` or `set_value`; with `type` and element_id the control is focused first." },

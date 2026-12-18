@@ -2215,7 +2215,7 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   }
   if (parts.join("/") === "api/skills") {
     const opts = pluginOptions(hub);
-    return json(res, 200, { skills: listSkills(opts) });
+    return json(res, 200, { skills: listSkills({ ...opts, includeBuiltin: true }) });
   }
   if (parts.join("/") === "api/subagents") {
     const order = { user: 0, plugin: 1, builtin: 2 } as const;
@@ -4250,7 +4250,7 @@ function validateEnabledSkills(
     throw httpError(400, `At most ${MAX_ENABLED_SKILLS} skills can be enabled.`);
   }
   const always = new Set(
-    listSkills(opts).filter((skill) => skill.tier === "always").map((skill) => skill.name),
+    listSkills({ ...opts, includeBuiltin: true }).filter((skill) => skill.tier === "always").map((skill) => skill.name),
   );
   const names: string[] = [];
   const seen = new Set<string>();
@@ -4966,7 +4966,7 @@ async function workbenchGet(res: http.ServerResponse, hub: WebHub, action: strin
     // Without a session the folder's own skills are read only when it is trusted: an untrusted
     // folder's descriptions must not be offered to anyone.
     return json(res, 200, {
-      skills: c ? c.skillList() : listSkills({ cwd, home: hub.store.home, trusted: isTrusted(cwd, hub.store.home) }),
+      skills: c ? c.skillList() : listSkills({ cwd, home: hub.store.home, trusted: isTrusted(cwd, hub.store.home), includeBuiltin: true }),
     });
   }
   if (action === "scripts") return json(res, 200, { items: [] });
