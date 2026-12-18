@@ -35,6 +35,8 @@ node scripts/release-check.cjs release/win-unpacked   # 打包产物自检
 
 提交前必须通过：改动相关的定向测试 + `npm run build:core`（改 `src/`）与 `npm run build:renderer`（改渲染层）。内核全量测试只由主会话执行；子任务只跑定向测试与 `tsc`。
 
+反复出现或会阻断发版/构建/打包的问题，修完后必须补一条确定性测试（例如发版链路的 `tests/release-pipeline.test.ts`），不要只写进文档或依赖记忆；被修过的行为要在去掉修复时按预期失败。
+
 ## 目录结构
 
 - 入口：`src/cli.ts`、`src/server.ts`、`desktop/main.js`

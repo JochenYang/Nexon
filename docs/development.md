@@ -73,6 +73,10 @@ npx tsx --test tests/<name>.test.ts   # one file
 - **Server tests** cover the page protocol, approvals, permission modes, per-folder trust, the
   provider API (a key never appears in a response) and the theme script.
 - **Integration test** runs the real loop against the configured model.
+- **Release tests** (`tests/release-pipeline.test.ts`) pin the release-chain invariants that broke
+  earlier releases — workflow steps, builder config, mirror script, update feed and version
+  sources. Any repeated bug or blocking release/build failure gets a deterministic test here or in
+  its feature suite instead of a prose reminder; the test must fail when the fix is removed.
 
 ## Packaging
 
