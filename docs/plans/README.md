@@ -1,0 +1,59 @@
+# 计划索引
+
+`docs/plans/` 下每份计划是一个任务与验收记录，状态以文件开头的 `- Status:` 为唯一进度源。状态词：
+
+| 状态 | 含义 |
+|---|---|
+| `draft` | 方案草稿，未开工 |
+| `active` | 进行中或有未完成项 |
+| `in-review` | 实现完成，等待审查或复验 |
+| `done` | 已实现并验证 |
+
+本目录是任务与计划的历史与进度来源；当前架构、命令与视觉事实分别以
+[architecture.md](../architecture.md)、[development.md](../development.md)、[design.md](../../design.md) 为准。
+计划正文里的验证表、探针结果和审查轮次属于过程记录，不作为当前事实。
+
+## 计划清单
+
+| 计划 | 标题 | 状态 |
+|---|---|---|
+| [agent-harness-consolidation.md](agent-harness-consolidation.md) | Agent harness 巩固与交互去入场动画 | done |
+| [agent-teams.md](agent-teams.md) | Agent Teams（Lead + 持久 Worker 协作） | done |
+| [assistant-bot.md](assistant-bot.md) | 侧边栏常驻助手与本地事务 | done |
+| [borrowings-2.md](borrowings-2.md) | 借鉴项补全（第二批） | done |
+| [builtin-browser.md](builtin-browser.md) | 内置浏览器：右侧面板、登录态与模型工具 | active |
+| [builtin-websearch.md](builtin-websearch.md) | 内置网络搜索（默认免费额度 + 自备 key） | active |
+| [chromium-extension-bridge.md](chromium-extension-bridge.md) | Chrome / Edge 扩展桥接（默认不安装） | done |
+| [command-policy-reads.md](command-policy-reads.md) | 命令策略：重定向、只读的 git config、关键字后面的命令 | active |
+| [conversation-turns.md](conversation-turns.md) | 会话区按轮组装、显示真实推理、已归档会话的管理 | in-review |
+| [desktop-chrome-and-parity.md](desktop-chrome-and-parity.md) | 桌面外壳修复与功能对齐（beUI 组件 + 外部参考差距项） | draft |
+| [desktop-layout-terminal.md](desktop-layout-terminal.md) | 桌面布局：设置页铺满、终端重设计、区域可拖拽 | active |
+| [harness-polish.md](harness-polish.md) | 会话 UI 三处缺陷与 harness 性能优化 | done |
+| [harness-tuning.md](harness-tuning.md) | Agent loop 调优：提示词、环境上下文与目标成功标准 | done |
+| [kernel-and-states.md](kernel-and-states.md) | 组件状态机、内核加法与界面文案 | draft |
+| [kernel-file-tools.md](kernel-file-tools.md) | 内核补五个文件工具（read / write / edit / grep / find） | in-review |
+| [mcp-and-plugins.md](mcp-and-plugins.md) | MCP 管理、工具级禁用与插件扩展 | active |
+| [model-picker-and-workbench.md](model-picker-and-workbench.md) | 启动修复、模型选择、命令面板与侧栏操作 | in-review |
+| [model-settings-redesign.md](model-settings-redesign.md) | 模型设置页重做、模型选择框改成弹出面板、供应商页三处缺陷 | active |
+| [next-features.md](next-features.md) | 下一批功能（内置工具 / 跨会话记忆 / 定时任务 / 子智能体界面） | done |
+| [plugin-marketplace.md](plugin-marketplace.md) | 插件市场：agents 字段、上游适配、更新检测与卡片页 | active |
+| [provider-management.md](provider-management.md) | 供应商管理（对齐参考实现 models-advanced） | done |
+| [provider-models-and-trace.md](provider-models-and-trace.md) | 供应商管理的报错与模型设置、输入框上的浮层、分步调用轨迹 | in-review |
+| [provider-page-fill.md](provider-page-fill.md) | 供应商管理页铺满右侧面板，模型编辑后只留已保存的标记 | in-review |
+| [react-beui-desktop.md](react-beui-desktop.md) | React + beUI 桌面端、六语言与权限模式 | done |
+| [reasoning-levels-from-provider.md](reasoning-levels-from-provider.md) | 推理等级与模型能力取自供应商自己的模型列表 | done |
+| [release-and-update.md](release-and-update.md) | 发版与更新 | active |
+| [retract-dialog.md](retract-dialog.md) | 撤回确认框重做与撤回卡顿 | active |
+| [right-sidebar.md](right-sidebar.md) | 右侧栏：启动器 + 标签页，Git 面板重做 | done |
+| [runtime-and-shell-borrowings.md](runtime-and-shell-borrowings.md) | 运行时与外壳：吸收一批外部做法 | draft |
+| [runtime-host-hardening.md](runtime-host-hardening.md) | 本地服务与守护进程：两处加固 | done |
+| [session-id-sharing.md](session-id-sharing.md) | 会话 ID 与跨会话读取 | active |
+| [settings-completeness.md](settings-completeness.md) | 设置功能完整度：补齐审查发现的缺口 | draft |
+| [settings-window.md](settings-window.md) | 设置窗口重做（对齐参考应用的侧栏页面 + 卡片行） | active |
+| [steering-queue.md](steering-queue.md) | 运行中插话与排队消息 | active |
+| [subagent-profiles.md](subagent-profiles.md) | 具名子代理（内置两个 + 自己添加的，每个有自己的模型、工具与说明） | active |
+| [subagent-status.md](subagent-status.md) | 子智能体的状态与过程 | active |
+| [terminal-and-agent-ui.md](terminal-and-agent-ui.md) | 系统终端 + beUI agents 组件接线 | done |
+| [unattended-guard.md](unattended-guard.md) | 无人值守运行的授权门（CLI 一次性任务 + `.nexon` 指纹） | draft |
+
+> 状态分布以各文件的 `- Status:` 为准；本表在新增计划或状态变化时同步更新。计划的过程记录与审查轮次在 `.devflow/<slug>/`（本地，已 gitignore）。

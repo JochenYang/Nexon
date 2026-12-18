@@ -1,0 +1,118 @@
+# Development & Operations
+
+Commands for building, running, testing, packaging and releasing Nexon. The source of truth for
+scripts is `package.json`; this page explains them and the order in which they matter.
+
+## Requirements
+
+- Node.js ≥ 20 and npm
+- Git (for snapshots, diffs and change cards)
+- A model endpoint configured in `NEXON_HOME` (provider profiles) or a JSON config for the CLI
+- Electron 39.8.10 is installed by `npm --prefix desktop install`; the prebuilt binary is used as is
+
+## Setup
+
+```bash
+npm run setup          # npm install && npm --prefix desktop/renderer install
+npm --prefix desktop install   # Electron shell dependency (desktop/package.json)
+```
+
+## Build
+
+```bash
+npm run build:core     # tsc -p tsconfig.json && copy computer helper -> dist/
+npm run build:renderer # Vite build of desktop/renderer -> desktop/renderer/dist
+npm run build          # both
+```
+
+The desktop app reads the renderer bundle at startup and runs the kernel from `dist/cli.js`. After
+editing `src/`, run `build:core`; after editing `desktop/renderer/src`, run `build:renderer`;
+restart the app before testing the change. The renderer build typechecks first, so a type error
+leaves the old bundle in place.
+
+## Run
+
+```bash
+npm run start          # tsx src/cli.ts (CLI / TUI)
+npm run web            # local web service without opening a browser
+npm run desktop        # Electron window around the local service
+npm run desktop:smoke  # headless check: loads the page, prints one JSON line
+```
+
+The desktop app starts or reuses `nexon web --background`; on quit it stops only the daemon it
+started. Sessions and settings live in `NEXON_HOME` (default `~/.nexon`).
+
+### CLI
+
+```bash
+nexon "create a file hello.txt containing hello" --session ./demo-session   # one-shot task
+nexon web --background                                                     # the page's service
+nexon stats [--json]        # sessions, turns, tokens, cost per project
+nexon doctor [--network]    # config, key variable, git, disk, endpoint
+nexon gc [--older-than N] [--apply]   # dry-run by default; --apply deletes
+nexon update [--offline]    # reports; never installs
+nexon                       # interactive TUI when the terminal allows it
+```
+
+## Tests
+
+```bash
+npm test                       # every test file, including the real-model integration
+npm run test:unit              # kernel unit tests with a mock provider, no network
+npm run test:server            # the page's HTTP/SSE path with a scripted model
+npm run test:integration       # real model via the configured endpoint
+npx tsx --test tests/<name>.test.ts   # one file
+```
+
+- **Unit tests** cover the prompt/tool shape, env filtering, truncation, cost, status line, real
+  bash execution, transcript-edit validation, the loop, empty-reply detection, session resume and
+  the stall guard.
+- **Feature tests** cover skills, hooks, user commands, MCP, the file tools, Git writes and
+  redaction, snapshots, pty, attachments, session search, suggestions, trace redaction, provider
+  adapters/fallback, CLI commands, TUI, permissions, teams and browser guard.
+- **Server tests** cover the page protocol, approvals, permission modes, per-folder trust, the
+  provider API (a key never appears in a response) and the theme script.
+- **Integration test** runs the real loop against the configured model.
+
+## Packaging
+
+```bash
+npm run pack:dir     # unpacked build in release/win-unpacked
+npm run dist:win     # NSIS + zip (unsigned unless CSC_LINK / CSC_KEY_PASSWORD are set)
+npm run dist:mac     # dmg + zip
+npm run dist:linux   # AppImage + deb
+```
+
+- `electron-builder.yml`'s `files` is a per-file whitelist. A new module the desktop shell loads at
+  startup must be added there; `scripts/startup-chain.cjs` lists that chain and
+  `scripts/release-check.cjs` fails a package that misses one.
+- `npmRebuild` is off: `node-pty` ships a prebuilt binary for Electron's ABI. After an Electron
+  upgrade that changes the ABI, run `npm run rebuild:electron` (needs the MSVC Spectre-mitigated
+  libraries).
+
+### Release check
+
+```bash
+node scripts/release-check.cjs release/win-unpacked
+```
+
+Checks that `app.asar` contains the shell's CommonJS marker, the licence notice, the built page
+and every module on the startup chain, and that `Nexon.exe` carries a product version. Run it
+before publishing a build.
+
+### Release workflow
+
+`.github/workflows/release.yml` builds on `v*` tags or manual dispatch (`channel: stable|beta`),
+runs the build and release check, publishes to GitHub Releases and mirrors to ModelScope. Channels
+are feed file names (`latest.yml` for stable, `beta.yml` for beta — dispatch with `channel=beta`
+sets electron-builder's publish channel), not directories. The mirror step needs the repository
+variable `MODELSCOPE_REPO` and secret `MODELSCOPE_TOKEN`; the GitHub release step needs the tag
+`v<version>` pushed. Auto-update uses `electron-updater` and only checks when a `publish` feed is
+configured. Current platform state: Windows is built and verified; macOS notarization and staged
+rollouts are deferred.
+
+## Recovery & diagnostics
+
+- `desktop/diagnostics.js`, `desktop/code-cache.js` and `desktop/recovery.js` handle renderer
+  cache, diagnostics and startup recovery; `desktop/scripts/*` hold the probes that check them.
+- `npm run desktop:cache-probe` and `npm run desktop:diagnostics-probe` exercise those paths.

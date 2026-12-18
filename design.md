@@ -5,7 +5,7 @@
 > 规则：**代码与本文件冲突时以本文件为准并修代码**；本文件与用户明确指令冲突时以用户指令为准并回写本文件。
 
 - 版本：1.0.0
-- 日期：2026-12-04
+- 日期：2026-12-18（视觉规范最近核对；第 0 节盘点数字为 2026-12-04 历史值）
 - 适用平台：Electron 桌面（Windows / Linux / macOS），同一份 CSS 变量也服务浏览器调试路径
 - 技术栈：React 19 + Tailwind v4 + beUI（`@beui` shadcn registry）+ motion + lucide-react
 
@@ -18,7 +18,7 @@
 | Token 来源 | `desktop/renderer/src/index.css`：`@theme inline` 暴露 Tailwind 工具类，`:root` / `.dark` 定义 shadcn 语义变量 + Nexon 纸墨色 |
 | 组件来源 | beUI registry（`src/components/agents/*`、`src/components/motion/*`、`src/components/ui/*`），`components.json` 声明 `@beui` registry |
 | 图标来源 | `lucide-react`（唯一来源）；品牌标记为自绘 SVG（`Brand.tsx`） |
-| 字体 | `Geist Variable`（西文 UI）+ `Noto Serif SC / Source Han Serif SC / Georgia`（标题与品牌）+ 系统等宽 |
+| 字体 | `MiSans Latin` + `MiSans`（UI，随应用打包，`Geist Variable` 为回退）+ `JetBrains Mono`（代码，回退到系统等宽）；字体来源与授权见 `desktop/NOTICE.md` |
 | 主题机制 | `document.documentElement.classList.toggle("dark")` + `color-scheme`；设置项 `system / light / dark` |
 | 硬编码审计 | `python <design-system-engineer>/scripts/audit_hardcoded.py desktop/renderer/src` → 107 文件 / 215 命中（hex 196、color-function 14、radius 4、shadow 1）；热点：`App.tsx` 98、`index.css` 90（Token 定义本身）、`TitleBar.tsx` 19 |
 | 缺口 | ①页面层直接写 hex，未走语义 Token；②缺 z-index / spacing / motion / elevation / icon-size 档位 Token；③大量原生 `<button>/<input>/<select>` 未替换为 beUI 组件；④组件状态矩阵未逐项走查 |

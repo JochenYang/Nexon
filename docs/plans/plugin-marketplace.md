@@ -23,7 +23,7 @@
 | 内置 GitHub 上的第一方插件（原 7 条） | 用户 2026-12-12 明确不需要；市场只留公开目录与自己的来源 |
 | 列出带界面但装不了的条目（「暂不支持」行、「应用插件」分节） | 用户不要；一行只能说「装不了」是噪音，改为不列出 |
 | 在页面里输入自己的来源安装（「个人」分段） | 用户 2026-12-12：「如何安装其他仓库插件 很多不支持啊 设计有问题 这个个人的删除掉吧」。大多数能指过去的来源都不能完整翻译；连同它专用的服务端接口一起删除 |
-| 把目录里作者标为另一款产品的条目全部剔除 | 我先这样理解了「zcode 的两个插件」，连 `godot` 也算了进去；用户纠正：指的是描述里写明为那款产品做的两张卡（`mimosa`、`autoresearch`） |
+| 把目录里作者标为另一款产品的条目全部剔除 | 我先这样理解了「参考实现的两个插件」，连 `godot` 也算了进去；用户纠正：指的是描述里写明为那款产品做的两张卡（`mimosa`、`autoresearch`） |
 
 ## Work items
 | # | 类目 | 内容 | 状态 |
@@ -116,7 +116,7 @@
 | 23 (W7–W13) | 真实网络下的整条链路 | 隔离 home：7 个条目预览安装、检查、原地更新、按名拒绝 | 全部通过 | `npx tsx .devflow/tmp/verify-marketplace.ts`（改版前全部通过，退出码 0） | PASS（对象已被 W20 删除，脚本不再运行） |
 | 24 (W14) | 修订读取不冻结服务 | — | 改为异步后 10 毫秒定时器不再被拖到 300 毫秒以后 | 审查者的探针在修复前测得 338 毫秒；修复后未单独计时 | pending |
 | 25 (W19) | 公开目录读取、缓存与合成 | 50 条目录、13 个付费条目、非法/非 https 条目、带界面的条目 | 付费、带界面、畸形、非 https 的条目不列出（真实目录 50 条里列出 23 条）；12 小时缓存；失败回退旧缓存且页面不崩 | `tests/plugin-catalogue.test.ts`；探针断言接口不带 `unsupported`、没有带 `ui` 的条目 | PASS |
-| 26 (W7–W8) | zip 包来源与第二种布局 | 校验和不一致的包、`.zcode-plugin/plugin.json`、MCP 与钩子翻译、未支持事件拒绝 | 不一致拒绝；清单与 MCP/钩子被翻译；只允许 SessionStart/PreToolUse/PostToolUse | `tests/plugin-upstream.test.ts`、两个新增夹具 zip | PASS |
+| 26 (W7–W8) | zip 包来源与第二种布局 | 校验和不一致的包、第二种插件清单布局的 `plugin.json`、MCP 与钩子翻译、未支持事件拒绝 | 不一致拒绝；清单与 MCP/钩子被翻译；只允许 SessionStart/PreToolUse/PostToolUse | `tests/plugin-upstream.test.ts`、两个新增夹具 zip | PASS |
 | 27 (W19) | 真实窗口：公开目录、zip 安装 | 隔离 home：公开条目分组、图标、折叠、搜索、签名包安装、开关、检查更新、卸载 | 42 项全过 | `node .devflow/tmp/marketplace-probe.cjs`（42/42，退出码 0；原 49 项里的社区段与委派段随 W20 删除） | PASS |
 | 28 (W17) | 凭据在所有地址变体中都不回显 | git stderr 的「去 userinfo + 末尾 /」、查询串大小写、片段；签名查询串安装后仍算已安装 | token 不出现；卡片算已安装、更新为 current | `tests/plugin-upstream.test.ts`、`tests/plugin-marketplace.test.ts`（定向 93 项，退出码 0） | PASS |
 | 29 | 全量测试 | 安静机器，一次前台运行 | 0 失败 | `npm test`。W20 时 1287 项、1281 通过、0 失败、6 跳过，退出码 0（79.1 秒）。W21 后 1304 项、1298 通过、0 失败、6 跳过，退出码 0（83.5 秒）——此前一遍有 1 项失败（`tests/scheduler-core.test.ts`，`fetch failed: bad port`：测试自己的随机端口落进 fetch 的禁用端口表），该文件单独重跑 3 次全过，重跑全量通过。W22 后 1331 项、1325 通过、0 失败、6 跳过，退出码 0（141.8 秒）——第一遍有 1 项失败（`tests/session-concurrency.test.ts`，并发写会话文件时 `rename` 报 EPERM，系统文件占用类），该文件单独重跑 3 遍全过，重跑全量通过。第四轮修复后 1334 项、1328 通过、0 失败、6 跳过，退出码 0（346.5 秒，机器当时处理器占用约 71%）——第一遍有 1 项失败（`tests/provider-retry.test.ts`，按毫秒计时的断言），该文件单独重跑 3 遍全过，重跑全量通过 | PASS（每次都失败过一次、重跑通过） |
@@ -198,8 +198,8 @@
 | 阶段 | 日期 | 证据 | 结论 |
 |------|------|------|------|
 | W19 公开目录 | 2026-12-12 | `tests/plugin-catalogue.test.ts`、`tests/plugin-upstream.test.ts`；探针 49/49 | 采纳公开目录与 zip 包来源；当时还保留 7 个内置仓库插件与「社区」分段 |
-| W20 改版 | 2026-12-12 | 用户：「侧面浏览器样式…扩展页面你还是照抄了…可以看 cindy 的…插件缺少 logo…Claude code 的插件我不需要内置」「应用插件那几个不需要」；`marketplace-probe` 42/42、`extensions-probe` 22/22、全量 1287 项 0 失败 | 每个插件一张卡；图标用目录自带的图片；删除 7 个内置仓库插件、「社区」分段、「暂不支持」行与「应用插件」分节（连带服务端的 `unsupported` 字段与两个 409 分支）；自己的插件用同一种卡；关闭的插件不再显示 0 计数 |
-| W21 机制与删除 | 2026-12-12 | 用户：「插件市场里面 zcode 的两个插件移除掉，然后你找一些好用的公开插件替换它的位置」「我说的是这两个插件移除 跟 godot 有啥关系啊？另外就是个人里面如何安装其他仓库插件 很多不支持啊 设计有问题 这个个人的删除掉吧」（附两张卡的截图：代码安全防护、autoresearch）；`tests/plugin-catalogue.test.ts`、`tests/plugin-marketplace.test.ts`、`tests/plugins-api.test.ts` 等 112 项 0 失败；`marketplace-probe` 42/42 | 我先按作者字段把 `zcode-mcp-app-dev` 与 `godot` 当成了那两个，用户纠正后改为 `mimosa` 与 `autoresearch`（按 id 剔除）。「个人」分段连同它专用的服务端接口一起删除；`extensions-probe.cjs` 只走这条已删除的流程，随之删除 |
+| W20 改版 | 2026-12-12 | 用户：「侧面浏览器样式…扩展页面你还是照抄了…可以看另一个参考实现的…插件缺少 logo…其他产品的插件我不需要内置」「应用插件那几个不需要」；`marketplace-probe` 42/42、`extensions-probe` 22/22、全量 1287 项 0 失败 | 每个插件一张卡；图标用目录自带的图片；删除 7 个内置仓库插件、「社区」分段、「暂不支持」行与「应用插件」分节（连带服务端的 `unsupported` 字段与两个 409 分支）；自己的插件用同一种卡；关闭的插件不再显示 0 计数 |
+| W21 机制与删除 | 2026-12-12 | 用户：「插件市场里面参考实现的两个插件移除掉，然后你找一些好用的公开插件替换它的位置」「我说的是这两个插件移除 跟 godot 有啥关系啊？另外就是个人里面如何安装其他仓库插件 很多不支持啊 设计有问题 这个个人的删除掉吧」（附两张卡的截图：代码安全防护、autoresearch）；`tests/plugin-catalogue.test.ts`、`tests/plugin-marketplace.test.ts`、`tests/plugins-api.test.ts` 等 112 项 0 失败；`marketplace-probe` 42/42 | 我先按作者字段把两个同名作者的插件（其中一个 `godot`）当成了那两个，用户纠正后改为 `mimosa` 与 `autoresearch`（按 id 剔除）。「个人」分段连同它专用的服务端接口一起删除；`extensions-probe.cjs` 只走这条已删除的流程，随之删除 |
 | W21 精选清单 | 2026-12-12 | 研究代理用 `previewPlugin()` 实跑约 70 个候选；我把要收的四个亲自读了内容，并用 `inspect-pick.ts` 装进隔离 home 核对「仓库里有的 = 实际加载的」；`verify-picks.ts` 退出码 0；`marketplace-probe` 49/49；重新打包后发布检查全过、冒烟启动退出码 0 | 定了四个：`andrej-karpathy-skills`（multica-ai，约 24 万 star；仓库已从 forrestchang 迁走）、`emil`（emilkowalski/skills，约 6.5 万）、`developer-essentials` 与 `javascript-typescript`（wshobson/agents，约 4.3 万）。都是社区作者、MIT、只含技能/命令/子代理、没有脚本。没收的：superpowers、ECC、gstack、impeccable 等（根变量、`userConfig`、安装脚本）；wshobson 的 `comprehensive-review`、`security-scanning`、`tdd-workflows`、`git-pr-workflows`（会丢子代理——指令超过 8000 字符，命令照另一款宿主的工具名写）；带符号链接的与根目录另有 `plugin.json` 的仓库（在这台机器上被拒 / 装成 0 技能）。emil 在这台机器上只显示 19 个技能，因为用户自己在 `~/.agents/skills` 装过其中 3 个同名的，按规则盖住了插件里的；换空的用户目录是 22 个 |
 | W21 精选清单（复核） | 2026-12-12 | 在空的用户目录下重跑 `verify-picks.ts`：四个精选逐个预览（5–8.7 秒）、安装、读回全部技能、卸载，退出码 0；`marketplace-probe` 53/53 | 精选清单成立。上两行的 42/42 与 49/49 是当时的探针项数，探针此后补了断言，现在是 53 项 |
 | W22 第三轮审查修复 | 2026-12-12 | 用户：「审核通过就可以提交」。`tests/unpack.test.ts` 12 项、`tests/download-guarded.test.ts` 9 项、`tests/plugin-upstream.test.ts` 新增 2 项、`tests/plugin-marketplace.test.ts` 新增 3 项；`npm audit --omit=dev` 0 个漏洞；全量 1331 项 0 失败（第一遍 1 项会话并发写的 EPERM，单独重跑与重跑全量都过） | 安全审查的 P1：`extract-zip` 2.0.1 换成它底层的 `yauzl` 3.4.0 加自写的 `src/unpack.ts`——先把整个中央目录读完、逐条判定，全部通过才写第一个字节；只写普通文件与文件夹，文件只新建不覆盖。在这台机器上实测旧库：同一个带链接项的包，旧库把 `demo\link` 写成了真实的符号链接（目标 `..\..`）；紧接着经链接写出去的那一步被它自己的越界检查拦下，公告所说的绕过没有复现。新代码在判定阶段就拒绝链接项，写都不写。写解包模块时测试抓到我自己的两个错：文件夹重复声明会误拒真实压缩包（先写文件后补目录项的包很常见），「文件下面再放条目」没在写之前拦住；都已修 |

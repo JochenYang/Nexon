@@ -1,4 +1,4 @@
-# Build, check, publish, mirror. The release workflow follows docs/plans/release-and-update.md.
+# Build, check, publish, mirror. The release workflow follows docs/development.md#release-workflow.
 name: release
 
 on:
@@ -32,7 +32,12 @@ jobs:
       - name: Build
         run: npm run build
       - name: Package
-        run: npx electron-builder --win --config electron-builder.yml --publish never
+        shell: pwsh
+        run: |
+          # The feed file name follows the channel: latest.yml for stable, beta.yml for beta.
+          $channelArgs = @()
+          if ($env:CHANNEL -eq "beta") { $channelArgs += "-c.publish.channel=beta" }
+          npx electron-builder --win --config electron-builder.yml --publish never @channelArgs
       - name: Check the package
         run: node scripts/release-check.cjs release/win-unpacked
       - name: Checksums
@@ -50,8 +55,7 @@ jobs:
             release/*.exe.blockmap
             release/*.zip
             release/SHA256SUMS
-            release/latest.yml
-            release/beta.yml
+            release/*.yml
       - name: Mirror to ModelScope
         if: vars.MODELSCOPE_REPO != ''
         shell: pwsh
@@ -61,7 +65,7 @@ jobs:
         run: |
           python -m pip install --quiet modelscope
           modelscope download --model $env:MODELSCOPE_REPO --local_dir _mirror 2>$null | Out-Null
-          Copy-Item "release/*.exe","release/*.exe.blockmap","release/SHA256SUMS" "_mirror/" -Force
-          # latest.yml goes last: it is what tells every client to start downloading.
-          Copy-Item "release/latest.yml" "_mirror/" -Force -ErrorAction SilentlyContinue
+          Copy-Item "release/*.exe","release/*.zip","release/*.exe.blockmap","release/SHA256SUMS" "_mirror/" -Force
+          # The feed yml goes last: it is what tells every client to start downloading.
+          Copy-Item "release/*.yml" "_mirror/" -Force
           modelscope upload --model $env:MODELSCOPE_REPO --local_dir _mirror --token $env:MODELSCOPE_TOKEN

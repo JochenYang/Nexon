@@ -18,7 +18,7 @@
 |---|---|
 | 保留旧页面并行 | 双份维护，用户确认直接替换 |
 | Web Components 版 beUI | beUI 是 React 源码组件 |
-| 沿用 FreeHand 渐变 | 品牌需独立 |
+| 沿用参考应用渐变 | 品牌需独立 |
 
 ## Work items
 | # | 类目 | 内容 | 状态 |

@@ -1,6 +1,6 @@
 # 设置功能完整度：补齐审查发现的缺口
 
-- Status: planned（等内核工具那一批落地后开工，避免两个实现者同时改 `src/agent.ts` 与 `src/controller.ts`）
+- Status: draft（等内核工具那一批落地后开工，避免两个实现者同时改 `src/agent.ts` 与 `src/controller.ts`）
 - Plan date: 2026-12-06
 - Risk: medium（改设置落盘、会话配置、事件流与审批可见性）
 

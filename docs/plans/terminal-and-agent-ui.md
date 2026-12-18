@@ -1,5 +1,7 @@
 # 计划：系统终端 + beUI agents 组件接线
 
+- Status: done（终端与 beUI agents 组件已落地；正文保留历次排查记录）
+
 分支：`feat/desktop-shell`（延续 `docs/plans/desktop-chrome-and-parity.md`）
 日期：2026-12-04
 来源：用户反馈「终端实现有问题，应当读取系统的 PowerShell / terminal / Git bash；当前实现并不是一个终端」，并要求把 beUI agents 组件（agent-activity、loading-states、ai-sidebar、approval-card、chat-app、citations、context-meter、file-diff、message-scroller、prompt-input、todo-list、tool-approval）接入桌面端。
@@ -16,8 +18,8 @@
 | beUI 组件 | 12 项中 11 项已安装；`context-meter` 未安装（已在本轮安装，新增 `agents/context-meter.tsx`、`motion/animated-number.tsx`，15 个同名文件判定一致未覆盖）；**未接线**：agent-activity、loading-states、ai-sidebar、chat-app、citations、message-scroller、todo-list、context-meter |
 
 ## 决策（本轮采用，用户未否决）
-1. 终端：对齐 **ZCode 与主流 harness 的 profile 做法**（已核查 ZCode 打包产物：`node-pty` + ConPTY + `@xterm/xterm`，profile 概念含 `defaultProfile`/`pwsh`/`powershell.exe`/`git-bash`，addons 为 fit/clipboard/image）。默认 **PowerShell 7（pwsh）** → Windows PowerShell → Git Bash → WSL → cmd；macOS/Linux 用 `$SHELL` → zsh → bash。profile id 为 `pwsh`/`powershell`/`git-bash`/`wsl`/`cmd`；提供 shell 选择器 + 多标签（+ 新建 / × 关闭），输出改为 SSE 流式；补装 `@xterm/addon-clipboard`（Ctrl+C 复制选区、Ctrl+V 粘贴，剪贴板走 shell bridge）。
-2. 外壳：以**视觉统一**为准（用户要求）。**不采用 `ChatApp`**：它把整个工作区包进 `rounded-2xl border border-border bg-background`，会在无边框窗口里再套一层圆角边框，与标题栏拖拽区、面板列冲突；用户自己的 `D:\codes\coding-usage` 也是自绘外壳（`AppShell` + 自有 `Sidebar` 64/232px 轨道）。侧栏**有条件**换成 beUI `AnimatedSidebar`：必须保留 `--sidebar`/`--sidebar-border` 表面与边框、不引入第二层边框/圆角/阴影、收起态保持「侧栏消失 + 左上角展开按钮 + 线程头部文字」与探针 testid；若其图标轨道模式会迫使重做侧栏内容或回退已验收的收起布局，则保留现有侧栏并说明理由——视觉统一优先于动画。
+1. 终端：对齐 **主流 harness 的 profile 做法**（已核查参考实现打包产物：`node-pty` + ConPTY + `@xterm/xterm`，profile 概念含 `defaultProfile`/`pwsh`/`powershell.exe`/`git-bash`，addons 为 fit/clipboard/image）。默认 **PowerShell 7（pwsh）** → Windows PowerShell → Git Bash → WSL → cmd；macOS/Linux 用 `$SHELL` → zsh → bash。profile id 为 `pwsh`/`powershell`/`git-bash`/`wsl`/`cmd`；提供 shell 选择器 + 多标签（+ 新建 / × 关闭），输出改为 SSE 流式；补装 `@xterm/addon-clipboard`（Ctrl+C 复制选区、Ctrl+V 粘贴，剪贴板走 shell bridge）。
+2. 外壳：以**视觉统一**为准（用户要求）。**不采用 `ChatApp`**：它把整个工作区包进 `rounded-2xl border border-border bg-background`，会在无边框窗口里再套一层圆角边框，与标题栏拖拽区、面板列冲突；用户自己的参考项目也是自绘外壳（`AppShell` + 自有 `Sidebar` 64/232px 轨道）。侧栏**有条件**换成 beUI `AnimatedSidebar`：必须保留 `--sidebar`/`--sidebar-border` 表面与边框、不引入第二层边框/圆角/阴影、收起态保持「侧栏消失 + 左上角展开按钮 + 线程头部文字」与探针 testid；若其图标轨道模式会迫使重做侧栏内容或回退已验收的收起布局，则保留现有侧栏并说明理由——视觉统一优先于动画。
 3. `todo-list` 数据来源：**由模型维护计划**（用户确认：待办是「用户与模型讨论确定的开发计划」或「模型针对任务创建的计划」）——助手消息里的 ```` ```todo ```` 围栏块（JSON 数组）由内核解析成 `todo` 事件与会话状态，界面用 `todo-list` 渲染；状态必须反映真实进度（未完成不得标 completed，同时最多一个 in-progress）。
 
 ## Work items

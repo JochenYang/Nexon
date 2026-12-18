@@ -1,6 +1,6 @@
 # MCP 管理、工具级禁用与插件扩展
 
-- Status: in progress（界面已写完；内核等第 3 批「设置补齐」落地后派发，两批共用 `src/server.ts`、`src/mcp.ts`、`src/session.ts`）
+- Status: active（界面已写完；内核等第 3 批「设置补齐」落地后派发，两批共用 `src/server.ts`、`src/mcp.ts`、`src/session.ts`）
 - Plan date: 2026-12-06
 - Risk: high（新增写配置文件的接口；插件安装会运行外部代码；信任边界）
 

@@ -1,16 +1,18 @@
-# 计划：设置窗口重做（对齐 FreeHand 的「侧栏页面 + 卡片行」结构）
+# 计划：设置窗口重做（对齐参考应用的「侧栏页面 + 卡片行」结构）
+
+- Status: active（主体完成；W6 的 Usage / Trash / Context 设置行未落地）
 
 分支：`feat/desktop-shell`
 日期：2026-12-04
 来源：用户要求「设置页面要大改，目前这样设计有局限性，应该像 freehand 那样设计」。
-参考：`microsoft/FreeHand` 的 `docs/web-ui.md`（Settings 段）与 `src/freehand/web/app.js`（`TABS`、`SETTINGS_HEADS`、`openSettings`、`card()`）。
+参考：参考实现的设置页文档与实现（`TABS`、`SETTINGS_HEADS`、`openSettings`、`card()`）。
 
 ## Goal / Why
 - 现在是 4 个 pill 标签（General / Model / Advanced / About）的小弹窗：页面一多就放不下，供应商、MCP、Skills、Hooks、数据与健康无处安放。
-- FreeHand 的结构：**一个窗口 + 左侧页面栏**；每页有标题和一句说明；设置是**按卡片分组的行**（左名称、右控件）；小窗口用内容上方的分区选择器；已连模型默认打开 General，否则 Models。
+- 参考实现的结构：**一个窗口 + 左侧页面栏**；每页有标题和一句说明；设置是**按卡片分组的行**（左名称、右控件）；小窗口用内容上方的分区选择器；已连模型默认打开 General，否则 Models。
 
 ## 决策
-1. 结构照 FreeHand，内容与品牌是 Nexon 自己的（beUI 组件、Nexon 词汇，不使用 FreeHand 的图标/文案/配色）。
+1. 结构照参考实现，内容与品牌是 Nexon 自己的（beUI 组件、Nexon 词汇，不使用参考实现的图标/文案/配色）。
 2. 页面清单（Nexon 现有能力能支撑的先做）：
    | 页面 | 内容 | 数据来源 |
    |---|---|---|
@@ -32,7 +34,7 @@
 |---|---|---|---|---|
 | W1 | P0 | `desktop/renderer/src/settings/`：外壳（侧栏页面 + 窄窗口 Select + 页头标题/说明 + 关闭）、`Card`/`Row` 基元 | 主智能体（UI） | [x] 8 页侧栏 + 页头标题/说明 + 卡片行；窄窗口用 Select；Escape 关闭（只让**展开着**的 listbox、打开的菜单与命令面板抢键） |
 | W2 | P0 | 页面：General、Appearance、Shortcuts、Models | 主智能体（UI） | [x] 模型输入沿用 Enter/失焦提交并保留 `data-testid=model-input`；推理强度同时写入默认与当前会话 |
-| W3 | P1 | 页面：Context、Tools、Data、Nexon | 主智能体（UI） | [x] Tools 读 MCP/Skills/Hooks（含未信任拦截原因与来源）；Nexon 页含高级路径、关于（含 FreeHand MIT 署名）、更新检查、服务健康（后两项已于 2026-12-04 按用户要求移除：服务健康见 `desktop-chrome-and-parity.md` 的 W24，署名见同轮关于弹窗改动） |
+| W3 | P1 | 页面：Context、Tools、Data、Nexon | 主智能体（UI） | [x] Tools 读 MCP/Skills/Hooks（含未信任拦截原因与来源）；Nexon 页含高级路径、关于（含外壳来源署名）、更新检查、服务健康（后两项已于 2026-12-04 按用户要求移除：服务健康见 `desktop-chrome-and-parity.md` 的 W24，署名见同轮关于弹窗改动） |
 | W4 | P0 | `settings/strings.ts` 六语言 + `use-settings-strings.ts` + `tests/settings-strings.test.ts` | 主智能体（UI） | [x] 5/5 通过（键集合、占位符、非空、回落） |
 | W5 | P0 | 接线：`App.tsx` 用 `SettingsWindow` 替换 `SettingsDialog`；探针与巡检步骤改为页面栏（`settings-page-*`） | 主智能体（UI） | [x] 已接线并删除旧对话框与 `Field`/`Path`；探针点 `settings-page-models` 并在收尾关掉设置窗口；巡检按 `data-testid` / `data-listbox-id` 定位（与界面语言无关），`settingsPages` 逐页点开校验 |
 | W6 | P2 | 后端补 `/api/stats`（用量）、`/api/gc`（回收站列表与清空）、压缩相关设置键，之后加 Usage / Trash / Context 设置行 | backend | [ ] |
@@ -49,9 +51,9 @@
 ## Ruled out
 | 项 | 原因 |
 |---|---|
-| 快捷键自定义绑定 | FreeHand 支持，Nexon 内核没有绑定表；先只读展示 |
+| 快捷键自定义绑定 | 参考实现支持，Nexon 内核没有绑定表；先只读展示 |
 | 在设置里编辑 MCP/Skills/Hooks | 写配置文件属于信任边界与文件格式问题；先只读展示并指向配置文件 |
-| 直接复制 FreeHand 的样式与文案 | 品牌独立（见项目记忆），只借结构 |
+| 直接复制参考实现的样式与文案 | 品牌独立（见项目记忆），只借结构 |
 
 ## Test plan
 | # | 用例 | 预期 | 验证方式 |
