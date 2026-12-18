@@ -100,38 +100,115 @@ Checks that `app.asar` contains the shell's CommonJS marker, the licence notice,
 and every module on the startup chain, and that `Nexon.exe` carries a product version. Run it
 before publishing a build.
 
-### Release workflow
+### How to ship a release
 
-Release notes are bilingual (Chinese and English) and live in `CHANGELOG.md` under
-`## [vX.Y.Z] - date` with `### 中文` and `### English` sections. `node scripts/gen-release-notes.mjs
-vX.Y.Z` turns one entry into `release-notes.md` (GitHub `<details>` layout, Chinese open by default)
-and fails when either section is missing.
+The release is driven by a version tag. `package.json` is the single version source: the service
+reads it (`src/server.ts`), electron-builder names artifacts and the update feed from it, and the
+workflow refuses a tag that does not match it. `npm run version:bump -- <version>` updates
+`package.json`, `desktop/package.json` and `desktop/renderer/package.json` together.
 
-`.github/workflows/release.yml` runs on `v*` tags (or `workflow_dispatch` for a build-only check):
+#### 1. Prepare the change
 
-1. `prepare` verifies the tag matches `package.json`'s version, generates the bilingual release
-   notes and creates (or updates) a draft GitHub Release with those notes as its body.
-2. `windows`, `macos` and `linux` jobs build in parallel: `latest.yml` for stable, `beta.yml` when
-   the tag contains `-` or dispatch sets `channel=beta`; Windows runs `scripts/release-check.cjs`.
-   macOS builds unsigned and non-notarized (`identity=null`, `notarize=false`) for x64 + arm64,
-   producing dmg + zip + `latest-mac.yml`; Linux builds AppImage + deb + `latest-linux.yml`.
-3. Each job uploads its assets (installers, blockmaps, zips, feed yml) to the draft; a final
-   `checksums` job downloads the assets and uploads one `SHA256SUMS`.
+- [ ] The change is committed on `main`, tests pass (`npm test`; targeted tests + `npm run build`
+      are enough while iterating) and the desktop app has been checked in a real window for UI
+      changes.
+- [ ] Bump the version: `npm run version:bump -- 1.1.0` (use a `-beta.N` suffix for a beta tag,
+      e.g. `1.1.0-beta.1`).
+- [ ] Add the bilingual section to `CHANGELOG.md` (newest first). Both sections are required;
+      `scripts/gen-release-notes.mjs` fails the release when one is missing. The release notes are
+      the body of the GitHub Release.
 
-A human reviews the draft and flips it to published (`gh release edit vX.Y.Z --repo
-JochenYang/Nexon --draft=false --notes-file release-notes.md` — the notes file is not optional, or
-the release page is empty). `.github/workflows/publish-mirror.yml` hooks `release: published` and
-mirrors the published assets to ModelScope: assets first, feed yml last. It needs the repository
-variable `MODELSCOPE_REPO` and secret `MODELSCOPE_TOKEN`; without them it skips with a notice.
-Manual backfill: `gh workflow run publish-mirror.yml -f tag=vX.Y.Z`. Drafts are never mirrored, so
-a discarded version does not reach ModelScope.
+```markdown
+## [v1.1.0] - 2026-12-20
 
-Auto-update uses `electron-updater` with ModelScope first (`https://modelscope.cn/models/jochenYang/Nexon/resolve/master`)
-and GitHub Releases as the fallback; `NEXON_UPDATE_URL` or `update_url` in settings replaces both
-with a single base. Check requests fall back in order when the primary does not answer, and checks
-are serialized so the timer and the manual button cannot swap the feed under each other. Current
-platform state: Windows is built and verified; macOS ships unsigned (no notarization yet) and
-staged rollouts are deferred.
+### 中文
+
+- 一句话说明本次对用户可见的变化。
+
+### English
+
+- One sentence describing the user-visible change.
+```
+
+- [ ] Preview the notes locally: `node scripts/gen-release-notes.mjs v1.1.0` writes
+      `release-notes.md` (gitignored). It renders Chinese open and English folded under
+      `<details>`.
+
+#### 2. Tag and let CI build
+
+```bash
+git add -A
+git commit -m "chore(release): v1.1.0"
+git push origin main
+git tag -a v1.1.0 -m "Nexon v1.1.0"
+git push origin v1.1.0
+```
+
+The tag push starts `.github/workflows/release.yml`:
+
+1. `prepare` checks the tag equals `package.json`'s version, regenerates `release-notes.md` and
+   creates (or updates) a **draft** GitHub Release with those notes as its body.
+2. `windows`, `macos` and `linux` build in parallel and upload their assets to the draft; a final
+   `checksums` job downloads them and uploads one `SHA256SUMS`.
+   - Windows: NSIS exe + `.blockmap` + zip + `latest.yml`; `scripts/release-check.cjs` runs first.
+   - macOS: x64 + arm64 dmg + zip + `latest-mac.yml` (unsigned and non-notarized: `identity=null`,
+     `notarize=false`; first launch needs the user's confirmation).
+   - Linux: AppImage + deb + `latest-linux.yml` (node-pty is rebuilt for Electron on Linux).
+   - A tag containing `-` (e.g. `v1.1.0-beta.1`) builds the beta feed (`beta*.yml`) and marks the
+     release prerelease; a plain tag builds the stable feed (`latest*.yml`).
+3. Follow it with `gh run watch <run-id> -R JochenYang/Nexon --exit-status` or
+   `gh run list -R JochenYang/Nexon --limit 5`.
+
+#### 3. Review the draft, then publish
+
+```bash
+gh release view v1.1.0 -R JochenYang/Nexon --json isDraft,assets
+# after reviewing the assets and body:
+node scripts/gen-release-notes.mjs v1.1.0
+gh release edit v1.1.0 --repo JochenYang/Nexon --draft=false --notes-file release-notes.md
+```
+
+`--notes-file` is not optional: flipping the draft without it leaves the release page empty.
+Publishing fires `release: published`, which starts `.github/workflows/publish-mirror.yml`; drafts
+are never mirrored, so a discarded version never reaches ModelScope.
+
+#### 4. Verify the mirror and the update feed
+
+`publish-mirror.yml` downloads the published assets and uploads them to the ModelScope repository
+`https://www.modelscope.cn/models/jochenYang/Nexon` root (assets first, `*.yml` feed files last). It
+uses the repository variable `MODELSCOPE_REPO` (`jochenYang/Nexon`) and secret `MODELSCOPE_TOKEN`;
+without them it skips with a notice. A failed or missed run can be backfilled:
+
+```bash
+gh workflow run publish-mirror.yml -R JochenYang/Nexon -f tag=v1.1.0
+```
+
+Check the feed resolves (200/206) and lists the new version:
+
+```bash
+curl -sI https://www.modelscope.cn/models/jochenYang/Nexon/resolve/master/latest.yml
+curl -s https://www.modelscope.cn/models/jochenYang/Nexon/resolve/master/latest.yml | head -5
+```
+
+Clients check ModelScope first (`https://modelscope.cn/models/jochenYang/Nexon/resolve/master`)
+and fall back to GitHub Releases; `update_channel=beta` reads `beta*.yml`. `NEXON_UPDATE_URL` or
+`update_url` in settings replaces both with a single base. Check requests fall back in order when
+the primary does not answer, and checks are serialized so the timer and the manual button cannot
+swap the feed under each other. Auto-update uses `electron-updater` (`allowDowngrade` stays off).
+
+#### Fixing a bad tag before it is published
+
+Delete the draft release and the remote tag, then recreate the tag on the fixed commit and push it:
+
+```bash
+gh release delete v1.1.0 -R JochenYang/Nexon --yes --cleanup-tag
+git tag -d v1.1.0
+git tag -a v1.1.0 -m "Nexon v1.1.0"
+git push origin v1.1.0
+```
+
+Once a release is published, clients refuse downgrades: ship a higher version with the fix rather
+than moving the published tag. macOS notarization and staged rollouts are still deferred.
 
 ## Recovery & diagnostics
 

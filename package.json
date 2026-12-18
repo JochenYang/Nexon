@@ -13,6 +13,7 @@
     "build:core": "tsc -p tsconfig.json && node scripts/copy-computer-helper.mjs",
     "build:renderer": "npm --prefix desktop/renderer run build",
     "setup": "npm install && npm --prefix desktop/renderer install",
+    "version:bump": "node scripts/bump-version.mjs",
     "test": "tsx --import ./tests/fixtures/loopback-port.ts --test tests/*.test.ts",
     "test:unit": "tsx --test tests/unit.test.ts",
     "test:server": "tsx --test tests/server.test.ts",
