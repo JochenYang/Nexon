@@ -12,22 +12,31 @@ function tmpHome(prefix = "nexon-resolve-"): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-test("no providers configured reproduces the legacy config path", () => {
+test("a fresh home has no model or endpoint until a provider or config names one", () => {
   const home = tmpHome();
   const cfg = loadConfig();
+  // Nothing from a development or test gateway is baked into the shipped defaults.
+  assert.equal(cfg.model, "");
+  assert.equal(cfg.apiBase, "");
+  assert.equal(cfg.apiKeyEnv, "");
 
-  const withKey = resolveProvider({ home, env: { HERMES_MAGPIE_API_KEY: "legacy-key-123" } });
-  assert.equal(withKey.providerId, null);
-  assert.equal(withKey.protocol, "openai-chat");
-  assert.equal(withKey.apiBase, cfg.apiBase);
-  assert.equal(withKey.model, cfg.model);
-  assert.equal(withKey.apiKey, "legacy-key-123");
-  assert.equal(withKey.keySource, "env");
+  const fresh = resolveProvider({ home, env: { HERMES_MAGPIE_API_KEY: "legacy-key-123" } });
+  assert.equal(fresh.providerId, null);
+  assert.equal(fresh.protocol, "openai-chat");
+  assert.equal(fresh.apiBase, "");
+  assert.equal(fresh.model, "");
+  assert.equal(fresh.apiKey, null);
+  assert.equal(fresh.keySource, "none");
 
-  const withoutKey = resolveProvider({ home, env: {} });
-  assert.equal(withoutKey.apiKey, null);
-  assert.equal(withoutKey.keySource, "none");
-  assert.equal(withoutKey.apiBase, cfg.apiBase);
+  // A legacy caller supplies its own endpoint and model explicitly.
+  const legacy = resolveProvider({
+    home,
+    env: {},
+    fallback: { apiBase: "https://legacy.example.test/v1", model: "legacy/model" },
+  });
+  assert.equal(legacy.providerId, null);
+  assert.equal(legacy.apiBase, "https://legacy.example.test/v1");
+  assert.equal(legacy.model, "legacy/model");
 
   // An explicit model still wins, matching the legacy caller contract.
   const override = resolveProvider({ home, env: {}, model: "explicit/model" });

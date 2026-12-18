@@ -3,9 +3,11 @@ import path from "node:path";
 import { REASONING_EFFORTS, type Config, type Pricing, type Meta, type ReasoningEffort } from "./types.js";
 
 const DEFAULTS: Config = {
-  model: "auto/hy4flash-free",
-  apiBase: "https://cpa.geluman.cn/magpie/v1",
-  apiKeyEnv: "HERMES_MAGPIE_API_KEY",
+  // A fresh install has no model or endpoint: the person configures a provider first. A legacy
+  // `config.json` still supplies its own values through `loadConfig(file)`.
+  model: "",
+  apiBase: "",
+  apiKeyEnv: "",
   workdir: process.cwd(),
   bashTimeoutS: 120,
   toolOutputMaxChars: 40000,
