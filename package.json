@@ -1,6 +1,6 @@
 {
   "name": "nexon",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "A minimal agent harness that leaves the decisions to the model.",
   "type": "module",
   "license": "MIT",

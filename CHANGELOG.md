@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-18
+
+### 中文
+
+#### Added
+- 后台任务：`bash` 支持 `run_in_background`，新增 `task` 工具（查看、读取、等待与停止）；composer 显示运行计数，右侧新增 **Tasks** 面板查看任务状态、日志尾部并停止；任务完成会唤起通知轮次并弹出通知。
+- 设置新增独立的「通知」页：通知方式、后台任务完成通知与通知提示音开关。
+
+#### Changed
+- 新安装且未配置模型供应商时，composer 显示「模型未配置」，不再内置测试模型与测试网关；已有 `config.json` 的旧配置仍可继续使用。
+
+#### Fixed
+- 修复退出 Nexon 后偶发进程残留：即使隐藏的通知窗口仍然存在，关闭主窗口也会清理通知窗口并退出本地服务与 Electron。
+- 修复通知弹窗标题固定为「新建会话」的问题，改为显示完成的会话名称，并区分回复完成与后台任务完成文案。
+
+### English
+
+#### Added
+- Background tasks: `bash` accepts `run_in_background` and a new `task` tool lists, reads, waits on and stops them; the composer shows the running count, a **Tasks** side panel shows status with a log tail and stop button, and a finished task opens a notification turn and notice.
+- A separate **Notifications** settings page with notification mode, background-task notice and notice-sound switches.
+
+#### Changed
+- A fresh install with no model provider configured now shows "Model not configured" in the composer instead of a bundled test model and gateway; existing `config.json` setups keep working.
+
+#### Fixed
+- Fixed Nexon processes left behind after exit: closing the main window now disposes a hidden notice window and shuts down the local service and Electron even when a notice is open.
+- Fixed the notice popup title staying "New conversation"; it now shows the finished conversation's name and distinguishes a finished reply from a finished background task.
+
 ## [1.0.1] - 2026-12-18
 
 ### 中文
@@ -61,6 +89,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - More: SSH connections, built-in browser with an optional Chrome / Edge extension bridge, and automatic updates via GitHub Releases and a ModelScope mirror.
 - Documentation: multilingual READMEs, documentation index, architecture and development guides, design system and plan index.
 
-[Unreleased]: https://github.com/JochenYang/Nexon/compare/v1.0.1...HEAD
+[Unreleased]: https://github.com/JochenYang/Nexon/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/JochenYang/Nexon/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/JochenYang/Nexon/compare/v1.0.0...v1.0.1
 [v1.0.0]: https://github.com/JochenYang/Nexon/releases/tag/v1.0.0
