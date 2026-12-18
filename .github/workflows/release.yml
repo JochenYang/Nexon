@@ -84,7 +84,9 @@ jobs:
   macos:
     needs: prepare
     if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.prepare.result == 'success') }}
-    runs-on: macos-latest
+    # The arm64 `macos-latest` pool is frequently queued; the Intel pool builds both arches
+    # (electron-builder downloads the arm64 Electron and node-pty ships darwin-arm64 prebuilds).
+    runs-on: macos-15-intel
     env:
       # No Apple Developer account yet: build an unsigned, non-notarized app (users confirm the
       # first launch). Signing and notarization can be added later without changing this flow.
