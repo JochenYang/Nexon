@@ -85,6 +85,90 @@ export interface FlattenOptions {
   maxChars?: number;
 }
 
+const TRUNCATED_MARKER = "\n...[truncated to fit review window]\n";
+
+/**
+ * Truncate a single flattened XML block cleanly while keeping both its opening wrapper and
+ * closing tag intact so the reviewer sees the beginning and ending of the message under review.
+ */
+function clipBlock(block: string, maxChars: number): string {
+  if (block.length <= maxChars) return block;
+  const openEnd = block.indexOf(">");
+  const closeStart = block.lastIndexOf("</");
+  if (openEnd <= 0 || closeStart <= openEnd) return block.slice(0, Math.max(0, maxChars));
+  const openTag = block.slice(0, openEnd + 1);
+  const closeTag = block.slice(closeStart);
+  const inner = block.slice(openEnd + 1, closeStart);
+  const budget = maxChars - openTag.length - closeTag.length - TRUNCATED_MARKER.length;
+  if (budget <= 40) {
+    return `${openTag}\n[truncated to fit review window]\n${closeTag}`.slice(0, Math.max(openTag.length + closeTag.length, maxChars));
+  }
+  const headShare = Math.floor(budget * 0.35);
+  const tailShare = budget - headShare;
+  return `${openTag}${inner.slice(0, headShare)}${TRUNCATED_MARKER}${inner.slice(-tailShare)}${closeTag}`;
+}
+
+interface FlattenedWindow {
+  blocks: string[];
+  keptIndices: Set<number>;
+}
+
+function flattenTranscriptWindow(messages: readonly ChatMessage[], options: FlattenOptions = {}): FlattenedWindow {
+  const maxChars = options.maxChars ?? DEFAULT_MAX_CHARS;
+  const blocks = messages.map(flattenMessage);
+  const total = blocks.reduce((sum, block) => sum + block.length + 1, 0);
+  if (total <= maxChars || blocks.length === 0) {
+    return { blocks, keptIndices: new Set(blocks.map((_, index) => index)) };
+  }
+
+  const lastIndex = blocks.length - 1;
+  // Reserve at least 40% of the budget (when multiple messages exist) for the latest message so
+  // the reply or tool output under review is never dropped completely when oversized.
+  const minLastBudget = lastIndex > 0 ? Math.max(200, Math.floor(maxChars * 0.4)) : maxChars;
+  const headBudget = Math.max(0, maxChars - minLastBudget - 120);
+
+  const head: string[] = [];
+  const headIndices: number[] = [];
+  let usedHead = 0;
+  for (let i = 0; i < Math.min(HEAD_KEEP, lastIndex); i += 1) {
+    const remaining = headBudget - usedHead;
+    if (remaining < 120) break;
+    const clipped = blocks[i].length + 1 <= remaining
+      ? blocks[i]
+      : (i === 0 ? clipBlock(blocks[i], Math.max(120, remaining - 1)) : clipBlock(blocks[i], Math.max(120, remaining - 1)));
+    head.push(clipped);
+    headIndices.push(i);
+    usedHead += clipped.length + 1;
+  }
+
+  const tail: string[] = [];
+  const tailIndices: number[] = [];
+  let used = usedHead + 120; // leave room for middle omission marker
+  for (let at = lastIndex; at >= head.length; at -= 1) {
+    const block = blocks[at];
+    if (at === lastIndex) {
+      const remaining = Math.max(200, maxChars - used);
+      const kept = block.length + 1 <= remaining ? block : clipBlock(block, Math.max(200, remaining - 1));
+      tail.unshift(kept);
+      tailIndices.unshift(at);
+      used += kept.length + 1;
+      continue;
+    }
+    if (used + block.length + 1 > maxChars) break;
+    tail.unshift(block);
+    tailIndices.unshift(at);
+    used += block.length + 1;
+  }
+
+  const omitted = blocks.length - head.length - tail.length;
+  const keptIndices = new Set<number>([...headIndices, ...tailIndices]);
+  if (omitted <= 0) {
+    return { blocks: [...head, ...tail], keptIndices };
+  }
+  const note = `[${omitted} message(s) omitted from the middle to fit; their absence does not mean the work was not done.]`;
+  return { blocks: [...head, note, ...tail], keptIndices };
+}
+
 /**
  * The conversation as an array of blocks for the reviewer: one block per message, plus one
  * omission marker when the conversation is long. Keeping one block per message is what lets a
@@ -92,23 +176,7 @@ export interface FlattenOptions {
  * rewriting the earlier ones.
  */
 export function flattenTranscriptBlocks(messages: readonly ChatMessage[], options: FlattenOptions = {}): string[] {
-  const maxChars = options.maxChars ?? DEFAULT_MAX_CHARS;
-  const blocks = messages.map(flattenMessage);
-  const total = blocks.reduce((sum, block) => sum + block.length + 1, 0);
-  if (total <= maxChars) return blocks;
-  const head = blocks.slice(0, HEAD_KEEP);
-  const headChars = head.reduce((sum, block) => sum + block.length + 1, 0);
-  const tail: string[] = [];
-  let used = headChars;
-  for (let at = blocks.length - 1; at >= Math.max(1, HEAD_KEEP); at -= 1) {
-    const block = blocks[at];
-    if (used + block.length + 1 > maxChars) break;
-    tail.unshift(block);
-    used += block.length + 1;
-  }
-  const omitted = blocks.length - head.length - tail.length;
-  const note = `[${omitted} message(s) omitted from the middle to fit; their absence does not mean the work was not done.]`;
-  return [...head, note, ...tail];
+  return flattenTranscriptWindow(messages, options).blocks;
 }
 
 /**
@@ -272,12 +340,12 @@ export async function runReview(
 ): Promise<ReviewResult> {
   const kind = options.kind ?? "tool";
   const seesImages = options.seesImages ?? true;
-  const blocks = flattenTranscriptBlocks(transcript, options.maxChars !== undefined ? { maxChars: options.maxChars } : {});
-  // The reviewer can only judge a screenshot it can actually see: the newest few images are
-  // attached after the transcript, and the prompt's vision rule follows the same capability flag.
+  const { blocks, keptIndices } = flattenTranscriptWindow(transcript, options.maxChars !== undefined ? { maxChars: options.maxChars } : {});
+  // Only attach screenshots belonging to kept messages so omitted history does not float out of context.
   const images: ContentPart[] = [];
   if (seesImages) {
     for (let at = transcript.length - 1; at >= 0 && images.length < 4; at -= 1) {
+      if (!keptIndices.has(at)) continue;
       const content = transcript[at].content;
       if (!Array.isArray(content)) continue;
       for (let part = content.length - 1; part >= 0 && images.length < 4; part -= 1) {

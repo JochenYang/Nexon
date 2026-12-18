@@ -212,7 +212,7 @@ export function ModelsPage({ settings, change, session, onSessionPatch }: {
         data-testid="models-panel-review"
         className={cn("min-h-0 min-w-0 flex-1 flex-col", tab === "review" ? "flex" : "hidden")}
       >
-        <ReviewCard settings={settings} change={change} />
+        <ReviewCard settings={settings} change={change} session={session} />
       </div>
     </div>
   );
@@ -278,9 +278,10 @@ function TabCard({ selected, testId, icon, title, hint, badge, badgeOn, onClick 
  * is not offered the review tool and none of this is read; on, the reviewer is another provider's
  * model — never the working model checking itself.
  */
-function ReviewCard({ settings, change }: {
+function ReviewCard({ settings, change, session }: {
   settings: Record<string, unknown>;
   change: (key: string, value: unknown, quiet?: boolean) => Promise<string | null>;
+  session: SessionState | null;
 }) {
   const { t } = useSettingsStrings();
   const [providers, setProviders] = useState<ProviderRow[]>([]);
@@ -311,6 +312,9 @@ function ReviewCard({ settings, change }: {
     ? savedSteps
     : 10;
   const stepOptions = [...new Set([5, 10, 15, 20, 30, steps])].sort((a, b) => a - b);
+  const activeSessionProvider = session?.provider_id || fallbackProvider;
+  const activeSessionModel = session?.model || String(settings.model ?? "");
+  const matchesWorkingModel = model !== "" && activeProvider === activeSessionProvider && model === activeSessionModel;
   return (
     <Card title={t("cardReview")}>
       <div data-testid="review-card">
@@ -384,6 +388,8 @@ function ReviewCard({ settings, change }: {
             </Row>
             {model === "" ? (
               <p className="px-4 pb-2.5 text-caption text-pen-orange" data-testid="review-model-needed">{t("reviewModelNeeded")}</p>
+            ) : matchesWorkingModel ? (
+              <p className="px-4 pb-2.5 text-caption text-pen-orange" data-testid="review-self-match">{t("reviewSelfMatchWarning")}</p>
             ) : null}
             <p className="px-4 pb-3 text-caption text-tertiary" data-testid="review-note">{t("reviewNote")}</p>
           </>

@@ -143,7 +143,7 @@ const MODE_HINTS = {
   plan: "modePlanHint", confirm: "modeConfirmHint", autonomous: "modeAutonomousHint", full: "modeFullHint",
 } as const;
 
-type ToolStatus = "running" | "success" | "error" | "denied" | "stopped";
+type ToolStatus = "running" | "success" | "concerns" | "error" | "denied" | "stopped";
 
 type Item =
   | { id: string; kind: "user"; text: string; at?: number; fresh?: boolean;
@@ -573,15 +573,16 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
     }
     case "tool_end": {
       if (ev.name === "agent") return items;
-      const status: ToolStatus = ev.status === "denied" ? "denied"
-        : ev.status === "stopped" ? "stopped"
-          : ev.ok === false ? "error" : "success";
       const args = (ev.args ?? {}) as { command?: string; description?: string; query?: string; url?: string; path?: string; pattern?: string };
       const command = String(args.command ?? "");
       const row = toolRow(items, ev);
       const last = row < 0 ? undefined : items[row];
       const review = reviewMetaOf(ev.review);
       const diff = diffMetaOf(ev.diff);
+      const status: ToolStatus = ev.status === "denied" ? "denied"
+        : ev.status === "stopped" ? "stopped"
+          : ev.ok === false ? "error"
+            : (ev.status === "concerns" || review?.verdict === "concerns") ? "concerns" : "success";
       if (last && last.kind === "tool") {
         return [...items.slice(0, row), {
           ...last,
@@ -607,9 +608,12 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       if (ev.name === "agent") return items;
       const args = (ev.args ?? {}) as { command?: string; description?: string; query?: string; url?: string; path?: string; pattern?: string };
       const command = String(args.command ?? "");
-      const status: ToolStatus = ev.ok === false ? "error" : "success";
       const review = reviewMetaOf(ev.review);
       const diff = diffMetaOf(ev.diff);
+      const status: ToolStatus = ev.status === "denied" ? "denied"
+        : ev.status === "stopped" ? "stopped"
+          : ev.ok === false ? "error"
+            : (ev.status === "concerns" || review?.verdict === "concerns") ? "concerns" : "success";
       return [...items, {
         id: nextId("t"), kind: "tool",
         command,
@@ -4974,6 +4978,7 @@ function StepIcon({ status }: { status: ToolStatus }) {
   const reduce = useReducedMotion() ?? false;
   if (status === "running") return <LoaderCircle className={cn("size-3", !reduce && "animate-spin")} aria-hidden="true" />;
   if (status === "success") return <CircleCheck className="size-3" aria-hidden="true" />;
+  if (status === "concerns") return <CircleAlert className="size-3 text-pen-orange" aria-hidden="true" />;
   if (status === "stopped") return <Ban className="size-3" aria-hidden="true" />;
   return <CircleX className="size-3 text-pen-pink" aria-hidden="true" />;
 }
@@ -5113,6 +5118,25 @@ function StepRow({ item }: { item: ToolRow }) {
         {canOpen ? <RowTriangle open={open} /> : null}
         {review?.model ? (
           <span data-testid="review-model" className="min-w-0 shrink truncate text-caption text-tertiary">{review.model}</span>
+        ) : null}
+        {!running && review?.verdict ? (
+          <span
+            data-testid="review-verdict"
+            className={cn(
+              "shrink-0 rounded-full px-1.5 py-0.5 text-caption font-medium",
+              review.verdict === "clear"
+                ? "bg-pen-green/10 text-pen-green"
+                : review.verdict === "concerns"
+                  ? "bg-pen-orange/15 text-pen-orange"
+                  : "bg-pen-pink/15 text-pen-pink",
+            )}
+          >
+            {review.verdict === "clear"
+              ? t("reviewVerdictClear")
+              : review.verdict === "concerns"
+                ? t("reviewVerdictConcerns")
+                : t("reviewVerdictUnavailable")}
+          </span>
         ) : null}
         {diff ? (
           <span data-testid="step-diff-stat" className="shrink-0 text-caption font-medium tabular-nums">

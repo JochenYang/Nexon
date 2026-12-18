@@ -125,17 +125,17 @@ function tempHome(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), "nexon-review-"));
 }
 
-function configureReviewer(home: string, url: string, mode: "on_demand" | "auto" | "off"): string {
+function configureReviewer(home: string, url: string, mode: "on_demand" | "auto" | "off", model = "review-model"): string {
   const provider = saveProvider(home, {
     name: "Reviewer",
     protocol: "openai-chat",
     apiBase: `${url}/v1`,
-    models: ["review-model"],
+    models: [model],
   });
   saveSettings({
     review_mode: mode,
     review_provider: provider.id,
-    review_model: "review-model",
+    review_model: model,
   }, home);
   return provider.id;
 }
@@ -690,5 +690,136 @@ test("a review step's journal record carries its model, tokens and verdict", asy
     await stub.close();
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     fs.rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("long transcript still preserves a clipped tail of the latest reply and drops images from omitted middle turns", async () => {
+  const long: ChatMessage[] = [
+    { role: "system", content: "SYSTEM" },
+    { role: "user", content: "FIRST TASK" },
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "old middle " + "x".repeat(600) },
+        { type: "image_url", image_url: { url: "data:image/png;base64,OLDMIDDLE" } },
+      ],
+    },
+    {
+      role: "assistant",
+      content: [
+        { type: "text", text: "FINAL_START " + "z".repeat(1200) + " FINAL_END" },
+        { type: "image_url", image_url: { url: "data:image/png;base64,LATESTIMG" } },
+      ],
+    },
+  ];
+  const blocks = flattenTranscriptBlocks(long, { maxChars: 650 });
+  const joined = blocks.join("\n");
+  assert.match(joined, /FIRST TASK/, "opening request stays");
+  assert.match(joined, /FINAL_START[\s\S]*truncated to fit review window[\s\S]*FINAL_END/, "oversized latest message is clipped cleanly instead of dropped");
+  assert.doesNotMatch(joined, /old middle/, "middle message is omitted");
+
+  let sentImages: string[] = [];
+  const vision: Provider = {
+    async chat(messages) {
+      const parts = messages[1]?.content;
+      sentImages = Array.isArray(parts)
+        ? parts.filter((p) => p.type === "image_url").map((p) => p.image_url.url)
+        : [];
+      return { content: "NO_CONCERNS", toolCalls: [], usage: { promptTokens: 1, completionTokens: 1 } };
+    },
+  };
+  await runReview(vision, testCfg, long, { maxChars: 650, seesImages: true });
+  assert.deepEqual(sentImages, ["data:image/png;base64,LATESTIMG"], "omitted middle turn image is excluded");
+});
+
+test("reviewer refuses self-review and removed explicit provider fallback", async () => {
+  const home = tempHome();
+  const work = path.join(home, "work");
+  fs.mkdirSync(work, { recursive: true });
+  const stub = await reviewerStub([{ content: "CONCERNS: should never run." }]);
+  const providerId = configureReviewer(home, stub.url, "on_demand", "working-model");
+  try {
+    // Same endpoint + same model as active working session must be refused as self-review.
+    const sameMain = new ScriptProvider([
+      reply(null, [{ id: "r1", name: REVIEW_TOOL_NAME, arguments: {} }]),
+      reply("Done."),
+    ]);
+    const agentSame = new Agent({
+      sessionDir: path.join(home, "s-same"),
+      task: "do work",
+      provider: sameMain,
+      home,
+      configOverride: { workdir: work, apiBase: `${stub.url}/v1`, model: "working-model", stallThreshold: 0 },
+    });
+    const resSame = await agentSame.run();
+    assert.equal(resSame.status, "done");
+    assert.equal(stub.hits.length, 0, "self-review never contacts the working endpoint");
+    const toolMsg = sameMain.seen[1]?.find((m) => m.role === "tool");
+    assert.match(String(toolMsg?.content), /model_unavailable/);
+
+    // Removing the explicit review_provider must report unavailable rather than falling back to cfg.apiBase.
+    saveSettings({ review_provider: "deleted-provider-id", review_model: "working-model" }, home);
+    const missingMain = new ScriptProvider([
+      reply(null, [{ id: "r2", name: REVIEW_TOOL_NAME, arguments: {} }]),
+      reply("Done."),
+    ]);
+    const agentMissing = new Agent({
+      sessionDir: path.join(home, "s-missing"),
+      task: "do work",
+      provider: missingMain,
+      home,
+      configOverride: { workdir: work, apiBase: `${stub.url}/v1`, model: "other-model", stallThreshold: 0 },
+    });
+    const resMissing = await agentMissing.run();
+    assert.equal(resMissing.status, "done");
+    assert.equal(stub.hits.length, 0, "missing explicit provider never falls back to working apiBase");
+    const missingMsg = missingMain.seen[1]?.find((m) => m.role === "tool");
+    assert.match(String(missingMsg?.content), /model_unavailable/);
+    assert.ok(providerId);
+  } finally {
+    await stub.close();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("automatic mode skips final and periodic reviews when token_budget leaves no room for another call", async () => {
+  const home = tempHome();
+  const work = path.join(home, "work");
+  fs.mkdirSync(work, { recursive: true });
+  const stub = await reviewerStub([{ content: "CONCERNS: fix it." }]);
+  configureReviewer(home, stub.url, "auto");
+  // Main call uses 10 + 4 = 14 tokens; token_budget = 14 means roomForAnotherCall() is false right after reply.
+  saveSettings({ token_budget: 14, review_every_steps: 1 }, home);
+  try {
+    const main = new ScriptProvider([reply("Final reply within budget.")]);
+    const agent = new Agent({
+      sessionDir: path.join(home, "session-budget"),
+      task: "do work",
+      provider: main,
+      home,
+      configOverride: { workdir: work, apiBase: "http://127.0.0.1:1/v1", maxTurns: 6, stallThreshold: 0 },
+    });
+    const result = await agent.run();
+    assert.equal(result.status, "done");
+    assert.equal(result.reply, "Final reply within budget.");
+    assert.equal(stub.hits.length, 0, "budget-exhausted turn skips automatic final review instead of discarding the reply");
+
+    // Same token_budget = 14 after one tool round with review_every_steps = 1 must skip periodic review too.
+    const periodicMain = new ScriptProvider([
+      reply(null, [{ id: "f1", name: "find", arguments: { pattern: "*.none" } }]),
+    ]);
+    const periodicAgent = new Agent({
+      sessionDir: path.join(home, "session-periodic-budget"),
+      task: "do work",
+      provider: periodicMain,
+      home,
+      configOverride: { workdir: work, apiBase: "http://127.0.0.1:1/v1", maxTurns: 6, stallThreshold: 0 },
+    });
+    const periodicResult = await periodicAgent.run();
+    assert.equal(periodicResult.status, "token_budget");
+    assert.equal(stub.hits.length, 0, "budget-exhausted tool round skips automatic periodic review");
+  } finally {
+    await stub.close();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

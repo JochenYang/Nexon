@@ -1125,23 +1125,33 @@ export class Agent {
       home: this.home,
       ...(providerId ? { providerId } : {}),
       model,
-      fallback: { apiBase: this.cfg.apiBase, model, contextWindow: this.configuredContextWindow },
+      // Do not inherit the working session's endpoint or window override: an explicit missing
+      // provider must never silently fall back to the working model's gateway.
+      fallback: { model, contextWindow: 0 },
     });
+    if (providerId && resolved.providerId !== providerId) {
+      throw new Error(`Reviewer provider "${providerId}" is not configured or has been removed.`);
+    }
+    const normalizeBase = (url: string): string => url.trim().replace(/\/+$/, "").toLowerCase();
+    if (normalizeBase(resolved.apiBase) === normalizeBase(this.cfg.apiBase) && resolved.model === this.cfg.model) {
+      throw new Error("Reviewer model matches the active working model; choose a different model or provider.");
+    }
     const provider = this.providerWrapper(providerForResolved(resolved));
     // The working session's effort belongs to its own model; the reviewer runs with its provider's
     // default rather than a level the reviewer model may not accept.
     const { reasoningEffort: _effort, reasoningEfforts: _efforts, ...base } = this.cfg;
-    const contextWindow = resolved.contextWindow ?? this.configuredContextWindow;
+    const contextWindow = resolved.contextWindow ?? 0;
     const cfg: Config = {
       ...base,
       model: resolved.model,
       apiBase: resolved.apiBase,
       contextWindow,
     };
-    // Image support is a property of the reviewer model, so the prompt stays the same for every
-    // review of a session and its cached prefix holds.
-    const inputs = resolved.providerId ? modelInputs(modelEntry(this.home, resolved.providerId, resolved.model)) : undefined;
-    const seesImages = inputs === undefined || inputs.includes("image");
+    // Image support follows the profile's declared inputs first, then the model catalog copy.
+    const entryInputs = resolved.providerId ? modelInputs(modelEntry(this.home, resolved.providerId, resolved.model)) : undefined;
+    const catalog = entryInputs === undefined ? lookupModelCached(this.home, resolved.model) : undefined;
+    const knownInputs = entryInputs ?? (catalog?.found ? catalog.inputs : undefined);
+    const seesImages = knownInputs === undefined || knownInputs.includes("image");
     // The transcript may take a share of the reviewer's own window, leaving room for the prompt and
     // its answer; without a declared window the module's default cap applies.
     const maxChars = contextWindow > 0
@@ -1203,13 +1213,14 @@ export class Agent {
     // Switching the loader off in settings must not leave the tools it loads unreachable: with no
     // loader to call, the full set is offered, exactly as if loading were off.
     const lazy = this.loadingOn();
+    const reviewOnDemand = this.reviewOffered();
     const value = [
       ...(this.allowAgentTool ? [this.agentTool, SEND_MESSAGE_TOOL()] : []),
       GOAL_TOOL(),
       this.bashTool,
       CODE_TOOL(),
       ...(this.skillSearch ? [SKILL_SEARCH_TOOL()] : []),
-      ...(this.reviewOffered() ? [REVIEW_TOOL()] : []),
+      ...(reviewOnDemand ? [REVIEW_TOOL()] : []),
       ...this.builtinDefinitions().filter((definition) => {
         const name = toolDefinitionName(definition);
         if (name === null) return true;
@@ -1223,7 +1234,9 @@ export class Agent {
       // sub-agent's explicit list never gets it, since loading does not apply to that list.
       ...(allowed !== null || off.has(TOOL_SEARCH_NAME) ? [] : [TOOL_SEARCH_TOOL()]),
       ...(this.team?.definitions ?? []),
-      ...this.extraTools,
+      ...(reviewOnDemand
+        ? this.extraTools.filter((definition) => toolDefinitionName(definition) !== REVIEW_TOOL_NAME)
+        : this.extraTools),
     ]
       .filter((definition) => {
         const name = toolDefinitionName(definition);
@@ -3025,7 +3038,10 @@ export class Agent {
     if (tc.name === GOAL_TOOL_NAME) return this.executeGoal(tc);
     if (tc.name === AGENT_TOOL_NAME) return this.executeAgentTool(tc, signal);
     if (tc.name === SEND_MESSAGE_TOOL_NAME) return this.executeSendMessage(tc, signal);
-    if (tc.name === REVIEW_TOOL_NAME) return this.executeReview(tc, signal);
+    if (tc.name === REVIEW_TOOL_NAME
+      && (this.reviewOffered() || !this.extraTools.some((definition) => toolDefinitionName(definition) === REVIEW_TOOL_NAME))) {
+      return this.executeReview(tc, signal);
+    }
     if (isTeamToolName(tc.name)) return this.executeTeamTool(tc, signal);
     if (tc.name !== "bash") return this.executeForeignTool(tc, signal);
     const cmd = typeof tc.arguments.command === "string" ? tc.arguments.command : "";
@@ -3822,6 +3838,10 @@ export class Agent {
     const roomForAnotherCall = (): boolean => this.meta.turn + 1 < turnLimit
       && !tokenBudgetReached()
       && (this.cfg.maxCostUsd === null || this.meta.costUsd < this.cfg.maxCostUsd);
+    const goalBudgetBlocked = (): boolean => {
+      const active = readGoal(this.sessionDir);
+      return Boolean(active && this.goalStopOnBudget && goalBudgetReached(active));
+    };
     try {
       for (;;) {
         // Adopt any context edit the model made between turns.
@@ -4212,8 +4232,11 @@ export class Agent {
           }
           // Automatic mode: before a reply is delivered, the reviewer reads the conversation. Only
           // CONCERNS turns it back into another turn; NO_CONCERNS, an unavailable reviewer or a
-          // finished goal lets the reply through. A turn is not held back more than twice.
-          if (!lastStep && reviewFollowUps < AUTO_REVIEW_MAX_FOLLOW_UPS && readGoal(this.sessionDir)?.status !== "complete") {
+          // finished/budget-exhausted goal lets the reply through. A turn is not held back more than twice.
+          if (roomForAnotherCall()
+            && !goalBudgetBlocked()
+            && reviewFollowUps < AUTO_REVIEW_MAX_FOLLOW_UPS
+            && readGoal(this.sessionDir)?.status !== "complete") {
             const reviewed = await this.autoReview("final", controller.signal);
             if (controller.signal.aborted) {
               this.observe("interrupted", {});
@@ -4337,10 +4360,10 @@ export class Agent {
         // The same limit as at the text-only end: with no call to follow, the message waits.
         if (roomForAnotherCall()) steeredThisTurn = this.takeSteerForNextCall();
 
-        // Automatic mode: every few tool rounds the reviewer looks over the conversation; concerns
-        // are put into it as a harness note so the next call sees them.
+        // Automatic mode: every few tool rounds (while another call is still permitted) the reviewer
+        // looks over the conversation; concerns are put into it as a harness note so the next call sees them.
         roundsSinceReview += 1;
-        if (roundsSinceReview >= reviewEvery) {
+        if (roundsSinceReview >= reviewEvery && roomForAnotherCall() && !goalBudgetBlocked()) {
           roundsSinceReview = 0;
           const reviewed = await this.autoReview("periodic", controller.signal);
           if (controller.signal.aborted) {
@@ -4350,7 +4373,14 @@ export class Agent {
             return { reply: finalReply || lastReply, meta: this.meta, status: "interrupted" };
           }
           if (reviewed?.ok && !reviewed.clear) {
-            this.transcript.append({ role: "user", content: reviewerAdvice("periodic", reviewed.text) });
+            const note = reviewerAdvice("periodic", reviewed.text);
+            const approxAdded = Math.ceil(note.length / 3);
+            const overWindowWithoutCompaction = !autoCompact
+              && this.cfg.contextWindow > 0
+              && this.contextTokens() + approxAdded >= this.cfg.contextWindow;
+            if (!overWindowWithoutCompaction) {
+              this.transcript.append({ role: "user", content: note });
+            }
           }
         }
 
