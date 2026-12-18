@@ -917,7 +917,7 @@ export const api = {
     request<{ path: string; removed: boolean }>("/api/projects", { path, remove: true }),
   git: (cwd: string) => request<GitStatus>(`/api/workbench/git?cwd=${encodeURIComponent(cwd)}`),
   context: (id: string) =>
-    request<{ items: { kind: string; chars: number; tokens: number; text: string }[]; tokens: number; window: number }>(
+    request<{ items: { kind: string; chars: number; tokens: number; text: string }[]; tokens: number; shown?: number; actual?: number | null; window: number }>(
       `/api/sessions/${id}/context`,
     ),
   /**

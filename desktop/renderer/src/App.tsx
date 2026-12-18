@@ -5400,11 +5400,14 @@ function StepGroup({ rows, onApprove, showThinking, active = false }: {
 }
 
 /** A line that says what the turn is doing now, with nothing to open. */
-function StatusLine({ text }: { text: string }) {
+function StatusLine({ text, busy = false }: { text: string; busy?: boolean }) {
+  const reduce = useReducedMotion() ?? false;
   return (
     <div data-testid="thought-status" className="flex h-7 items-center gap-1.5 px-1 text-caption text-muted-foreground">
-      <Sparkles className="size-3 shrink-0" aria-hidden="true" />
-      <span className="truncate">{text}</span>
+      {busy
+        ? <LoaderCircle className={cn("size-3 shrink-0", !reduce && "animate-spin")} aria-hidden="true" />
+        : <Sparkles className="size-3 shrink-0" aria-hidden="true" />}
+      <span className={cn("truncate", busy && !reduce && "animate-pulse")}>{text}</span>
     </div>
   );
 }
@@ -5721,6 +5724,7 @@ const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, atta
   /** Whether a finished thought stays in the conversation as a line that opens. */
   showThinking: boolean;
 }) {
+  const { t } = useI18n();
   const user = turn.user;
   const shown = turn.rows;
   // The line under the reply: what this turn's calls used. Only the turn's last reply carries it,
@@ -5783,6 +5787,13 @@ const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, atta
         user.from
           ? <TeamMessageRow user={user} />
           : <PersonMessage user={user} attachments={attachments} sessionId={sessionId} busy={busy} onRetract={onRetract} />
+      ) : null}
+      {shown.length === 0 && busy && current ? (
+        <Message from="assistant" animateIn={false}>
+          <MessageContent className="w-full gap-2">
+            <StatusLine text={t("phaseThinking")} busy />
+          </MessageContent>
+        </Message>
       ) : null}
       {shown.length > 0 ? (
         // A turn's rows arrive one after another, each with its own entrance, and a reply that is

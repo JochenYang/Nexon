@@ -13,9 +13,9 @@ type ContextItem = { kind: string; chars: number; tokens: number; text: string }
 const ROW_HEIGHT = 56;
 const TABLE_HEIGHT = 420;
 
-export function ContextPanel({ sessionId }: { sessionId: string }) {
+export function ContextPanel({ sessionId, refreshKey = 0 }: { sessionId: string; refreshKey?: number }) {
   const { t } = usePanelStrings();
-  const state = useAsync(() => api.context(sessionId), [sessionId]);
+  const state = useAsync(() => api.context(sessionId), [sessionId, refreshKey]);
   const items = state.data?.items ?? [];
 
   const columns = useMemo<TableColumn<ContextItem>[]>(() => [
@@ -50,10 +50,13 @@ export function ContextPanel({ sessionId }: { sessionId: string }) {
   if (state.error) return <PanelError message={state.error} onRetry={state.reload} />;
   if (!state.data) return <PanelEmpty>{t("contextEmpty")}</PanelEmpty>;
 
+  const usedTokens = state.data.shown ?? state.data.tokens;
   return (
     <div className="flex flex-col gap-2">
       <p className="text-caption tabular-nums text-tertiary">
-        {t("contextUsage", { used: state.data.tokens, total: state.data.window })}
+        {state.data.window > 0
+          ? t("contextUsage", { used: usedTokens, total: state.data.window })
+          : `${usedTokens} ${t("contextTokens").toLowerCase()}`}
       </p>
       {items.length === 0 ? (
         <PanelEmpty>{t("contextEmpty")}</PanelEmpty>
