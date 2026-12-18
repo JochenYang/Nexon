@@ -162,6 +162,9 @@ jobs:
     needs: [windows, macos, linux]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    env:
+      # No checkout in this job: gh needs the repository named explicitly.
+      GH_REPO: ${{ github.repository }}
     steps:
       - name: Generate SHA256SUMS for every released asset
         run: |
