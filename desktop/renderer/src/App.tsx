@@ -1459,6 +1459,8 @@ function Workbench({ settings, changeSetting }: {
   const [placement, setPlacement] = useState(0);
   /** The conversation whose rows were placed last; a read of another one places again. */
   const placedFor = useRef<string | null>(null);
+  /** The version whose update-ready toast is already on screen; a repeated event must not stack one. */
+  const updateNotifiedRef = useRef("");
   /**
    * The browser panel was opened by the model's tool, not by the person. It closes when the turn
    * that opened it ends; any manual panel action takes it over and leaves it open.
@@ -2910,15 +2912,21 @@ function Workbench({ settings, changeSetting }: {
         setTerminalMounted(true);
         setTerminalOpen((open) => !open);
         return;
-      case "update-ready":
+      case "update-ready": {
+        const version = String(value ?? "");
+        // One toast per version: the shell already dedupes, and the page keeps its own guard for a
+        // replayed event.
+        if (version && updateNotifiedRef.current === version) return;
+        if (version) updateNotifiedRef.current = version;
         showToast({
           title: t("updateReady"),
-          description: String(value ?? ""),
+          description: version ? t("updateReadyDetail", { version }) : t("updateReady"),
           status: "info",
           duration: 0,
           action: { label: t("updateInstall"), onClick: () => void bridge()?.installUpdate?.() },
         });
         return;
+      }
       default:
         return;
     }

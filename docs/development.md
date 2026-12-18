@@ -222,6 +222,13 @@ and fall back to GitHub Releases; `update_channel=beta` reads `beta*.yml`. `NEXO
 the primary does not answer, and checks are serialized so the timer and the manual button cannot
 swap the feed under each other. Auto-update uses `electron-updater` (`allowDowngrade` stays off).
 
+The desktop shell starts checks 30 seconds after launch, every six hours, and when a window regains
+focus or the system resumes (throttled to 30 minutes). `desktop/update-flow.js` holds the pure
+state machine (`idle / checking / current / available / downloading / downloaded / error`), the
+per-version ready-toast dedupe and the download fallback (one retry on the next feed base); the
+settings page shows the current version, source, last check and download status, and the install
+button. The downloaded toast appears once per version; quitting the app installs automatically.
+
 #### Fixing a bad tag before it is published
 
 Delete the draft release and the remote tag, then recreate the tag on the fixed commit and push it:

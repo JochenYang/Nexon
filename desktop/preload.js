@@ -11,6 +11,12 @@ contextBridge.exposeInMainWorld("nexonDesktop", {
   restartService: () => ipcRenderer.invoke("restart-service"),
   checkUpdates: () => ipcRenderer.invoke("check-updates"),
   installUpdate: () => ipcRenderer.invoke("install-update"),
+  getUpdateState: () => ipcRenderer.invoke("get-update-state"),
+  onUpdateState: (listener) => {
+    const forward = (_event, state) => listener(state);
+    ipcRenderer.on("update-state", forward);
+    return () => ipcRenderer.removeListener("update-state", forward);
+  },
   exportDiagnostics: () => ipcRenderer.invoke("export-diagnostics"),
   saveUIState: (changes) => ipcRenderer.invoke("save-ui-state", changes),
   ackUIState: (changes) => ipcRenderer.invoke("ack-ui-state", changes),

@@ -93,8 +93,12 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
   ]),
   ...page("updates", "general.tsx", [
     ["cardUpdates", ["upgrade", "version", "更新"]],
+    ["updateCurrentVersion", ["version", "current", "版本"]],
     ["updateChannel", ["stable", "beta", "release", "更新"]],
+    ["updateSource", ["source", "mirror", "github", "源"]],
+    ["updateStatus", ["status", "download", "状态", "下载"]],
     ["checkUpdates", ["version", "upgrade", "更新", "检查"]],
+    ["updateLastChecked", ["checked", "time", "检查", "时间"]],
   ]),
   ...page("advanced", "general.tsx", [
     ["cardDeveloper", ["developer", "devtools", "debug", "开发者", "调试"]],

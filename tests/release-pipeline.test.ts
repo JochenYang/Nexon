@@ -77,9 +77,11 @@ test("release pipeline: electron-builder config keeps maintainer and mirror feed
 });
 
 test("update feed: ModelScope first with GitHub fallback and downgrades refused", () => {
+  const flow = read("desktop/update-flow.js");
   const main = read("desktop/app-main.js");
-  assert.match(main, /MIRROR_UPDATE_BASE = "https:\/\/modelscope\.cn\/models\/jochenYang\/Nexon\/resolve\/master"/);
-  assert.match(main, /DEFAULT_UPDATE_BASES = \[MIRROR_UPDATE_BASE, GITHUB_UPDATE_BASE\]/);
+  assert.match(flow, /MIRROR_UPDATE_BASE = "https:\/\/modelscope\.cn\/models\/jochenYang\/Nexon\/resolve\/master"/);
+  assert.match(flow, /DEFAULT_UPDATE_BASES = \[MIRROR_UPDATE_BASE, GITHUB_UPDATE_BASE\]/);
+  assert.match(main, /feedCandidates\(override\)/);
   assert.match(main, /updater\.channel = channel;\s*updater\.allowDowngrade = false;/, "setting the channel must not leave downgrades allowed");
   assert.match(main, /result\?\.isUpdateAvailable && version/, "the check must use isUpdateAvailable, not just a feed version");
   assert.match(main, /for \(const base of feed\.bases\)/, "checks must fall back across feed bases");

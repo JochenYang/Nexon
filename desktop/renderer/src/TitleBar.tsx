@@ -67,7 +67,9 @@ export interface DesktopBridge {
   onCommand?: (listener: (name: string, value?: unknown) => void) => void;
   notify?: (title: string, body: string, id: string, look?: { ok?: boolean; dark?: boolean; lang?: string }) => void;
   attention?: () => void;
-  checkUpdates?: () => Promise<{ status?: string; version?: string; message?: string }>;
+  checkUpdates?: () => Promise<UpdateState>;
+  getUpdateState?: () => Promise<UpdateState>;
+  onUpdateState?: (listener: (state: UpdateState) => void) => () => void;
   installUpdate?: () => Promise<{ ok: boolean }>;
   /** Raises the quick window; the global shortcut does the same. */
   quickWindow?: () => Promise<{ ok: boolean }>;
@@ -79,6 +81,17 @@ export interface DesktopBridge {
   openFileWindow?: (input: { title: string; text: string; dark?: boolean }) => Promise<{ ok: boolean }>;
   /** Rebuilds the window menu after a keybinding was saved; the menu holds the accelerators. */
   rebuildMenu?: () => Promise<{ ok: boolean }>;
+}
+
+export interface UpdateState {
+  status?: "idle" | "checking" | "current" | "available" | "downloading" | "downloaded" | "error" | "dev";
+  currentVersion?: string;
+  version?: string | null;
+  percent?: number | null;
+  message?: string | null;
+  checkedAt?: number | null;
+  source?: "mirror" | "github" | "custom" | null;
+  channel?: string;
 }
 
 /** What an approval window shows: the question, and what the command would change. */

@@ -12,8 +12,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/motion/switch";
 import { cn } from "@/lib/utils";
 import { customFontFamily } from "@/lib/fonts";
-import { LOCALES, LOCALE_NAMES } from "../../i18n";
-import { bridge } from "../../TitleBar";
+import { LOCALES, LOCALE_NAMES, useI18n } from "../../i18n";
+import { bridge, type UpdateState } from "../../TitleBar";
 import { Card, Input, Keys, Row } from "../shared";
 import { useSettingsStrings } from "../use-settings-strings";
 
@@ -268,12 +268,56 @@ export function GeneralPage({ settings, change }: ChoicePageProps) {
   );
 }
 
-/** Update channel and the manual update check, on their own page. */
+/** Update channel, source, automatic-check status and the manual update check, on their own page. */
 export function UpdatesPage({ settings, change }: ChoicePageProps) {
   const { t } = useSettingsStrings();
-  const [note, setNote] = useState("");
+  const { locale } = useI18n();
+  const [state, setState] = useState<UpdateState | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    const shell = bridge();
+    shell?.getUpdateState?.().then((next) => { if (alive) setState(next); }).catch(() => {});
+    const off = shell?.onUpdateState?.((next) => { if (alive) setState(next); });
+    return () => {
+      alive = false;
+      off?.();
+    };
+  }, []);
+
+  const sourceLabel = state?.source === "mirror"
+    ? t("updateSourceMirror")
+    : state?.source === "github"
+      ? t("updateSourceGithub")
+      : state?.source === "custom"
+        ? t("updateSourceCustom")
+        : "—";
+  const checkedLabel = state?.checkedAt
+    ? new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(new Date(state.checkedAt))
+    : t("updateNeverChecked");
+  const status = state?.status;
+  const statusText = status === "checking"
+    ? t("updateChecking")
+    : status === "current"
+      ? t("updateCurrent")
+      : status === "available"
+        ? t("updateAvailable", { version: String(state?.version ?? "") })
+        : status === "downloading"
+          ? t("updateDownloading", { version: String(state?.version ?? ""), percent: state?.percent ?? 0 })
+          : status === "downloaded"
+            ? t("updateDownloadedReady", { version: String(state?.version ?? "") })
+            : status === "error" || status === "dev"
+              ? String(state?.message || t("updateError"))
+              : t("updateIdle");
+  const busy = status === "checking" || status === "downloading";
+
   return (
     <Card title={t("cardUpdates")}>
+      <Row label={t("updateCurrentVersion")}>
+        <span data-testid="update-current-version" className="text-body text-foreground">
+          {state?.currentVersion ? `v${state.currentVersion}` : "—"}
+        </span>
+      </Row>
       <Row label={t("updateChannel")} hint={t("updateChannelHint")}>
         <Select value={String(settings.update_channel ?? "stable")} onValueChange={(value) => change("update_channel", value)}>
           <SelectTrigger compact className="w-44" aria-label={t("updateChannel")} data-testid="update-channel"><SelectValue /></SelectTrigger>
@@ -283,20 +327,31 @@ export function UpdatesPage({ settings, change }: ChoicePageProps) {
           </SelectContent>
         </Select>
       </Row>
-      <Row label={t("checkUpdates")} hint={note || undefined}>
-        <Button variant="secondary" size="sm" data-testid="check-updates" onClick={async () => {
-          setNote(t("updateChecking"));
-          try {
-            const answer = await bridge()?.checkUpdates?.() as { status?: string; version?: string; message?: string } | undefined;
-            if (answer?.status === "available" && answer.version) setNote(t("updateAvailable", { version: answer.version }));
-            else if (answer?.status === "current") setNote(t("updateCurrent"));
-            else setNote(String(answer?.message ?? ""));
-          } catch (failure) {
-            // The check itself failed: the reason is shown, and the last note does not stay as
-            // though it were this one's answer.
-            setNote(failure instanceof Error ? failure.message : String(failure));
-          }
-        }}>{t("checkUpdates")}</Button>
+      <Row label={t("updateSource")}>
+        <span data-testid="update-source" className="text-body text-foreground">{sourceLabel}</span>
+      </Row>
+      <Row label={t("updateStatus")} hint={statusText}>
+        <div className="flex items-center gap-2">
+          {status === "downloaded" ? (
+            <Button variant="secondary" size="sm" data-testid="install-update" onClick={() => void bridge()?.installUpdate?.()}>
+              {t("updateInstallNow")}
+            </Button>
+          ) : null}
+          <Button variant="secondary" size="sm" data-testid="check-updates" disabled={busy} onClick={async () => {
+            setState((current) => ({ ...(current ?? {}), status: "checking", message: null }));
+            try {
+              const answer = await bridge()?.checkUpdates?.();
+              if (answer) setState(answer);
+            } catch (failure) {
+              // The check itself failed: the reason is shown, and the last state does not stay as
+              // though it were this one's answer.
+              setState((current) => ({ ...(current ?? {}), status: "error", message: failure instanceof Error ? failure.message : String(failure) }));
+            }
+          }}>{t("checkUpdates")}</Button>
+        </div>
+      </Row>
+      <Row label={t("updateLastChecked")}>
+        <span data-testid="update-last-checked" className="text-body text-foreground">{checkedLabel}</span>
       </Row>
     </Card>
   );

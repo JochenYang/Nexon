@@ -5,7 +5,7 @@
 // this app started is stopped when the app quits; a service the user already ran is left alone. Sessions,
 // settings and credentials live under `~/.nexon`.
 const { app, BrowserWindow, Menu, dialog, ipcMain, shell, nativeImage, nativeTheme, clipboard, screen,
-  globalShortcut, session, protocol, crashReporter } = require("electron");
+  globalShortcut, session, protocol, crashReporter, powerMonitor } = require("electron");
 const { spawn, execFile } = require("node:child_process");
 const { promisify } = require("node:util");
 const execFileAsync = promisify(execFile);
@@ -40,29 +40,66 @@ const SMOKE = process.env.NEXON_DESKTOP_SMOKE === "1";
 // smoke run turns that detection off.
 if (SMOKE) app.commandLine.appendSwitch("disable-features", "CalculateNativeWinOcclusion");
 // Updates only exist for a packaged app with a feed; a development checkout updates from the repository.
-// ModelScope is the primary feed (direct download in mainland China); GitHub Releases is the fallback.
-const MIRROR_UPDATE_BASE = "https://modelscope.cn/models/jochenYang/Nexon/resolve/master";
-const GITHUB_UPDATE_BASE = "https://github.com/JochenYang/Nexon/releases/latest/download";
-const DEFAULT_UPDATE_BASES = [MIRROR_UPDATE_BASE, GITHUB_UPDATE_BASE];
+const updateFlow = require("./update-flow");
+const {
+  feedCandidates, sourceKind, initialState, reduce, shouldAutoCheck, shouldNotifyReady, nextFallbackBase,
+} = updateFlow;
 const updater = app.isPackaged ? require("electron-updater").autoUpdater : null;
+const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60_000;
+const UPDATE_CHECK_THROTTLE_MS = 30 * 60_000;
+
+let updateState = initialState();
+let updateLastCheckedMs = 0;
+let updateNotifiedVersion = "";
+let updateActiveBase = "";
+let updateDownloadFallbackUsed = false;
+
+function updateSnapshot() {
+  return { ...updateState, currentVersion: updateState.currentVersion || app.getVersion() };
+}
+
+function broadcastUpdateState() {
+  const snapshot = updateSnapshot();
+  if (win && !win.isDestroyed?.()) {
+    try { win.webContents.send("update-state", snapshot); } catch { /* the window is going away */ }
+  }
+  return snapshot;
+}
+
+function setUpdateState(event) {
+  updateState = reduce(updateState, event);
+  return broadcastUpdateState();
+}
+
 if (updater) {
-  updater.autoDownload = true;
+  // Downloads are started by checkForUpdate() once per version; letting electron-updater start them
+  // itself re-downloads (and re-notifies) whenever a later check finds the same cached update.
+  updater.autoDownload = false;
   updater.autoInstallOnAppQuit = true;
   // A feed lists its channel as a file: `latest.yml` for stable, `beta.yml` for beta. The address
   // stays the same and the channel picks the file, which is what both GitHub releases and a flat
   // ModelScope repository offer.
   updater.allowDowngrade = false;
+  updater.on("download-progress", (progress) => {
+    const percent = Math.round(Number(progress?.percent) || 0);
+    setUpdateState({ type: "downloading", percent });
+  });
   updater.on("update-downloaded", (info) => {
-    console.log(`[nexon:desktop] update downloaded: ${diagnostics.sanitize(String(info?.version ?? ""))}`);
-    if (win) win.webContents.send("command", "update-ready", String(info?.version ?? ""));
+    markUpdateDownloaded(String(info?.version ?? ""));
   });
   updater.on("update-available", (info) => {
     console.log(`[nexon:desktop] update available: ${diagnostics.sanitize(String(info?.version ?? ""))}`);
   });
-  updater.on("download-progress", (progress) => {
-    if (win) win.webContents.send("command", "update-progress", String(Math.round(Number(progress?.percent) || 0)));
-  });
-  updater.on("error", (error) => console.error(`[nexon:desktop] update check failed: ${diagnostics.sanitize(error?.message ?? error)}`));
+  updater.on("error", (error) => console.error(`[nexon:desktop] update failed: ${diagnostics.sanitize(error?.message ?? error)}`));
+}
+
+/** Move to downloaded once per version and send the ready toast at most once for it. */
+function markUpdateDownloaded(version) {
+  setUpdateState({ type: "downloaded", version });
+  if (shouldNotifyReady(version, updateNotifiedVersion)) {
+    updateNotifiedVersion = version;
+    if (win && !win.isDestroyed?.()) win.webContents.send("command", "update-ready", version);
+  }
 }
 
 /**
@@ -82,8 +119,7 @@ function updateFeed() {
   } catch {
     // No settings yet: the defaults stand.
   }
-  const bases = override ? [override] : DEFAULT_UPDATE_BASES;
-  return { bases: bases.map((base) => base.replace(/\/+$/, "")), channel };
+  return { bases: feedCandidates(override), channel };
 }
 
 function applyUpdateFeed(base, channel) {
@@ -94,6 +130,39 @@ function applyUpdateFeed(base, channel) {
   updater.allowDowngrade = false;
 }
 
+/** Download one version; on failure retry once on the next feed base before reporting an error. */
+async function startDownload(version) {
+  if (!updater || !version) return;
+  if (updateState.status === "downloading" && updateState.version === version) return;
+  if (updateState.status === "downloaded" && updateState.version === version) return;
+  setUpdateState({ type: "downloading", percent: 0, version });
+  try {
+    await updater.downloadUpdate();
+    if (updateState.status !== "downloaded" || updateState.version !== version) markUpdateDownloaded(version);
+  } catch (failure) {
+    const feed = updateFeed();
+    const fallback = updateDownloadFallbackUsed ? null : nextFallbackBase(feed.bases, updateActiveBase);
+    if (fallback) {
+      updateDownloadFallbackUsed = true;
+      updateActiveBase = fallback;
+      applyUpdateFeed(fallback, feed.channel);
+      try {
+        const result = await updater.checkForUpdates();
+        const found = String(result?.updateInfo?.version ?? "");
+        if (result?.isUpdateAvailable && found) {
+          setUpdateState({ type: "downloading", percent: 0, version: found });
+          await updater.downloadUpdate();
+          if (updateState.status !== "downloaded" || updateState.version !== found) markUpdateDownloaded(found);
+          return;
+        }
+      } catch (retryFailure) {
+        failure = retryFailure;
+      }
+    }
+    setUpdateState({ type: "error", message: `The update download failed: ${diagnostics.sanitize(failure?.message ?? failure)}` });
+  }
+}
+
 let updateCheckQueue = Promise.resolve();
 
 /**
@@ -102,33 +171,58 @@ let updateCheckQueue = Promise.resolve();
  */
 function checkForUpdate() {
   const run = async () => {
+    if (updateState.status === "downloading") return null;
     const feed = updateFeed();
     let lastFailure = null;
+    setUpdateState({ type: "checking" });
     for (const base of feed.bases) {
       applyUpdateFeed(base, feed.channel);
       try {
         const result = await updater.checkForUpdates();
+        const version = String(result?.updateInfo?.version ?? "");
+        const now = Date.now();
+        updateLastCheckedMs = now;
+        updateActiveBase = base;
+        updateDownloadFallbackUsed = false;
+        if (!(result?.isUpdateAvailable && version)) {
+          setUpdateState({ type: "current", version, checkedAt: now, source: sourceKind(base), channel: feed.channel });
+          return result;
+        }
+        setUpdateState({ type: "available", version, checkedAt: now, source: sourceKind(base), channel: feed.channel });
+        if (!(updateState.status === "downloaded" && updateState.version === version)) {
+          void startDownload(version);
+        }
         return result;
       } catch (failure) {
         lastFailure = failure;
       }
     }
+    const now = Date.now();
+    updateLastCheckedMs = now;
+    setUpdateState({ type: "error", message: `The update check failed: ${diagnostics.sanitize(lastFailure?.message ?? lastFailure)}` });
     throw lastFailure ?? new Error("No update feed could be checked.");
   };
   updateCheckQueue = updateCheckQueue.catch(() => {}).then(run);
   return updateCheckQueue;
 }
 
-/** Ask for an update on start-up and every six hours; the primary feed is set before the first check. */
+/** Check when allowed: start-up, every six hours, and when a window regains focus or the system resumes. */
+function maybeAutoCheck() {
+  if (!updater) return;
+  if (!shouldAutoCheck(updateState, Date.now(), updateLastCheckedMs, UPDATE_CHECK_THROTTLE_MS)) return;
+  void checkForUpdate().catch(() => { /* the state carries the reason */ });
+}
+
 function startUpdateChecks() {
   if (!updater) return;
   const feed = updateFeed();
   applyUpdateFeed(feed.bases[0], feed.channel);
-  const check = () => { checkForUpdate().catch(() => { /* the error handler logs it */ }); };
-  const first = setTimeout(check, 30_000);
+  const first = setTimeout(() => maybeAutoCheck(), 30_000);
   first.unref?.();
-  const timer = setInterval(check, 6 * 60 * 60_000);
+  const timer = setInterval(() => maybeAutoCheck(), UPDATE_CHECK_INTERVAL_MS);
   timer.unref?.();
+  app.on("browser-window-focus", () => maybeAutoCheck());
+  powerMonitor.on("resume", () => maybeAutoCheck());
 }
 
 const recovery = require("./recovery");
@@ -2282,25 +2376,26 @@ ipcMain.handle("ack-ui-state", (event, changes) => {
   if (!trusted(event)) throw new Error("Untrusted window");
   recovery.ack(recoveryPath(), changes);
 });
+ipcMain.handle("get-update-state", (event) => {
+  if (!trusted(event)) throw new Error("Untrusted window");
+  return updateSnapshot();
+});
 ipcMain.handle("check-updates", async (event) => {
   if (!trusted(event)) throw new Error("Untrusted window");
-  if (!updater) return { status: "dev", message: "Nexon desktop is a development build; update it from the repository." };
+  if (!updater) {
+    return { ...updateSnapshot(), status: "dev", message: "Nexon desktop is a development build; update it from the repository." };
+  }
   // ModelScope first, GitHub fallback; an explicit update_url or NEXON_UPDATE_URL replaces both.
   try {
-    const result = await checkForUpdate();
-    const version = String(result?.updateInfo?.version ?? "");
-    // The feed always carries a version (the current one when nothing is newer), so only
-    // `isUpdateAvailable` says whether an update is actually waiting.
-    return result?.isUpdateAvailable && version
-      ? { status: "available", version, message: `Nexon ${version} is available.` }
-      : { status: "current", message: "Nexon is up to date." };
-  } catch (failure) {
-    return { status: "error", message: `The update check failed: ${diagnostics.sanitize(failure?.message ?? failure)}` };
+    await checkForUpdate();
+  } catch {
+    // checkForUpdate already put the reason in the update state.
   }
+  return updateSnapshot();
 });
 ipcMain.handle("install-update", (event) => {
   if (!trusted(event)) throw new Error("Untrusted window");
-  if (!updater) return { ok: false };
+  if (!updater || updateState.status !== "downloaded") return { ok: false };
   updater.quitAndInstall();
   return { ok: true };
 });
