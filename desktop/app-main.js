@@ -848,7 +848,8 @@ async function runBrowserAction(action, args) {
     const current = contents.getURL();
     if (!current || current === "about:blank") return { ok: false, note: "no page is open yet; open one first" };
     const wanted = typeof args.text === "string" ? args.text.trim() : "";
-    const timeoutMs = typeof args.timeout_ms === "number" && Number.isFinite(args.timeout_ms)
+    const explicitTimeout = typeof args.timeout_ms === "number" && Number.isFinite(args.timeout_ms);
+    const timeoutMs = explicitTimeout
       ? Math.max(200, Math.min(10000, Math.round(args.timeout_ms)))
       : (wanted ? 5000 : 1000);
     const deadline = Date.now() + timeoutMs;
@@ -864,9 +865,15 @@ async function runBrowserAction(action, args) {
       if (contents.isDestroyed()) return { ok: false, note: "the browser closed while waiting" };
       return { ok: false, note: `text did not appear within ${timeoutMs} ms` };
     }
-    while (!contents.isDestroyed() && Date.now() < deadline) {
-      if (!contents.isLoading() && deadline - Date.now() <= timeoutMs - 200) break;
-      await delay(150);
+    if (explicitTimeout) {
+      while (!contents.isDestroyed() && Date.now() < deadline) {
+        await delay(Math.min(150, Math.max(0, deadline - Date.now())));
+      }
+    } else {
+      while (!contents.isDestroyed() && Date.now() < deadline) {
+        if (!contents.isLoading() && deadline - Date.now() <= timeoutMs - 200) break;
+        await delay(150);
+      }
     }
     if (contents.isDestroyed()) return { ok: false, note: "the browser closed while waiting" };
     return { ok: true, url: contents.getURL() };
@@ -878,18 +885,39 @@ async function runBrowserAction(action, args) {
     const before = contents.getURL();
     const heldBefore = holdsOn(contents);
     const result = await contents.executeJavaScript(`(() => {
-      const wanted = ${JSON.stringify(text)}.trim().toLowerCase();
-      const nodes = Array.from(document.querySelectorAll(
-        'a,button,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="option"],[role="checkbox"],[role="radio"],input[type="submit"],input[type="button"],summary,label'
-      ));
+      const norm = (s) => String(s || "")
+        .replace(/[。．]/g, ".")
+        .replace(/[，、]/g, ",")
+        .replace(/[：]/g, ":")
+        .replace(/[；]/g, ";")
+        .replace(/[！]/g, "!")
+        .replace(/[？]/g, "?")
+        .replace(/[（]/g, "(")
+        .replace(/[）]/g, ")")
+        .replace(/\\s+/g, " ")
+        .trim()
+        .toLowerCase();
+      const compact = (s) => norm(s).replace(/[\\s.,:;!?()'"\`]+/g, "");
+      const wanted = norm(${JSON.stringify(text)});
+      const wantedCompact = compact(${JSON.stringify(text)});
       const name = (el) => String(el.innerText || el.value || el.getAttribute("aria-label") || el.getAttribute("title") || "").trim();
-      const usable = nodes.filter((el) => {
+      const isUsable = (el) => {
         if (el.disabled || el.getAttribute("aria-disabled") === "true") return false;
         const box = el.getBoundingClientRect();
         return box.width > 0 && box.height > 0 && name(el) !== "";
-      });
-      const hit = usable.find((el) => name(el).toLowerCase() === wanted)
-        ?? usable.find((el) => name(el).toLowerCase().includes(wanted));
+      };
+      const primary = Array.from(document.querySelectorAll(
+        'a,button,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="option"],[role="checkbox"],[role="radio"],input[type="submit"],input[type="button"],summary,label'
+      )).filter(isUsable);
+      const findHit = (list) =>
+        list.find((el) => norm(name(el)) === wanted)
+        ?? list.find((el) => norm(name(el)).includes(wanted))
+        ?? (wantedCompact ? list.find((el) => compact(name(el)) === wantedCompact) ?? list.find((el) => compact(name(el)).includes(wantedCompact)) : null);
+      let hit = findHit(primary);
+      if (!hit) {
+        const extra = Array.from(document.querySelectorAll('[tabindex]:not([tabindex="-1"]),[data-testid],[onclick],[aria-label]')).filter(isUsable);
+        hit = findHit(extra);
+      }
       if (!hit) return { ok: false, note: "nothing clickable says that" };
       hit.scrollIntoView({ block: "center", inline: "center" });
       hit.click();
@@ -951,10 +979,37 @@ async function runBrowserAction(action, args) {
       if (!field) return { ok: false, note: "no text field is visible" };
       field.scrollIntoView({ block: "center", inline: "center" });
       field.focus();
-      if (field.isContentEditable) {
-        const sel = window.getSelection();
-        if (sel) sel.selectAllChildren(field);
+      const normText = (s) => String(s || "").replace(/\\s+/g, " ").trim();
+      if (field.isContentEditable || (field.getAttribute("role") === "textbox" && field.tagName !== "INPUT" && field.tagName !== "TEXTAREA")) {
+        const probe = normText(value).slice(0, 24);
+        const landed = () => !probe || normText(field.innerText || field.textContent || "").includes(probe);
+        const selectWhole = () => {
+          const sel = window.getSelection();
+          if (!sel) return;
+          const range = document.createRange();
+          range.selectNodeContents(field);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        };
+        selectWhole();
         document.execCommand("insertText", false, value);
+        if (!landed()) {
+          selectWhole();
+          try {
+            field.dispatchEvent(new InputEvent("beforeinput", { inputType: "insertText", data: value, bubbles: true, cancelable: true }));
+          } catch {}
+        }
+        if (!landed()) {
+          selectWhole();
+          try {
+            const dt = new DataTransfer();
+            dt.setData("text/plain", value);
+            field.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+          } catch {}
+        }
+        if (!landed()) {
+          return { ok: false, note: "the rich text editor did not accept the text" };
+        }
       } else {
         const proto = field.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
         const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
@@ -992,13 +1047,20 @@ async function runBrowserAction(action, args) {
   if (action === "press") {
     const current = contents.getURL();
     if (!current || current === "about:blank") return { ok: false, note: "no page is open yet; open one first" };
-    const keyCode = args.key === "Enter" ? "Return" : String(args.key ?? "");
+    const rawKey = String(args.key ?? "");
     const before = contents.getURL();
     const heldBefore = holdsOn(contents);
-    contents.sendInputEvent({ type: "keyDown", keyCode });
-    if (keyCode === "Return") contents.sendInputEvent({ type: "char", keyCode: "\r" });
-    else if (keyCode === "Space") contents.sendInputEvent({ type: "char", keyCode: " " });
-    contents.sendInputEvent({ type: "keyUp", keyCode });
+    if (rawKey === "Ctrl+A") {
+      const modifiers = [process.platform === "darwin" ? "meta" : "control"];
+      contents.sendInputEvent({ type: "keyDown", keyCode: "A", modifiers });
+      contents.sendInputEvent({ type: "keyUp", keyCode: "A", modifiers });
+    } else {
+      const keyCode = rawKey === "Enter" ? "Return" : rawKey;
+      contents.sendInputEvent({ type: "keyDown", keyCode });
+      if (keyCode === "Return") contents.sendInputEvent({ type: "char", keyCode: "\r" });
+      else if (keyCode === "Space") contents.sendInputEvent({ type: "char", keyCode: " " });
+      contents.sendInputEvent({ type: "keyUp", keyCode });
+    }
     await delay(150);
     for (const end = Date.now() + 3000; !contents.isDestroyed() && contents.isLoading() && Date.now() < end;) {
       await delay(100);

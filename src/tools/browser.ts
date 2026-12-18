@@ -80,6 +80,10 @@ const PRESS_KEYS: Readonly<Record<string, string>> = {
   end: "End",
   space: "Space",
   backspace: "Backspace",
+  "ctrl+a": "Ctrl+A",
+  "cmd+a": "Ctrl+A",
+  "meta+a": "Ctrl+A",
+  selectall: "Ctrl+A",
 };
 
 export const BROWSER_TOOL = {
@@ -132,7 +136,7 @@ export const BROWSER_TOOL = {
         },
         key: {
           type: "string",
-          description: "`press`: key to send (`Enter`, `Tab`, `Escape`, `PageDown`, `PageUp`, `ArrowDown`, `ArrowUp`, `Home`, `End`, `Space`, `Backspace`).",
+          description: "`press`: key to send (`Enter`, `Tab`, `Escape`, `PageDown`, `PageUp`, `ArrowDown`, `ArrowUp`, `Home`, `End`, `Space`, `Backspace`, `Ctrl+A`).",
         },
         offset: {
           type: "number",
@@ -330,7 +334,7 @@ export async function runBrowser(args: unknown, options: BrowserOptions): Promis
     }
     const mapped = PRESS_KEYS[row.key.trim().toLowerCase()];
     if (!mapped) {
-      return failure(`unsupported key "${short(row.key, 30)}"; use Enter, Tab, Escape, PageDown, PageUp, ArrowDown, ArrowUp, Home, End, Space, or Backspace.`);
+      return failure(`unsupported key "${short(row.key, 30)}"; use Enter, Tab, Escape, PageDown, PageUp, ArrowDown, ArrowUp, Home, End, Space, Backspace, or Ctrl+A.`);
     }
     key = mapped;
   } else if (row.key !== undefined) {

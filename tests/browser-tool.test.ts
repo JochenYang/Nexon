@@ -535,6 +535,10 @@ test("browser: scroll, press, and read offset validate arguments and forward cle
   assert.deepEqual(JSON.parse(String(pressCalls[0].init.body)), { action: "press", key: "Enter" });
   assert.match(pressed.text, /\[browser\] pressed Enter/);
 
+  const pressedAll = await runBrowser({ action: "press", key: "ctrl+a" }, { bridge, fetch: pressFetch });
+  assert.equal(pressedAll.ok, true, pressedAll.text);
+  assert.deepEqual(JSON.parse(String(pressCalls[1].init.body)), { action: "press", key: "Ctrl+A" });
+
   const badKey = await runBrowser({ action: "press", key: "Ctrl+Alt+Delete" }, { bridge, fetch: pressFetch });
   assert.equal(badKey.ok, false);
 

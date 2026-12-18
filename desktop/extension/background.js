@@ -146,15 +146,37 @@ const readPage = (offset) => {
 };
 
 const clickPage = (text) => {
-  const wanted = String(text || "").trim().toLowerCase();
-  const nodes = Array.from(document.querySelectorAll('a,button,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="option"],[role="checkbox"],[role="radio"],input[type="submit"],input[type="button"],summary,label'));
+  const norm = (s) => String(s || "")
+    .replace(/[。．]/g, ".")
+    .replace(/[，、]/g, ",")
+    .replace(/[：]/g, ":")
+    .replace(/[；]/g, ";")
+    .replace(/[！]/g, "!")
+    .replace(/[？]/g, "?")
+    .replace(/[（]/g, "(")
+    .replace(/[）]/g, ")")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+  const compact = (s) => norm(s).replace(/[\s.,:;!?()'"`]+/g, "");
+  const wanted = norm(text);
+  const wantedCompact = compact(text);
   const name = (el) => String(el.innerText || el.value || el.getAttribute("aria-label") || el.getAttribute("title") || "").trim();
-  const usable = nodes.filter((el) => {
+  const isUsable = (el) => {
     if (el.disabled || el.getAttribute("aria-disabled") === "true") return false;
     const box = el.getBoundingClientRect();
     return box.width > 0 && box.height > 0 && name(el) !== "";
-  });
-  const hit = usable.find((el) => name(el).toLowerCase() === wanted) || usable.find((el) => name(el).toLowerCase().includes(wanted));
+  };
+  const primary = Array.from(document.querySelectorAll('a,button,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="option"],[role="checkbox"],[role="radio"],input[type="submit"],input[type="button"],summary,label')).filter(isUsable);
+  const findHit = (list) =>
+    list.find((el) => norm(name(el)) === wanted)
+    || list.find((el) => norm(name(el)).includes(wanted))
+    || (wantedCompact ? list.find((el) => compact(name(el)) === wantedCompact) || list.find((el) => compact(name(el)).includes(wantedCompact)) : null);
+  let hit = findHit(primary);
+  if (!hit) {
+    const extra = Array.from(document.querySelectorAll('[tabindex]:not([tabindex="-1"]),[data-testid],[onclick],[aria-label]')).filter(isUsable);
+    hit = findHit(extra);
+  }
   if (!hit) return { ok: false, note: "nothing clickable says that" };
   hit.scrollIntoView({ block: "center", inline: "center" });
   hit.click();
@@ -163,6 +185,7 @@ const clickPage = (text) => {
 
 const typePage = (value, label) => {
   const wanted = String(label || "").trim().toLowerCase();
+  const normText = (s) => String(s || "").replace(/\s+/g, " ").trim();
   const fields = Array.from(document.querySelectorAll('input:not([type]),input[type=text],input[type=search],input[type=email],input[type=url],input[type=tel],input[type=password],input[type=number],textarea,[contenteditable="true"],[contenteditable=""],[contenteditable="plaintext-only"],[role="textbox"],[role="searchbox"]')).filter((el) => {
     if (el.disabled || el.readOnly || el.getAttribute("aria-disabled") === "true") return false;
     const box = el.getBoundingClientRect();
@@ -189,16 +212,45 @@ const typePage = (value, label) => {
   if (!field) return { ok: false, note: "no text field is visible" };
   field.scrollIntoView({ block: "center", inline: "center" });
   field.focus();
-  if (field.isContentEditable) {
-    const sel = window.getSelection();
-    if (sel) sel.selectAllChildren(field);
+  if (field.isContentEditable || field.getAttribute("role") === "textbox" && field.tagName !== "INPUT" && field.tagName !== "TEXTAREA") {
+    const probe = normText(value).slice(0, 24);
+    const landed = () => !probe || normText(field.innerText || field.textContent || "").includes(probe);
+    const selectWhole = () => {
+      const sel = window.getSelection();
+      if (!sel) return;
+      const range = document.createRange();
+      range.selectNodeContents(field);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    };
+    selectWhole();
     document.execCommand("insertText", false, value);
+    if (!landed()) {
+      selectWhole();
+      try {
+        field.dispatchEvent(new InputEvent("beforeinput", { inputType: "insertText", data: value, bubbles: true, cancelable: true }));
+      } catch { /* unsupported InputEvent init */ }
+    }
+    if (!landed()) {
+      selectWhole();
+      try {
+        const dt = new DataTransfer();
+        dt.setData("text/plain", value);
+        field.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+      } catch { /* clipboard event unsupported */ }
+    }
+    if (!landed()) {
+      return { ok: false, note: "the rich text editor did not accept the text" };
+    }
   } else {
     const proto = field.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
     const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
     if (setter) setter.call(field, value); else field.value = value;
     field.dispatchEvent(new Event("input", { bubbles: true }));
     field.dispatchEvent(new Event("change", { bubbles: true }));
+    if (field.value !== value && !(field.type === "number" && field.value !== "")) {
+      return { ok: false, note: "the field did not take the text" };
+    }
   }
   return { ok: true };
 };
@@ -214,6 +266,20 @@ const scrollPage = (direction) => {
 
 const pressPage = (key) => {
   const target = document.activeElement || document.body;
+  if (key === "Ctrl+A") {
+    if (typeof target.select === "function") {
+      target.select();
+      return { ok: true };
+    }
+    const sel = window.getSelection();
+    if (sel) {
+      const range = document.createRange();
+      range.selectNodeContents(target.isContentEditable ? target : document.body);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
+    return { ok: true };
+  }
   const init = { key, bubbles: true, cancelable: true };
   target.dispatchEvent(new KeyboardEvent("keydown", init));
   if (key === "Enter" && target.tagName === "INPUT") {
@@ -240,6 +306,7 @@ async function execute(command) {
   const args = command;
   if (action === "open") {
     let tab = await controlledTab("open");
+    const beforeUrl = tab ? String(tab.url || "") : "";
     if (tab && Number.isInteger(tab.id)) {
       try {
         tab = await chrome.tabs.update(tab.id, { url: args.url, active: true });
@@ -265,9 +332,20 @@ async function execute(command) {
       }
     }
     await setControlledTab(tab.id);
-    // Do not wait for the page to finish loading: a slow login or redirect chain would hold the
-    // service worker (and every following command) hostage. `read` reads what is there now.
-    return { ok: true, url: actionUrl(tab, args.url), title: String(tab.title || "").slice(0, 300) };
+    // Give Chrome a short window to commit the new URL so we don't report the previous page's URL
+    // back to the model and cause duplicate `open` calls.
+    for (let i = 0; i < 15; i += 1) {
+      const current = await chrome.tabs.get(tab.id).catch(() => null);
+      if (current) {
+        tab = current;
+        if (current.url && current.url !== beforeUrl && current.url !== "about:blank") break;
+        if (current.status === "complete" && current.url !== beforeUrl) break;
+      }
+      await wait(100);
+    }
+    const reportedUrl = tab.url && tab.url !== beforeUrl ? tab.url : args.url;
+    const reportedTitle = tab.url && tab.url !== beforeUrl ? String(tab.title || "") : "";
+    return { ok: true, url: String(reportedUrl || "").slice(0, 300), title: reportedTitle.slice(0, 300) };
   }
   if (action === "stop") {
     const tab = await controlledTab();
@@ -296,7 +374,8 @@ async function execute(command) {
   }
   if (action === "wait") {
     const wanted = typeof args.text === "string" ? args.text.trim() : "";
-    const timeoutMs = typeof args.timeout_ms === "number" ? Math.max(200, Math.min(10000, Math.round(args.timeout_ms))) : (wanted ? 5000 : 1000);
+    const explicitTimeout = typeof args.timeout_ms === "number" && Number.isFinite(args.timeout_ms);
+    const timeoutMs = explicitTimeout ? Math.max(200, Math.min(10000, Math.round(args.timeout_ms))) : (wanted ? 5000 : 1000);
     const deadline = Date.now() + timeoutMs;
     if (wanted) {
       while (Date.now() < deadline) {
@@ -306,9 +385,16 @@ async function execute(command) {
       }
       return { ok: false, note: `text did not appear within ${timeoutMs} ms` };
     }
+    if (explicitTimeout) {
+      // Honor explicit wait durations even when the main document status is already "complete"
+      // (SPAs, video playback, delayed client rendering).
+      await wait(timeoutMs);
+      const current = await chrome.tabs.get(tab.id).catch(() => tab);
+      return { ok: true, url: actionUrl(current, tab.url) };
+    }
     while (Date.now() < deadline) {
       const current = await chrome.tabs.get(tab.id).catch(() => null);
-      if (current && current.status === "complete") return { ok: true, url: actionUrl(current) };
+      if (current && current.status === "complete" && deadline - Date.now() <= timeoutMs - 200) return { ok: true, url: actionUrl(current) };
       await wait(150);
     }
     return { ok: true, url: actionUrl(tab) };
