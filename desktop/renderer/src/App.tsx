@@ -2,6 +2,7 @@ import { createContext, lazy, memo, Suspense, useCallback, useContext, useEffect
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { MotionConfig, motion, useReducedMotion } from "motion/react";
+import { codeFontFamily, customFontFamily, resolveTerminalFont } from "./lib/fonts";
 import {
   Archive,
   Ban,
@@ -976,6 +977,8 @@ function useAppearance(settings: Record<string, unknown>) {
     apply("messageWidth", settings.message_width, ["narrow", "wide"], "standard");
     apply("messageLineHeight", settings.message_line_height, ["compact", "relaxed"], "default");
     apply("codeFont", settings.code_font, ["cascadia", "jetbrains"], "system");
+    if (customFontFamily(settings.code_font)) root.style.setProperty("--font-code", codeFontFamily(settings.code_font));
+    else root.style.removeProperty("--font-code");
     apply("codeFontSize", settings.code_font_size, ["small", "large"], "default");
     apply("reduceMotion", settings.reduce_motion, ["always"], "system");
     apply("density", settings.density, ["compact", "spacious"], "comfortable");
@@ -4110,7 +4113,7 @@ function Workbench({ settings, changeSetting }: {
                 // The session state is still the previous one until the new one loads; an empty folder
                 // starts no shell, so a switch never opens one in the folder that was left.
                 cwd={session?.id === sessionId ? session.cwd : ""}
-                font={String(settings.terminal_font === "code" ? (settings.code_font ?? "system") : (settings.terminal_font ?? "jetbrains"))}
+                font={resolveTerminalFont(settings.terminal_font, settings.code_font)}
                 onClose={() => setTerminalOpen(false)}
               />
             </Suspense>

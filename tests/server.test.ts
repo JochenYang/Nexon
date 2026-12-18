@@ -551,6 +551,15 @@ test("server: the boot script names the saved theme and language and nothing els
     assert.equal(fallback.terminal_font, "jetbrains");
     assert.equal(fallback.reduce_motion, "system");
     assert.equal(fallback.density, "comfortable");
+    // Installed families travel as `font:<Family>`; malformed or injected values fall back.
+    saveSettings({ code_font: "font:Fira Code", terminal_font: "font:思源黑体" }, home);
+    const installed = running.hub.settings().values as Record<string, unknown>;
+    assert.equal(installed.code_font, "font:Fira Code");
+    assert.equal(installed.terminal_font, "font:思源黑体");
+    saveSettings({ code_font: 'font:Arial"; color: red', terminal_font: "font:<script>" }, home);
+    const refused = running.hub.settings().values as Record<string, unknown>;
+    assert.equal(refused.code_font, "system");
+    assert.equal(refused.terminal_font, "jetbrains");
     // The service's port is new at every start, so the page keeps nothing from the last one: this
     // script is what stops the startup screen from showing the system's theme and the browser's
     // language until the settings arrive. Its values are one of three words and one of the page's

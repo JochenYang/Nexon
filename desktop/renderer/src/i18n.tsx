@@ -469,6 +469,13 @@ const en: Dictionary = {
     stop: "Stop generating",
     commands: "Commands",
   },
+  combobox: {
+    valuePlaceholder: "Select an option",
+    inputLabel: "Search options",
+    inputPlaceholder: "Search…",
+    listLabel: "Options",
+    empty: "No options found.",
+  },
   streamingResponse: {
     copy: "Copy reply",
     copied: "Copied",
@@ -1117,6 +1124,13 @@ export const DICTIONARIES: Record<Locale, Dictionary> = {
       stop: "停止生成",
       commands: "命令",
     },
+    combobox: {
+      valuePlaceholder: "选择一个选项",
+      inputLabel: "搜索选项",
+      inputPlaceholder: "搜索…",
+      listLabel: "选项",
+      empty: "没有找到选项。",
+    },
     streamingResponse: {
       copy: "复制回复",
       copied: "已复制",
@@ -1759,6 +1773,13 @@ export const DICTIONARIES: Record<Locale, Dictionary> = {
       send: "プロンプトを送信",
       stop: "生成を停止",
       commands: "コマンド",
+    },
+    combobox: {
+      valuePlaceholder: "オプションを選択",
+      inputLabel: "オプションを検索",
+      inputPlaceholder: "検索…",
+      listLabel: "オプション",
+      empty: "一致するオプションはありません。",
     },
     streamingResponse: {
       copy: "返信をコピー",
@@ -2403,6 +2424,13 @@ export const DICTIONARIES: Record<Locale, Dictionary> = {
       stop: "생성 중지",
       commands: "명령",
     },
+    combobox: {
+      valuePlaceholder: "옵션 선택",
+      inputLabel: "옵션 검색",
+      inputPlaceholder: "검색…",
+      listLabel: "옵션",
+      empty: "일치하는 옵션이 없습니다.",
+    },
     streamingResponse: {
       copy: "답변 복사",
       copied: "복사됨",
@@ -3046,6 +3074,13 @@ export const DICTIONARIES: Record<Locale, Dictionary> = {
       stop: "Arrêter la génération",
       commands: "Commandes",
     },
+    combobox: {
+      valuePlaceholder: "Choisir une option",
+      inputLabel: "Rechercher des options",
+      inputPlaceholder: "Rechercher…",
+      listLabel: "Options",
+      empty: "Aucune option trouvée.",
+    },
     streamingResponse: {
       copy: "Copier la réponse",
       copied: "Copié",
@@ -3688,6 +3723,13 @@ export const DICTIONARIES: Record<Locale, Dictionary> = {
       send: "Enviar prompt",
       stop: "Detener generación",
       commands: "Comandos",
+    },
+    combobox: {
+      valuePlaceholder: "Elige una opción",
+      inputLabel: "Buscar opciones",
+      inputPlaceholder: "Buscar…",
+      listLabel: "Opciones",
+      empty: "No se encontraron opciones.",
     },
     streamingResponse: {
       copy: "Copiar respuesta",

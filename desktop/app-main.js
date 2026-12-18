@@ -6,7 +6,7 @@
 // settings and credentials live under `~/.nexon`.
 const { app, BrowserWindow, Menu, dialog, ipcMain, shell, nativeImage, nativeTheme, clipboard, screen,
   globalShortcut, session, protocol, crashReporter } = require("electron");
-const { spawn } = require("node:child_process");
+const { spawn, execFileSync } = require("node:child_process");
 const dns = require("node:dns");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -1609,6 +1609,58 @@ function createWindow(url) {
 }
 
 ipcMain.handle("pick-folder", (event) => { assertTrusted(event); return pickFolder(); });
+
+// The faces installed on this machine, for the Appearance page's font pickers. The list is read
+// once per run from the system's own font registry/database; only family names travel, never files.
+const FONT_STYLE_SUFFIX = /\s+(?:Bold Italic|Bold Oblique|Light Italic|Medium Italic|Heavy Italic|Semi ?Bold|Extra ?Light|Extra ?Bold|Regular|Italic|Oblique|Bold|Light|Medium|Thin|Heavy)$/i;
+let systemFontsCache = null;
+function normalizeFontFamily(raw) {
+  const original = String(raw ?? "").trim();
+  let name = original.replace(/\s*\((?:TrueType|OpenType|All res|TrueType Collection|Variable)\)\s*$/i, "").trim();
+  if (!name) return "";
+  let previous;
+  do {
+    previous = name;
+    name = name.replace(FONT_STYLE_SUFFIX, "").trim();
+  } while (name && name !== previous);
+  return name || original;
+}
+function listSystemFonts() {
+  if (systemFontsCache) return systemFontsCache;
+  const names = new Set();
+  const add = (raw) => {
+    const name = normalizeFontFamily(raw);
+    if (name && name.length <= 80) names.add(name);
+  };
+  try {
+    if (process.platform === "win32") {
+      for (const root of ["HKLM", "HKCU"]) {
+        let output = "";
+        try {
+          output = execFileSync("reg", ["query", `${root}\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts`], {
+            encoding: "utf8", timeout: 5000, windowsHide: true, stdio: ["ignore", "pipe", "ignore"],
+          });
+        } catch { /* a root that has no font table contributes none */ }
+        for (const line of output.split(/\r?\n/)) {
+          const match = /^\s{4}(.+?)\s{2,}REG_SZ\s+/.exec(line);
+          if (match) add(match[1]);
+        }
+      }
+    } else if (process.platform === "linux") {
+      try {
+        const output = execFileSync("fc-list", [":", "family"], {
+          encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"],
+        });
+        for (const line of output.split(/\r?\n/)) {
+          for (const part of line.split(",")) add(part);
+        }
+      } catch { /* fc-list absent: built-in choices remain */ }
+    }
+  } catch { /* an unreadable list leaves the built-in choices */ }
+  systemFontsCache = [...names].sort((a, b) => a.localeCompare(b));
+  return systemFontsCache;
+}
+ipcMain.handle("fonts:list", (event) => (trusted(event) ? listSystemFonts() : []));
 
 // The extra windows. The file window is opened by the main window only; the quick window and the
 // target it asks about may also come from the quick window itself. There is no approval window:

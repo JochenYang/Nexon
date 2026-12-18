@@ -1302,11 +1302,9 @@ export class WebHub {
         theme_preset: s.theme_preset === "frost" || s.theme_preset === "moss" || s.theme_preset === "dusk" ? s.theme_preset : "warm",
         message_width: s.message_width === "narrow" || s.message_width === "wide" ? s.message_width : "standard",
         message_line_height: s.message_line_height === "compact" || s.message_line_height === "relaxed" ? s.message_line_height : "default",
-        code_font: s.code_font === "cascadia" || s.code_font === "jetbrains" ? s.code_font : "system",
+        code_font: fontChoice(s.code_font, ["system", "cascadia", "jetbrains"], "system"),
         code_font_size: s.code_font_size === "small" || s.code_font_size === "large" ? s.code_font_size : "default",
-        terminal_font: s.terminal_font === "code" || s.terminal_font === "cascadia" || s.terminal_font === "system" || s.terminal_font === "jetbrains"
-          ? s.terminal_font
-          : "jetbrains",
+        terminal_font: fontChoice(s.terminal_font, ["code", "system", "cascadia", "jetbrains"], "jetbrains"),
         reduce_motion: s.reduce_motion === "always" ? "always" : "system",
         density: s.density === "compact" || s.density === "spacious" ? s.density : "comfortable",
         keybindings: s.keybindings && typeof s.keybindings === "object" && !Array.isArray(s.keybindings)
@@ -1819,6 +1817,16 @@ const PAGE_LANGUAGES = new Set(["en", "zh-CN", "ja", "ko", "fr", "es"]);
 
 /** The one query the settings page's "test" button sends, so a result is comparable over time. */
 const SEARCH_TEST_QUERY = "what is the Model Context Protocol";
+
+const CUSTOM_FONT_VALUE = /^font:[\p{L}\p{N}][\p{L}\p{N} ._+-]{0,79}$/u;
+
+/** A font setting: a known built-in word or an installed family stored as `font:<Family>`. */
+function fontChoice(value: unknown, allowed: readonly string[], fallback: string): string {
+  if (typeof value === "string" && (allowed.includes(value) || (value.startsWith("font:") && CUSTOM_FONT_VALUE.test(value)))) {
+    return value;
+  }
+  return fallback;
+}
 
 /**
  * What the page needs before its first frame: the saved theme and the saved language. The

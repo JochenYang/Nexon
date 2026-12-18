@@ -27,6 +27,8 @@ export interface DesktopBridge {
   clipboardReadText?: () => Promise<string>;
   clipboardWriteText?: (text: string) => Promise<void>;
   pickFolder?: () => Promise<string | null>;
+  /** Family names of the fonts installed on this machine, for the appearance font pickers. */
+  listFonts?: () => Promise<string[]>;
   /** The folder the service was started in: where a conversation from the empty page begins. */
   lastFolder?: () => Promise<string | null>;
   onCommand?: (listener: (name: string, value?: unknown) => void) => void;

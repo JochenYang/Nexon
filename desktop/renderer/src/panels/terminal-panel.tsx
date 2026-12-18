@@ -31,6 +31,7 @@ import { Button } from "@/components/motion/button";
 import { TooltipButton } from "@/components/tooltip-button";
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from "@/components/motion/context-menu";
 import { cn } from "@/lib/utils";
+import { terminalFontFamily } from "@/lib/fonts";
 import { api } from "../api";
 import { bridge } from "../TitleBar";
 import { PanelError, PanelLoading, errorText } from "./shared";
@@ -39,16 +40,6 @@ import { usePanelStrings } from "./use-panel-strings";
 /** How often the panel asks for what the shell wrote, when the stream is not available. */
 const POLL_MS = 400;
 const FONT_SIZE = 12;
-
-/** The faces the Appearance page offers for the terminal; "code" is resolved by the app before it gets here. */
-function terminalFontFamily(font: string | undefined): string {
-  const stacks: Record<string, string> = {
-    system: "ui-monospace, 'SF Mono', 'Cascadia Mono', Menlo, Consolas, monospace",
-    cascadia: "'Cascadia Code', 'Cascadia Mono', ui-monospace, Menlo, Consolas, monospace",
-    jetbrains: "'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace",
-  };
-  return stacks[font ?? "system"] ?? stacks.system;
-}
 
 /** The page may not read the clipboard itself: both directions go through the shell bridge. */
 const bridgeClipboard: IClipboardProvider = {

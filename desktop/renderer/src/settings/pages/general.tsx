@@ -5,9 +5,13 @@
 import { useEffect, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { Check } from "lucide-react";
 import { Button } from "@/components/motion/button";
+import {
+  Combobox, ComboboxContent, ComboboxGroup, ComboboxInput, ComboboxItem, ComboboxLabel, ComboboxList, ComboboxTrigger, ComboboxValue,
+} from "@/components/motion/combobox";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/motion/select";
 import { Switch } from "@/components/motion/switch";
 import { cn } from "@/lib/utils";
+import { customFontFamily } from "@/lib/fonts";
 import { LOCALES, LOCALE_NAMES } from "../../i18n";
 import { bridge } from "../../TitleBar";
 import { Card, Input, Keys, Row } from "../shared";
@@ -335,8 +339,70 @@ const PALETTES: {
   { id: "dusk", label: "paletteDusk", light: { bg: "#faf7fb", side: "#f3ecf6", accent: "#e7c6f2" }, dark: { bg: "#15111c", side: "#181320", accent: "#e7c6f2" } },
 ];
 
+/** One picker for a font setting: built-in choices first, then the families installed on this machine. */
+function FontCombobox({ value, onChange, label, placeholder, options, systemFonts, testId }: {
+  value: string;
+  onChange: (value: string) => void;
+  label: string;
+  /** Shown when the saved value names nothing offered. */
+  placeholder: string;
+  options: { value: string; label: string }[];
+  systemFonts: string[];
+  testId: string;
+}) {
+  const { t } = useSettingsStrings();
+  // A saved family that is no longer installed stays listed, so the choice is visible and can be changed.
+  const current = customFontFamily(value);
+  const families = current && !systemFonts.includes(current) ? [current, ...systemFonts] : systemFonts;
+  return (
+    <div data-testid={testId} className="w-56">
+      <Combobox value={value} onValueChange={onChange} className="w-full">
+        <ComboboxTrigger className="h-8 min-w-0 rounded-lg px-2 text-body">
+          <ComboboxValue placeholder={placeholder} />
+        </ComboboxTrigger>
+        <ComboboxContent side="bottom" align="end" className="w-64">
+          <div className="p-2 pb-0">
+            <ComboboxInput
+              aria-label={label}
+              placeholder={t("fontSearch")}
+              className="h-8 text-body"
+              wrapperClassName="min-w-0 rounded-lg border border-border bg-background px-2"
+            />
+          </div>
+          <ComboboxList ariaLabel={label}>
+            <ComboboxGroup>
+              <ComboboxLabel>{t("codeFontBuiltIn")}</ComboboxLabel>
+              {options.map((row) => (
+                <ComboboxItem key={row.value} value={row.value} textValue={row.label}>{row.label}</ComboboxItem>
+              ))}
+            </ComboboxGroup>
+            {families.length > 0 ? (
+              <ComboboxGroup>
+                <ComboboxLabel>{t("codeFontInstalled")}</ComboboxLabel>
+                {families.map((family) => (
+                  <ComboboxItem key={family} value={`font:${family}`} textValue={family}>{family}</ComboboxItem>
+                ))}
+              </ComboboxGroup>
+            ) : null}
+          </ComboboxList>
+        </ComboboxContent>
+      </Combobox>
+    </div>
+  );
+}
+
 export function AppearancePage({ settings, change }: ChoicePageProps) {
   const { t } = useSettingsStrings();
+  const [fonts, setFonts] = useState<string[]>([]);
+  useEffect(() => {
+    let alive = true;
+    void bridge()?.listFonts?.()
+      .then((rows) => {
+        if (alive && Array.isArray(rows)) setFonts(rows.filter((row): row is string => typeof row === "string" && row.length > 0));
+      })
+      .catch(() => undefined);
+    return () => { alive = false; };
+  }, []);
   const palette = typeof settings.theme_preset === "string" && PALETTES.some((row) => row.id === settings.theme_preset)
     ? String(settings.theme_preset)
     : "warm";
@@ -374,6 +440,10 @@ export function AppearancePage({ settings, change }: ChoicePageProps) {
                 key={row.id}
                 variant="outline"
                 size="sm"
+                // A palette card is large and clicked once: a gentle 1.5% press that settles in
+                // 80 ms reads as feedback, while the shared spring made the click feel late.
+                pressScale={0.985}
+                transition={{ duration: 0.08 }}
                 data-testid={`palette-${row.id}`}
                 aria-pressed={selected}
                 className={cn("h-auto w-full flex-col items-stretch gap-2 rounded-lg px-2 py-2 font-normal", selected && "border-foreground")}
@@ -427,14 +497,19 @@ export function AppearancePage({ settings, change }: ChoicePageProps) {
 
       <Card title={t("cardCode")}>
         <Row label={t("codeFont")} hint={t("codeFontHint")}>
-          <Select value={String(settings.code_font ?? "system")} onValueChange={(value) => change("code_font", value)}>
-            <SelectTrigger compact className="w-52" aria-label={t("codeFont")} data-testid="code-font-select"><SelectValue /></SelectTrigger>
-            <SelectContent>
-              <SelectItem value="system">{t("codeFontSystem")}</SelectItem>
-              <SelectItem value="cascadia">{t("codeFontCascadia")}</SelectItem>
-              <SelectItem value="jetbrains">{t("codeFontJetBrains")}</SelectItem>
-            </SelectContent>
-          </Select>
+          <FontCombobox
+            value={String(settings.code_font ?? "system")}
+            onChange={(value) => change("code_font", value)}
+            label={t("codeFont")}
+            placeholder={t("codeFontSystem")}
+            options={[
+              { value: "system", label: t("codeFontSystem") },
+              { value: "cascadia", label: t("codeFontCascadia") },
+              { value: "jetbrains", label: t("codeFontJetBrains") },
+            ]}
+            systemFonts={fonts}
+            testId="code-font-select"
+          />
         </Row>
         <Row label={t("codeFontSize")} hint={t("codeFontSizeHint")}>
           <Select value={String(settings.code_font_size ?? "default")} onValueChange={(value) => change("code_font_size", value)}>
@@ -447,15 +522,20 @@ export function AppearancePage({ settings, change }: ChoicePageProps) {
           </Select>
         </Row>
         <Row label={t("terminalFont")} hint={t("terminalFontHint")}>
-          <Select value={String(settings.terminal_font ?? "jetbrains")} onValueChange={(value) => change("terminal_font", value)}>
-            <SelectTrigger compact className="w-52" aria-label={t("terminalFont")} data-testid="terminal-font-select"><SelectValue /></SelectTrigger>
-            <SelectContent>
-              <SelectItem value="jetbrains">{t("codeFontJetBrains")}</SelectItem>
-              <SelectItem value="cascadia">{t("codeFontCascadia")}</SelectItem>
-              <SelectItem value="system">{t("codeFontSystem")}</SelectItem>
-              <SelectItem value="code">{t("terminalFontCode")}</SelectItem>
-            </SelectContent>
-          </Select>
+          <FontCombobox
+            value={String(settings.terminal_font ?? "jetbrains")}
+            onChange={(value) => change("terminal_font", value)}
+            label={t("terminalFont")}
+            placeholder={t("codeFontJetBrains")}
+            options={[
+              { value: "jetbrains", label: t("codeFontJetBrains") },
+              { value: "cascadia", label: t("codeFontCascadia") },
+              { value: "system", label: t("codeFontSystem") },
+              { value: "code", label: t("terminalFontCode") },
+            ]}
+            systemFonts={fonts}
+            testId="terminal-font-select"
+          />
         </Row>
       </Card>
 
