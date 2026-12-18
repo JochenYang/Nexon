@@ -107,6 +107,8 @@ linux:
       arch: [x64]
   category: Development
   icon: desktop/build/icon.png
+  # The deb target needs a maintainer; the root package.json has no author e-mail.
+  maintainer: JochenYang <JochenYang@users.noreply.github.com>
 
 # The feed baked into resources/app-update.yml. The app points at ModelScope first and falls back
 # to GitHub Releases, or follows `NEXON_UPDATE_URL` / `update_url` in settings at run time.
