@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Nexon</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="head">
+    <img src="icons/icon32.png" alt="" width="20" height="20">
+    <strong>Nexon</strong>
+    <span id="status" class="status">Connecting</span>
+  </header>
+  <section class="card">
+    <p class="label">Shared tab</p>
+    <p id="tab-title" class="value">No tab is shared with Nexon.</p>
+    <p id="tab-url" class="url"></p>
+  </section>
+  <div class="actions">
+    <button id="share" type="button">Share current tab</button>
+    <button id="stop" type="button">Stop sharing</button>
+    <button id="reconnect" type="button">Reconnect</button>
+  </div>
+  <p id="error" class="error"></p>
+  <script src="popup.js"></script>
+</body>
+</html>

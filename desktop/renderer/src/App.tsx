@@ -5239,7 +5239,7 @@ function StepRow({ item }: { item: ToolRow }) {
                     picture in the conversation. */}
                 {item.image ? (
                   <div className="mt-1" data-testid="tool-image">
-                    <PreviewImage src={item.image} alt={t("toolImage")} path={item.target} className="max-h-24 w-auto max-w-48 rounded-md border border-border bg-muted object-contain" />
+                    <PreviewImage src={item.image} alt={item.target || t("imagePreview")} path={item.target} className="max-h-24 w-auto max-w-48 rounded-md border border-border bg-muted object-contain" />
                   </div>
                 ) : (
                   // A read of a picture from before the row carried its bytes: the file is still on

@@ -245,7 +245,7 @@ export interface BuiltinToolOptions {
   /** The scheduler `schedule` drives, when this session has one. */
   schedule?: ScheduleToolOptions;
   /** The desktop app's browser bridge, when this service was started by the desktop app. */
-  browser?: { bridge: BrowserBridge | null; fetch?: typeof fetch; enabled?: boolean };
+  browser?: { bridge: BrowserBridge | null; fetch?: typeof fetch; enabled?: boolean; target?: string };
   /**
    * The computer tool's executor seam and its per-turn budget box. The box is the caller's:
    * the agent holds one across a turn and zeroes it when the person's next message starts.

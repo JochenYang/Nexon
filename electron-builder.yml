@@ -22,6 +22,7 @@ files:
   - desktop/main.js
   - desktop/app-main.js
   - desktop/browser-guard.js      # where the built-in browser's page may go; tests/packaging.test.ts checks the list
+  - desktop/browser-extension.js  # optional Chrome / Edge extension bridge
   - desktop/browser-import.js     # copies and decrypts the system browsers' sign-in state into the built-in browser
   - desktop/code-cache.js
   - desktop/diagnostics.js
@@ -37,6 +38,7 @@ files:
   - desktop/overlay-preload.js
   - desktop/overlay.html
   - desktop/build/icon.png
+  - desktop/extension/**          # optional browser extension copied on install
   - dist/**                       # the compiled CLI the shell runs as `nexon web --background`
   - desktop/renderer/dist/**      # the built page
   - node_modules/**                # production dependencies only (devDependencies are not packed)

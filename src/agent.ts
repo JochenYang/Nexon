@@ -857,7 +857,7 @@ export class Agent {
   /** The fingerprint of the last main request, for classifying the next one's prefix. */
   private lastPrefix: RequestFingerprint | null = null;
   /** Settings that decide which tools a turn offers, read once per turn; null until first read. */
-  private toolSettingsCache: { disabled: Set<string>; wholeDenied: Set<string>; websearchSwitch: boolean; review: boolean; browser: boolean; computer: boolean } | null = null;
+  private toolSettingsCache: { disabled: Set<string>; wholeDenied: Set<string>; websearchSwitch: boolean; review: boolean; browser: boolean; browserTarget: string; computer: boolean } | null = null;
   /** The tool list built with those settings; rebuilt when the loaded set or the model changes. */
   private toolsCache: { key: string; value: unknown[] } | null = null;
   /** The plan as of the last reply that carried a valid ```todo block. */  private currentTodos: TodoItem[] = [];
@@ -1054,7 +1054,7 @@ export class Agent {
    * other per-turn settings. Reading `settings.json` on every `tools()`/`offers()` call was a
    * synchronous disk read for each tool round.
    */
-  private toolSettings(): { disabled: Set<string>; wholeDenied: Set<string>; websearchSwitch: boolean; review: boolean; browser: boolean; computer: boolean } {
+  private toolSettings(): { disabled: Set<string>; wholeDenied: Set<string>; websearchSwitch: boolean; review: boolean; browser: boolean; browserTarget: string; computer: boolean } {
     if (this.toolSettingsCache !== null) return this.toolSettingsCache;
     const s = loadSettings(this.home);
     const raw = s.disabled_tools;
@@ -1077,6 +1077,9 @@ export class Agent {
       review: this.allowedTools === null && this.depth === 0 && s.review_mode === "on_demand"
         && typeof s.review_model === "string" && s.review_model.trim().length > 0,
       browser: this.browser.bridge !== null && s.browser_enabled !== false,
+      browserTarget: s.browser_backend === "chrome" || s.browser_backend === "edge" || s.browser_backend === "auto"
+        ? s.browser_backend
+        : "builtin",
       computer: s.computer_enabled !== false,
     };
     this.toolSettingsCache = cache;
@@ -2054,7 +2057,7 @@ export class Agent {
         schedule: this.sessionKind === "assistant"
           ? { scheduler: this.scheduler, home: this.home, defaultWorkdir: this.cfg.workdir }
           : undefined,
-        browser: { ...this.browser, enabled: this.toolSettings().browser },
+        browser: { ...this.browser, enabled: this.toolSettings().browser, target: this.toolSettings().browserTarget },
         computer: {
           budget: this.computerBudget,
           enabled: this.toolSettings().computer,
@@ -4390,15 +4393,18 @@ export class Agent {
         if (reply.content) lastReply = reply.content;
 
         // Stall guard: novelty + workspace change, not mere read-only-ness.
-        // Only walk the workspace when the cheap novelty check says "no progress".
-        const novel = turnCommands.some((c) => !this.progress.hasSeen(commandShape(c)));
-        const workspaceChanged = novel ? true : this.workspace.changed();
-        const verdict = this.progress.observe({
-          commands: turnCommands,
-          transcriptShrank: shrank,
-          workspaceChanged,
-          failures: this.turnFailures,
-        });
+        // Only walk the workspace when the guard is enabled and the cheap novelty check says "no progress".
+        let verdict: "ok" | "warn" | "stop" = "ok";
+        if (this.cfg.stallThreshold > 0) {
+          const novel = turnCommands.some((c) => !this.progress.hasSeen(commandShape(c)));
+          const workspaceChanged = novel ? true : this.workspace.changed();
+          verdict = this.progress.observe({
+            commands: turnCommands,
+            transcriptShrank: shrank,
+            workspaceChanged,
+            failures: this.turnFailures,
+          });
+        }
         if (verdict === "warn") {
           this.meta.stallWarnings++;
           this.observe("stall_warning", { streak: this.progress.streak, threshold: this.cfg.stallThreshold });

@@ -1013,7 +1013,7 @@ export const DICTIONARIES: Record<Locale, Dictionary> = {
       cmdCompact: "压缩上下文",
       cmdInit: "初始化",
       cmdTeamDesc: "开启或使用 Agent 团队：把任务交给持久 Worker 会话",
-      cmdBrowserDesc: "使用内置浏览器完成网页任务（不使用电脑控制）",
+      cmdBrowserDesc: "使用浏览器完成网页任务（按设置走扩展或内置浏览器，不走电脑控制）",
       cmdComputerDesc: "控制桌面图形程序或桌面浏览器",
       cmdGoalDesc: "为当前对话持续保留一个目标，并按设定的上限推进",
       cmdCompactDesc: "让模型总结当前对话并压缩上下文",

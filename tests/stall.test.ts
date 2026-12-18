@@ -81,6 +81,26 @@ test("stall: does NOT trigger for a legitimate read-only analysis task that fini
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test("stall: disabled by default when config does not set stallThreshold", async () => {
+  const dir = tmp();
+  const session = path.join(dir, "s");
+  fs.writeFileSync(path.join(dir, "note.txt"), "x\n", "utf8");
+  const scripts: ModelReply[] = [
+    ...Array.from({ length: 8 }, (_, i) => reply(null, [readCmd("cat note.txt", `d${i}`)])),
+    reply("finished normally"),
+  ];
+  const provider = new ScriptProvider(scripts);
+  const agent = new Agent({
+    sessionDir: session, task: "repeat reads", provider,
+    configOverride: { workdir: dir, maxTurns: 20 },
+  });
+  const result = await agent.run();
+  assert.equal(result.status, "done");
+  assert.equal(result.meta.stallWarnings, 0);
+  assert.equal(result.reply, "finished normally");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test("stall: writing commands reset the counter (a working agent is never stalled)", async () => {
   const dir = tmp();
   const session = path.join(dir, "s");

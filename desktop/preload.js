@@ -50,7 +50,13 @@ contextBridge.exposeInMainWorld("nexonDesktop", {
   // The built-in browser's page is a webview the renderer owns; a link meant for the outside is
   // handed to the system browser.
   openExternal: (url) => ipcRenderer.invoke("open-external", String(url ?? "")),
+  openImageSystem: (payload) => ipcRenderer.invoke("open-image-system", payload),
   clearBrowserData: () => ipcRenderer.invoke("browser-clear-data"),
+  browserExtensionStatus: () => ipcRenderer.invoke("browser-extension-status"),
+  browserExtensionInstall: (browser) => ipcRenderer.invoke("browser-extension-install", String(browser ?? "")),
+  browserExtensionUninstall: (browser) => ipcRenderer.invoke("browser-extension-uninstall", String(browser ?? "")),
+  browserExtensionOpenPage: (browser) => ipcRenderer.invoke("browser-extension-open-page", String(browser ?? "")),
+  browserExtensionOpenFolder: (browser) => ipcRenderer.invoke("browser-extension-open-folder", String(browser ?? "")),
   pickFile: () => ipcRenderer.invoke("pick-file"),
   // The shell's own windows: a small always-on-top launcher, and a read-only view of a file. The
   // file is fetched by the page over the local API; the shell never reads a path itself, and the

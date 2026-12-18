@@ -1248,6 +1248,9 @@ export class WebHub {
         progress_updates: s.progress_updates ?? true,
         computer_enabled: s.computer_enabled !== false,
         browser_enabled: s.browser_enabled !== false,
+        browser_backend: s.browser_backend === "chrome" || s.browser_backend === "edge" || s.browser_backend === "auto"
+          ? s.browser_backend
+          : "builtin",
         review_model: typeof s.review_model === "string" ? s.review_model : "",
         review_provider: typeof s.review_provider === "string" ? s.review_provider : "",
         review_mode: typeof s.review_mode === "string" ? s.review_mode : "off",
@@ -2841,7 +2844,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       "auto_compact_threshold", "model_max_retries", "model_retry_budget_s",
       "font_scale", "theme_preset", "message_width", "message_line_height", "code_font",
       "code_font_size", "terminal_font", "reduce_motion", "density",
-      "keybindings", "update_channel", "update_url", "computer_enabled", "browser_enabled", "developer_mode",
+      "keybindings", "update_channel", "update_url", "computer_enabled", "browser_enabled", "browser_backend", "developer_mode",
       "review_model", "review_provider", "review_mode", "review_every_steps", "auto_review_approvals",
       "token_budget", "tool_policies",
     ]);

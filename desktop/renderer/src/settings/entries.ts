@@ -259,7 +259,12 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["cardBrowser", ["browser", "web", "page", "浏览器", "网页"]],
     ["browserEnabled", ["browser", "web", "allow", "enable", "允许", "浏览器"], "cardBrowser"],
     ["browserEnabledHint", ["browser", "login", "登录态"], "cardBrowser"],
+    ["browserBackend", ["browser", "default", "target", "默认", "浏览器"], "cardBrowser"],
+    ["browserBackendHint", ["browser", "default", "target", "默认", "浏览器"], "cardBrowser"],
     ["browserClearData", ["browser", "clear", "cache", "data", "清除", "缓存"], "cardBrowser"],
+    ["extensionTitle", ["extension", "chrome", "edge", "扩展", "浏览器"]],
+    ["extensionChrome", ["chrome", "extension", "扩展"], "extensionTitle"],
+    ["extensionEdge", ["edge", "extension", "扩展"], "extensionTitle"],
   ]),
   ...page("sessions", "tools.tsx", [
     ["cardArchived", ["archive", "conversation", "归档", "会话"]],

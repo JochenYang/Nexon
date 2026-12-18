@@ -1,0 +1,30 @@
+{
+  "manifest_version": 3,
+  "name": "Nexon",
+  "version": "0.2.7",
+  "description": "Let Nexon use a shared Chrome or Edge tab.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuBmfPGDA8P1pu+XOlFPzNuy/o4nAO90DFk3gmYfBmDyYoC9V6j2CljPtHwstDWRlx80h7wWFpebSo2P3hrTWJsss71Odxr5k3PvI5F3xYw3Vv17yx2t3Wq5Q3Nkh5EocWEK7q7T2J8gpoxk21cvB4yVGGsQk2pCQ8g6IqSAkxcFzmANYULiRn4iZ82wyLcOAxUca8a2P2RmtcvaTfi2PJfFaYe7mqfDgQNc0AgNyrGGSjxdZBUzi1rzEq1p1hXUO+1SENCHiK9mTqAd5CeKNpzjDFkPARK5YUwnY48hGrxtcKZOBaqgyez6gVc3yv2cYI3NsIevShIBQ7u+ioiQ71QIDAQAB",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "Nexon",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "permissions": ["tabs", "scripting", "storage", "activeTab", "alarms"],
+  "host_permissions": ["<all_urls>"],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'"
+  }
+}

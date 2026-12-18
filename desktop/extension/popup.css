@@ -1,0 +1,21 @@
+body {
+  margin: 0;
+  width: 300px;
+  padding: 12px;
+  font: 13px/1.45 "Segoe UI", system-ui, sans-serif;
+  color: #23262d;
+  background: #fbfaf5;
+}
+.head { display: flex; align-items: center; gap: 6px; margin-bottom: 10px; }
+.head strong { font-size: 14px; }
+.status { margin-left: auto; font-size: 11px; color: #666e7b; }
+.status.connected { color: #0b8f47; }
+.card { padding: 8px 10px; border: 1px solid #d5dbe4; border-radius: 8px; background: #fffefb; }
+.label { margin: 0 0 4px; font-size: 11px; color: #666e7b; text-transform: uppercase; letter-spacing: 0.04em; }
+.value { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
+.url { margin: 3px 0 0; font-size: 11px; color: #666e7b; overflow-wrap: anywhere; }
+.actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+button { flex: 1 1 40%; padding: 6px 8px; font: inherit; border: 1px solid #d5dbe4; border-radius: 7px; background: #fffefb; color: #23262d; cursor: pointer; }
+button:hover { background: #f1efe6; }
+button.primary { background: #23262d; border-color: #23262d; color: #fbfaf5; }
+.error { margin: 8px 0 0; min-height: 16px; font-size: 11px; color: #b3261e; overflow-wrap: anywhere; }

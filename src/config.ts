@@ -10,11 +10,11 @@ const DEFAULTS: Config = {
   bashTimeoutS: 120,
   toolOutputMaxChars: 40000,
   contextWindow: 0,
-  // No loop-iteration cap by default: a long task runs until it finishes, stalls, or hits a
-  // budget the person set. An explicit maxTurns (config or --max-turns) still bounds a run.
+  // No loop-iteration or stall cap by default: tasks run until the model finishes or the user stops them.
+  // Explicit maxTurns / stallThreshold values in config or --max-turns still apply when set.
   maxTurns: 0,
   maxCostUsd: null,
-  stallThreshold: 3,
+  stallThreshold: 0,
   stallHardStop: 0, // derived: max(threshold+1, threshold*2)
   stallForceFinal: true,
   stallFinalTimeoutMs: 60_000,

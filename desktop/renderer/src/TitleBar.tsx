@@ -15,6 +15,34 @@ import {
 } from "@/components/motion/dropdown-menu";
 import { cn } from "@/lib/utils";
 
+export interface BrowserExtensionStatus {
+  port: number;
+  extensionId: string;
+  source: string;
+  browsers: Array<{
+    id: "chrome" | "edge";
+    name: string;
+    installed: boolean;
+    executable: string;
+    extensionInstalled: boolean;
+    extensionPath: string;
+    connected: boolean;
+    version: string;
+    connectedAt: number;
+  }>;
+}
+
+export interface BrowserExtensionInstallResult {
+  ok: boolean;
+  note?: string;
+  browser?: "chrome" | "edge";
+  path?: string;
+  extensionId?: string;
+  guide?: string;
+  /** The browser was started with the unpacked extension flag (Edge only, when it was closed). */
+  autoLoad?: boolean;
+}
+
 /** What the shell gives the page for its own window chrome. Everything is optional: the browser has none of it. */
 export interface DesktopBridge {
   platform?: string;
@@ -29,6 +57,11 @@ export interface DesktopBridge {
   pickFolder?: () => Promise<string | null>;
   /** Family names of the fonts installed on this machine, for the appearance font pickers. */
   listFonts?: () => Promise<string[]>;
+  browserExtensionStatus?: () => Promise<BrowserExtensionStatus>;
+  browserExtensionInstall?: (browser: "chrome" | "edge") => Promise<BrowserExtensionInstallResult>;
+  browserExtensionUninstall?: (browser: "chrome" | "edge") => Promise<{ ok: boolean; note?: string }>;
+  browserExtensionOpenPage?: (browser: "chrome" | "edge") => Promise<{ ok: boolean; note?: string }>;
+  browserExtensionOpenFolder?: (browser: "chrome" | "edge") => Promise<{ ok: boolean; note?: string }>;
   /** The folder the service was started in: where a conversation from the empty page begins. */
   lastFolder?: () => Promise<string | null>;
   onCommand?: (listener: (name: string, value?: unknown) => void) => void;

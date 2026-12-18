@@ -16,6 +16,7 @@ const os = require("node:os");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const diagnostics = require("./diagnostics");
+const { createExtensionBridge } = require("./browser-extension");
 const {
   browserAddress, isAddressLiteral, privateAddress, pageNavigationRefused,
   openLanded, openLoadFailed, historyStepRefused, historyStepOutcome,
@@ -115,6 +116,8 @@ let allowedOrigin = null;
 let browserContents = null;
 let browserServer = null;
 let browserToken = null;
+// The optional Chrome / Edge extension bridge. Created on first need, listens only on loopback.
+let extensionBridge = null;
 const BROWSER_PARTITION = "persist:nexon-browser";
 // How many navigations the rule has held on each page, for `open` to tell a held redirect from a
 // failed load: both end the load with the same error.
@@ -1085,7 +1088,19 @@ function startBrowserControl() {
       let args = null;
       try { args = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { return reply(400, { ok: false, note: "the body is not JSON" }); }
       if (!args || typeof args !== "object" || Array.isArray(args)) return reply(400, { ok: false, note: "the body is not an object" });
-      void runBrowserAction(args.action, args).then(
+      const target = typeof args.target === "string" ? args.target : "builtin";
+      const run = async () => {
+        if (args.action !== "computer_overlay" && (target === "chrome" || target === "edge" || target === "auto")) {
+          ensureExtensionBridge();
+          if (target === "auto" && extensionBridge?.hasClient()) {
+            const answer = await extensionBridge.request(args, "auto");
+            if (answer?.ok || !/no .*extension is connected/i.test(String(answer?.note || ""))) return answer;
+          }
+          if (target === "chrome" || target === "edge") return extensionBridge.request(args, target);
+        }
+        return runBrowserAction(args.action, args);
+      };
+      void run().then(
         (result) => reply(200, result),
         (error) => reply(500, { ok: false, note: diagnostics.sanitize(error?.message ?? error) }),
       );
@@ -1102,9 +1117,20 @@ function startBrowserControl() {
   browserServer.unref?.();
 }
 
+function ensureExtensionBridge() {
+  if (extensionBridge) return extensionBridge;
+  extensionBridge = createExtensionBridge({
+    userData: app.getPath("userData"),
+    log: (message) => console.error(`[nexon:desktop] ${diagnostics.sanitize(message)}`),
+  });
+  void extensionBridge.start();
+  return extensionBridge;
+}
+
 /** Tells the service where this app's browser answers. A service that restarted needs it again. */
 async function registerBrowserBridge() {
   startBrowserControl();
+  ensureExtensionBridge();
   // The port is the one the system gave the listener, known only once it is listening.
   if (!browserServer.listening) await new Promise((resolve) => browserServer.once("listening", resolve));
   const port = browserServer.address()?.port ?? 0;
@@ -1807,6 +1833,30 @@ ipcMain.handle("browser-clear-data", async (event) => {
     return { ok: false, reason: error instanceof Error ? error.message : String(error) };
   }
 });
+ipcMain.handle("browser-extension-status", (event) => (trusted(event) ? ensureExtensionBridge().status() : null));
+ipcMain.handle("browser-extension-install", (event, browser) => {
+  if (!trusted(event)) return { ok: false, note: "not trusted" };
+  return ensureExtensionBridge().install(String(browser || ""));
+});
+ipcMain.handle("browser-extension-uninstall", (event, browser) => {
+  if (!trusted(event)) return { ok: false, note: "not trusted" };
+  return ensureExtensionBridge().uninstall(String(browser || ""));
+});
+ipcMain.handle("browser-extension-open-page", (event, browser) => {
+  if (!trusted(event)) return { ok: false, note: "not trusted" };
+  return ensureExtensionBridge().openExtensionsPage(String(browser || ""));
+});
+ipcMain.handle("browser-extension-open-folder", async (event, browser) => {
+  if (!trusted(event)) return { ok: false, note: "not trusted" };
+  const row = ensureExtensionBridge().status().browsers.find((item) => item.id === browser);
+  if (!row?.extensionInstalled) return { ok: false, note: "the extension has not been installed yet" };
+  try {
+    const error = await shell.openPath(row.extensionPath);
+    return error ? { ok: false, note: error } : { ok: true };
+  } catch (error) {
+    return { ok: false, note: error instanceof Error ? error.message : String(error) };
+  }
+});
 ipcMain.handle("clipboard-read-text", (event) => (trusted(event) ? clipboard.readText() : ""));
 ipcMain.handle("clipboard-write-text", (event, text) => {
   if (trusted(event)) clipboard.writeText(String(text ?? "").slice(0, 1_000_000));
@@ -1817,6 +1867,26 @@ ipcMain.handle("open-external", (event, url) => {
   if (target === null) return false;
   void shell.openExternal(target);
   return true;
+});
+ipcMain.handle("open-image-system", async (event, payload) => {
+  if (!trusted(event)) return { ok: false, note: "not trusted" };
+  const dataUrl = typeof payload?.dataUrl === "string" ? payload.dataUrl : "";
+  const match = /^data:image\/(png|jpeg|jpg|gif|webp|bmp);base64,([A-Za-z0-9+/=\r\n]+)$/i.exec(dataUrl);
+  if (!match) return { ok: false, note: "unsupported image data" };
+  const ext = match[1].toLowerCase() === "jpeg" ? "jpg" : match[1].toLowerCase();
+  const buf = Buffer.from(match[2], "base64");
+  if (buf.length === 0 || buf.length > 32 * 1024 * 1024) return { ok: false, note: "image size out of range" };
+  try {
+    const dir = path.join(os.tmpdir(), "nexon-image-preview");
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const hash = crypto.createHash("sha256").update(buf).digest("hex").slice(0, 16);
+    const filePath = path.join(dir, `nexon-${hash}.${ext}`);
+    if (!fs.existsSync(filePath)) fs.writeFileSync(filePath, buf, { mode: 0o600 });
+    const error = await shell.openPath(filePath);
+    return error ? { ok: false, note: error } : { ok: true };
+  } catch (error) {
+    return { ok: false, note: error instanceof Error ? error.message : String(error) };
+  }
 });
 // The folder the service runs in: the one that was opened, or the home folder when none was. This is
 // where a conversation started from the empty page begins, so it is what the page's side panels read.

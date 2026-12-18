@@ -876,6 +876,8 @@ export interface Settings {
   computer_enabled?: boolean | null;
   /** Master switch for the built-in browser tool; absent or true means offered when attached. */
   browser_enabled?: boolean | null;
+  /** Which browser the browser tool controls by default: builtin, chrome, edge or auto. */
+  browser_backend?: string | null;
   /** The model that reviews the conversation: a model of a provider profile, or none. */
   review_model?: string | null;
   /** The provider profile the reviewer runs on; absent means the default profile. */
@@ -998,7 +1000,7 @@ const SETTINGS_KEYS = new Set([
   "enabled_skills", "show_thinking", "send_while_running", "font_scale", "theme_preset", "message_width",
   "message_line_height", "code_font", "code_font_size", "terminal_font", "reduce_motion", "density",
   "keybindings", "update_channel", "update_url", "subagents", "subagent_overrides",
-  "permission_rules", "tool_policies", "computer_enabled", "browser_enabled", "developer_mode",
+  "permission_rules", "tool_policies", "computer_enabled", "browser_enabled", "browser_backend", "developer_mode",
   "review_model", "review_provider", "review_mode", "review_every_steps", "auto_review_approvals",
   "token_budget",
 ]);
