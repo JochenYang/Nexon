@@ -327,7 +327,21 @@ function currentConfig(cwd?: string, home = nexonHome()): Config {
   return cfg;
 }
 
-export const VERSION = "0.2.0";
+/** `package.json` sits one level above both `src/` (tsx) and `dist/` (build): its `version` is the release version. */
+function readPackageVersion(): string {
+  try {
+    const file = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "package.json");
+    const parsed: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (parsed && typeof parsed === "object" && typeof (parsed as { version?: unknown }).version === "string") {
+      return (parsed as { version: string }).version;
+    }
+  } catch {
+    // A missing or malformed package.json must not stop the service from starting.
+  }
+  return "0.0.0";
+}
+
+export const VERSION = readPackageVersion();
 const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
