@@ -102,14 +102,28 @@ before publishing a build.
 
 ### Release workflow
 
-`.github/workflows/release.yml` builds on `v*` tags or manual dispatch (`channel: stable|beta`),
-runs the build and release check, publishes to GitHub Releases and mirrors to ModelScope. Channels
-are feed file names (`latest.yml` for stable, `beta.yml` for beta — dispatch with `channel=beta`
-sets electron-builder's publish channel), not directories. The mirror step needs the repository
-variable `MODELSCOPE_REPO` and secret `MODELSCOPE_TOKEN`; the GitHub release step needs the tag
-`v<version>` pushed. Auto-update uses `electron-updater` and only checks when a `publish` feed is
-configured. Current platform state: Windows is built and verified; macOS notarization and staged
-rollouts are deferred.
+Release notes are bilingual (Chinese and English) and live in `CHANGELOG.md` under
+`## [vX.Y.Z] - date` with `### 中文` and `### English` sections. `node scripts/gen-release-notes.mjs
+vX.Y.Z` turns one entry into `release-notes.md` (GitHub `<details>` layout, Chinese open by default)
+and fails when either section is missing.
+
+`.github/workflows/release.yml` runs on `v*` tags (or `workflow_dispatch` for a build-only check):
+
+1. Verify the tag matches `package.json`'s version and generate the bilingual release notes.
+2. Create a draft GitHub Release with those notes as its body.
+3. Install, build, package (`latest.yml` for stable, `beta.yml` when the tag contains `-` or
+   dispatch sets `channel=beta`), run the package check and `SHA256SUMS`.
+4. Upload the exe, blockmap, zip, checksums and feed yml to the draft.
+
+A human reviews the draft and flips it to published (`gh release edit vX.Y.Z --repo
+JochenYang/Nexon --draft=false --notes-file release-notes.md` — the notes file is not optional, or
+the release page is empty). `.github/workflows/publish-mirror.yml` hooks `release: published` and
+mirrors the published assets to ModelScope: assets first, feed yml last. It needs the repository
+variable `MODELSCOPE_REPO` and secret `MODELSCOPE_TOKEN`; without them it skips with a notice.
+Manual backfill: `gh workflow run publish-mirror.yml -f tag=vX.Y.Z`. Drafts are never mirrored, so
+a discarded version does not reach ModelScope. Auto-update uses `electron-updater` and only checks
+when a `publish` feed is configured. Current platform state: Windows is built and verified; macOS
+notarization and staged rollouts are deferred.
 
 ## Recovery & diagnostics
 

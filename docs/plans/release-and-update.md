@@ -76,16 +76,16 @@ https://modelscope.cn/models/jochenYang/Nexon/resolve/master/<file>
 
 ## 5. CI（GitHub Actions）
 
-一个 workflow，`workflow_dispatch` + tag 触发：
+`release.yml`（tag 或 `workflow_dispatch` 仅构建）负责构建与草稿发布，`publish-mirror.yml`（`release: published` 或手动 `-f tag=`）负责镜像：
 
-1. `npm ci`（根与 `desktop/renderer`）；`npm run build`。
-2. `npm run dist:win -- --publish never`。
-3. 产物自检（第 2 节三条）。
-4. 上传 GitHub Release（`softprops/action-gh-release`），`latest.yml` 最后上传。
-5. 同步到 ModelScope：`modelscope upload` 上传 exe、blockmap，最后上传 `latest.yml`；失败不阻塞 GitHub Release，但 workflow 标黄并留日志。
-6. 生成 `SHA256SUMS` 一并上传。
+1. 校验 tag 与 `package.json` 版本一致；`node scripts/gen-release-notes.mjs vX.Y.Z` 从 `CHANGELOG.md` 的双语小节生成 `release-notes.md`，缺任一小节即失败。
+2. 创建 GitHub Draft Release，正文用 `release-notes.md`（`<details>` 中文展开 / 英文折叠）。
+3. `npm ci`（根与 `desktop/renderer`）；`npm run build`；`electron-builder --win --publish never`；产物自检；生成 `SHA256SUMS`。
+4. 资产（exe、blockmap、zip、SHA256SUMS、feed yml）上传到草稿。
+5. 人工审阅草稿后发布：`gh release edit vX.Y.Z --repo JochenYang/Nexon --draft=false --notes-file release-notes.md`（不带 `--notes-file` 会得到空发布页）。
+6. 发布触发 `publish-mirror.yml`：下载已发布资产，`modelscope upload` 先上传资产、最后上传 feed yml；`MODELSCOPE_TOKEN` / `MODELSCOPE_REPO` 未配置时跳过并提示。手动补传：`gh workflow run publish-mirror.yml -f tag=vX.Y.Z`。草稿不镜像，审阅时丢弃的版本不会进入 ModelScope。
 
-密钥：`MODELSCOPE_TOKEN`、代码签名凭据（将来）。都不进仓库。
+密钥：`MODELSCOPE_TOKEN`（secret）、`MODELSCOPE_REPO`（variable）、代码签名凭据（将来）。都不进仓库。
 
 ## 6. 回滚
 
@@ -94,13 +94,14 @@ https://modelscope.cn/models/jochenYang/Nexon/resolve/master/<file>
 
 ## 7. 发布检查单（每次发版）
 
-- [ ] 版本号 +CHANGELOG 条目
+- [ ] 版本号 + CHANGELOG 双语条目（`### 中文` / `### English`）
 - [ ] `npm test` 全绿（安静机器上跑）
 - [ ] `build:core` / `build:renderer` 后打包
 - [ ] 产物自检三条
 - [ ] 安装包在干净用户目录安装、启动、卸载
-- [ ] GitHub Release 上传完成，`latest.yml` 最后
-- [ ] ModelScope 同步完成，直链匿名可下、sha512 一致
+- [ ] `node scripts/gen-release-notes.mjs vX.Y.Z` 生成 `release-notes.md`
+- [ ] 审阅草稿后 `gh release edit vX.Y.Z --draft=false --notes-file release-notes.md`（缺 notes 会空页）
+- [ ] ModelScope 同步完成（`publish-mirror.yml`），直链匿名可下、sha512 一致
 - [ ] 用上一版客户端实测一次自动更新（含镜像路径）
 - [ ] 回滚方案确认（上一版 yml 可随时放回）
 

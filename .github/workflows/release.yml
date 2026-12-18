@@ -1,11 +1,13 @@
-# Build, check, publish, mirror. The release workflow follows docs/development.md#release-workflow.
+# Build, check, draft release. The release workflow follows docs/development.md#release-workflow.
+# ModelScope mirroring is deliberately NOT here: it runs after the draft is published
+# (publish-mirror.yml), so versions discarded during review never reach the mirror.
 name: release
 
 on:
   workflow_dispatch:
     inputs:
       channel:
-        description: "stable or beta"
+        description: "stable or beta (build only; no release is created on dispatch)"
         required: true
         default: stable
   push:
@@ -14,17 +16,41 @@ on:
 permissions:
   contents: write
 
+env:
+  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  # A prerelease tag such as v1.1.0-beta.1 builds the beta feed; a plain tag builds stable.
+  CHANNEL: ${{ github.event.inputs.channel || (contains(github.ref_name, '-') && 'beta' || 'stable') }}
+
 jobs:
   windows:
     runs-on: windows-latest
-    env:
-      CHANNEL: ${{ github.event.inputs.channel || 'stable' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
+      - name: Verify tag and generate release notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $pkg = "v" + (node -p "require('./package.json').version")
+          if ($pkg -ne "${{ github.ref_name }}") {
+            Write-Error "tag ${{ github.ref_name }} does not match package.json version $pkg"
+            exit 1
+          }
+          node scripts/gen-release-notes.mjs "${{ github.ref_name }}"
+      - name: Create draft release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          gh release view $tag >$null 2>&1
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --title $tag --draft --notes-file release-notes.md
+          } else {
+            gh release edit $tag --draft --notes-file release-notes.md
+          }
       - name: Install
         run: |
           npm ci
@@ -46,26 +72,13 @@ jobs:
           Get-ChildItem release -File | Where-Object { $_.Name -match '\.(exe|zip|blockmap|yml)$' } |
             ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" } |
             Set-Content release/SHA256SUMS
-      - name: Publish to GitHub Releases
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            release/*.exe
-            release/*.exe.blockmap
-            release/*.zip
-            release/SHA256SUMS
-            release/*.yml
-      - name: Mirror to ModelScope
-        if: vars.MODELSCOPE_REPO != ''
+      - name: Upload assets to draft release
+        if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
-        env:
-          MODELSCOPE_TOKEN: ${{ secrets.MODELSCOPE_TOKEN }}
-          MODELSCOPE_REPO: ${{ vars.MODELSCOPE_REPO }}
         run: |
-          python -m pip install --quiet modelscope
-          modelscope download --model $env:MODELSCOPE_REPO --local_dir _mirror 2>$null | Out-Null
-          Copy-Item "release/*.exe","release/*.zip","release/*.exe.blockmap","release/SHA256SUMS" "_mirror/" -Force
-          # The feed yml goes last: it is what tells every client to start downloading.
-          Copy-Item "release/*.yml" "_mirror/" -Force
-          modelscope upload --model $env:MODELSCOPE_REPO --local_dir _mirror --token $env:MODELSCOPE_TOKEN
+          $tag = "${{ github.ref_name }}"
+          $files = Get-ChildItem release -File | Where-Object { $_.Name -match '\.(exe|zip|blockmap|yml)$' -or $_.Name -eq 'SHA256SUMS' } | ForEach-Object { $_.FullName }
+          if ($env:CHANNEL -eq "beta") {
+            gh release edit $tag --prerelease
+          }
+          gh release upload $tag $files --clobber
