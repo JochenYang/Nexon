@@ -108,8 +108,8 @@ linux:
   category: Development
   icon: desktop/build/icon.png
 
-# The feed baked into resources/app-update.yml. The app may point at another base at run time
-# (`NEXON_UPDATE_URL`, or a mirror in settings); this one is what a fresh install starts with.
+# The feed baked into resources/app-update.yml. The app points at ModelScope first and falls back
+# to GitHub Releases, or follows `NEXON_UPDATE_URL` / `update_url` in settings at run time.
 publish:
   provider: generic
-  url: https://github.com/JochenYang/Nexon/releases/latest/download
+  url: https://modelscope.cn/models/jochenYang/Nexon/resolve/master

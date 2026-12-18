@@ -22,8 +22,9 @@ env:
   CHANNEL: ${{ github.event.inputs.channel || (contains(github.ref_name, '-') && 'beta' || 'stable') }}
 
 jobs:
-  windows:
-    runs-on: windows-latest
+  prepare:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -31,54 +32,141 @@ jobs:
           node-version: 22
           cache: npm
       - name: Verify tag and generate release notes
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
         run: |
-          $pkg = "v" + (node -p "require('./package.json').version")
-          if ($pkg -ne "${{ github.ref_name }}") {
-            Write-Error "tag ${{ github.ref_name }} does not match package.json version $pkg"
+          pkg="v$(node -p "require('./package.json').version")"
+          if [ "$pkg" != "${GITHUB_REF_NAME}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match package.json version ${pkg}"
             exit 1
-          }
-          node scripts/gen-release-notes.mjs "${{ github.ref_name }}"
+          fi
+          node scripts/gen-release-notes.mjs "${GITHUB_REF_NAME}"
       - name: Create draft release
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
-          gh release view $tag >$null 2>&1
-          if ($LASTEXITCODE -ne 0) {
-            gh release create $tag --title $tag --draft --notes-file release-notes.md
-          } else {
-            gh release edit $tag --draft --notes-file release-notes.md
-          }
+          tag="${GITHUB_REF_NAME}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --draft --notes-file release-notes.md
+          else
+            gh release create "$tag" --title "$tag" --draft --notes-file release-notes.md
+          fi
+
+  windows:
+    needs: prepare
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.prepare.result == 'success') }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
       - name: Install
         run: |
           npm ci
           npm ci --prefix desktop/renderer
       - name: Build
         run: npm run build
-      - name: Package
+      - name: Package (Windows)
         shell: pwsh
         run: |
-          # The feed file name follows the channel: latest.yml for stable, beta.yml for beta.
           $channelArgs = @()
           if ($env:CHANNEL -eq "beta") { $channelArgs += "-c.publish.channel=beta" }
           npx electron-builder --win --config electron-builder.yml --publish never @channelArgs
       - name: Check the package
         run: node scripts/release-check.cjs release/win-unpacked
-      - name: Checksums
-        shell: pwsh
-        run: |
-          Get-ChildItem release -File | Where-Object { $_.Name -match '\.(exe|zip|blockmap|yml)$' } |
-            ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" } |
-            Set-Content release/SHA256SUMS
       - name: Upload assets to draft release
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
-          $files = Get-ChildItem release -File | Where-Object { $_.Name -match '\.(exe|zip|blockmap|yml)$' -or $_.Name -eq 'SHA256SUMS' } | ForEach-Object { $_.FullName }
-          if ($env:CHANNEL -eq "beta") {
-            gh release edit $tag --prerelease
-          }
+          if ($env:CHANNEL -eq "beta") { gh release edit $tag --prerelease }
+          $files = Get-ChildItem release -File | Where-Object { $_.Name -match '\.(exe|zip|blockmap|yml)$' -and $_.Name -notmatch '^builder-' } | ForEach-Object { $_.FullName }
           gh release upload $tag $files --clobber
+
+  macos:
+    needs: prepare
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.prepare.result == 'success') }}
+    runs-on: macos-latest
+    env:
+      # No Apple Developer account yet: build an unsigned, non-notarized app (users confirm the
+      # first launch). Signing and notarization can be added later without changing this flow.
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install
+        run: |
+          npm ci
+          npm ci --prefix desktop/renderer
+      - name: Build
+        run: npm run build
+      - name: Package (macOS)
+        run: |
+          channel_args=()
+          if [ "$CHANNEL" = "beta" ]; then channel_args+=("-c.publish.channel=beta"); fi
+          npx electron-builder --mac --x64 --arm64 --config electron-builder.yml --publish never \
+            --config.mac.identity=null --config.mac.notarize=false "${channel_args[@]}"
+      - name: Upload assets to draft release
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if [ "$CHANNEL" = "beta" ]; then gh release edit "$tag" --prerelease; fi
+          shopt -s nullglob
+          files=()
+          for f in release/*.dmg release/*.zip release/*.yml; do
+            case "$(basename "$f")" in builder-*) continue;; esac
+            files+=("$f")
+          done
+          gh release upload "$tag" "${files[@]}" --clobber
+
+  linux:
+    needs: prepare
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.prepare.result == 'success') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install
+        run: |
+          npm ci
+          npm ci --prefix desktop/renderer
+      - name: Build
+        run: npm run build
+      - name: Rebuild node-pty for Electron
+        # node-pty ships prebuilt binaries for Windows and macOS only; on Linux it must be built
+        # against Electron's ABI or the terminal panel cannot load it in the packaged app.
+        run: npm run rebuild:electron
+      - name: Package (Linux)
+        run: |
+          channel_args=()
+          if [ "$CHANNEL" = "beta" ]; then channel_args+=("-c.publish.channel=beta"); fi
+          npx electron-builder --linux --x64 --config electron-builder.yml --publish never "${channel_args[@]}"
+      - name: Upload assets to draft release
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if [ "$CHANNEL" = "beta" ]; then gh release edit "$tag" --prerelease; fi
+          shopt -s nullglob
+          files=()
+          for f in release/*.AppImage release/*.deb release/*.yml; do
+            case "$(basename "$f")" in builder-*) continue;; esac
+            files+=("$f")
+          done
+          gh release upload "$tag" "${files[@]}" --clobber
+
+  checksums:
+    needs: [windows, macos, linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate SHA256SUMS for every released asset
+        run: |
+          mkdir -p assets
+          gh release download "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" -D assets \
+            -p "*.exe" -p "*.zip" -p "*.dmg" -p "*.AppImage" -p "*.deb" -p "*.blockmap" -p "*.yml"
+          (cd assets && sha256sum * > SHA256SUMS)
+          gh release upload "${GITHUB_REF_NAME}" assets/SHA256SUMS --clobber

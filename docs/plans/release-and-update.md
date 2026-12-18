@@ -8,16 +8,16 @@
 
 - 版本单一来源：`package.json` 的 `version`（`desktop/package.json` 与 `desktop/renderer/package.json` 的版本与之保持一致，发版时一起改）。
 - 通道：`stable` / `beta`。通道只影响更新源目录，不影响安装包内容。
-- Windows 产物（Electron 39，`artifactName` 为 `${productName}-${version}-${os}-${arch}.${ext}`）：
-  - `Nexon-<version>-win-x64.exe`：NSIS 安装包（自动更新只支持 NSIS，不用 portable）。
-  - `Nexon-<version>-win-x64.exe.blockmap`：差分更新。
-  - `latest.yml` / `beta.yml`：electron-updater 的 feed（含 sha512、文件大小、发布说明）；`beta` 通道由 workflow 的 `channel=beta` 触发。
-  - `Nexon-<version>-win-x64.zip`：绿色解压包（可选，供无法安装的环境）。
-- macOS 暂不发布；代码里不要提前承诺。
+- 产物（Electron 39，`artifactName` 为 `${productName}-${version}-${os}-${arch}.${ext}`）：
+  - Windows：`Nexon-<version>-win-x64.exe`（NSIS，自动更新只支持 NSIS）、`.exe.blockmap`（差分）、`Nexon-<version>-win-x64.zip`、`latest.yml` / `beta.yml`。
+  - macOS：x64 + arm64 的 dmg 与 zip；当前无公证与签名，CI 以 `identity=null` 构建（首次打开需用户确认）；feed 为 `latest-mac.yml`（beta 为 `beta-mac.yml`）。
+  - Linux：x64 AppImage + deb；feed 为 `latest-linux.yml`（beta 为 `beta-linux.yml`）。
+- `beta` 通道由 workflow 的 `channel=beta`（或 tag 含 `-`）触发；`SHA256SUMS` 在全部平台构建后由独立 job 汇总生成。
 
 ## 2. 构建
 
-- `npm run dist:win` 走 `electron-builder.yml`。现有配置已含 NSIS 与 `publish: generic`（默认 GitHub feed）；发版时用 `--publish never` 只出产物，由 CI 上传。
+- `npm run dist:win` 走 `electron-builder.yml`。现有配置已含 NSIS 与 `publish: generic`（默认镜像 feed 为 ModelScope）；发版时用 `--publish never` 只出产物，由 CI 上传。
+- 应用内更新默认按顺序检查 ModelScope → GitHub Releases（`NEXON_UPDATE_URL` / 设置 `update_url` 可整体覆盖）；当前只做检查失败的线路回退，下载失败不自动换源。
 - 构建前必须：`npm run build`（core + renderer）。`dist/` 与 `desktop/renderer/dist/` 未构建时产物里是旧代码——本轮打包事故就是漏了 `desktop/package.json` 的 `"type": "commonjs"`，发版脚本要加一条产物自检。
 - 产物自检（构建后、上传前）：
   1. `asar list` 必须含 `desktop/package.json`、`desktop/NOTICE.md`、`desktop/renderer/dist/assets/index-*.js`；

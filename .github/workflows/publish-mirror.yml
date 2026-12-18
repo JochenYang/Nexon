@@ -44,7 +44,7 @@ jobs:
         run: |
           mkdir -p _mirror/assets _mirror/feed
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" -D _mirror/assets \
-            -p "*.exe" -p "*.zip" -p "*.exe.blockmap" -p "SHA256SUMS"
+            -p "*.exe" -p "*.zip" -p "*.dmg" -p "*.AppImage" -p "*.deb" -p "*.blockmap" -p "SHA256SUMS"
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" -D _mirror/feed \
             -p "*.yml"
           test -n "$(ls -A _mirror/feed)"

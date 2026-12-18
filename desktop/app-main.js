@@ -40,7 +40,10 @@ const SMOKE = process.env.NEXON_DESKTOP_SMOKE === "1";
 // smoke run turns that detection off.
 if (SMOKE) app.commandLine.appendSwitch("disable-features", "CalculateNativeWinOcclusion");
 // Updates only exist for a packaged app with a feed; a development checkout updates from the repository.
-const DEFAULT_UPDATE_BASE = "https://github.com/JochenYang/Nexon/releases/latest/download";
+// ModelScope is the primary feed (direct download in mainland China); GitHub Releases is the fallback.
+const MIRROR_UPDATE_BASE = "https://modelscope.cn/models/jochenYang/Nexon/resolve/master";
+const GITHUB_UPDATE_BASE = "https://github.com/JochenYang/Nexon/releases/latest/download";
+const DEFAULT_UPDATE_BASES = [MIRROR_UPDATE_BASE, GITHUB_UPDATE_BASE];
 const updater = app.isPackaged ? require("electron-updater").autoUpdater : null;
 if (updater) {
   updater.autoDownload = true;
@@ -63,32 +66,65 @@ if (updater) {
 }
 
 /**
- * Where an update comes from and which channel file it reads. The base is `NEXON_UPDATE_URL`, then
- * `update_url` in settings.json (a mirror), then the GitHub release feed; `update_channel` picks
- * `beta.yml` over `latest.yml`. `null` means no feed could be named.
+ * Where an update comes from and which channel file it reads. `NEXON_UPDATE_URL` and then
+ * `update_url` in settings.json override the feed with a single base; otherwise ModelScope is tried
+ * first and the GitHub release feed is the fallback. `update_channel` picks `beta.yml` over
+ * `latest.yml`.
  */
 function updateFeed() {
-  let base = String(process.env.NEXON_UPDATE_URL || "").trim();
+  let override = String(process.env.NEXON_UPDATE_URL || "").trim();
   let channel = "latest";
   try {
     const home = process.env.NEXON_HOME || path.join(os.homedir(), ".nexon");
     const saved = JSON.parse(fs.readFileSync(path.join(home, "settings.json"), "utf8"));
-    if (!base && typeof saved.update_url === "string" && saved.update_url.trim()) base = saved.update_url.trim();
+    if (!override && typeof saved.update_url === "string" && saved.update_url.trim()) override = saved.update_url.trim();
     if (saved.update_channel === "beta") channel = "beta";
   } catch {
     // No settings yet: the defaults stand.
   }
-  if (!base) base = DEFAULT_UPDATE_BASE;
-  return { base: base.replace(/\/+$/, ""), channel };
+  const bases = override ? [override] : DEFAULT_UPDATE_BASES;
+  return { bases: bases.map((base) => base.replace(/\/+$/, "")), channel };
 }
 
-/** Ask for an update on start-up and every six hours; the feed is set before the first check. */
+function applyUpdateFeed(base, channel) {
+  updater.setFeedURL({ provider: "generic", url: base });
+  // Setting the channel turns `allowDowngrade` on; keep it off so a beta-to-stable switch cannot
+  // install an older build.
+  updater.channel = channel;
+  updater.allowDowngrade = false;
+}
+
+let updateCheckQueue = Promise.resolve();
+
+/**
+ * Check the feed candidates in order and return the result from the first one that answers.
+ * Serialized so a timer check and a manual check never swap the feed under each other.
+ */
+function checkForUpdate() {
+  const run = async () => {
+    const feed = updateFeed();
+    let lastFailure = null;
+    for (const base of feed.bases) {
+      applyUpdateFeed(base, feed.channel);
+      try {
+        const result = await updater.checkForUpdates();
+        return result;
+      } catch (failure) {
+        lastFailure = failure;
+      }
+    }
+    throw lastFailure ?? new Error("No update feed could be checked.");
+  };
+  updateCheckQueue = updateCheckQueue.catch(() => {}).then(run);
+  return updateCheckQueue;
+}
+
+/** Ask for an update on start-up and every six hours; the primary feed is set before the first check. */
 function startUpdateChecks() {
   if (!updater) return;
   const feed = updateFeed();
-  updater.setFeedURL({ provider: "generic", url: feed.base });
-  updater.channel = feed.channel;
-  const check = () => { updater.checkForUpdates().catch(() => { /* the error handler logs it */ }); };
+  applyUpdateFeed(feed.bases[0], feed.channel);
+  const check = () => { checkForUpdate().catch(() => { /* the error handler logs it */ }); };
   const first = setTimeout(check, 30_000);
   first.unref?.();
   const timer = setInterval(check, 6 * 60 * 60_000);
@@ -2249,14 +2285,13 @@ ipcMain.handle("ack-ui-state", (event, changes) => {
 ipcMain.handle("check-updates", async (event) => {
   if (!trusted(event)) throw new Error("Untrusted window");
   if (!updater) return { status: "dev", message: "Nexon desktop is a development build; update it from the repository." };
-  // The feed is set before the first check: the default release feed, or the mirror in settings.
-  const feed = updateFeed();
-  updater.setFeedURL({ provider: "generic", url: feed.base });
-  updater.channel = feed.channel;
+  // ModelScope first, GitHub fallback; an explicit update_url or NEXON_UPDATE_URL replaces both.
   try {
-    const result = await updater.checkForUpdates();
+    const result = await checkForUpdate();
     const version = String(result?.updateInfo?.version ?? "");
-    return version
+    // The feed always carries a version (the current one when nothing is newer), so only
+    // `isUpdateAvailable` says whether an update is actually waiting.
+    return result?.isUpdateAvailable && version
       ? { status: "available", version, message: `Nexon ${version} is available.` }
       : { status: "current", message: "Nexon is up to date." };
   } catch (failure) {

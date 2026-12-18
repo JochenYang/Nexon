@@ -109,11 +109,14 @@ and fails when either section is missing.
 
 `.github/workflows/release.yml` runs on `v*` tags (or `workflow_dispatch` for a build-only check):
 
-1. Verify the tag matches `package.json`'s version and generate the bilingual release notes.
-2. Create a draft GitHub Release with those notes as its body.
-3. Install, build, package (`latest.yml` for stable, `beta.yml` when the tag contains `-` or
-   dispatch sets `channel=beta`), run the package check and `SHA256SUMS`.
-4. Upload the exe, blockmap, zip, checksums and feed yml to the draft.
+1. `prepare` verifies the tag matches `package.json`'s version, generates the bilingual release
+   notes and creates (or updates) a draft GitHub Release with those notes as its body.
+2. `windows`, `macos` and `linux` jobs build in parallel: `latest.yml` for stable, `beta.yml` when
+   the tag contains `-` or dispatch sets `channel=beta`; Windows runs `scripts/release-check.cjs`.
+   macOS builds unsigned and non-notarized (`identity=null`, `notarize=false`) for x64 + arm64,
+   producing dmg + zip + `latest-mac.yml`; Linux builds AppImage + deb + `latest-linux.yml`.
+3. Each job uploads its assets (installers, blockmaps, zips, feed yml) to the draft; a final
+   `checksums` job downloads the assets and uploads one `SHA256SUMS`.
 
 A human reviews the draft and flips it to published (`gh release edit vX.Y.Z --repo
 JochenYang/Nexon --draft=false --notes-file release-notes.md` — the notes file is not optional, or
@@ -121,9 +124,14 @@ the release page is empty). `.github/workflows/publish-mirror.yml` hooks `releas
 mirrors the published assets to ModelScope: assets first, feed yml last. It needs the repository
 variable `MODELSCOPE_REPO` and secret `MODELSCOPE_TOKEN`; without them it skips with a notice.
 Manual backfill: `gh workflow run publish-mirror.yml -f tag=vX.Y.Z`. Drafts are never mirrored, so
-a discarded version does not reach ModelScope. Auto-update uses `electron-updater` and only checks
-when a `publish` feed is configured. Current platform state: Windows is built and verified; macOS
-notarization and staged rollouts are deferred.
+a discarded version does not reach ModelScope.
+
+Auto-update uses `electron-updater` with ModelScope first (`https://modelscope.cn/models/jochenYang/Nexon/resolve/master`)
+and GitHub Releases as the fallback; `NEXON_UPDATE_URL` or `update_url` in settings replaces both
+with a single base. Check requests fall back in order when the primary does not answer, and checks
+are serialized so the timer and the manual button cannot swap the feed under each other. Current
+platform state: Windows is built and verified; macOS ships unsigned (no notarization yet) and
+staged rollouts are deferred.
 
 ## Recovery & diagnostics
 

@@ -285,9 +285,12 @@ export function UpdatesPage({ settings, change }: ChoicePageProps) {
       </Row>
       <Row label={t("checkUpdates")} hint={note || undefined}>
         <Button variant="secondary" size="sm" data-testid="check-updates" onClick={async () => {
+          setNote(t("updateChecking"));
           try {
-            const answer = await bridge()?.checkUpdates?.();
-            setNote(String((answer as { message?: string } | undefined)?.message ?? ""));
+            const answer = await bridge()?.checkUpdates?.() as { status?: string; version?: string; message?: string } | undefined;
+            if (answer?.status === "available" && answer.version) setNote(t("updateAvailable", { version: answer.version }));
+            else if (answer?.status === "current") setNote(t("updateCurrent"));
+            else setNote(String(answer?.message ?? ""));
           } catch (failure) {
             // The check itself failed: the reason is shown, and the last note does not stay as
             // though it were this one's answer.
