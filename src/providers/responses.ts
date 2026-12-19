@@ -895,7 +895,8 @@ export class OpenAIResponsesProvider implements Provider {
       }
 
       if (type === "response.function_call_arguments.done") {
-        if (typeof event.arguments === "string") {
+        // Ignore empty `.done` payloads so previously streamed deltas are not wiped out.
+        if (typeof event.arguments === "string" && event.arguments) {
           callAt(state, num(event.output_index)).args = event.arguments;
         }
         return;
@@ -921,9 +922,14 @@ export class OpenAIResponsesProvider implements Provider {
             noteItem(state, index, item);
             if (item.type === "message" && !state.content) {
               const parts = Array.isArray(item.content) ? item.content : [];
+              let filled = "";
               for (const rawPart of parts) {
                 const part = asRecord(rawPart);
-                if (part?.type === "output_text" && typeof part.text === "string") state.content += part.text;
+                if (part?.type === "output_text" && typeof part.text === "string") filled += part.text;
+              }
+              if (filled) {
+                state.content = filled;
+                onEvent({ type: "delta", text: filled });
               }
             }
           });

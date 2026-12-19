@@ -10,6 +10,7 @@ import { useEffect, useState } from "react";
 import { ExternalLink } from "lucide-react";
 import { Button } from "@/components/motion/button";
 import { FileTypeIcon, splitFilePath } from "@/lib/file-badge";
+import { openFileWithOpener } from "@/lib/file-opener";
 import { api } from "../api";
 import { PanelEmpty, PanelLoading } from "./shared";
 import { usePanelStrings } from "./use-panel-strings";
@@ -67,7 +68,7 @@ export function ImagePanel({ source, cwd }: { source: ImagePanelSource | null; c
     setOpenError(null);
     try {
       if (cwd && source.path) {
-        await api.openSystem(cwd, source.path);
+        await openFileWithOpener(cwd, source.path);
         return;
       }
       const bridge = desktopBridge();
@@ -101,7 +102,7 @@ export function ImagePanel({ source, cwd }: { source: ImagePanelSource | null; c
             className="h-6 shrink-0 gap-1 px-2 text-caption"
           >
             <ExternalLink className="size-3" aria-hidden="true" />
-            <span>{t("filesOpenSystem")}</span>
+            <span>{t("filesOpenPreferred")}</span>
           </Button>
         ) : null}
       </div>

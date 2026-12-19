@@ -641,15 +641,30 @@ function keepServer(bin) {
     try {
       const url = new URL(address);
       try {
+        // Give the local service headroom during heavy git/stream work so it is not spuriously
+        // restarted (which reloads the main window).
         const reply = await fetch(`${url.origin}/api/ping`, {
-          headers: { Authorization: `Bearer ${url.searchParams.get("token")}` }, signal: AbortSignal.timeout(5000),
+          headers: { Authorization: `Bearer ${url.searchParams.get("token")}` }, signal: AbortSignal.timeout(10_000),
         });
-        misses = reply.ok ? 0 : misses + 1;
-      } catch {
+        if (reply.ok) {
+          misses = 0;
+        } else {
+          misses += 1;
+          console.error(`[nexon:desktop] service ping returned ${reply.status} (miss ${misses}/3)`);
+        }
+      } catch (error) {
         misses += 1;
+        console.error(`[nexon:desktop] service ping missed (${misses}/3): ${diagnostics.sanitize(error?.message ?? error)}`);
       }
-      if (misses >= 2) {
+      // The three-miss grace is for a busy service, not for a dead one: a daemon this app started
+      // that is gone will not come back by waiting, so a confirmed exit restarts at once instead of
+      // costing three more minutes. Only a failed ping can mean the process is gone.
+      const gone = misses > 0 && serviceStarted && servicePid > 0 && !processAlive(servicePid);
+      if (gone || misses >= 3) {
         misses = 0;
+        console.error(gone
+          ? "[nexon:desktop] restarting local service: its process is gone"
+          : "[nexon:desktop] restarting local service after 3 consecutive missed pings");
         try { await restartService(bin); } catch { /* tried again in a minute */ }
       }
     } finally { checking = false; }

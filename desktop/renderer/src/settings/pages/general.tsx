@@ -12,6 +12,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/motion/switch";
 import { cn } from "@/lib/utils";
 import { customFontFamily } from "@/lib/fonts";
+import { useFileOpener, type FileOpenerId } from "@/lib/file-opener";
 import { LOCALES, LOCALE_NAMES, useI18n } from "../../i18n";
 import { bridge, type UpdateState } from "../../TitleBar";
 import { Card, Input, Keys, Row } from "../shared";
@@ -26,6 +27,7 @@ export interface ChoicePageProps {
 
 export function GeneralPage({ settings, change }: ChoicePageProps) {
   const { t } = useSettingsStrings();
+  const [fileOpener, setFileOpener] = useFileOpener();
   const savedBudget = typeof settings.token_budget === "number" ? settings.token_budget : null;
   const [budgetText, setBudgetText] = useState(() => (savedBudget !== null ? String(savedBudget) : ""));
   useEffect(() => {
@@ -249,6 +251,23 @@ export function GeneralPage({ settings, change }: ChoicePageProps) {
             <SelectContent>
               <SelectItem value="system">{t("languageSystem")}</SelectItem>
               {LOCALES.map((code) => <SelectItem key={code} value={code}>{LOCALE_NAMES[code]}</SelectItem>)}
+            </SelectContent>
+          </Select>
+        </Row>
+      </Card>
+      <Card title={t("cardFiles")}>
+        <Row label={t("fileOpener")} hint={t("fileOpenerHint")}>
+          <Select value={fileOpener} onValueChange={(value) => setFileOpener(value as FileOpenerId)}>
+            <SelectTrigger compact className="w-48" aria-label={t("fileOpener")} data-testid="file-opener-select">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="system">{t("fileOpenerSystem")}</SelectItem>
+              <SelectItem value="explorer">{t("fileOpenerExplorer")}</SelectItem>
+              <SelectItem value="code">VS Code</SelectItem>
+              <SelectItem value="cursor">Cursor</SelectItem>
+              <SelectItem value="windsurf">Windsurf</SelectItem>
+              <SelectItem value="zed">Zed</SelectItem>
             </SelectContent>
           </Select>
         </Row>

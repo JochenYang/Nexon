@@ -22,6 +22,7 @@ import { buildApprovalPreview, type ApprovalPreview } from "./approval-preview.j
 import { costOf, loadConfig } from "./config.js";
 import { listSkills, skillPrompt, expandSkill, searchSkills, type Skill } from "./skills.js";
 import { listSubagents } from "./subagents.js";
+import { formatMentionedFilesHint, stripMentionedFilesHint } from "./mentions.js";
 import { globalInstructionsPrompt, instructionPrompt, listInstructions, type InstructionFile } from "./instructions.js";
 import { listHooks, runHooks, type HookSpec } from "./hooks.js";
 import { listCommands, expandCommand, type UserCommand } from "./commands.js";
@@ -1165,11 +1166,16 @@ export class SessionController {
         return text;
       }
     }
+    const withMentionHint = (base: string): string => {
+      if (!this.trusted()) return base;
+      const hint = formatMentionedFilesHint(text, this.cwd);
+      return hint ? `${base}\n\n${hint}` : base;
+    };
     const subagent = /^@agent:([A-Za-z0-9-]+)(?:\s+([\s\S]*))?$/.exec(text.trim());
-    if (!subagent) return text;
+    if (!subagent) return withMentionHint(text);
     try {
       const profile = listSubagents(this.store.home).find((row) => row.name === subagent[1]);
-      if (!profile) return text;
+      if (!profile) return withMentionHint(text);
       const task = (subagent[2] ?? "").trim();
       const lines = [
         `<subagent_request name="${profile.name}">`,
@@ -1180,9 +1186,9 @@ export class SessionController {
           : "Request: Ask the user what task they want this sub-agent to carry out if no task details were given.",
         `</subagent_request>`,
       ].filter(Boolean);
-      return lines.join("\n");
+      return withMentionHint(lines.join("\n"));
     } catch {
-      return text;
+      return withMentionHint(text);
     }
   }
 
@@ -2922,7 +2928,7 @@ export class SessionController {
     // fall back to the count below.
     const exact = items.findIndex((item) => item.role === "user" && typeof item.line === "number" && item.line === target.line);
     if (exact >= 0) return { ok: true, lines, at: target.line, cut: exact, items };
-    const expected = this.expand(target.text);
+    const expected = stripMentionedFilesHint(this.expand(target.text));
     const found: number[] = [];
     items.forEach((item, index) => {
       if (item.role !== "user" || index === 0) return;
@@ -2933,10 +2939,10 @@ export class SessionController {
         const first = content.find((part) => part.type === "text");
         text = first && first.type === "text" ? first.text : "";
       }
-      if (text === expected) found.push(index);
+      if (stripMentionedFilesHint(text) === expected) found.push(index);
     });
-    const before = sent.filter((row) => row.line < target.line && this.expand(row.text) === expected).length;
-    const after = sent.filter((row) => row.line > target.line && this.expand(row.text) === expected).length;
+    const before = sent.filter((row) => row.line < target.line && stripMentionedFilesHint(this.expand(row.text)) === expected).length;
+    const after = sent.filter((row) => row.line > target.line && stripMentionedFilesHint(this.expand(row.text)) === expected).length;
     if (found.length !== before + 1 + after) {
       return {
         ok: false,

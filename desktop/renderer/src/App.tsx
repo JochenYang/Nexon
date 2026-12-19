@@ -16,6 +16,7 @@ import {
   ClipboardList,
   Copy,
   Download,
+  ExternalLink,
   FileCode2,
   FileSearch,
   FolderGit2,
@@ -72,6 +73,7 @@ import { useLayoutSize } from "@/lib/layout";
 import { onExtensionsChanged } from "@/lib/extensions-changed";
 import { useCopy } from "@/lib/hooks/use-copy";
 import { FileTypeIcon, isImageFilePath, splitFilePath } from "@/lib/file-badge";
+import { openFileWithOpener } from "@/lib/file-opener";
 import { createMarkdownComponents } from "@/lib/markdown";
 import { stepRuns, threadTurns, type ThreadTurn } from "@/lib/thread-rows";
 import {
@@ -129,6 +131,8 @@ import { ConfirmModal } from "./components/confirm-modal";
 import { AddContextPanel, type AddContextSkill } from "./components/add-context-panel";
 import { ModelPicker, ModelPickerButton } from "./components/model-picker";
 import { SlashKindIcon, SlashPanel, slashMatches, type SlashPanelSubagent } from "./components/slash-panel";
+import { MentionPanel } from "./components/mention-panel";
+import { deriveMentionFolders, findMentionMatch, insertMentionToken } from "./lib/mentions";
 import { HelpModal } from "./components/help-modal";
 import { normalizeBase } from "@/lib/utils";
 import { Tooltip } from "@/components/motion/tooltip";
@@ -2492,7 +2496,7 @@ function Workbench({ settings, changeSetting }: {
    * after whitespace), so a URL or a path segment does not open it. What follows the slash
    * narrows both groups; the arrow keys and Enter work from the prompt, which keeps the focus.
    */
-  const slashMatch = useMemo(() => {
+  const fullDraftCaret = useMemo(() => {
     // The caret is reported in the displayed text, which leaves out a leading chip's prefix. The
     // head is a chip only when it names a known skill, sub-agent or command (same test as below).
     let chipPrefixLength = 0;
@@ -2502,14 +2506,49 @@ function Workbench({ settings, changeSetting }: {
     if (!chipPrefixLength && subagent && subagents.some((entry) => entry.name === subagent[1])) chipPrefixLength = subagent[0].length;
     const command = /^\/([A-Za-z0-9._-]+) /.exec(draft);
     if (!chipPrefixLength && command && (command[1] === "worktree" || commands.some((entry) => entry.value === command[1]))) chipPrefixLength = command[0].length;
-    const caret = Math.max(0, Math.min(draft.length, draftCaret + chipPrefixLength));
-    const before = draft.slice(0, caret);
+    return Math.max(0, Math.min(draft.length, draftCaret + chipPrefixLength));
+  }, [draft, draftCaret, skills, subagents, commands]);
+  const slashMatch = useMemo(() => {
+    const before = draft.slice(0, fullDraftCaret);
     const found = /(?:^|\s)\/([\w.-]*)$/.exec(before);
     if (!found) return null;
-    return { query: found[1] ?? "", start: found.index + found[0].indexOf("/"), end: caret };
-  }, [draft, draftCaret, skills, subagents, commands]);
+    return { query: found[1] ?? "", start: found.index + found[0].indexOf("/"), end: fullDraftCaret };
+  }, [draft, fullDraftCaret]);
   const slashQuery = slashMatch ? slashMatch.query : null;
   const slashOpen = slashMatch !== null;
+  // `@` mentions never open alongside the `/` panel so only one autocomplete owns the keyboard.
+  const mentionMatch = useMemo(
+    () => (slashMatch ? null : findMentionMatch(draft, fullDraftCaret)),
+    [draft, fullDraftCaret, slashMatch],
+  );
+  // Keyed by where the token starts, not by what has been typed since: Escape has to keep the panel
+  // closed for the rest of this token, and one more character is still the same token.
+  const mentionKey = mentionMatch ? String(mentionMatch.start) : null;
+  const [mentionDismissed, setMentionDismissed] = useState<string | null>(null);
+  useEffect(() => {
+    if (mentionKey === null || (mentionDismissed !== null && mentionDismissed !== mentionKey)) {
+      setMentionDismissed(null);
+    }
+  }, [mentionKey, mentionDismissed]);
+  const mentionQuery = mentionMatch ? mentionMatch.query : null;
+  const mentionOpen = mentionMatch !== null && mentionKey !== mentionDismissed;
+  const mentionCwd = session?.cwd || nextCwd || lastCwd || overview?.cwd || appFolder || "";
+  const [mentionFiles, setMentionFiles] = useState<string[]>([]);
+  const [mentionLoading, setMentionLoading] = useState(false);
+  const [mentionError, setMentionError] = useState<string | null>(null);
+  const [mentionNote, setMentionNote] = useState<string | null>(null);
+  const [mentionActive, setMentionActive] = useState(0);
+  useEffect(() => { setMentionFiles([]); setMentionNote(null); setMentionError(null); }, [mentionCwd]);
+  useEffect(() => { setMentionActive(0); }, [mentionQuery, mentionOpen]);
+  const mentionFolders = useMemo(
+    () => deriveMentionFolders(mentionFiles, mentionQuery ?? "", 8),
+    [mentionFiles, mentionQuery],
+  );
+  const mentionSubagents = useMemo(() => {
+    const raw = (mentionQuery ?? "").trim();
+    const needle = raw.startsWith("agent:") ? raw.slice("agent:".length) : raw;
+    return subagents.filter((row) => slashMatches(needle, row.name, row.description));
+  }, [subagents, mentionQuery]);
   const localizedCommands = useMemo(() => {
     const base = commands.map((row) => ({
       ...row,
@@ -2610,6 +2649,55 @@ function Workbench({ settings, changeSetting }: {
         .catch(() => undefined);
     }
   }, [slashOpen, sessionId, sessionFailure, commands.length, loadSkills, loadSubagents]);
+  useEffect(() => {
+    if (!mentionOpen) {
+      setMentionLoading(false);
+      setMentionError(null);
+      setMentionNote(null);
+      return;
+    }
+    setAddOpen(false);
+    setPickerOpen(false);
+    if (!subagentsLoaded.current) {
+      subagentsLoaded.current = true;
+      void loadSubagents();
+    }
+    if (!mentionCwd) {
+      setMentionFiles([]);
+      setMentionLoading(false);
+      setMentionError(null);
+      setMentionNote(null);
+      return;
+    }
+    let alive = true;
+    // The rows have to belong to the query in the header: while the answer for a new query is still
+    // on its way, the previous rows would be the ones Enter picks, so they are dropped, not shown.
+    setMentionFiles([]);
+    setMentionNote(null);
+    setMentionLoading(true);
+    setMentionError(null);
+    const timer = window.setTimeout(() => {
+      void api.mentionFiles(mentionCwd, mentionQuery ?? "", 50).then(
+        (listing) => {
+          if (!alive) return;
+          setMentionFiles(listing.files);
+          setMentionNote(listing.note);
+          setMentionLoading(false);
+        },
+        (failure: unknown) => {
+          if (!alive) return;
+          setMentionFiles([]);
+          setMentionNote(null);
+          setMentionError(failure instanceof Error ? failure.message : String(failure));
+          setMentionLoading(false);
+        },
+      );
+    }, 100);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [mentionOpen, mentionCwd, mentionQuery, loadSubagents]);
   /**
    * The picked command or skill at the head of the draft, drawn as a chip in the prompt like the
    * reference composer does: `/name` and `$name` stay the text the service reads, the chip only
@@ -2696,6 +2784,28 @@ function Workbench({ settings, changeSetting }: {
     }
     const subagent = slashSubagents[index - slashCommands.length - slashSkills.length];
     if (subagent) insertSlashToken(`@agent:${subagent.name} `);
+  };
+
+  const applyMentionToken = (token: string, moveToHead = false) => {
+    if (!mentionMatch) return;
+    const next = insertMentionToken(draft, mentionMatch, token, moveToHead);
+    setMentionDismissed(null);
+    placeDraft(next.text, next.caret);
+  };
+
+  const pickMention = (index: number) => {
+    const file = mentionFiles[index];
+    if (file) {
+      applyMentionToken(`@${file}`);
+      return;
+    }
+    const folder = mentionFolders[index - mentionFiles.length];
+    if (folder) {
+      applyMentionToken(`@${folder}`);
+      return;
+    }
+    const subagent = mentionSubagents[index - mentionFiles.length - mentionFolders.length];
+    if (subagent) applyMentionToken(`@agent:${subagent.name}`, true);
   };
 
   /**
@@ -3553,6 +3663,17 @@ function Workbench({ settings, changeSetting }: {
     <ImagePreviewContext.Provider value={openPicture}>
     <ConversationCwdContext.Provider value={session?.cwd ?? ""}>
     <OpenReviewContext.Provider value={openReview}>
+    <OpenFileContext.Provider value={(filePath) => {
+      const cwd = session?.cwd ?? "";
+      if (!cwd) return;
+      void openFileWithOpener(cwd, filePath).catch((failure: unknown) => {
+        showToast({
+          title: t("openFileLocally"),
+          description: failure instanceof Error ? failure.message : String(failure),
+          status: "error",
+        });
+      });
+    }}>
     <AskAnswerContext.Provider value={answerAsk}>
     <WidgetSendContext.Provider value={sendWidgetPrompt}>
     <SubagentsContext.Provider value={subagentsApi}>
@@ -3981,7 +4102,7 @@ function Workbench({ settings, changeSetting }: {
                 than the thread above it: a prompt is read and written here, and the room matters
                 more than the measure of the replies. */}
             <div className="relative mx-auto max-w-[var(--conversation-width)]" onKeyDownCapture={(event) => {
-              if (event.key === "Escape" && (addOpen || pickerOpen || slashOpen)) {
+              if (event.key === "Escape" && (addOpen || pickerOpen || slashOpen || mentionOpen)) {
                 event.preventDefault();
                 event.stopPropagation();
                 setAddOpen(false);
@@ -3990,6 +4111,9 @@ function Workbench({ settings, changeSetting }: {
                 if (slashOpen && slashMatch) {
                   const next = draft.slice(0, slashMatch.start) + draft.slice(slashMatch.end);
                   placeDraft(next, slashMatch.start);
+                } else if (mentionOpen && mentionKey !== null) {
+                  // Dismiss without deleting `@...` so literal mentions can stay in the prompt.
+                  setMentionDismissed(mentionKey);
                 }
               }
             }}>
@@ -4184,6 +4308,35 @@ function Workbench({ settings, changeSetting }: {
                   onPickSubagent={(name) => insertSlashToken(`@agent:${name} `)}
                 />
               ) : null}
+              {mentionOpen ? (
+                <MentionPanel
+                  query={mentionQuery ?? ""}
+                  files={mentionFiles}
+                  folders={mentionFolders}
+                  subagents={mentionSubagents}
+                  active={mentionActive}
+                  loading={mentionLoading}
+                  hasWorkspace={Boolean(mentionCwd)}
+                  error={mentionError}
+                  note={mentionNote}
+                  labels={{
+                    files: t("mentionFiles"),
+                    folders: t("mentionFolders"),
+                    subagents: t("mentionSubagents"),
+                    noMatches: t("mentionNoMatches"),
+                    loading: t("mentionLoading"),
+                    noWorkspace: t("mentionNoWorkspace"),
+                    hint: t("mentionHint"),
+                    builtin: t("slashBuiltin"),
+                    user: t("slashUser"),
+                    project: t("slashProject"),
+                    plugin: t("slashPlugin"),
+                  }}
+                  onPickFile={(file) => applyMentionToken(`@${file}`)}
+                  onPickFolder={(folder) => applyMentionToken(`@${folder}`)}
+                  onPickSubagent={(name) => applyMentionToken(`@agent:${name}`, true)}
+                />
+              ) : null}
               {teamPickerOpen ? (
                 <TeamTemplatePanel
                   userTemplates={teamPickerUserTemplates}
@@ -4213,6 +4366,15 @@ function Workbench({ settings, changeSetting }: {
                   if (event.key === "ArrowDown") setSlashActive((at) => (at + 1) % rows);
                   else if (event.key === "ArrowUp") setSlashActive((at) => (at - 1 + rows) % rows);
                   else pickSlash(Math.min(rows - 1, slashActive));
+                  return;
+                }
+                const mentionRows = mentionFiles.length + mentionFolders.length + mentionSubagents.length;
+                if (mentionOpen && mentionRows > 0 && ["ArrowDown", "ArrowUp", "Enter", "Tab"].includes(event.key)) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  if (event.key === "ArrowDown") setMentionActive((at) => (at + 1) % mentionRows);
+                  else if (event.key === "ArrowUp") setMentionActive((at) => (at - 1 + mentionRows) % mentionRows);
+                  else pickMention(Math.min(mentionRows - 1, mentionActive));
                   return;
                 }
                 if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && draft.trim()) {
@@ -4698,6 +4860,7 @@ function Workbench({ settings, changeSetting }: {
     </SubagentsContext.Provider>
     </WidgetSendContext.Provider>
     </AskAnswerContext.Provider>
+    </OpenFileContext.Provider>
     </OpenReviewContext.Provider>
     </ConversationCwdContext.Provider>
     </ImagePreviewContext.Provider>
@@ -4902,8 +5065,11 @@ function FullAccessDialog({ open, onOpenChange, onConfirm }: {
 function ChangedFile({ file }: {
   file: { path: string; added: number; deleted: number };
 }) {
+  const { t } = useI18n();
+  const cwd = useContext(ConversationCwdContext);
   const openPicture = useContext(ImagePreviewContext);
   const openReview = useContext(OpenReviewContext);
+  const openFile = useContext(OpenFileContext);
   const image = isImageFilePath(file.path);
   const { name, dir, ext } = splitFilePath(file.path);
   const handleOpen = () => {
@@ -4914,22 +5080,34 @@ function ChangedFile({ file }: {
     openReview("turn", file.path);
   };
   return (
-    <div data-testid="changed-file" data-path={file.path} className="flex flex-col">
+    <div data-testid="changed-file" data-path={file.path} className="flex w-full min-w-0 items-center gap-1 rounded-lg px-2 py-1 transition-colors hover:bg-hover/70">
       <button
         type="button"
         onClick={handleOpen}
-        className="group/file flex w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-left outline-none transition-colors hover:bg-hover/70"
+        className="group/file flex min-w-0 flex-1 items-center gap-2 py-0.5 text-left outline-none"
       >
         <FileTypeIcon ext={ext} isImage={image} />
         <span className="flex min-w-0 flex-1 items-baseline gap-2">
           <span className="shrink-0 text-caption font-medium text-foreground">{name}</span>
           {dir ? <span className="min-w-0 truncate text-caption text-tertiary">{dir}</span> : null}
         </span>
-        <span className="flex shrink-0 items-center gap-1.5 text-caption font-medium tabular-nums">
-          <span className="text-emerald-600 dark:text-emerald-400">+{file.added}</span>
-          <span className="text-rose-600 dark:text-rose-400">-{file.deleted}</span>
-        </span>
       </button>
+      {cwd ? (
+        <TooltipButton
+          label={t("openFileLocally")}
+          variant="ghost"
+          size="icon"
+          data-testid="changed-file-open"
+          onClick={() => openFile(file.path)}
+          className="size-6 shrink-0 text-tertiary hover:text-foreground"
+        >
+          <ExternalLink className="size-icon-xs" aria-hidden="true" />
+        </TooltipButton>
+      ) : null}
+      <span className="flex shrink-0 items-center gap-1.5 text-caption font-medium tabular-nums">
+        <span className="text-pen-green">+{file.added}</span>
+        <span className="text-pen-pink">-{file.deleted}</span>
+      </span>
     </div>
   );
 }
@@ -5086,6 +5264,7 @@ const ConversationCwdContext = createContext<string>("");
  * one thing it needs from the page is this.
  */
 const OpenReviewContext = createContext<(source: ReviewSource, focusPath?: string) => void>(() => {});
+const OpenFileContext = createContext<(filePath: string) => void>(() => {});
 const AskAnswerContext = createContext<(askId: string, answers: AskCardAnswer[], cancelled?: boolean) => Promise<void>>(
   async () => {},
 );
@@ -5867,10 +6046,11 @@ function ThoughtRow({ item, current, show }: { item: ReasoningRow; current: bool
     const frame = requestAnimationFrame(toNewest);
     return () => cancelAnimationFrame(frame);
   }, [open, toNewest]);
-  // While it streams, the panel keeps to the newest text unless the reader has scrolled back.
-  useLayoutEffect(() => {
+  // Coalesce streaming thought auto-scrolls per frame so long thoughts avoid forced layout thrashing.
+  useEffect(() => {
     if (!open || !following.current) return;
-    toNewest();
+    const frame = requestAnimationFrame(toNewest);
+    return () => cancelAnimationFrame(frame);
   }, [item.text, open, toNewest]);
   if (!show) return thinking ? <StatusLine text={t("thinkingFor", { duration: durationText(seconds, t) })} /> : null;
   const label = thinking

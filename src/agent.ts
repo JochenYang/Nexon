@@ -4297,11 +4297,17 @@ export class Agent {
 
         // Empty no-tool reply: retry instead of treating it as task completion;
         // never append the empty assistant turn (it would poison later requests).
-        // A reply that carries a server-side tool round (`native`) is not empty even without text:
-        // the provider ran the search and the round has to reach the transcript.
+        // A reply that carries anything but a thought is not empty even without text: a round the
+        // provider ran on the server has to reach the transcript. Signed thinking alone is not such
+        // a round — a reply with only a thought is still empty.
+        const nativeBlocks = Array.isArray(reply.native) ? reply.native : [];
+        const carriesWork = nativeBlocks.some((block) => {
+          const type = block && typeof block === "object" ? (block as { type?: unknown }).type : undefined;
+          return type !== "thinking" && type !== "redacted_thinking";
+        });
         const isEmptyReply = reply.toolCalls.length === 0
           && !String(reply.content ?? "").trim()
-          && !reply.native?.length;
+          && !carriesWork;
         if (isEmptyReply) {
           this.meta.emptyReplies++;
           this.observe("empty_reply", { count: this.meta.emptyReplies });
@@ -4323,7 +4329,10 @@ export class Agent {
         if (reply.toolCalls.length) assistant.tool_calls = reply.toolCalls;
         // A server-side tool round must be echoed verbatim on the next call; ordinary replies keep
         // to `content` and `tool_calls`, so a model's transcript edits still take effect.
-        if (reply.native?.length) assistant.native = reply.native;
+        if (reply.native?.length) {
+          assistant.native = reply.native;
+          if (reply.nativeModel) assistant.nativeModel = reply.nativeModel;
+        }
         this.transcript.append(assistant);
         this.adoptTodos(reply.content);
 

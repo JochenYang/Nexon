@@ -273,6 +273,15 @@ export function clipMessagesForSummary(items: ChatMessage[], aggression = 0): Ch
         })),
       };
     }
+    // A reply the server ran a tool for also has no client tool call, so this branch covers it too:
+    // the summary asks for clipped text, and keeping `native` would replay the unclipped original
+    // blocks instead. The round itself is not needed to summarise it.
+    if (m.role === "assistant") {
+      const clipped = { ...m, content: clipText(textOf(m), level >= 2 ? 1_000 : 2_000) };
+      delete clipped.native;
+      delete clipped.nativeModel;
+      return clipped;
+    }
     return { ...m, content: clipText(textOf(m), level >= 2 ? 1_000 : 2_000) };
   });
 }

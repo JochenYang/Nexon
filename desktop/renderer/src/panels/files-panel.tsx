@@ -22,6 +22,7 @@ import { AISidebar, type SidebarResource } from "@/components/agents/ai-sidebar"
 import { ResourceMenuAction } from "@/components/agents/ai-sidebar/resource-menu-action";
 import { CodeBlock } from "@/components/agents/code-block";
 import { FileTypeIcon } from "@/lib/file-badge";
+import { openFileWithOpener, useFileOpener, type FileOpenerId } from "@/lib/file-opener";
 import { createMarkdownComponents } from "@/lib/markdown";
 import { languageOf } from "@/lib/patch";
 import { Button, ButtonLink } from "@/components/motion/button";
@@ -201,6 +202,14 @@ export function FilesPanel({ cwd, refreshKey = 0 }: { cwd: string; refreshKey?: 
   const listing = useAsync(() => api.files(cwd, current), [cwd, current]);
   const seenRefresh = useRef(refreshKey);
   const { reload: reloadListing } = listing;
+  const [opener] = useFileOpener();
+  const [menuError, setMenuError] = useState<string | null>(null);
+  const openMenuEntry = (entryPath: string, choice: FileOpenerId) => {
+    setMenuError(null);
+    void openFileWithOpener(cwd, entryPath, choice).catch((error) => {
+      setMenuError(t("filesOpenFailed", { error: error instanceof Error ? error.message : String(error) }));
+    });
+  };
   useEffect(() => {
     if (seenRefresh.current === refreshKey) return;
     seenRefresh.current = refreshKey;
@@ -273,6 +282,7 @@ export function FilesPanel({ cwd, refreshKey = 0 }: { cwd: string; refreshKey?: 
         </Tooltip>
       </div>
 
+      {menuError ? <p className="px-1 text-caption text-destructive" data-testid="files-menu-error">{menuError}</p> : null}
       {listing.loading && !shownListing && showColdLoading ? <PanelLoading /> : null}
       {listing.error && !shownListing ? <PanelError message={listing.error} onRetry={listing.reload} /> : null}
       {!listing.loading && !listing.error && entries.length === 0 ? (
@@ -326,6 +336,25 @@ export function FilesPanel({ cwd, refreshKey = 0 }: { cwd: string; refreshKey?: 
                   open(entry);
                 }}>{entry.directory ? t("filesOpen") : t("filesPreview")}</ResourceMenuAction>
                 {entry.directory ? null : (
+                  <ResourceMenuAction
+                    icon={opener === "explorer" ? FolderOpen : opener === "system" ? ExternalLink : Code2}
+                    onSelect={() => {
+                      controls.close();
+                      openMenuEntry(entry.path, opener);
+                    }}
+                  >
+                    {openerLabel(opener, t)}
+                  </ResourceMenuAction>
+                )}
+                {entry.directory || opener !== "explorer" ? (
+                  <ResourceMenuAction icon={FolderOpen} onSelect={() => {
+                    controls.close();
+                    openMenuEntry(entry.path, "explorer");
+                  }}>
+                    {t("filesReveal")}
+                  </ResourceMenuAction>
+                ) : null}
+                {entry.directory ? null : (
                   <ButtonLink
                     href={api.downloadUrl(cwd, entry.path)}
                     download={entry.name}
@@ -369,17 +398,12 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
   const inline = api.fileUrl(cwd, path);
   /** Why the file could not be opened in another application. */
   const [openFailure, setOpenFailure] = useState<string | null>(null);
-  /** The tool a file opens with by default: chosen from the menu and remembered on this machine. */
-  const [opener, setOpener] = useState<string>(() => {
-    const saved = localStorage.getItem("nexon.fileOpener");
-    return OPENERS.some((row) => row.id === saved) ? saved as string : "code";
-  });
-  const openExternally = async (choice: string): Promise<void> => {
+  /** The tool a file opens with by default: shared with Settings → General and other panels. */
+  const [opener, setOpener] = useFileOpener();
+  const openExternally = async (choice: FileOpenerId): Promise<void> => {
     setOpenFailure(null);
     try {
-      if (choice === "explorer") await api.reveal(cwd, path);
-      else if (choice === "system") await api.openSystem(cwd, path);
-      else await api.openWith(cwd, choice, path);
+      await openFileWithOpener(cwd, path, choice);
     } catch (error) {
       setOpenFailure(t("filesOpenFailed", { error: error instanceof Error ? error.message : String(error) }));
     }
@@ -491,7 +515,7 @@ function FilePreview({ cwd, path, onBack }: { cwd: string; path: string; onBack:
             {OPENERS.map((row) => (
               <DropdownMenuItem
                 key={row.id}
-                onSelect={() => { setOpener(row.id); localStorage.setItem("nexon.fileOpener", row.id); void openExternally(row.id); }}
+                onSelect={() => { setOpener(row.id); void openExternally(row.id); }}
                 textValue={openerLabel(row.id, t)}
                 data-testid={`files-open-with-${row.id}`}
                 className="gap-2"

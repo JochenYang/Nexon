@@ -31,6 +31,7 @@ import {
   ChevronsDownUp,
   ChevronsUpDown,
   Columns2,
+  ExternalLink,
   Inbox,
   Loader2,
   Lock,
@@ -43,6 +44,7 @@ import {
   X,
 } from "lucide-react";
 import { FileTypeIcon } from "@/lib/file-badge";
+import { openFileWithOpener } from "@/lib/file-opener";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -698,6 +700,11 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, focusFile 
                   diffLoading={turnState?.loading === true}
                   diffError={turnState?.error}
                   onNeedDiff={source === "turn" ? loadTurnDiff : undefined}
+                  onOpenFile={cwd ? () => {
+                    void openFileWithOpener(cwd, file.path).catch((error) => {
+                      setNote(errorText(error));
+                    });
+                  } : undefined}
                   onToggle={() => toggle(file)}
                   onStage={() => void write(
                     `stage:${file.path}`,
@@ -721,7 +728,7 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, focusFile 
 }
 
 /** One file: its row, and the diff under it once it is open. */
-function FileBlock({ file, cwd, open, mode, readOnly, restorable, busy, stagedSource, diffLoading = false, diffError, onNeedDiff, onToggle, onStage, onDiscard, onHunk }: {
+function FileBlock({ file, cwd, open, mode, readOnly, restorable, busy, stagedSource, diffLoading = false, diffError, onNeedDiff, onOpenFile, onToggle, onStage, onDiscard, onHunk }: {
   file: FileView;
   cwd: string;
   open: boolean;
@@ -734,6 +741,7 @@ function FileBlock({ file, cwd, open, mode, readOnly, restorable, busy, stagedSo
   diffLoading?: boolean;
   diffError?: string;
   onNeedDiff?: (filePath: string) => void;
+  onOpenFile?: () => void;
   onToggle: () => void;
   onStage: () => void;
   onDiscard: () => void;
@@ -779,6 +787,16 @@ function FileBlock({ file, cwd, open, mode, readOnly, restorable, busy, stagedSo
             <span className="max-w-sm break-all font-mono">{file.path}</span>
           </TooltipContent>
         </Tooltip>
+        {onOpenFile ? (
+          <IconButton
+            label={t("filesOpenPreferred")}
+            onClick={onOpenFile}
+            className="size-6 shrink-0 text-tertiary hover:text-foreground"
+            testId="review-file-open"
+          >
+            <ExternalLink className="size-icon-xs" aria-hidden="true" />
+          </IconButton>
+        ) : null}
         {/* Shown only while hovered or keyboard-focused so the filename keeps full width at rest. */}
         {!readOnly ? (
           <span className="hidden shrink-0 items-center gap-0.5 group-hover:flex group-focus-within:flex">

@@ -89,6 +89,8 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["runningSend", ["steer", "queue", "interrupt", "while running", "运行"]],
     ["cardLanguage", ["locale", "语言"]],
     ["language", ["locale", "english", "中文", "语言"]],
+    ["cardFiles", ["files", "open", "editor", "文件", "打开"]],
+    ["fileOpener", ["open", "editor", "default", "app", "vscode", "cursor", "windsurf", "zed", "explorer", "默认", "应用", "打开", "编辑器", "文件夹"]],
     ["cardWindow", ["window", "tray", "close", "窗口", "托盘", "关闭"]],
     ["closeAction", ["close", "tray", "minimize", "quit", "ask", "关闭", "托盘", "退出", "询问"]],
   ]),

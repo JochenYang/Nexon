@@ -619,6 +619,17 @@ export interface PluginPreview {
   digest: string;
 }
 
+export interface MentionListing {
+  files: string[];
+  matched: number;
+  source: "git" | "walk";
+  total: number;
+  indexed: boolean;
+  truncated: boolean;
+  degraded: boolean;
+  note: string | null;
+}
+
 export interface FileEntry {
   name: string;
   path: string;
@@ -1060,6 +1071,10 @@ export const api = {
   files: (cwd: string, path = ".") =>
     request<{ root: string; folder: string; items: FileEntry[] }>(
       `/api/workbench/files?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(path)}`,
+    ),
+  mentionFiles: (cwd: string, q = "", limit = 30) =>
+    request<MentionListing>(
+      `/api/files?cwd=${encodeURIComponent(cwd)}&q=${encodeURIComponent(q)}&limit=${encodeURIComponent(String(limit))}`,
     ),
   file: (cwd: string, path: string) =>
     request<{ kind: string; name: string; path: string; text?: string; dataUrl?: string; bytes?: number }>(

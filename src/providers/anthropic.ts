@@ -149,7 +149,7 @@ function toolResultContent(content: ChatMessage["content"]): string | Block[] {
  * - `role:"tool"` becomes a *user* message with `tool_result` blocks; consecutive
  *   results are merged into one user message, which is what the API expects.
  */
-function convertMessages(messages: ChatMessage[]): { system: string; messages: AnthropicMessage[] } {
+function convertMessages(messages: ChatMessage[], model: string): { system: string; messages: AnthropicMessage[] } {
   const systemParts: string[] = [];
   const out: AnthropicMessage[] = [];
 
@@ -183,10 +183,17 @@ function convertMessages(messages: ChatMessage[]): { system: string; messages: A
       // would otherwise send that wire's items as Messages content, and every later turn would be
       // refused. Such a message is rebuilt from its text and tool calls instead.
       if (Array.isArray(msg.native) && msg.native.length) {
-        const native = msg.native.map(asRecord).filter((block): block is Block => block !== undefined);
-        if (native.length && native.every(isAnthropicBlock)) {
-          out.push({ role: "assistant", content: native });
-          continue;
+        const parsed = msg.native.map(asRecord).filter((block): block is Block => block !== undefined);
+        if (parsed.length && parsed.every(isAnthropicBlock)) {
+          // Signed thinking is valid only for the model that produced it; a wire-internal model
+          // switch keeps the rest of the echoed turn and drops those blocks.
+          const native = msg.nativeModel === model
+            ? parsed
+            : parsed.filter((block) => block.type !== "thinking" && block.type !== "redacted_thinking");
+          if (native.length) {
+            out.push({ role: "assistant", content: native });
+            continue;
+          }
         }
       }
       const blocks = contentBlocks(msg.content);
@@ -592,6 +599,8 @@ interface StreamBlock {
   id: string;
   name: string;
   text: string;
+  signature: string;
+  data: string;
   json: string;
   /** The `content_block_start` payload; server tool results arrive whole there. */
   start: Block;
@@ -600,7 +609,7 @@ interface StreamBlock {
 }
 
 function newStreamBlock(start: Block): StreamBlock {
-  return { type: "", id: "", name: "", text: "", json: "", start, citations: [] };
+  return { type: "", id: "", name: "", text: "", signature: "", data: "", json: "", start, citations: [] };
 }
 
 /**
@@ -653,7 +662,12 @@ export class AnthropicProvider implements Provider {
     return this.nativeSearch && !this.nativeSearchRejected;
   }
 
-  /** The explicit profile key wins; `undefined` keeps the environment path. */
+  /** The explicit profile model wins over the config's, as the request body names it. */
+  private resolvedModel(cfg: Config): string {
+    return this.model && this.model !== "" ? this.model : cfg.model;
+  }
+
+  /** Explicit profile key wins; `undefined` keeps the environment path. */
   private credential(): string | undefined {
     if (this.apiKey !== undefined) return this.apiKey ?? undefined;
     return this.apiKeyEnv ? process.env[this.apiKeyEnv] : undefined;
@@ -706,6 +720,7 @@ export class AnthropicProvider implements Provider {
   ): Promise<ModelReply> {
     const url = `${this.baseUrl}/messages`;
     const stream = Boolean(onEvent);
+    const model = this.resolvedModel(cfg);
     const body = this.buildBody(limitRequestImages(messages, MAX_IMAGES_PER_REQUEST).messages, tools, cfg, opts, stream);
 
     const headers: Record<string, string> = {
@@ -749,7 +764,7 @@ export class AnthropicProvider implements Provider {
         throw err;
       }
 
-      if (stream) return await this.readStream(res, onEvent as (e: unknown) => void, key, abort.touch);
+      if (stream) return await this.readStream(res, onEvent as (e: unknown) => void, key, abort.touch, model);
       return await this.readJson(res, url, key, onEvent);
     } finally {
       abort.cancel();
@@ -763,11 +778,12 @@ export class AnthropicProvider implements Provider {
     opts: ChatOpts | undefined,
     stream: boolean,
   ): Record<string, unknown> {
-    const converted = convertMessages(messages);
+    const model = this.resolvedModel(cfg);
+    const converted = convertMessages(messages, model);
     markConversationCache(converted.messages);
     const maxTokens = this.maxOutput ?? DEFAULT_MAX_TOKENS;
     const body: Record<string, unknown> = {
-      model: this.model && this.model !== "" ? this.model : cfg.model,
+      model,
       max_tokens: maxTokens,
       messages: converted.messages,
     };
@@ -818,6 +834,7 @@ export class AnthropicProvider implements Provider {
     onEvent: (e: unknown) => void,
     key?: string,
     touch?: () => void,
+    model = "",
   ): Promise<ModelReply> {
     if (!res.body) throw new Error("Anthropic stream returned no body");
     const reader = res.body.getReader();
@@ -868,8 +885,14 @@ export class AnthropicProvider implements Provider {
         if (typeof block.name === "string") entry.name = block.name;
         if (entry.type === "text" && typeof block.text === "string") entry.text = block.text;
         // A block of thinking comes in parts; the first part is in the start event.
-        if (entry.type === "thinking" && typeof block.thinking === "string" && block.thinking) {
-          onEvent({ type: "reasoning_delta", text: block.thinking });
+        if (entry.type === "thinking") {
+          if (typeof block.thinking === "string" && block.thinking) {
+            entry.text = block.thinking;
+            onEvent({ type: "reasoning_delta", text: block.thinking });
+          }
+          if (typeof block.signature === "string") entry.signature = block.signature;
+        } else if (entry.type === "redacted_thinking" && typeof block.data === "string") {
+          entry.data = block.data;
         }
         blocks.set(index, entry);
         return;
@@ -883,7 +906,10 @@ export class AnthropicProvider implements Provider {
           entry.text += delta.text;
           onEvent({ type: "delta", text: delta.text });
         } else if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
+          entry.text += delta.thinking;
           onEvent({ type: "reasoning_delta", text: delta.thinking });
+        } else if (delta.type === "signature_delta" && typeof delta.signature === "string") {
+          entry.signature += delta.signature;
         } else if (delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
           entry.json += delta.partial_json;
           onEvent({ type: "tool_delta", index });
@@ -981,8 +1007,15 @@ export class AnthropicProvider implements Provider {
       if (typeof id === "string") paired.add(id);
     }
     let usedServerTool = false;
+    let usedSignedThinking = false;
     for (const [index, block] of ordered) {
-      if (block.type === "text") {
+      if (block.type === "thinking" && block.signature) {
+        usedSignedThinking = true;
+        native.push({ type: "thinking", thinking: block.text, signature: block.signature });
+      } else if (block.type === "redacted_thinking" && block.data) {
+        usedSignedThinking = true;
+        native.push({ type: "redacted_thinking", data: block.data });
+      } else if (block.type === "text") {
         texts.push(block.text);
         // An empty text block is not sent back: the API streams one at start, and an empty block
         // in the echoed turn is not a message it accepted.
@@ -1005,12 +1038,22 @@ export class AnthropicProvider implements Provider {
       }
     }
 
+    // Signed thinking is echoed only with the tool round it preceded: an ordinary text reply
+    // must stay rebuildable from `content`, and a dropped thinking block must not block replay.
+    // A round the server ran is a tool round too, even though it produces no client tool call.
+    const keepThinking = toolCalls.length > 0 || usedServerTool;
+    const nativeBlocks = keepThinking
+      ? native
+      : native.filter((block) => block.type !== "thinking" && block.type !== "redacted_thinking");
+    const signed = nativeBlocks.some((block) => block.type === "thinking" || block.type === "redacted_thinking");
     return {
       content: texts.length ? texts.join("") : null,
       toolCalls,
       usage,
       ...(stopReason === "max_tokens" ? { cut: "output-limit" as const } : {}),
-      ...(usedServerTool ? { native } : {}),
+      ...((usedServerTool || (usedSignedThinking && keepThinking)) && nativeBlocks.length
+        ? { native: nativeBlocks, ...(signed ? { nativeModel: model } : {}) }
+        : {}),
     };
   }
 }

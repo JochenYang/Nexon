@@ -158,6 +158,12 @@ export interface ChatMessage {
    * `tool_calls`, so the model's own transcript edits keep working.
    */
   native?: unknown[];
+  /**
+   * The model that produced signed thinking blocks in `native`. Anthropic accepts those blocks
+   * back only for the same model, so a wire-internal model switch drops them from replay; older
+   * records without it are treated as not matching.
+   */
+  nativeModel?: string;
 }
 
 /**
@@ -173,6 +179,8 @@ export interface ModelReply {
   usage: Usage;
   /** See {@link ChatMessage.native}; absent for a reply that used no server-side tool. */
   native?: unknown[];
+  /** See {@link ChatMessage.nativeModel}; set when `native` carries signed thinking blocks. */
+  nativeModel?: string;
   /** Set when the provider says the reply was cut off by the model's output limit. */
   cut?: ReplyCut;
 }

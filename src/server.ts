@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
   SessionStore, atomicWriteJson, checkWorkdirPath, loadSettings, saveSettings, nexonHome, isQuarantined, isTrusted,
@@ -5337,6 +5337,84 @@ function editorLauncher(id: string): { command: string; viaShell: boolean } | nu
   return found.status === 0 ? chooseEditorLauncher(String(found.stdout ?? "").split(/\r?\n/)) : null;
 }
 
+export interface SystemOpenSpec {
+  command: string;
+  args: string[];
+  windowsVerbatimArguments: boolean;
+  windowsHide: boolean;
+}
+
+/**
+ * Build the OS command to open a file/folder or reveal it in the file manager.
+ *
+ * On Windows, `explorer.exe` honors `STARTUPINFO.wShowWindow = SW_HIDE` when `windowsHide` is true,
+ * opening invisible Explorer windows; keep `windowsHide: false`. For `/select,"<path>"`, Explorer
+ * requires no space between the comma and the quoted path, so pass it verbatim.
+ */
+export function buildSystemOpenSpec(
+  platform: NodeJS.Platform,
+  mode: "open" | "reveal",
+  target: string,
+  isDirectory = false,
+): SystemOpenSpec {
+  if (platform === "win32") {
+    if (mode === "reveal" && !isDirectory) {
+      return {
+        command: "explorer.exe",
+        args: [`/select,"${target}"`],
+        windowsVerbatimArguments: true,
+        windowsHide: false,
+      };
+    }
+    return {
+      command: "explorer.exe",
+      args: [target],
+      windowsVerbatimArguments: false,
+      windowsHide: false,
+    };
+  }
+  if (platform === "darwin") {
+    return {
+      command: "open",
+      args: mode === "reveal" && !isDirectory ? ["-R", target] : [target],
+      windowsVerbatimArguments: false,
+      windowsHide: false,
+    };
+  }
+  return {
+    command: "xdg-open",
+    args: [mode === "reveal" && !isDirectory ? path.dirname(target) : target],
+    windowsVerbatimArguments: false,
+    windowsHide: false,
+  };
+}
+
+function launchSystemOpen(spec: SystemOpenSpec): Promise<{ ok: true } | { ok: false; error: string }> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result: { ok: true } | { ok: false; error: string }) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+    try {
+      const child = spawn(spec.command, spec.args, {
+        detached: true,
+        stdio: "ignore",
+        windowsHide: spec.windowsHide,
+        windowsVerbatimArguments: spec.windowsVerbatimArguments,
+      });
+      child.once("error", (err) => finish({ ok: false, error: err.message }));
+      child.once("spawn", () => {
+        child.unref();
+        finish({ ok: true });
+      });
+    } catch (err) {
+      finish({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+}
+
 async function workbenchPost(res: http.ServerResponse, hub: WebHub, action: string, data: Record<string, unknown>, q: URLSearchParams): Promise<void> {
   const cwd = q.get("cwd") ?? hub.cwd;
   const sid = String(data.session ?? q.get("session") ?? "");
@@ -5457,19 +5535,26 @@ async function workbenchPost(res: http.ServerResponse, hub: WebHub, action: stri
   }
   if (action === "open-folder") {
     const target = String(data.path ?? cwd);
-    const opener = process.platform === "darwin" ? "open" : process.platform === "win32" ? "explorer" : "xdg-open";
-    spawnSync(opener, [target], { stdio: "ignore", windowsHide: true });
+    if (/["\0\r\n]/.test(target)) return json(res, 400, { error: "Invalid folder path." });
+    const started = await launchSystemOpen(buildSystemOpenSpec(process.platform, "open", target, true));
+    if (!started.ok) return json(res, 500, { error: started.error });
     return json(res, 200, { ok: true });
   }
   if (action === "reveal") {
-    // Show the file in the system's file manager, with the file itself picked. A path that leads
-    // out of the folder is not shown: the model can write one, and the editor would open it.
+    // Show the file in the system's file manager, with the file itself picked (or open the folder
+    // itself when a directory is selected). A path that leads out of the folder is refused.
     const asked = String(data.path ?? ".");
     const target = path.resolve(cwd, asked);
     if (!insideRoot(cwd, asked)) return json(res, 400, { error: "Select a file in this folder." });
-    if (process.platform === "win32") spawnSync("explorer", ["/select,", target], { stdio: "ignore", windowsHide: true });
-    else if (process.platform === "darwin") spawnSync("open", ["-R", target], { stdio: "ignore" });
-    else spawnSync("xdg-open", [path.dirname(target)], { stdio: "ignore" });
+    if (/["\0\r\n]/.test(target)) return json(res, 400, { error: "Invalid file path." });
+    let isDirectory = false;
+    try {
+      isDirectory = fs.statSync(target).isDirectory();
+    } catch {
+      return json(res, 404, { error: "That file is not here." });
+    }
+    const started = await launchSystemOpen(buildSystemOpenSpec(process.platform, "reveal", target, isDirectory));
+    if (!started.ok) return json(res, 500, { error: started.error });
     return json(res, 200, { ok: true });
   }
   if (action === "system") {
@@ -5477,9 +5562,15 @@ async function workbenchPost(res: http.ServerResponse, hub: WebHub, action: stri
     const asked = String(data.path ?? ".");
     const target = path.resolve(cwd, asked);
     if (!insideRoot(cwd, asked)) return json(res, 400, { error: "Select a file in this folder." });
-    if (process.platform === "win32") spawnSync("explorer", [target], { stdio: "ignore", windowsHide: true });
-    else if (process.platform === "darwin") spawnSync("open", [target], { stdio: "ignore" });
-    else spawnSync("xdg-open", [target], { stdio: "ignore" });
+    if (/["\0\r\n]/.test(target)) return json(res, 400, { error: "Invalid file path." });
+    let isDirectory = false;
+    try {
+      isDirectory = fs.statSync(target).isDirectory();
+    } catch {
+      return json(res, 404, { error: "That file is not here." });
+    }
+    const started = await launchSystemOpen(buildSystemOpenSpec(process.platform, "open", target, isDirectory));
+    if (!started.ok) return json(res, 500, { error: started.error });
     return json(res, 200, { ok: true });
   }
   if (action === "editor") {

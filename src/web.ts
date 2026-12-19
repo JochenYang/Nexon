@@ -383,7 +383,7 @@ export async function runWeb(args: string[]): Promise<void> {
     if (!flag("--no-open")) {
       const opener = process.platform === "darwin" ? "open" : process.platform === "win32" ? "explorer" : "xdg-open";
       try {
-        spawn(opener, [running.url], { stdio: "ignore", detached: true, windowsHide: true }).unref();
+        spawn(opener, [running.url], { stdio: "ignore", detached: true, windowsHide: false }).unref();
       } catch {
         // No opener: the address is printed above.
       }

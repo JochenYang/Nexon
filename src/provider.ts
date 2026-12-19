@@ -350,6 +350,11 @@ const CHAT_SHAPE_ERROR_TYPES = new Set([
   "request_too_large",
 ]);
 
+function isOutputEvent(event: unknown): boolean {
+  const type = (event as { type?: unknown } | null)?.type;
+  return type === "delta" || type === "tool_delta";
+}
+
 function feedSSE(
   res: ReadableStream<Uint8Array>,
   state: StreamState,
@@ -361,6 +366,31 @@ function feedSSE(
   const reader = res.getReader();
   const decoder = new TextDecoder();
   let buf = "";
+  // Per-reconnect prefix cursors: skip only an exact replayed prefix from the start of the stream
+  // instead of checking `.endsWith(...)`, which dropped fresh repeated tokens like "\n" or "}".
+  const replayContent = isReconnect ? state.content : "";
+  let replayContentPos = 0;
+  let replayContentDone = replayContent.length === 0;
+  const replayReasoning = isReconnect ? state.reasoning : "";
+  let replayReasoningPos = 0;
+  let replayReasoningDone = replayReasoning.length === 0;
+  const replayCalls = new Map<number, { text: string; pos: number; done: boolean }>();
+  if (isReconnect) {
+    for (const [idx, call] of state.calls) {
+      replayCalls.set(idx, { text: call.args, pos: 0, done: call.args.length === 0 });
+    }
+  }
+  // How much of `frag` the replay remainder at `pos` already holds. A matching whole fragment is
+  // skipped outright; when a replayed fragment crosses the old boundary, its overlapping prefix is
+  // cut and only the new tail is appended; no overlap appends the fragment whole.
+  const replayedPrefix = (text: string, pos: number, frag: string): number => {
+    if (text.startsWith(frag, pos)) return frag.length;
+    const remaining = Math.max(0, text.length - pos);
+    for (let k = Math.min(frag.length - 1, remaining); k >= 1; k -= 1) {
+      if (text.startsWith(frag.slice(0, k), pos)) return k;
+    }
+    return 0;
+  };
 
   const handle = (line: string) => {
     const payload = line.trim();
@@ -392,23 +422,42 @@ function feedSSE(
     const delta = choice?.delta as Record<string, unknown> | undefined;
     if (!delta) return;
     if (typeof delta.content === "string" && delta.content) {
-      // Dedup a replayed tail ONLY on a reconnect: a relay that re-sends a
-      // fragment we already appended must not double it. On the first
-      // connection every fragment is genuine (even repeated words).
-      const replay = isReconnect && state.content.endsWith(delta.content);
-      if (!replay) {
-        state.content += delta.content;
-        onEvent?.({ type: "delta", text: delta.content });
+      let text = delta.content;
+      if (!replayContentDone) {
+        const matched = replayedPrefix(replayContent, replayContentPos, text);
+        if (matched === text.length) {
+          replayContentPos += matched;
+          if (replayContentPos >= replayContent.length) replayContentDone = true;
+          text = "";
+        } else {
+          replayContentDone = true;
+          text = text.slice(matched);
+        }
+      }
+      if (text) {
+        state.content += text;
+        onEvent?.({ type: "delta", text });
       }
     }
     // What the model thought before it answered. Gateways name it `reasoning_content`, some
     // `reasoning`; it is passed on as it arrives and never becomes part of the reply.
     const thought = delta.reasoning_content ?? delta.reasoning;
     if (typeof thought === "string" && thought) {
-      const replay = isReconnect && state.reasoning.endsWith(thought);
-      if (!replay) {
-        state.reasoning += thought;
-        onEvent?.({ type: "reasoning_delta", text: thought });
+      let text = thought;
+      if (!replayReasoningDone) {
+        const matched = replayedPrefix(replayReasoning, replayReasoningPos, text);
+        if (matched === text.length) {
+          replayReasoningPos += matched;
+          if (replayReasoningPos >= replayReasoning.length) replayReasoningDone = true;
+          text = "";
+        } else {
+          replayReasoningDone = true;
+          text = text.slice(matched);
+        }
+      }
+      if (text) {
+        state.reasoning += text;
+        onEvent?.({ type: "reasoning_delta", text });
       }
     }
     const tcs = delta.tool_calls as Array<Record<string, unknown>> | undefined;
@@ -416,16 +465,27 @@ function feedSSE(
       for (const tc of tcs) {
         const idx = Number(tc.index ?? 0);
         const cur = state.calls.get(idx) ?? { id: "", name: "", args: "" };
-        if (typeof tc.id === "string") cur.id = tc.id;
+        // Ignore empty `id: ""` on follow-up chunks so a real call id is never wiped out.
+        if (typeof tc.id === "string" && tc.id) cur.id = tc.id;
         const fn = (tc.function ?? {}) as Record<string, unknown>;
         if (typeof fn.name === "string" && fn.name && !cur.name) cur.name = fn.name;
         if (typeof fn.arguments === "string" && fn.arguments) {
           const frag = fn.arguments;
-          // Dedup: a reconnect that replays a fragment we already appended
-          // (our args end with it) must not append it twice.
-          const replay = isReconnect && cur.args.endsWith(frag);
-          if (!replay) {
-            cur.args += frag;
+          let append = frag;
+          const replay = replayCalls.get(idx);
+          if (replay && !replay.done) {
+            const matched = replayedPrefix(replay.text, replay.pos, frag);
+            if (matched === frag.length) {
+              replay.pos += matched;
+              if (replay.pos >= replay.text.length) replay.done = true;
+              append = "";
+            } else {
+              replay.done = true;
+              append = frag.slice(matched);
+            }
+          }
+          if (append) {
+            cur.args += append;
             onEvent?.({ type: "tool_delta", index: idx });
           }
         }
@@ -435,26 +495,54 @@ function feedSSE(
   };
 
   return (async () => {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      onChunk?.();
-      buf += decoder.decode(value, { stream: true });
-      let nl: number;
-      while ((nl = buf.indexOf("\n")) >= 0) {
-        const line = buf.slice(0, nl);
-        buf = buf.slice(nl + 1);
-        if (line.startsWith("data:")) handle(line.slice(5));
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        onChunk?.();
+        buf += decoder.decode(value, { stream: true });
+        let nl: number;
+        while ((nl = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, nl).replace(/\r$/, "");
+          buf = buf.slice(nl + 1);
+          if (line.startsWith("data:")) handle(line.slice(5));
+        }
       }
+      if (buf.startsWith("data:")) handle(buf.slice(5));
+      return state.sawDone;
+    } catch (err) {
+      await reader.cancel().catch(() => undefined);
+      throw err;
     }
-    if (buf.includes("data:")) handle(buf.slice(buf.indexOf("data:") + 5));
-    return state.sawDone;
   })();
+}
+
+/**
+ * Whether accumulated tool-call arguments can be handed to the agent: empty arguments keep the
+ * historical `{}` default, while a non-empty string that is not a JSON object is a truncated or
+ * malformed call and must not become an empty-argument execution.
+ */
+function callArgsUsable(raw: string): boolean {
+  if (!raw) return true;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return !!parsed && typeof parsed === "object" && !Array.isArray(parsed);
+  } catch {
+    return false;
+  }
+}
+
+function hasUsableCall(state: StreamState): boolean {
+  for (const call of state.calls.values()) {
+    if (callArgsUsable(call.args)) return true;
+  }
+  return false;
 }
 
 function stateToReply(state: StreamState): ModelReply {
   const toolCalls: ToolCall[] = [...state.calls.entries()]
     .sort((a, b) => a[0] - b[0])
+    .filter(([, c]) => callArgsUsable(c.args))
     .map(([, c]) => ({
       id: c.id || `call_${Math.random().toString(36).slice(2)}`,
       name: c.name || "bash",
@@ -526,7 +614,11 @@ function chatWireMessages(messages: ChatMessage[]): unknown[] {
         // no tool calls is refused by strict endpoints, so it is dropped as the other two wires do.
         continue;
       }
-      const wire = message.native ? { ...message, native: undefined } : message;
+      // `nativeModel` names the model that signed a thinking block, which only Anthropic's wire
+      // reads; it is internal bookkeeping and must not reach a request body this wire validates.
+      const wire = message.native || message.nativeModel
+        ? { ...message, native: undefined, nativeModel: undefined }
+        : message;
       out.push(wire.tool_calls?.length ? { ...wire, tool_calls: wire.tool_calls.map(wireToolCall) } : wire);
       continue;
     }
@@ -587,6 +679,13 @@ export class OpenAIChatProvider implements Provider {
     const startedAt = Date.now();
     // State persists across reconnections: partial tool args survive a drop.
     const state = newStreamState();
+    let emitted = false;
+    const report = onEvent
+      ? (event: unknown) => {
+          if (isOutputEvent(event)) emitted = true;
+          onEvent(event);
+        }
+      : undefined;
     let lastErr: unknown;
     let budgetHit = false;
 
@@ -609,7 +708,7 @@ export class OpenAIChatProvider implements Provider {
         }
         if (!res.body) throw new Error("empty response body");
         linked.touch();
-        const complete = await feedSSE(res.body, state, attempt > 0, key, onEvent, linked.touch);
+        const complete = await feedSSE(res.body, state, attempt > 0, key, report, linked.touch);
         if (complete || state.sawFinish) return stateToReply(state);
         // The person stopped the turn: the stream closing is that, not a drop worth reconnecting
         // to. Reconnecting would ask the model again after they said to stop.
@@ -625,6 +724,8 @@ export class OpenAIChatProvider implements Provider {
         if ((e as { idle?: unknown } | null)?.idle === true) break;
         const status = (e as { status?: number }).status;
         if (status && status < 500 && status !== 429) break; // non-retryable
+        // Never resend the entire request from scratch after a thrown error once output streamed.
+        if (emitted) break;
         if (attempt >= maxRetries) break;
         onEvent?.({ type: "retry", reason: "error", attempt: attempt + 1, maxRetries });
       } finally {
@@ -651,7 +752,7 @@ export class OpenAIChatProvider implements Provider {
     }
     // If we accumulated anything useful, return it rather than throwing away
     // a partial answer (a completed-but-empty reply is still useful).
-    if (state.content || state.calls.size) return stateToReply(state);
+    if (state.content || hasUsableCall(state)) return stateToReply(state);
     throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
   }
 }
@@ -769,10 +870,17 @@ export class FallbackProvider implements Provider {
     onEvent?: (e: unknown) => void,
     opts?: ChatOpts,
   ): Promise<ModelReply> {
+    let emitted = false;
+    const report = onEvent
+      ? (event: unknown) => {
+          if (isOutputEvent(event)) emitted = true;
+          onEvent(event);
+        }
+      : undefined;
     try {
-      return await this.primary.chat(messages, tools, cfg, onEvent, opts);
+      return await this.primary.chat(messages, tools, cfg, report, opts);
     } catch (err) {
-      if (!isTransportFailure(err) || opts?.signal?.aborted) throw err;
+      if (emitted || !isTransportFailure(err) || opts?.signal?.aborted) throw err;
       onEvent?.({
         type: "fallback",
         reason: sanitizeText(err),
