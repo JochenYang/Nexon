@@ -38,6 +38,31 @@ test("describeToolCall keeps the name of a credential-shaped parameter, so an ou
   assert.match(label, /q=kept/, label);
 });
 
+test("describeToolCall keeps a fetch POST body out of the label", () => {
+  const label = describeToolCall("fetch", {
+    url: SECRET_URL,
+    method: "POST",
+    body: JSON.stringify({ query: "SECRET-BODY" }),
+  });
+  assert.ok(!label.includes("SECRET-BODY"), label);
+  assert.ok(!label.includes("alice"), label);
+  assert.match(label, /"method":"POST"/, label);
+  assert.match(label, /"bodyBytes":\d+/, label);
+});
+
+test("describeToolCall hides a fetch body even when the call names no usable URL", () => {
+  for (const args of [
+    { method: "POST", body: "SECRET-BODY" },
+    { url: 42, method: "POST", body: "SECRET-BODY" },
+    { url: null, body: "SECRET-BODY", extra: "SECRET-EXTRA" },
+  ]) {
+    const label = describeToolCall("fetch", args);
+    assert.ok(!label.includes("SECRET-BODY"), label);
+    assert.ok(!label.includes("SECRET-EXTRA"), label);
+    assert.ok(!label.includes("\"body\""), label);
+  }
+});
+
 test("runBuiltinTool reports an unknown built-in instead of guessing", async () => {
   for (const name of ["read", "write", "edit", "grep", "find", "fetch", "websearch"]) {
     assert.equal(isBuiltinTool(name), true, name);

@@ -59,8 +59,18 @@ export function TracePanel({ sessionId }: { sessionId: string }) {
   const reloadTrace = trace.reload;
   useEffect(() => {
     if (!busy) return;
-    const timer = setInterval(() => { reloadRecord(); reloadTrace(); }, 2000);
-    return () => clearInterval(timer);
+    const poll = () => {
+      if (document.hidden) return;
+      reloadRecord();
+      reloadTrace();
+    };
+    const onVisible = () => { if (!document.hidden) poll(); };
+    const timer = setInterval(poll, 2000);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [busy, reloadRecord, reloadTrace]);
   const [view, setView] = useState<"timeline" | "requests">("timeline");
   const turns = useMemo(() => traceTurns(shown.record?.history ?? []), [shown.record]);

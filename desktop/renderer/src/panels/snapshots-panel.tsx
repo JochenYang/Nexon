@@ -51,7 +51,7 @@ const ACTION_LABEL = {
 
 const ACTION_CLASS = {
   create: "text-pen-green",
-  modify: "text-amber-600 dark:text-amber-400",
+  modify: "text-pen-orange",
   delete: "text-pen-pink",
 } as const;
 
@@ -74,9 +74,14 @@ function PreviewFileRow({
   return (
     <li className="flex items-center gap-2 rounded px-1.5 py-1 text-caption hover:bg-hover/60">
       <span className={cn("shrink-0 font-medium", ACTION_CLASS[change.action])}>{label}</span>
-      <span className="min-w-0 flex-1 truncate font-mono text-foreground" title={change.path}>
-        {change.path}
-      </span>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <span className="min-w-0 flex-1 truncate font-mono text-foreground">
+            {change.path}
+          </span>
+        </TooltipTrigger>
+        <TooltipContent side="top" interactive={false}>{change.path}</TooltipContent>
+      </Tooltip>
       {typeof change.added === "number" || typeof change.removed === "number" ? (
         <span className="shrink-0 font-mono tabular-nums text-tertiary">
           {change.added ? <span className="text-pen-green">+{change.added}</span> : null}
@@ -219,12 +224,12 @@ export function SnapshotsPanel({ sessionId, refreshKey = 0 }: { sessionId: strin
           testId="snapshots-refresh"
           className="size-7"
         >
-          <RefreshCw className={cn("size-icon-s", state.loading && "animate-spin")} aria-hidden="true" />
+          <RefreshCw className={cn("size-icon-s", state.loading && "animate-spin motion-reduce:animate-none")} aria-hidden="true" />
         </IconButton>
       </div>
 
       {sshRemote ? (
-        <div className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-caption text-amber-700 dark:text-amber-300" data-testid="snapshots-ssh-notice">
+        <div className="flex items-start gap-2 rounded-md border border-pen-orange/30 bg-pen-orange/10 px-2.5 py-2 text-caption text-pen-orange" data-testid="snapshots-ssh-notice">
           <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
           <span className="min-w-0">{t("snapshotsSshNotice")}</span>
         </div>
@@ -274,7 +279,7 @@ export function SnapshotsPanel({ sessionId, refreshKey = 0 }: { sessionId: strin
           </div>
 
           {pending.changedNotice ? (
-            <p className="rounded bg-amber-500/10 px-2 py-1.5 text-caption text-amber-700 dark:text-amber-300">
+            <p className="rounded bg-pen-orange/10 px-2 py-1.5 text-caption text-pen-orange">
               {t("snapshotsPreviewChanged")}
             </p>
           ) : null}
@@ -370,9 +375,16 @@ export function SnapshotsPanel({ sessionId, refreshKey = 0 }: { sessionId: strin
                 </Tooltip>
               </div>
               {snapshot.summary ? (
-                <p className="mt-0.5 truncate pl-6 text-caption text-muted-foreground" title={snapshot.summary}>
-                  {snapshot.summary}
-                </p>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <p className="mt-0.5 truncate pl-6 text-caption text-muted-foreground">
+                      {snapshot.summary}
+                    </p>
+                  </TooltipTrigger>
+                  <TooltipContent side="top" interactive={false}>
+                    <span className="max-w-xs break-words">{snapshot.summary}</span>
+                  </TooltipContent>
+                </Tooltip>
               ) : null}
               <div className="mt-1.5 flex items-center gap-2 pl-6">
                 <span className="min-w-0 flex-1 truncate text-caption tabular-nums text-tertiary">

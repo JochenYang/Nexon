@@ -13,9 +13,9 @@ export interface IconSwapProps {
 }
 
 /**
- * Crossfades one status icon into the next with a little scale and a 2px
- * blur, so the change reads as one icon morphing rather than two crossing.
- * Reduced motion keeps the fade and drops the scale.
+ * Crossfades one status icon into the next with a subtle scale transition, so
+ * the change reads as one icon morphing rather than two crossing. Reduced
+ * motion keeps the fade and drops the scale.
  */
 export function IconSwap({ id, children, className }: IconSwapProps) {
   const reduce = useReducedMotion() ?? false;

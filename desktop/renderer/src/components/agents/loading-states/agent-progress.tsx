@@ -1,10 +1,13 @@
 "use client";
 // beui.dev/components/agents/loading-states/agent-progress
 
-import { motion, useReducedMotion } from "motion/react";
 import { useEffect, useState } from "react";
-import { EASE_IN_OUT } from "@/lib/ease";
 import { useLocale, useMessages } from "@/lib/i18n";
+import {
+  TEXT_SHIMMER_CLASS_NAME,
+  TEXT_SHIMMER_KEYFRAMES,
+  textShimmerStyle,
+} from "@/lib/text-shimmer";
 import { cn } from "@/lib/utils";
 import { type LoadingStatesMessages, loadingStatesMessages } from "./messages";
 
@@ -19,6 +22,14 @@ const GRID_CELLS = [
   { id: "bottom-center", delay: 0.98 },
   { id: "bottom-right", delay: 1.12 },
 ];
+
+// Nexon: nine CSS-keyframe cells instead of nine JS-driven motion loops. Only opacity and transform
+// animate, so the grid runs on the compositor and never wakes the main thread while a turn waits
+// for the model. The reduced-motion rule travels with the component, like text-shimmer's, because
+// a consumer may import these styles without the app's global reset.
+const PROGRESS_KEYFRAMES =
+  "@keyframes beui-agent-progress{0%,100%{opacity:.28;transform:scale(.72)}50%{opacity:1;transform:scale(1)}}"
+  + "@media (prefers-reduced-motion: reduce){.beui-agent-progress-cell{animation:none !important;opacity:.55}}";
 
 export interface AgentProgressProps {
   /** Verb describing the agent's current activity. */
@@ -79,7 +90,6 @@ export function AgentProgress({
   const t = useMessages("loadingStates", loadingStatesMessages, labels);
   const { locale } = useLocale();
   const label = labelProp ?? t("churning");
-  const reduce = useReducedMotion() ?? false;
   const [internalSeconds, setInternalSeconds] = useState(initialSeconds);
 
   useEffect(() => {
@@ -96,46 +106,41 @@ export function AgentProgress({
   const elapsed = elapsedSeconds ?? internalSeconds;
 
   return (
-    <span
-      role="status"
-      aria-label={t("inProgress", { label })}
-      className={cn(
-        "inline-flex items-center gap-3 font-mono text-sm text-muted-foreground",
-        className,
-      )}
-    >
+    <>
+      <style>{PROGRESS_KEYFRAMES}{TEXT_SHIMMER_KEYFRAMES}</style>
       <span
-        aria-hidden="true"
-        className="grid size-5 shrink-0 grid-cols-3 gap-[2px]"
+        role="status"
+        aria-label={t("inProgress", { label })}
+        className={cn(
+          "inline-flex items-center gap-3 font-mono text-sm text-muted-foreground",
+          className,
+        )}
       >
-        {GRID_CELLS.map(({ id, delay }) => (
-          <motion.span
-            key={id}
-            className="rounded-[1px] bg-current"
-            animate={
-              reduce
-                ? { opacity: [0.35, 0.8, 0.35] }
-                : {
-                    opacity: [0.28, 1, 0.28],
-                    scale: [0.72, 1, 0.72],
-                  }
-            }
-            transition={{
-              duration: 1.55,
-              ease: EASE_IN_OUT,
-              repeat: Infinity,
-              delay,
-            }}
-          />
-        ))}
+        <span
+          aria-hidden="true"
+          className="grid size-5 shrink-0 grid-cols-3 gap-[2px]"
+        >
+          {GRID_CELLS.map(({ id, delay }) => (
+            <span
+              key={id}
+              className="beui-agent-progress-cell rounded-[1px] bg-current"
+              style={{ animation: `beui-agent-progress 1.55s cubic-bezier(0.77, 0, 0.175, 1) ${delay}s infinite both` }}
+            />
+          ))}
+        </span>
+        <span
+          className={cn("font-sans font-medium", TEXT_SHIMMER_CLASS_NAME)}
+          style={textShimmerStyle(2, label.length * 2)}
+        >
+          {label}
+        </span>
+        <span
+          aria-hidden="true"
+          className="tabular-nums text-muted-foreground/70"
+        >
+          {elapsedText ?? formatElapsed(elapsed, locale)}
+        </span>
       </span>
-      <span className="font-sans font-medium">{label}</span>
-      <span
-        aria-hidden="true"
-        className="tabular-nums text-muted-foreground/70"
-      >
-        {elapsedText ?? formatElapsed(elapsed, locale)}
-      </span>
-    </span>
+    </>
   );
 }

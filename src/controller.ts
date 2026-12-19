@@ -34,7 +34,7 @@ import { mcpToolDefinitions } from "./mcp.js";
 import { AttachmentStore, type Attachment } from "./attachments.js";
 import { suggestNext, type Suggestion } from "./suggestions.js";
 import { predictNextPrompt } from "./prediction.js";
-import { TraceCollector, withTrace, sanitizeUrl, type TraceEntry } from "./trace.js";
+import { TraceCollector, withTrace, sanitizeUrl, sanitizeText, type TraceEntry } from "./trace.js";
 import { compactTranscript } from "./compact.js";
 import { addGoalUsage, clearGoal, readGoal, setGoalPaused } from "./goal.js";
 import { listSshAliases, describeSshAlias } from "./ssh-config.js";
@@ -596,8 +596,9 @@ export class SessionController {
   private namingTitle = false;
   /** When the tool that is running began. */
   private liveToolStarted = 0;
-  /** The tool that is running right now, for a read taken while it runs. */
-  private liveTool: { name: string; args: unknown } | null = null;
+  /** The tool that is running right now, for a read taken while it runs. Its call id goes with it,
+   *  so a page that read the call while it ran still pairs the end that follows with the same row. */
+  private liveTool: { name: string; args: unknown; callId?: string } | null = null;
   busy = false;
   /** True while the turn's finally block is still finishing hooks and handing over the queue. */
   private finishing = false;
@@ -1594,7 +1595,8 @@ export class SessionController {
         break;
       case "tool_start":
         this.liveToolStarted = Date.now() / 1000;
-        this.liveTool = { name: String(d.name ?? "bash"), args: d.args ?? {} };
+        this.liveTool = { name: String(d.name ?? "bash"), args: d.args ?? {},
+          ...(typeof d.callId === "string" ? { callId: d.callId } : {}) };
         this.emit({ type: "tool_start", name: String(d.name ?? "bash"), args: d.args ?? {},
           ...(typeof d.callId === "string" ? { callId: d.callId } : {}) });
         // A sub-agent started by this call registers while it runs. Reading now lets its card
@@ -1634,6 +1636,32 @@ export class SessionController {
         const plan = d.plan && typeof d.plan === "object" && !Array.isArray(d.plan)
           ? d.plan as Record<string, unknown>
           : null;
+        // Sources this call read (websearch hits, a fetched URL, a local file the read tool opened),
+        // for the turn's source list. Links keep only plain http(s) URLs; local files keep a bounded
+        // path; each source is de-duplicated and a call contributes at most 20.
+        const sources: Array<{ title: string; url?: string; path?: string }> = [];
+        if (Array.isArray(d.sources)) {
+          const seenSources = new Set<string>();
+          for (const row of d.sources as unknown[]) {
+            if (sources.length >= 20) break;
+            if (!row || typeof row !== "object" || Array.isArray(row)) continue;
+            const item = row as { title?: unknown; url?: unknown; path?: unknown };
+            if (typeof item.title !== "string") continue;
+            if (typeof item.url === "string") {
+              const url = sanitizeUrl(item.url);
+              if (!/^https?:\/\//i.test(url) || seenSources.has(`u:${url}`)) continue;
+              seenSources.add(`u:${url}`);
+              sources.push({ title: sanitizeText(item.title, 200) || url, url });
+              continue;
+            }
+            if (typeof item.path === "string") {
+              const filePath = sanitizeText(item.path, 500);
+              if (!filePath || seenSources.has(`f:${filePath}`)) continue;
+              seenSources.add(`f:${filePath}`);
+              sources.push({ title: sanitizeText(item.title, 200) || filePath, path: filePath });
+            }
+          }
+        }
         // Persist tool screenshots to disk and pass a short URL so multi-MB base64 strings do not stay in React/journal heap.
         const toolImage = typeof d.image === "string" ? this.persistToolImage(d.image) : undefined;
         this.emit({ type: "tool_end", name: String(d.name ?? "bash"), args, output: d.output ?? "",
@@ -1644,7 +1672,8 @@ export class SessionController {
           ...(review ? { review } : {}),
           ...(diff ? { diff } : {}),
           ...(widget ? { widget } : {}),
-          ...(plan ? { plan } : {}) });
+          ...(plan ? { plan } : {}),
+          ...(sources.length ? { sources } : {}) });
         // The card a reload shows: the live card is drawn from tool_start/tool_end, the journal keeps the whole.
         this.write({
           type: "tool", name: String(d.name ?? "bash"), args, done: true,
@@ -1658,6 +1687,7 @@ export class SessionController {
           ...(diff ? { diff } : {}),
           ...(widget ? { widget } : {}),
           ...(plan ? { plan } : {}),
+          ...(sources.length ? { sources } : {}),
         });
         // The cache may have described the folder as it was before this call. A tool that can write
         // drops it whatever the result: a failed, refused or interrupted call may already have
@@ -2060,7 +2090,9 @@ export class SessionController {
     const events = this.history();
     const at = Date.now() / 1000;
     if (this.liveTool) {
-      events.push({ type: "tool_start", name: this.liveTool.name, args: this.liveTool.args, at: this.liveToolStarted || at });
+      events.push({ type: "tool_start", name: this.liveTool.name, args: this.liveTool.args,
+        ...(this.liveTool.callId ? { callId: this.liveTool.callId } : {}),
+        at: this.liveToolStarted || at });
     }
     // A sub-agent's start or end seen while that call runs is held back from the record until the
     // call's own line is written, yet its number is already counted in `seq`. A page reading the
@@ -3452,7 +3484,10 @@ export class SessionController {
     // Automatic approval review: an ask may be handed to the reviewer model when the person
     // switched it on. Plan mode's refusals never reach here; unavailable falls through to asking,
     // and so does an action whose content cannot be shown to the reviewer whole.
-    if (ruled.action === "ask" && toolPolicy !== "always_ask" && mode !== "plan" && loadSettings(this.store.home).auto_review_approvals === true) {
+    const reviewSettings = loadSettings(this.store.home);
+    const reviewMode = reviewSettings.review_mode;
+    const reviewEnabled = reviewMode === "on_demand" || reviewMode === "auto";
+    if (ruled.action === "ask" && toolPolicy !== "always_ask" && mode !== "plan" && reviewEnabled && reviewSettings.auto_review_approvals === true) {
       const detail = approvalReviewDetail(tool ? { name: toolName, args: tool.args } : undefined);
       if (detail.complete) {
         const reviewed = await this.agent.reviewApproval({

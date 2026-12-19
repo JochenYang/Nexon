@@ -740,7 +740,7 @@ export function UsagePage({ onOpenSession }: UsagePageProps) {
             className="h-8 gap-1.5 rounded-full bg-background px-3 text-caption"
             onClick={() => void load({ range, model, date: selectedDate })}
           >
-            <RefreshCw className={cn("size-3.5", loading && "animate-spin")} aria-hidden="true" />
+            <RefreshCw className={cn("size-3.5", loading && "animate-spin motion-reduce:animate-none")} aria-hidden="true" />
             <span>{t("usageRefresh")}</span>
           </Button>
         </div>

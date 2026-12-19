@@ -44,7 +44,7 @@ import {
 } from "lucide-react";
 import { AgentDisclosure } from "@/components/agents/agent-disclosure";
 import { clearAgentCodeCache } from "@/components/agents/agent-code";
-import { type CitationItem } from "@/components/agents/citations";
+import { Citations, type CitationItem } from "@/components/agents/citations";
 import { ContextMeter, formatTokenCount, type ContextSegment } from "@/components/agents/context-meter";
 import { FileDiff, type FileDiffLine } from "@/components/agents/file-diff";
 import { languageOf } from "@/lib/patch";
@@ -67,6 +67,7 @@ import { RetractDialog, type RetractAsk } from "@/components/retract-dialog";
 import { AnimatedSidebarProvider } from "@/components/motion/animated-sidebar";
 import { Alert, AlertAction, AlertContent, AlertDescription, AlertIcon, AlertTitle } from "@/components/motion/alert";
 import { escapeClaimed } from "@/lib/layers";
+import { collectTurnSources, sourceDomain, sourcesOf } from "@/lib/turn-sources";
 import { useLayoutSize } from "@/lib/layout";
 import { onExtensionsChanged } from "@/lib/extensions-changed";
 import { useCopy } from "@/lib/hooks/use-copy";
@@ -89,6 +90,7 @@ import { useNowSeconds } from "@/lib/clock";
 import { generationRate, tokensPerSecond } from "@/lib/rate";
 import { nextReveal, startReveal } from "@/lib/reveal";
 import { endsThought, liveAssistantIndex, newTrack, openReasoningIndex, place, settleLiveAssistant, type Track } from "@/lib/conversation/adapter";
+import { toolRowIndex } from "@/lib/conversation/tool-rows";
 import { Button } from "@/components/motion/button";
 import { MorphPopover, MorphPopoverContent, MorphPopoverTrigger } from "@/components/motion/popover-morph";
 import { CenterMorphModal, CenterMorphModalContent } from "@/components/motion/center-morph-modal";
@@ -177,6 +179,8 @@ type Item =
       streamStart?: number; streamEnd?: number }
   | { id: string; kind: "tool"; command: string; description?: string; output: string;
       status: ToolStatus;
+      /** Sources this call read (web links or local files), for the turn's source list. */
+      sources?: { title: string; url?: string; path?: string }[];
       /** Which tool ran, from the event; a built-in file tool is not a shell command. */
       name?: string;
       /** What it worked on (a path, a pattern, a query), for rows whose tool takes no `command`. */
@@ -383,37 +387,6 @@ function lastTurnStart(items: Item[]): number {
     if (item.kind === "user" && item.steer !== true) return index;
   }
   return -1;
-}
-
-/**
- * The row a running call's output and end belong to: the last row that is not a sub-agent's card.
- * A sub-agent is started from a shell call and reports while that call is still running, so its
- * card stands between the call's row and the call's end; the end still belongs to the call.
- */
-function callRow(items: Item[]): number {
-  for (let index = items.length - 1; index >= 0; index -= 1) {
-    const item = items[index];
-    // A steered message written while a tool runs is drawn before the tool's end/output: it is
-    // not the call's row.
-    if (item.kind === "user" && item.steer === true) continue;
-    if (item.kind !== "subagent") return index;
-  }
-  return -1;
-}
-
-/**
- * The row a tool event belongs to: by its call id when the event carries one (parallel read-only
- * calls finish out of order), otherwise the last open row as before.
- */
-function toolRow(items: Item[], ev: UiEvent): number {
-  const callId = typeof ev.callId === "string" ? ev.callId : "";
-  if (callId) {
-    for (let index = items.length - 1; index >= 0; index -= 1) {
-      const item = items[index];
-      if (item.kind === "tool" && item.callId === callId) return index;
-    }
-  }
-  return callRow(items);
 }
 
 /** Marks the turn's totals as finished; the line under its reply shows only once the turn is over. */
@@ -652,7 +625,7 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       }];
     }
     case "tool_output": {
-      const row = toolRow(items, ev);
+      const row = toolRowIndex(items, ev);
       const last = row < 0 ? undefined : items[row];
       if (last && last.kind === "tool") {
         return [...items.slice(0, row), { ...last, output: last.output + String(ev.delta ?? "") }, ...items.slice(row + 1)];
@@ -663,12 +636,13 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       if (ev.name === "agent") return items;
       const args = (ev.args ?? {}) as { command?: string; description?: string; query?: string; url?: string; path?: string; pattern?: string };
       const command = String(args.command ?? "");
-      const row = toolRow(items, ev);
+      const row = toolRowIndex(items, ev);
       const last = row < 0 ? undefined : items[row];
       const review = reviewMetaOf(ev.review);
       const diff = diffMetaOf(ev.diff);
       const widget = String(ev.name ?? "") === "render_widget" ? widgetOf(ev.widget) : null;
       const plan = String(ev.name ?? "") === "present_plan" ? planOf(ev.plan) : null;
+      const callSources = sourcesOf(ev.sources);
       const status: ToolStatus = ev.status === "denied" ? "denied"
         : ev.status === "stopped" ? "stopped"
           : ev.ok === false ? "error"
@@ -681,6 +655,7 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
           target: last.target ?? toolTarget(args),
           output: String(ev.output ?? last.output),
           status,
+          ...(callSources ? { sources: callSources } : {}),
           ...(typeof ev.image === "string" ? { image: ev.image } : {}),
           ...(review ? { review } : {}),
           ...(diff ? { diff } : {}),
@@ -691,6 +666,7 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
           id: nextId("t"), kind: "tool", command,
           name: String(ev.name ?? "bash"), target: toolTarget(args),
           output: String(ev.output ?? ""), status, callId: ev.callId as string | undefined, endedAt: at,
+          ...(callSources ? { sources: callSources } : {}),
           ...(review ? { review } : {}),
           ...(diff ? { diff } : {}),
         }];
@@ -707,6 +683,7 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       const diff = diffMetaOf(ev.diff);
       const widget = String(ev.name ?? "") === "render_widget" ? widgetOf(ev.widget) : null;
       const plan = String(ev.name ?? "") === "present_plan" ? planOf(ev.plan) : null;
+      const callSources = sourcesOf(ev.sources);
       const status: ToolStatus = ev.status === "denied" ? "denied"
         : ev.status === "stopped" ? "stopped"
           : ev.ok === false ? "error"
@@ -720,6 +697,7 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
         output: String(ev.output ?? ""),
         status,
         ...(typeof ev.callId === "string" ? { callId: ev.callId } : {}),
+        ...(callSources ? { sources: callSources } : {}),
         ...(review ? { review } : {}),
         ...(diff ? { diff } : {}),
         // The journal keeps when the call began and ended, so a row read back from it can still
@@ -3611,17 +3589,18 @@ function Workbench({ settings, changeSetting }: {
                     </span>
                   ) : null}
                   {!sessionId && !assistantOpen ? (
-                    <span
-                      data-testid="new-task-scope-badge"
-                      title={nextCwd === null ? t("workWithoutProject") : columnCwd || t("workWithoutProject")}
-                      className="inline-flex shrink-0 items-center rounded-md border border-border bg-muted/60 px-2 py-0.5 text-caption text-ink-soft"
-                    >
-                      {nextCwd === null
-                        ? t("workWithoutProject")
-                        : columnCwd
-                          ? columnCwd.split(/[\\/]/).filter(Boolean).pop() || columnCwd
-                          : t("workWithoutProject")}
-                    </span>
+                    <Tooltip content={nextCwd === null ? t("workWithoutProject") : columnCwd || t("workWithoutProject")} side="bottom">
+                      <span
+                        data-testid="new-task-scope-badge"
+                        className="inline-flex shrink-0 items-center rounded-md border border-border bg-muted/60 px-2 py-0.5 text-caption text-ink-soft"
+                      >
+                        {nextCwd === null
+                          ? t("workWithoutProject")
+                          : columnCwd
+                            ? columnCwd.split(/[\\/]/).filter(Boolean).pop() || columnCwd
+                            : t("workWithoutProject")}
+                      </span>
+                    </Tooltip>
                   ) : null}
                 </div>
               )}
@@ -3642,14 +3621,15 @@ function Workbench({ settings, changeSetting }: {
               </Button>
             ) : null}
             {session?.worktree ? (
-              <span
-                data-testid="session-worktree-badge"
-                title={session.worktree_branch || t("composerWorktree")}
-                className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-border/70 bg-muted/60 px-2 text-caption text-secondary-foreground"
-              >
-                <GitBranch className="size-icon-xs" aria-hidden="true" />
-                <span className="max-w-36 truncate">{session.worktree_branch || t("composerWorktree")}</span>
-              </span>
+              <Tooltip content={session.worktree_branch || t("composerWorktree")} side="bottom">
+                <span
+                  data-testid="session-worktree-badge"
+                  className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-border/70 bg-muted/60 px-2 text-caption text-secondary-foreground"
+                >
+                  <GitBranch className="size-icon-xs" aria-hidden="true" />
+                  <span className="max-w-36 truncate">{session.worktree_branch || t("composerWorktree")}</span>
+                </span>
+              </Tooltip>
             ) : null}
             {session?.team?.role === "worker" && session.team.lead_session_id ? (
               <Button
@@ -4191,6 +4171,7 @@ function Workbench({ settings, changeSetting }: {
                   // While a turn runs the composer still sends: Enter steers it, Ctrl+Enter queues
                   // the message for after it. The button is the stop button until something is typed.
                   running={Boolean(session?.busy)}
+                  working={busy || subagentRows.some((row) => row.status === "running")}
                   placeholder={session?.busy ? t(runningMode === "queue" ? "queuePlaceholder" : "steerPlaceholder") : undefined}
                   onStop={() => sessionId && void api.interrupt(sessionId)}
                   onSubmit={(value) => send(value)}
@@ -4299,13 +4280,14 @@ function Workbench({ settings, changeSetting }: {
                           />
                         )}
                         {session && typeof session.token_budget === "number" && session.token_budget > 0 ? (
-                          <span
-                            data-testid="token-budget-usage"
-                            title={t("tokenBudget")}
-                            className="shrink-0 rounded-full border border-border bg-muted/40 px-2 py-0.5 text-caption text-tertiary tabular-nums"
-                          >
-                            {formatTokenCount(session.tokens_used ?? ((session.input_tokens ?? 0) + (session.output_tokens ?? 0)))} / {formatTokenCount(session.token_budget)}
-                          </span>
+                          <Tooltip content={t("tokenBudget")} side="top">
+                            <span
+                              data-testid="token-budget-usage"
+                              className="shrink-0 rounded-full border border-border bg-muted/40 px-2 py-0.5 text-caption text-tertiary tabular-nums"
+                            >
+                              {formatTokenCount(session.tokens_used ?? ((session.input_tokens ?? 0) + (session.output_tokens ?? 0)))} / {formatTokenCount(session.token_budget)}
+                            </span>
+                          </Tooltip>
                         ) : null}
                         <div className="relative" ref={sshPickerRef}>
                           <Button
@@ -5298,8 +5280,7 @@ function groupSummary(tools: ToolRow[], t: Translate): string {
 }
 
 function StepIcon({ status }: { status: ToolStatus }) {
-  const reduce = useReducedMotion() ?? false;
-  if (status === "running") return <LoaderCircle className={cn("size-3", !reduce && "animate-spin")} aria-hidden="true" />;
+  if (status === "running") return <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />;
   if (status === "success") return <CircleCheck className="size-3" aria-hidden="true" />;
   if (status === "concerns") return <CircleAlert className="size-3 text-pen-orange" aria-hidden="true" />;
   if (status === "stopped") return <Ban className="size-3" aria-hidden="true" />;
@@ -5564,7 +5545,6 @@ function StepGroup({ rows, onApprove, showThinking, active = false }: {
   active?: boolean;
 }) {
   const { t } = useI18n();
-  const reduce = useReducedMotion() ?? false;
   const tools = rows.flatMap(({ item }) => (item.kind === "tool" ? [item] : []));
   const waiting = rows.some(({ item }) => item.kind === "approval" && item.status === "pending");
   const toolRunning = tools.some((tool) => tool.status === "running");
@@ -5641,7 +5621,7 @@ function StepGroup({ rows, onApprove, showThinking, active = false }: {
         <span className="flex h-7 min-w-0 w-full items-center gap-1.5">
           <span className="grid size-3.5 shrink-0 place-items-center">
             {working
-              ? <LoaderCircle className={cn("size-3", !reduce && "animate-spin")} aria-hidden="true" />
+              ? <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />
               : allFailed
                 ? <CircleX className="size-3 text-pen-pink" aria-hidden="true" />
                 : issueCount > 0
@@ -5650,7 +5630,7 @@ function StepGroup({ rows, onApprove, showThinking, active = false }: {
                     ? <Ban className="size-3" aria-hidden="true" />
                     : <Check className="size-3" aria-hidden="true" />}
           </span>
-          <span data-line className={cn("min-w-0 max-w-[min(38rem,100%)] truncate text-caption", working && !reduce && "animate-pulse")}>{baseLabel}</span>
+          <span data-line className={cn("min-w-0 max-w-[min(38rem,100%)] truncate text-caption", working && "animate-pulse motion-reduce:animate-none")}>{baseLabel}</span>
           <RowTriangle open={open} />
           {/* The triangle and what follows both belong to the name: nothing of a step sits at the far end. */}
           {working && elapsed !== null ? (
@@ -5683,13 +5663,12 @@ function StepGroup({ rows, onApprove, showThinking, active = false }: {
 
 /** A line that says what the turn is doing now, with nothing to open. */
 function StatusLine({ text, busy = false }: { text: string; busy?: boolean }) {
-  const reduce = useReducedMotion() ?? false;
   return (
     <div data-testid="thought-status" className="flex h-7 items-center gap-1.5 px-1 text-caption text-muted-foreground">
       {busy
-        ? <LoaderCircle className={cn("size-3 shrink-0", !reduce && "animate-spin")} aria-hidden="true" />
+        ? <LoaderCircle className="size-3 shrink-0 animate-spin motion-reduce:animate-none" aria-hidden="true" />
         : <Sparkles className="size-3 shrink-0" aria-hidden="true" />}
-      <span className={cn("truncate", busy && !reduce && "animate-pulse")}>{text}</span>
+      <span className={cn("truncate", busy && "animate-pulse motion-reduce:animate-none")}>{text}</span>
     </div>
   );
 }
@@ -6020,6 +5999,7 @@ const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, atta
   const startedAt = user?.kind === "user" ? user.at : undefined;
   const hasChanges = shown.some((row) => row.kind === "changes" && row.files.length > 0);
   const lastReplyItem = lastReply >= 0 ? shown[lastReply] : undefined;
+  const sources = useMemo(() => collectTurnSources(shown), [shown]);
   const turnFiles = useMemo(() => {
     const seen = new Map<string, { path: string; added: number; deleted: number }>();
     for (const row of shown) {
@@ -6110,6 +6090,17 @@ const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, atta
                 </div>
               );
             })}
+            {/* The external pages this turn read: search hits and fetched URLs, listed once per turn
+                with the library's Citations disclosure. A turn with no outside source shows nothing. */}
+            {sources.length > 0 ? (
+              <div data-testid="turn-sources">
+                <Citations citations={sources.map((source) => (
+                  source.url
+                    ? { id: source.url, title: source.title, domain: sourceDomain(source.url), url: source.url }
+                    : { id: `file:${source.path}`, title: source.title, icon: <FileCode2 className="size-3.5" /> }
+                ))} />
+              </div>
+            ) : null}
             {/* A turn the folder had no snapshot for (an older conversation, say) still gets the
                 same change card from the files its calls changed, so a file opens in Review. */}
             {turnOver && !hasChanges && turnFiles.length > 0 ? <ChangesCard files={turnFiles} /> : null}
@@ -6532,9 +6523,14 @@ function SubagentTrace({ sessionId, agentId }: { sessionId: string | null; agent
     node.scrollTop = node.scrollHeight;
   }, [items]);
   // Once the run is over nothing of it is still arriving. A reply it left open — a run that was
-  // stopped, or cut off — is shown whole, the way a turn's last reply is when the turn ends.
+  // stopped, or cut off — is shown whole, the way a turn's last reply is when the turn ends; a call
+  // it left open cannot still be running, so it is settled the way a stopped turn settles one.
   const settled = useMemo(
-    () => (running ? items : items.map((row) => (row.kind === "assistant" && row.live ? { ...row, live: false } : row))),
+    () => (running ? items : items.map((row) => (
+      row.kind === "assistant" && row.live ? { ...row, live: false }
+        : row.kind === "tool" && row.status === "running" ? { ...row, status: "stopped" as const }
+          : row
+    ))),
     [items, running],
   );
   const runs = stepRuns(settled);

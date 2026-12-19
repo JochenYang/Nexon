@@ -327,6 +327,8 @@ const PROGRESS_MIN_BYTES = 256;
  * is already in the prompt.
  */
 const LAZY_TOOL_NAMES: ReadonlySet<string> = new Set(["fetch", "websearch", "session_search", "schedule"]);
+/** Assistant sessions keep fetch and websearch on the first request so lookups do not fall back to shell scripts. */
+const ASSISTANT_LAZY_TOOL_NAMES: ReadonlySet<string> = new Set(["session_search", "schedule"]);
 
 /**
  * The usage an automatic fold starts at. `0` means never: an unknown window is not guessed.
@@ -1205,14 +1207,19 @@ export class Agent {
     });
   }
 
+  private lazyToolNames(): ReadonlySet<string> {
+    return this.sessionKind === "assistant" ? ASSISTANT_LAZY_TOOL_NAMES : LAZY_TOOL_NAMES;
+  }
+
   private loadableToolNames(): Set<string> {
     const off = this.disabledToolNames();
     const denied = this.toolSettings().wholeDenied;
     const allowed = this.allowedTools;
+    const lazyNames = this.lazyToolNames();
     return new Set(this.builtinDefinitions()
       .map((definition) => toolDefinitionName(definition))
       .filter((name): name is string => name !== null
-        && LAZY_TOOL_NAMES.has(name)
+        && lazyNames.has(name)
         && !off.has(name)
         && !denied.has(name.toLowerCase())
         && (allowed === null || allowed.has(name))));
@@ -1231,6 +1238,7 @@ export class Agent {
     // Switching the loader off in settings must not leave the tools it loads unreachable: with no
     // loader to call, the full set is offered, exactly as if loading were off.
     const lazy = this.loadingOn();
+    const lazyNames = this.lazyToolNames();
     const reviewOnDemand = this.reviewOffered();
     const value = [
       ...(this.allowAgentTool ? [this.agentTool, SEND_MESSAGE_TOOL()] : []),
@@ -1246,7 +1254,7 @@ export class Agent {
         if (this.denySessionSearch && name === "session_search") return false;
         // While on-demand loading is on, a lower-frequency tool is described only after
         // `tool_search` loaded it. MCP and plugin tools are always offered as before.
-        return !lazy || !LAZY_TOOL_NAMES.has(name) || this.loadedTools.has(name);
+        return !lazy || !lazyNames.has(name) || this.loadedTools.has(name);
       }),
       // It stays offered even when loading is off: the prompt written at construction may tell the
       // model to call it, and a call then simply answers that the tool is already available. A
@@ -1284,7 +1292,10 @@ export class Agent {
   private promptOnDemandNames(): string[] {
     if (!this.loadingOn()) return [];
     const loadable = this.loadableToolNames();
-    return ["fetch", "websearch", "session_search", ...(this.sessionKind === "assistant" ? ["schedule"] : [])]
+    const order = this.sessionKind === "assistant"
+      ? ["session_search", "schedule"]
+      : ["fetch", "websearch", "session_search"];
+    return order
       .filter((name) => loadable.has(name) && !(this.denySessionSearch && name === "session_search"));
   }
 
@@ -2058,7 +2069,7 @@ export class Agent {
     if (builtin && tc.name === "computer" && this.browser.bridge) {
       this.foregroundOverlayUsed = true;
     }
-    let result: { ok: boolean; text: string; parts?: ContentPart[]; diff?: ToolDiff; widget?: RenderWidgetPayload; plan?: PlanCardPayload };
+    let result: { ok: boolean; text: string; parts?: ContentPart[]; diff?: ToolDiff; widget?: RenderWidgetPayload; plan?: PlanCardPayload; sources?: Array<{ title: string; url?: string; path?: string }> };
     try {
       // The SSH target is read once per call: two reads (for the check and the value) could
       // disagree, and each one touches the session store and the connection record.
@@ -2116,6 +2127,8 @@ export class Agent {
       ...(result.diff ? { diff: result.diff } : {}),
       ...(result.widget ? { widget: result.widget } : {}),
       ...(result.plan ? { plan: result.plan } : {}),
+      // External pages this call read (websearch hits, a fetched URL), for the turn's source list.
+      ...(result.sources?.length ? { sources: result.sources } : {}),
     });
     await this.hooks.postTool?.(label, tc.name, result.text, result.ok);
     let content: ChatMessage["content"] = result.text;
@@ -3041,7 +3054,12 @@ export class Agent {
     request: { tool: string; command: string; reason?: string; detail?: string },
     signal?: AbortSignal,
   ): Promise<{ verdict: "approve" | "deny" | "unavailable"; reason: string }> {
-    if (signal?.aborted) return { verdict: "unavailable", reason: "the turn was stopped before the review started" };
+    const activeSignal = signal ?? this.abort?.signal;
+    if (activeSignal?.aborted) return { verdict: "unavailable", reason: "the turn was stopped before the review started" };
+    const mode = loadSettings(this.home).review_mode;
+    if (mode !== "on_demand" && mode !== "auto") {
+      return { verdict: "unavailable", reason: "review is switched off in settings" };
+    }
     let profile: { provider: Provider; cfg: Config; seesImages: boolean; maxChars?: number; providerId: string } | null;
     try {
       profile = this.reviewerProfile();
@@ -3050,7 +3068,7 @@ export class Agent {
     }
     if (!profile) return { verdict: "unavailable", reason: "no reviewer model is set in settings" };
     const startedMs = Date.now();
-    const result = await reviewApproval(profile.provider, profile.cfg, request, { signal, timeoutMs: 20_000 });
+    const result = await reviewApproval(profile.provider, profile.cfg, request, { signal: activeSignal, timeoutMs: 20_000 });
     this.recordReviewUsage(result, Date.now() - startedMs);
     if (!result.ok) return { verdict: "unavailable", reason: result.reason };
     return { verdict: result.approve ? "approve" : "deny", reason: result.reason };
@@ -4332,12 +4350,19 @@ export class Agent {
               return { reply: finalReply || lastReply, meta: this.meta, status: "interrupted" };
             }
             if (reviewed?.ok && !reviewed.clear) {
-              reviewFollowUps += 1;
-              if (reply.content) lastReply = reply.content;
-              this.transcript.append({ role: "user", content: reviewerAdvice("final", reviewed.text) });
-              this.meta.turn++;
-              this.transcript.save();
-              continue;
+              const note = reviewerAdvice("final", reviewed.text);
+              const approxAdded = Math.ceil(note.length / 3);
+              const overWindowWithoutCompaction = !autoCompact
+                && this.cfg.contextWindow > 0
+                && this.contextTokens() + approxAdded >= this.cfg.contextWindow;
+              if (!overWindowWithoutCompaction) {
+                reviewFollowUps += 1;
+                if (reply.content) lastReply = reply.content;
+                this.transcript.append({ role: "user", content: note });
+                this.meta.turn++;
+                this.transcript.save();
+                continue;
+              }
             }
           }
           // No tool call ends the task (content is non-empty here). Do not append

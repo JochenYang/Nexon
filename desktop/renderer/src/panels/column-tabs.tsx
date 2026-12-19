@@ -14,6 +14,7 @@
 
 import { useEffect, useRef, useState, type JSX } from "react";
 import { Plus, X } from "lucide-react";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/motion/tooltip";
 import { cn } from "@/lib/utils";
 import type { PanelId, PanelRow } from "./index";
 import { IconButton } from "./shared";
@@ -122,12 +123,16 @@ export function PanelTabs({
                   ? "bg-sidebar-accent text-foreground shadow-sm"
                   : "text-muted-foreground hover:bg-hover hover:text-foreground",
               )}
-              title={row.label}
             >
               <row.icon className="size-icon-s shrink-0" aria-hidden="true" />
               {/* The size sits here, not on the pill: the pill's own classes carry a text colour, and
                   merging the two would drop one of them. */}
-              <span className={cn("min-w-0 flex-1 truncate text-caption", selected && "pr-5")}>{row.label}</span>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span className={cn("min-w-0 flex-1 truncate text-caption", selected && "pr-5")}>{row.label}</span>
+                </TooltipTrigger>
+                <TooltipContent side="bottom" interactive={false}>{row.label}</TooltipContent>
+              </Tooltip>
               <button
                 type="button"
                 aria-label={t("closeTab", { title: row.label })}

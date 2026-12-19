@@ -314,7 +314,13 @@ function ReviewCard({ settings, change, session }: {
   const stepOptions = [...new Set([5, 10, 15, 20, 30, steps])].sort((a, b) => a - b);
   const activeSessionProvider = session?.provider_id || fallbackProvider;
   const activeSessionModel = session?.model || String(settings.model ?? "");
-  const matchesWorkingModel = model !== "" && activeProvider === activeSessionProvider && model === activeSessionModel;
+  const normalizeBase = (url: string): string => url.trim().replace(/\/+$/, "").toLowerCase();
+  const reviewerBase = providers.find((row) => row.id === activeProvider)?.apiBase ?? "";
+  const workingBase = providers.find((row) => row.id === activeSessionProvider)?.apiBase ?? "";
+  const sameEndpoint = reviewerBase && workingBase
+    ? normalizeBase(reviewerBase) === normalizeBase(workingBase)
+    : activeProvider === activeSessionProvider;
+  const matchesWorkingModel = model !== "" && sameEndpoint && model === activeSessionModel;
   return (
     <Card title={t("cardReview")}>
       <div data-testid="review-card">

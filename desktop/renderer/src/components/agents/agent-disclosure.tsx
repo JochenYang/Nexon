@@ -184,7 +184,7 @@ export function AgentDisclosure({
         // The height is the one thing that moves on its own: opacity, clip and drop are animated
         // by motion, and a CSS transition on `height` alone does not touch them.
         transitionProperty: "height",
-        transitionDuration: `${open ? GROW_MS : SHRINK_MS}ms`,
+        transitionDuration: reduce ? "0ms" : `${open ? GROW_MS : SHRINK_MS}ms`,
         transitionTimingFunction: EASE_OUT_CSS,
         pointerEvents: open ? undefined : "none",
         transformOrigin: "top",

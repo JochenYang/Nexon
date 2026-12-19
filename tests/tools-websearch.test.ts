@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { assertEndpoint } from "../src/tools/search/endpoint.js";
+import { SearchCache } from "../src/tools/search/cache.js";
 import { MAX_QUERY_CHARS, parseSearchResults, runWebsearch } from "../src/tools/websearch.js";
 
 interface Seen {
@@ -22,6 +23,19 @@ function jsonFetch(payload: unknown, status = 200): { impl: typeof fetch; seen: 
 }
 
 const ENV = { NEXON_SEARCH_URL: "https://search.example/api", NEXON_SEARCH_KEY: "sk-search-secret-0123456789" };
+
+test("websearch cache hits keep the structured sources of the query they answer", async () => {
+  const { impl, seen } = jsonFetch({
+    results: [{ title: "TS docs", url: "https://example.com/ts", snippet: "The handbook." }],
+  });
+  const cache = new SearchCache();
+  const first = await runWebsearch({ query: "cache sources" }, { env: ENV, fetchImpl: impl, cache });
+  const second = await runWebsearch({ query: "cache sources" }, { env: ENV, fetchImpl: impl, cache });
+  assert.equal(first.ok, true, first.text);
+  assert.equal(second.ok, true, second.text);
+  assert.equal(seen.length, 1, "the second call is answered from the cache");
+  assert.deepEqual(second.sources, [{ title: "TS docs", url: "https://example.com/ts" }]);
+});
 
 test("with the built-ins off, no endpoint means no request and a hint; an endpoint works without a key", async () => {
   for (const env of [{}, { NEXON_SEARCH_KEY: ENV.NEXON_SEARCH_KEY }]) {
@@ -60,6 +74,10 @@ test("websearch parses the {results:[...]} shape and sends the key as a header",
   const result = await runWebsearch({ query: "typescript hand book", limit: 2 }, { env: ENV, fetchImpl: impl });
   assert.equal(result.ok, true, result.text);
   assert.equal(result.count, 2);
+  assert.deepEqual(result.sources, [
+    { title: "TS docs", url: "https://example.com/ts" },
+    { title: "Release", url: "https://example.com/rel" },
+  ], "the hits travel as structured sources for the turn's source list");
   assert.match(result.text, /TS docs/);
   assert.match(result.text, /https:\/\/example\.com\/ts/);
   assert.match(result.text, /The handbook\. \[source: search result\]/);

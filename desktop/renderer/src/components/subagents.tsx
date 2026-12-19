@@ -10,7 +10,6 @@
  */
 
 import { useState } from "react";
-import { useReducedMotion } from "motion/react";
 import { Ban, ChevronRight, CircleCheck, CircleX, LoaderCircle, Square, Unplug } from "lucide-react";
 import { Button } from "@/components/motion/button";
 import { durationText } from "@/lib/duration";
@@ -28,8 +27,7 @@ import {
 
 /** How a sub-agent stands, as one small mark: the marks the thread's own steps use for the same. */
 export function SubagentMark({ status }: { status: SubagentStatus }) {
-  const reduce = useReducedMotion() ?? false;
-  if (status === "running") return <LoaderCircle className={cn("size-3", !reduce && "animate-spin")} aria-hidden="true" />;
+  if (status === "running") return <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />;
   if (status === "done") return <CircleCheck className="size-3" aria-hidden="true" />;
   if (status === "failed") return <CircleX className="size-3 text-pen-pink" aria-hidden="true" />;
   if (status === "stopped") return <Ban className="size-3" aria-hidden="true" />;

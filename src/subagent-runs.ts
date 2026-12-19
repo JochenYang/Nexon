@@ -248,6 +248,14 @@ function object(value: unknown): Record<string, unknown> {
 }
 
 /**
+ * Which call a tool event belongs to, when the run recorded one. Without it the page pairs an end
+ * with the last row it finds, which is the wrong row as soon as a run has parallel calls going.
+ */
+function callIdOf(d: Record<string, unknown>): { callId?: string } {
+  return typeof d.callId === "string" && d.callId !== "" ? { callId: d.callId } : {};
+}
+
+/**
  * Read the trace as it stands. `after` skips complete lines already read; `line` picks one whole
  * line; `limit` is the most events one read converts, so a long record is handed over in parts. A
  * last line without its newline is still being written and is not read until it is complete.
@@ -355,10 +363,10 @@ export function traceToUiEvents(records: TraceRecord[], opts: { truncate?: boole
         break;
       }
       case "tool_start":
-        out.push({ type: "tool_start", name: str(d.name) || "bash", args: d.args ?? {}, line: record.line, ...withAt });
+        out.push({ type: "tool_start", name: str(d.name) || "bash", args: d.args ?? {}, ...callIdOf(d), line: record.line, ...withAt });
         break;
       case "tool_output":
-        out.push({ type: "tool_output", delta: clip(str(d.delta)), line: record.line, ...withAt });
+        out.push({ type: "tool_output", delta: clip(str(d.delta)), ...callIdOf(d), line: record.line, ...withAt });
         break;
       case "tool_end": {
         const whole = str(d.output);
@@ -367,7 +375,7 @@ export function traceToUiEvents(records: TraceRecord[], opts: { truncate?: boole
         const cap = truncate ? TRACE_OUTPUT_LIMIT : TRACE_LINE_LIMIT;
         const cut = whole.length > cap;
         out.push({
-          type: "tool_end", name: str(d.name) || "bash", args: d.args ?? {},
+          type: "tool_end", name: str(d.name) || "bash", args: d.args ?? {}, ...callIdOf(d),
           // Cut in the middle, as the conversation cuts a call's output: what a command said last —
           // an error, a summary — is what is most often being looked for.
           output: cut ? truncateMiddle(whole, cap).text : whole,

@@ -179,9 +179,23 @@ test("parseVerdict reads NO_CONCERNS only at the start and treats an empty reply
   assert.equal(concerns.clear, false);
   const buried = parseVerdict({ content: "I think this is NO_CONCERNS", toolCalls: [], usage: { promptTokens: 1, completionTokens: 1 } });
   assert.equal(buried.clear, false, "only an answer that starts with the verdict clears the work");
+  const wrapped = parseVerdict({ content: "**NO_CONCERNS** — checked.", toolCalls: [], usage: { promptTokens: 1, completionTokens: 1 } });
+  assert.equal(wrapped.clear, true, "markdown emphasis around the leading verdict still clears the work");
+  const backtick = parseVerdict({ content: "`NO_CONCERNS`", toolCalls: [], usage: { promptTokens: 1, completionTokens: 1 } });
+  assert.equal(backtick.clear, true, "backticks around the leading verdict still clear the work");
   const empty = parseVerdict({ content: "   ", toolCalls: [], usage: { promptTokens: 1, completionTokens: 1 } });
   assert.equal(empty.ok, false);
   assert.equal(empty.unavailable, "empty");
+});
+
+test("flattenTranscript redacts credentials before sending the conversation to a reviewer", () => {
+  const flat = flattenTranscript([
+    { role: "user", content: "use Bearer SUPERSECRETTOKEN12345" },
+    { role: "tool", tool_call_id: "1", name: "bash", content: "API_KEY=sk-proj-abc1234567890XYZ987654" },
+  ] as ChatMessage[]);
+  assert.ok(!flat.includes("SUPERSECRETTOKEN12345"), "bearer token must be redacted");
+  assert.ok(!flat.includes("sk-proj-abc1234567890XYZ987654"), "API key must be redacted");
+  assert.match(flat, /\[redacted\]/);
 });
 
 test("runReview sends the whole conversation as data with no tools, and reports failure without clearing", async () => {

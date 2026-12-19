@@ -308,6 +308,26 @@ test("a converted event carries when it happened, so a step read back still says
   }
 });
 
+test("a converted tool event keeps which call it is, so parallel calls end on their own rows", () => {
+  const folder = tempDir();
+  try {
+    const file = path.join(folder, "trace.jsonl");
+    fs.writeFileSync(file, [
+      JSON.stringify({ k: "tool_start", d: { name: "read", args: { path: "a.md" }, callId: "call_a" }, at: 1 }),
+      JSON.stringify({ k: "tool_start", d: { name: "read", args: { path: "b.md" }, callId: "call_b" }, at: 1.1 }),
+      JSON.stringify({ k: "tool_output", d: { delta: "out", callId: "call_a" }, at: 1.2 }),
+      JSON.stringify({ k: "tool_end", d: { name: "read", args: { path: "a.md" }, callId: "call_a", output: "out", ok: true, status: "" }, at: 2 }),
+      // A call that records no id says nothing of one, and the page pairs it as it did before.
+      JSON.stringify({ k: "tool_start", d: { name: "bash", args: { command: "ls" } }, at: 3 }),
+      JSON.stringify({ k: "tool_end", d: { name: "bash", args: { command: "ls" }, output: "", ok: true, status: "exit 0" }, at: 4 }),
+    ].join("\n") + "\n", "utf8");
+    const events = traceToUiEvents(readTrace(file, {}).records);
+    assert.deepEqual(events.map((event) => event.callId), ["call_a", "call_b", "call_a", "call_a", undefined, undefined]);
+  } finally {
+    cleanup(folder);
+  }
+});
+
 test("a long output is cut in the middle: how it ends stays, because that is where an error is", () => {
   const folder = tempDir();
   try {

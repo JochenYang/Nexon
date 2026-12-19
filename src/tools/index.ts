@@ -7,6 +7,7 @@
  * `websearch` reach the network; the five file tools stay inside the workdir.
  */
 
+import path from "node:path";
 import type { ContentPart } from "../types.js";
 import type { ToolDiff } from "../diff.js";
 import { sanitizeUrl } from "../trace.js";
@@ -98,8 +99,9 @@ export const BUILTIN_TOOL_DEFINITIONS: readonly unknown[] = [
 /**
  * The built-in definitions for one session. `websearch` is left out when it cannot work, and
  * `memory` when the folder is not trusted, so a model is never offered a tool that can only fail:
- * it would spend a turn on it. `sessionSearch` and `schedule` are off unless the caller asks for
- * them: only the assistant session carries them, so every other conversation keeps its tool list.
+ * it would spend a turn on it. `sessionSearch` is enabled per caller (every conversation can read
+ * a session the person named, while only the assistant browses across all of them); `schedule` is
+ * off unless the caller asks for it, so only the assistant session carries it.
  * `browser` is left out when no desktop bridge is attached: every other caller (CLI, TUI, a
  * standalone service) would only be able to fail with it.
  */
@@ -174,9 +176,9 @@ function textBytes(value: unknown): number {
 
 /**
  * A display label for one tool call, safe to put in events, the journal and
- * traces. A fetch URL loses its userinfo and credential-looking query params;
- * write and edit never show the content being written, only the path, the
- * number of edits and the number of bytes.
+ * traces. A fetch URL loses its userinfo and credential-looking query params and
+ * its POST body is shown only as a byte count; write and edit never show the
+ * content being written, only the path, the number of edits and the number of bytes.
  */
 export function describeToolCall(name: string, args: unknown): string {
   const safe = redactArgs(name, args);
@@ -264,10 +266,16 @@ function redactArgs(name: string, args: unknown): unknown {
     };
   }
   if (name !== "fetch") return args;
-  if (typeof args.url !== "string") return args;
   // The card keeps the parameter's name: a fetch that carries data out under `?key=` has to be
-  // visible to the person reading the card, even though the value itself never shows.
-  return { ...args, url: sanitizeUrl(args.url, { keepParams: true }) };
+  // visible to the person reading the card, even though the value itself never shows. A POST
+  // body may hold anything the model read, so the label carries its size and the method, not the
+  // text — even when the call is malformed and names no URL, the body never enters the label.
+  const safe: Record<string, unknown> = {};
+  if (typeof args.url === "string") safe.url = sanitizeUrl(args.url, { keepParams: true });
+  if (typeof args.maxChars === "number" || typeof args.maxChars === "string") safe.maxChars = args.maxChars;
+  if (typeof args.method === "string") safe.method = args.method.slice(0, 16);
+  if (typeof args.body === "string" && args.body.length > 0) safe.bodyBytes = textBytes(args.body);
+  return safe;
 }
 
 export interface BuiltinToolOptions {
@@ -298,6 +306,13 @@ export interface BuiltinToolOptions {
   renderWidget?: boolean;
 }
 
+/** One source a tool read, for the conversation's per-turn citation list: a URL or a local file path. */
+export interface ToolSource {
+  title: string;
+  url?: string;
+  path?: string;
+}
+
 export interface BuiltinToolOutcome {
   ok: boolean;
   text: string;
@@ -309,6 +324,8 @@ export interface BuiltinToolOutcome {
   widget?: RenderWidgetPayload;
   /** For present_plan: the structured markdown plan card rendered inline in the conversation. */
   plan?: PlanCardPayload;
+  /** For websearch/fetch: external pages this call read, shown as the turn's sources. */
+  sources?: ToolSource[];
 }
 
 function missingWorkdir(name: string): BuiltinToolOutcome {
@@ -334,7 +351,16 @@ export async function runBuiltinTool(
   }
   if (name === "read") {
     if (!options.workdir) return missingWorkdir(name);
-    return runRead(args, { workdir: options.workdir, extraDirs: options.extraDirs, signal });
+    const outcome = runRead(args, { workdir: options.workdir, extraDirs: options.extraDirs, signal });
+    // A file the model opened is one of the turn's sources: normalize separators and leading `./`
+    // so `./notes.md` and `notes.md` deduplicate in the Citations list.
+    const rawPath = isRecord(args) && typeof args.path === "string" ? args.path.trim() : "";
+    const normalizedPath = rawPath
+      ? path.posix.normalize(rawPath.replace(/\\/g, "/")).replace(/^\.\//, "")
+      : "";
+    return outcome.ok && normalizedPath
+      ? { ...outcome, sources: [{ title: normalizedPath.slice(0, 200), path: normalizedPath.slice(0, 500) }] }
+      : outcome;
   }
   if (name === "write") {
     if (!options.workdir) return missingWorkdir(name);
@@ -367,11 +393,11 @@ export async function runBuiltinTool(
       };
     }
     const outcome = await runFetch(args, { signal, ...(options.fetch ?? {}) });
-    return { ok: outcome.ok, text: outcome.text };
+    return { ok: outcome.ok, text: outcome.text, ...(outcome.sources?.length ? { sources: outcome.sources } : {}) };
   }
   if (name === "websearch") {
     const outcome = await runWebsearch(args, { signal, ...(options.websearch ?? {}) });
-    return { ok: outcome.ok, text: outcome.text };
+    return { ok: outcome.ok, text: outcome.text, ...(outcome.sources?.length ? { sources: outcome.sources } : {}) };
   }
   if (name === "memory") {
     const outcome: MemoryToolOutcome = runMemory(args, options.memory ?? {});

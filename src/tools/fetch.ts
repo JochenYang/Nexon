@@ -1,14 +1,15 @@
 /**
- * `fetch`: read-only GET with the safety properties the plan requires.
+ * `fetch`: read-only GET, or POST with a JSON body, with the safety properties the plan requires.
  *
- *  - Only http(s); only GET.
+ *  - Only http(s); only GET or POST (a JSON body is allowed with POST only).
  *  - Every hop is classified before a socket opens: loopback, private, CGNAT,
  *    link-local (including the cloud-metadata addresses) and metadata host
  *    names are refused. The checked address is pinned into the connection with
  *    a custom `lookup`, so a second DNS answer (rebinding) cannot move the
  *    request elsewhere.
  *  - Redirects are followed by hand, at most {@link MAX_REDIRECTS} times, and
- *    each hop is classified again.
+ *    each hop is classified again. A redirected POST follows the HTTP rule:
+ *    301/302/303 becomes a plain GET with no body; 307/308 repeats the POST.
  *  - The response body is capped at {@link MAX_RESPONSE_BYTES}; the text handed
  *    back is capped at `maxChars`. DNS, connect and read all sit inside the
  *    same timeout window.
@@ -32,16 +33,20 @@ import { sanitizeText, sanitizeUrl } from "../trace.js";
 export const DEFAULT_MAX_CHARS = 20_000;
 /** Hard cap on bytes read from one response, whatever `maxChars` asks for. */
 export const MAX_RESPONSE_BYTES = 1024 * 1024;
+/** Hard cap on a POST JSON request body. */
+export const MAX_POST_BODY_BYTES = 64 * 1024;
 export const MAX_REDIRECTS = 3;
 const DEFAULT_TIMEOUT_MS = 10_000;
 const MAX_CHARS_CAP = MAX_RESPONSE_BYTES;
+export type FetchMethod = "GET" | "POST";
 
 export const FETCH_TOOL = {
   type: "function",
   function: {
     name: "fetch",
     description:
-      "Fetch a web page over http(s) with a GET request and return it as plain text. Use it to read documentation, issues or articles. "
+      "Fetch a web page or API over http(s) and return the response as plain text. GET reads a page; POST sends a UTF-8 JSON body (up to 64 KiB) with Content-Type application/json, for APIs that need it. "
+      + "Use it to read documentation, issues, articles or query JSON APIs instead of shelling out to curl or writing a script. "
       + "Redirects are followed up to 3 times. The response is capped at 1 MiB and the returned text at maxChars characters. "
       + "Loopback, private, link-local and cloud-metadata addresses are refused. "
       + "It reaches the network, so plan and confirm mode ask for approval before it runs.",
@@ -49,6 +54,15 @@ export const FETCH_TOOL = {
       type: "object",
       properties: {
         url: { type: "string", description: "The absolute http(s) URL to read." },
+        method: {
+          type: "string",
+          enum: ["GET", "POST"],
+          description: "HTTP method: GET (default) or POST.",
+        },
+        body: {
+          type: "string",
+          description: "UTF-8 JSON request body, only with method POST (maximum 64 KiB).",
+        },
         maxChars: {
           type: "integer",
           description: `Maximum characters of extracted text to return (default ${DEFAULT_MAX_CHARS}).`,
@@ -79,6 +93,8 @@ export interface FetchOutcome {
   status?: number;
   finalUrl?: string;
   truncated?: boolean;
+  /** Sources this fetch read, when it succeeded: the page's title (or host) and final URL. */
+  sources?: Array<{ title: string; url: string }>;
 }
 
 interface Resolved {
@@ -110,6 +126,39 @@ export function maxCharsOf(raw: unknown): number {
   const value = typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw) : Number.NaN;
   if (!Number.isFinite(value) || value <= 0) return DEFAULT_MAX_CHARS;
   return Math.min(Math.max(1, Math.floor(value)), MAX_CHARS_CAP);
+}
+
+/** `method`: GET when absent, otherwise GET or POST (case-insensitive); null when unsupported. */
+export function methodOf(raw: unknown): FetchMethod | null {
+  if (raw === undefined || raw === null || raw === "") return "GET";
+  if (typeof raw !== "string") return null;
+  const value = raw.trim().toUpperCase();
+  return value === "GET" || value === "POST" ? value : null;
+}
+
+export type FetchBodyCheck =
+  | { ok: true; body: string }
+  | { ok: false; error: string };
+
+/** Validate `body` against the method before any socket opens. */
+export function fetchBodyOf(rawBody: unknown, method: FetchMethod): FetchBodyCheck {
+  if (rawBody === undefined || rawBody === null) return { ok: true, body: "" };
+  if (typeof rawBody !== "string") return { ok: false, error: "body must be a JSON string" };
+  if (method !== "POST") {
+    return rawBody.length > 0
+      ? { ok: false, error: "body is only allowed with method POST" }
+      : { ok: true, body: "" };
+  }
+  if (rawBody.length === 0) return { ok: true, body: "" };
+  if (Buffer.byteLength(rawBody, "utf8") > MAX_POST_BODY_BYTES) {
+    return { ok: false, error: `the POST body is over ${MAX_POST_BODY_BYTES} bytes` };
+  }
+  try {
+    JSON.parse(rawBody);
+  } catch {
+    return { ok: false, error: "the POST body is not valid JSON" };
+  }
+  return { ok: true, body: rawBody };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -234,8 +283,16 @@ function pinnedLookup(resolved: Resolved): net.LookupFunction {
 /* transport                                                                   */
 /* -------------------------------------------------------------------------- */
 
-/** One GET request to one already-classified hop. Never follows a redirect. */
-function requestOnce(url: URL, resolved: Resolved, opts: FetchOptions): Promise<Hop> {
+/** One request to one already-classified hop. Never follows a redirect. */
+function requestOnce(
+  url: URL,
+  resolved: Resolved,
+  opts: FetchOptions,
+  requestSpec: { method?: FetchMethod; body?: string } = {},
+): Promise<Hop> {
+  const method = requestSpec.method ?? "GET";
+  const body = method === "POST" ? requestSpec.body ?? "" : "";
+  const bodyBytes = body ? Buffer.byteLength(body, "utf8") : 0;
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxBytes = opts.maxBytes ?? MAX_RESPONSE_BYTES;
   const signal = opts.signal;
@@ -286,12 +343,17 @@ function requestOnce(url: URL, resolved: Resolved, opts: FetchOptions): Promise<
     }
 
     try {
+      const headers: Record<string, string> = {
+        "User-Agent": "Nexon-Fetch/1.0",
+        Accept: "text/html,application/xhtml+xml,text/plain;q=0.9,application/json;q=0.8,*/*;q=0.5",
+      };
+      if (method === "POST") {
+        headers["Content-Length"] = String(bodyBytes);
+        headers["Content-Type"] = "application/json; charset=utf-8";
+      }
       request = (secure ? https : http).request(url, {
-        method: "GET",
-        headers: {
-          "User-Agent": "Nexon-Fetch/1.0",
-          Accept: "text/html,application/xhtml+xml,text/plain;q=0.9,application/json;q=0.8,*/*;q=0.5",
-        },
+        method,
+        headers,
         agent,
         signal: controller.signal,
       });
@@ -336,7 +398,7 @@ function requestOnce(url: URL, resolved: Resolved, opts: FetchOptions): Promise<
       });
       response.on("error", (err) => fail(messageOf(err)));
     });
-    request.end();
+    request.end(bodyBytes > 0 ? Buffer.from(body, "utf8") : undefined);
   });
 }
 
@@ -471,6 +533,38 @@ function stripElement(html: string, tag: string): string {
   }
 }
 
+/** How much of a page is searched for its `<title>`: tags live in the head, and the scan is linear. */
+const TITLE_SCAN_LIMIT = 64 * 1024;
+const TITLE_TEXT_LIMIT = 2048;
+
+/**
+ * The document's `<title>`, decoded and collapsed to one bounded line; empty when there is none.
+ * Found by linear index scans in a bounded head window rather than a regular expression, so a
+ * hostile page full of unclosed tags cannot make extracting the title take quadratic time.
+ */
+function htmlTitle(html: string): string {
+  const head = html.slice(0, TITLE_SCAN_LIMIT);
+  // ASCII-only folding keeps every index aligned with `head`, so a character whose lowercase
+  // expands (like U+0130) cannot shift the slice that reads the title.
+  const lower = head.replace(/[A-Z]/g, (char) => char.toLowerCase());
+  let from = 0;
+  for (;;) {
+    const open = lower.indexOf("<title", from);
+    if (open < 0) return "";
+    const after = lower[open + 6] ?? "";
+    if (after && !/[\s/>]/.test(after)) {
+      from = open + 6; // `<titlefoo>` is not a title element; keep looking
+      continue;
+    }
+    const openEnd = lower.indexOf(">", open);
+    if (openEnd < 0) return "";
+    const close = lower.indexOf("</title", openEnd + 1);
+    if (close < 0) return "";
+    const raw = head.slice(openEnd + 1, close).slice(0, TITLE_TEXT_LIMIT);
+    return sanitizeText(decodeEntities(raw).replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim(), 200);
+  }
+}
+
 /**
  * Reduce HTML to readable text: script/style/noscript/template bodies and
  * comments disappear, block elements become line breaks, list items keep a
@@ -551,9 +645,19 @@ export async function runFetch(rawArgs: unknown, opts: FetchOptions = {}): Promi
   if (!url) {
     return { ok: false, text: '[fetch] a valid absolute http(s) "url" is required; nothing was fetched.' };
   }
+  const method = methodOf(args.method);
+  if (!method) {
+    return { ok: false, text: '[fetch] "method" must be GET or POST; nothing was fetched.' };
+  }
+  const bodyCheck = fetchBodyOf(args.body, method);
+  if (!bodyCheck.ok) {
+    return { ok: false, text: `[fetch] ${bodyCheck.error}; nothing was fetched.` };
+  }
 
   try {
     let current = url;
+    let currentMethod: FetchMethod = method;
+    let currentBody = bodyCheck.body;
     for (let hop = 0; hop <= maxRedirects; hop += 1) {
       // Every hop is re-checked, not just the URL the model typed: a redirect is the request the
       // allowlist has to cover, and the answer says which hop it was.
@@ -570,7 +674,12 @@ export async function runFetch(rawArgs: unknown, opts: FetchOptions = {}): Promi
       const hopStart = Date.now();
       const remaining = (): number => Math.max(1, timeoutMs - (Date.now() - hopStart));
       const resolved = await resolveTarget(current, { ...opts, timeoutMs: remaining() });
-      const result = await requestOnce(current, resolved, { ...opts, maxBytes, timeoutMs: remaining() });
+      const result = await requestOnce(
+        current,
+        resolved,
+        { ...opts, maxBytes, timeoutMs: remaining() },
+        { method: currentMethod, body: currentBody },
+      );
       if (!result.ok) return { ok: false, text: `[fetch] ${result.error}; nothing was fetched.` };
       const response = result.value;
 
@@ -607,6 +716,17 @@ export async function runFetch(rawArgs: unknown, opts: FetchOptions = {}): Promi
             text: `[fetch] refusing a redirect to ${next.protocol} (only http and https are followed).`,
           };
         }
+        // HTTP semantics: 307/308 preserve the method and body; any other redirect of a POST
+        // (301/302/303) is retried as a plain GET. A 307/308 is only repeated as POST within the
+        // same origin: a cross-origin redirect (another host, port or a scheme downgrade) drops
+        // the body rather than sending the JSON somewhere else or over plain http.
+        if (currentMethod === "POST" && (
+          response.status !== 307 && response.status !== 308
+          || next.origin !== current.origin
+        )) {
+          currentMethod = "GET";
+          currentBody = "";
+        }
         current = next;
         continue;
       }
@@ -621,7 +741,10 @@ export async function runFetch(rawArgs: unknown, opts: FetchOptions = {}): Promi
 
       const contentType = firstHeader(response.headers["content-type"]);
       const decoded = decodeBody(response.body, contentType);
-      const text = isHtml(contentType, decoded) ? htmlToText(decoded) : decoded;
+      const html = isHtml(contentType, decoded);
+      const text = html ? htmlToText(decoded) : decoded;
+      const finalUrl = safeUrl(current);
+      const pageTitle = html ? htmlTitle(decoded) : "";
       const notes: string[] = [];
       if (response.truncated) {
         notes.push(`[truncated: the response exceeded the 1 MiB (${maxBytes}-byte) limit]`);
@@ -635,7 +758,7 @@ export async function runFetch(rawArgs: unknown, opts: FetchOptions = {}): Promi
         notes.push(`[truncated: output limited to ${maxChars} characters]`);
       }
 
-      const headline = `[fetch] GET ${safeUrl(current)} -> HTTP ${response.status}${response.statusText ? ` ${response.statusText}` : ""}`;
+      const headline = `[fetch] ${currentMethod} ${safeUrl(current)} -> HTTP ${response.status}${response.statusText ? ` ${response.statusText}` : ""}`;
       const lines = [headline];
       if (isTextual(contentType)) {
         lines.push("", shown || "(empty response)");
@@ -644,12 +767,15 @@ export async function runFetch(rawArgs: unknown, opts: FetchOptions = {}): Promi
       }
       if (notes.length) lines.push("", ...notes);
 
+      let host = finalUrl;
+      try { host = new URL(finalUrl).hostname; } catch { /* keep the URL as the title */ }
       return {
         ok: true,
         status: response.status,
-        finalUrl: safeUrl(current),
+        finalUrl,
         truncated: response.truncated || charTruncated,
         text: lines.join("\n"),
+        sources: [{ title: pageTitle || host, url: finalUrl }],
       };
     }
     return { ok: false, text: `[fetch] too many redirects (limit ${maxRedirects}).` };

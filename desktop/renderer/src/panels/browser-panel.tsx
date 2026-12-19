@@ -250,7 +250,7 @@ export function BrowserPanel({ onClose, tabs, hidden = false }: { onClose: () =>
         </ToolButton>
         {/* While the page loads the same button turns, and a press stops the load. */}
         <ToolButton label={loading ? t("browserStop") : t("browserReload")} onClick={reload} disabled={!loading && address === ""} testId="browser-reload">
-          <RefreshCw className={cn("size-icon-s", loading && "animate-spin")} aria-hidden="true" />
+          <RefreshCw className={cn("size-icon-s", loading && "animate-spin motion-reduce:animate-none")} aria-hidden="true" />
         </ToolButton>
         <Input
           data-testid="browser-address"

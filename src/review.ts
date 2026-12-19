@@ -64,20 +64,20 @@ function partsToText(content: ChatMessage["content"]): string {
 }
 
 function flattenMessage(message: ChatMessage): string {
-  if (message.role === "system") return `<system_prompt>\n${escapeTags(partsToText(message.content))}\n</system_prompt>`;
-  if (message.role === "user") return `<user>\n${escapeTags(partsToText(message.content))}\n</user>`;
+  if (message.role === "system") return `<system_prompt>\n${escapeTags(redactSecrets(partsToText(message.content)))}\n</system_prompt>`;
+  if (message.role === "user") return `<user>\n${escapeTags(redactSecrets(partsToText(message.content)))}\n</user>`;
   if (message.role === "assistant") {
     const lines: string[] = [];
     const text = partsToText(message.content);
-    if (text) lines.push(escapeTags(text));
+    if (text) lines.push(escapeTags(redactSecrets(text)));
     for (const call of message.tool_calls ?? []) {
-      const name = escapeTags(call.name).replace(/"/g, "&quot;");
-      lines.push(`<tool_call name="${name}">\n${escapeTags(JSON.stringify(call.arguments ?? {}))}\n</tool_call>`);
+      const name = escapeTags(redactSecrets(call.name)).replace(/"/g, "&quot;");
+      lines.push(`<tool_call name="${name}">\n${escapeTags(redactSecrets(JSON.stringify(call.arguments ?? {})))}\n</tool_call>`);
     }
     return `<assistant>\n${lines.join("\n")}\n</assistant>`;
   }
-  const toolName = escapeTags(String((message as { name?: unknown }).name ?? "tool")).replace(/"/g, "&quot;");
-  return `<tool_result name="${toolName}">\n${escapeTags(partsToText(message.content))}\n</tool_result>`;
+  const toolName = escapeTags(redactSecrets(String((message as { name?: unknown }).name ?? "tool"))).replace(/"/g, "&quot;");
+  return `<tool_result name="${toolName}">\n${escapeTags(redactSecrets(partsToText(message.content)))}\n</tool_result>`;
 }
 
 export interface FlattenOptions {
@@ -135,7 +135,7 @@ function flattenTranscriptWindow(messages: readonly ChatMessage[], options: Flat
     if (remaining < 120) break;
     const clipped = blocks[i].length + 1 <= remaining
       ? blocks[i]
-      : (i === 0 ? clipBlock(blocks[i], Math.max(120, remaining - 1)) : clipBlock(blocks[i], Math.max(120, remaining - 1)));
+      : clipBlock(blocks[i], Math.max(120, remaining - 1));
     head.push(clipped);
     headIndices.push(i);
     usedHead += clipped.length + 1;
@@ -264,7 +264,7 @@ export function parseVerdict(reply: ModelReply): ReviewResult {
   const text = String(reply.content ?? "").trim();
   if (!text) return { ok: false, clear: false, text: "", usage: reply.usage, unavailable: "empty" };
   const clipped = text.slice(0, MAX_VERDICT_CHARS);
-  const clear = new RegExp(`^${CLEAR}\\b`).test(clipped);
+  const clear = new RegExp(`^[\\s*\`_]*${CLEAR}\\b`).test(clipped);
   return { ok: true, clear, text: clipped, usage: reply.usage };
 }
 
@@ -402,7 +402,7 @@ const APPROVAL_PROMPT = [
 export function parseApprovalVerdict(reply: ModelReply): ApprovalReviewResult {
   const text = String(reply.content ?? "").trim();
   if (!text) return { ok: false, approve: false, reason: "", usage: reply.usage, unavailable: "empty" };
-  const match = /^([A-Za-z]+)([\s\S]*)$/.exec(text);
+  const match = /^[\s*`_]*([A-Za-z]+)([\s\S]*)$/.exec(text);
   const word = match?.[1]?.toUpperCase() ?? "";
   if (word !== "APPROVE" && word !== "DENY") {
     return { ok: false, approve: false, reason: text.slice(0, APPROVAL_MAX_REASON_CHARS), usage: reply.usage, unavailable: "empty" };

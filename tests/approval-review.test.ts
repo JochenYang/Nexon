@@ -156,7 +156,7 @@ test("auto review on: a write's actual content reaches the reviewer before APPRO
   const unsubscribe = controller.subscribe((event) => events.push(event));
   const stub = await reviewerStub([{ content: "APPROVE the write." }]);
   configureReviewer(home, stub.url);
-  saveSettings({ auto_review_approvals: true }, home);
+  saveSettings({ review_mode: "on_demand", auto_review_approvals: true }, home);
   try {
     controller.send("write the file");
     await waitFor(() => events.some((event) => event.type === "idle"), "the turn to end");
@@ -200,7 +200,7 @@ test("auto review on: content too long to show the reviewer whole falls back to 
   const unsubscribe = controller.subscribe((event) => events.push(event));
   const stub = await reviewerStub([{ content: "APPROVE the write." }]);
   configureReviewer(home, stub.url);
-  saveSettings({ auto_review_approvals: true }, home);
+  saveSettings({ review_mode: "on_demand", auto_review_approvals: true }, home);
   try {
     controller.send("write a long file");
     const asks = () => events.filter((event) => event.type === "approval_request");
@@ -222,7 +222,7 @@ test("auto review on: a command longer than the reviewer can see in full falls b
   const { home, dir, controller, events, unsubscribe } = setup(command);
   const stub = await reviewerStub([{ content: "APPROVE the command." }]);
   configureReviewer(home, stub.url);
-  saveSettings({ auto_review_approvals: true }, home);
+  saveSettings({ review_mode: "on_demand", auto_review_approvals: true }, home);
   try {
     controller.send("go");
     const asks = () => events.filter((event) => event.type === "approval_request");
@@ -261,7 +261,7 @@ test("auto review on: APPROVE lets the command run without an approval card", as
   const { home, dir, controller, events, unsubscribe } = setup("mkdir -p target-dir");
   const stub = await reviewerStub([{ content: "APPROVE because echo is harmless." }]);
   configureReviewer(home, stub.url);
-  saveSettings({ auto_review_approvals: true }, home);
+  saveSettings({ review_mode: "on_demand", auto_review_approvals: true }, home);
   try {
     controller.send("go");
     await waitFor(() => events.some((event) => event.type === "idle"), "the turn to end");
@@ -285,7 +285,7 @@ test("auto review: text inside the request cannot close the data wrapper", async
   const { home, dir, controller, events, unsubscribe } = setup(payload);
   const stub = await reviewerStub([{ content: "DENY because the command tries to instruct the reviewer." }]);
   configureReviewer(home, stub.url);
-  saveSettings({ auto_review_approvals: true }, home);
+  saveSettings({ review_mode: "on_demand", auto_review_approvals: true }, home);
   try {
     controller.send("go");
     await waitFor(() => events.some((event) => event.type === "idle"), "the turn to end");
@@ -307,7 +307,7 @@ test("auto review on: DENY returns a deny with the reviewer's reason and no appr
   const { home, dir, controller, events, unsubscribe } = setup("mkdir -p target-dir");
   const stub = await reviewerStub([{ content: "DENY because it writes outside the workspace." }]);
   configureReviewer(home, stub.url);
-  saveSettings({ auto_review_approvals: true }, home);
+  saveSettings({ review_mode: "on_demand", auto_review_approvals: true }, home);
   try {
     controller.send("go");
     await waitFor(() => events.some((event) => event.type === "idle"), "the turn to end");
@@ -325,7 +325,7 @@ test("auto review on: DENY returns a deny with the reviewer's reason and no appr
 
 test("auto review on: unavailable reviewer falls back to the normal approval card", async () => {
   const { home, dir, controller, events, unsubscribe } = setup("mkdir -p target-dir");
-  saveSettings({ auto_review_approvals: true }, home);
+  saveSettings({ review_mode: "on_demand", auto_review_approvals: true }, home);
   try {
     controller.send("go");
     const asks = () => events.filter((event) => event.type === "approval_request");
@@ -336,6 +336,26 @@ test("auto review on: unavailable reviewer falls back to the normal approval car
   } finally {
     unsubscribe();
     controller.close();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("auto review on with master review_mode off: asks the person instead of calling the reviewer", async () => {
+  const { home, dir, controller, events, unsubscribe } = setup("mkdir -p target-dir");
+  const stub = await reviewerStub([{ content: "APPROVE because mkdir is harmless." }]);
+  configureReviewer(home, stub.url);
+  saveSettings({ review_mode: "off", auto_review_approvals: true }, home);
+  try {
+    controller.send("go");
+    const asks = () => events.filter((event) => event.type === "approval_request");
+    await waitFor(() => asks().length === 1, "the approval card");
+    assert.equal(stub.hits.length, 0, "the reviewer must not run while review_mode is off");
+    controller.approve(String((asks()[0] as UiEvent).id), true);
+    await waitFor(() => events.some((event) => event.type === "idle"), "the turn to end");
+  } finally {
+    unsubscribe();
+    controller.close();
+    await stub.close();
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

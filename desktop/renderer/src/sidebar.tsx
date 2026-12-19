@@ -34,9 +34,10 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { useReducedMotion } from "motion/react";
+import { AnimatePresence, motion, useIsPresent, useReducedMotion } from "motion/react";
 import {
   type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
   useCallback,
   useEffect,
   useMemo,
@@ -75,6 +76,10 @@ import {
   AnimatedSidebarMenuButton,
   AnimatedSidebarMenuItem,
 } from "@/components/motion/animated-sidebar";
+import {
+  SUBMENU_ITEM_VARIANTS,
+  SUBMENU_VARIANTS,
+} from "@/components/motion/animated-sidebar/motion";
 import { TooltipButton } from "@/components/tooltip-button";
 import { useTouchCapable } from "@/lib/hooks/use-touch-capable";
 import { useLayoutSize } from "@/lib/layout";
@@ -219,14 +224,12 @@ function WorkspaceStatusBadge({
   summary,
   open,
   hasChildren,
-  reduce,
   testId,
   idleClassName,
 }: {
   summary: WorkspaceSummary;
   open: boolean;
   hasChildren: boolean;
-  reduce: boolean;
   testId: (kind: "approval" | "running" | "error" | "count") => string;
   idleClassName?: string;
 }) {
@@ -251,7 +254,7 @@ function WorkspaceStatusBadge({
         aria-label={t("toolRunning")}
         className="inline-flex shrink-0 items-center gap-1 rounded-full bg-pen-blue/15 px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-pen-blue"
       >
-        <LoaderCircle className={cn("size-3", !reduce && "animate-spin")} aria-hidden="true" />
+        <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />
         <span>{summary.running}</span>
       </span>
     );
@@ -278,6 +281,55 @@ function WorkspaceStatusBadge({
     );
   }
   return null;
+}
+
+/**
+ * A project's session list, opening and folding with the library's own sidebar submenu motion:
+ * the same variants and the same `popLayout` presence as `AnimatedSidebarMenuSub`, so the list
+ * leaves the layout as it starts to fold and the projects under it take its place at once instead
+ * of waiting for the fold to finish. Rows unmount once the fold is over, so folded projects cost
+ * nothing to draw.
+ */
+function SidebarSubmenu({ open, className, children }: {
+  open: boolean;
+  className?: string;
+  children: ReactNode;
+}) {
+  const reduce = useReducedMotion() ?? false;
+  return (
+    <AnimatePresence initial={false} mode="popLayout">
+      {open ? (
+        <motion.div
+          key="sidebar-submenu"
+          variants={reduce ? undefined : SUBMENU_VARIANTS}
+          initial={reduce ? false : "closed"}
+          animate={reduce ? { opacity: 1 } : "open"}
+          exit={reduce ? { opacity: 0 } : "closed"}
+          transition={reduce ? { duration: 0.12 } : undefined}
+          className={cn("relative min-w-0 overflow-hidden", className)}
+        >
+          <SidebarSubmenuBody>{children}</SidebarSubmenuBody>
+        </motion.div>
+      ) : null}
+    </AnimatePresence>
+  );
+}
+
+/**
+ * The rows themselves. While the list folds they stay in the page for a moment, and a row that is
+ * leaving must not be focused or clicked, as a folded list's rows were not before.
+ */
+function SidebarSubmenuBody({ children }: { children: ReactNode }) {
+  const present = useIsPresent();
+  return (
+    <div
+      inert={!present || undefined}
+      aria-hidden={!present || undefined}
+      className="flex min-w-0 flex-col gap-0.5 py-0.5"
+    >
+      {children}
+    </div>
+  );
 }
 
 /**
@@ -344,7 +396,6 @@ export function Sidebar({
   onSettings,
 }: SidebarProps) {
   const { t } = useI18n();
-  const reduce = useReducedMotion() ?? false;
   const canTouch = useTouchCapable();
   const needle = search.trim().toLowerCase();
   const searching = needle.length > 0;
@@ -685,7 +736,6 @@ export function Sidebar({
       armedDelete={armedDelete === row.id}
       copied={copiedId === row.id}
       canTouch={canTouch}
-      reduce={reduce}
       setRef={(node) => {
         if (node) rowRefs.current.set(row.id, node);
         else rowRefs.current.delete(row.id);
@@ -879,7 +929,7 @@ export function Sidebar({
                       const cwd = group.path;
                       const menuOpen = menuOpenId === id;
                       return (
-                        <div key={id} className="flex min-w-0 flex-col">
+                        <div key={id} className="relative flex min-w-0 flex-col">
                           <WorkspaceHeaderRow
                             id={id}
                             name={group.name}
@@ -892,7 +942,6 @@ export function Sidebar({
                             focused={effectiveFocusedId === id}
                             menuOpen={menuOpen}
                             canTouch={canTouch}
-                            reduce={reduce}
                             setRef={(node) => {
                               if (node) rowRefs.current.set(id, node);
                               else rowRefs.current.delete(id);
@@ -936,11 +985,13 @@ export function Sidebar({
                             )}
                           />
                           {hasChildren ? (
-                            <AgentDisclosure open={open} className="ml-3 border-l border-border/70 pl-1.5">
-                              <div className="flex min-w-0 flex-col gap-0.5 py-0.5">
-                                {sessions.map((row) => renderSessionRow(row, 2, id))}
-                              </div>
-                            </AgentDisclosure>
+                            <SidebarSubmenu open={open} className="ml-3 border-l border-border/70 pl-1.5">
+                              {sessions.map((row) => (
+                                <motion.div key={row.id} variants={SUBMENU_ITEM_VARIANTS} className="min-w-0">
+                                  {renderSessionRow(row, 2, id)}
+                                </motion.div>
+                              ))}
+                            </SidebarSubmenu>
                           ) : null}
                         </div>
                       );
@@ -1000,7 +1051,6 @@ export function Sidebar({
                         summary={tasksSummary}
                         open={tasksOpen}
                         hasChildren={tasksSummary.total > 0}
-                        reduce={reduce}
                         testId={(kind) => (kind === "count" ? "tasks-count" : `tasks-status-${kind}`)}
                       />
                     ) : null}
@@ -1083,7 +1133,6 @@ function WorkspaceHeaderRow({
   focused,
   menuOpen,
   canTouch,
-  reduce,
   setRef,
   onFocus,
   onToggle,
@@ -1103,7 +1152,6 @@ function WorkspaceHeaderRow({
   focused: boolean;
   menuOpen: boolean;
   canTouch: boolean;
-  reduce: boolean;
   setRef: (node: HTMLDivElement | null) => void;
   onFocus: () => void;
   onToggle: () => void;
@@ -1180,7 +1228,6 @@ function WorkspaceHeaderRow({
         summary={summary}
         open={open}
         hasChildren={hasChildren}
-        reduce={reduce}
         idleClassName="group-hover/resource:hidden group-data-[menu-open=true]/resource:hidden"
         testId={(kind) => (kind === "count" ? `project-count-${id}` : `project-status-${kind}-${id}`)}
       />
@@ -1248,7 +1295,6 @@ function SessionTreeRow({
   armedDelete,
   copied,
   canTouch,
-  reduce,
   setRef,
   onFocus,
   onSelect,
@@ -1274,7 +1320,6 @@ function SessionTreeRow({
   armedDelete: boolean;
   copied: boolean;
   canTouch: boolean;
-  reduce: boolean;
   setRef: (node: HTMLDivElement | null) => void;
   onFocus: () => void;
   onSelect: () => void;
@@ -1310,7 +1355,7 @@ function SessionTreeRow({
   const statusIcon = status === "approval" ? (
     <ShieldAlert className="size-4 text-pen-orange" aria-hidden="true" />
   ) : status === "running" ? (
-    <LoaderCircle className={cn("size-4 text-pen-blue", !reduce && "animate-spin")} aria-hidden="true" />
+    <LoaderCircle className="size-4 animate-spin text-pen-blue motion-reduce:animate-none" aria-hidden="true" />
   ) : status === "error" ? (
     <CircleAlert className="size-4 text-pen-pink" aria-hidden="true" />
   ) : (

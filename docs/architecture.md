@@ -25,7 +25,8 @@ format lives in [plugins.md](plugins.md).
 - `src/prompt.ts` — the short model-facing description and the tool specs.
 - `src/tools/` — the built-in tools next to `bash`: `read` (text and images), `write`, `edit`
   (exact replacements, each old text unique in the file), `grep` and `find` (both honour
-  `.gitignore`; outside a repository they walk the tree and say so), plus `fetch` and `websearch`.
+  `.gitignore`; outside a repository they walk the tree and say so), plus `fetch` (GET, or POST
+  with a UTF-8 JSON body up to 64 KiB) and `websearch`.
   Every path is resolved inside the working directory; `..`, absolute paths and links that leave
   the folder are refused. `browser` drives the desktop app's own browser through a loopback
   bridge; a standalone service has none.
@@ -159,8 +160,11 @@ never shown in a window of its own: it is the card in the conversation.
 Three rules sit on top of the table. A command that reads a credential file (`credentials.json`,
 `.env`, `id_rsa`, `*.pem`, `*.key`, …) is refused in **every** mode: a key that reaches the model
 can be echoed into a URL on the next call. The built-in `fetch` and `websearch` tools ask for
-approval in Plan and Confirm, because a URL can carry data out. A read that returns more than its
-text names — a glob (`cat .e*`), a recursive search (`grep -rn`, `rg` over a folder), a history
+approval in Plan and Confirm, because a URL or request body can carry data out; `fetch` keeps the
+network allowlist and address checks on every hop and its POST body is not copied into cards or logs.
+A turn lists its sources under the reply: web pages read by `fetch`/`websearch` as links and local
+files opened by `read` as file rows (each list de-duplicated and bounded).
+A read that returns more than its text names — a glob (`cat .e*`), a recursive search (`grep -rn`, `rg` over a folder), a history
 dump (`git show`, `git log -p`) or `printenv` — asks as well, because what it read cannot be judged
 from the command. The credential and broad-read rules are judged on the command text: a path a
 glob or a variable builds at run time is not recognised, and `Full access` does not ask. A patch

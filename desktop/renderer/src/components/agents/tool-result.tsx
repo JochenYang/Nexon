@@ -117,15 +117,9 @@ function KindIcon({ kind }: { kind: ToolResultKind }) {
   return <Wrench className="size-4" />;
 }
 
-function StatusIcon({
-  status,
-  reduce,
-}: {
-  status: ToolResultStatus;
-  reduce: boolean;
-}) {
+function StatusIcon({ status }: { status: ToolResultStatus }) {
   if (status === "running") {
-    return <LoaderCircle className={cn("size-3", !reduce && "animate-spin")} />;
+    return <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" />;
   }
   if (status === "success") return <CircleCheck className="size-3" />;
   if (status === "error") return <CircleX className="size-3" />;
@@ -298,7 +292,7 @@ export function ToolResult({
           )}
         >
           <IconSwap id={status}>
-            <StatusIcon status={status} reduce={reduce} />
+            <StatusIcon status={status} />
           </IconSwap>
           <ActionSwapRollText value={status}>{statusLabel}</ActionSwapRollText>
         </span>

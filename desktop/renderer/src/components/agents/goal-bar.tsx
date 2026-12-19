@@ -8,6 +8,7 @@
 
 import { useState } from "react";
 import { Flag, Pause, Play, X } from "lucide-react";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/motion/tooltip";
 import { TooltipButton } from "@/components/tooltip-button";
 import { cn } from "@/lib/utils";
 
@@ -53,28 +54,36 @@ export function GoalBar({
       )}
     >
       <Flag className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-      <button
-        type="button"
-        onClick={() => setExpanded((open) => !open)}
-        title={goal.rubric ? `${goal.objective}\n\n${criteriaLabel}: ${goal.rubric}` : goal.objective}
-        aria-expanded={expanded}
-        className="min-w-0 flex-1 text-left outline-none"
-      >
-        <div className={cn("flex gap-2", expanded ? "items-start" : "items-baseline")}>
-          <span className="shrink-0 text-xs font-medium uppercase tracking-wide text-muted-foreground">{title}</span>
-          <span className={cn("font-medium", expanded ? "whitespace-pre-wrap break-words" : "truncate")}>{goal.objective}</span>
-        </div>
-        <div className="truncate text-xs text-muted-foreground">
-          {statusLabel}
-          {goal.usage.length > 0 ? ` · ${goal.usage.join(" · ")}` : ""}
-        </div>
-        {expanded && goal.rubric ? (
-          <div className="mt-1 whitespace-pre-wrap break-words text-xs text-muted-foreground">
-            <span className="font-medium text-foreground">{criteriaLabel}: </span>
-            {goal.rubric}
-          </div>
-        ) : null}
-      </button>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <button
+            type="button"
+            onClick={() => setExpanded((open) => !open)}
+            aria-expanded={expanded}
+            className="min-w-0 flex-1 text-left outline-none"
+          >
+            <div className={cn("flex gap-2", expanded ? "items-start" : "items-baseline")}>
+              <span className="shrink-0 text-xs font-medium uppercase tracking-wide text-muted-foreground">{title}</span>
+              <span className={cn("font-medium", expanded ? "whitespace-pre-wrap break-words" : "truncate")}>{goal.objective}</span>
+            </div>
+            <div className="truncate text-xs text-muted-foreground">
+              {statusLabel}
+              {goal.usage.length > 0 ? ` · ${goal.usage.join(" · ")}` : ""}
+            </div>
+            {expanded && goal.rubric ? (
+              <div className="mt-1 whitespace-pre-wrap break-words text-xs text-muted-foreground">
+                <span className="font-medium text-foreground">{criteriaLabel}: </span>
+                {goal.rubric}
+              </div>
+            ) : null}
+          </button>
+        </TooltipTrigger>
+        <TooltipContent side="top" interactive={false}>
+          <span className="max-w-xs whitespace-pre-wrap break-words">
+            {goal.rubric ? `${goal.objective}\n\n${criteriaLabel}: ${goal.rubric}` : goal.objective}
+          </span>
+        </TooltipContent>
+      </Tooltip>
       {goal.status === "active" ? (
         <TooltipButton label={pauseLabel} onClick={() => onAction("pause")} className="shrink-0">
           <Pause className="size-4" aria-hidden />

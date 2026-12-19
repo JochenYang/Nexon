@@ -96,7 +96,15 @@ export interface CitationStackProps {
 }
 
 function citationTargetId(prefix: string, citationId: string) {
-  return `${prefix}-${citationId.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+  const safe = citationId.replace(/[^a-zA-Z0-9_-]/g, "-");
+  if (safe === citationId) return `${prefix}-${safe}`;
+  // Non-ASCII paths (e.g. Chinese filenames) would otherwise collapse to the same dashed string.
+  let hash = 2166136261;
+  for (let i = 0; i < citationId.length; i += 1) {
+    hash ^= citationId.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${prefix}-${safe}-${(hash >>> 0).toString(36)}`;
 }
 
 export function Citation({
@@ -257,20 +265,19 @@ export function CitationList({
 
   return (
     <div className={cn("grid gap-0.5", className)}>
-      <AnimatePresence mode="popLayout">
+      <AnimatePresence mode="popLayout" initial={false}>
         {citations.map((citation, index) => (
           <motion.div
             layout="position"
             key={citation.id}
-            initial={reduce ? { opacity: 1 } : { opacity: 0, y: 6 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={reduce ? { opacity: 0 } : { opacity: 0, y: -3 }}
+            initial={reduce ? { opacity: 1 } : { opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
             transition={
               reduce
                 ? { duration: 0 }
                 : {
-                    opacity: { duration: 0.18, ease: EASE_OUT },
-                    y: SPRING_LAYOUT,
+                    opacity: { duration: 0.14, ease: EASE_OUT },
                     layout: SPRING_LAYOUT,
                   }
             }

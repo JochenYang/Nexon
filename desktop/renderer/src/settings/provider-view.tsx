@@ -413,9 +413,16 @@ function BaseUrlHint({
   const suffixHit = detectBaseSuffix(apiBase);
   return (
     <div className="space-y-1 pt-1">
-      <p className="truncate font-mono text-[11px] text-tertiary" title={resolved}>
-        {t("providersEndpointResolved", { url: resolved })}
-      </p>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <p className="truncate font-mono text-[11px] text-tertiary">
+            {t("providersEndpointResolved", { url: resolved })}
+          </p>
+        </TooltipTrigger>
+        <TooltipContent side="top" interactive={false}>
+          <span className="max-w-sm break-all font-mono">{resolved}</span>
+        </TooltipContent>
+      </Tooltip>
       {suffixHit ? (
         <div className="flex flex-wrap items-center gap-2 text-caption text-pen-amber" data-testid="provider-base-suffix-warning">
           <span className="min-w-0 flex-1">{t("providersBaseSuffixHint", { suffix: suffixHit.suffix })}</span>
@@ -1153,7 +1160,7 @@ function ProviderDetail({
                       className="text-muted-foreground" data-testid="provider-test-model" disabled={leaving[model.id] !== undefined}
                       onClick={testModel(model.id)}>
                       {test?.running
-                        ? <Loader2 className="size-icon-s animate-spin" aria-hidden="true" />
+                        ? <Loader2 className="size-icon-s animate-spin motion-reduce:animate-none" aria-hidden="true" />
                         : <Activity className="size-icon-s" aria-hidden="true" />}
                     </TooltipButton>
                     <TooltipButton label={t("providersEditModel")} variant="ghost" size="icon" className="text-muted-foreground"

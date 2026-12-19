@@ -48,9 +48,9 @@ const ACTION_KEY = {
 } as const;
 
 const ACTION_CLASS = {
-  create: "text-emerald-600 dark:text-emerald-400",
-  modify: "text-amber-600 dark:text-amber-400",
-  delete: "text-rose-600 dark:text-rose-400",
+  create: "text-pen-green",
+  modify: "text-pen-orange",
+  delete: "text-pen-pink",
 } as const;
 
 /** One file: its path, what would happen to it, and the change that would be undone. */
@@ -184,7 +184,7 @@ export function RetractDialog({ ask, onCancel, onConfirm }: {
                         // The dialog is here at once; the folder is being looked at. Nothing can be
                         // confirmed before the list is in, so a file is never deleted unseen.
                         <p data-testid="retract-dialog-loading" className="mt-3 flex items-center gap-2 text-caption text-tertiary">
-                          <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" />
+                          <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin motion-reduce:animate-none" />
                           {t("retractConfirmLoading")}
                         </p>
                       ) : null}
@@ -225,7 +225,7 @@ export function RetractDialog({ ask, onCancel, onConfirm }: {
 
                   {working ? (
                     <p data-testid="retract-dialog-working" className="mt-3 flex items-center gap-2 text-caption text-tertiary">
-                      <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" />
+                      <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin motion-reduce:animate-none" />
                       {t("retractConfirmWorking")}
                     </p>
                   ) : null}

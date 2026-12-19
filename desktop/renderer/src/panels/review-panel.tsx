@@ -52,6 +52,7 @@ import {
 } from "@/components/motion/dropdown-menu";
 import { Button } from "@/components/motion/button";
 import { Input } from "@/components/motion/input";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/motion/tooltip";
 import { cn } from "@/lib/utils";
 import {
   hunkPatch,
@@ -385,7 +386,7 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, focusFile 
     // The shell's body is padded and scrolls; this panel is its own frame, edge to edge.
     <div className="-m-3 flex h-full min-h-0 flex-col @container/review" data-testid="review-panel" data-source={source}>
       {active.loading && activeData ? (
-        <div role="progressbar" aria-label={t("loading")} className="h-0.5 shrink-0 animate-pulse bg-border" />
+        <div role="progressbar" aria-label={t("loading")} className="h-0.5 shrink-0 animate-pulse bg-border motion-reduce:animate-none" />
       ) : null}
 
       <div className="flex h-11 shrink-0 items-center gap-1 border-b border-border px-3" data-testid="review-toolbar">
@@ -420,10 +421,15 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, focusFile 
           </DropdownMenuContent>
         </DropdownMenu>
 
-        <span className="mr-auto flex min-w-0 items-center gap-1.5 whitespace-nowrap font-mono text-caption tabular-nums" title={t("reviewTotal")}>
-          <span className="text-pen-green">+{totals.added}</span>
-          <span className="text-pen-pink">−{totals.removed}</span>
-        </span>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span className="mr-auto flex min-w-0 items-center gap-1.5 whitespace-nowrap font-mono text-caption tabular-nums">
+              <span className="text-pen-green">+{totals.added}</span>
+              <span className="text-pen-pink">−{totals.removed}</span>
+            </span>
+          </TooltipTrigger>
+          <TooltipContent side="bottom" interactive={false}>{t("reviewTotal")}</TooltipContent>
+        </Tooltip>
 
         <IconButton
           label={t("reviewRefresh")}
@@ -431,7 +437,7 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, focusFile 
           testId="review-refresh"
           className="size-7 shrink-0"
         >
-          {busy === "refresh" ? <Loader2 className="size-icon-s animate-spin" aria-hidden="true" /> : <RefreshCw className="size-icon-s" aria-hidden="true" />}
+          {busy === "refresh" ? <Loader2 className="size-icon-s animate-spin motion-reduce:animate-none" aria-hidden="true" /> : <RefreshCw className="size-icon-s" aria-hidden="true" />}
         </IconButton>
 
         {hasAnyRepo ? (
@@ -557,7 +563,7 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, focusFile 
               className="h-7 shrink-0 px-2.5 text-caption"
               data-testid="review-commit-submit"
             >
-              {busy === "commit" ? <Loader2 className="size-3 animate-spin" aria-hidden="true" /> : t("gitCommit")}
+              {busy === "commit" ? <Loader2 className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : t("gitCommit")}
             </Button>
           </div>
         </form>
@@ -750,23 +756,29 @@ function FileBlock({ file, cwd, open, mode, readOnly, restorable, busy, stagedSo
           open ? "bg-muted" : "bg-background hover:bg-hover",
         )}
       >
-        <button
-          type="button"
-          onClick={onToggle}
-          aria-expanded={open}
-          title={file.path}
-          data-testid="review-file-toggle"
-          className="flex h-full min-w-0 flex-1 items-center gap-1.5 text-left outline-none"
-        >
-          <ChevronRight className={cn("size-3 shrink-0 text-tertiary transition-transform", open && "rotate-90")} aria-hidden="true" />
-          <FileTypeIcon path={file.path} />
-          <span className="max-w-[68%] shrink-0 truncate text-caption font-medium text-foreground">{file.name}</span>
-          {file.dir ? <span className="min-w-0 flex-1 truncate text-caption text-tertiary">{file.dir}</span> : null}
-          <span className="ml-auto flex shrink-0 items-center gap-1.5 font-mono text-caption tabular-nums">
-            <span className="text-pen-green">+{file.added}</span>
-            <span className="text-pen-pink">−{file.removed}</span>
-          </span>
-        </button>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <button
+              type="button"
+              onClick={onToggle}
+              aria-expanded={open}
+              data-testid="review-file-toggle"
+              className="flex h-full min-w-0 flex-1 items-center gap-1.5 text-left outline-none"
+            >
+              <ChevronRight className={cn("size-3 shrink-0 text-tertiary transition-transform", open && "rotate-90")} aria-hidden="true" />
+              <FileTypeIcon path={file.path} />
+              <span className="max-w-[68%] shrink-0 truncate text-caption font-medium text-foreground">{file.name}</span>
+              {file.dir ? <span className="min-w-0 flex-1 truncate text-caption text-tertiary">{file.dir}</span> : null}
+              <span className="ml-auto flex shrink-0 items-center gap-1.5 font-mono text-caption tabular-nums">
+                <span className="text-pen-green">+{file.added}</span>
+                <span className="text-pen-pink">−{file.removed}</span>
+              </span>
+            </button>
+          </TooltipTrigger>
+          <TooltipContent side="top" interactive={false}>
+            <span className="max-w-sm break-all font-mono">{file.path}</span>
+          </TooltipContent>
+        </Tooltip>
         {/* Shown only while hovered or keyboard-focused so the filename keeps full width at rest. */}
         {!readOnly ? (
           <span className="hidden shrink-0 items-center gap-0.5 group-hover:flex group-focus-within:flex">
@@ -778,7 +790,7 @@ function FileBlock({ file, cwd, open, mode, readOnly, restorable, busy, stagedSo
                 onConfirm={onDiscard}
                 className="size-6"
               >
-                {busy === `discard:${file.path}` ? <Loader2 className="size-icon-s animate-spin" aria-hidden="true" /> : <Undo2 className="size-icon-s" aria-hidden="true" />}
+                {busy === `discard:${file.path}` ? <Loader2 className="size-icon-s animate-spin motion-reduce:animate-none" aria-hidden="true" /> : <Undo2 className="size-icon-s" aria-hidden="true" />}
               </ConfirmIconButton>
             ) : null}
             <IconButton
@@ -789,7 +801,7 @@ function FileBlock({ file, cwd, open, mode, readOnly, restorable, busy, stagedSo
               testId="review-file-stage"
             >
               {busy === `stage:${file.path}` ? (
-                <Loader2 className="size-icon-s animate-spin" aria-hidden="true" />
+                <Loader2 className="size-icon-s animate-spin motion-reduce:animate-none" aria-hidden="true" />
               ) : stagedSource ? (
                 <Minus className="size-icon-s" aria-hidden="true" />
               ) : (
@@ -882,7 +894,7 @@ function HunkActions({ index, file, busy, writable, restorable, stagedSource, on
   if (busy === key) {
     return (
       <span className="ml-2 inline-flex items-center gap-1 align-middle" aria-label={t("reviewHunkActions")}>
-        <Loader2 className="size-3 animate-spin text-tertiary" aria-hidden="true" />
+        <Loader2 className="size-3 animate-spin text-tertiary motion-reduce:animate-none" aria-hidden="true" />
       </span>
     );
   }
@@ -917,13 +929,13 @@ function HunkActions({ index, file, busy, writable, restorable, stagedSource, on
 }
 
 const ROW_TONE: Record<PatchLine["type"], string> = {
-  add: "bg-emerald-500/10 shadow-[inset_2px_0_0_var(--color-emerald-500)]",
-  del: "bg-rose-500/10 shadow-[inset_2px_0_0_var(--color-rose-500)]",
+  add: "bg-pen-green/10 shadow-[inset_2px_0_0_var(--color-pen-green)]",
+  del: "bg-pen-pink/10 shadow-[inset_2px_0_0_var(--color-pen-pink)]",
   ctx: "",
 };
 const SIGN_TONE: Record<PatchLine["type"], string> = {
-  add: "text-emerald-600 dark:text-emerald-400",
-  del: "text-rose-600 dark:text-rose-400",
+  add: "text-pen-green",
+  del: "text-pen-pink",
   ctx: "text-tertiary",
 };
 const SIGN: Record<PatchLine["type"], string> = { add: "+", del: "−", ctx: "" };
@@ -1071,8 +1083,8 @@ function ConfirmButtonPill({ label, confirmLabel, disabled, onConfirm }: {
       className={cn(
         "h-6 gap-1 rounded-md border px-2 text-caption font-medium shadow-none",
         armed
-          ? "border-rose-500/50 bg-rose-500/15 text-rose-600 hover:bg-rose-500/20 hover:text-rose-600 dark:text-rose-400 dark:hover:text-rose-400"
-          : "border-border bg-card/70 text-muted-foreground hover:border-rose-500/35 hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400",
+          ? "border-pen-pink/50 bg-pen-pink/15 text-pen-pink hover:bg-pen-pink/20 hover:text-pen-pink"
+          : "border-border bg-card/70 text-muted-foreground hover:border-pen-pink/35 hover:bg-pen-pink/10 hover:text-pen-pink",
       )}
       data-testid="review-discard-all"
     >

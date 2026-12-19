@@ -167,7 +167,7 @@ export function SchedulesPage({ projects = [] }: { projects?: ProjectGroup[] }) 
                   <span className="truncate text-body font-medium text-foreground">{label}</span>
                   {isRunning ? (
                     <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-pen-blue/35 bg-pen-blue/10 px-2 py-0.5 text-[11px] font-medium leading-none text-pen-blue">
-                      <LoaderCircle className="size-3 animate-spin" aria-hidden="true" />
+                      <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />
                       {zh ? "运行中" : "Running"}
                     </span>
                   ) : null}

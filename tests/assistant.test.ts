@@ -296,6 +296,7 @@ test("tools: the first request carries no cross-session tools; the loader brings
   const project = make(undefined, "project", ["session_search"]);
   await project.agent.run();
 
+  assert.ok(assistant.offered[0].includes("fetch"), "the first assistant request offers fetch directly so lookups do not fall back to scripts");
   assert.ok(!assistant.offered[0].includes("session_search"), "the first assistant request does not carry it");
   assert.ok(!assistant.offered[0].includes("schedule"), "the first assistant request does not carry it");
   assert.ok(assistant.offered[0].includes("tool_search"), "the loader is in the first request");
@@ -306,6 +307,7 @@ test("tools: the first request carries no cross-session tools; the loader brings
     .filter((message) => message.role === "tool").map((message) => String(message.content));
   assert.match(assistantResults[0], /loaded: session_search, schedule/);
 
+  assert.ok(!project.offered[0].includes("fetch"), "ordinary project sessions still load fetch on demand");
   assert.ok(!project.offered[0].includes("session_search"), "the first project request does not carry it");
   assert.ok(!project.offered[0].includes("schedule"));
   assert.ok(project.offered[0].includes("tool_search"), "the loader is in the first request");
@@ -317,8 +319,12 @@ test("tools: the first request carries no cross-session tools; the loader brings
   assert.match(assistantSystem, new RegExp(ASSISTANT_NAME), "the assistant's prompt names it");
   assert.match(assistantSystem, /always-on desktop assistant/, "and says what it is for");
   assert.match(assistantSystem, /scratch folder/, "and where it works");
+  assert.match(assistantSystem, /Answer everyday questions in the conversation itself/, "and answers simple questions directly");
+  assert.match(assistantSystem, /method POST and a JSON body/, "and prefers fetch POST over one-off scripts");
+  assert.match(assistantSystem, /do not present it as the result/, "and treats cleanup scripts as internal");
   const projectSystem = String(project.agent.transcript.get()[0]?.content ?? "");
   assert.ok(!projectSystem.includes("always-on desktop assistant"), "an ordinary conversation's prompt does not");
+  assert.ok(!projectSystem.includes("Answer everyday questions in the conversation itself"), "nor the assistant's file-creation rule");
 });
 
 test("tools: an ordinary conversation reads only a session the person named, and never runs the assistant's schedule", async () => {

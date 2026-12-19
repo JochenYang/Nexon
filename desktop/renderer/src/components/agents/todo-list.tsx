@@ -143,7 +143,7 @@ function TodoStatusIcon({
   const reduce = useReducedMotion() ?? false;
   const normalizedProgress =
     progress === undefined ? 0.68 : Math.min(100, Math.max(0, progress)) / 100;
-  // The ring of a task in progress turns for as long as it has no measured progress to show.
+  // The ring turns while a task is in progress and no measured progress exists to show.
   const spinning = status === "in-progress" && progress === undefined && !reduce;
 
   return (
@@ -184,10 +184,7 @@ function TodoStatusIcon({
         animate={{
           pathLength: status === "in-progress" ? normalizedProgress : 0,
           opacity: status === "in-progress" ? 1 : 0,
-          // The turn itself is a CSS animation (`animate-spin` below): a row that mounts already in
-          // progress has no earlier angle to start from, and a keyframed motion value on an SVG
-          // child was left at its first keyframe. The ring rests at 0° while it spins so the loop
-          // closes without a jump.
+          // The ring rests at 0° while it spins so the CSS loop closes without a jump.
           rotate: spinning ? 0 : -90,
         }}
         transition={reduce ? { duration: 0 } : SPRING_LAYOUT}

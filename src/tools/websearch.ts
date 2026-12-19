@@ -106,6 +106,8 @@ export interface WebsearchOutcome {
   ms?: number;
   /** One row per key/anonymous/source attempt, without any key material. */
   attempts?: SearchAttempt[];
+  /** Hits as structured sources for the page's per-turn citation list. */
+  sources?: Array<{ title: string; url: string }>;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -140,6 +142,14 @@ interface HitLike {
   url: string;
   snippet: string;
   publishedAt?: string;
+}
+
+/** The hits as bounded, sanitized sources for the page's per-turn citation list. */
+function hitsToSources(hits: readonly HitLike[]): Array<{ title: string; url: string }> {
+  return hits.map((hit) => ({
+    title: sanitizeText(hit.title, TITLE_CHARS + 1) || "(untitled)",
+    url: sanitizeUrl(hit.url),
+  }));
 }
 
 /** The result text every successful search uses. The declaration is the very first line. */
@@ -285,7 +295,14 @@ export async function runWebsearch(rawArgs: unknown, opts: WebsearchOptions = {}
   const cached = cache?.get(cacheKeyValue);
   if (cached !== undefined) {
     noteSearchSuccess();
-    return { ok: true, count: cached.hits.length, engine: cached.sourceId, ms: 0, text: formatResults(query, cached.hits, true) };
+    return {
+      ok: true,
+      count: cached.hits.length,
+      engine: cached.sourceId,
+      ms: 0,
+      sources: hitsToSources(cached.hits),
+      text: formatResults(query, cached.hits, true),
+    };
   }
 
   const result = await runSearchChain(sources, query, limit, {
@@ -314,6 +331,7 @@ export async function runWebsearch(rawArgs: unknown, opts: WebsearchOptions = {}
       engine: result.sourceId,
       ms: result.ms,
       attempts: result.attempts,
+      sources: hitsToSources(result.hits),
       text: formatResults(query, result.hits),
     };
   }

@@ -32,15 +32,23 @@ export function TasksPanel({ sessionId }: { sessionId: string }) {
   useEffect(() => {
     let alive = true;
     const poll = () => {
+      if (document.hidden) return;
       api.tasks(sessionId)
         .then((data) => { if (alive) { setRows(data.tasks); setLoaded(true); } })
         .catch(() => { if (alive) setLoaded(true); });
     };
+    const onVisible = () => { if (!document.hidden) poll(); };
     poll();
     const timer = setInterval(poll, 2000);
-    return () => { alive = false; clearInterval(timer); };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [sessionId]);
 
+  const openTaskRunning = openId ? rows.some((row) => row.id === openId && row.status === "running") : false;
   useEffect(() => {
     if (!openId) { setOutput(""); return; }
     let alive = true;
@@ -50,9 +58,16 @@ export function TasksPanel({ sessionId }: { sessionId: string }) {
         .catch(() => {});
     };
     load();
-    const timer = setInterval(load, 1500);
-    return () => { alive = false; clearInterval(timer); };
-  }, [sessionId, openId]);
+    if (!openTaskRunning) return () => { alive = false; };
+    const onVisible = () => { if (!document.hidden) load(); };
+    const timer = setInterval(() => { if (!document.hidden) load(); }, 1500);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [sessionId, openId, openTaskRunning]);
 
   if (!loaded) return null;
   if (rows.length === 0) return <PanelEmpty>{t("tasksEmpty")}</PanelEmpty>;

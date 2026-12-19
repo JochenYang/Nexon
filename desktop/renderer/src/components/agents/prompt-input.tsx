@@ -9,7 +9,6 @@ import {
   type KeyboardEvent,
   type ReactNode,
   type TextareaHTMLAttributes,
-  forwardRef,
   useCallback,
   useEffect,
   useId,
@@ -130,6 +129,12 @@ export interface PromptInputProps extends Omit<
    * still submits.
    */
   running?: boolean;
+  /**
+   * Whether the button's working ring shows. Defaults to `running`; the page also passes true
+   * while background work (sub-agents) still runs after the turn ended, so the working state
+   * stays visible without turning the send button into a stop button.
+   */
+  working?: boolean;
   /** Height of the empty input, in text rows. Default: 2 */
   minRows?: number;
   /** Rows the input grows to before it scrolls. Default: 8 */
@@ -177,6 +182,7 @@ export function PromptInput({
   onSubmit,
   loading = false,
   running = false,
+  working = running,
   onStop,
   minRows = 2,
   maxRows = 8,
@@ -687,10 +693,10 @@ export function PromptInput({
               </AnimatePresence>
             </Button>
           </Tooltip>
-          {/* While the agent works, a thin arc circles the stop button. */}
-          <AnimatePresence>
-            {showStop ? <WorkingArc /> : null}
-          </AnimatePresence>
+          {/* While the agent works, a thin arc circles the button. It spins by CSS (compositor
+              transform, no JS timer), and stays while background sub-agents still run even after
+              the main turn has ended. */}
+          {showStop || working ? <WorkingArc /> : null}
         </span>
       </div>
     </form>
@@ -730,26 +736,16 @@ function AddButton({
 }
 
 /**
- * The thin arc that circles a stop button while the agent works. It forwards its ref so the
- * `AnimatePresence` around it can keep it mounted while it fades out.
+ * The thin arc that marks a working button. The rotation is a CSS keyframe (transform only), so
+ * it stays cheap and never writes SVG attributes each frame the way the old JS motion loop did;
+ * it turns once a second, as Tailwind's `animate-spin` does and as the loop it replaced did.
  */
-const WorkingArc = forwardRef<SVGSVGElement>(function WorkingArc(_props, ref) {
-  const reduce = useReducedMotion() ?? false;
+function WorkingArc() {
   return (
-    <motion.svg
-      ref={ref}
-      key="working"
+    <svg
       aria-hidden="true"
       viewBox="0 0 40 40"
-      initial={{ opacity: 0, scale: reduce ? 1 : 0.9 }}
-      animate={{ opacity: 1, scale: 1, rotate: reduce ? 0 : 360 }}
-      exit={{ opacity: 0, transition: { duration: 0.15, ease: EASE_OUT } }}
-      transition={{
-        opacity: { duration: 0.2, ease: EASE_OUT },
-        scale: { duration: 0.2, ease: EASE_OUT },
-        rotate: { duration: 1, ease: "linear", repeat: Number.POSITIVE_INFINITY },
-      }}
-      className="pointer-events-none absolute -inset-1 size-10 text-primary"
+      className="pointer-events-none absolute -inset-1 size-10 animate-spin text-primary motion-reduce:animate-none"
     >
       <circle cx="20" cy="20" r="19" fill="none" stroke="currentColor" strokeOpacity={0.15} strokeWidth={1.5} />
       <circle
@@ -762,6 +758,6 @@ const WorkingArc = forwardRef<SVGSVGElement>(function WorkingArc(_props, ref) {
         strokeLinecap="round"
         strokeDasharray="30 90"
       />
-    </motion.svg>
+    </svg>
   );
-});
+}

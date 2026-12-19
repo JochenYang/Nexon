@@ -19,13 +19,20 @@ export function BackgroundTasksStatusChip({ sessionId, onOpen }: { sessionId?: s
     if (!sessionId) { setRows([]); return; }
     let alive = true;
     const poll = () => {
+      if (document.hidden) return;
       api.tasks(sessionId)
         .then((data) => { if (alive) setRows(data.tasks); })
         .catch(() => {});
     };
+    const onVisible = () => { if (!document.hidden) poll(); };
     poll();
     const timer = setInterval(poll, 3000);
-    return () => { alive = false; clearInterval(timer); };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [sessionId]);
 
   const running = rows.filter((row) => row.status === "running").length;
@@ -40,7 +47,7 @@ export function BackgroundTasksStatusChip({ sessionId, onOpen }: { sessionId?: s
         onClick={onOpen}
         className="h-6 gap-1.5 rounded-full bg-muted pl-1.5 pr-2 text-caption text-foreground hover:bg-hover"
       >
-        <LoaderCircle className="size-3.5 animate-spin text-tertiary" aria-hidden="true" />
+        <LoaderCircle className="size-3.5 animate-spin text-tertiary motion-reduce:animate-none" aria-hidden="true" />
         <span>{t(running === 1 ? "taskRunningOne" : "taskRunningOther", { count: running })}</span>
         <ChevronRight className="size-3 text-tertiary" aria-hidden="true" />
       </Button>
