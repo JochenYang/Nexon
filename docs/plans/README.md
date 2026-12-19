@@ -23,6 +23,7 @@
 | [assistant-bot.md](assistant-bot.md) | 侧边栏常驻助手与本地事务 | done |
 | [background-tasks.md](background-tasks.md) | 后台命令任务与完成通知（含通知弹窗与会话名、通知设置开关） | done |
 | [borrowings-2.md](borrowings-2.md) | 借鉴项补全（第二批） | done |
+| [borrowings-3.md](borrowings-3.md) | Harness 能力补全（第三批） | draft |
 | [builtin-browser.md](builtin-browser.md) | 内置浏览器：右侧面板、登录态与模型工具 | active |
 | [builtin-websearch.md](builtin-websearch.md) | 内置网络搜索（默认免费额度 + 自备 key） | active |
 | [chromium-extension-bridge.md](chromium-extension-bridge.md) | Chrome / Edge 扩展桥接（默认不安装） | done |
