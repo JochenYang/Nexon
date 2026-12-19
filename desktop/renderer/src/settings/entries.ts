@@ -37,11 +37,11 @@ function page(id: SettingsPageId, file: string, rows: Array<[SettingsStringKey, 
 
 /** The pages in the order the sidebar shows them; a search result follows it. */
 export const SETTINGS_PAGE_ORDER: readonly SettingsPageId[] = [
-  "general", "appearance", "shortcuts", "terminal", "updates", "notifications",
+  "general", "appearance", "notifications", "shortcuts", "terminal", "updates",
   "models", "subagents", "team",
   "personalization", "memory",
   "browser", "computer", "remote",
-  "mcp", "tools", "skills", "hooks", "permissions", "web", "plugins",
+  "tools", "skills", "plugins", "mcp", "hooks", "web", "permissions",
   "usage", "sessions", "import", "advanced",
 ];
 
@@ -89,12 +89,14 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["runningSend", ["steer", "queue", "interrupt", "while running", "运行"]],
     ["cardLanguage", ["locale", "语言"]],
     ["language", ["locale", "english", "中文", "语言"]],
+    ["cardWindow", ["window", "tray", "close", "窗口", "托盘", "关闭"]],
+    ["closeAction", ["close", "tray", "minimize", "quit", "ask", "关闭", "托盘", "退出", "询问"]],
   ]),
   ...page("updates", "general.tsx", [
     ["cardUpdates", ["upgrade", "version", "更新"]],
     ["updateCurrentVersion", ["version", "current", "版本"]],
     ["updateChannel", ["stable", "beta", "release", "更新"]],
-    ["updateSource", ["source", "mirror", "github", "源"]],
+    ["updateSource", ["source", "mirror", "github", "源", "加速"]],
     ["updateStatus", ["status", "download", "状态", "下载"]],
     ["checkUpdates", ["version", "upgrade", "更新", "检查"]],
     ["updateLastChecked", ["checked", "time", "检查", "时间"]],

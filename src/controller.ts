@@ -120,6 +120,8 @@ export interface ControllerOptions {
   mcp?: { registry: McpRegistry; tools: McpTool[] };
   /** The scheduler the assistant's `schedule` tool drives. */
   scheduler?: Scheduler;
+  /** Optional callback fired after a foreground turn completes cleanly. */
+  onTurnComplete?: (cwd: string) => void;
   /** The desktop app's browser bridge; null or absent means this service has no browser. */
   browser?: { bridge: BrowserBridge | null; fetch?: typeof fetch };
   /**
@@ -172,7 +174,7 @@ const HISTORY_TYPES = new Set([
  * a schedule run, or an MCP tool this build does not know — invalidates the cached approval
  * fingerprints, so a later check sees what that call did.
  */
-const NON_WRITING_TOOLS = new Set(["read", "grep", "find", "session_search", "fetch", "websearch", "memory", "ask", "render_widget"]);
+const NON_WRITING_TOOLS = new Set(["read", "grep", "find", "session_search", "fetch", "websearch", "memory", "ask", "render_widget", "present_plan"]);
 
 /**
  * An approval request as the page may see it: the command, the description and the preview with
@@ -573,6 +575,7 @@ export class SessionController {
   private readonly kind: "assistant" | undefined;
   /** The scheduler behind the assistant's `schedule` tool; an approval card names the job it would run. */
   private readonly scheduler: Scheduler | undefined;
+  private readonly onTurnComplete: ((cwd: string) => void) | undefined;
   private store: SessionStore;
   private listeners = new Set<(ev: UiEvent) => void>();
   private journal: string;
@@ -712,6 +715,7 @@ export class SessionController {
     this.cwd = opts.cwd;
     this.store = opts.store;
     this.scheduler = opts.scheduler;
+    this.onTurnComplete = opts.onTurnComplete;
     this.provider = opts.provider;
     this.mcp = opts.mcp;
     this.enableMcpServers = opts.enableMcpServers;
@@ -1626,6 +1630,10 @@ export class SessionController {
         const widget = d.widget && typeof d.widget === "object" && !Array.isArray(d.widget)
           ? d.widget as Record<string, unknown>
           : null;
+        // A present_plan step's structured inline plan/proposal card payload.
+        const plan = d.plan && typeof d.plan === "object" && !Array.isArray(d.plan)
+          ? d.plan as Record<string, unknown>
+          : null;
         // Persist tool screenshots to disk and pass a short URL so multi-MB base64 strings do not stay in React/journal heap.
         const toolImage = typeof d.image === "string" ? this.persistToolImage(d.image) : undefined;
         this.emit({ type: "tool_end", name: String(d.name ?? "bash"), args, output: d.output ?? "",
@@ -1635,7 +1643,8 @@ export class SessionController {
           ...(toolImage ? { image: toolImage } : {}),
           ...(review ? { review } : {}),
           ...(diff ? { diff } : {}),
-          ...(widget ? { widget } : {}) });
+          ...(widget ? { widget } : {}),
+          ...(plan ? { plan } : {}) });
         // The card a reload shows: the live card is drawn from tool_start/tool_end, the journal keeps the whole.
         this.write({
           type: "tool", name: String(d.name ?? "bash"), args, done: true,
@@ -1648,6 +1657,7 @@ export class SessionController {
           ...(review ? { review } : {}),
           ...(diff ? { diff } : {}),
           ...(widget ? { widget } : {}),
+          ...(plan ? { plan } : {}),
         });
         // The cache may have described the folder as it was before this call. A tool that can write
         // drops it whatever the result: a failed, refused or interrupted call may already have
@@ -3828,6 +3838,9 @@ export class SessionController {
       }
       if (status === "done") {
         this.scheduleMemoryExtraction();
+        if (!this.currentTurnNotice) {
+          try { this.onTurnComplete?.(this.cwd); } catch { /* automation hook must not break turn end */ }
+        }
       }
       // The label says where the list was read from, so the page knows where to ask for each
       // file's diff: the repository, or this conversation's first snapshot.

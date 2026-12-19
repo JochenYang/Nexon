@@ -962,6 +962,8 @@ export interface Settings {
   show_thinking?: boolean | null;
   /** What Enter does while a turn is running: steer it, or queue the message for after it. The kernel never reads it. */
   send_while_running?: "steer" | "queue" | null;
+  /** What clicking the desktop window close button does: ask, minimize to tray, or quit. The kernel never reads it. */
+  close_action?: "ask" | "minimize" | "quit" | null;
   /** The page's text scale: one step smaller or larger than the design's own. The kernel never reads it. */
   font_scale?: "small" | "default" | "large" | null;
   /** Window-menu accelerators by action, saved by the shortcuts page. The kernel never reads it. */
@@ -1001,7 +1003,7 @@ const SETTINGS_KEYS = new Set([
   "notify", "notify_tasks", "notify_sound", "web_theme", "progress_updates", "next_question", "prompt_prediction",
   "model", "provider", "worker_model", "worker_provider", "worker_effort", "language", "reasoning_effort", "scheduled_mode",
   "terminal_shell", "terminal_prompt", "auto_compact", "auto_compact_threshold", "model_max_retries", "model_retry_budget_s", "search_url", "websearch_enabled", "disabled_tools",
-  "enabled_skills", "show_thinking", "send_while_running", "font_scale", "theme_preset", "message_width",
+  "enabled_skills", "show_thinking", "send_while_running", "close_action", "font_scale", "theme_preset", "message_width",
   "message_line_height", "code_font", "code_font_size", "terminal_font", "reduce_motion", "density",
   "keybindings", "update_channel", "update_url", "subagents", "subagent_overrides",
   "permission_rules", "tool_policies", "computer_enabled", "browser_enabled", "browser_backend", "developer_mode",

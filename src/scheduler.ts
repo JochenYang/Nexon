@@ -97,6 +97,8 @@ export class ScheduleTamperError extends Error {
 
 export interface Schedule {
   id: string;
+  /** Optional short display name; falls back to prompt preview in the UI. */
+  name?: string | null;
   prompt: string;
   cron: string | null;
   everyMinutes: number | null;
@@ -113,12 +115,24 @@ export interface Schedule {
 
 export interface ScheduleInput {
   id?: string;
+  name?: string | null;
   prompt: string;
   cron?: string | null;
   everyMinutes?: number | null;
   cwd?: string | null;
   enabled?: boolean;
   deliver?: "assistant" | null;
+}
+
+/** Completion event emitted for every finished scheduled or automated run (for desktop notices/toasts). */
+export interface TaskCompletionNotice {
+  kind: "schedule" | "automation";
+  id: string;
+  title: string;
+  ok: boolean;
+  outcome: ScheduleOutcome;
+  summary: string;
+  at: number;
 }
 
 export interface SchedulerOptions {
@@ -134,6 +148,8 @@ export interface SchedulerOptions {
   onTamper?: (reason: string, cwd: string) => void;
   /** Receives a completed run whose job carries `deliver: "assistant"`. */
   deliver?: (event: ScheduledRunDelivery) => void;
+  /** Receives a completion notice for every finished run (whether or not `deliver` is set). */
+  onComplete?: (notice: TaskCompletionNotice) => void;
 }
 
 export interface RunResult {
@@ -261,10 +277,77 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-function summary(text: string): string {
+export function summarizeError(text: string): string {
   // An error is command-shaped text — a failed command line, a tool's complaint — so every shape
   // the redactor knows is hidden here, the ones that follow a space included.
   return stripControls(redactSecretsWithCount(text).text).slice(0, ERROR_SUMMARY_CHARS);
+}
+
+const summary = summarizeError;
+
+/** Shared unattended working-directory safety gate for scheduled tasks and automations. */
+export function checkUnattendedCwd(home: string, cwd: string): string {
+  if (isUnresolvableWorkdirPath(cwd)) {
+    return `Not run: the working directory "${cwd}" cannot be resolved safely.`;
+  }
+  if (workdirOverlapsHome(home, cwd)) {
+    return `Not run: NEXON_HOME ("${home}") overlaps the working directory ("${cwd}").`;
+  }
+  if (isQuarantined(cwd, home)) {
+    return `Not run: the folder "${cwd}" is quarantined after an earlier unattended run changed its .nexon/.`;
+  }
+  if (isTrusted(cwd, home) || isScratch(cwd, home)) return "";
+  return "Not run: the folder is not trusted.";
+}
+
+/** Shared cron/interval next-run calculator. */
+export function nextRunAfter(cron: string | null, everyMinutes: number | null, from: number): number | null {
+  if (cron) {
+    const fields = parseCron(cron);
+    return fields ? nextCronTime(fields, from) : null;
+  }
+  if (everyMinutes) return from + everyMinutes * 60_000;
+  return null;
+}
+
+/** Read recent JSONL ledger rows from the tail of a log file (capped at 256 KB), newest first. */
+export function readLedgerTail<T extends { id: string }>(ledgerFile: string, id?: string, limit = 50): T[] {
+  const cap = Math.max(1, Math.min(200, Math.floor(limit) || 50));
+  let raw = "";
+  try {
+    const stat = fs.statSync(ledgerFile);
+    const maxBytes = 256 * 1024;
+    const start = Math.max(0, stat.size - maxBytes);
+    const fd = fs.openSync(ledgerFile, "r");
+    try {
+      const buf = Buffer.alloc(stat.size - start);
+      fs.readSync(fd, buf, 0, buf.length, start);
+      raw = buf.toString("utf8");
+      if (start > 0) {
+        const nl = raw.indexOf("\n");
+        raw = nl >= 0 ? raw.slice(nl + 1) : "";
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return [];
+  }
+  const rows: T[] = [];
+  const lines = raw.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0 && rows.length < cap; i -= 1) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    try {
+      const parsed = JSON.parse(line) as T;
+      if (!parsed || typeof parsed !== "object" || typeof parsed.id !== "string") continue;
+      if (id && parsed.id !== id) continue;
+      rows.push(parsed);
+    } catch {
+      // skip truncated or malformed line
+    }
+  }
+  return rows;
 }
 
 function cloneSchedule(job: Schedule): Schedule {
@@ -282,8 +365,10 @@ function normalize(raw: unknown): Schedule | null {
     ? raw.everyMinutes
     : null;
   if ((cron === null) === (everyMinutes === null)) return null;
+  const name = typeof raw.name === "string" && raw.name.trim() ? raw.name.trim().slice(0, 120) : null;
   return {
     id,
+    ...(name ? { name } : {}),
     prompt,
     cron,
     everyMinutes,
@@ -291,7 +376,7 @@ function normalize(raw: unknown): Schedule | null {
     enabled: raw.enabled !== false,
     deliver: raw.deliver === "assistant" ? "assistant" : null,
     lastRun: asTime(raw.lastRun),
-    nextRun: asTime(raw.nextRun),
+    nextRun: raw.enabled === false ? null : asTime(raw.nextRun),
     lastError: typeof raw.lastError === "string" && raw.lastError.trim() ? raw.lastError : null,
   };
 }
@@ -458,7 +543,7 @@ export function unattendedGate(
 }
 
 /** Runs a scheduled prompt through the same Agent entry point the CLI uses. */
-async function runWithAgent(
+export async function runWithAgent(
   job: Schedule,
   home: string,
   onTamper?: (reason: string, cwd: string) => void,
@@ -581,7 +666,9 @@ export class Scheduler {
   private readonly watchdogMs: number;
   private readonly onTamper: ((reason: string, cwd: string) => void) | undefined;
   private readonly deliver: ((event: ScheduledRunDelivery) => void) | undefined;
+  private readonly onComplete: ((notice: TaskCompletionNotice) => void) | undefined;
   private readonly running = new Set<string>();
+  private readonly activeControllers = new Map<string, AbortController>();
   private timer: NodeJS.Timeout | null = null;
   /** Read errors are kept for callers that want to explain an empty list. */
   readonly loadError: string | null = null;
@@ -592,6 +679,7 @@ export class Scheduler {
     this.ledgerFile = scheduleLogFile(this.home);
     this.onTamper = opts.onTamper;
     this.deliver = opts.deliver;
+    this.onComplete = opts.onComplete;
     this.execute = opts.execute ?? ((job, control) => runWithAgent(job, this.home, this.onTamper, control));
     this.clock = opts.now ?? Date.now;
     this.tickMs = Math.max(1_000, opts.tickMs ?? DEFAULT_TICK_MS);
@@ -629,6 +717,19 @@ export class Scheduler {
   /** True while this id has an in-flight run. */
   isRunning(id: string): boolean {
     return this.running.has(id);
+  }
+
+  /** Stop an in-flight run for `id`; false when it is not running. */
+  cancel(id: string): boolean {
+    const controller = this.activeControllers.get(id);
+    if (!controller) return false;
+    controller.abort();
+    return true;
+  }
+
+  /** Recent ledger entries from `schedules.log.jsonl`, newest first. */
+  history(id?: string, limit = 50): ScheduleLedgerRow[] {
+    return readLedgerTail<ScheduleLedgerRow>(this.ledgerFile, id, limit);
   }
 
   /**
@@ -673,12 +774,16 @@ export class Scheduler {
       ? path.resolve(input.cwd)
       : existing?.cwd ?? path.resolve(process.cwd());
     const enabled = input.enabled === undefined ? existing?.enabled ?? true : input.enabled === true;
+    const name = input.name === undefined
+      ? (existing?.name ?? null)
+      : (typeof input.name === "string" && input.name.trim() ? input.name.trim().slice(0, 120) : null);
     const deliver = input.deliver === undefined
       ? existing?.deliver ?? null
       : input.deliver === "assistant" ? "assistant" : null;
     const now = this.clock();
     const draft: Schedule = {
       id,
+      ...(name ? { name } : {}),
       prompt,
       cron: cronText,
       everyMinutes,
@@ -686,7 +791,8 @@ export class Scheduler {
       enabled,
       deliver,
       lastRun: existing?.lastRun ?? null,
-      nextRun: this.nextAfter(cronText, everyMinutes, now),
+      // Paused schedules carry no planned next run so the UI does not mislead the user.
+      nextRun: enabled ? this.nextAfter(cronText, everyMinutes, now) : null,
       lastError: existing?.lastError ?? null,
     };
 
@@ -802,33 +908,28 @@ export class Scheduler {
       // obeys, so it is refused with the same rule the CLI uses. An unresolvable path is refused
       // first: asking whether it overlaps would block the process. A scratch workspace needs no
       // trust: it holds nothing of the person's.
-      const refusal = isUnresolvableWorkdirPath(cwd)
-        ? `Not run: the working directory "${cwd}" cannot be resolved safely.`
-        : workdirOverlapsHome(this.home, cwd)
-          ? `Not run: NEXON_HOME ("${this.home}") overlaps the working directory ("${cwd}").`
-          : isQuarantined(cwd, this.home)
-            // A folder whose .nexon/ changed under an earlier unattended run is refused until the
-            // person trusts it again, a scratch workspace included.
-            ? `Not run: the folder "${cwd}" is quarantined after an earlier unattended run changed its .nexon/.`
-            : isTrusted(cwd, this.home) || isScratch(cwd, this.home)
-              ? ""
-              : "Not run: the folder is not trusted.";
+      const refusal = checkUnattendedCwd(this.home, cwd);
       if (refusal) {
         detail = refusal;
         outcome = "skipped";
       } else {
         const watchdog = this.startWatchdog();
+        this.activeControllers.set(job.id, watchdog.controller);
         let result: string | ScheduleRunTelemetry;
         try {
           result = await this.execute(job, watchdog.control);
         } finally {
+          this.activeControllers.delete(job.id);
           watchdog.stop();
         }
         const telemetry = typeof result === "string" ? { error: result } : result;
+        const cancelled = watchdog.cancelled();
         detail = watchdog.stopped()
           ? telemetry.error || `Stopped: no activity for ${Math.round(this.watchdogMs / 1000)} seconds.`
-          : telemetry.error;
-        if (watchdog.stopped()) outcome = "stopped";
+          : cancelled
+            ? telemetry.error || "Stopped by user."
+            : telemetry.error;
+        if (watchdog.stopped() || cancelled) outcome = "stopped";
         else if (detail) outcome = "error";
         else outcome = "done";
         if (job.deliver === "assistant" && this.deliver) {
@@ -866,7 +967,27 @@ export class Scheduler {
         detail = detail || errorMessage(patchError);
       }
     } finally {
-      this.appendLedger({ id: job.id, at: this.clock(), outcome, ms, ...(detail ? { error: summary(detail) } : {}) });
+      const doneAt = this.clock();
+      this.appendLedger({ id: job.id, at: doneAt, outcome, ms, ...(detail ? { error: summary(detail) } : {}) });
+      if (this.onComplete) {
+        try {
+          const title = job.name?.trim() || job.prompt.trim().slice(0, 60);
+          const text = detail
+            ? summary(detail)
+            : (outcome === "done" ? "" : outcome);
+          this.onComplete({
+            kind: "schedule",
+            id: job.id,
+            title,
+            ok: outcome === "done",
+            outcome,
+            summary: text,
+            at: doneAt,
+          });
+        } catch {
+          // notice delivery must never fail the run
+        }
+      }
       this.running.delete(job.id);
     }
   }
@@ -876,7 +997,13 @@ export class Scheduler {
    * through the same signal a person's interrupt uses, and says afterwards whether it fired. A
    * long but busy run never reaches the timeout; only silence does.
    */
-  private startWatchdog(): { control: ScheduleControl; stop: () => void; stopped: () => boolean } {
+  private startWatchdog(): {
+    controller: AbortController;
+    control: ScheduleControl;
+    stop: () => void;
+    stopped: () => boolean;
+    cancelled: () => boolean;
+  } {
     const controller = new AbortController();
     let timer: NodeJS.Timeout | null = null;
     let fired = false;
@@ -889,9 +1016,11 @@ export class Scheduler {
     };
     arm();
     return {
+      controller,
       control: { alive: arm, signal: controller.signal },
       stop: () => { if (timer) { clearTimeout(timer); timer = null; } },
       stopped: () => fired,
+      cancelled: () => controller.signal.aborted && !fired,
     };
   }
 
@@ -923,12 +1052,7 @@ export class Scheduler {
   }
 
   private nextAfter(cron: string | null, everyMinutes: number | null, from: number): number | null {
-    if (cron) {
-      const fields = parseCron(cron);
-      return fields ? nextCronTime(fields, from) : null;
-    }
-    if (everyMinutes) return from + everyMinutes * 60_000;
-    return null;
+    return nextRunAfter(cron, everyMinutes, from);
   }
 
   private persist(): void {

@@ -42,6 +42,7 @@ import {
   toolDefinitionName,
   type AskHandler,
   type RenderWidgetPayload,
+  type PlanCardPayload,
 } from "./tools/index.js";
 import type { WebsearchOptions } from "./tools/index.js";
 import type { BrowserBridge } from "./tools/browser.js";
@@ -1291,7 +1292,7 @@ export class Agent {
     const names = new Set(this.tools().map(toolDefinitionName).filter((name): name is string => name !== null));
     for (const name of this.promptOnDemandNames()) names.add(name);
     const order = [
-      "agent", "send_message", "goal", "task", "ask", "render_widget", "computer", "browser", "bash", "code", "read", "write", "edit",
+      "agent", "send_message", "goal", "task", "ask", "render_widget", "present_plan", "computer", "browser", "bash", "code", "read", "write", "edit",
       "grep", "find", "fetch", "websearch", "memory", "skill_search", "session_search", "schedule",
       "review", "tool_search",
       ...TEAM_TOOL_ORDER,
@@ -2057,7 +2058,7 @@ export class Agent {
     if (builtin && tc.name === "computer" && this.browser.bridge) {
       this.foregroundOverlayUsed = true;
     }
-    let result: { ok: boolean; text: string; parts?: ContentPart[]; diff?: ToolDiff; widget?: RenderWidgetPayload };
+    let result: { ok: boolean; text: string; parts?: ContentPart[]; diff?: ToolDiff; widget?: RenderWidgetPayload; plan?: PlanCardPayload };
     try {
       // The SSH target is read once per call: two reads (for the check and the value) could
       // disagree, and each one touches the session store and the connection record.
@@ -2114,6 +2115,7 @@ export class Agent {
       // A file write/edit's own diff, for the step row to show what changed inside its panel.
       ...(result.diff ? { diff: result.diff } : {}),
       ...(result.widget ? { widget: result.widget } : {}),
+      ...(result.plan ? { plan: result.plan } : {}),
     });
     await this.hooks.postTool?.(label, tc.name, result.text, result.ok);
     let content: ChatMessage["content"] = result.text;

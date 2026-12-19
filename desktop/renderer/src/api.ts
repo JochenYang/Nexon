@@ -833,26 +833,89 @@ export interface MemoryDraft {
   scope?: "global";
 }
 
+export type ScheduleOutcome = "done" | "error" | "skipped" | "stopped";
+
 /** A task the service runs on a timer. `cron` and `everyMinutes` are exclusive. */
 export interface ScheduleRow {
   id: string;
+  name?: string | null;
   prompt: string;
   cron: string | null;
   everyMinutes: number | null;
   cwd: string | null;
   enabled: boolean;
+  deliver?: "assistant" | null;
   lastRun: number | null;
   nextRun: number | null;
   lastError: string | null;
+  running?: boolean;
 }
 
 export interface ScheduleDraft {
   id?: string;
+  name?: string | null;
   prompt: string;
   cron?: string | null;
   everyMinutes?: number | null;
   cwd?: string | null;
   enabled?: boolean;
+  deliver?: "assistant" | null;
+}
+
+export interface ScheduleLedgerRow {
+  id: string;
+  at: number;
+  outcome: ScheduleOutcome;
+  ms: number;
+  error?: string;
+}
+
+export type AutomationTrigger = "schedule" | "manual" | "session_end";
+
+export interface AutomationStep {
+  title: string;
+  prompt: string;
+}
+
+export interface AutomationRow {
+  id: string;
+  name: string;
+  description: string | null;
+  trigger: AutomationTrigger;
+  cron: string | null;
+  everyMinutes: number | null;
+  cwd: string | null;
+  steps: AutomationStep[];
+  deliver: "assistant" | null;
+  enabled: boolean;
+  lastRun: number | null;
+  nextRun: number | null;
+  lastError: string | null;
+  lastOutcome: ScheduleOutcome | null;
+  runCount: number;
+  running: boolean;
+}
+
+export interface AutomationDraft {
+  id?: string;
+  name: string;
+  description?: string | null;
+  trigger: AutomationTrigger;
+  cron?: string | null;
+  everyMinutes?: number | null;
+  cwd?: string | null;
+  steps: AutomationStep[];
+  deliver?: "assistant" | null;
+  enabled?: boolean;
+}
+
+export interface AutomationLedgerRow {
+  id: string;
+  at: number;
+  outcome: ScheduleOutcome;
+  trigger: AutomationTrigger;
+  ms: number;
+  error?: string;
 }
 
 async function request<T>(path: string, body?: unknown, method?: string): Promise<T> {
@@ -1363,6 +1426,10 @@ export const api = {
 
   // Schedules: the service runs them in its own process and never catches up after a restart.
   schedules: () => request<{ schedules: ScheduleRow[] }>("/api/schedules"),
+  scheduleHistory: (id?: string, limit = 30) =>
+    request<{ history: ScheduleLedgerRow[] }>(
+      `/api/schedules/history?limit=${encodeURIComponent(String(limit))}${id ? `&id=${encodeURIComponent(id)}` : ""}`,
+    ),
   saveSchedule: (draft: ScheduleDraft) => request<{ schedule: ScheduleRow }>("/api/schedules", draft),
   deleteSchedule: (id: string) =>
     request<{ ok: true }>(`/api/schedules/${encodeURIComponent(id)}`, {}, "DELETE"),
@@ -1370,7 +1437,49 @@ export const api = {
     request<{ ok: boolean; started: boolean; skipped: boolean; error?: string }>(
       `/api/schedules/${encodeURIComponent(id)}/run`, {},
     ),
+  stopSchedule: (id: string) =>
+    request<{ ok: boolean; stopped: boolean }>(`/api/schedules/${encodeURIComponent(id)}/stop`, {}),
+
+  // Automations: multi-step workflows triggered manually, on schedule, or on session turn end.
+  automations: () => request<{ automations: AutomationRow[] }>("/api/automations"),
+  automationHistory: (id?: string, limit = 30) =>
+    request<{ history: AutomationLedgerRow[] }>(
+      `/api/automations/history?limit=${encodeURIComponent(String(limit))}${id ? `&id=${encodeURIComponent(id)}` : ""}`,
+    ),
+  saveAutomation: (draft: AutomationDraft) => request<{ automation: AutomationRow }>("/api/automations", draft),
+  deleteAutomation: (id: string) =>
+    request<{ ok: true }>(`/api/automations/${encodeURIComponent(id)}`, {}, "DELETE"),
+  runAutomation: (id: string) =>
+    request<{ ok: boolean; started: boolean; skipped: boolean; error?: string }>(
+      `/api/automations/${encodeURIComponent(id)}/run`, {},
+    ),
+  stopAutomation: (id: string) =>
+    request<{ ok: boolean; stopped: boolean }>(`/api/automations/${encodeURIComponent(id)}/stop`, {}),
 };
+
+export interface TaskCompleteEvent {
+  type: "task_complete";
+  kind: "schedule" | "automation";
+  id: string;
+  title: string;
+  ok: boolean;
+  outcome: ScheduleOutcome;
+  summary: string;
+  at: number;
+}
+
+export function globalEvents(onEvent: (event: TaskCompleteEvent) => void): () => void {
+  const source = new EventSource("/api/events/global");
+  source.onmessage = (message) => {
+    try {
+      const event = JSON.parse(message.data) as { type?: string };
+      if (event.type === "task_complete") onEvent(event as TaskCompleteEvent);
+    } catch {
+      // ignore malformed frame
+    }
+  };
+  return () => source.close();
+}
 
 export function eventSource(id: string, onEvent: (event: UiEvent) => void, onHello: () => void): () => void {
   const source = new EventSource(`/api/sessions/${id}/events`);

@@ -865,7 +865,7 @@ export function WebNetworkPage() {
   const { t } = useSettingsStrings();
   return (
     <Card title={t("cardWebSearch")}>
-      <div className="px-4 py-2 text-caption font-medium text-muted-foreground">{t("cardBuiltin")}</div>
+      <div className="px-4 py-2.5 text-body font-semibold text-foreground">{t("cardBuiltin")}</div>
       <WebSearchRows />
     </Card>
   );

@@ -85,6 +85,8 @@ test("update feed: ModelScope first with GitHub fallback and downgrades refused"
   assert.match(main, /updater\.channel = channel;\s*updater\.allowDowngrade = false;/, "setting the channel must not leave downgrades allowed");
   assert.match(main, /result\?\.isUpdateAvailable && version/, "the check must use isUpdateAvailable, not just a feed version");
   assert.match(main, /for \(const base of feed\.bases\)/, "checks must fall back across feed bases");
+  assert.match(main, /function checkForUpdate\(\) \{\s*if \(!updater\)/, "dev builds must guard checkForUpdate without throwing");
+  assert.match(main, /app\.isQuitting = true;\s*updater\.quitAndInstall\(\)/, "install-update must bypass close confirmation and tray hiding");
 });
 
 test("service version comes from package.json, not a hardcoded string", () => {

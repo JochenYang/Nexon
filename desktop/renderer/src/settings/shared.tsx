@@ -68,8 +68,8 @@ export function Card({ title, actions, children, className, fill = false }: {
   return (
     <section className={cn("rounded-lg border border-border bg-background", fill && "flex min-h-0 flex-1 flex-col", className)}>
       {title ? (
-        <div className="flex items-center gap-2 border-b border-border px-4 py-2">
-          <h3 className="min-w-0 flex-1 text-caption font-medium text-muted-foreground">{title}</h3>
+        <div className="flex items-center gap-2 border-b border-border px-4 py-2.5">
+          <h3 className="min-w-0 flex-1 text-body font-semibold text-foreground">{title}</h3>
           {actions ? <div className="flex shrink-0 items-center gap-2">{actions}</div> : null}
         </div>
       ) : null}

@@ -10,7 +10,7 @@
  * walks out of the page into the title bar and back in, as it does across any two regions.
  */
 
-import { Fragment, useMemo, useRef, useState, type JSX } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, type JSX } from "react";
 import {
   Archive,
   ArrowLeft,
@@ -42,6 +42,7 @@ import {
 import { Button } from "@/components/motion/button";
 import { CommandPalette, type CommandItem } from "@/components/motion/command-palette";
 import { TooltipButton } from "@/components/tooltip-button";
+import { OverlayScrollbar } from "@/components/overlay-scrollbar";
 import { useFocusReturn } from "@/lib/hooks/use-focus-return";
 import { cn } from "@/lib/utils";
 import type { Overview, SessionState } from "../api";
@@ -93,10 +94,10 @@ export type SettingsPageId =
 const PAGES: { id: SettingsPageId; title: string; lede: string; icon: LucideIcon; section: string }[] = [
   { id: "general", title: "pageGeneral", lede: "pageGeneralLede", icon: Settings2, section: "sectionBasics" },
   { id: "appearance", title: "pageAppearance", lede: "pageAppearanceLede", icon: Palette, section: "sectionBasics" },
+  { id: "notifications", title: "pageNotifications", lede: "pageNotificationsLede", icon: Bell, section: "sectionBasics" },
   { id: "shortcuts", title: "pageShortcuts", lede: "pageShortcutsLede", icon: Keyboard, section: "sectionBasics" },
   { id: "terminal", title: "pageTerminal", lede: "pageTerminalLede", icon: SquareTerminal, section: "sectionBasics" },
   { id: "updates", title: "pageUpdates", lede: "pageUpdatesLede", icon: RefreshCw, section: "sectionBasics" },
-  { id: "notifications", title: "pageNotifications", lede: "pageNotificationsLede", icon: Bell, section: "sectionBasics" },
 
   { id: "models", title: "pageModels", lede: "pageModelsLede", icon: Cpu, section: "sectionModels" },
   { id: "subagents", title: "pageSubagents", lede: "pageSubagentsLede", icon: Bot, section: "sectionModels" },
@@ -109,13 +110,13 @@ const PAGES: { id: SettingsPageId; title: string; lede: string; icon: LucideIcon
   { id: "computer", title: "pageComputer", lede: "pageComputerLede", icon: MonitorSmartphone, section: "sectionCapabilities" },
   { id: "remote", title: "pageRemote", lede: "pageRemoteLede", icon: Server, section: "sectionCapabilities" },
 
-  { id: "mcp", title: "pageMcp", lede: "pageMcpLede", icon: Server, section: "sectionTools" },
   { id: "tools", title: "pageTools", lede: "pageToolsLede", icon: Wrench, section: "sectionTools" },
   { id: "skills", title: "pageSkills", lede: "pageSkillsLede", icon: BookOpen, section: "sectionTools" },
-  { id: "hooks", title: "pageHooks", lede: "pageHooksLede", icon: Webhook, section: "sectionTools" },
-  { id: "permissions", title: "pagePermissions", lede: "pagePermissionsLede", icon: ShieldCheck, section: "sectionTools" },
-  { id: "web", title: "pageWeb", lede: "pageWebLede", icon: Globe, section: "sectionTools" },
   { id: "plugins", title: "pagePlugins", lede: "pagePluginsLede", icon: Puzzle, section: "sectionTools" },
+  { id: "mcp", title: "pageMcp", lede: "pageMcpLede", icon: Server, section: "sectionTools" },
+  { id: "hooks", title: "pageHooks", lede: "pageHooksLede", icon: Webhook, section: "sectionTools" },
+  { id: "web", title: "pageWeb", lede: "pageWebLede", icon: Globe, section: "sectionTools" },
+  { id: "permissions", title: "pagePermissions", lede: "pagePermissionsLede", icon: ShieldCheck, section: "sectionTools" },
 
   { id: "usage", title: "pageUsage", lede: "pageUsageLede", icon: BarChart3, section: "sectionData" },
   { id: "sessions", title: "pageSessions", lede: "pageSessionsLede", icon: Archive, section: "sectionData" },
@@ -132,6 +133,10 @@ export interface SettingsWindowProps {
   onClose: () => void;
   onSessionPatch?: (patch: Partial<SessionState>) => void;
   onOpenSession?: (id: string) => void;
+  /** Optional page to open directly (e.g. "updates" from the tray menu). */
+  initialPage?: SettingsPageId;
+  /** Incremented whenever the shell requests switching to `initialPage` again. */
+  initialPageNonce?: number;
 }
 
 export function SettingsWindow({
@@ -142,11 +147,18 @@ export function SettingsWindow({
   onClose,
   onSessionPatch,
   onOpenSession,
+  initialPage,
+  initialPageNonce,
 }: SettingsWindowProps): JSX.Element {
   const { t } = useSettingsStrings();
-  const [page, setPage] = useState<SettingsPageId>("general");
+  const [page, setPage] = useState<SettingsPageId>(initialPage ?? "general");
+  useEffect(() => {
+    if (initialPage) setPage(initialPage);
+  }, [initialPage, initialPageNonce]);
   const current = PAGES.find((row) => row.id === page) ?? PAGES[0];
   const panel = useRef<HTMLDivElement>(null);
+  const navScrollRef = useRef<HTMLElement>(null);
+  const contentScrollRef = useRef<HTMLDivElement>(null);
   /** Whether the search over every setting is open; its own shortcut and this button open it. */
   const [searchOpen, setSearchOpen] = useState(false);
   // Every setting of every page as one command, grouped under its page. A setting on a page that
@@ -175,62 +187,70 @@ export function SettingsWindow({
       className="absolute inset-0 z-20 flex min-h-0 min-w-0 overflow-hidden bg-card outline-none"
       aria-label={t("settingsTitle")}
     >
-      <nav
-        aria-label={t("settingsSections")}
-        className="flex min-h-0 w-56 shrink-0 flex-col gap-1 overflow-y-auto border-r border-border bg-sidebar p-3"
-      >
-        <div className="mb-1 flex items-center gap-1 px-1">
-          <TooltipButton
-            label={t("backToWorkspace")}
-            variant="ghost"
-            size="icon"
-            data-testid="settings-back"
-            onClick={onClose}
-            className="size-7 rounded-md"
+      <aside className="flex min-h-0 w-56 shrink-0 flex-col border-r border-border bg-sidebar">
+        <div className="shrink-0 space-y-2 p-3 pb-2.5">
+          <div className="flex items-center gap-1 px-0.5">
+            <TooltipButton
+              label={t("backToWorkspace")}
+              variant="ghost"
+              size="icon"
+              data-testid="settings-back"
+              onClick={onClose}
+              className="size-7 rounded-md"
+            >
+              <ArrowLeft className="size-icon-s" aria-hidden="true" />
+            </TooltipButton>
+            <p className="min-w-0 truncate text-body font-medium text-foreground">{t("settingsTitle")}</p>
+          </div>
+          <Button
+            variant="outline"
+            size="sm"
+            data-testid="settings-search"
+            aria-label={t("settingsSearchPlaceholder")}
+            onClick={() => setSearchOpen(true)}
+            className="h-8 w-full shrink-0 justify-start gap-2 rounded-full bg-background px-3 text-caption font-normal text-tertiary hover:bg-hover"
           >
-            <ArrowLeft className="size-icon-s" aria-hidden="true" />
-          </TooltipButton>
-          <p className="min-w-0 truncate text-body font-medium text-foreground">{t("settingsTitle")}</p>
+            <Search className="size-3.5 shrink-0" aria-hidden="true" />
+            <span className="truncate">{t("settingsSearchPlaceholder")}</span>
+          </Button>
         </div>
-        <Button
-          variant="outline"
-          size="sm"
-          data-testid="settings-search"
-          aria-label={t("settingsSearchPlaceholder")}
-          onClick={() => setSearchOpen(true)}
-          className="mb-2 w-full justify-start gap-2 font-normal text-tertiary"
-        >
-          <Search className="size-icon-s" aria-hidden="true" />
-          <span className="truncate">{t("settingsSearchPlaceholder")}</span>
-        </Button>
-        {PAGES.map((row, index) => {
-          const previous = index > 0 ? PAGES[index - 1] : null;
-          const showSection = previous === null || previous.section !== row.section;
-          return (
-            <Fragment key={row.id}>
-              {showSection ? (
-                <p
-                  className="mt-2 px-2 pb-0.5 text-caption font-medium uppercase tracking-wide text-tertiary first:mt-0"
-                  data-testid={`settings-section-${row.section}`}
-                >
-                  {t(row.section)}
-                </p>
-              ) : null}
-              <Button
-                variant="ghost"
-                size="sm"
-                data-testid={`settings-page-${row.id}`}
-                aria-current={page === row.id ? "page" : undefined}
-                className={cn("w-full justify-start gap-2", page === row.id && "bg-sidebar-accent text-foreground")}
-                onClick={() => setPage(row.id)}
-              >
-                <row.icon className="size-icon-s" aria-hidden="true" />
-                <span className="truncate">{t(row.title)}</span>
-              </Button>
-            </Fragment>
-          );
-        })}
-      </nav>
+        <div className="relative min-h-0 flex-1">
+          <nav
+            ref={navScrollRef}
+            aria-label={t("settingsSections")}
+            className="scrollbar-hide flex h-full flex-col gap-0.5 overflow-y-auto px-2.5 pb-3 pt-1"
+          >
+            {PAGES.map((row, index) => {
+              const previous = index > 0 ? PAGES[index - 1] : null;
+              const showSection = previous === null || previous.section !== row.section;
+              return (
+                <Fragment key={row.id}>
+                  {showSection ? (
+                    <p
+                      className="mt-3 px-2 pb-1 text-body font-semibold tracking-normal text-foreground first:mt-0"
+                      data-testid={`settings-section-${row.section}`}
+                    >
+                      {t(row.section)}
+                    </p>
+                  ) : null}
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    data-testid={`settings-page-${row.id}`}
+                    aria-current={page === row.id ? "page" : undefined}
+                    className={cn("h-7 w-full shrink-0 justify-start gap-2 rounded-md px-2", page === row.id && "bg-sidebar-accent text-foreground")}
+                    onClick={() => setPage(row.id)}
+                  >
+                    <row.icon className="size-icon-s" aria-hidden="true" />
+                    <span className="truncate">{t(row.title)}</span>
+                  </Button>
+                </Fragment>
+              );
+            })}
+          </nav>
+          <OverlayScrollbar targetRef={navScrollRef} />
+        </div>
+      </aside>
 
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="flex items-start gap-3 border-b border-border px-5 py-4">
@@ -245,41 +265,44 @@ export function SettingsWindow({
             gutter is kept whether or not the page overflows: a scrollbar that comes and goes with
             the content's height would move every row's right-hand buttons sideways each time an
             editor opens or closes. */}
-        <div
-          className={cn("min-h-0 flex-1 px-5 py-4", page === "models" ? "flex overflow-y-auto" : "overflow-y-auto")}
-          // The page's own scroller: an editor that opens or closes puts its position back here.
-          data-settings-scroll
-          style={{ scrollbarGutter: "stable" }}
-        >
-          <div className={cn("mx-auto flex w-full flex-col gap-4", page === "models" || page === "personalization" ? "md:min-h-[32rem] md:min-w-0 md:flex-1" : page === "usage" ? "max-w-4xl" : "max-w-3xl")}>
-            {page === "general" ? <GeneralPage settings={settings} change={change} /> : null}
-            {page === "updates" ? <UpdatesPage settings={settings} change={change} /> : null}
-            {page === "notifications" ? <NotificationsPage settings={settings} change={change} /> : null}
-            {page === "personalization" ? <PersonalizationPage /> : null}
-            {page === "appearance" ? <AppearancePage settings={settings} change={change} /> : null}
-            {page === "shortcuts" ? <ShortcutsPage settings={settings} change={change} /> : null}
-            {page === "terminal" ? <TerminalPage settings={settings} change={change} /> : null}
-            {page === "models" ? <ModelsPage settings={settings} change={change} session={session} onSessionPatch={onSessionPatch} /> : null}
-            {page === "subagents" ? <SubagentsPage settings={settings} change={change} /> : null}
-            {page === "team" ? <TeamPage /> : null}
-            {page === "memory" ? (
-              <MemoryPage projects={overview?.projects ?? []} current={session?.cwd ?? overview?.cwd ?? ""} />
-            ) : null}
-            {page === "mcp" ? <ToolsPage session={session} settings={settings} change={change} section="mcp" /> : null}
-            {page === "tools" ? <ToolsPage session={session} settings={settings} change={change} section="tools" /> : null}
-            {page === "skills" ? <ToolsPage session={session} settings={settings} change={change} section="skills" /> : null}
-            {page === "hooks" ? <ToolsPage session={session} settings={settings} change={change} section="hooks" /> : null}
-            {page === "permissions" ? <ToolsPage session={session} settings={settings} change={change} section="permissions" /> : null}
-            {page === "remote" ? <RemotePage /> : null}
-            {page === "computer" ? <ComputerPage settings={settings} change={change} /> : null}
-            {page === "browser" ? <BrowserPage settings={settings} change={change} /> : null}
-            {page === "web" ? <WebNetworkPage /> : null}
-            {page === "plugins" ? <ExtensionsPage /> : null}
-            {page === "usage" ? <UsagePage onOpenSession={onOpenSession} /> : null}
-            {page === "sessions" ? <DataPage overview={overview} settings={settings} session={session} section="sessions" /> : null}
-            {page === "import" ? <DataPage overview={overview} settings={settings} session={session} section="import" /> : null}
-            {page === "advanced" ? <DataPage overview={overview} settings={settings} session={session} change={change} section="advanced" /> : null}
+        <div className="relative min-h-0 flex-1">
+          <div
+            ref={contentScrollRef}
+            className={cn("scrollbar-hide h-full px-5 py-4", page === "models" ? "flex overflow-y-auto" : "overflow-y-auto")}
+            // The page's own scroller: an editor that opens or closes puts its position back here.
+            data-settings-scroll
+          >
+            <div className={cn("mx-auto flex w-full flex-col gap-4", page === "models" || page === "personalization" ? "md:min-h-[32rem] md:min-w-0 md:flex-1" : page === "usage" ? "max-w-4xl" : "max-w-3xl")}>
+              {page === "general" ? <GeneralPage settings={settings} change={change} /> : null}
+              {page === "updates" ? <UpdatesPage settings={settings} change={change} /> : null}
+              {page === "notifications" ? <NotificationsPage settings={settings} change={change} /> : null}
+              {page === "personalization" ? <PersonalizationPage /> : null}
+              {page === "appearance" ? <AppearancePage settings={settings} change={change} /> : null}
+              {page === "shortcuts" ? <ShortcutsPage settings={settings} change={change} /> : null}
+              {page === "terminal" ? <TerminalPage settings={settings} change={change} /> : null}
+              {page === "models" ? <ModelsPage settings={settings} change={change} session={session} onSessionPatch={onSessionPatch} /> : null}
+              {page === "subagents" ? <SubagentsPage settings={settings} change={change} /> : null}
+              {page === "team" ? <TeamPage /> : null}
+              {page === "memory" ? (
+                <MemoryPage projects={overview?.projects ?? []} current={session?.cwd ?? overview?.cwd ?? ""} />
+              ) : null}
+              {page === "mcp" ? <ToolsPage session={session} settings={settings} change={change} section="mcp" /> : null}
+              {page === "tools" ? <ToolsPage session={session} settings={settings} change={change} section="tools" /> : null}
+              {page === "skills" ? <ToolsPage session={session} settings={settings} change={change} section="skills" /> : null}
+              {page === "hooks" ? <ToolsPage session={session} settings={settings} change={change} section="hooks" /> : null}
+              {page === "permissions" ? <ToolsPage session={session} settings={settings} change={change} section="permissions" /> : null}
+              {page === "remote" ? <RemotePage /> : null}
+              {page === "computer" ? <ComputerPage settings={settings} change={change} /> : null}
+              {page === "browser" ? <BrowserPage settings={settings} change={change} /> : null}
+              {page === "web" ? <WebNetworkPage /> : null}
+              {page === "plugins" ? <ExtensionsPage /> : null}
+              {page === "usage" ? <UsagePage onOpenSession={onOpenSession} /> : null}
+              {page === "sessions" ? <DataPage overview={overview} settings={settings} session={session} section="sessions" /> : null}
+              {page === "import" ? <DataPage overview={overview} settings={settings} session={session} section="import" /> : null}
+              {page === "advanced" ? <DataPage overview={overview} settings={settings} session={session} change={change} section="advanced" /> : null}
+            </div>
           </div>
+          <OverlayScrollbar targetRef={contentScrollRef} />
         </div>
       </div>
       {/* The search is a palette of its own, so it can list a setting from any page and open that

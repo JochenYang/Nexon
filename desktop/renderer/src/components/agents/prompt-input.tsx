@@ -672,9 +672,9 @@ export function PromptInput({
                   key={showStop ? "stop" : "send"}
                   // A little blur melts the arrow into the square, so the swap
                   // reads as one icon changing rather than two crossing.
-                  initial={reduce ? { opacity: 1 } : { opacity: 0, y: 3, scale: 0.8, filter: "blur(2px)" }}
-                  animate={{ opacity: 1, y: 0, scale: 1, filter: "blur(0px)" }}
-                  exit={reduce ? { opacity: 0 } : { opacity: 0, y: -3, scale: 0.8, filter: "blur(2px)" }}
+                  initial={reduce ? { opacity: 1 } : { opacity: 0, y: 3, scale: 0.85 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={reduce ? { opacity: 0 } : { opacity: 0, y: -3, scale: 0.85 }}
                   transition={reduce ? { duration: 0 } : SPRING_SWAP}
                   className="grid place-items-center"
                 >

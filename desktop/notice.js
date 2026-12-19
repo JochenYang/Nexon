@@ -11,6 +11,8 @@ const WATCH_MS = 100;                                 // how often the pointer i
 const MAX_CARDS = 8;                                  // a report from the page cannot grow without bound
 /** The same session-id shape the session store accepts; a click is forwarded only for one. */
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+const SYSTEM_TARGETS = new Set(["__schedules__", "__automations__", "__updates__"]);
+const IDLE_DISPOSE_MS = 60_000;
 
 // The window keeps one size and one place while it shows: a transparent window that is resized as its cards come
 // and go, or moved to a screen of another scale, can show a stale frame for a while (a card cut off at the bottom and
@@ -25,6 +27,26 @@ function createNotices({ BrowserWindow, screen, platform = process.platform, onO
   /** The cards, in the window's own coordinates, as the page last reported them. */
   let rects = [];
   let watch = null;
+  let idleTimer = null;
+
+  function cancelIdleDispose() {
+    if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+  }
+
+  function scheduleIdleDispose() {
+    cancelIdleDispose();
+    idleTimer = setTimeout(() => {
+      idleTimer = null;
+      if (win && !win.isDestroyed() && !win.isVisible()) {
+        stopWatch();
+        try { win.destroy(); } catch { /* gone */ }
+        win = null;
+        ready = null;
+        rects = [];
+      }
+    }, IDLE_DISPOSE_MS);
+    if (typeof idleTimer.unref === "function") idleTimer.unref();
+  }
 
   function place() {                                  // only while hidden: on the screen the person is using
     if (!win || win.isDestroyed()) return;
@@ -96,7 +118,8 @@ function createNotices({ BrowserWindow, screen, platform = process.platform, onO
     // are, and which one was clicked
     resized(sender, value) {
       if (!win || win.isDestroyed() || sender !== win.webContents) return;
-      if (!Number(value)) { stopWatch(); win.hide(); return; }
+      if (!Number(value)) { stopWatch(); win.hide(); scheduleIdleDispose(); return; }
+      cancelIdleDispose();
       if (win.isVisible()) return;
       place();
       win.showInactive();
@@ -123,13 +146,14 @@ function createNotices({ BrowserWindow, screen, platform = process.platform, onO
     clicked(sender, id) {
       if (!win || win.isDestroyed() || sender !== win.webContents) return;
       const value = String(id || "");
-      if (!SESSION_ID.test(value)) return;
+      if (!SYSTEM_TARGETS.has(value) && !SESSION_ID.test(value)) return;
       onOpen(value);
     },
     clear() {                                         // the person is back in the app: they see it there
       if (win && !win.isDestroyed()) win.webContents.send("clear");
     },
     dispose() {                                       // a quit takes the notice window with it
+      cancelIdleDispose();
       stopWatch();
       if (win && !win.isDestroyed()) { try { win.destroy(); } catch { /* gone */ } }
       win = null;

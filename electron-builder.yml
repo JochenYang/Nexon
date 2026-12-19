@@ -28,6 +28,7 @@ files:
   - desktop/diagnostics.js
   - desktop/preload.js
   - desktop/recovery.js
+  - desktop/tray.js                # system tray icon, menu and close-action helpers
   - desktop/update-flow.js         # pure update feed/state helpers required by app-main.js
   - desktop/NOTICE.md
   - desktop/package.json          # marks the shell's files CommonJS; without it Electron reads them as ESM

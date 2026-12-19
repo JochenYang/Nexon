@@ -15,7 +15,8 @@ import { Transcript } from "./transcript.js";
 import { overlapMessage, workdirOverlapsHome } from "./unattended.js";
 import { MemoryStore, MemoryError } from "./memory.js";
 import { ASSISTANT_NAME } from "./prompt.js";
-import { Scheduler, ScheduleError, type ScheduledRunDelivery } from "./scheduler.js";
+import { Scheduler, ScheduleError, type ScheduledRunDelivery, type TaskCompletionNotice } from "./scheduler.js";
+import { AutomationManager, AutomationError } from "./automations.js";
 import { SessionController, formatScheduledRunContext, gitRoot } from "./controller.js";
 import { aggregateUsage, normalizeUsageRange } from "./usage.js";
 import { TeamService } from "./team-service.js";
@@ -599,6 +600,8 @@ export class WebHub {
   pluginCheck: Promise<PluginUpdateCheckPayload> | null = null;
   /** Scheduled prompts for this home folder; runs inside the service process. */
   readonly scheduler: Scheduler;
+  readonly automations: AutomationManager;
+  private readonly globalListeners = new Set<(event: unknown) => void>();
   /** Agent Teams: persistent Workers, dispatch, reports and saved templates. */
   readonly teams: TeamService;
   readonly userHome: string;
@@ -627,6 +630,13 @@ export class WebHub {
       onTamper: (reason, cwd) => this.notifyTamper(cwd, reason),
       // A job that asks for it leaves its prompt and final reply in the assistant conversation.
       deliver: (event) => this.deliverScheduledRun(event),
+      onComplete: (notice) => this.broadcastTaskNotice(notice),
+    });
+    this.automations = new AutomationManager({
+      home: this.store.home,
+      onTamper: (reason, cwd) => this.notifyTamper(cwd, reason),
+      deliver: (event) => this.deliverScheduledRun(event),
+      onComplete: (notice) => this.broadcastTaskNotice(notice),
     });
     this.teams = new TeamService({
       home: this.store.home,
@@ -778,6 +788,18 @@ export class WebHub {
    * The event is written whether or not a controller is open, so a reload still shows it. Called by
    * the scheduler, and by tests that exercise the delivery path without a model.
    */
+  subscribeGlobal(listener: (event: unknown) => void): () => void {
+    this.globalListeners.add(listener);
+    return () => { this.globalListeners.delete(listener); };
+  }
+
+  private broadcastTaskNotice(notice: TaskCompletionNotice): void {
+    const payload = { type: "task_complete", ...notice };
+    for (const listener of this.globalListeners) {
+      try { listener(payload); } catch { /* listener gone */ }
+    }
+  }
+
   deliverScheduledRun(run: ScheduledRunDelivery): void {
     let id: string;
     try {
@@ -919,6 +941,7 @@ export class WebHub {
         configuredContextWindow: this.configOverride.contextWindow ?? 0,
         ...(this.mcp ? { mcp: this.mcp } : {}),
         scheduler: this.scheduler,
+        onTurnComplete: (cwd) => this.automations.onSessionTurnEnd(cwd),
         enableMcpServers: (names) => this.enableMcpServersForSkill(names),
         browser: {
           bridge: this.browserBridge,
@@ -1343,6 +1366,8 @@ export class WebHub {
         show_thinking: s.show_thinking === true,
         // What Enter does while a turn is running. A page-only preference too; absent means steer.
         send_while_running: s.send_while_running === "queue" ? "queue" : "steer",
+        // What clicking the desktop window close button does; absent means ask each time.
+        close_action: s.close_action === "minimize" || s.close_action === "quit" ? s.close_action : "ask",
         // The page's own scales and keys. Read back here, or a saved choice would fall back to the
         // default on the next render.
         font_scale: s.font_scale === "small" || s.font_scale === "large" ? s.font_scale : "default",
@@ -1638,6 +1663,7 @@ export class WebHub {
     this.closed = true;
     if (this.idleSweep) { clearInterval(this.idleSweep); this.idleSweep = undefined; }
     this.scheduler.stop();
+    this.automations.stop();
     this.teams?.close();
     for (const c of this.controllers.values()) c.close();
     for (const t of this.terminals.values()) t.close();
@@ -1818,6 +1844,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
   // Polling continues while the service runs; jobs missed while it was down are
   // recorded, never executed late.
   hub.scheduler.start();
+  hub.automations.start();
   const server = http.createServer((req, res) => {
     void handle(req, res, hub).catch((err) => {
       if (res.headersSent) return res.end();
@@ -2351,10 +2378,56 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
       truncated: index.truncated,
     });
   }
+  if (parts.join("/") === "api/events/global") {
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-store",
+      Connection: "keep-alive",
+    });
+    res.write(`data: ${JSON.stringify({ type: "hello" })}\n\n`);
+    let closed = false;
+    const unsubscribe = hub.subscribeGlobal((event) => {
+      if (closed || res.writableEnded) return;
+      res.write(`data: ${JSON.stringify(event)}\n\n`);
+    });
+    const ping = setInterval(() => {
+      if (closed || res.writableEnded) return;
+      res.write(": ping\n\n");
+    }, 25_000);
+    ping.unref?.();
+    const stop = () => {
+      if (closed) return;
+      closed = true;
+      clearInterval(ping);
+      unsubscribe();
+    };
+    req.on("close", stop);
+    res.on("close", stop);
+    return;
+  }
   if (parts.join("/") === "api/schedules") {
     // A file that could not be read is not "no scheduled tasks": the page shows the reason.
     if (hub.scheduler.loadError !== null) return json(res, 500, { error: hub.scheduler.loadError });
-    return json(res, 200, { schedules: hub.scheduler.list() });
+    return json(res, 200, {
+      schedules: hub.scheduler.list().map((row) => ({
+        ...row,
+        running: hub.scheduler.isRunning(row.id),
+      })),
+    });
+  }
+  if (parts.join("/") === "api/schedules/history") {
+    const id = url.searchParams.get("id") || undefined;
+    const limit = Number(url.searchParams.get("limit") || "50");
+    return json(res, 200, { history: hub.scheduler.history(id, limit) });
+  }
+  if (parts.join("/") === "api/automations") {
+    if (hub.automations.loadError !== null) return json(res, 500, { error: hub.automations.loadError });
+    return json(res, 200, { automations: hub.automations.list() });
+  }
+  if (parts.join("/") === "api/automations/history") {
+    const id = url.searchParams.get("id") || undefined;
+    const limit = Number(url.searchParams.get("limit") || "50");
+    return json(res, 200, { history: hub.automations.history(id, limit) });
   }
   if (parts[0] === "api" && parts[1] === "providers") return providersGet(res, hub, parts);
   // The built-in search key's status, like a provider's: configured, and a mask, never the key.
@@ -2906,7 +2979,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       "code_font_size", "terminal_font", "reduce_motion", "density",
       "keybindings", "update_channel", "update_url", "computer_enabled", "browser_enabled", "browser_backend", "developer_mode",
       "review_model", "review_provider", "review_mode", "review_every_steps", "auto_review_approvals",
-      "token_budget", "tool_policies",
+      "token_budget", "tool_policies", "close_action",
     ]);
     if (key === "tool_policies") {
       try {
@@ -3194,6 +3267,13 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       saveSettings({ send_while_running: value }, hub.store.home);
       return json(res, 200, hub.settings());
     }
+    if (key === "close_action") {
+      if (value !== "ask" && value !== "minimize" && value !== "quit") {
+        return json(res, 400, { error: "close_action must be ask, minimize or quit." });
+      }
+      saveSettings({ close_action: value }, hub.store.home);
+      return json(res, 200, hub.settings());
+    }
     if (key === "enabled_skills") {
       // Which `default_false` skills the person turned on. The kernel reads the saved list when it
       // builds a session's prompt, so the next session sees what this write stored.
@@ -3267,6 +3347,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     }
     try {
       const schedule = hub.scheduler.save({
+        ...(data.name !== undefined ? { name: typeof data.name === "string" ? data.name : null } : {}),
         prompt: typeof data.prompt === "string" ? data.prompt : "",
         ...(typeof data.id === "string" && data.id.trim() ? { id: data.id } : {}),
         ...(data.cron !== undefined ? { cron: typeof data.cron === "string" ? data.cron : null } : {}),
@@ -3277,7 +3358,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
         ...(data.enabled !== undefined ? { enabled: data.enabled === true } : {}),
         ...(data.deliver !== undefined ? { deliver: data.deliver === "assistant" ? "assistant" as const : null } : {}),
       });
-      return json(res, 200, { schedule });
+      return json(res, 200, { schedule: { ...schedule, running: hub.scheduler.isRunning(schedule.id) } });
     } catch (err) {
       return json(res, err instanceof ScheduleError ? err.status : 400, { error: errorText(err) });
     }
@@ -3288,6 +3369,60 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     const result = hub.scheduler.runNow(id);
     if (!result.ok) return json(res, 404, { error: result.error ?? "No such schedule." });
     return json(res, 200, result);
+  }
+  if (parts[0] === "api" && parts[1] === "schedules" && parts.length === 4 && parts[3] === "stop") {
+    const id = decodeSegment(parts[2]);
+    if (id === null) return json(res, 400, { error: "A schedule id is required." });
+    return json(res, 200, { ok: true, stopped: hub.scheduler.cancel(id) });
+  }
+  if (parts.join("/") === "api/automations") {
+    let autoCwd: string | null | undefined;
+    if (data.cwd !== undefined) {
+      if (data.cwd === null || data.cwd === "") autoCwd = null;
+      else {
+        const check = checkWorkdirPath(data.cwd);
+        if (!check.ok) return json(res, 400, { error: check.error });
+        autoCwd = check.cwd;
+      }
+    }
+    try {
+      const steps = Array.isArray(data.steps) ? data.steps : [];
+      const automation = hub.automations.save({
+        ...(typeof data.id === "string" && data.id.trim() ? { id: data.id } : {}),
+        name: typeof data.name === "string" ? data.name : "",
+        ...(data.description !== undefined ? { description: typeof data.description === "string" ? data.description : null } : {}),
+        trigger: data.trigger === "schedule" || data.trigger === "session_end" ? data.trigger : "manual",
+        ...(data.cron !== undefined ? { cron: typeof data.cron === "string" ? data.cron : null } : {}),
+        ...(data.everyMinutes !== undefined
+          ? { everyMinutes: typeof data.everyMinutes === "number" ? data.everyMinutes : null }
+          : {}),
+        ...(autoCwd !== undefined ? { cwd: autoCwd } : {}),
+        steps: steps.map((row) => {
+          const r = row && typeof row === "object" ? row as Record<string, unknown> : {};
+          return {
+            title: typeof r.title === "string" ? r.title : "",
+            prompt: typeof r.prompt === "string" ? r.prompt : "",
+          };
+        }),
+        ...(data.enabled !== undefined ? { enabled: data.enabled === true } : {}),
+        ...(data.deliver !== undefined ? { deliver: data.deliver === "assistant" ? "assistant" as const : null } : {}),
+      });
+      return json(res, 200, { automation: { ...automation, running: hub.automations.isRunning(automation.id) } });
+    } catch (err) {
+      return json(res, err instanceof AutomationError ? err.status : 400, { error: errorText(err) });
+    }
+  }
+  if (parts[0] === "api" && parts[1] === "automations" && parts.length === 4 && parts[3] === "run") {
+    const id = decodeSegment(parts[2]);
+    if (id === null) return json(res, 400, { error: "An automation id is required." });
+    const result = hub.automations.runNow(id);
+    if (!result.ok) return json(res, 404, { error: result.error ?? "No such automation." });
+    return json(res, 200, result);
+  }
+  if (parts[0] === "api" && parts[1] === "automations" && parts.length === 4 && parts[3] === "stop") {
+    const id = decodeSegment(parts[2]);
+    if (id === null) return json(res, 400, { error: "An automation id is required." });
+    return json(res, 200, { ok: true, stopped: hub.automations.cancel(id) });
   }
   if (parts.join("/") === "api/mcp/servers") {
     return json(res, 200, await addMcpServer(hub, data));
@@ -3853,6 +3988,16 @@ async function del(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
       return removed ? json(res, 200, { ok: true }) : json(res, 404, { error: "No such schedule." });
     } catch (err) {
       return json(res, err instanceof ScheduleError ? err.status : 400, { error: errorText(err) });
+    }
+  }
+  if (parts[0] === "api" && parts[1] === "automations" && parts.length === 3) {
+    const id = decodeSegment(parts[2]);
+    if (id === null) return json(res, 400, { error: "An automation id is required." });
+    try {
+      const removed = hub.automations.remove(id);
+      return removed ? json(res, 200, { ok: true }) : json(res, 404, { error: "No such automation." });
+    } catch (err) {
+      return json(res, err instanceof AutomationError ? err.status : 400, { error: errorText(err) });
     }
   }
   if (parts[0] === "api" && parts[1] === "providers" && parts.length === 3) {

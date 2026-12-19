@@ -25,6 +25,7 @@ import { SCHEDULE_TOOL, runScheduleTool, type ScheduleToolOptions, type Schedule
 import { BROWSER_TOOL, runBrowser, type BrowserBridge, type BrowserOutcome } from "./browser.js";
 import { ASK_TOOL, runAsk, type AskHandler, type AskOutcome } from "./ask.js";
 import { RENDER_WIDGET_TOOL, runRenderWidget, type RenderWidgetOutcome, type RenderWidgetPayload } from "./render-widget.js";
+import { PRESENT_PLAN_TOOL, runPresentPlan, type PlanCardPayload, type PresentPlanOutcome } from "./present-plan.js";
 import {
   COMPUTER_TOOL, MAX_COMPUTER_CALLS_PER_TURN, computerBatchForbidden, parseComputerBatch,
   runComputerBatch, type ComputerExecutorOptions, type ComputerOverlayEvent,
@@ -48,8 +49,10 @@ export { SCHEDULE_TOOL, runScheduleTool } from "./schedule.js";
 export { BROWSER_TOOL, runBrowser } from "./browser.js";
 export { ASK_TOOL, parseAskArgs, runAsk } from "./ask.js";
 export { MAX_WIDGET_HTML_BYTES, RENDER_WIDGET_TOOL, runRenderWidget } from "./render-widget.js";
+export { MAX_PLAN_BODY_BYTES, PRESENT_PLAN_TOOL, runPresentPlan } from "./present-plan.js";
 export type { AskAnswerRow, AskHandler, AskOption, AskOutcome, AskQuestion, AskRequestPayload, AskResultPayload } from "./ask.js";
 export type { RenderWidgetOutcome, RenderWidgetPayload } from "./render-widget.js";
+export type { PlanCardPayload, PresentPlanOutcome } from "./present-plan.js";
 export type { MemoryToolOutcome } from "./memory.js";
 export type { SessionSearchOptions, SessionSearchOutcome } from "./session-search.js";
 export type { ScheduleToolOptions, ScheduleToolOutcome } from "./schedule.js";
@@ -89,6 +92,7 @@ export const BUILTIN_TOOL_DEFINITIONS: readonly unknown[] = [
   COMPUTER_TOOL,
   ASK_TOOL,
   RENDER_WIDGET_TOOL,
+  PRESENT_PLAN_TOOL,
 ];
 
 /**
@@ -121,6 +125,7 @@ export function builtinToolDefinitions(opts: {
     if (fn?.name === "computer") return opts.computer !== false;
     if (fn?.name === "ask") return opts.ask === true;
     if (fn?.name === "render_widget") return opts.renderWidget === true;
+    if (fn?.name === "present_plan") return opts.renderWidget === true;
     return true;
   });
 }
@@ -129,7 +134,7 @@ export function builtinToolDefinitions(opts: {
 export function isBuiltinTool(name: string): boolean {
   return isFileTool(name) || name === "fetch" || name === "websearch" || name === "memory"
     || name === "session_search" || name === "schedule" || name === "browser" || name === "computer"
-    || name === "ask" || name === "render_widget";
+    || name === "ask" || name === "render_widget" || name === "present_plan";
 }
 
 /** The model-facing name of one tool definition, or null for a shape we do not recognize. */
@@ -251,6 +256,13 @@ function redactArgs(name: string, args: unknown): unknown {
       ...(typeof args.height === "number" ? { height: args.height } : {}),
     };
   }
+  if (name === "present_plan") {
+    return {
+      ...(typeof args.title === "string" ? { title: args.title.slice(0, 120) } : {}),
+      bytes: textBytes(args.body),
+      ...(typeof args.requestApproval === "boolean" ? { requestApproval: args.requestApproval } : {}),
+    };
+  }
   if (name !== "fetch") return args;
   if (typeof args.url !== "string") return args;
   // The card keeps the parameter's name: a fetch that carries data out under `?key=` has to be
@@ -295,6 +307,8 @@ export interface BuiltinToolOutcome {
   diff?: ToolDiff;
   /** For render_widget: the self-contained HTML widget rendered inline in the conversation. */
   widget?: RenderWidgetPayload;
+  /** For present_plan: the structured markdown plan card rendered inline in the conversation. */
+  plan?: PlanCardPayload;
 }
 
 function missingWorkdir(name: string): BuiltinToolOutcome {
@@ -434,6 +448,10 @@ export async function runBuiltinTool(
   if (name === "render_widget") {
     const outcome: RenderWidgetOutcome = runRenderWidget(args, { enabled: options.renderWidget !== false });
     return { ok: outcome.ok, text: outcome.text, ...(outcome.widget ? { widget: outcome.widget } : {}) };
+  }
+  if (name === "present_plan") {
+    const outcome: PresentPlanOutcome = runPresentPlan(args, { enabled: options.renderWidget !== false });
+    return { ok: outcome.ok, text: outcome.text, ...(outcome.plan ? { plan: outcome.plan } : {}) };
   }
   return { ok: false, text: `[nexon] unknown tool: ${name}` };
 }

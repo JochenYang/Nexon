@@ -61,6 +61,7 @@ import { SshPicker } from "@/components/agents/ssh-picker";
 import { ToolApproval, ToolApprovalCode } from "@/components/agents/tool-approval";
 import { AskCard, type AskCardAnswer, type AskCardQuestion } from "@/components/agents/ask-card";
 import { WidgetFrame } from "@/components/agents/widget-frame";
+import { PlanCard } from "@/components/agents/plan-card";
 import { ToolResultOutput } from "@/components/agents/tool-result";
 import { RetractDialog, type RetractAsk } from "@/components/retract-dialog";
 import { AnimatedSidebarProvider } from "@/components/motion/animated-sidebar";
@@ -107,7 +108,7 @@ import {
 import { SPRING_SWAP } from "@/lib/ease";
 import { useStatusOpen } from "@/lib/hooks/use-status-open";
 import { cn } from "@/lib/utils";
-import { api, eventSource, type Attachment, type Overview, type ProviderRow, type ReviewSource, type SavedTeamView, type SessionRow, type SessionState, type TeamsPayload, type UiEvent } from "./api";
+import { api, eventSource, globalEvents, type Attachment, type Overview, type ProviderRow, type ReviewSource, type SavedTeamView, type SessionRow, type SessionState, type TeamsPayload, type UiEvent } from "./api";
 import { I18nProvider, resolveLocale, useI18n, type Locale } from "./i18n";
 import { BrandMark, Splash } from "./Brand";
 import { TitleBar, bridge } from "./TitleBar";
@@ -119,7 +120,9 @@ import { Sidebar } from "./sidebar";
 const TerminalDock = lazy(() => import("./panels/terminal-dock").then((m) => ({ default: m.TerminalDock })));
 const SettingsWindow = lazy(() => import("./settings").then((m) => ({ default: m.SettingsWindow })));
 const SchedulesView = lazy(() => import("./views/schedules").then((m) => ({ default: m.SchedulesView })));
+const AutomationsView = lazy(() => import("./views/automations").then((m) => ({ default: m.AutomationsView })));
 import { AboutModal } from "./components/about-modal";
+import { CloseConfirmModal } from "./components/close-confirm-modal";
 import { AddContextPanel, type AddContextSkill } from "./components/add-context-panel";
 import { ModelPicker, ModelPickerButton } from "./components/model-picker";
 import { SlashKindIcon, SlashPanel, slashMatches, type SlashPanelSubagent } from "./components/slash-panel";
@@ -223,6 +226,7 @@ type Item =
   | { id: string; kind: "ask"; askId: string; questions: AskCardQuestion[];
       status: "pending" | "answered" | "dismissed"; answers?: AskCardAnswer[] }
   | { id: string; kind: "widget"; title: string; html: string; height?: number }
+  | { id: string; kind: "plan"; planId: string; title: string; summary?: string; body: string; steps?: string[]; requestApproval: boolean }
   // What a scheduled task left in the assistant's conversation when it ran: the prompt it was
   // given, and the reply it came back with. Nothing here was said by the person in this turn.
   | { id: string; kind: "scheduled"; scheduleId: string; prompt: string; reply: string;
@@ -345,6 +349,28 @@ function widgetOf(raw: unknown): { title: string; html: string; height?: number 
   if (!title || !html) return null;
   const height = typeof row.height === "number" && Number.isFinite(row.height) ? row.height : undefined;
   return { title, html, ...(height !== undefined ? { height } : {}) };
+}
+
+function planOf(raw: unknown): { planId: string; title: string; summary?: string; body: string; steps?: string[]; requestApproval: boolean } | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const row = raw as Record<string, unknown>;
+  const title = typeof row.title === "string" ? row.title.trim() : "";
+  const body = typeof row.body === "string" ? row.body.trim() : "";
+  if (!title || !body) return null;
+  const planId = typeof row.id === "string" && row.id.trim() ? row.id.trim() : nextId("p");
+  const summary = typeof row.summary === "string" && row.summary.trim() ? row.summary.trim() : undefined;
+  const steps = Array.isArray(row.steps)
+    ? row.steps.filter((s): s is string => typeof s === "string" && s.trim().length > 0).map((s) => s.trim())
+    : undefined;
+  const requestApproval = row.requestApproval !== false;
+  return {
+    planId,
+    title,
+    ...(summary ? { summary } : {}),
+    body,
+    ...(steps && steps.length > 0 ? { steps } : {}),
+    requestApproval,
+  };
 }
 
 /**
@@ -642,6 +668,7 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       const review = reviewMetaOf(ev.review);
       const diff = diffMetaOf(ev.diff);
       const widget = String(ev.name ?? "") === "render_widget" ? widgetOf(ev.widget) : null;
+      const plan = String(ev.name ?? "") === "present_plan" ? planOf(ev.plan) : null;
       const status: ToolStatus = ev.status === "denied" ? "denied"
         : ev.status === "stopped" ? "stopped"
           : ev.ok === false ? "error"
@@ -668,9 +695,9 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
           ...(diff ? { diff } : {}),
         }];
       }
-      return widget
-        ? [...nextItems, { id: nextId("w"), kind: "widget", ...widget }]
-        : nextItems;
+      if (widget) return [...nextItems, { id: nextId("w"), kind: "widget", ...widget }];
+      if (plan) return [...nextItems, { id: nextId("pl"), kind: "plan", ...plan }];
+      return nextItems;
     }
     case "tool": {
       if (ev.name === "agent") return items;
@@ -679,6 +706,7 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       const review = reviewMetaOf(ev.review);
       const diff = diffMetaOf(ev.diff);
       const widget = String(ev.name ?? "") === "render_widget" ? widgetOf(ev.widget) : null;
+      const plan = String(ev.name ?? "") === "present_plan" ? planOf(ev.plan) : null;
       const status: ToolStatus = ev.status === "denied" ? "denied"
         : ev.status === "stopped" ? "stopped"
           : ev.ok === false ? "error"
@@ -699,9 +727,9 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
         ...(typeof ev.startedAt === "number" ? { startedAt: ev.startedAt } : {}),
         ...(typeof ev.at === "number" ? { endedAt: ev.at } : {}),
       }];
-      return widget
-        ? [...nextItems, { id: nextId("w"), kind: "widget", ...widget }]
-        : nextItems;
+      if (widget) return [...nextItems, { id: nextId("w"), kind: "widget", ...widget }];
+      if (plan) return [...nextItems, { id: nextId("pl"), kind: "plan", ...plan }];
+      return nextItems;
     }
     case "changes":
       return [...items, {
@@ -1015,7 +1043,7 @@ const PHASE_LABEL = {
  * It keeps the clock to itself on purpose: only this line changes four times a second, and the
  * whole workbench around it has no reason to repaint with it.
  */
-function TurnProgress({ items }: { items: Item[] }) {
+function TurnProgress({ items, activeStep }: { items: Item[]; activeStep?: string }) {
   const { t } = useI18n();
   const phase = turnPhase(items);
   const from = phaseStart(items, phase);
@@ -1024,9 +1052,10 @@ function TurnProgress({ items }: { items: Item[] }) {
   // A question that waits for the person is its own status: the card says what is asked, and a
   // line under it repeating that the turn is waiting adds nothing.
   if (phase === "approval") return null;
+  const label = activeStep ? `${t(PHASE_LABEL[phase])} · ${activeStep}` : t(PHASE_LABEL[phase]);
   return (
     <div className="flex h-7 items-center text-muted-foreground">
-      <AgentProgress label={t(PHASE_LABEL[phase])} elapsedText={durationText(seconds, t)} running={false} />
+      <AgentProgress label={label} elapsedText={durationText(seconds, t)} running={false} />
     </div>
   );
 }
@@ -1422,9 +1451,11 @@ function Workbench({ settings, changeSetting }: {
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [terminalMounted, setTerminalMounted] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTarget, setSettingsTarget] = useState<{ page: "updates"; nonce: number } | null>(null);
   // The main area shows the thread, or the scheduled tasks the sidebar opens over it.
-  const [view, setView] = useState<"chat" | "schedules">("chat");
+  const [view, setView] = useState<"chat" | "schedules" | "automations">("chat");
   const [aboutOpen, setAboutOpen] = useState(false);
+  const [closeConfirmOpen, setCloseConfirmOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [renameText, setRenameText] = useState("");
@@ -1527,6 +1558,9 @@ function Workbench({ settings, changeSetting }: {
       const next = typeof value === "number" && Number.isInteger(value) && value > 0 ? value : null;
       setSession((current) => (current ? { ...current, token_budget: next } : current));
     }
+    if (!reason && key === "language") {
+      void bridge()?.syncTray?.();
+    }
     if (reason && !quiet) showToast({ title: t("settingNotSaved"), description: reason, status: "error" });
     return reason;
   }, [changeSetting, showToast, t]);
@@ -1620,6 +1654,7 @@ function Workbench({ settings, changeSetting }: {
   // read again on the way out, whichever way it is closed.
   const closeSettings = useCallback(() => {
     setSettingsOpen(false);
+    setSettingsTarget(null);
     void loadOverview();
   }, [loadOverview]);
 
@@ -2846,6 +2881,11 @@ function Workbench({ settings, changeSetting }: {
         askNewTask();
         return;
       case "settings":
+        if (value === "updates") {
+          setSettingsTarget((cur) => ({ page: "updates", nonce: (cur?.nonce ?? 0) + 1 }));
+        } else {
+          setSettingsTarget(null);
+        }
         setSettingsOpen(true);
         return;
       case "about":
@@ -2928,15 +2968,34 @@ function Workbench({ settings, changeSetting }: {
         setTerminalMounted(true);
         setTerminalOpen((open) => !open);
         return;
+      case "schedules":
+        setView("schedules");
+        return;
+      case "automations":
+        setView("automations");
+        return;
+      case "confirm-close":
+        setCloseConfirmOpen(true);
+        return;
       case "update-ready": {
         const version = String(value ?? "");
         // One toast per version: the shell already dedupes, and the page keeps its own guard for a
         // replayed event.
         if (version && updateNotifiedRef.current === version) return;
         if (version) updateNotifiedRef.current = version;
+        const detail = version ? t("updateReadyDetail", { version }) : t("updateReady");
+        if (document.hidden && notifyRef.current !== "off") {
+          bridge()?.notify?.(t("updateReady"), detail, "__updates__", {
+            ok: true,
+            dark: document.documentElement.classList.contains("dark"),
+            lang: locale,
+            kind: "task",
+            sound: notifySoundRef.current !== false,
+          });
+        }
         showToast({
           title: t("updateReady"),
-          description: version ? t("updateReadyDetail", { version }) : t("updateReady"),
+          description: detail,
           status: "info",
           duration: 0,
           action: { label: t("updateInstall"), onClick: () => void bridge()?.installUpdate?.() },
@@ -2954,6 +3013,52 @@ function Workbench({ settings, changeSetting }: {
   useEffect(() => { commandRef.current = runCommand; }, [runCommand]);
   useEffect(() => {
     bridge()?.onCommand?.((name, value) => { void commandRef.current(name, value); });
+  }, []);
+
+  // Global SSE notifications for scheduled tasks & automations finishing in the background.
+  const showToastRef = useRef(showToast);
+  useEffect(() => { showToastRef.current = showToast; }, [showToast]);
+  useEffect(() => {
+    return globalEvents((event) => {
+      const { locale, t } = streamRef.current;
+      const zh = locale.startsWith("zh");
+      const kindLabel = event.kind === "automation" ? t("automations") : t("scheduledTasks");
+      const statusText = event.ok
+        ? (zh ? "已完成" : "Completed")
+        : event.outcome === "stopped"
+          ? (zh ? "已停止" : "Stopped")
+          : event.outcome === "skipped"
+            ? (zh ? "已跳过" : "Skipped")
+            : (zh ? "执行失败" : "Failed");
+      const title = `${event.title} · ${statusText}`;
+      const body = event.summary || kindLabel;
+      if (document.hidden) {
+        if (notifyRef.current !== "off" && notifyTasksRef.current !== false) {
+          bridge()?.notify?.(
+            title,
+            body,
+            event.kind === "automation" ? "__automations__" : "__schedules__",
+            {
+              ok: event.ok,
+              dark: document.documentElement.classList.contains("dark"),
+              lang: locale,
+              kind: "task",
+              sound: notifySoundRef.current !== false,
+            },
+          );
+        }
+        return;
+      }
+      showToastRef.current({
+        title,
+        description: body,
+        status: event.ok ? "success" : event.outcome === "skipped" ? "info" : "error",
+        action: {
+          label: kindLabel,
+          onClick: () => setView(event.kind === "automation" ? "automations" : "schedules"),
+        },
+      });
+    });
   }, []);
 
   const savedKeybindings = useMemo(() => {
@@ -3429,6 +3534,7 @@ function Workbench({ settings, changeSetting }: {
           overview={overview}
           sessionId={sessionId}
           schedulesOpen={view === "schedules"}
+          automationsOpen={view === "automations"}
           assistantOpen={assistantOpen}
           onAssistant={() => void openAssistant()}
           search={search}
@@ -3447,6 +3553,7 @@ function Workbench({ settings, changeSetting }: {
                 : nextCwd || lastCwd || appFolder || ""
           }
           onSchedules={() => setView("schedules")}
+          onAutomations={() => setView("automations")}
           onAddProject={() => void addProject()}
           onOpen={(id) => void openSession(id)}
           onCreateIn={(cwd) => newTask(cwd)}
@@ -3458,11 +3565,18 @@ function Workbench({ settings, changeSetting }: {
           onSettings={() => setSettingsOpen(true)}
         />
 
-        <main className="relative flex min-w-0 flex-1 flex-col">
+        <main className="relative isolate flex min-w-0 flex-1 flex-col">
           {view === "schedules" && (
-            <div className="absolute inset-0 z-10 overflow-y-auto bg-background">
+            <div className="absolute inset-0 z-40 overflow-y-auto bg-background">
               <Suspense fallback={null}>
-                <SchedulesView onClose={() => setView("chat")} />
+                <SchedulesView projects={overview?.projects ?? []} onClose={() => setView("chat")} />
+              </Suspense>
+            </div>
+          )}
+          {view === "automations" && (
+            <div className="absolute inset-0 z-40 overflow-y-auto bg-background">
+              <Suspense fallback={null}>
+                <AutomationsView projects={overview?.projects ?? []} onClose={() => setView("chat")} />
               </Suspense>
             </div>
           )}
@@ -3795,7 +3909,15 @@ function Workbench({ settings, changeSetting }: {
             {/* What the agent is doing while the turn runs: one line that stays for the whole turn
                 and says which of its states it is in — thinking, running a command, waiting for an
                 answer, writing the reply. */}
-            {busy && <TurnProgress items={items} />}
+            {busy && (
+              <TurnProgress
+                items={items}
+                activeStep={(() => {
+                  const title = todoItems.find((row) => row.status === "in-progress")?.title;
+                  return typeof title === "string" ? title : undefined;
+                })()}
+              />
+            )}
           </MessageScroller>
 
           <div className="border-t border-border px-5 py-3">
@@ -4374,6 +4496,8 @@ function Workbench({ settings, changeSetting }: {
             change={change}
             session={session}
             overview={overview}
+            initialPage={settingsTarget?.page}
+            initialPageNonce={settingsTarget?.nonce}
             onClose={closeSettings}
             onSessionPatch={(patch) => setSession((current) => (current ? { ...current, ...patch } : current))}
             onOpenSession={(id) => {
@@ -4385,6 +4509,17 @@ function Workbench({ settings, changeSetting }: {
       )}
       </div>
       <AboutModal open={aboutOpen} onOpenChange={setAboutOpen} version={overview?.version} />
+      <CloseConfirmModal
+        open={closeConfirmOpen}
+        onOpenChange={setCloseConfirmOpen}
+        onChoose={(action, remember) => {
+          setCloseConfirmOpen(false);
+          void (async () => {
+            if (remember) await change("close_action", action);
+            await bridge()?.windowCloseAction?.(action);
+          })();
+        }}
+      />
       <TrustDialog
         session={session}
         open={Boolean(session) && session?.trusted === false && !trustLater}
@@ -5500,7 +5635,7 @@ function StepGroup({ rows, onApprove, showThinking, active = false }: {
         onClick={handleToggle}
         className={cn(
           "group flex w-full min-w-0 flex-col rounded-lg px-1 text-left text-muted-foreground outline-none transition-colors hover:text-foreground",
-          open && cn("sticky top-0 z-10", reduce ? "bg-background" : "bg-background/95 backdrop-blur-sm"),
+          open && "sticky top-0 z-10 border-b border-border/50 bg-background",
         )}
       >
         <span className="flex h-7 min-w-0 w-full items-center gap-1.5">
@@ -6472,10 +6607,9 @@ function useRevealed(text: string, live: boolean): string {
     const tick = (now: number) => {
       const next = nextReveal(revealRef.current, text.length, now);
       revealRef.current = next;
-      // For longer streaming replies, pace React state commits slightly (~33ms) so the tail
-      // does not trigger redundant 60Hz AST allocations when a reply spans thousands of chars.
+      // Pace React state commits (~33ms) so streaming replies never trigger 60-120Hz Markdown AST allocations.
       const done = next.shown >= text.length;
-      if (done || text.length <= 1200 || now - lastEmitRef.current >= 33) {
+      if (done || now - lastEmitRef.current >= 33) {
         lastEmitRef.current = now;
         setShown(text.slice(0, next.shown));
       }
@@ -6647,6 +6781,41 @@ function WidgetThreadItem({ item }: { item: Extract<Item, { kind: "widget" }> })
   );
 }
 
+function PlanThreadItem({ item }: { item: Extract<Item, { kind: "plan" }> }) {
+  const { t } = useI18n();
+  const sendPrompt = useContext(WidgetSendContext);
+  return (
+    <PlanCard
+      id={item.planId}
+      title={item.title}
+      summary={item.summary}
+      body={item.body}
+      steps={item.steps}
+      requestApproval={item.requestApproval}
+      onSendPrompt={sendPrompt}
+      labels={{
+        badgePending: t("planCardPending"),
+        badgeApproved: t("planCardApproved"),
+        badgeRevise: t("planCardRevise"),
+        badgeDismissed: t("planCardDismissed"),
+        badgeInfo: t("planCardInfo"),
+        stepsLabel: t("planCardSteps"),
+        copy: t("planCardCopy"),
+        copied: t("planCardCopied"),
+        expand: t("planCardExpand"),
+        approve: t("planCardApprove"),
+        revise: t("planCardReviseAction"),
+        dismiss: t("planCardDismiss"),
+        revisePlaceholder: t("planCardRevisePlaceholder"),
+        sendFeedback: t("planCardSendFeedback"),
+        cancel: t("closeConfirmCancel"),
+        approvePrompt: t("planCardApprovePrompt"),
+        revisePromptPrefix: t("planCardRevisePromptPrefix"),
+      }}
+    />
+  );
+}
+
 /**
  * One row of a turn. The turn's message wraps it (see `TurnBlock`); a row is only its own content.
  * It is memoized on its own props, so a turn whose reply is still streaming does not redraw the
@@ -6671,6 +6840,9 @@ const ThreadItem = memo(function ThreadItem({ item, live, onApprove, showThinkin
   }
   if (item.kind === "widget") {
     return <WidgetThreadItem item={item} />;
+  }
+  if (item.kind === "plan") {
+    return <PlanThreadItem item={item} />;
   }
   if (item.kind === "approval") {
     const reason = item.reason === "plan" ? t("approvalReasonPlan")

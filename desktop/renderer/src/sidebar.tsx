@@ -32,6 +32,7 @@ import {
   SquarePen,
   Trash2,
   X,
+  Zap,
 } from "lucide-react";
 import { useReducedMotion } from "motion/react";
 import {
@@ -88,6 +89,8 @@ export interface SidebarProps {
   sessionId: string | null;
   /** Whether the scheduled tasks page is showing, so its row reads as the current one. */
   schedulesOpen: boolean;
+  /** Whether the automations workbench is showing, so its row reads as the current one. */
+  automationsOpen: boolean;
   /** Whether the assistant's own conversation is the one open, so its fixed entry reads as current. */
   assistantOpen: boolean;
   /** Opens the assistant: the one conversation that belongs to no project and is never put away. */
@@ -107,6 +110,7 @@ export interface SidebarProps {
   /** The folder a new task would start in now, marked in the picker. */
   currentCwd: string;
   onSchedules: () => void;
+  onAutomations: () => void;
   onAddProject: () => void;
   onOpen: (id: string) => void;
   /** Starts a conversation in a project, or in the default folder when `cwd` is null. */
@@ -315,6 +319,7 @@ export function Sidebar({
   overview,
   sessionId,
   schedulesOpen,
+  automationsOpen,
   assistantOpen,
   onAssistant,
   search,
@@ -327,6 +332,7 @@ export function Sidebar({
   onNewTaskOpen,
   currentCwd,
   onSchedules,
+  onAutomations,
   onAddProject,
   onOpen,
   onCreateIn,
@@ -672,7 +678,7 @@ export function Sidebar({
       row={row}
       level={level}
       displayTitle={renameOverrides[row.id] ?? (row.title || t("newConversation"))}
-      active={!schedulesOpen && !assistantOpen && sessionId === row.id}
+      active={!schedulesOpen && !automationsOpen && !assistantOpen && sessionId === row.id}
       focused={effectiveFocusedId === row.id}
       renaming={renamingId === row.id}
       menuOpen={menuOpenId === row.id}
@@ -786,6 +792,11 @@ export function Sidebar({
           <AnimatedSidebarMenuItem data-testid="nav-schedules">
             <AnimatedSidebarMenuButton icon={<CalendarClock className="size-icon-s" />} isActive={schedulesOpen} onSelect={onSchedules}>
               {t("scheduledTasks")}
+            </AnimatedSidebarMenuButton>
+          </AnimatedSidebarMenuItem>
+          <AnimatedSidebarMenuItem data-testid="nav-automations">
+            <AnimatedSidebarMenuButton icon={<Zap className="size-icon-s" />} isActive={automationsOpen} onSelect={onAutomations}>
+              {t("automations")}
             </AnimatedSidebarMenuButton>
           </AnimatedSidebarMenuItem>
           <AnimatedSidebarMenuItem data-testid="nav-folder">

@@ -16,7 +16,9 @@
 
 # Nexon
 
-Un harnais d'agent minimal en TypeScript, entouré d'une application de bureau. Une boucle, un petit ensemble fixe d'outils, et un modèle qui décide comment mener la tâche : Nexon donne au modèle un shell, des outils fichiers, son propre contexte et une ligne de statut, et lui laisse le reste.
+**Exécution autonome, pilotée par vous.**
+
+Nexon est un agent personnel et un poste de travail de bureau conçu pour travailler à vos côtés. Il comprend votre intention, planifie et mène vos tâches à bien dans votre véritable espace de travail, tout en gardant chaque étape, changement et limite transparent.
 
 Ce qu'il conserve, c'est un prompt descriptif court et un contexte que le modèle gère lui-même ; ce qu'il ajoute, c'est un poste de travail pour la personne au clavier : des conversations groupées par projet, des fournisseurs et des modèles choisis dans le compositeur, des modes de permission qui s'arrêtent avant d'exécuter, et un relevé de ce que chaque tour a modifié.
 
@@ -24,7 +26,7 @@ Ce qu'il conserve, c'est un prompt descriptif court et un contexte que le modèl
 
 Les harnais courants intègrent des règles de stratégie, des dizaines d'outils, des délais fixes et une compaction automatique. Pour un modèle de pointe, tout cela devient une cage. La règle de Nexon :
 
-> donner au modèle un shell, quelques outils aiguisés, sa propre mémoire et un compteur, et lui laisser décider de tout le reste.
+> Faites confiance au jugement du modèle. Transformez l'intention en concret. Gardez le dernier mot.
 
 | Décision | Nexon |
 |---|---|

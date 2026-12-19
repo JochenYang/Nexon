@@ -49,6 +49,8 @@ export interface DesktopBridge {
   minimizeWindow?: () => Promise<void>;
   toggleMaximizeWindow?: () => Promise<void>;
   closeWindow?: () => Promise<void>;
+  windowCloseAction?: (action: "minimize" | "quit") => Promise<{ ok: boolean }>;
+  syncTray?: () => Promise<{ ok: boolean }>;
   isWindowMaximized?: () => Promise<boolean>;
   onWindowMaximized?: (listener: (maximized: boolean) => void) => () => void;
   pageCommand?: (name: string) => Promise<{ ok: boolean }>;

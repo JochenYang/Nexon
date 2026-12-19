@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-19
+
+### 中文
+
+#### Added
+- 新增系统托盘图标与多语言右键菜单（支持跟随系统语言），以及关闭窗口确认弹窗（第二行浅色说明提示「可在设置 → 通用中修改」）与 **设置 → 通用** 中的关闭行为选项（询问 / 最小化到托盘 / 直接退出）。
+- 新增内置方案卡（`present_plan` 工具与自适应宽度的展开弹窗，支持批准/修改/暂缓与状态持久化），以及回合进度条中的实时当前步骤标题。
+- 左侧边栏新增 **自动化** 工作台（支持多步骤复用工作流、手动/定时/回合结束触发），并为定时任务与自动化补充全局事件流、前台提示与后台桌面通知（点击直达）。
+- 新增轻量悬浮式滚动条（不占布局宽度、悬停或滚动时淡入、静止自动淡出，支持拖拽与点击跳转），已接入会话区与设置页左右双栏。
+
+#### Changed
+- 更新品牌 slogan 与核心理念文案（欢迎页、关于弹窗、六语言 README、CLI 与品牌图标），调整设置页分组排序、加粗放大分组标题并将搜索框固定在可滚动导航上方。
+- 优化更新源展示文案，统一使用「加速镜像源」等更清晰的描述。
+- 拆分渲染层第三方依赖 chunk，减小首屏主包体积。
+
+#### Fixed
+- 修复托盘菜单在「跟随系统」语言下始终显示英文、快捷窗口未创建时无法从托盘唤起、点击「检查更新」未跳转到 **设置 → 更新** 的问题。
+- 修复自动更新链路边界问题（开发态空保护、安装前标记退出状态、更新就绪后台通知、下载进度条与错误提示样式）。
+- 修复上下文指示器穿透定时任务/自动化浮层、编辑定时任务/自动化时重置启用状态、方案卡展开弹窗宽度受限，以及会话区在溢出时完全隐藏滚动条的问题。
+- 优化空载内存、页面帧率与启动动画流畅度：隐藏通知窗口闲置 60 秒自动销毁；会话滚动导航改用 rAF 节流并修复静止唤醒句柄；秒级时钟降频至 1 秒；移除模态/抽屉遮罩全屏模糊与侧栏常驻 `will-change-[width]`；优化启动 Logo 收尾曲线、圆点/字标衔接动画与合成层隔离。
+
+### English
+
+#### Added
+- Added a system tray icon with a localized context menu (respecting system locale), a close confirmation modal with a muted secondary hint, and a close-behavior setting (**Ask / Minimize to tray / Quit**) under **Settings → General**.
+- Added built-in **Plan Cards** (`present_plan` tool with an adaptive expanded modal supporting Approve, Revise, and Dismiss plus persisted status) and live in-progress step titles in turn progress.
+- Added the **Automations** workbench in the sidebar (reusable multi-step workflows triggered manually, on a schedule, or on `session_end`) with global SSE foreground toasts and clickable background desktop notifications for scheduled tasks and automations.
+- Added a GPU-composited **overlay scrollbar** (zero layout width, fades in on hover or scroll, auto-hides when idle, supports dragging and track jumps) wired into the conversation area and settings sidebar/content panes.
+
+#### Changed
+- Refreshed brand slogans and core positioning copy across the welcome screen, About modal, all six READMEs, CLI, and brand assets; reordered settings groups, enlarged section headings, and pinned the search box above the scrollable nav.
+- Refined the update source display label to use clearer wording ("Accelerated mirror").
+- Split renderer vendor chunks to shrink the main bundle.
+
+#### Fixed
+- Fixed the tray menu defaulting to English when language is set to `system`, Quick Window failing to reveal from the tray before first creation, and "Check for updates" not switching to **Settings → Updates**.
+- Fixed auto-update lifecycle edge cases (dev-mode guard when the updater is unavailable, setting quitting state before installing, background update-ready notification, download progress bar, and error styling).
+- Fixed the context meter bleeding through Schedules/Automations overlays, edits resetting `enabled` on schedules/automations, cramped Plan Card expanded modal width, and the conversation scrollbar being completely hidden when the message rail overflowed.
+- Improved idle memory usage, frame rate, and startup animation smoothness: auto-disposing hidden notice windows after 60s idle, rAF-throttling scroll rail lookups and resetting the hold frame handle on settle, slowing the second-level clock from 250ms to 1000ms, removing full-viewport modal/drawer backdrop blurs and permanent `will-change-[width]` on sidebars, and smoothing the startup logo ending with a cleaner easing curve, overlapping accent/wordmark entrances, layer isolation, and `animationend` exit.
+
 ## [1.1.0] - 2026-12-18
 
 ### 中文
@@ -89,7 +129,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - More: SSH connections, built-in browser with an optional Chrome / Edge extension bridge, and automatic updates via GitHub Releases and a ModelScope mirror.
 - Documentation: multilingual READMEs, documentation index, architecture and development guides, design system and plan index.
 
-[Unreleased]: https://github.com/JochenYang/Nexon/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/JochenYang/Nexon/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/JochenYang/Nexon/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/JochenYang/Nexon/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/JochenYang/Nexon/compare/v1.0.0...v1.0.1
 [v1.0.0]: https://github.com/JochenYang/Nexon/releases/tag/v1.0.0

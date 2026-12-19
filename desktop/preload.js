@@ -45,6 +45,8 @@ contextBridge.exposeInMainWorld("nexonDesktop", {
   minimizeWindow: () => ipcRenderer.invoke("window-minimize"),
   toggleMaximizeWindow: () => ipcRenderer.invoke("window-toggle-maximize"),
   closeWindow: () => ipcRenderer.invoke("window-close"),
+  windowCloseAction: (action) => ipcRenderer.invoke("window-close-action", String(action || "")),
+  syncTray: () => ipcRenderer.invoke("sync-tray"),
   isWindowMaximized: () => ipcRenderer.invoke("window-is-maximized"),
   onWindowMaximized: (listener) => {
     const forward = (_event, value) => listener(Boolean(value));

@@ -33,7 +33,7 @@ const val = (flag: string): string | undefined => {
 const help = has("--help") || has("-h");
 
 function usage(): string {
-  return `nexon — a minimal agent harness that leaves the decisions to the model
+  return `nexon — a personal agent harness: autonomous execution, steered by you
 
 Usage:
   nexon "task description" [options]

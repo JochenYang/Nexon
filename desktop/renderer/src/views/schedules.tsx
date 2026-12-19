@@ -7,15 +7,22 @@
 
 import { X } from "lucide-react";
 import { TooltipButton } from "@/components/tooltip-button";
+import type { ProjectGroup } from "../api";
 import { useI18n } from "../i18n";
 import { SchedulesPage } from "../settings/pages/schedules";
 import { useSettingsStrings } from "../settings/use-settings-strings";
 
-export function SchedulesView({ onClose }: { onClose: () => void }) {
+export function SchedulesView({
+  projects = [],
+  onClose,
+}: {
+  projects?: ProjectGroup[];
+  onClose: () => void;
+}) {
   const { t } = useI18n();
   const { t: st } = useSettingsStrings();
   return (
-    <div className="mx-auto w-full max-w-3xl px-6 py-6" data-testid="schedules-view">
+    <div className="mx-auto w-full max-w-4xl px-6 py-6" data-testid="schedules-view">
       <header className="mb-4 flex items-start gap-3">
         <div className="min-w-0 flex-1">
           <h2 className="font-serif text-title">{st("pageSchedules")}</h2>
@@ -25,7 +32,7 @@ export function SchedulesView({ onClose }: { onClose: () => void }) {
           <X className="size-icon-s" aria-hidden="true" />
         </TooltipButton>
       </header>
-      <SchedulesPage />
+      <SchedulesPage projects={projects} />
     </div>
   );
 }

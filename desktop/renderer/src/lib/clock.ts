@@ -16,7 +16,7 @@ function tick() {
 }
 
 /** Seconds since the epoch, refreshed together with every other reader while `active`. */
-export function useNowSeconds(active: boolean, intervalMs = 250): number {
+export function useNowSeconds(active: boolean, intervalMs = 1000): number {
   const [now, setNow] = useState(() => Date.now() / 1000);
   useEffect(() => {
     if (!active) return;

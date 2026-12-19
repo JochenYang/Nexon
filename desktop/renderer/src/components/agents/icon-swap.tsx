@@ -23,9 +23,9 @@ export function IconSwap({ id, children, className }: IconSwapProps) {
     <AnimatePresence mode="popLayout" initial={false}>
       <motion.span
         key={id}
-        initial={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.6, filter: "blur(2px)" }}
-        animate={{ opacity: 1, scale: 1, filter: "blur(0px)" }}
-        exit={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.6, filter: "blur(2px)" }}
+        initial={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.72 }}
+        animate={{ opacity: 1, scale: 1 }}
+        exit={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.72 }}
         transition={reduce ? { duration: 0.12 } : SPRING_SWAP}
         className={cn("grid place-items-center", className)}
       >

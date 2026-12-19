@@ -16,9 +16,9 @@
 
 # Nexon
 
-A minimal agent harness in TypeScript, with a desktop app around it. One loop, a small fixed set
-of tools, and a model that decides how to go about the task: Nexon gives the model a shell, file
-tools, its own context and a status line, and leaves the rest to it.
+**Autonomous work, steered by you.**
+
+Nexon is a personal agent harness and desktop workbench built to work alongside you. It understands intent, plans ahead, and carries tasks through inside your real workspace—while keeping every step, change, and boundary transparent and under your control.
 
 What it keeps is a short descriptive prompt and a context the model manages itself; what it adds is
 a workbench for the person at the keyboard: conversations grouped by project, providers and models
@@ -30,8 +30,7 @@ turn changed.
 Mainstream harnesses build in strategy rules, dozens of tools, fixed timeouts and automatic
 compaction. For a frontier model these become a cage. Nexon's rule:
 
-> give the model a shell, a few sharp tools, its own memory, and a meter, and let it decide
-> everything else.
+> Trust the model's judgment. Turn intent into real work. Keep the final say.
 
 | Decision | Nexon |
 |---|---|

@@ -50,7 +50,7 @@ export function RightColumn({ open, children, className, onClosed }: RightColumn
       data-state={open ? "expanded" : "collapsed"}
       inert={!open}
       aria-hidden={!open}
-      className={cn("relative shrink-0 overflow-hidden will-change-[width]", className)}
+      className={cn("relative shrink-0 overflow-hidden", className)}
     >
       {/* The card's left edge sets the width: dragging it left makes the column wider, a double
           click puts it back. The handle is the 4px around the edge; its line shows on hover. */}

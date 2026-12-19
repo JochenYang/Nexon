@@ -4,7 +4,7 @@
 // in the background (`nexon web --background`, which starts one when there is none), and shows its page. A daemon
 // this app started is stopped when the app quits; a service the user already ran is left alone. Sessions,
 // settings and credentials live under `~/.nexon`.
-const { app, BrowserWindow, Menu, dialog, ipcMain, shell, nativeImage, nativeTheme, clipboard, screen,
+const { app, BrowserWindow, Menu, Tray, dialog, ipcMain, shell, nativeImage, nativeTheme, clipboard, screen,
   globalShortcut, session, protocol, crashReporter, powerMonitor } = require("electron");
 const { spawn, execFile } = require("node:child_process");
 const { promisify } = require("node:util");
@@ -17,6 +17,7 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const diagnostics = require("./diagnostics");
 const { createExtensionBridge } = require("./browser-extension");
+const { decideCloseAction, normalizeCloseAction, createTrayController } = require("./tray");
 const {
   browserAddress, isAddressLiteral, privateAddress, pageNavigationRefused,
   openLanded, openLoadFailed, historyStepRefused, historyStepOutcome,
@@ -170,6 +171,15 @@ let updateCheckQueue = Promise.resolve();
  * Serialized so a timer check and a manual check never swap the feed under each other.
  */
 function checkForUpdate() {
+  if (!updater) {
+    updateState = {
+      ...updateSnapshot(),
+      status: "dev",
+      message: "Nexon desktop is a development build; update it from the repository.",
+    };
+    broadcastUpdateState();
+    return Promise.resolve(null);
+  }
   const run = async () => {
     if (updateState.status === "downloading") return null;
     const feed = updateFeed();
@@ -646,7 +656,56 @@ function keepServer(bin) {
   }, 60_000);
 }
 
-const tell = (name, value) => { if (win) win.webContents.send("command", name, value); };
+const tell = (name, value) => { if (win && !win.isDestroyed?.()) win.webContents.send("command", name, value); };
+
+function readSavedSettings() {
+  try {
+    const home = process.env.NEXON_HOME || path.join(os.homedir(), ".nexon");
+    const saved = JSON.parse(fs.readFileSync(path.join(home, "settings.json"), "utf8"));
+    return saved && typeof saved === "object" ? saved : {};
+  } catch {
+    return {};
+  }
+}
+
+function showMainWindow() {
+  if (!win || win.isDestroyed?.()) return;
+  if (win.isMinimized()) win.restore();
+  if (!win.isVisible()) win.show();
+  win.focus();
+  trayCtrl.update();
+}
+
+function hideMainWindow() {
+  if (!win || win.isDestroyed?.()) return;
+  win.hide();
+  trayCtrl.update();
+}
+
+function quitApp() {
+  app.isQuitting = true;
+  app.quit();
+}
+
+const trayCtrl = createTrayController({
+  Tray,
+  Menu,
+  nativeImage,
+  iconPath: ICON,
+  platform: process.platform,
+  getLocale: () => readSavedSettings().language || "system",
+  getSystemLocale: () => {
+    try { return app.getLocale?.() || Intl.DateTimeFormat().resolvedOptions().locale || "en"; } catch { return "en"; }
+  },
+  isWindowVisible: () => Boolean(win && !win.isDestroyed?.() && win.isVisible() && !win.isMinimized()),
+  onShowWindow: () => showMainWindow(),
+  onHideWindow: () => hideMainWindow(),
+  onNewChat: () => { showMainWindow(); tell("new"); },
+  onQuickWindow: () => { try { showQuickWindow(); } catch { /* not ready */ } },
+  onSettings: () => { showMainWindow(); tell("settings"); },
+  onCheckUpdates: () => { showMainWindow(); tell("settings", "updates"); void checkForUpdate(true); },
+  onQuit: () => quitApp(),
+});
 
 async function pickFolder() {
   const picked = await dialog.showOpenDialog(win, { properties: ["openDirectory", "createDirectory"] });
@@ -1566,7 +1625,49 @@ function createWindow(url) {
   // The caption glyph follows the real window state, including the OS restoring a maximized window.
   win.on("maximize", () => win?.webContents.send("window-maximized", true));
   win.on("unmaximize", () => win?.webContents.send("window-maximized", false));
-  win.on("close", () => { if (!SMOKE && !win.isFullScreen()) remember({ bounds: win.getNormalBounds() }); });
+  win.on("close", (event) => {
+    if (!SMOKE && !win.isFullScreen()) remember({ bounds: win.getNormalBounds() });
+    const rendererReady = Boolean(win && !win.isDestroyed?.() && !win.webContents.isDestroyed?.() && !win.webContents.isCrashed?.());
+    const decision = decideCloseAction({
+      isQuitting: Boolean(app.isQuitting),
+      smoke: SMOKE,
+      closeAction: normalizeCloseAction(readSavedSettings().close_action),
+      trayAvailable: trayCtrl.hasTray(),
+      rendererReady,
+    });
+    if (decision === "allow") return;
+    if (decision === "quit") {
+      app.isQuitting = true;
+      return;
+    }
+    if (decision === "minimize") {
+      event.preventDefault();
+      hideMainWindow();
+      return;
+    }
+    event.preventDefault();
+    if (decision === "ask") {
+      showMainWindow();
+      tell("confirm-close");
+      return;
+    }
+    void dialog.showMessageBox(win, {
+      type: "question",
+      title: "Nexon",
+      message: "Close Nexon?",
+      detail: "Minimize to the system tray to keep background tasks running, or quit completely.",
+      buttons: ["Minimize to tray", "Quit", "Cancel"],
+      defaultId: 0,
+      cancelId: 2,
+    }).then((answer) => {
+      if (answer.response === 0) hideMainWindow();
+      else if (answer.response === 1) quitApp();
+    }).catch(() => quitApp());
+  });
+  win.on("show", () => trayCtrl.update());
+  win.on("hide", () => trayCtrl.update());
+  win.on("minimize", () => trayCtrl.update());
+  win.on("restore", () => trayCtrl.update());
   // A hidden notice window is still a window: if it survived the main window, window-all-closed
   // would never fire and the app would keep running with nothing visible left to close.
   win.on("closed", () => { try { notices.dispose(); } catch { /* quitting */ } });
@@ -1988,7 +2089,7 @@ const PAGE_COMMANDS = {
   "zoom-out": () => { win?.webContents.setZoomLevel(win.webContents.getZoomLevel() - 0.5); return true; },
   "zoom-reset": () => { win?.webContents.setZoomLevel(0); return true; },
   fullscreen: () => { win?.setFullScreen(!win.isFullScreen()); return true; },
-  quit: () => { app.quit(); return true; },
+  quit: () => { quitApp(); return true; },
 };
 ipcMain.handle("window-minimize", (event) => { if (trusted(event)) win?.minimize(); });
 ipcMain.handle("window-toggle-maximize", (event) => {
@@ -2007,6 +2108,26 @@ ipcMain.handle("window-close", (event) => {
     return;
   }
   if (trusted(event)) win?.close();
+});
+ipcMain.handle("window-close-action", (event, action) => {
+  if (!trusted(event)) return { ok: false };
+  if (action === "minimize") {
+    if (trayCtrl.hasTray()) {
+      hideMainWindow();
+      return { ok: true };
+    }
+    quitApp();
+    return { ok: true };
+  }
+  if (action === "quit") {
+    quitApp();
+    return { ok: true };
+  }
+  return { ok: false };
+});
+ipcMain.handle("sync-tray", (event) => {
+  if (!trusted(event)) return { ok: false };
+  return { ok: trayCtrl.update() };
 });
 ipcMain.handle("window-is-maximized", (event) => (trusted(event) ? Boolean(win?.isMaximized()) : false));
 ipcMain.handle("page-command", (event, name) => {
@@ -2106,7 +2227,10 @@ const notices = createNotices({ BrowserWindow, screen: require("electron").scree
     if (win.isMinimized()) win.restore();
     win.show();
     win.focus();
-    if (id) tell("session", id);
+    if (id === "__schedules__") tell("schedules");
+    else if (id === "__automations__") tell("automations");
+    else if (id === "__updates__") tell("settings", "updates");
+    else if (id) tell("session", id);
   } });
 const computerOverlay = createOverlay({ BrowserWindow, screen: require("electron").screen, platform: process.platform });
 ipcMain.on("notify", (event, title, body, id, look) => {
@@ -2159,7 +2283,7 @@ process.on("uncaughtExceptionMonitor", (error, origin) => {
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  app.on("second-instance", () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
+  app.on("second-instance", () => showMainWindow());
   app.on("child-process-gone", (_event, details) => reportCrash("child-process", details, details?.type || ""));
   // The browser panel's page is the only webview: it is kept as the page the tool drives, may not
   // open a window of its own (a link meant for the outside is opened from the panel's own button),
@@ -2212,13 +2336,16 @@ if (!app.requestSingleInstanceLock()) {
       app.quit();
     })();
   });
-  app.on("window-all-closed", () => app.quit());
+  app.on("window-all-closed", () => {
+    if (app.isQuitting || !trayCtrl.hasTray()) app.quit();
+  });
   // A quit has to take the global shortcut, the extra windows and the rolling frame with it.
   app.on("will-quit", () => {
     if (frameTimer) { clearInterval(frameTimer); frameTimer = null; }
     // A normal quit needs no screenshot for a later crash; keeping it would leave window content on disk.
     diagnostics.clearFrame(lastFramePath);
     try { globalShortcut.unregisterAll(); } catch { /* already gone */ }
+    try { trayCtrl.dispose(); } catch { /* quitting */ }
     try { computerOverlay.close(); } catch { /* quitting */ }
     try { notices.dispose(); } catch { /* quitting */ }
     for (const child of [approvalWin, quickWin, ...fileWindows]) {
@@ -2347,6 +2474,7 @@ async function launchWithRecovery() {
       void registerBrowserBridge();
       await replayRecovery();
       createWindow(address + (readState().session || ""));
+      if (!SMOKE) trayCtrl.init();
       keepServer(serviceBin);
       return;
     } catch (failure) { startingService = null; error = failure.message; }
@@ -2408,6 +2536,8 @@ ipcMain.handle("check-updates", async (event) => {
 ipcMain.handle("install-update", (event) => {
   if (!trusted(event)) throw new Error("Untrusted window");
   if (!updater || updateState.status !== "downloaded") return { ok: false };
+  // Bypass close confirmation / minimize-to-tray so the installer can restart cleanly.
+  app.isQuitting = true;
   updater.quitAndInstall();
   return { ok: true };
 });

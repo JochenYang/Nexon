@@ -253,6 +253,25 @@ export function GeneralPage({ settings, change }: ChoicePageProps) {
           </Select>
         </Row>
       </Card>
+      {bridge() ? (
+        <Card title={t("cardWindow")}>
+          <Row label={t("closeAction")} hint={t("closeActionHint")}>
+            <Select
+              value={settings.close_action === "minimize" || settings.close_action === "quit" ? settings.close_action : "ask"}
+              onValueChange={(value) => change("close_action", value)}
+            >
+              <SelectTrigger compact className="w-44" aria-label={t("closeAction")} data-testid="close-action-select">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="ask">{t("closeActionAsk")}</SelectItem>
+                <SelectItem value="minimize">{t("closeActionMinimize")}</SelectItem>
+                <SelectItem value="quit">{t("closeActionQuit")}</SelectItem>
+              </SelectContent>
+            </Select>
+          </Row>
+        </Card>
+      ) : null}
     </>
   );
 }
@@ -319,15 +338,17 @@ export function UpdatesPage({ settings, change }: ChoicePageProps) {
       <Row label={t("updateSource")}>
         <span data-testid="update-source" className="text-body text-foreground">{sourceLabel}</span>
       </Row>
-      <Row label={t("updateStatus")} hint={statusText}>
+      <Row label={t("updateStatus")} hint={status === "error" || status === "downloading" ? undefined : statusText}>
         <div className="flex items-center gap-2">
           {status === "downloaded" ? (
-            <Button variant="secondary" size="sm" data-testid="install-update" onClick={() => void bridge()?.installUpdate?.()}>
+            <Button variant="primary" size="sm" data-testid="install-update" onClick={() => void bridge()?.installUpdate?.()}>
               {t("updateInstallNow")}
             </Button>
           ) : null}
           <Button variant="secondary" size="sm" data-testid="check-updates" disabled={busy} onClick={async () => {
-            setState((current) => ({ ...(current ?? {}), status: "checking", message: null }));
+            if (status !== "downloaded") {
+              setState((current) => ({ ...(current ?? {}), status: "checking", message: null }));
+            }
             try {
               const answer = await bridge()?.checkUpdates?.();
               if (answer) setState(answer);
@@ -339,6 +360,25 @@ export function UpdatesPage({ settings, change }: ChoicePageProps) {
           }}>{t("checkUpdates")}</Button>
         </div>
       </Row>
+      {status === "downloading" ? (
+        <div className="space-y-1.5 px-4 py-3" data-testid="update-progress">
+          <div className="flex items-center justify-between text-caption tabular-nums text-muted-foreground">
+            <span>{statusText}</span>
+            <span>{Math.max(0, Math.min(100, state?.percent ?? 0))}%</span>
+          </div>
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-sidebar">
+            <div
+              className="h-full rounded-full bg-pen-blue transition-[width] duration-150"
+              style={{ width: `${Math.max(2, Math.min(100, state?.percent ?? 0))}%` }}
+            />
+          </div>
+        </div>
+      ) : null}
+      {status === "error" ? (
+        <p className="px-4 py-2.5 text-caption text-pen-pink" data-testid="update-error">
+          {statusText}
+        </p>
+      ) : null}
       <Row label={t("updateLastChecked")}>
         <span data-testid="update-last-checked" className="text-body text-foreground">{checkedLabel}</span>
       </Row>

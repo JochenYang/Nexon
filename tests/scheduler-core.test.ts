@@ -636,7 +636,7 @@ test("schedules API: auth, envelope, validation, run and delete", async () => {
     assert.equal(list.schedules.length, 2);
     const row = list.schedules.find((entry) => entry.id === madeBody.schedule.id)!;
     assert.deepEqual(Object.keys(row).sort(), [
-      "cron", "cwd", "deliver", "enabled", "everyMinutes", "id", "lastError", "lastRun", "nextRun", "prompt",
+      "cron", "cwd", "deliver", "enabled", "everyMinutes", "id", "lastError", "lastRun", "nextRun", "prompt", "running",
     ].sort());
 
     const run = await fetch(`${origin}/api/schedules/${row.id}/run`, { method: "POST", headers, body: "{}" });

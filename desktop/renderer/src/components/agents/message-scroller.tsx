@@ -20,6 +20,7 @@ import { Tooltip } from "@/components/motion/tooltip";
 import { EASE_OUT } from "@/lib/ease";
 import { useMessages } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
+import { OverlayScrollbar } from "@/components/overlay-scrollbar";
 
 // The jump button rises in from the bottom edge and drops back out, faster.
 const JUMP_IN = { duration: 0.2, ease: EASE_OUT } as const;
@@ -197,6 +198,9 @@ export function MessageScroller({
   const lastClientHeightRef = useRef(0);
   const frameRef = useRef<number | undefined>(undefined);
   const railFrameRef = useRef<number | undefined>(undefined);
+  const activeRailFrameRef = useRef<number | undefined>(undefined);
+  const railTimerRef = useRef<number | undefined>(undefined);
+  const wakeHoldRef = useRef<(() => void) | null>(null);
   const railIdRef = useRef(new WeakMap<HTMLElement, string>());
   const railIdCounterRef = useRef(0);
   const railTargetsRef = useRef(new Map<string, HTMLElement>());
@@ -288,6 +292,17 @@ export function MessageScroller({
     const all = Array.from(
       content.querySelectorAll<HTMLElement>('[data-slot="message"]'),
     );
+    // Single reverse pass computes the next assistant row for each user row in O(n).
+    const nextAssistant = new Map<HTMLElement, HTMLElement>();
+    let seenAssistant: HTMLElement | undefined;
+    for (let i = all.length - 1; i >= 0; i -= 1) {
+      const node = all[i];
+      if (node.dataset.from === "assistant") {
+        seenAssistant = node;
+      } else if (node.dataset.from === "user" && seenAssistant) {
+        nextAssistant.set(node, seenAssistant);
+      }
+    }
     const messages = railMessages === "user"
       ? all.filter((message) => message.dataset.from === "user")
       : all;
@@ -301,13 +316,7 @@ export function MessageScroller({
       }
       targets.set(id, message);
       const sender = message.dataset.from ?? "conversation";
-      const at = all.indexOf(message);
-      const assistantResponse =
-        sender === "user"
-          ? all
-              .slice(at + 1)
-              .find((candidate) => candidate.dataset.from === "assistant")
-          : undefined;
+      const assistantResponse = sender === "user" ? nextAssistant.get(message) : undefined;
       const preview = getMessagePreview(
         message,
         tRef.current("preview"),
@@ -347,13 +356,26 @@ export function MessageScroller({
     );
   }, [navigation, railMessages]);
 
-  const scheduleRailSync = useCallback(() => {
-    if (navigation !== "rail") return;
-    if (railFrameRef.current) cancelAnimationFrame(railFrameRef.current);
-    railFrameRef.current = requestAnimationFrame(() => {
-      syncRailItems();
+  const scheduleActiveRailUpdate = useCallback(() => {
+    if (navigation !== "rail" || activeRailFrameRef.current !== undefined) return;
+    activeRailFrameRef.current = requestAnimationFrame(() => {
+      activeRailFrameRef.current = undefined;
       updateActiveRailItem();
     });
+  }, [navigation, updateActiveRailItem]);
+
+  const scheduleRailSync = useCallback(() => {
+    if (navigation !== "rail") return;
+    if (railTimerRef.current !== undefined) return;
+    // Coalesce burst mutations during streaming so the rail does not force layout every frame.
+    railTimerRef.current = window.setTimeout(() => {
+      railTimerRef.current = undefined;
+      if (railFrameRef.current) cancelAnimationFrame(railFrameRef.current);
+      railFrameRef.current = requestAnimationFrame(() => {
+        syncRailItems();
+        updateActiveRailItem();
+      });
+    }, 180);
   }, [navigation, syncRailItems, updateActiveRailItem]);
 
   useLayoutEffect(() => {
@@ -434,7 +456,7 @@ export function MessageScroller({
     // browser layout/anchoring scroll events without upward movement must not switch following off.
     if (placingRef.current) {
       if (!scrolledUp) {
-        updateActiveRailItem();
+        scheduleActiveRailUpdate();
         return;
       }
       placingRef.current = false;
@@ -449,13 +471,13 @@ export function MessageScroller({
       && (nextHeight > prevHeight + 1 || nextClientHeight < prevClientHeight - 1)
     ) {
       scrollToEnd("auto");
-      updateActiveRailItem();
+      scheduleActiveRailUpdate();
       return;
     }
 
     setFollowing(distance <= followThreshold);
-    updateActiveRailItem();
-  }, [followThreshold, scrollToEnd, setFollowing, updateActiveRailItem]);
+    scheduleActiveRailUpdate();
+  }, [followThreshold, scrollToEnd, setFollowing, scheduleActiveRailUpdate]);
 
   const leaveLiveEdge = useCallback(
     (pauseFollowing = false) => {
@@ -529,6 +551,7 @@ export function MessageScroller({
     if (!content || typeof ResizeObserver === "undefined") return;
 
     const observer = new ResizeObserver(() => {
+      wakeHoldRef.current?.();
       scheduleRailSync();
       if (!followOutput || (!followingRef.current && !placingRef.current)) return;
       // Nexon: automatic edge-following on resize is always instant so sending a message,
@@ -549,8 +572,12 @@ export function MessageScroller({
   // its top has not moved, so the scrollbar is seen going up and then back down. Skip layout
   // reads entirely when scrolled away or when the document is hidden to avoid idle CPU burn.
   useEffect(() => {
-    if (!busy || !followOutput) return;
+    if (!busy || !followOutput) {
+      wakeHoldRef.current = null;
+      return;
+    }
     let frame = 0;
+    let idleFrames = 0;
     let lastScrollHeight = viewportRef.current?.scrollHeight ?? 0;
     const hold = () => {
       frame = 0;
@@ -558,31 +585,46 @@ export function MessageScroller({
       const viewport = viewportRef.current;
       if (viewport && (followingRef.current || placingRef.current)) {
         const nextScrollHeight = viewport.scrollHeight;
-        if (
-          nextScrollHeight > lastScrollHeight &&
-          nextScrollHeight - viewport.scrollTop - viewport.clientHeight > 0
-        ) {
-          programmaticScrollRef.current = true;
-          viewport.scrollTop = nextScrollHeight;
-          lastScrollTopRef.current = viewport.scrollTop;
-          lastScrollHeightRef.current = nextScrollHeight;
-          lastClientHeightRef.current = viewport.clientHeight;
-          releaseAfterScroll(viewport, "auto");
+        if (nextScrollHeight > lastScrollHeight) {
+          idleFrames = 0;
+          if (nextScrollHeight - viewport.scrollTop - viewport.clientHeight > 0) {
+            programmaticScrollRef.current = true;
+            viewport.scrollTop = nextScrollHeight;
+            lastScrollTopRef.current = viewport.scrollTop;
+            lastScrollHeightRef.current = nextScrollHeight;
+            lastClientHeightRef.current = viewport.clientHeight;
+            releaseAfterScroll(viewport, "auto");
+          }
+        } else {
+          idleFrames += 1;
         }
         lastScrollHeight = nextScrollHeight;
+      } else {
+        idleFrames += 1;
       }
-      frame = requestAnimationFrame(hold);
+      // Pause polling when height settles; ResizeObserver wakes us immediately on new output.
+      if (idleFrames < 8) {
+        frame = requestAnimationFrame(hold);
+      } else {
+        frame = 0;
+      }
     };
+    const wake = () => {
+      idleFrames = 0;
+      if (!document.hidden && !frame) frame = requestAnimationFrame(hold);
+    };
+    wakeHoldRef.current = wake;
     const onVisibility = () => {
       if (document.hidden) {
         if (frame) { cancelAnimationFrame(frame); frame = 0; }
         return;
       }
-      if (!frame) frame = requestAnimationFrame(hold);
+      wake();
     };
     if (!document.hidden) frame = requestAnimationFrame(hold);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
+      wakeHoldRef.current = null;
       document.removeEventListener("visibilitychange", onVisibility);
       if (frame) cancelAnimationFrame(frame);
     };
@@ -607,7 +649,7 @@ export function MessageScroller({
         : new MutationObserver(scheduleRailSync);
     mutationObserver?.observe(content, {
       childList: true,
-      characterData: true,
+      characterData: railMessages !== "user",
       subtree: true,
     });
 
@@ -630,6 +672,8 @@ export function MessageScroller({
       if (releaseFrameRef.current) cancelAnimationFrame(releaseFrameRef.current);
       if (frameRef.current) cancelAnimationFrame(frameRef.current);
       if (railFrameRef.current) cancelAnimationFrame(railFrameRef.current);
+      if (activeRailFrameRef.current !== undefined) cancelAnimationFrame(activeRailFrameRef.current);
+      if (railTimerRef.current !== undefined) window.clearTimeout(railTimerRef.current);
     },
     [],
   );
@@ -716,13 +760,7 @@ export function MessageScroller({
         // person was reading moved down by that height. Following the output is ours to do (see
         // the effects above), and it does not need anchoring switched off. A registry sync would
         // drop this; it is why the line is written out.
-        "h-full overflow-y-auto overscroll-contain outline-none   ",
-        // The rail takes the scrollbar's place only while it is actually shown: with one message
-        // there is no rail, and hiding the scrollbar too would leave a long reply with no sign
-        // that it scrolls.
-        navigation === "rail" && railOverflowing
-          ? "[-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-          : "[scrollbar-gutter:stable]",
+        "h-full overflow-y-auto overscroll-contain outline-none scrollbar-hide",
         viewportClassName,
         navigation === "rail" && railOverflowing && (railLeft ? "pl-10" : "pr-10"),
       )}
@@ -785,6 +823,7 @@ export function MessageScroller({
         viewport
       )}
       {/* Back to the live edge, once the reader has scrolled away from it. */}
+      <OverlayScrollbar targetRef={viewportRef} onInteractStart={() => leaveLiveEdge(true)} />
       <AnimatePresence initial={false}>
         {showJump ? (
           <motion.div

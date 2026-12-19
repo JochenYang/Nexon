@@ -23,62 +23,118 @@ export function BrandMark({ className }: { className?: string }) {
 
 /**
  * The opening animation, as `desktop/build/nexon-animated.svg` draws it: the stroke is written in
- * one pass, the dot pops in, then the wordmark and its tagline appear. Reduced motion shows the
- * finished lockup at once.
+ * one pass, the dot pops in with slight overlap as the pen lifts, then the wordmark glides in.
+ * Reduced motion shows the finished lockup at once.
  *
- * The stroke is one round-capped path whose dash length is normalized with `pathLength`, so the
- * pen's tip is round from the first frame and nothing is swapped in when it stops. The earlier
- * version drew a flat-capped dash and replaced it with a round-capped copy at the end, after an
- * easing that wrote the last 200 ms at under a fifth of a pixel per frame: the pen crawled and
- * then the tip popped. The easing here still moves when the pen stops; the round dot a dash leaves
- * at its first point fades in over the first frames.
+ * The stroke is one round-capped path normalized with `pathLength` so the tip is round from the
+ * first frame and never swaps at the end. Its easing keeps smooth arrival speed through the final
+ * stem instead of stalling into sub-pixel steps, and the splash container is layer-isolated so
+ * background service hydration cannot hitch the final frames.
  */
+const SPLASH_HOLD_MS = 450;
+const SPLASH_FADE_MS = 500;
+const SPLASH_FALLBACK_START_MS = 2800;
+
 export function Splash({ tagline, onDone }: { tagline: string; onDone: () => void }) {
   const [gone, setGone] = useState(false);
   // The caller's `onDone` is a fresh arrow on every render; a ref keeps the timers from restarting.
   const done = useRef(onDone);
   done.current = onDone;
+  const exitingRef = useRef(false);
+  const timersRef = useRef<number[]>([]);
+
+  const scheduleExit = (holdMs: number, fadeMs = SPLASH_FADE_MS) => {
+    if (exitingRef.current) return;
+    exitingRef.current = true;
+    for (const id of timersRef.current) window.clearTimeout(id);
+    timersRef.current = [
+      window.setTimeout(() => setGone(true), holdMs),
+      window.setTimeout(() => done.current(), holdMs + fadeMs),
+    ];
+  };
+
   useEffect(() => {
     // Reduced motion shows the finished lockup at once, so it must not hold the app for the animation.
     const reduce = typeof window !== "undefined"
       && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
-    const first = setTimeout(() => setGone(true), reduce ? 250 : 2900);
-    const second = setTimeout(() => done.current(), reduce ? 600 : 3400);
+    if (reduce) {
+      scheduleExit(250, 350);
+    } else {
+      // Safety net when the window is hidden and CSS animations pause before firing `animationend`.
+      timersRef.current = [
+        window.setTimeout(() => scheduleExit(0), SPLASH_FALLBACK_START_MS),
+      ];
+    }
     return () => {
-      clearTimeout(first);
-      clearTimeout(second);
+      for (const id of timersRef.current) window.clearTimeout(id);
+      timersRef.current = [];
     };
   }, []);
+
   return (
     <div
+      style={{ contain: "strict" }}
       className={cn(
-        "fixed inset-0 z-50 flex items-center justify-center bg-paper transition-opacity duration-500",
+        "fixed inset-0 z-50 flex items-center justify-center bg-paper transition-opacity duration-500 transform-gpu will-change-[opacity]",
         "dark:bg-background",
         gone && "pointer-events-none opacity-0",
       )}
       aria-hidden="true"
     >
-      <svg viewBox="0 0 440 120" fill="none" className="h-24 w-auto text-ink dark:text-paper" role="img" aria-label="Nexon">
+      <svg
+        viewBox="0 0 440 120"
+        fill="none"
+        className="h-24 w-auto transform-gpu text-ink dark:text-paper"
+        role="img"
+        aria-label="Nexon"
+      >
         <style>{`
-          .nexon-draw { stroke-dasharray: 1; stroke-dashoffset: 1; opacity: 0; animation: nexon-draw 2s cubic-bezier(.4,0,.6,.9) 120ms forwards; }
-          .nexon-accent { opacity: 0; transform-box: fill-box; transform-origin: center; transform: scale(.72); animation: nexon-accent-in 260ms cubic-bezier(.2,.8,.2,1) 2.2s forwards; }
-          .nexon-wordmark { opacity: 0; animation: nexon-appear 420ms ease-out 2.42s forwards; }
+          .nexon-draw {
+            stroke-dasharray: 1;
+            stroke-dashoffset: 1;
+            opacity: 0;
+            will-change: stroke-dashoffset, opacity;
+            animation: nexon-draw 1.35s cubic-bezier(.38,.04,.58,.84) 80ms both;
+          }
+          .nexon-accent {
+            opacity: 0;
+            transform-box: fill-box;
+            transform-origin: center;
+            transform: scale(.65);
+            will-change: opacity, transform;
+            animation: nexon-accent-in 320ms cubic-bezier(.22,1,.36,1) 1.28s both;
+          }
+          .nexon-wordmark {
+            opacity: 0;
+            transform: translate3d(-6px, 0, 0);
+            will-change: opacity, transform;
+            animation: nexon-wordmark-in 420ms cubic-bezier(.22,1,.36,1) 1.38s both;
+          }
           @keyframes nexon-draw {
             0% { stroke-dashoffset: 1; opacity: 0 }
             4% { opacity: 1 }
             100% { stroke-dashoffset: 0; opacity: 1 }
           }
-          @keyframes nexon-accent-in { to { opacity: 1; transform: scale(1) } }
-          @keyframes nexon-appear { to { opacity: 1 } }
+          @keyframes nexon-accent-in {
+            to { opacity: 1; transform: scale(1) }
+          }
+          @keyframes nexon-wordmark-in {
+            to { opacity: 1; transform: translate3d(0, 0, 0) }
+          }
           @media (prefers-reduced-motion: reduce) {
-            .nexon-draw { animation: none; stroke-dashoffset: 0; opacity: 1 }
-            .nexon-accent, .nexon-wordmark { animation: none; opacity: 1; transform: none }
+            .nexon-draw { animation: none; stroke-dashoffset: 0; opacity: 1; will-change: auto }
+            .nexon-accent, .nexon-wordmark { animation: none; opacity: 1; transform: none; will-change: auto }
           }
         `}</style>
         <path className="nexon-draw" pathLength={1} d={STROKE} stroke="currentColor" strokeWidth="8.5" strokeLinecap="round" strokeLinejoin="round" />
         {/* This single coral dot is an intentional brand accent, not a stroke endpoint. */}
         <circle className="nexon-accent" cx="108" cy="94" r="3.5" fill={ACCENT} />
-        <g className="nexon-wordmark">
+        <g
+          className="nexon-wordmark"
+          onAnimationEnd={(event) => {
+            if (event.animationName === "nexon-wordmark-in") scheduleExit(SPLASH_HOLD_MS);
+          }}
+        >
           <text x="145" y="68" fill="currentColor" fontFamily={WORDMARK_FONT} fontSize="47" fontWeight="650" letterSpacing="-2.2">Nexon</text>
           <text x="148" y="94" fill="currentColor" className="text-tertiary" fontFamily={TAGLINE_FONT} fontSize="13" fontWeight="400" letterSpacing="1.1">{tagline}</text>
         </g>
