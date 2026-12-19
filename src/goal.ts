@@ -26,6 +26,12 @@ export interface GoalLimits {
   requests?: number;
 }
 
+/** Why the harness stopped the goal: which cap it reached, and when it noticed. */
+export interface GoalStop {
+  which: keyof GoalLimits;
+  at: number;
+}
+
 export interface Goal {
   objective: string;
   status: GoalStatus;
@@ -33,6 +39,8 @@ export interface Goal {
   usage: { seconds: number; tokens: number; requests: number };
   /** What must be true for the objective to count as done, from the person's request. */
   rubric?: string;
+  /** Set when a cap stopped the work; cleared when the person changes the budget or drops the goal. */
+  stop?: GoalStop;
   createdAt: number;
   updatedAt: number;
 }
@@ -70,6 +78,7 @@ export function readGoal(sessionDir: string): Goal | null {
     if (!objective.trim()) return null;
     const status: GoalStatus = raw.status === "paused" || raw.status === "complete" || raw.status === "blocked" ? raw.status : "active";
     const rubric = typeof raw.rubric === "string" ? cleanRubric(raw.rubric) : "";
+    const stop = sanitizeStop(raw.stop);
     return {
       objective,
       status,
@@ -80,6 +89,7 @@ export function readGoal(sessionDir: string): Goal | null {
         requests: nonNegative(raw.usage?.requests),
       },
       ...(rubric.trim() ? { rubric } : {}),
+      ...(stop ? { stop } : {}),
       createdAt: nonNegative(raw.createdAt),
       updatedAt: nonNegative(raw.updatedAt),
     };
@@ -90,6 +100,17 @@ export function readGoal(sessionDir: string): Goal | null {
 
 function nonNegative(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+/** A recorded stop is only a stop when it names one of the three caps and carries a time. */
+function sanitizeStop(value: unknown): GoalStop | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const row = value as Record<string, unknown>;
+  const which = row.which;
+  if (which !== "seconds" && which !== "tokens" && which !== "requests") return null;
+  const at = row.at;
+  if (typeof at !== "number" || !Number.isFinite(at) || at < 0) return null;
+  return { which, at };
 }
 
 /** A limit is a positive whole number of seconds, tokens or requests; anything else is not one. */
@@ -112,6 +133,9 @@ export function writeGoal(sessionDir: string, goal: Goal): Goal {
   const rubric = typeof goal.rubric === "string" ? cleanRubric(goal.rubric) : "";
   if (rubric.trim()) complete.rubric = rubric;
   else delete complete.rubric;
+  const stop = sanitizeStop(goal.stop);
+  if (stop) complete.stop = stop;
+  else delete complete.stop;
   const temp = `${goalPath(sessionDir)}.${process.pid}.tmp`;
   fs.writeFileSync(temp, JSON.stringify(complete, null, 2) + "\n", "utf8");
   fs.renameSync(temp, goalPath(sessionDir));
@@ -182,8 +206,12 @@ export function clearGoal(sessionDir: string): boolean {
   }
 }
 
-/** Adds one request's usage. A finished goal keeps its numbers but no longer moves. */
-export function addGoalUsage(sessionDir: string, tokens: number, elapsedMs: number): Goal | null {
+/**
+ * Adds one request's usage. A finished goal keeps its numbers but no longer moves. `requests`
+ * counts the model calls this usage stands for: one for a single call, more for a sub-agent whose
+ * whole run is charged to the conversation that started it.
+ */
+export function addGoalUsage(sessionDir: string, tokens: number, elapsedMs: number, requests = 1): Goal | null {
   const goal = readGoal(sessionDir);
   if (!goal || goal.status !== "active") return goal;
   return writeGoal(sessionDir, {
@@ -191,9 +219,55 @@ export function addGoalUsage(sessionDir: string, tokens: number, elapsedMs: numb
     usage: {
       seconds: goal.usage.seconds + Math.max(0, Math.round(elapsedMs / 1000)),
       tokens: goal.usage.tokens + Math.max(0, Math.round(tokens)),
-      requests: goal.usage.requests + 1,
+      requests: goal.usage.requests + Math.max(0, Math.round(requests)),
     },
   });
+}
+
+/** Records that a cap stopped the work, so the page can say why the goal is no longer running. */
+export function markGoalStopped(sessionDir: string, which: keyof GoalLimits): Goal | null {
+  const goal = readGoal(sessionDir);
+  if (!goal) return null;
+  return writeGoal(sessionDir, { ...goal, stop: { which, at: Date.now() } });
+}
+
+/** What the person's own budget change may say about each cap: a new cap, or `null` to remove it. */
+export interface GoalBudgetPatch {
+  seconds?: number | null;
+  tokens?: number | null;
+  requests?: number | null;
+}
+
+/**
+ * The person's own change to the caps, and the only way a cap can go up or be removed. The usage
+ * already spent stays as it is: a larger budget is more room, never a refund. A goal that is
+ * finished cannot be re-budgeted. Anything that is not a positive number (or `null`) is refused
+ * rather than read as a cap.
+ */
+export function relaxGoalBudget(
+  sessionDir: string,
+  patch: GoalBudgetPatch,
+): { goal: Goal | null; moved: boolean; error?: string } {
+  const goal = readGoal(sessionDir);
+  if (!goal) return { goal: null, moved: false, error: "no-goal" };
+  if (goal.status === "complete") return { goal, moved: false, error: "complete" };
+  const keys = Object.keys(patch) as Array<keyof GoalLimits>;
+  if (keys.length === 0) return { goal, moved: false, error: "empty" };
+  const limits: GoalLimits = { ...goal.limits };
+  for (const key of keys) {
+    const value = patch[key];
+    if (value === null) {
+      delete limits[key];
+      continue;
+    }
+    if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+      return { goal, moved: false, error: `invalid-${key}` };
+    }
+    limits[key] = Math.min(Math.floor(value), LIMIT_CEILINGS[key]);
+  }
+  const next: Goal = { ...goal, limits };
+  delete next.stop;
+  return { goal: writeGoal(sessionDir, next), moved: true };
 }
 
 /** Which cap the goal has reached, if any. A cap is a stop, not a question. */

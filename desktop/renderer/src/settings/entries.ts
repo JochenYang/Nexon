@@ -300,6 +300,9 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["usageCardSessions", ["usage", "session", "tokens", "会话", "消耗"]],
   ]),
   ...page("sessions", "tools.tsx", [
+    ["cardSideQuestions", ["side", "question", "branch", "旁路", "提问"]],
+    ["sideQuestions", ["side", "question", "branch", "旁路", "提问"], "cardSideQuestions"],
+    ["sideQuestionsHint", ["side", "question", "branch", "旁路", "提问"], "cardSideQuestions"],
     ["cardArchived", ["archive", "conversation", "归档", "会话"]],
     ["archivedDelete", ["archive", "delete", "remove", "归档", "删除"], "cardArchived"],
     ["cardWorkspaces", ["workspace", "folder", "工作区"]],

@@ -2,19 +2,38 @@
 
 /** The Context panel: what the session's transcript is made of, and what it costs. */
 
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { Table, type TableColumn } from "@/components/motion/table";
+import { cn } from "@/lib/utils";
 import { api } from "../api";
 import { PanelEmpty, PanelError, PanelLoading, useAsync } from "./shared";
 import { usePanelStrings } from "./use-panel-strings";
 
 type ContextItem = { kind: string; chars: number; tokens: number; text: string };
 
+/** What this turn's injection surface carried, as the session state reports it. */
+export interface InjectionView {
+  added: number;
+  total: number;
+  full: boolean;
+  addedEntries: string[];
+  entries: string[];
+}
+
 const ROW_HEIGHT = 56;
 const TABLE_HEIGHT = 420;
 
-export function ContextPanel({ sessionId, refreshKey = 0 }: { sessionId: string; refreshKey?: number }) {
+export function ContextPanel({
+  sessionId,
+  refreshKey = 0,
+  injection,
+}: {
+  sessionId: string;
+  refreshKey?: number;
+  injection?: InjectionView;
+}) {
   const { t } = usePanelStrings();
+  const [showEntries, setShowEntries] = useState(false);
   const state = useAsync(() => api.context(sessionId), [sessionId, refreshKey]);
   const items = state.data?.items ?? [];
 
@@ -53,6 +72,46 @@ export function ContextPanel({ sessionId, refreshKey = 0 }: { sessionId: string;
   const usedTokens = state.data.shown ?? state.data.tokens;
   return (
     <div className="flex flex-col gap-2">
+      {/* What this turn's injection reported: which entries are new since the last turn. The
+          request itself always carries the whole index, so a cleared baseline only means every
+          entry counts as new. */}
+      {injection ? (
+        <div data-testid="context-injection" className="rounded-md border border-border px-2 py-1.5">
+          <div className="flex items-center gap-2">
+            <span className="min-w-0 flex-1 truncate text-caption text-tertiary">
+              {t("contextInjectionAdded", { count: injection.added })}
+              {injection.full ? ` · ${t("contextInjectionFull")}` : ""}
+              {` · ${t("contextInjectionTotal", { count: injection.total })}`}
+            </span>
+            {injection.entries.length > 0 ? (
+              <button
+                type="button"
+                data-testid="context-injection-toggle"
+                aria-expanded={showEntries}
+                className="shrink-0 text-caption underline underline-offset-2 outline-none"
+                onClick={() => setShowEntries((open) => !open)}
+              >
+                {t(showEntries ? "contextInjectionHide" : "contextInjectionShow")}
+              </button>
+            ) : null}
+          </div>
+          {showEntries ? (
+            <ul data-testid="context-injection-entries" className="mt-1 flex flex-col gap-0.5">
+              {injection.entries.map((entry, index) => (
+                <li
+                  key={`${index}-${entry}`}
+                  className={cn(
+                    "truncate text-caption",
+                    injection.addedEntries.includes(entry) ? "text-foreground" : "text-tertiary",
+                  )}
+                >
+                  {entry}
+                </li>
+              ))}
+            </ul>
+          ) : null}
+        </div>
+      ) : null}
       <p className="text-caption tabular-nums text-tertiary">
         {state.data.window > 0
           ? t("contextUsage", { used: usedTokens, total: state.data.window })

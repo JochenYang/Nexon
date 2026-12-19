@@ -22,7 +22,7 @@ function statusKey(status: BackgroundTaskRow["status"]): string {
   }
 }
 
-export function TasksPanel({ sessionId }: { sessionId: string }) {
+export function TasksPanel({ sessionId, confirming = false }: { sessionId: string; confirming?: boolean }) {
   const { t } = usePanelStrings();
   const [rows, setRows] = useState<BackgroundTaskRow[]>([]);
   const [loaded, setLoaded] = useState(false);
@@ -70,7 +70,9 @@ export function TasksPanel({ sessionId }: { sessionId: string }) {
   }, [sessionId, openId, openTaskRunning]);
 
   if (!loaded) return null;
-  if (rows.length === 0) return <PanelEmpty>{t("tasksEmpty")}</PanelEmpty>;
+  // A turn that just ended may still be registering what it started, so an empty list is not yet
+  // an answer: the barrier says so instead of showing "no task".
+  if (rows.length === 0) return <PanelEmpty>{t(confirming ? "tasksConfirming" : "tasksEmpty")}</PanelEmpty>;
 
   return (
     <div data-testid="tasks-panel" className="flex flex-col gap-1">
@@ -92,6 +94,11 @@ export function TasksPanel({ sessionId }: { sessionId: string }) {
                   {row.id} · {status}{row.exitCode !== undefined ? ` · ${t("taskExit", { code: row.exitCode })}` : ""} · {duration}s
                 </span>
               </button>
+              {/* A task that ended without its notice reaching the conversation says so here, so a
+                  notice nobody was told about is never mistaken for one that was delivered. */}
+              {row.status !== "running" && row.notified === false ? (
+                <span data-testid="task-undelivered" className="shrink-0 text-caption text-pen-pink">{t("taskUndelivered")}</span>
+              ) : null}
               {row.status === "running" ? (
                 <Button
                   variant="secondary"

@@ -1641,6 +1641,16 @@ export function DataPage({ overview, settings, session, change, section }: {
     <>
       {show("sessions") ? (
         <>
+          <Card title={t("cardSideQuestions")}>
+            <Row label={t("sideQuestions")} hint={t("sideQuestionsHint")}>
+              <Switch
+                checked={settings.side_questions === true}
+                ariaLabel={t("sideQuestions")}
+                data-testid="side-questions"
+                onCheckedChange={(on) => change?.("side_questions", on)}
+              />
+            </Row>
+          </Card>
           <Card title={t("cardArchived")}>
         {archived === null ? null : archived.length === 0 ? <Empty>{t("archivedEmpty")}</Empty> : archived.map((row) => (
           <Row key={row.id} label={row.title || t("archivedUntitled")} hint={row.project}>

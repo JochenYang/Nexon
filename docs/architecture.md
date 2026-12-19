@@ -100,6 +100,15 @@ to the trash rather than erasing it.
 Text can be selected in the conversation and the terminal, where there is something to copy, and
 nowhere else.
 
+A **side question** is a hidden branch of the conversation: it copies the pinned boundary prefix
+(the same boundary definition a fork uses), runs its own turn, and never writes into the
+conversation it was asked from — the running turn is not interrupted. A boundary that is missing or
+incomplete is refused; the branch never falls back to an older prefix. One conversation has at most
+one branch, and asking again replaces it rather than resuming it. The branch does not inherit the
+review advisor, is filtered out of every session list on the service side, and closing its panel
+deletes it. `side_questions` (Settings → Sessions, off by default) shows the entry beside the
+composer; the panel says whether the parent turn is running.
+
 How the service's stream of events becomes the rows on screen is one module,
 `desktop/renderer/src/lib/thread-items.ts`: it owns the row model and the reducer that folds an
 event into it, and the page only draws what the reducer returns. What a row means is therefore
@@ -359,6 +368,28 @@ preferences (mode, task notices, sound) live on the separate **Notifications** s
 window and awaits service shutdown (with a force-exit deadline), so Electron and the local
 service exit cleanly even after a notice was shown.
 
+A completion notice does not mark its task consumed: only reading the output explicitly, or a
+foreground hand-over, writes that latch, and the latch is persisted, so a notice is delivered at
+most once even across a restart. A task the person stopped never wakes the conversation again; its
+notice stays undelivered and the panel says so. Notices are rate-limited per conversation and a
+failed delivery retries and then cools down; undelivered notices are kept on disk, so a restart
+does not lose them. Session state carries `tasks { running, undelivered, confirming }`: right
+after a turn ends `confirming` is set, and the panel says it is still confirming instead of
+showing no task at all.
+
+### Goals and their budget
+
+A goal is an objective that outlives one turn, with caps on seconds, tokens and model requests
+(`src/goal.ts`). Every model call the goal pays for counts against it: the main loop, reviews,
+compaction summaries in every shape, session naming, memory extraction, and the sub-agents' own
+usage. When a cap is reached the harness delivers one closing turn — no tools are offered and none
+are run, so the model can only say what was done, what was not, and why it stopped. Raising a cap
+takes a person: `POST /api/sessions/:id/goal/budget` (the goal bar's budget editor) is the only way
+to loosen one, the model's `goal` tool can only tighten, and an automatic continuation, a
+scheduled run, a sub-agent or a background notice can never change it. Session state carries
+`goalStop` — which cap stopped the last turn, and when — and it clears when the person changes the
+budget or drops the goal.
+
 ### Provider resilience & context management
 
 **Streaming reconnection.** If an SSE stream drops mid-response, the accumulated text and
@@ -410,6 +441,17 @@ model writes the summary, the request reuses the main request's prefix where it 
 that refuses that shared-prefix shape gets the same summary request isolated and retried. The
 compaction event says whether the prefix was reused, and `compact_model` (Settings → General)
 picks the model that writes summaries; empty follows the conversation's model.
+
+**What a turn is told.** Every turn carries the whole memory index and the team prompt block, so an
+entry never depends on having been read earlier. Beside them the kernel keeps a baseline of what
+was already delivered: it moves only once the block *and* the user message after it are both in the
+transcript, so a model that never saw a change is told again on the next turn. Any compaction, a
+retraction, a transcript reset, an adopted external edit and a fresh fork clear the baseline, and
+every entry counts as new again. The baseline lives with the session record, so it survives a
+restart. Session state carries `injection { added, total, full, addedEntries, entries }`, which the
+Context panel shows as "N new since the last turn" — with "baseline reset" when the whole set
+counts as new — and every entry one click away. Sending only the changes would need the change
+block to be kept in the transcript; until it is, the request stays whole.
 
 ## Security
 

@@ -25,10 +25,19 @@ export interface SessionRecord {
   /** The project this session is listed under, or null for "No project". */
   project: string | null;
   /**
-   * `assistant` marks the one long-lived session that belongs to no project. A record without it is
-   * an ordinary conversation; the field is never written as anything else.
+   * `assistant` marks the one long-lived session that belongs to no project. `side` marks a hidden
+   * branch opened beside a running conversation; it is filtered out of every surface the service
+   * lists. A record without it is an ordinary conversation.
    */
-  kind?: "assistant";
+  kind?: "assistant" | "side";
+  /** The conversation a `side` branch was opened beside. */
+  side_of?: string;
+  /**
+   * What the injected state of this conversation already carried (the memory entries and the team
+   * block the model read). Null means the next turn sends everything. Cleared whenever the history
+   * it was delivered into is rewritten.
+   */
+  injection_baseline?: { memory: string[]; team: string | null } | null;
   /** Milliseconds since the epoch. */
   created: number;
   updated: number;
@@ -794,7 +803,7 @@ export class SessionStore {
     return path.join(this.dir(id), "info.json");
   }
 
-  create(cwd: string, project: string | null = cwd, extra: { kind?: "assistant"; title?: string; titleLocked?: boolean } = {}): SessionRecord {
+  create(cwd: string, project: string | null = cwd, extra: { kind?: "assistant" | "side"; title?: string; titleLocked?: boolean } = {}): SessionRecord {
     const id = `${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
     const now = Date.now();
     const record: SessionRecord = {
@@ -892,6 +901,8 @@ export interface Settings {
   review_every_steps?: number | null;
   /** Whether approval questions are first judged by the reviewer model; absent means off. */
   auto_review_approvals?: boolean | null;
+  /** Whether a question may be asked beside a running conversation (a side branch); off by default. */
+  side_questions?: boolean | null;
   model?: string | null;
   /** Default provider profile id, as listed by `GET /api/providers`. */
   provider?: string | null;
@@ -1020,7 +1031,7 @@ const SETTINGS_KEYS = new Set([
   "keybindings", "update_channel", "update_url", "subagents", "subagent_overrides",
   "permission_rules", "tool_policies", "computer_enabled", "browser_enabled", "browser_backend", "developer_mode",
   "review_model", "review_provider", "review_mode", "review_every_steps", "auto_review_approvals",
-  "token_budget",
+  "token_budget", "side_questions",
 ]);
 
 export function settingsPath(home = nexonHome()): string {

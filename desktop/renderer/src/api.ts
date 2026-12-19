@@ -211,6 +211,12 @@ export interface SessionState {
   toolWindow?: { id: string; frozen: boolean };
   /** Whether the last compaction's summary request started with the main request's prefix. */
   prefixReused?: boolean;
+  /** Why a turn was stopped for the goal's budget, and when; null when nothing was. */
+  goalStop?: { which: "seconds" | "tokens" | "requests"; at: number } | null;
+  /** Background tasks: how many run, how many carry a notice nobody has been told about, and whether the count is still being confirmed. */
+  tasks?: { running: number; undelivered: number; confirming: boolean };
+  /** What this turn's injection surface carried: the new entries, the entries in force, and whether it was a full send. */
+  injection?: { added: number; total: number; full: boolean; addedEntries: string[]; entries: string[] };
 }
 
 /** Team membership of one session. A Lead has `role: "lead"`; a Worker names its team and lead. */
@@ -961,6 +967,10 @@ export interface BackgroundTaskRow {
   exitCode?: number;
   status: "running" | "exited" | "stopped" | "failed" | "interrupted";
   stopReason?: string;
+  /** True once the output was read or handed over in the foreground; an automatic notice does not set it. */
+  delivered?: boolean;
+  /** True once the completion notice reached the conversation. */
+  notified?: boolean;
 }
 
 export const api = {
@@ -1001,6 +1011,16 @@ export const api = {
   /** Pauses, resumes or drops this conversation's goal; the answer carries the fresh state. */
   goalAction: (id: string, action: "pause" | "resume" | "clear") =>
     request<{ ok: true; state: SessionState }>(`/api/sessions/${id}/goal/${action}`, {}),
+  /** Changes the goal's caps; only the person can, and `null` clears one cap. */
+  goalBudget: (id: string, limits: { seconds?: number | null; tokens?: number | null; requests?: number | null }) =>
+    request<{ ok: true; state: SessionState }>(`/api/sessions/${id}/goal/budget`, limits),
+  /** Asks a side question on a hidden branch of this conversation; the running turn is not touched. */
+  sideAsk: (id: string, question: string, before?: number) =>
+    request<{ id: string }>(`/api/sessions/${id}/side`, before === undefined ? { question } : { question, before }),
+  /** The side branch this conversation has, and what its parent turn is doing. */
+  side: (id: string) => request<{ id: string | null; parent: { id: string; busy: boolean } }>(`/api/sessions/${id}/side`),
+  /** Drops the side branch; closing the panel is what calls this. */
+  sideClose: (id: string) => request<{ ok: true }>(`/api/sessions/${id}/side`, {}, "DELETE"),
   /** The SSH hosts this computer already knows, from the person's own ssh configuration. */
   sshHosts: () => request<{ hosts: { alias: string; source: string }[] }>("/api/ssh-hosts"),
   /** Assigns a session to an SSH host, or takes it back to this computer with an empty alias. */

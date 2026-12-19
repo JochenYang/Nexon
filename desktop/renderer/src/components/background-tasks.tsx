@@ -36,7 +36,10 @@ export function BackgroundTasksStatusChip({ sessionId, onOpen }: { sessionId?: s
   }, [sessionId]);
 
   const running = rows.filter((row) => row.status === "running").length;
-  if (running === 0) return null;
+  // A task that ended without its notice reaching the conversation keeps the chip up: the count of
+  // what nobody was told is as much a reason to look as the count of what is still running.
+  const undelivered = rows.filter((row) => row.status !== "running" && row.notified === false).length;
+  if (running === 0 && undelivered === 0) return null;
   return (
     <li>
       <Button
@@ -44,11 +47,18 @@ export function BackgroundTasksStatusChip({ sessionId, onOpen }: { sessionId?: s
         variant="ghost"
         data-testid="tasks-chip"
         data-count={running}
+        data-undelivered={undelivered}
         onClick={onOpen}
         className="h-6 gap-1.5 rounded-full bg-muted pl-1.5 pr-2 text-caption text-foreground hover:bg-hover"
       >
-        <LoaderCircle className="size-3.5 animate-spin text-tertiary motion-reduce:animate-none" aria-hidden="true" />
-        <span>{t(running === 1 ? "taskRunningOne" : "taskRunningOther", { count: running })}</span>
+        {running > 0 ? (
+          <LoaderCircle className="size-3.5 animate-spin text-tertiary motion-reduce:animate-none" aria-hidden="true" />
+        ) : null}
+        <span>
+          {running > 0 ? t(running === 1 ? "taskRunningOne" : "taskRunningOther", { count: running }) : null}
+          {running > 0 && undelivered > 0 ? " · " : null}
+          {undelivered > 0 ? t(undelivered === 1 ? "taskUndeliveredOne" : "taskUndeliveredOther", { count: undelivered }) : null}
+        </span>
         <ChevronRight className="size-3 text-tertiary" aria-hidden="true" />
       </Button>
     </li>

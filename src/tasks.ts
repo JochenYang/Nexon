@@ -24,6 +24,19 @@ export interface BackgroundTaskRecord {
   exitCode?: number;
   status: BackgroundTaskStatus;
   stopReason?: BackgroundTaskStopReason;
+  /**
+   * The consumption latch: true once the model read this task's output itself (`task` tool
+   * `output`) or took it in the foreground (`wait`). An automatic completion never writes it, and
+   * a task that carries it is not announced again. Absent means nobody consumed it yet — and on a
+   * record written before this field existed, that it was never asked about.
+   */
+  delivered?: boolean;
+  /**
+   * Whether the completion notice was delivered. False is written when a task ends and its notice
+   * is still owed (including a task the person stopped: that notice is kept, not dropped); true
+   * once it was. Absent means no notice was ever owed — an old record is never backfilled.
+   */
+  notified?: boolean;
 }
 
 export interface BackgroundTaskSummary extends BackgroundTaskRecord {
@@ -227,6 +240,9 @@ export class BackgroundTaskManager {
     live.record.exitCode = exitCode;
     live.record.status = status;
     live.record.stopReason = live.record.stopReason ?? (status === "exited" ? "exited" : status === "stopped" ? "stopped_by_user" : "exited");
+    // An ended task whose completion nobody consumed owes a notice; one whose output was already
+    // read owes none. A record that was never asked about stays that way: nothing is backfilled.
+    if (live.record.delivered !== true && live.record.notified === undefined) live.record.notified = false;
     try { live.stream?.end(); } catch { /* already closed */ }
     live.child = null;
     this.persist();
@@ -264,11 +280,48 @@ export class BackgroundTaskManager {
     return { ok: true, task: { ...live.record }, text: text || "(no output yet)" };
   }
 
+  /**
+   * The consumption latch: the model read this task's output itself, so its completion needs no
+   * announcement. Only an explicit read (`task` tool `output`) or a foreground delivery (`wait`)
+   * reaches here; the page reading the log does not consume anything. The latch is persisted, so a
+   * restart cannot announce the same completion twice.
+   */
+  consume(id: string): boolean {
+    const live = this.tasks.get(id);
+    if (!live) return false;
+    if (live.record.delivered === true) return true;
+    live.record.delivered = true;
+    this.persist();
+    return true;
+  }
+
+  /** The completion notice of this task was delivered; it is never delivered again. */
+  markNotified(id: string): boolean {
+    const live = this.tasks.get(id);
+    if (!live) return false;
+    if (live.record.notified === true) return true;
+    live.record.notified = true;
+    this.persist();
+    return true;
+  }
+
+  /** Ended tasks whose completion notice is still owed, oldest first. */
+  undelivered(): BackgroundTaskRecord[] {
+    return [...this.tasks.values()]
+      .map((live) => ({ ...live.record }))
+      .filter((row) => row.status !== "running" && row.notified === false && row.delivered !== true)
+      .sort((a, b) => (a.endedAt ?? a.startedAt) - (b.endedAt ?? b.startedAt));
+  }
+
   /** Wait until a task ends or `timeoutMs` elapses; resolves with its record. */
   async wait(id: string, timeoutMs: number, signal?: AbortSignal): Promise<BackgroundTaskRecord | null> {
     const live = this.tasks.get(id);
     if (!live) return null;
-    if (live.record.status !== "running") return { ...live.record };
+    if (live.record.status !== "running") {
+      // A foreground wait delivers the completion, however it ended.
+      this.consume(id);
+      return { ...live.record };
+    }
     return await new Promise((resolve) => {
       let done = false;
       const finish = (): void => {
@@ -276,6 +329,7 @@ export class BackgroundTaskManager {
         done = true;
         clearTimeout(timer);
         signal?.removeEventListener("abort", onAbort);
+        if (live.record.status !== "running") this.consume(id);
         resolve({ ...live.record });
       };
       const onAbort = (): void => finish();

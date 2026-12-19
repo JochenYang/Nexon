@@ -266,6 +266,8 @@ export function searchSessionsDetailed(home: string, query: string, opts: Search
       continue;
     }
     if (info.archived === true && !includeArchived) continue;
+    // A hidden side branch is not a conversation the person can search.
+    if (info.kind === "side") continue;
     const title = typeof info.title === "string" && info.title.trim() ? info.title : id;
     const fallbackAt =
       (typeof info.updated === "number" && Number.isFinite(info.updated) ? info.updated : 0) ||

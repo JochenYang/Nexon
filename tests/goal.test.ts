@@ -140,7 +140,9 @@ test("a goal is set through the tool, shown at the end of the next call, and a s
   });
   try {
     const result = await agent.run();
-    assert.equal(calls, 2, "the cap was reached before the next request was made");
+    // The spent cap ends the turn, but not without one tool-less call that writes the account of
+    // the work; nothing that call asks for is run.
+    assert.equal(calls, 3, "the cap was reached before the next request was made, and one wrap-up call followed");
     assert.match(result.reply, /goal reached its model requests cap \(1 of 1\)/);
     assert.match(seen[1]?.last ?? "", /finish the report/, "the next call ends with the goal block");
     assert.equal(seen[1]?.system.includes("finish the report"), false,

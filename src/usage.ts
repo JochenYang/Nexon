@@ -316,7 +316,8 @@ export function aggregateUsage(
   const selectedDate = typeof opts.date === "string" && parseDateKey(opts.date) ? opts.date : null;
   const nowMs = opts.now ?? Date.now();
 
-  const records: SessionRecord[] = store.list();
+  // A hidden side branch spends inside the conversation it was opened beside; it is not a row here.
+  const records: SessionRecord[] = store.list().filter((record) => record.kind !== "side");
   const cacheFile = path.join(store.home, "usage-cache.json");
   const cache = readCache(cacheFile);
   const nextCache: UsageCacheFile = { version: CACHE_VERSION, sessions: {} };

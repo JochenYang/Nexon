@@ -10,7 +10,7 @@ import {
   SessionStore, atomicWriteJson, checkWorkdirPath, loadSettings, saveSettings, nexonHome, isQuarantined, isTrusted,
   isScratch, sameFolder, trustFolder, withFileLock, disabledTools, enabledSkills, canonicalPath,
 } from "./session.js";
-import { forkSession, ForkError } from "./fork.js";
+import { createSideSession, forkSession, ForkError } from "./fork.js";
 import { Transcript } from "./transcript.js";
 import { overlapMessage, workdirOverlapsHome } from "./unattended.js";
 import { MemoryStore, MemoryError } from "./memory.js";
@@ -1201,14 +1201,24 @@ export class WebHub {
 
   /** The conversations put away, newest first: what the settings page offers to restore or delete. */
   archived(): SessionRow[] {
-    return this.store.list()
+    return this.listed()
       .filter((record) => record.archived)
       .sort((a, b) => b.updated - a.updated)
       .map((record) => this.row(record));
   }
 
+  /** Every session the page may list. A hidden side branch is not one of them. */
+  private listed(): ReturnType<SessionStore["list"]> {
+    return this.store.list().filter((record) => record.kind !== "side");
+  }
+
+  /** The hidden side branch opened beside this conversation, when one exists. */
+  sideSessionId(parentId: string): string | null {
+    return this.store.list().find((record) => record.kind === "side" && record.side_of === parentId)?.id ?? null;
+  }
+
   private projectRows(cwd: string | null): { path: string | null; name: string; missing: boolean; sessions: SessionRow[]; count: number; archived: number } {
-    const all = this.store.list();
+    const all = this.listed();
     const inProject = all.filter((s) => (cwd === null ? s.project === null : s.project === cwd));
     const loose = inProject.filter((s) => !s.archived).sort((a, b) => Number(b.pinned) - Number(a.pinned));
     const archived = inProject.filter((s) => s.archived).length;
@@ -1229,7 +1239,7 @@ export class WebHub {
       .map((p) => this.projectRows(p))
       .filter((p) => p.count || p.archived || fs.existsSync(p.path ?? ""));
     const noProject = this.projectRows(null);
-    const pinned = this.store.list()
+    const pinned = this.listed()
       .filter((s) => s.pinned && !s.archived)
       .map((s) => this.row(s));
     return {
@@ -1354,6 +1364,9 @@ export class WebHub {
           && (s.model_retry_budget_s === 0 || (s.model_retry_budget_s >= 10 && s.model_retry_budget_s <= 86_400))
           ? s.model_retry_budget_s
           : null,
+        // The entry beside the composer only shows when this reads as on, so the stored value has
+        // to travel with the settings the page reads; a hand-edited value of another shape is off.
+        side_questions: s.side_questions === true,
         // The built-in search endpoint. The key is not here: it is in the credential store, and
         // the page asks for its status separately. A value written into `settings.json` by hand
         // is shown with any credential-shaped parameter's value hidden.
@@ -2481,6 +2494,13 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
     });
   }
 
+  if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "side" && parts.length === 4) {
+    // The side branch opened beside this conversation, if any, and whether the parent is running.
+    const id = parts[2];
+    if (!hub.store.get(id)) return json(res, 404, { error: "No such session." });
+    return json(res, 200, { id: hub.sideSessionId(id), parent: { id, busy: hub.isBusy(id) } });
+  }
+
   if (parts[0] === "api" && parts[1] === "sessions" && parts.length === 3) {
     const c = session(parts[2]);
     // The read carries what a running turn has produced so far, and the number of the last event
@@ -3004,7 +3024,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       "code_font_size", "terminal_font", "reduce_motion", "density",
       "keybindings", "update_channel", "update_url", "computer_enabled", "browser_enabled", "browser_backend", "developer_mode",
       "review_model", "review_provider", "review_mode", "review_every_steps", "auto_review_approvals",
-      "token_budget", "tool_policies", "close_action",
+      "token_budget", "tool_policies", "close_action", "side_questions",
     ]);
     if (key === "tool_policies") {
       try {
@@ -3538,10 +3558,36 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     return json(res, 404, { error: "Not found." });
   }
 
-  // The goal bar's own actions: pause, resume or drop this conversation's goal.
+  // The goal bar's own actions: pause, resume or drop this conversation's goal, and the person's
+  // own change to its budget.
   if (parts[0] === "api" && parts[1] === "sessions" && parts.length === 5 && parts[3] === "goal") {
     const c = session(parts[2]);
     const action = parts[4];
+    if (action === "budget") {
+      // Only a request the person made reaches here, and it is the one way a cap can go up. A
+      // number that is not positive is refused rather than read as a cap; `null` removes that cap.
+      if (!data || typeof data !== "object" || Array.isArray(data)) {
+        return json(res, 400, { ok: false, code: "budget-invalid", error: "A budget change needs an object naming at least one cap." });
+      }
+      const patch: Record<string, number | null> = {};
+      for (const key of ["seconds", "tokens", "requests"] as const) {
+        if (!(key in data)) continue;
+        const value = (data as Record<string, unknown>)[key];
+        if (value !== null && (typeof value !== "number" || !Number.isFinite(value) || value <= 0)) {
+          return json(res, 400, { ok: false, code: "budget-invalid", error: `The ${key} cap must be a positive number, or null to remove it.` });
+        }
+        patch[key] = value as number | null;
+      }
+      if (Object.keys(patch).length === 0) {
+        return json(res, 400, { ok: false, code: "budget-empty", error: "Name at least one cap to change." });
+      }
+      const result = c.setGoalBudget(patch);
+      if (result.ok) return json(res, 200, { ok: true, state: c.state() });
+      const message = result.code === "no-goal" ? "This conversation has no goal."
+        : result.code === "complete" ? "A finished goal cannot be given a new budget."
+          : "The budget could not be changed.";
+      return json(res, result.code === "no-goal" || result.code === "complete" ? 409 : 400, { ok: false, code: result.code, error: message });
+    }
     if (action !== "pause" && action !== "resume" && action !== "clear") {
       return json(res, 404, { error: "Not found." });
     }
@@ -3631,6 +3677,38 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
         return json(res, 200, forked);
       } catch (err) {
         if (err instanceof ForkError) return json(res, err.status, { error: err.message });
+        throw err;
+      }
+    }
+    // A question asked beside a conversation that may still be running. It opens a hidden branch
+    // of its own, so the parent's turn goes on and nothing said here enters the parent's history.
+    if (action === "side") {
+      if (loadSettings(hub.store.home).side_questions !== true) {
+        return json(res, 403, {
+          ok: false,
+          code: "side-questions-off",
+          error: "Side questions are switched off; turn them on in Settings to ask beside a running conversation.",
+        });
+      }
+      const parentRecord = hub.store.get(parts[2]);
+      if (!parentRecord) return json(res, 404, { ok: false, code: "not-found", error: "No such session." });
+      if (parentRecord.kind === "assistant" || parentRecord.kind === "side") {
+        return json(res, 400, { ok: false, code: "side-refused", error: "Only an ordinary conversation can be asked beside." });
+      }
+      const question = typeof data.question === "string" ? data.question.trim() : "";
+      if (!question) return json(res, 400, { ok: false, code: "side-empty", error: "A side question needs a question." });
+      // One branch per conversation: asking again replaces the old one rather than resuming it.
+      const existing = hub.sideSessionId(parts[2]);
+      if (existing) hub.deleteSession(existing);
+      try {
+        const created = createSideSession(hub.store, parts[2], data.before);
+        hub.invalidateSessionFolders();
+        const side = hub.controller(created.id);
+        if (!side) return json(res, 500, { ok: false, error: "The side branch could not be opened." });
+        side.send(question, "queue");
+        return json(res, 200, { id: created.id, parent: { id: parts[2], busy: hub.isBusy(parts[2]) } });
+      } catch (err) {
+        if (err instanceof ForkError) return json(res, err.status, { ok: false, code: "side-refused", error: err.message });
         throw err;
       }
     }
@@ -4008,6 +4086,17 @@ async function del(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   if (parts[0] === "api" && parts[1] === "plugins" && parts.length === 3) {
     await bodyOf(req).catch(() => undefined);
     return json(res, 200, await pluginRemove(hub, parts[2]));
+  }
+  if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "side" && parts.length === 4) {
+    // The person closes the side branch; the conversation it was opened beside is untouched.
+    await bodyOf(req).catch(() => undefined);
+    const id = parts[2];
+    const existing = hub.sideSessionId(id);
+    if (!existing) return json(res, 200, { ok: true, id: null });
+    const removed = hub.deleteSession(existing);
+    if (!removed.ok) return json(res, 400, removed);
+    hub.invalidateSessionFolders();
+    return json(res, 200, { ok: true, id: null });
   }
   if (parts[0] === "api" && parts[1] === "sessions" && parts.length === 3 && parts[2]) {
     // The page deletes a conversation with DELETE; the assistant session refuses with a code the

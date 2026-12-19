@@ -6,7 +6,7 @@ import type { BackgroundTaskManager } from "./tasks.js";
 import { environmentContextText } from "./environment.js";
 import { instructionContextText } from "./instructions.js";
 import { parseCodeArguments, runCodeProgram } from "./code-runner.js";
-import { addGoalUsage, budgetMessage, clearGoal, editGoal, goalBlock, goalBudgetReached, readGoal, sanitizeLimits, setGoalPaused, writeGoal } from "./goal.js";
+import { addGoalUsage, budgetMessage, clearGoal, editGoal, goalBlock, goalBudgetReached, markGoalStopped, readGoal, sanitizeLimits, setGoalPaused, writeGoal } from "./goal.js";
 import { loadConfig, newMeta, costOf, statusLine } from "./config.js";
 import { FallbackProvider, OpenAIChatProvider, OpenAIJsonProvider, type Provider } from "./provider.js";
 import { providerForResolved } from "./providers/factory.js";
@@ -53,7 +53,7 @@ import { isReadOnlyToolCall } from "./policy.js";
 import { websearchEnabled } from "./tools/search/config.js";
 import type { Config, ChatMessage, ContentPart, Meta, ModelReply, RequestPrefix, RunResult, ToolCall, Usage } from "./types.js";
 import type { MemoryScope, } from "./memory.js";
-import { redactSecrets } from "./memory.js";
+import { MemoryStore, redactSecrets } from "./memory.js";
 import { artifactReceiptText, artifactFailureText, writeArtifact, type ArtifactReceipt } from "./artifacts.js";
 import {
   appendTraceLine,
@@ -181,6 +181,11 @@ export interface AgentOptions {
   memoryScope?: MemoryScope;
   /** `assistant` adds the assistant's own tools; absent is an ordinary conversation. */
   sessionKind?: "assistant";
+  /**
+   * This run is a hidden side branch beside another conversation: it inherits no reviewer (the
+   * `review` tool is not offered and the prompt says nothing about one).
+   */
+  sideBranch?: boolean;
   /** The scheduler behind the assistant's `schedule` tool. */
   scheduler?: Scheduler;
   /**
@@ -244,6 +249,39 @@ export interface AgentOptions {
   renderWidget?: boolean;
   /** The conversation's background tasks (bash run_in_background); enables the `task` tool. */
   tasks?: BackgroundTaskManager;
+  /**
+   * What the last injected state of this conversation already carried: the memory entries and the
+   * team block the model has been told about. Null means nothing was delivered yet, so the next
+   * turn sends everything. It is kept in the session record, so a reopened conversation does not
+   * repeat what the model already read.
+   */
+  injectionBaseline?: InjectionBaseline | null;
+  /** Called whenever the baseline moves, so the caller can persist it. */
+  onInjectionBaseline?: (baseline: InjectionBaseline | null) => void;
+}
+
+/** What the injection surface has already delivered to this conversation. */
+export interface InjectionBaseline {
+  /** Signatures of the memory entries already sent. */
+  memory: string[];
+  /** Signature of the team block already sent, or null when there was none. */
+  team: string | null;
+}
+
+interface InjectionEntry {
+  signature: string;
+  name: string;
+  type: string;
+  description: string;
+  title: string;
+}
+
+interface InjectionPlan {
+  current: InjectionBaseline;
+  entries: InjectionEntry[];
+  added: InjectionEntry[];
+  full: boolean;
+  trusted: boolean;
 }
 
 /**
@@ -412,6 +450,18 @@ const CHANGED_FILES_MAX = 200;
 const SUMMARY_MIN_CHARS = 40;
 /** The last model call under a finite turn cap: no tools, a final report instead. */
 const LAST_STEP_NOTE = "[nexon] This is your final step: tools will not run now. Reply with what you did, what is left, and what to do next.";
+/**
+ * The one call a goal gets when its budget is spent. It carries no tools and asks for nothing but
+ * a summary, so a goal that ran out of room still ends with a truthful account of the work rather
+ * than with a harness line the person has to trust.
+ */
+const GOAL_WRAP_UP_PREFIX = "[nexon] the goal reached its budget";
+function goalWrapUpNote(which: "seconds" | "tokens" | "requests"): string {
+  const unit = which === "seconds" ? "seconds" : which === "tokens" ? "tokens" : "model requests";
+  return `${GOAL_WRAP_UP_PREFIX} (${unit}). This is the last call for this goal: no tool is available and none will run. `
+    + "Only summarize, in three short parts: what is completed, what is not completed, and why the work stopped here. "
+    + "Do not ask for anything, do not plan further work, and do not claim anything you cannot see in the conversation.";
+}
 /** Harness-control tools that do not go through the permission gate and stay offered. */
 const HARNESS_CONTROL_TOOLS = new Set(["agent", "send_message", "goal", "tool_search", "review"]);
 /** A fold keeps this note about background sub-agents that are still running. */
@@ -825,6 +875,8 @@ export class Agent {
   private readonly liveAgents = new Map<string, {
     child: Agent; run: SubagentRun; trace: string; folder: string; description: string;
     startedMs: number; background: boolean; status: SubagentStatus;
+    /** What this conversation has already charged to its own goal for this run. */
+    metered?: { calls: number; tokens: number };
   }>();
   /** No `session_search` for this run: a sub-agent must not read the conversation that started it. */
   private readonly denySessionSearch: boolean;
@@ -843,11 +895,20 @@ export class Agent {
   private readonly home: string;
   private readonly memoryScope: MemoryScope;
   private readonly sessionKind: "assistant" | undefined;
+  /** A hidden branch beside another conversation: no reviewer of its own. */
+  private readonly sideBranch: boolean;
   private readonly scheduler: Scheduler | undefined;
   private readonly browser: NonNullable<AgentOptions["browser"]>;
   private readonly askHandler: AskHandler | undefined;
   private readonly renderWidgetEnabled: boolean;
   private readonly backgroundTasks: BackgroundTaskManager | undefined;
+  /** What the injection surface has already delivered; null until something has been. */
+  private injectionBaseline: InjectionBaseline | null;
+  /** What the last request carried and the model answered; it becomes the baseline once a user message follows. */
+  private injectedBaseline: InjectionBaseline | null = null;
+  /** This turn's injection plan; null outside a turn. */
+  private turnInjection: InjectionPlan | null = null;
+  private readonly onInjectionBaseline: AgentOptions["onInjectionBaseline"];
   private skillSearch: AgentOptions["skillSearch"] | null;
   private promptSuffixText: string;
   private promptDirty = false;
@@ -980,6 +1041,7 @@ export class Agent {
    * call is offered without reopening the session.
    */
   setTeam(team: TeamToolBridge | null): void {
+    const before = this.teamKey();
     this.team = team
       ? {
         definitions: Array.isArray(team.definitions) ? [...team.definitions] : [],
@@ -994,6 +1056,12 @@ export class Agent {
     if (items.length > 0 && items[0]?.role === "system" && typeof items[0].content === "string") {
       const next = this.buildSystemMessage(path.join(this.sessionDir, "transcript.json"));
       this.transcript.replaceAll([next, ...items.slice(1)]);
+    }
+    // The team tools belong to a role rather than to a lazily loaded set. A changed team rewrites
+    // the system message, so the request prefix changes anyway: keeping the old declarations would
+    // save no cache and would offer a session tools its role no longer has.
+    if (this.teamKey() !== before) {
+      this.resetToolWindow(this.liveTools(), loadSettings(this.home).tool_window_freeze !== false);
     }
   }
 
@@ -1143,8 +1211,18 @@ export class Agent {
 
   /** Whether the conversation has a reviewer to call: only the main run, only when set to on demand. */
   private reviewOffered(): boolean {
-    if (this.allowedTools !== null || this.depth !== 0) return false;
+    if (this.allowedTools !== null || this.depth !== 0 || this.sideBranch) return false;
     return this.toolSettings().review;
+  }
+
+  /** The tool names this session offers right now, for a caller that has to state them. */
+  offeredToolNames(): string[] {
+    const out: string[] = [];
+    for (const definition of this.tools()) {
+      const name = toolDefinitionName(definition);
+      if (name !== null) out.push(name);
+    }
+    return out;
   }
 
   /** Tool rounds between automatic periodic reviews: the saved interval, else the default. */
@@ -1661,11 +1739,14 @@ export class Agent {
     this.agentTool = AGENT_TOOL(listSubagents(this.home));
     this.memoryScope = opts.memoryScope ?? "project";
     this.sessionKind = opts.sessionKind;
+    this.sideBranch = opts.sideBranch === true;
     this.scheduler = opts.scheduler;
     this.browser = opts.browser ?? { bridge: null };
     this.askHandler = opts.ask;
     this.renderWidgetEnabled = opts.renderWidget === true;
     this.backgroundTasks = opts.tasks;
+    this.injectionBaseline = opts.injectionBaseline ?? null;
+    this.onInjectionBaseline = opts.onInjectionBaseline;
     this.skillSearch = opts.skillSearch ?? null;
     this.extraDirs = Array.isArray(opts.extraDirs) ? opts.extraDirs.filter((dir): dir is string => typeof dir === "string" && dir.trim() !== "") : [];
     // The target is asked per bash call (see `sshTarget`); the static option is the fallback for
@@ -1915,6 +1996,26 @@ export class Agent {
       data = { ...row, stop_reason: row.stop_reason ?? stopReasonFor(String(row.status ?? "")) };
     }
     this.onEvent(kind, data);
+  }
+
+  /**
+   * Charges a sub-agent's own model calls to the goal of the conversation that started it. A
+   * sub-agent has a folder of its own and no goal of its own, so without this a capped goal could
+   * spend past its budget simply by delegating. Only what this conversation has not charged yet is
+   * added, so continuing a run does not charge its earlier turns twice.
+   */
+  private chargeChildUsage(
+    child: Agent,
+    metered: { calls: number; tokens: number } | undefined,
+    elapsedMs: number,
+  ): { calls: number; tokens: number } {
+    const calls = child.meta.modelCalls;
+    const tokens = child.meta.inputTokens + child.meta.outputTokens;
+    const before = metered ?? { calls: 0, tokens: 0 };
+    const deltaCalls = Math.max(0, calls - before.calls);
+    const deltaTokens = Math.max(0, tokens - before.tokens);
+    if (deltaCalls > 0 || deltaTokens > 0) addGoalUsage(this.sessionDir, deltaTokens, elapsedMs, deltaCalls);
+    return { calls, tokens };
   }
 
   /** Records a goal change made from outside a turn (the page's goal bar), like the tool does. */
@@ -2763,6 +2864,92 @@ export class Agent {
   }
 
   /**
+   * What this turn has to inject. The baseline says what the model already read; everything else
+   * is a change. A baseline of null (a new conversation, or one whose history was rewritten) sends
+   * the whole state again.
+   */
+  private injectionPlan(): InjectionPlan {
+    const store = new MemoryStore({
+      home: this.home,
+      cwd: this.cfg.workdir,
+      ...(this.memoryScope === "global" ? { scope: "global" as const } : {}),
+    });
+    const rows = store.trusted ? store.list() : [];
+    const entries: InjectionEntry[] = rows.map((row) => ({
+      signature: `${row.name}\u0000${row.type}\u0000${row.description}`,
+      name: row.name,
+      type: row.type,
+      description: row.description,
+      title: `${row.name} — ${row.description}`.slice(0, 120),
+    }));
+    const team = this.team ? shortHash(this.team.prompt) : null;
+    const base = this.injectionBaseline;
+    const full = base === null;
+    const added = full ? entries : entries.filter((entry) => !base.memory.includes(entry.signature));
+    return {
+      current: { memory: entries.map((entry) => entry.signature), team },
+      entries,
+      added,
+      full,
+      trusted: store.trusted,
+    };
+  }
+
+  /**
+   * The memory part of this turn's context. The block rides on the request and is not written into
+   * the history, so a model that read it once would never see it again if only the changes were
+   * sent: the entries would be in no request at all. Until the change block is kept in the history
+   * (R17), every turn carries the whole index; the plan only says which entries are new, which is
+   * what the page reports.
+   */
+  private injectionMemoryText(plan: InjectionPlan): string {
+    return plan.trusted ? this.memoryText() : "";
+  }
+
+  /**
+   * The team block as this turn's system prompt carries it. It is the session's identity and
+   * rules, not a status line, so it is always there; only what the page reports about it changes.
+   */
+  private teamPromptBlock(): string {
+    const prompt = this.team?.prompt;
+    return prompt ? `\n\n${prompt}` : "";
+  }
+
+  /** What this turn injected, for the page: how many entries are new, and their titles. */
+  injectionInfo(): { added: number; total: number; full: boolean; addedEntries: string[]; entries: string[] } {
+    const plan = this.turnInjection;
+    if (!plan) return { added: 0, total: 0, full: false, addedEntries: [], entries: [] };
+    return {
+      added: plan.added.length,
+      total: plan.entries.length,
+      full: plan.full,
+      addedEntries: plan.added.slice(0, 20).map((entry) => entry.title),
+      entries: plan.entries.slice(0, 40).map((entry) => entry.title),
+    };
+  }
+
+  /**
+   * The baseline moves only now: the change block was answered by the model, and a message of the
+   * person's has entered the history after it, so nothing that was delivered can be lost.
+   */
+  private commitInjectionBaseline(): void {
+    if (!this.injectedBaseline) return;
+    this.injectionBaseline = this.injectedBaseline;
+    this.injectedBaseline = null;
+    this.onInjectionBaseline?.(this.injectionBaseline);
+  }
+
+  /**
+   * Forget what was delivered: the history it was delivered into no longer exists (a fold, a
+   * retract, a reset, an adopted edit), so the next turn sends everything again.
+   */
+  clearInjectionBaseline(): void {
+    this.injectionBaseline = null;
+    this.injectedBaseline = null;
+    this.onInjectionBaseline?.(null);
+  }
+
+  /**
    * The trailing context for one turn: environment first, then memory when the folder is trusted.
    * Read once per turn so every call in that turn shares the same tail.
    */
@@ -2771,7 +2958,8 @@ export class Agent {
     const environment = ssh
       ? environmentContextText({ workdir: ssh.remoteCwd, remote: ssh.alias })
       : environmentContextText({ workdir: this.cfg.workdir });
-    return [environment, instructionContextText(this.instructionFiles), this.memoryText()].filter(Boolean).join("\n\n");
+    const plan = this.turnInjection ?? this.injectionPlan();
+    return [environment, instructionContextText(this.instructionFiles), this.injectionMemoryText(plan)].filter(Boolean).join("\n\n");
   }
   /**
    * Hand a task to a fresh-context sub-agent and bring its report back. The child runs in this
@@ -2809,6 +2997,8 @@ export class Agent {
       if (block) await this.backgroundTasks.wait(id, timeoutS * 1000, signal);
       const out = this.backgroundTasks.output(id);
       if (!out.ok || !out.task) return answer(out.text, false);
+      // The model read the output itself: that consumes the completion, so no notice is owed later.
+      this.backgroundTasks.consume(id);
       const t = out.task;
       return answer(`[task] ${t.id} · ${t.status}${t.exitCode !== undefined ? ` (exit ${t.exitCode})` : ""} · ${t.description}\nlog: ${t.logPath}\n${out.text}`, true);
     }
@@ -2989,6 +3179,9 @@ export class Agent {
           toolCalls: child.meta.toolCalls,
           modelCalls: child.meta.modelCalls,
         });
+        const metered = this.chargeChildUsage(child, this.liveAgents.get(id)?.metered, Math.max(0, endedMs - startedMs));
+        const live = this.liveAgents.get(id);
+        if (live) live.metered = metered;
         await this.hooks.subagentStop?.({ agentId: id, name: profile.name, status });
       }
     };
@@ -3135,6 +3328,7 @@ export class Agent {
         durationMs: Math.max(0, endedMs - entry.startedMs),
         toolCalls: entry.child.meta.toolCalls, modelCalls: entry.child.meta.modelCalls,
       });
+      entry.metered = this.chargeChildUsage(entry.child, entry.metered, Math.max(0, endedMs - entry.startedMs));
       await this.hooks.subagentStop?.({ agentId: id, name: entry.run.name, status });
     }
     const report = reply.trim() || "(the sub-agent finished without a report)";
@@ -3171,7 +3365,7 @@ export class Agent {
       return { role: "tool", tool_call_id: tc.id, content: text };
     };
     if (settings.review_mode === "off" || !settings.review_mode) return unavailable("review is switched off in settings");
-    if (this.allowedTools !== null || this.depth !== 0) return unavailable("only the main conversation may ask for a review");
+    if (this.allowedTools !== null || this.depth !== 0 || this.sideBranch) return unavailable("only the main conversation may ask for a review");
     if (signal?.aborted) return unavailable("the turn was stopped before the review started");
     let profile: { provider: Provider; cfg: Config; seesImages: boolean; maxChars?: number; providerId: string } | null;
     try {
@@ -3234,7 +3428,7 @@ export class Agent {
    */
   private async autoReview(kind: "periodic" | "final", signal?: AbortSignal): Promise<ReviewResult | null> {
     if (signal?.aborted) return null;
-    if (this.allowedTools !== null || this.depth !== 0) return null;
+    if (this.allowedTools !== null || this.depth !== 0 || this.sideBranch) return null;
     const settings = loadSettings(this.home);
     if (settings.review_mode !== "auto") return null;
     const model = typeof settings.review_model === "string" ? settings.review_model.trim() : "";
@@ -3523,6 +3717,57 @@ export class Agent {
     return { role: "tool", tool_call_id: tc.id, content };
   }
 
+  /**
+   * The one call a goal gets once its budget is spent. No tool is offered and `toolChoice: "none"`
+   * is sent; whatever tool calls the model answers with are dropped rather than run, and never
+   * enter the transcript. The call is metered like any other, and the goal records which cap
+   * stopped it so the page can say why the work ended.
+   */
+  private async runGoalWrapUp(
+    goal: NonNullable<ReturnType<typeof readGoal>>,
+    which: "seconds" | "tokens" | "requests",
+    contextText: string,
+    signal: AbortSignal,
+  ): Promise<string> {
+    const note = goalWrapUpNote(which);
+    const sent: ChatMessage[] = [...this.withGoal(this.withContext(this.transcript.get(), contextText)), { role: "user", content: note }];
+    let text = "";
+    const startedAt = Date.now();
+    try {
+      const reply = await this.provider.chat(sent, [], this.cfg, undefined, {
+        toolChoice: "none",
+        signal,
+        ...(this.configuredMaxRetries() !== undefined ? { maxRetries: this.configuredMaxRetries() } : {}),
+      });
+      const took = Date.now() - startedAt;
+      this.meta.modelCalls += 1;
+      this.meta.modelLatencyMs += took;
+      this.meta.inputTokens += reply.usage.promptTokens;
+      this.meta.cachedTokens += reply.usage.cachedPromptTokens ?? 0;
+      this.meta.outputTokens += reply.usage.completionTokens;
+      this.meta.costUsd += costOf(
+        reply.usage.promptTokens,
+        reply.usage.completionTokens,
+        reply.usage.cachedPromptTokens ?? 0,
+        this.cfg.pricing,
+      );
+      addGoalUsage(this.sessionDir, reply.usage.promptTokens + reply.usage.completionTokens, took);
+      text = String(reply.content ?? "").trim();
+    } catch (err) {
+      this.observe("error", { message: err instanceof Error ? err.message : String(err) });
+    }
+    // The note and the account stay in the conversation; a tool call the model asked for does not,
+    // so the transcript never carries a call whose result will not exist.
+    this.transcript.append({ role: "user", content: note });
+    if (text) this.transcript.append({ role: "assistant", content: text });
+    markGoalStopped(this.sessionDir, which);
+    const stopped = budgetMessage(goal, which);
+    const reply = text ? `${text}\n\n${stopped}` : stopped;
+    this.observe("goal_budget", { which, usage: goal.usage, limits: goal.limits });
+    this.observe("turn_end", { status: "goal_budget" });
+    return reply;
+  }
+
   /** One last tool-less call to obtain a real final answer from a stuck model. */
   private async forceFinalAnswer(fallback: string, external?: AbortSignal): Promise<string> {
     if (!this.cfg.stallForceFinal) return fallback;
@@ -3536,6 +3781,7 @@ export class Agent {
     const onAbort = (): void => controller.abort();
     external?.addEventListener("abort", onAbort, { once: true });
     if (external?.aborted) controller.abort();
+    const startedAt = Date.now();
     try {
       const r = await this.provider.chat(messages, this.tools(), this.cfg, undefined, {
         toolChoice: "none",
@@ -3543,6 +3789,8 @@ export class Agent {
       });
       this.meta.modelCalls++;
       this.meta.outputTokens += r.usage.completionTokens;
+      // A stalled turn still made a model call on the goal's budget: it is metered like any other.
+      addGoalUsage(this.sessionDir, r.usage.promptTokens + r.usage.completionTokens, Date.now() - startedAt);
       const text = String(r.content ?? "").trim();
       // A reply the provider cut at its output limit is not a final answer, even if it looks like
       // one: say what happened rather than passing half a sentence off as the wrap-up.
@@ -3610,6 +3858,7 @@ export class Agent {
           + "When the evidence proves the whole objective, mark the goal complete with the goal tool; "
           + "when the same blocker repeated and a question cannot resolve it, mark it blocked.",
       });
+      this.commitInjectionBaseline();
       this.transcript.save();
       this.adoptCatalogWindow();
       return this.loop(opts.signal);
@@ -3636,6 +3885,8 @@ export class Agent {
       ? [{ type: "text" as const, text }, ...opts.parts]
       : text;
     this.transcript.append({ role: "user", content, ...(opts.line !== undefined ? { line: opts.line } : {}) });
+    // The person's message is now in the history behind whatever the last turn injected.
+    this.commitInjectionBaseline();
     this.transcript.save();
     this.adoptCatalogWindow();
     return this.loop(opts.signal);
@@ -3884,6 +4135,7 @@ export class Agent {
     ].join("\n");
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 60_000);
+    const startedAt = Date.now();
     try {
       const cfg = this.summaryCfg();
       const reply = await this.provider.chat([{ role: "user", content: prompt }], [], cfg, undefined, {
@@ -3900,6 +4152,8 @@ export class Agent {
         reply.usage.cachedPromptTokens ?? 0,
         cfg.pricing,
       );
+      // The isolated shape is a model call like any other: an active goal pays for it too.
+      addGoalUsage(this.sessionDir, reply.usage.promptTokens + reply.usage.completionTokens, Date.now() - startedAt);
       const text = String(reply.content ?? "").trim();
       const usable = !reply.cut && reply.toolCalls.length === 0 && text.length >= SUMMARY_MIN_CHARS;
       this.observe("fold_call", { sharedPrefix: false, ok: usable, chars: text.length });
@@ -3963,6 +4217,9 @@ export class Agent {
         sharedPrefix: true, ok: false,
         error: (err instanceof Error ? err.message : String(err)).slice(0, 200),
       });
+      // The request was made for this goal even though the provider refused its shape: it spent a
+      // request and wall-clock time, so the request cap still counts it. No tokens are known.
+      addGoalUsage(this.sessionDir, 0, Date.now() - startedAt);
       // A refused shared shape lets the caller retry the same candidate in an isolated shape.
       throw err;
     } finally {
@@ -4089,6 +4346,8 @@ export class Agent {
     const folded = this.restoreAfterFold(result.items);
     this.transcript.replaceAll(this.withJournalPointer(folded.items));
     this.resetToolWindowAfterCompaction();
+    // The history the injected state went into is gone: the next turn sends everything again.
+    this.clearInjectionBaseline();
     // A fold keeps the newest items and summarizes the rest; the plan goes back in with the status
     // line, so what was decided is not something the model has to rediscover.
     this.appendStatus();
@@ -4142,7 +4401,7 @@ export class Agent {
         this.promptToolNames(),
         this.promptOnDemandNames(),
       ) + (this.reviewOffered() ? `\n\n${REVIEW_NOTE}` : "") + this.globalInstructionsNote() + this.extraDirsNote() + this.promptSuffixText
-        + (this.team?.prompt ? `\n\n${this.team.prompt}` : ""), sshNow),
+        + this.teamPromptBlock(), sshNow),
     };
   }
 
@@ -4152,6 +4411,7 @@ export class Agent {
     const system = this.buildSystemMessage(transcriptPath);
     this.transcript.replaceAll([system]);
     this.transcript.save();
+    this.clearInjectionBaseline();
     this.currentTodos = [];
     this.recentFiles = [];
     this.changedFiles = [];
@@ -4170,6 +4430,7 @@ export class Agent {
   appendScheduledContext(note: string): void {
     if (!note.trim()) return;
     this.transcript.append({ role: "user", content: note });
+    this.commitInjectionBaseline();
     this.transcript.save();
   }
 
@@ -4236,6 +4497,10 @@ export class Agent {
     // Tool settings are read once per turn, like the other per-turn settings.
     this.toolSettingsCache = null;
     this.toolsCache = null;
+    // What this turn injects is decided once, before the system prompt is built: the team block
+    // is part of that decision.
+    this.turnInjection = this.injectionPlan();
+    if (this.team) this.promptDirty = true;
     this.syncSystemPrompt();
     let lastReply = "";       // latest narration, for error fallback only
     let finalReply = "";      // set ONLY by a real no-tool completion
@@ -4310,6 +4575,8 @@ export class Agent {
         if (this.transcript.adoptEdit()) {
           this.meta.transcriptEdits++;
           this.observe("context_edit", { tokens: this.transcript.estimateTokens() });
+          // What was injected went into a history that no longer exists: send it all again.
+          this.clearInjectionBaseline();
         }
 
         if (controller.signal.aborted) {
@@ -4390,12 +4657,13 @@ export class Agent {
             const activeGoal = readGoal(this.sessionDir);
             const reached = activeGoal && this.goalStopOnBudget ? goalBudgetReached(activeGoal) : null;
             if (activeGoal && reached) {
-              const stopped = budgetMessage(activeGoal, reached);
-              this.observe("goal_budget", { which: reached, usage: activeGoal.usage, limits: activeGoal.limits });
-              this.observe("turn_end", { status: "goal_budget" });
+              // The cap is spent: one tool-less call writes the account of the work, and the turn
+              // ends as a budget stop the page can name. Nothing the model asks for in that call
+              // runs, so a spent budget cannot buy one more action.
+              const stopped = await this.runGoalWrapUp(activeGoal, reached, contextText, controller.signal);
               this.transcript.save();
               this.writeResultReport("failed", stopped);
-              return { reply: stopped, meta: this.meta, status: "error" };
+              return { reply: stopped, meta: this.meta, status: "goal_budget" };
             }
             // Also checked on an output-limit continuation: no extra model call past the budget.
             const innerBudgetStop = stopForTokenBudget();
@@ -4617,6 +4885,7 @@ export class Agent {
                 const folded = this.restoreAfterFold(result.items, 0);
                 this.transcript.replaceAll(this.withJournalPointer(folded.items));
                 this.resetToolWindowAfterCompaction();
+                this.clearInjectionBaseline();
                 this.appendStatus();
                 this.meta.compactions++;
                 this.summaryPrefixReused = result.prefixReused;
@@ -4650,6 +4919,9 @@ export class Agent {
         // Start the next call smaller when this one already filled most of the window. This is
         // separate from overflow recovery: it runs on a call that succeeded, never retries, and
         // is governed by the `auto_compact` setting alone.
+        // The request the model just answered carried this turn's injection; it becomes the
+        // baseline once a message of the person's has entered the history after it.
+        if (this.turnInjection) this.injectedBaseline = this.turnInjection.current;
         if (autoCompact && await this.compactWhenUsageHigh(
           reply.usage.promptTokens > 0 ? reply.usage.promptTokens : this.contextTokens(),
           offeredTools,
@@ -4851,6 +5123,7 @@ export class Agent {
           this.meta.transcriptEdits++;
           this.observe("context_edit", { tokens: this.transcript.estimateTokens(), source: "tool" });
           shrank = this.transcript.estimateTokens() < tokensBefore * 0.95;
+          this.clearInjectionBaseline();
         }
 
         // A message the person sent while this ran is read on the next call. What is taken here is

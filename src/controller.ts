@@ -38,7 +38,7 @@ import { predictNextPrompt } from "./prediction.js";
 import { TraceCollector, withTrace, sanitizeUrl, sanitizeText, type TraceEntry } from "./trace.js";
 import { compactTranscript } from "./compact.js";
 import { readArtifact, type ArtifactRead } from "./artifacts.js";
-import { addGoalUsage, clearGoal, readGoal, setGoalPaused } from "./goal.js";
+import { addGoalUsage, clearGoal, readGoal, relaxGoalBudget, setGoalPaused, type GoalBudgetPatch } from "./goal.js";
 import { listSshAliases, describeSshAlias } from "./ssh-config.js";
 import { isRemoteCwd, probeSshHost } from "./ssh-transport.js";
 import { ensureSshConnection, getSshConnection, listSshConnections, removeSshConnection, verifySshConnection } from "./ssh-connections.js";
@@ -93,6 +93,12 @@ const DETACHED_WATCH_MS = 10 * 60_000;
  */
 const STOP_WAIT_MS = 5_000;
 
+/** Background-task notices: at most this many deliveries per session in one window. */
+const TASK_DELIVERY_WINDOW_MS = 60_000;
+const TASK_DELIVERY_MAX = 3;
+/** After a main turn ends, the task list is still settling for this long. */
+const TASK_CONFIRM_MS = 1_500;
+
 /**
  * The description the model gave the call that is running, cut to what a line holds: it is
  * written for the person, in words that say what the call is for. Empty for any other call.
@@ -136,6 +142,11 @@ export interface ControllerOptions {
   enableMcpServers?: (names: string[]) => Promise<{ enabled: string[]; missing: string[] }> | { enabled: string[]; missing: string[] };
   /** Team tools, prompt block and link while this session is part of a team. */
   team?: TeamContext;
+  /**
+   * How background-task notices are paced. The window and the number of deliveries in it are the
+   * defaults unless given; `now` is a clock the tests move by hand.
+   */
+  taskDelivery?: { windowMs?: number; maxPerWindow?: number; now?: () => number };
 }
 
 /** What a team session (Lead or Worker) gives its controller. */
@@ -578,6 +589,8 @@ export class SessionController {
   readonly agent: Agent;
   /** `assistant` for the one session that belongs to no project; undefined otherwise. */
   private readonly kind: "assistant" | undefined;
+  /** This controller is a hidden side branch of another conversation. */
+  private readonly sideBranch: boolean;
   /** The scheduler behind the assistant's `schedule` tool; an approval card names the job it would run. */
   private readonly scheduler: Scheduler | undefined;
   private readonly onTurnComplete: ((cwd: string) => void) | undefined;
@@ -705,6 +718,18 @@ export class SessionController {
   private currentTurnNotice = false;
   /** This conversation's background commands (bash run_in_background) and the `task` tool. */
   private readonly backgroundTasks: BackgroundTaskManager;
+  /** Moments a task notice was delivered, oldest first; the rate limit reads them. */
+  private taskDeliveries: number[] = [];
+  /** Deliveries wait until this moment when the window filled up or a delivery kept failing. */
+  private taskCooldownUntil = 0;
+  /** Failed deliveries per task: one failure is retried, a second one cools the pump down. */
+  private readonly taskDeliveryAttempts = new Map<string, number>();
+  private pumpingTaskNotices = false;
+  /** When the last main turn ended, for the short window in which the task list is still settling. */
+  private lastTurnEndedAt = 0;
+  private readonly taskNow: () => number;
+  private readonly taskWindowMs: number;
+  private readonly taskMaxPerWindow: number;
   private teamCtx: TeamContext | null = null;
 
   /** Number of unresolved approval or interactive question requests waiting on this session. */
@@ -729,13 +754,16 @@ export class SessionController {
     const dir = opts.store.dir(opts.id);
     const home = opts.store.home;
     this.subagentFolder = path.join(dir, "log", "subagents");
+    this.taskNow = opts.taskDelivery?.now ?? Date.now;
+    this.taskWindowMs = opts.taskDelivery?.windowMs ?? TASK_DELIVERY_WINDOW_MS;
+    this.taskMaxPerWindow = opts.taskDelivery?.maxPerWindow ?? TASK_DELIVERY_MAX;
     this.backgroundTasks = new BackgroundTaskManager({
       sessionId: opts.id,
       sessionDir: dir,
       workdir: opts.cwd,
       onEvent: (event) => {
         this.emit({ type: "tasks_changed", at: Date.now() / 1000 });
-        if (event.type === "ended") this.deliverBackgroundTaskEnd(event.task);
+        if (event.type === "ended") void this.pumpTaskNotices();
       },
     });
     this.overlap = workdirOverlapsHome(home, opts.cwd);
@@ -765,6 +793,8 @@ export class SessionController {
     this.approvalLedger = new ApprovalLedger({ exclude: [dir, path.join(dir, "log")] });
     const record = opts.store.get(opts.id);
     this.kind = record?.kind === "assistant" ? "assistant" : undefined;
+    // A hidden branch beside a running conversation: it never asks for a review of its own.
+    this.sideBranch = record?.kind === "side";
     this.providerId = opts.providerId ?? "";
     this.asked = record?.asked ?? 0;
     const hasTranscript = fs.existsSync(path.join(dir, "transcript.json"));
@@ -823,6 +853,16 @@ export class SessionController {
       provider: this.tracedProvider(opts.provider),
       ...(opts.maxOutput !== undefined ? { maxOutput: opts.maxOutput } : {}),
       resume: hasTranscript,      onEvent: (kind, data) => this.onAgentEvent(kind, data),
+      // What the model has already been told about this conversation's state; the next turn only
+      // sends what changed. It lives in the record, so reopening does not repeat it.
+      injectionBaseline: record?.injection_baseline ?? null,
+      onInjectionBaseline: (baseline) => {
+        try {
+          this.patch({ injection_baseline: baseline });
+        } catch {
+          // A record that cannot be written only costs the next session a full injection.
+        }
+      },
       // A background sub-agent's report comes back when the conversation is free; a busy one takes
       // it on its next call, the way a steered message is read.
       onBackgroundAgentDone: (text: string, meta?: { agentId: string; status: SubagentStatus }) => {
@@ -873,6 +913,7 @@ export class SessionController {
       summarizer: (older, previous) => this.writeSummary(older, previous),
       imageInput: () => this.modelTakesImages(),
       ...(this.kind === "assistant" ? { sessionKind: "assistant" as const, memoryScope: "global" as const } : {}),
+      ...(this.sideBranch ? { sideBranch: true } : {}),
       ...(opts.scheduler ? { scheduler: opts.scheduler } : {}),
       ...(opts.browser ? { browser: opts.browser } : {}),
       ...(this.teamCtx?.link.role !== "worker" ? {
@@ -1322,10 +1363,13 @@ export class SessionController {
     ].join("\n");
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 30_000);
+    const startedAt = Date.now();
     try {
       const cfg = { ...this.agent.cfg, reasoningEffort: extractionReasoningEffort(this.agent.cfg) };
       const answer = await provider.chat([{ role: "user", content: prompt }], [], cfg, undefined,
         { signal: controller.signal });
+      // Naming is a model call made for this conversation, so an active goal pays for it.
+      addGoalUsage(this.agent.sessionDir, answer.usage.promptTokens + answer.usage.completionTokens, Date.now() - startedAt);
       const title = cleanGeneratedTitle(String(answer.content ?? ""));
       // An empty answer counts as a failure: a later turn may try again.
       if (!title) return;
@@ -1439,12 +1483,15 @@ export class SessionController {
     ].join("\n");
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), MEMORY_EXTRACTION_TIMEOUT_MS);
+    const startedAt = Date.now();
     const saved: string[] = [];
     const removed: string[] = [];
     try {
       const cfg = { ...this.agent.cfg, reasoningEffort: extractionReasoningEffort(this.agent.cfg) };
       const reply = await provider.chat([{ role: "user", content: prompt }], [], cfg, undefined,
         { signal: controller.signal });
+      // The extraction pass reads this conversation, so it is metered against its goal as well.
+      addGoalUsage(this.agent.sessionDir, reply.usage.promptTokens + reply.usage.completionTokens, Date.now() - startedAt);
       const answer = parseMemoryExtraction(String(reply.content ?? ""));
       for (const entry of answer.save) {
         try {
@@ -1930,6 +1977,16 @@ export class SessionController {
       })),
       todos: this.agent.todos,
       goal: readGoal(this.agent.sessionDir),
+      /** Why a cap stopped the goal, or null while nothing has stopped it. */
+      goalStop: readGoal(this.agent.sessionDir)?.stop ?? null,
+      /** Background commands: how many run, how many still owe a notice, and whether the list is still settling. */
+      tasks: {
+        running: this.backgroundTasks.list().filter((row) => row.status === "running").length,
+        undelivered: this.backgroundTasks.undelivered().length,
+        confirming: this.lastTurnEndedAt > 0 && this.taskNow() - this.lastTurnEndedAt < TASK_CONFIRM_MS,
+      },
+      /** What this turn injected: how many entries are new, and their titles. */
+      injection: this.agent.injectionInfo(),
       ssh_connection: info?.ssh_connection_id ? getSshConnection(this.store.home, info.ssh_connection_id) : null,
       extra_dirs: info?.extra_dirs ?? [],
       worktree: info?.worktree === true,
@@ -1954,6 +2011,19 @@ export class SessionController {
     }
     const { moved } = setGoalPaused(dir, action === "pause");
     if (!moved) return { ok: false, code: action === "pause" ? "not-active" : "not-paused" };
+    return { ok: true };
+  }
+
+  /**
+   * The person's own change to this conversation's budget: the only way a cap goes up or is
+   * removed. Usage already spent is kept, and a recorded budget stop is cleared. The model's own
+   * `goal` tool can still only tighten a cap.
+   */
+  setGoalBudget(patch: GoalBudgetPatch): { ok: boolean; code?: string } {
+    const dir = this.agent.sessionDir;
+    const { goal, moved, error } = relaxGoalBudget(dir, patch);
+    if (!moved) return { ok: false, code: error ?? "no-goal" };
+    this.agent.observeGoal({ objective: goal?.objective ?? "", status: goal?.status ?? "active", limits: goal?.limits ?? {} });
     return { ok: true };
   }
 
@@ -3187,6 +3257,8 @@ export class SessionController {
     try {
       this.agent.transcript.replaceAll(items.slice(0, cut));
       this.agent.transcript.save();
+      // A message was taken back: what was injected into the history that is gone is sent again.
+      this.agent.clearInjectionBaseline();
       fs.renameSync(tmp, this.journal);
     } catch (failure) {
       // Put back what was changed: the conversation's own record first, then the folder. What
@@ -3737,6 +3809,8 @@ export class SessionController {
     const folded = this.agent.restoreAfterFold(result.items);
     this.agent.transcript.replaceAll(this.agent.withJournalPointer(folded.items));
     this.agent.resetToolWindowAfterCompaction();
+    // A manual fold rewrites the history the injected state went into: send it all again next turn.
+    this.agent.clearInjectionBaseline();
     this.agent.noteSummaryPrefix(result.prefixReused);
     this.agent.transcript.save();
     this.agent.meta.compactions += 1;
@@ -3885,10 +3959,57 @@ export class SessionController {
    * no number is spent, nothing about the conversation's name changes, and the page draws a line
    * saying the sub-agent finished rather than a message bubble.
    */
-  /** A background command ended: tell the model on its next free moment, with the tail of its log. */
-  private deliverBackgroundTaskEnd(task: BackgroundTaskRecord): void {
-    const out = this.backgroundTasks.output(task.id, 2000);
-    this.deliverSubagentReport(formatTaskNotice(task, out.text === "(no output yet)" ? "" : out.text));
+  /**
+   * A background command ended: tell the model on its next free moment, with the tail of its log.
+   * The notice is owed by the task record itself, so nothing is lost when the session is busy, the
+   * delivery is paced, or the service restarts: a task that is still owed keeps its notice until
+   * one is delivered. A task the person stopped is never announced — its notice stays undelivered
+   * and the panel shows it there.
+   */
+  private async pumpTaskNotices(): Promise<void> {
+    if (this.closed || this.pumpingTaskNotices || this.busy) return;
+    this.pumpingTaskNotices = true;
+    try {
+      for (;;) {
+        const now = this.taskNow();
+        if (now < this.taskCooldownUntil) return;
+        const owed = this.backgroundTasks.undelivered().filter((row) => row.stopReason !== "stopped_by_user");
+        if (owed.length === 0) return;
+        this.taskDeliveries = this.taskDeliveries.filter((at) => now - at < this.taskWindowMs);
+        if (this.taskDeliveries.length >= this.taskMaxPerWindow) {
+          this.taskCooldownUntil = this.taskDeliveries[0] + this.taskWindowMs;
+          return;
+        }
+        const task = owed[0];
+        if (this.busy || this.closed) return;
+        const out = this.backgroundTasks.output(task.id, 2000);
+        const text = formatTaskNotice(task, out.text === "(no output yet)" ? "" : out.text);
+        let delivered = false;
+        try {
+          await this.runTurn(text, undefined, [], undefined, true);
+          delivered = true;
+        } catch {
+          delivered = false;
+        }
+        if (delivered) {
+          this.taskDeliveryAttempts.delete(task.id);
+          this.backgroundTasks.markNotified(task.id);
+          this.taskDeliveries.push(this.taskNow());
+          continue;
+        }
+        // One retry, then the pump cools down: a session that cannot take a notice must not be
+        // asked again and again.
+        const attempts = (this.taskDeliveryAttempts.get(task.id) ?? 0) + 1;
+        this.taskDeliveryAttempts.set(task.id, attempts);
+        if (attempts >= 2) {
+          this.taskCooldownUntil = this.taskNow() + this.taskWindowMs;
+          return;
+        }
+        return;
+      }
+    } finally {
+      this.pumpingTaskNotices = false;
+    }
   }
 
   private deliverSubagentReport(text: string): void {
@@ -4019,8 +4140,11 @@ export class SessionController {
         : result.status === "interrupted" ? "interrupted"
           : result.status === "max_turns" ? "stopped_max_turns"
             : result.status === "max_cost" ? "stopped_max_cost"
-              : result.status === "token_budget" ? "stopped_token_budget" : "error";
-      const summary = status === "error" || status === "stopped_token_budget" ? result.reply : "";
+              : result.status === "token_budget" ? "stopped_token_budget"
+                : result.status === "goal_budget" ? "goal_budget" : "error";
+      // A budget stop is a stop the page can name, not a failure: the wrap-up call already wrote
+      // the account of the work, so that text is what the summary carries.
+      const summary = status === "error" || status === "stopped_token_budget" || status === "goal_budget" ? result.reply : "";
       this.lastTurnOutcome = status === "error" || status === "stopped_token_budget" ? "error" : "done";
       this.emit({ type: "turn_end", status, stop_reason: stopReasonFor(status), summary, ...(this.currentTurnNotice ? { notice: true } : {}), at: Date.now() / 1000, state: this.state() });
       // A finished turn is when the model has enough to name the conversation. The call is started
@@ -4045,6 +4169,10 @@ export class SessionController {
       this.busy = false;
       this.stopping = false;
       this.since = null;
+      if (!this.currentTurnNotice) this.lastTurnEndedAt = this.taskNow();
+      // A turn that is over frees the conversation: whatever background command still owes a
+      // notice is delivered now (within the pace), unless the next turn has already started.
+      void this.pumpTaskNotices();
       this.agent.setBeforeWrite(null);
       this.liveText = "";
       this.liveReasoning = "";

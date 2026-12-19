@@ -205,7 +205,7 @@ export function SidePanel({
         {panel === "files" && cwd ? <FilesPanel cwd={cwd} refreshKey={refreshKey} /> : null}
         {panel === "image" ? <ImagePanel source={imageSource} cwd={cwd} /> : null}
         {panel === "git" && cwd ? <GitPanel cwd={cwd} refreshKey={refreshKey} /> : null}
-        {panel === "context" && sessionId ? <ContextPanel sessionId={sessionId} refreshKey={refreshKey} /> : null}
+        {panel === "context" && sessionId ? <ContextPanel sessionId={sessionId} refreshKey={refreshKey} injection={session?.injection} /> : null}
         {panel === "activity" ? (
           <ActivityPanel
             overview={overview}
@@ -217,7 +217,7 @@ export function SidePanel({
         {panel === "trace" && sessionId ? <TracePanel sessionId={sessionId} /> : null}
         {panel === "snapshots" && sessionId ? <SnapshotsPanel sessionId={sessionId} refreshKey={refreshKey} /> : null}
         {panel === "subagents" && sessionId ? <SubagentsPanel /> : null}
-        {panel === "tasks" && sessionId ? <TasksPanel sessionId={sessionId} /> : null}
+        {panel === "tasks" && sessionId ? <TasksPanel sessionId={sessionId} confirming={session?.tasks?.confirming ?? false} /> : null}
         {panel === "team" && sessionId ? (
           <TeamPanel
             sessionId={sessionId}

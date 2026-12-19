@@ -22,6 +22,7 @@ import {
   FolderGit2,
   GitBranch,
   LoaderCircle,
+  MessageCircle,
   MoreHorizontal,
   Origami,
   PanelLeftClose,
@@ -142,6 +143,7 @@ import { AboutModal } from "./components/about-modal";
 import { CloseConfirmModal } from "./components/close-confirm-modal";
 import { ConfirmModal } from "./components/confirm-modal";
 import { AddContextPanel, type AddContextSkill } from "./components/add-context-panel";
+import { SideQuestionPanel } from "./components/side-question";
 import { ModelPicker, ModelPickerButton } from "./components/model-picker";
 import { SlashKindIcon, SlashPanel, slashMatches, type SlashPanelSubagent } from "./components/slash-panel";
 import { MentionPanel } from "./components/mention-panel";
@@ -791,6 +793,8 @@ function Workbench({ settings, changeSetting }: {
   const [placement, setPlacement] = useState(0);
   /** The conversation whose rows were placed last; a read of another one places again. */
   const placedFor = useRef<string | null>(null);
+  /** Whether the reader is at the live edge, as the scroller reports it; a re-read keeps them there. */
+  const atLiveEdgeRef = useRef(true);
   /** The version whose update-ready toast is already on screen; a repeated event must not stack one. */
   const updateNotifiedRef = useRef("");
   /**
@@ -995,10 +999,18 @@ function Workbench({ settings, changeSetting }: {
       if (id !== sessionIdRef.current) return data;
       setSession(data.state);
       setTodos(readTodos(data.state));
+      // A read replaces the rows, and for the moment between the old ones leaving and the new ones
+      // being measured the content is short: the browser clamps the scroll position to the top and
+      // does not put it back. So a read of a conversation that is already on screen is a new
+      // placement when the reader was at the live edge — which is where a second read (the
+      // stream's own hello, a missed event, a retraction) finds anyone who had not scrolled up.
+      const atLiveEdge = atLiveEdgeRef.current;
       setItems(data.history.reduce((rows, event) => reduceEvent(rows, event, false), [] as Item[]));
       // The first read of a conversation is what puts its rows on screen.
       if (placedFor.current !== id) {
         placedFor.current = id;
+        setPlacement((count) => count + 1);
+      } else if (atLiveEdge) {
         setPlacement((count) => count + 1);
       }
       const saved = data.state.mode as PermissionMode | undefined;
@@ -1068,6 +1080,8 @@ function Workbench({ settings, changeSetting }: {
     // before it lands would be overwritten by it and never come again.
     let reading = 0;
     let chain: Promise<void> = Promise.resolve();
+    /** Whether this stream has already said hello; only a stream that comes back reads again. */
+    let streamSeen = false;
     const flush = () => {
       if (frame) cancelAnimationFrame(frame);
       if (timer) window.clearTimeout(timer);
@@ -1147,7 +1161,10 @@ function Workbench({ settings, changeSetting }: {
             calls: 0,
           };
         } catch {
-          // Why the conversation could not be read is shown where it would be.
+          // Why the conversation could not be read is shown where it would be, and a stream that
+          // keeps retrying beside it is of no use: it is closed here.
+          close?.();
+          close = null;
         } finally {
           reading -= 1;
           schedule();
@@ -1161,10 +1178,12 @@ function Workbench({ settings, changeSetting }: {
       sessionId,
       (event) => {
         if (event.type === "hello") {
-          // The stream is open, or has come back after a break during which events were sent to
-          // nobody. Either way the conversation is read from the record, which holds what a running
-          // turn has produced so far; what arrives while that read is on its way waits for it.
-          void read();
+          // The stream was opened before the conversation was read, so what arrived meanwhile is
+          // already waiting for that read and the first hello has nothing to add. A stream that
+          // comes back after a break, during which events were sent to nobody, reads the record
+          // again; what arrives while that read is on its way waits for it.
+          if (streamSeen) void read();
+          streamSeen = true;
           setSession((event.state as SessionState) ?? null);
           setTodos(readTodos(event.state));
           return;
@@ -1335,16 +1354,19 @@ function Workbench({ settings, changeSetting }: {
       },
       () => {},
     );
-    // The stream is opened once the conversation could be read: one that cannot be read must not
-    // have a stream retrying beside it. The read it starts is answered again by the stream's own
-    // hello, which is what covers the moment between this read and the stream.
+    // The stream is opened first, so nothing that happens while the conversation is being read can
+    // fall between the read and the stream: what arrives waits in `pending` and is applied on top of
+    // the read. Opening it after the read, as this did before, left that moment to be covered by a
+    // second read on the stream's hello — and a second read replaces the rows, which empties the
+    // content for a frame and lets the browser clamp a reader who was at the end back to the top.
+    // A conversation that cannot be read closes its stream again in the read itself.
+    close = open();
     void read().then(() => {
       if (!alive) return;
       void refreshAttachments(sessionId);
       void api.commands(sessionId)
         .then((data) => setCommands(commandItems(data.commands)))
         .catch(() => setCommands([]));
-      close = open();
     });
     return () => {
       alive = false;
@@ -2888,6 +2910,8 @@ function Workbench({ settings, changeSetting }: {
   const todoItems = todos ?? [];
   /** What the goal bar's last action could not do; cleared by the next one. */
   const [goalNote, setGoalNote] = useState<string | null>(null);
+  /** The side question's panel; the branch itself lives in the service, one per conversation. */
+  const [sideAskOpen, setSideAskOpen] = useState(false);
   const sessionGoal = session?.goal ?? null;
   const goalUsage = sessionGoal ? [
     ...(sessionGoal.limits.requests !== undefined
@@ -3259,6 +3283,7 @@ function Workbench({ settings, changeSetting }: {
             smooth={!busy && placed}
             placementKey={placement}
             followKey={followTick}
+            onFollowChange={(following) => { atLiveEdgeRef.current = following; }}
             busy={busy}
             jumpButton
             // The navigation rail sits on the left edge clear of the right scrollbar, with a preview card on hover.
@@ -3480,13 +3505,27 @@ function Workbench({ settings, changeSetting }: {
                 is the room a panel's shadow needs: without it the scroll box would cut the shadow
                 off at the panel's own edge. */}
             <div className="pointer-events-none absolute -inset-x-10 bottom-[calc(100%-2.5rem)] z-20 max-h-[calc(100dvh-10rem)] overflow-y-auto px-10 pb-10 pt-10 [&>*]:pointer-events-auto">
+              {/* A side question is a branch of the conversation, so it opens from the same edge as
+                  the other panels: the turn keeps running under it and the conversation is untouched. */}
+              {sideAskOpen && sessionId && settings.side_questions === true ? (
+                <div className="mb-2 w-full">
+                  <SideQuestionPanel sessionId={sessionId} onClose={() => setSideAskOpen(false)} />
+                </div>
+              ) : null}
               {/* The plan the model keeps opens over the conversation from the composer's top edge,
                   like the other panels here: it belongs to the whole conversation, not to the box
                   the person types into, and the conversation keeps its height while it is shown. */}
               {sessionGoal ? (
                 <div className="mb-2 w-full">
                   <GoalBar
-                    goal={{ objective: sessionGoal.objective, status: sessionGoal.status, rubric: sessionGoal.rubric, usage: goalUsage }}
+                    goal={{
+                      objective: sessionGoal.objective, status: sessionGoal.status, rubric: sessionGoal.rubric, usage: goalUsage,
+                      limits: {
+                        seconds: sessionGoal.limits.seconds === undefined ? "" : String(sessionGoal.limits.seconds),
+                        tokens: sessionGoal.limits.tokens === undefined ? "" : String(sessionGoal.limits.tokens),
+                        requests: sessionGoal.limits.requests === undefined ? "" : String(sessionGoal.limits.requests),
+                      },
+                    }}
                     title={t("goalTitle")}
                     criteriaLabel={t("goalCriteria")}
                     statusLabel={t(sessionGoal.status === "active" ? "goalStatusActive"
@@ -3495,6 +3534,27 @@ function Workbench({ settings, changeSetting }: {
                     pauseLabel={t("goalPause")}
                     resumeLabel={t("goalResume")}
                     clearLabel={t("goalClear")}
+                    stoppedLabel={session?.goalStop
+                      ? t("goalStopped", {
+                        cap: t(session.goalStop.which === "seconds" ? "goalBudgetSeconds"
+                          : session.goalStop.which === "tokens" ? "goalBudgetTokens" : "goalBudgetRequests"),
+                      })
+                      : undefined}
+                    budgetLabels={{
+                      adjust: t("goalBudgetAdjust"),
+                      seconds: t("goalBudgetSeconds"),
+                      tokens: t("goalBudgetTokens"),
+                      requests: t("goalBudgetRequests"),
+                      save: t("goalBudgetSave"),
+                      hint: t("goalBudgetHint"),
+                    }}
+                    onBudget={(limits) => {
+                      if (!sessionId) return;
+                      setGoalNote(null);
+                      void api.goalBudget(sessionId, limits).then((data) => setSession(data.state), (failure: unknown) => {
+                        setGoalNote(t("queuedActionFailed", { error: failure instanceof Error ? failure.message : String(failure) }));
+                      });
+                    }}
                     onAction={(action) => {
                       if (!sessionId) return;
                       if (action === "clear") {
@@ -3756,6 +3816,16 @@ function Workbench({ settings, changeSetting }: {
                         onOpenPanel={() => openPanel("team")}
                         onTeamChanged={refreshTeams}
                       />
+                      {sessionId && settings.side_questions === true ? (
+                        <TooltipButton
+                          label={t("sideAskEntry")}
+                          variant="ghost" size="icon" data-testid="side-question-open"
+                          aria-expanded={sideAskOpen}
+                          onClick={() => setSideAskOpen((open) => !open)}
+                        >
+                          <MessageCircle className="size-icon-s" />
+                        </TooltipButton>
+                      ) : null}
                       {!sessionId ? (
                         <Tooltip content={t("composerWorktreeHint")} side="top">
                           <Button

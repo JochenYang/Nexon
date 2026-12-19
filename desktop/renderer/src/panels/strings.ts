@@ -53,6 +53,8 @@ const en = {
   taskStatusStopped: "stopped",
   taskStatusFailed: "failed",
   taskStatusInterrupted: "interrupted",
+  tasksConfirming: "Confirming the task list…",
+  taskUndelivered: "notice not delivered",
   team: "Team",
   teamDesc: "The Lead's Workers: status, models, queues and workspaces.",
 
@@ -265,6 +267,11 @@ const en = {
   contextSummary: "Summary",
   contextEmpty: "This session has no transcript entries yet.",
   contextUsage: "{used} of {total} tokens",
+  contextInjectionAdded: "{count} new since the last turn",
+  contextInjectionFull: "baseline reset",
+  contextInjectionTotal: "{count} in force",
+  contextInjectionShow: "Show all",
+  contextInjectionHide: "Hide",
 
   // Activity
   activityEmpty: "No session is running or pinned.",
@@ -386,6 +393,8 @@ const zhCN: Record<PanelStringKey, string> = {
   taskStatusStopped: "已停止",
   taskStatusFailed: "失败",
   taskStatusInterrupted: "已中断",
+  tasksConfirming: "正在确认任务列表…",
+  taskUndelivered: "通知未送达",
   team: "团队",
   teamDesc: "Lead 的 Worker：状态、模型、队列和工作目录。",
 
@@ -592,6 +601,11 @@ const zhCN: Record<PanelStringKey, string> = {
   contextSummary: "摘要",
   contextEmpty: "这个会话还没有对话记录。",
   contextUsage: "已用 {used} / {total} tokens",
+  contextInjectionAdded: "本轮新增 {count} 条",
+  contextInjectionFull: "基线已重置",
+  contextInjectionTotal: "共 {count} 条生效",
+  contextInjectionShow: "展开全部",
+  contextInjectionHide: "收起",
 
   activityEmpty: "没有正在运行或已置顶的会话。",
 
@@ -708,6 +722,8 @@ const ja: Record<PanelStringKey, string> = {
   taskStatusStopped: "停止",
   taskStatusFailed: "失敗",
   taskStatusInterrupted: "中断",
+  tasksConfirming: "タスク一覧を確認中…",
+  taskUndelivered: "通知未達",
   team: "チーム",
   teamDesc: "Lead の Worker：状態、モデル、待ち行列、作業場所。",
 
@@ -914,6 +930,11 @@ const ja: Record<PanelStringKey, string> = {
   contextSummary: "要約",
   contextEmpty: "この会話にはまだ記録がありません。",
   contextUsage: "{used} / {total} トークン",
+  contextInjectionAdded: "このターンで新規 {count} 件",
+  contextInjectionFull: "ベースライン再設定",
+  contextInjectionTotal: "有効 {count} 件",
+  contextInjectionShow: "すべて表示",
+  contextInjectionHide: "閉じる",
 
   activityEmpty: "実行中またはピン留めされた会話はありません。",
 
@@ -1030,6 +1051,8 @@ const ko: Record<PanelStringKey, string> = {
   taskStatusStopped: "중지됨",
   taskStatusFailed: "실패",
   taskStatusInterrupted: "중단됨",
+  tasksConfirming: "작업 목록을 확인하는 중…",
+  taskUndelivered: "알림 미전달",
   team: "팀",
   teamDesc: "Lead의 Worker: 상태, 모델, 대기열, 작업 공간.",
 
@@ -1236,6 +1259,11 @@ const ko: Record<PanelStringKey, string> = {
   contextSummary: "요약",
   contextEmpty: "이 대화에는 아직 기록이 없습니다.",
   contextUsage: "{used} / {total} 토큰",
+  contextInjectionAdded: "이번 턴에 {count}개 추가",
+  contextInjectionFull: "기준선 재설정",
+  contextInjectionTotal: "적용 중 {count}개",
+  contextInjectionShow: "전체 보기",
+  contextInjectionHide: "접기",
 
   activityEmpty: "실행 중이거나 고정된 대화가 없습니다.",
 
@@ -1352,6 +1380,8 @@ const fr: Record<PanelStringKey, string> = {
   taskStatusStopped: "arrêtée",
   taskStatusFailed: "échouée",
   taskStatusInterrupted: "interrompue",
+  tasksConfirming: "Confirmation de la liste des tâches…",
+  taskUndelivered: "notification non remise",
   team: "Équipe",
   teamDesc: "Les Workers du Lead : état, modèles, files et espaces de travail.",
 
@@ -1558,6 +1588,11 @@ const fr: Record<PanelStringKey, string> = {
   contextSummary: "Résumé",
   contextEmpty: "Cette conversation n'a pas encore d'entrées.",
   contextUsage: "{used} sur {total} tokens",
+  contextInjectionAdded: "{count} nouvelles depuis le dernier tour",
+  contextInjectionFull: "référence réinitialisée",
+  contextInjectionTotal: "{count} en vigueur",
+  contextInjectionShow: "Tout afficher",
+  contextInjectionHide: "Masquer",
 
   activityEmpty: "Aucune conversation en cours ou épinglée.",
 
@@ -1674,6 +1709,8 @@ const es: Record<PanelStringKey, string> = {
   taskStatusStopped: "detenida",
   taskStatusFailed: "fallida",
   taskStatusInterrupted: "interrumpida",
+  tasksConfirming: "Confirmando la lista de tareas…",
+  taskUndelivered: "aviso no entregado",
   team: "Equipo",
   teamDesc: "Los Workers del Lead: estado, modelos, colas y espacios de trabajo.",
 
@@ -1880,6 +1917,11 @@ const es: Record<PanelStringKey, string> = {
   contextSummary: "Resumen",
   contextEmpty: "Esta conversación todavía no tiene entradas.",
   contextUsage: "{used} de {total} tokens",
+  contextInjectionAdded: "{count} nuevas desde el último turno",
+  contextInjectionFull: "línea base restablecida",
+  contextInjectionTotal: "{count} en vigor",
+  contextInjectionShow: "Mostrar todo",
+  contextInjectionHide: "Ocultar",
 
   activityEmpty: "No hay ninguna conversación en curso ni fijada.",
 
