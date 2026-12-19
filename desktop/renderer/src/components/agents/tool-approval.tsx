@@ -94,6 +94,11 @@ export interface ToolApprovalProps {
   onApprove?: () => void;
   /** Called when "Always allow" is pressed. The button shows only when set. */
   onAlwaysAllow?: () => void;
+  /**
+   * A category that is refused for good: the card then offers no way to allow it every time, even
+   * when a caller passes `onAlwaysAllow`. What the card says about it is the caller's to write.
+   */
+  terminal?: boolean;
   /** Called when the "Deny" button is pressed. */
   onDeny?: () => void;
   /** Override any built-in string. */
@@ -146,6 +151,7 @@ export function ToolApproval({
   onOpenChange,
   onApprove,
   onAlwaysAllow,
+  terminal = false,
   onDeny,
   labels,
   className,
@@ -303,7 +309,7 @@ export function ToolApproval({
             >
               {t("allowOnce")}
             </motion.button>
-            {onAlwaysAllow ? (
+            {onAlwaysAllow && !terminal ? (
               <motion.button
                 type="button"
                 onClick={onAlwaysAllow}

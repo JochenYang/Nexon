@@ -103,6 +103,15 @@ function canonicalizeTarget(absolute: string): string {
   }
 }
 
+/**
+ * The canonical target of an absolute path: its deepest existing ancestor is resolved through
+ * links and the remaining name is appended. Used to compare a symlink target before and after a
+ * permission decision.
+ */
+export function canonicalTargetOf(absolute: string): string {
+  return canonicalizeTarget(path.resolve(absolute));
+}
+
 /** An absolute argument may only name a file inside one of the session's added directories. */
 function absoluteRootFor(raw: string, extraDirs: readonly string[]): { lexical: string; root: string; absolute: string; walkTarget: string } {
   if (raw.includes("\0")) toolError("the path contains a NUL byte");

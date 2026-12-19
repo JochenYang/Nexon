@@ -163,6 +163,7 @@ export interface ExternalSendResult {
 const HISTORY_TYPES = new Set([
   "user", "assistant", "reasoning", "model_call", "tool", "finish", "compaction", "interrupt", "turn_end", "changes", "context_edit", "shared", "retract",
   "approval_request", "approval_result", "ask_request", "ask_result", "stall_warning", "stall_stop", "scheduled_run", "steer_read", "steer_withdrawn",
+  "loop_detected",
   // A sub-agent's card and its result belong to the conversation: a reopened page draws both.
   "subagent_start", "subagent_end",
   // The line that says a background run finished and its report is arriving.
@@ -1605,6 +1606,17 @@ export class SessionController {
           at: Date.now() / 1000,
         });
         break;
+      case "loop_detected":
+        this.emit({
+          type: "loop_detected",
+          // The sample is model/tool text: a repeating credential-shaped token must not reach
+          // the page or the journal in the clear.
+          sample: Array.isArray(d.sample)
+            ? d.sample.map((value) => redactSecretsWithCount(String(value)).text).slice(0, 6)
+            : [],
+          at: Date.now() / 1000,
+        });
+        break;
       case "tool_start":
         this.liveToolStarted = Date.now() / 1000;
         this.liveTool = { name: String(d.name ?? "bash"), args: d.args ?? {},
@@ -1683,9 +1695,13 @@ export class SessionController {
         }
         // Persist tool screenshots to disk and pass a short URL so multi-MB base64 strings do not stay in React/journal heap.
         const toolImage = typeof d.image === "string" ? this.persistToolImage(d.image) : undefined;
+        const readBeforeWrite = d.readBeforeWrite === "unread" || d.readBeforeWrite === "changed"
+          ? d.readBeforeWrite
+          : undefined;
         this.emit({ type: "tool_end", name: String(d.name ?? "bash"), args, output: d.output ?? "",
           ok: d.ok !== false, status: String(d.status ?? ""),
           ...(typeof d.callId === "string" ? { callId: d.callId } : {}),
+          ...(readBeforeWrite ? { readBeforeWrite } : {}),
           // A computer batch's screenshot, for the tool row to show what it saw.
           ...(toolImage ? { image: toolImage } : {}),
           ...(review ? { review } : {}),
@@ -1698,6 +1714,7 @@ export class SessionController {
           type: "tool", name: String(d.name ?? "bash"), args, done: true,
           ok: d.ok !== false, status: String(d.status ?? ""), output: String(d.output ?? ""), at: Date.now() / 1000,
           ...(typeof d.callId === "string" ? { callId: d.callId } : {}),
+          ...(readBeforeWrite ? { readBeforeWrite } : {}),
           ...(toolImage && !toolImage.startsWith("data:") ? { image: toolImage } : {}),
           // When the tool began, for how long it took on a reload. Approvals come before the start,
           // so the time a person took to answer is not counted as the tool's.
@@ -3528,6 +3545,20 @@ export class SessionController {
         }
       }
     }
+    if (verdict.terminal === true) {
+      // A terminal category is refused in every mode. The page still receives an approval card so
+      // it can say why this cannot be allowed and hide "always allow"; the answer is always no.
+      const id = crypto.randomUUID();
+      const description = verdict.message ?? "This operation is refused in every permission mode.";
+      const request: UiEvent = {
+        type: "approval_request", id, command, description,
+        reason: verdict.reason ?? "terminal", mode, terminal: true,
+      };
+      const safe = approvalForPage(request);
+      this.emit(safe);
+      this.emit({ type: "approval_result", id, allow: false });
+      return { deny: description };
+    }
     if (ruled.action === "deny") {
       if (ruled.message) return { deny: ruled.message };
       // A policy refusal that names the way forward says it; the credential case keeps its own
@@ -4476,5 +4507,5 @@ export class SessionController {
 
 /** Load the config the page's settings panel starts from. */
 export function freshConfig(cwd: string): Config {
-  return { ...loadConfig(), workdir: cwd };
+  return { ...loadConfig(), workdir: cwd, loopGuard: loadSettings().loop_guard !== false };
 }

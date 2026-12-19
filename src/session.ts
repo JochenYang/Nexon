@@ -932,6 +932,10 @@ export interface Settings {
   token_budget?: number | null;
   /** Fold the conversation early when usage nears the model's window; absent or true means on. */
   auto_compact?: boolean | null;
+  /** Stop a reply that repeats itself in a loop; absent or true means on (off disables watching and cutting). */
+  loop_guard?: boolean | null;
+  /** Refuse to overwrite a file the session has not read or that changed since; absent or true means on. */
+  read_before_write?: boolean | null;
   /** Optional percentage (e.g. 80, 85, 90, 95) of the context window that triggers auto-compaction; null means auto. */
   auto_compact_threshold?: number | null;
   /** Optional explicit per-call retry count (0..999) across model wires; null means protocol defaults. */
@@ -1003,6 +1007,7 @@ const SETTINGS_KEYS = new Set([
   "notify", "notify_tasks", "notify_sound", "web_theme", "progress_updates", "next_question", "prompt_prediction",
   "model", "provider", "worker_model", "worker_provider", "worker_effort", "language", "reasoning_effort", "scheduled_mode",
   "terminal_shell", "terminal_prompt", "auto_compact", "auto_compact_threshold", "model_max_retries", "model_retry_budget_s", "search_url", "websearch_enabled", "disabled_tools",
+  "loop_guard", "read_before_write",
   "enabled_skills", "show_thinking", "send_while_running", "close_action", "font_scale", "theme_preset", "message_width",
   "message_line_height", "code_font", "code_font_size", "terminal_font", "reduce_motion", "density",
   "keybindings", "update_channel", "update_url", "subagents", "subagent_overrides",

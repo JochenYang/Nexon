@@ -36,6 +36,8 @@ export interface Config {
   compactionKeepRecent: number;
   /** Max compaction+retry cycles per model call (prevents an overflow loop). */
   compactionMaxAttempts: number;
+  /** Whether streamed replies are watched and cut when they repeat; absent or true means on. */
+  loopGuard?: boolean;
   /** USD per 1M tokens for the cost estimate. */
   pricing: Pricing;
   /**

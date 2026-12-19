@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { SessionController, type UiEvent } from "../src/controller.js";
-import { SessionStore } from "../src/session.js";
+import { SessionStore, saveSettings } from "../src/session.js";
 import { SnapshotStore } from "../src/snapshots.js";
 import { startServer } from "../src/server.js";
 import type { Provider } from "../src/provider.js";
@@ -96,6 +96,9 @@ function writingFixture(
 ): Fixture {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-retract-write-"));
   const store = new SessionStore(path.join(dir, "home"));
+  // These tests exercise retraction, not the read-before-write guard: their scripted turns edit
+  // files without a read step, so the guard is switched off for this fixture only.
+  saveSettings({ read_before_write: false }, path.join(dir, "home"));
   const work = path.join(dir, "work");
   fs.mkdirSync(work, { recursive: true });
   const record = store.create(work);

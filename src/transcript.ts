@@ -83,7 +83,9 @@ export class Transcript {
     if (!validTranscript(parsed)) throw new Error(`[nexon] invalid transcript at ${file}`);
     // Tool-pair repair: a crash between an assistant tool_call and its tool
     // result leaves an orphan that every OpenAI-compatible relay rejects 400.
-    // Synthesize a result for each orphan so a resumed session stays valid.
+    // Synthesize a result for each orphan so a resumed session stays valid. The call is never
+    // replayed: its outcome is unknown and may have had side effects, so the model is told to
+    // inspect the current state before deciding what to do. The original call id is kept.
     const items: ChatMessage[] = parsed;
     const answered = new Set(
       items.filter((m) => m.role === "tool" && m.tool_call_id).map((m) => m.tool_call_id),
@@ -93,7 +95,12 @@ export class Transcript {
       if (m.role !== "assistant" || !m.tool_calls) continue;
       for (const tc of m.tool_calls) {
         if (!answered.has(tc.id)) {
-          items.push({ role: "tool", tool_call_id: tc.id, content: "[nexon] no result: agent stopped before returning" });
+          items.push({
+            role: "tool",
+            tool_call_id: tc.id,
+            content: "[nexon] no result: agent stopped before returning. The outcome is unknown and may have had side effects; "
+              + "inspect the current state before deciding whether to retry. / 结果未知，可能已有副作用，请先检查现状。",
+          });
           answered.add(tc.id);
           fixed++;
         }

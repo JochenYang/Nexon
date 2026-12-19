@@ -14,7 +14,8 @@ import fs from "node:fs";
 import { isUtf8 } from "node:buffer";
 
 import { lineDiff, type ToolDiff } from "../diff.js";
-import { errorText, isCredentialFile, reachesCredentialThroughLink, resolvePath, withFileLock } from "./paths.js";
+import { executionPlanOf } from "../execution-plan.js";
+import { canonicalTargetOf, errorText, isCredentialFile, reachesCredentialThroughLink, resolvePath, withFileLock } from "./paths.js";
 
 export const MAX_EDITS = 50;
 // shortcut: the file is held in memory for the all-or-nothing replacement, so a file over 5 MB is
@@ -166,6 +167,7 @@ export async function runEdit(rawArgs: unknown, options: EditOptions): Promise<E
       return { ok: false, text: "[edit] the turn was interrupted; nothing was written." };
     }
     const resolved = resolvePath(options.workdir, args.path, options.extraDirs);
+    const startTarget = canonicalTargetOf(resolved.absolute);
     // Reading the file is part of `edit`: a link from an ordinary name onto a credential file would
     // turn "oldText was not found" into a way to read it. Naming a credential file directly is
     // still allowed; reaching one through a link is not.
@@ -184,6 +186,11 @@ export async function runEdit(rawArgs: unknown, options: EditOptions): Promise<E
       // Resolve once more under the lock: a link swapped after the first check
       // must not move the edit outside the workdir.
       const target = resolvePath(options.workdir, args.path, options.extraDirs);
+      const targetNow = canonicalTargetOf(target.absolute);
+      const expected = executionPlanOf(args)?.target;
+      if (targetNow !== startTarget || (expected !== undefined && expected !== targetNow)) {
+        return { ok: false, text: `[edit] ${resolved.relative}: the symbolic link target changed after the permission check; nothing was written.` };
+      }
       if (reachesCredentialThroughLink(target.absolute, options.workdir, options.extraDirs)) {
         return { ok: false, text: `[edit] ${resolved.relative}: this path reaches a credential file through a link; nothing was written.` };
       }

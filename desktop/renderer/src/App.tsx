@@ -207,7 +207,9 @@ type Item =
       };
       /** When the command began and ended, for how long it took. */
       startedAt?: number;
-      endedAt?: number }
+      endedAt?: number;
+      /** A write refused because the file was never read here, or changed since it was. */
+      readBeforeWrite?: "unread" | "changed" }
   // `source` says where the list came from: a snapshot when the folder has no Git, and then each
   // file's diff is this conversation's to give.
   | { id: string; kind: "changes"; files: { path: string; added: number; deleted: number }[]; source?: "snapshot" }
@@ -222,7 +224,7 @@ type Item =
       rateApprox?: boolean; endedAt?: number }
   // A line the page adds between the messages, saying what happened around them. Which kind it is
   // decides its words: the page translates them, so they are not the service's own English.
-  | { id: string; kind: "note"; text: string; note?: "stall-warning" | "stall-stop" | "compacting" | "compacted" | "auto-compacted" | "context-edited" | "compact-failed" | "retracted" | "retract-failed" | "retract-no-files" | "retract-kept-files" | "subagent-finished" | "goal-continuation-limit" | "goal-continuation-held"; tokens?: number; summary?: string; usage?: number; window?: number }
+  | { id: string; kind: "note"; text: string; note?: "stall-warning" | "stall-stop" | "compacting" | "compacted" | "auto-compacted" | "context-edited" | "compact-failed" | "retracted" | "retract-failed" | "retract-no-files" | "retract-kept-files" | "subagent-finished" | "goal-continuation-limit" | "goal-continuation-held" | "loop-detected"; tokens?: number; summary?: string; usage?: number; window?: number }
   // A line the harness adds when a turn ends some way other than with a reply. `stopped` marks the
   // ones the person ended; `detail` is the harness's own reason, for anyone who wants it.
   | { id: string; kind: "receipt"; text: string; error?: boolean; stopped?: boolean; detail?: string }
@@ -231,7 +233,9 @@ type Item =
       /** How many values the service hid from this card; the command it runs is the whole one. */
       redacted?: number;
       /** The person had allowed this operation before, but what it covered has changed since. */
-      stale?: true }
+      stale?: true;
+      /** A category that is refused in every mode: the card offers no way to allow it for good. */
+      terminal?: true }
   | { id: string; kind: "ask"; askId: string; questions: AskCardQuestion[];
       status: "pending" | "answered" | "dismissed"; answers?: AskCardAnswer[] }
   | { id: string; kind: "widget"; title: string; html: string; height?: number }
@@ -648,6 +652,7 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       const widget = String(ev.name ?? "") === "render_widget" ? widgetOf(ev.widget) : null;
       const plan = String(ev.name ?? "") === "present_plan" ? planOf(ev.plan) : null;
       const callSources = sourcesOf(ev.sources);
+      const readBeforeWrite = readBeforeWriteOf(ev);
       const status: ToolStatus = ev.status === "denied" ? "denied"
         : ev.status === "stopped" ? "stopped"
           : ev.ok === false ? "error"
@@ -664,6 +669,7 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
           ...(typeof ev.image === "string" ? { image: ev.image } : {}),
           ...(review ? { review } : {}),
           ...(diff ? { diff } : {}),
+          ...(readBeforeWrite ? { readBeforeWrite } : {}),
           endedAt: at,
         }, ...items.slice(row + 1)];
       } else {
@@ -674,6 +680,7 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
           ...(callSources ? { sources: callSources } : {}),
           ...(review ? { review } : {}),
           ...(diff ? { diff } : {}),
+          ...(readBeforeWrite ? { readBeforeWrite } : {}),
         }];
       }
       if (widget) return [...nextItems, { id: nextId("w"), kind: "widget", ...widget }];
@@ -689,6 +696,7 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       const widget = String(ev.name ?? "") === "render_widget" ? widgetOf(ev.widget) : null;
       const plan = String(ev.name ?? "") === "present_plan" ? planOf(ev.plan) : null;
       const callSources = sourcesOf(ev.sources);
+      const readBeforeWrite = readBeforeWriteOf(ev);
       const status: ToolStatus = ev.status === "denied" ? "denied"
         : ev.status === "stopped" ? "stopped"
           : ev.ok === false ? "error"
@@ -705,6 +713,7 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
         ...(callSources ? { sources: callSources } : {}),
         ...(review ? { review } : {}),
         ...(diff ? { diff } : {}),
+        ...(readBeforeWrite ? { readBeforeWrite } : {}),
         // The journal keeps when the call began and ended, so a row read back from it can still
         // say how long it took.
         ...(typeof ev.startedAt === "number" ? { startedAt: ev.startedAt } : {}),
@@ -728,6 +737,12 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       // not otherwise tell: the turn looked like it repeated itself and then ended.
       return [...items, {
         id: nextId("n"), kind: "note", text: "", note: ev.type === "stall_warning" ? "stall-warning" : "stall-stop",
+      }];
+    case "loop_detected":
+      // The reply itself was going round in circles, so the stream was cut. The note says so, with
+      // the units that repeated, rather than leaving a reply that simply stops making sense.
+      return [...items, {
+        id: nextId("n"), kind: "note", text: Array.isArray(ev.sample) ? ev.sample.map(String).join(" / ") : "", note: "loop-detected",
       }];
     case "compaction_start":
       // The fold is running: the model may be writing the summary, which takes a while.
@@ -791,6 +806,7 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
         reason: String(ev.reason ?? "confirm"), status: "pending", preview: approvalPreview(ev.preview),
         ...(typeof ev.redacted === "number" && ev.redacted > 0 ? { redacted: ev.redacted } : {}),
         ...(ev.stale === true ? { stale: true as const } : {}),
+        ...(ev.terminal === true ? { terminal: true as const } : {}),
       }];
     case "scheduled_run":
       // A task that ran on its own: it is drawn where it happened, with the prompt it was given
@@ -819,8 +835,12 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
     case "approval_result": {
       const id = String(ev.id ?? "");
       // The answer ends the question. What the command then did is the tool row's own story, so
-      // the card does not stay in the conversation for good.
-      return items.filter((item) => !(item.kind === "approval" && item.approvalId === id));
+      // the card does not stay in the conversation for good — except a terminal category, whose
+      // card is never answered by the person: it stays as the record of why it was refused.
+      return items.flatMap((item) => {
+        if (item.kind !== "approval" || item.approvalId !== id) return [item];
+        return item.terminal ? [{ ...item, status: "denied" as const }] : [];
+      });
     }
     case "ask_request": {
       const askId = String(ev.id ?? "");
@@ -5184,6 +5204,7 @@ function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
                       : item.note === "subagent-finished" ? t("subagentNotice")
                         : item.note === "goal-continuation-limit" ? t("goalContinuationLimit")
                           : item.note === "goal-continuation-held" ? t("goalContinuationHeld")
+                            : item.note === "loop-detected" ? t("loopDetected", { sample: item.text })
                             : item.text;
   // A compaction or a retraction that was refused, or one whose files stayed as they were, is a
   // line here that is not a quiet aside.
@@ -5431,6 +5452,21 @@ function reviewMetaOf(value: unknown): ToolRow["review"] | undefined {
     outputTokens: count("outputTokens"),
     ...(typeof record.verdict === "string" ? { verdict: record.verdict } : {}),
   };
+}
+
+/** Why a write was refused for what had not been read; absent when the call was not such a refusal. */
+function readBeforeWriteOf(value: unknown): ToolRow["readBeforeWrite"] | undefined {
+  const raw = (value as { readBeforeWrite?: unknown } | null)?.readBeforeWrite;
+  return raw === "unread" || raw === "changed" ? raw : undefined;
+}
+
+/**
+ * The path a refused write names, made safe to put into a message the person is about to send. The
+ * name comes from the model, so it is flattened to one line of printable text and cut short: a path
+ * cannot carry anything else into the prompt that way.
+ */
+function promptPath(target: string | undefined): string {
+  return (target ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 200);
 }
 
 /** The diff facts of a write/edit tool event, if it carries any: only known shapes reach the row. */
@@ -5687,6 +5723,7 @@ function ReadImageFallback({ item }: { item: ToolRow }) {
 
 function StepRow({ item }: { item: ToolRow }) {
   const { t } = useI18n();
+  const sendPrompt = useContext(WidgetSendContext);
   const running = item.status === "running";
   const seconds = item.startedAt !== undefined && item.endedAt !== undefined
     ? Math.max(0, Math.round(item.endedAt - item.startedAt))
@@ -5786,6 +5823,23 @@ function StepRow({ item }: { item: ToolRow }) {
         {/* The triangle and the time both belong to the name: nothing of a step sits at the far end. */}
         {elapsed !== null ? <span className="shrink-0 text-caption tabular-nums text-tertiary">{elapsed}</span> : null}
       </button>
+      {/* A write the harness refused for what had not been read says which of the two it was, and
+          offers the one thing that unblocks it: read the file first. */}
+      {item.readBeforeWrite ? (
+        <p data-testid="step-read-before-write" className="flex flex-wrap items-center gap-2 px-2 pt-0.5 text-caption text-pen-pink">
+          <span>{item.readBeforeWrite === "unread" ? t("readBeforeWriteUnread") : t("readBeforeWriteChanged")}</span>
+          {item.target ? (
+            <button
+              type="button"
+              data-testid="step-read-before-write-action"
+              className="underline underline-offset-2 outline-none"
+              onClick={() => sendPrompt(t("readBeforeWriteAsk", { path: promptPath(item.target) }))}
+            >
+              {t("readBeforeWriteAction")}
+            </button>
+          ) : null}
+        </p>
+      ) : null}
       {canOpen ? (
         <AgentDisclosure open={open} className="px-1">
           {/* The diff scrolls inside its own viewport with its own scrollbar; the panel around it
@@ -7176,13 +7230,16 @@ const ThreadItem = memo(function ThreadItem({ item, live, onApprove, showThinkin
     return <PlanThreadItem item={item} />;
   }
   if (item.kind === "approval") {
-    const reason = item.reason === "plan" ? t("approvalReasonPlan")
-      : item.reason === "outside" ? t("approvalReasonOutside")
-        : item.reason === "network" ? t("approvalReasonNetwork")
-          : item.reason === "broad" ? t("approvalReasonBroad")
-            : item.reason === "opaque" ? t("approvalReasonOpaque")
-              : item.reason === "risky" ? t("approvalReasonRisky")
-                : item.reason === "dangerous" ? t("approvalReasonDangerous") : t("approvalReasonConfirm");
+    // A category the harness refuses in every mode has no "confirm this command" reason to give:
+    // the card says it is refused for good instead, and offers no way to allow it.
+    const reason = item.terminal ? t("approvalTerminal")
+      : item.reason === "plan" ? t("approvalReasonPlan")
+        : item.reason === "outside" ? t("approvalReasonOutside")
+          : item.reason === "network" ? t("approvalReasonNetwork")
+            : item.reason === "broad" ? t("approvalReasonBroad")
+              : item.reason === "opaque" ? t("approvalReasonOpaque")
+                : item.reason === "risky" ? t("approvalReasonRisky")
+                  : item.reason === "dangerous" ? t("approvalReasonDangerous") : t("approvalReasonConfirm");
     return (
       <ToolApproval
         // A question as short as its command: the card is as wide as what it asks, up to a cap
@@ -7197,7 +7254,9 @@ const ThreadItem = memo(function ThreadItem({ item, live, onApprove, showThinkin
             {item.stale ? (
               <span data-testid="approval-stale" className="text-foreground">{t("approvalStale")}</span>
             ) : null}
-            <span>{reason}</span>
+            <span data-testid={item.terminal ? "approval-terminal" : undefined} className={item.terminal ? "text-pen-pink" : undefined}>
+              {reason}
+            </span>
             {/* The card shows the command with the secrets taken out; what runs is the whole one,
                 so the card says how much it left out rather than letting it pass as the command. */}
             {item.redacted ? (
@@ -7231,7 +7290,8 @@ const ThreadItem = memo(function ThreadItem({ item, live, onApprove, showThinkin
             ) : null}
           </div>
         ) : undefined}
-        status={item.status === "pending" ? "pending" : item.status === "approved" ? "approved" : "denied"}
+        status={item.terminal ? "denied" : item.status === "pending" ? "pending" : item.status === "approved" ? "approved" : "denied"}
+        terminal={item.terminal === true}
         onApprove={() => void onApprove(item.approvalId, true)}
         onDeny={() => void onApprove(item.approvalId, false)}
       />

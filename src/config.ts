@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { REASONING_EFFORTS, type Config, type Pricing, type Meta, type ReasoningEffort } from "./types.js";
+import { loadSettings } from "./session.js";
 
 const DEFAULTS: Config = {
   // A fresh install has no model or endpoint: the person configures a provider first. A legacy
@@ -107,6 +108,7 @@ export function loadHomeConfig(home: string): Partial<Config> {
     if (!(key in present) || !homeValueValid(key, present[key])) delete full[key];
   }
   delete full.workdir;
+  full.loopGuard = loadSettings(home).loop_guard !== false;
   return full;
 }
 

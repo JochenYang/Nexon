@@ -1,5 +1,6 @@
 import { REASONING_EFFORTS, type Config, type ChatMessage, type ContentPart, type ModelReply, type ReasoningEffort, type ToolArguments, type ToolCall, type Usage } from "./types.js";
 import { limitRequestImages } from "./providers/image-limit.js";
+import { LoopDetectedError, createReplyLoopGuards, type ReplyLoopGuards } from "./reply-loop-guard.js";
 import { sanitizeText, sanitizeUrl } from "./trace.js";
 
 export interface ChatOpts {
@@ -360,11 +361,17 @@ function feedSSE(
   state: StreamState,
   isReconnect: boolean,
   key: string | undefined,
-  onEvent?: (e: unknown) => void,
-  onChunk?: () => void,
+  onEvent: ((e: unknown) => void) | undefined,
+  onChunk: (() => void) | undefined,
+  guards: ReplyLoopGuards,
 ): Promise<boolean> {
   const reader = res.getReader();
   const decoder = new TextDecoder();
+  const check = (verdict: { loop: boolean; sample: string[] }): void => {
+    if (!verdict.loop) return;
+    onEvent?.({ type: "loop_detected", sample: verdict.sample });
+    throw new LoopDetectedError(verdict.sample);
+  };
   let buf = "";
   // Per-reconnect prefix cursors: skip only an exact replayed prefix from the start of the stream
   // instead of checking `.endsWith(...)`, which dropped fresh repeated tokens like "\n" or "}".
@@ -435,6 +442,7 @@ function feedSSE(
         }
       }
       if (text) {
+        check(guards.content.push(text));
         state.content += text;
         onEvent?.({ type: "delta", text });
       }
@@ -456,6 +464,7 @@ function feedSSE(
         }
       }
       if (text) {
+        check(guards.reasoning.push(text));
         state.reasoning += text;
         onEvent?.({ type: "reasoning_delta", text });
       }
@@ -485,6 +494,7 @@ function feedSSE(
             }
           }
           if (append) {
+            check(guards.tools.push(append));
             cur.args += append;
             onEvent?.({ type: "tool_delta", index: idx });
           }
@@ -509,6 +519,9 @@ function feedSSE(
         }
       }
       if (buf.startsWith("data:")) handle(buf.slice(5));
+      check(guards.content.finish());
+      check(guards.reasoning.finish());
+      check(guards.tools.finish());
       return state.sawDone;
     } catch (err) {
       await reader.cancel().catch(() => undefined);
@@ -677,11 +690,18 @@ export class OpenAIChatProvider implements Provider {
     const maxRetries = resolveMaxRetries(opts, 3);
     const budget = opts?.retryBudgetMs ?? DEFAULT_RETRY_BUDGET_MS;
     const startedAt = Date.now();
-    // State persists across reconnections: partial tool args survive a drop.
+    // State persists across reconnections: partial tool args survive a drop. The guards do too,
+    // so the byte/time ceilings and the repetition state are not reset by a reconnect.
     const state = newStreamState();
+    const guards = createReplyLoopGuards({ enabled: cfg.loopGuard !== false });
     let emitted = false;
+    let loopReported = false;
     const report = onEvent
       ? (event: unknown) => {
+          if ((event as { type?: unknown } | null)?.type === "loop_detected") {
+            if (loopReported) return;
+            loopReported = true;
+          }
           if (isOutputEvent(event)) emitted = true;
           onEvent(event);
         }
@@ -708,7 +728,7 @@ export class OpenAIChatProvider implements Provider {
         }
         if (!res.body) throw new Error("empty response body");
         linked.touch();
-        const complete = await feedSSE(res.body, state, attempt > 0, key, report, linked.touch);
+        const complete = await feedSSE(res.body, state, attempt > 0, key, report, linked.touch, guards);
         if (complete || state.sawFinish) return stateToReply(state);
         // The person stopped the turn: the stream closing is that, not a drop worth reconnecting
         // to. Reconnecting would ask the model again after they said to stop.
@@ -718,6 +738,9 @@ export class OpenAIChatProvider implements Provider {
         onEvent?.({ type: "retry", reason: "stream_dropped", attempt: attempt + 1, maxRetries });
       } catch (e) {
         lastErr = e;
+        // A loop is a deliberate stop, not a transport error to reconnect or retry here: the
+        // agent decides whether the turn may be retried and never sends the event twice.
+        if (e instanceof LoopDetectedError) throw e;
         // A stop is not a failure to retry: the backoff below would only make the person wait
         // seconds for a turn they already ended, and the retries cannot succeed.
         if (opts?.signal?.aborted) throw e;
@@ -805,7 +828,6 @@ export class OpenAIJsonProvider implements Provider {
     const choice = ((j.choices as Array<Record<string, unknown>>) ?? [])[0] ?? {};
     const msg = (choice.message ?? {}) as Record<string, unknown>;
     const thought = msg.reasoning_content ?? msg.reasoning;
-    if (typeof thought === "string" && thought) onEvent?.({ type: "reasoning_delta", text: thought });
     const textContent = typeof msg.content === "string"
       ? msg.content
       : Array.isArray(msg.content)
@@ -815,9 +837,25 @@ export class OpenAIJsonProvider implements Provider {
             : ""))
           .join("") || null
         : null;
+    const toolCalls = toolCallsOf(msg);
+    // The non-streaming transport carries the whole answer at once: judge all three channels
+    // before any event is emitted, so a loop still becomes a LoopDetectedError with no delta.
+    const guards = createReplyLoopGuards({ enabled: cfg.loopGuard !== false });
+    const check = (verdict: { loop: boolean; sample: string[] }): void => {
+      if (!verdict.loop) return;
+      onEvent?.({ type: "loop_detected", sample: verdict.sample });
+      throw new LoopDetectedError(verdict.sample);
+    };
+    check(guards.content.push(textContent ?? ""));
+    check(guards.reasoning.push(typeof thought === "string" ? thought : ""));
+    for (const call of toolCalls) check(guards.tools.push(JSON.stringify(call.arguments ?? {})));
+    check(guards.content.finish());
+    check(guards.reasoning.finish());
+    check(guards.tools.finish());
+    if (typeof thought === "string" && thought) onEvent?.({ type: "reasoning_delta", text: thought });
     return {
       content: textContent,
-      toolCalls: toolCallsOf(msg),
+      toolCalls,
       usage: usageOf(j.usage),
       ...(choice.finish_reason === "length" ? { cut: "output-limit" as const } : {}),
     };
@@ -880,6 +918,7 @@ export class FallbackProvider implements Provider {
     try {
       return await this.primary.chat(messages, tools, cfg, report, opts);
     } catch (err) {
+      if (err instanceof LoopDetectedError) throw err;
       if (emitted || !isTransportFailure(err) || opts?.signal?.aborted) throw err;
       onEvent?.({
         type: "fallback",

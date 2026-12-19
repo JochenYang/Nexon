@@ -315,6 +315,7 @@ function selectedProviderModel(home: string): string | null {
 function currentConfig(cwd?: string, home = nexonHome()): Config {
   const saved = loadSettings(home);
   const cfg: Config = { ...loadConfig(path.join(home, "config.json")), workdir: cwd ?? process.cwd() };
+  cfg.loopGuard = saved.loop_guard !== false;
   // A provider profile's default model is what a new session requests, so the page's model name
   // matches it. With no profiles, the saved choice and then the config file keep their old meaning.
   const providerModel = selectedProviderModel(home);
@@ -1332,6 +1333,9 @@ export class WebHub {
         terminal_prompt: s.terminal_prompt !== false,
         // Fold the conversation early when a call fills most of the model's window; on by default.
         auto_compact: s.auto_compact !== false,
+        // Both guards are on unless the person turned them off.
+        loop_guard: s.loop_guard !== false,
+        read_before_write: s.read_before_write !== false,
         auto_compact_threshold: typeof s.auto_compact_threshold === "number" && Number.isInteger(s.auto_compact_threshold)
           && s.auto_compact_threshold >= 50 && s.auto_compact_threshold <= 99
           ? s.auto_compact_threshold
@@ -2975,6 +2979,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       "notify", "notify_tasks", "notify_sound", "web_theme", "progress_updates", "next_question", "prompt_prediction",
       "model", "language", "reasoning_effort", "provider", "terminal_prompt", "auto_compact",
       "auto_compact_threshold", "model_max_retries", "model_retry_budget_s",
+      "loop_guard", "read_before_write",
       "font_scale", "theme_preset", "message_width", "message_line_height", "code_font",
       "code_font_size", "terminal_font", "reduce_motion", "density",
       "keybindings", "update_channel", "update_url", "computer_enabled", "browser_enabled", "browser_backend", "developer_mode",
@@ -3099,6 +3104,14 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
         return json(res, 400, { error: "websearch_enabled must be a boolean." });
       }
       saveSettings({ websearch_enabled: value }, hub.store.home);
+      return json(res, 200, hub.settings());
+    }
+    if (key === "loop_guard" || key === "read_before_write") {
+      // Safety guards, on by default; `null` clears the override and means on again.
+      if (value !== null && typeof value !== "boolean") {
+        return json(res, 400, { error: `${key} must be a boolean.` });
+      }
+      saveSettings({ [key]: value }, hub.store.home);
       return json(res, 200, hub.settings());
     }
     if (key === "auto_review_approvals") {

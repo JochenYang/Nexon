@@ -24,6 +24,7 @@ import {
   type Provider,
 } from "../provider.js";
 import { sanitizeText, sanitizeUrl } from "../trace.js";
+import { LoopDetectedError, createReplyLoopGuards, type ReplyLoopGuards } from "../reply-loop-guard.js";
 import { limitRequestImages } from "./image-limit.js";
 
 export interface ResponsesOptions {
@@ -729,14 +730,28 @@ export class OpenAIResponsesProvider implements Provider {
     // first token costs a retry. A failure half way through an answer ends the turn as it always
     // did, with what was said kept in the message.
     let emitted = false;
-    const report = onEvent ? (event: unknown) => { emitted = true; onEvent(event); } : undefined;
+    let loopReported = false;
+    const report = onEvent
+      ? (event: unknown) => {
+          if ((event as { type?: unknown } | null)?.type === "loop_detected") {
+            if (loopReported) return;
+            loopReported = true;
+          }
+          emitted = true;
+          onEvent(event);
+        }
+      : undefined;
     const budget = opts?.retryBudgetMs ?? DEFAULT_RETRY_BUDGET_MS;
     const maxRetries = resolveMaxRetries(opts, RETRY_DELAYS_MS.length);
     const startedAt = Date.now();
+    // Guards live across reconnect attempts: a dropped stream must not reset the byte/time
+    // ceilings or the repetition state it already accumulated.
+    const guards = createReplyLoopGuards({ enabled: cfg.loopGuard !== false });
     for (let attempt = 0; ; attempt += 1) {
       try {
-        return await this.request(messages, tools, cfg, report, opts);
+        return await this.request(messages, tools, cfg, report, opts, guards);
       } catch (err) {
+        if (err instanceof LoopDetectedError) throw err;
         // An endpoint that does not implement `web_search_preview` refuses the whole request with
         // a shape error. Dropping the tool and asking again keeps the conversation working, and the
         // built-in search returns to the tool list on the next model call.
@@ -761,6 +776,7 @@ export class OpenAIResponsesProvider implements Provider {
     cfg: Config,
     onEvent?: (e: unknown) => void,
     opts?: ChatOpts,
+    guards?: ReplyLoopGuards,
   ): Promise<ModelReply> {
     const base = (this.baseUrl ?? cfg.apiBase).replace(/\/$/, "");
     const url = `${base}/responses`;
@@ -796,8 +812,11 @@ export class OpenAIResponsesProvider implements Provider {
         throw err;
       }
 
-      if (stream) return await this.readStream(res, onEvent as (e: unknown) => void, key, abort.touch);
-      return await this.readJson(res, url, key, onEvent);
+      if (stream) {
+        return await this.readStream(res, onEvent as (e: unknown) => void, key, abort.touch,
+          guards ?? createReplyLoopGuards({ enabled: cfg.loopGuard !== false }));
+      }
+      return await this.readJson(res, url, key, onEvent, cfg.loopGuard !== false);
     } finally {
       abort.cancel();
     }
@@ -808,6 +827,7 @@ export class OpenAIResponsesProvider implements Provider {
     url: string,
     key: string | undefined,
     onEvent?: (e: unknown) => void,
+    loopGuardEnabled = true,
   ): Promise<ModelReply> {
     let payload: unknown;
     try {
@@ -815,7 +835,36 @@ export class OpenAIResponsesProvider implements Provider {
     } catch {
       throw new Error(`Responses returned invalid JSON from ${sanitizeUrl(url)}`);
     }
-    return parseReply(payload, url, key, onEvent);
+    const buffered: unknown[] = [];
+    const reply = parseReply(payload, url, key, (event) => buffered.push(event));
+    const guards = createReplyLoopGuards({ enabled: loopGuardEnabled });
+    const check = (verdict: { loop: boolean; sample: string[] }): void => {
+      if (!verdict.loop) return;
+      onEvent?.({ type: "loop_detected", sample: verdict.sample });
+      throw new LoopDetectedError(verdict.sample);
+    };
+    const root = asRecord(payload);
+    const output = Array.isArray(root?.output) ? root.output : [];
+    let reasoning = "";
+    for (const raw of output) {
+      const item = asRecord(raw);
+      if (!item || item.type !== "reasoning") continue;
+      for (const field of [item.summary, item.content]) {
+        if (!Array.isArray(field)) continue;
+        for (const rawPart of field) {
+          const part = asRecord(rawPart);
+          if (part && typeof part.text === "string") reasoning += part.text;
+        }
+      }
+    }
+    check(guards.content.push(reply.content ?? ""));
+    check(guards.reasoning.push(reasoning));
+    for (const call of reply.toolCalls) check(guards.tools.push(JSON.stringify(call.arguments ?? {})));
+    check(guards.content.finish());
+    check(guards.reasoning.finish());
+    check(guards.tools.finish());
+    for (const event of buffered) onEvent?.(event);
+    return reply;
   }
 
   private async readStream(
@@ -823,11 +872,17 @@ export class OpenAIResponsesProvider implements Provider {
     onEvent: (e: unknown) => void,
     key: string | undefined,
     touch?: () => void,
+    guards: ReplyLoopGuards = createReplyLoopGuards(),
   ): Promise<ModelReply> {
     if (!res.body) throw new Error("Responses stream returned no body");
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     const state = newStreamState();
+    const check = (verdict: { loop: boolean; sample: string[] }): void => {
+      if (!verdict.loop) return;
+      onEvent({ type: "loop_detected", sample: verdict.sample });
+      throw new LoopDetectedError(verdict.sample);
+    };
     let buf = "";
 
     const handle = (line: string) => {
@@ -870,6 +925,7 @@ export class OpenAIResponsesProvider implements Provider {
 
       if (type === "response.output_text.delta") {
         if (typeof event.delta === "string" && event.delta) {
+          check(guards.content.push(event.delta));
           state.content += event.delta;
           onEvent({ type: "delta", text: event.delta });
         }
@@ -880,6 +936,7 @@ export class OpenAIResponsesProvider implements Provider {
       // of the reply.
       if (type === "response.reasoning_summary_text.delta" || type === "response.reasoning_text.delta") {
         if (typeof event.delta === "string" && event.delta) {
+          check(guards.reasoning.push(event.delta));
           onEvent({ type: "reasoning_delta", text: event.delta });
         }
         return;
@@ -887,6 +944,7 @@ export class OpenAIResponsesProvider implements Provider {
 
       if (type === "response.function_call_arguments.delta") {
         if (typeof event.delta === "string" && event.delta) {
+          check(guards.tools.push(event.delta));
           const index = num(event.output_index);
           callAt(state, index).args += event.delta;
           onEvent({ type: "tool_delta", index });
@@ -928,6 +986,7 @@ export class OpenAIResponsesProvider implements Provider {
                 if (part?.type === "output_text" && typeof part.text === "string") filled += part.text;
               }
               if (filled) {
+                check(guards.content.push(filled));
                 state.content = filled;
                 onEvent({ type: "delta", text: filled });
               }
@@ -953,8 +1012,12 @@ export class OpenAIResponsesProvider implements Provider {
         }
       }
       if (buf.startsWith("data:")) handle(buf.slice(5));
+      check(guards.content.finish());
+      check(guards.reasoning.finish());
+      check(guards.tools.finish());
     } catch (err) {
       await reader.cancel().catch(() => undefined);
+      if (err instanceof LoopDetectedError) throw err;
       if (err instanceof Error && err.name === "AbortError") throw err;
       throw keepMarks(new Error(`Responses stream interrupted: ${redact(err, key)}`), err);
     }

@@ -11,7 +11,8 @@ import path from "node:path";
 import { isUtf8 } from "node:buffer";
 
 import { lineDiff, type ToolDiff } from "../diff.js";
-import { errorText, isCredentialFile, reachesCredentialThroughLink, resolvePath, withFileLock } from "./paths.js";
+import { executionPlanOf } from "../execution-plan.js";
+import { canonicalTargetOf, errorText, isCredentialFile, reachesCredentialThroughLink, resolvePath, withFileLock } from "./paths.js";
 
 export const MAX_WRITE_BYTES = 5 * 1024 * 1024;
 
@@ -65,6 +66,7 @@ export async function runWrite(rawArgs: unknown, options: WriteOptions): Promise
       return { ok: false, text: "[write] the turn was interrupted; nothing was written." };
     }
     const resolved = resolvePath(options.workdir, args.path, options.extraDirs);
+    const startTarget = canonicalTargetOf(resolved.absolute);
     if (reachesCredentialThroughLink(resolved.absolute, options.workdir, options.extraDirs)) {
       return { ok: false, text: `[write] ${resolved.relative}: this path reaches a credential file through a link; nothing was written.` };
     }
@@ -89,6 +91,7 @@ export async function runWrite(rawArgs: unknown, options: WriteOptions): Promise
 
     let interrupted = false;
     let reachedCredential = false;
+    let movedTarget = false;
     /** The file's bytes before this write, when it existed and could be read for a diff. */
     let before: string | null = null;
     await withFileLock(resolved.absolute, async () => {
@@ -99,6 +102,12 @@ export async function runWrite(rawArgs: unknown, options: WriteOptions): Promise
       // Resolve once more under the lock: a link swapped after the first check
       // must not move the write outside the workdir, nor onto a credential file.
       const checked = resolvePath(options.workdir, args.path, options.extraDirs);
+      const targetNow = canonicalTargetOf(checked.absolute);
+      const expected = executionPlanOf(args)?.target;
+      if (targetNow !== startTarget || (expected !== undefined && expected !== targetNow)) {
+        movedTarget = true;
+        return;
+      }
       if (reachesCredentialThroughLink(checked.absolute, options.workdir, options.extraDirs)) {
         reachedCredential = true;
         return;
@@ -115,6 +124,9 @@ export async function runWrite(rawArgs: unknown, options: WriteOptions): Promise
     });
     if (interrupted) {
       return { ok: false, text: "[write] the turn was interrupted; nothing was written." };
+    }
+    if (movedTarget) {
+      return { ok: false, text: `[write] ${resolved.relative}: the symbolic link target changed after the permission check; nothing was written.` };
     }
     if (reachedCredential) {
       return { ok: false, text: `[write] ${resolved.relative}: this path reaches a credential file through a link; nothing was written.` };

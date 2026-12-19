@@ -5,6 +5,9 @@ desktop/dist/
 .nexon-session/
 *.tmp
 
+# Incremental type-check caches: rewritten by every `tsc` run, never part of the source.
+*.tsbuildinfo
+
 # Packaging output (`npm run pack:dir` / `dist:win`): 359 MB of unpacked app, never committed.
 release/
 # A rebuild of the packaged app while `release/` is held by a running Nexon.exe lands here.

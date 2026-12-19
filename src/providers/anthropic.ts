@@ -11,6 +11,7 @@ import {
   type ReasoningEffort,
 } from "../provider.js";
 import { sanitizeText, sanitizeUrl } from "../trace.js";
+import { LoopDetectedError, createReplyLoopGuards, type ReplyLoopGuards } from "../reply-loop-guard.js";
 import { anthropicBaseUrl } from "./url.js";
 import { limitRequestImages } from "./image-limit.js";
 
@@ -685,14 +686,28 @@ export class AnthropicProvider implements Provider {
     // first token costs a retry. A failure half way through an answer ends the turn as it always
     // did, with what was said kept in the message.
     let emitted = false;
-    const report = onEvent ? (event: unknown) => { emitted = true; onEvent(event); } : undefined;
+    let loopReported = false;
+    const report = onEvent
+      ? (event: unknown) => {
+          if ((event as { type?: unknown } | null)?.type === "loop_detected") {
+            if (loopReported) return;
+            loopReported = true;
+          }
+          emitted = true;
+          onEvent(event);
+        }
+      : undefined;
     const budget = opts?.retryBudgetMs ?? DEFAULT_RETRY_BUDGET_MS;
     const maxRetries = resolveMaxRetries(opts, RETRY_DELAYS_MS.length);
     const startedAt = Date.now();
+    // Guards live across reconnect attempts: a dropped stream must not reset the byte/time
+    // ceilings or the repetition state it already accumulated.
+    const guards = createReplyLoopGuards({ enabled: cfg.loopGuard !== false });
     for (let attempt = 0; ; attempt += 1) {
       try {
-        return await this.request(messages, tools, cfg, report, opts);
+        return await this.request(messages, tools, cfg, report, opts, guards);
       } catch (err) {
+        if (err instanceof LoopDetectedError) throw err;
         // An endpoint that does not implement the server tool refuses the whole request with a
         // shape error. Dropping the tool and asking again keeps the conversation working, and the
         // built-in search returns to the tool list on the next model call.
@@ -717,6 +732,7 @@ export class AnthropicProvider implements Provider {
     cfg: Config,
     onEvent?: (e: unknown) => void,
     opts?: ChatOpts,
+    guards?: ReplyLoopGuards,
   ): Promise<ModelReply> {
     const url = `${this.baseUrl}/messages`;
     const stream = Boolean(onEvent);
@@ -764,8 +780,11 @@ export class AnthropicProvider implements Provider {
         throw err;
       }
 
-      if (stream) return await this.readStream(res, onEvent as (e: unknown) => void, key, abort.touch, model);
-      return await this.readJson(res, url, key, onEvent);
+      if (stream) {
+        return await this.readStream(res, onEvent as (e: unknown) => void, key, abort.touch, model,
+          guards ?? createReplyLoopGuards({ enabled: cfg.loopGuard !== false }));
+      }
+      return await this.readJson(res, url, key, onEvent, cfg.loopGuard !== false);
     } finally {
       abort.cancel();
     }
@@ -818,6 +837,7 @@ export class AnthropicProvider implements Provider {
     url: string,
     key?: string,
     onEvent?: (e: unknown) => void,
+    loopGuardEnabled = true,
   ): Promise<ModelReply> {
     let payload: unknown;
     try {
@@ -825,7 +845,27 @@ export class AnthropicProvider implements Provider {
     } catch {
       throw new Error(`Anthropic returned invalid JSON from ${sanitizeUrl(url)}`);
     }
-    return parseReply(payload, url, key, onEvent);
+    const buffered: unknown[] = [];
+    const reply = parseReply(payload, url, key, (event) => buffered.push(event));
+    const guards = createReplyLoopGuards({ enabled: loopGuardEnabled });
+    const check = (verdict: { loop: boolean; sample: string[] }): void => {
+      if (!verdict.loop) return;
+      onEvent?.({ type: "loop_detected", sample: verdict.sample });
+      throw new LoopDetectedError(verdict.sample);
+    };
+    let reasoning = "";
+    for (const event of buffered) {
+      const row = asRecord(event);
+      if (row?.type === "reasoning_delta" && typeof row.text === "string") reasoning += row.text;
+    }
+    check(guards.content.push(reply.content ?? ""));
+    check(guards.reasoning.push(reasoning));
+    for (const call of reply.toolCalls) check(guards.tools.push(JSON.stringify(call.arguments ?? {})));
+    check(guards.content.finish());
+    check(guards.reasoning.finish());
+    check(guards.tools.finish());
+    for (const event of buffered) onEvent?.(event);
+    return reply;
   }
 
   /** Parse Anthropic SSE events; text and partial tool JSON are accumulated. */
@@ -835,11 +875,17 @@ export class AnthropicProvider implements Provider {
     key?: string,
     touch?: () => void,
     model = "",
+    guards: ReplyLoopGuards = createReplyLoopGuards(),
   ): Promise<ModelReply> {
     if (!res.body) throw new Error("Anthropic stream returned no body");
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     const blocks = new Map<number, StreamBlock>();
+    const check = (verdict: { loop: boolean; sample: string[] }): void => {
+      if (!verdict.loop) return;
+      onEvent({ type: "loop_detected", sample: verdict.sample });
+      throw new LoopDetectedError(verdict.sample);
+    };
     const usage: Usage = { promptTokens: 0, completionTokens: 0, cachedPromptTokens: 0 };
     /** Query by server_tool_use id, so its result block can be reported with it. */
     const queries = new Map<string, string>();
@@ -883,10 +929,14 @@ export class AnthropicProvider implements Provider {
         entry.type = typeof block.type === "string" ? block.type : "";
         if (typeof block.id === "string") entry.id = block.id;
         if (typeof block.name === "string") entry.name = block.name;
-        if (entry.type === "text" && typeof block.text === "string") entry.text = block.text;
+        if (entry.type === "text" && typeof block.text === "string") {
+          if (block.text) check(guards.content.push(block.text));
+          entry.text = block.text;
+        }
         // A block of thinking comes in parts; the first part is in the start event.
         if (entry.type === "thinking") {
           if (typeof block.thinking === "string" && block.thinking) {
+            check(guards.reasoning.push(block.thinking));
             entry.text = block.thinking;
             onEvent({ type: "reasoning_delta", text: block.thinking });
           }
@@ -903,14 +953,17 @@ export class AnthropicProvider implements Provider {
         if (!entry) return;
         const delta = asRecord(event.delta) ?? {};
         if (delta.type === "text_delta" && typeof delta.text === "string") {
+          check(guards.content.push(delta.text));
           entry.text += delta.text;
           onEvent({ type: "delta", text: delta.text });
         } else if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
+          check(guards.reasoning.push(delta.thinking));
           entry.text += delta.thinking;
           onEvent({ type: "reasoning_delta", text: delta.thinking });
         } else if (delta.type === "signature_delta" && typeof delta.signature === "string") {
           entry.signature += delta.signature;
         } else if (delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
+          check(guards.tools.push(delta.partial_json));
           entry.json += delta.partial_json;
           onEvent({ type: "tool_delta", index });
         } else if (delta.type === "citations_delta") {
@@ -979,8 +1032,12 @@ export class AnthropicProvider implements Provider {
         }
       }
       if (buf.startsWith("data:")) handle(buf.slice(5));
+      check(guards.content.finish());
+      check(guards.reasoning.finish());
+      check(guards.tools.finish());
     } catch (err) {
       await reader.cancel().catch(() => undefined);
+      if (err instanceof LoopDetectedError) throw err;
       if (err instanceof Error && err.name === "AbortError") throw err;
       throw keepMarks(
         new Error(

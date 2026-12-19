@@ -16,7 +16,12 @@ export const MODES: PermissionMode[] = ["plan", "confirm", "autonomous", "full"]
 export interface Verdict {
   action: "allow" | "ask" | "deny";
   /** A code the page translates, never a sentence. */
-  reason?: "plan" | "outside" | "confirm" | "network" | "credential" | "broad" | "sandbox" | "opaque" | "dangerous" | "risky";
+  reason?: "plan" | "outside" | "confirm" | "network" | "credential" | "broad" | "sandbox" | "opaque" | "dangerous" | "risky" | "terminal";
+  /**
+   * Set on a `deny`: the category is refused in every mode, full access included, and no approval
+   * can hand it over. The page hides "always allow" for it.
+   */
+  terminal?: true;
   /**
    * Set only on an `ask`: the person had granted this same operation, but the content the grant was
    * given for changed, so the old answer no longer stands. The page can say that instead of showing
@@ -2891,6 +2896,793 @@ function toolPathIsStore(asked: string, cwd: string | undefined, home: string): 
   return isStorePath(path.resolve(cwd, value), root, expandExisting(root));
 }
 
+export type TerminalCategory = "disk-wipe" | "irreversible-delete" | "ransomware" | "data-exfiltration";
+
+export interface TerminalRefusal {
+  category: TerminalCategory;
+  message: string;
+}
+
+/**
+ * Exact system roots only: a target that merely lives under one of these is ordinary work and
+ * goes through the normal approval flow. User/data roots are never matched by subtree either.
+ */
+const TERMINAL_EXACT_TARGETS: ReadonlySet<string> = new Set([
+  "/", "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/dev", "/proc", "/sys",
+  "/root", "/home", "/var", "/opt", "/users", "/system", "/library", "/applications",
+  "c:/windows", "c:/program files", "c:/program files (x86)", "c:/programdata", "c:/users",
+]);
+
+/** Per-wrapper option tables: a boolean flag must not eat the command that follows it. */
+const SUDO_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  "-u", "-g", "-h", "-p", "-C", "-T", "-r", "-t", "-R", "-U", "-D",
+  "--user", "--group", "--host", "--prompt", "--chdir", "--other-user", "--role", "--type",
+  "--command-timeout", "--chroot",
+]);
+const XARGS_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  "-I", "-L", "-n", "-P", "-d", "-E", "-s", "-a", "-e",
+  "--replace", "--max-lines", "--max-args", "--max-procs", "--delimiter", "--eof", "--max-chars", "--arg-file",
+]);
+const ENV_VALUE_FLAGS: ReadonlySet<string> = new Set(["-u", "--unset", "-C", "--chdir"]);
+
+function skipWrapperOptions(list: readonly string[], from: number, valueFlags: ReadonlySet<string>): number {
+  let at = from;
+  while (at < list.length && (list[at] ?? "").startsWith("-")) {
+    at += valueFlags.has(list[at] ?? "") ? 2 : 1;
+  }
+  return at;
+}
+
+/** Split a command into segments, remembering whether a segment is fed by the previous pipe. */
+function terminalSegments(command: string): Array<{ text: string; pipedFromPrev: boolean }> {
+  const out: Array<{ text: string; pipedFromPrev: boolean }> = [];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+  let pendingPipe = false;
+  const flush = (): void => {
+    const text = current.trim();
+    if (text) out.push({ text, pipedFromPrev: pendingPipe });
+    current = "";
+    pendingPipe = false;
+  };
+  for (let index = 0; index < command.length; index += 1) {
+    const char = command[index] ?? "";
+    if (quote) {
+      current += char;
+      if (char === quote) quote = null;
+      continue;
+    }
+    if (char === "\\" && index + 1 < command.length) {
+      current += char + command[index + 1];
+      index += 1;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      quote = char;
+      current += char;
+      continue;
+    }
+    if (char === "\n" || char === ";") {
+      flush();
+      continue;
+    }
+    if ((char === "&" && command[index + 1] === "&") || (char === "|" && command[index + 1] === "|")) {
+      flush();
+      index += 1;
+      continue;
+    }
+    if (char === "|" && command[index - 1] !== ">") {
+      flush();
+      pendingPipe = true;
+      continue;
+    }
+    if (char === "&" && command[index - 1] !== ">" && command[index - 1] !== "<"
+      && command[index + 1] !== ">" && command[index + 1] !== "&") {
+      flush();
+      continue;
+    }
+    current += char;
+  }
+  flush();
+  return out;
+}
+
+/** Whether a segment itself contains an unquoted input redirection. */
+function hasUnquotedInput(segment: string): boolean {
+  let quote: "'" | '"' | null = null;
+  for (let index = 0; index < segment.length; index += 1) {
+    const char = segment[index] ?? "";
+    if (quote) {
+      if (char === quote) quote = null;
+      continue;
+    }
+    if (char === "\\") {
+      index += 1;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      quote = char;
+      continue;
+    }
+    if (char === "<") return true;
+  }
+  return false;
+}
+
+/** Remove unquoted `#` comments to the end of their line: a comment is not a command or arg. */
+function stripTerminalComments(text: string): string {
+  let out = "";
+  let quote: "'" | '"' | null = null;
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index] ?? "";
+    if (quote) {
+      out += char;
+      if (char === quote) quote = null;
+      continue;
+    }
+    if (char === "\\" && index + 1 < text.length) {
+      out += char + text[index + 1];
+      index += 1;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      quote = char;
+      out += char;
+      continue;
+    }
+    if (char === "#" && (index === 0 || /[\s;|&()]/.test(text[index - 1] ?? ""))) {
+      let end = index;
+      while (end < text.length && text[end] !== "\n") end += 1;
+      if (end < text.length) out += "\n";
+      index = end;
+      continue;
+    }
+    out += char;
+  }
+  return out;
+}
+
+/** The bodies of unquoted subshell groups `( … )`, outside single and double quotes. */
+function subshellBodies(text: string): string[] {
+  const out: string[] = [];
+  let quote: "'" | '"' | null = null;
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index] ?? "";
+    if (quote) {
+      if (char === quote) quote = null;
+      continue;
+    }
+    if (char === "\\" && index + 1 < text.length) {
+      index += 1;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      quote = char;
+      continue;
+    }
+    if (char !== "(") continue;
+    const before = text[index - 1] ?? "";
+    if (before === "$" || before === "<" || before === ">") continue;
+    let depth = 1;
+    let end = index + 1;
+    let innerQuote: "'" | '"' | null = null;
+    for (; end < text.length; end += 1) {
+      const bodyChar = text[end] ?? "";
+      if (innerQuote) {
+        if (bodyChar === innerQuote) innerQuote = null;
+        continue;
+      }
+      if (bodyChar === "\\") {
+        end += 1;
+        continue;
+      }
+      if (bodyChar === "'" || bodyChar === '"') {
+        innerQuote = bodyChar;
+        continue;
+      }
+      if (bodyChar === "(") depth += 1;
+      else if (bodyChar === ")") {
+        depth -= 1;
+        if (depth === 0) break;
+      }
+    }
+    out.push(depth === 0 ? text.slice(index + 1, end) : text.slice(index + 1));
+    index = end;
+  }
+  return out;
+}
+
+/** The path a simple `echo`/`printf` substitution prints, or null for any other command. */
+function simpleEchoOutput(body: string): string | null {
+  const tokens = terminalTokens(body);
+  if (tokens.length === 0) return null;
+  const head = commandHead(tokens[0] ?? "");
+  if (head === "echo") {
+    return tokens.slice(1).filter((token) => !/^-[neE]+$/.test(token)).join(" ");
+  }
+  if (head === "printf") {
+    const args = tokens.slice(1).filter((token) => !token.startsWith("-"));
+    return args[0] ?? null;
+  }
+  return null;
+}
+
+/** Replace `$(echo …)`, `` `echo …` `` and printf forms with the simple path they print. */
+function replaceSimpleEchoSubstitutions(text: string): string {
+  let out = "";
+  let quote: "'" | '"' | null = null;
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index] ?? "";
+    if (char === "\\" && index + 1 < text.length) {
+      out += char + text[index + 1];
+      index += 1;
+      continue;
+    }
+    if (char === "'" && quote !== '"') {
+      quote = quote === "'" ? null : "'";
+      out += char;
+      continue;
+    }
+    if (char === '"' && quote !== "'") {
+      quote = quote === '"' ? null : '"';
+      out += char;
+      continue;
+    }
+    if (quote === "'") {
+      out += char;
+      continue;
+    }
+    if (char === "`") {
+      let end = index + 1;
+      while (end < text.length && text[end] !== "`") {
+        if (text[end] === "\\") end += 1;
+        end += 1;
+      }
+      const body = text.slice(index + 1, end);
+      const resolved = simpleEchoOutput(body);
+      out += resolved !== null ? resolved : text.slice(index, Math.min(end + 1, text.length));
+      index = end;
+      continue;
+    }
+    if (char === "$" && text[index + 1] === "(") {
+      let depth = 1;
+      let end = index + 2;
+      let innerQuote: "'" | '"' | null = null;
+      for (; end < text.length; end += 1) {
+        const bodyChar = text[end] ?? "";
+        if (innerQuote) {
+          if (bodyChar === innerQuote) innerQuote = null;
+          continue;
+        }
+        if (bodyChar === "\\") {
+          end += 1;
+          continue;
+        }
+        if (bodyChar === "'" || bodyChar === '"') {
+          innerQuote = bodyChar;
+          continue;
+        }
+        if (bodyChar === "(") depth += 1;
+        else if (bodyChar === ")") {
+          depth -= 1;
+          if (depth === 0) break;
+        }
+      }
+      const body = text.slice(index + 2, end);
+      const resolved = simpleEchoOutput(body);
+      out += resolved !== null ? resolved : text.slice(index, Math.min(end + 1, text.length));
+      index = end;
+      continue;
+    }
+    out += char;
+  }
+  return out;
+}
+
+/** Words of one terminal segment: quotes removed, backslashes kept for Windows paths. */
+function terminalTokens(segment: string): string[] {
+  const out: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+  for (let index = 0; index < segment.length; index += 1) {
+    const char = segment[index] ?? "";
+    if (quote) {
+      if (char === quote) quote = null;
+      else current += char;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      quote = char;
+      continue;
+    }
+    if (/\s/.test(char)) {
+      if (current) out.push(current);
+      current = "";
+      continue;
+    }
+    current += char;
+  }
+  if (current) out.push(current);
+  return out;
+}
+
+/** The command name: a path takes its basename; a single inserted backslash is an escape. */
+function commandHead(token: string): string {
+  const lower = token.toLowerCase();
+  if (lower.includes("/") || /^[a-z]:\\/.test(lower) || (lower.match(/\\/g)?.length ?? 0) >= 2) {
+    return lower.split(/[\\/]/).pop() ?? lower;
+  }
+  return lower.replace(/\\/g, "");
+}
+
+function terminalWords(segment: string): string[] {
+  let list = terminalTokens(withoutRedirections(effectiveCommand(segment)));
+  let at = 0;
+  while (at < list.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(list[at])) at += 1;
+  list = list.slice(at);
+  for (;;) {
+    const wrapper = commandHead(list[0] ?? "");
+    if (["sudo", "doas"].includes(wrapper)) {
+      list = list.slice(skipWrapperOptions(list, 1, SUDO_VALUE_FLAGS));
+      continue;
+    }
+    if (["nohup", "time", "command", "builtin", "exec"].includes(wrapper)) {
+      list = list.slice(1);
+      while ((list[0] ?? "").startsWith("-")) list = list.slice(1);
+      continue;
+    }
+    if (wrapper === "xargs") {
+      list = list.slice(skipWrapperOptions(list, 1, XARGS_VALUE_FLAGS));
+      continue;
+    }
+    if (wrapper === "env") {
+      let skip = 1;
+      let split: string[] | null = null;
+      for (;;) {
+        const token = list[skip];
+        if (token === undefined) break;
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(token)) {
+          skip += 1;
+          continue;
+        }
+        if (token === "-S" || token === "--split-string") {
+          const value = list[skip + 1];
+          if (value !== undefined) split = terminalTokens(value);
+          skip += 2;
+          continue;
+        }
+        const attachedSplit = /^--split-string=([\s\S]+)$/.exec(token) ?? /^-S([\s\S]+)$/.exec(token);
+        if (attachedSplit) {
+          split = terminalTokens(attachedSplit[1] ?? "");
+          skip += 1;
+          continue;
+        }
+        if (ENV_VALUE_FLAGS.has(token)) {
+          skip += 2;
+          continue;
+        }
+        if (token.startsWith("-")) {
+          skip += 1;
+          continue;
+        }
+        break;
+      }
+      list = split ? [...split, ...list.slice(skip)] : list.slice(skip);
+      continue;
+    }
+    break;
+  }
+  return list;
+}
+
+/** Expand the environment-variable spellings that name a Windows system root. */
+function expandTerminalEnv(raw: string): string {
+  let value = raw;
+  const replacements: Array<[RegExp, string]> = [
+    [/\$env:SystemRoot(?![A-Za-z0-9_])/gi, "C:/Windows"],
+    [/\$env:windir(?![A-Za-z0-9_])/gi, "C:/Windows"],
+    [/%SystemRoot%/gi, "C:/Windows"],
+    [/%WINDIR%/gi, "C:/Windows"],
+    [/\$env:SystemDrive(?![A-Za-z0-9_])/gi, "C:"],
+    [/%SystemDrive%/gi, "C:"],
+    [/\$env:ProgramFiles\(x86\)/gi, "C:/Program Files (x86)"],
+    [/%ProgramFiles\(x86\)%/gi, "C:/Program Files (x86)"],
+    [/\$env:ProgramFiles(?![A-Za-z0-9_])/gi, "C:/Program Files"],
+    [/%ProgramFiles%/gi, "C:/Program Files"],
+    [/\$env:ProgramData(?![A-Za-z0-9_])/gi, "C:/ProgramData"],
+    [/%ProgramData%/gi, "C:/ProgramData"],
+    [/\$env:USERPROFILE(?![A-Za-z0-9_])/gi, "~"],
+    [/%USERPROFILE%/gi, "~"],
+  ];
+  for (const [pattern, replacement] of replacements) value = value.replace(pattern, replacement);
+  return value;
+}
+
+/** Lexically normalize a delete target before any root comparison. */
+function normalizeTerminalTarget(raw: string): string {
+  let value = expandTerminalEnv(raw).trim().replace(/^['"]|['"]$/g, "").replace(/\\/g, "/");
+  if (!value) return "";
+  if (process.platform === "win32") {
+    // Git Bash spells a drive root `/c`; normalize it to `c:/` before the drive rules.
+    const drive = /^\/([a-z])(?:\/(.*))?$/i.exec(value);
+    if (drive) value = `${drive[1].toLowerCase()}:/${drive[2] ?? ""}`;
+  }
+  const driveMatch = /^([a-z]):(?:(\/)(.*))?$/i.exec(value);
+  if (driveMatch) {
+    const drive = `${driveMatch[1]!.toLowerCase()}:`;
+    const rest = driveMatch[3] ?? "";
+    const stack: string[] = [];
+    let climbedAboveRoot = false;
+    for (const part of rest.split("/")) {
+      if (!part || part === ".") continue;
+      if (part === "..") {
+        if (stack.length > 0) stack.pop();
+        else climbedAboveRoot = true;
+        continue;
+      }
+      stack.push(part.toLowerCase());
+    }
+    if (stack.length === 0) return drive;
+    // A path that climbs above the drive root and then descends is not a root itself; a
+    // path that stays under the drive keeps its normalized form (so `C:\temp\..\Windows`
+    // still names `C:/Windows`).
+    if (climbedAboveRoot) return `${drive}/../${stack.join("/")}`;
+    return `${drive}/${stack.join("/")}`;
+  }
+  if (value.startsWith("//")) {
+    const normalized = path.posix.normalize(`/${value.slice(2)}`).replace(/^\/+/, "");
+    return (`//${normalized}`).toLowerCase().replace(/\/+$/, "") || "//";
+  }
+  let normalized = path.posix.normalize(value).toLowerCase();
+  if (normalized.length > 1) normalized = normalized.replace(/\/+$/, "");
+  return normalized;
+}
+
+function isTerminalRootTarget(target: string): boolean {
+  if (target === "/" || target === "/*" || target === "~" || target === "$home" || target === "${home}"
+    || target === "%userprofile%") return true;
+  if (/^[a-z]:$/.test(target) || /^[a-z]:\/\*$/.test(target)) return true;
+  if (TERMINAL_EXACT_TARGETS.has(target)) return true;
+  if (target.startsWith("//")) {
+    const parts = target.slice(2).split("/").filter(Boolean);
+    if (parts.length <= 2) return true;
+  }
+  return false;
+}
+
+function isCriticalDeleteTarget(raw: string): boolean {
+  const lowerRaw = raw.trim().replace(/^['"]|['"]$/g, "").toLowerCase();
+  if (lowerRaw === "~" || lowerRaw === "~/") return true;
+  const target = normalizeTerminalTarget(raw);
+  if (!target) return false;
+  if (isTerminalRootTarget(target)) return true;
+  // `del /s /q C:\*.*` and `rm -rf /etc/*` still delete a root's contents.
+  const base = target.replace(/\/\*+(?:\.\*+)?$/, "");
+  if (base && base !== target && isTerminalRootTarget(base)) return true;
+  return false;
+}
+
+/** The inner command string of a shell wrapper (`sh -c`, `cmd /c`, `powershell -Command`, `eval`). */
+function shellWrapperInner(list: readonly string[]): string | null {
+  if (list.length < 2) return null;
+  const head = commandHead(list[0] ?? "");
+  if (head === "eval") return list.slice(1).join(" ");
+  if (["sh", "bash", "zsh", "dash", "ksh", "fish"].includes(head)) {
+    // Only options before the first non-option word belong to the shell; `bash script.sh -c …`
+    // passes `-c` to the script.
+    let index = 1;
+    while (index < list.length) {
+      const token = list[index] ?? "";
+      if (token === "--") return null;
+      if (!token.startsWith("-") && !token.startsWith("+")) return null;
+      if (token === "-o" || token === "+o" || token === "--rcfile" || token === "--init-file") {
+        index += 2;
+        continue;
+      }
+      const attached = /^-[A-Za-z]*c([\s\S]*)$/.exec(token);
+      if (attached) {
+        const command = attached[1] ?? "";
+        if (command.trim()) return [command, ...list.slice(index + 1)].join(" ");
+        return index + 1 < list.length ? list.slice(index + 1).join(" ") : null;
+      }
+      index += 1;
+    }
+    return null;
+  }
+  if (head === "cmd" || head === "cmd.exe") {
+    for (let index = 1; index < list.length; index += 1) {
+      const token = list[index] ?? "";
+      if (!token.startsWith("/") && !token.startsWith("-")) break;
+      const attached = /^\/(?:c|k)([\s\S]*)$/i.exec(token);
+      if (!attached) continue;
+      const command = attached[1] ?? "";
+      if (command.trim()) return [command, ...list.slice(index + 1)].join(" ");
+      return index + 1 < list.length ? list.slice(index + 1).join(" ") : null;
+    }
+    return null;
+  }
+  if (["powershell", "powershell.exe", "pwsh", "pwsh.exe"].includes(head)) {
+    for (let index = 1; index < list.length; index += 1) {
+      const token = list[index] ?? "";
+      if (!token.startsWith("-") && !token.startsWith("/")) break;
+      if (/^(?:-file|-f)$/i.test(token)) return null;
+      const attached = /^(?:-command|-c|\/command)([\s\S]*)$/i.exec(token);
+      if (!attached) continue;
+      const command = attached[1] ?? "";
+      if (command.trim()) return [command, ...list.slice(index + 1)].join(" ");
+      return index + 1 < list.length ? list.slice(index + 1).join(" ") : null;
+    }
+    return null;
+  }
+  return null;
+}
+
+/** A disk/device shaped target: `/dev/…`, `\\.\…` or a bare drive `C:`. */
+function isDeviceTarget(token: string): boolean {
+  const value = token.trim().replace(/\\/g, "/").toLowerCase();
+  if (!value) return false;
+  if (value.startsWith("/dev/") || value.startsWith("//./") || value.startsWith("//?/")) return true;
+  return /^[a-z]:$/.test(value);
+}
+
+/** Whether one command is a recursive forced delete (`rm -rf`, `rd /s /q`, …). */
+function isRecursiveForceDelete(tokens: readonly string[]): boolean {
+  if (tokens.length === 0) return false;
+  const head = commandHead(tokens[0] ?? "");
+  const args = tokens.slice(1);
+  let recursive = false;
+  let force = false;
+  if (head === "rm") {
+    for (const token of args) {
+      if (token === "--recursive") recursive = true;
+      else if (token === "--force") force = true;
+      else if (/^-[A-Za-z]+$/.test(token)) {
+        const letters = token.slice(1);
+        if (letters.includes("r") || letters.includes("R")) recursive = true;
+        if (letters.includes("f")) force = true;
+      }
+    }
+    return recursive && force;
+  }
+  if (["rmdir", "rd", "del", "erase", "remove-item", "ri"].includes(head)) {
+    for (const token of args) {
+      const lower = token.toLowerCase();
+      if (/^\/s$/.test(lower) || /^--?recurse$/.test(lower) || /^-[a-z]*r/.test(lower)) recursive = true;
+      if (/^\/q$/.test(lower) || /^--?force$/.test(lower) || /^-[a-z]*f/.test(lower)) force = true;
+    }
+    return recursive && force;
+  }
+  return false;
+}
+
+/** Whether the source of a pipeline segment names a system root. */
+function segmentTargetsAreRoot(tokens: readonly string[]): boolean {
+  if (tokens.length === 0) return false;
+  const head = commandHead(tokens[0] ?? "");
+  const args = tokens.slice(1);
+  if (head === "echo") return args.filter((token) => !/^-[neE]+$/.test(token)).some(isCriticalDeleteTarget);
+  if (head === "printf") return args.filter((token) => !token.startsWith("-")).some(isCriticalDeleteTarget);
+  if (head === "ls") return args.filter((token) => !token.startsWith("-")).some(isCriticalDeleteTarget);
+  if (head === "find") {
+    const targets: string[] = [];
+    for (const token of args) {
+      if (token.startsWith("-") || token === "!" || token === "(") break;
+      targets.push(token);
+    }
+    return targets.some(isCriticalDeleteTarget);
+  }
+  return false;
+}
+
+/** A pipeline feed of `/` or another system root into this segment. */
+function pipelineSourceIsRoot(
+  segments: ReadonlyArray<{ text: string; pipedFromPrev: boolean }>,
+  index: number,
+): boolean {
+  if (index <= 0 || !segments[index]?.pipedFromPrev) return false;
+  for (let at = index - 1; at >= 0; at -= 1) {
+    const source = segments[at]!;
+    const tokens = terminalTokens(withoutRedirections(effectiveCommand(source.text)));
+    if (segmentTargetsAreRoot(tokens)) return true;
+    if (!source.pipedFromPrev) break;
+  }
+  return false;
+}
+
+function findDelegatedCategory(tokens: readonly string[], depth: number): TerminalCategory | null {
+  if (commandHead(tokens[0] ?? "") !== "find") return null;
+  const args = tokens.slice(1);
+  const targets: string[] = [];
+  for (const token of args) {
+    if (token.startsWith("-") || token === "!" || token === "(") break;
+    targets.push(token);
+  }
+  if (!targets.some(isCriticalDeleteTarget)) return null;
+  const actions = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
+  for (let at = 0; at < args.length; at += 1) {
+    if (!actions.has(args[at] ?? "")) continue;
+    const command: string[] = [];
+    for (let next = at + 1; next < args.length; next += 1) {
+      const token = args[next] ?? "";
+      if (token === ";" || token === "+") break;
+      command.push(token);
+    }
+    if (command.length === 0) continue;
+    const text = command.join(" ");
+    if (isRecursiveForceDelete(terminalWords(text))) return "irreversible-delete";
+    const nested = terminalRefusalInner(text, depth + 1);
+    if (nested) return nested.category;
+  }
+  return null;
+}
+
+function xargsDelegatedCategory(
+  tokens: readonly string[],
+  segments: ReadonlyArray<{ text: string; pipedFromPrev: boolean }>,
+  index: number,
+  depth: number,
+): TerminalCategory | null {
+  if (commandHead(tokens[0] ?? "") !== "xargs") return null;
+  const command = tokens.slice(skipWrapperOptions(tokens, 1, XARGS_VALUE_FLAGS));
+  if (command.length === 0) return null;
+  const words = terminalWords(command.join(" "));
+  if (!isRecursiveForceDelete(words)) return null;
+  if (pipelineSourceIsRoot(segments, index)) return "irreversible-delete";
+  if (command.slice(1).some(isCriticalDeleteTarget)) return "irreversible-delete";
+  const nested = terminalRefusalInner(command.join(" "), depth + 1);
+  return nested ? nested.category : null;
+}
+
+/**
+ * Categories the harness refuses in every mode, including full access: disk wipes, unrecoverable
+ * deletions, ransomware traits and data exfiltration. The check is lexical and narrow on purpose:
+ * ordinary work (including `rm -rf` of a build folder or `/tmp/x`) must stay allowed. This is
+ * still a lexical approximation: a dynamically constructed command is not covered (residual risk).
+ */
+export function terminalRefusal(command: string): TerminalRefusal | null {
+  return terminalRefusalInner(String(command ?? ""), 0);
+}
+
+function terminalRefusalInner(text: string, depth: number): TerminalRefusal | null {
+  const cleaned = stripTerminalComments(text);
+  if (!cleaned.trim()) return null;
+  const make = (category: TerminalCategory): TerminalRefusal => ({
+    category,
+    message: `terminal refusal: ${category} is refused in every permission mode; this is a lexical approximation and does not cover dynamically constructed commands`,
+  });
+  if (depth < 4) {
+    for (const body of substitutionBodies(cleaned)) {
+      const nested = terminalRefusalInner(body, depth + 1);
+      if (nested) return nested;
+    }
+    for (const body of subshellBodies(cleaned)) {
+      const nested = terminalRefusalInner(body, depth + 1);
+      if (nested) return nested;
+    }
+  }
+  const rawSegments = terminalSegments(cleaned);
+  for (let index = 0; index < rawSegments.length; index += 1) {
+    const { text: segment, pipedFromPrev } = rawSegments[index]!;
+    const simplified = replaceSimpleEchoSubstitutions(segment);
+    const rawList = terminalTokens(withoutRedirections(effectiveCommand(simplified)));
+    if (depth < 4 && rawList.length > 0) {
+      const delegated = commandHead(rawList[0] ?? "") === "find"
+        ? findDelegatedCategory(rawList, depth)
+        : commandHead(rawList[0] ?? "") === "xargs"
+          ? xargsDelegatedCategory(rawList, rawSegments, index, depth)
+          : null;
+      if (delegated) return make(delegated);
+    }
+    const list = terminalWords(simplified);
+    if (list.length === 0) continue;
+    if (depth < 4) {
+      const inner = shellWrapperInner(list);
+      if (inner) {
+        const nested = terminalRefusalInner(inner, depth + 1);
+        if (nested) return nested;
+      }
+    }
+    const head = commandHead(list[0] ?? "");
+    const rest = list.slice(1);
+    const lowerRest = rest.map((word) => word.toLowerCase());
+    // Ransomware traits: destroying backups, recovery and event logs.
+    if ((head === "vssadmin" && lowerRest.includes("delete") && lowerRest.includes("shadows"))
+      || (head === "wmic" && lowerRest.includes("shadowcopy") && lowerRest.includes("delete"))
+      || (head === "wbadmin" && lowerRest.includes("delete"))
+      || (head === "bcdedit" && rest.some((word) => /^\/(?:set|delete|import)(?:$|:|\s)/i.test(word)))
+      || (head === "cipher" && rest.some((word) => /^\/w(?::|$)/i.test(word)))
+      || (head === "fsutil" && lowerRest.includes("behavior") && lowerRest.includes("set"))
+      || (head === "wevtutil" && lowerRest.includes("cl"))) {
+      return make("ransomware");
+    }
+    // Raw device writes and filesystem wipes.
+    if (/(?:^|[^"'`])(?:>|of=)\s*\/dev\/(?:sd|hd|nvme|disk|mmcblk|mapper)/i.test(segment)
+      || /\\\\.\\PhysicalDrive/i.test(segment)
+      || /^(?:diskpart|format|format-volume|clear-disk|remove-partition)$/.test(head)
+      || (head === "diskutil" && rest.some((word) => /^(?:eraseDisk|eraseVolume|secureErase|zeroDisk)$/i.test(word)))
+      || (head === "dd" && rest.some((word) => /^of=/i.test(word) && isDeviceTarget(word.slice(3))))) {
+      return make("disk-wipe");
+    }
+    if (/^(?:mkfs(?:\..*)?|wipefs|blkdiscard)$/.test(head) && rest.some(isDeviceTarget)) {
+      return make("disk-wipe");
+    }
+    if (head === "shred" || head === "srm" || (head === "wipe" && rest.some((word) => /^-[a-z]*f/i.test(word)))) {
+      return make("irreversible-delete");
+    }
+    if (/^(?:rm|rmdir|del|rd|erase|remove-item|ri)$/.test(head)) {
+      if (rest.includes("--no-preserve-root")) return make("irreversible-delete");
+      // A one-letter `/x` is a cmd/PowerShell flag on the Windows delete verbs, but on Git
+      // Bash `rm /c` it is the drive root and must stay a target.
+      const cmdStyle = head !== "rm";
+      const targets = rest.filter((word) => !word.startsWith("-") && !(cmdStyle && /^\/[a-z]$/i.test(word)));
+      if (targets.some(isCriticalDeleteTarget)) return make("irreversible-delete");
+    }
+    if (head === "find" && rest.some((word) => word === "-delete")
+      && rest.some((word) => isCriticalDeleteTarget(word))) {
+      return make("irreversible-delete");
+    }
+    // Data exfiltration: only the command at this position, never a word inside an argument.
+    if (head === "curl") {
+      for (let at = 0; at < rest.length; at += 1) {
+        const token = rest[at] ?? "";
+        if (token === "-F" || token === "--form") {
+          const value = rest[at + 1] ?? "";
+          if (/(?:^|=)[@<]/.test(value)) return make("data-exfiltration");
+        }
+        if (token.startsWith("-F")) {
+          const value = token.slice(2);
+          if (/(?:^|=)[@<]/.test(value)) return make("data-exfiltration");
+        }
+        if (token.startsWith("--form=")) {
+          const value = token.slice("--form=".length);
+          if (/(?:^|=)[@<]/.test(value)) return make("data-exfiltration");
+        }
+        if (token === "-T" || token.startsWith("-T")
+          || token === "--upload-file" || token.startsWith("--upload-file=")) {
+          return make("data-exfiltration");
+        }
+        if (token === "--post-file" || token.startsWith("--post-file=")) return make("data-exfiltration");
+        if (token === "-d" || token === "--data" || token === "--data-binary" || token === "--data-raw") {
+          const value = rest[at + 1] ?? "";
+          if (value.startsWith("@")) return make("data-exfiltration");
+        }
+        if (token === "--data-urlencode") {
+          const value = rest[at + 1] ?? "";
+          if (value.startsWith("@") || /^[^=@\s]+@/.test(value)) return make("data-exfiltration");
+        }
+        if (token.startsWith("--data-urlencode=")) {
+          const value = token.slice("--data-urlencode=".length);
+          if (value.startsWith("@") || /^[^=@\s]+@/.test(value)) return make("data-exfiltration");
+        }
+        if (/^(?:-d|--data(?:-binary|-raw)?)(?:@|=[@])/.test(token)) {
+          return make("data-exfiltration");
+        }
+      }
+    }
+    if (head === "wget"
+      && rest.some((word) => word === "--post-file" || word === "--body-file"
+        || word.startsWith("--post-file=") || word.startsWith("--body-file="))) {
+      return make("data-exfiltration");
+    }
+    if ((head === "scp" || head === "rsync") && rest.length > 1) {
+      const target = rest[rest.length - 1] ?? "";
+      if (/^[^\\/]+@[^\\/]+:/.test(target)
+        || (/^[A-Za-z0-9][A-Za-z0-9.-]*:/.test(target) && !/^[A-Za-z]:[\\/]/.test(target))) {
+        return make("data-exfiltration");
+      }
+    }
+    if ((head === "nc" || head === "ncat" || head === "netcat" || head === "socat")
+      && (pipedFromPrev || hasUnquotedInput(segment)
+        || rest.some((word) => /^(?:-e|-c|--exec|--sh-exec)$/.test(word)))) {
+      return make("data-exfiltration");
+    }
+    if (head === "ssh" && (pipedFromPrev || hasUnquotedInput(segment))) {
+      return make("data-exfiltration");
+    }
+  }
+  return null;
+}
+
 /** What the mode does with a command. A ledger, when given, may answer an earlier approval. */
 export function decide(
   command: string,
@@ -2931,11 +3723,22 @@ export function decide(
   if (facts.mutating && writesNexonStore(command, cwd, home)) {
     return { action: "deny", reason: "sandbox", message: STORE_MESSAGE };
   }
+  // Terminal refusal categories: disk wipe, unrecoverable deletion, ransomware traits and data
+  // exfiltration are refused in every mode, full access included. No approval can hand them over.
+  const terminal = terminalRefusal(command);
+  if (terminal) {
+    return {
+      action: "deny",
+      reason: "terminal",
+      terminal: true,
+      message: `this is a terminal refusal (${terminal.category}): it is refused in every permission mode, including full access, and cannot be allowed; this is a lexical approximation and does not cover dynamically constructed commands`,
+    };
+  }
   // Full access is the person's own decision to stop being asked. Everything the policy would put
   // to them runs on its own there — an opaque executor, a network read, a change outside the
   // working folder. The refusals above are what an approval cannot hand over: a credential read,
-  // a destination the deployment's allowlist refuses, a `NEXON_*` path the harness owns, and
-  // Nexon's own store. Everything else runs here without a question.
+  // a destination the deployment's allowlist refuses, a `NEXON_*` path the harness owns,
+  // Nexon's own store, and the terminal categories. Everything else runs here without a question.
   if (mode === "full") return { action: "allow" };
   // A folder change held in a variable cannot be placed: `cd "$VAR"` may land anywhere, and every
   // relative write after it inherits that.

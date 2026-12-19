@@ -239,6 +239,9 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
   ]),
   ...page("permissions", "tools.tsx", [
     ["cardRules", ["permission", "rule", "allow", "deny", "权限", "规则"]],
+    ["cardGuardrails", ["guard", "safety", "护栏", "安全"]],
+    ["loopGuard", ["repeat", "loop", "重复", "循环"]],
+    ["readBeforeWrite", ["read", "write", "overwrite", "读", "写", "覆盖"]],
   ]),
   ...page("remote", "remote.tsx", [
     ["cardSsh", ["ssh", "remote", "host", "connection", "连接", "主机"]],

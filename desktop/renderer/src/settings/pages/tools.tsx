@@ -1012,6 +1012,32 @@ function TabCard({ icon: Icon, label, count, active, onClick, testId }: {
  * They are validated by the service, so a bad entry comes back with the reason rather than being
  * silently dropped; the editor keeps what was typed so it can be fixed.
  */
+/** The two guards on a turn's own behaviour. Both are on unless they are turned off here. */
+function GuardrailsCard({ settings, change }: {
+  settings: Record<string, unknown>;
+  change: (key: string, value: unknown) => void;
+}) {
+  const { t } = useSettingsStrings();
+  return (
+    <Card title={t("cardGuardrails")}>
+      <Row label={t("loopGuard")} hint={t("loopGuardHint")}>
+        <Switch
+          checked={settings.loop_guard !== false}
+          ariaLabel={t("loopGuard")}
+          onCheckedChange={(on) => change("loop_guard", on)}
+        />
+      </Row>
+      <Row label={t("readBeforeWrite")} hint={t("readBeforeWriteHint")}>
+        <Switch
+          checked={settings.read_before_write !== false}
+          ariaLabel={t("readBeforeWrite")}
+          onCheckedChange={(on) => change("read_before_write", on)}
+        />
+      </Row>
+    </Card>
+  );
+}
+
 function RulesCard() {
   const { t } = useSettingsStrings();
   const [text, setText] = useState("[]");
@@ -1297,7 +1323,12 @@ export function ToolsPage({ session, settings, change, section }: {
       {active === "hooks" ? (
         <HooksCard others={data?.hooks ?? null} othersFailed={failures.hooks} reload={reload} />
       ) : null}
-      {active === "permissions" ? <RulesCard /> : null}
+      {active === "permissions" ? (
+        <>
+          <GuardrailsCard settings={settings} change={change} />
+          <RulesCard />
+        </>
+      ) : null}
       {section === undefined && active !== "permissions" ? <RulesCard /> : null}
       {skillDetailDialog}
     </>

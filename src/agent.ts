@@ -28,7 +28,10 @@ import { compactTranscript, insertRestoredMessage, isRestoredMessage, isSummaryM
 
 /** How far up the fold threshold the conversation may be taken by the files a fold puts back. */
 const RESTORE_HEADROOM = 0.6;
-import { resolvePath } from "./tools/paths.js";
+import { resolvePath, canonicalTargetOf } from "./tools/paths.js";
+import { FileReadLedger } from "./file-read-ledger.js";
+import { executionArgsOf } from "./execution-plan.js";
+import { LoopDetectedError } from "./reply-loop-guard.js";
 import { isMalformedConversation, isOverflow } from "./provider.js";
 import { validateToolArguments, toolParameters } from "./tool-args.js";
 import { parsePermissionRules } from "./permission-rules.js";
@@ -884,6 +887,8 @@ export class Agent {
    * report needs only these, and a folder with no journal still has them.
    */
   private changedFiles: Array<{ key: string; shown: string }> = [];
+  /** Files this session read, with the identity each write must still match. */
+  readonly readLedger: FileReadLedger;
   /** When this run started; the report says when the work it describes began. */
   private startedAt: string | null = null;
   /**
@@ -1532,6 +1537,7 @@ export class Agent {
     this.onBackgroundAgentDone = opts.onBackgroundAgentDone ?? null;
     this.denySessionSearch = opts.denySessionSearch === true;
     this.home = opts.home ?? nexonHome();
+    if (this.cfg.loopGuard === undefined) this.cfg.loopGuard = loadSettings(this.home).loop_guard !== false;
     this.allowedTools = opts.allowedTools ? new Set(opts.allowedTools) : null;
     // A sub-agent's own list is already the offer: hiding one of its tools behind the loader would
     // mean a configured tool it can never reach. On-demand loading is for sessions with no list.
@@ -1588,6 +1594,7 @@ export class Agent {
     const logDir = path.join(opts.sessionDir, "log");
     const outputsDir = path.join(logDir, "outputs");
     fs.mkdirSync(outputsDir, { recursive: true });
+    this.readLedger = new FileReadLedger();
 
     // Workspace fingerprint excludes the session dir: the harness writes the
     // transcript there every turn, and that must not look like "progress".
@@ -2044,6 +2051,22 @@ export class Agent {
       const verdict = await this.hooks.preTool(label, tc.name);
       if (verdict.blocked) return deny(`a hook blocked it${verdict.reason ? `: ${verdict.reason}` : ""}`);
     }
+    const fileTarget = builtin ? this.localFileTarget(tc.name, args) : null;
+    if (builtin && fileTarget && (tc.name === "write" || tc.name === "edit") && this.readBeforeWriteEnabled()) {
+      const verdict = this.readLedger.check(fileTarget.absolute);
+      if (verdict !== "ok") {
+        const text = verdict === "unread"
+          ? `[${tc.name}] ${fileTarget.relative}: this file has not been read in this session; read it before overwriting it. / 这个文件本会话还没读过，请先读一遍再写入。`
+          : `[${tc.name}] ${fileTarget.relative}: this file changed since it was read in this session; read it again before overwriting it. / 读后已被改动，请重新读一遍再写入。`;
+        this.observe("tool_start", { name: tc.name, args: card, callId: tc.id });
+        this.observe("tool_end", {
+          name: tc.name, args: card, callId: tc.id, output: text, ok: false, status: "denied",
+          readBeforeWrite: verdict,
+        });
+        return { role: "tool", tool_call_id: tc.id, content: text };
+      }
+    }
+    const gateTarget = fileTarget?.canonical;
     // The checkpoint that makes this turn's writes undoable starts as the call arrives, while the
     // person reads the approval card; it is awaited before anything is written.
     if (!builtin || !isReadOnlyToolCall(tc.name, args)) this.beforeCall?.();
@@ -2061,6 +2084,33 @@ export class Agent {
         return deny(typeof verdict === "string" ? "the session's permission mode stopped it" : verdict.deny);
       }
     }
+    if (builtin && fileTarget && (tc.name === "write" || tc.name === "edit") && gateTarget !== undefined) {
+      // A link swapped while the approval card was open must not move the write to another target.
+      if (canonicalTargetOf(fileTarget.absolute) !== gateTarget) {
+        const text = `[${tc.name}] ${fileTarget.relative}: the symbolic link target changed after the permission check; nothing was written.`;
+        this.observe("tool_start", { name: tc.name, args: card, callId: tc.id });
+        this.observe("tool_end", {
+          name: tc.name, args: card, callId: tc.id, output: text, ok: false, status: "denied",
+        });
+        return { role: "tool", tool_call_id: tc.id, content: text };
+      }
+    }
+    if (builtin && fileTarget && (tc.name === "write" || tc.name === "edit") && this.readBeforeWriteEnabled()) {
+      // Re-check after the approval wait: the file may have changed while the card was open. The
+      // remaining milliseconds between this check and the locked write are a known limitation.
+      const verdict = this.readLedger.check(fileTarget.absolute);
+      if (verdict !== "ok") {
+        const text = verdict === "unread"
+          ? `[${tc.name}] ${fileTarget.relative}: this file has not been read in this session; read it before overwriting it. / 这个文件本会话还没读过，请先读一遍再写入。`
+          : `[${tc.name}] ${fileTarget.relative}: this file changed since it was read in this session; read it again before overwriting it. / 读后已被改动，请重新读一遍再写入。`;
+        this.observe("tool_start", { name: tc.name, args: card, callId: tc.id });
+        this.observe("tool_end", {
+          name: tc.name, args: card, callId: tc.id, output: text, ok: false, status: "denied",
+          readBeforeWrite: verdict,
+        });
+        return { role: "tool", tool_call_id: tc.id, content: text };
+      }
+    }
     this.observe("tool_start", { name: tc.name, args: card, callId: tc.id });
     // The checkpoint that makes this turn's writes undoable is taken here: a file write or edit
     // changes the folder, and so can anything an MCP server offers — only the built-in tools that
@@ -2069,12 +2119,22 @@ export class Agent {
     if (builtin && tc.name === "computer" && this.browser.bridge) {
       this.foregroundOverlayUsed = true;
     }
+    const planArgs = args && typeof args === "object" && !Array.isArray(args)
+      ? args as Record<string, unknown>
+      : {};
+    const executionArgs = builtin && (tc.name === "write" || tc.name === "edit")
+      ? executionArgsOf(args, {
+        tool: tc.name,
+        args: planArgs,
+        ...(fileTarget ? { target: fileTarget.canonical } : {}),
+      })
+      : args;
     let result: { ok: boolean; text: string; parts?: ContentPart[]; diff?: ToolDiff; widget?: RenderWidgetPayload; plan?: PlanCardPayload; sources?: Array<{ title: string; url?: string; path?: string }> };
     try {
       // The SSH target is read once per call: two reads (for the check and the value) could
       // disagree, and each one touches the session store and the connection record.
       const sshTarget = builtin ? this.sshTarget() : null;
-      if (builtin) result = await runBuiltinTool(tc.name, args, signal, {
+      if (builtin) result = await runBuiltinTool(tc.name, executionArgs, signal, {
         workdir: this.cfg.workdir,
         extraDirs: this.extraDirs,
         websearch: this.searchOptions(),
@@ -2097,7 +2157,7 @@ export class Agent {
         renderWidget: this.renderWidgetEnabled,
         ...(sshTarget ? { ssh: { target: sshTarget } } : {}),
       });
-      else if (foreignRunner) result = await foreignRunner(tc.name, args, signal);
+      else if (foreignRunner) result = await foreignRunner(tc.name, executionArgs, signal);
       else result = { ok: false, text: `[nexon] unknown tool: ${tc.name}` };
     } catch (err) {
       result = { ok: false, text: `[nexon] tool failed: ${err instanceof Error ? err.message : String(err)}` };
@@ -2109,6 +2169,9 @@ export class Agent {
     if (builtin && result.ok) {
       this.rememberFile(tc.name, args);
       this.rememberChangedFile(tc.name, args);
+      if (fileTarget && (tc.name === "read" || tc.name === "write" || tc.name === "edit")) {
+        this.readLedger.record(fileTarget.absolute);
+      }
     }
     // bash cuts its own output; every other tool's result is cut the same way here, with the whole
     // of it written to disk. An MCP server can return anything, and one unbounded result would
@@ -2254,10 +2317,21 @@ export class Agent {
           return { ok: false, text: `[nexon] ${name} not run: this session does not offer it` };
         }
         const innerLabel = describeToolCall(name, args);
+        const target = this.localFileTarget(name, args);
+        if (target && (name === "write" || name === "edit") && this.readBeforeWriteEnabled()) {
+          const verdict = this.readLedger.check(target.absolute);
+          if (verdict !== "ok") {
+            const text = verdict === "unread"
+              ? `[${name}] ${target.relative}: this file has not been read in this session; read it before overwriting it. / 这个文件本会话还没读过，请先读一遍再写入。`
+              : `[${name}] ${target.relative}: this file changed since it was read in this session; read it again before overwriting it. / 读后已被改动，请重新读一遍再写入。`;
+            return { ok: false, text };
+          }
+        }
         if (this.hooks.preTool) {
           const verdict = await this.hooks.preTool(innerLabel, name);
           if (verdict.blocked) return { ok: false, text: `[nexon] ${name} not run: a hook blocked it${verdict.reason ? `: ${verdict.reason}` : ""}` };
         }
+        const innerBaseline = target?.canonical;
         if (this.gate) {
           const verdict = await this.gate(innerLabel, { name, args });
           if (verdict !== "allow") {
@@ -2265,13 +2339,38 @@ export class Agent {
             return { ok: false, text: `[nexon] ${name} not run: ${why}` };
           }
         }
-        const outcome = await runBuiltinTool(name, args, signal, {
+        if (target && (name === "write" || name === "edit") && innerBaseline !== undefined
+          && canonicalTargetOf(target.absolute) !== innerBaseline) {
+          return { ok: false, text: `[${name}] ${target.relative}: the symbolic link target changed after the permission check; nothing was written.` };
+        }
+        if (target && (name === "write" || name === "edit") && this.readBeforeWriteEnabled()) {
+          // Same post-approval recheck as the ordinary tool path; the remaining milliseconds before
+          // the locked write are a known limitation.
+          const verdict = this.readLedger.check(target.absolute);
+          if (verdict !== "ok") {
+            const text = verdict === "unread"
+              ? `[${name}] ${target.relative}: this file has not been read in this session; read it before overwriting it. / 这个文件本会话还没读过，请先读一遍再写入。`
+              : `[${name}] ${target.relative}: this file changed since it was read in this session; read it again before overwriting it. / 读后已被改动，请重新读一遍再写入。`;
+            return { ok: false, text };
+          }
+        }
+        const innerArgs = name === "write" || name === "edit"
+          ? executionArgsOf(args, {
+            tool: name,
+            args: args && typeof args === "object" && !Array.isArray(args) ? args as Record<string, unknown> : {},
+            ...(target ? { target: target.canonical } : {}),
+          })
+          : args;
+        const innerOutcome = await runBuiltinTool(name, innerArgs, signal, {
           workdir: this.cfg.workdir,
           extraDirs: this.extraDirs,
           ...(sshTarget ? { ssh: { target: sshTarget } } : {}),
         });
-        if (this.hooks.postTool) await this.hooks.postTool(innerLabel, name, outcome.text, outcome.ok);
-        return outcome;
+        if (innerOutcome.ok && target && (name === "read" || name === "write" || name === "edit")) {
+          this.readLedger.record(target.absolute);
+        }
+        if (this.hooks.postTool) await this.hooks.postTool(innerLabel, name, innerOutcome.text, innerOutcome.ok);
+        return innerOutcome;
       },
     });
     await this.hooks.postTool?.(label, tc.name, outcome.text, outcome.ok);
@@ -3442,6 +3541,33 @@ export class Agent {
     ].slice(0, CHANGED_FILES_MAX);
   }
 
+  private readBeforeWriteEnabled(): boolean {
+    return loadSettings(this.home).read_before_write !== false;
+  }
+
+  /** The resolved local target of a file tool call, or null when it cannot be checked locally. */
+  private localFileTarget(
+    name: string,
+    args: unknown,
+  ): { absolute: string; relative: string; canonical: string } | null {
+    if (name !== "read" && name !== "write" && name !== "edit") return null;
+    if (this.sshTarget()) return null;
+    const raw = args && typeof args === "object" && !Array.isArray(args)
+      ? (args as Record<string, unknown>).path
+      : undefined;
+    if (typeof raw !== "string" || !raw.trim()) return null;
+    try {
+      const resolved = resolvePath(this.cfg.workdir, raw, this.extraDirs);
+      return {
+        absolute: resolved.absolute,
+        relative: resolved.relative,
+        canonical: canonicalTargetOf(resolved.absolute),
+      };
+    } catch {
+      return null;
+    }
+  }
+
   /** Remember a successful file-tool call by the absolute path its argument resolved to. */
   private rememberFile(name: string, args: unknown): void {
     if (name !== "read" && name !== "write" && name !== "edit") return;
@@ -3907,6 +4033,7 @@ export class Agent {
     // Read once per turn, so a change in the settings page applies to the next message and never
     // mid-turn. Absent means on.
     const settings = loadSettings(this.home);
+    this.cfg.loopGuard = settings.loop_guard !== false;
     const autoCompact = settings.auto_compact !== false;
     // A session-wide token budget, counted over everything this conversation has sent and received.
     const rawBudget = settings.token_budget;
@@ -3938,6 +4065,12 @@ export class Agent {
     // the call and the tools it asked for, until the turn limit.
     let undone = false;
     let foldedSinceLastCall = false;
+    /** Whether anything has reached the user in this turn (delta/tool_delta); gates the one loop retry. */
+    let turnOutputEmitted = false;
+    /** A loop retry is allowed at most once per turn. */
+    let loopRetryUsed = false;
+    /** The loop event is sent once per turn, even when the retried attempt loops again. */
+    let loopEventSent = false;
     /** True on the one call a finite maxTurns allows for a final answer. */
     let lastStep = false;
     /** Automatic review: tool rounds since the last periodic review, and concern follow-ups this turn. */
@@ -4074,8 +4207,11 @@ export class Agent {
             const maxRetries = this.configuredMaxRetries();
             const retryBudgetMs = this.configuredRetryBudgetMs();
             reply = await this.provider.chat(sent, offered, this.cfg, (e) => {
-              const ev = e as { type?: string; text?: string };
+              const ev = e as { type?: string; text?: string; sample?: unknown };
               const text = typeof ev?.text === "string" ? ev.text : "";
+              if (ev?.type === "delta" || ev?.type === "tool_delta" || ev?.type === "reasoning_delta") {
+                turnOutputEmitted = true;
+              }
               if (text.length > 0 && firstContentMs === undefined) firstContentMs = Date.now() - t0;
               if (ev?.type === "reasoning_delta") {
                 thinkingChars += text.length;
@@ -4095,6 +4231,13 @@ export class Agent {
                 thought = (thought + ev.text).slice(-FAILURE_THOUGHT_CHARS);
                 this.observe("reasoning", { delta: ev.text });
               }
+              if (ev?.type === "loop_detected") {
+                const sample = Array.isArray(ev.sample) ? ev.sample.map(String).slice(0, 6) : [];
+                if (!loopEventSent) {
+                  loopEventSent = true;
+                  this.observe("loop_detected", { sample });
+                }
+              }
               // A server-side search is executed by the provider; it is reported through the same
               // tool events a local tool uses, so the page draws one card for it either way.
               if (ev?.type === "tool_start" || ev?.type === "tool_end") this.observe(ev.type, e);
@@ -4106,7 +4249,7 @@ export class Agent {
                   maxRetries: Number(retry.maxRetries ?? 0),
                 });
               }
-              this.observe("stream", e);
+              if (ev?.type !== "loop_detected") this.observe("stream", e);
             }, {
               signal: controller.signal,
               ...(lastStep ? { toolChoice: "none" as const } : {}),
@@ -4207,6 +4350,16 @@ export class Agent {
               return { reply: finalReply || lastReply, meta: this.meta, status: "interrupted" };
             }
             const msg = err instanceof Error ? err.message : String(err);
+            if (err instanceof LoopDetectedError) {
+              // Retry once only when nothing has reached the user in this turn (no delta, no
+              // tool_delta, no reasoning_delta). The loop_guard setting disables the provider's
+              // guards entirely, so it never produces this error.
+              if (!loopRetryUsed && !turnOutputEmitted) {
+                loopRetryUsed = true;
+                this.observe("retry", { reason: "loop_detected", attempt: 1, maxRetries: 1 });
+                continue;
+              }
+            }
             // The model may have edited its own context since the last call that worked, and the
             // provider now refuses the shape of the conversation. The edit is the model's to make,
             // but one the provider will not take ends the turn; the conversation as it stood after
