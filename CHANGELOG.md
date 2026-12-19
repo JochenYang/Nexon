@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-19
+
+### 中文
+
+#### Added
+- `fetch` 工具支持 POST JSON 请求，并向 Nex精灵 首轮直接开放 `fetch` 与 `websearch`，减少查资料时写临时脚本的绕路。
+- 回合来源（`Citations`）支持规范化本地读取路径与非 ASCII ID 哈希，确保链接与引用展示稳定可靠。
+- 为清空 Nex精灵 对话、删除会话、移除项目、清空目标及删除已归档会话补齐统一的二次确认弹窗与二步确认按钮。
+
+#### Changed
+- 优化复核模式边界与解析逻辑（密文脱敏、总开关门禁、中止信号传递及 Markdown 包裹判定解析）。
+- 将 `AgentProgress` 与运行态指示器迁移为纯 CSS 动画并补齐 `prefers-reduced-motion` 保护，后台标签页自动暂停轮询，并将多处原生 `title` 提示替换为统一 Tooltip 组件、清理硬编码色值为语义 Token。
+- 构建配置 `vite.config.ts` 改用 `import.meta.dirname`，消除 Vite 弃用告警。
+
+#### Fixed
+- 修复清空 Nex精灵 对话后前端未即时刷新、上下文分布与右侧面板残留，以及重置时未拦截运行中任务/子智能体、未广播 `reset` SSE 事件和静默吞掉日志截断失败的问题。
+- 修复多项会话与侧栏隐患：为置顶/归档/删除/重命名补充错误捕获与 Toast 提示、确认删除会话改为显式按目标 ID 删除、移除侧栏删除项目前的提前折叠清理。
+- 修复子智能体与主会话联动问题：`hasActiveWork()` 仅统计运行中条目、后台完成不再误清 `liveTool` 或写入孤立工具记录、手动停止后不再触发报告回合、`send_message` 续聊原位重开卡片并同步状态、定时器进入运行态升速至 1 秒、停止按钮逐行独立并清理错误提示、淘汰缓存时保护运行中条目。
+- 修复复选框勾选时的 `+3px` 基线高度跳变（`align-top`），还原上游 `6px` 圆角方框（`rounded-sm`）并补齐勾号绝对居中堆叠避免切换挤压；修复侧栏 `popLayout` 锚点定位。
+
+### English
+
+#### Added
+- Added POST JSON support to the `fetch` tool and exposed `fetch` and `websearch` directly to the assistant from turn one to avoid ad-hoc data-fetching scripts.
+- Added normalized local read paths and hashed non-ASCII IDs for turn source citations.
+- Added unified confirmation modals for clearing the assistant conversation, deleting sessions, removing sidebar projects, and clearing goals, plus two-step confirmation for deleting archived sessions.
+
+#### Changed
+- Hardened review mode with secret redaction, master-switch gating, abort signal propagation, and markdown-wrapped verdict parsing.
+- Moved `AgentProgress` and running indicators to pure CSS animations with `prefers-reduced-motion` guards, paused background-tab polling, replaced native `title` attributes with shared Tooltip components, and replaced raw palette colors with semantic tokens.
+- Switched `desktop/renderer/vite.config.ts` from `__dirname` to `import.meta.dirname` to remove the Vite deprecation warning.
+
+#### Fixed
+- Fixed clearing the assistant conversation leaving stale messages, context breakdown, or right-hand panels visible; guarded resets against running background tasks/sub-agents and journal truncation failures; and broadcast `reset` SSE events aligned to `seq: 0`.
+- Fixed missing error handling on session flag/rename/delete actions (now caught with error toasts), updated session delete confirmation to target the explicit `action.id`, and stopped dropping project fold state before removal is confirmed.
+- Fixed sub-agent and main-session linkage: `hasActiveWork()` counts only running sub-agents, background completion no longer clears newer live `agent` tools or logs orphan tool rows, user-stopped sub-agents skip report delivery turns, `send_message` resumptions reopen the existing card in place, the polling timer speeds up to `1s` when tracked runs start, stop buttons isolate state per row and clear stale errors, and cache eviction skips running entries.
+- Fixed the `+3px` checkbox baseline height jump on toggle (`align-top`), aligned corners to the intended `6px` rounded square (`rounded-sm`) with stacked absolute SVG marks, and fixed sidebar `popLayout` anchor positioning.
+
 ## [1.2.0] - 2026-12-19
 
 ### 中文
@@ -129,7 +167,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - More: SSH connections, built-in browser with an optional Chrome / Edge extension bridge, and automatic updates via GitHub Releases and a ModelScope mirror.
 - Documentation: multilingual READMEs, documentation index, architecture and development guides, design system and plan index.
 
-[Unreleased]: https://github.com/JochenYang/Nexon/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/JochenYang/Nexon/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/JochenYang/Nexon/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/JochenYang/Nexon/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/JochenYang/Nexon/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/JochenYang/Nexon/compare/v1.0.0...v1.0.1
