@@ -14,7 +14,7 @@ import { resolveProvider, type ResolvedProvider } from "./providers/resolve.js";
 import { lookupModelCached } from "./providers/model-catalog.js";
 import { loadSettings, disabledTools, isTrusted, nexonHome } from "./session.js";
 import { storedToolPolicies, toolPolicyFor } from "./tool-policies.js";
-import { resolveSubagent, listSubagents, installedSubagents, installedSubagentOverrides } from "./subagents.js";
+import { resolveSubagent, listSubagents, installedSubagents, installedSubagentOverrides, effectiveSubagentTools, subagentToolsFor } from "./subagents.js";
 import { REVIEW_TOOL, REVIEW_TOOL_NAME, REVIEW_NOTE, REVIEW_EVERY_DEFAULT, REVIEW_EVERY_MAX, reviewSummary, reviewerAdvice, reviewApproval, runReview, type ReviewMeta, type ReviewResult } from "./review.js";
 import type { ToolDiff } from "./diff.js";
 import { rankTools, type DeferredTool } from "./tool-search.js";
@@ -24,7 +24,7 @@ import { runSshCommand } from "./ssh-transport.js";
 import { Transcript } from "./transcript.js";
 import { WorkspaceFingerprint } from "./workspace.js";
 import { ProgressTracker, STALL_NUDGE, WRAP_UP_INSTRUCTION, commandShape, errorNudge, pollingNudge, type TurnFailure } from "./progress.js";
-import { compactTranscript, insertRestoredMessage, isRestoredMessage, isSummaryMessage, recentFilesMessage, recordRecentFile, stripJournalPointer, JOURNAL_POINTER_PREFIX, RESTORE_OVERHEAD_CHARS, RESTORE_TOTAL_CHARS, type FoldPrefixSummarizer, type RecentFile } from "./compact.js";
+import { compactTranscript, foldInstruction, insertRestoredMessage, isRestoredMessage, isSummaryMessage, recentFilesMessage, recordRecentFile, stripJournalPointer, JOURNAL_POINTER_PREFIX, RESTORE_OVERHEAD_CHARS, RESTORE_TOTAL_CHARS, type FoldPrefixSummarizer, type RecentFile } from "./compact.js";
 
 /** How far up the fold threshold the conversation may be taken by the files a fold puts back. */
 const RESTORE_HEADROOM = 0.6;
@@ -54,6 +54,7 @@ import { websearchEnabled } from "./tools/search/config.js";
 import type { Config, ChatMessage, ContentPart, Meta, ModelReply, RequestPrefix, RunResult, ToolCall, Usage } from "./types.js";
 import type { MemoryScope, } from "./memory.js";
 import { redactSecrets } from "./memory.js";
+import { artifactReceiptText, artifactFailureText, writeArtifact, type ArtifactReceipt } from "./artifacts.js";
 import {
   appendTraceLine,
   newSubagentId,
@@ -872,10 +873,26 @@ export class Agent {
   private readonly providerWrapper: (provider: Provider) => Provider;
   /** Whether the caller built the provider: the shared-prefix fold is only safe when it did. */
   private readonly injectedProvider: boolean;
+  /** Record whether the latest fold's summary request reused the main prefix. */
+  noteSummaryPrefix(reused: boolean): void {
+    this.summaryPrefixReused = reused;
+  }
+
+  /** Whether the last compaction's summary request reused the main request's prefix. */
+  prefixReused(): boolean {
+    return this.summaryPrefixReused;
+  }
+
   /** The fingerprint of the last main request, for classifying the next one's prefix. */
   private lastPrefix: RequestFingerprint | null = null;
+  /** Whether the last compaction's summary request reused the main request's prefix. */
+  private summaryPrefixReused = false;
+  /** Whether the last request's prefix could be reused by the provider (identical/append-only). */
+  private lastPrefixReused = false;
+  /** The tool window: the definitions one window declares, kept until the tool set itself changes. */
+  private toolWindowData: { id: string; snapshot: unknown[]; names: Set<string>; frozen: boolean } | null = null;
   /** Settings that decide which tools a turn offers, read once per turn; null until first read. */
-  private toolSettingsCache: { disabled: Set<string>; wholeDenied: Set<string>; websearchSwitch: boolean; review: boolean; browser: boolean; browserTarget: string; computer: boolean } | null = null;
+  private toolSettingsCache: { disabled: Set<string>; wholeDenied: Set<string>; websearchSwitch: boolean; review: boolean; browser: boolean; browserTarget: string; computer: boolean; freeze: boolean; inlineLimit: number } | null = null;
   /** The tool list built with those settings; rebuilt when the loaded set or the model changes. */
   private toolsCache: { key: string; value: unknown[] } | null = null;
   /** The plan as of the last reply that carried a valid ```todo block. */  private currentTodos: TodoItem[] = [];
@@ -1074,7 +1091,7 @@ export class Agent {
    * other per-turn settings. Reading `settings.json` on every `tools()`/`offers()` call was a
    * synchronous disk read for each tool round.
    */
-  private toolSettings(): { disabled: Set<string>; wholeDenied: Set<string>; websearchSwitch: boolean; review: boolean; browser: boolean; browserTarget: string; computer: boolean } {
+  private toolSettings(): { disabled: Set<string>; wholeDenied: Set<string>; websearchSwitch: boolean; review: boolean; browser: boolean; browserTarget: string; computer: boolean; freeze: boolean; inlineLimit: number } {
     if (this.toolSettingsCache !== null) return this.toolSettingsCache;
     const s = loadSettings(this.home);
     const raw = s.disabled_tools;
@@ -1101,6 +1118,10 @@ export class Agent {
         ? s.browser_backend
         : "builtin",
       computer: s.computer_enabled !== false,
+      freeze: s.tool_window_freeze !== false,
+      inlineLimit: typeof s.tool_inline_limit === "number" && Number.isInteger(s.tool_inline_limit) && s.tool_inline_limit > 0
+        ? s.tool_inline_limit
+        : 0,
     };
     this.toolSettingsCache = cache;
     return cache;
@@ -1230,8 +1251,99 @@ export class Agent {
         && (allowed === null || allowed.has(name))));
   }
 
-  /** bash plus the built-in tools and whatever else this session offers (MCP tools). */
+  private newToolWindowId(): string {
+    return `win_${crypto.randomBytes(6).toString("hex")}`;
+  }
+
+  /** Start a fresh tool window from the current live definitions. */
+  private resetToolWindow(live = this.liveTools(), frozen = this.toolSettings().freeze): void {
+    const names = new Set(live.map(toolDefinitionName).filter((name): name is string => name !== null));
+    this.toolWindowData = {
+      id: this.newToolWindowId(),
+      snapshot: frozen ? [...live] : [],
+      names,
+      frozen,
+    };
+  }
+
+  /** The tool window shown in session state; created lazily so it is visible before the first call. */
+  toolWindowInfo(): { id: string; frozen: boolean } {
+    const freeze = loadSettings(this.home).tool_window_freeze !== false;
+    if (this.toolWindowData === null || this.toolWindowData.frozen !== freeze) {
+      this.resetToolWindow(this.liveTools(), freeze);
+    }
+    const data = this.toolWindowData!;
+    return { id: data.id, frozen: data.frozen };
+  }
+
+  /** A compaction ends the current window; the next request starts from a fresh snapshot. */
+  resetToolWindowAfterCompaction(): void {
+    this.toolSettingsCache = null;
+    this.resetToolWindow(this.liveTools(), loadSettings(this.home).tool_window_freeze !== false);
+  }
+
+  /** Whether a name is in the frozen declaration but no longer available in the live tool set. */
+  private frozenButUnavailable(name: string): boolean {
+    const data = this.toolWindowData;
+    if (!data || !data.frozen || !data.names.has(name)) return false;
+    return !this.liveTools().some((definition) => toolDefinitionName(definition) === name);
+  }
+
+  /** Whether the live tool set currently offers a name (used to run a pending loaded tool). */
+  private liveOffers(name: string): boolean {
+    return this.liveTools().some((definition) => toolDefinitionName(definition) === name);
+  }
+
+  /**
+   * The request's tool list. With the freeze on, the array stays byte-identical while the tool set
+   * is the one the window started with: a tool that disappears keeps its declaration slot, so the
+   * request prefix keeps its cache. A tool that appears has to be declared or the model could
+   * never call it, so it starts a new window — one cache miss, and the conversation gets a line
+   * saying which tools arrived. A changed inline definition resets the window the same way.
+   */
   private tools(): unknown[] {
+    const freeze = this.toolSettings().freeze;
+    const live = this.liveTools();
+    if (!freeze) {
+      if (this.toolWindowData === null || this.toolWindowData.frozen) {
+        this.resetToolWindow(live, false);
+      }
+      return live;
+    }
+    if (this.toolWindowData === null || !this.toolWindowData.frozen) {
+      this.resetToolWindow(live, true);
+      return this.toolWindowData!.snapshot;
+    }
+    const data = this.toolWindowData;
+    const liveByName = new Map<string, unknown>();
+    for (const definition of live) {
+      const name = toolDefinitionName(definition);
+      if (name !== null) liveByName.set(name, definition);
+    }
+    // An inline definition whose bytes changed resets the window once; a disappeared tool keeps
+    // its original declaration slot until the next window.
+    for (const definition of data.snapshot) {
+      const name = toolDefinitionName(definition);
+      if (name === null) continue;
+      const now = liveByName.get(name);
+      if (now !== undefined && JSON.stringify(now) !== JSON.stringify(definition)) {
+        this.resetToolWindow(live, true);
+        return this.toolWindowData!.snapshot;
+      }
+    }
+    // A tool that appeared since the window began has to be declared, or the model could never
+    // call it: the window starts again with it (one cache miss) and the conversation is told.
+    const added = [...liveByName.keys()].filter((name) => !data.names.has(name));
+    if (added.length > 0) {
+      this.resetToolWindow(live, true);
+      this.observe("tool_window_changed", { windowId: this.toolWindowData!.id, available: added });
+      return this.toolWindowData!.snapshot;
+    }
+    return data.snapshot;
+  }
+
+  /** bash plus the built-in tools and whatever else this session offers (MCP tools). */
+  private liveTools(): unknown[] {
     const off = this.disabledToolNames();
     const denied = this.toolSettings().wholeDenied;
     const allowed = this.allowedTools;
@@ -1992,26 +2104,35 @@ export class Agent {
     } catch (err) {
       result = { ok: false, text: `[nexon] team tool ${tc.name} failed: ${err instanceof Error ? err.message : String(err)}` };
     }
-    const text = this.cutToolOutput(result.text, tc.id);
+    const cut = this.cutToolOutput(result.text, tc.id, tc.name);
     this.observe("tool_end", {
-      name: tc.name, args: card, callId: tc.id, output: text, ok: result.ok === true, status: result.ok ? "ok" : "error",
+      name: tc.name, args: card, callId: tc.id, output: cut.text, ok: result.ok === true, status: result.ok ? "ok" : "error",
+      ...(cut.artifact ? { artifact: cut.artifact } : {}),
     });
-    await this.hooks.postTool?.(label, tc.name, text, result.ok === true);
-    return { role: "tool", tool_call_id: tc.id, content: text };
+    await this.hooks.postTool?.(label, tc.name, cut.text, result.ok === true);
+    return { role: "tool", tool_call_id: tc.id, content: cut.text };
   }
 
   /** A tool that is not bash (a built-in tool or an MCP tool). It answers to the same modes and hooks as a command. */
   private async executeForeignTool(tc: ToolCall, signal?: AbortSignal): Promise<ChatMessage> {
     const builtin = isBuiltinTool(tc.name);
     const foreignRunner = this.callTool;
+    if (this.frozenButUnavailable(tc.name)) {
+      const text = `[nexon] tool currently unavailable: "${tc.name}" is in this window's declaration but is no longer available in this session; it was not run.`;
+      const card = { command: describeToolCall(tc.name, tc.arguments), description: `tool ${tc.name}` };
+      this.observe("tool_start", { name: tc.name, args: card, callId: tc.id });
+      this.observe("tool_end", { name: tc.name, args: card, callId: tc.id, output: text, ok: false, status: "denied" });
+      return { role: "tool", tool_call_id: tc.id, content: text };
+    }
     // R13: never execute a hallucinated tool name as bash.
     if (!builtin && !foreignRunner) {
       return { role: "tool", tool_call_id: tc.id, content: `[nexon] unknown tool: ${tc.name}` };
     }
     // A built-in the model was not offered is not a tool of this session, whatever it is called:
-    // the list the model is given is the list that may run. The assistant's two tools are on no
-    // ordinary conversation's list, and a tool switched off in settings is on nobody's.
-    if (builtin && !this.offers(tc.name)) {
+    // the list the model is given is the list that may run. A pending tool loaded during this
+    // window is live and may run; the assistant's two tools are on no ordinary conversation's list,
+    // and a tool switched off in settings is on nobody's.
+    if (builtin && !this.liveOffers(tc.name)) {
       // A tool that exists but was left out of the first request is not a typo: say how to get it.
       if (this.loadableToolNames().has(tc.name)) {
         return {
@@ -2034,7 +2155,7 @@ export class Agent {
       ...(path ? { path } : {}),
     };
     if (!builtin) {
-      const definition = this.tools().find((entry) => toolDefinitionName(entry) === tc.name);
+      const definition = this.liveTools().find((entry) => toolDefinitionName(entry) === tc.name);
       const problem = validateToolArguments(tc.name, toolParameters(definition), args);
       if (problem) {
         this.observe("tool_start", { name: tc.name, args: card, callId: tc.id });
@@ -2174,9 +2295,10 @@ export class Agent {
       }
     }
     // bash cuts its own output; every other tool's result is cut the same way here, with the whole
-    // of it written to disk. An MCP server can return anything, and one unbounded result would
-    // take the rest of the conversation's room with it.
-    result = { ...result, text: this.cutToolOutput(result.text, tc.id) };
+    // of it stored as an artifact. An MCP server can return anything, and one unbounded result
+    // would take the rest of the conversation's room with it.
+    const cut = this.cutToolOutput(result.text, tc.id, tc.name);
+    result = { ...result, text: cut.text };
     // A tool that came back with a picture — a computer batch's screenshot, or a file the read
     // tool opened — shows it on its row: the page can then open it full size, the way a picture in
     // the conversation opens. Only a bounded copy travels on the event stream; the model's own
@@ -2185,6 +2307,7 @@ export class Agent {
     const thumb = typeof shot?.image_url?.url === "string" ? shot.image_url.url : "";
     this.observe("tool_end", {
       name: tc.name, args: card, callId: tc.id, output: result.text, ok: result.ok, status: result.ok ? "ok" : "error",
+      ...(cut.artifact ? { artifact: cut.artifact } : {}),
       ...(thumb && thumb.length <= 900_000 ? { image: thumb } : {}),
       // A file write/edit's own diff, for the step row to show what changed inside its panel.
       ...(result.diff ? { diff: result.diff } : {}),
@@ -2225,7 +2348,11 @@ export class Agent {
             + "Remove old image parts from your editable transcript if you need to attach a new one; "
             + "the image file is still on disk and only this text is attached.";
         } else {
-          content = result.parts;
+          // Keep the result's text (including an artifact receipt) beside its media parts.
+          const parts = result.parts;
+          content = parts.some((part) => part.type === "text" && part.text === result.text)
+            ? parts
+            : [{ type: "text" as const, text: result.text }, ...parts];
         }
       }
     }
@@ -2410,7 +2537,9 @@ export class Agent {
       }
     }
     const names = [...new Set(entries)];
-    const offered = new Set(this.tools().map((definition) => toolDefinitionName(definition)).filter((name): name is string => name !== null));
+    const offered = new Set([...this.tools(), ...this.liveTools()]
+      .map((definition) => toolDefinitionName(definition))
+      .filter((name): name is string => name !== null));
     const loadable = this.loadableToolNames();
     const extraNames = new Set(this.extraTools.map((definition) => toolDefinitionName(definition)).filter((name): name is string => name !== null));
     const already: string[] = [];
@@ -2719,10 +2848,12 @@ export class Agent {
     const id = newSubagentId();
     const startedMs = Date.now();
     const folder = this.subagentFolder ?? path.join(this.sessionDir, "log", "subagents");
+    const effectiveTools = effectiveSubagentTools(profile);
     const run: SubagentRun = {
       id,
       name: profile.name,
       description,
+      tools: subagentToolsFor(profile),
       parent: this.subagentId,
       // The run lives as long as this process: the number is what the conversation checks against,
       // and nothing is ever ended by it — a stop is the request file below.
@@ -2780,7 +2911,7 @@ export class Agent {
       configOverride: ownProvider ? ownCfg : childCfg,
       ...(ownProvider ? { providerId: profile.provider } : { provider: this.provider, maxOutput: this.modelMaxOutput }),
       ...(childSuffix ? { promptSuffix: childSuffix } : {}),
-      ...(profile.tools !== null ? { allowedTools: profile.tools } : {}),
+      ...(effectiveTools !== null ? { allowedTools: effectiveTools } : {}),
       hooks: this.hooks,
       ...(this.concurrentAllowed ? { concurrentAllowed: this.concurrentAllowed } : {}),
       progressUpdates: true,
@@ -3374,13 +3505,8 @@ export class Agent {
       : await runBash(cmd, this.cfg.workdir, timeout, env, signal, onOutput);
     this.meta.bashCalls++;
 
-    let body = res.output;
-    const fullPath = path.join(this.sessionDir, "log", "outputs", outputFileName(tc.id));
-    const t = truncateMiddle(body, this.cfg.toolOutputMaxChars, fullPath);
-    if (t.truncated) {
-      fs.writeFileSync(fullPath, body, "utf8");
-      body = t.text;
-    }
+    const cut = this.cutToolOutput(res.output, tc.id, "bash");
+    const body = cut.text;
     const suffix = res.timedOut ? `\n[nexon] command timed out after ${timeout}s`
       : res.aborted ? "\n[nexon] command stopped: the turn was interrupted" : "";
     const content = `${body}${suffix}\n[nexon] exit code: ${res.exitCode}`;
@@ -3390,6 +3516,7 @@ export class Agent {
       args: { command: cmd, description: tc.arguments.description },
       output: body,
       ok,
+      ...(cut.artifact ? { artifact: cut.artifact } : {}),
       status: res.aborted ? "stopped" : res.timedOut ? `timed out after ${timeout}s` : `exit ${res.exitCode}`,
     });
     await this.hooks.postTool?.(cmd, "bash", body, ok);
@@ -3581,25 +3708,49 @@ export class Agent {
     }
   }
 
-  /**
-   * Cut a tool's output to what the conversation can carry, with the whole of it written to
-   * `log/outputs/<safe call id>.txt` and the path named in the cut. Nothing is cut when it already
-   * fits.
-   */
-  private cutToolOutput(text: string, callId: string): string {
-    if (text.length <= this.cfg.toolOutputMaxChars) return text;
-    const fullPath = path.join(this.sessionDir, "log", "outputs", outputFileName(callId));
-    const cut = truncateMiddle(text, this.cfg.toolOutputMaxChars, fullPath);
-    if (!cut.truncated) return text;
-    try {
-      fs.mkdirSync(path.dirname(fullPath), { recursive: true });
-      fs.writeFileSync(fullPath, text, "utf8");
-    } catch {
-      // The cut itself is still worth making; without the file the marker names a path that is
-      // not there, so the text says so instead.
-      return truncateMiddle(text, this.cfg.toolOutputMaxChars).text;
+  /** Per-tool inline byte limit: the setting when set, otherwise the tool's own default. */
+  private inlineLimitFor(toolName: string): number {
+    const configured = this.toolSettings().inlineLimit;
+    if (configured > 0) return configured;
+    switch (toolName) {
+      case "read": return 100_000;
+      case "grep": return 50_000;
+      case "find": return 50_000;
+      case "code": return 40_000;
+      default: return this.cfg.toolOutputMaxChars;
     }
-    return cut.text;
+  }
+
+  /**
+   * Keep a result inline when it fits the per-tool byte limit. Otherwise store it as an artifact
+   * under the session's artifacts folder and return only a receipt; the legacy log/outputs copy is
+   * kept for older readers. A write failure degrades to a bounded head/tail preview plus notice.
+   */
+  private cutToolOutput(text: string, callId: string, toolName = "tool"): { text: string; artifact?: ArtifactReceipt } {
+    const value = String(text ?? "");
+    const limit = this.inlineLimitFor(toolName);
+    if (Buffer.byteLength(value, "utf8") <= limit) return { text: value };
+    const fullPath = path.join(this.sessionDir, "log", "outputs", outputFileName(callId));
+    try {
+      const receipt = writeArtifact(this.sessionDir, value);
+      let legacyPath: string | undefined;
+      try {
+        fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+        fs.writeFileSync(fullPath, value, "utf8");
+        legacyPath = fullPath;
+      } catch {
+        // The artifact is the authoritative copy; the legacy path is only for older readers.
+      }
+      const preview = redactSecrets(truncateMiddle(value, Math.min(400, limit)).text);
+      return {
+        text: `${artifactReceiptText(receipt, path.basename(this.sessionDir), legacyPath)}\n[nexon] bounded preview: ${preview}`,
+        artifact: receipt,
+      };
+    } catch (err) {
+      return {
+        text: artifactFailureText(truncateMiddle(value, limit).text, err),
+      };
+    }
   }
 
   /**
@@ -3704,12 +3855,67 @@ export class Agent {
    * transcript and no stream event reaches the page. It uses the tool list captured for this turn,
    * so a settings change cannot make the prefix differ from the main request's.
    */
-  private foldPrefixSummarizer(offered: unknown[], contextText: string): FoldPrefixSummarizer | undefined {
-    if (!this.injectedProvider) return undefined;
-    return (instruction) => this.writeSummaryOnPrefix(instruction, offered, contextText);
+  /** The config a summary call uses: the compact model when set, otherwise the session model. */
+  private summaryCfg(): Config {
+    const raw = loadSettings(this.home).compact_model;
+    const model = typeof raw === "string" && raw.trim() ? raw.trim() : this.cfg.model;
+    return model === this.cfg.model ? this.cfg : { ...this.cfg, model };
   }
 
-  private async writeSummaryOnPrefix(instruction: string, offered: unknown[], contextText: string): Promise<string> {
+  private foldPrefixSummarizer(offered: unknown[], contextText: string): FoldPrefixSummarizer | undefined {
+    if (!this.injectedProvider) return undefined;
+    return (instruction, older) => this.writeSummaryOnPrefix(instruction, offered, contextText, older);
+  }
+
+  /** Isolated-shape summary used when the shared-prefix request's shape is refused. */
+  private async writeSummaryIsolated(older: ChatMessage[], instruction: string): Promise<string> {
+    const lines = older.map((m) => {
+      const text = typeof m.content === "string" ? m.content
+        : Array.isArray(m.content) ? m.content.map((p) => (p.type === "text" ? p.text : "[image]")).join("") : "";
+      const calls = m.role === "assistant" && m.tool_calls?.length
+        ? ` (called ${m.tool_calls.map((c) => c.name).join(", ")})` : "";
+      return `[${m.role}${calls}] ${text.replace(/\s+/g, " ").slice(0, 1500)}`;
+    });
+    const prompt = [
+      "Summarize the conversation below so it can replace those messages in the context.",
+      instruction,
+      "Messages:",
+      ...lines,
+    ].join("\n");
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 60_000);
+    try {
+      const cfg = this.summaryCfg();
+      const reply = await this.provider.chat([{ role: "user", content: prompt }], [], cfg, undefined, {
+        signal: controller.signal,
+        ...(this.configuredMaxRetries() !== undefined ? { maxRetries: this.configuredMaxRetries() } : {}),
+      });
+      this.meta.modelCalls += 1;
+      this.meta.inputTokens += reply.usage.promptTokens;
+      this.meta.cachedTokens += reply.usage.cachedPromptTokens ?? 0;
+      this.meta.outputTokens += reply.usage.completionTokens;
+      this.meta.costUsd += costOf(
+        reply.usage.promptTokens,
+        reply.usage.completionTokens,
+        reply.usage.cachedPromptTokens ?? 0,
+        cfg.pricing,
+      );
+      const text = String(reply.content ?? "").trim();
+      const usable = !reply.cut && reply.toolCalls.length === 0 && text.length >= SUMMARY_MIN_CHARS;
+      this.observe("fold_call", { sharedPrefix: false, ok: usable, chars: text.length });
+      return usable ? text : "";
+    } catch (err) {
+      this.observe("fold_call", {
+        sharedPrefix: false, ok: false,
+        error: (err instanceof Error ? err.message : String(err)).slice(0, 200),
+      });
+      return "";
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async writeSummaryOnPrefix(instruction: string, offered: unknown[], contextText: string, older?: ChatMessage[]): Promise<string> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 60_000);
     const forward = () => controller.abort();
@@ -3726,7 +3932,8 @@ export class Agent {
         { role: "user", content: instruction },
       ];
       const maxRetries = this.configuredMaxRetries();
-      const reply = await this.provider.chat(messages, offered, this.cfg, undefined, {
+      const cfg = this.summaryCfg();
+      const reply = await this.provider.chat(messages, offered, cfg, undefined, {
         signal: controller.signal,
         ...(maxRetries !== undefined ? { maxRetries } : {}),
       });
@@ -3740,7 +3947,7 @@ export class Agent {
         reply.usage.promptTokens,
         reply.usage.completionTokens,
         reply.usage.cachedPromptTokens ?? 0,
-        this.cfg.pricing,
+        cfg.pricing,
       );
       addGoalUsage(this.sessionDir, reply.usage.promptTokens + reply.usage.completionTokens, Date.now() - startedAt);
       const text = String(reply.content ?? "").trim();
@@ -3756,7 +3963,8 @@ export class Agent {
         sharedPrefix: true, ok: false,
         error: (err instanceof Error ? err.message : String(err)).slice(0, 200),
       });
-      return "";
+      // A refused shared shape lets the caller retry the same candidate in an isolated shape.
+      throw err;
     } finally {
       clearTimeout(timer);
       external?.removeEventListener("abort", forward);
@@ -3773,6 +3981,7 @@ export class Agent {
     const current = fingerprintRequest(dropTail > 0 ? sent.slice(0, -dropTail) : sent, tools);
     const answer = classifyRequestPrefix(this.lastPrefix, current);
     this.lastPrefix = current;
+    this.lastPrefixReused = answer.prefix === "identical" || answer.prefix === "append-only";
     return answer;
   }
 
@@ -3863,6 +4072,10 @@ export class Agent {
         : undefined;
       result = await compactTranscript(
         this.transcript.get(), this.cfg.compactionKeepRecent, this.summarizer, prefixSummarizer,
+        {
+          isolatedSummarizer: (older, _previous) =>
+            this.writeSummaryIsolated(older, foldInstruction(this.cfg.compactionKeepRecent)),
+        },
       );
     } catch (err) {
       // The turn goes on with the longer conversation rather than failing over a summary.
@@ -3875,14 +4088,17 @@ export class Agent {
     }
     const folded = this.restoreAfterFold(result.items);
     this.transcript.replaceAll(this.withJournalPointer(folded.items));
+    this.resetToolWindowAfterCompaction();
     // A fold keeps the newest items and summarizes the rest; the plan goes back in with the status
     // line, so what was decided is not something the model has to rediscover.
     this.appendStatus();
     this.meta.compactions++;
+    this.summaryPrefixReused = result.prefixReused;
     const summary = typeof result.items[1]?.content === "string" ? result.items[1].content : "";
     this.observe("compaction", {
       removed: result.removed, summaryChars: result.summaryChars, attempt: 0,
       automatic: true, usage, window, restored: folded.restored,
+      commands: result.commands, deadEnds: result.deadEnds, prefixReused: result.prefixReused,
       // The page animates the summary; `written` says whether the model wrote it.
       summary: summary.slice(0, 8000), written: Boolean(this.summarizer),
     });
@@ -3941,6 +4157,8 @@ export class Agent {
     this.changedFiles = [];
     this.loadedTools.clear();
     this.toolsCache = null;
+    this.toolSettingsCache = null;
+    this.resetToolWindow(this.liveTools(), loadSettings(this.home).tool_window_freeze !== false);
     this.computerBudget.used = 0;
     this.lastRequest = null;
     this.lastCache = null;
@@ -4398,12 +4616,15 @@ export class Agent {
                 // keep it where it was: nothing is put back, and an earlier copy is dropped.
                 const folded = this.restoreAfterFold(result.items, 0);
                 this.transcript.replaceAll(this.withJournalPointer(folded.items));
+                this.resetToolWindowAfterCompaction();
                 this.appendStatus();
                 this.meta.compactions++;
+                this.summaryPrefixReused = result.prefixReused;
                 compactedThisCall++;
                 const summary = typeof result.items[1]?.content === "string" ? result.items[1].content : "";
                 this.observe("compaction", {
                   removed: result.removed, summaryChars: result.summaryChars, attempt: compactedThisCall,
+                  commands: result.commands, deadEnds: result.deadEnds, prefixReused: result.prefixReused,
                   // The page animates the summary; `written` says whether the model wrote it.
                   summary: summary.slice(0, 8000), written: Boolean(this.summarizer),
                   restored: folded.restored,

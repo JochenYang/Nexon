@@ -63,6 +63,8 @@ export interface SubagentRun {
   description: string;
   parent: string | null;
   pid: number | null;
+  /** The tools this run actually holds, as its role ceiling assembled them. */
+  tools?: string[];
   startedAt: number;
   status: SubagentStatus;
   endedAt: number | null;
@@ -76,6 +78,7 @@ export interface SubagentSummary {
   id: string;
   name: string;
   description: string;
+  tools?: string[];
   parent: string | null;
   startedAt: number;
   status: SubagentStatus;
@@ -147,10 +150,14 @@ function runOf(raw: unknown, id: string): SubagentRun | null {
     ? row.status as SubagentStatus : null;
   if (startedAt === null || status === null) return null;
   const pid = finite(row.pid) && Number.isInteger(row.pid) && row.pid > 0 ? row.pid : null;
+  const tools = Array.isArray(row.tools)
+    ? row.tools.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "").slice(0, 64)
+    : undefined;
   return {
     id,
     name: boundedText(row.name, 120),
     description: boundedText(row.description, 200),
+    ...(tools && tools.length > 0 ? { tools } : {}),
     parent: parentOf(row.parent),
     pid,
     startedAt,
@@ -164,7 +171,9 @@ function runOf(raw: unknown, id: string): SubagentRun | null {
 
 export function summaryOf(run: SubagentRun): SubagentSummary {
   return {
-    id: run.id, name: run.name, description: run.description, parent: run.parent,
+    id: run.id, name: run.name, description: run.description,
+    ...(run.tools && run.tools.length > 0 ? { tools: [...run.tools] } : {}),
+    parent: run.parent,
     startedAt: run.startedAt, status: run.status, endedAt: run.endedAt,
     durationMs: run.durationMs, toolCalls: run.toolCalls, modelCalls: run.modelCalls,
   };

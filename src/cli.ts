@@ -6,7 +6,7 @@ import { loadConfig, loadHomeConfig } from "./config.js";
 import { isReasoningEffort } from "./provider.js";
 import { listHooks, type HookSpec } from "./hooks.js";
 import { loadSettings, nexonHome, recordTamper, trustedFile } from "./session.js";
-import { resolveSubagent } from "./subagents.js";
+import { resolveSubagent, effectiveSubagentTools, subagentToolsFor, SUBAGENT_EXECUTE_CEILING } from "./subagents.js";
 import { globalInstructionsPrompt, instructionPrompt, listInstructions } from "./instructions.js";
 import { scheduledMode, unattendedGate } from "./scheduler.js";
 import {
@@ -416,6 +416,7 @@ async function runTask(task: string): Promise<void> {
     const subagentSuffix = subagent
       ? [inheritedInstructions, subagent.instructions.trim()].filter(Boolean).join("\n\n")
       : "";
+    const subagentAllowedTools = subagent ? effectiveSubagentTools(subagent) : null;
     agent = new Agent({
       sessionDir,
       task,
@@ -425,7 +426,8 @@ async function runTask(task: string): Promise<void> {
       ...(workerProvider ? { providerId: workerProvider } : {}),
       ...(subagentSuffix ? { promptSuffix: subagentSuffix } : {}),
       globalInstructions: globalInstructionsPrompt(home),
-      ...(subagent && subagent.tools !== null ? { allowedTools: subagent.tools } : {}),
+      ...(subagentAllowedTools !== null ? { allowedTools: subagentAllowedTools } : {}),
+      ...(subagent ? { allowAgentTool: false } : {}),
       // A registered run shows its long command's output while it runs: that is the progress the
       // parent's page draws. A plain one-off run keeps the environment it always had.
       ...(subagentFolder ? { subagentFolder, progressUpdates: true } : {}),
@@ -472,6 +474,7 @@ async function runTask(task: string): Promise<void> {
       id: newSubagentId(),
       name: subagentName ?? "general-purpose",
       description: taskDescription,
+      tools: subagent ? subagentToolsFor(subagent) : [...SUBAGENT_EXECUTE_CEILING],
       parent: typeof parent === "string" && SUBAGENT_ID.test(parent) ? parent : null,
       pid: process.pid,
       startedAt: startedMs / 1000,

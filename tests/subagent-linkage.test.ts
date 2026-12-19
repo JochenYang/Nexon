@@ -9,6 +9,7 @@ import { Agent } from "../src/agent.js";
 import { SessionController } from "../src/controller.js";
 import { SessionStore, trustFolder } from "../src/session.js";
 import { stopPath, writeRun, type SubagentRun } from "../src/subagent-runs.js";
+import { reduceEvent, type Item } from "../desktop/renderer/src/lib/thread-items.js";
 import type { Provider } from "../src/provider.js";
 import type { ChatMessage, ModelReply } from "../src/types.js";
 
@@ -331,6 +332,15 @@ test("ui: Checkbox matches upstream rounded square (6px) with align-top and Suba
   assert.match(subagentsUi, /t\(endingIds\.has\(row\.agentId\) \? "stopping" : "stop"\)/, "stopping row shows stopping feedback");
   assert.match(subagentsUi, /useEffect\(\(\) => \{ setRefused\(null\); \}, \[selectedId\]\)/, "refusal note clears when selection changes");
 
-  const app = fs.readFileSync(path.join(REPO_ROOT, "desktop/renderer/src/App.tsx"), "utf8");
-  assert.match(app, /return foldSubagentStart\(items, nextId\("sa"\), ev, at\)/, "App folds resumed subagent_start events in place");
+  const app = fs.readFileSync(path.join(REPO_ROOT, "desktop/renderer/src/lib/thread-items.ts"), "utf8");
+  assert.match(app, /return foldSubagentStart\(items, nextId\("sa"\), ev, at\)/, "the thread reducer folds resumed subagent_start events in place");
+  // What that line promises, checked by folding rather than by reading: a resumed run reopens the
+  // row its first start made, so one agent never shows two cards.
+  const items = [
+    { type: "subagent_start", id: "a1b2c3d4e5f6", name: "explore", description: "first" },
+    { type: "subagent_start", id: "a1b2c3d4e5f6", name: "explore", description: "resumed" },
+  ].reduce((rows, event) => reduceEvent(rows, event), [] as Item[]);
+  assert.equal(items.length, 1, "a resumed sub-agent does not append a second card");
+  assert.equal(items[0].kind, "subagent");
+  assert.equal(items[0].kind === "subagent" ? items[0].description : "", "resumed");
 });

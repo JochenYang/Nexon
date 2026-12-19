@@ -82,6 +82,9 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["promptPrediction", ["prediction", "predict", "ghost", "tab", "composer", "提示词预测", "补全"]],
     ["autoCompact", ["compact", "context", "summar", "压缩", "上下文"]],
     ["autoCompactThreshold", ["compact", "threshold", "percent", "ratio", "80", "85", "90", "95", "压缩比", "阈值"]],
+    ["compactModel", ["compact", "model", "summary", "压缩", "模型"]],
+    ["compactModelHint", ["compact", "model", "summary", "压缩", "模型"]],
+    ["compactModelFollow", ["compact", "model", "follow", "压缩", "模型", "跟随"]],
     ["tokenBudget", ["budget", "tokens", "limit", "cost", "预算", "上限"]],
     ["modelMaxRetries", ["retry", "retries", "network", "reconnect", "429", "500", "重试", "次数"]],
     ["modelRetryBudget", ["retry", "budget", "timeout", "duration", "minutes", "重试", "时间", "超时"]],
@@ -222,6 +225,13 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
   ]),
   ...page("tools", "tools.tsx", [
     ["cardTools", ["tool", "disable", "enable", "工具"]],
+    ["cardToolRuntime", ["tool", "load", "window", "output", "工具", "加载", "输出"]],
+    ["toolWindowFreeze", ["freeze", "window", "cache", "tool", "冻结", "窗口", "缓存"]],
+    ["toolWindowFreezeHint", ["freeze", "window", "cache", "tool", "冻结", "窗口", "缓存"]],
+    ["toolInlineLimit", ["inline", "limit", "bytes", "output", "内联", "上限", "字节"]],
+    ["toolInlineLimitHint", ["inline", "limit", "bytes", "output", "内联", "上限", "字节"]],
+    ["toolInlineLimitAuto", ["inline", "limit", "default", "内联", "上限", "默认"]],
+    ["toolWindowCurrent", ["window", "tool", "current", "窗口", "工具", "当前"]],
   ]),
   ...page("skills", "tools.tsx", [
     ["cardSkills", ["skill", "技能"]],

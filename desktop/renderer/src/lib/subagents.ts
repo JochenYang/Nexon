@@ -29,6 +29,8 @@ export interface SubagentRow {
   startedAt?: number;
   /** Seconds since the epoch; set once the run has ended. */
   endedAt?: number;
+  /** The tools it actually holds, as the service assembled them for its role. */
+  tools?: string[];
 }
 
 /** What the page does with the rows, for the places that show them. */
@@ -71,6 +73,9 @@ const ENDED: ReadonlySet<string> = new Set(["done", "failed", "interrupted", "st
 export function subagentStarted(id: string, ev: UiEvent, at: number): SubagentRow | null {
   const agentId = typeof ev.id === "string" ? ev.id : "";
   if (ev.type !== "subagent_start" || !AGENT_ID.test(agentId)) return null;
+  const tools = Array.isArray(ev.tools)
+    ? ev.tools.filter((name): name is string => typeof name === "string" && name.trim() !== "")
+    : [];
   return {
     id,
     kind: "subagent",
@@ -80,6 +85,7 @@ export function subagentStarted(id: string, ev: UiEvent, at: number): SubagentRo
     description: line(ev.description),
     status: "running",
     startedAt: typeof ev.startedAt === "number" && Number.isFinite(ev.startedAt) ? ev.startedAt : at,
+    ...(tools.length > 0 ? { tools } : {}),
   };
 }
 
@@ -107,6 +113,7 @@ export function foldSubagentStart<T extends { kind: string; agentId?: string }>(
       status: "running" as const,
       startedAt: prev.startedAt ?? row.startedAt,
       endedAt: undefined,
+      ...(row.tools ? { tools: row.tools } : {}),
     } as unknown as T;
   });
 }

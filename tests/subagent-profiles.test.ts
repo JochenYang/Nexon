@@ -70,7 +70,10 @@ test("malformed installed sub-agents are dropped, duplicates keep the first, and
     assert.ok(!("unknownField" in (cheap as object)), "an unknown field is dropped");
     assert.equal(resolveSubagent(dir, "nope"), null);
     assert.equal(resolveSubagent(dir, "explore")?.builtIn, true);
-    assert.deepEqual(resolveSubagent(dir, "explore")?.tools, ["read", "grep", "find", "fetch", "websearch"]);
+    assert.deepEqual(resolveSubagent(dir, "explore")?.tools, [
+      "goal", "task", "render_widget", "present_plan", "bash", "code", "read", "grep", "find",
+      "fetch", "websearch", "memory", "skill_search", "session_search", "schedule", "review", "tool_search",
+    ]);
     assert.equal(resolveSubagent(dir, "general-purpose")?.tools, null, "the general sub-agent may use every tool");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -108,7 +111,10 @@ test("a built-in name resolves regardless of case", () => {
     const upper = resolveSubagent(dir, "Explore");
     assert.equal(upper?.name, "explore", "the canonical name is returned");
     assert.equal(upper?.builtIn, true);
-    assert.deepEqual(upper?.tools, ["read", "grep", "find", "fetch", "websearch"]);
+    assert.deepEqual(upper?.tools, [
+      "goal", "task", "render_widget", "present_plan", "bash", "code", "read", "grep", "find",
+      "fetch", "websearch", "memory", "skill_search", "session_search", "schedule", "review", "tool_search",
+    ]);
     assert.equal(resolveSubagent(dir, "GENERAL-PURPOSE")?.name, "general-purpose");
     assert.equal(resolveSubagent(dir, "no-such-agent"), null, "installed names stay case-sensitive");
   } finally {

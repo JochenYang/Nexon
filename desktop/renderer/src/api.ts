@@ -207,6 +207,10 @@ export interface SessionState {
   worktree_branch?: string;
   /** Team membership of this session, when it is a Lead or Worker. */
   team?: TeamLink;
+  /** The tool window this session is in: its id and whether the declared list is frozen. */
+  toolWindow?: { id: string; frozen: boolean };
+  /** Whether the last compaction's summary request started with the main request's prefix. */
+  prefixReused?: boolean;
 }
 
 /** Team membership of one session. A Lead has `role: "lead"`; a Worker names its team and lead. */
@@ -979,6 +983,11 @@ export const api = {
     ),
   /** The fixed assistant conversation: made the first time it is asked for, never archived or deleted. */
   assistant: () => request<{ id: string }>("/api/assistant"),
+  /** One piece of a stored artifact, by character offset; the answer says where the next piece starts. */
+  artifact: (id: string, artifactId: string, offset = 0, limit = 4000) =>
+    request<{ id: string; bytes: number; digest: string; path: string; offset: number; limit: number; content: string; nextOffset: number; more: boolean }>(
+      `/api/sessions/${id}/artifacts/${encodeURIComponent(artifactId)}?offset=${offset}&limit=${limit}`,
+    ),
   session: (id: string) => request<{ state: SessionState; history: UiEvent[]; seq: number }>(`/api/sessions/${id}`),
   message: (id: string, text: string, mode: "steer" | "queue" = "steer") =>
     request<{ result: string }>(`/api/sessions/${id}/message`, { text, mode }),

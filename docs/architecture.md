@@ -100,6 +100,17 @@ to the trash rather than erasing it.
 Text can be selected in the conversation and the terminal, where there is something to copy, and
 nowhere else.
 
+How the service's stream of events becomes the rows on screen is one module,
+`desktop/renderer/src/lib/thread-items.ts`: it owns the row model and the reducer that folds an
+event into it, and the page only draws what the reducer returns. What a row means is therefore
+testable without a window — `tests/borrowings-3-ui.test.ts` drives the reducer and checks the
+behaviour the page depends on (a refused terminal command stays as a denied card, a detected loop
+names what repeated, a write refused for an unread file says so, a person's messages fold into one
+row) — so a later change to the page cannot quietly change what a row says. The same module folds
+the notes that are not messages: a changed tool window, a compaction with the commands and dead
+ends it kept, and a tool result too large for the history, which keeps a receipt and can be read
+back in bounded pieces from the conversation.
+
 ### The composer
 
 Under the input sit the permission mode, the model and the context meter.
@@ -301,6 +312,14 @@ folder and only its agent type's instructions plus that task — none of the con
 and it cannot search for it either. Its tool calls go through the same permission mode and hooks.
 A sub-agent does not start one of its own: depth is 1.
 
+The tool surface of a sub-agent is decided by one pure role-to-ceiling function in
+`src/subagents.ts`, shared by the in-process delegation and the command-line `--subagent` path.
+Execution roles drop only delegation (preventing recursion); exploration and verification roles
+also drop writing, editing, asking and remote-action tools. Exploration and verification roles
+still hold the command line; "read-only" for them is enforced by their prompt and the permission
+layer, not by removing `bash`. The registration and `subagent_start` event carry the actual tool
+surface so a card cannot disagree with the ceiling.
+
 A call returns at once with an `agentId`; the report arrives when the run is over, as a tool
 result in a turn of its own — model output, framed, never a message of the person's. Pass
 `run_in_background: false` when the next step needs the answer inside the same turn.
@@ -363,6 +382,34 @@ image on the next turn. The `read` tool attaches an image file the same way when
 images, and says so in words when it does not. Image payloads are excluded from the
 context-token estimate, and transcript validation rejects malformed image parts before they can
 400 the API.
+
+**The tool window.** A session declares its tools from a window: the definition array a request
+carries stays byte-identical while the tool set is the one the window started with, so the request
+prefix keeps its cache. A tool that disappears keeps its declaration slot and a call to it returns
+a readable "currently unavailable" instead of an unknown-tool error. A tool that appears — one
+`tool_search` loaded — has to be declared or the model could never call it, so it starts a new
+window (one cache miss) and the conversation gets a line naming the tools that arrived; a changed
+inline definition resets the window the same way, and a compaction starts a fresh one. The window's
+id and whether the list is frozen are in session state. `tool_window_freeze` (Settings → Tools,
+on by default) turns the freeze off and restores the old behaviour of sending the live list on
+every call.
+
+**Tool results as artifacts.** A result larger than the per-tool inline limit is written to
+`<sessionDir>/artifacts/` and the transcript keeps a receipt — id, byte size, digest and path —
+plus a bounded preview, so a huge output costs the context a few lines instead of everything.
+`GET /api/sessions/<id>/artifacts/<artifactId>?offset=&limit=` reads one piece by character
+offset and answers with the next offset and whether more remains; the conversation's tool row can
+open the file or read it on in place. When the folder refuses the write, the result degrades to a
+head-and-tail preview and nothing is lost. `tool_inline_limit` (Settings → Tools) sets the limit
+in bytes; empty means each tool's own default.
+
+**What a summary keeps.** A compaction's summary carries the commands worth reusing and the dead
+ends already ruled out as their own sections, with credential values redacted and images reduced
+to file names, so what the fold dropped can still be copied out of the conversation. When the
+model writes the summary, the request reuses the main request's prefix where it can; a provider
+that refuses that shared-prefix shape gets the same summary request isolated and retried. The
+compaction event says whether the prefix was reused, and `compact_model` (Settings → General)
+picks the model that writes summaries; empty follows the conversation's model.
 
 ## Security
 

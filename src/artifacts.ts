@@ -1,0 +1,100 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+
+/**
+ * Large tool results are kept outside the transcript as artifacts. The transcript carries only a
+ * receipt: the artifact id, its original byte size, a digest and how to read it in bounded pieces.
+ * The files live under `<sessionDir>/artifacts/`, so a session folder stays portable.
+ */
+export const ARTIFACT_ID = /^art_[a-f0-9]{16,64}$/;
+
+export interface ArtifactReceipt {
+  id: string;
+  bytes: number;
+  digest: string;
+  path: string;
+}
+
+export interface ArtifactRead extends ArtifactReceipt {
+  offset: number;
+  limit: number;
+  content: string;
+  nextOffset: number;
+  more: boolean;
+}
+
+export function artifactDir(sessionDir: string): string {
+  return path.join(sessionDir, "artifacts");
+}
+
+export function artifactPath(sessionDir: string, id: string): string {
+  if (!ARTIFACT_ID.test(id)) throw new Error("Invalid artifact id.");
+  return path.join(artifactDir(sessionDir), `${id}.txt`);
+}
+
+function digestOf(content: string | Buffer): string {
+  return crypto.createHash("sha256").update(content).digest("hex");
+}
+
+/**
+ * Write one result as an artifact. The write is atomic: a reader never sees a half-written file.
+ * Throws when the folder refuses the write, so the caller can fall back to a head/tail preview.
+ */
+export function writeArtifact(sessionDir: string, content: string): ArtifactReceipt {
+  const buffer = Buffer.from(content, "utf8");
+  const digest = digestOf(buffer);
+  const id = `art_${crypto.randomBytes(10).toString("hex")}`;
+  const dir = artifactDir(sessionDir);
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `${id}.txt`);
+  const temp = path.join(dir, `.${id}.${process.pid}.${Date.now()}.tmp`);
+  try {
+    fs.writeFileSync(temp, buffer);
+    fs.renameSync(temp, file);
+  } catch (err) {
+    try { fs.unlinkSync(temp); } catch { /* the write never landed */ }
+    throw err;
+  }
+  return { id, bytes: buffer.length, digest, path: file };
+}
+
+/** Read one artifact by character offset and limit. Throws on an unknown id or unreadable file. */
+export function readArtifact(sessionDir: string, id: string, offset = 0, limit = 4000): ArtifactRead {
+  const file = artifactPath(sessionDir, id);
+  const buffer = fs.readFileSync(file);
+  const content = buffer.toString("utf8");
+  const start = Math.max(0, Math.min(content.length, Math.floor(offset)));
+  const size = Math.max(1, Math.min(200_000, Math.floor(limit)));
+  const end = Math.min(content.length, start + size);
+  const piece = content.slice(start, end);
+  return {
+    id,
+    bytes: buffer.length,
+    digest: digestOf(buffer),
+    path: file,
+    offset: start,
+    limit: size,
+    content: piece,
+    nextOffset: end,
+    more: end < content.length,
+  };
+}
+
+/** The transcript receipt for an artifact. It names the fields and says how to continue reading. */
+export function artifactReceiptText(receipt: ArtifactReceipt, sessionId: string, legacyPath?: string): string {
+  const route = `/api/sessions/${encodeURIComponent(sessionId)}/artifacts/${encodeURIComponent(receipt.id)}`;
+  return [
+    `[nexon] tool result too large; stored as artifact ${receipt.id}.`,
+    `artifact: id=${receipt.id} bytes=${receipt.bytes} digest=sha256:${receipt.digest} path=${receipt.path}`,
+    `continuation: first search the artifact (grep / bounded search), then read it in bounded pieces with offset and limit — 先有界检索、再有界读取，不要一次读完。 Do not read the whole artifact at once.`,
+    `read: GET ${route}?offset=0&limit=4000`,
+    ...(legacyPath ? [`full output: ${legacyPath}`] : []),
+  ].join("\n");
+}
+
+/** The bounded head/tail preview used when the artifact could not be written. */
+export function artifactFailureText(preview: string, error: unknown): string {
+  const reason = error instanceof Error ? error.message : String(error ?? "unknown error");
+  return `${preview}\n[nexon] artifact write failed: ${reason.slice(0, 200)}. Showing a bounded head/tail preview instead; the full result was not stored.`;
+}

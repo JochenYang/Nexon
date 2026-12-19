@@ -46,6 +46,15 @@ export function GeneralPage({ settings, change }: ChoicePageProps) {
     }
     if (parsed !== savedBudget) void change("token_budget", parsed);
   };
+  // The model that writes a compaction summary; empty follows the conversation's own model.
+  const savedCompactModel = typeof settings.compact_model === "string" ? settings.compact_model : "";
+  const [compactModelText, setCompactModelText] = useState(savedCompactModel);
+  useEffect(() => { setCompactModelText(savedCompactModel); }, [savedCompactModel]);
+  const commitCompactModel = () => {
+    const trimmed = compactModelText.trim();
+    if (trimmed === savedCompactModel) return;
+    void change("compact_model", trimmed === "" ? null : trimmed);
+  };
   const savedRetries = typeof settings.model_max_retries === "number" ? settings.model_max_retries : null;
   const [customRetriesMode, setCustomRetriesMode] = useState(
     () => savedRetries !== null && !RETRY_PRESETS.has(savedRetries),
@@ -135,6 +144,18 @@ export function GeneralPage({ settings, change }: ChoicePageProps) {
               <SelectItem value="95">95%</SelectItem>
             </SelectContent>
           </Select>
+        </Row>
+        <Row label={t("compactModel")} hint={t("compactModelHint")}>
+          <Input
+            value={compactModelText}
+            onChange={setCompactModelText}
+            onBlur={commitCompactModel}
+            onKeyDown={(event) => { if (event.key === "Enter") commitCompactModel(); }}
+            className="w-72"
+            aria-label={t("compactModel")}
+            placeholder={t("compactModelFollow")}
+            data-testid="compact-model-input"
+          />
         </Row>
         <Row label={t("tokenBudget")} hint={t("tokenBudgetHint")}>
           <Input

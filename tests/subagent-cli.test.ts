@@ -167,8 +167,8 @@ test("a named sub-agent runs on its own provider, model, effort and instructions
     assert.equal(body.model, "profile-model", "the profile's model wins over worker_model");
     assert.equal(body.reasoning_effort, "high", "the profile's effort reaches the request");
     assert.match(systemText(body), /PROFILE-INSTRUCTIONS-VERBATIM/, "the profile's instructions reach the system prompt");
-    assert.match(agentDescription(body), /cheap-search — Cheap read-only search/, "the model is told the installed name");
-    assert.match(agentDescription(body), /general-purpose — /, "and the built-ins");
+    assert.ok(!toolNames(body).includes("agent"), "an execution sub-agent drops delegation");
+    assert.ok(toolNames(body).includes("bash"), "and keeps the shell");
 
     // An explicit --model still wins over the profile.
     const explicit = await runCli(
@@ -185,7 +185,9 @@ test("a named sub-agent runs on its own provider, model, effort and instructions
     const overrideBody = base.bodies.at(-1);
     assert.equal(overrideBody?.model, "override-model");
     assert.equal(overrideBody?.reasoning_effort, "low");
-    assert.ok(!toolNames(overrideBody as Body).includes("bash"), "the read-only built-in gets only its tools");
+    const exploreTools = toolNames(overrideBody as Body);
+    assert.ok(exploreTools.includes("bash"), "exploration still holds the command line");
+    assert.ok(!exploreTools.includes("write") && !exploreTools.includes("edit"), "but no write or edit tools");
 
     // A profile that names no model inherits worker_model.
     saveSettings({ subagents: [{ name: "plain-agent", description: "No model of its own" }] }, home);

@@ -37,6 +37,7 @@ import { suggestNext, type Suggestion } from "./suggestions.js";
 import { predictNextPrompt } from "./prediction.js";
 import { TraceCollector, withTrace, sanitizeUrl, sanitizeText, type TraceEntry } from "./trace.js";
 import { compactTranscript } from "./compact.js";
+import { readArtifact, type ArtifactRead } from "./artifacts.js";
 import { addGoalUsage, clearGoal, readGoal, setGoalPaused } from "./goal.js";
 import { listSshAliases, describeSshAlias } from "./ssh-config.js";
 import { isRemoteCwd, probeSshHost } from "./ssh-transport.js";
@@ -71,6 +72,7 @@ interface TrackedSubagent {
   id: string;
   name: string;
   description: string;
+  tools?: string[];
   startedAt: number;
   endedAt: number | null;
   pid: number | null;
@@ -163,7 +165,7 @@ export interface ExternalSendResult {
 const HISTORY_TYPES = new Set([
   "user", "assistant", "reasoning", "model_call", "tool", "finish", "compaction", "interrupt", "turn_end", "changes", "context_edit", "shared", "retract",
   "approval_request", "approval_result", "ask_request", "ask_result", "stall_warning", "stall_stop", "scheduled_run", "steer_read", "steer_withdrawn",
-  "loop_detected",
+  "loop_detected", "tool_window_changed",
   // A sub-agent's card and its result belong to the conversation: a reopened page draws both.
   "subagent_start", "subagent_end",
   // The line that says a background run finished and its report is arriving.
@@ -1090,6 +1092,8 @@ export class SessionController {
       "6. Pending tasks",
       "7. Current work",
       "8. Next step",
+      "9. Commands worth reusing (copyable command shapes only; name the credential source, never its value)",
+      "10. Dead ends already ruled out",
       "Keep every constraint the person stated, and every command, path and decision the work depends on; carry a constraint in the words the person used.",
       "Keep a decision and an open question apart: an open question is not a decision, and must not be written as one.",
       "Anything the conversation says is finished but that was never run or checked goes under an explicit `unverified` mark, not among the things that are done.",
@@ -1103,8 +1107,13 @@ export class SessionController {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 60_000);
     const startedAt = Date.now();
+    const rawCompactModel = loadSettings(this.store.home).compact_model;
+    const compactModel = typeof rawCompactModel === "string" && rawCompactModel.trim()
+      ? rawCompactModel.trim()
+      : this.agent.cfg.model;
+    const summaryCfg = compactModel === this.agent.cfg.model ? this.agent.cfg : { ...this.agent.cfg, model: compactModel };
     try {
-      const reply = await provider.chat([{ role: "user", content: prompt }], [], this.agent.cfg, undefined,
+      const reply = await provider.chat([{ role: "user", content: prompt }], [], summaryCfg, undefined,
         { signal: controller.signal });
       // A summary is a model call the person pays for: count it like the main loop does (session
       // totals, cost and the goal's budget), so a repeated fold cannot spend past a limit unseen.
@@ -1617,6 +1626,18 @@ export class SessionController {
           at: Date.now() / 1000,
         });
         break;
+      case "tool_window_changed": {
+        const available = Array.isArray(d.available)
+          ? d.available.filter((name): name is string => typeof name === "string" && name.trim() !== "")
+          : [];
+        this.emit({
+          type: "tool_window_changed",
+          windowId: typeof d.windowId === "string" ? d.windowId : "",
+          available,
+          at: Date.now() / 1000,
+        });
+        break;
+      }
       case "tool_start":
         this.liveToolStarted = Date.now() / 1000;
         this.liveTool = { name: String(d.name ?? "bash"), args: d.args ?? {},
@@ -1698,10 +1719,23 @@ export class SessionController {
         const readBeforeWrite = d.readBeforeWrite === "unread" || d.readBeforeWrite === "changed"
           ? d.readBeforeWrite
           : undefined;
+        const artifact = d.artifact && typeof d.artifact === "object" && !Array.isArray(d.artifact)
+          ? (() => {
+            const row = d.artifact as Record<string, unknown>;
+            if (typeof row.id !== "string" || !row.id) return undefined;
+            return {
+              id: row.id,
+              bytes: typeof row.bytes === "number" && Number.isFinite(row.bytes) ? row.bytes : 0,
+              digest: typeof row.digest === "string" ? row.digest : "",
+              path: typeof row.path === "string" ? row.path : "",
+            };
+          })()
+          : undefined;
         this.emit({ type: "tool_end", name: String(d.name ?? "bash"), args, output: d.output ?? "",
           ok: d.ok !== false, status: String(d.status ?? ""),
           ...(typeof d.callId === "string" ? { callId: d.callId } : {}),
           ...(readBeforeWrite ? { readBeforeWrite } : {}),
+          ...(artifact ? { artifact } : {}),
           // A computer batch's screenshot, for the tool row to show what it saw.
           ...(toolImage ? { image: toolImage } : {}),
           ...(review ? { review } : {}),
@@ -1715,6 +1749,7 @@ export class SessionController {
           ok: d.ok !== false, status: String(d.status ?? ""), output: String(d.output ?? ""), at: Date.now() / 1000,
           ...(typeof d.callId === "string" ? { callId: d.callId } : {}),
           ...(readBeforeWrite ? { readBeforeWrite } : {}),
+          ...(artifact ? { artifact } : {}),
           ...(toolImage && !toolImage.startsWith("data:") ? { image: toolImage } : {}),
           // When the tool began, for how long it took on a reload. Approvals come before the start,
           // so the time a person took to answer is not counted as the tool's.
@@ -1757,12 +1792,21 @@ export class SessionController {
         // happened and what was removed. `emit` keeps it in the journal, so a reload shows it too.
         // Automatic folds also carry the usage and window that triggered them; manual compaction
         // and overflow recovery do not, which is how the page tells them apart.
+        const commands = Array.isArray(d.commands)
+          ? d.commands.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "").slice(0, 20)
+          : [];
+        const deadEnds = Array.isArray(d.deadEnds)
+          ? d.deadEnds.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "").slice(0, 20)
+          : [];
         const event: UiEvent = {
           type: "compaction", removed: Number(d.removed ?? 0), summary: String(d.summary ?? ""),
           // Files re-read from disk after the fold and put back; `summary` is still the summary.
           restored: Number(d.restored ?? 0),
           context_tokens: this.agent.contextTokens(),
           context_window: this.agent.cfg.contextWindow,
+          ...(commands.length ? { commands } : {}),
+          ...(deadEnds.length ? { deadEnds } : {}),
+          ...(typeof d.prefixReused === "boolean" ? { prefixReused: d.prefixReused } : {}),
           at: Date.now() / 1000,
         };
         if (d.automatic === true) {
@@ -1893,6 +1937,8 @@ export class SessionController {
       team: info?.team ?? null,
       pending: this.pending,
       trace: this.trace.list().length,
+      toolWindow: this.agent.toolWindowInfo(),
+      prefixReused: this.agent.prefixReused(),
     };
   }
 
@@ -2352,6 +2398,15 @@ export class SessionController {
     if (!item) return null;
     try {
       return { item, bytes: fs.readFileSync(item.path) };
+    } catch {
+      return null;
+    }
+  }
+
+  /** Read one tool-result artifact in a bounded slice; null when the id or file is unknown. */
+  artifact(id: string, offset = 0, limit = 4000): ArtifactRead | null {
+    try {
+      return readArtifact(this.agent.sessionDir, id, offset, limit);
     } catch {
       return null;
     }
@@ -3681,12 +3736,19 @@ export class SessionController {
     }
     const folded = this.agent.restoreAfterFold(result.items);
     this.agent.transcript.replaceAll(this.agent.withJournalPointer(folded.items));
+    this.agent.resetToolWindowAfterCompaction();
+    this.agent.noteSummaryPrefix(result.prefixReused);
     this.agent.transcript.save();
     this.agent.meta.compactions += 1;
     const tokens = this.agent.contextTokens();
+    const summary = typeof result.items[1]?.content === "string" ? result.items[1].content : "";
     this.emit({
       type: "compaction", removed: result.removed, summaryChars: result.summaryChars, attempt: 0,
+      summary: summary.slice(0, 8000),
       restored: folded.restored,
+      ...(result.commands.length ? { commands: result.commands } : {}),
+      ...(result.deadEnds.length ? { deadEnds: result.deadEnds } : {}),
+      prefixReused: result.prefixReused,
       context_tokens: tokens,
       context_window: this.agent.cfg.contextWindow,
     });
@@ -4168,6 +4230,7 @@ export class SessionController {
       if (!starts.has(run.id)) {
         this.emit({
           type: "subagent_start", id: run.id, name: run.name, description: run.description,
+          ...(run.tools && run.tools.length ? { tools: run.tools } : {}),
           startedAt: run.startedAt, at: run.startedAt,
         });
       }
@@ -4212,6 +4275,7 @@ export class SessionController {
       this.knownSubagents.add(run.id);
       const tracked: TrackedSubagent = {
         id: run.id, name: run.name,
+        ...(run.tools && run.tools.length ? { tools: run.tools } : {}),
         // What the card says the run was asked to do, in the model's own words for the person
         // (see `askedOf`); the run's own first line stands in when no call is known for it.
         description: this.askedOf(run),
@@ -4256,6 +4320,7 @@ export class SessionController {
         tracked.pid = run.pid;
         this.emitSubagentStart({
           type: "subagent_start", id: tracked.id, name: tracked.name, description: tracked.description,
+          ...(tracked.tools && tracked.tools.length ? { tools: tracked.tools } : {}),
           startedAt: run.startedAt, at: Date.now() / 1000, resumed: true,
         });
         continue;
@@ -4297,6 +4362,7 @@ export class SessionController {
     tracked.startEmitted = true;
     this.emitSubagentStart({
       type: "subagent_start", id: tracked.id, name: tracked.name, description: tracked.description,
+      ...(tracked.tools && tracked.tools.length ? { tools: tracked.tools } : {}),
       startedAt: tracked.startedAt, at: Date.now() / 1000,
     });
   }

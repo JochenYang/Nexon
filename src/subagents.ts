@@ -118,9 +118,76 @@ export interface SubagentOverride {
 }
 
 /**
+ * Role → tool ceiling. Every assembly path (in-process delegation and the shell's `--subagent`)
+ * calls these pure functions, so the same role can never get two different tool surfaces.
+ * Exploration and verification still hold the command line; "read-only" is enforced by their
+ * prompt and the permission layer, not by removing `bash`.
+ */
+export type SubagentRole = "execute" | "explore" | "verify";
+
+/** Every built-in tool name a sub-agent can hold, in the prompt's stable order. */
+export const SUBAGENT_ALL_TOOLS: readonly string[] = [
+  "agent", "send_message", "goal", "task", "ask", "render_widget", "present_plan",
+  "computer", "browser", "bash", "code", "read", "write", "edit", "grep", "find",
+  "fetch", "websearch", "memory", "skill_search", "session_search", "schedule",
+  "review", "tool_search",
+];
+
+const SUBAGENT_DELEGATION_TOOLS: ReadonlySet<string> = new Set(["agent", "send_message"]);
+const SUBAGENT_READ_ONLY_EXCLUDED: ReadonlySet<string> = new Set([
+  "write", "edit", "agent", "send_message", "ask", "computer", "browser",
+]);
+
+export const SUBAGENT_EXECUTE_CEILING: readonly string[] = SUBAGENT_ALL_TOOLS
+  .filter((name) => !SUBAGENT_DELEGATION_TOOLS.has(name));
+export const SUBAGENT_READ_ONLY_CEILING: readonly string[] = SUBAGENT_ALL_TOOLS
+  .filter((name) => !SUBAGENT_READ_ONLY_EXCLUDED.has(name));
+
+export const SUBAGENT_ROLE_CEILINGS: Readonly<Record<SubagentRole, readonly string[]>> = {
+  execute: SUBAGENT_EXECUTE_CEILING,
+  explore: SUBAGENT_READ_ONLY_CEILING,
+  verify: SUBAGENT_READ_ONLY_CEILING,
+};
+
+/** The ceiling for one role, as a fresh array a caller may hand to an Agent. */
+export function subagentToolCeiling(role: SubagentRole): string[] {
+  return [...SUBAGENT_ROLE_CEILINGS[role]];
+}
+
+/** Alias kept for callers that name the role first. */
+export function toolsForSubagentRole(role: SubagentRole): string[] {
+  return subagentToolCeiling(role);
+}
+
+/** Classify a sub-agent by its name: exploration and verification share the read-only ceiling. */
+export function subagentRoleFor(profile: { name?: string } | string): SubagentRole {
+  const name = (typeof profile === "string" ? profile : profile.name ?? "").trim().toLowerCase();
+  if (name === "explore" || /(?:^|[-_\s])explor\w*(?:$|[-_\s])/.test(name)) return "explore";
+  if (/(?:^|[-_\s])(?:verif\w*|review\w*|audit\w*)(?:$|[-_\s])/.test(name)) return "verify";
+  return "execute";
+}
+
+/** The effective tool list for one profile, capped by its role. Null means every non-delegating tool. */
+export function effectiveSubagentTools(profile: SubagentProfile | SubagentDefinition): string[] | null {
+  const role = subagentRoleFor(profile);
+  const ceiling = subagentToolCeiling(role);
+  if (profile.tools === null) return role === "execute" ? null : ceiling;
+  if (role === "execute") return profile.tools.filter((name) => !SUBAGENT_DELEGATION_TOOLS.has(name));
+  const allowed = new Set(ceiling);
+  return profile.tools.filter((name) => allowed.has(name));
+}
+
+/** The concrete tool surface reported on `subagent_start` and in sub-agent state. */
+export function subagentToolsFor(profile: SubagentProfile | SubagentDefinition): string[] {
+  const effective = effectiveSubagentTools(profile);
+  if (effective !== null) return effective;
+  return subagentToolCeiling(subagentRoleFor(profile));
+}
+
+/**
  * The sub-agents every home has. The general one is the default: a delegation that names none
  * runs it on the default worker model. `explore` exists so a broad search can be delegated
- * without being able to change anything.
+ * without write or edit tools.
  */
 export const BUILTIN_SUBAGENTS: readonly SubagentDefinition[] = [
   {
@@ -132,8 +199,8 @@ export const BUILTIN_SUBAGENTS: readonly SubagentDefinition[] = [
   {
     name: "explore",
     description: "Read-only sub-agent for broad searches: it locates code and answers from what it reads, and changes nothing.",
-    tools: ["read", "grep", "find", "fetch", "websearch"],
-    instructions: "You are a search sub-agent. Read and search only; do not write, edit or run commands that change anything. Report what you found with file paths and line numbers, then stop.",
+    tools: [...SUBAGENT_READ_ONLY_CEILING],
+    instructions: "You are a search sub-agent. Read and search only; do not write, edit or run commands that change anything. You may run commands to inspect the project, but keep them read-only. Report what you found with file paths and line numbers, then stop.",
   },
 ];
 

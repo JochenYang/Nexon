@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { isUtf8 } from "node:buffer";
-import { findSecret } from "./memory.js";
+import { findSecret, redactSecretsWithCount } from "./memory.js";
 import { isCredentialTarget, resolvePath } from "./tools/paths.js";
 import type { ChatMessage } from "./types.js";
 
@@ -228,10 +228,22 @@ export function insertRestoredMessage(items: ChatMessage[], text: string): ChatM
   return [...items.slice(0, at), { role: "user", content: text }, ...items.slice(at)];
 }
 
+function imageName(m: ChatMessage, part: { image_url?: { url?: string } }): string {
+  const text = Array.isArray(m.content)
+    ? m.content.map((p) => (p.type === "text" ? p.text : "")).join("\n")
+    : (typeof m.content === "string" ? m.content : "");
+  const named = /\[(?:read|image|file)\]\s+([^\s(]+)|file:\s*([^\s\n]+)/i.exec(text);
+  const fromText = (named?.[1] ?? named?.[2] ?? "").trim();
+  if (fromText && !fromText.includes("data:")) return fromText.split(/[\\/]/).pop() || fromText;
+  const url = typeof part.image_url?.url === "string" ? part.image_url.url : "";
+  if (url && !url.startsWith("data:")) return url.split(/[\\/]/).pop() || url;
+  return "image";
+}
+
 function textOf(m: ChatMessage): string {
   if (typeof m.content === "string") return m.content;
   if (Array.isArray(m.content)) {
-    return m.content.map((p) => (p.type === "text" ? p.text : "[image]")).join("");
+    return m.content.map((p) => (p.type === "text" ? p.text : `[image: ${imageName(m, p)}]`)).join("");
   }
   return "";
 }
@@ -370,10 +382,144 @@ function safeCut(items: ChatMessage[], keepRecent: number): number {
   return Math.max(1, cut);
 }
 
+function clipLine(value: string, max: number): string {
+  const line = value.replace(/\s+/g, " ").trim();
+  return line.length > max ? `${line.slice(0, max - 1)}…` : line;
+}
+
+function uniqueLines(values: string[], max: number, length: number): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const value of values) {
+    const line = clipLine(value, length);
+    if (!line || seen.has(line)) continue;
+    seen.add(line);
+    out.push(line);
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
+/** Copyable commands from the folded part: shape only, credential values redacted. */
+export function extractSummaryCommands(items: ChatMessage[]): string[] {
+  const found: string[] = [];
+  for (const m of items) {
+    if (m.role !== "assistant" || !m.tool_calls?.length) continue;
+    for (const call of m.tool_calls) {
+      if (call.name !== "bash" && call.name !== "code") continue;
+      const raw = call.name === "bash" ? call.arguments?.command : call.arguments?.code;
+      if (typeof raw !== "string" || !raw.trim()) continue;
+      found.push(redactSecretsWithCount(raw).text);
+    }
+  }
+  return uniqueLines(found, 20, 400);
+}
+
+/** Dead ends already ruled out: failed results and explicit failure notes from the folded part. */
+export function extractSummaryDeadEnds(items: ChatMessage[]): string[] {
+  const found: string[] = [];
+  const failure = /\b(?:error|failed|failure|not found|ENOENT|EACCES|refused|denied|exception|traceback)\b|exit code:?\s*[1-9]/i;
+  const prose = /(?:dead end|didn['’]?t work|did not work|ruled out|no longer works|failed because)/i;
+  for (const m of items) {
+    const text = textOf(m);
+    if (m.role === "tool") {
+      if (failure.test(text)) found.push(text);
+    } else if (m.role === "assistant") {
+      for (const line of text.split(/\r?\n/)) {
+        if (prose.test(line)) found.push(line);
+      }
+    }
+  }
+  return uniqueLines(found, 20, 300);
+}
+
+const SECTION_COMMANDS = /^\s*(?:#{1,4}\s*)?(?:\d+[.)]\s*)?(?:commands?(?:\s+kept(?:\s+for\s+reuse)?|\s+worth\s+reusing)?|可复制命令)\s*:?\s*$/i;
+const SECTION_DEAD_ENDS = /^\s*(?:#{1,4}\s*)?(?:\d+[.)]\s*)?(?:dead ends?(?:\s+already\s+ruled\s+out)?|已排除的死路)\s*:?\s*$/i;
+const ANY_HEADING = /^\s*(?:#{1,4}\s*)?(?:\d+[.)]\s*)?[^\s].{0,80}$/;
+
+function bulletLines(lines: string[]): string[] {
+  return lines
+    .map((line) => line.replace(/^\s*(?:[-*]|\d+[.)])\s*/, "").trim())
+    .filter((line) => line && !/^\(none\)$/i.test(line));
+}
+
+/** Read the command and dead-end sections a model-written summary already carries. */
+export function parseSummarySections(text: string): {
+  commands: string[]; deadEnds: string[]; hasCommands: boolean; hasDeadEnds: boolean;
+} {
+  const lines = text.split(/\r?\n/);
+  const read = (match: RegExp): { values: string[]; found: boolean } => {
+    const values: string[] = [];
+    let found = false;
+    let inside = false;
+    for (const line of lines) {
+      if (match.test(line)) { found = true; inside = true; continue; }
+      if (inside && ANY_HEADING.test(line) && /^(?:#{1,4}\s+|\d+[.)]\s+)/.test(line)) break;
+      if (inside) values.push(line);
+    }
+    return { values: bulletLines(values), found };
+  };
+  const commands = read(SECTION_COMMANDS);
+  const deadEnds = read(SECTION_DEAD_ENDS);
+  return {
+    commands: commands.values,
+    deadEnds: deadEnds.values,
+    hasCommands: commands.found,
+    hasDeadEnds: deadEnds.found,
+  };
+}
+
+/** Add the structured command and dead-end sections to a summary when it does not carry them. */
+function addSectionBullets(text: string, heading: RegExp, title: string, lines: string[]): string {
+  if (lines.length === 0) return text;
+  const rows = text.split(/\r?\n/);
+  const at = rows.findIndex((line) => heading.test(line));
+  const bullets = lines.map((line) => `- ${line}`);
+  if (at < 0) return `${text.trimEnd()}\n\n## ${title}\n${bullets.join("\n")}`;
+  // Insert after the existing section's bullets, before the next heading.
+  let end = rows.length;
+  for (let i = at + 1; i < rows.length; i += 1) {
+    if (/^(?:#{1,4}\s+|\d+[.)]\s+)[^\s]/.test(rows[i])) { end = i; break; }
+  }
+  while (end > at + 1 && rows[end - 1].trim() === "") end -= 1;
+  rows.splice(end, 0, ...bullets);
+  return rows.join("\n");
+}
+
+/** Image filenames referenced by the folded part; image bytes never enter the summary. */
+export function extractSummaryImages(items: ChatMessage[]): string[] {
+  const names: string[] = [];
+  for (const m of items) {
+    if (!Array.isArray(m.content)) continue;
+    for (const part of m.content) {
+      if (part.type !== "image_url") continue;
+      names.push(imageName(m, part));
+    }
+  }
+  return uniqueLines(names, 20, 200);
+}
+
+export function withSummarySections(summary: string, commands: string[], deadEnds: string[], images: string[] = []): string {
+  let out = summary.trimEnd();
+  const missingCommands = commands.filter((line) => !out.includes(line));
+  if (missingCommands.length > 0) out = addSectionBullets(out, SECTION_COMMANDS, "Commands", missingCommands);
+  const missingDeadEnds = deadEnds.filter((line) => !out.includes(line));
+  if (missingDeadEnds.length > 0) out = addSectionBullets(out, SECTION_DEAD_ENDS, "Dead ends", missingDeadEnds);
+  const missingImages = images.filter((name) => !out.includes(name));
+  if (missingImages.length > 0) out = addSectionBullets(out, /^\s*(?:#{1,4}\s*)?(?:\d+[.)]\s*)?(?:images?|图片)\s*:?\s*$/i, "Images", missingImages);
+  return out;
+}
+
 export interface CompactResult {
   items: ChatMessage[];
   removed: number;
   summaryChars: number;
+  /** Copyable commands kept from the folded part (redacted). */
+  commands: string[];
+  /** Dead ends already ruled out in the folded part. */
+  deadEnds: string[];
+  /** Whether the summary request reused the main request's prefix. */
+  prefixReused: boolean;
 }
 
 /**
@@ -389,7 +535,7 @@ export function foldInstruction(keepRecent: number): string {
     "The conversation above is being folded: its older part will be replaced by a summary. Write that summary now.",
     `The last ${keepRecent} messages are kept exactly as they are; summarize only what came before them.`,
     "Keep the task, the decisions, the files and commands that matter, the state of the work, and anything that must not be forgotten.",
-    "Write the summary only: no tools, no preamble, no questions, no offer to help.",
+    "Write the summary only: plain text, do not call tools, no preamble, no questions, no offer to help.",
     "Use these sections, in this order; when a section has nothing to say, write `(none)`:",
     "1. Primary request and intent",
     "2. Key technical concepts",
@@ -399,6 +545,8 @@ export function foldInstruction(keepRecent: number): string {
     "6. Pending tasks",
     "7. Current work",
     "8. Next step",
+    "9. Commands worth reusing (copyable command shapes only; name the credential source, never its value)",
+    "10. Dead ends already ruled out",
     "Keep every constraint the person stated, and every command, path and decision the work depends on; carry a constraint in the words the person used.",
     "Keep a decision and an open question apart: an open question is not a decision, and must not be written as one.",
     "Anything the conversation says is finished but that was never run or checked goes under an explicit `unverified` mark, not among the things that are done.",
@@ -412,7 +560,7 @@ export function foldInstruction(keepRecent: number): string {
  * conversation as the main request does, adds `instruction` after it, and returns the model's
  * text. A failure, an empty answer or a tool call returns `""`, which lets the caller fall back.
  */
-export type FoldPrefixSummarizer = (instruction: string) => Promise<string>;
+export type FoldPrefixSummarizer = (instruction: string, older?: ChatMessage[]) => Promise<string>;
 
 /**
  * Compact `items`: keep item 0 (system) + the last `keepRecent` items, and
@@ -428,7 +576,11 @@ export function compactTranscript(
   keepRecent = 12,
   summarizer?: (older: ChatMessage[], previous: string) => Promise<string>,
   prefixSummarizer?: FoldPrefixSummarizer,
-  options: { aggression?: number } = {},
+  options: {
+    aggression?: number;
+    /** Isolated-shape retry for the same candidate when the shared-prefix shape is refused. */
+    isolatedSummarizer?: (older: ChatMessage[], previous: string) => Promise<string>;
+  } = {},
 ): Promise<CompactResult | null> {
   if (items.length <= keepRecent + 2) return Promise.resolve(null);
   const cut = safeCut(items, keepRecent);
@@ -437,6 +589,9 @@ export function compactTranscript(
   if (older.length === 0) return Promise.resolve(null);
   const aggression = Math.max(0, Math.min(4, Math.floor(options.aggression ?? 0)));
   const clipped = clipMessagesForSummary(older, aggression);
+  const commands = extractSummaryCommands(older);
+  const deadEnds = extractSummaryDeadEnds(older);
+  const images = extractSummaryImages(older);
 
   // What an earlier fold left behind, for a model-written summary to fold in. It sits at index 1,
   // right after the system prompt, and it is part of `older` as well: the mechanical summary
@@ -447,6 +602,7 @@ export function compactTranscript(
     : stripJournalPointer(previousText.startsWith(SUM_PREFIX)
       ? previousText.slice(SUM_PREFIX.length)
       : previousText.slice(LEGACY_SUM_PREFIX.length));
+  let prefixReused = false;
   const build = async (verbatim: boolean): Promise<string> => {
     const base = summarize(clipped, verbatim);
     // The shared-prefix request comes first: it is the one the provider can answer from the cache
@@ -457,18 +613,33 @@ export function compactTranscript(
     // request that just failed, and the clipped older messages are what must be sent instead.
     if (prefixSummarizer && verbatim && aggression === 0) {
       try {
-        const shared = (await prefixSummarizer(foldInstruction(keepRecent))).trim();
-        if (shared) return SUM_PREFIX + shared;
+        const shared = (await prefixSummarizer(foldInstruction(keepRecent), older)).trim();
+        if (shared) {
+          prefixReused = true;
+          return SUM_PREFIX + withSummarySections(shared, commands, deadEnds, images);
+        }
       } catch {
-        // Fall through to the stand-alone summary, then to the mechanical one.
+        // The shared-prefix shape was refused: retry the same candidate in an isolated shape.
+        if (options.isolatedSummarizer) {
+          try {
+            const isolated = await options.isolatedSummarizer(clipped, previous);
+            if (isolated && isolated.trim()) {
+              prefixReused = false;
+              return SUM_PREFIX + withSummarySections(isolated.trim(), commands, deadEnds, images);
+            }
+          } catch {
+            // Fall through to the stand-alone summary, then to the mechanical one.
+          }
+        }
       }
     }
-    if (!summarizer) return SUM_PREFIX + base;
+    if (!summarizer) return SUM_PREFIX + withSummarySections(base, commands, deadEnds, images);
     try {
       const llm = await summarizer(clipped, previous);
-      return SUM_PREFIX + (llm && llm.trim() ? llm.trim() : base);
+      prefixReused = false;
+      return SUM_PREFIX + withSummarySections(llm && llm.trim() ? llm.trim() : base, commands, deadEnds, images);
     } catch {
-      return SUM_PREFIX + base; // fall back to mechanical
+      return SUM_PREFIX + withSummarySections(base, commands, deadEnds, images); // fall back to mechanical
     }
   };
 
@@ -476,19 +647,26 @@ export function compactTranscript(
   // nothing, so the caller leaves the conversation alone rather than swapping it for something
   // as long. What it replaced is measured as the request would carry it, tool calls included.
   const replaced = JSON.stringify(older).length;
-  const finish = (summary: string): CompactResult | null => {
+  const finish = (summary: string, reused: boolean): CompactResult | null => {
     if (summary.length >= replaced) return null;
+    const parsed = parseSummarySections(summary);
+    const allCommands = uniqueLines([...parsed.commands, ...commands], 20, 400);
+    const allDeadEnds = uniqueLines([...parsed.deadEnds, ...deadEnds], 20, 300);
     return {
       items: [items[0], { role: "user", content: summary }, ...kept],
       removed: older.length - 1,
       summaryChars: summary.length,
+      commands: allCommands,
+      deadEnds: allDeadEnds,
+      prefixReused: reused,
     };
   };
 
   return build(true).then(async (summary) => {
     // Keeping the person's words made the summary as long as what it replaced: a fold has to make
     // the conversation smaller, so the short form of their messages is used instead.
-    if (summary.length < replaced) return finish(summary);
-    return finish(await build(false));
+    if (summary.length < replaced) return finish(summary, prefixReused);
+    prefixReused = false;
+    return finish(await build(false), prefixReused);
   });
 }

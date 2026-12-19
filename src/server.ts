@@ -1336,6 +1336,12 @@ export class WebHub {
         // Both guards are on unless the person turned them off.
         loop_guard: s.loop_guard !== false,
         read_before_write: s.read_before_write !== false,
+        // Tool window freeze, summary model and inline result limit.
+        tool_window_freeze: s.tool_window_freeze !== false,
+        compact_model: typeof s.compact_model === "string" ? s.compact_model : "",
+        tool_inline_limit: typeof s.tool_inline_limit === "number" && Number.isInteger(s.tool_inline_limit) && s.tool_inline_limit > 0
+          ? s.tool_inline_limit
+          : 0,
         auto_compact_threshold: typeof s.auto_compact_threshold === "number" && Number.isInteger(s.auto_compact_threshold)
           && s.auto_compact_threshold >= 50 && s.auto_compact_threshold <= 99
           ? s.auto_compact_threshold
@@ -2525,6 +2531,19 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
     res.end(found.bytes);
     return;
   }
+  if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "artifacts" && parts.length === 5) {
+    const rawOffset = q.get("offset");
+    const rawLimit = q.get("limit");
+    const offset = rawOffset === null || rawOffset === "" ? 0 : Number(rawOffset);
+    const limit = rawLimit === null || rawLimit === "" ? 4000 : Number(rawLimit);
+    if (!Number.isInteger(offset) || offset < 0) return json(res, 400, { error: "offset must be a non-negative integer." });
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200_000) {
+      return json(res, 400, { error: "limit must be an integer between 1 and 200000." });
+    }
+    const found = session(parts[2]).artifact(decodeSegment(parts[4]) ?? "", offset, limit);
+    if (!found) return json(res, 404, { error: "No such artifact." });
+    return json(res, 200, found);
+  }
   if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "media" && parts.length === 5) {
     const found = session(parts[2]).mediaBytes(decodeSegment(parts[4]) ?? "");
     if (!found) return text(res, 404, "Not found.");
@@ -2980,6 +2999,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       "model", "language", "reasoning_effort", "provider", "terminal_prompt", "auto_compact",
       "auto_compact_threshold", "model_max_retries", "model_retry_budget_s",
       "loop_guard", "read_before_write",
+      "tool_window_freeze", "compact_model", "tool_inline_limit",
       "font_scale", "theme_preset", "message_width", "message_line_height", "code_font",
       "code_font_size", "terminal_font", "reduce_motion", "density",
       "keybindings", "update_channel", "update_url", "computer_enabled", "browser_enabled", "browser_backend", "developer_mode",
@@ -3106,12 +3126,35 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       saveSettings({ websearch_enabled: value }, hub.store.home);
       return json(res, 200, hub.settings());
     }
-    if (key === "loop_guard" || key === "read_before_write") {
+    if (key === "loop_guard" || key === "read_before_write" || key === "tool_window_freeze") {
       // Safety guards, on by default; `null` clears the override and means on again.
       if (value !== null && typeof value !== "boolean") {
         return json(res, 400, { error: `${key} must be a boolean.` });
       }
       saveSettings({ [key]: value }, hub.store.home);
+      return json(res, 200, hub.settings());
+    }
+    if (key === "compact_model") {
+      if (value === null || value === "") {
+        saveSettings({ compact_model: null }, hub.store.home);
+        return json(res, 200, hub.settings());
+      }
+      if (typeof value !== "string" || !value.trim() || value.length > 200) {
+        return json(res, 400, { error: "compact_model must be a model name or empty to follow the session model." });
+      }
+      saveSettings({ compact_model: value.trim() }, hub.store.home);
+      return json(res, 200, hub.settings());
+    }
+    if (key === "tool_inline_limit") {
+      if (value === null || value === "") {
+        saveSettings({ tool_inline_limit: null }, hub.store.home);
+        return json(res, 200, hub.settings());
+      }
+      const parsed = typeof value === "number" ? value : typeof value === "string" ? Number(value) : Number.NaN;
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 100_000_000) {
+        return json(res, 400, { error: "tool_inline_limit must be a positive integer number of bytes." });
+      }
+      saveSettings({ tool_inline_limit: parsed }, hub.store.home);
       return json(res, 200, hub.settings());
     }
     if (key === "auto_review_approvals") {

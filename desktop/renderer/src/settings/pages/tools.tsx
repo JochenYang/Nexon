@@ -658,6 +658,66 @@ function ToolsCard({ mcp, change, note, policies }: {
   );
 }
 
+/**
+ * How the tool list itself is put together, and how much of a result stays inline. The freeze keeps
+ * the definitions byte-identical between two compactions so the provider's prompt cache keeps
+ * hitting; the limit decides when a result becomes an artifact instead of history.
+ */
+function ToolRuntimeCard({ settings, change, session }: {
+  settings: Record<string, unknown>;
+  change: (key: string, value: unknown) => void;
+  session: SessionState | null;
+}) {
+  const { t } = useSettingsStrings();
+  const savedLimit = typeof settings.tool_inline_limit === "number" ? settings.tool_inline_limit : 0;
+  const [limitText, setLimitText] = useState(savedLimit > 0 ? String(savedLimit) : "");
+  useEffect(() => { setLimitText(savedLimit > 0 ? String(savedLimit) : ""); }, [savedLimit]);
+  const commitLimit = () => {
+    const trimmed = limitText.trim();
+    if (trimmed === "") {
+      if (savedLimit !== 0) change("tool_inline_limit", null);
+      return;
+    }
+    const parsed = /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 100_000_000) {
+      setLimitText(savedLimit > 0 ? String(savedLimit) : "");
+      return;
+    }
+    if (parsed !== savedLimit) change("tool_inline_limit", parsed);
+  };
+  return (
+    <Card title={t("cardToolRuntime")}>
+      {/* The window this conversation's requests are declared from; a loaded tool starts a new one. */}
+      {session?.toolWindow ? (
+        <Row label={t("toolWindowCurrent")}>
+          <Value>{session.toolWindow.id}</Value>
+        </Row>
+      ) : null}
+      <Row label={t("toolWindowFreeze")} hint={t("toolWindowFreezeHint")}>
+        <Switch
+          checked={settings.tool_window_freeze !== false}
+          ariaLabel={t("toolWindowFreeze")}
+          data-testid="tool-window-freeze"
+          onCheckedChange={(on) => change("tool_window_freeze", on)}
+        />
+      </Row>
+      <Row label={t("toolInlineLimit")} hint={t("toolInlineLimitHint")}>
+        <Input
+          value={limitText}
+          onChange={setLimitText}
+          onBlur={commitLimit}
+          onKeyDown={(event) => { if (event.key === "Enter") commitLimit(); }}
+          className="w-36"
+          inputMode="numeric"
+          aria-label={t("toolInlineLimit")}
+          placeholder={t("toolInlineLimitAuto")}
+          data-testid="tool-inline-limit-input"
+        />
+      </Row>
+    </Card>
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Hooks
 // ---------------------------------------------------------------------------
@@ -1313,11 +1373,14 @@ export function ToolsPage({ session, settings, change, section }: {
         <McpCard sessionId={session?.id ?? null} servers={servers} failure={failures.mcp ?? data?.mcp?.error ?? null} reload={reload} />
       ) : null}
       {active === "tools" ? (
-        data?.mcp
-          ? <ToolsCard mcp={data.mcp} change={change} note={session ? undefined : t("toolsNoSessionMcp")}
-              policies={settings.tool_policies && typeof settings.tool_policies === "object" && !Array.isArray(settings.tool_policies)
-                ? settings.tool_policies as Record<string, string> : {}} />
-          : <Card title={t("cardTools")}><Empty>{t("toolsNone")}</Empty></Card>
+        <>
+          <ToolRuntimeCard settings={settings} change={change} session={session} />
+          {data?.mcp
+            ? <ToolsCard mcp={data.mcp} change={change} note={session ? undefined : t("toolsNoSessionMcp")}
+                policies={settings.tool_policies && typeof settings.tool_policies === "object" && !Array.isArray(settings.tool_policies)
+                  ? settings.tool_policies as Record<string, string> : {}} />
+            : <Card title={t("cardTools")}><Empty>{t("toolsNone")}</Empty></Card>}
+        </>
       ) : null}
       {active === "skills" ? skillsCard : null}
       {active === "hooks" ? (

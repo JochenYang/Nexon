@@ -60,7 +60,7 @@ import { TodoList, type TodoItem as TodoRow } from "@/components/agents/todo-lis
 import { GoalBar } from "@/components/agents/goal-bar";
 import { SshPicker } from "@/components/agents/ssh-picker";
 import { ToolApproval, ToolApprovalCode } from "@/components/agents/tool-approval";
-import { AskCard, type AskCardAnswer, type AskCardQuestion } from "@/components/agents/ask-card";
+import { AskCard, type AskCardAnswer } from "@/components/agents/ask-card";
 import { WidgetFrame } from "@/components/agents/widget-frame";
 import { PlanCard } from "@/components/agents/plan-card";
 import { ToolResultOutput } from "@/components/agents/tool-result";
@@ -68,18 +68,17 @@ import { RetractDialog, type RetractAsk } from "@/components/retract-dialog";
 import { AnimatedSidebarProvider } from "@/components/motion/animated-sidebar";
 import { Alert, AlertAction, AlertContent, AlertDescription, AlertIcon, AlertTitle } from "@/components/motion/alert";
 import { escapeClaimed } from "@/lib/layers";
-import { collectTurnSources, sourceDomain, sourcesOf } from "@/lib/turn-sources";
+import { collectTurnSources, sourceDomain } from "@/lib/turn-sources";
 import { useLayoutSize } from "@/lib/layout";
 import { onExtensionsChanged } from "@/lib/extensions-changed";
 import { useCopy } from "@/lib/hooks/use-copy";
 import { FileTypeIcon, isImageFilePath, splitFilePath } from "@/lib/file-badge";
 import { openFileWithOpener } from "@/lib/file-opener";
+import { TEXT_SHIMMER_CLASS_NAME, TEXT_SHIMMER_KEYFRAMES, textShimmerStyle } from "@/lib/text-shimmer";
 import { createMarkdownComponents } from "@/lib/markdown";
 import { stepRuns, threadTurns, type ThreadTurn } from "@/lib/thread-rows";
 import {
   SubagentsContext,
-  foldSubagentStart,
-  subagentEnded,
   subagentStatusKey,
   useSubagents,
   type SubagentRow,
@@ -89,10 +88,24 @@ import { SubagentMark, SubagentStatusChip } from "@/components/subagents";
 import { BackgroundTasksStatusChip } from "@/components/background-tasks";
 import { compactDurationText, durationText } from "@/lib/duration";
 import { useNowSeconds } from "@/lib/clock";
-import { generationRate, tokensPerSecond } from "@/lib/rate";
+import { tokensPerSecond } from "@/lib/rate";
 import { nextReveal, startReveal } from "@/lib/reveal";
-import { endsThought, liveAssistantIndex, newTrack, openReasoningIndex, place, settleLiveAssistant, type Track } from "@/lib/conversation/adapter";
-import { toolRowIndex } from "@/lib/conversation/tool-rows";
+import { newTrack, place, type Track } from "@/lib/conversation/adapter";
+import {
+  APPENDS,
+  cutAt,
+  diffLinesOf,
+  nextId,
+  nowSeconds,
+  promptPath,
+  readTodos,
+  reduceEvent,
+  type Item,
+  type ReasoningRow,
+  type StatsRow,
+  type ToolRow,
+  type ToolStatus,
+} from "./lib/thread-items";
 import { Button } from "@/components/motion/button";
 import { MorphPopover, MorphPopoverContent, MorphPopoverTrigger } from "@/components/motion/popover-morph";
 import { CenterMorphModal, CenterMorphModalContent } from "@/components/motion/center-morph-modal";
@@ -158,732 +171,7 @@ const MODE_HINTS = {
   plan: "modePlanHint", confirm: "modeConfirmHint", autonomous: "modeAutonomousHint", full: "modeFullHint",
 } as const;
 
-type ToolStatus = "running" | "success" | "concerns" | "error" | "denied" | "stopped";
-
-type Item =
-  | { id: string; kind: "user"; text: string; at?: number; fresh?: boolean;
-      /** The number the service gave this message: what taking it back is asked by. */
-      n?: number;
-      /** The names of the files that went with the message, as the service kept them. */
-      attachments?: string[];
-      /** Drawn the moment it was sent, before the service echoed it back. */
-      optimistic?: boolean;
-      /** Sent while a turn was running, to be read on the model's next call. */
-      steer?: boolean;
-      /** Said by the service once that call has it; until then the row says it is waiting. */
-      steerPending?: boolean;
-      /** Team messages come from a Lead or Worker, not the person: drawn as an attributed note. */
-      from?: "lead" | "worker";
-      sender?: { workerId?: string; sessionId?: string; role?: string; label?: string } }
-  // `streamStart` / `streamEnd` are when the first and the last piece of this block arrived.
-  | { id: string; kind: "assistant"; text: string; live?: boolean; at?: number; fresh?: boolean;
-      streamStart?: number; streamEnd?: number }
-  // What the model thought before an answer: as it arrived (`at` is when it began) or as the
-  // journal kept it whole. `endedAt` is when the model moved on.
-  | { id: string; kind: "reasoning"; text: string; at?: number; endedAt?: number;
-      streamStart?: number; streamEnd?: number }
-  | { id: string; kind: "tool"; command: string; description?: string; output: string;
-      status: ToolStatus;
-      /** Sources this call read (web links or local files), for the turn's source list. */
-      sources?: { title: string; url?: string; path?: string }[];
-      /** Which tool ran, from the event; a built-in file tool is not a shell command. */
-      name?: string;
-      /** What it worked on (a path, a pattern, a query), for rows whose tool takes no `command`. */
-      target?: string;
-      /** Which call this row is, from the event adapter; a call keeps one identity from start to end. */
-      callId?: string;
-      /** A screenshot a computer batch came back with, as a data URL. */
-      image?: string;
-      /** A review step's own facts: the model that answered, its tokens and verdict. */
-      review?: {
-        model?: string; provider?: string; durationMs?: number;
-        inputTokens?: number; cachedTokens?: number; outputTokens?: number;
-        verdict?: string;
-      };
-      /** A write/edit step's bounded diff: the hunks and line counts shown inside its panel. */
-      diff?: {
-        path?: string; additions: number; deletions: number; truncated: boolean;
-        hunks: Array<{ oldStart: number; oldLines: number; newStart: number; newLines: number; lines: string[] }>;
-      };
-      /** When the command began and ended, for how long it took. */
-      startedAt?: number;
-      endedAt?: number;
-      /** A write refused because the file was never read here, or changed since it was. */
-      readBeforeWrite?: "unread" | "changed" }
-  // `source` says where the list came from: a snapshot when the folder has no Git, and then each
-  // file's diff is this conversation's to give.
-  | { id: string; kind: "changes"; files: { path: string; added: number; deleted: number }[]; source?: "snapshot" }
-  // What one turn's model calls used and how long they took, for the line under its reply. It is
-  // the turn's own total: every call since the person's last message belongs to it. `modelMs` is
-  // what the calls took altogether; `streamMs` is the part of that in which the model was writing
-  // its answer, which is what a speed is measured against.
-  | { id: string; kind: "stats"; outputTokens: number; inputTokens: number; cachedTokens: number;
-      modelMs: number; streamMs: number; /** The answer's tokens in the calls that have a writing window. */
-      rateTokens: number; calls: number; /** Calls whose request no longer started with the previous one's prefix. */
-      diverged: number; /** Some of the speed came from whole-call throughput, not a writing window. */
-      rateApprox?: boolean; endedAt?: number }
-  // A line the page adds between the messages, saying what happened around them. Which kind it is
-  // decides its words: the page translates them, so they are not the service's own English.
-  | { id: string; kind: "note"; text: string; note?: "stall-warning" | "stall-stop" | "compacting" | "compacted" | "auto-compacted" | "context-edited" | "compact-failed" | "retracted" | "retract-failed" | "retract-no-files" | "retract-kept-files" | "subagent-finished" | "goal-continuation-limit" | "goal-continuation-held" | "loop-detected"; tokens?: number; summary?: string; usage?: number; window?: number }
-  // A line the harness adds when a turn ends some way other than with a reply. `stopped` marks the
-  // ones the person ended; `detail` is the harness's own reason, for anyone who wants it.
-  | { id: string; kind: "receipt"; text: string; error?: boolean; stopped?: boolean; detail?: string }
-  | { id: string; kind: "approval"; approvalId: string; command: string; description?: string;
-      reason?: string; status: "pending" | "approved" | "denied"; preview?: ApprovalPreview;
-      /** How many values the service hid from this card; the command it runs is the whole one. */
-      redacted?: number;
-      /** The person had allowed this operation before, but what it covered has changed since. */
-      stale?: true;
-      /** A category that is refused in every mode: the card offers no way to allow it for good. */
-      terminal?: true }
-  | { id: string; kind: "ask"; askId: string; questions: AskCardQuestion[];
-      status: "pending" | "answered" | "dismissed"; answers?: AskCardAnswer[] }
-  | { id: string; kind: "widget"; title: string; html: string; height?: number }
-  | { id: string; kind: "plan"; planId: string; title: string; summary?: string; body: string; steps?: string[]; requestApproval: boolean }
-  // What a scheduled task left in the assistant's conversation when it ran: the prompt it was
-  // given, and the reply it came back with. Nothing here was said by the person in this turn.
-  | { id: string; kind: "scheduled"; scheduleId: string; prompt: string; reply: string;
-      ok: boolean; error?: string; at?: number }
-  // A sub-agent the turn started, kept as one row that says how it stands from the event that
-  // started it to the event that says how it ended.
-  | SubagentRow;
-
-/** What a `write` or an `edit` is about to change: shown on the approval card, never stored. */
-interface ApprovalPreview {
-  kind: "write" | "edit";
-  path: string;
-  blocks: { before?: string; after: string }[];
-  truncated: boolean;
-}
-
-/** The service's preview, taken only when it has the shape the card knows how to draw. */
-function approvalPreview(value: unknown): ApprovalPreview | undefined {
-  if (!value || typeof value !== "object") return undefined;
-  const row = value as Record<string, unknown>;
-  if (row.kind !== "write" && row.kind !== "edit") return undefined;
-  const blocks = Array.isArray(row.blocks)
-    ? row.blocks.flatMap((block) => {
-      if (!block || typeof block !== "object") return [];
-      const item = block as Record<string, unknown>;
-      if (typeof item.after !== "string") return [];
-      return [{ ...(typeof item.before === "string" ? { before: item.before } : {}), after: item.after }];
-    })
-    : [];
-  if (!blocks.length) return undefined;
-  return {
-    kind: row.kind, path: typeof row.path === "string" ? row.path : "", blocks, truncated: row.truncated === true,
-  };
-}
-
-let counter = 0;
-const nextId = (prefix: string) => `${prefix}-${Date.now().toString(36)}-${counter++}`;
-
-/** The events that only add text to the block that is open; a run of them is folded into one. */
-const APPENDS: ReadonlySet<string> = new Set(["text", "reasoning_delta", "tool_output"]);
-
-/** Closes the thought being streamed, if the turn still has one open, at `at`. */
-function endThought(items: Item[], at: number): Item[] {
-  // A steered message can sit after the thought while its call is still streaming; the open
-  // thought behind those rows is still the one to close.
-  const atIndex = openReasoningIndex(items);
-  if (atIndex < 0) return items;
-  const last = items[atIndex];
-  if (last.kind !== "reasoning") return items;
-  // A wait the model never filled with a thought leaves nothing to read, so it leaves no block.
-  if (!last.text.trim()) return [...items.slice(0, atIndex), ...items.slice(atIndex + 1)];
-  const copy = items.slice();
-  copy[atIndex] = { ...last, endedAt: at };
-  return copy;
-}
-
-/** Seconds since the epoch, the unit the event stream stamps its events with. */
-const nowSeconds = () => Date.now() / 1000;
-
-/** What a search looked for, or what address a fetch read: the built-in tools name it in their arguments. */
-function toolTarget(args: { query?: string; url?: string; path?: string; pattern?: string }): string | undefined {
-  const pick = (value: string | undefined) => (typeof value === "string" && value.trim() ? value.trim() : "");
-  const path = pick(args.path);
-  const pattern = pick(args.pattern);
-  // A search names both what it looks for and where; showing one of them loses half the row.
-  if (path && pattern) return `${pattern} · ${path}`;
-  const named = path || pattern || pick(args.query) || pick(args.url);
-  return named || undefined;
-}
-
-function askQuestionsOf(raw: unknown): AskCardQuestion[] {
-  if (!Array.isArray(raw)) return [];
-  const out: AskCardQuestion[] = [];
-  for (const entry of raw) {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-    const row = entry as Record<string, unknown>;
-    const question = typeof row.question === "string" ? row.question.trim() : "";
-    const optionsRaw = Array.isArray(row.options) ? row.options : [];
-    const options = optionsRaw.flatMap((opt) => {
-      if (!opt || typeof opt !== "object" || Array.isArray(opt)) return [];
-      const o = opt as Record<string, unknown>;
-      const label = typeof o.label === "string" ? o.label.trim() : "";
-      if (!label) return [];
-      const description = typeof o.description === "string" && o.description.trim() ? o.description.trim() : undefined;
-      return [{ label, ...(description ? { description } : {}) }];
-    });
-    if (!question || options.length === 0) continue;
-    const id = typeof row.id === "string" && row.id.trim() ? row.id.trim() : undefined;
-    out.push({
-      ...(id ? { id } : {}),
-      question,
-      options,
-      ...(typeof row.multiSelect === "boolean" ? { multiSelect: row.multiSelect } : {}),
-      ...(typeof row.allowOther === "boolean" ? { allowOther: row.allowOther } : {}),
-    });
-  }
-  return out;
-}
-
-function askAnswersOf(raw: unknown): AskCardAnswer[] {
-  if (!Array.isArray(raw)) return [];
-  return raw.flatMap((entry) => {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return [];
-    const row = entry as Record<string, unknown>;
-    const question = typeof row.question === "string" ? row.question : "";
-    const selected = Array.isArray(row.selected)
-      ? row.selected.filter((item): item is string => typeof item === "string")
-      : [];
-    const other = typeof row.other === "string" && row.other.trim() ? row.other.trim() : undefined;
-    const id = typeof row.id === "string" && row.id.trim() ? row.id.trim() : undefined;
-    return [{ ...(id ? { id } : {}), question, selected, ...(other ? { other } : {}) }];
-  });
-}
-
-function widgetOf(raw: unknown): { title: string; html: string; height?: number } | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const row = raw as Record<string, unknown>;
-  const title = typeof row.title === "string" ? row.title.trim() : "";
-  const html = typeof row.html === "string" ? row.html.trim() : "";
-  if (!title || !html) return null;
-  const height = typeof row.height === "number" && Number.isFinite(row.height) ? row.height : undefined;
-  return { title, html, ...(height !== undefined ? { height } : {}) };
-}
-
-function planOf(raw: unknown): { planId: string; title: string; summary?: string; body: string; steps?: string[]; requestApproval: boolean } | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const row = raw as Record<string, unknown>;
-  const title = typeof row.title === "string" ? row.title.trim() : "";
-  const body = typeof row.body === "string" ? row.body.trim() : "";
-  if (!title || !body) return null;
-  const planId = typeof row.id === "string" && row.id.trim() ? row.id.trim() : nextId("p");
-  const summary = typeof row.summary === "string" && row.summary.trim() ? row.summary.trim() : undefined;
-  const steps = Array.isArray(row.steps)
-    ? row.steps.filter((s): s is string => typeof s === "string" && s.trim().length > 0).map((s) => s.trim())
-    : undefined;
-  const requestApproval = row.requestApproval !== false;
-  return {
-    planId,
-    title,
-    ...(summary ? { summary } : {}),
-    body,
-    ...(steps && steps.length > 0 ? { steps } : {}),
-    requestApproval,
-  };
-}
-
-/**
- * The line of the message that opened the current turn, or -1. A message steered into a running
- * turn is a row inside it, so it does not move the turn's start.
- */
-function lastTurnStart(items: Item[]): number {
-  for (let index = items.length - 1; index >= 0; index -= 1) {
-    const item = items[index];
-    if (item.kind === "user" && item.steer !== true) return index;
-  }
-  return -1;
-}
-
-/** Marks the turn's totals as finished; the line under its reply shows only once the turn is over. */
-function closeStats(items: Item[], endedAt: number): Item[] {
-  const since = lastTurnStart(items);
-  // The turn is over, so nothing it wrote is still arriving. A reply that came after the last
-  // model call was recorded would otherwise stay marked as streaming for good, and what only
-  // shows once a reply has ended — the tail of a plan fence the model left open — would stay
-  // hidden until the conversation was opened again.
-  let settled = false;
-  const list = items.map((item, position) => {
-    if (position <= since || item.kind !== "assistant" || item.live !== true) return item;
-    settled = true;
-    return { ...item, live: false };
-  });
-  const source = settled ? list : items;
-  const index = source.findIndex((item, position) => item.kind === "stats" && position > since);
-  const stats = index < 0 ? null : source[index];
-  if (!stats || stats.kind !== "stats" || stats.endedAt !== undefined) return source;
-  return [...source.slice(0, index), { ...stats, endedAt }, ...source.slice(index + 1)];
-}
-
-/**
- * What the thread looks like once message `n` has been taken back: that message and everything
- * after it are gone. The lines that say what happened are added when the service has answered.
- */
-function cutAt(items: Item[], n: number): Item[] {
-  for (let index = items.length - 1; index >= 0; index -= 1) {
-    const item = items[index];
-    if (item.kind === "user" && item.n === n) return items.slice(0, index);
-  }
-  return items;
-}
-
-/**
- * Folds one event into the thread. `live` marks the rows it creates as new arrivals, which is what
- * plays the entrance: history replayed on open passes `false`, so opening a conversation does not
- * animate every row it already has.
- */
-function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
-  const at = typeof ev.at === "number" ? ev.at : nowSeconds();
-  // What the model or the turn does next ends the thought being streamed: its time is kept for its
-  // title. A message queued or a setting changed meanwhile does not.
-  if (endsThought(ev.type, ev.steer === true)) items = endThought(items, at);
-  switch (ev.type) {
-    case "user": {
-      const names = Array.isArray(ev.attachments) ? ev.attachments.map((name) => String(name)) : undefined;
-      const text = String(ev.text ?? "");
-      const from = ev.source === "lead" || ev.source === "worker" ? ev.source : undefined;
-      const rawSender = ev.sender && typeof ev.sender === "object" && !Array.isArray(ev.sender)
-        ? ev.sender as Record<string, unknown>
-        : null;
-      const sender = rawSender ? {
-        ...(typeof rawSender.workerId === "string" ? { workerId: rawSender.workerId } : {}),
-        ...(typeof rawSender.sessionId === "string" ? { sessionId: rawSender.sessionId } : {}),
-        ...(typeof rawSender.role === "string" ? { role: rawSender.role } : {}),
-        ...(typeof rawSender.label === "string" ? { label: rawSender.label } : {}),
-      } : undefined;
-      if (from) {
-        return [...items, {
-          id: nextId("tm"), kind: "user", text, at: ev.at, fresh: live, from,
-          ...(sender ? { sender } : {}),
-        }];
-      }
-      // A message steered into a turn that ended without reading it comes back as the message that
-      // starts the next turn. Its earlier row goes, and the message is drawn where that turn is:
-      // the turn may not be the next one — messages queued before it ran first.
-      const kept = typeof ev.replaces === "number"
-        ? items.filter((item) => !(item.kind === "user" && item.n === ev.replaces))
-        : items;
-      // The message the person just sent is on screen from the moment it was sent; the event says
-      // the same thing, so it takes that row's place instead of drawing it a second time.
-      let waiting = -1;
-      let waitingRow: Extract<Item, { kind: "user" }> | null = null;
-      for (let index = kept.length - 1; index >= 0; index -= 1) {
-        const item = kept[index];
-        if (item.kind === "user" && item.optimistic && item.text === text) {
-          waiting = index;
-          waitingRow = item;
-          break;
-        }
-      }
-      if (waiting >= 0 && waitingRow) {
-        const copy = kept.slice();
-        copy[waiting] = {
-          ...waitingRow,
-          text,
-          at: typeof ev.at === "number" ? ev.at : waitingRow.at,
-          optimistic: false,
-          // The pop has already played on the row that was there.
-          fresh: false,
-          ...(typeof ev.n === "number" ? { n: ev.n } : {}),
-          ...(names && names.length ? { attachments: names } : {}),
-          // What the service says it is, not what the page guessed when the message was sent.
-          steer: ev.steer === true,
-          steerPending: ev.steer === true,
-          ...(from ? { from, ...(sender ? { sender } : {}) } : {}),
-        };
-        return copy;
-      }
-      return [...kept, {
-        id: nextId("u"), kind: "user", text, at: ev.at, fresh: live,
-        ...(typeof ev.n === "number" ? { n: ev.n } : {}),
-        ...(names && names.length ? { attachments: names } : {}),
-        ...(ev.steer === true ? { steer: true, steerPending: true } : {}),
-      }];
-    }
-    case "unqueued":
-    case "steer_withdrawn": {
-      // A queued message that had been steered into a turn is taken back: the row drawn for that
-      // steer goes with it. `steer_withdrawn` is the same thing said in the record, for a
-      // conversation opened again.
-      const n = typeof ev.n === "number" ? ev.n : null;
-      if (n === null) return items;
-      const rest = items.filter((item) => !(item.kind === "user" && item.n === n));
-      return rest.length === items.length ? items : rest;
-    }
-    case "steer_read": {
-      // The service put a steered message into the conversation for the next call: its row stops
-      // saying that it is waiting.
-      const n = typeof ev.n === "number" ? ev.n : null;
-      if (n === null) return items;
-      for (let index = items.length - 1; index >= 0; index -= 1) {
-        const item = items[index];
-        if (item.kind !== "user" || item.n !== n) continue;
-        if (item.steerPending !== true) return items;
-        const copy = items.slice();
-        copy[index] = { ...item, steerPending: false };
-        return copy;
-      }
-      return items;
-    }
-    case "assistant":
-      return [...items, { id: nextId("a"), kind: "assistant", text: String(ev.text ?? ""), at: ev.at, fresh: live }];
-    case "thinking": {
-      // The model has been asked and has not said anything yet. The wait is shown where the answer
-      // will be, so the conversation says what the status line says; what the model thinks then
-      // streams into this block. A thought from the call before is over once the model is asked
-      // again, so it ends here and a new one starts.
-      const open = openReasoningIndex(items);
-      if (open >= 0) {
-        const row = items[open];
-        if (row.kind !== "reasoning" || !row.text) return items;
-        const copy = items.slice();
-        copy[open] = { ...row, endedAt: at };
-        copy.push({ id: nextId("th"), kind: "reasoning", text: "", at, streamStart: at, streamEnd: at });
-        return copy;
-      }
-      return [...items, { id: nextId("th"), kind: "reasoning", text: "", at, streamStart: at, streamEnd: at }];
-    }
-    case "reasoning_delta": {
-      // The thought arrives in pieces; they make one block where the thought happened. A steered
-      // message drawn after the block does not take its pieces: the call in flight finishes first.
-      const delta = String(ev.delta ?? "");
-      const open = openReasoningIndex(items);
-      if (open >= 0) {
-        const row = items[open];
-        if (row.kind === "reasoning") {
-          const copy = items.slice();
-          copy[open] = { ...row, text: row.text + delta, streamEnd: at };
-          return copy;
-        }
-      }
-      return [...items, { id: nextId("th"), kind: "reasoning", text: delta, at, streamStart: at, streamEnd: at }];
-    }
-    case "reasoning":
-      // A reload brings the thought whole, before the reply it preceded; the journal says when it
-      // began and ended, so the block can still say how long it took.
-      return [...items, { id: nextId("th"), kind: "reasoning", text: String(ev.text ?? ""), at: typeof ev.startedAt === "number" ? ev.startedAt : ev.at, endedAt: ev.at }];
-    case "text": {
-      const delta = String(ev.delta ?? "");
-      const open = liveAssistantIndex(items);
-      if (open >= 0) {
-        const row = items[open];
-        if (row.kind === "assistant") {
-          const copy = items.slice();
-          copy[open] = { ...row, text: row.text + delta, streamEnd: at };
-          return copy;
-        }
-      }
-      // A new block of prose is one more thing the turn did, in the place it happened.
-      return [...items, { id: nextId("a"), kind: "assistant", text: delta, live: true, fresh: live, streamStart: at, streamEnd: at }];
-    }
-    case "model_call": {
-      const settled = settleLiveAssistant(items);
-      // What the call used belongs to the turn the person's last message started.
-      const usage = (ev.usage ?? {}) as { promptTokens?: unknown; completionTokens?: unknown; cachedPromptTokens?: unknown };
-      const count = (value: unknown) => (typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0);
-      // The reference client's figure: all output tokens over first-content-to-end. An old journal
-      // has no `firstContentMs`; the first answer piece stands in for it.
-      const rate = generationRate(
-        count(usage.completionTokens),
-        count(ev.durationMs),
-        count(ev.firstContentMs) || count(ev.answerStartMs),
-      );
-      const added = {
-        outputTokens: count(usage.completionTokens),
-        inputTokens: count(usage.promptTokens),
-        cachedTokens: count(usage.cachedPromptTokens),
-        modelMs: count(ev.durationMs),
-        streamMs: rate?.ms ?? 0,
-        rateTokens: rate?.tokens ?? 0,
-        // The figure is the reference client's own definition, not a fallback: no caveat marker.
-        rateApprox: false,
-        calls: 1,
-        // A call whose prefix changed cannot read what the previous one wrote into the cache.
-        diverged: ev.prefix === "diverged" ? 1 : 0,
-      };
-      const since = lastTurnStart(settled);
-      const index = settled.findIndex((item, position) => item.kind === "stats" && position > since);
-      const stats = index < 0 ? null : settled[index];
-      if (!stats || stats.kind !== "stats") return [...settled, { id: nextId("s"), kind: "stats", ...added }];
-      return [...settled.slice(0, index), {
-        ...stats,
-        outputTokens: stats.outputTokens + added.outputTokens,
-        inputTokens: stats.inputTokens + added.inputTokens,
-        cachedTokens: stats.cachedTokens + added.cachedTokens,
-        modelMs: stats.modelMs + added.modelMs,
-        streamMs: stats.streamMs + added.streamMs,
-        rateTokens: stats.rateTokens + added.rateTokens,
-        rateApprox: (stats.rateApprox ?? false) || added.rateApprox,
-        calls: stats.calls + 1,
-        diverged: stats.diverged + added.diverged,
-      }, ...settled.slice(index + 1)];
-    }
-    case "tool_start": {
-      // The sub-agent tool is the card the conversation draws for the run itself; a row for the
-      // call as well would say the same thing twice.
-      if (ev.name === "agent") return items;
-      const args = (ev.args ?? {}) as { command?: string; description?: string; query?: string; url?: string; path?: string; pattern?: string };
-      const command = String(args.command ?? "");
-      return [...items, {
-        id: nextId("t"), kind: "tool", command, callId: ev.callId as string | undefined, startedAt: at,
-        name: String(ev.name ?? "bash"), target: toolTarget(args),
-        description: args.description, output: "", status: "running",
-      }];
-    }
-    case "tool_output": {
-      const row = toolRowIndex(items, ev);
-      const last = row < 0 ? undefined : items[row];
-      if (last && last.kind === "tool") {
-        return [...items.slice(0, row), { ...last, output: last.output + String(ev.delta ?? "") }, ...items.slice(row + 1)];
-      }
-      return items;
-    }
-    case "tool_end": {
-      if (ev.name === "agent") return items;
-      const args = (ev.args ?? {}) as { command?: string; description?: string; query?: string; url?: string; path?: string; pattern?: string };
-      const command = String(args.command ?? "");
-      const row = toolRowIndex(items, ev);
-      const last = row < 0 ? undefined : items[row];
-      const review = reviewMetaOf(ev.review);
-      const diff = diffMetaOf(ev.diff);
-      const widget = String(ev.name ?? "") === "render_widget" ? widgetOf(ev.widget) : null;
-      const plan = String(ev.name ?? "") === "present_plan" ? planOf(ev.plan) : null;
-      const callSources = sourcesOf(ev.sources);
-      const readBeforeWrite = readBeforeWriteOf(ev);
-      const status: ToolStatus = ev.status === "denied" ? "denied"
-        : ev.status === "stopped" ? "stopped"
-          : ev.ok === false ? "error"
-            : (ev.status === "concerns" || review?.verdict === "concerns") ? "concerns" : "success";
-      let nextItems: Item[];
-      if (last && last.kind === "tool") {
-        nextItems = [...items.slice(0, row), {
-          ...last,
-          name: last.name ?? String(ev.name ?? "bash"),
-          target: last.target ?? toolTarget(args),
-          output: String(ev.output ?? last.output),
-          status,
-          ...(callSources ? { sources: callSources } : {}),
-          ...(typeof ev.image === "string" ? { image: ev.image } : {}),
-          ...(review ? { review } : {}),
-          ...(diff ? { diff } : {}),
-          ...(readBeforeWrite ? { readBeforeWrite } : {}),
-          endedAt: at,
-        }, ...items.slice(row + 1)];
-      } else {
-        nextItems = [...items, {
-          id: nextId("t"), kind: "tool", command,
-          name: String(ev.name ?? "bash"), target: toolTarget(args),
-          output: String(ev.output ?? ""), status, callId: ev.callId as string | undefined, endedAt: at,
-          ...(callSources ? { sources: callSources } : {}),
-          ...(review ? { review } : {}),
-          ...(diff ? { diff } : {}),
-          ...(readBeforeWrite ? { readBeforeWrite } : {}),
-        }];
-      }
-      if (widget) return [...nextItems, { id: nextId("w"), kind: "widget", ...widget }];
-      if (plan) return [...nextItems, { id: nextId("pl"), kind: "plan", ...plan }];
-      return nextItems;
-    }
-    case "tool": {
-      if (ev.name === "agent") return items;
-      const args = (ev.args ?? {}) as { command?: string; description?: string; query?: string; url?: string; path?: string; pattern?: string };
-      const command = String(args.command ?? "");
-      const review = reviewMetaOf(ev.review);
-      const diff = diffMetaOf(ev.diff);
-      const widget = String(ev.name ?? "") === "render_widget" ? widgetOf(ev.widget) : null;
-      const plan = String(ev.name ?? "") === "present_plan" ? planOf(ev.plan) : null;
-      const callSources = sourcesOf(ev.sources);
-      const readBeforeWrite = readBeforeWriteOf(ev);
-      const status: ToolStatus = ev.status === "denied" ? "denied"
-        : ev.status === "stopped" ? "stopped"
-          : ev.ok === false ? "error"
-            : (ev.status === "concerns" || review?.verdict === "concerns") ? "concerns" : "success";
-      const nextItems: Item[] = [...items, {
-        id: nextId("t"), kind: "tool",
-        command,
-        name: String(ev.name ?? "bash"),
-        target: toolTarget(args),
-        description: args.description,
-        output: String(ev.output ?? ""),
-        status,
-        ...(typeof ev.callId === "string" ? { callId: ev.callId } : {}),
-        ...(callSources ? { sources: callSources } : {}),
-        ...(review ? { review } : {}),
-        ...(diff ? { diff } : {}),
-        ...(readBeforeWrite ? { readBeforeWrite } : {}),
-        // The journal keeps when the call began and ended, so a row read back from it can still
-        // say how long it took.
-        ...(typeof ev.startedAt === "number" ? { startedAt: ev.startedAt } : {}),
-        ...(typeof ev.at === "number" ? { endedAt: ev.at } : {}),
-      }];
-      if (widget) return [...nextItems, { id: nextId("w"), kind: "widget", ...widget }];
-      if (plan) return [...nextItems, { id: nextId("pl"), kind: "plan", ...plan }];
-      return nextItems;
-    }
-    case "changes":
-      return [...items, {
-        id: nextId("c"), kind: "changes",
-        files: (ev.files as { path: string; added: number; deleted: number }[]) ?? [],
-        ...(ev.label === "snapshot" ? { source: "snapshot" as const } : {}),
-      }];
-    case "context_edit":
-      return [...items, { id: nextId("n"), kind: "note", text: "", note: "context-edited", tokens: Number(ev.tokens ?? 0) }];
-    case "stall_warning":
-    case "stall_stop":
-      // The harness stepped in because the model was repeating itself. The person watching could
-      // not otherwise tell: the turn looked like it repeated itself and then ended.
-      return [...items, {
-        id: nextId("n"), kind: "note", text: "", note: ev.type === "stall_warning" ? "stall-warning" : "stall-stop",
-      }];
-    case "loop_detected":
-      // The reply itself was going round in circles, so the stream was cut. The note says so, with
-      // the units that repeated, rather than leaving a reply that simply stops making sense.
-      return [...items, {
-        id: nextId("n"), kind: "note", text: Array.isArray(ev.sample) ? ev.sample.map(String).join(" / ") : "", note: "loop-detected",
-      }];
-    case "compaction_start":
-      // The fold is running: the model may be writing the summary, which takes a while.
-      return [...items, { id: nextId("n"), kind: "note", text: "", note: "compacting" }];
-    case "compaction_skipped":
-      // Nothing was old enough to fold; the pending line goes without leaving a trace.
-      return items.filter((item) => !(item.kind === "note" && item.note === "compacting"));
-    case "compaction_failed":
-      return [...items.filter((item) => !(item.kind === "note" && item.note === "compacting")), {
-        id: nextId("n"), kind: "note", note: "compact-failed", text: String(ev.error ?? ""),
-      }];
-    case "compaction":
-      return [...items.filter((item) => !(item.kind === "note" && item.note === "compacting")), {
-        id: nextId("n"), kind: "note", text: "",
-        // The kernel folds the conversation for two reasons: the provider said the context was too
-        // large, or the usage reached the limit it compacts at beforehand. The line says which.
-        note: ev.automatic === true ? "auto-compacted" : "compacted",
-        summary: String(ev.summary ?? ""),
-        // An automatic fold only happens when the window is known, so these two are always there.
-        ...(ev.automatic === true ? { usage: Number(ev.usage ?? 0), window: Number(ev.window ?? 0) } : {}),
-      }];
-    case "retract": {
-      // The service has already cut the conversation and the page reads what is left, so these
-      // lines are drawn only when the record is replayed: after a reload, or after the re-read a
-      // live retraction triggers. A retraction that changed nothing leaves nothing to say.
-      if (live || ev.ok === false) return items;
-      const rows: Item[] = [...items, { id: nextId("n"), kind: "note", text: "", note: "retracted" }];
-      // The conversation went back, but the files did not: say so where the messages are. A turn
-      // that never reached for the folder has no files to put back, so there is nothing to say.
-      if (ev.files !== "restored" && ev.wrote !== false) rows.push({ id: nextId("n"), kind: "note", text: "", note: "retract-no-files" });
-      // The folder was kept on purpose: what the message changed is still there.
-      if (ev.keptFiles === true) rows.push({ id: nextId("n"), kind: "note", text: "", note: "retract-kept-files" });
-      return rows;
-    }
-    case "turn_end": {
-      const status = String(ev.status ?? "");
-      // A question that was never answered cannot be answered now that the turn is over, so it does
-      // not stay on the screen either (or settles as dismissed for interactive ask cards).
-      const settledPending = items
-        .filter((item) => !(item.kind === "approval" && item.status === "pending"))
-        .map((item) => (item.kind === "ask" && item.status === "pending" ? { ...item, status: "dismissed" as const } : item));
-      const closed = closeStats(settledPending, at);
-      if (status === "interrupted") {
-        return [...closed, { id: nextId("r"), kind: "receipt", text: "", stopped: true }];
-      }
-      if (status === "done" || status === "replied") return closed;
-      // The harness words its reasons for the model, which reads them as part of its status line, so
-      // they start with a marker it recognises. That marker means nothing to a person and is taken
-      // off here; the reason itself is kept as the detail.
-      const detail = String(ev.summary ?? status).replace(/^\[nexon[^\]]*\]\s*/, "");
-      return [...closed, {
-        id: nextId("r"), kind: "receipt", text: "", error: true, detail: detail || status,
-      }];
-    }
-    case "idle":
-      return items;
-    case "approval_request":
-      return [...items, {
-        id: nextId("p"), kind: "approval", approvalId: String(ev.id ?? ""),
-        command: String(ev.command ?? ""), description: String(ev.description ?? ""),
-        reason: String(ev.reason ?? "confirm"), status: "pending", preview: approvalPreview(ev.preview),
-        ...(typeof ev.redacted === "number" && ev.redacted > 0 ? { redacted: ev.redacted } : {}),
-        ...(ev.stale === true ? { stale: true as const } : {}),
-        ...(ev.terminal === true ? { terminal: true as const } : {}),
-      }];
-    case "scheduled_run":
-      // A task that ran on its own: it is drawn where it happened, with the prompt it was given
-      // and whatever came back, so the assistant's conversation reads as the record of what it did.
-      return [...items, {
-        id: nextId("sc"), kind: "scheduled", scheduleId: String(ev.scheduleId ?? ""),
-        prompt: String(ev.prompt ?? ""), reply: String(ev.reply ?? ""), ok: ev.ok !== false,
-        ...(typeof ev.error === "string" && ev.error ? { error: ev.error } : {}), at,
-      }];
-    case "subagent_start":
-      // The card stands where the sub-agent began; a resumed run (`send_message`) reopens that same
-      // row in place rather than appending a second card for the same agentId.
-      return foldSubagentStart(items, nextId("sa"), ev, at);
-    case "subagent_end":
-      return subagentEnded(items, ev, at);
-    case "subagent_notice":
-      // A background sub-agent finished and its report is being carried into the conversation as
-      // a turn of the model's own: a line says so where the turn it belongs to begins.
-      return [...items, { id: nextId("n"), kind: "note", text: "", note: "subagent-finished" }];
-    case "goal_continuation_limit":
-      // The goal is still active but its chain reached its length: the person's next message
-      // picks it up again. Saying so keeps the stop from looking like a stall.
-      return [...items, { id: nextId("n"), kind: "note", text: "", note: "goal-continuation-limit" }];
-    case "goal_continuation_held":
-      return [...items, { id: nextId("n"), kind: "note", text: "", note: "goal-continuation-held" }];
-    case "approval_result": {
-      const id = String(ev.id ?? "");
-      // The answer ends the question. What the command then did is the tool row's own story, so
-      // the card does not stay in the conversation for good — except a terminal category, whose
-      // card is never answered by the person: it stays as the record of why it was refused.
-      return items.flatMap((item) => {
-        if (item.kind !== "approval" || item.approvalId !== id) return [item];
-        return item.terminal ? [{ ...item, status: "denied" as const }] : [];
-      });
-    }
-    case "ask_request": {
-      const askId = String(ev.id ?? "");
-      const questions = askQuestionsOf(ev.questions);
-      if (!askId || questions.length === 0) return items;
-      return [...items, {
-        id: nextId("q"), kind: "ask", askId, questions, status: "pending",
-      }];
-    }
-    case "ask_result": {
-      const id = String(ev.id ?? "");
-      const cancelled = ev.cancelled === true;
-      const answers = askAnswersOf(ev.answers);
-      return items.map((item) => (
-        item.kind === "ask" && item.askId === id
-          ? { ...item, status: cancelled ? "dismissed" : "answered", answers }
-          : item
-      ));
-    }
-    default:
-      return items;
-  }
-}
-
 type Translate = ReturnType<typeof useI18n>["t"];
-
-/**
- * The plan the model keeps, from a session state or a `todo` event. `null` means the field is not
- * there at all, which is not the same as an empty plan.
- */
-function readTodos(state: unknown): TodoRow[] | null {
-  const rows = (state as { todos?: unknown } | null | undefined)?.todos;
-  if (!Array.isArray(rows)) return null;
-  return rows.map((row, index) => {
-    const entry = (row ?? {}) as { id?: unknown; title?: unknown; status?: unknown };
-    const status = entry.status;
-    return {
-      id: String(entry.id ?? index),
-      title: String(entry.title ?? ""),
-      status: status === "in-progress" || status === "completed" || status === "cancelled" ? status : "pending",
-    };
-  });
-}
 
 /**
  * Why a message could not be taken back, in the page's own words. The service says which refusal
@@ -3682,6 +2970,7 @@ function Workbench({ settings, changeSetting }: {
     <InvocationCatalogContext.Provider value={invocationCatalog}>
     <ImagePreviewContext.Provider value={openPicture}>
     <ConversationCwdContext.Provider value={session?.cwd ?? ""}>
+    <ConversationIdContext.Provider value={session?.id ?? ""}>
     <OpenReviewContext.Provider value={openReview}>
     <OpenFileContext.Provider value={(filePath) => {
       const cwd = session?.cwd ?? "";
@@ -4882,6 +4171,7 @@ function Workbench({ settings, changeSetting }: {
     </AskAnswerContext.Provider>
     </OpenFileContext.Provider>
     </OpenReviewContext.Provider>
+    </ConversationIdContext.Provider>
     </ConversationCwdContext.Provider>
     </ImagePreviewContext.Provider>
     </InvocationCatalogContext.Provider>
@@ -5205,7 +4495,8 @@ function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
                         : item.note === "goal-continuation-limit" ? t("goalContinuationLimit")
                           : item.note === "goal-continuation-held" ? t("goalContinuationHeld")
                             : item.note === "loop-detected" ? t("loopDetected", { sample: item.text })
-                            : item.text;
+                              : item.note === "tool-window" ? t("toolWindowChanged", { count: item.count ?? 0, names: item.text })
+                              : item.text;
   // A compaction or a retraction that was refused, or one whose files stayed as they were, is a
   // line here that is not a quiet aside.
   const failed = item.note === "compact-failed" || item.note === "retract-failed" || item.note === "retract-no-files";
@@ -5217,14 +4508,17 @@ function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
   return (
     <div data-testid="thread-note" data-note={dataNote} className={cn("flex flex-col gap-1 text-caption", (pending || folded) && "items-center text-center", failed ? "text-pen-pink" : "text-tertiary")}>
       {pending ? (
-        <span className="flex items-center gap-2 italic">
+        <span className="flex items-center gap-2">
+          <style>{TEXT_SHIMMER_KEYFRAMES}</style>
           <Loader variant="dots" size={14} label={line} />
-          {line}
+          {/* A fold that is running is waiting text like any other, so it carries the same one-way
+              sheen; the reduced-motion rule travels with the keyframes. */}
+          <span className={cn("italic", TEXT_SHIMMER_CLASS_NAME)} style={textShimmerStyle(2.2)}>{line}</span>
         </span>
       ) : (
         <span className={cn(!failed && "italic")}>{line}</span>
       )}
-      {folded && item.summary ? (
+      {folded && (item.summary || item.commands || item.deadEnds) ? (
         <>
           <button
             type="button"
@@ -5238,9 +4532,36 @@ function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
             {t("compactedShown")}
           </button>
           <AgentDisclosure open={open}>
-            <pre data-testid="thread-note-summary" className="scrollbar-visible max-h-64 overflow-auto whitespace-pre-wrap rounded-md border border-border bg-muted/40 p-2 font-sans text-caption text-muted-foreground">{item.summary}</pre>
+            <div className="flex flex-col gap-2 text-left">
+              {item.summary ? (
+                <pre data-testid="thread-note-summary" className="scrollbar-visible max-h-64 overflow-auto whitespace-pre-wrap rounded-md border border-border bg-muted/40 p-2 font-sans text-caption text-muted-foreground">{item.summary}</pre>
+              ) : null}
+              {/* What the fold kept for reuse, and what it already ruled out: both are what the
+                  next turn needs so it does not walk the same dead ends again. */}
+              {item.commands ? (
+                <div data-testid="thread-note-commands">
+                  <div className="text-muted-foreground">{t("compactCommands")}</div>
+                  <ul className="list-inside list-disc font-mono">
+                    {item.commands.map((command, at) => <li key={at}>{command}</li>)}
+                  </ul>
+                </div>
+              ) : null}
+              {item.deadEnds ? (
+                <div data-testid="thread-note-dead-ends">
+                  <div className="text-muted-foreground">{t("compactDeadEnds")}</div>
+                  <ul className="list-inside list-disc">
+                    {item.deadEnds.map((deadEnd, at) => <li key={at}>{deadEnd}</li>)}
+                  </ul>
+                </div>
+              ) : null}
+            </div>
           </AgentDisclosure>
         </>
+      ) : null}
+      {folded && item.prefixReused !== undefined ? (
+        <span data-testid="thread-note-prefix" className="text-[11px]">
+          {item.prefixReused ? t("compactPrefixReused") : t("compactPrefixIsolated")}
+        </span>
       ) : null}
     </div>
   );
@@ -5278,6 +4599,8 @@ function GrowingBlock({ children }: { children: ReactNode }) {
 const ImagePreviewContext = createContext<(src: string, alt: string, path?: string) => void>(() => {});
 /** The open conversation's folder, for a row that has to read a file again (an old image read). */
 const ConversationCwdContext = createContext<string>("");
+/** The open conversation's id, for a row that has to ask the service for a stored artifact. */
+const ConversationIdContext = createContext<string>("");
 
 /**
  * Opens the review panel on a source, from anywhere in the thread. A context rather than a
@@ -5434,94 +4757,6 @@ const markdownComponents = (grow: boolean) => createMarkdownComponents({
 /** The Markdown of a reply that is read back, and of one that is being written. */
 const markdownCode = markdownComponents(false);
 const markdownCodeLive = markdownComponents(true);
-
-type ToolRow = Extract<Item, { kind: "tool" }>;
-type ReasoningRow = Extract<Item, { kind: "reasoning" }>;
-
-/** The review facts of a tool event, if it carries any: only the known shapes travel to a row. */
-function reviewMetaOf(value: unknown): ToolRow["review"] | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-  const record = value as Record<string, unknown>;
-  const count = (key: string): number => (typeof record[key] === "number" && Number.isFinite(record[key]) ? record[key] as number : 0);
-  return {
-    ...(typeof record.model === "string" && record.model ? { model: record.model } : {}),
-    ...(typeof record.provider === "string" && record.provider ? { provider: record.provider } : {}),
-    durationMs: count("durationMs"),
-    inputTokens: count("inputTokens"),
-    cachedTokens: count("cachedTokens"),
-    outputTokens: count("outputTokens"),
-    ...(typeof record.verdict === "string" ? { verdict: record.verdict } : {}),
-  };
-}
-
-/** Why a write was refused for what had not been read; absent when the call was not such a refusal. */
-function readBeforeWriteOf(value: unknown): ToolRow["readBeforeWrite"] | undefined {
-  const raw = (value as { readBeforeWrite?: unknown } | null)?.readBeforeWrite;
-  return raw === "unread" || raw === "changed" ? raw : undefined;
-}
-
-/**
- * The path a refused write names, made safe to put into a message the person is about to send. The
- * name comes from the model, so it is flattened to one line of printable text and cut short: a path
- * cannot carry anything else into the prompt that way.
- */
-function promptPath(target: string | undefined): string {
-  return (target ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 200);
-}
-
-/** The diff facts of a write/edit tool event, if it carries any: only known shapes reach the row. */
-function diffMetaOf(value: unknown): ToolRow["diff"] | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-  const record = value as Record<string, unknown>;
-  if (!Array.isArray(record.hunks)) return undefined;
-  const count = (key: string): number => (typeof record[key] === "number" && Number.isFinite(record[key]) && record[key] as number > 0 ? Math.floor(record[key] as number) : 0);
-  const hunks: NonNullable<ToolRow["diff"]>["hunks"] = [];
-  for (const raw of record.hunks) {
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
-    const hunk = raw as Record<string, unknown>;
-    const lines = Array.isArray(hunk.lines) ? hunk.lines.filter((line): line is string => typeof line === "string") : [];
-    if (!lines.length) continue;
-    hunks.push({
-      oldStart: count("oldStart"), oldLines: count("oldLines"),
-      newStart: count("newStart"), newLines: count("newLines"),
-      lines,
-    });
-  }
-  if (!hunks.length) return undefined;
-  return {
-    ...(typeof record.path === "string" && record.path ? { path: record.path } : {}),
-    additions: count("additions"), deletions: count("deletions"),
-    truncated: record.truncated === true, hunks,
-  };
-}
-
-/** A bounded tool diff flattened into the lines `FileDiff` draws, with old/new line numbers. */
-function diffLinesOf(diff: NonNullable<ToolRow["diff"]>): FileDiffLine[] {
-  const lines: FileDiffLine[] = [];
-  let oldLine = 0;
-  let newLine = 0;
-  diff.hunks.forEach((hunk, hunkIndex) => {
-    oldLine = hunk.oldStart;
-    newLine = hunk.newStart;
-    hunk.lines.forEach((raw, lineIndex) => {
-      const marker = raw[0];
-      const content = raw.slice(1);
-      const id = `${hunkIndex}:${lineIndex}`;
-      if (marker === "+") {
-        lines.push({ id, type: "added", newLine, content });
-        newLine += 1;
-      } else if (marker === "-") {
-        lines.push({ id, type: "removed", oldLine, content });
-        oldLine += 1;
-      } else {
-        lines.push({ id, type: "context", oldLine, newLine, content });
-        oldLine += 1;
-        newLine += 1;
-      }
-    });
-  });
-  return lines;
-}
 
 /** What kind of step a call is, from the tool's name. */
 type StepKind = "read" | "write" | "edit" | "command" | "search" | "fetch" | "web" | "mcp" | "review" | "other";
@@ -5724,7 +4959,28 @@ function ReadImageFallback({ item }: { item: ToolRow }) {
 function StepRow({ item }: { item: ToolRow }) {
   const { t } = useI18n();
   const sendPrompt = useContext(WidgetSendContext);
+  const cwd = useContext(ConversationCwdContext);
   const running = item.status === "running";
+  const sessionId = useContext(ConversationIdContext);
+  // A stored artifact is read in bounded pieces: the row keeps what was read so far, where the
+  // next piece starts and whether one is left, so a huge result never lands in the page at once.
+  const [artifactText, setArtifactText] = useState("");
+  const [artifactNext, setArtifactNext] = useState(0);
+  const [artifactMore, setArtifactMore] = useState(false);
+  const [artifactFailed, setArtifactFailed] = useState(false);
+  const readArtifact = async (offset: number) => {
+    const receipt = item.artifact;
+    if (!receipt || !sessionId) return;
+    try {
+      const piece = await api.artifact(sessionId, receipt.id, offset, 4000);
+      setArtifactText((current) => (offset === 0 ? piece.content : current + piece.content));
+      setArtifactNext(piece.nextOffset);
+      setArtifactMore(piece.more);
+      setArtifactFailed(false);
+    } catch {
+      setArtifactFailed(true);
+    }
+  };
   const seconds = item.startedAt !== undefined && item.endedAt !== undefined
     ? Math.max(0, Math.round(item.endedAt - item.startedAt))
     : null;
@@ -5839,6 +5095,44 @@ function StepRow({ item }: { item: ToolRow }) {
             </button>
           ) : null}
         </p>
+      ) : null}
+      {/* A result too large for the history was written out as an artifact: the row says so and
+          offers the file itself, so what was dropped from the conversation is still reachable. */}
+      {item.artifact ? (
+        <p data-testid="step-artifact" className="flex flex-wrap items-center gap-2 px-2 pt-0.5 text-caption text-tertiary">
+          <span>{t("artifactStored", { bytes: item.artifact.bytes })}</span>
+          {item.artifact.path ? (
+            <button
+              type="button"
+              data-testid="step-artifact-open"
+              className="underline underline-offset-2 outline-none"
+              onClick={() => { void openFileWithOpener(cwd, item.artifact?.path ?? ""); }}
+            >
+              {t("artifactOpen")}
+            </button>
+          ) : null}
+          {sessionId && (artifactNext === 0 || artifactMore) ? (
+            <button
+              type="button"
+              data-testid="step-artifact-read"
+              className="underline underline-offset-2 outline-none"
+              onClick={() => { void readArtifact(artifactNext); }}
+            >
+              {t("artifactReadMore")}
+            </button>
+          ) : null}
+          {artifactFailed ? (
+            <span data-testid="step-artifact-failed" className="text-pen-pink">{t("artifactReadFailed")}</span>
+          ) : null}
+        </p>
+      ) : null}
+      {artifactText ? (
+        <pre
+          data-testid="step-artifact-text"
+          className="max-h-60 overflow-auto whitespace-pre-wrap break-words px-2 py-1 text-caption text-tertiary"
+        >
+          {artifactText}
+        </pre>
       ) : null}
       {canOpen ? (
         <AgentDisclosure open={open} className="px-1">
@@ -6196,6 +5490,12 @@ function SubagentCard({ item }: { item: SubagentRow }) {
       <span className="grid size-3.5 shrink-0 place-items-center"><SubagentMark status={item.status} /></span>
       <span className="shrink-0 text-caption">{item.name}</span>
       <span data-line className="min-w-0 truncate text-caption text-tertiary">{item.description}</span>
+      {/* What the service actually gave it, so the card cannot disagree with the role's ceiling. */}
+      {item.tools && item.tools.length > 0 ? (
+        <span data-testid="subagent-card-tools" className="min-w-0 max-w-[18rem] truncate text-caption text-tertiary">
+          {t("subagentTools")}: {item.tools.join(", ")}
+        </span>
+      ) : null}
       <span
         data-testid="subagent-card-status"
         className={cn("shrink-0 text-caption", item.status === "failed" ? "text-pen-pink" : "text-muted-foreground")}
@@ -6568,9 +5868,6 @@ function TurnEndActions({ text, fork, onForkError }: {
     </div>
   );
 }
-
-/** The totals of one turn's model calls, as the reducer keeps them. */
-type StatsRow = Extract<Item, { kind: "stats" }>;
 
 /**
  * Shared 60-second visibility-aware clock for relative timestamps in `TurnFooter`: one timer for

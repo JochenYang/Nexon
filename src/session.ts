@@ -936,6 +936,12 @@ export interface Settings {
   loop_guard?: boolean | null;
   /** Refuse to overwrite a file the session has not read or that changed since; absent or true means on. */
   read_before_write?: boolean | null;
+  /** Keep the tool definitions and catalog frozen between compactions; absent or true means on. */
+  tool_window_freeze?: boolean | null;
+  /** Model that writes compaction summaries; absent or empty means follow the session model. */
+  compact_model?: string | null;
+  /** Positive byte limit for one inline tool result; 0 means each tool's own default. */
+  tool_inline_limit?: number | null;
   /** Optional percentage (e.g. 80, 85, 90, 95) of the context window that triggers auto-compaction; null means auto. */
   auto_compact_threshold?: number | null;
   /** Optional explicit per-call retry count (0..999) across model wires; null means protocol defaults. */
@@ -1008,6 +1014,7 @@ const SETTINGS_KEYS = new Set([
   "model", "provider", "worker_model", "worker_provider", "worker_effort", "language", "reasoning_effort", "scheduled_mode",
   "terminal_shell", "terminal_prompt", "auto_compact", "auto_compact_threshold", "model_max_retries", "model_retry_budget_s", "search_url", "websearch_enabled", "disabled_tools",
   "loop_guard", "read_before_write",
+  "tool_window_freeze", "compact_model", "tool_inline_limit",
   "enabled_skills", "show_thinking", "send_while_running", "close_action", "font_scale", "theme_preset", "message_width",
   "message_line_height", "code_font", "code_font_size", "terminal_font", "reduce_motion", "density",
   "keybindings", "update_channel", "update_url", "subagents", "subagent_overrides",

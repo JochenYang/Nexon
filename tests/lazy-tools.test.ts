@@ -43,6 +43,9 @@ function agentFor(
   provider: Provider,
   extra: { lazyTools?: boolean; resume?: boolean; allowedTools?: string[] } = {},
 ): Agent {
+  // These tests describe per-load tool arrays; the freeze window (on by default) is covered in
+  // tests/borrowings-3-phase2.test.ts.
+  saveSettings({ tool_window_freeze: false }, home);
   return new Agent({
     sessionDir: path.join(home, "session"),
     task: "hello",
