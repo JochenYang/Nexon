@@ -1524,6 +1524,7 @@ export function DataPage({ overview, settings, session, change, section }: {
   // A conversation leaves the list only once the service has done what was asked of it; when that
   // fails the row stays and the card says why.
   const [failure, setFailure] = useState<string | null>(null);
+  const [askingDelete, setAskingDelete] = useState<string | null>(null);
   const [worktreeBusy, setWorktreeBusy] = useState<string | null>(null);
   const [worktreeFailure, setWorktreeFailure] = useState<string | null>(null);
   const makeWorktree = (folder: string) => {
@@ -1558,14 +1559,16 @@ export function DataPage({ overview, settings, session, change, section }: {
               >
                 {t("archivedRestore")}
               </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                data-testid="archived-delete"
-                onClick={() => act(row.id, () => api.remove(row.id))}
-              >
-                {t("archivedDelete")}
-              </Button>
+              <ConfirmButton
+                armed={askingDelete === row.id}
+                label={t("archivedDelete")}
+                confirmLabel={t("archivedDeleteAsk")}
+                onArm={() => setAskingDelete(row.id)}
+                onConfirm={() => { setAskingDelete(null); act(row.id, () => api.remove(row.id)); }}
+                onDisarm={() => setAskingDelete(null)}
+                testId="archived-delete"
+                confirmTestId="archived-delete-confirm"
+              />
             </div>
           </Row>
         ))}

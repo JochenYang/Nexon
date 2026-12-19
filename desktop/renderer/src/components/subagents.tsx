@@ -9,7 +9,7 @@
  * row, and the turn that started it goes on.
  */
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Ban, ChevronRight, CircleCheck, CircleX, LoaderCircle, Square, Unplug } from "lucide-react";
 import { Button } from "@/components/motion/button";
 import { durationText } from "@/lib/duration";
@@ -66,15 +66,24 @@ export function SubagentList({ rows, selectedId, onPick }: {
     if (Math.abs(seconds) < 86_400) return format.format(Math.round(seconds / 3600), "hour");
     return format.format(Math.round(seconds / 86_400), "day");
   };
-  // The sub-agent whose end was asked for, and what the service said when it would not end one.
-  const [ending, setEnding] = useState<string | null>(null);
-  const [refused, setRefused] = useState<string | null>(null);
+  // Track stopping state per row so stopping one sub-agent never locks the others, and clear any
+  // refusal note when switching selection or retrying.
+  const [endingIds, setEndingIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [refused, setRefused] = useState<{ agentId: string; message: string } | null>(null);
+  useEffect(() => { setRefused(null); }, [selectedId]);
   const end = async (agentId: string) => {
-    setEnding(agentId);
+    setRefused((current) => (current?.agentId === agentId ? null : current));
+    setEndingIds((current) => new Set(current).add(agentId));
     try {
-      setRefused(await stop(agentId));
+      const error = await stop(agentId);
+      if (error) setRefused({ agentId, message: error });
     } finally {
-      setEnding(null);
+      setEndingIds((current) => {
+        if (!current.has(agentId)) return current;
+        const next = new Set(current);
+        next.delete(agentId);
+        return next;
+      });
     }
   };
   const ordered = subagentsInListOrder(rows);
@@ -129,12 +138,12 @@ export function SubagentList({ rows, selectedId, onPick }: {
                 variant="outline"
                 size="sm"
                 data-testid="subagent-stop"
-                disabled={ending !== null}
+                disabled={endingIds.has(row.agentId)}
                 onClick={() => void end(row.agentId)}
                 className="h-7 shrink-0 px-2.5 text-caption"
               >
                 <Square className="size-icon-xs" aria-hidden="true" />
-                {t("stop")}
+                {t(endingIds.has(row.agentId) ? "stopping" : "stop")}
               </Button>
             ) : null}
           </li>
@@ -145,7 +154,7 @@ export function SubagentList({ rows, selectedId, onPick }: {
       ))}
       {refused ? (
         <p data-testid="subagent-stop-refused" className="px-2 py-1 text-caption text-pen-pink">
-          {t("subagentStopRefused", { error: refused })}
+          {t("subagentStopRefused", { error: refused.message })}
         </p>
       ) : null}
     </div>

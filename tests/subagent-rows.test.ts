@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  foldSubagentStart,
   subagentEnded,
   subagentSeconds,
   subagentStarted,
@@ -84,4 +85,20 @@ test("sub-agents: how long a sub-agent has run counts to now while it runs and t
 test("sub-agents: each way a run can stand has its own word, and no two share one", () => {
   const keys = (["running", "done", "failed", "interrupted", "stopped"] as const).map(subagentStatusKey);
   assert.deepEqual(keys, ["subagentRunning", "subagentDone", "subagentFailed", "subagentInterrupted", "subagentStopped"]);
+});
+
+test("sub-agents: resuming an existing agentId reopens its card in place without duplicating", () => {
+  const initial = foldSubagentStart([], "sa-1", { type: "subagent_start", id: ID, name: "explore", description: "first task", startedAt: 40 }, 40);
+  assert.equal(initial.length, 1);
+  const ended = subagentEnded(initial, { type: "subagent_end", id: ID, status: "done" }, 60);
+  assert.equal(ended[0].status, "done");
+  assert.equal(ended[0].endedAt, 60);
+
+  const resumed = foldSubagentStart(ended, "sa-2", { type: "subagent_start", id: ID, name: "explore", description: "", startedAt: 40, resumed: true }, 80);
+  assert.equal(resumed.length, 1, "does not append a duplicate row for the same agentId");
+  assert.equal(resumed[0].id, "sa-1", "keeps the original card identity");
+  assert.equal(resumed[0].description, "first task", "preserves existing description when resumed event omits it");
+  assert.equal(resumed[0].status, "running");
+  assert.equal(resumed[0].startedAt, 40);
+  assert.equal(resumed[0].endedAt, undefined);
 });

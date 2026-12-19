@@ -76,8 +76,8 @@ import { createMarkdownComponents } from "@/lib/markdown";
 import { stepRuns, threadTurns, type ThreadTurn } from "@/lib/thread-rows";
 import {
   SubagentsContext,
+  foldSubagentStart,
   subagentEnded,
-  subagentStarted,
   subagentStatusKey,
   useSubagents,
   type SubagentRow,
@@ -125,6 +125,7 @@ const SchedulesView = lazy(() => import("./views/schedules").then((m) => ({ defa
 const AutomationsView = lazy(() => import("./views/automations").then((m) => ({ default: m.AutomationsView })));
 import { AboutModal } from "./components/about-modal";
 import { CloseConfirmModal } from "./components/close-confirm-modal";
+import { ConfirmModal } from "./components/confirm-modal";
 import { AddContextPanel, type AddContextSkill } from "./components/add-context-panel";
 import { ModelPicker, ModelPickerButton } from "./components/model-picker";
 import { SlashKindIcon, SlashPanel, slashMatches, type SlashPanelSubagent } from "./components/slash-panel";
@@ -795,12 +796,10 @@ function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
         prompt: String(ev.prompt ?? ""), reply: String(ev.reply ?? ""), ok: ev.ok !== false,
         ...(typeof ev.error === "string" && ev.error ? { error: ev.error } : {}), at,
       }];
-    case "subagent_start": {
-      // The card stands where the sub-agent began and stays there; what changes afterwards is how
-      // it stands, which is folded into the same row.
-      const row = subagentStarted(nextId("sa"), ev, at);
-      return row ? [...items, row] : items;
-    }
+    case "subagent_start":
+      // The card stands where the sub-agent began; a resumed run (`send_message`) reopens that same
+      // row in place rather than appending a second card for the same agentId.
+      return foldSubagentStart(items, nextId("sa"), ev, at);
     case "subagent_end":
       return subagentEnded(items, ev, at);
     case "subagent_notice":
@@ -1198,6 +1197,7 @@ function Workbench({ settings, changeSetting }: {
   /** The session the composer shows right now; an answer for another one is dropped. */
   const sessionIdRef = useRef(sessionId);
   sessionIdRef.current = sessionId;
+  const applyResetStateRef = useRef<(state: SessionState | null) => void>(() => {});
   const [session, setSession] = useState<SessionState | null>(null);
   /**
    * The assistant's own conversation: it belongs to no project, keeps what it did across every
@@ -1289,12 +1289,22 @@ function Workbench({ settings, changeSetting }: {
   const [panelImage, setPanelImage] = useState<{ src?: string; path?: string; alt: string } | null>(null);
   /** The retraction being asked about: which message, and what the service says it would change. */
   const [retractAsk, setRetractAsk] = useState<RetractAsk | null>(null);
+  type PendingConfirm =
+    | { kind: "clear-assistant"; id: string }
+    | { kind: "delete-session"; id: string }
+    | { kind: "remove-project"; path: string; name: string }
+    | { kind: "clear-goal"; id: string };
+  const [confirmAction, setConfirmAction] = useState<PendingConfirm | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
   // The question is about the conversation that was open when it was asked: opening another one
   // withdraws it, so a confirmation cannot land on a conversation the person did not choose it for.
   useEffect(() => { setAskFullAccess(false); }, [sessionId]);
   // The same for taking a message back: the confirmation names the conversation it was opened for,
   // and a conversation the person has left is not one they are confirming anything about.
   useEffect(() => { setRetractAsk(null); }, [sessionId]);
+  useEffect(() => {
+    setConfirmAction((current) => (current && current.kind !== "remove-project" && current.id !== sessionId ? null : current));
+  }, [sessionId]);
   const applyMode = useCallback((next: PermissionMode) => {
     setMode(next);
     if (sessionId) void api.config(sessionId, "mode", next);
@@ -1845,6 +1855,16 @@ function Workbench({ settings, changeSetting }: {
           void read();
           setSession((event.state as SessionState) ?? null);
           setTodos(readTodos(event.state));
+          return;
+        }
+        if (event.type === "reset") {
+          // Drop any pre-reset events waiting for the next frame so they cannot replay onto the
+          // freshly cleared thread, and align every open window to seq 0.
+          pending.length = 0;
+          if (frame) { cancelAnimationFrame(frame); frame = 0; }
+          if (timer) { window.clearTimeout(timer); timer = 0; }
+          applyResetStateRef.current((event.state as SessionState) ?? null);
+          void loadOverview();
           return;
         }
         if (event.type === "idle" || event.type === "hello") {
@@ -2748,22 +2768,38 @@ function Workbench({ settings, changeSetting }: {
 
   /** A conversation's own flags, from the sidebar as well as from the thread's menu. */
   const flagSession = useCallback(async (id: string, name: "pinned" | "archived", on: boolean) => {
-    await api.flag(id, name, on);
-    if (name === "archived" && on && id === sessionId) {
-      location.hash = "";
-      setSessionId(null);
+    try {
+      await api.flag(id, name, on);
+      if (name === "archived" && on && id === sessionId) {
+        location.hash = "";
+        setSessionId(null);
+      }
+      await loadOverview();
+    } catch (failure) {
+      showToast({
+        title: name === "archived" ? t("archive") : t(on ? "pin" : "unpin"),
+        description: failure instanceof Error ? failure.message : String(failure),
+        status: "error",
+      });
     }
-    await loadOverview();
-  }, [sessionId, loadOverview]);
+  }, [sessionId, loadOverview, showToast, t]);
 
   const deleteSession = useCallback(async (id: string) => {
-    await api.remove(id);
-    if (id === sessionId) {
-      location.hash = "";
-      setSessionId(null);
+    try {
+      await api.remove(id);
+      if (id === sessionId) {
+        location.hash = "";
+        setSessionId(null);
+      }
+      await loadOverview();
+    } catch (failure) {
+      showToast({
+        title: t("delete"),
+        description: failure instanceof Error ? failure.message : String(failure),
+        status: "error",
+      });
     }
-    await loadOverview();
-  }, [sessionId, loadOverview]);
+  }, [sessionId, loadOverview, showToast, t]);
 
   /** A conversation inside a project, started from that project's row; `null` is the default folder. */
   const createIn = useCallback(async (cwd: string | null): Promise<boolean> => {
@@ -2792,38 +2828,55 @@ function Workbench({ settings, changeSetting }: {
     await loadOverview();
   }, [sessionId, loadOverview]);
 
-  const remove = useCallback(async () => {
-    if (!sessionId) return;
-    await api.remove(sessionId);
-    location.hash = "";
-    setSessionId(null);
-    await loadOverview();
-  }, [sessionId, loadOverview]);
-
   const togglePin = useCallback(async () => {
     if (!sessionId || !session) return;
-    const data = await api.flag(sessionId, "pinned", !session.pinned);
-    setSession(data.state);
-    await loadOverview();
-  }, [sessionId, session, loadOverview]);
+    try {
+      const data = await api.flag(sessionId, "pinned", !session.pinned);
+      setSession(data.state);
+      await loadOverview();
+    } catch (failure) {
+      showToast({
+        title: t(session.pinned ? "unpin" : "pin"),
+        description: failure instanceof Error ? failure.message : String(failure),
+        status: "error",
+      });
+    }
+  }, [sessionId, session, loadOverview, showToast, t]);
 
   const commitRename = useCallback(async () => {
     if (!sessionId) return;
     setRenaming(false);
     const name = renameText.trim();
     if (!name || name === (session?.title ?? "")) return;
-    const data = await api.title(sessionId, name);
-    setSession(data.state);
-    await loadOverview();
-  }, [sessionId, renameText, session?.title, loadOverview]);
+    try {
+      const data = await api.title(sessionId, name);
+      setSession(data.state);
+      await loadOverview();
+    } catch (failure) {
+      setRenameText(session?.title ?? "");
+      showToast({
+        title: t("rename"),
+        description: failure instanceof Error ? failure.message : String(failure),
+        status: "error",
+      });
+    }
+  }, [sessionId, renameText, session?.title, loadOverview, showToast, t]);
 
   const archive = useCallback(async () => {
     if (!sessionId) return;
-    await api.flag(sessionId, "archived", true);
-    location.hash = "";
-    setSessionId(null);
-    await loadOverview();
-  }, [sessionId, loadOverview]);
+    try {
+      await api.flag(sessionId, "archived", true);
+      location.hash = "";
+      setSessionId(null);
+      await loadOverview();
+    } catch (failure) {
+      showToast({
+        title: t("archive"),
+        description: failure instanceof Error ? failure.message : String(failure),
+        status: "error",
+      });
+    }
+  }, [sessionId, loadOverview, showToast, t]);
 
   const exportMarkdown = useCallback(() => {
     if (sessionId) location.href = `/api/sessions/${sessionId}/export?format=md`;
@@ -3430,6 +3483,25 @@ function Workbench({ settings, changeSetting }: {
   const queued = session?.queued_messages ?? [];
   /** What the last action on the queue could not do; it goes when the queue itself changes. */
   const [queuedNote, setQueuedNote] = useState<string | null>(null);
+  const applyResetState = useCallback((state: SessionState | null) => {
+    // Reset local thread state directly because calling `openSession` with the same
+    // `sessionId` is a React no-op and left stale messages visible until restart.
+    clearAgentCodeCache();
+    setSession(state);
+    setItems([]);
+    setTodos(null);
+    setSuggestions([]);
+    setPendingItems([]);
+    setAttachmentItems([]);
+    setGoalNote(null);
+    setQueuedNote(null);
+    setSessionFailure(null);
+    setForkNote(null);
+    setBreakdown(null);
+    setFolderRefresh((value) => value + 1);
+    trackRef.current = newTrack();
+  }, []);
+  applyResetStateRef.current = applyResetState;
   const queuedKey = queued.map((entry) => entry.id).join("\u0000");
   /**
    * The queue order the note on screen explains. A refused order is followed by a re-read of the
@@ -3538,7 +3610,10 @@ function Workbench({ settings, changeSetting }: {
           onFlag={(id, name, on) => void flagSession(id, name, on)}
           onDelete={(id) => void deleteSession(id)}
           onExport={(id) => { location.href = `/api/sessions/${id}/export?format=md`; }}
-          onRemoveProject={(path) => void api.removeProject(path).then(loadOverview)}
+          onRemoveProject={(projectPath) => {
+            const name = projectPath.split(/[\\/]/).filter(Boolean).pop() || projectPath;
+            setConfirmAction({ kind: "remove-project", path: projectPath, name });
+          }}
           onRename={renameFromTree}
           onSettings={() => setSettingsOpen(true)}
         />
@@ -3693,16 +3768,7 @@ function Workbench({ settings, changeSetting }: {
                           disabled={busy || !sessionId}
                           onSelect={() => {
                             if (!sessionId || busy) return;
-                            void api.resetSession(sessionId).then(async () => {
-                              await openSession(sessionId);
-                              await loadOverview();
-                            }).catch((failure) => {
-                              showToast({
-                                title: t("clearConversation"),
-                                description: failure instanceof Error ? failure.message : String(failure),
-                                status: "error",
-                              });
-                            });
+                            setConfirmAction({ kind: "clear-assistant", id: sessionId });
                           }}
                         >
                           <RotateCcw className="size-icon-s" />
@@ -3718,7 +3784,16 @@ function Workbench({ settings, changeSetting }: {
                           {t("forkConversation")}
                         </DropdownMenuItem>
                         <DropdownMenuSeparator />
-                        <DropdownMenuItem className="gap-2" tone="destructive" onSelect={() => void remove()}>
+                        <DropdownMenuItem
+                          className="gap-2"
+                          tone="destructive"
+                          data-testid="session-delete"
+                          disabled={!sessionId}
+                          onSelect={() => {
+                            if (!sessionId) return;
+                            setConfirmAction({ kind: "delete-session", id: sessionId });
+                          }}
+                        >
                           <Trash2 className="size-icon-s" />
                           {t("delete")}
                         </DropdownMenuItem>
@@ -3989,6 +4064,10 @@ function Workbench({ settings, changeSetting }: {
                     clearLabel={t("goalClear")}
                     onAction={(action) => {
                       if (!sessionId) return;
+                      if (action === "clear") {
+                        setConfirmAction({ kind: "clear-goal", id: sessionId });
+                        return;
+                      }
                       setGoalNote(null);
                       void api.goalAction(sessionId, action).then((data) => setSession(data.state), (failure: unknown) => {
                         setGoalNote(t("queuedActionFailed", { error: failure instanceof Error ? failure.message : String(failure) }));
@@ -4512,6 +4591,82 @@ function Workbench({ settings, changeSetting }: {
         setAskFullAccess(false);
         applyMode("full");
       }} />
+      <ConfirmModal
+        open={confirmAction !== null}
+        onOpenChange={(next) => { if (!next && !confirmBusy) setConfirmAction(null); }}
+        title={confirmAction?.kind === "clear-assistant"
+          ? t("clearConversationConfirmTitle")
+          : confirmAction?.kind === "delete-session"
+            ? t("deleteSessionConfirmTitle")
+            : confirmAction?.kind === "remove-project"
+              ? t("removeProjectConfirmTitle")
+              : t("clearGoalConfirmTitle")}
+        description={confirmAction?.kind === "clear-assistant"
+          ? t("clearConversationConfirmBody")
+          : confirmAction?.kind === "delete-session"
+            ? t("deleteSessionConfirmBody")
+            : confirmAction?.kind === "remove-project"
+              ? t("removeProjectConfirmBody", { name: confirmAction.name })
+              : t("clearGoalConfirmBody")}
+        confirmLabel={confirmAction?.kind === "clear-assistant"
+          ? t("clearConversationConfirmAction")
+          : confirmAction?.kind === "delete-session"
+            ? t("deleteSessionConfirmAction")
+            : confirmAction?.kind === "remove-project"
+              ? t("removeProjectConfirmAction")
+              : t("clearGoalConfirmAction")}
+        cancelLabel={t("closeConfirmCancel")}
+        closeLabel={t("close")}
+        destructive={confirmAction?.kind !== "remove-project"}
+        busy={confirmBusy}
+        testId={confirmAction ? `confirm-${confirmAction.kind}` : "confirm-modal"}
+        onConfirm={() => {
+          const action = confirmAction;
+          if (!action || confirmBusy) return;
+          setConfirmBusy(true);
+          void (async () => {
+            try {
+              if (action.kind === "clear-assistant") {
+                const data = await api.resetSession(action.id);
+                if (action.id === sessionIdRef.current) {
+                  applyResetState(data.state);
+                }
+                await loadOverview();
+              } else if (action.kind === "delete-session") {
+                await api.remove(action.id);
+                if (action.id === sessionIdRef.current) {
+                  location.hash = "";
+                  setSessionId(null);
+                }
+                await loadOverview();
+              } else if (action.kind === "remove-project") {
+                await api.removeProject(action.path);
+                await loadOverview();
+              } else if (action.kind === "clear-goal") {
+                setGoalNote(null);
+                const data = await api.goalAction(action.id, "clear");
+                if (action.id === sessionIdRef.current) setSession(data.state);
+              }
+              setConfirmAction(null);
+            } catch (failure) {
+              const title = action.kind === "clear-assistant"
+                ? t("clearConversation")
+                : action.kind === "delete-session"
+                  ? t("delete")
+                  : action.kind === "remove-project"
+                    ? t("removeProject")
+                    : t("goalClear");
+              showToast({
+                title,
+                description: failure instanceof Error ? failure.message : String(failure),
+                status: "error",
+              });
+            } finally {
+              setConfirmBusy(false);
+            }
+          })();
+        }}
+      />
       <RetractDialog
         ask={retractAsk}
         onCancel={() => setRetractAsk(null)}

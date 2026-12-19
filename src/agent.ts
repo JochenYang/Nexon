@@ -212,7 +212,7 @@ export interface AgentOptions {
   /** Whether this run may hand work to a sub-agent. Off for a sub-agent itself: depth is 1. */
   allowAgentTool?: boolean;
   /** Called when a background sub-agent finishes, with the framed report it would have returned. */
-  onBackgroundAgentDone?: (text: string) => void;
+  onBackgroundAgentDone?: (text: string, meta?: { agentId: string; status: SubagentStatus }) => void;
   /**
    * Withhold `session_search` from this run. A sub-agent gets this: its own transcript path names
    * the conversation that started it, and searching that conversation would read the history the
@@ -816,7 +816,7 @@ export class Agent {
   /** Whether this run may hand work to a sub-agent of its own. A sub-agent may not: depth is 1. */
   private allowAgentTool: boolean;
   /** What a finished background sub-agent reports to; the conversation uses it to carry the news. */
-  private onBackgroundAgentDone: ((text: string) => void) | null;
+  private onBackgroundAgentDone: ((text: string, meta?: { agentId: string; status: SubagentStatus }) => void) | null;
   /** Sub-agents this run started, kept so a later message reaches the same context. */
   private readonly liveAgents = new Map<string, {
     child: Agent; run: SubagentRun; trace: string; folder: string; description: string;
@@ -2749,6 +2749,7 @@ export class Agent {
         clearInterval(watching);
         if (!background) signal?.removeEventListener("abort", forward);
         keepThought();
+        if (askedToStop) status = "stopped";
         endedMs = Date.now();
         writeRun(folder, {
           ...run,
@@ -2801,35 +2802,38 @@ export class Agent {
       ].join("\n");
     };
 
-    // A conversation keeps the agents it started so they can be continued; the oldest goes when
-    // there are more than a session could reasonably use.
+    // A conversation keeps the agents it started so they can be continued; evict the oldest ended
+    // entry first so active background runs are never dropped from tracking or shutdown.
     if (this.liveAgents.size >= 50) {
-      const oldest = this.liveAgents.keys().next().value;
-      if (oldest !== undefined) this.liveAgents.delete(oldest);
+      let evictKey: string | undefined;
+      for (const [key, value] of this.liveAgents) {
+        if (value.status !== "running") {
+          evictKey = key;
+          break;
+        }
+      }
+      if (evictKey !== undefined) this.liveAgents.delete(evictKey);
     }
     this.liveAgents.set(id, { child, run, trace, folder, description, startedMs, background, status: "running" });
     if (background) {
-      // The call returns at once; the report arrives when the run is over, as the conversation's
-      // own notification, so the model can go on with other work meanwhile.
+      // The call already returned with `status: "launched"`; completion is reported via the
+      // registration folder (`subagent_end`) and `onBackgroundAgentDone` rather than an unmatched
+      // late `tool_end` that could clear a newer live `agent` call or write an orphan tool row.
       void runChild().then(() => {
         const entry = this.liveAgents.get(id);
         if (entry) entry.status = status;
-        const content = frame();
-        if (this.onBackgroundAgentDone) this.onBackgroundAgentDone(content);
-        this.observe("tool_end", {
-          name: AGENT_TOOL_NAME, args: card, output: truncateMiddle(reply, 20_000).text,
-          ok: status === "done", status: status === "done" ? "done" : status,
-        });
+        if (!askedToStop && status !== "stopped" && this.onBackgroundAgentDone) {
+          this.onBackgroundAgentDone(frame(), { agentId: id, status });
+        }
       }).catch((err: unknown) => {
-        // A failure here has already been written by `runChild` where it could; the card must not
-        // stay saying running, and the conversation must still be told.
         status = "failed";
+        const entry = this.liveAgents.get(id);
+        if (entry) entry.status = "failed";
+        reply = `[nexon] the sub-agent failed: ${err instanceof Error ? err.message : String(err)}`;
         try { writeRun(folder, { ...run, status, endedAt: Date.now() / 1000 }); } catch { /* nothing to write to */ }
-        this.observe("tool_end", {
-          name: AGENT_TOOL_NAME, args: card,
-          output: `[nexon] the sub-agent failed: ${err instanceof Error ? err.message : String(err)}`,
-          ok: false, status: "failed",
-        });
+        if (!askedToStop && this.onBackgroundAgentDone) {
+          this.onBackgroundAgentDone(frame(), { agentId: id, status: "failed" });
+        }
       });
       const receipt = [
         "Async agent launched successfully. (This tool result is internal metadata — never quote or paste any part of it, including the agentId below, into a user-facing reply.)",
@@ -2875,7 +2879,8 @@ export class Agent {
     if (entry.status === "running") return fail("the sub-agent is still working; wait for its report before sending more");
     if (signal?.aborted) return fail("the turn was stopped before it started");
     this.observe("tool_start", { name: SEND_MESSAGE_TOOL_NAME, args: card });
-    // Its record says it is going again; the next message is the task it was given.
+    // Its record and in-memory entry say it is going again; the next message is the task it was given.
+    entry.status = "running";
     writeRun(entry.folder, { ...entry.run, status: "running", endedAt: null });
     appendTraceLine(entry.trace, "task", { text: message }, Date.now() / 1000);
     let status: SubagentStatus = "failed";

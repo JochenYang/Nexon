@@ -969,12 +969,6 @@ export function Sidebar({
                                     icon={FolderMinus}
                                     onSelect={() => {
                                       closeMenu();
-                                      updateFold((current) => {
-                                        if (!(id in current.collapsedProjects)) return current;
-                                        const nextCollapsed = { ...current.collapsedProjects };
-                                        delete nextCollapsed[id];
-                                        return { ...current, collapsedProjects: nextCollapsed };
-                                      });
                                       onRemoveProject(cwd);
                                     }}
                                   >

@@ -84,6 +84,34 @@ export function subagentStarted(id: string, ev: UiEvent, at: number): SubagentRo
 }
 
 /**
+ * Fold a `subagent_start` event into the thread items. When the same `agentId` is resumed (for
+ * example by `send_message`), reopen the existing card in place instead of appending a duplicate.
+ */
+export function foldSubagentStart<T extends { kind: string; agentId?: string }>(
+  items: T[],
+  id: string,
+  ev: UiEvent,
+  at: number,
+): T[] {
+  const row = subagentStarted(id, ev, at);
+  if (!row) return items;
+  const existing = items.findIndex((item) => item.kind === "subagent" && item.agentId === row.agentId);
+  if (existing < 0) return [...items, row as unknown as T];
+  return items.map((item, index) => {
+    if (index !== existing) return item;
+    const prev = item as unknown as SubagentRow;
+    return {
+      ...prev,
+      name: line(ev.name) || prev.name,
+      description: line(ev.description) || prev.description,
+      status: "running" as const,
+      startedAt: prev.startedAt ?? row.startedAt,
+      endedAt: undefined,
+    } as unknown as T;
+  });
+}
+
+/**
  * The rows once a `subagent_end` event is folded in: the sub-agent it names says how it ended and
  * when. One that was never started, and an ending the page has no word for, change nothing, so
  * neither can leave a row saying something the service did not say.

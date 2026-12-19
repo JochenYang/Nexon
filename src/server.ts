@@ -3619,7 +3619,10 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     }
     if (action === "reset") {
       const result = c.resetConversation();
-      if (!result) return json(res, 409, { error: "the session is running; stop it before clearing" });
+      if (!result.ok) {
+        const status = result.reason === "journal_error" ? 500 : 409;
+        return json(res, status, result);
+      }
       return json(res, 200, result);
     }
     if (action === "unqueue") return json(res, 200, c.unqueue(String(data.text ?? ""), String(data.queue_id ?? "")));

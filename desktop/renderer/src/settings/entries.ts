@@ -286,6 +286,7 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
   ]),
   ...page("sessions", "tools.tsx", [
     ["cardArchived", ["archive", "conversation", "归档", "会话"]],
+    ["archivedDelete", ["archive", "delete", "remove", "归档", "删除"], "cardArchived"],
     ["cardWorkspaces", ["workspace", "folder", "工作区"]],
     ["cardSessionDirs", ["session", "worktree", "extra directories", "add-dir", "目录", "工作树"]],
     ["worktreeBranch", ["worktree", "branch", "git", "工作树", "分支"], "cardSessionDirs"],

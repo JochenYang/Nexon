@@ -71,6 +71,7 @@ interface TrackedSubagent {
   name: string;
   description: string;
   startedAt: number;
+  endedAt: number | null;
   pid: number | null;
   status: SubagentStatus;
   startEmitted: boolean;
@@ -672,6 +673,7 @@ export class SessionController {
    */
   private deferredSubagentJournal: UiEvent[] = [];
   private subagentTimer: NodeJS.Timeout | null = null;
+  private subagentTimerMs: number | null = null;
   /**
    * Until when the folder keeps being read after a bash call has ended: a sub-agent started in the
    * background can register a moment after the call that started it returns.
@@ -819,7 +821,11 @@ export class SessionController {
       resume: hasTranscript,      onEvent: (kind, data) => this.onAgentEvent(kind, data),
       // A background sub-agent's report comes back when the conversation is free; a busy one takes
       // it on its next call, the way a steered message is read.
-      onBackgroundAgentDone: (text: string) => this.deliverSubagentReport(text),
+      onBackgroundAgentDone: (text: string, meta?: { agentId: string; status: SubagentStatus }) => {
+        this.refreshSubagents();
+        if (meta && (meta.status === "stopped" || this.subagents.get(meta.agentId)?.stopping)) return;
+        this.deliverSubagentReport(text);
+      },
       tasks: this.backgroundTasks,
       // A long command's output while it runs, when the page asked for progress updates (on by default).
       progressUpdates: loadSettings(home).progress_updates !== false,
@@ -1601,7 +1607,7 @@ export class SessionController {
           ...(typeof d.callId === "string" ? { callId: d.callId } : {}) });
         // A sub-agent started by this call registers while it runs. Reading now lets its card
         // appear before the call ends; the timer keeps reading until it does.
-        if (this.liveTool.name === "bash" || this.liveTool.name === "agent") {
+        if (this.liveTool.name === "bash" || this.liveTool.name === "agent" || this.liveTool.name === "send_message") {
           if (this.liveTool.name === "bash") {
             this.lastBashCall = { description: callDescription(this.liveTool), startedAt: this.liveToolStarted, endedAt: Infinity };
           }
@@ -1619,7 +1625,14 @@ export class SessionController {
         // A background sub-agent's ending arrives long after its call returned, possibly while
         // another tool runs: only the tool that is actually live ends with this event.
         const endedName = String(d.name ?? "bash");
-        if (this.liveTool && this.liveTool.name === endedName) this.liveTool = null;
+        const endedCallId = typeof d.callId === "string" ? d.callId : undefined;
+        if (
+          this.liveTool
+          && this.liveTool.name === endedName
+          && (this.liveTool.callId === undefined || endedCallId === undefined || this.liveTool.callId === endedCallId)
+        ) {
+          this.liveTool = null;
+        }
         // A review step's own facts (which model answered, tokens, cache, time, verdict).
         const review = d.review && typeof d.review === "object" && !Array.isArray(d.review)
           ? d.review as Record<string, unknown>
@@ -1698,7 +1711,7 @@ export class SessionController {
         // folder keeps being read for a moment after the call: one started in the background
         // registers after the call that started it has returned.
         const callName = String(d.name ?? "bash");
-        if ((callName === "bash" || callName === "agent") && (!this.liveTool || this.liveTool.name === callName)) {
+        if ((callName === "bash" || callName === "agent" || callName === "send_message") && (!this.liveTool || this.liveTool.name === callName)) {
           if (callName === "bash" && this.lastBashCall) this.lastBashCall.endedAt = Date.now() / 1000;
           this.flushDeferredSubagentJournal();
           this.refreshSubagents();
@@ -2246,6 +2259,13 @@ export class SessionController {
    * turn (including its finishing hooks), queued or pending reports, a waiting approval, or
    * background sub-agents still running.
    */
+  private hasRunningSubagent(): boolean {
+    for (const tracked of this.subagents.values()) {
+      if (!tracked.endEmitted && tracked.status === "running") return true;
+    }
+    return false;
+  }
+
   hasActiveWork(): boolean {
     return this.busy
       || this.finishing
@@ -2253,7 +2273,7 @@ export class SessionController {
       || this.pendingAgentReports.length > 0
       || this.approvals.size > 0
       || this.asks.size > 0
-      || this.subagents.size > 0
+      || this.hasRunningSubagent()
       || this.detachedSubagents.size > 0
       || Date.now() < this.subagentGraceUntil;
   }
@@ -3641,13 +3661,50 @@ export class SessionController {
   }
 
   /** Clear the conversation transcript and UI journal while keeping saved memory, schedules, and workspace files. */
-  resetConversation(): { ok: true; state: Record<string, unknown> } | null {
-    if (this.busy) return null;
+  resetConversation():
+    | { ok: true; state: Record<string, unknown> }
+    | { ok: false; reason: "busy" | "background_running" | "journal_error"; error: string } {
+    if (this.busy) {
+      return { ok: false, reason: "busy", error: "the session is running; stop it before clearing" };
+    }
+    const hasRunningTask = this.backgroundTasks.list().some((task) => task.status === "running");
+    if (this.hasRunningSubagent() || hasRunningTask) {
+      return {
+        ok: false,
+        reason: "background_running",
+        error: "background tasks or sub-agents are still running; stop them before clearing",
+      };
+    }
+    // Truncate the journal before clearing in-memory state or transcript so a write failure never
+    // reports success while leaving old events on disk to reappear on restart.
+    try {
+      fs.writeFileSync(this.journal, "", "utf8");
+    } catch (failure) {
+      const detail = failure instanceof Error ? failure.message : String(failure);
+      return {
+        ok: false,
+        reason: "journal_error",
+        error: `failed to clear conversation journal: ${detail}`,
+      };
+    }
     clearGoal(this.agent.sessionDir);
     this.agent.resetTranscript();
-    try { fs.writeFileSync(this.journal, "", "utf8"); } catch { /* cleared */ }
     try { fs.rmSync(diffCachePath(this.journal), { force: true }); } catch { /* stale cache only */ }
     try { fs.rmSync(this.mediaDir, { recursive: true, force: true }); } catch { /* cleared */ }
+    // Keep cleared ids in knownSubagents so old registration files on disk are not re-emitted.
+    for (const id of this.subagents.keys()) this.knownSubagents.add(id);
+    for (const id of this.detachedSubagents.keys()) this.knownSubagents.add(id);
+    this.subagents.clear();
+    this.detachedSubagents.clear();
+    this.deferredSubagentJournal = [];
+    this.subagentGraceUntil = 0;
+    this.lastBashCall = null;
+    this.interruptedAt = 0;
+    if (this.subagentTimer !== null) {
+      clearInterval(this.subagentTimer);
+      this.subagentTimer = null;
+      this.subagentTimerMs = null;
+    }
     this.journalLines = 0;
     this.legacyDiffCache = null;
     this.seq = 0;
@@ -3667,7 +3724,10 @@ export class SessionController {
     this.goalContinuations = 0;
     this.pendingAgentReports = [];
     this.store.patch(this.id, { asked: 0, turns: 0 });
-    return { ok: true, state: this.state() };
+    const state = this.state();
+    // Broadcast without bumping seq or writing back to the freshly truncated journal.
+    this.notify({ type: "reset", seq: 0, at: Date.now() / 1000, state });
+    return { ok: true, state };
   }
 
   /** Stop the turn that is running. */
@@ -4119,6 +4179,7 @@ export class SessionController {
         // (see `askedOf`); the run's own first line stands in when no call is known for it.
         description: this.askedOf(run),
         startedAt: run.startedAt,
+        endedAt: run.endedAt,
         pid: run.pid, status: run.status, startEmitted: false, endEmitted: false, stopping: false,
       };
       this.subagents.set(run.id, tracked);
@@ -4142,7 +4203,24 @@ export class SessionController {
           && Date.now() - this.interruptedAt <= 5_000;
         const shown = asStopped ? { ...run, status: "stopped" as SubagentStatus } : run;
         if (asStopped) writeRun(this.subagentFolder, shown);
+        const resumedAndFinished = tracked.endEmitted
+          && shown.endedAt !== null
+          && (tracked.endedAt === null || shown.endedAt > tracked.endedAt);
+        if (resumedAndFinished) tracked.endEmitted = false;
         if (!tracked.endEmitted) this.finishSubagent(tracked, shown);
+        continue;
+      }
+      if (tracked.endEmitted && alive(run.pid)) {
+        // A completed sub-agent resumed via `send_message`: reopen the same tracked entry and card
+        // so live status, stop control, reset guard, and trace polling all switch back to running.
+        tracked.status = "running";
+        tracked.endEmitted = false;
+        tracked.endedAt = null;
+        tracked.pid = run.pid;
+        this.emitSubagentStart({
+          type: "subagent_start", id: tracked.id, name: tracked.name, description: tracked.description,
+          startedAt: run.startedAt, at: Date.now() / 1000, resumed: true,
+        });
         continue;
       }
       if (!alive(tracked.pid)) {
@@ -4192,6 +4270,7 @@ export class SessionController {
     tracked.endEmitted = true;
     tracked.status = forced ?? run?.status ?? "interrupted";
     const at = Date.now() / 1000;
+    tracked.endedAt = run?.endedAt ?? at;
     this.emitSubagentEnd({
       type: "subagent_end", id: tracked.id, status: tracked.status,
       durationMs: run?.durationMs ?? Math.max(0, Math.round((at - tracked.startedAt) * 1000)),
@@ -4242,13 +4321,15 @@ export class SessionController {
    * sub-agent is running (it may end without saying so). With neither, the timer is stopped.
    */
   private ensureSubagentTimer(): void {
-    const hasTrackedSubagent = [...this.subagents.values()].some((tracked) => !tracked.endEmitted && tracked.status === "running");
+    const hasTrackedSubagent = this.hasRunningSubagent();
     const watching = this.liveTool !== null
       || hasTrackedSubagent
       || Date.now() < this.subagentGraceUntil
       || this.detachedSubagents.size > 0;
-    if (watching && this.subagentTimer === null) {
-      const intervalMs = hasTrackedSubagent ? 1_000 : 2_000;
+    const intervalMs = hasTrackedSubagent ? 1_000 : 2_000;
+    if (watching && (this.subagentTimer === null || this.subagentTimerMs !== intervalMs)) {
+      if (this.subagentTimer !== null) clearInterval(this.subagentTimer);
+      this.subagentTimerMs = intervalMs;
       this.subagentTimer = setInterval(() => {
         this.refreshSubagents();
         this.ensureSubagentTimer();
@@ -4257,6 +4338,7 @@ export class SessionController {
     } else if (!watching && this.subagentTimer !== null) {
       clearInterval(this.subagentTimer);
       this.subagentTimer = null;
+      this.subagentTimerMs = null;
     }
   }
 
@@ -4369,6 +4451,7 @@ export class SessionController {
     if (this.subagentTimer !== null) {
       clearInterval(this.subagentTimer);
       this.subagentTimer = null;
+      this.subagentTimerMs = null;
     }
     this.flushDeferredSubagentJournal();
     for (const [id, pending] of this.approvals) {
