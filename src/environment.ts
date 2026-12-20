@@ -30,6 +30,10 @@ export interface EnvironmentContextOptions {
   git?: GitEnvironment | null;
   /** SSH alias when the folder is on a remote host; local platform and git facts do not apply. */
   remote?: string;
+  /** The remote shell commands run in; absent means POSIX. */
+  remoteShell?: "posix" | "cmd" | "powershell";
+  /** Every host bound to the session, default first; when present it replaces the single lines. */
+  remotes?: Array<{ name?: string; alias: string; remoteCwd: string; shell?: "posix" | "cmd" | "powershell"; isDefault?: boolean }>;
 }
 
 const GIT_TIMEOUT_MS = 1_000;
@@ -141,12 +145,35 @@ function gitLines(git: Extract<GitEnvironment, { repo: true }>): string[] {
 /** The trailing context block for one request; it never throws when git is missing or slow. */
 export function environmentContextText(options: EnvironmentContextOptions): string {
   const date = localDate(options.now ?? new Date());
+  if (options.remotes && options.remotes.length > 0) {
+    const shellName = (shell: string | undefined) => shell === "cmd" ? "cmd" : shell === "powershell" ? "PowerShell" : "bash -lc";
+    const rows = options.remotes.map((remote) => {
+      const label = remote.name ? `${remote.name} (${remote.alias})` : remote.alias;
+      return `${remote.isDefault ? "default: " : ""}${label} — ${remote.remoteCwd} [${shellName(remote.shell)}]`;
+    });
+    const defaultOne = options.remotes[0]!;
+    return [
+      "<nexon:environment>",
+      "Automatic context about this machine and folder, not part of the person's message.",
+      `SSH hosts (${options.remotes.length}):`,
+      ...rows,
+      `Date: ${date} (local to this machine; the remote clock may differ)`,
+      "Platform and git: not read locally; run git or uname through bash for the default remote host.",
+      `Bash and the file tools use the default host ${cleanLine(defaultOne.alias, 120)} in ${cleanLine(defaultOne.remoteCwd, 400)}; ssh_exec, ssh_read and ssh_write accept host for another binding.`,
+      "</nexon:environment>",
+    ].join("\n");
+  }
   if (options.remote) {
+    const shellLine = options.remoteShell === "cmd"
+      ? "Shell: cmd on the remote host"
+      : options.remoteShell === "powershell"
+        ? "Shell: PowerShell on the remote host"
+        : "Shell: bash -lc on the remote host";
     return [
       "<nexon:environment>",
       "Automatic context about this machine and folder, not part of the person's message.",
       `Working folder (SSH host ${cleanLine(options.remote, 120)}): ${cleanLine(options.workdir, 400)}`,
-      `Shell: bash -lc on the remote host`,
+      shellLine,
       `Date: ${date} (local to this machine; the remote clock may differ)`,
       "Platform and git: not read locally; run git or uname through bash for the remote host.",
       "</nexon:environment>",

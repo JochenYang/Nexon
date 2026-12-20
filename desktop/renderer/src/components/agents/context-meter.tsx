@@ -89,28 +89,28 @@ export interface ContextMeterProps
 
 type Level = "normal" | "warning" | "danger";
 
-// The pill grows into the panel with a light overshoot that settles fast,
-// a touch springier than SPRING_MORPH because this panel is a small readout
-// rather than a menu. Local: only this morph wants it.
-const MORPH_OPEN = { type: "spring", duration: 0.5, bounce: 0.2 } as const;
-// Folding back lands on the pill with just a hint of give. Gentler than
-// the open: the same bounce would pinch the 32px pill.
-const MORPH_CLOSE = { type: "spring", duration: 0.4, bounce: 0.12 } as const;
-// From the keyboard, or with reduced motion: no morph at all.
+// The panel opens on its own: a short fade with no travel and no overshoot.
+// The pill underneath never moves, so the percentage a person is reading stays
+// put through open and close alike. Any vertical travel would drag the panel's
+// header row — the ring and percent over the pill — with it, which is exactly
+// the drift this avoids.
+const PANEL_IN = { duration: 0.18, ease: EASE_OUT } as const;
+const PANEL_OUT = { duration: 0.12, ease: EASE_OUT } as const;
+// From the keyboard, or with reduced motion: no panel motion at all.
 const INSTANT = { duration: 0 } as const;
 // The ring and bar spring to new values with a slight settle. The bar's
 // track clips at 100%, so an overshoot near full never draws past the end.
 const FILL = { type: "spring", duration: 0.55, bounce: 0.18 } as const;
 // On open the bar's segments spring out from zero one after another,
-// starting once the panel has mostly grown.
+// starting once the panel has mostly settled.
 const BAR_DELAY = 0.12;
 const BAR_STAGGER = 0.05;
-// The content fades out fast as the panel folds, so the fold reads clean.
-const CONTENT_OUT = { duration: 0.12, ease: EASE_OUT } as const;
 // The closed pill is fully round (half its h-8); the panel is rounded-2xl.
 const PILL_RADIUS = 16;
 const PANEL_RADIUS = 16;
-// The pill and the panel's header share this row, so the morph is seamless.
+// The pill row and the panel's header row share this shape: the header sits
+// exactly over the pill while the panel is open, which is what keeps the ring
+// and percentage in one place.
 const ROW = "flex h-8 items-center gap-1.5 pr-3 pl-2 text-xs font-medium";
 
 // Ring geometry, in px: a 16px icon with a 2px stroke.
@@ -242,10 +242,12 @@ function MeterBar({ segments, ends, fill, springIn }: MeterBarProps) {
 
 /**
  * A pill with a ring that shows how much of a model's context window a chat
- * uses. Pressing it grows the pill itself into a breakdown by segment with
- * what is left and, near the limit, a Compact action; it folds back into the
- * pill on close. The app owns the counting: pass the segments in and shrink
- * them when it compacts.
+ * uses. Pressing it opens a breakdown by segment with what is left and, near
+ * the limit, a Compact action. The pill and its percentage stay exactly where
+ * they are while the panel opens and closes: the panel only fades, so the
+ * number a person is reading is never chased across the screen or bounced
+ * into place. The app owns the counting: pass the segments in and shrink them
+ * when it compacts.
  */
 export function ContextMeter({
   segments,
@@ -266,16 +268,15 @@ export function ContextMeter({
   const t = useMessages("contextMeter", contextMeterMessages, labels);
   const reduce = useReducedMotion() ?? false;
   const baseId = useId();
-  const surfaceId = `${baseId}-surface`;
   const panelId = `${baseId}-panel`;
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const headerRef = useRef<HTMLButtonElement>(null);
   const [open, setOpenState] = useState(false);
-  // Opened or closed from the keyboard: skip the morph and move focus.
+  // Opened or closed from the keyboard: skip the panel motion and move focus.
   const [instant, setInstant] = useState(false);
-  // Set when the panel closes holding focus: the pill is unmounted while
-  // open, so focus can only go back once it has mounted again.
+  // Set when the panel closes holding focus: focus goes back to the trigger
+  // once the panel has left, so it never lands on a node mid-exit.
   const restoreFocus = useRef(false);
 
   const used = segments.reduce((sum, segment) => sum + Math.max(0, segment.tokens), 0);
@@ -341,10 +342,11 @@ export function ContextMeter({
     return limit > 0 ? Math.min(1, running / limit) : 0;
   });
 
-  const morph = reduce || instant ? INSTANT : MORPH_OPEN;
-  const fold = reduce || instant ? INSTANT : MORPH_CLOSE;
   const fill = reduce ? INSTANT : FILL;
-  // Both surfaces sit on the same corner, so the panel grows away from it.
+  // The pill is always mounted on this corner, and the panel's header row sits
+  // exactly over it, so the ring and percentage never move. The panel body
+  // stacks away from that corner; side "top" puts the body above the header
+  // (flex-col-reverse), side "bottom" below it.
   const anchor = cn(
     "absolute",
     side === "top" ? "bottom-0" : "top-0",
@@ -353,7 +355,7 @@ export function ContextMeter({
 
   // Nexon: the panel's first opening used to pay for everything it draws — its own mount, the first
   // layout and paint of text at sizes nothing else on the page uses, the layers its motion needs —
-  // inside the frames of the morph, and it dropped them (measured: a 61 ms frame against 25 ms on
+  // beside the panel's own entrance, and it dropped them (measured: a 61 ms frame against 25 ms on
   // every later opening). The content is therefore drawn once, unseen, beside the pill as soon as
   // the meter mounts, and dropped the moment the panel really opens. (beUI draws it only when it
   // opens.) A registry sync would drop this; it is why the line is written out.
@@ -499,8 +501,9 @@ export function ContextMeter({
 
   return (
     <div ref={rootRef} className={cn("relative inline-flex", className)} {...props}>
-      {/* Reserves the pill's room: both surfaces are absolute, so the page
-          around the meter never moves while it opens. */}
+      {/* Reserves the pill's room: the pill itself and the panel are both absolute, so the page
+          around the meter never moves. The pill stays mounted and in place the whole time the
+          panel is open — only the panel above it animates. */}
       <div aria-hidden inert className={cn(ROW, "invisible rounded-full border border-transparent")}>
         {pillContent}
       </div>
@@ -520,94 +523,93 @@ export function ContextMeter({
         </div>
       ) : null}
 
-      <AnimatePresence initial={false} mode="popLayout">
-        {!open ? (
-          <motion.button
-            key="pill"
-            ref={triggerRef}
-            layoutId={surfaceId}
-            type="button"
-            aria-expanded={false}
-            aria-controls={panelId}
-            aria-label={known
-              ? t("trigger", { percent, used: usedText, limit: limitText })
-              : t("triggerUnknown", { used: usedText })}
-            // `detail` is 0 for a click the keyboard made (Enter, Space): no morph.
-            onClick={(event) => setOpen(true, event.detail === 0)}
-            // The pill is what the panel folds back into, so its transition is the close.
-            transition={fold}
-            style={{ borderRadius: PILL_RADIUS }}
-            className={cn(
-              ROW,
-              anchor,
-              "z-10 border border-border bg-background text-foreground outline-none transition-colors hover:bg-hover  ",
-            )}
-          >
-            <motion.span layout="position" className="flex items-center gap-1.5">
-              {pillContent}
-            </motion.span>
-          </motion.button>
-        ) : (
+      {/* The pill never unmounts and never moves. While the panel is open it hides behind the
+          panel's header row, which carries the same ring and percentage on the same row shape,
+          so the number a person is reading does not shift by a pixel. */}
+      <button
+        ref={triggerRef}
+        type="button"
+        inert={open}
+        tabIndex={open ? -1 : undefined}
+        aria-expanded={open}
+        aria-controls={panelId}
+        aria-label={known
+          ? t("trigger", { percent, used: usedText, limit: limitText })
+          : t("triggerUnknown", { used: usedText })}
+        // `detail` is 0 for a click the keyboard made (Enter, Space): no panel motion.
+        onClick={(event) => setOpen(true, event.detail === 0)}
+        style={{ borderRadius: PILL_RADIUS }}
+        className={cn(
+          ROW,
+          anchor,
+          "z-10 border border-border bg-background text-foreground outline-none transition-colors hover:bg-hover",
+        )}
+      >
+        {/* Only the ring and percent: the chevron is the panel header's mark, and a
+            pill carrying it would be wider than the room reserved for it. Right-aligned
+            in align="end" (left in "start") under the same anchor as the panel, this
+            lands the percent exactly where the header row puts it. */}
+        {pillContent}
+      </button>
+
+      <AnimatePresence initial={false}>
+        {open ? (
           <motion.div
             key="panel"
-            layoutId={surfaceId}
-            transition={morph}
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{
+              opacity: 0,
+              transition: reduce || instant ? INSTANT : PANEL_OUT,
+            } as unknown as { opacity: number; transition: Transition }}
+            transition={reduce || instant ? INSTANT : PANEL_IN}
             style={{ borderRadius: PANEL_RADIUS }}
             className={cn(
               anchor,
               "pointer-events-none z-30 w-72 max-w-[calc(100vw-2rem)] overflow-hidden border border-border bg-background text-foreground",
             )}
           >
-            {/* The panel covers the returning pill for the whole fold, so its
-                contents stop taking clicks and focus as soon as it leaves. */}
+            {/* The panel covers the pill for the whole close, so its contents stop taking
+                clicks and focus as soon as it leaves. */}
             <PresenceGate>
-              {({ gate, isPresent }) => (
+              {({ gate }) => (
                 <div
                   {...gate}
                   id={panelId}
                   className={cn("flex", side === "top" ? "flex-col-reverse" : "flex-col")}
                 >
-                  {/* Mirrors the pill on the edge it grew from, so the morph
-                      reads as one surface; pressing it folds the panel back. */}
-                  <motion.button
+                  {/* The header row over the pill: pressing it folds the panel back. The
+                      ring and percent are the pill's own, drawn in place. */}
+                  <button
                     ref={headerRef}
                     type="button"
-                    layout="position"
-                    aria-expanded
+                    aria-expanded={open}
                     aria-controls={panelId}
                     aria-label={t("collapse")}
                     onClick={(event) => setOpen(false, event.detail === 0)}
-                    className={cn(ROW, "w-full outline-none focus-visible:bg-muted/60")}
+                    // The panel's 1px bottom border sits between this row and the pill
+                    // underneath; 2px of top padding moves the flex-centered ring and
+                    // percentage down that 1px, so they stay exactly where the pill had them.
+                    className={cn(ROW, "w-full pt-0.5 outline-none focus-visible:bg-muted/60")}
                   >
-                    {/* The ring and percent stay where they sat in the pill:
-                        at the start edge, or the end edge for align="end". */}
                     {headerRow}
-                  </motion.button>
+                  </button>
 
-                  {/* layout="position" keeps the content at its own size
-                      while the surface scales, so nothing squashes in the
-                      morph; it fades out fast as the panel folds back. */}
-                  <motion.div
-                    layout="position"
-                    initial={false}
-                    animate={{ opacity: isPresent ? 1 : 0 }}
-                    transition={{ layout: morph, opacity: CONTENT_OUT }}
-                  >
                   <motion.div
                     // A keyboard open or reduced motion shows the rows at once.
                     initial={reduce || instant ? false : "hidden"}
                     animate="show"
+                    exit={{ opacity: 0, transition: { duration: reduce || instant ? 0 : PANEL_OUT.duration } }}
                     variants={LIST}
                     className="px-3 pt-1 pb-3"
                   >
                     {breakdown}
                   </motion.div>
-                  </motion.div>
                 </div>
               )}
             </PresenceGate>
           </motion.div>
-        )}
+        ) : null}
       </AnimatePresence>
 
       <span className="sr-only" aria-live="polite">

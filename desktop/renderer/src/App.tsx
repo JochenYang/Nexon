@@ -59,7 +59,7 @@ import { QueuedInputs } from "@/components/agents/queued-inputs";
 const QuickWindow = lazy(() => import("@/views/quick-window").then((m) => ({ default: m.QuickWindow })));
 import { TodoList, type TodoItem as TodoRow } from "@/components/agents/todo-list";
 import { GoalBar } from "@/components/agents/goal-bar";
-import { SshPicker } from "@/components/agents/ssh-picker";
+import { SshPicker, sshConnectionName } from "@/components/agents/ssh-picker";
 import { ToolApproval, ToolApprovalCode } from "@/components/agents/tool-approval";
 import { AskCard, type AskCardAnswer } from "@/components/agents/ask-card";
 import { WidgetFrame } from "@/components/agents/widget-frame";
@@ -839,6 +839,12 @@ function Workbench({ settings, changeSetting }: {
     };
   }, [sshOpen]);
   const [sshConnections, setSshConnections] = useState<Awaited<ReturnType<typeof api.sshConnections>>["connections"]>([]);
+  /**
+   * The connection picked on the blank page, before a conversation exists. It is only a
+   * draft: the session is made with that binding when the first words are sent, and it is
+   * forgotten the moment a conversation is opened instead.
+   */
+  const [draftSshId, setDraftSshId] = useState<string | null>(null);
   /** Bumped by "try again" on a conversation that could not be read: it is opened again from its first request. */
   const [reconnect, setReconnect] = useState(0);
   const [providerRows, setProviderRows] = useState<ProviderRow[]>([]);
@@ -1463,12 +1469,19 @@ function Workbench({ settings, changeSetting }: {
         ? (lastCwd || appFolder || overview?.cwd || null)
         : nextCwd;
     const useWorktree = opts?.worktree ?? worktreeMode;
+    // A drafted SSH connection attaches only when the conversation is made from the blank
+    // page: continuing inside an open conversation must never rebind it silently.
+    const draftSsh = session?.id === sessionId ? null : draftSshId;
     try {
-      const made = await api.createSession(here, useWorktree ? { worktree: true } : undefined);
+      const made = await api.createSession(here, {
+        ...(useWorktree ? { worktree: true } : {}),
+        ...(draftSsh ? { sshConnectionId: draftSsh } : {}),
+      });
       location.hash = made.id;
       setSessionId(made.id);
       setNextCwd(undefined);
       setWorktreeMode(false);
+      setDraftSshId(null);
       await loadOverview();
       return made.id;
     } catch (failure) {
@@ -1481,7 +1494,7 @@ function Workbench({ settings, changeSetting }: {
       });
       return null;
     }
-  }, [overview?.cwd, appFolder, session, sessionId, nextCwd, lastCwd, worktreeMode, loadOverview, showToast, t]);
+  }, [overview?.cwd, appFolder, session, sessionId, nextCwd, lastCwd, worktreeMode, draftSshId, loadOverview, showToast, t]);
 
   /**
    * A new task starts on the blank page with the logo, as the app does when it opens, in the folder
@@ -1491,6 +1504,7 @@ function Workbench({ settings, changeSetting }: {
   const newTask = useCallback((cwd?: string | null) => {
     setNextCwd(cwd === undefined ? undefined : cwd);
     setWorktreeMode(false);
+    setDraftSshId(null);
     setNewTaskOpen(false);
     setView("chat");
     location.hash = "";
@@ -1719,6 +1733,20 @@ function Workbench({ settings, changeSetting }: {
   const savedModel = String(settings.model ?? "");
   /** The open conversation's own state; a session that is still loading shows none of it. */
   const liveSession = session?.id === sessionId ? session : null;
+  /**
+   * The server name the composer trigger shows: the open conversation's connection, else
+   * the blank page's draft (looked up in the connections the picker was last given; a
+   * draft whose row is not loaded yet shows this computer until the list arrives, never
+   * the raw id), else this computer.
+   */
+  const sshTriggerName = liveSession?.ssh_connection
+    ? sshConnectionName(liveSession.ssh_connection)
+    : draftSshId
+      ? (() => {
+          const row = sshConnections.find((candidate) => candidate.id === draftSshId);
+          return row ? sshConnectionName(row) : t("sshThisComputer");
+        })()
+      : t("sshThisComputer");
   const pickerEffort = liveSession ? String(liveSession.reasoning_effort ?? "") : String(settings.reasoning_effort ?? "");
   // The track offers the levels of the model the effort is for: the open conversation's, else the
   // one saved for new conversations. A model nothing was said about offers every level.
@@ -2181,6 +2209,7 @@ function Workbench({ settings, changeSetting }: {
 
   const openSession = useCallback(async (id: string) => {
     setView("chat");
+    setDraftSshId(null);
     location.hash = id;
     setSessionId(id);
   }, []);
@@ -3968,7 +3997,11 @@ function Workbench({ settings, changeSetting }: {
                             size="sm"
                             data-testid="ssh-picker-button"
                             aria-expanded={sshOpen}
-                            aria-label={`${t("sshHost")}: ${liveSession?.ssh_connection?.name ?? liveSession?.ssh_connection?.alias ?? t("sshThisComputer")}`}
+                            // The trigger names the server and nothing else: the destination
+                            // and run directory live in the picker's second line, so a long
+                            // path never widens the composer. The drafts row is the name the
+                            // blank page would create the conversation with.
+                            aria-label={`${t("sshHost")}: ${sshTriggerName}`}
                             onClick={() => {
                               const opening = !sshOpen;
                               setSshOpen(opening);
@@ -3977,25 +4010,83 @@ function Workbench({ settings, changeSetting }: {
                             className="h-8 gap-1.5 rounded-full px-2.5 text-xs text-muted-foreground hover:text-foreground"
                           >
                             <Server className="size-3.5 shrink-0" aria-hidden />
-                            <span className="max-w-[10rem] truncate">{liveSession?.ssh_connection?.name ?? liveSession?.ssh_connection?.alias ?? t("sshThisComputer")}</span>
+                            <span className="max-w-[10rem] truncate">{sshTriggerName}</span>
                           </Button>
                           {sshOpen ? (
-                            <div className="absolute bottom-full right-0 z-30 mb-2 w-80 rounded-xl border border-border bg-card p-3 shadow-lg">
+                            <div className="absolute bottom-full right-0 z-30 mb-2 w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-card p-3 shadow-lg">
                               <SshPicker
                                 connections={sshConnections}
-                                currentId={liveSession?.ssh_connection?.id ?? null}
+                                currentId={liveSession?.ssh_connection?.id ?? draftSshId}
+                                bindings={liveSession?.ssh_bindings}
                                 labels={{
                                   host: t("sshHost"),
                                   thisComputer: t("sshThisComputer"),
                                   unverified: t("sshUnverified"),
                                   probeFailed: (error) => t("sshProbeFailed", { error }),
+                                  bindings: t("sshBindings"),
+                                  default: t("sshDefault"),
+                                  setDefault: t("sshSetDefault"),
+                                  unbind: t("sshUnbind"),
+                                  unbindAll: t("sshUnbindAll"),
+                                  addBinding: t("sshAddBinding"),
+                                  bindingFailed: (error) => t("sshBindingFailed", { error }),
+                                }}
+                                onSetDefault={async (connection) => {
+                                  if (!sessionId) return "no session";
+                                  try {
+                                    const saved = await api.sshSetDefault(sessionId, connection.id);
+                                    setSession(saved.state);
+                                    return null;
+                                  } catch (failure) {
+                                    return failure instanceof Error ? failure.message : String(failure);
+                                  }
+                                }}
+                                onAddBinding={async (connection) => {
+                                  if (!sessionId) return "no session";
+                                  try {
+                                    const saved = await api.sshAddBinding(sessionId, connection.id);
+                                    setSession(saved.state);
+                                    return null;
+                                  } catch (failure) {
+                                    return failure instanceof Error ? failure.message : String(failure);
+                                  }
+                                }}
+                                onUnbind={async (connection) => {
+                                  if (!sessionId) return "no session";
+                                  try {
+                                    const saved = await api.sshRemoveBinding(sessionId, connection.id);
+                                    setSession(saved.state);
+                                    return null;
+                                  } catch (failure) {
+                                    return failure instanceof Error ? failure.message : String(failure);
+                                  }
+                                }}
+                                onUnbindAll={() => {
+                                  if (!sessionId) return;
+                                  void api.sshClearBindings(sessionId)
+                                    .then((saved) => { setSession(saved.state); setDraftSshId(null); setSshOpen(false); })
+                                    .catch(() => undefined);
                                 }}
                                 onLocal={() => {
-                                  if (!sessionId) return;
+                                  // On the blank page there is nothing to unbind yet: choosing
+                                  // this computer just clears the draft, and the panel closes.
+                                  if (!sessionId) {
+                                    setDraftSshId(null);
+                                    setSshOpen(false);
+                                    return;
+                                  }
                                   void api.sshSet(sessionId, "", "").then((data) => { setSession(data.state); setSshOpen(false); }, () => undefined);
                                 }}
                                 onPick={async (connection) => {
-                                  if (!sessionId) return "no session";
+                                  // Before a conversation exists the pick is a draft: it is
+                                  // remembered, named in the trigger, and binds the session
+                                  // when that session is created — never by writing to a
+                                  // session that is not there.
+                                  if (!sessionId) {
+                                    setDraftSshId(connection.id);
+                                    setSshOpen(false);
+                                    return null;
+                                  }
                                   try {
                                     // Selecting is not gated on a probe: the first real command
                                     // asks to confirm the connection (once, in the gate), and a
@@ -4866,9 +4957,13 @@ function UserMessageBody({ text }: { text: string }) {
       : subagentMatch && catalog.subagents.has(subagentMatch[2])
         ? { kind: "subagent" as const, label: subagentMatch[2], name: subagentMatch[2], rest: subagentMatch[3] ?? "" }
         : null;
-  if (!invocation) return <>{text}</>;
+  if (!invocation) {
+    // Pasted terminal output and code keep their line breaks, and a path or code
+    // run with no spaces wraps inside the bubble instead of widening it.
+    return <span className="min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere]">{text}</span>;
+  }
   return (
-    <span className="inline-flex flex-wrap items-baseline gap-1.5 whitespace-pre-wrap">
+    <span className="inline-flex min-w-0 flex-wrap items-baseline gap-1.5 whitespace-pre-wrap [overflow-wrap:anywhere]">
       <span className="inline-flex items-center gap-1 self-center rounded-full bg-background/15 px-2.5 py-0.5 text-caption font-medium">
         <SlashKindIcon
           name={invocation.name}

@@ -68,6 +68,10 @@ export interface SessionRecord {
    * read as this computer too, never as a dangling host.
    */
   ssh_connection_id?: string;
+  /** Folder override on the default SSH connection; absent uses the connection's own folder. */
+  ssh_cwd?: string;
+  /** Additional SSH connections bound to this session besides the default. */
+  ssh_extra_connections?: Array<{ connection_id: string; cwd?: string }>;
   /** Extra writable directories this session may use besides its cwd (absolute paths). */
   extra_dirs?: string[];
   /** True for a session started in a managed git worktree; its cwd is that worktree. */

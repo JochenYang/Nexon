@@ -25,6 +25,7 @@ export interface RemoteFileTarget {
   port?: number;
   identityFile?: string;
   password?: string;
+  shell?: import("../ssh-transport.js").SshShell;
 }
 
 export interface RemoteFileOutcome {
@@ -142,6 +143,7 @@ function transportOptions(target: RemoteFileTarget): SshTransportOptions {
     ...(target.port ? { port: target.port } : {}),
     ...(target.identityFile ? { identityFile: target.identityFile } : {}),
     ...(target.password ? { password: target.password } : {}),
+    ...(target.shell ? { shell: target.shell } : {}),
   };
 }
 

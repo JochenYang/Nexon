@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { RUNTIME_PROMPT, memoryContextText, AGENT_TOOL, AGENT_TOOL_NAME, GOAL_TOOL, GOAL_TOOL_NAME, BASH_TOOL, TASK_TOOL, TASK_TOOL_NAME, ON_DEMAND_TOOL_NOTE, SEND_MESSAGE_TOOL, SEND_MESSAGE_TOOL_NAME, TOOL_SEARCH_NAME, TOOL_SEARCH_TOOL, SKILL_SEARCH_NAME, SKILL_SEARCH_TOOL, CODE_TOOL_NAME, CODE_TOOL, withLimits, withSshNote, type PromptLimits } from "./prompt.js";
+import { RUNTIME_PROMPT, memoryContextText, AGENT_TOOL, AGENT_TOOL_NAME, GOAL_TOOL, GOAL_TOOL_NAME, BASH_TOOL, TASK_TOOL, TASK_TOOL_NAME, ON_DEMAND_TOOL_NOTE, SEND_MESSAGE_TOOL, SEND_MESSAGE_TOOL_NAME, TOOL_SEARCH_NAME, TOOL_SEARCH_TOOL, SKILL_SEARCH_NAME, SKILL_SEARCH_TOOL, CODE_TOOL_NAME, CODE_TOOL, withLimits, withSshNote, withSshBindings, type PromptLimits } from "./prompt.js";
 import type { BackgroundTaskManager } from "./tasks.js";
 import { environmentContextText } from "./environment.js";
 import { instructionContextText } from "./instructions.js";
@@ -52,6 +52,7 @@ import {
   type RenderWidgetPayload,
   type PlanCardPayload,
 } from "./tools/index.js";
+import { SSH_EXEC_TOOL, SSH_READ_TOOL, SSH_WRITE_TOOL } from "./tools/ssh.js";
 import type { WebsearchOptions } from "./tools/index.js";
 import type { BrowserBridge } from "./tools/browser.js";
 import { isReadOnlyToolCall } from "./policy.js";
@@ -206,13 +207,18 @@ export interface AgentOptions {
    * Runs this session's bash on another computer over SSH instead of here: the alias the person
    * assigns to the session in its page, and the folder there commands start in. Absent is local.
    */
-  ssh?: { alias: string; remoteCwd: string; port?: number; identityFile?: string; password?: string };
+  ssh?: import("./ssh-transport.js").SshTarget;
   /**
    * Where bash runs, asked at the moment it runs instead of once at construction: a session
    * whose connection was changed or removed must never keep executing on the old host while its
    * page says otherwise. Null means this computer.
    */
-  sshTarget?: () => { alias: string; remoteCwd: string; port?: number; identityFile?: string; password?: string } | null;
+  sshTarget?: () => import("./ssh-transport.js").SshTarget | null;
+  /**
+   * Every remote host bound to this session, default first; absent uses `sshTarget` alone.
+   * At most one entry carries `isDefault`.
+   */
+  sshTargets?: () => import("./ssh-transport.js").SshTarget[];
   /**
    * Show a long command's output while it runs (`tool_output` events). Off by default: without the
    * setting not one such event is emitted, and the tool's end still carries the whole output.
@@ -872,7 +878,9 @@ export class Agent {
   private gate: ToolGate | null = null;
   private concurrentAllowed: AgentOptions["concurrentAllowed"] | null = null;
   /** Where bash runs when this session was assigned to an SSH host; null is this computer. */
-  private readonly sshTarget: () => { alias: string; remoteCwd: string; port?: number; identityFile?: string; password?: string } | null;
+  private readonly sshTarget: () => import("./ssh-transport.js").SshTarget | null;
+  /** Every host bound to this session, default first; null when the caller supplies only `sshTarget`. */
+  private readonly sshTargets: (() => import("./ssh-transport.js").SshTarget[]) | null;
   private extraTools: unknown[];
   /** The names this session may run, when a sub-agent named its tools; null means every tool. */
   private allowedTools: Set<string> | null;
@@ -1474,6 +1482,8 @@ export class Agent {
         // `tool_search` loaded it. MCP and plugin tools are always offered as before.
         return !lazy || !lazyNames.has(name) || this.loadedTools.has(name);
       }),
+      // Remote-host tools exist only while the session has at least one SSH binding.
+      ...(this.sshTargetsNow().length > 0 ? [SSH_EXEC_TOOL(), SSH_READ_TOOL(), SSH_WRITE_TOOL()] : []),
       // It stays offered even when loading is off: the prompt written at construction may tell the
       // model to call it, and a call then simply answers that the tool is already available. A
       // sub-agent's explicit list never gets it, since loading does not apply to that list.
@@ -1780,6 +1790,7 @@ export class Agent {
     // The target is asked per bash call (see `sshTarget`); the static option is the fallback for
     // a caller that has no live record, such as a sub-agent or a test.
     this.sshTarget = opts.sshTarget ?? (() => opts.ssh ?? null);
+    this.sshTargets = opts.sshTargets ?? null;
     this.providerId = opts.providerId ?? null;
     this.progress = new ProgressTracker({
       threshold: this.cfg.stallThreshold,
@@ -1852,7 +1863,7 @@ export class Agent {
           this.transcript.save();
         } else {
           const withSuffix = suffix && !first.content.includes(suffix.trim()) ? first.content + suffix : first.content;
-          let refreshed = withSshNote(withLimits(withSuffix, this.promptLimits()), sshNow);
+          let refreshed = withSshBindings(withLimits(withSuffix, this.promptLimits()), this.sshTargetsNow());
           // A prompt written before on-demand loading existed lists tools this request no longer
           // carries. Say how they come back once, so a resumed conversation is not a silent change.
           if (this.loadingOn() && !refreshed.includes(TOOL_SEARCH_NAME)) {
@@ -2418,6 +2429,7 @@ export class Agent {
         ...(this.askHandler ? { ask: this.askHandler } : {}),
         renderWidget: this.renderWidgetEnabled,
         ...(sshTarget ? { ssh: { target: sshTarget } } : {}),
+        ...(this.sshTargetsNow().length > 0 ? { sshTargets: this.sshTargetsNow() } : {}),
       });
       else if (foreignRunner) result = await foreignRunner(tc.name, executionArgs, signal);
       else result = { ok: false, text: `[nexon] unknown tool: ${tc.name}` };
@@ -2659,6 +2671,7 @@ export class Agent {
           workdir: this.cfg.workdir,
           extraDirs: this.extraDirs,
           ...(sshTarget ? { ssh: { target: sshTarget } } : {}),
+          ...(this.sshTargetsNow().length > 0 ? { sshTargets: this.sshTargetsNow() } : {}),
         });
         if (innerOutcome.ok && target && (name === "read" || name === "write" || name === "edit")) {
           this.readLedger.record(
@@ -3049,10 +3062,13 @@ export class Agent {
    * Read once per turn so every call in that turn shares the same tail.
    */
   private contextText(): string {
-    const ssh = this.sshTarget();
-    const environment = ssh
-      ? environmentContextText({ workdir: ssh.remoteCwd, remote: ssh.alias })
-      : environmentContextText({ workdir: this.cfg.workdir });
+    const targets = this.sshTargetsNow();
+    const ssh = targets[0] ?? null;
+    const environment = targets.length > 1
+      ? environmentContextText({ workdir: ssh!.remoteCwd, remotes: targets.map(({ name, alias, remoteCwd, shell, isDefault }) => ({ ...(name ? { name } : {}), alias, remoteCwd, ...(shell ? { shell } : {}), isDefault })) })
+      : ssh
+        ? environmentContextText({ workdir: ssh.remoteCwd, remote: ssh.alias, remoteShell: ssh.shell })
+        : environmentContextText({ workdir: this.cfg.workdir });
     const plan = this.turnInjection ?? (this.turnInjection = this.injectionPlan());
     // An approved plan is immutable context for every later turn: the exact snapshot text travels
     // with the turn so the implementation cannot silently rewrite it.
@@ -3915,6 +3931,7 @@ export class Agent {
             ...(sshTarget.port ? { port: sshTarget.port } : {}),
             ...(sshTarget.identityFile ? { identityFile: sshTarget.identityFile } : {}),
             ...(sshTarget.password ? { password: sshTarget.password } : {}),
+            ...(sshTarget.shell ? { shell: sshTarget.shell } : {}),
             signal,
           });
           const output = remote.stdout + (remote.stderr ? (remote.stdout && !remote.stdout.endsWith("\n") ? "\n" : "") + remote.stderr : "");
@@ -4687,10 +4704,23 @@ export class Agent {
     this.transcript.save();
   }
 
+  /** Every bound remote host for this turn, default first; a single static target becomes one entry. */
+  private sshTargetsNow(): import("./ssh-transport.js").SshTarget[] {
+    const rows = this.sshTargets ? this.sshTargets() : [];
+    if (rows.length > 0) {
+      const first = rows.findIndex((row) => row.isDefault);
+      const ordered = first > 0 ? [rows[first]!, ...rows.filter((_, index) => index !== first)] : rows;
+      return ordered.map((row, index) => ({ ...row, isDefault: index === 0 }));
+    }
+    const one = this.sshTarget();
+    return one ? [{ ...one, isDefault: true }] : [];
+  }
+
   private buildSystemMessage(transcriptPath: string, sshNow = this.sshTarget()): ChatMessage {
+    const bindings = this.sshTargetsNow();
     return {
       role: "system",
-      content: withSshNote(RUNTIME_PROMPT(
+      content: withSshBindings(RUNTIME_PROMPT(
         transcriptPath,
         { home: this.home, cwd: this.cfg.workdir, ...(this.memoryScope === "global" ? { scope: "global" as const } : {}) },
         this.promptLimits(),
@@ -4701,7 +4731,7 @@ export class Agent {
         this.promptToolNames(),
         this.promptOnDemandNames(),
       ) + (this.reviewOffered() ? `\n\n${REVIEW_NOTE}` : "") + this.globalInstructionsNote() + this.extraDirsNote() + this.promptSuffixText
-        + this.teamPromptBlock(), sshNow),
+        + this.teamPromptBlock(), bindings),
     };
   }
 
@@ -4772,12 +4802,12 @@ export class Agent {
     const items = this.transcript.get();
     const first = items[0];
     if (!first || first.role !== "system" || typeof first.content !== "string") return;
-    const target = this.sshTarget();
-    const updated = withSshNote(first.content, target);
+    const targets = this.sshTargetsNow();
+    const updated = withSshBindings(first.content, targets);
     if (updated === first.content) return;
     const hadRemote = first.content.includes("<nexon:ssh>");
     const nextItems: ChatMessage[] = [{ ...first, content: updated }, ...items.slice(1)];
-    if (hadRemote && !target && items.length > 1) {
+    if (hadRemote && targets.length === 0 && items.length > 1) {
       nextItems.push({
         role: "user",
         content: `[nexon] SSH disconnected: bash now runs locally on this computer (${process.platform}) in ${this.cfg.workdir}.`,

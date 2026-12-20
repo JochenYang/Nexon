@@ -178,7 +178,10 @@ function bubbleContentClass(
   interactive: boolean,
 ) {
   return cn(
-    "relative z-0 min-w-9 max-w-[82%] rounded-2xl px-3.5 py-2.5 text-sm leading-6 text-foreground",
+    // overflow-wrap anywhere: a pasted path, URL or code line has no spaces to
+    // break at, and without a break opportunity its min-content pushes the
+    // bubble past max-w. Hand-typed text wraps at spaces either way.
+    "relative z-0 min-w-0 max-w-[82%] rounded-2xl px-3.5 py-2.5 text-sm leading-6 text-foreground [overflow-wrap:anywhere]",
     // The corner by the speaker is tighter, so a bubble points at who said it.
     align === "end" ? "rounded-ee-md" : "rounded-es-md",
     "[&_a]:font-medium [&_a]:underline [&_a]:underline-offset-4 [&_code]:rounded [&_code]:bg-background/60 [&_code]:px-1 [&_code]:py-0.5 [&_code]:font-mono [&_code]:text-[0.9em] [&_ol]:my-2 [&_ol]:list-decimal [&_ol]:pl-5 [&_p+p]:mt-2 [&_pre]:my-2 [&_pre]:overflow-x-auto [&_pre]:rounded-xl [&_pre]:bg-background/60 [&_pre]:p-3 [&_ul]:my-2 [&_ul]:list-disc [&_ul]:pl-5",

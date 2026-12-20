@@ -1018,6 +1018,17 @@ function rawUncTargets(text: string): string[] {
   return out;
 }
 
+/**
+ * Commands that only look at a path's metadata and never print a file's contents. A credential
+ * file may be named to these (`stat .env`, `test -w .env`, `find . -name .env`); naming it to a
+ * reader (`cat`, `grep`, `awk`, `head`) is still a credential read.
+ */
+function credentialMetadataOnly(name: string, args: string[]): boolean {
+  if (name === "stat" || name === "ls" || name === "dir" || name === "test" || name === "[") return true;
+  if (name === "find" || name === "fd") return !findHasTeeth(name, args) && !findExecutes(name, args);
+  return false;
+}
+
 /** Whether a command reads a credential file, through an argument or a `<` redirect. */
 function readsCredential(text: string, cwd?: string): boolean {
   if (rawUncTargets(text).some(credentialShaped)) return true;
@@ -1028,11 +1039,14 @@ function readsCredential(text: string, cwd?: string): boolean {
     // `.env` is not a credential read. A shell command that happens to be named `fetch` is not
     // exempt, and neither is a non-JSON label such as a brace expansion (`{.env,x}`).
     if (NETWORK_TOOLS.has(name) && isJsonObjectLabel(rawJsonLabel(segment))) return false;
-    if (args.some((arg) => credentialPaths(arg).some((target) => resolvesToCredential(target, cwd)))) return true;
     // An interpreter's arguments are code that can read any file, and a substitution hides its own
     // command: there a credential file named anywhere in the text is a read attempt. A network
     // tool whose label is not a JSON object is shell text, so the same scan applies.
-    if (!INTERPRETER.has(name) && !NETWORK_TOOLS.has(name) && !/\$\(|`/.test(segment)) return false;
+    const plain = !INTERPRETER.has(name) && !NETWORK_TOOLS.has(name) && !/\$\(|`/.test(segment);
+    // Metadata-only inspection of a credential path is not reading the credential.
+    if (plain && credentialMetadataOnly(name, args)) return false;
+    if (args.some((arg) => credentialPaths(arg).some((target) => resolvesToCredential(target, cwd)))) return true;
+    if (plain) return false;
     return (segment.match(CODE_TOKEN) ?? []).some((token) => resolvesToCredential(token, cwd));
   });
 }
@@ -3861,7 +3875,7 @@ export const BROWSER_OPEN_SCHEME = '"open" needs a url that starts with http:// 
  */
 const TOOLS_WITH_A_VERDICT: ReadonlySet<string> = new Set([
   "read", "grep", "find", "session_search", "memory", "browser", "write", "edit", "schedule", "computer", "code", "skill_search",
-  "ask", "render_widget",
+  "ask", "render_widget", "ssh_read", "ssh_write", "ssh_exec",
   // Team tools: read-only list/send and Worker reports are allowed; creating, dispatching interrupts
   // and managing members follow the permission mode (plan denies, confirm asks).
   "start_team", "create_workers", "send_to_worker", "interrupt_worker", "list_workers", "claim_reports", "team_control", "send_to_lead", "read_lead",
@@ -3895,6 +3909,28 @@ export function decideBuiltinTool(
     ? args as Record<string, unknown>
     : {};
   if (name === "skill_search") return { action: "allow" };
+  // Remote tools keep the same boundaries as their local counterparts: a credential path or a
+  // terminal-refusal command is refused in every mode; reads stay allowed; writes and commands
+  // follow the mode's write rule (plan refuses, confirm asks, autonomous/full allow).
+  if (name === "ssh_read") {
+    const path = typeof row.path === "string" ? row.path : "";
+    if (path && credentialShaped(path)) return { action: "deny", reason: "credential" };
+    return { action: "allow" };
+  }
+  if (name === "ssh_write" || name === "ssh_exec") {
+    if (name === "ssh_write" && typeof row.path === "string" && credentialShaped(row.path)) {
+      return { action: "deny", reason: "credential" };
+    }
+    if (name === "ssh_exec") {
+      const command = typeof row.command === "string" ? row.command : "";
+      if (command && inspectCommand(command).credential) return { action: "deny", reason: "credential" };
+      const terminal = command ? terminalRefusal(command) : null;
+      if (terminal) return { action: "deny", reason: "terminal", terminal: true, message: `this is a terminal refusal (${terminal.category}): it is refused in every permission mode, including full access` };
+    }
+    if (mode === "plan") return { action: "deny", reason: "plan" };
+    if (mode === "confirm") return { action: "ask", reason: "confirm" };
+    return { action: "allow" };
+  }
   // Interactive UI prompts and sandboxed inline widgets neither modify files nor touch the network,
   // so they stay directly usable across every mode (including plan mode).
   if (name === "ask" || name === "render_widget") return { action: "allow" };

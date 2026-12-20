@@ -67,10 +67,31 @@ const LEGACY_SSH_NOTE = /\n*This conversation's bash runs on the host "[^"]+" ov
  * When `target` is null (bash runs locally again), any prior SSH block is removed cleanly.
  */
 export function withSshNote(system: string, target: { alias: string; remoteCwd: string } | null): string {
+  return withSshBindings(system, target ? [{ ...target, isDefault: true }] : []);
+}
+
+/**
+ * Keep the SSH execution target block current for every host bound to the session. One host keeps
+ * the original single-target wording; several list each binding with the default marked, and name
+ * the host argument the remote tools take. An empty list removes the block cleanly.
+ */
+export function withSshBindings(
+  system: string,
+  targets: Array<{ name?: string; alias: string; remoteCwd: string; shell?: string; isDefault?: boolean }>,
+): string {
   const cleaned = system.replace(LEGACY_SSH_NOTE, "");
-  const block = target
-    ? `${SSH_OPEN}\nThis conversation's bash runs on the host "${target.alias}" over SSH, starting in ${target.remoteCwd}. Relative paths are on that host; the file tools still work on this computer.\n${SSH_CLOSE}`
-    : "";
+  let block = "";
+  if (targets.length === 1) {
+    const only = targets[0]!;
+    block = `${SSH_OPEN}\nThis conversation's bash runs on the host "${only.alias}" over SSH, starting in ${only.remoteCwd}. Relative paths are on that host; the file tools still work on this computer.\n${SSH_CLOSE}`;
+  } else if (targets.length > 1) {
+    const rows = targets.map((target) => {
+      const label = target.name ? `${target.name} ("${target.alias}")` : `"${target.alias}"`;
+      const shell = target.shell === "cmd" ? " [cmd]" : target.shell === "powershell" ? " [powershell]" : "";
+      return `- ${target.isDefault ? "default: " : ""}${label}, starting in ${target.remoteCwd}${shell}`;
+    });
+    block = `${SSH_OPEN}\nThis conversation has ${targets.length} SSH hosts:\n${rows.join("\n")}\nBash and the file tools use the default host; pass host to ssh_exec, ssh_read and ssh_write for another host (name or alias); omitting host uses the default.\n${SSH_CLOSE}`;
+  }
   const open = cleaned.indexOf(SSH_OPEN);
   const close = open < 0 ? -1 : cleaned.indexOf(SSH_CLOSE, open);
   if (open >= 0 && close >= 0) {

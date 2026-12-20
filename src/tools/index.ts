@@ -35,6 +35,7 @@ import {
   runRemoteEdit, runRemoteFind, runRemoteGrep, runRemoteRead, runRemoteWrite,
   type RemoteFileTarget,
 } from "./remote-fs.js";
+import { SSH_TOOL_NAMES, runSshTool } from "./ssh.js";
 import type { MemoryOptions } from "../memory.js";
 
 export { FETCH_TOOL, runFetch } from "./fetch.js";
@@ -136,7 +137,8 @@ export function builtinToolDefinitions(opts: {
 export function isBuiltinTool(name: string): boolean {
   return isFileTool(name) || name === "fetch" || name === "websearch" || name === "memory"
     || name === "session_search" || name === "schedule" || name === "browser" || name === "computer"
-    || name === "ask" || name === "render_widget" || name === "present_plan";
+    || name === "ask" || name === "render_widget" || name === "present_plan"
+    || SSH_TOOL_NAMES.has(name);
 }
 
 /** The model-facing name of one tool definition, or null for a shape we do not recognize. */
@@ -300,6 +302,8 @@ export interface BuiltinToolOptions {
   computer?: ComputerExecutorOptions & { budget?: { used: number }; enabled?: boolean };
   /** The SSH connection this session's files live on; absent means this disk. */
   ssh?: { target: RemoteFileTarget };
+  /** Every host bound to this session, default first; used by the dedicated ssh_* tools. */
+  sshTargets?: import("../ssh-transport.js").SshTarget[];
   /** Interactive question handler (desktop/web sessions only). */
   ask?: AskHandler;
   /** Whether inline HTML widgets are enabled for this session (desktop/web sessions only). */
@@ -339,6 +343,7 @@ export async function runBuiltinTool(
   signal?: AbortSignal,
   options: BuiltinToolOptions = {},
 ): Promise<BuiltinToolOutcome> {
+  if (SSH_TOOL_NAMES.has(name)) return runSshTool(name, args, options.sshTargets ?? [], signal);
   // A session pointed at an SSH connection works on that host's files: the same five tools,
   // over SFTP and remote search instead of this disk. The gate above still judges the path.
   if (options.ssh?.target && (name === "read" || name === "write" || name === "edit" || name === "grep" || name === "find")) {

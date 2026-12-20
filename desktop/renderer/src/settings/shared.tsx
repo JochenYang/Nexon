@@ -81,7 +81,8 @@ export function Card({ title, actions, children, className, fill = false }: {
 export function Row({ label, hint, children }: {
   /** The row's name; a node, so an identifier can be shown in a monospace face. */
   label: ReactNode;
-  hint?: string;
+  /** The row's second line; a node, so a status can carry its own colour. */
+  hint?: ReactNode;
   children?: ReactNode;
 }) {
   return (
@@ -167,8 +168,8 @@ export function Empty({ children }: { children: ReactNode }) {
 /** A labelled control for a form that stacks instead of putting the control on the right. */
 export function Field({ label, hint, children }: {
   label: string;
-  /** A line under the control, when what it changes needs saying. */
-  hint?: string;
+  /** A line under the control, when what it changes needs saying (plain or a coloured status). */
+  hint?: ReactNode;
   children: ReactNode;
 }) {
   return (

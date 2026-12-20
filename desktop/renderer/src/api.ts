@@ -227,6 +227,10 @@ export interface SessionState {
   goal?: GoalState | null;
   /** The global SSH connection this conversation runs through; null on this computer. */
   ssh_connection?: SshConnectionState | null;
+  /** Folder override on the default SSH connection; null uses the connection's own folder. */
+  ssh_cwd?: string | null;
+  /** Every host bound to this conversation, default first (superset of ssh_connection). */
+  ssh_bindings?: SshBindingState[];
   /** Extra writable directories added to this session. */
   extra_dirs?: string[];
   /** True when this session runs in a managed git worktree. */
@@ -394,8 +398,26 @@ export interface SshConnectionState {
   privateKeyPath?: string;
   auth?: "key" | "password";
   remoteCwd: string;
+  /** Absent means POSIX; only cmd/PowerShell are stored. */
+  shell?: "posix" | "cmd" | "powershell";
+  /** Optional grouping, labels and note kept with the connection. */
+  group?: string;
+  tags?: string[];
+  note?: string;
+  /** Last connection test outcome, persisted on the record. */
+  lastTest?: { at: number; status: string; detail?: string };
   verified: boolean;
   createdAt: number;
+}
+
+export interface SshBindingState {
+  id: string;
+  name?: string;
+  alias: string;
+  remoteCwd: string;
+  shell?: "posix" | "cmd" | "powershell";
+  verified: boolean;
+  default: boolean;
 }
 
 export interface GoalState {
@@ -1076,12 +1098,21 @@ export const api = {
   personalization: () => request<PersonalizationState>("/api/personalization"),
   savePersonalization: (instructions: string) =>
     request<PersonalizationState>("/api/personalization", { instructions }),
-  createSession: (cwd?: string | null, options?: { worktree?: boolean }) =>
+  createSession: (cwd?: string | null, options?: { worktree?: boolean; sshConnectionId?: string; sshCwd?: string }) =>
     request<{ id: string; cwd?: string; worktree?: boolean; worktree_branch?: string }>(
       "/api/sessions",
       cwd === null
-        ? { no_project: true }
-        : { ...(cwd ? { cwd } : {}), ...(options?.worktree ? { worktree: true } : {}) },
+        ? {
+            no_project: true,
+            ...(options?.sshConnectionId ? { ssh_connection_id: options.sshConnectionId } : {}),
+            ...(options?.sshCwd ? { ssh_cwd: options.sshCwd } : {}),
+          }
+        : {
+            ...(cwd ? { cwd } : {}),
+            ...(options?.worktree ? { worktree: true } : {}),
+            ...(options?.sshConnectionId ? { ssh_connection_id: options.sshConnectionId } : {}),
+            ...(options?.sshCwd ? { ssh_cwd: options.sshCwd } : {}),
+          },
     ),
   /** The fixed assistant conversation: made the first time it is asked for, never archived or deleted. */
   assistant: () => request<{ id: string }>("/api/assistant"),
@@ -1119,21 +1150,40 @@ export const api = {
   sshSet: (id: string, alias: string, remoteCwd: string, port?: number) =>
     request<{ ok: true; state: SessionState }>(`/api/sessions/${id}/ssh/set`, { alias, remote_cwd: remoteCwd, ...(port ? { port } : {}) }),
   /** Assigns a session to an existing saved SSH connection by id, preserving its auth and key settings. */
-  sshSetConnection: (id: string, connectionId: string) =>
-    request<{ ok: true; state: SessionState }>(`/api/sessions/${id}/ssh/set`, { connection_id: connectionId }),
+  sshSetConnection: (id: string, connectionId: string, cwd?: string) =>
+    request<{ ok: true; state: SessionState }>(`/api/sessions/${id}/ssh/set`, { connection_id: connectionId, ...(cwd ? { remote_cwd: cwd } : {}) }),
+  /** Adds another host binding to a session, or updates its folder override. */
+  sshAddBinding: (id: string, connectionId: string, cwd?: string) =>
+    request<{ ok: true; state: SessionState }>(`/api/sessions/${id}/ssh/add`, { connection_id: connectionId, ...(cwd ? { remote_cwd: cwd } : {}) }),
+  /** Unbinds one host; unbinding the default promotes the next host or returns to local. */
+  sshRemoveBinding: (id: string, connectionId: string) =>
+    request<{ ok: true; state: SessionState }>(`/api/sessions/${id}/ssh/remove`, { connection_id: connectionId }),
+  /** Makes a bound host the session's default for bash and the file tools. */
+  sshSetDefault: (id: string, connectionId: string) =>
+    request<{ ok: true; state: SessionState }>(`/api/sessions/${id}/ssh/default`, { connection_id: connectionId }),
+  /** Clears every host binding from the session: it runs locally again. */
+  sshClearBindings: (id: string) =>
+    request<{ ok: true; state: SessionState }>(`/api/sessions/${id}/ssh/clear`, {}),
+  /** Sets or clears the session-only folder override on the default host. */
+  sshSetCwd: (id: string, cwd?: string) =>
+    request<{ ok: true; state: SessionState }>(`/api/sessions/${id}/ssh/cwd`, { ...(cwd ? { remote_cwd: cwd } : {}) }),
   /** The global SSH connections every session can pick from. */
   sshConnections: () => request<{ connections: SshConnectionState[] }>("/api/ssh-connections"),
   /** Saves one global SSH connection (a known alias and its folder on that host). */
-  sshConnectionCreate: (alias: string, remoteCwd: string, port?: number, identityFile?: string, auth?: "key" | "password", password?: string, name?: string) =>
+  sshConnectionCreate: (alias: string, remoteCwd: string, port?: number, identityFile?: string, auth?: "key" | "password", password?: string, name?: string, shell?: "posix" | "cmd" | "powershell", meta?: { group?: string; tags?: string[]; note?: string }) =>
     request<{ connection: SshConnectionState; connections: SshConnectionState[] }>("/api/ssh-connections", {
       alias, remote_cwd: remoteCwd,
       ...(name ? { name } : {}),
       ...(port && port !== 22 ? { port } : {}),
       ...(identityFile ? { identity_file: identityFile } : {}),
       ...(auth === "password" ? { auth, ...(password ? { password } : {}) } : {}),
+      ...(shell && shell !== "posix" ? { shell } : {}),
+      ...(meta?.group ? { group: meta.group } : {}),
+      ...(meta?.tags && meta.tags.length > 0 ? { tags: meta.tags } : {}),
+      ...(meta?.note ? { note: meta.note } : {}),
     }),
   /** Edits one saved connection in place; its id (and the sessions using it) stay. */
-  sshConnectionUpdate: (id: string, patch: { name?: string; alias?: string; remoteCwd?: string; port?: number; identityFile?: string; auth?: "key" | "password"; password?: string }) =>
+  sshConnectionUpdate: (id: string, patch: { name?: string; alias?: string; remoteCwd?: string; port?: number; identityFile?: string; auth?: "key" | "password"; password?: string; shell?: "posix" | "cmd" | "powershell"; group?: string; tags?: string[]; note?: string }) =>
     request<{ connection: SshConnectionState; connections: SshConnectionState[] }>("/api/ssh-connections/update", {
       id,
       ...(patch.name !== undefined ? { name: patch.name } : {}),
@@ -1143,10 +1193,17 @@ export const api = {
       ...(patch.identityFile !== undefined ? { identity_file: patch.identityFile } : {}),
       ...(patch.auth !== undefined ? { auth: patch.auth } : {}),
       ...(patch.password ? { password: patch.password } : {}),
+      ...(patch.shell !== undefined ? { shell: patch.shell } : {}),
+      ...(patch.group !== undefined ? { group: patch.group } : {}),
+      ...(patch.tags !== undefined ? { tags: patch.tags } : {}),
+      ...(patch.note !== undefined ? { note: patch.note } : {}),
     }),
   /** Whether one saved connection answers; nothing is changed on the host. */
   sshConnectionProbe: (id: string) =>
-    request<{ status: string; detail?: string }>("/api/ssh-connections/probe", { id }),
+    request<{ status: string; detail?: string; connection?: SshConnectionState }>("/api/ssh-connections/probe", { id }),
+  /** Runs one temporary command on a saved connection from its settings console. */
+  sshConnectionRun: (id: string, command: string, timeoutS?: number) =>
+    request<{ ok: boolean; outcome: string; exitCode: number | null; stdout: string; stderr: string; timedOut?: boolean; detail?: string; durationMs?: number }>("/api/ssh-connections/run", { id, command, ...(timeoutS ? { timeout_s: timeoutS } : {}) }),
   /** Drops one global SSH connection; sessions using it fall back to this computer. */
   sshConnectionDrop: (id: string) =>
     request<{ ok: boolean; connections: SshConnectionState[] }>("/api/ssh-connections/drop", { id }),

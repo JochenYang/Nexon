@@ -15,7 +15,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { atomicWriteJson } from "./session.js";
-import { isRemoteCwd, isSshDestination } from "./ssh-transport.js";
+import { isRemoteCwd, isSshDestination, isSshShell, isWindowsRemoteCwd, type SshShell } from "./ssh-transport.js";
 
 export interface SshConnection {
   /** Stable id the sessions reference; never reissued to a different host. */
@@ -39,12 +39,47 @@ export interface SshConnection {
   passphraseCredentialId?: string;
   /** Absolute folder on that host commands start in. */
   remoteCwd: string;
+  /**
+   * The shell commands run in on that host. Absent means POSIX and is stored that way, so an
+   * unsaid field never changes an existing connection's behaviour; only cmd/PowerShell are kept.
+   */
+  shell?: SshShell;
+  /** The group heading this connection sits under in the settings list. */
+  group?: string;
+  /** Free-form labels for searching and grouping, e.g. prod, staging. */
+  tags?: string[];
+  /** A short note for the person: what this host is for. Never shown to the model. */
+  note?: string;
+  /** The last connection test, kept on the record so it survives closing the page. */
+  lastTest?: SshTestResult;
   /** True once a first connection to this host was confirmed from this app. */
   verified: boolean;
   createdAt: number;
 }
 
+export interface SshTestResult {
+  at: number;
+  status: string;
+  detail?: string;
+}
+
+function cleanLabel(value: unknown, max: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.replace(/[\u0000-\u001f\u007f]/g, " ").trim();
+  return trimmed ? trimmed.slice(0, max) : undefined;
+}
+
+function cleanTags(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const rows = value
+    .filter((entry): entry is string => typeof entry === "string")
+    .map((entry) => cleanLabel(entry, 32))
+    .filter((entry): entry is string => Boolean(entry));
+  return rows.length > 0 ? [...new Set(rows)].slice(0, 10) : undefined;
+}
+
 export { isSshDestination } from "./ssh-transport.js";
+export type { SshShell } from "./ssh-transport.js";
 
 const FILE = "ssh-connections.json";
 const MAX_CONNECTIONS = 50;
@@ -61,7 +96,15 @@ function isConnection(value: unknown): value is SshConnection {
     && typeof row.alias === "string" && isSshDestination(row.alias)
     && (row.port === undefined || (typeof row.port === "number" && row.port >= 1 && row.port <= 65535))
     && (row.privateKeyPath === undefined || (typeof row.privateKeyPath === "string" && row.privateKeyPath.length > 0 && row.privateKeyPath.length <= 500 && !/[\u0000-\u001f\u007f]/.test(row.privateKeyPath)))
-    && typeof row.remoteCwd === "string" && isRemoteCwd(row.remoteCwd)
+    && (row.shell === undefined || isSshShell(row.shell))
+    && (row.group === undefined || (typeof row.group === "string" && row.group.length <= 120))
+    && (row.note === undefined || (typeof row.note === "string" && row.note.length <= 500))
+    && (row.tags === undefined || (Array.isArray(row.tags) && row.tags.every((tag) => typeof tag === "string" && tag.length <= 32) && row.tags.length <= 10))
+    && (row.lastTest === undefined || (Boolean(row.lastTest) && typeof row.lastTest === "object"
+      && typeof (row.lastTest as Record<string, unknown>).at === "number"
+      && typeof (row.lastTest as Record<string, unknown>).status === "string"
+      && ((row.lastTest as Record<string, unknown>).detail === undefined || typeof (row.lastTest as Record<string, unknown>).detail === "string")))
+    && typeof row.remoteCwd === "string" && (isRemoteCwd(row.remoteCwd) || isWindowsRemoteCwd(row.remoteCwd))
     && typeof row.createdAt === "number";
 }
 
@@ -92,9 +135,14 @@ export function getSshConnection(home: string, id: string): SshConnection | null
  */
 export function ensureSshConnection(
   home: string, alias: string, remoteCwd: string, port?: number, privateKeyPath?: string,
-  auth?: "key" | "password", passwordCredentialId?: string, name?: string,
+  auth?: "key" | "password", passwordCredentialId?: string, name?: string, shell?: SshShell,
 ): SshConnection | null {
-  if (!isSshDestination(alias) || !isRemoteCwd(remoteCwd)) return null;
+  const cleanShell = isSshShell(shell) ? shell : undefined;
+  if (shell !== undefined && cleanShell === undefined) return null;
+  const placeable = cleanShell === "cmd" || cleanShell === "powershell"
+    ? isWindowsRemoteCwd(remoteCwd)
+    : isRemoteCwd(remoteCwd);
+  if (!isSshDestination(alias) || !placeable) return null;
   const cleanPort = port !== undefined && Number.isInteger(port) && port >= 1 && port <= 65535 && port !== 22 ? port : undefined;
   const cleanKey = privateKeyPath && privateKeyPath.length <= 500 && !/[\u0000-\u001f\u007f]/.test(privateKeyPath) ? privateKeyPath : undefined;
   if (privateKeyPath !== undefined && cleanKey === undefined) return null;
@@ -102,6 +150,7 @@ export function ensureSshConnection(
   const connections = listSshConnections(home);
   const existing = connections.find((row) =>
     row.alias === alias && row.remoteCwd === remoteCwd && row.port === cleanPort && row.privateKeyPath === cleanKey
+    && (row.shell ?? "posix") === (cleanShell ?? "posix")
     && (row.auth ?? "key") === (cleanAuth ?? "key"));
   if (existing) return existing;
   // A random id, not a slug of the fields: two different folders can slug to the same text,
@@ -116,6 +165,7 @@ export function ensureSshConnection(
     ...(cleanPort ? { port: cleanPort } : {}),
     ...(cleanKey ? { privateKeyPath: cleanKey } : {}),
     ...(cleanAuth ? { auth: cleanAuth, passwordCredentialId: passwordCredentialId ?? createdId } : {}),
+    ...(cleanShell && cleanShell !== "posix" ? { shell: cleanShell } : {}),
     remoteCwd,
     verified: false,
     createdAt: Date.now(),
@@ -141,6 +191,10 @@ export interface SshConnectionPatch {
   port?: number;
   privateKeyPath?: string;
   auth?: "key" | "password";
+  shell?: SshShell;
+  group?: string;
+  tags?: string[];
+  note?: string;
 }
 
 /**
@@ -156,7 +210,14 @@ export function updateSshConnection(home: string, id: string, patch: SshConnecti
   const current = connections[at]!;
   const alias = patch.alias !== undefined ? patch.alias : current.alias;
   const remoteCwd = patch.remoteCwd !== undefined ? patch.remoteCwd : current.remoteCwd;
-  if (!isSshDestination(alias) || !isRemoteCwd(remoteCwd)) return null;
+  const nextShell = patch.shell !== undefined
+    ? (isSshShell(patch.shell) ? patch.shell : null)
+    : (current.shell ?? "posix");
+  if (nextShell === null) return null;
+  const placeable = nextShell === "cmd" || nextShell === "powershell"
+    ? isWindowsRemoteCwd(remoteCwd)
+    : isRemoteCwd(remoteCwd);
+  if (!isSshDestination(alias) || !placeable) return null;
   const cleanPort = patch.port !== undefined
     ? (Number.isInteger(patch.port) && patch.port >= 1 && patch.port <= 65535 && patch.port !== 22 ? patch.port : undefined)
     : current.port;
@@ -164,13 +225,17 @@ export function updateSshConnection(home: string, id: string, patch: SshConnecti
     ? (patch.privateKeyPath && patch.privateKeyPath.length <= 500 && !/[\u0000-\u001f\u007f]/.test(patch.privateKeyPath) ? patch.privateKeyPath : undefined)
     : current.privateKeyPath;
   if (patch.privateKeyPath !== undefined && patch.privateKeyPath !== "" && cleanKey === undefined) return null;
-  const cleanName = patch.name !== undefined ? (patch.name.trim() ? patch.name.trim().slice(0, 80) : undefined) : current.name;
+  const cleanName = patch.name !== undefined ? cleanLabel(patch.name, 80) : current.name;
+  const cleanGroup = patch.group !== undefined ? cleanLabel(patch.group, 120) : current.group;
+  const cleanNote = patch.note !== undefined ? cleanLabel(patch.note, 500) : current.note;
+  const cleanPatchTags = patch.tags !== undefined ? cleanTags(patch.tags) : current.tags;
   const nextAuth = patch.auth ?? current.auth;
   const passwordCredentialId = nextAuth === "password"
     ? (current.passwordCredentialId ?? current.id)
     : undefined;
   const repointed = alias !== current.alias || remoteCwd !== current.remoteCwd
-    || cleanPort !== current.port || cleanKey !== current.privateKeyPath || nextAuth !== current.auth;
+    || cleanPort !== current.port || cleanKey !== current.privateKeyPath || nextAuth !== current.auth
+    || nextShell !== (current.shell ?? "posix");
   const updated: SshConnection = {
     ...current,
     alias,
@@ -180,13 +245,37 @@ export function updateSshConnection(home: string, id: string, patch: SshConnecti
     ...(cleanKey ? { privateKeyPath: cleanKey } : {}),
     ...(nextAuth ? { auth: nextAuth } : {}),
     ...(passwordCredentialId ? { passwordCredentialId } : {}),
+    ...(nextShell !== "posix" ? { shell: nextShell } : {}),
+    ...(cleanGroup ? { group: cleanGroup } : {}),
+    ...(cleanPatchTags ? { tags: cleanPatchTags } : {}),
+    ...(cleanNote ? { note: cleanNote } : {}),
     verified: repointed ? false : current.verified,
   };
   // A cleared optional field is removed, not left as an empty value.
   if (patch.port !== undefined && cleanPort === undefined) delete updated.port;
   if (patch.privateKeyPath !== undefined && cleanKey === undefined) delete updated.privateKeyPath;
   if (patch.name !== undefined && cleanName === undefined) delete updated.name;
+  if (patch.group !== undefined && cleanGroup === undefined) delete updated.group;
+  if (patch.tags !== undefined && cleanPatchTags === undefined) delete updated.tags;
+  if (patch.note !== undefined && cleanNote === undefined) delete updated.note;
   if (nextAuth !== "password") delete updated.passwordCredentialId;
+  if (nextShell === "posix") delete updated.shell;
+  connections[at] = updated;
+  saveConnections(home, connections);
+  return updated;
+}
+
+/** Saves the outcome of one connection test on the connection record. */
+export function recordSshTest(home: string, id: string, status: string, detail?: string): SshConnection | null {
+  const connections = listSshConnections(home);
+  const at = connections.findIndex((row) => row.id === id);
+  if (at < 0) return null;
+  const cleanStatus = typeof status === "string" && status ? status.slice(0, 40) : "failed";
+  const cleanDetail = typeof detail === "string" && detail ? detail.replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 300) : undefined;
+  const updated: SshConnection = {
+    ...connections[at]!,
+    lastTest: { at: Date.now(), status: cleanStatus, ...(cleanDetail ? { detail: cleanDetail } : {}) },
+  };
   connections[at] = updated;
   saveConnections(home, connections);
   return updated;

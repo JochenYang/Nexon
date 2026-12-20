@@ -42,8 +42,8 @@ import { compactTranscript } from "./compact.js";
 import { readArtifact, type ArtifactRead } from "./artifacts.js";
 import { addGoalUsage, clearGoal, readGoal, relaxGoalBudget, setGoalPaused, type GoalBudgetPatch } from "./goal.js";
 import { listSshAliases, describeSshAlias } from "./ssh-config.js";
-import { isRemoteCwd, probeSshHost } from "./ssh-transport.js";
-import { ensureSshConnection, getSshConnection, listSshConnections, removeSshConnection, verifySshConnection } from "./ssh-connections.js";
+import { isRemoteCwd, isWindowsRemoteCwd, probeSshHost, type SshShell, type SshTarget } from "./ssh-transport.js";
+import { ensureSshConnection, getSshConnection, listSshConnections, removeSshConnection, verifySshConnection, type SshConnection } from "./ssh-connections.js";
 import { getStoredSecret, putStoredSecret } from "./providers/store.js";
 import { oneLine } from "./text.js";
 import {
@@ -855,23 +855,11 @@ export class SessionController {
       ...(opts.configuredContextWindow !== undefined ? { configuredContextWindow: opts.configuredContextWindow } : {}),
       home,
       providerId: this.providerId || undefined,
-      // A session pointed at a global SSH connection runs its bash there. The target is resolved
+      // A session pointed at a global SSH connection runs its bash there. The targets are resolved
       // on every call, never cached: a connection changed or removed while this conversation is
       // open must take effect at once, or the page and the machine commands run on disagree.
-      sshTarget: () => {
-        const id = this.store.get(this.id)?.ssh_connection_id;
-        const c = id ? getSshConnection(home, id) : null;
-        if (!c) return null;
-        const password = c.auth === "password" && c.passwordCredentialId
-          ? getStoredSecret(home, c.passwordCredentialId) ?? undefined
-          : undefined;
-        return {
-          alias: c.alias, remoteCwd: c.remoteCwd,
-          ...(c.port ? { port: c.port } : {}),
-          ...(c.privateKeyPath ? { identityFile: c.privateKeyPath } : {}),
-          ...(password ? { password } : {}),
-        };
-      },
+      sshTarget: () => this.sshRuntimeTargets()[0] ?? null,
+      sshTargets: () => this.sshRuntimeTargets(),
       providerWrapper: (provider) => this.tracedProvider(provider) ?? provider,
       // Every model call this session makes is recorded (sanitized) for the trace view.
       provider: this.tracedProvider(opts.provider),
@@ -2191,6 +2179,8 @@ export class SessionController {
       /** Working-state ledger rows currently in effect for this session's store. */
       ledger: this.activeLedger(),
       ssh_connection: info?.ssh_connection_id ? getSshConnection(this.store.home, info.ssh_connection_id) : null,
+      ssh_cwd: info?.ssh_cwd ?? null,
+      ssh_bindings: this.sshStateBindings(),
       extra_dirs: info?.extra_dirs ?? [],
       worktree: info?.worktree === true,
       worktree_branch: info?.worktree_branch ?? "",
@@ -2269,16 +2259,75 @@ export class SessionController {
     return { ok: true };
   }
 
+  /** Whether a folder override fits the connection's remote shell. */
+  private sshCwdFits(shell: SshShell | undefined, cwd: string): boolean {
+    return shell === "cmd" || shell === "powershell" ? isWindowsRemoteCwd(cwd) : isRemoteCwd(cwd);
+  }
+
+  /** The saved bindings of this session, default first, skipping connections that no longer exist. */
+  sshBindings(): Array<{ connection: SshConnection; cwd: string; isDefault: boolean }> {
+    const info = this.store.get(this.id);
+    if (!info) return [];
+    const rows: Array<{ connection: SshConnection; cwd: string; isDefault: boolean }> = [];
+    const seen = new Set<string>();
+    const add = (id: string, override: string | undefined, isDefault: boolean) => {
+      if (!id || seen.has(id)) return;
+      const connection = getSshConnection(this.store.home, id);
+      if (!connection) return;
+      seen.add(id);
+      const cwd = override && this.sshCwdFits(connection.shell, override) ? override : connection.remoteCwd;
+      rows.push({ connection, cwd, isDefault });
+    };
+    add(info.ssh_connection_id ?? "", info.ssh_cwd, true);
+    for (const extra of info.ssh_extra_connections ?? []) add(extra.connection_id, extra.cwd, false);
+    if (rows.length > 0 && !rows[0]!.isDefault) rows[0]!.isDefault = true;
+    return rows;
+  }
+
+  /** Transport targets for every bound host, default first; resolved fresh on each call. */
+  private sshRuntimeTargets(): SshTarget[] {
+    return this.sshBindings().map(({ connection: c, cwd, isDefault }) => {
+      const password = c.auth === "password" && c.passwordCredentialId
+        ? getStoredSecret(this.store.home, c.passwordCredentialId) ?? undefined
+        : undefined;
+      return {
+        id: c.id,
+        ...(c.name ? { name: c.name } : {}),
+        alias: c.alias,
+        remoteCwd: cwd,
+        ...(c.port ? { port: c.port } : {}),
+        ...(c.privateKeyPath ? { identityFile: c.privateKeyPath } : {}),
+        ...(c.shell ? { shell: c.shell } : {}),
+        ...(password ? { password } : {}),
+        isDefault,
+      };
+    });
+  }
+
+  /** A short, serialisable view of the bindings for the page's session state. */
+  sshStateBindings(): Array<{ id: string; name?: string; alias: string; remoteCwd: string; shell?: SshShell; verified: boolean; default: boolean }> {
+    return this.sshBindings().map(({ connection: c, cwd, isDefault }) => ({
+      id: c.id,
+      ...(c.name ? { name: c.name } : {}),
+      alias: c.alias,
+      remoteCwd: cwd,
+      ...(c.shell ? { shell: c.shell } : {}),
+      verified: c.verified,
+      default: isDefault,
+    }));
+  }
+
   /** The SSH hosts this computer already knows, for the session's host picker. */
   sshHosts(): { alias: string; source: string }[] {
     return listSshAliases();
   }
 
   /** Whether one host answers and runs a harmless marker command; nothing is changed there. */
-  async sshProbe(alias: string, port?: number, identityFile?: string) {
+  async sshProbe(alias: string, port?: number, identityFile?: string, shell?: SshShell) {
     return probeSshHost(alias, {
       ...(port ? { port } : {}),
       ...(identityFile ? { identityFile } : {}),
+      ...(shell ? { shell } : {}),
     });
   }
 
@@ -2286,14 +2335,109 @@ export class SessionController {
    * Points this session at an existing saved SSH connection by id, preserving its auth mode,
    * custom port and private key instead of recreating a separate entry.
    */
-  setSshById(connectionId: string): { ok: boolean; code?: string } {
-    if (!connectionId) {
-      this.store.patch(this.id, { ssh_connection_id: undefined });
-      return { ok: true };
-    }
+  setSshById(connectionId: string, cwd?: string): { ok: boolean; code?: string } {
+    if (!connectionId) return this.clearSshBindings();
     const connection = getSshConnection(this.store.home, connectionId);
     if (!connection) return { ok: false, code: "not-found" };
-    this.store.patch(this.id, { ssh_connection_id: connection.id });
+    if (cwd !== undefined && (!cwd || !this.sshCwdFits(connection.shell, cwd))) return { ok: false, code: "bad-cwd" };
+    const info = this.store.get(this.id);
+    const extra = (info?.ssh_extra_connections ?? []).find((row) => row.connection_id === connectionId);
+    const rest = (info?.ssh_extra_connections ?? []).filter((row) => row.connection_id !== connectionId);
+    const nextCwd = cwd ?? extra?.cwd;
+    this.store.patch(this.id, {
+      ssh_connection_id: connection.id,
+      ssh_cwd: nextCwd && this.sshCwdFits(connection.shell, nextCwd) ? nextCwd : undefined,
+      ssh_extra_connections: rest.length > 0 ? rest : undefined,
+    });
+    return { ok: true };
+  }
+
+  /** Binds another host to this session, or updates its folder override; the first one becomes default. */
+  addSshBinding(connectionId: string, cwd?: string): { ok: boolean; code?: string } {
+    const connection = getSshConnection(this.store.home, connectionId);
+    if (!connection) return { ok: false, code: "not-found" };
+    if (cwd !== undefined && (!cwd || !this.sshCwdFits(connection.shell, cwd))) return { ok: false, code: "bad-cwd" };
+    const info = this.store.get(this.id);
+    if (!info?.ssh_connection_id) return this.setSshById(connectionId, cwd);
+    if (info.ssh_connection_id === connectionId) return this.setSshById(connectionId, cwd);
+    const extras = [...(info.ssh_extra_connections ?? [])];
+    const at = extras.findIndex((row) => row.connection_id === connectionId);
+    const next = { connection_id: connectionId, ...(cwd ? { cwd } : {}) };
+    if (at >= 0) extras[at] = next; else extras.push(next);
+    this.store.patch(this.id, { ssh_extra_connections: extras.slice(0, 20) });
+    return { ok: true };
+  }
+
+  /** Unbinds one host; unbinding the default promotes the first remaining host, or returns to local. */
+  removeSshBinding(connectionId: string): { ok: boolean; code?: string } {
+    const info = this.store.get(this.id);
+    if (!info || (!info.ssh_connection_id && !(info.ssh_extra_connections ?? []).length)) return { ok: true };
+    const extras = info.ssh_extra_connections ?? [];
+    if (info.ssh_connection_id !== connectionId) {
+      const rest = extras.filter((row) => row.connection_id !== connectionId);
+      if (rest.length === extras.length) return { ok: false, code: "not-bound" };
+      this.store.patch(this.id, { ssh_extra_connections: rest.length > 0 ? rest : undefined });
+      return { ok: true };
+    }
+    const [next, ...rest] = extras;
+    if (!next) return this.clearSshBindings();
+    const connection = getSshConnection(this.store.home, next.connection_id);
+    if (!connection) {
+      this.store.patch(this.id, {
+        ssh_connection_id: undefined,
+        ssh_cwd: undefined,
+        ssh_extra_connections: rest.length > 0 ? rest : undefined,
+      });
+      return { ok: true };
+    }
+    this.store.patch(this.id, {
+      ssh_connection_id: connection.id,
+      ssh_cwd: next.cwd && this.sshCwdFits(connection.shell, next.cwd) ? next.cwd : undefined,
+      ssh_extra_connections: rest.length > 0 ? rest : undefined,
+    });
+    return { ok: true };
+  }
+
+  /** Makes one of the session's bound hosts its default; bash and the file tools move to it. */
+  setSshDefault(connectionId: string): { ok: boolean; code?: string } {
+    const info = this.store.get(this.id);
+    if (!info) return { ok: false, code: "not-found" };
+    if (info.ssh_connection_id === connectionId) return { ok: true };
+    const extras = info.ssh_extra_connections ?? [];
+    const chosen = extras.find((row) => row.connection_id === connectionId);
+    if (!chosen) return { ok: false, code: "not-bound" };
+    const connection = getSshConnection(this.store.home, connectionId);
+    if (!connection) return { ok: false, code: "not-found" };
+    const rest = extras.filter((row) => row.connection_id !== connectionId);
+    const previousDefault = info.ssh_connection_id
+      ? [{ connection_id: info.ssh_connection_id, ...(info.ssh_cwd ? { cwd: info.ssh_cwd } : {}) }]
+      : [];
+    const nextExtras = [...rest, ...previousDefault];
+    this.store.patch(this.id, {
+      ssh_connection_id: connection.id,
+      ssh_cwd: chosen.cwd && this.sshCwdFits(connection.shell, chosen.cwd) ? chosen.cwd : undefined,
+      ssh_extra_connections: nextExtras.length > 0 ? nextExtras : undefined,
+    });
+    return { ok: true };
+  }
+
+  /** Removes every SSH binding from this session: it runs locally again. */
+  clearSshBindings(): { ok: boolean; code?: string } {
+    this.store.patch(this.id, {
+      ssh_connection_id: undefined,
+      ssh_cwd: undefined,
+      ssh_extra_connections: undefined,
+    });
+    return { ok: true };
+  }
+
+  /** Sets or clears the default host's working-folder override for this session only. */
+  setSshCwd(cwd?: string): { ok: boolean; code?: string } {
+    const info = this.store.get(this.id);
+    const connection = info?.ssh_connection_id ? getSshConnection(this.store.home, info.ssh_connection_id) : null;
+    if (!connection) return { ok: false, code: "not-bound" };
+    if (cwd !== undefined && (!cwd || !this.sshCwdFits(connection.shell, cwd))) return { ok: false, code: "bad-cwd" };
+    this.store.patch(this.id, { ssh_cwd: cwd });
     return { ok: true };
   }
 
@@ -2304,14 +2448,17 @@ export class SessionController {
    */
   setSsh(
     alias: string, remoteCwd: string, port?: number, identityFile?: string,
-    auth?: "key" | "password", password?: string,
+    auth?: "key" | "password", password?: string, shell?: SshShell,
   ): { ok: boolean; code?: string } {
     if (!alias) {
       this.store.patch(this.id, { ssh_connection_id: undefined });
       return { ok: true };
     }
-    if (!remoteCwd || !isRemoteCwd(remoteCwd)) return { ok: false, code: "bad-cwd" };
-    const connection = ensureSshConnection(this.store.home, alias, remoteCwd, port, identityFile, auth);
+    const placeable = shell === "cmd" || shell === "powershell"
+      ? isWindowsRemoteCwd(remoteCwd)
+      : isRemoteCwd(remoteCwd);
+    if (!remoteCwd || !placeable) return { ok: false, code: "bad-cwd" };
+    const connection = ensureSshConnection(this.store.home, alias, remoteCwd, port, identityFile, auth, undefined, undefined, shell);
     if (!connection) return { ok: false, code: "bad-cwd" };
     if (auth === "password" && password) {
       try {
@@ -2320,7 +2467,7 @@ export class SessionController {
         return { ok: false, code: "bad-cwd" };
       }
     }
-    this.store.patch(this.id, { ssh_connection_id: connection.id });
+    this.store.patch(this.id, { ssh_connection_id: connection.id, ssh_cwd: undefined, ssh_extra_connections: undefined });
     return { ok: true };
   }
 
@@ -4017,7 +4164,7 @@ export class SessionController {
       if (verdict.message) return { deny: verdict.message };
       // Plan mode's refusal is the mode's own business; a credential read is refused by policy.
       return verdict.reason === "credential"
-        ? { deny: "it reads a credential file, which no permission mode allows" }
+        ? { deny: "it reads a credential file, which no permission mode allows; check metadata with stat/ls/test or ask the person instead" }
         : "deny";
     }
     const id = crypto.randomUUID();

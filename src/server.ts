@@ -42,7 +42,9 @@ import { listHooks, readHookSpecs, readUserHookRows, validateHookRows, writeUser
 import { parsePermissionRules, storedPermissionRules } from "./permission-rules.js";
 import { parseToolPolicies } from "./tool-policies.js";
 import { listSshAliases } from "./ssh-config.js";
-import { ensureSshConnection, getSshConnection, listSshConnections, removeSshConnection, updateSshConnection } from "./ssh-connections.js";
+import { ensureSshConnection, getSshConnection, listSshConnections, recordSshTest, removeSshConnection, updateSshConnection } from "./ssh-connections.js";
+import { runSshCommand } from "./ssh-transport.js";
+import { isSshShell, isRemoteCwd, isWindowsRemoteCwd } from "./ssh-transport.js";
 import { deleteStoredSecret, getStoredSecret, putStoredSecret } from "./providers/store.js";
 import {
   checkPluginUpdates,
@@ -1487,7 +1489,18 @@ export class WebHub {
     return listSshAliases();
   }
 
-  create(cwd: string | null, opts: { worktree?: boolean; sourceBranch?: string } = {}): { id: string; cwd: string; worktree?: boolean; worktree_branch?: string } {
+  create(cwd: string | null, opts: { worktree?: boolean; sourceBranch?: string; sshConnectionId?: string; sshCwd?: string } = {}): { id: string; cwd: string; worktree?: boolean; worktree_branch?: string } {
+    // A drafted SSH connection is validated before anything is created, so a stale pick
+    // cannot half-create a session bound to a host that no longer exists.
+    const drafted = opts.sshConnectionId !== undefined ? getSshConnection(this.store.home, opts.sshConnectionId) : null;
+    if (opts.sshConnectionId !== undefined && !drafted) {
+      throw httpError(404, "That SSH connection was not found.");
+    }
+    if (opts.sshCwd !== undefined) {
+      if (!drafted) throw httpError(400, "A folder override needs an SSH connection.");
+      const fits = drafted.shell === "cmd" || drafted.shell === "powershell" ? isWindowsRemoteCwd(opts.sshCwd) : isRemoteCwd(opts.sshCwd);
+      if (!fits) throw httpError(400, "The folder on that host must be an absolute path for its shell.");
+    }
     // The record keeps an absolute path; the routes validate it before this point.
     let workdir = cwd === null ? "" : path.resolve(cwd);
     let worktree: { branch: string; dir: string; project: string } | null = null;
@@ -1509,6 +1522,12 @@ export class WebHub {
     }
     const record = this.store.create(workdir, worktree ? worktree.project : cwd === null ? null : workdir);
     if (worktree) this.store.patch(record.id, { worktree: true, worktree_branch: worktree.branch });
+    if (opts.sshConnectionId !== undefined) {
+      this.store.patch(record.id, {
+        ssh_connection_id: opts.sshConnectionId,
+        ...(opts.sshCwd ? { ssh_cwd: opts.sshCwd } : {}),
+      });
+    }
     this.invalidateSessionFolders();
     return {
       id: record.id,
@@ -3046,14 +3065,27 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       if (data.worktree !== undefined && typeof data.worktree !== "boolean") {
         return json(res, 400, { error: "worktree must be a boolean." });
       }
+      const sshConnectionId = typeof data.ssh_connection_id === "string" && data.ssh_connection_id
+        ? data.ssh_connection_id
+        : undefined;
+      const sshCwd = typeof data.ssh_cwd === "string" && data.ssh_cwd ? data.ssh_cwd : undefined;
       try {
-        return json(res, 200, hub.create(check.cwd, { worktree: data.worktree === true }));
+        return json(res, 200, hub.create(check.cwd, { worktree: data.worktree === true, sshConnectionId, sshCwd }));
       } catch (err) {
         const status = (err as { status?: unknown }).status;
         return json(res, typeof status === "number" ? status : 500, { error: err instanceof Error ? err.message : String(err) });
       }
     }
-    return json(res, 200, hub.create(null));
+    const sshConnectionId = typeof data.ssh_connection_id === "string" && data.ssh_connection_id
+      ? data.ssh_connection_id
+      : undefined;
+    const sshCwd = typeof data.ssh_cwd === "string" && data.ssh_cwd ? data.ssh_cwd : undefined;
+    try {
+      return json(res, 200, hub.create(null, { sshConnectionId, sshCwd }));
+    } catch (err) {
+      const status = (err as { status?: unknown }).status;
+      return json(res, typeof status === "number" ? status : 500, { error: err instanceof Error ? err.message : String(err) });
+    }
   }
   if (parts.join("/") === "api/projects") {
     const chosen = String(data.path ?? "");
@@ -3820,10 +3852,11 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
   if (parts[0] === "api" && parts[1] === "sessions" && parts.length === 5 && parts[3] === "ssh") {
     const c = session(parts[2]);
     if (parts[4] === "set") {
+      const cwd = typeof data.remote_cwd === "string" && data.remote_cwd ? data.remote_cwd : undefined;
       if (typeof data.connection_id === "string") {
-        const result = c.setSshById(data.connection_id);
+        const result = c.setSshById(data.connection_id, cwd);
         if (result.ok) return json(res, 200, { ok: true, state: c.state() });
-        return json(res, 404, { ok: false, code: result.code, error: "No such SSH connection." });
+        return json(res, result.code === "bad-cwd" ? 400 : 404, { ok: false, code: result.code, error: result.code === "bad-cwd" ? "The folder does not fit that host's shell." : "No such SSH connection." });
       }
       const alias = typeof data.alias === "string" ? data.alias : "";
       const remoteCwd = typeof data.remote_cwd === "string" ? data.remote_cwd : "";
@@ -3836,6 +3869,29 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       );
       if (result.ok) return json(res, 200, { ok: true, state: c.state() });
       return json(res, 400, { ok: false, code: result.code, error: "The folder on that host must be an absolute path." });
+    }
+    if (parts[4] === "add") {
+      const id = typeof data.connection_id === "string" ? data.connection_id : "";
+      const cwd = typeof data.remote_cwd === "string" && data.remote_cwd ? data.remote_cwd : undefined;
+      const result = c.addSshBinding(id, cwd);
+      if (result.ok) return json(res, 200, { ok: true, state: c.state() });
+      return json(res, result.code === "bad-cwd" ? 400 : 404, { ok: false, code: result.code, error: result.code === "bad-cwd" ? "The folder does not fit that host's shell." : "No such SSH connection." });
+    }
+    if (parts[4] === "remove" || parts[4] === "default") {
+      const id = typeof data.connection_id === "string" ? data.connection_id : "";
+      const result = parts[4] === "remove" ? c.removeSshBinding(id) : c.setSshDefault(id);
+      if (result.ok) return json(res, 200, { ok: true, state: c.state() });
+      return json(res, result.code === "not-bound" ? 400 : 404, { ok: false, code: result.code, error: "That host is not bound to this session." });
+    }
+    if (parts[4] === "clear") {
+      c.clearSshBindings();
+      return json(res, 200, { ok: true, state: c.state() });
+    }
+    if (parts[4] === "cwd") {
+      const cwd = typeof data.remote_cwd === "string" && data.remote_cwd ? data.remote_cwd : undefined;
+      const result = c.setSshCwd(cwd);
+      if (result.ok) return json(res, 200, { ok: true, state: c.state() });
+      return json(res, result.code === "not-bound" ? 409 : 400, { ok: false, code: result.code, error: result.code === "not-bound" ? "Bind a host first." : "The folder does not fit that host's shell." });
     }
     if (parts[4] === "probe") {
       const alias = typeof data.alias === "string" ? data.alias : "";
@@ -4171,13 +4227,22 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     const remoteCwd = typeof data.remote_cwd === "string" ? data.remote_cwd : "";
     const portRaw = typeof data.port === "number" ? data.port : undefined;
     const auth = data.auth === "password" ? "password" : undefined;
-    const connection = ensureSshConnection(
+    const shell = isSshShell(data.shell) ? data.shell : data.shell === undefined ? undefined : "invalid" as never;
+    let connection = ensureSshConnection(
       hub.store.home, alias, remoteCwd, portRaw,
       typeof data.identity_file === "string" ? data.identity_file : undefined,
       auth, undefined,
       typeof data.name === "string" ? data.name : undefined,
+      shell,
     );
     if (!connection) return json(res, 400, { error: "That host name or folder cannot be saved: the folder must be an absolute path on the host." });
+    const metadata: Record<string, unknown> = {};
+    if (typeof data.group === "string") metadata.group = data.group;
+    if (Array.isArray(data.tags)) metadata.tags = data.tags;
+    if (typeof data.note === "string") metadata.note = data.note;
+    if (Object.keys(metadata).length > 0) {
+      connection = updateSshConnection(hub.store.home, connection.id, metadata) ?? connection;
+    }
     try {
       if (auth === "password" && typeof data.password === "string" && data.password) {
         putStoredSecret(hub.store.home, connection.passwordCredentialId ?? connection.id, data.password);
@@ -4198,6 +4263,10 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       ...(typeof data.port === "number" ? { port: data.port } : {}),
       ...(typeof data.identity_file === "string" ? { privateKeyPath: data.identity_file } : {}),
       ...(data.auth === "password" || data.auth === "key" ? { auth: data.auth } : {}),
+      ...(isSshShell(data.shell) ? { shell: data.shell } : {}),
+      ...(typeof data.group === "string" ? { group: data.group } : {}),
+      ...(Array.isArray(data.tags) ? { tags: data.tags } : {}),
+      ...(typeof data.note === "string" ? { note: data.note } : {}),
     });
     if (!updated) return json(res, 400, { error: "The new destination, port, key path, or folder cannot be saved." });
     try {
@@ -4222,11 +4291,35 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     const result = await probeSshHost(connection.alias, {
       ...(connection.port ? { port: connection.port } : {}),
       ...(connection.privateKeyPath ? { identityFile: connection.privateKeyPath } : {}),
+      ...(connection.shell ? { shell: connection.shell } : {}),
       ...(connection.auth === "password" && connection.passwordCredentialId
         ? { password: getStoredSecret(hub.store.home, connection.passwordCredentialId) ?? undefined }
         : {}),
     });
-    return json(res, 200, result);
+    const updated = recordSshTest(hub.store.home, id, result.status, "detail" in result && typeof result.detail === "string" ? result.detail : undefined);
+    return json(res, 200, { ...result, ...(updated ? { connection: updated } : {}) });
+  }
+  // One temporary command on a saved connection from its settings console, with the
+  // connection's own credentials and shell. Output is returned as one bounded result.
+  if (parts.join("/") === "api/ssh-connections/run") {
+    const id = typeof data.id === "string" ? data.id : "";
+    const connection = id ? getSshConnection(hub.store.home, id) : null;
+    if (!connection) return json(res, 404, { error: "No such connection." });
+    const command = typeof data.command === "string" ? data.command.trim() : "";
+    if (!command) return json(res, 400, { error: "A command is required." });
+    const timeoutS = typeof data.timeout_s === "number" && Number.isFinite(data.timeout_s) && data.timeout_s > 0
+      ? Math.min(60, Math.max(1, data.timeout_s))
+      : 20;
+    const result = await runSshCommand(connection.alias, connection.remoteCwd, command, {
+      ...(connection.port ? { port: connection.port } : {}),
+      ...(connection.privateKeyPath ? { identityFile: connection.privateKeyPath } : {}),
+      ...(connection.shell ? { shell: connection.shell } : {}),
+      ...(connection.auth === "password" && connection.passwordCredentialId
+        ? { password: getStoredSecret(hub.store.home, connection.passwordCredentialId) ?? undefined }
+        : {}),
+      timeoutMs: timeoutS * 1000,
+    });
+    return json(res, 200, { ...result, ok: result.outcome === "completed" && result.exitCode === 0 });
   }
   if (parts.join("/") === "api/ssh-connections/drop") {
     const id = typeof data.id === "string" ? data.id : "";

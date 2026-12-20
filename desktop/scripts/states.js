@@ -59,7 +59,11 @@ async function runStates(win) {
   };
 
   const steps = [];
+  // NEXON_STATES_STEPS=sshDraft,contextAnchor runs only the named steps: a focused check of one
+  // area does not have to wait out every unrelated step in the full walk.
+  const only = (process.env.NEXON_STATES_STEPS || "").split(",").map((name) => name.trim()).filter(Boolean);
   const step = async (name, run) => {
+    if (only.length > 0 && !only.includes(name)) return { step: name, skipped: true };
     const started = Date.now();
     try {
       const result = await run();
@@ -403,6 +407,109 @@ async function runStates(win) {
       ok: made !== null && opened && track && slider?.levels === "off high max" && slider.stops === 3 && slider.most === "3"
         && slider.level === "high" && slider.dimmed === false && hint === "",
       made, opened, track, slider, hint,
+    };
+  });
+
+  // On the blank page the SSH pick is a draft: it names the trigger, then binds the
+  // conversation the first words make. The scripted answer is the empty-reply state on
+  // purpose: it makes no tool call, so the fake host is never contacted.
+  await step("sshDraft", async () => {
+    if (!process.env.NEXON_HOME) return { ok: false, skipped: "NEXON_HOME is not set, so the step would write into the real home" };
+    const longName = "Production Database Server With An Extremely Long Display Name For Overflow Check";
+    const made = await js(`fetch('/api/ssh-connections', { method: 'POST', headers: { 'Content-Type': 'application/json' }, `
+      + `body: JSON.stringify({ name: ${JSON.stringify(longName)}, alias: 'deploy@long-host.example.invalid', remote_cwd: '/srv/a/very/long/remote/working/directory/path/that/must/not/leak/into/the/trigger', port: 2222 }) })`
+      + `.then(async r => ({ status: r.status, body: await r.json().catch(() => ({})) }))`);
+    const connectionId = made?.body?.connection?.id ?? null;
+    // The saved name is capped at 80 characters; the long test name is longer on purpose.
+    const storedName = made?.body?.connection?.name ?? longName;
+    await key("n", { modifiers: ["control"] });
+    const blank = await wait("document.querySelector('[data-testid=empty-state]')", 8000);
+    await sleep(500);
+    const opened = await js(`(() => { const b = document.querySelector('[data-testid=ssh-picker-button]'); if (!b) return false; b.click(); return true; })()`);
+    const hostReady = await wait("document.querySelector('[data-testid=ssh-host]')", 8000);
+    await sleep(300);
+    const triggerOpened = await js(`(() => { const b = document.querySelector('[data-testid=ssh-host]'); if (!b) return false; b.click(); return true; })()`);
+    const optionReady = await wait(`document.querySelector('[role=option][data-listbox-id="${connectionId}"]')`, 8000);
+    const option = await js(`(() => { const o = document.querySelector('[role=option][data-listbox-id="${connectionId}"]'); `
+      + `if (!o) return null; const r = o.getBoundingClientRect(); const lines = [...o.querySelectorAll('span')].map(n => (n.textContent || '').trim()).filter(Boolean); `
+      + `return { text: (o.textContent || '').replace(/\\s+/g, ' ').trim(), lines, width: Math.round(r.width), height: Math.round(r.height) }; })()`);
+    const picked = await js(`(() => { const o = document.querySelector('[role=option][data-listbox-id="${connectionId}"]'); if (!o) return false; o.click(); return true; })()`);
+    const trigger = await js(`(() => { const b = document.querySelector('[data-testid=ssh-picker-button]'); `
+      + `return b ? { text: (b.textContent || '').replace(/\\s+/g, ' ').trim(), label: b.getAttribute('aria-label') || '', width: Math.round(b.getBoundingClientRect().width) } : null; })()`);
+    const triggerNamed = await wait(`(document.querySelector('[data-testid=ssh-picker-button]')?.textContent || '').includes(${JSON.stringify(longName.slice(0, 24))})`, 5000);
+    await js(`(() => { const field = document.querySelector('textarea'); if (!field) return false; `
+      + `const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set; `
+      + `set.call(field, 'nexon-state-empty-reply'); field.dispatchEvent(new Event('input', { bubbles: true })); `
+      + `document.querySelector('form button[type=submit]')?.click(); return true; })()`);
+    // The binding is written when the session is created; the scripted turn itself is not
+    // what this step checks, so it only waits for the new session to appear.
+    const settledTurn = await wait("Boolean(location.hash.slice(1))", 8000);
+    await sleep(500);
+    const bound = await js(`(async () => { const id = location.hash.slice(1); if (!id) return null; `
+      + `const data = await fetch('/api/sessions/' + encodeURIComponent(id), { cache: 'no-store' }).then(r => r.json()).catch(() => null); `
+      + `const c = data?.state?.ssh_connection ?? null; return c ? { id: c.id ?? '', name: c.name ?? '', alias: c.alias ?? '', remoteCwd: c.remoteCwd ?? '' } : null; })()`);
+    const hashId = await js("location.hash.slice(1)");
+    return {
+      ok: made?.status === 200 && Boolean(connectionId) && blank && opened && hostReady && triggerOpened && optionReady && picked
+        && triggerNamed && settledTurn && bound?.id === connectionId && bound?.name === storedName
+        && trigger?.text === storedName && !trigger.text.includes("deploy@") && !trigger.text.includes("/srv/")
+        && (option?.lines?.[0] ?? "").startsWith(storedName) && (option?.text ?? "").includes("/srv/a/very/long")
+        && option.width <= 340,
+      madeStatus: made?.status ?? null, connectionId, blank, opened, hostReady, triggerOpened, optionReady, option, picked, trigger, triggerNamed,
+      settledTurn, hashId, bound,
+    };
+  });
+
+  // The context pill and the percentage inside it stay in place while the panel opens and
+  // closes: neither the trigger nor the open header may shift it by 2px or more.
+  await step("contextAnchor", async () => {
+    await say("nexon-state-empty-reply");
+    const found = await wait(`(() => { const b = [...document.querySelectorAll('main button')].find(n => /^(Context window:|上下文窗口：)/.test(n.getAttribute('aria-label') || '') && n.getAttribute('aria-expanded') === 'false'); if (!b) return false; const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0; })()`, 15000);
+    const read = () => js(`(() => { const all = [...document.querySelectorAll('main button')]; `
+      + `const trigger = all.find(n => /^(Context window:|上下文窗口：)/.test(n.getAttribute('aria-label') || '') && n.getAttribute('aria-expanded') === 'false'); `
+      + `const header = all.find(n => /^(Hide context breakdown|隐藏上下文明细)$/.test(n.getAttribute('aria-label') || '')); `
+      + `const box = (el) => { if (!el) return null; const r = el.getBoundingClientRect(); const span = [...el.querySelectorAll('span')].find(n => /%$/.test((n.textContent || '').trim())); const sr = span?.getBoundingClientRect(); `
+      + `return { left: Math.round(r.left * 10) / 10, top: Math.round(r.top * 10) / 10, width: Math.round(r.width * 10) / 10, height: Math.round(r.height * 10) / 10, text: (el.textContent || '').replace(/\\s+/g, ' ').trim(), `
+      + `percent: sr ? { cx: Math.round((sr.left + sr.width / 2) * 10) / 10, cy: Math.round((sr.top + sr.height / 2) * 10) / 10, text: (span.textContent || '').trim() } : null }; }; `
+      + `return { trigger: box(trigger), header: box(header), open: Boolean(header) }; })()`);
+    const center = (box) => box?.percent ? { x: box.percent.cx, y: box.percent.cy } : null;
+    const drift = [];
+    let before = await read();
+    let maxDrift = 0;
+    let openedCount = 0;
+    let closedCount = 0;
+    let panelSeen = false;
+    const clickTrigger = () => js(`(() => { const b = [...document.querySelectorAll('main button')].find(n => /^(Context window:|上下文窗口：)/.test(n.getAttribute('aria-label') || '') && n.getAttribute('aria-expanded') === 'false'); if (!b) return false; b.click(); return true; })()`);
+    const clickHeader = () => js(`(() => { const b = [...document.querySelectorAll('main button')].find(n => /^(Hide context breakdown|隐藏上下文明细)$/.test(n.getAttribute('aria-label') || '')); if (!b) return false; b.click(); return true; })()`);
+    for (let round = 0; round < 3; round += 1) {
+      const opened = await clickTrigger();
+      if (opened) openedCount += 1;
+      await sleep(70);
+      const duringOpen = await read();
+      if (duringOpen.header) panelSeen = true;
+      const c1 = center(duringOpen.trigger) || center(duringOpen.header);
+      const c0 = center(before.trigger);
+      if (c1 && c0) maxDrift = Math.max(maxDrift, Math.abs(c1.x - c0.x), Math.abs(c1.y - c0.y));
+      await sleep(450);
+      const openState = await read();
+      if (openState.header) panelSeen = true;
+      const c2 = center(openState.header);
+      if (c2 && c0) maxDrift = Math.max(maxDrift, Math.abs(c2.x - c0.x), Math.abs(c2.y - c0.y));
+      const closed = await clickHeader();
+      if (closed) closedCount += 1;
+      await sleep(70);
+      const duringClose = await read();
+      const c3 = center(duringClose.header) || center(duringClose.trigger);
+      if (c3 && c0) maxDrift = Math.max(maxDrift, Math.abs(c3.x - c0.x), Math.abs(c3.y - c0.y));
+      await sleep(450);
+      before = await read();
+      const c4 = center(before.trigger);
+      if (c4 && c0) maxDrift = Math.max(maxDrift, Math.abs(c4.x - c0.x), Math.abs(c4.y - c0.y));
+      drift.push({ round, opened, closed, duringOpen: Boolean(duringOpen.header), open: Boolean(openState.header), duringCloseOpen: Boolean(duringClose.header), after: Boolean(before.trigger) });
+    }
+    return {
+      ok: found && openedCount === 3 && closedCount === 3 && panelSeen && maxDrift < 0.6,
+      found, openedCount, closedCount, panelSeen, maxDrift, drift, final: before,
     };
   });
 

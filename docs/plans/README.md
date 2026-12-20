@@ -51,6 +51,7 @@
 | [runtime-and-shell-borrowings.md](runtime-and-shell-borrowings.md) | 运行时与外壳：吸收一批外部做法 | draft |
 | [runtime-host-hardening.md](runtime-host-hardening.md) | 本地服务与守护进程：两处加固 | done |
 | [session-id-sharing.md](session-id-sharing.md) | 会话 ID 与跨会话读取 | active |
+| [ssh-and-harness-polish.md](ssh-and-harness-polish.md) | SSH 配置补全、选择框与上下文动画、Harness 工程提优 | draft |
 | [settings-completeness.md](settings-completeness.md) | 设置功能完整度：补齐审查发现的缺口 | draft |
 | [settings-window.md](settings-window.md) | 设置窗口重做（对齐参考应用的侧栏页面 + 卡片行） | active |
 | [steering-queue.md](steering-queue.md) | 运行中插话与排队消息 | active |

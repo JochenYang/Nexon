@@ -63,6 +63,32 @@ export function isSshDestination(value: string): boolean {
   return DESTINATION.test(value) && !value.startsWith("-");
 }
 
+/** The shell a remote connection runs its commands in; absent on a connection means POSIX. */
+export type SshShell = "posix" | "cmd" | "powershell";
+
+export const SSH_SHELLS: readonly SshShell[] = ["posix", "cmd", "powershell"];
+
+/** Whether a value names a remote shell this client knows how to drive. */
+export function isSshShell(value: unknown): value is SshShell {
+  return value === "posix" || value === "cmd" || value === "powershell";
+}
+
+/** One resolved remote host a session may run on, with the transport fields it needs. */
+export interface SshTarget {
+  /** Saved connection id, when the target came from the connection registry. */
+  id?: string;
+  /** Display name of the connection, for prompts and the `host` tool argument. */
+  name?: string;
+  alias: string;
+  remoteCwd: string;
+  port?: number;
+  identityFile?: string;
+  password?: string;
+  shell?: SshShell;
+  /** True for the session's default host: bash and the file tools use it. */
+  isDefault?: boolean;
+}
+
 export interface SshTransportOptions {
   /** Program to run for `ssh`; by default the one on PATH. */
   sshPath?: string;
@@ -84,6 +110,8 @@ export interface SshTransportOptions {
   timeoutMs?: number;
   /** Stops the invocation: the local `ssh` process is ended, and the remote command with it if it is still starting. */
   signal?: AbortSignal;
+  /** The shell the far side runs the command in; absent (or unsettled) means POSIX. */
+  shell?: SshShell;
   /** Overrides how `ssh` is run; the seam tests use, and the one a future session transport shares. */
   runner?: SshRunner;
 }
@@ -141,15 +169,41 @@ export function isRemoteCwd(value: string): boolean {
   return typeof value === "string" && value.startsWith("/") && !hasControls(value);
 }
 
+/** Whether a path can be a remote working directory on a Windows shell (cmd / PowerShell). */
+export function isWindowsRemoteCwd(value: string): boolean {
+  return typeof value === "string" && /^[A-Za-z]:[\\/]/.test(value) && !hasControls(value);
+}
+
 /** Wraps a string as one POSIX shell word. */
 export function posixQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
-/** The one remote command line that runs `command` in `remoteCwd`; null when either cannot be placed. */
-export function buildRemoteCommand(remoteCwd: string, command: string): string | null {
-  if (!isRemoteCwd(remoteCwd)) return null;
+/** Wraps a string as one cmd word: double quotes, embedded quotes doubled per cmd rules. */
+export function cmdQuote(value: string): string {
+  return `"${value.replace(/"/g, '""')}"`;
+}
+
+/** Wraps a string as one PowerShell single-quoted word. */
+export function powershellQuote(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
+/**
+ * The one remote command line that runs `command` in `remoteCwd` under `shell`;
+ * null when either cannot be placed. POSIX keeps its historical spelling byte for byte.
+ */
+export function buildRemoteCommand(remoteCwd: string, command: string, shell: SshShell = "posix"): string | null {
   if (typeof command !== "string" || !command.trim() || command.length > MAX_COMMAND_CHARS || command.includes("\0")) return null;
+  if (shell === "cmd") {
+    if (!isWindowsRemoteCwd(remoteCwd)) return null;
+    return `cd /d ${cmdQuote(remoteCwd)} && ${command}`;
+  }
+  if (shell === "powershell") {
+    if (!isWindowsRemoteCwd(remoteCwd)) return null;
+    return `Set-Location -LiteralPath ${powershellQuote(remoteCwd)}; ${command}`;
+  }
+  if (!isRemoteCwd(remoteCwd)) return null;
   return `cd -- ${posixQuote(remoteCwd)} && exec bash -lc ${posixQuote(command)}`;
 }
 
@@ -290,10 +344,12 @@ export async function runSshCommand(
   options: SshTransportOptions = {},
 ): Promise<SshRunResult> {
   if (!isSshDestination(alias)) return invalidResult(`"${alias}" is not a destination ssh would accept`);
-  const remote = buildRemoteCommand(remoteCwd, command);
+  const shell = isSshShell(options.shell) ? options.shell : "posix";
+  const remote = buildRemoteCommand(remoteCwd, command, shell);
   if (remote === null) {
+    const placeable = shell === "posix" ? isRemoteCwd(remoteCwd) : isWindowsRemoteCwd(remoteCwd);
     return invalidResult(
-      !isRemoteCwd(remoteCwd)
+      !placeable
         ? "the remote folder must be an absolute path on the host"
         : "the command is empty or too long to send",
     );
@@ -465,7 +521,13 @@ export async function probeSshHost(alias: string, options: SshTransportOptions =
   });
   if (!isSshDestination(alias)) return done("invalid", "", "", `"${alias}" is not a destination ssh would accept`);
   const timeoutMs = clampTimeout(options.timeoutMs, DEFAULT_PROBE_TIMEOUT_MS, MAX_PROBE_TIMEOUT_MS);
-  const result = await runSshCommand(alias, "/", `printf '%s\\n' '${SSH_PROBE_MARKER}'`, {
+  const shell = isSshShell(options.shell) ? options.shell : "posix";
+  // The marker must be printed by the shell itself: POSIX printf, cmd echo, PowerShell Write-Output.
+  const probeCommand = shell === "cmd" ? `echo ${SSH_PROBE_MARKER}`
+    : shell === "powershell" ? `Write-Output '${SSH_PROBE_MARKER}'`
+    : `printf '%s\\n' '${SSH_PROBE_MARKER}'`;
+  const probeCwd = shell === "posix" ? "/" : "C:\\";
+  const result = await runSshCommand(alias, probeCwd, probeCommand, {
     ...options,
     timeoutMs,
   });
