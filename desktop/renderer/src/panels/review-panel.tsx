@@ -32,6 +32,7 @@ import {
   ChevronsUpDown,
   Columns2,
   ExternalLink,
+  GitBranch,
   Inbox,
   Loader2,
   Lock,
@@ -165,10 +166,15 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, focusFile 
     reviewExpandedCache.set(expandedScope, expanded);
   }, [expandedScope, expanded]);
   const [busy, setBusy] = useState<string | null>(null);
+  const busyRef = useRef<string | null>(null);
+  busyRef.current = busy;
   const [note, setNote] = useState<string | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   const [commitMode, setCommitMode] = useState<"staged" | "all" | null>(null);
   const [commitMessage, setCommitMessage] = useState("");
+  const [graphOpen, setGraphOpen] = useState(false);
+  const [graphText, setGraphText] = useState<string | null>(null);
+  const [graphLoading, setGraphLoading] = useState(false);
   const sourceRef = useRef(source);
   sourceRef.current = source;
 
@@ -252,6 +258,21 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, focusFile 
     seenRefresh.current = refreshKey;
     reloadAll();
   }, [refreshKey, reloadAll]);
+
+  // A model or a terminal can stage or commit without a conversation event, so the panel
+  // re-reads its sources while it is visible; the reads keep the current list on screen.
+  useEffect(() => {
+    setGraphOpen(false);
+    setGraphText(null);
+  }, [cwd]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== "visible" || busyRef.current !== null) return;
+      reloadAll();
+    }, 8000);
+    return () => window.clearInterval(timer);
+  }, [reloadAll]);
 
   useEffect(() => {
     if (!note) return;
@@ -441,6 +462,26 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, focusFile 
         >
           {busy === "refresh" ? <Loader2 className="size-icon-s animate-spin motion-reduce:animate-none" aria-hidden="true" /> : <RefreshCw className="size-icon-s" aria-hidden="true" />}
         </IconButton>
+        {hasAnyRepo ? (
+          <IconButton
+            label={t("reviewGraph")}
+            onClick={() => {
+              const next = !graphOpen;
+              setGraphOpen(next);
+              if (!next) return;
+              setGraphText(null);
+              setGraphLoading(true);
+              void api.gitGraph(cwd)
+                .then((answer) => setGraphText(answer.ok ? answer.text : answer.error))
+                .catch((error: unknown) => setGraphText(error instanceof Error ? error.message : String(error)))
+                .finally(() => setGraphLoading(false));
+            }}
+            testId="review-graph"
+            className="size-7 shrink-0"
+          >
+            {graphLoading ? <Loader2 className="size-icon-s animate-spin motion-reduce:animate-none" aria-hidden="true" /> : <GitBranch className="size-icon-s" aria-hidden="true" />}
+          </IconButton>
+        ) : null}
 
         {hasAnyRepo ? (
           <div className="ml-1 flex shrink-0 items-center overflow-hidden rounded-full bg-[#2563eb] text-white" data-testid="review-commit-split">
@@ -518,6 +559,25 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, focusFile 
           </DropdownMenuContent>
         </DropdownMenu>
       </div>
+
+      {graphOpen ? (
+        <div className="shrink-0 border-b border-border bg-muted/25 px-3 py-2" data-testid="review-git-graph">
+          <div className="mb-1 flex items-center justify-between gap-2">
+            <span className="text-caption font-medium text-foreground">{t("reviewGraph")}</span>
+            <IconButton
+              label={t("cancel")}
+              onClick={() => setGraphOpen(false)}
+              testId="review-graph-close"
+              className="size-5"
+            >
+              <X className="size-3" aria-hidden="true" />
+            </IconButton>
+          </div>
+          <pre className="max-h-64 overflow-auto whitespace-pre rounded-md bg-background p-2 font-mono text-caption text-foreground">
+            {graphText ?? ""}
+          </pre>
+        </div>
+      ) : null}
 
       {commitMode ? (
         <form

@@ -121,7 +121,6 @@ test("the prompt and environment list every bound host and the remote tools reso
   const agent = new Agent({
     sessionDir: path.join(dir, "s"), task: "go", provider,
     configOverride: { workdir: path.join(dir, "work"), maxTurns: 3, stallThreshold: 0 },
-    sshTarget: () => targets[0]!,
     sshTargets: () => targets,
   });
   try {
@@ -130,10 +129,11 @@ test("the prompt and environment list every bound host and the remote tools reso
       return fn?.name ?? "";
     });
     await agent.run();
-    assert.ok(system.includes("This conversation has 2 SSH hosts"));
+    assert.ok(system.includes("This conversation has 2 SSH hosts bound"));
     assert.ok(system.includes('- default: Alpha ("a@host-a.example"), starting in /srv/a'));
     assert.ok(system.includes('- Beta ("b@host-b.example"), starting in /srv/b'));
     assert.ok(system.includes("ssh_exec, ssh_read and ssh_write"));
+    assert.ok(system.includes("Bash and the built-in file tools stay on this computer"));
     assert.ok(tools.includes("ssh_exec") && tools.includes("ssh_read") && tools.includes("ssh_write"));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -143,6 +143,35 @@ test("the prompt and environment list every bound host and the remote tools reso
   assert.equal(resolveSshHost(targets, "id-b").target?.name, "Beta");
   assert.equal(resolveSshHost(targets, "host-b.example").target?.id, "id-b");
   assert.match(resolveSshHost(targets, "missing").error ?? "", /Bound hosts: Alpha, Beta/);
+});
+
+test("a bound SSH host does not take over local bash or file tools", async () => {
+  const dir = tmp("nexon-ssh-local-bash-");
+  let call = 0;
+  let toolText = "";
+  const provider: Provider = {
+    async chat(messages: ChatMessage[]): Promise<ModelReply> {
+      call += 1;
+      if (call === 1) {
+        return { content: null, toolCalls: [{ id: "b1", name: "bash", arguments: { command: "echo local-only-marker", description: "prove local execution" } }], usage };
+      }
+      const lastTool = [...messages].reverse().find((message) => message.role === "tool");
+      toolText = String(lastTool?.content ?? "");
+      return { content: "done", toolCalls: [], usage };
+    },
+  };
+  const agent = new Agent({
+    sessionDir: path.join(dir, "s"), task: "go", provider,
+    configOverride: { workdir: dir, maxTurns: 4, stallThreshold: 0 },
+    sshTargets: () => [{ id: "a", name: "Alpha", alias: "a@host-a.example", remoteCwd: "/srv/a", isDefault: true }],
+  });
+  try {
+    await agent.run();
+    assert.match(toolText, /local-only-marker/);
+    assert.doesNotMatch(toolText, /ssh|connection/i);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("remote tool policy follows the same credential and mode rules", () => {

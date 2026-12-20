@@ -813,6 +813,282 @@ export function parseQualified(name: string): { server: string; tool: string } |
 }
 
 // ---------------------------------------------------------------------------
+// Reconnect backoff and reversible tool registration
+// ---------------------------------------------------------------------------
+
+/** Exponential retry policy for a server that dropped after it was ready. */
+export interface McpReconnectPolicy {
+  /** Wait before the first retry. */
+  baseDelayMs: number;
+  /** Ceiling for one wait. */
+  maxDelayMs: number;
+  /** Growth per failed attempt. */
+  factor: number;
+  /** Retries after one drop before the server is left failed. */
+  maxRetries: number;
+}
+
+const DEFAULT_MCP_RECONNECT_POLICY: McpReconnectPolicy = Object.freeze({
+  baseDelayMs: 1_000,
+  maxDelayMs: 30_000,
+  factor: 2,
+  maxRetries: 5,
+});
+
+export interface McpReconnectAttempt {
+  attempt: number;
+  delayMs: number;
+}
+
+/** Resolves and validates a reconnect policy once, naming the field a bad value breaks. */
+export function resolveMcpReconnectPolicy(overrides?: Partial<McpReconnectPolicy>): McpReconnectPolicy {
+  const policy = { ...DEFAULT_MCP_RECONNECT_POLICY, ...overrides };
+  const finitePositive = (value: number): boolean => typeof value === "number" && Number.isFinite(value) && value > 0;
+  if (!finitePositive(policy.baseDelayMs)) {
+    throw new RangeError("mcp reconnect policy: baseDelayMs must be a positive finite number");
+  }
+  if (!finitePositive(policy.maxDelayMs)) {
+    throw new RangeError("mcp reconnect policy: maxDelayMs must be a positive finite number");
+  }
+  if (policy.maxDelayMs < policy.baseDelayMs) {
+    throw new RangeError("mcp reconnect policy: maxDelayMs must be at least baseDelayMs");
+  }
+  if (typeof policy.factor !== "number" || !Number.isFinite(policy.factor) || policy.factor < 1) {
+    throw new RangeError("mcp reconnect policy: factor must be a finite number of at least 1");
+  }
+  if (!Number.isInteger(policy.maxRetries) || policy.maxRetries < 0) {
+    throw new RangeError("mcp reconnect policy: maxRetries must be a non-negative integer");
+  }
+  return policy;
+}
+
+/** The wait before 1-based reconnect attempt `attempt`, growing exponentially up to the cap. */
+export function mcpReconnectDelayMs(attempt: number, policy?: Partial<McpReconnectPolicy>): number {
+  const resolved = resolveMcpReconnectPolicy(policy);
+  if (!Number.isInteger(attempt) || attempt < 1) {
+    throw new RangeError("mcp reconnect attempt must be a positive integer");
+  }
+  const raw = resolved.baseDelayMs * Math.pow(resolved.factor, attempt - 1);
+  return Math.min(resolved.maxDelayMs, Math.round(raw));
+}
+
+/**
+ * The retry state for one server after it drops. A successful connection resets it, so a
+ * later drop starts again at the first delay instead of inheriting an old attempt count.
+ */
+export class McpReconnectBackoff {
+  readonly policy: McpReconnectPolicy;
+  private failures = 0;
+
+  constructor(policy?: Partial<McpReconnectPolicy>) {
+    this.policy = resolveMcpReconnectPolicy(policy);
+  }
+
+  /** Record one failed attempt and return its wait, or null once retries are exhausted. */
+  next(): McpReconnectAttempt | null {
+    if (this.failures >= this.policy.maxRetries) return null;
+    this.failures += 1;
+    return { attempt: this.failures, delayMs: mcpReconnectDelayMs(this.failures, this.policy) };
+  }
+
+  /** A connection succeeded: the next drop starts again at attempt 1. */
+  reset(): void {
+    this.failures = 0;
+  }
+
+  get attempts(): number {
+    return this.failures;
+  }
+
+  get exhausted(): boolean {
+    return this.failures >= this.policy.maxRetries;
+  }
+}
+
+/**
+ * A reversible tool registration. `replace` revokes the previous set before registering the
+ * new one, so a reconnect cannot leave both old and new tools offered, and `dispose` revokes
+ * everything once (a later replace is refused).
+ */
+export interface ToolRegistration<T> {
+  tools(): readonly T[];
+  /** Replace the registered set; false when the registration was disposed. */
+  replace(tools: readonly T[]): boolean;
+  dispose(): void;
+  readonly disposed: boolean;
+}
+
+export function createToolRegistration<T>(
+  register: (tools: readonly T[]) => (() => void) | void,
+): ToolRegistration<T> {
+  let current: readonly T[] = [];
+  let disposers: Array<() => void> = [];
+  let disposed = false;
+
+  const revoke = (): void => {
+    const previous = disposers;
+    disposers = [];
+    for (const release of previous) release();
+  };
+
+  return {
+    tools: () => current,
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      current = [];
+      revoke();
+    },
+    get disposed() {
+      return disposed;
+    },
+    replace(tools) {
+      if (disposed) return false;
+      const snapshot = [...tools];
+      revoke();
+      let release: (() => void) | void;
+      try {
+        release = register(snapshot);
+      } catch (error) {
+        // A failed registration leaves nothing of the old set claimed as offered.
+        disposers = [];
+        current = [];
+        throw error;
+      }
+      disposers = typeof release === "function" ? [release] : [];
+      current = snapshot;
+      return true;
+    },
+  };
+}
+
+export interface McpReconnectResult<T> {
+  ok: boolean;
+  tools: readonly T[];
+  /** Retry waits used before the outcome; the backoff itself resets on a successful reconnect. */
+  attempts: number;
+  error?: string;
+  aborted?: boolean;
+}
+
+export interface ReconnectAndRegisterOptions<T> {
+  /** Connect and return the server's current tools; throw when the attempt fails. */
+  connect: (signal?: AbortSignal) => Promise<readonly T[]>;
+  /** Registration holding what the session currently offers for this server. */
+  registration: ToolRegistration<T>;
+  backoff?: McpReconnectBackoff;
+  /** Wait between attempts; tests can replace it. */
+  sleep?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
+  signal?: AbortSignal;
+  /** Called before each wait, for the caller's log. */
+  onRetry?: (attempt: McpReconnectAttempt) => void;
+}
+
+function waitWithSignal(delayMs: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason instanceof Error ? signal.reason : new Error("aborted"));
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = (): void => {
+      if (timer !== undefined) clearTimeout(timer);
+      reject(signal?.reason instanceof Error ? signal.reason : new Error("aborted"));
+    };
+    timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, delayMs);
+    timer.unref?.();
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * Reconnects a dropped server with backoff and re-registers its tools. Stale tools are
+ * revoked before the first retry, a successful connection replaces them with the server's
+ * current list, and a registration that was unloaded during the wait is never repopulated.
+ */
+export async function reconnectAndRegisterTools<T>(
+  options: ReconnectAndRegisterOptions<T>,
+): Promise<McpReconnectResult<T>> {
+  const backoff = options.backoff ?? new McpReconnectBackoff();
+  const sleep = options.sleep ?? waitWithSignal;
+  const { registration, signal } = options;
+  if (!registration.disposed) registration.replace([]);
+
+  for (;;) {
+    if (signal?.aborted) {
+      return {
+        ok: false, tools: registration.tools(), attempts: backoff.attempts,
+        error: "reconnect aborted", aborted: true,
+      };
+    }
+    if (registration.disposed) {
+      return {
+        ok: false, tools: registration.tools(), attempts: backoff.attempts,
+        error: "tool registration was unloaded",
+      };
+    }
+
+    let failure = "reconnect failed";
+    try {
+      const tools = await options.connect(signal);
+      if (signal?.aborted) {
+        return {
+          ok: false, tools: registration.tools(), attempts: backoff.attempts,
+          error: "reconnect aborted", aborted: true,
+        };
+      }
+      if (registration.disposed) {
+        return {
+          ok: false, tools: registration.tools(), attempts: backoff.attempts,
+          error: "tool registration was unloaded",
+        };
+      }
+      const used = backoff.attempts;
+      if (!registration.replace(tools)) {
+        return {
+          ok: false, tools: registration.tools(), attempts: used,
+          error: "tool registration was unloaded",
+        };
+      }
+      backoff.reset();
+      return { ok: true, tools: registration.tools(), attempts: used };
+    } catch (err) {
+      failure = errorMessage(err);
+    }
+
+    if (signal?.aborted) {
+      return {
+        ok: false, tools: registration.tools(), attempts: backoff.attempts,
+        error: "reconnect aborted", aborted: true,
+      };
+    }
+    const next = backoff.next();
+    if (next === null) {
+      return { ok: false, tools: registration.tools(), attempts: backoff.attempts, error: failure };
+    }
+    try {
+      options.onRetry?.(next);
+    } catch {
+      // A log callback must not stop the reconnect loop.
+    }
+    try {
+      await sleep(next.delayMs, signal);
+    } catch (err) {
+      if (signal?.aborted) {
+        return {
+          ok: false, tools: registration.tools(), attempts: backoff.attempts,
+          error: "reconnect aborted", aborted: true,
+        };
+      }
+      return { ok: false, tools: registration.tools(), attempts: backoff.attempts, error: errorMessage(err) };
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Registry
 // ---------------------------------------------------------------------------
 

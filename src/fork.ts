@@ -1,6 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
-import { atomicWriteJson, checkWorkdirPath, SessionStore, type SessionRecord } from "./session.js";
+import crypto from "node:crypto";
+import {
+  atomicWriteJson, atomicWriteText, checkWorkdirPath, flushSession, SessionStore,
+  type ForkBoundary, type SessionRecord,
+} from "./session.js";
 import { overlapMessage, workdirOverlapsHome } from "./unattended.js";
 import { SUBAGENT_ID } from "./subagent-runs.js";
 import { isHarnessUserText } from "./harness-prefixes.js";
@@ -13,6 +17,287 @@ export class ForkError extends Error {
     super(message);
     this.status = status;
   }
+}
+
+/** Options for capturing a consistent parent prefix before branching it. */
+export interface ForkOptions {
+  /**
+   * How long to wait for the parent's live run or unfinished write to drain before refusing.
+   * Zero (the default) refuses immediately instead of blocking.
+   */
+  drainMs?: number;
+  /** Extra live-run check, for example the hub controller's busy flag. */
+  isBusy?: () => boolean;
+}
+
+interface SourceSnapshot {
+  record: SessionRecord;
+  /** Raw transcript file text, or null when the session has no transcript yet. */
+  transcriptRaw: string | null;
+  journalRaw: string;
+}
+
+const DRAIN_POLL_MS = 10;
+/** One shared wait cell for bounded synchronous drain polling; no authority, just a timer. */
+const drainCell = new Int32Array(new SharedArrayBuffer(4));
+
+function waitForDrain(ms: number): void {
+  if (ms > 0) Atomics.wait(drainCell, 0, 0, ms);
+}
+
+function readOptionalFile(file: string): string | null {
+  try {
+    return fs.readFileSync(file, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw err;
+  }
+}
+
+function fileSignature(file: string): string {
+  try {
+    const stat = fs.statSync(file);
+    return `${stat.size}:${stat.mtimeMs}:${stat.ino ?? ""}`;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return "missing";
+    throw err;
+  }
+}
+
+function parseRecord(raw: string | null): SessionRecord | null {
+  if (raw === null) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? parsed as SessionRecord
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Temp/lock files left by an in-flight atomic write in the session folder. */
+function activeWriteArtifacts(dir: string): string[] {
+  const found: string[] = [];
+  for (const folder of [dir, path.join(dir, "log")]) {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(folder, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.isFile() && (entry.name.endsWith(".tmp") || entry.name.endsWith(".lock"))) {
+        found.push(entry.name);
+      }
+    }
+  }
+  return found;
+}
+
+interface UnfinishedJournal {
+  partial: boolean;
+  running: boolean;
+  reason: string | null;
+}
+
+/**
+ * What the end of a journal says about work still in flight. A torn trailing line is an unfinished
+ * write. A real controller writes a `user` event carrying `state.busy`; an unclosed one means its
+ * turn is still running. Synthetic journals without that marker are left to the caller's check.
+ */
+function unfinishedJournal(raw: string): UnfinishedJournal {
+  const chunks = raw.split("\n");
+  let lastNonEmpty = -1;
+  for (let line = 0; line < chunks.length; line += 1) {
+    if (chunks[line].trim()) lastNonEmpty = line;
+  }
+  let partial = false;
+  const events: Record<string, unknown>[] = [];
+  for (let line = 0; line < chunks.length; line += 1) {
+    const chunk = chunks[line];
+    if (!chunk.trim()) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(chunk);
+    } catch {
+      if (line === lastNonEmpty) partial = true;
+      continue;
+    }
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      && typeof (parsed as { type?: unknown }).type === "string") {
+      events.push(parsed as Record<string, unknown>);
+    }
+  }
+  const pendingApprovals = new Set<string>();
+  const pendingAsks = new Set<string>();
+  let running = false;
+  for (const event of events) {
+    const type = String(event.type);
+    if (type === "turn_end" || type === "finish") {
+      running = false;
+      pendingApprovals.clear();
+      pendingAsks.clear();
+    } else if (type === "user") {
+      const state = event.state;
+      if (state && typeof state === "object" && !Array.isArray(state)
+        && (state as { busy?: unknown }).busy === true) {
+        running = true;
+      }
+    } else if (type === "approval_request" && typeof event.id === "string") {
+      pendingApprovals.add(event.id);
+    } else if (type === "approval_result" && typeof event.id === "string") {
+      pendingApprovals.delete(event.id);
+    } else if (type === "ask_request" && typeof event.id === "string") {
+      pendingAsks.add(event.id);
+    } else if (type === "ask_result" && typeof event.id === "string") {
+      pendingAsks.delete(event.id);
+    }
+  }
+  const waiting = pendingApprovals.size > 0 || pendingAsks.size > 0;
+  const reason = partial
+    ? "The parent journal ends in an incomplete write; repair it before forking."
+    : running || waiting
+      ? "The parent conversation is still running; stop it or drain it before forking."
+      : null;
+  return { partial, running: running || waiting, reason };
+}
+
+/**
+ * Read a parent session as one stable, complete snapshot. The snapshot is taken from complete
+ * bytes and verified with the file signatures around the read; a live writer or unfinished turn
+ * is either drained within `drainMs` or refused with a conflict, never copied half-written.
+ */
+function captureSource(store: SessionStore, id: string, options: ForkOptions, requireIdle: boolean): SourceSnapshot {
+  if (!store.get(id)) throw new ForkError(404, "No such session.");
+  const dir = store.dir(id);
+  const rawDrain = options.drainMs;
+  const drainMs = typeof rawDrain === "number" && Number.isFinite(rawDrain) && rawDrain > 0
+    ? Math.floor(rawDrain)
+    : 0;
+  const deadline = Date.now() + drainMs;
+  for (;;) {
+    let reason: string | null = null;
+    if (requireIdle && options.isBusy?.() === true) {
+      reason = "The parent conversation is still running; stop it or drain it before forking.";
+    }
+    if (reason === null && requireIdle) {
+      const artifacts = activeWriteArtifacts(dir);
+      if (artifacts.length > 0) {
+        reason = "The parent conversation has an unfinished write; let it finish or repair it before forking.";
+      }
+    }
+    const files = [
+      path.join(dir, "info.json"),
+      path.join(dir, "transcript.json"),
+      path.join(dir, "log", "journal.jsonl"),
+    ];
+    const before = files.map(fileSignature);
+    const infoRaw = readOptionalFile(files[0]);
+    const transcriptRaw = readOptionalFile(files[1]);
+    const journalRaw = readOptionalFile(files[2]);
+    const after = files.map(fileSignature);
+    if (reason === null && before.some((sig, index) => sig !== after[index])) {
+      reason = "The parent conversation changed while it was being copied; retry when it is idle.";
+    }
+    if (reason === null) {
+      const state = unfinishedJournal(journalRaw ?? "");
+      if (requireIdle) reason = state.reason;
+      else if (state.partial) {
+        reason = "The parent journal ends in an incomplete write; repair it before forking.";
+      }
+    }
+    if (reason === null) {
+      const record = parseRecord(infoRaw);
+      if (!record || record.id !== id) throw new ForkError(404, "No such session.");
+      return { record, transcriptRaw, journalRaw: journalRaw ?? "" };
+    }
+    if (Date.now() >= deadline) throw new ForkError(409, reason);
+    waitForDrain(Math.min(DRAIN_POLL_MS, Math.max(1, deadline - Date.now())));
+  }
+}
+
+/** Whether a durable fork boundary record matches the journal prefix and its digest. */
+function validateBoundaryShape(boundary: ForkBoundary): string | null {
+  if (typeof boundary.source !== "string" || !boundary.source) return "the source session is missing";
+  const before = boundary.before_user_message;
+  if (before !== null && (!Number.isInteger(before) || before <= 0)) return "the message boundary is invalid";
+  if (!Number.isInteger(boundary.journal_lines) || boundary.journal_lines < 0) return "the journal line count is invalid";
+  if (!Number.isInteger(boundary.journal_bytes) || boundary.journal_bytes < 0) return "the journal byte count is invalid";
+  if (typeof boundary.journal_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(boundary.journal_sha256)) {
+    return "the journal digest is invalid";
+  }
+  if (!Number.isInteger(boundary.messages) || boundary.messages < 0) return "the message count is invalid";
+  if (!Number.isInteger(boundary.captured_at) || boundary.captured_at <= 0) return "the capture time is invalid";
+  return null;
+}
+
+function makeBoundary(
+  sourceId: string,
+  beforeUserMessage: unknown,
+  whole: boolean,
+  keptJournal: string,
+  keptMessages: ChatMessage[],
+  capturedAt: number,
+): ForkBoundary {
+  return {
+    source: sourceId,
+    before_user_message: whole ? null : beforeUserMessage as number,
+    journal_lines: keptJournal.split("\n").filter((line) => line.trim() !== "").length,
+    journal_bytes: Buffer.byteLength(keptJournal, "utf8"),
+    journal_sha256: crypto.createHash("sha256").update(keptJournal, "utf8").digest("hex"),
+    messages: keptMessages.length,
+    captured_at: capturedAt,
+  };
+}
+
+function boundaryMatches(boundary: ForkBoundary, journal: string, messages: ChatMessage[]): string | null {
+  const shape = validateBoundaryShape(boundary);
+  if (shape) return shape;
+  if (Buffer.byteLength(journal, "utf8") !== boundary.journal_bytes) return "the inherited journal size differs";
+  const digest = crypto.createHash("sha256").update(journal, "utf8").digest("hex");
+  if (digest !== boundary.journal_sha256) return "the inherited journal digest differs";
+  const lines = journal.split("\n").filter((line) => line.trim() !== "").length;
+  if (lines !== boundary.journal_lines) return "the inherited journal line count differs";
+  if (messages.length !== boundary.messages) return "the inherited message count differs";
+  return null;
+}
+
+/**
+ * Verify that a branch's recorded boundary still matches the inherited journal prefix at the
+ * start of its journal. Later turns may append to the branch; the inherited prefix stays intact.
+ */
+export function verifyForkBoundary(
+  store: SessionStore,
+  id: string,
+): { ok: true; boundary: ForkBoundary } | { ok: false; error: string } {
+  const record = store.get(id);
+  if (!record) return { ok: false, error: "No such session." };
+  const boundary = record.fork_boundary;
+  if (!boundary || typeof boundary !== "object" || Array.isArray(boundary)) {
+    return { ok: false, error: "This session has no fork boundary." };
+  }
+  const shape = validateBoundaryShape(boundary);
+  if (shape) return { ok: false, error: `The fork boundary is invalid: ${shape}.` };
+  let raw: Buffer;
+  try {
+    raw = fs.readFileSync(path.join(store.dir(id), "log", "journal.jsonl"));
+  } catch {
+    return { ok: false, error: "The inherited journal is missing." };
+  }
+  if (raw.length < boundary.journal_bytes) {
+    return { ok: false, error: "The inherited journal prefix is shorter than its boundary." };
+  }
+  const prefix = raw.subarray(0, boundary.journal_bytes);
+  const digest = crypto.createHash("sha256").update(prefix).digest("hex");
+  if (digest !== boundary.journal_sha256) {
+    return { ok: false, error: "The inherited journal prefix does not match its boundary." };
+  }
+  const lines = prefix.toString("utf8").split("\n").filter((line) => line.trim() !== "").length;
+  if (lines !== boundary.journal_lines) {
+    return { ok: false, error: "The inherited journal line count does not match its boundary." };
+  }
+  return { ok: true, boundary };
 }
 
 interface JournalUser {
@@ -90,15 +375,8 @@ function repaired(messages: ChatMessage[]): ChatMessage[] {
   return items;
 }
 
-function readTranscript(dir: string): ChatMessage[] | null {
-  const file = path.join(dir, "transcript.json");
-  let raw: string;
-  try {
-    raw = fs.readFileSync(file, "utf8");
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
-    throw err;
-  }
+function parseTranscript(raw: string | null): ChatMessage[] | null {
+  if (raw === null) return null;
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -107,17 +385,6 @@ function readTranscript(dir: string): ChatMessage[] | null {
   }
   if (!Array.isArray(parsed)) throw new Error("The conversation transcript is not readable.");
   return parsed as ChatMessage[];
-}
-
-function readJournal(dir: string): { raw: string; lines: string[] } {
-  const file = path.join(dir, "log", "journal.jsonl");
-  let raw = "";
-  try {
-    raw = fs.readFileSync(file, "utf8");
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-  }
-  return { raw, lines: raw.split("\n") };
 }
 
 /**
@@ -158,7 +425,7 @@ interface PinnedBoundary {
  * the end — the branch is refused rather than quietly cut at an older point, because a question
  * answered from an older prefix is answered about a conversation the person did not ask about.
  */
-function pinnedBoundary(sourceDir: string, beforeUserMessage: unknown, strict: boolean): PinnedBoundary {
+function pinnedBoundary(snapshot: SourceSnapshot, beforeUserMessage: unknown, strict: boolean): PinnedBoundary {
   const whole = beforeUserMessage === undefined;
   if (!whole) {
     if (typeof beforeUserMessage !== "number" || !Number.isSafeInteger(beforeUserMessage) || beforeUserMessage <= 0) {
@@ -166,9 +433,10 @@ function pinnedBoundary(sourceDir: string, beforeUserMessage: unknown, strict: b
     }
   }
 
-  const messages = readTranscript(sourceDir) ?? [];
+  const messages = parseTranscript(snapshot.transcriptRaw) ?? [];
   const people = personMessages(messages);
-  const { raw: journalRaw, lines: journalLines } = readJournal(sourceDir);
+  const journalRaw = snapshot.journalRaw;
+  const journalLines = journalRaw.split("\n");
   const users = journalUsers(journalLines);
   if (!whole && beforeUserMessage > Math.max(users.length, people.length)) {
     throw new ForkError(400, "beforeUserMessage is larger than the conversation's user messages.");
@@ -196,6 +464,10 @@ function pinnedBoundary(sourceDir: string, beforeUserMessage: unknown, strict: b
   const keptJournal = whole
     ? journalRaw
     : journalLines.slice(0, target ? target.line : journalLines.length).join("\n") + (target && target.line > 0 ? "\n" : "");
+  // The inherited prefix must be an exact byte prefix of the stable snapshot it was cut from.
+  if (!journalRaw.startsWith(keptJournal)) {
+    throw new ForkError(409, "The source journal changed while the fork boundary was being cut.");
+  }
   return { messages: keptMessages, journal: keptJournal, keptTurns: keptPeople.length };
 }
 
@@ -222,7 +494,7 @@ function copyAttachments(sourceDir: string, targetDir: string): void {
     // Only a file that was actually copied is pointed at: a corrupt row stays ignored by the store.
     if (fs.existsSync(copied)) entry.path = copied;
   }
-  fs.writeFileSync(index, JSON.stringify(rows, null, 1) + "\n", "utf8");
+  atomicWriteJson(index, rows);
 }
 
 /**
@@ -238,9 +510,10 @@ export function forkSession(
   id: string,
   beforeUserMessage: unknown,
   reasoningEffort?: string,
+  options: ForkOptions = {},
 ): { id: string } {
-  const record = store.get(id);
-  if (!record) throw new ForkError(404, "No such session.");
+  const snapshot = captureSource(store, id, options, true);
+  const record = snapshot.record;
   const sourceDir = store.dir(id);
 
   // The same working-directory rule `POST /api/sessions` applies, so a fork cannot be made in a
@@ -251,18 +524,21 @@ export function forkSession(
     throw new ForkError(400, overlapMessage(store.home, check.cwd));
   }
 
-  const boundary = pinnedBoundary(sourceDir, beforeUserMessage, false);
+  const whole = beforeUserMessage === undefined;
+  const boundary = pinnedBoundary(snapshot, beforeUserMessage, false);
   const keptMessages = boundary.messages;
   const keptTurns = boundary.keptTurns;
   const keptJournal = boundary.journal;
+  const forkBoundary = makeBoundary(id, beforeUserMessage, whole, keptJournal, keptMessages, Date.now());
+  const boundaryProblem = boundaryMatches(forkBoundary, keptJournal, keptMessages);
+  if (boundaryProblem !== null) throw new ForkError(409, `The inherited boundary could not be verified: ${boundaryProblem}.`);
 
   const created = store.create(record.cwd, record.project);
   const targetDir = store.dir(created.id);
   try {
     copyAttachments(sourceDir, targetDir);
     if (keptMessages.length) atomicWriteJson(path.join(targetDir, "transcript.json"), keptMessages);
-    fs.mkdirSync(path.join(targetDir, "log"), { recursive: true });
-    fs.writeFileSync(path.join(targetDir, "log", "journal.jsonl"), keptJournal, "utf8");
+    atomicWriteText(path.join(targetDir, "log", "journal.jsonl"), keptJournal);
     copySubagentRuns(sourceDir, targetDir, keptJournal);
     const changes: Partial<SessionRecord> = {
       title: String(record.title ?? ""),
@@ -270,6 +546,7 @@ export function forkSession(
       asked: 0,
       pinned: false,
       archived: false,
+      fork_boundary: forkBoundary,
     };
     if (typeof record.model === "string" && record.model) changes.model = record.model;
     if (typeof record.provider_id === "string" && record.provider_id) changes.provider_id = record.provider_id;
@@ -282,6 +559,7 @@ export function forkSession(
     const effort = reasoningEffort ?? record.reasoning_effort;
     if (typeof effort === "string" && effort) changes.reasoning_effort = effort;
     if (!store.patch(created.id, changes)) throw new Error("The new session record could not be written.");
+    flushSession(targetDir);
   } catch (err) {
     try {
       fs.rmSync(targetDir, { recursive: true, force: true });
@@ -306,9 +584,14 @@ export function createSideSession(
   store: SessionStore,
   id: string,
   beforeUserMessage: unknown,
+  options: ForkOptions = {},
 ): { id: string } {
-  const record = store.get(id);
-  if (!record) throw new ForkError(404, "No such session.");
+  const initial = store.get(id);
+  if (!initial) throw new ForkError(404, "No such session.");
+  if (initial.kind === "assistant") throw new ForkError(400, "The assistant session cannot be asked beside.");
+  if (initial.kind === "side") throw new ForkError(400, "A side branch cannot be branched from.");
+  const snapshot = captureSource(store, id, options, false);
+  const record = snapshot.record;
   if (record.kind === "assistant") throw new ForkError(400, "The assistant session cannot be asked beside.");
   if (record.kind === "side") throw new ForkError(400, "A side branch cannot be branched from.");
   const sourceDir = store.dir(id);
@@ -318,16 +601,20 @@ export function createSideSession(
     throw new ForkError(400, overlapMessage(store.home, check.cwd));
   }
 
-  const boundary = pinnedBoundary(sourceDir, beforeUserMessage, true);
+  const whole = beforeUserMessage === undefined;
+  const boundary = pinnedBoundary(snapshot, beforeUserMessage, true);
+  const forkBoundary = makeBoundary(id, beforeUserMessage, whole, boundary.journal, boundary.messages, Date.now());
+  const boundaryProblem = boundaryMatches(forkBoundary, boundary.journal, boundary.messages);
+  if (boundaryProblem !== null) throw new ForkError(409, `The inherited boundary could not be verified: ${boundaryProblem}.`);
   const created = store.create(record.cwd, record.project, { kind: "side", title: `Side: ${String(record.title ?? "")}`.trim() });
   const targetDir = store.dir(created.id);
   try {
     if (boundary.messages.length) atomicWriteJson(path.join(targetDir, "transcript.json"), boundary.messages);
-    fs.mkdirSync(path.join(targetDir, "log"), { recursive: true });
-    fs.writeFileSync(path.join(targetDir, "log", "journal.jsonl"), boundary.journal, "utf8");
+    atomicWriteText(path.join(targetDir, "log", "journal.jsonl"), boundary.journal);
     const changes: Partial<SessionRecord> = {
       kind: "side",
       side_of: id,
+      fork_boundary: forkBoundary,
       turns: boundary.keptTurns,
       asked: 0,
       pinned: false,
@@ -341,6 +628,7 @@ export function createSideSession(
     if (record.worktree === true) changes.worktree = true;
     if (typeof record.worktree_branch === "string" && record.worktree_branch) changes.worktree_branch = record.worktree_branch;
     if (!store.patch(created.id, changes)) throw new Error("The side session record could not be written.");
+    flushSession(targetDir);
   } catch (err) {
     try {
       fs.rmSync(targetDir, { recursive: true, force: true });

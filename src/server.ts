@@ -4007,7 +4007,11 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       return json(res, 200, { ok: true });
     }
     if (action === "approve") {
-      return json(res, 200, { ok: c.approve(String(data.id ?? ""), data.allow === true) });
+      const outcome = data.outcome === "allow-once" || data.outcome === "allow-scope"
+        || data.outcome === "deny" || data.outcome === "no-answer"
+        ? data.outcome
+        : data.allow === true;
+      return json(res, 200, { ok: c.approve(String(data.id ?? ""), outcome) });
     }
     if (action === "plan") {
       const planAction = data.action;
@@ -5629,6 +5633,7 @@ async function workbenchGet(res: http.ServerResponse, hub: WebHub, action: strin
     }
     return json(res, 200, gitOps.review(cwd, source));
   }
+  if (action === "git-graph") return json(res, 200, gitOps.graph(cwd));
   if (action === "git-diff") {
     const target = q.get("path");
     return json(res, 200, {

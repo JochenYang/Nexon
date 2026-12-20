@@ -248,3 +248,85 @@ than moving the published tag. macOS notarization and staged rollouts are still 
 - `desktop/diagnostics.js`, `desktop/code-cache.js` and `desktop/recovery.js` handle renderer
   cache, diagnostics and startup recovery; `desktop/scripts/*` hold the probes that check them.
 - `npm run desktop:cache-probe` and `npm run desktop:diagnostics-probe` exercise those paths.
+
+## Harness engineering rules
+
+These rules govern kernel changes that touch tool calls, approvals, session events, persistence and
+the model request. They exist so a green unit test cannot hide a broken product path.
+
+### Durable events and replay
+
+- **Model-visible means logged.** Anything that reaches a model request must be reconstructable
+  from the session log; new model-visible input needs a durable event.
+- Classify each event as **surface** (feeds model history and replay) or **log-only** (audit,
+  attempts, diagnostics). Log-only events never enter model history; replay and history derive
+  from the same durable settlement, not from a second in-memory copy.
+- Live stream chunks are transient. Persist one settled message or attempt record before the UI
+  treats the turn as committed; a crash before settlement must leave no partial message in history.
+- A missing tool result after a failed step is recorded explicitly so the next request sees a
+  complete exchange instead of an unmatched call.
+- Fork and export cut at an explicit boundary marker, wait for any parent writer to drain, and
+  label inherited history separately from live work. Committed persistence files are immutable;
+  repair only a bounded, unsealed tail.
+
+### Tool execution pipeline
+
+- Split tool execution into ordered stages: **pre-execute** (validate and optionally rewrite
+  arguments), **monotonic guards** (credential, sandbox, path and permission checks that must not
+  be reordered or skipped by later stages), **execute** (timeout and cancellation wrapper around
+  the tool body), **post-execute** (policy transforms), and a **finalize** step that enforces
+  content invariants on every outcome, including failures.
+- Keep the model-facing schema separate from host-only metadata. Project tool definitions through
+  an explicit allowlist; timeout, concurrency and presenter fields never leak into a request.
+- Tool timeouts are cooperative: a tool that declares one must forward its cancellation signal and
+  settle its owned work before returning.
+- UI presentation derives from immutable call arguments and the durable result record, never from
+  live closures, so a card renders the same on replay as it did live.
+- Tool failures are typed and coded. Expected failures (refused path, missing file, nonzero exit,
+  timeout) carry a stable code; the UI and retry logic route on the code, not on message text.
+
+### Approvals and policy
+
+- Approval has closed outcomes: allow once, allow for this scope, deny, and no answer (timeout or
+  closed window). Anything but an explicit allow is a denial.
+- Permission policy and the conversation's permission mode are orthogonal: a rule's effect is
+  classified independently, then combined with the mode; one path must not silently override the
+  other.
+- Every approval and refusal writes an audit pair to the log. Audit events are log-only and never
+  enter model history.
+- Policy failures state the rule and the actionable alternative; a refusal that invites blind
+  retries costs turns. Credential and terminal refusals hold in every mode, full access included.
+
+### Configuration, state and lifecycle
+
+- Keep one source of truth per fact and compute derived values; do not mirror stored state into a
+  second read path.
+- Make invalid states unrepresentable at typed boundaries. Validate external input at the edge
+  (config files, model/tool JSON, durable files, process and wire boundaries) and trust
+  TypeScript inside the process.
+- Misconfiguration fails loud at load time when self-contained, or at the earliest resolvable
+  point otherwise. Unknown config keys and invalid values name the field; defaults resolve in one
+  explicit place instead of hidden fallbacks inside execution.
+- Registrations are reversible: every hook, tool, provider or extension registers through a
+  disposer, unload removes its contribution, and a failing hook is isolated from the main loop
+  while the failure is recorded.
+- On-demand tool loading must re-register after reconnect and keep the prompt consistent with the
+  tools actually offered; an unloaded tool is not advertised as available.
+
+### Testing and performance evidence
+
+- Verify the world, not the agent's self-report: re-read files, re-run commands or inspect
+  persisted state; assert untouched files stay byte-identical.
+- Prefer the real entry path over a hand-built harness. Mock only the expensive or
+  non-deterministic boundary (model, network, clock); keep the tool pipeline, policy, session log
+  and persistence real.
+- Every regression test must fail when its fix is removed; a guard that can pass for every input
+  is not a guard. Prove the failing case before restoring the fix.
+- Tests own every resource they create (ports, temp folders, child processes) and release it in
+  teardown even on failure; a test that passes only alone is a test defect.
+- Gate performance by user path with synthetic inputs, fixed seeds and time/heap/scaling budgets
+  measured in an isolated process; record the numbers so a later run can be compared. Keep
+  source-plane tests and built-artifact checks separate so stale builds cannot mask a failure.
+- Prefer CSS and browser mechanisms for layout and motion; do not calibrate layout in JavaScript
+  on every frame. When a number must stay visually anchored, keep the node mounted in place and
+  animate only independent layers.

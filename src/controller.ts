@@ -19,13 +19,14 @@ import {
   ApprovalLedger, approvalKey, approvalScope, decide, decideBuiltinTool, hasBuiltinVerdict, rememberableReason,
   type PermissionMode,
 } from "./policy.js";
+import { approvalOutcomeAllows, normalizeApprovalOutcome, type ApprovalOutcome } from "./harness-contracts.js";
 import { buildApprovalPreview, type ApprovalPreview } from "./approval-preview.js";
 import { costOf, loadConfig } from "./config.js";
 import { listSkills, skillPrompt, skillListPayload, expandSkill, searchSkills, type Skill, type SkillListPayload } from "./skills.js";
 import { listSubagents } from "./subagents.js";
 import { formatMentionedFilesHint, stripMentionedFilesHint } from "./mentions.js";
 import { globalInstructionsPrompt, instructionPrompt, listInstructions, type InstructionFile } from "./instructions.js";
-import { listHooks, runHooks, type HookSpec } from "./hooks.js";
+import { listHooks, runHooks, type HookLogEvent, type HookSpec } from "./hooks.js";
 import { listCommands, expandCommand, type UserCommand } from "./commands.js";
 import { resolveTeamCommand, teamCommandInstruction } from "./team-command.js";
 import { SnapshotStore, type RetractChange, type Snapshot } from "./snapshots.js";
@@ -649,7 +650,7 @@ export class SessionController {
   /** Skills a mid-session trust brought in, waiting for the turn that owns the transcript to end. */
   private pendingSkillBlock = "";
   /** Commands waiting for the person's answer, by approval id. */
-  private approvals = new Map<string, { command: string; resolve: (allow: boolean) => void }>();
+  private approvals = new Map<string, { command: string; resolve: (outcome: ApprovalOutcome) => void }>();
   /** Interactive `ask` tool cards waiting for the user's answer, by ask id. */
   private asks = new Map<string, { resolve: (res: AskResultPayload) => void }>();
   /**
@@ -858,7 +859,8 @@ export class SessionController {
       // A session pointed at a global SSH connection runs its bash there. The targets are resolved
       // on every call, never cached: a connection changed or removed while this conversation is
       // open must take effect at once, or the page and the machine commands run on disagree.
-      sshTarget: () => this.sshRuntimeTargets()[0] ?? null,
+      // Bound hosts are remote capabilities, not the session's working folder: bash and the
+      // built-in file tools always stay on this computer, and the ssh_* tools address a host.
       sshTargets: () => this.sshRuntimeTargets(),
       providerWrapper: (provider) => this.tracedProvider(provider) ?? provider,
       // Every model call this session makes is recorded (sanitized) for the trace view.
@@ -907,21 +909,21 @@ export class SessionController {
       hooks: {
         preTool: async (command, tool) => {
           const results = await runHooks("PreToolUse", { tool, input: { command } },
-            { cwd: this.cwd, home, matcher: tool, trusted: this.trusted() });
+            { cwd: this.cwd, home, matcher: tool, trusted: this.trusted(), onLog: this.hookLog });
           const blocked = results.find((row) => row.blocked);
           return { blocked: Boolean(blocked), reason: blocked?.reason };
         },
         postTool: async (command, tool, output, ok) => {
           await runHooks("PostToolUse", { tool, input: { command }, output, ok },
-            { cwd: this.cwd, home, matcher: tool, trusted: this.trusted() });
+            { cwd: this.cwd, home, matcher: tool, trusted: this.trusted(), onLog: this.hookLog });
         },
         preCompact: async (reason) => {
           await runHooks("PreCompact", { session: this.id, reason },
-            { cwd: this.cwd, home, trusted: this.trusted() });
+            { cwd: this.cwd, home, trusted: this.trusted(), onLog: this.hookLog });
         },
         subagentStop: async (info) => {
           await runHooks("SubagentStop", { session: this.id, ...info },
-            { cwd: this.cwd, home, trusted: this.trusted() });
+            { cwd: this.cwd, home, trusted: this.trusted(), onLog: this.hookLog });
         },
       },
       summarizer: (older, previous) => this.writeSummary(older, previous),
@@ -1409,6 +1411,15 @@ export class SessionController {
       // The journal is a convenience for reloads; the transcript is the record.
     }
   }
+
+  /** Writes a hook's log-only start/end pair into the journal; a failed write never affects the turn. */
+  private hookLog = (entry: HookLogEvent): void => {
+    try {
+      this.write(entry as unknown as UiEvent);
+    } catch {
+      // Log-only: a broken journal sink must not block hooks or the loop.
+    }
+  };
 
   /** Journal lines written so far, counting an existing file once; the line an event was written as. */
   private journalLines = -1;
@@ -2492,7 +2503,7 @@ export class SessionController {
       ? `${target.user ? `${target.user}@` : ""}${target.host}${resolvedPort ? `:${resolvedPort}` : ""}`
       : (port ? `${alias}:${port}` : alias);
     const id = crypto.randomUUID();
-    const answer = new Promise<boolean>((resolve) => {
+    const answer = new Promise<ApprovalOutcome>((resolve) => {
       this.approvals.set(id, { command: `ssh ${alias}`, resolve });
     });
     const request: UiEvent = {
@@ -2503,7 +2514,10 @@ export class SessionController {
       ssh_first_connect: alias,
     };
     this.emit(request, approvalForPage(request));
-    return answer;
+    const outcome = await answer;
+    const allowed = approvalOutcomeAllows(outcome);
+    this.emit({ type: "approval_result", id, allow: allowed, outcome });
+    return allowed;
   }
 
   /**
@@ -4168,7 +4182,7 @@ export class SessionController {
         : "deny";
     }
     const id = crypto.randomUUID();
-    const answer = new Promise<boolean>((resolve) => {
+    const answer = new Promise<ApprovalOutcome>((resolve) => {
       this.approvals.set(id, { command, resolve });
     });
     const preview = tool ? buildApprovalPreview(tool) : undefined;
@@ -4193,7 +4207,8 @@ export class SessionController {
       ...(preview ? { preview } : {}),
     };
     this.emit(request, approvalForPage(request));
-    const allowed = await answer;
+    const outcome = await answer;
+    const allowed = approvalOutcomeAllows(outcome);
     // A team tool can create sessions or change permissions; its approval is for this one call,
     // never a standing grant the next call would reuse unseen.
     const teamMutating = tool !== undefined
@@ -4206,16 +4221,16 @@ export class SessionController {
       const scope = tool ? approvalScope("", tool, this.cwd) : approvalScope(command, undefined, this.cwd);
       this.approvalLedger.approve(key, scope, this.cwd);
     }
-    this.emit({ type: "approval_result", id, allow: allowed });
+    this.emit({ type: "approval_result", id, allow: allowed, outcome });
     return allowed ? "allow" : "deny";
   }
 
   /** Answer a pending approval. False when there is none. */
-  approve(id: string, allow: boolean): boolean {
+  approve(id: string, allow: boolean | ApprovalOutcome): boolean {
     const pending = this.approvals.get(id);
     if (!pending) return false;
     this.approvals.delete(id);
-    pending.resolve(allow);
+    pending.resolve(normalizeApprovalOutcome(allow));
     return true;
   }
 
@@ -4271,7 +4286,7 @@ export class SessionController {
     // The page shows the same pending line it shows for an automatic fold.
     this.emit({ type: "compaction_start", at: Date.now() / 1000 });
     await runHooks("PreCompact", { session: this.id, reason: "manual" },
-      { cwd: this.cwd, home: this.store.home, trusted: this.trusted() });
+      { cwd: this.cwd, home: this.store.home, trusted: this.trusted(), onLog: this.hookLog });
     const result = await compactTranscript(this.agent.transcript.get(), this.agent.cfg.compactionKeepRecent);
     if (!result) {
       this.emit({ type: "compaction_skipped", at: Date.now() / 1000 });
@@ -4384,7 +4399,7 @@ export class SessionController {
     this.interruptedAt = Date.now();
     this.emit({ type: "stopping", state: this.state() });
     // The gate emits the result once its promise settles; interrupt only ends the wait.
-    for (const pending of this.approvals.values()) pending.resolve(false);
+    for (const pending of this.approvals.values()) pending.resolve("no-answer");
     this.approvals.clear();
     for (const pending of this.asks.values()) pending.resolve({ answers: [], cancelled: true });
     this.asks.clear();
@@ -4589,7 +4604,7 @@ export class SessionController {
       // Every prompt the person submits, before the model is asked. Non-blocking like SessionStart:
       // hooks here observe or prepare (a note, a notification), they do not refuse the message.
       await runHooks("UserPromptSubmit", { session: this.id, prompt: text.slice(0, 4000), cwd: this.cwd },
-        { cwd: this.cwd, home: this.store.home, trusted: this.trusted() });
+        { cwd: this.cwd, home: this.store.home, trusted: this.trusted(), onLog: this.hookLog });
     }
     if (!this.started) {
       // SessionStart runs once, before this session's first turn, and after the message is on
@@ -4597,7 +4612,7 @@ export class SessionController {
       // Hooks never throw, and project hooks only run in a trusted folder.
       this.started = true;
       await runHooks("SessionStart", { session: this.id, cwd: this.cwd },
-        { cwd: this.cwd, home: this.store.home, trusted: this.trusted() });
+        { cwd: this.cwd, home: this.store.home, trusted: this.trusted(), onLog: this.hookLog });
     }
     // A checkpoint before the model may write anything, so this message can be undone. It is
     // taken when the turn first reaches for the folder, not here: a turn that only talks costs no
@@ -4682,7 +4697,7 @@ export class SessionController {
       this.emit({ type: "idle", state: this.state() });
       // TurnEnd runs once the page knows the turn is over, before the next queued turn.
       await runHooks("TurnEnd", { session: this.id, status },
-        { cwd: this.cwd, home: this.store.home, trusted: this.trusted() });
+        { cwd: this.cwd, home: this.store.home, trusted: this.trusted(), onLog: this.hookLog });
       // A message that arrived while the hooks ran has started its own turn. This one is over and
       // must not take the queue or the unread steers out from under it.
       if (this.busy) {
@@ -5173,7 +5188,7 @@ export class SessionController {
     if (this.taskPumpTimer) { clearTimeout(this.taskPumpTimer); this.taskPumpTimer = undefined; }
     // SessionEnd is fire-and-forget: close() is synchronous and its callers are shutting down.
     void runHooks("SessionEnd", { session: this.id, cwd: this.cwd },
-      { cwd: this.cwd, home: this.store.home, trusted: this.trusted() }).catch(() => undefined);
+      { cwd: this.cwd, home: this.store.home, trusted: this.trusted(), onLog: this.hookLog }).catch(() => undefined);
     if (this.subagentTimer !== null) {
       clearInterval(this.subagentTimer);
       this.subagentTimer = null;
@@ -5182,7 +5197,7 @@ export class SessionController {
     this.flushDeferredSubagentJournal();
     for (const [id, pending] of this.approvals) {
       this.approvals.delete(id);
-      pending.resolve(false);
+      pending.resolve("no-answer");
     }
     for (const [id, pending] of this.asks) {
       this.asks.delete(id);

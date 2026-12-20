@@ -525,6 +525,15 @@ function reviewBase(root: string): string | null {
   return null;
 }
 
+/** A bounded commit graph for the review panel; text form keeps branch lines and decorations. */
+export function graph(cwd: string, limit = 100): { ok: boolean; text: string; error: string } {
+  const root = repoRoot(cwd);
+  if (!root) return { ok: false, text: "", error: "not a git repository" };
+  const count = Number.isFinite(limit) ? Math.max(1, Math.min(Math.trunc(limit), 500)) : 100;
+  const run = gitRun(root, ["log", "--graph", "--oneline", "--decorate", "--all", `-${count}`]);
+  return { ok: run.ok, text: run.output, error: run.error };
+}
+
 /** Per-file review of one of the three sources the panel shows. Never throws. */
 export function review(cwd: string, source: ReviewSource): ReviewListing {
   const empty: ReviewListing = { root: "", branch: "", base: null, files: [], truncated: false };

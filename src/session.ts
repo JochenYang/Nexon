@@ -3,13 +3,32 @@ import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
 import { oneLine } from "./text.js";
+import { isSurfaceEvent } from "./harness-contracts.js";
 import type { SubagentOverride, SubagentSetting } from "./subagents.js";
 import type { PermissionRule } from "./permission-rules.js";
 import type { TeamLink } from "./team.js";
+import type { ChatMessage, ToolCall } from "./types.js";
 
 /** Where Nexon keeps sessions and settings: `NEXON_HOME`, normally `~/.nexon`. */
 export function nexonHome(): string {
   return process.env.NEXON_HOME || path.join(os.homedir(), ".nexon");
+}
+
+export interface ForkBoundary {
+  /** The parent session this branch was cut from. */
+  source: string;
+  /** 1-based user message ordinal the branch stops before; null for the whole inherited prefix. */
+  before_user_message: number | null;
+  /** Complete journal lines inherited from the parent, excluding its later live work. */
+  journal_lines: number;
+  /** Exact byte length of the inherited journal prefix. */
+  journal_bytes: number;
+  /** SHA-256 of the inherited journal prefix, so the boundary can be verified later. */
+  journal_sha256: string;
+  /** Chat messages inherited by the branch. */
+  messages: number;
+  /** When the stable parent prefix was captured (milliseconds since the epoch). */
+  captured_at: number;
 }
 
 export interface SessionRecord {
@@ -32,6 +51,13 @@ export interface SessionRecord {
   kind?: "assistant" | "side";
   /** The conversation a `side` branch was opened beside. */
   side_of?: string;
+  /**
+   * The exact inherited prefix of a conversation this session was branched from: where the
+   * branch was cut, how much journal and how many messages it inherited, and a digest of that
+   * prefix. Anything the parent records after this boundary is its live work, never this
+   * conversation's history.
+   */
+  fork_boundary?: ForkBoundary;
   /**
    * What the injected state of this conversation already carried (the memory entries and the team
    * block the model read). Null means the next turn sends everything. Cleared whenever the history
@@ -371,19 +397,47 @@ function tempPathFor(file: string): string {
   return `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
 }
 
-/** Atomic JSON write: a unique temp file created with `wx`, fsynced, then renamed over the target. */
-export function atomicWriteJson(file: string, value: unknown): void {
+/** Fsync an existing file so bytes already written are on stable storage. */
+export function fsyncFile(file: string): void {
+  const fd = fs.openSync(file, "r+");
+  try {
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** Fsync a directory's entries where the platform supports it; Windows has no directory fsync. */
+function syncDirectory(dir: string): void {
+  if (process.platform === "win32") return;
+  let fd: number;
+  try {
+    fd = fs.openSync(dir, "r");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw err;
+  }
+  try {
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** Atomic text write: a unique temp file created with `wx`, fsynced, renamed, then the folder synced. */
+export function atomicWriteText(file: string, text: string): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = tempPathFor(file);
   try {
     const fd = fs.openSync(tmp, "wx");
     try {
-      fs.writeFileSync(fd, JSON.stringify(value, null, 1) + "\n", "utf8");
+      fs.writeFileSync(fd, text, "utf8");
       fs.fsyncSync(fd);
     } finally {
       fs.closeSync(fd);
     }
     fs.renameSync(tmp, file);
+    syncDirectory(path.dirname(file));
   } catch (err) {
     try {
       fs.unlinkSync(tmp);
@@ -392,6 +446,329 @@ export function atomicWriteJson(file: string, value: unknown): void {
     }
     throw err;
   }
+}
+
+/** Atomic JSON write: a unique temp file created with `wx`, fsynced, then renamed over the target. */
+export function atomicWriteJson(file: string, value: unknown): void {
+  atomicWriteText(file, JSON.stringify(value, null, 1) + "\n");
+}
+
+/**
+ * Append text to a file and fsync it. When `ensureLineStart` is set and the file does not end on
+ * a newline, a newline is written first so bytes already recorded are never glued to or lost.
+ */
+function appendTextDurable(file: string, text: string, ensureLineStart: boolean): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const existed = fs.existsSync(file);
+  let prefix = "";
+  if (ensureLineStart && existed) {
+    const size = fs.statSync(file).size;
+    if (size > 0) {
+      const last = Buffer.alloc(1);
+      const readFd = fs.openSync(file, "r");
+      try {
+        fs.readSync(readFd, last, 0, 1, size - 1);
+      } finally {
+        fs.closeSync(readFd);
+      }
+      if (last[0] !== 0x0a) prefix = "\n";
+    }
+  }
+  const fd = fs.openSync(file, "a");
+  try {
+    fs.writeFileSync(fd, prefix + text, "utf8");
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (!existed) syncDirectory(path.dirname(file));
+}
+
+/** Append one complete JSONL record and fsync it; a torn prior tail is preserved on a new line. */
+export function appendDurableLine(file: string, line: string): void {
+  if (line.includes("\n") || line.includes("\r")) {
+    throw new Error("A journal record must be one line.");
+  }
+  appendTextDurable(file, `${line}\n`, true);
+}
+
+/** Make every known session artifact durable and fsync its containing folders. */
+export function flushSession(dir: string): void {
+  for (const file of [
+    path.join(dir, "info.json"),
+    path.join(dir, "transcript.json"),
+    path.join(dir, "log", "journal.jsonl"),
+  ]) {
+    try {
+      fsyncFile(file);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+  }
+  for (const folder of [path.join(dir, "log"), dir]) {
+    try {
+      if (fs.statSync(folder).isDirectory()) syncDirectory(folder);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+  }
+}
+
+interface JournalEntry {
+  /** Zero-based physical line in journal.jsonl. */
+  line: number;
+  event: Record<string, unknown>;
+}
+
+function isJournalEvent(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value)
+    && typeof (value as { type?: unknown }).type === "string";
+}
+
+interface JournalTailState {
+  entries: JournalEntry[];
+  /** The trailing content is not a complete JSON event (a torn write). */
+  partialTail: boolean;
+  raw: string;
+  file: string;
+  exists: boolean;
+}
+
+function parseJournalTail(dir: string): JournalTailState {
+  const file = path.join(dir, "log", "journal.jsonl");
+  let raw = "";
+  let exists = true;
+  try {
+    raw = fs.readFileSync(file, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    exists = false;
+  }
+  const chunks = raw.split("\n");
+  let lastNonEmpty = -1;
+  for (let line = 0; line < chunks.length; line += 1) {
+    if (chunks[line].trim()) lastNonEmpty = line;
+  }
+  const entries: JournalEntry[] = [];
+  let partialTail = false;
+  for (let line = 0; line < chunks.length; line += 1) {
+    const chunk = chunks[line];
+    if (!chunk.trim()) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(chunk);
+    } catch {
+      if (line === lastNonEmpty) partialTail = true;
+      continue;
+    }
+    if (isJournalEvent(parsed)) entries.push({ line, event: parsed });
+  }
+  return { entries, partialTail, raw, file, exists };
+}
+
+export interface JournalTailRepair {
+  file: string;
+  /** True when synthetic closing records or a line terminator were appended. */
+  repaired: boolean;
+  /** True when the journal ended in an incomplete JSON event. */
+  partialTail: boolean;
+  /** How many synthetic events this call appended. */
+  appended: number;
+  /** Repair candidates omitted to keep the synthetic tail bounded. */
+  omitted: number;
+}
+
+/** Constant bound on synthetic records one repair may append. */
+const MAX_TAIL_REPAIR_EVENTS = 8;
+
+/**
+ * Close a journal a crash left unfinished without changing or truncating bytes already written.
+ * A torn trailing line is kept verbatim, then closed with a bounded synthetic tail: pending
+ * approval/ask results, a failed result for a dangling tool start, a missing `turn_end`, and a
+ * `finish` seal. A complete journal is left byte-identical; running it twice changes nothing.
+ */
+export function repairJournalTail(dir: string, now = Date.now()): JournalTailRepair {
+  const tail = parseJournalTail(dir);
+  if (!tail.exists && tail.raw === "") {
+    return { file: tail.file, repaired: false, partialTail: false, appended: 0, omitted: 0 };
+  }
+  const pendingApprovals = new Map<string, true>();
+  const pendingAsks = new Map<string, true>();
+  const pendingTools = new Map<string, { name: string; args: Record<string, unknown> }>();
+  let turnOpen = false;
+  let toolSequence = 0;
+  const closeRegion = (): void => {
+    turnOpen = false;
+    pendingApprovals.clear();
+    pendingAsks.clear();
+    pendingTools.clear();
+  };
+  for (const { event } of tail.entries) {
+    const type = String(event.type);
+    if (type === "turn_end" || type === "finish") {
+      closeRegion();
+    } else if (type === "user") {
+      turnOpen = true;
+    } else if (type === "approval_request" && typeof event.id === "string") {
+      pendingApprovals.set(event.id, true);
+      turnOpen = true;
+    } else if (type === "approval_result" && typeof event.id === "string") {
+      pendingApprovals.delete(event.id);
+    } else if (type === "ask_request" && typeof event.id === "string") {
+      pendingAsks.set(event.id, true);
+      turnOpen = true;
+    } else if (type === "ask_result" && typeof event.id === "string") {
+      pendingAsks.delete(event.id);
+    } else if (type === "tool_start") {
+      turnOpen = true;
+      toolSequence += 1;
+      const name = typeof event.name === "string" && event.name ? event.name : "tool";
+      const args = event.args && typeof event.args === "object" && !Array.isArray(event.args)
+        ? event.args as Record<string, unknown>
+        : {};
+      const key = typeof event.callId === "string" ? `call:${event.callId}` : `line:${toolSequence}`;
+      pendingTools.set(key, { name, args });
+    } else if (type === "tool" || type === "tool_end") {
+      if (typeof event.callId === "string" && pendingTools.delete(`call:${event.callId}`)) continue;
+      if (pendingTools.size === 1) pendingTools.clear();
+    }
+  }
+  const approvalIds = [...pendingApprovals.keys()];
+  const askIds = [...pendingAsks.keys()];
+  const toolRuns = [...pendingTools.values()];
+  const needsClosing = approvalIds.length > 0 || askIds.length > 0 || toolRuns.length > 0 || turnOpen;
+  if (!tail.partialTail && !needsClosing) {
+    return { file: tail.file, repaired: false, partialTail: false, appended: 0, omitted: 0 };
+  }
+  const at = Math.floor(now / 1000);
+  const desired: Array<Record<string, unknown>> = [];
+  // Reserve the last slots for the turn closer and the finish seal so the bounded tail still
+  // closes the region even when many requests were left unanswered.
+  const reserved = turnOpen ? 2 : 1;
+  const pendingBudget = Math.max(0, MAX_TAIL_REPAIR_EVENTS - reserved);
+  let pendingCandidates = 0;
+  const addPending = (event: Record<string, unknown>): void => {
+    pendingCandidates += 1;
+    if (desired.length < pendingBudget) desired.push(event);
+  };
+  for (const id of approvalIds) {
+    addPending({ type: "approval_result", id, allow: false, synthetic: true, at });
+  }
+  for (const id of askIds) {
+    addPending({ type: "ask_result", id, answers: [], cancelled: true, synthetic: true, at });
+  }
+  for (const run of toolRuns) {
+    addPending({
+      type: "tool", name: run.name, args: run.args, done: true, ok: false, status: "interrupted",
+      output: "[nexon] tool did not return before the session stopped; its outcome is unknown.",
+      synthetic: true, at,
+    });
+  }
+  const omitted = Math.max(0, pendingCandidates - desired.length);
+  if (turnOpen) {
+    desired.push({
+      type: "turn_end", status: "interrupted", stop_reason: "cancelled", summary: "",
+      synthetic: true, reason: "crash-repair", at,
+    });
+  }
+  desired.push({
+    type: "finish", status: "error", stop_reason: "error", reason: "crash-repair",
+    synthetic: true, at,
+  });
+  const prefix = tail.raw.length > 0 && !tail.raw.endsWith("\n") ? "\n" : "";
+  appendTextDurable(tail.file, `${prefix}${desired.map((event) => JSON.stringify(event)).join("\n")}\n`, false);
+  return {
+    file: tail.file,
+    repaired: true,
+    partialTail: tail.partialTail,
+    appended: desired.length,
+    omitted,
+  };
+}
+
+export interface RequestSnapshotOptions {
+  /** System prompt to place first; the journal itself does not carry one. */
+  system?: string;
+}
+
+function appendSnapshotEvent(out: ChatMessage[], event: Record<string, unknown>, line: number): void {
+  const type = String(event.type);
+  if (!isSurfaceEvent(type)) return;
+  if (type === "system" || type === "user" || type === "assistant") {
+    const text = typeof event.text === "string"
+      ? event.text
+      : typeof event.content === "string" ? event.content : null;
+    if (text === null) return;
+    if (type === "assistant" && text === "") return;
+    const role = type === "system" ? "system" : type === "user" ? "user" : "assistant";
+    out.push({ role, content: text, ...(role === "user" ? { line } : {}) });
+    return;
+  }
+  if (type === "tool") {
+    const name = typeof event.name === "string" && event.name ? event.name : "tool";
+    const callId = typeof event.callId === "string" && event.callId ? event.callId : `journal-tool-${line}`;
+    const args = event.args && typeof event.args === "object" && !Array.isArray(event.args)
+      ? event.args as ToolCall["arguments"]
+      : {};
+    const output = typeof event.output === "string"
+      ? event.output
+      : event.output == null ? "" : String(event.output);
+    out.push({ role: "assistant", content: null, tool_calls: [{ id: callId, name, arguments: args }] });
+    out.push({ role: "tool", tool_call_id: callId, content: output });
+    return;
+  }
+  if (type === "tool_call") {
+    const name = typeof event.name === "string" && event.name ? event.name : "tool";
+    const callId = typeof event.callId === "string"
+      ? event.callId
+      : typeof event.id === "string" ? event.id : `journal-call-${line}`;
+    const rawArgs = event.arguments ?? event.args;
+    const args = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)
+      ? rawArgs as ToolCall["arguments"]
+      : {};
+    out.push({
+      role: "assistant",
+      content: typeof event.text === "string" ? event.text : null,
+      tool_calls: [{ id: callId, name, arguments: args }],
+    });
+    return;
+  }
+  if (type === "tool_result") {
+    const callId = typeof event.callId === "string"
+      ? event.callId
+      : typeof event.tool_call_id === "string" ? event.tool_call_id
+        : typeof event.id === "string" ? event.id : `journal-call-${line}`;
+    const content = typeof event.output === "string"
+      ? event.output
+      : typeof event.text === "string" ? event.text
+        : typeof event.content === "string" ? event.content : "";
+    out.push({ role: "tool", tool_call_id: callId, content });
+  }
+}
+
+/** Project already-parsed journal events into the messages a model request would carry. */
+export function requestSnapshotFromEvents(events: unknown[]): ChatMessage[] {
+  const out: ChatMessage[] = [];
+  events.forEach((event, index) => {
+    if (isJournalEvent(event)) appendSnapshotEvent(out, event, index);
+  });
+  return out;
+}
+
+/**
+ * Rebuild the request snapshot (the model-visible conversation) from journal.jsonl. Only surface
+ * events that form messages are projected; log-only events and torn trailing lines are ignored.
+ * The journal does not record the system prompt, so a caller that needs one passes `system`.
+ */
+export function requestSnapshotFromJournal(dir: string, options: RequestSnapshotOptions = {}): ChatMessage[] {
+  const tail = parseJournalTail(dir);
+  const out: ChatMessage[] = [];
+  for (const { event, line } of tail.entries) appendSnapshotEvent(out, event, line);
+  if (options.system !== undefined) {
+    if (out[0]?.role === "system") out[0] = { role: "system", content: options.system };
+    else out.unshift({ role: "system", content: options.system });
+  }
+  return out;
 }
 
 const LOCK_RETRY_MS = 15;
@@ -819,7 +1196,7 @@ export class SessionStore {
     };
     const dir = this.dir(id);
     fs.mkdirSync(path.join(dir, "log", "outputs"), { recursive: true });
-    fs.writeFileSync(this.infoPath(id), JSON.stringify(record, null, 1) + "\n", "utf8");
+    atomicWriteJson(this.infoPath(id), record);
     return record;
   }
 
@@ -873,7 +1250,54 @@ export class SessionStore {
     fs.mkdirSync(trash, { recursive: true });
     const target = path.join(trash, `${id}-${Date.now().toString(36)}`);
     fs.renameSync(this.dir(id), target);
+    syncDirectory(this.sessionsDir);
+    syncDirectory(trash);
     return true;
+  }
+
+  /**
+   * Explicit durability barrier: fsync this session's record, transcript and journal, or every
+   * session when no id is given, and sync the folders that hold them. All writes in this store
+   * are synchronous, so when this returns the bytes already written are on stable storage.
+   */
+  flush(id?: string): void {
+    if (id !== undefined) {
+      flushSession(this.dir(id));
+      return;
+    }
+    let names: string[] = [];
+    try {
+      names = fs.readdirSync(this.sessionsDir);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw err;
+    }
+    for (const name of names) {
+      if (!ID.test(name)) continue;
+      const dir = path.join(this.sessionsDir, name);
+      try {
+        if (!fs.statSync(dir).isDirectory()) continue;
+      } catch {
+        continue;
+      }
+      flushSession(dir);
+    }
+    syncDirectory(this.sessionsDir);
+  }
+
+  /** Alias of {@link flush}; a named barrier for callers that wait for writes to settle. */
+  barrier(id?: string): void {
+    this.flush(id);
+  }
+
+  /** Rebuild the model-visible request snapshot from this session's journal. */
+  requestSnapshot(id: string, options: RequestSnapshotOptions = {}): ChatMessage[] {
+    return requestSnapshotFromJournal(this.dir(id), options);
+  }
+
+  /** Close a crashed session's unfinished journal tail without truncating written bytes. */
+  repairJournalTail(id: string, now = Date.now()): JournalTailRepair {
+    return repairJournalTail(this.dir(id), now);
   }
 }
 

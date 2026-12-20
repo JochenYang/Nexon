@@ -33,7 +33,7 @@ import { resolvePath, canonicalTargetOf } from "./tools/paths.js";
 import { FileReadLedger, type ReadLedgerVerdict } from "./file-read-ledger.js";
 import { executionArgsOf } from "./execution-plan.js";
 import { LoopDetectedError } from "./reply-loop-guard.js";
-import { isMalformedConversation, isOverflow } from "./provider.js";
+import { isMalformedConversation, isOverflow, providerFailureCode } from "./provider.js";
 import {
   DEFAULT_MEDIA_LIMITS, imageUrlInfo, isInlineImageMime, mediaDegradedNotice, resolveMediaLimits,
   type MediaDegradeReason, type MediaLimits,
@@ -53,6 +53,7 @@ import {
   type PlanCardPayload,
 } from "./tools/index.js";
 import { SSH_EXEC_TOOL, SSH_READ_TOOL, SSH_WRITE_TOOL } from "./tools/ssh.js";
+import { classifyToolFailure, runToolPipeline } from "./harness-contracts.js";
 import type { WebsearchOptions } from "./tools/index.js";
 import type { BrowserBridge } from "./tools/browser.js";
 import { isReadOnlyToolCall } from "./policy.js";
@@ -2407,31 +2408,42 @@ export class Agent {
       // The SSH target is read once per call: two reads (for the check and the value) could
       // disagree, and each one touches the session store and the connection record.
       const sshTarget = builtin ? this.sshTarget() : null;
-      if (builtin) result = await runBuiltinTool(tc.name, executionArgs, signal, {
-        workdir: this.cfg.workdir,
-        extraDirs: this.extraDirs,
-        websearch: this.searchOptions(),
-        memory: {
-          home: this.home,
-          cwd: this.cfg.workdir,
-          ...(this.memoryScope === "global" ? { scope: "global" as const } : {}),
-        },
-        sessionSearch: { home: this.home, requireSessionId: this.sessionKind !== "assistant" },
-        schedule: this.sessionKind === "assistant"
-          ? { scheduler: this.scheduler, home: this.home, defaultWorkdir: this.cfg.workdir }
-          : undefined,
-        browser: { ...this.browser, enabled: this.toolSettings().browser, target: this.toolSettings().browserTarget },
-        computer: {
-          budget: this.computerBudget,
-          enabled: this.toolSettings().computer,
-          scope: this.sessionDir,
-        },
-        ...(this.askHandler ? { ask: this.askHandler } : {}),
-        renderWidget: this.renderWidgetEnabled,
-        ...(sshTarget ? { ssh: { target: sshTarget } } : {}),
-        ...(this.sshTargetsNow().length > 0 ? { sshTargets: this.sshTargetsNow() } : {}),
-      });
-      else if (foreignRunner) result = await foreignRunner(tc.name, executionArgs, signal);
+      if (builtin) {
+        // One pipeline for every built-in call: the gate already ran the monotonic policy guards;
+        // execute wraps the tool body, and finalize enforces the string-content invariant on every
+        // outcome, failures included.
+        const pipeline = await runToolPipeline(tc.name, {
+          guards: [],
+          execute: () => runBuiltinTool(tc.name, executionArgs, signal, {
+            workdir: this.cfg.workdir,
+            extraDirs: this.extraDirs,
+            websearch: this.searchOptions(),
+            memory: {
+              home: this.home,
+              cwd: this.cfg.workdir,
+              ...(this.memoryScope === "global" ? { scope: "global" as const } : {}),
+            },
+            sessionSearch: { home: this.home, requireSessionId: this.sessionKind !== "assistant" },
+            schedule: this.sessionKind === "assistant"
+              ? { scheduler: this.scheduler, home: this.home, defaultWorkdir: this.cfg.workdir }
+              : undefined,
+            browser: { ...this.browser, enabled: this.toolSettings().browser, target: this.toolSettings().browserTarget },
+            computer: {
+              budget: this.computerBudget,
+              enabled: this.toolSettings().computer,
+              scope: this.sessionDir,
+            },
+            ...(this.askHandler ? { ask: this.askHandler } : {}),
+            renderWidget: this.renderWidgetEnabled,
+            ...(sshTarget ? { ssh: { target: sshTarget } } : {}),
+            ...(this.sshTargetsNow().length > 0 ? { sshTargets: this.sshTargetsNow() } : {}),
+          }),
+          finalize: (raw) => ({ ...raw, text: typeof raw.text === "string" ? raw.text : String(raw.text ?? "") }),
+        });
+        result = pipeline.ok
+          ? pipeline.result
+          : { ok: false, text: pipeline.denied ? `[nexon] tool not run: ${pipeline.reason}` : `[nexon] tool failed: ${pipeline.error}` };
+      } else if (foreignRunner) result = await foreignRunner(tc.name, executionArgs, signal);
       else result = { ok: false, text: `[nexon] unknown tool: ${tc.name}` };
     } catch (err) {
       result = { ok: false, text: `[nexon] tool failed: ${err instanceof Error ? err.message : String(err)}` };
@@ -2461,8 +2473,10 @@ export class Agent {
     // tool result carries the frame itself.
     const shot = result.parts?.find((part) => part.type === "image_url") as { image_url?: { url?: string } } | undefined;
     const thumb = typeof shot?.image_url?.url === "string" ? shot.image_url.url : "";
+    const failureCode = classifyToolFailure({ ok: result.ok });
     this.observe("tool_end", {
       name: tc.name, args: card, callId: tc.id, output: result.text, ok: result.ok, status: result.ok ? "ok" : "error",
+      ...(failureCode ? { code: failureCode } : {}),
       ...(cut.artifact ? { artifact: cut.artifact } : {}),
       ...(thumb && thumb.length <= 900_000 ? { image: thumb } : {}),
       // A file write/edit's own diff, for the step row to show what changed inside its panel.
@@ -3062,10 +3076,12 @@ export class Agent {
    * Read once per turn so every call in that turn shares the same tail.
    */
   private contextText(): string {
-    const targets = this.sshTargetsNow();
-    const ssh = targets[0] ?? null;
-    const environment = targets.length > 1
-      ? environmentContextText({ workdir: ssh!.remoteCwd, remotes: targets.map(({ name, alias, remoteCwd, shell, isDefault }) => ({ ...(name ? { name } : {}), alias, remoteCwd, ...(shell ? { shell } : {}), isDefault })) })
+    // Bound SSH hosts are remote tools, not the working folder: only an explicit remote-workspace
+    // target replaces the local environment block.
+    const ssh = this.sshTarget();
+    const targets = ssh ? this.sshTargetsNow() : [];
+    const environment = ssh && targets.length > 1
+      ? environmentContextText({ workdir: ssh.remoteCwd, remotes: targets.map(({ name, alias, remoteCwd, shell, isDefault }) => ({ ...(name ? { name } : {}), alias, remoteCwd, ...(shell ? { shell } : {}), isDefault })) })
       : ssh
         ? environmentContextText({ workdir: ssh.remoteCwd, remote: ssh.alias, remoteShell: ssh.shell })
         : environmentContextText({ workdir: this.cfg.workdir });
@@ -5240,7 +5256,7 @@ export class Agent {
                 continue; // retry the model call with a smaller context
               }
             }
-            this.observe("error", { message: msg });
+            this.observe("error", { message: msg, code: providerFailureCode(err) });
             this.observe("turn_end", { status: "error" });
             // The next turn must not start from nothing: say what ended this call, and that the
             // conversation above is still its context.

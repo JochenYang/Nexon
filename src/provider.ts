@@ -650,6 +650,33 @@ export function isMalformedConversation(err: unknown): boolean {
   return /messages\[\d+\]/i.test(text) && /role|tool|order|required|missing|expected|invalid/i.test(text) && !/too long|maximum length|exceeds/i.test(text);
 }
 
+/** Stable failure classes a caller can route on without parsing provider text. */
+export type ProviderFailureCode =
+  | "provider-overflow"
+  | "provider-malformed"
+  | "provider-auth"
+  | "provider-rate-limit"
+  | "provider-timeout"
+  | "provider-aborted"
+  | "provider-refused"
+  | "provider-network"
+  | "provider-failed";
+
+/** Classifies one model-call error into a stable code for events, retry and the page. */
+export function providerFailureCode(err: unknown): ProviderFailureCode {
+  const record = err && typeof err === "object" ? err as Record<string, unknown> : {};
+  const status = typeof record.status === "number" ? record.status : undefined;
+  if (status === 401 || status === 403) return "provider-auth";
+  if (status === 429) return "provider-rate-limit";
+  if (status !== undefined && status >= 400 && status < 500) return "provider-refused";
+  if (record.aborted === true || /aborted|stopped/i.test(providerErrorText(err))) return "provider-aborted";
+  if (record.idle === true || /timed out|timeout/i.test(providerErrorText(err))) return "provider-timeout";
+  if (isOverflow(err)) return "provider-overflow";
+  if (isMalformedConversation(err)) return "provider-malformed";
+  if (/fetch|network|ECONN|socket|connection/i.test(providerErrorText(err))) return "provider-network";
+  return "provider-failed";
+}
+
 /** What a provider said about a failure, wherever in the error it put it. Exported for tests. */
 export function providerErrorText(err: unknown): string {
   const body = err && typeof err === "object" && "body" in err ? String((err as { body: unknown }).body ?? "") : "";

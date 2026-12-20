@@ -83,14 +83,14 @@ export function withSshBindings(
   let block = "";
   if (targets.length === 1) {
     const only = targets[0]!;
-    block = `${SSH_OPEN}\nThis conversation's bash runs on the host "${only.alias}" over SSH, starting in ${only.remoteCwd}. Relative paths are on that host; the file tools still work on this computer.\n${SSH_CLOSE}`;
+    block = `${SSH_OPEN}\nThis conversation has the SSH host "${only.alias}" bound (starting in ${only.remoteCwd}). Run commands there with ssh_exec and work with its files through ssh_read and ssh_write; bash and the built-in file tools stay on this computer.\n${SSH_CLOSE}`;
   } else if (targets.length > 1) {
     const rows = targets.map((target) => {
       const label = target.name ? `${target.name} ("${target.alias}")` : `"${target.alias}"`;
       const shell = target.shell === "cmd" ? " [cmd]" : target.shell === "powershell" ? " [powershell]" : "";
       return `- ${target.isDefault ? "default: " : ""}${label}, starting in ${target.remoteCwd}${shell}`;
     });
-    block = `${SSH_OPEN}\nThis conversation has ${targets.length} SSH hosts:\n${rows.join("\n")}\nBash and the file tools use the default host; pass host to ssh_exec, ssh_read and ssh_write for another host (name or alias); omitting host uses the default.\n${SSH_CLOSE}`;
+    block = `${SSH_OPEN}\nThis conversation has ${targets.length} SSH hosts bound:\n${rows.join("\n")}\nBash and the built-in file tools stay on this computer. Pass host to ssh_exec, ssh_read and ssh_write for a host (name or alias); omitting host uses the default.\n${SSH_CLOSE}`;
   }
   const open = cleaned.indexOf(SSH_OPEN);
   const close = open < 0 ? -1 : cleaned.indexOf(SSH_CLOSE, open);

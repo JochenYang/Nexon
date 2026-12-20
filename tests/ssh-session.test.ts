@@ -83,8 +83,8 @@ test("a session assigned to an SSH host tells the model where its bash runs", as
   });
   try {
     await agent.run();
-    assert.match(system, /runs on the host "laptop" over SSH, starting in \/srv\/app/);
-    assert.match(system, /Relative paths are on that host/);
+    assert.match(system, /has the SSH host "laptop" bound \(starting in \/srv\/app\)/);
+    assert.match(system, /bash and the built-in file tools stay on this computer/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -180,11 +180,11 @@ test("editing, selecting by id, and dropping an SSH connection preserves auth an
 test("withSshNote updates, switches, and clears SSH context blocks without duplicating notes", () => {
   const base = "System prompt header";
   const withFirst = withSshNote(base, { alias: "sg-prod", remoteCwd: "/srv/app" });
-  assert.match(withFirst, /host "sg-prod" over SSH, starting in \/srv\/app/);
+  assert.match(withFirst, /has the SSH host "sg-prod" bound \(starting in \/srv\/app\)/);
 
   const switched = withSshNote(withFirst, { alias: "tokyo-box", remoteCwd: "/var/www" });
   assert.doesNotMatch(switched, /sg-prod/);
-  assert.match(switched, /host "tokyo-box" over SSH, starting in \/var\/www/);
+  assert.match(switched, /has the SSH host "tokyo-box" bound \(starting in \/var\/www\)/);
 
   const backLocal = withSshNote(switched, null);
   assert.equal(backLocal, base);

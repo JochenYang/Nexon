@@ -60,6 +60,38 @@ export interface HookResult {
   reason?: string;
 }
 
+/**
+ * Log-only record of one hook attempt. Hook failures are diagnostics, never conversation
+ * content: these records go to the log sink (`runHooks`'s `onLog`) and never enter the
+ * model's transcript or replay.
+ */
+export interface HookLogEvent {
+  type: "hook_start" | "hook_end";
+  event: HookEvent;
+  command: string;
+  source: string;
+  scope: HookScope;
+  at: number;
+  ok?: boolean;
+  blocked?: boolean;
+  durationMs?: number;
+  reason?: string;
+}
+
+export interface RunHooksOptions {
+  cwd?: string;
+  home?: string;
+  matcher?: string;
+  signal?: AbortSignal;
+  trusted?: boolean;
+  /** A snapshot to use instead of reading the plugins again. */
+  plugins?: Plugin[];
+  /** A list the caller already loaded; an unattended run passes one so it cannot change its own guard. */
+  specs?: HookSpec[];
+  /** Receives the log-only start/end pair for each hook attempt. */
+  onLog?: (record: HookLogEvent) => void;
+}
+
 const HOOK_EVENTS: readonly HookEvent[] = [
   "SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "TurnEnd",
   "SubagentStop", "PreCompact", "SessionEnd",
@@ -617,47 +649,170 @@ async function runOne(
   );
 }
 
+/** Reads a hook command without letting a malformed runtime entry abort the whole run. */
+function commandOf(spec: unknown): string {
+  try {
+    const command = (spec as { command?: unknown } | null)?.command;
+    return typeof command === "string" ? command : "<unreadable hook>";
+  } catch {
+    return "<unreadable hook>";
+  }
+}
+
+function originOf(spec: unknown): { source: string; scope: HookScope } {
+  let source = "<unknown>";
+  let scope: HookScope = "user";
+  try {
+    const value = (spec as { source?: unknown } | null)?.source;
+    if (typeof value === "string") source = value;
+  } catch {
+    // A broken getter falls back to the placeholder above.
+  }
+  try {
+    const value = (spec as { scope?: unknown } | null)?.scope;
+    if (value === "project" || value === "user") scope = value;
+  } catch {
+    // A broken getter falls back to the user scope above.
+  }
+  return { source, scope };
+}
+
 /**
  * Runs every hook for `event`, sequentially so user hooks finish before
- * project hooks. Never throws: configuration and spawn failures become failed
- * HookResults. A failed PreToolUse result is marked `blocked` (fail closed).
+ * project hooks. Never throws: configuration, malformed-entry and spawn
+ * failures become failed HookResults, and one hook that throws does not stop
+ * the hooks after it. A failed PreToolUse result is marked `blocked` (fail closed).
  *
  * `trusted` gates the project file: without it, project-level hooks are listed
  * by `listHooks` but never executed, because they came with the repository.
+ * Each attempt records a log-only start/end pair through `opts.onLog`; a failing
+ * hook without a sink still writes one line to stderr so the failure is kept.
  */
 export async function runHooks(
   event: HookEvent,
   payload: Record<string, unknown>,
-  opts?: {
-    cwd?: string;
-    home?: string;
-    matcher?: string;
-    signal?: AbortSignal;
-    trusted?: boolean;
-    /** A snapshot to use instead of reading the plugins again. */
-    plugins?: Plugin[];
-    /** A list the caller already loaded; an unattended run passes one so it cannot change its own guard. */
-    specs?: HookSpec[];
-  },
+  opts?: RunHooksOptions,
 ): Promise<HookResult[]> {
+  const emitLog = (record: HookLogEvent): void => {
+    try {
+      if (opts?.onLog) {
+        opts.onLog(record);
+      } else if (record.type === "hook_end" && record.ok === false) {
+        const where = record.source !== "<unknown>" ? ` (${record.source})` : "";
+        process.stderr.write(`[nexon] hook ${record.event} failed${where}: ${record.reason ?? record.command}\n`);
+      }
+    } catch {
+      // A broken log sink must not stop the remaining hooks or the caller's loop.
+    }
+  };
+
   let specs: HookSpec[];
   try {
-    specs = (opts?.specs ?? listHooks(opts)).filter((spec) => spec.event === event);
+    specs = opts?.specs ?? listHooks(opts);
+    if (!Array.isArray(specs)) throw new Error("hook specs must be an array");
   } catch (err) {
-    return [failureResult(event, "<hook config>", errorMessage(err), 0)];
+    const reason = errorMessage(err);
+    const failed = failureResult(event, "<hook config>", reason, 0);
+    emitLog({ type: "hook_start", event, command: "<hook config>", source: "<unknown>", scope: "user", at: Date.now() / 1000 });
+    emitLog({
+      type: "hook_end", event, command: "<hook config>", source: "<unknown>", scope: "user",
+      at: Date.now() / 1000, ok: false, blocked: failed.blocked, durationMs: 0, reason,
+    });
+    return [failed];
   }
 
   const safePayload = isRecord(payload) ? payload : {};
   const toolName = opts?.matcher ?? payloadTool(safePayload);
-  const selected = specs.filter(
-    (spec) =>
-      spec.error === undefined &&
-      matchesTool(spec.matcher, toolName) &&
-      (spec.scope === "user" || opts?.trusted === true),
-  );
   const results: HookResult[] = [];
-  for (const spec of selected) {
-    results.push(await runOne(event, spec, safePayload, { cwd: opts?.cwd, signal: opts?.signal }));
+
+  for (const spec of specs) {
+    let selected = false;
+    try {
+      selected = spec.event === event
+        && spec.error === undefined
+        && matchesTool(spec.matcher, toolName)
+        && (spec.scope === "user" || opts?.trusted === true);
+    } catch (err) {
+      const command = commandOf(spec);
+      const origin = originOf(spec);
+      const reason = `invalid hook entry: ${errorMessage(err)}`;
+      const started = Date.now();
+      emitLog({ type: "hook_start", event, command, ...origin, at: started / 1000 });
+      const failed = failureResult(event, command, reason, 0);
+      results.push(failed);
+      emitLog({
+        type: "hook_end", event, command, ...origin, at: Date.now() / 1000,
+        ok: false, blocked: failed.blocked, durationMs: 0, reason,
+      });
+      continue;
+    }
+    if (!selected) continue;
+
+    const command = commandOf(spec);
+    const origin = originOf(spec);
+    const started = Date.now();
+    emitLog({ type: "hook_start", event, command, ...origin, at: started / 1000 });
+    let result: HookResult;
+    try {
+      result = await runOne(event, spec, safePayload, { cwd: opts?.cwd, signal: opts?.signal });
+    } catch (err) {
+      result = failureResult(event, command, `hook failed unexpectedly: ${errorMessage(err)}`, Date.now() - started);
+    }
+    results.push(result);
+    emitLog({
+      type: "hook_end",
+      event,
+      command: result.command || command,
+      ...origin,
+      at: Date.now() / 1000,
+      ok: result.ok,
+      blocked: result.blocked,
+      durationMs: result.durationMs,
+      ...(result.reason !== undefined ? { reason: result.reason } : {}),
+    });
   }
   return results;
+}
+
+/**
+ * A reversible registry for runtime-contributed hooks (plugins and extensions). Every
+ * registration returns its own disposer, so unloading one contributor removes exactly
+ * what it added and unloading a whole scope leaves no hook behind.
+ */
+export class HookRegistry {
+  private readonly entries = new Map<number, readonly HookSpec[]>();
+  private nextId = 1;
+  private disposed = false;
+
+  /** Register one hook or a batch; returns an idempotent disposer for that registration. */
+  register(specs: HookSpec | readonly HookSpec[]): () => void {
+    if (this.disposed) return () => {};
+    const id = this.nextId++;
+    const batch: readonly HookSpec[] = Array.isArray(specs)
+      ? [...(specs as readonly HookSpec[])]
+      : [specs as HookSpec];
+    this.entries.set(id, batch);
+    let disposed = false;
+    return () => {
+      if (disposed) return;
+      disposed = true;
+      this.entries.delete(id);
+    };
+  }
+
+  /** Registered hooks in registration order; a batch keeps its own order. */
+  list(): HookSpec[] {
+    return [...this.entries.values()].flatMap((specs) => specs);
+  }
+
+  /** Run the currently registered hooks for `event` through the isolated runner. */
+  run(event: HookEvent, payload: Record<string, unknown>, opts?: Omit<RunHooksOptions, "specs">): Promise<HookResult[]> {
+    return runHooks(event, payload, { ...opts, specs: this.list() });
+  }
+
+  /** Revoke every registration, e.g. when a plugin is disabled or unloaded. */
+  dispose(): void {
+    this.disposed = true;
+    this.entries.clear();
+  }
 }

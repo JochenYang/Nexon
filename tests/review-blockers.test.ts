@@ -103,13 +103,16 @@ test("changing a session's SSH connection takes effect for the next command, and
     const state = controller.state().ssh_connection as { alias?: string; remoteCwd?: string } | null;
     assert.equal(state?.alias, "laptop");
     // The agent asks the record at call time: the same controller, no rebuild, now sees the host.
-    const target = (controller as unknown as { agent: { sshTarget: () => { alias: string } | null } }).agent.sshTarget();
-    assert.equal(target?.alias, "laptop", "the running session resolves the new connection");
+    // Bound hosts are remote capabilities; local bash stays local, so the default target is null.
+    const targets = (controller as unknown as { agent: { sshTargetsNow: () => Array<{ alias: string }> } }).agent.sshTargetsNow();
+    assert.equal(targets[0]?.alias, "laptop", "the running session resolves the new connection");
+    assert.equal((controller as unknown as { agent: { sshTarget: () => unknown } }).agent.sshTarget(), null,
+      "binding a host does not take over local bash");
     // Removing the connection takes it back to this computer at once.
     const connections = controller.sshConnections();
     assert.equal(controller.dropSshConnection(connections[0]!.id), true);
     assert.equal(controller.state().ssh_connection, null);
-    assert.equal((controller as unknown as { agent: { sshTarget: () => unknown } }).agent.sshTarget(), null,
+    assert.deepEqual((controller as unknown as { agent: { sshTargetsNow: () => unknown[] } }).agent.sshTargetsNow(), [],
       "a removed connection is not used for the next command");
   } finally {
     fs.rmSync(p.dir, { recursive: true, force: true });

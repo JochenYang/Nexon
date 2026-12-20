@@ -59,6 +59,11 @@ modes and approval classification), `src/team*.ts` (persistent Agent Teams), `sr
 `src/diff.ts` / `src/review.ts` (change cards and review), `src/ssh-*.ts` (SSH connections),
 `src/terminal.ts` / `src/pty.ts` (terminal panel).
 
+SSH connections are remote capabilities, not the session's working folder: bash and the built-in
+file tools always run on this computer unless a session explicitly targets a remote workspace,
+and bound hosts are reached through the dedicated `ssh_exec` / `ssh_read` / `ssh_write` tools
+(plus local `scp`/`rsync` commands for deployment).
+
 ## The desktop shell
 
 `desktop/` is an Electron window around `nexon web`. The page is a **React + beUI** application
