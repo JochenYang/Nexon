@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { REASONING_EFFORTS, type Config, type Pricing, type Meta, type ReasoningEffort } from "./types.js";
+import { isReasoningChoice, REASONING_EFFORTS, type Config, type Pricing, type Meta } from "./types.js";
 import { loadSettings } from "./session.js";
 
 const DEFAULTS: Config = {
@@ -47,8 +47,8 @@ export function loadConfig(path?: string): Config {
   const bool = ["stallForceFinal", "compactionEnabled"] as const;
   for (const k of bool) if (typeof file[k] === "boolean") cfg[k] = file[k] as boolean;
   if (typeof file.maxCostUsd === "number") cfg.maxCostUsd = file.maxCostUsd;
-  if (typeof file.reasoningEffort === "string" && (REASONING_EFFORTS as readonly string[]).includes(file.reasoningEffort)) {
-    cfg.reasoningEffort = file.reasoningEffort as ReasoningEffort;
+  if (isReasoningChoice(file.reasoningEffort)) {
+    cfg.reasoningEffort = file.reasoningEffort;
   }
   if (file.pricing && typeof file.pricing === "object") {
     const p = file.pricing as Partial<Pricing>;

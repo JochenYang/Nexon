@@ -7,6 +7,74 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 中文
+
+#### Added
+- 输入框新增 `@` 提及：可搜索并插入文件、技能与子智能体引用，路径按大小写、深度、备用数据流与网络链接边界校验；文件、审查与图片面板的默认打开方式统一到同一设置。
+- 新增并发旁路提问（默认关闭）：长回合运行时可在右侧面板问一句，不打断主回合、不污染主历史；再次提问继续同一分支，关闭面板保留分支，删除会话时一并删除。
+- 新增回复重复循环检测与切断（默认开启，可在设置关闭）：重复片段达到阈值时停止上游流，尚未输出内容时最多重试一次，状态行给出原因；符号-only 片段不误判。
+- 新增读后写账本（默认开启，可在设置关闭）：未读、只读到一部分或读后被改（包括保留时间戳的替换）的文件，内置 `write`/`edit` 拒绝覆盖；简单的 shell 读取也会记录（整读与部分读分开）；账本只在内存，审批后写前复检。
+- 新增终局拒绝类别：磁盘擦除、系统根不可恢复删除、勒索特征，以及凭据或根目录来源的数据外泄，在所有权限模式（包括完全放行）拒绝；正常的 `scp`/`rsync` 部署不再被无条件拦截。审批卡对终局类别不提供「始终允许」。
+- 工具输出外化为可续读产物：超限结果落盘只留回执，支持按偏移有界续读；批量代码工具失败时列出已完成子调用，超限返回值结构化缩短并可续读完整值。
+- 媒体预算与自动降级：统一模态白名单、模型能力门与每类大小上限，降级原因可见；请求体超限时先移除历史图片重发一次，历史图片按低水位丢弃并保持请求前缀；最新一条用户消息的图片不被静默丢弃，单独超限时明确失败。设置里的单图与请求体上限按 MB 显示。
+- 工作状态账本：条目只改状态不删行，记录取代/完成、关闭原因与来源消息，支持幂等写入与写前审核，设置页可查看和编辑（默认关闭）。
+- 团队结论显式领取：结论先存储，Lead 必须用 `claim_reports` 领取后才进入上下文；存储后发送不含结论正文的唤醒通知，审查结论同样门控。
+- 目标预算护栏：预算耗尽时投递专用无工具收尾回合，只总结已完成、未完成与停下原因；计量包含压缩与子会话，只有真实用户输入能提高预算。
+- 后台任务四细节：消费闩、停止抑制、投递限流与列表屏障，任务面板显示未送达与确认中状态，避免重复通知、丢失唤醒或误报 0 个任务。
+- 顾问主动模式（默认关闭）：复用现有自动复核流程，只在六类固定命中时开口；带准入探针与固定失败文案，未配置复核模型时明确上报模型不可用。
+- Plan 模式三细节：批准后的计划以不可变快照注入实现回合，纯文本改计划自动提交审查，计划期间禁用撤回与编辑。
+- 技能提示块与检索升级：预算按上下文窗口 2%（3000–20000 字符）保留内置技能与描述，补「何时该用」与正文读取规则，超预算降级为仅名字但不丢技能；中文查询按字和双字检索，英文排序与精确名字优先不变；设置页显示呈现方式、截断/降级状态与关键词。
+- 浏览器扩展六语言目录（en、zh_CN、ja、ko、fr、es）与弹层状态修复：连接/错误状态、实时更新、深色模式、内部浏览器页拦截与重连竞态，扩展版本提升至 0.2.9。
+- 推理等级新增显式「关闭」停靠点：模型卡片等级行最左的「关闭」默认勾选（除非条目明确拒绝），composer 推理条停靠点与卡片勾选一一对应；选中关闭时按协议发送 `none`/`disabled`。模型列表新增搜索、行内启用开关、设为默认与紧凑元数据标签，测试结果显示在操作按钮前。
+
+#### Changed
+- 工具清单改为冻结窗口：工具集不变时请求工具数组逐字节不变；新加载的工具在下一次模型调用前声明并重置窗口一次，消失的工具保留声明位并在调用时返回可读失败。
+- 压缩请求复用主请求前缀，只在末尾追加控制消息；摘要保留可复制命令形状与已排除死路，不记录凭据值。子智能体工具上限收敛为单一纯函数，两条装配路径共用同一角色工具面。
+- 输出上限分两种截断处理：推理中截断保留续写，工具调用内截断丢弃本次调用并重发；按回合计次。重试等待按响应头优先级取值，支持否决头，离线与休眠等待不扣重试预算，提示行显示等待来源。
+- 状态投递改为基线驱动：请求仍每轮携带全量记忆索引与团队块，基线只驱动「本轮新增」上报；压缩、撤回、重置、外部编辑与新分叉后基线清空并报全量。
+- 提供方流式适配硬化：重连去重、截断工具参数、签名思考回放与网关分片处理更稳。
+- 模型编辑弹窗整理：标签与选项两列对齐，标题与操作固定、字段在中间滚动，token 数显示 `K`/`M` 预览，公开目录提示归位到「最大输出」下方。
+
+#### Fixed
+- 修全批自查发现的问题：最新用户图片被静默丢弃、降级提示可注入伪造行、部分读取绕过读后写、账本名称未单行化与凭据检查遗漏、批量状态幂等、技能描述重复渲染与预算过小、顾问缺少模型时静默、结论存储后空闲 Lead 不被唤醒。
+- 修推理条与模型卡片映射错位：卡片勾「关闭＋高」时不再显示未勾选的「最高」，也不再在轨道下另设「模型默认／关闭」按钮；保存的未勾选等级不再冒充当前值；单停靠点模型在未选中状态点击也能真正选中。
+- 修旁路面板、设置开关与会话状态联动：面板改到右侧栏并流式显示分支产出，关闭保留分支，删除会话带走分支，开关能从设置页写入并生效。
+- 修附件、产物与折叠摘要的边界：超大结果写入失败时退化为头尾预览，摘要中的图片只留文件名，工具结果截断与续读提示更明确。
+
+### English
+
+#### Added
+- Added `@` mentions in the composer: search and insert file, skill, and sub-agent references with path checks for case, depth, alternate streams, and network links; the default file opener is now shared across settings, files, review, and image panels.
+- Added concurrent side questions (off by default): ask beside a running turn in the right-hand panel without interrupting it or polluting the main history; asking again continues the same branch, closing the panel keeps it, and deleting the conversation removes it.
+- Added reply-loop detection and cutting (on by default, switchable in Settings): stops the upstream stream when repeated units cross the threshold, retries once only before anything was shown, and explains the stop in the status line; symbol-only units do not count.
+- Added a read-before-write ledger (on by default, switchable in Settings): built-in `write`/`edit` refuse files that were not read, were only partly read, or changed since (including timestamp-preserving replacements); simple shell reads are recorded as full or partial reads; the ledger is memory-only and rechecked after approval.
+- Added terminal refusal categories: disk wipes, unrecoverable deletion at a system root, ransomware traits, and data exfiltration from credential or root sources are refused in every permission mode, including full access; ordinary `scp`/`rsync` deploys are no longer refused unconditionally. Terminal approval cards no longer offer "always allow".
+- Externalized oversized tool results as offset-readable artifacts, leaving only a receipt in history; batch code failures list completed sub-calls so finished work is not repeated, and oversized return values are shortened by shape with the full value kept readable in an artifact.
+- Added media budgets with automatic degradation: one whitelist, capability gate, and per-kind inline limits with visible degrade reasons; oversized request bodies drop history images and resend once, history images drop to a low-water mark with the request prefix preserved, and the latest person's pictures are never silently dropped (they fail explicitly when they alone exceed the limit). Single-image and request-body limits now display in MB.
+- Added an append-only working-state ledger: rows change status instead of being deleted, with superseded/completed states, close reasons, source anchors, idempotent writes, and pre-write review; manageable from Settings (off by default).
+- Team conclusions are now claimed explicitly: stored first, delivered only after the Lead claims them, and a content-free wake notice prompts the claim; review conclusions are gated the same way.
+- Goal budget guardrails: exhaustion delivers a dedicated tool-less wrap-up turn, metering includes compaction and child sessions, and only real person input may raise a budget.
+- Background-task refinements: consumption latch, stop suppression, delivery pacing, and list barrier keep notifications from repeating, vanishing, or reporting zero tasks too early.
+- Proactive advisor mode (off by default): reuses the automatic review flow and speaks only on six fixed hits, with an admission probe and fixed failure wordings; a missing review model is reported instead of staying silent.
+- Plan-mode refinements: approved plans are injected as immutable snapshots, text-only plan edits are auto-submitted for review, and retract/edit are disabled during planning.
+- Skills prompt budget and search upgraded: the block scales with the context window (2%, 3000–20000 chars) while keeping built-in skills and descriptions, adds when-to-use guidance and body-reading rules, degrades to name-only without dropping skills, searches Chinese queries by characters and bigrams, and keeps English ranking and exact-name priority; Settings shows presentation, truncation/degradation state, and keywords.
+- Browser extension locales (en, zh_CN, ja, ko, fr, es) and popup fixes: connecting/error states, live updates, dark theme, internal-page blocking, and the reconnect race; extension version 0.2.9.
+- Reasoning gained an explicit **Off** stop: the leftmost pill in the model card is checked by default (unless the entry refuses it) and the composer track stops match the checked levels exactly; choosing Off sends the wire's own stop word (`none`/`disabled`). The model list gained search, inline enable switches, make-default actions, compact metadata tags, and test results before the row actions.
+
+#### Changed
+- Tool lists now freeze per window: unchanged tool sets keep the request prefix byte-identical; a newly loaded tool is declared before the next model call and resets the window once, and vanished tools stay declared and fail readably when called.
+- Compaction reuses the main request prefix byte-for-byte and appends only a control message; summaries keep reusable command shapes and ruled-out dead ends without credential values. Sub-agent tool ceilings are one pure function shared by both assembly paths.
+- Output-limit cuts are handled separately: reasoning cuts continue, tool-call cuts discard and resend, counted per turn. Retry waits follow header priority, honor veto headers, keep offline/sleep waits off the budget, and show their source.
+- State delivery is baseline-driven reporting: requests still carry the full memory index and team block every turn, while the baseline only drives "new this turn" reporting and resets after compaction, retract, reset, external edits, and forks.
+- Provider streaming adapters were hardened for reconnect dedup, truncated tool arguments, signed thinking replay, and gateway chunking.
+- Model dialog layout cleaned up: labels and choices align in two columns, title and actions stay fixed while fields scroll, token counts preview as `K`/`M`, and the public-catalogue hint sits under Max output alone.
+
+#### Fixed
+- Fixed full-batch review findings: latest-person pictures silently dropped, degrade notices open to forged lines, partial reads bypassing read-before-write, ledger names not single-lined and credential gaps, batch-transition idempotency, duplicated skill descriptions and undersized skill budget, silent advisor failures, and idle Leads never waking for stored conclusions.
+- Fixed reasoning-track/card misalignment: checking only Off + High no longer shows Max, no separate Model-default/Off buttons sit under the track, saved unoffered levels no longer pose as current, and a single-stop model can finally be selected by clicking its stop while unselected.
+- Fixed side-panel, settings-switch, and session-state wiring: the panel lives in the right column and streams branch output, closing keeps the branch, deleting a conversation drops its branch, and the switch writes through Settings.
+- Fixed attachment, artifact, and fold boundaries: failed artifact writes fall back to head/tail previews, folded summaries keep only image filenames, and truncation guidance is clearer.
+
 ## [1.3.0] - 2026-12-19
 
 ### 中文

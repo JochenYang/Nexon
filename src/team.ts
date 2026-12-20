@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { oneLine } from "./text.js";
-import { isReasoningEffort } from "./provider.js";
+import { isReasoningChoice } from "./types.js";
 import { getProvider } from "./providers/store.js";
 import { isBuiltinTemplateCommand, isBuiltinTemplateId } from "./team-templates.js";
 import { overlapMessage, workdirOverlapsHome } from "./unattended.js";
@@ -317,7 +317,7 @@ export function normalizeWorkerSpec(input: unknown, home: string, label = "worke
     "provider_id", SINGLE_LINE_MAX.provider, label,
   );
   const effort = optionalLine(input.effort, "effort", SINGLE_LINE_MAX.effort, label);
-  if (effort !== undefined && !isReasoningEffort(effort)) {
+  if (effort !== undefined && !isReasoningChoice(effort)) {
     throw new TeamError(400, `${label}: effort must be one of the supported reasoning efforts.`, "team-invalid");
   }
   const rawMode = input.mode;

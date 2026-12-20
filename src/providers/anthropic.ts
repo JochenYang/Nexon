@@ -1,4 +1,4 @@
-import type { ChatMessage, Config, ModelReply, ToolCall, Usage } from "../types.js";
+import { REASONING_OFF, type ChatMessage, type Config, type ModelReply, type ToolCall, type Usage } from "../types.js";
 import {
   createRetryWindow,
   DEFAULT_RETRY_BUDGET_MS,
@@ -837,7 +837,11 @@ export class AnthropicProvider implements Provider {
     }
 
     const effort = resolveReasoning(cfg);
-    if (effort) {
+    if (effort === REASONING_OFF) {
+      // Anthropic names the absence of extended thinking; a model that thinks by default stops
+      // here, which no level can ask for.
+      body.thinking = { type: "disabled" };
+    } else if (effort) {
       // Anthropic requires a thinking budget strictly below max_tokens. A model output limit also
       // has to leave room for the answer: a quarter of the limit, at least 256 tokens. Without a
       // limit the previous one-token margin stays, so the default body is unchanged.

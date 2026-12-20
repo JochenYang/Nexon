@@ -11,7 +11,7 @@ import { decide, decideBuiltinTool, hasBuiltinVerdict, MODES, type PermissionMod
 import { storedDenyRule } from "./permission-rules.js";
 import { getProvider, unreadableProviderIds } from "./providers/store.js";
 import { stripControls } from "./text.js";
-import type { Config } from "./types.js";
+import { isReasoningChoice, type Config } from "./types.js";
 
 /**
  * Scheduled prompts, kept in `<home>/schedules.json` and driven by the running
@@ -576,7 +576,7 @@ export async function runWithAgent(
   const override: Partial<Config> = { ...loadHomeConfig(home), workdir: cwd };
   if (typeof saved.model === "string" && saved.model) override.model = saved.model;
   const effort = saved.reasoning_effort;
-  if (effort === "minimal" || effort === "low" || effort === "medium" || effort === "high") {
+  if (isReasoningChoice(effort)) {
     override.reasoningEffort = effort;
   }
   const mode = scheduledMode(home);

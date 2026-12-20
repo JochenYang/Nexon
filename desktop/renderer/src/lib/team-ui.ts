@@ -51,7 +51,7 @@ export function selectableTemplates(
 export const TEAM_PERMISSION_MODES: readonly TeamPermissionMode[] = ["plan", "confirm", "autonomous", "full"];
 export const TEAM_DEFAULT_MODES: readonly TeamDefaultWorkerMode[] = ["inherit", ...TEAM_PERMISSION_MODES];
 
-export const TEAM_EFFORTS = ["", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export const TEAM_EFFORTS = ["", "off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 /** The role label a row shows: the built-in roles are translated, custom roles stay as typed. */
 export function roleLabel(role: string, t: (key: string) => string): string {
@@ -87,6 +87,7 @@ export function modeLabel(mode: string, t: (key: string) => string): string {
 
 export function effortLabel(effort: string, t: (key: string) => string): string {
   if (effort === "") return t("teamEffortDefault");
+  if (effort === "off") return t("effortOff");
   if (effort === "minimal") return t("effortMinimal");
   if (effort === "low") return t("effortLow");
   if (effort === "medium") return t("effortMedium");

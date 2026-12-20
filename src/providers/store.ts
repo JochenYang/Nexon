@@ -40,6 +40,12 @@ export interface ProviderModel {
    * offered). An empty array means the model has none: no level is ever sent.
    */
   efforts?: ReasoningEffort[];
+  /**
+   * Said the model refuses being told not to reason. Only an explicit `false` means no request ever
+   * asks it to stop: choosing "off" for such a model sends no reasoning field at all. Absent means
+   * it may be asked.
+   */
+  reasoningOff?: boolean;
   /** What the model takes as input. Absent means it was not said. */
   inputs?: ModelInput[];
   /**
@@ -852,6 +858,10 @@ function normalizeModel(raw: unknown): ProviderModel {
   if (row.nativeSearch !== undefined && row.nativeSearch !== null) {
     if (typeof row.nativeSearch !== "boolean") throw new Error("nativeSearch must be a boolean.");
     model.nativeSearch = row.nativeSearch;
+  }
+  if (row.reasoningOff !== undefined && row.reasoningOff !== null) {
+    if (typeof row.reasoningOff !== "boolean") throw new Error("reasoningOff must be a boolean.");
+    if (row.reasoningOff === false) model.reasoningOff = false;
   }
   return model;
 }

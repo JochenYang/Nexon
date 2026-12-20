@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { Agent } from "./agent.js";
 import { loadConfig, loadHomeConfig } from "./config.js";
-import { isReasoningEffort } from "./provider.js";
+import { isReasoningChoice } from "./types.js";
 import { listHooks, type HookSpec } from "./hooks.js";
 import { loadSettings, nexonHome, recordTamper, trustedFile } from "./session.js";
 import { resolveSubagent, effectiveSubagentTools, subagentToolsFor, SUBAGENT_EXECUTE_CEILING } from "./subagents.js";
@@ -293,7 +293,7 @@ async function runTask(task: string): Promise<void> {
   const subagentEffort = subagent?.effort;
   const workerEffort = textSetting(settings.worker_effort);
   if (subagentEffort) override.reasoningEffort = subagentEffort;
-  else if (workerEffort && isReasoningEffort(workerEffort)) override.reasoningEffort = workerEffort;
+  else if (workerEffort && isReasoningChoice(workerEffort)) override.reasoningEffort = workerEffort;
   if (val("--workdir")) override.workdir = val("--workdir");
   if (val("--max-turns") !== undefined) {
     const n = Number(val("--max-turns"));

@@ -71,6 +71,8 @@ export interface ModelPickerProps {
    * lack any, or when nothing is said about it.
    */
   efforts?: string[];
+  /** Said the model refuses being told not to reason; only an explicit false hides the off stop. */
+  reasoningOff?: boolean;
   onPick: (providerId: string, model: string) => void;
   onEffort: (level: string) => void;
   /** The menu closed without a choice: a press somewhere else on the page. */
@@ -134,7 +136,7 @@ function ProviderHead({ row, switchable, open, label, onToggle }: {
   );
 }
 
-export function ModelPicker({ open, providers, defaultProviderId, saved, session, effort, efforts, onPick, onEffort, onClose, labels }: ModelPickerProps) {
+export function ModelPicker({ open, providers, defaultProviderId, saved, session, effort, efforts, reasoningOff, onPick, onEffort, onClose, labels }: ModelPickerProps) {
   /** The profile whose models are listed; the saved one, else the default, until another is chosen. */
   const [viewing, setViewing] = useState<string | null>(null);
   /** Whether the list of providers is unfolded under the header. */
@@ -177,16 +179,19 @@ export function ModelPicker({ open, providers, defaultProviderId, saved, session
 
   const level = (EFFORT_LEVELS as readonly string[]).includes(effort) ? (effort as EffortLevel) : null;
   const levels = labels.levels;
-  // The track offers what the model was said to have. A saved level it does not have is kept as
-  // saved — the service leaves it out of the request — and the track rests on its middle level.
-  // Nothing said offers every level; a model said to have none shows no track at all.
+  // The stops are exactly what the model's profile entry says it has: the levels chosen there,
+  // with "off" first unless the model was said to refuse it. Nothing said offers every
+  // level and off. A saved choice the model does not offer is kept as saved — the service leaves
+  // it out of the request — and the track rests instead of lying about it.
   const declared = efforts !== undefined;
-  const offered: readonly EffortLevel[] = efforts !== undefined
-    ? EFFORT_LEVELS.filter((name) => efforts.includes(name))
-    : EFFORT_LEVELS;
-  const showEffort = !declared || offered.length > 0;
+  const canOff = reasoningOff !== false;
+  const offered: readonly EffortLevel[] = useMemo(() => [
+    ...(canOff ? (["off"] as const) : []),
+    ...(declared ? EFFORT_LEVELS.filter((name) => name !== "off" && efforts.includes(name)) : EFFORT_LEVELS.filter((name) => name !== "off")),
+  ], [canOff, declared, efforts]);
+  const showEffort = offered.length > 0;
   const outside = level !== null && !offered.includes(level);
-  const shownLevel = level !== null && !outside ? level : offered.includes("medium") ? "medium" : offered[0] ?? "medium";
+  const shownLevel: EffortLevel | null = level !== null && !outside ? level : null;
 
   return (
     <AgentDisclosure
@@ -289,22 +294,23 @@ export function ModelPicker({ open, providers, defaultProviderId, saved, session
               <div className="flex items-center justify-between gap-2">
                 <span className="text-caption text-tertiary">{labels.effort}</span>
                 <span data-testid="effort-value" className="text-caption text-foreground">
-                  {level ? levels[level] : labels.effortDefault}
+                  {shownLevel ? levels[shownLevel] : labels.effortDefault}
                 </span>
               </div>
               <div className="mt-1.5">
                 <EffortSlider
                   value={shownLevel}
                   levels={offered}
-                  dimmed={level === null || outside}
+                  dimmed={shownLevel === null || outside}
                   active={open}
                   label={labels.effort}
+                  valueLabel={shownLevel ? levels[shownLevel] : labels.effortDefault}
                   onChange={(next) => onEffort(next)}
                 />
               </div>
               {level === null || outside ? (
                 <p data-testid="effort-hint" className="mt-1.5 text-caption text-tertiary">
-                  {level === null ? labels.effortDefaultHint : labels.effortOutside}
+                  {outside ? labels.effortOutside : labels.effortDefaultHint}
                 </p>
               ) : null}
               {level !== null ? (

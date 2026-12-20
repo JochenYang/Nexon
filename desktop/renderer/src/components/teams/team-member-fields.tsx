@@ -160,7 +160,7 @@ export function TeamMemberFields({
           <SelectContent>
             {TEAM_EFFORTS.map((effort) => (
               <SelectItem key={effort || "default"} value={effort}>
-                {effort === "" ? t("teamEffortDefault") : effort === "minimal" ? t("effortMinimal")
+                {effort === "" ? t("teamEffortDefault") : effort === "off" ? t("effortOff") : effort === "minimal" ? t("effortMinimal")
                   : effort === "low" ? t("effortLow") : effort === "medium" ? t("effortMedium")
                     : effort === "high" ? t("effortHigh") : effort === "xhigh" ? t("effortXhigh") : t("effortMax")}
               </SelectItem>

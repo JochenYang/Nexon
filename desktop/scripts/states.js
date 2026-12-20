@@ -396,11 +396,11 @@ async function runStates(win) {
     const track = await wait("document.querySelector('[data-testid=effort-slider]')", 10000);
     await sleep(500);
     const slider = await js(`(() => { const s = document.querySelector('[data-testid=effort-slider]'); `
-      + `return s ? { levels: s.dataset.levels, stops: s.querySelectorAll('span.size-1').length, most: s.getAttribute('aria-valuemax'), level: s.dataset.level, dimmed: s.className.includes('opacity-60') } : null; })()`);
+      + `return s ? { levels: s.dataset.levels, stops: s.querySelectorAll('[data-testid^="effort-tick-"]').length, most: s.getAttribute('aria-valuemax'), level: s.dataset.level, dimmed: Boolean(s.querySelector('[data-testid=effort-knob]')?.className.includes('opacity-60')) } : null; })()`);
     const hint = await js("(document.querySelector('[data-testid=effort-hint]')?.textContent || '').trim()");
     await key("Escape");
     return {
-      ok: made !== null && opened && track && slider?.levels === "high max" && slider.stops === 2 && slider.most === "2"
+      ok: made !== null && opened && track && slider?.levels === "off high max" && slider.stops === 3 && slider.most === "3"
         && slider.level === "high" && slider.dimmed === false && hint === "",
       made, opened, track, slider, hint,
     };

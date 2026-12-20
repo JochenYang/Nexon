@@ -779,7 +779,8 @@ test("OpenAIChatProvider request body is unchanged without reasoning effort and 
     assert.equal(plain.stream, true);
     assert.equal(plain.temperature, 0);
     assert.deepEqual(plain.stream_options, { include_usage: true });
-    assert.equal(plain.tool_choice, "auto");
+    assert.equal("tool_choice" in plain, false, "no tools means no tool_choice: some endpoints refuse an empty tools array");
+    assert.equal("tools" in plain, false, "no tools means the tools field itself is omitted");
     assert.equal(withEffort.reasoning_effort, "low");
   } finally {
     await server.close();

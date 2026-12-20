@@ -900,7 +900,7 @@ test("a model can be tested on its own: one shortest request, then the answer or
     assert.equal(sent?.headers.authorization, `Bearer ${SECRET}`, "the key travels in a header only");
     const request = JSON.parse(sent?.body ?? "{}");
     assert.equal(request.model, "auto/good", "the request names the model that was asked about");
-    assert.equal(request.tools.length, 0, "a test offers no tools");
+    assert.equal("tools" in request, false, "a test offers no tools, and omits the field some endpoints refuse when empty");
 
     const off = await h.call("POST", `/api/providers/${provider.id}/model-probe`, { model: "auto/off" });
     assert.equal(off.body.ok, true, "a disabled model can be tested: that is how one decides to enable it");

@@ -11,7 +11,7 @@ import { parseFrontmatter } from "./frontmatter.js";
 import { listPluginsSafe, pluginContributions, type Plugin, type PluginManifest } from "./plugins.js";
 import { getProvider } from "./providers/store.js";
 import { loadSettings } from "./session.js";
-import { REASONING_EFFORTS, type ReasoningEffort } from "./types.js";
+import { isReasoningChoice, REASONING_EFFORTS, type ReasoningChoice } from "./types.js";
 
 /** What the model may type after `--subagent`. */
 const NAME_PATTERN = /^[a-zA-Z0-9-]{3,50}$/;
@@ -78,7 +78,7 @@ export interface SubagentDefinition {
 export interface SubagentProfile extends SubagentDefinition {
   model?: string;
   provider?: string;
-  effort?: ReasoningEffort;
+  effort?: ReasoningChoice;
   builtIn: boolean;
   plugin?: string;
   /** True unless the person turned project instruction inheritance off for this sub-agent. */
@@ -103,7 +103,7 @@ export interface SubagentSetting {
   description: string;
   model?: string;
   provider?: string;
-  effort?: ReasoningEffort;
+  effort?: ReasoningChoice;
   tools?: string[];
   instructions?: string;
   /** False stops the project's AGENTS.md / CLAUDE.md list from reaching this sub-agent. */
@@ -114,7 +114,7 @@ export interface SubagentSetting {
 export interface SubagentOverride {
   model?: string;
   provider?: string;
-  effort?: ReasoningEffort;
+  effort?: ReasoningChoice;
 }
 
 /**
@@ -237,12 +237,12 @@ function text(value: unknown, max: number, label: string): string | undefined {
   return value.trim();
 }
 
-function effortOf(value: unknown): ReasoningEffort | undefined {
+function effortOf(value: unknown): ReasoningChoice | undefined {
   if (value === undefined || value === null) return undefined;
-  if (typeof value !== "string" || !(REASONING_EFFORTS as readonly string[]).includes(value)) {
-    throw new Error(`A sub-agent's effort must be one of ${REASONING_EFFORTS.join(", ")}.`);
+  if (!isReasoningChoice(value)) {
+    throw new Error(`A sub-agent's effort must be one of ${REASONING_EFFORTS.join(", ")}, off.`);
   }
-  return value as ReasoningEffort;
+  return value;
 }
 
 function toolsOf(value: unknown): string[] | undefined {

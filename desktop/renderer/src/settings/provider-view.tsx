@@ -12,7 +12,7 @@
 
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { motion, useReducedMotion } from "motion/react";
-import { Activity, ChevronRight, Eye, EyeOff, GripVertical, Loader2, MoreHorizontal, Pencil, Plus, Search } from "lucide-react";
+import { Activity, ChevronRight, Eye, EyeOff, GripVertical, Loader2, MoreHorizontal, Pencil, Plus, Search, Star } from "lucide-react";
 import { Button } from "@/components/motion/button";
 import { DeleteButton } from "@/components/motion/delete-button";
 import {
@@ -64,6 +64,8 @@ export interface ProviderModelView {
   enabled?: boolean;
   /** The reasoning levels the model has; absent means every level is offered, an empty list means it has none. */
   efforts?: string[];
+  /** Said the model refuses being told not to reason; only an explicit false hides the off stop. */
+  reasoningOff?: boolean;
   /** What the model takes as input, when that was said for it. */
   inputs?: string[];
   /** The most tokens the model may answer with; absent means the request carries no limit. */
@@ -573,6 +575,10 @@ function ProviderDetail({
   const [revealedKey, setRevealedKey] = useState<string | null>(null);
   const [showKey, setShowKey] = useState(false);
   const [editing, setEditing] = useState<string | "new" | null>(null);
+  /** What the model list is narrowed by; empty shows the whole list. */
+  const [needle, setNeedle] = useState("");
+  /** A narrowed list shows a part of the saved order, so it is not reordered while it is narrowed. */
+  const filtering = needle.trim() !== "";
   const [askDelete, setAskDelete] = useState(false);
   /**
    * Models whose removal was confirmed and whose row stays until the delete control has shown its
@@ -610,6 +616,7 @@ function ProviderDetail({
     setRevealedKey(null);
     setShowKey(false);
     setEditing(null);
+    setNeedle("");
     setAskDelete(false);
     setDrag(null);
     setTests({});
@@ -771,8 +778,8 @@ function ProviderDetail({
   /** One step up or down, for the handle's arrow keys. */
   const moveModelBy = (id: string, step: number) => {
     // A row on its way out still holds a place the saved order no longer has, so the rows are left
-    // where they are until it is gone.
-    if (Object.keys(leaving).length > 0) return;
+    // where they are until it is gone. A narrowed list is left alone for the same reason.
+    if (Object.keys(leaving).length > 0 || filtering) return;
     const at = models.findIndex((model) => model.id === id);
     const to = at + step;
     if (at < 0 || to < 0 || to >= models.length) return;
@@ -787,8 +794,8 @@ function ProviderDetail({
   const startRowDrag = (index: number) => (event: ReactPointerEvent<HTMLLIElement>) => {
     if (event.button !== 0) return;
     // The same reason the arrow keys wait: the places on screen and the saved order differ while a
-    // removed row is still showing its result.
-    if (Object.keys(leaving).length > 0) return;
+    // removed row is still showing its result, and while the list shows only part of itself.
+    if (Object.keys(leaving).length > 0 || filtering) return;
     const target = event.target as HTMLElement;
     if (target.closest("button, a, input, textarea, select, [data-no-drag]")) return;
     const startY = event.clientY;
@@ -878,6 +885,10 @@ function ProviderDetail({
     for (const entry of extra) merged.splice(Math.min(entry.index, merged.length), 0, entry.model);
     return merged;
   }, [leaving, models]);
+  /** The rows the list shows: all of them, or the ones whose id contains what was typed. */
+  const visible = filtering
+    ? shown.filter((model) => model.id.toLowerCase().includes(needle.trim().toLowerCase()))
+    : shown;
 
   return (
     <div className="space-y-4">
@@ -1057,9 +1068,22 @@ function ProviderDetail({
         </div>
         {shown.length === 0 ? (
           <p className="text-caption text-tertiary">{t("providersModelsEmpty")}</p>
+        ) : (
+          <Input
+            value={needle}
+            onChange={setNeedle}
+            placeholder={t("providersModelSearch")}
+            aria-label={t("providersModelSearch")}
+            leftIcon={<Search className="size-icon-s" />}
+            classNames={{ field: "h-8 ring-0", input: "text-caption" }}
+            data-testid="provider-model-search"
+          />
+        )}
+        {filtering && visible.length === 0 ? (
+          <p data-testid="provider-model-no-matches" className="text-caption text-tertiary">{t("providersModelNoMatches")}</p>
         ) : null}
         <ul ref={listRef} className="divide-y divide-border rounded-lg border border-border bg-card/30" data-testid="provider-model-list">
-          {shown.map((model, index) => {
+          {visible.map((model, index) => {
             const test = tests[model.id];
             const off = model.enabled === false;
             const lifted = drag?.from === index;
@@ -1089,7 +1113,8 @@ function ProviderDetail({
               || model.maxOutput
               || inputsOf(model).includes("image")
               || (model.efforts && model.efforts.length > 0)
-              || (model.efforts && model.efforts.length === 0),
+              || (model.efforts && model.efforts.length === 0)
+              || (model.reasoningOff !== false && !model.efforts),
             );
             return (
               <motion.li
@@ -1131,31 +1156,61 @@ function ProviderDetail({
                       ) : null}
                     </div>
                     {hasMeta ? (
-                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-tertiary">
+                      // One small tag per fact, each saying what it is, so a row reads at a glance
+                      // however many facts a model has.
+                      <div className="flex flex-wrap items-center gap-1 text-[11px] text-tertiary">
                         {model.contextWindow ? (
-                          <span data-testid="provider-model-context-tag">{compactTokens(model.contextWindow)}</span>
+                          <span data-testid="provider-model-context-tag" className="rounded bg-muted px-1.5 py-0.5">
+                            {t("providersModelContext")} {compactTokens(model.contextWindow)}
+                          </span>
                         ) : null}
                         {model.maxOutput ? (
-                          <span data-testid="provider-model-output-tag">{t("providersModelOutput")} {compactTokens(model.maxOutput)}</span>
+                          <span data-testid="provider-model-output-tag" className="rounded bg-muted px-1.5 py-0.5">
+                            {t("providersModelOutput")} {compactTokens(model.maxOutput)}
+                          </span>
                         ) : null}
                         {inputsOf(model).includes("image") ? (
-                          <span data-testid="provider-model-image-tag">{t("inputImage")}</span>
+                          <span data-testid="provider-model-image-tag" className="rounded bg-muted px-1.5 py-0.5">{t("inputImage")}</span>
                         ) : null}
                         {model.efforts && model.efforts.length > 0 ? (
-                          <span data-testid="provider-model-efforts-tag">
-                            {MODEL_EFFORTS.filter((level) => model.efforts?.includes(level)).map((level) => t(EFFORT_LABEL[level])).join(" · ")}
+                          <span data-testid="provider-model-efforts-tag" className="rounded bg-muted px-1.5 py-0.5">
+                            {[
+                              ...(model.reasoningOff !== false ? [t("providersModelOffLevel")] : []),
+                              ...MODEL_EFFORTS.filter((level) => model.efforts?.includes(level)).map((level) => t(EFFORT_LABEL[level])),
+                            ].join(" · ")}
                           </span>
                         ) : null}
                         {model.efforts && model.efforts.length === 0 ? (
-                          <span data-testid="provider-model-no-reasoning-tag">{t("providersModelNoReasoning")}</span>
+                          <span data-testid="provider-model-no-reasoning-tag" className="rounded bg-muted px-1.5 py-0.5">
+                            {[t("providersModelNoReasoning"), ...(model.reasoningOff !== false ? [t("providersModelOffLevel")] : [])].join(" · ")}
+                          </span>
+                        ) : null}
+                        {model.reasoningOff !== false && !model.efforts ? (
+                          <span data-testid="provider-model-off-capable-tag" className="rounded bg-muted px-1.5 py-0.5">{t("providersModelOffLevel")}</span>
                         ) : null}
                       </div>
                     ) : null}
                   </div>
-                  {/* The three actions sit at the row's right edge, so they line up in every row. */}
+                  {/* The result of a test sits before the actions, so it is read before looking for
+                      the control that asked it. Its own line wraps below; this one keeps the row. */}
+                    {test && !test.running ? (
+                    <p data-testid="provider-model-test-result" data-state={test.ok ? "ok" : "failed"}
+                      // The size sits on the text itself: a size class and a colour class given to one
+                      // `cn` are merged as the same kind, and the size is the one that goes.
+                      className={cn("hidden max-w-56 min-w-0 shrink truncate whitespace-nowrap sm:block", test.ok ? "text-pen-green" : "text-pen-pink")}>
+                      <span className="text-caption">{test.text}</span>
+                    </p>
+                  ) : null}
+                  {/* The actions sit at the row's right edge, so they line up in every row. */}
                   <span className="ml-auto flex shrink-0 items-center justify-end gap-1 opacity-75 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
                     {/* A row on its way out is already gone from the profile: testing it would ask
                         about a model that is not there, and saving an edit would put it back. */}
+                    {model.id !== defaultModel && !off && leaving[model.id] === undefined ? (
+                      <TooltipButton label={t("providersMakeDefault")} variant="ghost" size="icon" className="text-muted-foreground"
+                        data-testid="provider-model-make-default" onClick={() => onChange({ defaultModel: model.id })}>
+                        <Star className="size-icon-s" aria-hidden="true" />
+                      </TooltipButton>
+                    ) : null}
                     <TooltipButton label={test?.running ? t("providersTesting") : t("providersTestModel")} variant="ghost" size="icon"
                       className="text-muted-foreground" data-testid="provider-test-model" disabled={leaving[model.id] !== undefined}
                       onClick={testModel(model.id)}>
@@ -1167,6 +1222,17 @@ function ProviderDetail({
                       data-testid="provider-edit-model" disabled={leaving[model.id] !== undefined} onClick={() => setEditing(model.id)}>
                       <Pencil className="size-icon-s" aria-hidden="true" />
                     </TooltipButton>
+                    {/* A model that is off stays listed and is switched back on here, so the row
+                        says so without opening the dialog. `data-no-drag`: a press on the switch
+                        is not a press on the row. */}
+                    <span className="inline-flex items-center px-1" data-no-drag data-testid="provider-model-enabled-switch">
+                      <Switch
+                        checked={!off}
+                        disabled={leaving[model.id] !== undefined}
+                        onCheckedChange={(enabled) => onChange({ models: models.map((item) => (item.id === model.id ? { ...item, enabled } : item)) })}
+                        ariaLabel={t("providersModelEnabledLabel")}
+                      />
+                    </span>
                     {/* The delete control opens to the left over the buttons beside it, so the row's
                         other actions stay where they are while it asks. The slot keeps its width.
                         `data-no-drag`: a press on the gap between the cross and the tick is not on
@@ -1184,7 +1250,7 @@ function ProviderDetail({
                           deleted: t("providersRemoveModelDeleted"),
                         }}
                         onDelete={async () => {
-                          setLeaving((current) => ({ ...current, [model.id]: { model, index, wasDefault: model.id === defaultModel } }));
+                          setLeaving((current) => ({ ...current, [model.id]: { model, index: models.findIndex((item) => item.id === model.id), wasDefault: model.id === defaultModel } }));
                           const saved = await onChange({
                             models: models.filter((item) => item.id !== model.id),
                             // A default that was removed must not linger as a choice nobody can pick.
@@ -1205,10 +1271,8 @@ function ProviderDetail({
                   </span>
                 </div>
                 {test && !test.running ? (
-                  <p data-testid="provider-model-test-result" data-state={test.ok ? "ok" : "failed"}
-                    // The size sits on the text itself: a size class and a colour class given to one
-                    // `cn` are merged as the same kind, and the size is the one that goes.
-                    className={cn("mt-1 break-words", test.ok ? "text-pen-green" : "text-pen-pink")}>
+                  <p data-testid="provider-model-test-result-detail" data-state={test.ok ? "ok" : "failed"}
+                    className={cn("mt-1 break-words sm:hidden", test.ok ? "text-pen-green" : "text-pen-pink")}>
                     <span className="text-caption">{test.text}</span>
                   </p>
                 ) : null}
@@ -1275,6 +1339,8 @@ function ModelDialog({ initial, listed, protocol, onLookup, onSave, onCancel }: 
   // reason), and the levels chosen. `none` is a switch of its own so an empty list can be saved.
   const [efforts, setEfforts] = useState<string[] | undefined>(initial?.efforts);
   const [none, setNone] = useState(initial?.efforts !== undefined && initial.efforts.length === 0);
+  /** Said the model refuses being told not to reason; the off choice is offered unless this is false. */
+  const [reasoningOff, setReasoningOff] = useState(initial?.reasoningOff !== false);
   const [enabled, setEnabled] = useState(initial?.enabled ?? true);
   // A model that searches on its provider's own side needs no third-party search key, and the
   // built-in search is then not offered beside it.
@@ -1370,39 +1436,49 @@ function ModelDialog({ initial, listed, protocol, onLookup, onSave, onCancel }: 
     <CenterMorphModal open onOpenChange={(next) => { if (!next) onCancel(); }}>
       <CenterMorphModalContent
         ariaLabel={initial ? t("providersEditModel") : t("providersAddModel")}
-        className="w-full max-w-lg border border-border bg-card p-0 shadow-elevation-high"
+        // A column of three: the title and the actions stay on the card and only the fields
+        // between them scroll, so nothing slides under the close control and the card never grows
+        // past the window.
+        className="flex max-h-[min(32rem,calc(100dvh-6rem))] w-full max-w-lg flex-col border border-border bg-card p-0 shadow-elevation-high"
       >
-        <div className="max-h-[32rem] overflow-y-auto p-5" data-testid="provider-model-form">
+        <div className="shrink-0 px-5 pt-5 pb-3 pr-14">
           <h3 className="text-subtitle font-medium text-foreground">{initial ? t("providersEditModel") : t("providersAddModel")}</h3>
-          <div className="mt-4 grid gap-3 sm:grid-cols-[minmax(0,1fr)_9rem_9rem]">
+        </div>
+        <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-4" data-testid="provider-model-form">
+          <div className="space-y-3">
             <Field label={t("providersModelId")}>
               <Input data-testid="provider-model-id" value={id} onChange={setId} error={clash} />
             </Field>
-            <Field label={t("providersModelContext")}>
-              <Input data-testid="provider-model-context" value={context} onChange={setContext} inputMode="numeric"
-                placeholder="128000" error={contextBad} />
-            </Field>
-            <Field label={t("providersModelOutput")}>
-              <Input data-testid="provider-model-output" value={output} onChange={setOutput} inputMode="numeric"
-                placeholder={catalogueOutput !== undefined ? String(catalogueOutput) : "8192"} error={outputBad} />
-            </Field>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label={t("providersModelContext")} hint={contextTokens ? compactTokens(contextTokens) : t("providersModelTokensHint")}>
+                <Input data-testid="provider-model-context" value={context} onChange={setContext} inputMode="numeric"
+                  placeholder="128000" error={contextBad} />
+              </Field>
+              <Field label={t("providersModelOutput")} hint={outputTokens ? compactTokens(outputTokens) : t("providersModelTokensHint")}>
+                <Input data-testid="provider-model-output" value={output} onChange={setOutput} inputMode="numeric"
+                  placeholder={catalogueOutput !== undefined ? String(catalogueOutput) : "8192"} error={outputBad} />
+                {/* What the public catalogue says is about this field alone, so it sits under it. */}
+                {catalogueOutput !== undefined && output.trim() === "" ? (
+                  <span data-testid="provider-model-output-catalogue" className="block text-caption text-tertiary">
+                    {t("providersModelOutputCatalogue", { tokens: compactTokens(catalogueOutput) })}
+                  </span>
+                ) : null}
+                {catalogueOutput !== undefined && outputTokens === catalogueOutput ? (
+                  <span data-testid="provider-model-output-from-catalogue" className="block text-caption text-tertiary">
+                    {t("providersModelOutputFromCatalogue")}
+                  </span>
+                ) : null}
+              </Field>
+            </div>
           </div>
           {clash ? <p data-testid="provider-model-clash" className="mt-1 text-caption text-pen-pink">{t("providersModelDuplicate")}</p> : null}
           {filled ? <p data-testid="provider-model-autofill" className="mt-1 text-caption text-tertiary">{t("providersModelAutoFill")}</p> : null}
-          {catalogueOutput !== undefined && output.trim() === "" ? (
-            <p data-testid="provider-model-output-catalogue" className="mt-1 text-caption text-tertiary">
-              {t("providersModelOutputCatalogue", { tokens: compactTokens(catalogueOutput) })}
-            </p>
-          ) : null}
-          {catalogueOutput !== undefined && outputTokens === catalogueOutput ? (
-            <p data-testid="provider-model-output-from-catalogue" className="mt-1 text-caption text-tertiary">
-              {t("providersModelOutputFromCatalogue")}
-            </p>
-          ) : null}
 
-          <div className="mt-4 flex flex-col gap-2">
+          {/* A name and its choices in two columns, so a second line of choices starts where the
+              first one did instead of at the dialog's edge. */}
+          <div className="mt-4 grid gap-x-3 gap-y-3 sm:grid-cols-[7rem_minmax(0,1fr)]">
+            <span className="pt-1 text-caption text-muted-foreground">{t("providersModelInputs")}</span>
             <div className="flex flex-wrap items-center gap-2">
-              <span className="w-28 shrink-0 text-caption text-muted-foreground">{t("providersModelInputs")}</span>
               {MODEL_INPUTS.map((kind) => (
                 <Choice key={kind} pressed={inputs.includes(kind)} name={`provider-model-input-${kind}`} onClick={() => chooseInput(kind)}>
                   {t(INPUT_LABEL[kind])}
@@ -1410,17 +1486,24 @@ function ModelDialog({ initial, listed, protocol, onLookup, onSave, onCancel }: 
               ))}
               {inputs.length === 0 ? <span className="text-caption text-tertiary">{t("providersModelInputsUnset")}</span> : null}
             </div>
-            <div className="flex flex-wrap items-center gap-2" data-testid="provider-model-efforts">
-              <span className="w-28 shrink-0 text-caption text-muted-foreground">{t("providersModelEfforts")}</span>
-              {MODEL_EFFORTS.map((level) => (
-                <Choice key={level} pressed={!none && (efforts ?? []).includes(level)} name={`provider-model-effort-${level}`} onClick={() => chooseEffort(level)}>
-                  {t(EFFORT_LABEL[level])}
+            <span className="pt-1 text-caption text-muted-foreground">{t("providersModelEfforts")}</span>
+            <div data-testid="provider-model-efforts" className="space-y-1.5">
+              <div className="flex flex-wrap items-center gap-2">
+                {/* Off is not a level but a choice of its own, so it comes first, before the least. */}
+                <Choice pressed={reasoningOff} name="provider-model-effort-off" onClick={() => setReasoningOff((on) => !on)}>
+                  {t("providersModelOffLevel")}
                 </Choice>
-              ))}
-              <Choice pressed={none} name="provider-model-effort-none" onClick={chooseNone}>
-                {t("providersModelNoReasoning")}
-              </Choice>
-              {!none && (efforts ?? []).length === 0 ? <span className="text-caption text-tertiary">{t("providersModelAllEfforts")}</span> : null}
+                {MODEL_EFFORTS.map((level) => (
+                  <Choice key={level} pressed={!none && (efforts ?? []).includes(level)} name={`provider-model-effort-${level}`} onClick={() => chooseEffort(level)}>
+                    {t(EFFORT_LABEL[level])}
+                  </Choice>
+                ))}
+                <Choice pressed={none} name="provider-model-effort-none" onClick={chooseNone}>
+                  {t("providersModelNoReasoning")}
+                </Choice>
+                {!none && (efforts ?? []).length === 0 ? <span className="text-caption text-tertiary">{t("providersModelAllEfforts")}</span> : null}
+              </div>
+              <p className="text-caption text-tertiary">{t("providersModelEffortsHint")}</p>
             </div>
           </div>
 
@@ -1438,29 +1521,31 @@ function ModelDialog({ initial, listed, protocol, onLookup, onSave, onCancel }: 
               <Switch checked={nativeSearch} onCheckedChange={setNativeSearch} ariaLabel={t("providersModelNativeSearch")} />
             </div>
           ) : null}
-
-          <div className="mt-5 flex justify-end gap-2">
-            <Button variant="ghost" size="sm" onClick={onCancel}>{t("providersCancel")}</Button>
-            <Button size="sm" data-testid="provider-model-save" disabled={!ready}
-              onClick={() => onSave({
-                id: name,
-                contextWindow: contextTokens,
-                maxOutput: outputTokens,
-                // The old single switch is kept in step with the inputs, for whatever still reads it.
-                vision: inputs.includes("image"),
-                // Nothing chosen is not a choice of "text only": it is left unsaid.
-                inputs: inputs.length > 0 ? inputs : undefined,
-                // Saved from the least to the most, whatever order they were chosen in; a model said
-                // to have no levels saves an empty list, which is not the same as nothing said.
-                efforts: none ? [] : efforts && efforts.length > 0 ? MODEL_EFFORTS.filter((level) => efforts.includes(level)) : undefined,
-                enabled,
-                // Saved as said only where it means something; elsewhere it stays off, so a profile
-                // that changes format does not carry a switch nothing reads.
-                nativeSearch: SEARCHES_ITSELF_PROTOCOLS.has(protocol) && nativeSearch,
-              })}>
-              {t("providersSave")}
-            </Button>
-          </div>
+        </div>
+        <div className="flex shrink-0 justify-end gap-2 px-5 py-4">
+          <Button variant="ghost" size="sm" onClick={onCancel}>{t("providersCancel")}</Button>
+          <Button size="sm" data-testid="provider-model-save" disabled={!ready}
+            onClick={() => onSave({
+              id: name,
+              contextWindow: contextTokens,
+              maxOutput: outputTokens,
+              // The old single switch is kept in step with the inputs, for whatever still reads it.
+              vision: inputs.includes("image"),
+              // Nothing chosen is not a choice of "text only": it is left unsaid.
+              inputs: inputs.length > 0 ? inputs : undefined,
+              // Saved from the least to the most, whatever order they were chosen in; a model said
+              // to have no levels saves an empty list, which is not the same as nothing said.
+              efforts: none ? [] : efforts && efforts.length > 0 ? MODEL_EFFORTS.filter((level) => efforts.includes(level)) : undefined,
+              // Saved as said only when the model refuses it; elsewhere the field stays absent and
+              // the model may be asked not to reason.
+              reasoningOff: reasoningOff ? undefined : false,
+              enabled,
+              // Saved as said only where it means something; elsewhere it stays off, so a profile
+              // that changes format does not carry a switch nothing reads.
+              nativeSearch: SEARCHES_ITSELF_PROTOCOLS.has(protocol) && nativeSearch,
+            })}>
+            {t("providersSave")}
+          </Button>
         </div>
       </CenterMorphModalContent>
     </CenterMorphModal>

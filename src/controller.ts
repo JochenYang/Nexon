@@ -50,7 +50,7 @@ import {
   SUBAGENT_ID, TRACE_READ_LIMIT, alive, readRuns, readTrace, requestStop, summaryOf, tracePath, traceToUiEvents, writeRun,
   type SubagentRun, type SubagentStatus, type SubagentSummary,
 } from "./subagent-runs.js";
-import { isReasoningEffort, type Provider } from "./provider.js";
+import type { Provider } from "./provider.js";
 import { modelEntry, modelInputs } from "./providers/store.js";
 import { MemoryStore, redactSecrets, redactSecretsWithCount, type MemoryOptions } from "./memory.js";
 import {
@@ -59,7 +59,7 @@ import {
 } from "./memory-ledger.js";
 import type { Scheduler } from "./scheduler.js";
 import type { BrowserBridge } from "./tools/browser.js";
-import type { Config, ChatMessage, ContentPart } from "./types.js";
+import { isReasoningChoice, REASONING_OFF, type Config, type ChatMessage, type ContentPart } from "./types.js";
 import {
   clearPlanSnapshot, parsePlanSnapshotPayload, readPlanSnapshot, writePlanSnapshot,
   type PlanSnapshot, type PlanSnapshotStatus,
@@ -541,6 +541,9 @@ function extractionReasoningEffort(cfg: Config): Config["reasoningEffort"] {
   if (!cfg.reasoningEffort || cfg.reasoningEffort === "minimal" || cfg.reasoningEffort === "low") {
     return cfg.reasoningEffort;
   }
+  // Turning reasoning off is the person's own choice for this model, so a side call follows it;
+  // for a model that was said to refuse it, nothing is sent.
+  if (cfg.reasoningEffort === REASONING_OFF) return cfg.reasoningOff === false ? undefined : REASONING_OFF;
   if (!cfg.reasoningEfforts) return "low";
   for (const level of ["low", "minimal", "medium"] as const) {
     if (cfg.reasoningEfforts.includes(level)) return level;
@@ -4640,7 +4643,7 @@ export class SessionController {
       // stays on the live config rather than in settings.json. "Model default"
       // (an empty value) must clear what the session had, or the old level stays.
       if (value === "" || value === null) delete this.agent.cfg.reasoningEffort;
-      else if (isReasoningEffort(value)) this.agent.cfg.reasoningEffort = value;
+      else if (isReasoningChoice(value)) this.agent.cfg.reasoningEffort = value;
     }
     return { state: this.state() };
   }

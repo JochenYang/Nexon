@@ -3,7 +3,8 @@
 /**
  * The reasoning effort as one track: a capsule that fills as far as the chosen level, a field of
  * small squares shimmering inside it, and a knob on the front edge. Dragging the track, tapping a
- * place on it, or the arrow keys move from one level to the next.
+ * place on it, or the arrow keys move from one level to the next. The leftmost stop can be "off",
+ * the choice that asks the model not to reason at all.
  *
  * The colours are the theme's own, so the track follows the theme without a palette of its own: on
  * paper the fill is ink that thickens to the right and the squares are paper; on the dark theme the
@@ -19,8 +20,11 @@ import { useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/utils";
 
 /** The levels, from the least to the most reasoning; a track offers the ones the model was said to have. */
-export const EFFORT_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export const EFFORT_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type EffortLevel = (typeof EFFORT_LEVELS)[number];
+
+/** Dimmed is every level once chosen stops being the default: an empty choice rests on medium. */
+const RESTING_LEVEL: EffortLevel = "medium";
 
 /** The square's side and the distance between squares, in pixels. */
 const CELL = 2;
@@ -72,11 +76,13 @@ interface Palette {
   dark: boolean;
 }
 
-export function EffortSlider({ value, onChange, label, levels = EFFORT_LEVELS, dimmed = false, active = true }: {
-  value: EffortLevel;
+export function EffortSlider({ value, onChange, label, levels = EFFORT_LEVELS, dimmed = false, active = true, valueLabel }: {
+  value: EffortLevel | null;
   onChange: (level: EffortLevel) => void;
   /** The track's accessible name. */
   label: string;
+  /** What the chosen stop says, in the reader's language; defaults to the level's own name. */
+  valueLabel?: string;
   /**
    * The levels the track offers, from the least to the most reasoning: the ones the model was said
    * to have, in the order they are named here. All of them when the model was not said to lack any.
@@ -88,22 +94,28 @@ export function EffortSlider({ value, onChange, label, levels = EFFORT_LEVELS, d
   active?: boolean;
 }) {
   const stops = levels.length > 0 ? levels : EFFORT_LEVELS;
+  const resting = stops.includes(RESTING_LEVEL) ? RESTING_LEVEL : stops[0];
   const trackRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const targetRef = useRef(0);
   // The level the track shows. It follows a choice at once, so a tap moves the knob on the next
   // frame instead of after the service has answered; the level it is given replaces it when that
-  // changes. A ref carries it as well, so moves within one frame see the choice already made.
-  const [shown, setShown] = useState(value);
-  const shownRef = useRef(value);
+  // changes. `null` is no choice yet: the knob rests on the middle stop and the track is dimmed.
+  // A level the track does not offer is shown only while it stands; after an actual change, the
+  // knob rests and the caller names what is happening.
+  const [shown, setShown] = useState<EffortLevel | null>(value);
+  const shownRef = useRef<EffortLevel | null>(value);
+  const stopsKey = stops.join(" ");
   useEffect(() => {
     shownRef.current = value;
     setShown(value);
-  }, [value]);
+  }, [value, stopsKey]);
+  const stale = value !== null && !stops.includes(value);
   // Where the knob is on a track of this many stops; a track of one stop keeps it at its start.
-  const placeOf = (level: EffortLevel): number => {
-    const at = stops.indexOf(level);
-    return at < 0 || stops.length === 1 ? 0 : at / (stops.length - 1);
+  const placeOf = (level: EffortLevel | null): number => {
+    const current = level && stops.includes(level) && !stale ? level : resting;
+    const at = stops.indexOf(current);
+    return stops.length === 1 ? 0 : at / (stops.length - 1);
   };
   targetRef.current = placeOf(shown);
   /** Puts the knob and the field at the chosen level without animation; set while the track is drawn. */
@@ -260,7 +272,7 @@ export function EffortSlider({ value, onChange, label, levels = EFFORT_LEVELS, d
 
   /** Chooses a level: the track shows it at once, and a level it already shows is not a change. */
   const choose = (next: EffortLevel) => {
-    if (next === shownRef.current) return;
+    if (next === shownRef.current && !stale) return;
     shownRef.current = next;
     setShown(next);
     onChange(next);
@@ -269,11 +281,13 @@ export function EffortSlider({ value, onChange, label, levels = EFFORT_LEVELS, d
     choose(stops[levelAt(clientX)]);
   };
   const step = (direction: number) => {
-    const index = Math.max(0, Math.min(stops.length - 1, stops.indexOf(shownRef.current) + direction));
+    const current = shownRef.current && stops.includes(shownRef.current) && !stale ? shownRef.current : resting;
+    const index = Math.max(0, Math.min(stops.length - 1, stops.indexOf(current) + direction));
     choose(stops[index]);
   };
 
-  const index = stops.indexOf(shown);
+  const index = shown ? stops.indexOf(shown) : -1;
+  const atRest = shown === null || stale || index < 0;
   return (
     <div
       ref={trackRef}
@@ -282,10 +296,10 @@ export function EffortSlider({ value, onChange, label, levels = EFFORT_LEVELS, d
       aria-label={label}
       aria-valuemin={1}
       aria-valuemax={stops.length}
-      aria-valuenow={index + 1}
-      aria-valuetext={shown}
+      aria-valuenow={atRest ? stops.indexOf(resting) + 1 : index + 1}
+      aria-valuetext={valueLabel ?? shown ?? ""}
       data-testid="effort-slider"
-      data-level={shown}
+      data-level={shown ?? ""}
       data-levels={stops.join(" ")}
       onPointerDown={(event) => {
         event.currentTarget.setPointerCapture(event.pointerId);
@@ -356,7 +370,7 @@ export function EffortSlider({ value, onChange, label, levels = EFFORT_LEVELS, d
       {stops.map((level, at) => {
         const across = stops.length === 1 ? 0 : at / (stops.length - 1);
         // With no level chosen the track only shows where "medium" is, faintly: nothing is passed.
-        const passed = at <= index && !dimmed;
+        const passed = !atRest && at <= index;
         // A passed stop's colour by where it stands (see the variables on the track): the reverse
         // of the fill from TICK_NEAR on, and dark instead of light on the dark theme past TICK_FAR.
         const colour = !passed || across <= TICK_NEAR ? "var(--effort-tick)" : across > TICK_FAR ? "var(--effort-tick-on-far)" : "var(--effort-tick-on)";

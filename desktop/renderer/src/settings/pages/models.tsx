@@ -22,9 +22,10 @@ import { megabytesText, parseMegabytes } from "../byte-units";
 import { useSettingsStrings } from "../use-settings-strings";
 import { ProvidersCard } from "./providers";
 
-export const EFFORTS = ["", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export const EFFORTS = ["", "off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export const EFFORT_LABELS: Record<(typeof EFFORTS)[number], string> = {
   "": "effortNone",
+  off: "effortOff",
   minimal: "effortMinimal",
   low: "effortLow",
   medium: "effortMedium",

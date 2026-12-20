@@ -1,4 +1,4 @@
-import { REASONING_EFFORTS, type Config, type ChatMessage, type ContentPart, type ModelReply, type ReasoningEffort, type ToolArguments, type ToolCall, type Usage } from "./types.js";
+import { REASONING_EFFORTS, REASONING_OFF, type Config, type ChatMessage, type ContentPart, type ModelReply, type ReasoningChoice, type ReasoningEffort, type ToolArguments, type ToolCall, type Usage } from "./types.js";
 import {
   announceRequestDegradation, announceRequestDegradeRetry, assertBoundedRequest, degradePreparedRequest, isRequestTooLargeError,
   prepareBoundedRequest, resolveRequestMediaLimits, type MediaLimits,
@@ -509,9 +509,15 @@ export function isReasoningEffort(value: unknown): value is ReasoningEffort {
  * It is an opt-in extension: when absent the request body carries no
  * `reasoning_effort` / `thinking` field at all. Unknown values are ignored
  * rather than guessed, so a typo cannot silently change the request.
+ *
+ * `off` is honoured unless the model was said to refuse it; for such a model the request goes
+ * without a reasoning field, which is that model's own default and not a request to stop.
  */
-export function resolveReasoning(cfg: Config): ReasoningEffort | undefined {
+export function resolveReasoning(cfg: Config): ReasoningChoice | undefined {
   const raw = cfg.reasoningEffort;
+  // Off is on by default: only an entry that says the model refuses it (`reasoningOff: false`)
+  // leaves the request untouched when "off" is chosen.
+  if (raw === REASONING_OFF) return cfg.reasoningOff === false ? undefined : REASONING_OFF;
   if (!isReasoningEffort(raw)) return undefined;
   // A model said to have certain levels is not asked for another: the request goes without one,
   // instead of being refused for a level the model does not have. An empty list means the model
@@ -521,10 +527,15 @@ export function resolveReasoning(cfg: Config): ReasoningEffort | undefined {
   return raw;
 }
 
+/** The word a wire uses for a choice: the OpenAI formats name the absence of reasoning `none`. */
+export function wireReasoningEffort(choice: ReasoningChoice): string {
+  return choice === REASONING_OFF ? "none" : choice;
+}
+
 /** Only add the field when the caller opted in; keep the default body unchanged. */
 function reasoningField(cfg: Config): Record<string, unknown> {
   const effort = resolveReasoning(cfg);
-  return effort ? { reasoning_effort: effort } : {};
+  return effort ? { reasoning_effort: wireReasoningEffort(effort) } : {};
 }
 
 /** Chat Completions calls the output limit `max_tokens`; add it only when one was set. */
@@ -987,8 +998,9 @@ export class OpenAIChatProvider implements Provider {
     const url = `${requestBase(cfg, this.options.baseUrl)}/chat/completions`;
     const limits = resolveRequestMediaLimits(opts);
     const buildBody = (wireMessages: ChatMessage[]) => ({
-      model: requestModel(cfg, this.options.model), messages: chatWireMessages(wireMessages), tools,
-      tool_choice: opts?.toolChoice ?? "auto",
+      model: requestModel(cfg, this.options.model), messages: chatWireMessages(wireMessages),
+      // No tools means no tool fields at all: some endpoints refuse an empty `tools` array.
+      ...(tools.length > 0 ? { tools, tool_choice: opts?.toolChoice ?? "auto" } : {}),
       stream: true, temperature: 0,
       stream_options: { include_usage: true },
       ...reasoningField(cfg),
@@ -1131,8 +1143,8 @@ export class OpenAIJsonProvider implements Provider {
     const buildBody = (wireMessages: ChatMessage[]) => ({
       model: requestModel(cfg, this.options.model),
       messages: chatWireMessages(wireMessages),
-      tools,
-      tool_choice: opts?.toolChoice ?? "auto",
+      // No tools means no tool fields at all: some endpoints refuse an empty `tools` array.
+      ...(tools.length > 0 ? { tools, tool_choice: opts?.toolChoice ?? "auto" } : {}),
       temperature: 0,
       ...reasoningField(cfg),
       ...maxTokensField(this.options.maxOutput),

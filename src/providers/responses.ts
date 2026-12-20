@@ -23,6 +23,7 @@ import {
   retryBudgetExceeded,
   toolArguments,
   waitForRetry,
+  wireReasoningEffort,
   withRetryHint,
   type ChatOpts,
   type Provider,
@@ -703,7 +704,7 @@ export class OpenAIResponsesProvider implements Provider {
     // Responses uses `reasoning.effort`; adding it only when opted in keeps the
     // default body usable by non-reasoning models.
     const effort = resolveReasoning(cfg);
-    if (effort) body.reasoning = { effort };
+    if (effort) body.reasoning = { effort: wireReasoningEffort(effort) };
 
     // Responses names the output limit `max_output_tokens`; add it only when one was set.
     if (this.maxOutput !== undefined) body.max_output_tokens = this.maxOutput;

@@ -75,6 +75,11 @@ export interface ResolvedProvider {
    */
   efforts?: ReasoningEffort[];
   /**
+   * Whether the resolved model was said to refuse being told not to reason. Only an explicit
+   * `false` means a session may never choose `off`; absent means it may.
+   */
+  reasoningOff?: boolean;
+  /**
    * The reply's output limit as the harness plans with it: the profile entry's own figure, else
    * what the public catalog lists for the model. It sizes the prompt's limit statement, the
    * compaction reserve and the required `max_tokens` of the Anthropic wire. It is not what the
@@ -162,6 +167,12 @@ function effortsOf(profile: ProviderProfile, model: string): ReasoningEffort[] |
   return Array.isArray(efforts) ? [...efforts] : undefined;
 }
 
+/** Whether the resolved model was said to refuse being told not to reason; only `false` is kept. */
+function reasoningOffOf(profile: ProviderProfile, model: string): boolean | undefined {
+  const off = profile.models?.find((row) => row.id === model)?.reasoningOff;
+  return off === false ? false : undefined;
+}
+
 /** The resolved model's output limit, when its own entry carries one. */
 export function maxOutputOf(profile: ProviderProfile, model: string): number | undefined {
   const limit = profile.models?.find((row) => row.id === model)?.maxOutput;
@@ -232,6 +243,8 @@ function fromProfile(
   if (contextWindow !== undefined) resolved.contextWindow = contextWindow;
   const efforts = effortsOf(profile, model);
   if (efforts !== undefined) resolved.efforts = efforts;
+  const reasoningOff = reasoningOffOf(profile, model);
+  if (reasoningOff !== undefined) resolved.reasoningOff = reasoningOff;
   // The model's own limit, then what the catalog lists: a profile entry that names none must not
   // leave the wire to guess a small one. Only the entry's own figure is sent on the Chat and
   // Responses wires (`declaredMaxOutput`); the catalog's is for planning and for the Anthropic

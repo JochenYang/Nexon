@@ -1284,7 +1284,7 @@ export class Agent {
     const provider = this.providerWrapper(providerForResolved(resolved));
     // The working session's effort belongs to its own model; the reviewer runs with its provider's
     // default rather than a level the reviewer model may not accept.
-    const { reasoningEffort: _effort, reasoningEfforts: _efforts, ...base } = this.cfg;
+    const { reasoningEffort: _effort, reasoningEfforts: _efforts, reasoningOff: _off, ...base } = this.cfg;
     const contextWindow = resolved.contextWindow ?? 0;
     const cfg: Config = {
       ...base,
@@ -1597,6 +1597,10 @@ export class Agent {
     this.modelMaxOutput = resolved.maxOutput;
     if (resolved.efforts !== undefined) this.cfg.reasoningEfforts = [...resolved.efforts];
     else delete this.cfg.reasoningEfforts;
+    // Whether the new model refuses being told not to reason follows it, so a choice made for the
+    // model before never asks another one to stop.
+    if (resolved.reasoningOff === false) this.cfg.reasoningOff = false;
+    else delete this.cfg.reasoningOff;
     // Calibration and cache hits belong to the model/provider that produced the measurement.
     if (switched) {
       this.lastRequest = null;
@@ -1914,6 +1918,9 @@ export class Agent {
     // The model's own levels travel with the session, so a configured effort the
     // model does not have is left out of the request instead of being refused.
     if (resolved.efforts !== undefined) this.cfg.reasoningEfforts = [...resolved.efforts];
+    // A model that refuses being told not to reason is marked; every other model may be asked.
+    if (resolved.reasoningOff === false) this.cfg.reasoningOff = false;
+    else delete this.cfg.reasoningOff;
     if (resolved.providerId === null) {
       if (opts.providerId !== undefined) {
         throw new Error(`Unknown provider: ${opts.providerId}`);
@@ -3163,15 +3170,32 @@ export class Agent {
       thought = "";
       if (whole) appendTraceLine(trace, "reasoning", { delta: redactSecrets(whole) }, thoughtAt);
     };
-    const childCfg: Partial<Config> = {
-      ...this.cfg,
-      ...(profile.model ? { model: profile.model } : {}),
-      ...(profile.effort ? { reasoningEffort: profile.effort } : {}),
-    };
     // A named provider is the sub-agent's own: it is resolved from the profiles the way the
     // command line resolves it, so its key, base and model stay together. Without one the child
     // runs on the conversation's provider, which is what the general-purpose agent does.
     const ownProvider = Boolean(profile.provider) && profile.provider !== this.providerId;
+    // A child that keeps the parent's provider runs on the parent's transport, so it never
+    // re-resolves: carry the child model's own reasoning limits with it instead of the parent's.
+    // Only a profile-resolved entry counts; the legacy fallback would invent limits from the
+    // parent's own values.
+    const inheritedLimits = !ownProvider && profile.model && profile.model !== this.cfg.model
+      ? resolveProvider({ home: this.home, providerId: this.providerId ?? undefined, model: profile.model, fallback: { apiBase: this.cfg.apiBase, model: profile.model } })
+      : null;
+    const resolvedLimits = inheritedLimits && inheritedLimits.providerId !== null ? inheritedLimits : null;
+    const childLimits = resolvedLimits
+      ? {
+          ...(resolvedLimits.efforts !== undefined ? { reasoningEfforts: [...resolvedLimits.efforts] } : {}),
+          ...(resolvedLimits.reasoningOff === false ? { reasoningOff: false } : {}),
+        }
+      : {};
+    const childCfg: Partial<Config> = {
+      ...this.cfg,
+      ...(profile.model ? { model: profile.model } : {}),
+      ...childLimits,
+      ...(profile.effort ? { reasoningEffort: profile.effort } : {}),
+    };
+    // A model that allows being told not to reason must not inherit a refusal from the parent.
+    if (resolvedLimits && resolvedLimits.reasoningOff !== false) delete childCfg.reasoningOff;
     const ownCfg: Partial<Config> = (() => {
       // The conversation's model belongs to the conversation's provider; the profile's own model
       // is what its provider was picked for.

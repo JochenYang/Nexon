@@ -1723,8 +1723,12 @@ function Workbench({ settings, changeSetting }: {
   // The track offers the levels of the model the effort is for: the open conversation's, else the
   // one saved for new conversations. A model nothing was said about offers every level.
   const effortProfile = providerRows.find((row) => row.id === (liveSession?.provider_id || savedProviderId));
-  const pickerEfforts = effortProfile?.models?.find((model) => model.id === (liveSession?.model || savedModel))?.efforts;
+  const pickerModel = effortProfile?.models?.find((model) => model.id === (liveSession?.model || savedModel));
+  const pickerEfforts = pickerModel?.efforts;
+  /** Whether the model refuses being told not to reason: off is offered unless its entry says so. */
+  const pickerOff = pickerModel?.reasoningOff !== false;
   const effortLevels = {
+    off: t("reasoningEffortOff"),
     minimal: t("reasoningEffortMinimal"),
     low: t("reasoningEffortLow"),
     medium: t("reasoningEffortMedium"),
@@ -1734,9 +1738,13 @@ function Workbench({ settings, changeSetting }: {
   };
   // What the button says after the model's name: the level the request really carries. A model said
   // to have no levels carries none, and a saved level it does not have is left out of the request,
-  // so neither is shown as the current one; nothing chosen is the model's own default.
+  // so neither is shown as the current one; nothing chosen is the model's own default. Off is shown
+  // only for a model that does not refuse it, because for a refusing model nothing is sent.
   const effortKnown = Object.prototype.hasOwnProperty.call(effortLevels, pickerEffort);
-  const effortLabel = (pickerEfforts !== undefined && (pickerEfforts.length === 0 || (effortKnown && !pickerEfforts.includes(pickerEffort))))
+  const effortCarried = pickerEffort === "off"
+    ? pickerOff
+    : effortKnown && (pickerEfforts === undefined || pickerEfforts.includes(pickerEffort));
+  const effortLabel = !effortCarried
     ? undefined
     : effortKnown ? effortLevels[pickerEffort as keyof typeof effortLevels] : t("reasoningEffortNone");
   /** The words of the model menu: the composer's button and the repair button both open it. */
@@ -3381,6 +3389,7 @@ function Workbench({ settings, changeSetting }: {
                           session={null}
                           effort={pickerEffort}
                           efforts={pickerEfforts}
+                          reasoningOff={pickerOff}
                           onPick={(providerId, model) => void repairModel(providerId, model)}
                           onEffort={changeEffort}
                           onClose={() => setRepairOpen(false)}
@@ -4020,6 +4029,7 @@ function Workbench({ settings, changeSetting }: {
                             session={liveSession?.provider_id ? { providerId: liveSession.provider_id, model: liveSession.model } : null}
                             effort={pickerEffort}
                             efforts={pickerEfforts}
+                            reasoningOff={pickerOff}
                             onPick={(providerId, model) => void pickModel(providerId, model)}
                             onEffort={changeEffort}
                             onClose={() => setPickerOpen(false)}

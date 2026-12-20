@@ -140,6 +140,14 @@ Under the input sit the permission mode, the model and the context meter.
   conversations start with; the open conversation follows when the model belongs to its own
   provider. The effort can be left to the model's default or set to one of minimal, low, medium,
   high, xhigh or max — not every model has the last two, and one that does not refuses the request.
+  The track's stops are exactly what the model's entry says it has, with **Off** first (it is on
+  unless the entry says the model refuses it): the request then says so in the wire's own words
+  (`reasoning_effort: "none"`, `reasoning.effort: "none"`, `thinking: { type: "disabled" }`). For
+  a model said to refuse it nothing is sent, which is that model's own default and not a request
+  to stop. A saved choice the model does not offer is kept but left out of the request, and the
+  track rests instead of naming it. The three states are distinct: "model default" leaves the
+  reasoning field out, "no reasoning" (an empty level list) offers only the off stop, and Off
+  explicitly stops reasoning.
 - **`/`** opens a panel with Nexon's own commands (`/init` writes an `AGENTS.md` for the project,
   `/compact` has the model summarize and shorten its context, `/team`, `/browser`), the person's
   commands, and the skills the agent knows, narrowed by what is typed. Enter or Tab puts the choice
@@ -169,7 +177,14 @@ Responses (`/responses`) — and its models. A profile's key is kept in `credent
 from everything else, in a file only the current account can read; the page is told only whether a
 key exists. Each model can be tested on its own with one shortest request, so a provider that is
 reachable does not hide a model that refuses every call. Models can be switched on or off all at
-once, and the ones that are off are not offered to a conversation.
+once, and the ones that are off are not offered to a conversation. A profile's model list can be
+searched, and each row says what is known about the model as small tags (context window, output
+limit, image input, reasoning levels); a row also switches its model on or off and makes it the
+profile's default, and a test's result is read before the row's actions. The model dialog keeps
+its labels and choices in two columns, shows a token count as it will read on the row (`128K`,
+`1.5M`), and says what "no reasoning" and the off choice mean; its title and its actions stay on
+the card while the fields between them scroll, so a small window never hides where the card
+begins or how to leave it.
 
 ### Review and proactive advisor
 

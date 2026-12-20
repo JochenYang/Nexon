@@ -823,6 +823,8 @@ export interface ProviderModel {
   enabled?: boolean;
   /** The reasoning levels the model was said to have; absent means every level is offered, an empty list means it has none. */
   efforts?: string[];
+  /** Said the model refuses being told not to reason; only an explicit false hides the off stop. */
+  reasoningOff?: boolean;
   /** What the model takes as input, when it was said for it. */
   inputs?: string[];
   /** The most tokens the model may answer with; absent means the request carries no limit of its own. */

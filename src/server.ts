@@ -124,8 +124,8 @@ import {
 import { PROVIDER_TEMPLATES } from "./providers/templates.js";
 import { providerForResolved } from "./providers/factory.js";
 import { resolveProvider } from "./providers/resolve.js";
-import { FallbackProvider, isReasoningEffort, OpenAIChatProvider, OpenAIJsonProvider } from "./provider.js";
-import { REASONING_EFFORTS, type Config, type ReasoningEffort } from "./types.js";
+import { FallbackProvider, OpenAIChatProvider, OpenAIJsonProvider } from "./provider.js";
+import { isReasoningChoice, REASONING_EFFORTS, type Config, type ReasoningEffort } from "./types.js";
 import type { Provider } from "./provider.js";
 
 /** What the terminal panel needs from a shell, whether it is a pty or a pipe. */
@@ -327,7 +327,7 @@ function currentConfig(cwd?: string, home = nexonHome()): Config {
   if (providerModel !== null) cfg.model = providerModel;
   else if (typeof saved.model === "string" && saved.model) cfg.model = saved.model;
   const effort = saved.reasoning_effort;
-  if (isReasoningEffort(effort)) {
+  if (isReasoningChoice(effort)) {
     cfg.reasoningEffort = effort;
   } else if (effort === "") {
     // "Model default" was saved as an empty value: it overrides the config file's own level.
@@ -946,7 +946,7 @@ export class WebHub {
       const override: Partial<Config> = { ...this.configOverride };
       if (typeof saved.model === "string" && saved.model) override.model = saved.model;
       const effort = saved.reasoning_effort;
-      if (isReasoningEffort(effort)) {
+      if (isReasoningChoice(effort)) {
         override.reasoningEffort = effort;
       } else if (effort === "") {
         // A saved "model default" must not fall back to the level `config.json` names.
@@ -954,14 +954,14 @@ export class WebHub {
       }
       // A forked conversation carries the effort its source used; when the source had none, the
       // saved setting above is what it used as well.
-      if (isReasoningEffort(record.reasoning_effort)) {
+      if (isReasoningChoice(record.reasoning_effort)) {
         override.reasoningEffort = record.reasoning_effort;
       }
       // Without an injected provider, the saved provider profile selects the
       // protocol; with no profiles at all the legacy fallback is unchanged.
       // A conversation that made its own pick in the composer keeps it: the saved default is for
       // new conversations, not for one that was switched to another provider's model.
-      const selection: { provider: Provider; contextWindow?: number; model?: string; providerId?: string | null; efforts?: ReasoningEffort[]; maxOutput?: number } = this.provider
+      const selection: { provider: Provider; contextWindow?: number; model?: string; providerId?: string | null; efforts?: ReasoningEffort[]; reasoningOff?: boolean; maxOutput?: number } = this.provider
         ? { provider: this.provider, providerId: null }
         : this.sessionProvider(saved, pinnedChoice(record));
       // The model this session will actually request, so `cfg.model`, the page's composer and the
@@ -976,6 +976,11 @@ export class WebHub {
       // them is left out of the request rather than sent and refused.
       if (selection.efforts !== undefined) {
         override.reasoningEfforts = selection.efforts;
+      }
+      // Whether the model refuses being told not to reason travels with the session too: a saved
+      // "off" is honoured unless this model was said to refuse it.
+      if (selection.reasoningOff !== undefined) {
+        override.reasoningOff = selection.reasoningOff;
       }
       c = new SessionController({ id, cwd: record.cwd, store: this.store, provider: selection.provider,
         providerId: selection.providerId ?? null, configOverride: override,
@@ -1019,6 +1024,8 @@ export class WebHub {
     providerId: string | null;
     /** The reasoning levels the model was said to have; absent when the profile said nothing. */
     efforts?: ReasoningEffort[];
+    /** Whether the model was said to refuse being told not to reason; absent means it may be asked. */
+    reasoningOff?: boolean;
   } {
     const chosen = pinned?.providerId ?? (typeof saved.provider === "string" ? saved.provider : "");
     if (chosen !== "" && !getProvider(this.store.home, chosen)
@@ -1059,6 +1066,7 @@ export class WebHub {
       providerId: resolved.providerId,
       ...(resolved.contextWindow !== undefined ? { contextWindow: resolved.contextWindow } : {}),
       ...(resolved.efforts !== undefined ? { efforts: resolved.efforts } : {}),
+      ...(resolved.reasoningOff !== undefined ? { reasoningOff: resolved.reasoningOff } : {}),
       ...(resolved.maxOutput !== undefined ? { maxOutput: resolved.maxOutput } : {}),
     };
   }
@@ -3426,9 +3434,9 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
         return json(res, 200, hub.settings());
       }
       if (key === "worker_effort") {
-        if (!isReasoningEffort(value)) {
+        if (!isReasoningChoice(value)) {
           return json(res, 400, {
-            error: `The sub-agent's effort must be one of ${REASONING_EFFORTS.join(", ")}.`,
+            error: `The sub-agent's effort must be one of ${REASONING_EFFORTS.join(", ")}, off.`,
           });
         }
         saveSettings({ [key]: value }, hub.store.home);
@@ -3494,6 +3502,9 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     }
     if (key === "provider" && value !== null && typeof value !== "string") {
       return json(res, 400, { error: "The default provider must be a provider id." });
+    }
+    if (key === "reasoning_effort" && value !== null && (typeof value !== "string" || !isReasoningChoice(value))) {
+      return json(res, 400, { error: `The default reasoning effort must be one of ${REASONING_EFFORTS.join(", ")}, off, or null.` });
     }
     // "Model default" is a choice, not "no choice": for the reasoning effort it is stored as an
     // empty value so a new conversation does not fall back to the level `config.json` names.

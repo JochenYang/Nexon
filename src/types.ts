@@ -43,13 +43,21 @@ export interface Config {
   /**
    * Optional reasoning effort. Providers treat it as an opt-in extension: when
    * absent the request body carries no `reasoning_effort` / `thinking` field.
+   * `off` is the one choice that asks a model to stop reasoning; it is honoured
+   * unless the model was said to refuse it (see {@link Config.reasoningOff}).
    */
-  reasoningEffort?: ReasoningEffort;
+  reasoningEffort?: ReasoningChoice;
   /**
    * The reasoning levels the selected model has. Absent means every level may be
    * sent; a list means only those may be; an empty list means none is sent.
    */
   reasoningEfforts?: ReasoningEffort[];
+  /**
+   * Whether the selected model refuses being told not to reason. Only an explicit `false` leaves
+   * the request untouched when `off` is chosen: no reasoning field is sent, which is the model's
+   * own default and not a request to stop. Absent means it may be asked.
+   */
+  reasoningOff?: boolean;
 }
 
 /**
@@ -59,6 +67,21 @@ export interface Config {
 export const REASONING_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
+
+/**
+ * The choice that asks a model not to reason. It is not a level: a model said to refuse it is
+ * left on its own default instead.
+ */
+export const REASONING_OFF = "off";
+
+/** What a person may choose for a request: one of the levels, or reasoning turned off. */
+export type ReasoningChoice = ReasoningEffort | typeof REASONING_OFF;
+
+/** Whether a value is a level or `off`; anything else is ignored, never guessed. */
+export function isReasoningChoice(value: unknown): value is ReasoningChoice {
+  return value === REASONING_OFF
+    || (typeof value === "string" && (REASONING_EFFORTS as readonly string[]).includes(value));
+}
 
 /**
  * A provider's declared levels, mapped to Nexon's own vocabulary: lower-cased,
