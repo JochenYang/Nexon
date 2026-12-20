@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowUpRight, Flame, RefreshCw, X } from "lucide-react";
+import { ArrowUpRight, Flame, X } from "lucide-react";
 import {
   forwardRef,
   memo,
@@ -20,7 +20,7 @@ import { formatTokenCount } from "@/components/agents/context-meter";
 import { cn } from "@/lib/utils";
 import { api, type UsageDayRow, type UsageModelRow, type UsageRange, type UsageReport, type UsageSessionRow } from "../../api";
 import { useI18n } from "../../i18n";
-import { Card } from "../shared";
+import { ActionButton, Card } from "../shared";
 import { useSettingsStrings } from "../use-settings-strings";
 
 type UsageMetric = "tokens" | "calls";
@@ -616,7 +616,7 @@ export function UsagePage({ onOpenSession }: UsagePageProps) {
     setModel((cur) => (cur === name ? "all" : name));
   }, []);
 
-  const load = useCallback(async (opts: { range: UsageRange; model: string; date: string | null }) => {
+  const load = useCallback(async (opts: { range: UsageRange; model: string; date: string | null }): Promise<boolean> => {
     setLoading(true);
     setError(null);
     try {
@@ -626,8 +626,10 @@ export function UsagePage({ onOpenSession }: UsagePageProps) {
         ...(opts.date ? { date: opts.date } : {}),
       });
       setReport(next);
+      return true;
     } catch (err) {
       setError(err instanceof Error ? err.message : t("usageLoadFailed"));
+      return false;
     } finally {
       setLoading(false);
     }
@@ -731,18 +733,17 @@ export function UsagePage({ onOpenSession }: UsagePageProps) {
             })}
           </div>
 
-          <Button
+          <ActionButton
             type="button"
             variant="outline"
             size="sm"
             disabled={loading}
             data-testid="usage-refresh"
             className="h-8 gap-1.5 rounded-full bg-background px-3 text-caption"
-            onClick={() => void load({ range, model, date: selectedDate })}
+            onAction={() => load({ range, model, date: selectedDate })}
           >
-            <RefreshCw className={cn("size-3.5", loading && "animate-spin motion-reduce:animate-none")} aria-hidden="true" />
-            <span>{t("usageRefresh")}</span>
-          </Button>
+            {t("usageRefresh")}
+          </ActionButton>
         </div>
       </div>
 

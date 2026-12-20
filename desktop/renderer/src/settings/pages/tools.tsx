@@ -16,7 +16,7 @@ import { Switch } from "@/components/motion/switch";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/motion/select";
 import { Textarea } from "@/components/motion/textarea";
 import { cn } from "@/lib/utils";
-import { Card, ConfirmButton, Empty, Field, Input, Row, useScrollRestore, Value } from "../shared";
+import { ActionButton, Card, ConfirmButton, Empty, Field, Input, Row, useScrollRestore, Value } from "../shared";
 import { DeveloperCard } from "./general";
 import { useSettingsStrings, type SettingsTranslate } from "../use-settings-strings";
 
@@ -270,13 +270,15 @@ function McpCard({ sessionId, servers, failure, reload }: {
   // opens where that row stands, and the page's scroll is put back when it closes.
   useScrollRestore(editor !== null, "[data-testid=mcp-editor]");
 
-  const run = async (action: () => Promise<void>) => {
+  const run = async (action: () => Promise<void>): Promise<boolean> => {
     setBusy(true);
     setProblem(null);
     try {
       await action();
+      return true;
     } catch (error: unknown) {
       setProblem(why(error));
+      return false;
     } finally {
       setBusy(false);
     }
@@ -473,9 +475,9 @@ function McpCard({ sessionId, servers, failure, reload }: {
         </>
       )}
       <div className="flex gap-2">
-        <Button size="sm" data-testid="mcp-save" disabled={busy} onClick={() => void save()}>
+        <ActionButton size="sm" data-testid="mcp-save" disabled={busy} onAction={save}>
           {t("mcpSave")}
-        </Button>
+        </ActionButton>
         <Button variant="outline" size="sm" data-testid="mcp-cancel" disabled={busy} onClick={() => setEditor(null)}>
           {t("mcpCancel")}
         </Button>
@@ -488,19 +490,19 @@ function McpCard({ sessionId, servers, failure, reload }: {
       title={t("cardMcp")}
       actions={(
         <>
-          <Button
+          <ActionButton
             variant="outline"
             size="sm"
             data-testid="mcp-reload"
             disabled={busy}
-            onClick={() => run(async () => {
+            onAction={() => run(async () => {
               if (sessionId) await api.reloadMcp(sessionId);
               else await api.reloadMcpWithoutSession();
               reload();
             })}
           >
             {t("mcpReload")}
-          </Button>
+          </ActionButton>
           <FilePicker label={t("mcpImport")} testId="mcp-file" onPick={importFile} />
           <Button size="sm" data-testid="mcp-add" disabled={busy} onClick={() => open(null)}>
             {t("mcpAdd")}
@@ -801,13 +803,15 @@ function HooksCard({ others, othersFailed, reload }: {
     return () => { alive = false; };
   }, [again]);
 
-  const run = async (action: () => Promise<void>) => {
+  const run = async (action: () => Promise<void>): Promise<boolean> => {
     setBusy(true);
     setProblem(null);
     try {
       await action();
+      return true;
     } catch (error: unknown) {
       setProblem(why(error));
+      return false;
     } finally {
       setBusy(false);
     }
@@ -821,14 +825,14 @@ function HooksCard({ others, othersFailed, reload }: {
     setAgain((count) => count + 1);
     reload();
   });
-  const saveEditor = () => {
-    if (!editor) return;
+  const saveEditor = (): Promise<boolean> | boolean => {
+    if (!editor) return false;
     const command = editor.command.trim();
-    if (command === "") { setProblem(t("hooksCommandRequired")); return; }
+    if (command === "") { setProblem(t("hooksCommandRequired")); return false; }
     const timeout = editor.timeout.trim() === "" ? undefined : Number(editor.timeout);
     if (timeout !== undefined && (!Number.isFinite(timeout) || timeout <= 0)) {
       setProblem(t("hooksTimeoutInvalid"));
-      return;
+      return false;
     }
     const row: HookRow = {
       event: editor.event,
@@ -839,7 +843,17 @@ function HooksCard({ others, othersFailed, reload }: {
     const next = [...(rows ?? [])];
     if (editor.index === null) next.push(row);
     else next[editor.index] = row;
-    void saveRows(next);
+    return saveRows(next);
+  };
+  const saveText = (): Promise<boolean> | boolean => {
+    let next: HookRow[];
+    try {
+      next = hooksFromJson(JSON.parse(text ?? "") as unknown, t);
+    } catch (error: unknown) {
+      setProblem(error instanceof SyntaxError ? t("hooksImportNotJson") : why(error));
+      return false;
+    }
+    return saveRows(next);
   };
   const open = (index: number | null) => {
     const row = index === null ? null : rows?.[index];
@@ -914,23 +928,14 @@ function HooksCard({ others, othersFailed, reload }: {
               />
             </Field>
             <div className="flex gap-2">
-              <Button
+              <ActionButton
                 size="sm"
                 data-testid="hooks-save"
                 disabled={locked}
-                onClick={() => {
-                  let next: HookRow[];
-                  try {
-                    next = hooksFromJson(JSON.parse(text) as unknown, t);
-                  } catch (error: unknown) {
-                    setProblem(error instanceof SyntaxError ? t("hooksImportNotJson") : why(error));
-                    return;
-                  }
-                  void saveRows(next);
-                }}
+                onAction={saveText}
               >
                 {t("hooksSave")}
-              </Button>
+              </ActionButton>
               <Button variant="outline" size="sm" disabled={busy} onClick={() => setText(null)}>
                 {t("hooksCancel")}
               </Button>
@@ -956,7 +961,7 @@ function HooksCard({ others, othersFailed, reload }: {
                 disabled={busy}
                 onArm={() => setAsking(index)}
                 onDisarm={() => setAsking(null)}
-                onConfirm={() => void saveRows(rows.filter((_, at) => at !== index))}
+                onConfirm={() => saveRows(rows.filter((_, at) => at !== index))}
               />
             </div>
           </Row>
@@ -1003,9 +1008,9 @@ function HooksCard({ others, othersFailed, reload }: {
               />
             </Field>
             <div className="flex gap-2">
-              <Button size="sm" data-testid="hooks-form-save" disabled={busy} onClick={saveEditor}>
+              <ActionButton size="sm" data-testid="hooks-form-save" disabled={busy} onAction={saveEditor}>
                 {t("hooksSave")}
-              </Button>
+              </ActionButton>
               <Button variant="outline" size="sm" disabled={busy} onClick={() => setEditor(null)}>
                 {t("hooksCancel")}
               </Button>
@@ -1117,7 +1122,7 @@ function RulesCard() {
       .catch((error: unknown) => { if (alive) setProblem(why(error)); });
     return () => { alive = false; };
   }, []);
-  const save = () => {
+  const save = async (): Promise<boolean> => {
     setProblem(null);
     setSaved(false);
     let parsed: unknown;
@@ -1125,19 +1130,23 @@ function RulesCard() {
       parsed = text.trim() ? JSON.parse(text) : [];
     } catch {
       setProblem(t("rulesInvalid", { error: "not valid JSON" }));
-      return;
+      return false;
     }
     setBusy(true);
-    void api.savePermissionRules(parsed as Parameters<typeof api.savePermissionRules>[0])
-      .then((data) => {
-        setText(JSON.stringify(data.rules, null, 2));
-        setSaved(true);
-      })
-      .catch((error: unknown) => setProblem(t("rulesInvalid", { error: why(error) })))
-      .finally(() => setBusy(false));
+    try {
+      const data = await api.savePermissionRules(parsed as Parameters<typeof api.savePermissionRules>[0]);
+      setText(JSON.stringify(data.rules, null, 2));
+      setSaved(true);
+      return true;
+    } catch (error: unknown) {
+      setProblem(t("rulesInvalid", { error: why(error) }));
+      return false;
+    } finally {
+      setBusy(false);
+    }
   };
   return (
-    <Card title={t("cardRules")} actions={<Button size="sm" variant="outline" disabled={busy} onClick={save}>{t("rulesSave")}</Button>}>
+    <Card title={t("cardRules")} actions={<ActionButton size="sm" variant="outline" disabled={busy} onAction={save}>{t("rulesSave")}</ActionButton>}>
       <div className="flex flex-col gap-2 p-4" data-testid="rules-card">
         <p className="text-caption text-tertiary">{t("rulesHint")}</p>
         <Textarea
@@ -1481,8 +1490,8 @@ function ImportAgentsCard() {
     else next.add(key);
     return next;
   });
-  const apply = () => {
-    if (picked.size === 0) return;
+  const apply = async (): Promise<boolean> => {
+    if (picked.size === 0) return false;
     const selections = new Map<string, string[]>();
     for (const key of picked) {
       const at = key.indexOf("\u0000");
@@ -1493,14 +1502,19 @@ function ImportAgentsCard() {
     setBusy(true);
     setFailure(null);
     setOutcome(null);
-    void api.applyAgentImports([...selections.entries()].map(([source, items]) => ({ source, items })))
-      .then((result) => {
-        setOutcome({ imported: result.imported.length, skipped: result.skipped });
-        setPicked(new Set());
-        return api.agentImports().then((data) => setSources(data.sources));
-      })
-      .catch((error: unknown) => setFailure(why(error)))
-      .finally(() => setBusy(false));
+    try {
+      const result = await api.applyAgentImports([...selections.entries()].map(([source, items]) => ({ source, items })));
+      setOutcome({ imported: result.imported.length, skipped: result.skipped });
+      setPicked(new Set());
+      const data = await api.agentImports();
+      setSources(data.sources);
+      return true;
+    } catch (error: unknown) {
+      setFailure(why(error));
+      return false;
+    } finally {
+      setBusy(false);
+    }
   };
   const total = picked.size;
   const kindLabel = (kind: string): string =>
@@ -1517,15 +1531,15 @@ function ImportAgentsCard() {
     <Card
       title={t("cardImportAgents")}
       actions={
-        <Button
+        <ActionButton
           size="sm"
           variant="outline"
           data-testid="import-agents-apply"
           disabled={busy || total === 0}
-          onClick={apply}
+          onAction={apply}
         >
           {t("importSelected")}{total > 0 ? ` (${total})` : ""}
-        </Button>
+        </ActionButton>
       }
     >
       <div className="px-4 py-3 text-caption text-muted-foreground">{t("importAgentsHint")}</div>
@@ -1592,20 +1606,26 @@ function SessionDirsCard({ session }: { session: SessionState | null }) {
   useEffect(() => {
     setDirs(session?.extra_dirs ?? []);
   }, [session?.id, session?.extra_dirs]);
-  const apply = (next: string[]) => {
-    if (!session) return;
+  const apply = async (next: string[]): Promise<boolean> => {
+    if (!session) return false;
     setBusy(true);
     setFailure(null);
-    void api.setExtraDirs(session.id, next)
-      .then((result) => setDirs(result.extra_dirs))
-      .catch((error: unknown) => setFailure(why(error)))
-      .finally(() => setBusy(false));
+    try {
+      const result = await api.setExtraDirs(session.id, next);
+      setDirs(result.extra_dirs);
+      return true;
+    } catch (error: unknown) {
+      setFailure(why(error));
+      return false;
+    } finally {
+      setBusy(false);
+    }
   };
   const add = () => {
     const dir = text.trim();
-    if (!dir) return;
+    if (!dir) return Promise.resolve(false);
     setText("");
-    apply([...dirs, dir]);
+    return apply([...dirs, dir]);
   };
   if (!session) return <Card title={t("cardSessionDirs")}><Empty>{t("extraDirsNoSession")}</Empty></Card>;
   return (
@@ -1626,9 +1646,9 @@ function SessionDirsCard({ session }: { session: SessionState | null }) {
             placeholder={t("extraDirsPlaceholder")}
             data-testid="extra-dirs-input"
           />
-          <Button size="sm" variant="outline" data-testid="extra-dirs-add" disabled={busy || text.trim() === ""} onClick={add}>
+          <ActionButton size="sm" variant="outline" data-testid="extra-dirs-add" disabled={busy || text.trim() === ""} onAction={add}>
             {t("extraDirsAdd")}
-          </Button>
+          </ActionButton>
         </div>
       </Row>
       {failure ? (
@@ -1642,9 +1662,9 @@ function SessionDirsCard({ session }: { session: SessionState | null }) {
       ) : null}
       {dirs.map((dir) => (
         <Row key={dir} label={dir}>
-          <Button size="sm" variant="outline" disabled={busy} onClick={() => apply(dirs.filter((row) => row !== dir))}>
+          <ActionButton size="sm" variant="outline" disabled={busy} onAction={() => apply(dirs.filter((row) => row !== dir))}>
             {t("extraDirsRemove")}
-          </Button>
+          </ActionButton>
         </Row>
       ))}
     </Card>
@@ -1682,21 +1702,30 @@ export function DataPage({ overview, settings, session, change, section }: {
   const [askingDelete, setAskingDelete] = useState<string | null>(null);
   const [worktreeBusy, setWorktreeBusy] = useState<string | null>(null);
   const [worktreeFailure, setWorktreeFailure] = useState<string | null>(null);
-  const makeWorktree = (folder: string) => {
+  const makeWorktree = async (folder: string): Promise<boolean> => {
     setWorktreeBusy(folder);
     setWorktreeFailure(null);
-    void api.createSession(folder, { worktree: true })
-      .then((made) => {
-        window.dispatchEvent(new CustomEvent("nexon:open-session", { detail: { id: made.id } }));
-      })
-      .catch((error: unknown) => setWorktreeFailure(why(error)))
-      .finally(() => setWorktreeBusy(null));
+    try {
+      const made = await api.createSession(folder, { worktree: true });
+      window.dispatchEvent(new CustomEvent("nexon:open-session", { detail: { id: made.id } }));
+      return true;
+    } catch (error: unknown) {
+      setWorktreeFailure(why(error));
+      return false;
+    } finally {
+      setWorktreeBusy(null);
+    }
   };
-  const act = (id: string, action: () => Promise<unknown>) => {
+  const act = async (id: string, action: () => Promise<unknown>): Promise<boolean> => {
     setFailure(null);
-    void action()
-      .then(() => keep(id))
-      .catch((error: unknown) => setFailure(error instanceof Error ? error.message : String(error)));
+    try {
+      await action();
+      keep(id);
+      return true;
+    } catch (error: unknown) {
+      setFailure(error instanceof Error ? error.message : String(error));
+      return false;
+    }
   };
   return (
     <>
@@ -1716,20 +1745,20 @@ export function DataPage({ overview, settings, session, change, section }: {
         {archived === null ? null : archived.length === 0 ? <Empty>{t("archivedEmpty")}</Empty> : archived.map((row) => (
           <Row key={row.id} label={row.title || t("archivedUntitled")} hint={row.project}>
             <div className="flex gap-2">
-              <Button
+              <ActionButton
                 variant="secondary"
                 size="sm"
                 data-testid="archived-restore"
-                onClick={() => act(row.id, () => api.flag(row.id, "archived", false))}
+                onAction={() => act(row.id, () => api.flag(row.id, "archived", false))}
               >
                 {t("archivedRestore")}
-              </Button>
+              </ActionButton>
               <ConfirmButton
                 armed={askingDelete === row.id}
                 label={t("archivedDelete")}
                 confirmLabel={t("archivedDeleteAsk")}
                 onArm={() => setAskingDelete(row.id)}
-                onConfirm={() => { setAskingDelete(null); act(row.id, () => api.remove(row.id)); }}
+                onConfirm={() => { setAskingDelete(null); return act(row.id, () => api.remove(row.id)); }}
                 onDisarm={() => setAskingDelete(null)}
                 testId="archived-delete"
                 confirmTestId="archived-delete-confirm"
@@ -1762,15 +1791,15 @@ export function DataPage({ overview, settings, session, change, section }: {
             <div className="flex items-center gap-2">
               <Value>{t("sessionsCount", { count: project.count })}</Value>
               {project.path ? (
-                <Button
+                <ActionButton
                   size="sm"
                   variant="outline"
                   data-testid={`project-worktree-${project.name}`}
                   disabled={worktreeBusy !== null}
-                  onClick={() => makeWorktree(project.path as string)}
+                  onAction={() => makeWorktree(project.path as string)}
                 >
                   {t("worktreeNew")}
-                </Button>
+                </ActionButton>
               ) : null}
             </div>
           </Row>

@@ -21,6 +21,32 @@ export interface ChatOpts {
   retryBudgetMs?: number;
   /** Media limits for this call; absent reads saved settings. */
   mediaLimits?: MediaLimits;
+  /**
+   * How many trailing messages are per-call context (environment, goal, wrap-up notes) rather than
+   * conversation history. Explicit-cache providers put their message breakpoint before these, so a
+   * tail that changes on every call does not move the cache prefix.
+   */
+  cacheTail?: number;
+  /**
+   * Stable key for automatic-cache endpoints that support routing by cache key (OpenAI's official
+   * Chat Completions and Responses APIs). Derived per conversation; other endpoints ignore it.
+   */
+  cacheKey?: string;
+}
+
+/**
+ * Whether an endpoint is entitled to receive `prompt_cache_key`. Only the official OpenAI API is
+ * known to accept the field; OpenAI-compatible relays may reject unknown request members, so they
+ * keep automatic prefix caching without the key.
+ */
+export function supportsPromptCacheKey(baseUrl: string | undefined): boolean {
+  if (!baseUrl) return false;
+  try {
+    const url = new URL(baseUrl);
+    return url.protocol === "https:" && url.hostname.toLowerCase() === "api.openai.com";
+  } catch {
+    return false;
+  }
 }
 
 /** Upper bound on configurable per-call model retries. */
@@ -974,16 +1000,16 @@ function chatWireMessages(messages: ChatMessage[]): unknown[] {
         // no tool calls is refused by strict endpoints, so it is dropped as the other two wires do.
         continue;
       }
-      // `nativeModel` names the model that signed a thinking block, which only Anthropic's wire
-      // reads; it is internal bookkeeping and must not reach a request body this wire validates.
-      const wire = message.native || message.nativeModel
-        ? { ...message, native: undefined, nativeModel: undefined }
-        : message;
-      out.push(wire.tool_calls?.length ? { ...wire, tool_calls: wire.tool_calls.map(wireToolCall) } : wire);
+      // Strip internal bookkeeping (`line`, `native`, `nativeModel`): only standard message fields
+      // reach the wire, so two identical conversations produce byte-identical requests and cache.
+      const wire: Record<string, unknown> = { role: message.role, content: message.content };
+      if (message.tool_calls?.length) wire.tool_calls = message.tool_calls.map(wireToolCall);
+      if (message.tool_call_id !== undefined) wire.tool_call_id = message.tool_call_id;
+      out.push(wire);
       continue;
     }
     if (!Array.isArray(message.content)) {
-      out.push(message);
+      out.push({ role: "tool", content: message.content, ...(message.tool_call_id !== undefined ? { tool_call_id: message.tool_call_id } : {}) });
       continue;
     }
     const images = message.content.filter((part) => part.type === "image_url");
@@ -991,8 +1017,9 @@ function chatWireMessages(messages: ChatMessage[]): unknown[] {
       // Text-only parts join back into one string: every relay accepts a string, and a cache
       // breakpoint belongs to the provider that asked for it, never on this wire.
       out.push({
-        ...message,
+        role: "tool",
         content: message.content.filter((part) => part.type === "text").map((part) => part.text).join(""),
+        ...(message.tool_call_id !== undefined ? { tool_call_id: message.tool_call_id } : {}),
       });
       continue;
     }
@@ -1000,7 +1027,7 @@ function chatWireMessages(messages: ChatMessage[]): unknown[] {
       .filter((part) => part.type === "text")
       .map((part) => part.text)
       .join("");
-    out.push({ ...message, content: text ? `${text}\n[image]` : "[image]" });
+    out.push({ role: "tool", content: text ? `${text}\n[image]` : "[image]", ...(message.tool_call_id !== undefined ? { tool_call_id: message.tool_call_id } : {}) });
     pendingImages.push(...images);
   }
   flush();
@@ -1022,12 +1049,16 @@ export class OpenAIChatProvider implements Provider {
     onEvent?: (e: unknown) => void,
     opts?: ChatOpts,
   ): Promise<ModelReply> {
-    const url = `${requestBase(cfg, this.options.baseUrl)}/chat/completions`;
+    const base = requestBase(cfg, this.options.baseUrl);
+    const url = `${base}/chat/completions`;
     const limits = resolveRequestMediaLimits(opts);
     const buildBody = (wireMessages: ChatMessage[]) => ({
       model: requestModel(cfg, this.options.model), messages: chatWireMessages(wireMessages),
       // No tools means no tool fields at all: some endpoints refuse an empty `tools` array.
       ...(tools.length > 0 ? { tools, tool_choice: opts?.toolChoice ?? "auto" } : {}),
+      // Official OpenAI routes requests with the same key to the same cached prefix. Compatible
+      // relays may refuse unknown fields, so the key is only sent where it is known to work.
+      ...(opts?.cacheKey && supportsPromptCacheKey(base) ? { prompt_cache_key: opts.cacheKey } : {}),
       stream: true, temperature: 0,
       stream_options: { include_usage: true },
       ...reasoningField(cfg),
@@ -1164,7 +1195,8 @@ export class OpenAIJsonProvider implements Provider {
   }
 
   async chat(messages: ChatMessage[], tools: unknown[], cfg: Config, onEvent?: (e: unknown) => void, opts?: ChatOpts): Promise<ModelReply> {
-    const url = `${requestBase(cfg, this.options.baseUrl)}/chat/completions`;
+    const base = requestBase(cfg, this.options.baseUrl);
+    const url = `${base}/chat/completions`;
     const key = credentialOf(cfg, this.options.apiKey);
     const limits = resolveRequestMediaLimits(opts);
     const buildBody = (wireMessages: ChatMessage[]) => ({
@@ -1172,6 +1204,7 @@ export class OpenAIJsonProvider implements Provider {
       messages: chatWireMessages(wireMessages),
       // No tools means no tool fields at all: some endpoints refuse an empty `tools` array.
       ...(tools.length > 0 ? { tools, tool_choice: opts?.toolChoice ?? "auto" } : {}),
+      ...(opts?.cacheKey && supportsPromptCacheKey(base) ? { prompt_cache_key: opts.cacheKey } : {}),
       temperature: 0,
       ...reasoningField(cfg),
       ...maxTokensField(this.options.maxOutput),

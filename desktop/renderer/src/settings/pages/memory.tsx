@@ -13,7 +13,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/motion/switch";
 import { Textarea } from "@/components/motion/textarea";
 import { api, type LedgerKind, type LedgerRow, type LedgerStatus, type MemoryEntry, type MemoryKind, type ProjectGroup } from "../../api";
-import { Card, Empty, Field, Input, Row } from "../shared";
+import { ActionButton, Card, Empty, Field, Input, Row } from "../shared";
 import { useSettingsStrings } from "../use-settings-strings";
 
 const KINDS: MemoryKind[] = ["user", "feedback", "project", "reference"];
@@ -113,7 +113,7 @@ export function MemoryPage({ projects, current, settings, change }: {
     void reload();
   }, [reload]);
 
-  const create = async () => {
+  const create = async (): Promise<boolean> => {
     let failure: unknown = null;
     try {
       await api.saveMemory({
@@ -128,23 +128,27 @@ export function MemoryPage({ projects, current, settings, change }: {
     } catch (error) {
       failure = error;
     }
-    if (await reload()) setError(failure === null ? "" : messageOf(failure));
+    const reloaded = await reload();
+    if (reloaded) setError(failure === null ? "" : messageOf(failure));
+    return failure === null && reloaded;
   };
 
-  const remove = async (name: string) => {
+  const remove = async (name: string): Promise<boolean> => {
     let failure: unknown = null;
     try {
       await api.deleteMemory(name, global ? undefined : folder, global ? "global" : undefined);
     } catch (error) {
       failure = error;
     }
-    if (await reload()) setError(failure === null ? "" : messageOf(failure));
+    const reloaded = await reload();
+    if (reloaded) setError(failure === null ? "" : messageOf(failure));
+    return failure === null && reloaded;
   };
 
-  const commitLedgerAction = async () => {
-    if (!ledgerAction) return;
+  const commitLedgerAction = async (): Promise<boolean> => {
+    if (!ledgerAction) return false;
     const reason = ledgerReason.trim();
-    if (!reason) return;
+    if (!reason) return false;
     setLedgerBusy(true);
     let failure: unknown = null;
     try {
@@ -158,7 +162,9 @@ export function MemoryPage({ projects, current, settings, change }: {
       failure = error;
     }
     setLedgerBusy(false);
-    if (await reload()) setError(failure === null ? "" : messageOf(failure));
+    const reloaded = await reload();
+    if (reloaded) setError(failure === null ? "" : messageOf(failure));
+    return failure === null && reloaded;
   };
 
   const writable = global || (folders.length > 0 && !missing && trusted);
@@ -213,8 +219,8 @@ export function MemoryPage({ projects, current, settings, change }: {
             <div className="flex items-center gap-2 px-4 pb-3" data-testid="memory-delete-ask">
               <span className="text-caption text-muted-foreground">{t("memoryDeleteAsk")}</span>
               <Button variant="ghost" size="sm" onClick={() => setAskDelete(null)}>{t("providersCancel")}</Button>
-              <Button variant="outline" size="sm" className="text-destructive" data-testid="memory-delete-confirm"
-                onClick={() => void remove(entry.name)}>{t("providersDelete")}</Button>
+              <ActionButton variant="outline" size="sm" className="text-destructive" data-testid="memory-delete-confirm"
+                onAction={() => remove(entry.name)}>{t("providersDelete")}</ActionButton>
             </div>
           ) : null}
         </div>
@@ -251,7 +257,7 @@ export function MemoryPage({ projects, current, settings, change }: {
             onChange={(value) => setForm((c) => ({ ...c, body: value }))}
           />
           <div className="flex gap-2">
-            <Button size="sm" data-testid="memory-save" onClick={() => void create()}>{t("providersSave")}</Button>
+            <ActionButton size="sm" data-testid="memory-save" onAction={create}>{t("providersSave")}</ActionButton>
             <Button variant="ghost" size="sm" onClick={() => setAdding(false)}>{t("providersCancel")}</Button>
           </div>
         </div>
@@ -324,14 +330,14 @@ export function MemoryPage({ projects, current, settings, change }: {
                     >
                       {t("providersCancel")}
                     </Button>
-                    <Button
+                    <ActionButton
                       size="sm"
                       disabled={ledgerBusy || ledgerReason.trim() === ""}
                       data-testid="ledger-action-save"
-                      onClick={() => void commitLedgerAction()}
+                      onAction={commitLedgerAction}
                     >
                       {t("providersSave")}
-                    </Button>
+                    </ActionButton>
                   </div>
                 ) : null}
               </div>

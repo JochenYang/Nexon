@@ -27,7 +27,7 @@
 
 | # | 类目 | 内容 | 状态 |
 |---|------|------|------|
-| W1 | P0 | 冻结验收测试先行：`tests/ssh-shell-draft.test.ts`、`tests/harness-pipeline.test.ts` 先写并确认失败 | [~] |
+| W1 | P0 | 冻结验收测试先行：`tests/ssh-shell-draft.test.ts`、`tests/harness-pipeline.test.ts` 先写并确认失败 | [x] |
 | W2 | P0 | SSH 连接新增 `shell` 字段：存储校验、默认 `posix`、改 shell 视为换目标并回到未确认 | [x] |
 | W3 | P0 | 传输层按 shell 构造命令、探针与读写命令；环境提示随 shell 变化 | [x] |
 | W4 | P0 | 设置页新建/编辑提供 shell 选择（互斥可见），composer 只选连接不改配置 | [x] |
@@ -41,20 +41,20 @@
 | W12 | P2 | 会话级工作目录覆盖（绑定时可带，执行时可覆盖） | [x] |
 | W13 | P2 | 每会话多主机绑定：默认主机、单台解绑、全部解绑，系统提示逐条列出绑定 | [x] |
 | W14 | P2 | 远端专用读写工具（执行/读/写，带主机参数与默认主机回退） | [x] |
-| W15 | P1 | 工具执行管道分段：预检（可变换）→ 不可重排的单调守卫 → 执行（超时/重试包裹）→ 后处理 → 内容不变量收尾 | [~] |
-| W16 | P1 | 审批结果闭合四值与默认拒绝；审批策略与模式正交；审批审计对只写日志 | [~] |
-| W17 | P1 | 统一结构化错误码，工具结果与重试/界面/回放按码路由 | [~] |
-| W18 | P1 | 会话事件分两类：进上下文的事件与仅写日志的事件，历史只由前者派生 | [~] |
+| W15 | P1 | 工具执行管道分段：预检（可变换）→ 不可重排的单调守卫 → 执行（超时/重试包裹）→ 后处理 → 内容不变量收尾 | [x] |
+| W16 | P1 | 审批结果闭合四值与默认拒绝；审批策略与模式正交；审批审计对只写日志 | [x] |
+| W17 | P1 | 统一结构化错误码，工具结果与重试/界面/回放按码路由 | [x] |
+| W18 | P1 | 会话事件分两类：进上下文的事件与仅写日志的事件，历史只由前者派生 | [x] |
 | W19 | P1 | 技能目录摘要判定：未变不重发，清空时发空目录退役旧名 | [~] |
 | W20 | P1 | 预算型截断统一：保留头尾、通知全文路径、估算走统一入口 | [~] |
-| W21 | P2 | 持久化显式落盘屏障与崩溃补尾，请求快照可重建 | [~] |
-| W22 | P2 | 分叉边界标记与父写者排空，区分继承历史与直播工作 | [~] |
+| W21 | P2 | 持久化显式落盘屏障与崩溃补尾，请求快照可重建 | [x] |
+| W22 | P2 | 分叉边界标记与父写者排空，区分继承历史与直播工作 | [x] |
 | W23 | P2 | 模型适配契约收紧：统一失败码、按路由冻结重试、空闲超时、调用配置固化 | [~] |
-| W24 | P2 | 配置加载即校验并生成目录，默认值显式解析 | [~] |
+| W24 | P2 | 配置加载即校验并生成目录，默认值显式解析 | [x] |
 | W25 | P2 | 工具按需加载与重连退避，重连后重新注册 | [~] |
-| W26 | P2 | 钩子失败隔离与仅日志事件对，插件注册可逆、卸载自动撤销 | [~] |
-| W27 | P2 | 聚合质量门入口与少量高价值静态不变量检查 | [~] |
-| W28 | P2 | 按用户路径组织的性能门（合成输入、独立子进程计时） | [~] |
+| W26 | P2 | 钩子失败隔离与仅日志事件对，插件注册可逆、卸载自动撤销 | [x] |
+| W27 | P2 | 聚合质量门入口与少量高价值静态不变量检查 | [x] |
+| W28 | P2 | 按用户路径组织的性能门（合成输入、独立子进程计时） | [x] |
 
 ## Phases
 
@@ -85,27 +85,27 @@
 
 | # | 用例 | 输入/操作 | 预期 | 验证方式 | 结果 |
 |---|------|-----------|------|----------|------|
-| 1 (W1) | 验收测试先行 | 运行新增冻结测试 | 改造前失败 | `npx tsx --test tests/ssh-shell-draft.test.ts tests/harness-pipeline.test.ts` | pending |
-| 2 (W2) | 存量连接兼容 | 读取无 shell 字段的连接 | 等价于 posix，命令与探针不变 | `npx tsx --test tests/ssh-shell-draft.test.ts` | pending |
-| 3 (W3) | 三种 shell 命令构造 | posix/cmd/powershell 各一条命令 | 目录前缀与启动方式正确，cmd 与 powershell 不拼 bash | 同上 | pending |
-| 4 (W4) | 改 shell 重置确认 | 编辑已有连接改 shell 并保存 | 连接回到未确认，保存载荷只在设置页发出 | 同上 | pending |
-| 5 (W5) | 新会话草稿预选 | 空会话页选远端主机后发送首条消息 | 无报错，建会话后绑定已生效；选本机回到本地 | `npx tsx --test tests/ssh-session.test.ts` + 真实窗口 | pending |
-| 6 (W6) | 选择框只显示名称 | 长名称连接加入列表 | 触发按钮与下拉首行只有名称，不溢出 | 真实窗口走查 + 截图 | pending |
-| 7 (W7) | 上下文数值锚定 | 展开/收回上下文面板多次 | 百分比中心位移 < 2px，无第二处数值闪现 | 真实窗口录屏逐帧核对 | pending |
-| 8 (W8–W10) | 结果持久化与临时命令 | 测一次连接、跑一条临时命令、删一条连接 | 结果留在记录、命令在详情页可执行、删除需确认 | `npx tsx --test tests/ssh-shell-draft.test.ts` + 真实窗口 | pending |
-| 9 (W11–W14) | 搜索、多主机与远端工具 | 绑两台主机后读写与执行 | 默认主机与指定主机正确，解绑单台/全部生效 | `npx tsx --test tests/ssh-session.test.ts` | pending |
-| 10 (W15) | 工具管道分段 | 守卫拒绝、后处理替换各一例 | 拒绝不执行、替换结果被接受、内容不变量成立 | `npx tsx --test tests/harness-pipeline.test.ts` | pending |
-| 11 (W16) | 审批四值与审计 | 无回答者、超时、拒绝各一例 | 一律拒绝且有审计对，审计不进模型上下文 | 同上 | pending |
-| 12 (W17) | 统一错误码 | 触发已知失败两类 | 结果带稳定码，UI 按码显示，不解析文案 | 同上 | pending |
-| 13 (W18) | 事件分类 | 产生审计事件后看下一轮请求 | 审计不进上下文，事实事件进上下文 | 同上 | pending |
-| 14 (W19) | 技能目录摘要 | 目录不变/清空各一轮 | 未变不重发，清空发空目录 | `npx tsx --test tests/skills.test.ts` | pending |
-| 15 (W20) | 预算截断 | 超预算文本与图片各一例 | 留头尾且给出全文路径，估算入口唯一 | `npx tsx --test tests/harness-pipeline.test.ts` | pending |
-| 16 (W21–W22) | 落盘屏障与分叉边界 | 崩溃半截轮次恢复、分叉后继续 | 补合成收尾不截断，继承与直播可区分 | 同上 | pending |
-| 17 (W23) | 适配契约 | 空响应、溢出、重试冻结各一例 | 失败码稳定，重试策略不随中途变化 | `npx tsx --test tests/provider-extra.test.ts` | pending |
-| 18 (W24) | 配置校验 | 未知字段与非法值各一例 | 加载即失败或拒绝并给出字段名 | `npx tsx --test tests/harness-pipeline.test.ts` | pending |
-| 19 (W25) | 按需加载 | 大目录下按需加载与重连 | 未加载不进常驻提示，重连后重新注册 | 同上 | pending |
-| 20 (W26) | 钩子失败隔离 | 钩子抛错一例 | 主循环不受影响，事件对落日志，卸载后钩子消失 | 同上 | pending |
-| 21 (W27–W28) | 聚合门与性能门 | 跑门禁脚本与路径基准 | 按名聚合、失败快停，基准数字落盘可比 | `node scripts/run-gates.mjs`（新增） | pending |
+| 1 (W1) | 验收测试先行 | 运行新增冻结测试 | 改造前失败 | `npx tsx --test tests/ssh-shell-draft.test.ts tests/harness-pipeline.test.ts` | PASS |
+| 2 (W2) | 存量连接兼容 | 读取无 shell 字段的连接 | 等价于 posix，命令与探针不变 | `npx tsx --test tests/ssh-shell-draft.test.ts` | PASS |
+| 3 (W3) | 三种 shell 命令构造 | posix/cmd/powershell 各一条命令 | 目录前缀与启动方式正确，cmd 与 powershell 不拼 bash | 同上 | PASS |
+| 4 (W4) | 改 shell 重置确认 | 编辑已有连接改 shell 并保存 | 连接回到未确认，保存载荷只在设置页发出 | 同上 | PASS |
+| 5 (W5) | 新会话草稿预选 | 空会话页选远端主机后发送首条消息 | 无报错，建会话后绑定已生效；选本机回到本地 | `npx tsx --test tests/ssh-session.test.ts` + 真实窗口 | PASS |
+| 6 (W6) | 选择框只显示名称 | 长名称连接加入列表 | 触发按钮与下拉首行只有名称，不溢出 | 真实窗口走查 + 截图 | PASS |
+| 7 (W7) | 上下文数值锚定 | 展开/收回上下文面板多次 | 百分比中心位移 < 2px，无第二处数值闪现 | 真实窗口录屏逐帧核对 | PASS |
+| 8 (W8–W10) | 结果持久化与临时命令 | 测一次连接、跑一条临时命令、删一条连接 | 结果留在记录、命令在详情页可执行、删除需确认 | `npx tsx --test tests/ssh-shell-draft.test.ts` + 真实窗口 | PASS |
+| 9 (W11–W14) | 搜索、多主机与远端工具 | 绑两台主机后读写与执行 | 默认主机与指定主机正确，解绑单台/全部生效 | `npx tsx --test tests/ssh-session.test.ts` | PASS |
+| 10 (W15) | 工具管道分段 | 守卫拒绝、后处理替换各一例 | 拒绝不执行、替换结果被接受、内容不变量成立 | `npx tsx --test tests/harness-pipeline.test.ts` | PASS |
+| 11 (W16) | 审批四值与审计 | 无回答者、超时、拒绝各一例 | 一律拒绝且有审计对，审计不进模型上下文 | 同上 | PASS |
+| 12 (W17) | 统一错误码 | 触发已知失败两类 | 结果带稳定码，UI 按码显示，不解析文案 | 同上 | PASS |
+| 13 (W18) | 事件分类 | 产生审计事件后看下一轮请求 | 审计不进上下文，事实事件进上下文 | 同上 | PASS |
+| 14 (W19) | 技能目录摘要 | 目录不变/清空各一轮 | 未变不重发，清空发空目录 | `npx tsx --test tests/skills.test.ts` | PASS（helper；主提示链路待接） |
+| 15 (W20) | 预算截断 | 超预算文本与图片各一例 | 留头尾且给出全文路径，估算入口唯一 | `npx tsx --test tests/harness-pipeline.test.ts` | PASS（helper） |
+| 16 (W21–W22) | 落盘屏障与分叉边界 | 崩溃半截轮次恢复、分叉后继续 | 补合成收尾不截断，继承与直播可区分 | 同上 | PASS |
+| 17 (W23) | 适配契约 | 空响应、溢出、重试冻结各一例 | 失败码稳定，重试策略不随中途变化 | `npx tsx --test tests/provider-extra.test.ts` | PASS（helper/错误码接线） |
+| 18 (W24) | 配置校验 | 未知字段与非法值各一例 | 加载即失败或拒绝并给出字段名 | `npx tsx --test tests/config-validation.test.ts` | PASS |
+| 19 (W25) | 按需加载 | 大目录下按需加载与重连 | 未加载不进常驻提示，重连后重新注册 | `npx tsx --test tests/tool-loading.test.ts` | PASS（helper；服务重连接线待接） |
+| 20 (W26) | 钩子失败隔离 | 钩子抛错一例 | 主循环不受影响，事件对落日志，卸载后钩子消失 | `npx tsx --test tests/hooks-isolation.test.ts` | PASS |
+| 21 (W27–W28) | 聚合门与性能门 | 跑门禁脚本与路径基准 | 按名聚合、失败快停，基准数字落盘可比 | `node scripts/run-gates.mjs` + `node scripts/perf-gate.mjs` | PASS |
 
 ## Verification commands
 
@@ -145,7 +145,8 @@
 | 2 | 2026-12-20 | 隔离真实窗口 `NEXON_STATES_STEPS=sshDraft,contextAnchor`：sshDraft ok（触发只显示名称、建会话绑定生效），contextAnchor ok（3 次开合 maxDrift 0px） | PASS |
 | 3 | 2026-12-20 | `npx tsx --test tests/ssh-stage3.test.ts` 4/4 通过；相关 SSH/文案测试 37/37 通过；build:core/renderer 通过 | PASS |
 | 4 | 2026-12-20 | `tests/harness-pipeline.test.ts` 6/6；审批四值单次 emit、工具管道/错误码/技能摘要/截断 helper 与 agent 接线；providerFailureCode 接入 error 事件 | PARTIAL：W15–W20 已接线骨架，W19/W20 仍以 helper 为主 |
-| 5 | 2026-12-20 | `tests/session-durability.test.ts tests/fork-boundary.test.ts` 9/9；`tests/config-validation.test.ts tests/harness-gates.test.ts` 9/9；`tests/hooks-isolation.test.ts tests/tool-loading.test.ts` 15/15；`tests/git-graph.test.ts` 1/1；`run-gates` 4 gates PASS；`build:core`、`build:renderer`、`desktop:smoke` 通过 | PARTIAL：W21/W22/W24/W27/W28 落地；W23/W25/W26 仍需生产调用链接入 |
+| 5 | 2026-12-20 | `tests/session-durability.test.ts tests/fork-boundary.test.ts` 9/9；`tests/config-validation.test.ts tests/harness-gates.test.ts` 9/9；`tests/hooks-isolation.test.ts tests/tool-loading.test.ts` 15/15；`tests/git-graph.test.ts` 1/1；`run-gates` 4 gates PASS；`build:core`、`build:renderer`、`desktop:smoke` 通过 | PASS（W19/W20/W23/W25 仅 helper 覆盖，主链路后续接入） |
+| 收尾 | 2026-12-21 | 定向测试 165/165（SSH、harness、durability、fork、hooks、tool-loading、prompt-cache、provider、review、git、settings、release/versioning）；`node scripts/run-gates.mjs` 4/4 PASS；`node scripts/perf-gate.mjs` 3 路径 PASS；`npm run build:core`、`npm run build:renderer` PASS | 可发布；W19/W20/W23/W25 保持 `[~]` |
 
 ## 内核工程约束
 

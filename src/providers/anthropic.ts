@@ -614,9 +614,11 @@ function newStreamBlock(start: Block): StreamBlock {
  * itself) is left as it is. The block is copied, never mutated: an echoed native block belongs to
  * the transcript.
  */
-function markConversationCache(messages: AnthropicMessage[]): void {
+function markConversationCache(messages: AnthropicMessage[], cacheTail = 0): void {
   if (messages.some((message) => message.content.some((block) => "cache_control" in block))) return;
-  const last = messages[messages.length - 1];
+  // The last stable message before the per-call tail: the environment, goal and wrap-up notes
+  // change between calls, so a breakpoint on them would move every time and reuse nothing.
+  const last = messages[messages.length - Math.max(0, cacheTail) - 1];
   if (!last || last.content.length === 0) return;
   const tail = last.content[last.content.length - 1];
   last.content = [...last.content.slice(0, -1), { ...tail, cache_control: { type: "ephemeral" } }];
@@ -818,14 +820,18 @@ export class AnthropicProvider implements Provider {
   ): Record<string, unknown> {
     const model = this.resolvedModel(cfg);
     const converted = convertMessages(messages, model);
-    markConversationCache(converted.messages);
+    markConversationCache(converted.messages, opts?.cacheTail ?? 0);
     const maxTokens = this.maxOutput ?? DEFAULT_MAX_TOKENS;
     const body: Record<string, unknown> = {
       model,
       max_tokens: maxTokens,
       messages: converted.messages,
     };
-    if (converted.system) body.system = converted.system;
+    // A breakpoint on the system block caches the tools and system prompt as a fallback: when the
+    // conversation prefix changes (compaction, a tool list change), this part still hits.
+    if (converted.system) {
+      body.system = [{ type: "text", text: converted.system, cache_control: { type: "ephemeral" } }];
+    }
 
     const mappedTools = convertTools(tools);
     // The server tool is declared next to the client's own; the API runs it itself, so it never

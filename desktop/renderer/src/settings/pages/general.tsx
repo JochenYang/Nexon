@@ -15,7 +15,7 @@ import { customFontFamily } from "@/lib/fonts";
 import { useFileOpener, type FileOpenerId } from "@/lib/file-opener";
 import { LOCALES, LOCALE_NAMES, useI18n } from "../../i18n";
 import { bridge, type UpdateState } from "../../TitleBar";
-import { Card, Input, Keys, Row } from "../shared";
+import { ActionButton, Card, Input, Keys, Row } from "../shared";
 import { useSettingsStrings } from "../use-settings-strings";
 
 const RETRY_PRESETS = new Set([0, 1, 2, 3, 5, 8]);
@@ -27,6 +27,7 @@ export interface ChoicePageProps {
 
 export function GeneralPage({ settings, change }: ChoicePageProps) {
   const { t } = useSettingsStrings();
+  const { t: appT } = useI18n();
   const [fileOpener, setFileOpener] = useFileOpener();
   const savedBudget = typeof settings.token_budget === "number" ? settings.token_budget : null;
   const [budgetText, setBudgetText] = useState(() => (savedBudget !== null ? String(savedBudget) : ""));
@@ -85,6 +86,23 @@ export function GeneralPage({ settings, change }: ChoicePageProps) {
   return (
     <>
       <Card title={t("cardConversation")}>
+        <Row label={t("defaultMode")} hint={t("defaultModeHint")}>
+          <Select
+            value={typeof settings.default_mode === "string" ? settings.default_mode : "confirm"}
+            onValueChange={(value) => change("default_mode", value)}
+          >
+            <SelectTrigger compact className="w-44" data-testid="default-mode" aria-label={t("defaultMode")}>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {(["plan", "confirm", "autonomous", "full"] as const).map((mode) => (
+                <SelectItem key={mode} value={mode} label={appT({ plan: "modePlan", confirm: "modeConfirm", autonomous: "modeAutonomous", full: "modeFull" }[mode])}>
+                  {appT({ plan: "modePlan", confirm: "modeConfirm", autonomous: "modeAutonomous", full: "modeFull" }[mode])}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </Row>
         <Row label={t("progressUpdates")} hint={t("progressUpdatesHint")}>
           <Switch
             checked={settings.progress_updates === true}
@@ -381,23 +399,36 @@ export function UpdatesPage({ settings, change }: ChoicePageProps) {
       <Row label={t("updateStatus")} hint={status === "error" || status === "downloading" ? undefined : statusText}>
         <div className="flex items-center gap-2">
           {status === "downloaded" ? (
-            <Button variant="primary" size="sm" data-testid="install-update" onClick={() => void bridge()?.installUpdate?.()}>
+            <ActionButton
+              variant="primary"
+              size="sm"
+              data-testid="install-update"
+              loadingText={t("updateDownloading", { version: String(state?.version ?? ""), percent: state?.percent ?? 0 })}
+              onAction={async () => {
+                const shell = bridge();
+                if (!shell?.installUpdate) return false;
+                await shell.installUpdate();
+                return true;
+              }}
+            >
               {t("updateInstallNow")}
-            </Button>
+            </ActionButton>
           ) : null}
-          <Button variant="secondary" size="sm" data-testid="check-updates" disabled={busy} onClick={async () => {
+          <ActionButton variant="secondary" size="sm" data-testid="check-updates" disabled={busy} loadingText={t("updateChecking")} onAction={async () => {
             if (status !== "downloaded") {
               setState((current) => ({ ...(current ?? {}), status: "checking", message: null }));
             }
             try {
               const answer = await bridge()?.checkUpdates?.();
               if (answer) setState(answer);
+              return answer ? answer.status !== "error" : false;
             } catch (failure) {
               // The check itself failed: the reason is shown, and the last state does not stay as
               // though it were this one's answer.
               setState((current) => ({ ...(current ?? {}), status: "error", message: failure instanceof Error ? failure.message : String(failure) }));
+              return false;
             }
-          }}>{t("checkUpdates")}</Button>
+          }}>{t("checkUpdates")}</ActionButton>
         </div>
       </Row>
       {status === "downloading" ? (
@@ -794,13 +825,15 @@ export function ShortcutsPage({ settings, change }: ChoicePageProps) {
       ))}
       {refusal ? <p className="px-3 pb-2 text-caption text-pen-pink" role="alert">{refusal}</p> : null}
       <div className="flex justify-end px-3 py-2">
-        <Button variant="ghost" size="sm" data-testid="shortcuts-reset"
-          onClick={() => {
+        <ActionButton variant="ghost" size="sm" data-testid="shortcuts-reset"
+          onAction={async () => {
             setRefusal(null);
-            void Promise.resolve(change("keybindings", {})).then(() => bridge()?.rebuildMenu?.());
+            await Promise.resolve(change("keybindings", {}));
+            await bridge()?.rebuildMenu?.();
+            return true;
           }}>
           {t("shortcutReset")}
-        </Button>
+        </ActionButton>
       </div>
       {FIXED_SHORTCUTS.map((row) => (
         <Row key={row.label} label={t(row.label)}>

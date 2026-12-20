@@ -525,13 +525,48 @@ function reviewBase(root: string): string | null {
   return null;
 }
 
-/** A bounded commit graph for the review panel; text form keeps branch lines and decorations. */
-export function graph(cwd: string, limit = 100): { ok: boolean; text: string; error: string } {
+/** One commit in the graph, with its parents and refs; enough to lay out lanes without git again. */
+export interface GitGraphCommit {
+  hash: string;
+  parents: string[];
+  refs: string[];
+  subject: string;
+  author: string;
+  time: number;
+}
+
+export interface GitGraph {
+  ok: boolean;
+  commits: GitGraphCommit[];
+  truncated: boolean;
+  error: string;
+}
+
+/** A page of commits in topological/date order, for the panel's lane graph. */
+export function commitGraph(cwd: string, maxCount = 50, skip = 0): GitGraph {
   const root = repoRoot(cwd);
-  if (!root) return { ok: false, text: "", error: "not a git repository" };
-  const count = Number.isFinite(limit) ? Math.max(1, Math.min(Math.trunc(limit), 500)) : 100;
-  const run = gitRun(root, ["log", "--graph", "--oneline", "--decorate", "--all", `-${count}`]);
-  return { ok: run.ok, text: run.output, error: run.error };
+  if (!root) return { ok: false, commits: [], truncated: false, error: "not a git repository" };
+  const count = Number.isFinite(maxCount) ? Math.max(1, Math.min(Math.trunc(maxCount), 200)) : 50;
+  const offset = Number.isFinite(skip) ? Math.max(0, Math.trunc(skip)) : 0;
+  const format = "%H%x1f%P%x1f%D%x1f%an%x1f%at%x1f%s%x1e";
+  const run = gitRun(root, ["log", "--all", "--topo-order", "--date-order", `--max-count=${count}`, `--skip=${offset}`, `--pretty=format:${format}`]);
+  if (!run.ok) return { ok: false, commits: [], truncated: false, error: run.error };
+  const commits: GitGraphCommit[] = [];
+  for (const record of run.output.split("\x1e")) {
+    const line = record.replace(/^\n+/, "").trim();
+    if (!line) continue;
+    const [hash, parents, refs, author, time, subject] = line.split("\x1f");
+    if (!hash) continue;
+    commits.push({
+      hash,
+      parents: (parents ?? "").split(" ").filter(Boolean),
+      refs: (refs ?? "").split(", ").map((ref) => ref.replace(/^HEAD -> /, "")).filter(Boolean),
+      subject: subject ?? "",
+      author: author ?? "",
+      time: Number(time) || 0,
+    });
+  }
+  return { ok: true, commits, truncated: commits.length >= count, error: "" };
 }
 
 /** Per-file review of one of the three sources the panel shows. Never throws. */

@@ -136,6 +136,7 @@ import { PanelTabs } from "./panels/column-tabs";
 import { PanelLauncher } from "./panels/launcher";
 import { RightColumn } from "./panels/right-column";
 import { Sidebar } from "./sidebar";
+import { primeGitStatus } from "./panels/git-panel";
 const TerminalDock = lazy(() => import("./panels/terminal-dock").then((m) => ({ default: m.TerminalDock })));
 const SettingsWindow = lazy(() => import("./settings").then((m) => ({ default: m.SettingsWindow })));
 const SchedulesView = lazy(() => import("./views/schedules").then((m) => ({ default: m.SchedulesView })));
@@ -577,6 +578,17 @@ function Workbench({ settings, changeSetting }: {
     return () => window.removeEventListener("nexon:composer-fill", fill);
   }, []);
   const [mode, setMode] = useState<PermissionMode>("confirm");
+  /** Whether the person picked a mode on the blank page; an unpicked blank page follows the saved default. */
+  const modeTouchedOnBlank = useRef(false);
+  useEffect(() => {
+    if (sessionId) {
+      modeTouchedOnBlank.current = false;
+      return;
+    }
+    if (modeTouchedOnBlank.current) return;
+    const saved = settings.default_mode;
+    if (typeof saved === "string" && MODES.includes(saved as PermissionMode)) setMode(saved as PermissionMode);
+  }, [sessionId, settings.default_mode]);
   /**
    * The right-hand column: the panels open as tabs, the one showing, and whether the launcher is.
    * Opening the column lands on the launcher, which lists everything that can go in it.
@@ -628,6 +640,7 @@ function Workbench({ settings, changeSetting }: {
   }, [sessionId]);
   const applyMode = useCallback((next: PermissionMode) => {
     setMode(next);
+    if (!sessionId) modeTouchedOnBlank.current = true;
     if (sessionId) void api.config(sessionId, "mode", next);
   }, [sessionId]);
   /**
@@ -976,6 +989,25 @@ function Workbench({ settings, changeSetting }: {
   }, [loadOverview]);
 
   useEffect(() => { void loadOverview(); }, [loadOverview]);
+  // The Git panel opens on the folder's last status instead of a spinner: the status is read as
+  // soon as a conversation opens, before the panel is asked for.
+  useEffect(() => {
+    const cwd = session?.id === sessionId ? session.cwd : "";
+    if (!cwd) return;
+    void api.git(cwd).then(
+      (status) => primeGitStatus(cwd, status),
+      () => undefined,
+    );
+  }, [session?.id, sessionId, session?.cwd]);
+  // Another window, the assistant or a background turn can add, rename, archive or remove a
+  // conversation without this page hearing an event. A slow visible-page fallback keeps the
+  // sidebar's list and counts current without polling a hidden window.
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void loadOverview();
+    }, 20_000);
+    return () => window.clearInterval(timer);
+  }, [loadOverview]);
   useEffect(() => {
     if (overview) (window as unknown as { __nexonReady?: boolean }).__nexonReady = true;
   }, [overview]);

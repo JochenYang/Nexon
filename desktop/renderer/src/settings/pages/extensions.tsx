@@ -21,10 +21,11 @@ import { api, withoutAddressSecrets, type MarketplaceEntry, type PluginPreview, 
 import { announceExtensionsChanged } from "../../lib/extensions-changed";
 import { useI18n } from "../../i18n";
 import { Button } from "@/components/motion/button";
+import { Loader } from "@/components/motion/loader";
 import { Alert, AlertContent, AlertDescription, AlertIcon, AlertTitle } from "@/components/motion/alert";
 import { Switch } from "@/components/motion/switch";
 import { CenterMorphModal, CenterMorphModalContent } from "@/components/motion/center-morph-modal";
-import { Card, ConfirmButton, Empty, Input, Row, Value } from "../shared";
+import { ActionButton, Card, ConfirmButton, Empty, Input, Row, Value } from "../shared";
 import { useSettingsStrings, type SettingsTranslate } from "../use-settings-strings";
 import { DetailBody, MarketItem, PluginIcon } from "./marketplace-cards";
 
@@ -94,13 +95,15 @@ function WebSearchRows() {
     return () => { alive = false; };
   }, []);
 
-  const run = async (action: () => Promise<void>) => {
+  const run = async (action: () => Promise<void>): Promise<boolean> => {
     setBusy(true);
     setProblem(null);
     try {
       await action();
+      return true;
     } catch (error: unknown) {
       setProblem(error instanceof Error ? error.message : String(error));
+      return false;
     } finally {
       setBusy(false);
     }
@@ -221,14 +224,14 @@ function WebSearchRows() {
                     value={typed[engine.id] ?? ""}
                     onChange={(value) => setTyped((old) => ({ ...old, [engine.id]: value }))}
                   />
-                  <Button
+                  <ActionButton
                     size="sm"
                     data-testid={`websearch-key-add-${engine.id}`}
                     disabled={busy || (typed[engine.id] ?? "").trim() === ""}
-                    onClick={() => void addKey(engine.id)}
+                    onAction={() => addKey(engine.id)}
                   >
                     {t("webSearchKeyAdd")}
-                  </Button>
+                  </ActionButton>
                 </div>
                 {/* One chip per stored key: the mask is all the page ever sees, and removing one
                     asks first, because a key that is gone has to be typed again. */}
@@ -247,7 +250,7 @@ function WebSearchRows() {
                             disabled={busy}
                             onArm={() => setAsking(name)}
                             onDisarm={() => setAsking(null)}
-                            onConfirm={() => void removeKey(engine.id, stored.id)}
+                            onConfirm={() => removeKey(engine.id, stored.id)}
                           />
                         </li>
                       );
@@ -261,9 +264,9 @@ function WebSearchRows() {
             <div className="flex items-center gap-2">
               {/* With the switch off the tool is not offered at all, so a test would only send a
                   query the person switched off; the service refuses it as well. */}
-              <Button size="sm" variant="outline" data-testid="websearch-test" disabled={busy || !status.enabled} onClick={() => void test()}>
+              <ActionButton size="sm" variant="outline" data-testid="websearch-test" disabled={busy || !status.enabled} onAction={test}>
                 {t("webSearchTest")}
-              </Button>
+              </ActionButton>
               {tested ? (
                 <span
                   data-testid="websearch-test-result"
@@ -393,15 +396,17 @@ export function ExtensionsPage() {
     return () => { alive = false; };
   }, [again, locale]);
 
-  const checkUpdates = async () => {
+  const checkUpdates = async (): Promise<boolean> => {
     setChecking(true);
     try {
       // A repository that did not answer is not a failure of the page: the states stay as they
       // were and the page says so, instead of the list turning into an error.
       setUnreachable(!(await api.checkPluginUpdates()).ok);
       await readMarketplace(false);
+      return true;
     } catch (error: unknown) {
       setProblem(error instanceof Error ? error.message : String(error));
+      return false;
     } finally {
       setChecking(false);
     }
@@ -420,13 +425,15 @@ export function ExtensionsPage() {
     void checkUpdates();
   }, [marketplace]);
 
-  const run = async (action: () => Promise<void>) => {
+  const run = async (action: () => Promise<void>): Promise<boolean> => {
     setBusy(true);
     setProblem(null);
     try {
       await action();
+      return true;
     } catch (error: unknown) {
       setProblem(error instanceof Error ? error.message : String(error));
+      return false;
     } finally {
       setBusy(false);
     }
@@ -459,8 +466,8 @@ export function ExtensionsPage() {
     setPreviewFailure(null);
   };
   /** Installs what the details showed. A refusal is said inside the details, where the person is looking. */
-  const confirmDetail = async () => {
-    if (!detail || !preview) return;
+  const confirmDetail = async (): Promise<boolean> => {
+    if (!detail || !preview) return false;
     setBusy(true);
     try {
       // The digest is what binds this step to what was shown: a source that changed in between is
@@ -468,8 +475,10 @@ export function ExtensionsPage() {
       await api.installMarketplacePlugin(detail.entry.id, preview.digest);
       closeDetail();
       setAgain((count) => count + 1);
+      return true;
     } catch (error: unknown) {
       setPreviewFailure(error instanceof Error ? error.message : String(error));
+      return false;
     } finally {
       setBusy(false);
     }
@@ -635,7 +644,8 @@ export function ExtensionsPage() {
               data-testid="marketplace-refresh"
               disabled={busy || refreshing}
               aria-label={t("marketplaceRefresh")}
-              onClick={() => run(async () => {
+              aria-busy={refreshing}
+              onClick={() => void run(async () => {
                 setRefreshing(true);
                 try {
                   await readMarketplace(true);
@@ -644,7 +654,9 @@ export function ExtensionsPage() {
                 }
               })}
             >
-              <RefreshCw className="size-3.5" />
+              {refreshing
+                ? <Loader variant="spinner" size={14} label={t("marketplaceRefresh")} />
+                : <RefreshCw className="size-3.5" aria-hidden="true" />}
             </Button>
             <Button
               size="sm"
@@ -740,15 +752,16 @@ export function ExtensionsPage() {
               {checkedText ? (
                 <span data-testid="marketplace-checked" className="text-caption text-tertiary">{checkedText}</span>
               ) : null}
-              <Button
+              <ActionButton
                 size="sm"
                 variant="outline"
                 data-testid="marketplace-check"
                 disabled={busy || checking || installedEntries.length === 0}
-                onClick={() => void checkUpdates()}
+                loadingText={t("marketplaceChecking")}
+                onAction={checkUpdates}
               >
-                {checking ? t("marketplaceChecking") : t("marketplaceCheck")}
-              </Button>
+                {t("marketplaceCheck")}
+              </ActionButton>
             </>
           }
         >
@@ -831,14 +844,14 @@ export function ExtensionsPage() {
             <div className="flex items-center justify-end gap-2 border-t border-border px-5 py-3">
               {/* After a refusal the details have to be opened again to read the source anew:
                   installing from what was shown before would decide nothing. */}
-              <Button
+              <ActionButton
                 size="sm"
                 data-testid="plugin-install"
                 disabled={busy || preview === null || previewFailure !== null}
-                onClick={() => void confirmDetail()}
+                onAction={confirmDetail}
               >
                 {confirmLabel}
-              </Button>
+              </ActionButton>
               <Button variant="outline" size="sm" data-testid="plugin-preview-cancel" disabled={busy} onClick={closeDetail}>
                 {t("pluginsCancel")}
               </Button>

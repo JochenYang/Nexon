@@ -35,6 +35,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/motion/ta
 import { patchToLines } from "@/lib/patch";
 import { cn } from "@/lib/utils";
 import { api, type GitStatus } from "../api";
+import { GitCommitGraph } from "./git-commit-graph";
 import {
   ConfirmCard,
   ConfirmIconButton,
@@ -52,7 +53,7 @@ import { usePanelStrings } from "./use-panel-strings";
 /** The server sends three lists the shared `GitStatus` type does not name. */
 type GitView = GitStatus & { worktrees?: string[]; remotes?: string[]; stashes?: string[] };
 type GitFile = GitStatus["files"][number];
-type GitTab = "changes" | "branches" | "stash" | "worktrees" | "pr";
+type GitTab = "changes" | "graph" | "branches" | "stash" | "worktrees" | "pr";
 
 type Confirm =
   | { kind: "discard-all" }
@@ -64,6 +65,14 @@ type Confirm =
 /** How many diff lines the panel draws; a huge patch scrolls instead of mounting. */
 const MAX_DIFF_LINES = 2000;
 const FILE_ROW_HEIGHT = 32;
+
+/** The last status read for a folder, so reopening the Git panel shows it at once. */
+const gitStatusCache = new Map<string, GitView>();
+
+/** Prime the panel's cache from the app's session prefetch; the panel then opens without a wait. */
+export function primeGitStatus(cwd: string, status: GitStatus): void {
+  gitStatusCache.set(cwd, status as GitView);
+}
 
 /** What each status letter is painted in: a list of one colour says nothing about what changed. */
 const STATUS_TONE: Record<string, string> = {
@@ -105,7 +114,7 @@ function isUnstaged(file: GitFile): boolean {
 
 export function GitPanel({ cwd, refreshKey = 0 }: { cwd: string; refreshKey?: number }) {
   const { t } = usePanelStrings();
-  const [status, setStatus] = useState<GitView | null>(null);
+  const [status, setStatus] = useState<GitView | null>(() => gitStatusCache.get(cwd) ?? null);
   const [busy, setBusy] = useState<string | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   const [output, setOutput] = useState<{ title: string; text: string } | null>(null);
@@ -122,7 +131,21 @@ export function GitPanel({ cwd, refreshKey = 0 }: { cwd: string; refreshKey?: nu
   const [prBase, setPrBase] = useState("");
 
   const load = useAsync<GitView>(() => api.git(cwd) as Promise<GitView>, [cwd]);
-  useEffect(() => { setStatus(load.data); }, [load.data]);
+  useEffect(() => {
+    if (load.data) {
+      gitStatusCache.set(cwd, load.data);
+      setStatus(load.data);
+    }
+  }, [cwd, load.data]);
+  // Switching folders must not leave the previous repository's rows on screen while the new
+  // status is on its way; a cached status for the new folder is shown immediately.
+  useEffect(() => {
+    setStatus(gitStatusCache.get(cwd) ?? null);
+  }, [cwd]);
+  const commits = useAsync(
+    () => (tab === "graph" ? api.gitCommits(cwd, 100) : Promise.resolve(null)),
+    [cwd, tab === "graph"],
+  );
 
   // The folder changes under the panel when a turn writes to it or a shell does; the app bumps the
   // key then. A write of the panel's own answers with the new status, so a read that starts while
@@ -306,6 +329,7 @@ export function GitPanel({ cwd, refreshKey = 0 }: { cwd: string; refreshKey?: nu
       <Tabs<GitTab> value={tab} onValueChange={setTab} variant="underline" className="flex min-h-0 flex-1 flex-col">
         <TabsList>
           <TabsTrigger value="changes">{t("gitChanges")}</TabsTrigger>
+          <TabsTrigger value="graph">{t("gitGraph")}</TabsTrigger>
           <TabsTrigger value="branches">{t("gitBranches")}</TabsTrigger>
           <TabsTrigger value="stash">{t("gitStash")}</TabsTrigger>
           <TabsTrigger value="worktrees">{t("gitWorktrees")}</TabsTrigger>
@@ -415,6 +439,15 @@ export function GitPanel({ cwd, refreshKey = 0 }: { cwd: string; refreshKey?: nu
               onClose={() => setDiff(null)}
             />
           ) : null}
+        </TabsContent>
+
+        <TabsContent value="graph" className="flex min-h-0 flex-1 flex-col gap-3">
+          {commits.loading ? <PanelLoading /> : null}
+          {commits.error ? <PanelError message={errorText(commits.error)} /> : null}
+          {commits.data && !commits.data.ok ? <PanelError message={commits.data.error} /> : null}
+          {commits.data?.ok && commits.data.commits.length === 0 ? <PanelEmpty>{t("gitGraphEmpty")}</PanelEmpty> : null}
+          {commits.data?.ok && commits.data.commits.length > 0 ? <GitCommitGraph commits={commits.data.commits} /> : null}
+          {commits.data?.truncated ? <p className="shrink-0 text-caption text-tertiary">{t("gitGraphTruncated")}</p> : null}
         </TabsContent>
 
         <TabsContent value="branches" className="flex flex-col gap-3">
@@ -690,14 +723,16 @@ function FileTable({ files, kind, busy, onStage, onUnstage, onDiscard, onDiff }:
             {/* `git status --short`'s own two columns, in its order: the index, then the worktree.
                 A blank column is a space, so the letters line up down the list. */}
             <span className="flex shrink-0 font-mono" data-testid="git-status-code">
-              <span className={cn("w-3", STATUS_TONE[index] ?? "text-tertiary")}>{index || " "}</span>
-              <span className={cn("w-3", STATUS_TONE[worktree] ?? "text-tertiary")}>{worktree || " "}</span>
+              <span className={cn("w-2", STATUS_TONE[index] ?? "text-tertiary")}>{index || " "}</span>
+              <span className={cn("w-2", STATUS_TONE[worktree] ?? "text-tertiary")}>{worktree || " "}</span>
             </span>
             <Tooltip>
               <TooltipTrigger asChild>
                 <span className="flex min-w-0 flex-1 items-baseline gap-1">
+                  {/* Folder first, name last: at a narrow width the name is the part that must
+                      stay readable, and the folder yields first. The tip carries the full path. */}
+                  {folder ? <span className="min-w-0 max-w-[45%] shrink truncate text-tertiary">{folder}</span> : null}
                   <span className="min-w-0 truncate text-foreground">{name}</span>
-                  {folder ? <span className="min-w-0 truncate text-tertiary">{folder}</span> : null}
                 </span>
               </TooltipTrigger>
               <TooltipContent side="top">{file.path}</TooltipContent>

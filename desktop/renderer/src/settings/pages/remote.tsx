@@ -14,7 +14,7 @@ import { api } from "../../api";
 import { Button } from "@/components/motion/button";
 import { Alert, AlertContent, AlertDescription, AlertIcon, AlertTitle } from "@/components/motion/alert";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/motion/select";
-import { Card, ConfirmButton, Empty, Field, Input, Row } from "../shared";
+import { Card, ActionButton, ConfirmButton, Empty, Field, Input, Row } from "../shared";
 import { useSettingsStrings } from "../use-settings-strings";
 
 function why(error: unknown): string {
@@ -42,7 +42,6 @@ export function RemotePage() {
   const [noteValue, setNoteValue] = useState("");
   const [query, setQuery] = useState("");
   const [probeNotes, setProbeNotes] = useState<Record<string, { ok: boolean; text: string }>>({});
-  const [probing, setProbing] = useState<Record<string, boolean>>({});
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingAuth, setEditingAuth] = useState<"key" | "password" | null>(null);
   const [folder, setFolder] = useState("");
@@ -108,8 +107,8 @@ export function RemotePage() {
     setTagsValue("");
     setNoteValue("");
   };
-  const add = () => {
-    if (!ready || busy) return;
+  const add = async (): Promise<boolean> => {
+    if (!ready || busy) return false;
     setBusy(true);
     setProblem(null);
     const updatedId = editingId;
@@ -140,44 +139,56 @@ export function RemotePage() {
           password: auth === "password" && password ? password : undefined,
         })
       : api.sshConnectionCreate(destination, folder.trim(), portValue, keyPath.trim() || undefined, auth, password || undefined, serverName.trim() || undefined, shell, meta);
-    void request
-      .then((data) => { setConnections(data.connections); done(); })
-      .catch((error: unknown) => setProblem(why(error)))
-      .finally(() => setBusy(false));
+    try {
+      const data = await request;
+      setConnections(data.connections);
+      done();
+      return true;
+    } catch (error: unknown) {
+      setProblem(why(error));
+      return false;
+    } finally {
+      setBusy(false);
+    }
   };
-  const drop = (id: string) => {
-    void api.sshConnectionDrop(id)
-      .then((data) => {
-        setConnections(data.connections);
-        setArmedDrop(null);
-        if (editingId === id) cancelEdit();
-        if (runFor === id) setRunFor(null);
-        setRunOutput((current) => {
-          if (!(id in current)) return current;
-          const next = { ...current };
-          delete next[id];
-          return next;
-        });
-      })
-      .catch((error: unknown) => setProblem(why(error)));
+  const drop = async (id: string): Promise<boolean> => {
+    try {
+      const data = await api.sshConnectionDrop(id);
+      setConnections(data.connections);
+      setArmedDrop(null);
+      if (editingId === id) cancelEdit();
+      if (runFor === id) setRunFor(null);
+      setRunOutput((current) => {
+        if (!(id in current)) return current;
+        const next = { ...current };
+        delete next[id];
+        return next;
+      });
+      return true;
+    } catch (error: unknown) {
+      setProblem(why(error));
+      return false;
+    }
   };
-  const runConsole = (id: string) => {
+  const runConsole = async (id: string): Promise<boolean> => {
     const command = runCommand.trim();
-    if (!command || running) return;
+    if (!command || running) return false;
     setRunning(id);
     setRunOutput((current) => ({ ...current, [id]: "" }));
-    void api.sshConnectionRun(id, command)
-      .then((answer) => {
-        const body = [answer.stdout, answer.stderr].filter((part) => part.trim()).join("\n").trim();
-        const footer = answer.outcome !== "completed"
-          ? `[${answer.outcome}${answer.detail ? `: ${answer.detail}` : ""}]`
-          : `[exit ${answer.exitCode ?? "?"} · ${answer.durationMs ?? 0}ms]`;
-        setRunOutput((current) => ({ ...current, [id]: `${body ? `${body}\n` : ""}${footer}` }));
-      })
-      .catch((error: unknown) => {
-        setRunOutput((current) => ({ ...current, [id]: t("sshTestFailed", { reason: why(error) }) }));
-      })
-      .finally(() => setRunning(null));
+    try {
+      const answer = await api.sshConnectionRun(id, command);
+      const body = [answer.stdout, answer.stderr].filter((part) => part.trim()).join("\n").trim();
+      const footer = answer.outcome !== "completed"
+        ? `[${answer.outcome}${answer.detail ? `: ${answer.detail}` : ""}]`
+        : `[exit ${answer.exitCode ?? "?"} · ${answer.durationMs ?? 0}ms]`;
+      setRunOutput((current) => ({ ...current, [id]: `${body ? `${body}\n` : ""}${footer}` }));
+      return answer.outcome === "completed";
+    } catch (error: unknown) {
+      setRunOutput((current) => ({ ...current, [id]: t("sshTestFailed", { reason: why(error) }) }));
+      return false;
+    } finally {
+      setRunning(null);
+    }
   };
   const probeResult = (row: (typeof connections)[number]): { ok: boolean; text: string } | null => {
     if (probeNotes[row.id]) return probeNotes[row.id]!;
@@ -240,36 +251,35 @@ export function RemotePage() {
                     )}
                   >
                     <div className="flex items-center gap-1">
-                      <Button
+                      <ActionButton
                         size="sm"
                         variant="ghost"
                         data-testid={`ssh-test-${row.id}`}
-                        disabled={probing[row.id] === true}
-                        onClick={() => {
-                          setProbing((current) => ({ ...current, [row.id]: true }));
-                          void api.sshConnectionProbe(row.id)
-                            .then((answer) => {
-                              setProbeNotes((current) => ({
-                                ...current,
-                                [row.id]: answer.status === "ok"
-                                  ? { ok: true, text: t("sshTestOk") }
-                                  : { ok: false, text: t("sshTestFailed", { reason: answer.detail ?? answer.status }) },
-                              }));
-                              if (answer.connection) {
-                                setConnections((current) => current.map((entry) => (entry.id === row.id ? answer.connection! : entry)));
-                              }
-                            })
-                            .catch((error: unknown) => {
-                              setProbeNotes((current) => ({
-                                ...current,
-                                [row.id]: { ok: false, text: t("sshTestFailed", { reason: why(error) }) },
-                              }));
-                            })
-                            .finally(() => setProbing((current) => ({ ...current, [row.id]: false })));
+                        loadingText={t("sshTesting")}
+                        onAction={async () => {
+                          try {
+                            const answer = await api.sshConnectionProbe(row.id);
+                            setProbeNotes((current) => ({
+                              ...current,
+                              [row.id]: answer.status === "ok"
+                                ? { ok: true, text: t("sshTestOk") }
+                                : { ok: false, text: t("sshTestFailed", { reason: answer.detail ?? answer.status }) },
+                            }));
+                            if (answer.connection) {
+                              setConnections((current) => current.map((entry) => (entry.id === row.id ? answer.connection! : entry)));
+                            }
+                            return answer.status === "ok";
+                          } catch (error: unknown) {
+                            setProbeNotes((current) => ({
+                              ...current,
+                              [row.id]: { ok: false, text: t("sshTestFailed", { reason: why(error) }) },
+                            }));
+                            return false;
+                          }
                         }}
                       >
-                        {probing[row.id] ? t("sshTesting") : t("sshTest")}
-                      </Button>
+                        {t("sshTest")}
+                      </ActionButton>
                       <Button
                         size="sm"
                         variant="ghost"
@@ -307,14 +317,15 @@ export function RemotePage() {
                             placeholder={t("sshConsole")}
                           />
                         </div>
-                        <Button
+                        <ActionButton
                           size="sm"
                           data-testid={`ssh-console-run-${row.id}`}
                           disabled={!runCommand.trim() || running === row.id}
-                          onClick={() => runConsole(row.id)}
+                          loadingText={t("sshConsoleRunning")}
+                          onAction={() => runConsole(row.id)}
                         >
-                          {running === row.id ? t("sshConsoleRunning") : t("sshConsoleRun")}
-                        </Button>
+                          {t("sshConsoleRun")}
+                        </ActionButton>
                         <Button
                           size="sm"
                           variant="ghost"
@@ -473,9 +484,9 @@ export function RemotePage() {
           </Alert>
         ) : null}
         <div className="flex items-center gap-2">
-          <Button size="sm" data-testid="ssh-add" disabled={!ready || busy} onClick={add}>
+          <ActionButton size="sm" data-testid="ssh-add" disabled={!ready || busy} onAction={add}>
             {editingId ? t("sshSaveEdit") : t("sshAdd")}
-          </Button>
+          </ActionButton>
           {editingId ? (
             <Button size="sm" variant="ghost" data-testid="ssh-cancel-edit" onClick={cancelEdit}>{t("sshCancelEdit")}</Button>
           ) : null}

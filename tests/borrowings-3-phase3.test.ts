@@ -137,7 +137,7 @@ function backgroundBash(id: string, command: string): ModelReply["toolCalls"][nu
 /* C7: goal budget guardrails                                                  */
 /* -------------------------------------------------------------------------- */
 
-test("C7: an exhausted goal budget gets one tool-less wrap-up turn and runs no tool", async () => {
+test("C7: an exhausted goal budget gets one tool-forbidden wrap-up turn and runs no tool", async () => {
   const root = tmp("nexon-c7-wrap-");
   try {
     let ran = 0;
@@ -156,7 +156,7 @@ test("C7: an exhausted goal budget gets one tool-less wrap-up turn and runs no t
     const result = await agent.send("go on", { continuation: true });
 
     assert.equal(provider.calls.length, 1, "exactly one wrap-up model call");
-    assert.equal(provider.calls[0].tools.length, 0, "the wrap-up request offers no tools");
+    assert.ok(provider.calls[0].tools.length > 0, "the tool definitions stay declared so the cached prefix still matches");
     assert.equal(provider.calls[0].opts.toolChoice, "none", "the wrap-up request forbids tool choice");
     assert.equal(ran, 0, "no tool call of the wrap-up reply was run");
     const note = provider.calls[0].messages[provider.calls[0].messages.length - 1];

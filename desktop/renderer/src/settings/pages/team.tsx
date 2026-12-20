@@ -9,13 +9,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import { Button } from "@/components/motion/button";
+import { Loader } from "@/components/motion/loader";
 import { CenterMorphModal, CenterMorphModalContent } from "@/components/motion/center-morph-modal";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/motion/select";
 import { Switch } from "@/components/motion/switch";
 import { api, type ProviderRow, type SavedTeamView, type TeamDefaultWorkerMode, type TeamSettings, type TeamWorkerSpec } from "@/api";
 import { TeamMemberFields } from "@/components/teams/team-member-fields";
 import { defaultRolePrompt, TEAM_DEFAULT_MODES, templateDescription, templateName } from "@/lib/team-ui";
-import { Card, ConfirmButton, Empty, Field, Input, Row } from "../shared";
+import { ActionButton, Card, ConfirmButton, Empty, Field, Input, Row } from "../shared";
 import { useSettingsStrings } from "../use-settings-strings";
 
 const DEFAULT_SETTINGS: TeamSettings = {
@@ -80,6 +81,7 @@ export function TeamPage() {
   const [templatesNotice, setTemplatesNotice] = useState<string | null>(null);
   const [armedId, setArmedId] = useState<string | null>(null);
   const [templatesBusy, setTemplatesBusy] = useState(false);
+  const [importing, setImporting] = useState(false);
   const importInput = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -108,7 +110,7 @@ export function TeamPage() {
 
   const memberLabels = useMemo(() => editorMembers.map((member) => member.label), [editorMembers]);
 
-  const saveSettings = async () => {
+  const saveSettings = async (): Promise<boolean> => {
     setSettingsBusy(true);
     setSettingsError(null);
     setSettingsSaved(false);
@@ -122,8 +124,10 @@ export function TeamPage() {
       });
       setSettings(result.settings);
       setSettingsSaved(true);
+      return true;
     } catch (error) {
       setSettingsError(error instanceof Error ? error.message : String(error));
+      return false;
     } finally {
       setSettingsBusy(false);
     }
@@ -172,7 +176,7 @@ export function TeamPage() {
       setTemplatesBusy(false);
     }
   };
-  const exportTemplates = async () => {
+  const exportTemplates = async (): Promise<boolean> => {
     setTemplatesError(null);
     setTemplatesNotice(null);
     try {
@@ -186,11 +190,13 @@ export function TeamPage() {
       link.click();
       link.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      return true;
     } catch (error) {
       setTemplatesError(error instanceof Error ? error.message : String(error));
+      return false;
     }
   };
-  const importTemplates = async (file: File) => {
+  const importTemplates = async (file: File): Promise<boolean> => {
     setTemplatesError(null);
     setTemplatesNotice(null);
     try {
@@ -201,14 +207,16 @@ export function TeamPage() {
         : null;
       if (!rows) {
         setTemplatesError(t("teamTemplateImportError"));
-        return;
+        return false;
       }
       setTemplatesBusy(true);
       const result = await api.importTeamTemplates(rows);
       setTemplates(result.templates);
       setTemplatesNotice(t("teamTemplateImported", { count: result.imported }));
+      return true;
     } catch (error) {
       setTemplatesError(error instanceof Error ? error.message : String(error));
+      return false;
     } finally {
       setTemplatesBusy(false);
     }
@@ -253,47 +261,47 @@ export function TeamPage() {
   const addEditorMember = () => {
     setEditorMembers((current) => [...current, { ...blankMember(), label: uniqueLabel("worker", [...memberLabels, "worker"]) }]);
   };
-  const saveEditor = async () => {
+  const saveEditor = async (): Promise<boolean> => {
     const name = editorName.trim();
     if (!name) {
       setEditorError(t("teamTemplateNameRequired"));
-      return;
+      return false;
     }
     if (templates.some((row) => row.id !== editing?.id && row.name.toLowerCase() === name.toLowerCase())) {
       setEditorError(t("teamTemplateNameDuplicate"));
-      return;
+      return false;
     }
     const command = editorCommand.trim().toLowerCase();
     if (command) {
       if (!/^[a-z0-9_-]{1,24}$/.test(command)) {
         setEditorError(t("teamTemplateCommandInvalid"));
-        return;
+        return false;
       }
       if (templates.some((row) => row.id !== editing?.id && row.command?.toLowerCase() === command)
         || builtinTemplates.some((row) => row.command?.toLowerCase() === command)) {
         setEditorError(t("teamTemplateCommandDuplicate"));
-        return;
+        return false;
       }
     }
     const description = editorDescription.trim();
     if (editorMembers.length === 0) {
       setEditorError(t("teamTemplateMembersRequired"));
-      return;
+      return false;
     }
     const labels = new Set<string>();
     for (const member of editorMembers) {
       if (!member.role.trim()) {
         setEditorError(t("teamErrorRoleRequired"));
-        return;
+        return false;
       }
       if (!/^[a-z0-9_-]{1,32}$/i.test(member.label.trim())) {
         setEditorError(t("teamErrorLabelInvalid"));
-        return;
+        return false;
       }
       const key = member.label.trim().toLowerCase();
       if (labels.has(key)) {
         setEditorError(t("teamTemplateLabelDuplicate", { label: member.label }));
-        return;
+        return false;
       }
       labels.add(key);
     }
@@ -324,6 +332,7 @@ export function TeamPage() {
     const ok = await persist(next, t("teamTemplateSaved"));
     setEditorBusy(false);
     if (ok) closeEditor();
+    return ok;
   };
 
   return (
@@ -342,9 +351,9 @@ export function TeamPage() {
       <Card
         title={t("cardTeamDefaults")}
         actions={(
-          <Button size="sm" variant="outline" data-testid="team-settings-save" disabled={!loaded || settingsBusy} onClick={() => void saveSettings()}>
+          <ActionButton size="sm" variant="outline" data-testid="team-settings-save" disabled={!loaded || settingsBusy} onAction={saveSettings}>
             {t("teamSave")}
-          </Button>
+          </ActionButton>
         )}
       >
         {loadError ? <p className="px-4 py-2 text-caption text-pen-pink" data-testid="team-settings-load-error">{loadError}</p> : null}
@@ -467,11 +476,14 @@ export function TeamPage() {
         title={t("cardTeamTemplates")}
         actions={(
           <div className="flex items-center gap-1">
-            <Button size="sm" variant="ghost" data-testid="team-template-export" disabled={templatesBusy || templates.length === 0} onClick={() => void exportTemplates()}>
+            <ActionButton size="sm" variant="ghost" data-testid="team-template-export" disabled={templatesBusy || templates.length === 0} onAction={exportTemplates}>
               {t("teamTemplateExport")}
-            </Button>
-            <Button size="sm" variant="ghost" data-testid="team-template-import" disabled={templatesBusy} onClick={() => importInput.current?.click()}>
-              {t("teamTemplateImport")}
+            </ActionButton>
+            <Button size="sm" variant="ghost" data-testid="team-template-import" disabled={templatesBusy || importing} aria-busy={importing} onClick={() => importInput.current?.click()}>
+              <span className="inline-flex items-center gap-1.5">
+                {importing ? <Loader variant="spinner" size={14} label={t("teamTemplateImport")} /> : null}
+                {t("teamTemplateImport")}
+              </span>
             </Button>
             <input
               ref={importInput}
@@ -482,7 +494,9 @@ export function TeamPage() {
               onChange={(event) => {
                 const file = event.target.files?.[0];
                 event.target.value = "";
-                if (file) void importTemplates(file);
+                if (!file) return;
+                setImporting(true);
+                void importTemplates(file).finally(() => setImporting(false));
               }}
             />
             <Button size="sm" variant="outline" data-testid="team-template-add" disabled={templatesBusy} onClick={openNew}>
@@ -525,7 +539,7 @@ export function TeamPage() {
                 onDisarm={() => setArmedId(null)}
                 onConfirm={() => {
                   setArmedId(null);
-                  void persist(templates.filter((row) => row.id !== template.id), t("teamTemplateDeleted"));
+                  return persist(templates.filter((row) => row.id !== template.id), t("teamTemplateDeleted"));
                 }}
               />
             </div>
@@ -625,9 +639,9 @@ export function TeamPage() {
             </div>
             <div className="flex items-center justify-end gap-2 border-t border-border px-5 py-3">
               <Button size="sm" variant="ghost" disabled={editorBusy} onClick={closeEditor}>{t("teamCancel")}</Button>
-              <Button size="sm" variant="outline" data-testid="team-template-save" disabled={editorBusy} onClick={() => void saveEditor()}>
+              <ActionButton size="sm" variant="outline" data-testid="team-template-save" disabled={editorBusy} onAction={saveEditor}>
                 {t("teamTemplateSave")}
-              </Button>
+              </ActionButton>
             </div>
           </div>
         </CenterMorphModalContent>

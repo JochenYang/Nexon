@@ -16,6 +16,9 @@ export type SettingsLocale = (typeof SETTINGS_LOCALES)[number];
 const en = {
   // The window itself.
   settingsTitle: "Settings",
+  actionLoading: "Working…",
+  actionDone: "Done",
+  actionFailed: "Failed",
   settingsSections: "Settings sections",
   backToWorkspace: "Back to the workspace",
   settingsSearchPlaceholder: "Search settings",
@@ -137,6 +140,8 @@ const en = {
   cardConversation: "Conversation",
   progressUpdates: "Progress updates",
   progressUpdatesHint: "Tell me what a long command is doing while it runs.",
+  defaultMode: "Default permission mode",
+  defaultModeHint: "What a new conversation starts as; the composer can still change it per conversation.",
   autoCompact: "Automatic compaction",
   autoCompactHint: "Fold earlier conversation into a summary when the context nears its limit.",
   autoCompactThreshold: "Compaction threshold",
@@ -1125,6 +1130,9 @@ export type SettingsStringKey = keyof typeof en;
 
 const zhCN: Record<SettingsStringKey, string> = {
   settingsTitle: "设置",
+  actionLoading: "处理中…",
+  actionDone: "已完成",
+  actionFailed: "失败",
   settingsSections: "设置分区",
   backToWorkspace: "返回工作区",
   settingsSearchPlaceholder: "搜索设置",
@@ -1244,6 +1252,8 @@ const zhCN: Record<SettingsStringKey, string> = {
   cardConversation: "会话",
   progressUpdates: "进度更新",
   progressUpdatesHint: "长命令运行时告诉我它在做什么。",
+  defaultMode: "默认权限模式",
+  defaultModeHint: "新会话启动时使用的模式；输入区仍可按会话修改。",
   autoCompact: "自动压缩",
   autoCompactHint: "上下文接近上限时，把较早的对话折叠成一份摘要。",
   autoCompactThreshold: "自动压缩阈值",
@@ -2214,6 +2224,9 @@ const zhCN: Record<SettingsStringKey, string> = {
 
 const ja: Record<SettingsStringKey, string> = {
   settingsTitle: "設定",
+  actionLoading: "処理中…",
+  actionDone: "完了",
+  actionFailed: "失敗",
   settingsSections: "設定のセクション",
   backToWorkspace: "ワークスペースに戻る",
   settingsSearchPlaceholder: "設定を検索",
@@ -2333,6 +2346,8 @@ const ja: Record<SettingsStringKey, string> = {
   cardConversation: "会話",
   progressUpdates: "進捗の更新",
   progressUpdatesHint: "長いコマンドの実行中に、何をしているかを知らせます。",
+  defaultMode: "既定の権限モード",
+  defaultModeHint: "新しい会話が始まる時のモードです。入力欄から会話ごとに変更できます。",
   autoCompact: "自動圧縮",
   autoCompactHint: "コンテキストが上限に近づいたら、以前の会話を要約にまとめます。",
   autoCompactThreshold: "圧縮しきい値",
@@ -3303,6 +3318,9 @@ const ja: Record<SettingsStringKey, string> = {
 
 const ko: Record<SettingsStringKey, string> = {
   settingsTitle: "설정",
+  actionLoading: "처리 중…",
+  actionDone: "완료",
+  actionFailed: "실패",
   settingsSections: "설정 섹션",
   backToWorkspace: "워크스페이스로 돌아가기",
   settingsSearchPlaceholder: "설정 검색",
@@ -3422,6 +3440,8 @@ const ko: Record<SettingsStringKey, string> = {
   cardConversation: "대화",
   progressUpdates: "진행 상황 알림",
   progressUpdatesHint: "긴 명령이 실행되는 동안 무엇을 하는지 알려 줍니다.",
+  defaultMode: "기본 권한 모드",
+  defaultModeHint: "새 대화가 시작할 때 쓰는 모드입니다. 입력란에서 대화별로 바꿀 수 있습니다.",
   autoCompact: "자동 압축",
   autoCompactHint: "컨텍스트가 한계에 가까우면 이전 대화를 요약으로 접습니다.",
   autoCompactThreshold: "자동 압축 임계값",
@@ -4392,6 +4412,9 @@ const ko: Record<SettingsStringKey, string> = {
 
 const fr: Record<SettingsStringKey, string> = {
   settingsTitle: "Paramètres",
+  actionLoading: "En cours…",
+  actionDone: "Terminé",
+  actionFailed: "Échec",
   settingsSections: "Sections des paramètres",
   backToWorkspace: "Retour à l'espace de travail",
   settingsSearchPlaceholder: "Rechercher dans les paramètres",
@@ -4511,6 +4534,8 @@ const fr: Record<SettingsStringKey, string> = {
   cardConversation: "Conversation",
   progressUpdates: "Mises à jour de progression",
   progressUpdatesHint: "Me dire ce que fait une longue commande pendant qu'elle tourne.",
+  defaultMode: "Mode de permission par défaut",
+  defaultModeHint: "Le mode dans lequel une nouvelle conversation démarre ; la zone de saisie peut encore le changer par conversation.",
   autoCompact: "Compactage automatique",
   autoCompactHint: "Replier la conversation précédente en un résumé quand le contexte approche de sa limite.",
   autoCompactThreshold: "Seuil de compactage",
@@ -5481,6 +5506,9 @@ const fr: Record<SettingsStringKey, string> = {
 
 const es: Record<SettingsStringKey, string> = {
   settingsTitle: "Ajustes",
+  actionLoading: "Procesando…",
+  actionDone: "Hecho",
+  actionFailed: "Error",
   settingsSections: "Secciones de los ajustes",
   backToWorkspace: "Volver al espacio de trabajo",
   settingsSearchPlaceholder: "Buscar en los ajustes",
@@ -5600,6 +5628,8 @@ const es: Record<SettingsStringKey, string> = {
   cardConversation: "Conversación",
   progressUpdates: "Actualizaciones de progreso",
   progressUpdatesHint: "Decirme qué hace una orden larga mientras se ejecuta.",
+  defaultMode: "Modo de permiso predeterminado",
+  defaultModeHint: "El modo con el que empieza una conversación nueva; el compositor todavía puede cambiarlo por conversación.",
   autoCompact: "Compactación automática",
   autoCompactHint: "Resumir la conversación anterior cuando el contexto se acerque a su límite.",
   autoCompactThreshold: "Umbral de compactación",

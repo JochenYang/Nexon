@@ -1527,9 +1527,10 @@ export const api = {
   gitReview: (cwd: string, source: GitReviewSource) =>
     request<GitReviewListing>(
       `/api/workbench/git-review?cwd=${encodeURIComponent(cwd)}&source=${encodeURIComponent(source)}`),
-  /** The commit graph as bounded text, for the review panel's history view. */
-  gitGraph: (cwd: string) =>
-    request<{ ok: boolean; text: string; error: string }>(`/api/workbench/git-graph?cwd=${encodeURIComponent(cwd)}`),
+  /** A page of commits with parents and refs, laid out as lanes by the Git panel. */
+  gitCommits: (cwd: string, max = 50, skip = 0) =>
+    request<{ ok: boolean; commits: Array<{ hash: string; parents: string[]; refs: string[]; subject: string; author: string; time: number }>; truncated: boolean; error: string }>(
+      `/api/workbench/git-commits?cwd=${encodeURIComponent(cwd)}&max=${max}&skip=${skip}`),
   /** A file's diff for a folder without Git, read against the conversation's first snapshot. */
   sessionDiff: (id: string, path: string) =>
     request<{ patch: string }>(`/api/sessions/${id}/changes/diff?path=${encodeURIComponent(path)}`),

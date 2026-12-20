@@ -13,7 +13,7 @@ import { Button } from "@/components/motion/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/motion/select";
 import { Switch } from "@/components/motion/switch";
 import type { BrowserExtensionInstallResult, BrowserExtensionStatus } from "../../TitleBar";
-import { Card, Row } from "../shared";
+import { Card, ActionButton, Row } from "../shared";
 import { useSettingsStrings } from "../use-settings-strings";
 
 interface BrowserBridge {
@@ -56,13 +56,13 @@ export function BrowserPage({ settings, change }: {
   const backend = settings.browser_backend === "chrome" || settings.browser_backend === "edge" || settings.browser_backend === "auto"
     ? String(settings.browser_backend)
     : "builtin";
-  const runExtension = async (action: () => Promise<{ ok: boolean; note?: string } | undefined>, browser?: "chrome" | "edge") => {
+  const runExtension = async (action: () => Promise<{ ok: boolean; note?: string } | undefined>, browser?: "chrome" | "edge"): Promise<boolean> => {
     setExtensionNote(null);
     try {
       const answer = await action();
       if (!answer?.ok) {
         setExtensionNote(t("extensionActionFailed", { reason: answer?.note ?? "" }));
-        return;
+        return false;
       }
       if (browser && "path" in (answer as BrowserExtensionInstallResult) && (answer as BrowserExtensionInstallResult).path) {
         const result = answer as BrowserExtensionInstallResult;
@@ -71,23 +71,21 @@ export function BrowserPage({ settings, change }: {
       }
       const data = await bridge()?.browserExtensionStatus?.();
       if (data) setExtension(data);
+      return true;
     } catch (error) {
       setExtensionNote(t("extensionActionFailed", { reason: error instanceof Error ? error.message : String(error) }));
+      return false;
     }
   };
-  const clear = () => {
-    if (!armed) {
-      setArmed(true);
-      return;
+  const clearNow = async (): Promise<boolean> => {
+    try {
+      const answer = await bridge()?.clearBrowserData?.();
+      setNote(answer?.ok ? t("browserClearDone") : t("browserClearFailed", { reason: answer?.reason ?? "" }));
+      return Boolean(answer?.ok);
+    } catch (error: unknown) {
+      setNote(t("browserClearFailed", { reason: error instanceof Error ? error.message : String(error) }));
+      return false;
     }
-    setArmed(false);
-    void bridge()?.clearBrowserData?.()
-      .then((answer) => {
-        setNote(answer?.ok ? t("browserClearDone") : t("browserClearFailed", { reason: answer?.reason ?? "" }));
-      })
-      .catch((error: unknown) => {
-        setNote(t("browserClearFailed", { reason: error instanceof Error ? error.message : String(error) }));
-      });
   };
   return (
     <>
@@ -114,14 +112,25 @@ export function BrowserPage({ settings, change }: {
           </Select>
         </Row>
         <Row label={t("browserClearData")} hint={t("browserClearDataHint")}>
-          <Button
-            size="sm"
-            variant={armed ? "primary" : "outline"}
-            data-testid="browser-clear-data"
-            onClick={clear}
-          >
-            {armed ? t("browserClearConfirm") : t("browserClearData")}
-          </Button>
+          {armed ? (
+            <ActionButton
+              size="sm"
+              variant="primary"
+              data-testid="browser-clear-data"
+              onAction={() => { setArmed(false); return clearNow(); }}
+            >
+              {t("browserClearConfirm")}
+            </ActionButton>
+          ) : (
+            <Button
+              size="sm"
+              variant="outline"
+              data-testid="browser-clear-data"
+              onClick={() => setArmed(true)}
+            >
+              {t("browserClearData")}
+            </Button>
+          )}
         </Row>
         {note ? <p className="px-4 pb-3 text-caption text-tertiary" data-testid="browser-clear-note">{note}</p> : null}
       </div>
@@ -150,32 +159,53 @@ export function BrowserPage({ settings, change }: {
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5">
                   {row?.installed && !row.extensionInstalled ? (
-                    <Button
+                    <ActionButton
                       size="sm"
                       variant="primary"
                       data-testid={`extension-install-${id}`}
-                      onClick={() => void runExtension(async () => bridge()?.browserExtensionInstall?.(id) ?? { ok: false, note: "desktop bridge unavailable" }, id)}
+                      onAction={() => runExtension(async () => bridge()?.browserExtensionInstall?.(id) ?? { ok: false, note: "desktop bridge unavailable" }, id)}
                     >
                       {t("extensionInstall")}
-                    </Button>
+                    </ActionButton>
                   ) : null}
                   {row?.extensionInstalled ? (
                     <>
-                      <Button size="sm" variant="outline" data-testid={`extension-open-page-${id}`} onClick={() => void runExtension(async () => bridge()?.browserExtensionOpenPage?.(id) ?? { ok: false })}>
+                      <ActionButton size="sm" variant="outline" data-testid={`extension-open-page-${id}`} onAction={() => runExtension(async () => bridge()?.browserExtensionOpenPage?.(id) ?? { ok: false })}>
                         {t("extensionOpenPage")}
-                      </Button>
-                      <Button size="sm" variant="outline" data-testid={`extension-open-folder-${id}`} onClick={() => void runExtension(async () => bridge()?.browserExtensionOpenFolder?.(id) ?? { ok: false })}>
+                      </ActionButton>
+                      <ActionButton size="sm" variant="outline" data-testid={`extension-open-folder-${id}`} onAction={() => runExtension(async () => bridge()?.browserExtensionOpenFolder?.(id) ?? { ok: false })}>
                         {t("extensionOpenFolder")}
-                      </Button>
-                      <Button size="sm" variant="outline" data-testid={`extension-copy-${id}`} onClick={() => { void bridge()?.clipboardWriteText?.(path); setExtensionNote(t("extensionCopied")); }}>
+                      </ActionButton>
+                      <ActionButton
+                        size="sm"
+                        variant="outline"
+                        data-testid={`extension-copy-${id}`}
+                        onAction={async () => {
+                          const write = bridge()?.clipboardWriteText;
+                          if (!write) return false;
+                          await write(path);
+                          setExtensionNote(t("extensionCopied"));
+                          return true;
+                        }}
+                      >
                         {t("extensionCopyPath")}
-                      </Button>
-                      <Button size="sm" variant="outline" data-testid={`extension-recheck-${id}`} onClick={() => void bridge()?.browserExtensionStatus?.().then((data) => { if (data) setExtension(data); })}>
+                      </ActionButton>
+                      <ActionButton
+                        size="sm"
+                        variant="outline"
+                        data-testid={`extension-recheck-${id}`}
+                        onAction={async () => {
+                          const data = await bridge()?.browserExtensionStatus?.();
+                          if (!data) return false;
+                          setExtension(data);
+                          return true;
+                        }}
+                      >
                         {t("extensionRecheck")}
-                      </Button>
-                      <Button size="sm" variant="ghost" data-testid={`extension-uninstall-${id}`} onClick={() => void runExtension(async () => bridge()?.browserExtensionUninstall?.(id) ?? { ok: false }, id)}>
+                      </ActionButton>
+                      <ActionButton size="sm" variant="ghost" data-testid={`extension-uninstall-${id}`} onAction={() => runExtension(async () => bridge()?.browserExtensionUninstall?.(id) ?? { ok: false }, id)}>
                         {t("extensionUninstall")}
-                      </Button>
+                      </ActionButton>
                     </>
                   ) : null}
                 </div>

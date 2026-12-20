@@ -7,6 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 中文
+
+#### Added
+- SSH 连接管理增强：新增 `posix / cmd / powershell` shell 选择（默认 `posix`），连接搜索、分组、标签、备注、字段校验、删除二次确认、测试结果持久化与设置页内的临时命令控制台；会话可绑定多台主机、设默认与解绑，并支持会话级远端工作目录覆盖。
+- SSH 远端能力改为显式工具面：本地 `bash` 与内置文件工具始终在本机执行，绑定主机通过 `ssh_exec`、`ssh_read`、`ssh_write` 显式访问；新建会话空白页支持 SSH 草稿预选，选择框只显示主机名称。
+- Git 面板新增「图谱」标签与提交泳道图，审查面板复用同一结构化图谱；新增 `git push` 操作与提交图谱接口；Git 面板在会话打开时预取状态并优先展示缓存，切换目录不残留旧状态。
+- 设置新增默认权限模式（`default_mode`）：保存后新会话直接使用该模式，空白页输入框同步显示，且用户手动切换后不被覆盖。
+- 设置页异步操作按钮统一使用组件库加载态：保存、测试、刷新、重载、安装、导入、删除确认等按钮显示 `Working…` 与成功/失败反馈，并防止重复点击；模型测试连接成功显示绿色、失败显示粉红色。
+- Harness 工程补强：工具执行管道分段、审批四值闭合、稳定工具/模型错误码、surface 与 log-only 事件分类、会话显式落盘屏障、崩溃补尾、请求快照重建、分叉边界标记与父写者排空、配置加载校验与字段目录、钩子失败隔离、MCP 可逆注册与重连退避、聚合门禁脚本与按用户路径的性能门脚本。
+- Prompt 缓存优化：Anthropic 在 `system` 块和动态尾部之前的最后一条稳定历史消息上设置缓存断点；Chat Completions 与 Responses 保持稳定前缀布局，官方 OpenAI 端点发送稳定的 `prompt_cache_key`；目标预算收尾调用保留工具声明并使用 `tool_choice: "none"`，缓存前缀不再因收尾调用失效。
+
+#### Changed
+- SSH 从“会话执行面”调整为“本地默认工作区 + 按需远端能力”，系统提示与环境上下文同步说明多主机绑定和远端工具用法。
+- 设置页模型编辑弹窗加高，标题与底部操作固定、字段区独立滚动并增加分隔线，启用开关与保存操作不再挤在一起；测试连接结果按成功/失败着色。
+- 侧边栏项目行在窄宽度下使用截断；长串用户消息自动换行；上下文占用胶囊与弹层的数值保持锚定不漂移。
+- 会话事件与持久化模型调整：surface 事件进入模型历史，审计/诊断事件只写日志；落盘与分叉通过显式屏障和边界标记处理。
+
+#### Fixed
+- 修复 Git 面板打开时显示 loading、审查面板图谱缺失以及刷新后的内容跳动问题。
+- 修复测试连接结果不易识别、设置按钮点击后没有运行中与结果反馈的问题。
+- 修复模型编辑窗口内容被底栏挤压/截断、上下文胶囊数值漂移、长消息溢出气泡、侧边栏窄宽度裁切等问题。
+- 修复 provider 流式适配、审批重复发送、钩子失败影响主循环、MCP 替换失败残留旧声明等边界问题。
+
+### English
+
+#### Added
+- Expanded SSH connection management: per-connection `posix / cmd / powershell` shell choice (default `posix`), search, groups, tags, notes, field validation, delete confirmation, persisted test results, and a temporary command console in Settings; sessions can bind multiple hosts with a default, unbind individually or all, and override the remote working directory per session.
+- SSH remote capabilities now have an explicit tool surface: local `bash` and built-in file tools always run on this computer, while bound hosts are reached through `ssh_exec`, `ssh_read`, and `ssh_write`; a blank new conversation can preselect an SSH connection and the picker shows only the server name.
+- The Git panel gained a **Graph** tab with a structured commit lane graph shared by the Review panel; added `git push`, a commit graph endpoint, cached status prefetched when a session opens, and per-folder state reset.
+- Settings gained a default permission mode (`default_mode`): new conversations start in the saved mode, the blank composer reflects it, and a manual change is not overwritten.
+- Settings async actions now use the component library's loading state: save, test, refresh, reload, install, import, and delete-confirm buttons show `Working…` plus success/failure feedback and prevent duplicate clicks; provider connection tests show green on success and pink on failure.
+- Harness hardening: staged tool pipeline, closed four-value approvals, stable tool/provider error codes, surface vs log-only event classification, explicit session flush barriers, journal tail repair, request snapshot reconstruction, fork boundary markers with writer draining, config validation and field catalog, hook failure isolation, reversible MCP registration with reconnect backoff, aggregate quality gates, and per-user-path performance gates.
+- Prompt cache optimization: Anthropic places cache breakpoints on the `system` block and the last stable history message before the dynamic tail; Chat Completions and Responses keep a stable prefix, with a stable `prompt_cache_key` sent only to the official OpenAI endpoint; goal-budget wrap-up calls keep tool definitions with `tool_choice: "none"` so the cached prefix stays valid.
+
+#### Changed
+- SSH now means a local default workspace plus on-demand remote capabilities; prompts and environment context describe multi-host bindings and remote tools accordingly.
+- The model edit dialog is taller, keeps its title and footer fixed, scrolls the form body independently with a separator, and keeps the enabled switch clear of the action row; connection test results are colored by outcome.
+- Sidebar project rows truncate at narrow widths, long user messages wrap, and the context meter value stays anchored while its panel opens and closes.
+- Session events and persistence now distinguish model-visible surface events from log-only audit/diagnostic events, using explicit flush barriers and fork boundaries.
+
+#### Fixed
+- Fixed the Git panel opening with a loading state, the missing Review panel graph, and content jumps after refresh.
+- Fixed connection test results being hard to spot and settings buttons lacking running/result feedback.
+- Fixed the model dialog being squeezed by its footer, context meter value drift, long message bubble overflow, and narrow sidebar clipping.
+- Fixed provider streaming adapter edges, duplicate approval emissions, hook failures affecting the main loop, and stale MCP declarations after a failed replace.
+
 ## [1.4.0] - 2026-12-20
 
 ### 中文

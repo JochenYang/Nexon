@@ -381,12 +381,49 @@ test("Anthropic: non-streaming text reply, system split out, usage mapped", asyn
     assert.equal(req.headers["anthropic-version"], "2023-06-01");
     const body = JSON.parse(req.body) as Record<string, unknown>;
     assert.equal(body.model, "claude-test");
-    assert.equal(body.system, "sys");
+    assert.deepEqual(body.system, [{ type: "text", text: "sys", cache_control: { type: "ephemeral" } }],
+      "the system block carries its own breakpoint so tools and prompt stay cached");
     assert.equal(body.stream, undefined, "no onEvent = non-streaming");
     assert.deepEqual(body.messages, [{
       role: "user",
       content: [{ type: "text", text: "hi", cache_control: { type: "ephemeral" } }],
     }], "the last content block carries the conversation's cache breakpoint");
+  } finally {
+    await server.close();
+    restore();
+  }
+});
+
+test("Anthropic: cacheTail keeps the breakpoint on stable history before a per-call tail", async () => {
+  const restore = withEnv(ANTHROPIC_KEY_ENV, "sk-ant-test-key");
+  const server = await stub((_req, res) => {
+    sendJson(res, 200, {
+      type: "message",
+      role: "assistant",
+      content: [{ type: "text", text: "pong" }],
+      stop_reason: "end_turn",
+      usage: { input_tokens: 10, output_tokens: 4 },
+    });
+  });
+  try {
+    const provider = new AnthropicProvider({ apiKeyEnv: ANTHROPIC_KEY_ENV, baseUrl: `${server.url}/v1` });
+    const messages: ChatMessage[] = [
+      { role: "system", content: "sys" },
+      { role: "user", content: "question" },
+      { role: "assistant", content: "answer" },
+      { role: "user", content: "environment changes every call" },
+    ];
+    await provider.chat(messages, [], makeCfg({ model: "claude-test" }), undefined, { cacheTail: 1 });
+
+    const body = JSON.parse(server.requests[0].body) as {
+      system: Array<Record<string, unknown>>;
+      messages: Array<{ role: string; content: Array<Record<string, unknown>> }>;
+    };
+    assert.deepEqual(body.system[0].cache_control, { type: "ephemeral" });
+    assert.deepEqual(body.messages[1].content[0].cache_control, { type: "ephemeral" },
+      "the stable assistant message carries the conversation breakpoint");
+    assert.equal(body.messages[2].content[0].cache_control, undefined,
+      "the per-call context message stays after the breakpoint");
   } finally {
     await server.close();
     restore();

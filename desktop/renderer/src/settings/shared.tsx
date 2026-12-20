@@ -6,10 +6,78 @@
  * control on the right, so a page reads as a list of choices rather than a form.
  */
 
-import { useEffect, useRef, type ReactNode } from "react";
-import { Button } from "@/components/motion/button";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Button, StatefulButton, type ButtonProps, type ButtonState } from "@/components/motion/button";
+import { Loader } from "@/components/motion/loader";
 import { Input as LibraryInput, type InputProps } from "@/components/motion/input";
 import { cn } from "@/lib/utils";
+import { useSettingsStrings } from "./use-settings-strings";
+
+/**
+ * A settings button whose action runs asynchronously. The press shows the library's loading state
+ * and disables the button; the outcome then shows success or failure for a moment before the
+ * label returns. `onAction` returns false (or throws) when the action failed, so callers that
+ * already report their own error keep that report and still mark the button.
+ */
+export function ActionButton({
+  onAction,
+  children,
+  disabled,
+  resetMs,
+  loadingText,
+  successText,
+  errorText,
+  ...props
+}: Omit<ButtonProps, "onClick" | "children"> & {
+  onAction: () => Promise<boolean | void> | boolean | void;
+  children: ReactNode;
+  /** How long the success state stays before the label returns. */
+  resetMs?: number;
+  loadingText?: ReactNode;
+  successText?: ReactNode;
+  errorText?: ReactNode;
+}) {
+  const { t } = useSettingsStrings();
+  const [state, setState] = useState<ButtonState>("idle");
+  const timer = useRef<number | null>(null);
+  const alive = useRef(true);
+  useEffect(() => () => {
+    alive.current = false;
+    if (timer.current !== null) window.clearTimeout(timer.current);
+  }, []);
+  const click = async () => {
+    if (state === "loading") return;
+    if (timer.current !== null) window.clearTimeout(timer.current);
+    setState("loading");
+    let ok = true;
+    try {
+      ok = (await onAction()) !== false;
+    } catch (error) {
+      // The caller's own catch reports user-facing failures; keep the original error observable.
+      ok = false;
+      console.error(error);
+    }
+    if (!alive.current) return;
+    setState(ok ? "success" : "error");
+    timer.current = window.setTimeout(() => {
+      if (alive.current) setState("idle");
+    }, ok ? (resetMs ?? 1400) : 2400);
+  };
+  return (
+    <StatefulButton
+      {...props}
+      disabled={disabled}
+      state={state}
+      loadingText={loadingText ?? t("actionLoading")}
+      successText={successText ?? t("actionDone")}
+      errorText={errorText ?? t("actionFailed")}
+      labels={{ loading: t("actionLoading"), success: t("actionDone"), error: t("actionFailed") }}
+      onClick={() => void click()}
+    >
+      {children}
+    </StatefulButton>
+  );
+}
 
 /**
  * Puts the page's scroll back where it was when an editor opened, when that editor closes again.
@@ -108,12 +176,23 @@ export function ConfirmButton({ armed, label, confirmLabel, onArm, onConfirm, on
   label: string;
   confirmLabel: string;
   onArm: () => void;
-  onConfirm: () => void;
+  onConfirm: () => void | Promise<unknown>;
   onDisarm: () => void;
   testId: string;
   confirmTestId: string;
   disabled?: boolean;
 }) {
+  const [pending, setPending] = useState(false);
+  const confirm = () => {
+    if (pending) return;
+    const result = onConfirm();
+    if (result && typeof (result as Promise<unknown>).then === "function") {
+      setPending(true);
+      void Promise.resolve(result)
+        .catch((error: unknown) => { console.error(error); })
+        .finally(() => setPending(false));
+    }
+  };
   return (
     <Button
       // One variant in both states: the armed state is a colour, not another variant. A variant
@@ -122,9 +201,10 @@ export function ConfirmButton({ armed, label, confirmLabel, onArm, onConfirm, on
       size="sm"
       className={cn("justify-center", armed && "border-pen-pink text-pen-pink hover:text-pen-pink")}
       data-testid={armed ? confirmTestId : testId}
-      disabled={disabled}
-      onClick={() => (armed ? onConfirm() : onArm())}
-      onPointerLeave={() => { if (armed) onDisarm(); }}
+      disabled={disabled || pending}
+      aria-busy={pending}
+      onClick={() => (armed ? confirm() : onArm())}
+      onPointerLeave={() => { if (armed && !pending) onDisarm(); }}
       onKeyDown={(event) => {
         if (armed && event.key === "Escape") {
           event.stopPropagation();
@@ -135,8 +215,13 @@ export function ConfirmButton({ armed, label, confirmLabel, onArm, onConfirm, on
       {/* Both labels share one cell, so the button is as wide as the longer of the two in any
           language: arming changes the label and nothing else, and no fixed width has to guess it. */}
       <span className="grid">
-        <span className={cn("col-start-1 row-start-1", !armed && "invisible")}>{confirmLabel}</span>
+        <span className={cn("col-start-1 row-start-1 inline-flex items-center justify-center", (!armed || pending) && "invisible")}>{confirmLabel}</span>
         <span className={cn("col-start-1 row-start-1", armed && "invisible")}>{label}</span>
+        {pending ? (
+          <span className="col-start-1 row-start-1 inline-flex items-center justify-center">
+            <Loader variant="spinner" size={12} label={confirmLabel} />
+          </span>
+        ) : null}
       </span>
     </Button>
   );

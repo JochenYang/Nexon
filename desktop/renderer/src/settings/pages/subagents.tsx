@@ -17,7 +17,7 @@ import { Checkbox } from "@/components/motion/checkbox";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/motion/select";
 import { Textarea } from "@/components/motion/textarea";
 import { api, type ProviderRow } from "../../api";
-import { Card, ConfirmButton, Empty, Field, Input, Row, useScrollRestore } from "../shared";
+import { ActionButton, Card, ConfirmButton, Empty, Field, Input, Row, useScrollRestore } from "../shared";
 import { useSettingsStrings, type SettingsTranslate } from "../use-settings-strings";
 import { EFFORTS, EFFORT_LABELS } from "./models";
 
@@ -185,18 +185,19 @@ export function SubagentsPage({ settings, change }: {
     setError("");
     setArmed(false);
   };
-  const save = async () => {
-    if (!draft) return;
+  const save = async (): Promise<boolean> => {
+    if (!draft) return false;
     setError("");
     const name = draft.name.trim();
     // The same rules the service applies, checked here so a typo is answered while the form is
     // still open instead of after the list has closed.
-    if (!NAME_PATTERN.test(name)) return setError(t("subagentNameInvalid"));
+    if (!NAME_PATTERN.test(name)) { setError(t("subagentNameInvalid")); return false; }
     if (builtins.some((row) => row.name === name) || profiles.some((row) => row.name === name && row.name !== editing)) {
-      return setError(t("subagentNameDuplicate"));
+      setError(t("subagentNameDuplicate"));
+      return false;
     }
-    if (!draft.description.trim()) return setError(t("subagentDescriptionRequired"));
-    if (draft.tools && draft.tools.length === 0) return setError(t("subagentToolsRequired"));
+    if (!draft.description.trim()) { setError(t("subagentDescriptionRequired")); return false; }
+    if (draft.tools && draft.tools.length === 0) { setError(t("subagentToolsRequired")); return false; }
     const next: Profile = {
       name,
       description: draft.description.trim(),
@@ -212,18 +213,20 @@ export function SubagentsPage({ settings, change }: {
     const reason = await change("subagents", editing === null ? [...profiles, next] : profiles.map((row) => (row.name === editing ? next : row)), true);
     if (reason) {
       setError(reason);
-      return;
+      return false;
     }
     close();
+    return true;
   };
-  const remove = async (name: string) => {
+  const remove = async (name: string): Promise<boolean> => {
     setError("");
     const reason = await change("subagents", profiles.filter((row) => row.name !== name), true);
     if (reason) {
       setError(reason);
-      return;
+      return false;
     }
     close();
+    return true;
   };
   /** One built-in's provider, model or effort. The general one is the default itself, kept in its own keys. */
   const setOverride = (name: string, patch: { provider?: string; model?: string; effort?: string }) => {
@@ -376,10 +379,10 @@ function ProfileForm({ draft, setDraft, providers, modelsOf, error, armed, setAr
   error: string;
   armed: boolean;
   setArmed: (next: boolean) => void;
-  onSave: () => void;
+  onSave: () => Promise<boolean> | void;
   onCancel: () => void;
   /** Absent while the form creates a sub-agent: there is nothing to remove yet. */
-  onDelete?: () => void;
+  onDelete?: () => Promise<boolean> | void;
   t: SettingsTranslate;
 }) {
   const providerId = draft.provider ?? "";
@@ -545,7 +548,7 @@ function ProfileForm({ draft, setDraft, providers, modelsOf, error, armed, setAr
         </div>
         <div className="flex gap-2">
           <Button variant="ghost" size="sm" data-testid="subagent-cancel" onClick={onCancel}>{t("subagentCancel")}</Button>
-          <Button size="sm" data-testid="subagent-save" onClick={onSave}>{t("subagentSave")}</Button>
+          <ActionButton size="sm" data-testid="subagent-save" onAction={onSave}>{t("subagentSave")}</ActionButton>
         </div>
       </div>
     </div>

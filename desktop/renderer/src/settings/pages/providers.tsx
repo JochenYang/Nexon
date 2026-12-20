@@ -12,6 +12,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { normalizeBase } from "@/lib/utils";
 import { Button } from "@/components/motion/button";
+import { Loader } from "@/components/motion/loader";
 import { Checkbox } from "@/components/motion/checkbox";
 import { CenterMorphModal, CenterMorphModalContent } from "@/components/motion/center-morph-modal";
 import {
@@ -27,11 +28,12 @@ import {
   ProviderView,
   type ModelCatalogueEntry,
   type ProviderChanges,
+  type ProviderNote,
   type ProviderPresetView,
   type ProviderViewRow,
 } from "../provider-view";
 import { useI18n } from "../../i18n";
-import { Card, Row } from "../shared";
+import { ActionButton, Card, Row } from "../shared";
 import { useSettingsStrings } from "../use-settings-strings";
 
 export { normalizeBase };
@@ -54,7 +56,7 @@ function draftOf(row: ProviderRow, changes: Partial<ProviderDraft> = {}): Provid
 
 export function ProvidersCard({ settings, change }: {
   settings: Record<string, unknown>;
-  change: (key: string, value: unknown) => void;
+  change: (key: string, value: unknown) => Promise<unknown> | void;
 }) {
   const { t } = useSettingsStrings();
   const { locale } = useI18n();
@@ -63,8 +65,9 @@ export function ProvidersCard({ settings, change }: {
   const [selected, setSelected] = useState<string | null>(null);
   /** The catalogue is showing instead of a profile: the person asked for it, so no profile falls back into its place. */
   const [catalogue, setCatalogue] = useState(false);
-  const [notes, setNotes] = useState<Record<string, string>>({});
+  const [notes, setNotes] = useState<Record<string, ProviderNote>>({});
   const [error, setError] = useState("");
+  const [importing, setImporting] = useState(false);
   /** A change the service will not make until the person says a key may be sent to another host. */
   const [redirect, setRedirect] = useState<{ id: string; changes: ProviderChanges; host: string } | null>(null);
   /**
@@ -115,9 +118,13 @@ export function ProvidersCard({ settings, change }: {
   const messageOf = (failure: unknown) => (failure instanceof Error ? failure.message : String(failure));
   /** Set by the service when the providers file exists but cannot be read; empty while it is healthy. */
   const broken = String(settings.providers_error ?? "").trim();
-  const note = (id: string, text: string) => setNotes((current) => ({ ...current, [id]: text }));
+  const note = (id: string, value: string | ProviderNote) =>
+    setNotes((current) => ({
+      ...current,
+      [id]: typeof value === "string" ? { text: value } : value,
+    }));
   /** One action on one profile, in the queue: it reports, then the list is re-read. Resolves false when the action failed. */
-  const run = (id: string, work: () => Promise<string>, quiet?: (failure: unknown) => boolean): Promise<boolean> => {
+  const run = (id: string, work: () => Promise<string | ProviderNote>, quiet?: (failure: unknown) => boolean): Promise<boolean> => {
     const next = saves.current.then(async () => {
       let failure: unknown = null;
       try {
@@ -251,50 +258,47 @@ export function ProvidersCard({ settings, change }: {
     return "";
   }).then(() => undefined);
 
-  const clearKey = (id: string) => void run(id, async () => {
+  const clearKey = (id: string) => run(id, async () => {
     await api.clearProviderKey(id);
     forgetModels(id);
     return "";
   });
 
-  const probe = (id: string) => void run(id, async () => {
+  const probe = (id: string) => run(id, async () => {
     const answer = await api.probeProvider(id);
     // Which check was made is part of the answer: reading the model list says nothing about whether
     // a message can be sent.
     if (answer.checked === "chat") {
       return answer.ok
-        ? t("providersProbeOkChat", { model: answer.model ?? "", status: answer.status ?? 200, ms: answer.ms })
-        : t("providersTestModelFail", { status: answer.status ? ` ${answer.status}` : "", error: answer.error || "" });
+        ? { text: t("providersProbeOkChat", { model: answer.model ?? "", status: answer.status ?? 200, ms: answer.ms }), ok: true }
+        : { text: t("providersTestModelFail", { status: answer.status ? ` ${answer.status}` : "", error: answer.error || "" }), ok: false };
     }
     return answer.ok
-      ? t("providersProbeOkModels", { status: answer.status ?? 0, ms: answer.ms })
-      : (answer.error || `HTTP ${answer.status ?? "?"}`);
+      ? { text: t("providersProbeOkModels", { status: answer.status ?? 0, ms: answer.ms }), ok: true }
+      : { text: answer.error || `HTTP ${answer.status ?? "?"}`, ok: false };
   });
 
   /** Lists what the provider offers. Which of them the profile gets is asked, not assumed. */
-  const fetchModels = (id: string) => {
-    void run(id, async () => {
-      const row = providersRef.current.find((item) => item.id === id);
-      if (!row) return "";
-      const found = await api.providerModels(id);
-      // What was just listed is what the dialog's lookups answer from now on.
-      forgetModels(id);
-      const known = new Set((row.models ?? []).map((model) => model.id));
-      // A model the profile already has is not offered again, and nothing is taken out of it:
-      // fetching never deletes something the person typed.
-      const fresh = found.models.filter((info) => !known.has(info.id));
-      if (!fresh.length) return t("providersModelsNoneNew", { count: found.models.length });
-      setPick({ id, models: fresh, chosen: new Set() });
-      return "";
-    });
-  };
+  const fetchModels = (id: string) => run(id, async () => {
+    const row = providersRef.current.find((item) => item.id === id);
+    if (!row) return "";
+    const found = await api.providerModels(id);
+    // What was just listed is what the dialog's lookups answer from now on.
+    forgetModels(id);
+    const known = new Set((row.models ?? []).map((model) => model.id));
+    // A model the profile already has is not offered again, and nothing is taken out of it:
+    // fetching never deletes something the person typed.
+    const fresh = found.models.filter((info) => !known.has(info.id));
+    if (!fresh.length) return t("providersModelsNoneNew", { count: found.models.length });
+    setPick({ id, models: fresh, chosen: new Set() });
+    return "";
+  });
 
   /** Adds the chosen models to the profile, with what the provider said about each of them. */
-  const addChosen = () => {
+  const addChosen = async (): Promise<boolean> => {
     const asked = pick;
-    if (!asked) return;
-    setPick(null);
-    void run(asked.id, async () => {
+    if (!asked) return false;
+    const ok = await run(asked.id, async () => {
       const row = providersRef.current.find((item) => item.id === asked.id);
       if (!row) return "";
       const known = new Set((row.models ?? []).map((model) => model.id));
@@ -317,15 +321,17 @@ export function ProvidersCard({ settings, change }: {
       await api.saveProvider(draftOf(row, { models: merged }));
       return t("providersModelsAdded", { count: added });
     });
+    if (ok) setPick(null);
+    return ok;
   };
 
-  const remove = (id: string, withKey: boolean) => void run(id, async () => {
+  const remove = (id: string, withKey: boolean) => run(id, async () => {
     await api.deleteProvider(id, withKey);
     setSelected((current) => (current === id ? null : current));
     return "";
   });
 
-  const created = (work: () => Promise<ProviderRow>): Promise<void> => {
+  const created = (work: () => Promise<ProviderRow>): Promise<boolean> => {
     const next = saves.current.then(async () => {
       let failure: unknown = null;
       let made: ProviderRow | null = null;
@@ -340,12 +346,13 @@ export function ProvidersCard({ settings, change }: {
         setSelected(made.id);
         setCatalogue(false);
       }
+      return failure === null && made !== null;
     });
     saves.current = next.catch(() => undefined);
     return next;
   };
 
-  const createFromPreset = (preset: ProviderPresetView) => void created(async () => {
+  const createFromPreset = (preset: ProviderPresetView) => created(async () => {
     const answer = await api.saveProvider({
       name: preset.name,
       protocol: preset.protocol,
@@ -357,13 +364,13 @@ export function ProvidersCard({ settings, change }: {
   });
 
   const createCustom = (draft: { name: string; protocol: ProviderProtocol; apiBase: string; key: string }) =>
-    void created(async () => {
+    created(async () => {
       const answer = await api.saveProvider({ name: draft.name, protocol: draft.protocol, apiBase: draft.apiBase });
       if (draft.key) await api.setProviderKey(answer.provider.id, draft.key);
       return answer.provider;
     });
 
-  const exportAll = async () => {
+  const exportAll = async (): Promise<boolean> => {
     try {
       const data = await api.exportProviders();
       const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
@@ -372,20 +379,24 @@ export function ProvidersCard({ settings, change }: {
       link.download = "nexon-providers.json";
       link.click();
       URL.revokeObjectURL(url);
+      return true;
     } catch (failure) {
       setError(messageOf(failure));
+      return false;
     }
   };
 
-  const importAll = async (file: File | undefined) => {
-    if (!file) return;
+  const importAll = async (file: File | undefined): Promise<boolean> => {
+    if (!file) return false;
     let failure: unknown = null;
     try {
       await api.importProviders(JSON.parse(await file.text()));
     } catch (error) {
       failure = error;
     }
-    if (await reload()) setError(failure === null ? "" : messageOf(failure));
+    const reloaded = await reload();
+    if (reloaded) setError(failure === null ? "" : messageOf(failure));
+    return failure === null && reloaded;
   };
 
   return (
@@ -415,7 +426,10 @@ export function ProvidersCard({ settings, change }: {
           onTestModel={(id, model) => api.probeModel(id, model)}
           onLookupModel={lookupModel}
           onFetchModels={fetchModels}
-          onMakeDefault={(id) => change("provider", id)}
+          onMakeDefault={async (id) => {
+            const reason = await Promise.resolve(change("provider", id));
+            return !reason;
+          }}
           onDelete={remove}
           defaultId={String(settings.provider ?? "")}
           notes={notes}
@@ -437,13 +451,15 @@ export function ProvidersCard({ settings, change }: {
                   <Button variant="ghost" size="sm" data-testid="provider-key-redirect-cancel" onClick={() => setRedirect(null)}>
                     {t("providersCancel")}
                   </Button>
-                  <Button size="sm" data-testid="provider-key-redirect-confirm" onClick={() => {
+                  <ActionButton size="sm" data-testid="provider-key-redirect-confirm" onAction={async () => {
                     const asked = redirect;
-                    setRedirect(null);
-                    patch(asked.id, { ...asked.changes, confirmKeyRedirect: true });
+                    if (!asked) return false;
+                    const ok = await patch(asked.id, { ...asked.changes, confirmKeyRedirect: true });
+                    if (ok) setRedirect(null);
+                    return ok;
                   }}>
                     {t("providersKeyRedirectConfirm")}
-                  </Button>
+                  </ActionButton>
                 </div>
               </div>
             </CenterMorphModalContent>
@@ -493,14 +509,14 @@ export function ProvidersCard({ settings, change }: {
                   <Button variant="ghost" size="sm" data-testid="provider-model-pick-cancel" onClick={() => setPick(null)}>
                     {t("providersCancel")}
                   </Button>
-                  <Button
+                  <ActionButton
                     size="sm"
                     data-testid="provider-model-pick-confirm"
                     disabled={pick.chosen.size === 0}
-                    onClick={addChosen}
+                    onAction={addChosen}
                   >
                     {t("providersPickConfirm", { count: pick.chosen.size })}
-                  </Button>
+                  </ActionButton>
                 </div>
               </div>
             </CenterMorphModalContent>
@@ -510,14 +526,25 @@ export function ProvidersCard({ settings, change }: {
 
       <Row label={t("providersTransfer")} hint={t("providersTransferHint")}>
         <div className="flex gap-2">
-          <Button variant="secondary" size="sm" onClick={() => void exportAll()}>{t("providersExport")}</Button>
-          <Button variant="secondary" size="sm" onClick={() => fileRef.current?.click()}>{t("providersImport")}</Button>
+          <ActionButton variant="secondary" size="sm" onAction={exportAll}>{t("providersExport")}</ActionButton>
+          <Button variant="secondary" size="sm" disabled={importing} aria-busy={importing} onClick={() => fileRef.current?.click()}>
+            <span className="inline-flex items-center gap-1.5">
+              {importing ? <Loader variant="spinner" size={14} label={t("providersImport")} /> : null}
+              {t("providersImport")}
+            </span>
+          </Button>
           <input
             ref={fileRef}
             type="file"
             accept="application/json"
             className="hidden"
-            onChange={(event) => void importAll(event.target.files?.[0])}
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              event.target.value = "";
+              if (!file) return;
+              setImporting(true);
+              void importAll(file).finally(() => setImporting(false));
+            }}
           />
         </div>
       </Row>

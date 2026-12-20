@@ -59,10 +59,16 @@ modes and approval classification), `src/team*.ts` (persistent Agent Teams), `sr
 `src/diff.ts` / `src/review.ts` (change cards and review), `src/ssh-*.ts` (SSH connections),
 `src/terminal.ts` / `src/pty.ts` (terminal panel).
 
-SSH connections are remote capabilities, not the session's working folder: bash and the built-in
-file tools always run on this computer unless a session explicitly targets a remote workspace,
-and bound hosts are reached through the dedicated `ssh_exec` / `ssh_read` / `ssh_write` tools
-(plus local `scp`/`rsync` commands for deployment).
+SSH connections are remote capabilities, not the session's working folder: `bash` and the built-in
+file tools always run on this computer, and bound hosts are reached through the dedicated
+`ssh_exec` / `ssh_read` / `ssh_write` tools (plus local `scp`/`rsync` commands for deployment).
+A connection stores an optional `shell` (`posix` default, `cmd` or `powershell`) that controls how
+remote commands are launched, plus optional group, tags and note; a connection test result is
+persisted on the record after a manual or automatic probe. A conversation may bind one default host
+and additional hosts, unbind one or all, and carry a session-level remote working directory
+override; a blank new conversation preselects a connection from a draft and the composer picker
+shows only the server name. The settings page owns editing, delete confirmation, field errors and
+a temporary command console; the first connection to a host still asks for explicit confirmation.
 
 ## The desktop shell
 
@@ -84,6 +90,28 @@ The shell keeps its own modules on the startup chain (`main.js` → `app-main.js
 browser bridge/guard, code cache, recovery, notices); `scripts/startup-chain.cjs` lists them and
 `scripts/release-check.cjs` fails the build if any is missing from `app.asar`. The packaging file
 list in `electron-builder.yml` is a per-file whitelist — a new desktop module must be added there.
+
+**Right-hand panels and Git.** The Git panel has **Changes**, **Graph**, **Branches**, **Stash**,
+**Worktrees** and **PR** tabs. The **Graph** tab requests commits from
+`GET /api/workbench/git-commits` (bounded by `maxCount`/`skip`) and draws a structured SVG lane
+graph (`desktop/renderer/src/panels/git-commit-graph.tsx`) with lanes, merge edges, refs and
+subjects; the Review panel's graph button opens the same graph component over the current folder.
+The Git panel fetches status when a session opens into a cache (`primeGitStatus`), renders the
+cached status immediately, refreshes in the background and clears the previous folder's status when
+the folder changes. Pull/push are exposed in the panel header when a remote and upstream exist;
+push can set the upstream branch. The Review panel re-reads its visible sources every 8 seconds
+while idle, keeps the current rows on screen during a re-read, and offers the shared graph without
+dropping its diff lists.
+
+**Settings interactions.** Settings pages use beUI's `StatefulButton` for asynchronous actions
+through the shared `ActionButton`: a press enters the disabled loading state, then shows a short
+success or failure state before restoring the label; confirmation buttons show an inline loader
+while the confirmed request runs. Actions that open a dialog or present their result immediately
+(for example fetching a provider's model list) remain plain buttons. Provider connection tests
+color their result green on success and pink on failure. The model editor dialog keeps its title
+and footer fixed while the form body scrolls, with a taller viewport cap and a footer separator.
+`default_mode` in Settings is persisted as `settings.json` and injected into new session records;
+the blank-page composer mirrors it until the person manually changes the mode.
 
 ### The theme
 
@@ -484,8 +512,9 @@ showing no task at all.
 A goal is an objective that outlives one turn, with caps on seconds, tokens and model requests
 (`src/goal.ts`). Every model call the goal pays for counts against it: the main loop, reviews,
 compaction summaries in every shape, session naming, memory extraction, and the sub-agents' own
-usage. When a cap is reached the harness delivers one closing turn — no tools are offered and none
-are run, so the model can only say what was done, what was not, and why it stopped. Raising a cap
+usage. When a cap is reached the harness delivers one closing turn — tool definitions stay declared
+with `tool_choice: "none"` and no tool is run, so the model can only say what was done, what was
+not, and why it stopped, while the cached tools/system prefix still matches. Raising a cap
 takes a person: `POST /api/sessions/:id/goal/budget` (the goal bar's budget editor) is the only way
 to loosen one, the model's `goal` tool can only tighten, and an automatic continuation, a
 scheduled run, a sub-agent or a background notice can never change it. Session state carries
@@ -553,6 +582,20 @@ request is not answered by resending without them. The transcript itself keeps i
 placeholders exist only in the request copy, except for the harness's own long-session pruning,
 which also leaves a placeholder. A name or path in a degrade notice is flattened to one line with
 no control characters.
+
+**Prompt caching.** Requests keep the system prompt, tool definitions and transcript as a stable
+prefix; environment, approved-plan and memory context, the goal block and wrap-up notes are
+appended as a per-call tail. The Agent passes `cacheTail` (how many trailing messages are that
+volatile tail) and a stable per-conversation `cacheKey` to the provider. Anthropic Messages uses
+explicit `cache_control`: one breakpoint on the `system` block (caching tools and prompt) and one
+on the last stable history message before the tail; the tail never moves the breakpoint. Chat
+Completions and Responses rely on automatic prefix caching and the same stable layout; for the
+official OpenAI endpoint (`https://api.openai.com`) they also send `prompt_cache_key`, derived from
+the session and model, while OpenAI-compatible relays keep the field out. The Chat Completions
+wire strips internal fields (`line`, `native`, `nativeModel`) so identical conversations send
+byte-identical bodies. Goal-budget wrap-up calls keep the tool definitions declared and send
+`tool_choice: "none"` instead of an empty tool list, keeping the tools prefix cache-compatible.
+Review and approval requests reuse the same cache key and transcript-prefix structure.
 
 **The tool window.** A session declares its tools from a window: the definition array a request
 carries stays byte-identical while the tool set is the one the window started with, so the request

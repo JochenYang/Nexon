@@ -201,7 +201,7 @@ test("factory dispatches each protocol to its own path, body shape and stored ke
     assert.equal(anthropic.headers.authorization, undefined, "Anthropic does not send a bearer header");
     const anthropicBody = JSON.parse(anthropic.body) as Record<string, unknown>;
     assert.equal(anthropicBody.model, "claude-model");
-    assert.equal(anthropicBody.system, "sys");
+    assert.deepEqual(anthropicBody.system, [{ type: "text", text: "sys", cache_control: { type: "ephemeral" } }]);
     assert.equal(anthropicBody.stream, true);
 
     const responses = server.requests.find((req) => req.url === "/v1/responses")!;

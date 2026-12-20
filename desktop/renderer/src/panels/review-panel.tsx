@@ -54,6 +54,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/motion/dropdown-menu";
 import { Button } from "@/components/motion/button";
+import { GitCommitGraph, type GraphCommit } from "./git-commit-graph";
 import { Input } from "@/components/motion/input";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/motion/tooltip";
 import { cn } from "@/lib/utils";
@@ -66,7 +67,7 @@ import {
   type PatchLine,
 } from "@/lib/review-patch";
 import { api, type ReviewSource } from "../api";
-import { ConfirmIconButton, IconButton, PanelLoading, errorText, useAsync } from "./shared";
+import { ConfirmIconButton, IconButton, PanelEmpty, PanelLoading, errorText, useAsync } from "./shared";
 import { usePanelStrings } from "./use-panel-strings";
 
 /** How long a note stays under the toolbar before it goes away. */
@@ -173,7 +174,7 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, focusFile 
   const [commitMode, setCommitMode] = useState<"staged" | "all" | null>(null);
   const [commitMessage, setCommitMessage] = useState("");
   const [graphOpen, setGraphOpen] = useState(false);
-  const [graphText, setGraphText] = useState<string | null>(null);
+  const [graphCommits, setGraphCommits] = useState<GraphCommit[] | null>(null);
   const [graphLoading, setGraphLoading] = useState(false);
   const sourceRef = useRef(source);
   sourceRef.current = source;
@@ -261,11 +262,6 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, focusFile 
 
   // A model or a terminal can stage or commit without a conversation event, so the panel
   // re-reads its sources while it is visible; the reads keep the current list on screen.
-  useEffect(() => {
-    setGraphOpen(false);
-    setGraphText(null);
-  }, [cwd]);
-
   useEffect(() => {
     const timer = window.setInterval(() => {
       if (document.visibilityState !== "visible" || busyRef.current !== null) return;
@@ -469,11 +465,11 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, focusFile 
               const next = !graphOpen;
               setGraphOpen(next);
               if (!next) return;
-              setGraphText(null);
+              setGraphCommits(null);
               setGraphLoading(true);
-              void api.gitGraph(cwd)
-                .then((answer) => setGraphText(answer.ok ? answer.text : answer.error))
-                .catch((error: unknown) => setGraphText(error instanceof Error ? error.message : String(error)))
+              void api.gitCommits(cwd, 100)
+                .then((answer) => setGraphCommits(answer.ok ? answer.commits : []))
+                .catch(() => setGraphCommits([]))
                 .finally(() => setGraphLoading(false));
             }}
             testId="review-graph"
@@ -561,21 +557,16 @@ export function ReviewPanel({ cwd, sessionId, source, onSourceChange, focusFile 
       </div>
 
       {graphOpen ? (
-        <div className="shrink-0 border-b border-border bg-muted/25 px-3 py-2" data-testid="review-git-graph">
-          <div className="mb-1 flex items-center justify-between gap-2">
+        <div className="flex min-h-48 shrink-0 flex-col border-b border-border bg-muted/25" data-testid="review-git-graph">
+          <div className="flex items-center justify-between gap-2 px-3 py-1.5">
             <span className="text-caption font-medium text-foreground">{t("reviewGraph")}</span>
-            <IconButton
-              label={t("cancel")}
-              onClick={() => setGraphOpen(false)}
-              testId="review-graph-close"
-              className="size-5"
-            >
+            <IconButton label={t("cancel")} onClick={() => setGraphOpen(false)} testId="review-graph-close" className="size-5">
               <X className="size-3" aria-hidden="true" />
             </IconButton>
           </div>
-          <pre className="max-h-64 overflow-auto whitespace-pre rounded-md bg-background p-2 font-mono text-caption text-foreground">
-            {graphText ?? ""}
-          </pre>
+          {graphLoading ? <PanelLoading /> : null}
+          {!graphLoading && (graphCommits?.length ?? 0) === 0 ? <PanelEmpty>{t("gitGraphEmpty")}</PanelEmpty> : null}
+          {graphCommits && graphCommits.length > 0 ? <GitCommitGraph commits={graphCommits} /> : null}
         </div>
       ) : null}
 

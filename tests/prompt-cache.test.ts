@@ -1,0 +1,97 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+
+import { Agent } from "../src/agent.js";
+import { OpenAIJsonProvider, supportsPromptCacheKey, type ChatOpts, type Provider } from "../src/provider.js";
+import { OpenAIResponsesProvider } from "../src/providers/responses.js";
+import type { ChatMessage, Config, ModelReply } from "../src/types.js";
+
+function tmp(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+const baseCfg: Config = {
+  model: "m", apiBase: "http://127.0.0.1:1/v1", apiKeyEnv: "NEXON_TEST_NO_KEY", workdir: "/tmp",
+  bashTimeoutS: 5, toolOutputMaxChars: 1000, contextWindow: 0, maxTurns: 10,
+  maxCostUsd: null, stallThreshold: 0, stallHardStop: 1, stallForceFinal: false,
+  stallFinalTimeoutMs: 1000, recursionMaxDepth: 0, pricing: { input: 0, output: 0 },
+};
+
+class OptsProvider implements Provider {
+  readonly calls: Array<{ messages: ChatMessage[]; opts: ChatOpts | undefined }> = [];
+  async chat(messages: ChatMessage[], _tools: unknown[], _cfg: Config, _onEvent?: (e: unknown) => void, opts?: ChatOpts): Promise<ModelReply> {
+    this.calls.push({ messages, opts });
+    return { content: "done", toolCalls: [], usage: { promptTokens: 10, completionTokens: 2, cachedPromptTokens: 0 } };
+  }
+}
+
+test("the agent marks its trailing context message as a per-call cache tail", async () => {
+  const root = tmp("nexon-cache-tail-");
+  try {
+    const work = path.join(root, "work");
+    fs.mkdirSync(work, { recursive: true });
+    const provider = new OptsProvider();
+    const agent = new Agent({
+      sessionDir: path.join(root, "session"),
+      task: "hello",
+      provider,
+      home: path.join(root, "home"),
+      configOverride: { workdir: work, apiBase: "http://127.0.0.1:1/v1", maxTurns: 5, stallThreshold: 0 } as Partial<Config>,
+    });
+    assert.equal((await agent.run()).status, "done");
+    assert.equal(provider.calls.length, 1);
+    const sent = provider.calls[0].messages;
+    assert.equal(sent.at(-1)?.role, "user", "the environment context is the last message");
+    assert.match(String(sent.at(-1)?.content), /<nexon:environment>/);
+    assert.equal(provider.calls[0].opts?.cacheTail, 1, "the context tail is excluded from the explicit cache prefix");
+    assert.match(String(provider.calls[0].opts?.cacheKey), /^nexon-[a-f0-9]{24}$/, "the agent passes a stable per-conversation cache key");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("prompt cache key is offered only to the official OpenAI endpoint", () => {
+  assert.equal(supportsPromptCacheKey("https://api.openai.com/v1"), true);
+  assert.equal(supportsPromptCacheKey("https://api.openai.com/v1/chat/completions"), true);
+  assert.equal(supportsPromptCacheKey("http://api.openai.com/v1"), false, "plain HTTP is not the official endpoint");
+  assert.equal(supportsPromptCacheKey("https://api.openai.com.example.test/v1"), false);
+  assert.equal(supportsPromptCacheKey("http://127.0.0.1:8080/v1"), false);
+});
+
+test("Chat Completions and Responses send prompt_cache_key only to the official OpenAI endpoint", async () => {
+  const originalFetch = globalThis.fetch;
+  const bodies: Array<Record<string, unknown>> = [];
+  globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    bodies.push(body);
+    if (String(_url).endsWith("/responses")) {
+      return new Response(JSON.stringify({
+        status: "completed",
+        output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }],
+        usage: { input_tokens: 1, output_tokens: 1 },
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    return new Response(JSON.stringify({
+      choices: [{ message: { content: "ok" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 1, completion_tokens: 1 },
+    }), { status: 200, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    const messages: ChatMessage[] = [{ role: "user", content: "hi", line: 7 }];
+    for (const baseUrl of ["https://api.openai.com/v1", "http://127.0.0.1:9/v1"]) {
+      await new OpenAIJsonProvider({ baseUrl, model: "m", apiKey: "k" }).chat(messages, [], baseCfg, undefined, { cacheKey: "nexon-key" });
+      await new OpenAIResponsesProvider({ baseUrl, model: "m", apiKey: "k" }).chat(messages, [], baseCfg, undefined, { cacheKey: "nexon-key" });
+    }
+    assert.equal(bodies[0].prompt_cache_key, "nexon-key", "Chat Completions official endpoint");
+    assert.equal(bodies[1].prompt_cache_key, "nexon-key", "Responses official endpoint");
+    assert.equal(bodies[2].prompt_cache_key, undefined, "Chat Completions relay keeps the field out");
+    assert.equal(bodies[3].prompt_cache_key, undefined, "Responses relay keeps the field out");
+    const wire = bodies[2].messages as Array<Record<string, unknown>>;
+    assert.equal("line" in wire[0], false, "internal metadata is stripped from the wire");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

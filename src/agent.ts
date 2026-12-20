@@ -2957,6 +2957,25 @@ export class Agent {
     return contextText ? [...messages, { role: "user", content: contextText }] : messages;
   }
 
+  /**
+   * How many trailing messages the current call adds on top of the stored transcript: one when
+   * context or a goal is present (they share one message), plus any extra note. Explicit-cache
+   * providers keep their breakpoint before these.
+   */
+  private cacheTailFor(contextText: string, extra = 0): number {
+    return ((contextText !== "" || readGoal(this.sessionDir) !== null) ? 1 : 0) + extra;
+  }
+
+  /**
+   * A stable routing key for providers that accept one. It names this conversation and model, so
+   * automatic prefix caching keeps a conversation's requests together without sharing a key
+   * between unrelated conversations.
+   */
+  private promptCacheKey(model = this.cfg.model): string {
+    const digest = crypto.createHash("sha256").update(`${this.sessionDir}\u0000${model}`).digest("hex").slice(0, 24);
+    return `nexon-${digest}`;
+  }
+
   /** The memory block for this session, read fresh; empty when the folder is not trusted. */
   private memoryText(): string {
     return memoryContextText(path.join(this.sessionDir, "transcript.json"), {
@@ -3527,6 +3546,7 @@ export class Agent {
     const result = await runReview(profile.provider, profile.cfg, this.transcript.get(), {
       signal, kind: "tool", seesImages: profile.seesImages,
       goal: readGoal(this.sessionDir),
+      cacheKey: this.promptCacheKey(profile.cfg.model),
       ...(profile.maxChars !== undefined ? { maxChars: profile.maxChars } : {}),
     });
     const durationMs = Date.now() - startedMs;
@@ -3658,6 +3678,7 @@ export class Agent {
     const result = await runReview(profile.provider, profile.cfg, this.transcript.get(), {
       signal, kind, seesImages: profile.seesImages,
       goal: readGoal(this.sessionDir),
+      cacheKey: this.promptCacheKey(profile.cfg.model),
       ...(advisor ? { advisor: true } : {}),
       ...(profile.maxChars !== undefined ? { maxChars: profile.maxChars } : {}),
     });
@@ -3743,7 +3764,11 @@ export class Agent {
     }
     if (!profile) return { verdict: "unavailable", reason: "no reviewer model is set in settings" };
     const startedMs = Date.now();
-    const result = await reviewApproval(profile.provider, profile.cfg, request, { signal: activeSignal, timeoutMs: 20_000 });
+    const result = await reviewApproval(profile.provider, profile.cfg, request, {
+      signal: activeSignal,
+      timeoutMs: 20_000,
+      cacheKey: this.promptCacheKey(profile.cfg.model),
+    });
     this.recordReviewUsage(result, Date.now() - startedMs);
     if (!result.ok) return { verdict: "unavailable", reason: result.reason };
     return { verdict: result.approve ? "approve" : "deny", reason: result.reason };
@@ -3991,10 +4016,11 @@ export class Agent {
   }
 
   /**
-   * The one call a goal gets once its budget is spent. No tool is offered and `toolChoice: "none"`
+   * The one call a goal gets once its budget is spent. No tool call may run and `toolChoice: "none"`
    * is sent; whatever tool calls the model answers with are dropped rather than run, and never
-   * enter the transcript. The call is metered like any other, and the goal records which cap
-   * stopped it so the page can say why the work ended.
+   * enter the transcript. The tool list itself stays declared so the cached prefix (which includes
+   * tools) matches the earlier calls in the turn. The call is metered like any other, and the goal
+   * records which cap stopped it so the page can say why the work ended.
    */
   private async runGoalWrapUp(
     goal: NonNullable<ReturnType<typeof readGoal>>,
@@ -4007,9 +4033,11 @@ export class Agent {
     let text = "";
     const startedAt = Date.now();
     try {
-      const reply = await this.provider.chat(sent, [], this.cfg, undefined, {
+      const reply = await this.provider.chat(sent, this.tools(), this.cfg, undefined, {
         toolChoice: "none",
         signal,
+        cacheTail: this.cacheTailFor(contextText, 1),
+        cacheKey: this.promptCacheKey(),
         ...(this.configuredMaxRetries() !== undefined ? { maxRetries: this.configuredMaxRetries() } : {}),
       });
       const took = Date.now() - startedAt;
@@ -4059,6 +4087,8 @@ export class Agent {
       const r = await this.provider.chat(messages, this.tools(), this.cfg, undefined, {
         toolChoice: "none",
         signal: controller.signal,
+        cacheTail: 1,
+        cacheKey: this.promptCacheKey(),
       });
       this.meta.modelCalls++;
       this.meta.outputTokens += r.usage.completionTokens;
@@ -4513,6 +4543,8 @@ export class Agent {
       const cfg = this.summaryCfg();
       const reply = await this.provider.chat(messages, offered, cfg, undefined, {
         signal: controller.signal,
+        cacheTail: this.cacheTailFor(contextText, 1),
+        cacheKey: this.promptCacheKey(cfg.model),
         ...(maxRetries !== undefined ? { maxRetries } : {}),
       });
       // This is a model call the person pays for, even when its answer is unusable. Counting it
@@ -5092,6 +5124,8 @@ export class Agent {
             }, {
               signal: controller.signal,
               mediaLimits: this.mediaLimits(),
+              cacheTail: this.cacheTailFor(contextText, lastStep ? 1 : 0),
+              cacheKey: this.promptCacheKey(),
               ...(lastStep ? { toolChoice: "none" as const } : {}),
               ...(maxRetries !== undefined ? { maxRetries } : {}),
               ...(retryBudgetMs !== undefined ? { retryBudgetMs } : {}),

@@ -77,6 +77,26 @@ npx tsx --test tests/<name>.test.ts   # one file
   earlier releases — workflow steps, builder config, mirror script, update feed and version
   sources. Any repeated bug or blocking release/build failure gets a deterministic test here or in
   its feature suite instead of a prose reminder; the test must fail when the fix is removed.
+- **Harness and cache tests** cover the tool pipeline and error codes
+  (`tests/harness-pipeline.test.ts`), config validation/catalog (`tests/config-validation.test.ts`),
+  session durability (`tests/session-durability.test.ts`), fork boundaries
+  (`tests/fork-boundary.test.ts`), hook isolation (`tests/hooks-isolation.test.ts`), on-demand tool
+  loading (`tests/tool-loading.test.ts`) and prompt caching (`tests/prompt-cache.test.ts`,
+  `tests/provider-extra.test.ts`).
+
+### Quality gates
+
+```bash
+node scripts/run-gates.mjs             # static invariants + core types + config-validation + harness-gates
+node scripts/run-gates.mjs --list      # list gate names and descriptions
+node scripts/perf-gate.mjs             # per-user-path synthetic benchmarks -> .tmp/perf-gate.json
+node scripts/perf-gate.mjs --list      # list benchmark paths
+```
+
+`run-gates.mjs` runs gates one at a time and stops at the first failure; `perf-gate.mjs` runs each
+path in an independent child process with a fixed seed so two runs can be compared.
+`tests/prompt-cache.test.ts` covers the cache-tail marker, Anthropic explicit breakpoints and the
+official-OpenAI-only cache key.
 
 ## Packaging
 

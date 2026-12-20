@@ -31,7 +31,7 @@ import { cn } from "@/lib/utils";
 import { EASE_OUT } from "@/lib/ease";
 import type { KeyDescription, ModelProbe, ProviderProtocol } from "../api";
 import { ProviderLogo } from "./provider-logo";
-import { Field, Input } from "./shared";
+import { ActionButton, Field, Input } from "./shared";
 import { useSettingsStrings } from "./use-settings-strings";
 
 /** The API formats a profile can speak, with the path each one posts to. */
@@ -154,6 +154,12 @@ export interface ProviderChanges {
   confirmKeyRedirect?: boolean;
 }
 
+/** What the last action on a profile said, and whether a probe succeeded. */
+export interface ProviderNote {
+  text: string;
+  ok?: boolean;
+}
+
 export interface ProviderViewProps {
   providers: ProviderViewRow[];
   /** The built-in presets to add from, in the catalogue's order. */
@@ -161,8 +167,8 @@ export interface ProviderViewProps {
   /** The profile whose settings show on the right; `null` shows the catalogue. */
   selectedId: string | null;
   onSelect: (id: string | null) => void;
-  onCreateFromPreset: (preset: ProviderPresetView) => void;
-  onCreateCustom: (draft: { name: string; protocol: ProviderProtocol; apiBase: string; key: string }) => void;
+  onCreateFromPreset: (preset: ProviderPresetView) => Promise<boolean>;
+  onCreateCustom: (draft: { name: string; protocol: ProviderProtocol; apiBase: string; key: string }) => Promise<boolean>;
   /** Resolves once the change is saved and the list re-read; false when the service refused it. */
   onChange: (id: string, changes: ProviderChanges) => Promise<boolean>;
   /** May answer with a promise: a key typed and left is still being written when a button is clicked. */
@@ -170,18 +176,18 @@ export interface ProviderViewProps {
   /** Loads the stored credential on explicit user click so the Eye toggle can reveal saved keys. */
   onRevealKey?: (id: string) => Promise<string>;
   onClearKey: (id: string) => void;
-  onProbe: (id: string) => void;
+  onProbe: (id: string) => Promise<boolean> | void;
   /** Asks one of the profile's models a shortest question and says what came back. */
   onTestModel: (id: string, model: string) => Promise<ModelProbe>;
   /** What the provider and the catalogue know about a model id; `null` when neither knows anything. */
   onLookupModel: (model: string, providerId: string) => Promise<ModelCatalogueEntry | null>;
-  onFetchModels: (id: string) => void;
-  onMakeDefault: (id: string) => void;
-  onDelete: (id: string, withKey: boolean) => void;
+  onFetchModels: (id: string) => Promise<boolean> | void;
+  onMakeDefault: (id: string) => Promise<boolean> | void;
+  onDelete: (id: string, withKey: boolean) => Promise<boolean> | void;
   /** The profile new conversations reach first. */
   defaultId?: string;
   /** What the last action on a profile said, by profile id. */
-  notes: Record<string, string>;
+  notes: Record<string, ProviderNote>;
   /** A failure that is not about one profile. */
   error?: string;
   /** The service's own words when the profiles file cannot be read. */
@@ -283,12 +289,16 @@ export function ProviderView({
         {creating ? (
           <CustomProviderForm
             onCancel={() => setCreating(false)}
-            onCreate={(draft) => { setCreating(false); onCreateCustom(draft); }}
+            onCreate={async (draft) => {
+              const ok = await onCreateCustom(draft);
+              if (ok) setCreating(false);
+              return ok;
+            }}
           />
         ) : selected ? (
           <ProviderDetail
             row={selected}
-            note={notes[selected.id] ?? ""}
+            note={notes[selected.id] ?? null}
             isDefault={selected.id === defaultId}
             onChange={(changes) => onChange(selected.id, changes)}
             onSetKey={(key) => onSetKey(selected.id, key)}
@@ -318,7 +328,7 @@ export function ProviderView({
  */
 function ProviderCatalog({ presets, onPick, onCustom }: {
   presets: ProviderPresetView[];
-  onPick: (preset: ProviderPresetView) => void;
+  onPick: (preset: ProviderPresetView) => Promise<boolean>;
   onCustom: () => void;
 }) {
   const { t } = useSettingsStrings();
@@ -347,17 +357,17 @@ function ProviderCatalog({ presets, onPick, onCustom }: {
           <ChevronRight className="size-icon-s shrink-0 text-tertiary" aria-hidden="true" />
         </Button>
         {shown.map((preset) => (
-          <Button
+          <ActionButton
             key={preset.id}
             variant="outline"
             data-testid={`provider-preset-${preset.id}`}
-            onClick={() => onPick(preset)}
+            onAction={() => onPick(preset)}
             className={card}
           >
             <ProviderLogo logoKey={preset.logoKey} name={preset.name} />
             <span className="min-w-0 flex-1 truncate text-caption">{preset.name}</span>
             <ChevronRight className="size-icon-s shrink-0 text-tertiary" aria-hidden="true" />
-          </Button>
+          </ActionButton>
         ))}
       </div>
       {presets.length > 0 && shown.length === 0 ? (
@@ -472,7 +482,7 @@ function KeyEyeToggle({
 
 /** A profile with nothing preset behind it: the person names it and says where it is. */
 function CustomProviderForm({ onCreate, onCancel }: {
-  onCreate: (draft: { name: string; protocol: ProviderProtocol; apiBase: string; key: string }) => void;
+  onCreate: (draft: { name: string; protocol: ProviderProtocol; apiBase: string; key: string }) => Promise<boolean>;
   onCancel: () => void;
 }) {
   const { t } = useSettingsStrings();
@@ -522,10 +532,10 @@ function CustomProviderForm({ onCreate, onCancel }: {
       </Field>
       <p className="text-caption text-tertiary">{t("providersKeyHint")}</p>
       <div className="flex gap-2">
-        <Button size="sm" data-testid="provider-save" disabled={!ready}
-          onClick={() => onCreate({ name: name.trim(), protocol, apiBase: apiBase.trim(), key: key.trim() })}>
+        <ActionButton size="sm" data-testid="provider-save" disabled={!ready}
+          onAction={() => onCreate({ name: name.trim(), protocol, apiBase: apiBase.trim(), key: key.trim() })}>
           {t("providersSave")}
-        </Button>
+        </ActionButton>
         <Button variant="ghost" size="sm" onClick={onCancel}>{t("providersCancel")}</Button>
       </div>
     </div>
@@ -555,18 +565,18 @@ function ProviderDetail({
   onDelete,
 }: {
   row: ProviderViewRow;
-  note: string;
+  note: ProviderNote | null;
   isDefault: boolean;
   onChange: (changes: ProviderChanges) => Promise<boolean>;
   onSetKey: (key: string) => void;
   onRevealKey?: () => Promise<string>;
   onClearKey: () => void;
-  onProbe: () => void;
+  onProbe: () => Promise<boolean> | void;
   onTestModel: (model: string) => Promise<ModelProbe>;
   onLookupModel: (model: string, providerId: string) => Promise<ModelCatalogueEntry | null>;
-  onFetchModels: () => void;
-  onMakeDefault: () => void;
-  onDelete: (withKey: boolean) => void;
+  onFetchModels: () => Promise<boolean> | void;
+  onMakeDefault: () => Promise<boolean> | void;
+  onDelete: (withKey: boolean) => Promise<boolean> | void;
 }) {
   const { t } = useSettingsStrings();
   const reduce = useReducedMotion();
@@ -670,7 +680,10 @@ function ProviderDetail({
     }
   };
   /** A probe or a model list must not run against the key that is still being written. */
-  const afterKey = (work: () => void) => () => { void keySave.current.then(work); };
+  const afterKey = (work: () => Promise<boolean> | void) => async (): Promise<boolean> => {
+    await keySave.current;
+    return (await work()) !== false;
+  };
   /** The run of a test each model's answer belongs to; editing or removing the model makes its run stale. */
   const testRuns = useRef<Record<string, number>>({});
   /** The timer that takes a successful answer away; a new test for the model replaces it. */
@@ -745,17 +758,19 @@ function ProviderDetail({
   const choices = defaultModel && !offered.some((model) => model.id === defaultModel)
     ? [...offered, { id: defaultModel, enabled: false }]
     : offered;
-  const saveModel = (model: ProviderModelView, previous?: string) => {
+  const saveModel = async (model: ProviderModelView, previous?: string): Promise<boolean> => {
     const next = previous
       ? models.map((item) => (item.id === previous ? model : item))
       : [...models, model];
     // A default that was renamed follows the model it named.
     const renamed = previous !== undefined && previous !== model.id && previous === defaultModel;
-    onChange({ models: next, ...(renamed ? { defaultModel: model.id } : {}) });
+    const ok = await onChange({ models: next, ...(renamed ? { defaultModel: model.id } : {}) });
+    if (!ok) return false;
     // What a test said was about the model as it was. An edited model starts with no result, so
     // the row shows what is saved and nothing else.
     forgetTests(previous !== undefined && previous !== model.id ? [model.id, previous] : [model.id]);
     setEditing(null);
+    return true;
   };
   /** The ids with `id` put where `target` is; the order as it is when either is not in the list. */
   const movedOrder = (id: string, target: string): string[] => {
@@ -906,13 +921,13 @@ function ProviderDetail({
         </div>
         <div className="flex shrink-0 items-center gap-2">
           {!isDefault ? (
-            <Button variant="outline" size="sm" className="h-7 px-2.5 text-caption" onClick={onMakeDefault}>
+            <ActionButton variant="outline" size="sm" className="h-7 px-2.5 text-caption" onAction={onMakeDefault}>
               {t("providersMakeDefault")}
-            </Button>
+            </ActionButton>
           ) : null}
-          <Button variant="outline" size="sm" className="h-7 px-2.5 text-caption" data-testid="provider-test" onClick={afterKey(onProbe)}>
+          <ActionButton variant="outline" size="sm" className="h-7 px-2.5 text-caption" data-testid="provider-test" onAction={afterKey(onProbe)}>
             {t("providersProbe")}
-          </Button>
+          </ActionButton>
           <Switch
             checked={row.enabled !== false}
             onCheckedChange={(enabled) => onChange({ enabled })}
@@ -947,19 +962,37 @@ function ProviderDetail({
           </DropdownMenu>
         </div>
       </header>
-      {note ? <p data-testid="provider-note" className="text-caption text-tertiary">{note}</p> : null}
+      {note?.text ? (
+        <p
+          data-testid="provider-note"
+          data-note-ok={note.ok === undefined ? undefined : note.ok ? "true" : "false"}
+          className={cn(
+            "text-caption",
+            note.ok === true ? "text-pen-green" : note.ok === false ? "text-pen-pink" : "text-tertiary",
+          )}
+        >
+          {note.text}
+        </p>
+      ) : null}
 
       {askDelete ? (
         <div className="flex flex-wrap items-center gap-2 rounded-md border border-border px-3 py-2" data-testid="provider-delete-ask">
           <span className="text-caption text-muted-foreground">{t("providersDeleteAsk")}</span>
           <Button variant="ghost" size="sm" onClick={() => setAskDelete(false)}>{t("providersCancel")}</Button>
-          <Button variant="secondary" size="sm" data-testid="provider-delete-keep" onClick={() => { setAskDelete(false); onDelete(false); }}>
+          <ActionButton variant="secondary" size="sm" data-testid="provider-delete-keep" onAction={async () => {
+            const ok = await onDelete(false);
+            if (ok !== false) setAskDelete(false);
+            return ok;
+          }}>
             {t("providersDelete")}
-          </Button>
-          <Button variant="outline" size="sm" data-testid="provider-delete-with-key" className="text-destructive"
-            onClick={() => { setAskDelete(false); onDelete(true); }}>
+          </ActionButton>
+          <ActionButton variant="outline" size="sm" data-testid="provider-delete-with-key" className="text-destructive" onAction={async () => {
+            const ok = await onDelete(true);
+            if (ok !== false) setAskDelete(false);
+            return ok;
+          }}>
             {t("providersDeleteWithKey")}
-          </Button>
+          </ActionButton>
         </div>
       ) : null}
 
@@ -1058,7 +1091,9 @@ function ProviderDetail({
         <div className="flex items-center justify-between gap-2">
           <h4 className="text-caption text-muted-foreground">{t("providersModelsTitle")}</h4>
           <div className="flex items-center gap-1">
-            <Button variant="ghost" size="sm" data-testid="provider-fetch-models" onClick={afterKey(onFetchModels)}>
+            {/* Fetching opens a dialog with the result; the list itself is the feedback, so the
+                button stays a plain action without a running/success label swap. */}
+            <Button variant="ghost" size="sm" data-testid="provider-fetch-models" onClick={() => { void afterKey(onFetchModels)(); }}>
               {t("providersModels")}
             </Button>
             <Button variant="secondary" size="sm" data-testid="provider-add-model" onClick={() => setEditing("new")}>
@@ -1325,7 +1360,7 @@ function ModelDialog({ initial, listed, protocol, onLookup, onSave, onCancel }: 
   /** The API format the profile speaks: only two of them can search on the provider's own side. */
   protocol: ProviderProtocol;
   onLookup: (model: string) => Promise<ModelCatalogueEntry | null>;
-  onSave: (model: ProviderModelView) => void;
+  onSave: (model: ProviderModelView) => Promise<boolean> | void;
   onCancel: () => void;
 }) {
   const { t } = useSettingsStrings();
@@ -1439,7 +1474,7 @@ function ModelDialog({ initial, listed, protocol, onLookup, onSave, onCancel }: 
         // A column of three: the title and the actions stay on the card and only the fields
         // between them scroll, so nothing slides under the close control and the card never grows
         // past the window.
-        className="flex max-h-[min(32rem,calc(100dvh-6rem))] w-full max-w-lg flex-col border border-border bg-card p-0 shadow-elevation-high"
+        className="flex max-h-[min(46rem,calc(100dvh-7rem))] w-full max-w-lg flex-col border border-border bg-card p-0 shadow-elevation-high"
       >
         <div className="shrink-0 px-5 pt-5 pb-3 pr-14">
           <h3 className="text-subtitle font-medium text-foreground">{initial ? t("providersEditModel") : t("providersAddModel")}</h3>
@@ -1522,10 +1557,10 @@ function ModelDialog({ initial, listed, protocol, onLookup, onSave, onCancel }: 
             </div>
           ) : null}
         </div>
-        <div className="flex shrink-0 justify-end gap-2 px-5 py-4">
+        <div className="flex shrink-0 justify-end gap-2 border-t border-border px-5 py-4">
           <Button variant="ghost" size="sm" onClick={onCancel}>{t("providersCancel")}</Button>
-          <Button size="sm" data-testid="provider-model-save" disabled={!ready}
-            onClick={() => onSave({
+          <ActionButton size="sm" data-testid="provider-model-save" disabled={!ready}
+            onAction={() => onSave({
               id: name,
               contextWindow: contextTokens,
               maxOutput: outputTokens,
@@ -1545,7 +1580,7 @@ function ModelDialog({ initial, listed, protocol, onLookup, onSave, onCancel }: 
               nativeSearch: SEARCHES_ITSELF_PROTOCOLS.has(protocol) && nativeSearch,
             })}>
             {t("providersSave")}
-          </Button>
+          </ActionButton>
         </div>
       </CenterMorphModalContent>
     </CenterMorphModal>

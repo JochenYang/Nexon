@@ -19,7 +19,7 @@ import {
 } from "../../components/task-runner-shared";
 import { api, type ProjectGroup, type ScheduleLedgerRow, type ScheduleRow } from "../../api";
 import { useI18n } from "../../i18n";
-import { Card, Empty, Field, Input, Row } from "../shared";
+import { ActionButton, Card, Empty, Field, Input, Row } from "../shared";
 import { useSettingsStrings } from "../use-settings-strings";
 
 type Mode = "cron" | "every";
@@ -48,6 +48,7 @@ export function SchedulesPage({ projects = [] }: { projects?: ProjectGroup[] }) 
   const [error, setError] = useState("");
   const [historyOpen, setHistoryOpen] = useState<string | null>(null);
   const [historyRows, setHistoryRows] = useState<Record<string, ScheduleLedgerRow[]>>({});
+  const [historyLoading, setHistoryLoading] = useState<string | null>(null);
   const [started, setStarted] = useState<string[]>([]);
   const rowsRef = useRef<ScheduleRow[]>([]);
 
@@ -64,11 +65,14 @@ export function SchedulesPage({ projects = [] }: { projects?: ProjectGroup[] }) 
   }, []);
 
   const loadHistory = useCallback(async (id: string) => {
+    setHistoryLoading(id);
     try {
       const data = await api.scheduleHistory(id, 20);
       setHistoryRows((cur) => ({ ...cur, [id]: data.history }));
     } catch {
       // keep previous view
+    } finally {
+      setHistoryLoading((current) => (current === id ? null : current));
     }
   }, []);
 
@@ -97,7 +101,7 @@ export function SchedulesPage({ projects = [] }: { projects?: ProjectGroup[] }) 
   const messageOf = (failure: unknown) => (failure instanceof Error ? failure.message : String(failure));
   const note = (id: string, text: string) => setNotes((current) => ({ ...current, [id]: text }));
 
-  const run = async (id: string, work: () => Promise<string>) => {
+  const run = async (id: string, work: () => Promise<string>): Promise<boolean> => {
     let failure: unknown = null;
     try {
       note(id, await work());
@@ -105,8 +109,10 @@ export function SchedulesPage({ projects = [] }: { projects?: ProjectGroup[] }) 
       note(id, "");
       failure = err;
     }
-    if (await reload()) setError(failure === null ? "" : messageOf(failure));
+    const reloaded = await reload();
+    if (reloaded) setError(failure === null ? "" : messageOf(failure));
     if (historyOpen === id) void loadHistory(id);
+    return failure === null && reloaded;
   };
 
   const openEdit = (row: ScheduleRow) => {
@@ -125,7 +131,7 @@ export function SchedulesPage({ projects = [] }: { projects?: ProjectGroup[] }) 
     setEditing(true);
   };
 
-  const submitForm = async () => {
+  const submitForm = async (): Promise<boolean> => {
     let failure: unknown = null;
     try {
       const minutes = Number(form.minutes);
@@ -144,7 +150,9 @@ export function SchedulesPage({ projects = [] }: { projects?: ProjectGroup[] }) 
     } catch (err) {
       failure = err;
     }
-    if (await reload()) setError(failure === null ? "" : messageOf(failure));
+    const reloaded = await reload();
+    if (reloaded) setError(failure === null ? "" : messageOf(failure));
+    return failure === null && reloaded;
   };
 
   const cadence = (row: ScheduleRow): string =>
@@ -198,24 +206,24 @@ export function SchedulesPage({ projects = [] }: { projects?: ProjectGroup[] }) 
                   })}
                 />
                 {isRunning ? (
-                  <Button
+                  <ActionButton
                     variant="outline"
                     size="sm"
                     data-testid="schedule-stop"
-                    onClick={() => void run(row.id, async () => {
+                    onAction={() => run(row.id, async () => {
                       await api.stopSchedule(row.id);
                       return zh ? "已发送停止信号" : "Stop requested";
                     })}
                   >
                     <Square className="size-3 fill-current" aria-hidden="true" />
                     <span>{zh ? "停止" : "Stop"}</span>
-                  </Button>
+                  </ActionButton>
                 ) : (
-                  <Button
+                  <ActionButton
                     variant="ghost"
                     size="sm"
                     data-testid="schedule-run"
-                    onClick={() => void run(row.id, async () => {
+                    onAction={() => run(row.id, async () => {
                       const answer = await api.runSchedule(row.id);
                       if (answer.started) setStarted((cur) => (cur.includes(row.id) ? cur : [...cur, row.id]));
                       if (answer.skipped) return t("scheduleSkipped");
@@ -224,7 +232,7 @@ export function SchedulesPage({ projects = [] }: { projects?: ProjectGroup[] }) 
                   >
                     <Play className="size-3.5" aria-hidden="true" />
                     <span>{t("scheduleRun")}</span>
-                  </Button>
+                  </ActionButton>
                 )}
                 <Button
                   variant="ghost"
@@ -241,6 +249,7 @@ export function SchedulesPage({ projects = [] }: { projects?: ProjectGroup[] }) 
                   size="icon"
                   className={cn("size-7 rounded-md", showHistory && "bg-sidebar-accent text-foreground")}
                   aria-label={zh ? "运行记录" : "Run history"}
+                  aria-busy={historyLoading === row.id}
                   data-testid="schedule-history"
                   onClick={() => {
                     if (showHistory) {
@@ -251,7 +260,9 @@ export function SchedulesPage({ projects = [] }: { projects?: ProjectGroup[] }) 
                     void loadHistory(row.id);
                   }}
                 >
-                  <History className="size-3.5" aria-hidden="true" />
+                  {historyLoading === row.id
+                    ? <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                    : <History className="size-3.5" aria-hidden="true" />}
                 </Button>
                 <Button
                   variant="ghost"
@@ -280,19 +291,19 @@ export function SchedulesPage({ projects = [] }: { projects?: ProjectGroup[] }) 
               <div className="flex items-center gap-2" data-testid="schedule-delete-ask">
                 <span className="text-caption text-muted-foreground">{t("scheduleDeleteAsk")}</span>
                 <Button variant="ghost" size="sm" onClick={() => setAskDelete(null)}>{t("providersCancel")}</Button>
-                <Button
+                <ActionButton
                   variant="outline"
                   size="sm"
                   className="text-destructive"
                   data-testid="schedule-delete-confirm"
-                  onClick={() => void run(row.id, async () => {
+                  onAction={() => run(row.id, async () => {
                     await api.deleteSchedule(row.id);
                     setAskDelete(null);
                     return "";
                   })}
                 >
                   {t("providersDelete")}
-                </Button>
+                </ActionButton>
               </div>
             ) : null}
 
@@ -397,7 +408,7 @@ export function SchedulesPage({ projects = [] }: { projects?: ProjectGroup[] }) 
             </div>
           </div>
           <div className="flex gap-2">
-            <Button size="sm" data-testid="schedule-save" onClick={() => void submitForm()}>{t("providersSave")}</Button>
+            <ActionButton size="sm" data-testid="schedule-save" onAction={submitForm}>{t("providersSave")}</ActionButton>
             <Button
               variant="ghost"
               size="sm"

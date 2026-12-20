@@ -1370,6 +1370,8 @@ export interface Settings {
   reasoning_effort?: string | null;
   /** plan | confirm | autonomous | full: the permission mode a scheduled run gets. Absent means autonomous. */
   scheduled_mode?: string | null;
+  /** plan | confirm | autonomous | full: the permission mode a new conversation starts in. Absent means confirm. */
+  default_mode?: string | null;
   /** Id of the shell a new terminal tab starts (one of `listShells()`); absent means the first one found. */
   terminal_shell?: string | null;
   /** Whether Nexon's own coloured prompt is shown; absent or true means shown. */
@@ -1463,7 +1465,7 @@ export interface Settings {
 
 const SETTINGS_KEYS = new Set([
   "notify", "notify_tasks", "notify_sound", "web_theme", "progress_updates", "next_question", "prompt_prediction",
-  "model", "provider", "worker_model", "worker_provider", "worker_effort", "language", "reasoning_effort", "scheduled_mode",
+  "model", "provider", "worker_model", "worker_provider", "worker_effort", "language", "reasoning_effort", "scheduled_mode", "default_mode",
   "terminal_shell", "terminal_prompt", "auto_compact", "auto_compact_threshold", "model_max_retries", "model_retry_budget_s", "search_url", "websearch_enabled", "disabled_tools",
   "loop_guard", "read_before_write",
   "tool_window_freeze", "compact_model", "tool_inline_limit",

@@ -21,6 +21,7 @@ import {
   resolveMaxRetries,
   resolveReasoning,
   retryBudgetExceeded,
+  supportsPromptCacheKey,
   toolArguments,
   waitForRetry,
   wireReasoningEffort,
@@ -686,11 +687,13 @@ export class OpenAIResponsesProvider implements Provider {
     stream: boolean,
   ): Block {
     const converted = convertInput(messages);
+    const base = (this.baseUrl ?? cfg.apiBase).replace(/\/$/, "");
     const body: Block = {
       model: this.model && this.model !== "" ? this.model : cfg.model,
       input: converted.input,
     };
     if (converted.instructions) body.instructions = converted.instructions;
+    if (opts?.cacheKey && supportsPromptCacheKey(base)) body.prompt_cache_key = opts.cacheKey;
 
     const mappedTools = convertTools(tools);
     // The server tool is declared next to the client's own; the API runs it itself, so it never

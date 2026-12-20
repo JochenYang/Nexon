@@ -1377,6 +1377,9 @@ export class WebHub {
         next_question: s.prompt_prediction === true ? false : (s.next_question ?? false),
         prompt_prediction: s.prompt_prediction === true,
         language: s.language ?? "system",
+        default_mode: s.default_mode === "plan" || s.default_mode === "confirm" || s.default_mode === "autonomous" || s.default_mode === "full"
+          ? s.default_mode
+          : "confirm",
         reasoning_effort: s.reasoning_effort ?? cfg.reasoningEffort ?? "",
         model: cfg.model,
         provider: defaultProvider,
@@ -1521,6 +1524,10 @@ export class WebHub {
       this.trustOpenedFolder(workdir);
     }
     const record = this.store.create(workdir, worktree ? worktree.project : cwd === null ? null : workdir);
+    const defaultMode = loadSettings(this.store.home).default_mode;
+    if (defaultMode === "plan" || defaultMode === "confirm" || defaultMode === "autonomous" || defaultMode === "full") {
+      this.store.patch(record.id, { mode: defaultMode });
+    }
     if (worktree) this.store.patch(record.id, { worktree: true, worktree_branch: worktree.branch });
     if (opts.sshConnectionId !== undefined) {
       this.store.patch(record.id, {
@@ -3524,6 +3531,13 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
         return json(res, 400, { error: errorText(err) });
       }
       saveSettings({ enabled_skills: names }, hub.store.home);
+      return json(res, 200, hub.settings());
+    }
+    if (key === "default_mode") {
+      if (value !== null && value !== "plan" && value !== "confirm" && value !== "autonomous" && value !== "full") {
+        return json(res, 400, { error: "The default permission mode must be plan, confirm, autonomous, full, or null." });
+      }
+      saveSettings({ default_mode: value }, hub.store.home);
       return json(res, 200, hub.settings());
     }
     if (!allowed.has(key)) return json(res, 400, { error: `${key} cannot be set here.` });
@@ -5633,7 +5647,11 @@ async function workbenchGet(res: http.ServerResponse, hub: WebHub, action: strin
     }
     return json(res, 200, gitOps.review(cwd, source));
   }
-  if (action === "git-graph") return json(res, 200, gitOps.graph(cwd));
+  if (action === "git-commits") {
+    const maxCount = Number(q.get("max") ?? 50);
+    const skip = Number(q.get("skip") ?? 0);
+    return json(res, 200, gitOps.commitGraph(cwd, maxCount, skip));
+  }
   if (action === "git-diff") {
     const target = q.get("path");
     return json(res, 200, {

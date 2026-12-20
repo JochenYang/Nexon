@@ -424,6 +424,8 @@ export interface ReviewOptions {
   maxChars?: number;
   /** Ask in the structured proactive-advisor shape (`CLEAR` or `HIT: <category>`). */
   advisor?: boolean;
+  /** Stable cache routing key for automatic-cache providers, when the endpoint accepts one. */
+  cacheKey?: string;
 }
 
 /**
@@ -505,7 +507,11 @@ export async function runReview(
     { role: "user", content: reviewerContent(provider, blocks, images, notes) },
   ];
   try {
-    const reply = await withTimeout(provider.chat(messages, [], config, undefined, options.signal ? { signal: options.signal } : undefined), options.timeoutMs ?? 120_000, options.signal);
+    const chatOpts: Parameters<Provider["chat"]>[4] = {
+      ...(options.signal ? { signal: options.signal } : {}),
+      ...(options.cacheKey ? { cacheKey: options.cacheKey } : {}),
+    };
+    const reply = await withTimeout(provider.chat(messages, [], config, undefined, chatOpts), options.timeoutMs ?? 120_000, options.signal);
     return parseVerdict(reply);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -573,7 +579,7 @@ export async function reviewApproval(
   provider: Provider,
   config: Parameters<Provider["chat"]>[2],
   request: ApprovalReviewRequest,
-  options: { signal?: AbortSignal; timeoutMs?: number } = {},
+  options: { signal?: AbortSignal; timeoutMs?: number; cacheKey?: string } = {},
 ): Promise<ApprovalReviewResult> {
   const escapeData = (value: string): string => value
     .replace(/&/g, "&amp;")
@@ -607,7 +613,11 @@ export async function reviewApproval(
     { role: "system", content: APPROVAL_PROMPT },
     { role: "user", content: lines.join("\n\n") },
   ];
-  const opts: Parameters<Provider["chat"]>[4] = { toolChoice: "none", ...(options.signal ? { signal: options.signal } : {}) };
+  const opts: Parameters<Provider["chat"]>[4] = {
+    toolChoice: "none",
+    ...(options.signal ? { signal: options.signal } : {}),
+    ...(options.cacheKey ? { cacheKey: options.cacheKey } : {}),
+  };
   try {
     const reply = await withTimeout(provider.chat(messages, [], config, undefined, opts), options.timeoutMs ?? 20_000, options.signal);
     return parseApprovalVerdict(reply);
