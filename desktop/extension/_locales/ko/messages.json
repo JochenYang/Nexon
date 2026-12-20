@@ -1,0 +1,76 @@
+{
+  "extDescription": {
+    "message": "공유한 Chrome 또는 Edge 탭을 Nexon에서 사용할 수 있도록 합니다."
+  },
+  "extTitle": {
+    "message": "Nexon"
+  },
+  "statusConnecting": {
+    "message": "연결 중…"
+  },
+  "statusConnected": {
+    "message": "연결됨"
+  },
+  "statusDisconnected": {
+    "message": "연결 안 됨"
+  },
+  "statusUnavailable": {
+    "message": "확장 프로그램 오류"
+  },
+  "sharedTabLabel": {
+    "message": "공유된 탭"
+  },
+  "noSharedTab": {
+    "message": "Nexon과 공유된 탭이 없습니다."
+  },
+  "sharedTabFallback": {
+    "message": "공유된 탭"
+  },
+  "shareCurrentTab": {
+    "message": "현재 탭 공유"
+  },
+  "alreadySharedTab": {
+    "message": "현재 탭 공유됨"
+  },
+  "stopSharing": {
+    "message": "공유 중지"
+  },
+  "reconnect": {
+    "message": "다시 연결"
+  },
+  "reconnecting": {
+    "message": "연결 중…"
+  },
+  "errAppNotRunning": {
+    "message": "Nexon 데스크톱 앱이 실행되고 있지 않습니다."
+  },
+  "errBridgeRefused": {
+    "message": "Nexon이 이 확장 프로그램을 거부했습니다 ($DETAIL$).",
+    "placeholders": {
+      "detail": {
+        "content": "$1"
+      }
+    }
+  },
+  "errNoToken": {
+    "message": "Nexon에서 세션 토큰을 반환하지 않았습니다."
+  },
+  "errSocketFailed": {
+    "message": "Nexon 연결을 열 수 없습니다."
+  },
+  "errNoActiveTab": {
+    "message": "이 창에 활성 탭이 없습니다."
+  },
+  "errRestrictedTab": {
+    "message": "브라우저 내부 페이지는 공유할 수 없습니다."
+  },
+  "errShareFailed": {
+    "message": "이 탭을 공유할 수 없습니다."
+  },
+  "errReconnectFailed": {
+    "message": "다시 연결하지 못했습니다."
+  },
+  "errWorkerUnavailable": {
+    "message": "확장 프로그램 백그라운드 워커에 연결할 수 없습니다."
+  }
+}

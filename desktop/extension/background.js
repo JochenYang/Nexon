@@ -9,10 +9,40 @@ const TOKEN_HEADER = "X-Nexon-Token";
 /** Active per-port connections so Chrome stays paired even if multiple Nexon instances run. */
 const connections = new Map();
 let lastError = "";
+let lastErrorCode = "";
 let browserName = navigator.userAgent.includes("Edg/") ? "edge" : "chrome";
 let discoverTimer = null;
 let heartbeatTimer = null;
 let startPromise = null;
+
+function errorText(error) {
+  return error instanceof Error ? error.message : String(error ?? "");
+}
+
+function setLastError(code, message) {
+  lastErrorCode = code || "";
+  lastError = message ? String(message) : "";
+}
+
+function notifyPopup() {
+  try {
+    const maybe = chrome.runtime.sendMessage({ type: "state_changed" });
+    if (maybe && typeof maybe.catch === "function") maybe.catch(() => {});
+  } catch {
+    // Popup is closed most of the time.
+  }
+}
+
+function isShareableUrl(url) {
+  if (!url) return true;
+  return !/^(chrome|edge|devtools|chrome-extension|moz-extension|view-source|about):/i.test(String(url));
+}
+
+function bridgeError(code, message) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
 
 async function probePort(port) {
   try {
@@ -30,8 +60,12 @@ async function probePort(port) {
 
 async function discoverPorts() {
   const foundPorts = [];
-  for (let at = 0; at < PORTS.length; at += 16) {
-    const batch = PORTS.slice(at, at + 16);
+  const candidates = PORTS.filter((port) => {
+    const existing = connections.get(port);
+    return !(existing?.socketOpen && existing.socket?.readyState === WebSocket.OPEN);
+  });
+  for (let at = 0; at < candidates.length; at += 16) {
+    const batch = candidates.slice(at, at + 16);
     const found = await Promise.all(batch.map((port) => probePort(port)));
     for (const port of found) {
       if (port !== null) foundPorts.push(port);
@@ -47,12 +81,12 @@ async function registerPort(port) {
     body: JSON.stringify({ browser: browserName, version: chrome.runtime.getManifest().version }),
     signal: AbortSignal.timeout(5000),
   });
-  if (!response.ok) throw new Error(`Nexon bridge refused this extension (HTTP ${response.status})`);
+  if (!response.ok) throw bridgeError("bridge_refused", `HTTP ${response.status}`);
   const data = await response.json();
   const token = String(data.token || "");
-  if (!token) throw new Error("Nexon bridge returned no session token");
+  if (!token) throw bridgeError("no_token", "Nexon bridge returned no session token");
   const opened = await connectSocket(port, token);
-  if (!opened) throw new Error("Nexon bridge WebSocket did not open");
+  if (!opened) throw bridgeError(lastErrorCode || "socket_failed", lastError || "Nexon bridge WebSocket did not open");
   return true;
 }
 
@@ -488,7 +522,9 @@ function connectSocket(port, token) {
       if (message?.type === "hello_ack") {
         clearTimeout(timer);
         state.socketOpen = true;
+        setLastError("", "");
         resetWorkerIdleTimer();
+        notifyPopup();
         finish(true);
         return;
       }
@@ -512,9 +548,10 @@ function connectSocket(port, token) {
       }
       if (message?.type === "error") {
         clearTimeout(timer);
-        lastError = String(message.note || "bridge rejected this extension");
+        setLastError("bridge_refused", String(message.note || "bridge rejected this extension"));
         if (connections.get(port) === state) connections.delete(port);
         ws.close();
+        notifyPopup();
         finish(false);
       }
     };
@@ -527,9 +564,13 @@ function connectSocket(port, token) {
       clearTimeout(timer);
       state.socketOpen = false;
       if (connections.get(port) === state) connections.delete(port);
+      notifyPopup();
       finish(false);
+      if (state.suppressed || startPromise) return;
       if (discoverTimer) clearTimeout(discoverTimer);
-      discoverTimer = setTimeout(() => { void start().catch((error) => { lastError = String(error); }); }, 2000);
+      discoverTimer = setTimeout(() => {
+        void start().catch((error) => { setLastError(error?.code || "", errorText(error)); });
+      }, 2000);
     };
   });
 }
@@ -541,9 +582,18 @@ async function start() {
   }
   if (startPromise) return startPromise;
   startPromise = (async () => {
-    const ports = await discoverPorts();
-    if (ports.length === 0) throw new Error("Nexon desktop app is not running");
+    notifyPopup();
     let connectedAny = false;
+    for (const entry of connections.values()) {
+      if (entry?.socketOpen && entry.socket?.readyState === WebSocket.OPEN) connectedAny = true;
+    }
+    const ports = await discoverPorts();
+    if (ports.length === 0 && !connectedAny) {
+      const err = bridgeError("app_not_running", "Nexon desktop app is not running");
+      setLastError(err.code, err.message);
+      throw err;
+    }
+    let attemptError = null;
     for (const port of ports) {
       const existing = connections.get(port);
       if (existing?.socketOpen && existing.socket?.readyState === WebSocket.OPEN) { connectedAny = true; continue; }
@@ -551,18 +601,27 @@ async function start() {
         await registerPort(port);
         connectedAny = true;
       } catch (error) {
-        lastError = String(error);
+        attemptError = error;
+        setLastError(error?.code || "", errorText(error));
       }
     }
-    if (!connectedAny) throw new Error(lastError || "Nexon bridge refused this extension");
-    lastError = "";
+    if (!connectedAny) {
+      const code = attemptError?.code || lastErrorCode || "bridge_refused";
+      const message = attemptError ? errorText(attemptError) : (lastError || "Nexon bridge refused this extension");
+      setLastError(code, message);
+      throw bridgeError(code, message);
+    }
+    setLastError("", "");
     return true;
-  })().finally(() => { startPromise = null; });
+  })().finally(() => {
+    startPromise = null;
+    notifyPopup();
+  });
   return startPromise;
 }
 
-chrome.runtime.onInstalled.addListener(() => { void start().catch((error) => { lastError = String(error); }); });
-chrome.runtime.onStartup.addListener(() => { void start().catch((error) => { lastError = String(error); }); });
+chrome.runtime.onInstalled.addListener(() => { void start().catch((error) => { setLastError(error?.code || "", errorText(error)); }); });
+chrome.runtime.onStartup.addListener(() => { void start().catch((error) => { setLastError(error?.code || "", errorText(error)); }); });
 // Backup wake-up every 30s (Chrome minimum MV3 alarm period) if the worker suspends.
 try {
   chrome.alarms.create("nexon-keepalive", { periodInMinutes: 0.5 });
@@ -577,7 +636,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
     }
   }
   resetWorkerIdleTimer();
-  void start().catch((error) => { lastError = String(error); });
+  void start().catch((error) => { setLastError(error?.code || "", errorText(error)); });
 });
 chrome.tabs.onActivated.addListener(() => {
   if (connections.size === 0 && !startPromise) void start().catch(() => {});
@@ -585,11 +644,19 @@ chrome.tabs.onActivated.addListener(() => {
 chrome.windows?.onFocusChanged?.addListener(() => {
   if (connections.size === 0 && !startPromise) void start().catch(() => {});
 });
-void start().catch((error) => { lastError = String(error); });
+void start().catch((error) => { setLastError(error?.code || "", errorText(error)); });
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
   const current = await controlledTabId();
-  if (current === tabId) await chrome.storage.local.remove("controlledTabId");
+  if (current === tabId) {
+    await chrome.storage.local.remove("controlledTabId");
+    notifyPopup();
+  }
+});
+chrome.tabs.onUpdated?.addListener(async (tabId, changeInfo) => {
+  if (!changeInfo.title && !changeInfo.url) return;
+  const current = await controlledTabId();
+  if (current === tabId) notifyPopup();
 });
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
@@ -597,38 +664,64 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (message?.type === "status") {
       let tab = null;
       const id = await controlledTabId();
-      if (id !== null) tab = await chrome.tabs.get(id).catch(() => null);
+      if (id !== null) {
+        tab = await chrome.tabs.get(id).catch(() => null);
+        if (!tab) await chrome.storage.local.remove("controlledTabId");
+      }
+      const [active] = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => []);
       const activePorts = [...connections.values()].filter((c) => c.socketOpen).map((c) => c.port);
       sendResponse({
         connected: activePorts.length > 0,
+        connecting: Boolean(startPromise),
         port: activePorts[0] ?? null,
         ports: activePorts,
         browser: browserName,
         controlledTab: tab ? { id: tab.id, title: tab.title, url: tab.url } : null,
+        activeTab: active && Number.isInteger(active.id)
+          ? { id: active.id, shareable: isShareableUrl(active.url) }
+          : null,
         error: lastError,
+        errorCode: lastErrorCode,
       });
       return;
     }
     if (message?.type === "share") {
       const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
-      if (!active || !Number.isInteger(active.id)) { sendResponse({ ok: false, note: "no active tab" }); return; }
+      if (!active || !Number.isInteger(active.id)) {
+        sendResponse({ ok: false, errorCode: "no_active_tab", note: "no active tab" });
+        return;
+      }
+      if (!isShareableUrl(active.url)) {
+        sendResponse({ ok: false, errorCode: "restricted_tab", note: "browser internal pages cannot be shared" });
+        return;
+      }
       await setControlledTab(active.id);
+      notifyPopup();
       sendResponse({ ok: true, tab: { id: active.id, title: active.title, url: active.url } });
       return;
     }
     if (message?.type === "stop") {
       await chrome.storage.local.remove("controlledTabId");
+      notifyPopup();
       sendResponse({ ok: true });
       return;
     }
     if (message?.type === "reconnect") {
       if (startPromise) { try { await startPromise; } catch { /* settled */ } }
-      for (const entry of connections.values()) { try { entry.socket?.close(); } catch { /* closed */ } }
+      for (const entry of connections.values()) {
+        entry.suppressed = true;
+        try { entry.socket?.close(); } catch { /* closed */ }
+      }
       connections.clear();
-      try { await start(); sendResponse({ ok: true }); } catch (error) { sendResponse({ ok: false, note: String(error) }); }
+      try {
+        await start();
+        sendResponse({ ok: true });
+      } catch (error) {
+        sendResponse({ ok: false, errorCode: error?.code || lastErrorCode || "", note: errorText(error) });
+      }
       return;
     }
     sendResponse({ ok: false, note: "unknown message" });
-  })().catch((error) => sendResponse({ ok: false, note: String(error) }));
+  })().catch((error) => sendResponse({ ok: false, errorCode: error?.code || "", note: errorText(error) }));
   return true;
 });

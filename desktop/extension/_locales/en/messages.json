@@ -1,0 +1,76 @@
+{
+  "extDescription": {
+    "message": "Let Nexon use a shared Chrome or Edge tab."
+  },
+  "extTitle": {
+    "message": "Nexon"
+  },
+  "statusConnecting": {
+    "message": "Connecting…"
+  },
+  "statusConnected": {
+    "message": "Connected"
+  },
+  "statusDisconnected": {
+    "message": "Not connected"
+  },
+  "statusUnavailable": {
+    "message": "Extension error"
+  },
+  "sharedTabLabel": {
+    "message": "Shared tab"
+  },
+  "noSharedTab": {
+    "message": "No tab is shared with Nexon."
+  },
+  "sharedTabFallback": {
+    "message": "Shared tab"
+  },
+  "shareCurrentTab": {
+    "message": "Share current tab"
+  },
+  "alreadySharedTab": {
+    "message": "Current tab shared"
+  },
+  "stopSharing": {
+    "message": "Stop sharing"
+  },
+  "reconnect": {
+    "message": "Reconnect"
+  },
+  "reconnecting": {
+    "message": "Connecting…"
+  },
+  "errAppNotRunning": {
+    "message": "Nexon desktop app is not running."
+  },
+  "errBridgeRefused": {
+    "message": "Nexon refused this extension ($DETAIL$).",
+    "placeholders": {
+      "detail": {
+        "content": "$1"
+      }
+    }
+  },
+  "errNoToken": {
+    "message": "Nexon returned no session token."
+  },
+  "errSocketFailed": {
+    "message": "Could not open connection to Nexon."
+  },
+  "errNoActiveTab": {
+    "message": "No active tab found in this window."
+  },
+  "errRestrictedTab": {
+    "message": "Browser internal pages cannot be shared."
+  },
+  "errShareFailed": {
+    "message": "Could not share this tab."
+  },
+  "errReconnectFailed": {
+    "message": "Reconnect failed."
+  },
+  "errWorkerUnavailable": {
+    "message": "Could not reach the extension background worker."
+  }
+}

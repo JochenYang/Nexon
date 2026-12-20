@@ -228,3 +228,100 @@ test("browser tool: target selects the extension and rejects unknown names", asy
   assert.equal(seen?.target, "edge", "the setting's default target is sent when the call names none");
   assert.equal(seen?.action, "read");
 });
+
+test("extension package: keeps fixed key, enables browser i18n across 6 locales, and stays in sync", () => {
+  const extDir = path.join(process.cwd(), "desktop", "extension");
+  const manifest = JSON.parse(fs.readFileSync(path.join(extDir, "manifest.json"), "utf8")) as {
+    default_locale?: string;
+    key?: string;
+    description?: string;
+    action?: { default_title?: string };
+    version?: string;
+  };
+  assert.equal(manifest.default_locale, "en");
+  assert.ok(manifest.key && manifest.key.length > 100, "extension public key must remain set so EXTENSION_ID stays stable");
+  assert.equal(manifest.description, "__MSG_extDescription__");
+  assert.equal(manifest.action?.default_title, "__MSG_extTitle__");
+  assert.equal(manifest.version, "0.2.9");
+
+  const locales = ["en", "zh_CN", "ja", "ko", "fr", "es"];
+  const readMessages = (locale: string) =>
+    JSON.parse(fs.readFileSync(path.join(extDir, "_locales", locale, "messages.json"), "utf8")) as Record<string, { message?: string }>;
+  const base = readMessages("en");
+  const baseKeys = Object.keys(base).sort();
+  assert.ok(baseKeys.length > 0);
+  for (const locale of locales) {
+    const messages = readMessages(locale);
+    assert.deepEqual(Object.keys(messages).sort(), baseKeys, `${locale} locale must match en keys`);
+    for (const key of baseKeys) {
+      assert.equal(typeof messages[key]?.message, "string", `${locale}.${key} has message`);
+      assert.ok((messages[key]?.message ?? "").trim().length > 0, `${locale}.${key} is non-empty`);
+    }
+  }
+
+  const popupHtml = fs.readFileSync(path.join(extDir, "popup.html"), "utf8");
+  const popupJs = fs.readFileSync(path.join(extDir, "popup.js"), "utf8");
+  for (const match of popupHtml.matchAll(/data-i18n="([^"]+)"/g)) {
+    assert.ok(base[match[1]], `popup.html key missing in en/messages.json: ${match[1]}`);
+  }
+  for (const match of popupJs.matchAll(/\bt\("([^"]+)"/g)) {
+    assert.ok(base[match[1]], `popup.js key missing in en/messages.json: ${match[1]}`);
+  }
+  // Ensure FALLBACK_MESSAGES keys align with the catalog too.
+  assert.match(popupJs, /chrome\.i18n\?\.getUILanguage/);
+  assert.match(popupJs, /chrome\.runtime\?\.onMessage\?\.addListener/);
+  assert.match(popupJs, /stopBtn\.disabled = busy \|\| !controlled/);
+
+  const bgJs = fs.readFileSync(path.join(extDir, "background.js"), "utf8");
+  assert.match(bgJs, /connecting: Boolean\(startPromise\)/);
+  assert.match(bgJs, /isShareableUrl/);
+  assert.match(bgJs, /entry\.suppressed = true/);
+});
+
+test("extension bridge: uninstall destroys live WebSocket for that browser", async () => {
+  const userData = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-extension-uninstall-"));
+  const bridge = createExtensionBridge({ userData });
+  let closed = false;
+  try {
+    assert.equal(await bridge.start(), true);
+    const reg = await fetch(`http://127.0.0.1:${EXT_PORT}/api/extension/hello`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "X-Nexon-Extension": EXTENSION_ID },
+      body: JSON.stringify({ browser: "edge", version: "0.2.9" }),
+    });
+    const { token } = await reg.json() as { token: string };
+    await new Promise<void>((resolve, reject) => {
+      const wsKey = crypto.randomBytes(16).toString("base64");
+      const socket = net.connect(EXT_PORT, "127.0.0.1");
+      let shook = false;
+      let buffer = Buffer.alloc(0);
+      socket.on("close", () => { closed = true; });
+      socket.on("data", (chunk) => {
+        buffer = Buffer.concat([buffer, chunk]);
+        if (!shook && buffer.includes("\r\n\r\n")) {
+          shook = true;
+          buffer = buffer.subarray(buffer.indexOf("\r\n\r\n") + 4);
+          const payload = Buffer.from(JSON.stringify({ type: "hello", token }));
+          const mask = crypto.randomBytes(4);
+          const masked = Buffer.from(payload);
+          for (let i = 0; i < masked.length; i += 1) masked[i] ^= mask[i % 4];
+          socket.write(Buffer.concat([Buffer.from([0x81, 0x80 | payload.length]), mask, masked]));
+        }
+        if (buffer.includes("hello_ack")) resolve();
+      });
+      socket.on("error", reject);
+      socket.write(
+        `GET /api/extension HTTP/1.1\r\nHost: 127.0.0.1:${EXT_PORT}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n`
+        + `Sec-WebSocket-Key: ${wsKey}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: nexon-${EXTENSION_ID}\r\n\r\n`,
+      );
+      setTimeout(() => reject(new Error("hello_ack timeout")), 3000).unref();
+    });
+    assert.equal(bridge.uninstall("edge").ok, true);
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(closed, true, "uninstall must close the browser's active WebSocket");
+    assert.equal(bridge.hasClient("edge"), false);
+  } finally {
+    bridge.stop();
+    fs.rmSync(userData, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});

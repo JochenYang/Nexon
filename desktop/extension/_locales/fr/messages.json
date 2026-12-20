@@ -1,0 +1,76 @@
+{
+  "extDescription": {
+    "message": "Autorisez Nexon à utiliser un onglet Chrome ou Edge partagé."
+  },
+  "extTitle": {
+    "message": "Nexon"
+  },
+  "statusConnecting": {
+    "message": "Connexion…"
+  },
+  "statusConnected": {
+    "message": "Connecté"
+  },
+  "statusDisconnected": {
+    "message": "Non connecté"
+  },
+  "statusUnavailable": {
+    "message": "Erreur d'extension"
+  },
+  "sharedTabLabel": {
+    "message": "Onglet partagé"
+  },
+  "noSharedTab": {
+    "message": "Aucun onglet n'est partagé avec Nexon."
+  },
+  "sharedTabFallback": {
+    "message": "Onglet partagé"
+  },
+  "shareCurrentTab": {
+    "message": "Partager l'onglet actif"
+  },
+  "alreadySharedTab": {
+    "message": "Onglet actif partagé"
+  },
+  "stopSharing": {
+    "message": "Arrêter le partage"
+  },
+  "reconnect": {
+    "message": "Reconnecter"
+  },
+  "reconnecting": {
+    "message": "Connexion…"
+  },
+  "errAppNotRunning": {
+    "message": "L'application de bureau Nexon n'est pas en cours d'exécution."
+  },
+  "errBridgeRefused": {
+    "message": "Nexon a refusé cette extension ($DETAIL$).",
+    "placeholders": {
+      "detail": {
+        "content": "$1"
+      }
+    }
+  },
+  "errNoToken": {
+    "message": "Nexon n'a renvoyé aucun jeton de session."
+  },
+  "errSocketFailed": {
+    "message": "Impossible d'ouvrir la connexion vers Nexon."
+  },
+  "errNoActiveTab": {
+    "message": "Aucun onglet actif trouvé dans cette fenêtre."
+  },
+  "errRestrictedTab": {
+    "message": "Les pages internes du navigateur ne peuvent pas être partagées."
+  },
+  "errShareFailed": {
+    "message": "Impossible de partager cet onglet."
+  },
+  "errReconnectFailed": {
+    "message": "Échec de la reconnexion."
+  },
+  "errWorkerUnavailable": {
+    "message": "Impossible de joindre le processus d'arrière-plan de l'extension."
+  }
+}

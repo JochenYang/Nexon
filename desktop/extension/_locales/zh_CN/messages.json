@@ -1,0 +1,76 @@
+{
+  "extDescription": {
+    "message": "允许 Nexon 使用你共享的 Chrome 或 Edge 标签页。"
+  },
+  "extTitle": {
+    "message": "Nexon"
+  },
+  "statusConnecting": {
+    "message": "正在连接…"
+  },
+  "statusConnected": {
+    "message": "已连接"
+  },
+  "statusDisconnected": {
+    "message": "未连接"
+  },
+  "statusUnavailable": {
+    "message": "插件异常"
+  },
+  "sharedTabLabel": {
+    "message": "当前共享标签页"
+  },
+  "noSharedTab": {
+    "message": "当前没有共享给 Nexon 的标签页。"
+  },
+  "sharedTabFallback": {
+    "message": "已共享的标签页"
+  },
+  "shareCurrentTab": {
+    "message": "共享当前标签页"
+  },
+  "alreadySharedTab": {
+    "message": "当前标签页已共享"
+  },
+  "stopSharing": {
+    "message": "停止共享"
+  },
+  "reconnect": {
+    "message": "重新连接"
+  },
+  "reconnecting": {
+    "message": "正在连接…"
+  },
+  "errAppNotRunning": {
+    "message": "未检测到正在运行的 Nexon 桌面端。"
+  },
+  "errBridgeRefused": {
+    "message": "Nexon 拒绝了此插件（$DETAIL$）。",
+    "placeholders": {
+      "detail": {
+        "content": "$1"
+      }
+    }
+  },
+  "errNoToken": {
+    "message": "Nexon 未返回会话令牌。"
+  },
+  "errSocketFailed": {
+    "message": "无法建立与 Nexon 的连接。"
+  },
+  "errNoActiveTab": {
+    "message": "当前窗口没有可用标签页。"
+  },
+  "errRestrictedTab": {
+    "message": "浏览器内置页面无法共享。"
+  },
+  "errShareFailed": {
+    "message": "无法共享当前标签页。"
+  },
+  "errReconnectFailed": {
+    "message": "重新连接失败。"
+  },
+  "errWorkerUnavailable": {
+    "message": "无法连接到插件后台服务。"
+  }
+}

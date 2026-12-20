@@ -1,0 +1,76 @@
+{
+  "extDescription": {
+    "message": "共有した Chrome または Edge のタブを Nexon から操作できるようにします。"
+  },
+  "extTitle": {
+    "message": "Nexon"
+  },
+  "statusConnecting": {
+    "message": "接続中…"
+  },
+  "statusConnected": {
+    "message": "接続済み"
+  },
+  "statusDisconnected": {
+    "message": "未接続"
+  },
+  "statusUnavailable": {
+    "message": "拡張機能エラー"
+  },
+  "sharedTabLabel": {
+    "message": "共有中のタブ"
+  },
+  "noSharedTab": {
+    "message": "Nexon と共有中のタブはありません。"
+  },
+  "sharedTabFallback": {
+    "message": "共有中のタブ"
+  },
+  "shareCurrentTab": {
+    "message": "現在のタブを共有"
+  },
+  "alreadySharedTab": {
+    "message": "現在のタブを共有中"
+  },
+  "stopSharing": {
+    "message": "共有を停止"
+  },
+  "reconnect": {
+    "message": "再接続"
+  },
+  "reconnecting": {
+    "message": "接続中…"
+  },
+  "errAppNotRunning": {
+    "message": "Nexon デスクトップアプリが起動していません。"
+  },
+  "errBridgeRefused": {
+    "message": "Nexon がこの拡張機能を拒否しました（$DETAIL$）。",
+    "placeholders": {
+      "detail": {
+        "content": "$1"
+      }
+    }
+  },
+  "errNoToken": {
+    "message": "Nexon からセッショントークンが返されませんでした。"
+  },
+  "errSocketFailed": {
+    "message": "Nexon への接続を開けませんでした。"
+  },
+  "errNoActiveTab": {
+    "message": "このウィンドウにアクティブなタブがありません。"
+  },
+  "errRestrictedTab": {
+    "message": "ブラウザーの内部ページは共有できません。"
+  },
+  "errShareFailed": {
+    "message": "このタブを共有できませんでした。"
+  },
+  "errReconnectFailed": {
+    "message": "再接続に失敗しました。"
+  },
+  "errWorkerUnavailable": {
+    "message": "拡張機能のバックグラウンドワーカーに接続できません。"
+  }
+}

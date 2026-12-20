@@ -1,0 +1,76 @@
+{
+  "extDescription": {
+    "message": "Permite que Nexon use una pestaña compartida de Chrome o Edge."
+  },
+  "extTitle": {
+    "message": "Nexon"
+  },
+  "statusConnecting": {
+    "message": "Conectando…"
+  },
+  "statusConnected": {
+    "message": "Conectado"
+  },
+  "statusDisconnected": {
+    "message": "Sin conexión"
+  },
+  "statusUnavailable": {
+    "message": "Error de extensión"
+  },
+  "sharedTabLabel": {
+    "message": "Pestaña compartida"
+  },
+  "noSharedTab": {
+    "message": "No hay ninguna pestaña compartida con Nexon."
+  },
+  "sharedTabFallback": {
+    "message": "Pestaña compartida"
+  },
+  "shareCurrentTab": {
+    "message": "Compartir pestaña actual"
+  },
+  "alreadySharedTab": {
+    "message": "Pestaña actual compartida"
+  },
+  "stopSharing": {
+    "message": "Dejar de compartir"
+  },
+  "reconnect": {
+    "message": "Reconectar"
+  },
+  "reconnecting": {
+    "message": "Conectando…"
+  },
+  "errAppNotRunning": {
+    "message": "La aplicación de escritorio de Nexon no está en ejecución."
+  },
+  "errBridgeRefused": {
+    "message": "Nexon rechazó esta extensión ($DETAIL$).",
+    "placeholders": {
+      "detail": {
+        "content": "$1"
+      }
+    }
+  },
+  "errNoToken": {
+    "message": "Nexon no devolvió ningún token de sesión."
+  },
+  "errSocketFailed": {
+    "message": "No se pudo abrir la conexión con Nexon."
+  },
+  "errNoActiveTab": {
+    "message": "No se encontró ninguna pestaña activa en esta ventana."
+  },
+  "errRestrictedTab": {
+    "message": "Las páginas internas del navegador no se pueden compartir."
+  },
+  "errShareFailed": {
+    "message": "No se pudo compartir esta pestaña."
+  },
+  "errReconnectFailed": {
+    "message": "Error al reconectar."
+  },
+  "errWorkerUnavailable": {
+    "message": "No se pudo contactar con el proceso en segundo plano de la extensión."
+  }
+}

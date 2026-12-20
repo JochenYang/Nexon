@@ -10,19 +10,25 @@
   <header class="head">
     <img src="icons/icon32.png" alt="" width="20" height="20">
     <strong>Nexon</strong>
-    <span id="status" class="status">Connecting</span>
+    <span id="status" class="status" data-state="connecting" role="status" aria-live="polite">
+      <span class="status-dot" aria-hidden="true"></span>
+      <span id="status-text" data-i18n="statusConnecting">Connecting…</span>
+    </span>
   </header>
   <section class="card">
-    <p class="label">Shared tab</p>
-    <p id="tab-title" class="value">No tab is shared with Nexon.</p>
-    <p id="tab-url" class="url"></p>
+    <div class="card-head">
+      <p class="label" data-i18n="sharedTabLabel">Shared tab</p>
+      <span id="bridge-meta" class="meta" hidden></span>
+    </div>
+    <p id="tab-title" class="value" data-i18n="noSharedTab">No tab is shared with Nexon.</p>
+    <p id="tab-url" class="url" hidden></p>
   </section>
   <div class="actions">
-    <button id="share" type="button">Share current tab</button>
-    <button id="stop" type="button">Stop sharing</button>
-    <button id="reconnect" type="button">Reconnect</button>
+    <button id="share" class="primary" type="button" data-i18n="shareCurrentTab">Share current tab</button>
+    <button id="stop" type="button" data-i18n="stopSharing" disabled>Stop sharing</button>
+    <button id="reconnect" class="full" type="button" data-i18n="reconnect">Reconnect</button>
   </div>
-  <p id="error" class="error"></p>
+  <p id="error" class="error" role="alert" aria-live="polite" hidden></p>
   <script src="popup.js"></script>
 </body>
 </html>

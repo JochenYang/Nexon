@@ -462,7 +462,14 @@ function createExtensionBridge({ userData, onChange = () => {}, log = () => {} }
   function uninstall(browser) {
     if (!BROWSERS[browser]) return { ok: false, note: "unknown browser" };
     for (const [token, client] of [...clients.entries()]) {
-      if (client.browser === browser) clients.delete(token);
+      if (client.browser === browser) {
+        clients.delete(token);
+        const socket = sockets.get(token);
+        if (socket) {
+          sockets.delete(token);
+          try { socket.destroy(); } catch { /* closed */ }
+        }
+      }
     }
     const target = installedDir(userData, browser);
     try { fs.rmSync(target, { recursive: true, force: true }); } catch { /* already gone */ }
