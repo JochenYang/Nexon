@@ -18,6 +18,7 @@ import { Switch } from "@/components/motion/switch";
 import { cn } from "@/lib/utils";
 import { api, type ProviderRow, type SessionState } from "../../api";
 import { Card, Row } from "../shared";
+import { megabytesText, parseMegabytes } from "../byte-units";
 import { useSettingsStrings } from "../use-settings-strings";
 import { ProvidersCard } from "./providers";
 
@@ -222,8 +223,8 @@ export function ModelsPage({ settings, change, session, onSessionPatch }: {
 
 /**
  * Attachments and media: how large one inline image may be, how many images one request carries,
- * and the serialized request-body budget. Limits are stored in bytes/count and read back as the
- * effective value, so an unset default always has a concrete number to show here.
+ * and the serialized request-body budget. Byte limits are stored in bytes and shown in MB, read
+ * back as the effective value, so an unset default always has a concrete number to show here.
  */
 function MediaLimitsCard({ settings, change }: {
   settings: Record<string, unknown>;
@@ -239,6 +240,7 @@ function MediaLimitsCard({ settings, change }: {
         label={t("mediaImageMaxBytes")}
         hint={t("mediaImageMaxBytesHint")}
         testId="media-image-max-bytes"
+        unit="MB"
       />
       <MediaLimitRow
         settings={settings}
@@ -255,50 +257,71 @@ function MediaLimitsCard({ settings, change }: {
         label={t("mediaRequestBodyBytes")}
         hint={t("mediaRequestBodyBytesHint")}
         testId="media-request-body-bytes"
+        unit="MB"
       />
     </Card>
   );
 }
 
-function MediaLimitRow({ settings, change, fieldKey, label, hint, testId }: {
+function MediaLimitRow({ settings, change, fieldKey, label, hint, testId, unit }: {
   settings: Record<string, unknown>;
   change: (key: string, value: unknown, quiet?: boolean) => Promise<string | null>;
   fieldKey: string;
   label: string;
   hint: string;
   testId: string;
+  unit?: "MB";
 }) {
   const raw = settings[fieldKey];
   const saved = typeof raw === "number" && Number.isInteger(raw) && raw > 0 ? raw : 0;
-  const [text, setText] = useState(saved > 0 ? String(saved) : "");
+  const display = (value: number) => (value > 0 ? (unit === "MB" ? megabytesText(value) : String(value)) : "");
+  const [text, setText] = useState(display(saved));
   useEffect(() => {
-    setText(saved > 0 ? String(saved) : "");
-  }, [saved]);
+    setText(saved > 0 ? (unit === "MB" ? megabytesText(saved) : String(saved)) : "");
+  }, [saved, unit]);
   const commit = () => {
     const trimmed = text.trim();
     if (trimmed === "") {
       if (saved > 0) void change(fieldKey, null);
       return;
     }
-    const parsed = /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
-    if (!Number.isInteger(parsed) || parsed < 1) {
-      setText(saved > 0 ? String(saved) : "");
+    const parsed = unit === "MB"
+      ? parseMegabytes(trimmed)
+      : (/^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN);
+    if (!Number.isSafeInteger(parsed) || parsed < 1) {
+      setText(display(saved));
       return;
     }
     if (parsed !== saved) void change(fieldKey, parsed);
   };
   return (
     <Row label={label} hint={hint}>
-      <Input
-        value={text}
-        onChange={setText}
-        onBlur={commit}
-        onKeyDown={(event) => { if (event.key === "Enter") commit(); }}
-        className="w-40"
-        inputMode="numeric"
-        aria-label={label}
-        data-testid={testId}
-      />
+      {unit === "MB" ? (
+        <div className="flex items-center gap-2">
+          <Input
+            value={text}
+            onChange={setText}
+            onBlur={commit}
+            onKeyDown={(event) => { if (event.key === "Enter") commit(); }}
+            className="w-32"
+            inputMode="decimal"
+            aria-label={label}
+            data-testid={testId}
+          />
+          <span className="w-6 text-caption text-tertiary">MB</span>
+        </div>
+      ) : (
+        <Input
+          value={text}
+          onChange={setText}
+          onBlur={commit}
+          onKeyDown={(event) => { if (event.key === "Enter") commit(); }}
+          className="w-40"
+          inputMode="numeric"
+          aria-label={label}
+          data-testid={testId}
+        />
+      )}
     </Row>
   );
 }
