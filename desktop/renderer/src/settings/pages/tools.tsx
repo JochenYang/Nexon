@@ -1242,6 +1242,17 @@ export function ToolsPage({ session, settings, change, section }: {
 
   const servers = data?.mcp?.servers ?? [];
   const skills = data?.skills?.skills ?? [];
+  const promptStatus = data?.skills?.prompt;
+  const presentationText = (skill: SkillRow): string => {
+    if (promptStatus?.omitted.includes(skill.name)) return t("skillPresentationOmitted");
+    return skill.presentation === "name-only"
+      ? t("skillPresentationNameOnly")
+      : t("skillPresentationDescription");
+  };
+  const keywordsText = (skill: SkillRow): string => {
+    const keywords = skill.searchKeywords ?? [];
+    return keywords.length > 0 ? keywords.join(" · ") : t("skillSearchKeywordsFallback");
+  };
   const hooks = data?.hooks?.specs ?? [];
   // Saving a server no longer waits for it to start: the row says it is starting, and the page
   // reads again shortly so it settles on its own instead of waiting for the person to reload.
@@ -1263,48 +1274,76 @@ export function ToolsPage({ session, settings, change, section }: {
 
   const skillsCard = (
     <Card title={t("cardSkills")}>
-      {failures.skills ? <ReadFailed reason={failures.skills} /> : skills.length === 0 ? <Empty>{t("skillsEmpty")}</Empty> : skills.map((skill) => (
-        <div key={skill.path} className="flex items-center gap-4 px-4 py-3 transition-colors hover:bg-hover">
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            data-testid={`skill-row-${skill.name}`}
-            aria-label={t("skillDetailsOpen", { name: skill.name })}
-            onClick={() => setSkillDetail(skill)}
-            className="h-auto min-w-0 flex-1 flex-col items-start justify-start gap-0 rounded-md px-0 py-0 text-left font-normal"
-          >
-            <span className="text-body text-foreground">{skill.name}</span>
-            {skill.description || skill.error ? (
-              <span className="text-caption font-normal text-tertiary">{skill.description || skill.error}</span>
-            ) : null}
-          </Button>
-          <div className="flex shrink-0 items-center gap-3">
-            <Value>{sourceLabel(skill.source, t)}</Value>
-            {/* A skill that is off by default is the only kind the person can switch: the others
-                are always listed, so a switch on them would be one that cannot be turned off.
-                The switch is a sibling of the details button, never nested inside it. */}
-            {skill.tier === "default_false" ? (
-              <Switch
-                checked={enabledSkills.includes(skill.name)}
-                ariaLabel={t("skillsUse", { name: skill.name })}
-                onCheckedChange={(on) => switchSkill(skill.name, on)}
-              />
-            ) : null}
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              aria-label={t("skillDetails")}
-              data-testid={`skill-details-${skill.name}`}
-              onClick={() => setSkillDetail(skill)}
-              className="size-7"
-            >
-              <ChevronRight className="size-icon-s text-tertiary" aria-hidden="true" />
-            </Button>
-          </div>
-        </div>
-      ))}
+      {failures.skills ? <ReadFailed reason={failures.skills} /> : skills.length === 0 ? <Empty>{t("skillsEmpty")}</Empty> : (
+        <>
+          {promptStatus?.degraded ? (
+            <p className="px-4 pt-3 text-caption text-tertiary" data-testid="skills-prompt-degraded">
+              {t("skillPromptDegraded", {
+                names: skills
+                  .filter((skill) => skill.presentation === "name-only" && !promptStatus.omitted.includes(skill.name))
+                  .map((skill) => skill.name)
+                  .join(", "),
+              })}
+            </p>
+          ) : null}
+          {promptStatus?.truncated && promptStatus.omitted.length > 0 ? (
+            <p className="px-4 pt-3 text-caption text-tertiary" data-testid="skills-prompt-truncated">
+              {t("skillPromptTruncated", { names: promptStatus.omitted.join(", ") })}
+            </p>
+          ) : null}
+          {skills.map((skill) => (
+            <div key={skill.path} className="flex items-center gap-4 px-4 py-3 transition-colors hover:bg-hover">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                data-testid={`skill-row-${skill.name}`}
+                aria-label={t("skillDetailsOpen", { name: skill.name })}
+                onClick={() => setSkillDetail(skill)}
+                className="h-auto min-w-0 flex-1 flex-col items-start justify-start gap-0 rounded-md px-0 py-0 text-left font-normal"
+              >
+                <span className="text-body text-foreground">{skill.name}</span>
+                {skill.description || skill.error ? (
+                  <span className="text-caption font-normal text-tertiary">{skill.description || skill.error}</span>
+                ) : null}
+                <span className="text-caption font-normal text-tertiary" data-testid={`skill-keywords-${skill.name}`}>
+                  {t("skillSearchKeywords")}: {keywordsText(skill)}
+                </span>
+              </Button>
+              <div className="flex shrink-0 items-center gap-3">
+                <Value>{sourceLabel(skill.source, t)}</Value>
+                <span
+                  className="whitespace-nowrap text-caption text-tertiary"
+                  data-testid={`skill-presentation-${skill.name}`}
+                >
+                  {presentationText(skill)}
+                </span>
+                {/* A skill that is off by default is the only kind the person can switch: the others
+                    are always listed, so a switch on them would be one that cannot be turned off.
+                    The switch is a sibling of the details button, never nested inside it. */}
+                {skill.tier === "default_false" ? (
+                  <Switch
+                    checked={enabledSkills.includes(skill.name)}
+                    ariaLabel={t("skillsUse", { name: skill.name })}
+                    onCheckedChange={(on) => switchSkill(skill.name, on)}
+                  />
+                ) : null}
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  aria-label={t("skillDetails")}
+                  data-testid={`skill-details-${skill.name}`}
+                  onClick={() => setSkillDetail(skill)}
+                  className="size-7"
+                >
+                  <ChevronRight className="size-icon-s text-tertiary" aria-hidden="true" />
+                </Button>
+              </div>
+            </div>
+          ))}
+        </>
+      )}
       {skills.some((skill) => skill.tier === "default_false") ? (
         <p className="px-4 pb-3 text-caption text-tertiary" data-testid="skills-note">{t("skillsDefaultOff")}</p>
       ) : null}
@@ -1328,6 +1367,26 @@ export function ToolsPage({ session, settings, change, section }: {
                 <p className="text-caption font-medium text-muted-foreground">{t("skillDescription")}</p>
                 <p className="mt-1 whitespace-pre-wrap break-words text-body text-foreground" data-testid="skill-detail-description">
                   {skillDetail.description || skillDetail.error || "—"}
+                </p>
+              </div>
+              {skillDetail.whenToUse ? (
+                <div>
+                  <p className="text-caption font-medium text-muted-foreground">{t("skillWhenToUse")}</p>
+                  <p className="mt-1 whitespace-pre-wrap break-words text-body text-foreground" data-testid="skill-detail-when">
+                    {skillDetail.whenToUse}
+                  </p>
+                </div>
+              ) : null}
+              <div>
+                <p className="text-caption font-medium text-muted-foreground">{t("skillPresentation")}</p>
+                <p className="mt-1 text-body text-foreground" data-testid="skill-detail-presentation">
+                  {presentationText(skillDetail)}
+                </p>
+              </div>
+              <div>
+                <p className="text-caption font-medium text-muted-foreground">{t("skillSearchKeywords")}</p>
+                <p className="mt-1 break-words text-body text-foreground" data-testid="skill-detail-keywords">
+                  {keywordsText(skillDetail)}
                 </p>
               </div>
               <div>

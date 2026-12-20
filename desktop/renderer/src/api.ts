@@ -32,6 +32,31 @@ export interface ModelProbe {
 
 export type UsageRange = "7" | "30" | "90" | "365" | "all";
 
+/** One skill as the settings page shows it: its prompt presentation and search keywords included. */
+export interface SkillApiRow {
+  name: string;
+  description: string;
+  path: string;
+  source: string;
+  error?: string;
+  tier?: "always" | "default_false";
+  whenToUse?: string;
+  searchKeywords?: string[];
+  presentation?: "description" | "name-only";
+}
+
+/** Whether this skill block was shortened, degraded to names, or left skills out. */
+export interface SkillPromptStatus {
+  truncated: boolean;
+  degraded: boolean;
+  omitted: string[];
+}
+
+export interface SkillsApiPayload {
+  skills: SkillApiRow[];
+  prompt: SkillPromptStatus;
+}
+
 export interface UsageBucket {
   calls: number;
   inputTokens: number;
@@ -1239,8 +1264,7 @@ export const api = {
     request<{ ok: true }>("/api/workbench/terminal", { action: "close", session: id, id: terminalId }),
   // What the session offers the model: skills, `/name` commands, hooks, MCP servers and file checkpoints.
   skills: (id: string) =>
-    request<{ skills: { name: string; description: string; path: string; source: string; error?: string; tier?: "always" | "default_false" }[] }>(
-      `/api/sessions/${id}/skills`),
+    request<SkillsApiPayload>(`/api/sessions/${id}/skills`),
   commands: (id: string) =>
     request<{ commands: { name: string; description: string; argumentHint?: string; source: string }[] }>(
       `/api/sessions/${id}/commands`),
@@ -1306,7 +1330,7 @@ export const api = {
       error?: string }>("/api/mcp"),
   reloadMcpWithoutSession: () => request<{ ok: true }>("/api/mcp/reload", {}),
   skillsWithoutSession: () =>
-    request<{ skills: { name: string; description: string; path: string; source: string; error?: string; tier?: "always" | "default_false" }[] }>("/api/skills"),
+    request<SkillsApiPayload>("/api/skills"),
   subagentChoices: () =>
     request<{ subagents: { name: string; description: string; source: "builtin" | "plugin" | "user"; plugin?: string }[] }>("/api/subagents"),
   hooksWithoutSession: () =>

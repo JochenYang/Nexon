@@ -292,7 +292,15 @@ against accidents, not a security boundary; run untrusted work in a container.
 
 - **Skills** are read from `~/.nexon/skills`, then `~/.agents/skills`, then `<project>/.nexon/skills`
   and `<project>/.agents/skills`; the first one wins when names collide. The system prompt lists
-  each skill's name, description and path — the model reads the file with `read` when it needs it.
+  each skill's name, description, when-to-use line and path — descriptions are only summaries and
+  the model reads the full body with the skill tool (`skill_search`) or the file when it needs it.
+  Under its context-window budget the list first degrades non-built-in skills to name-only (never
+  reordering or dropping them), keeping built-in skills' descriptions; only if even name-only lines
+  do not fit are trailing non-built-in skills left out and named in the truncation marker. The
+  block is deterministic within a window, and skills added mid-session are appended through the
+  existing pending-block path. Built-in skills carry Chinese search keywords; `skill_search` splits
+  a spaceless Chinese query into characters and character pairs and scores them, while English
+  queries keep the name/description/body ranking and exact names still load directly.
 - **Hooks** (`~/.nexon/hooks.json`, `<project>/.nexon/hooks.json`) run on `SessionStart` (once,
   before the session's first turn), `PreToolUse`, `PostToolUse` and `TurnEnd` (after every turn);
   the payload arrives as JSON on stdin. A `PreToolUse` hook that exits non-zero, times out, fails

@@ -137,10 +137,17 @@ test("skill_search goes through the gate and is offered only when the session ha
   const toolNames = (): string[] => ((controller.agent as unknown as { tools: () => Array<{ function?: { name?: string } }> }).tools())
     .map((tool) => tool.function?.name ?? "");
   try {
-    assert.equal(toolNames().includes("skill_search"), false, "no skills: no skill_search tool");
+    assert.equal(toolNames().includes("skill_search"), true, "built-in skills make skill_search offered from the start");
     writeSkill(path.join(home, "skills"), "later", "added later", "Body.");
     controller.refreshExtensions();
-    assert.equal(toolNames().includes("skill_search"), true, "a skill appearing later offers the tool");
+    assert.equal(toolNames().includes("skill_search"), true, "a skill appearing later keeps the tool offered");
+    assert.equal(controller.skillList().some((skill) => skill.name === "later"), true, "the new skill joins the session");
+    const first = controller.agent.transcript.get()[0];
+    assert.match(
+      typeof first?.content === "string" ? first.content : "",
+      /later/,
+      "the new skill is appended to the system prompt through the pending-block path",
+    );
   } finally {
     controller.close();
     if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;

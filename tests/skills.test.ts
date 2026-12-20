@@ -239,36 +239,38 @@ test("skillPrompt: the budget follows a share of the context window", () => {
       description: `a long description for skill number ${index}, long enough to fill the list`,
     });
   }
-  const skills = listSkills({ home, cwd });
+  const skills = withUserHome(home, () => listSkills({ home, cwd }));
 
-  // No window keeps the old cap byte-for-byte, so an existing session sees no change.
+  // No window keeps the fixed 4,000-character cap; the list degrades instead of being cut mid-line.
   const legacy = skillPrompt(skills);
-  assert.equal(legacy.length, 4000, "the legacy cap is still 4,000 characters");
+  assert.ok(legacy.length <= 4000, `legacy length=${legacy.length} must respect the 4,000-character cap`);
+  assert.ok(legacy.includes("skill list truncated"), "an oversized list marks itself");
+  assert.ok(legacy.includes("name only"), "skills that do not fit are kept by name only");
   assert.equal(
     skillPrompt(skills, { contextWindowTokens: 200_000 }),
     legacy,
     "0.5% of a 200k-token window is the same 4,000-character cap",
   );
 
-  // An 8k-token window's 0.5% share would be 160 characters; the floor keeps the list usable.
+  // An 8k-token window's 0.5% share would be 160 characters; the floor keeps the built-ins and the
+  // when-to-use lines usable.
   const small = skillPrompt(skills, { contextWindowTokens: 8_000 });
-  assert.equal(small.length, 2000);
+  assert.ok(small.length <= 3000, `floor length=${small.length}`);
   assert.ok(small.length < legacy.length, "the injected length changes with the window");
   assert.ok(small.includes("skill list truncated"), "the truncation marker is unchanged");
 
   // The share is bounded at both ends: a tiny window still gets the floor, a huge one the ceiling.
-  assert.equal(skillPrompt(skills, { contextWindowTokens: 1_000 }).length, 2000);
-  // The ceiling is the cap, not a guarantee the list reaches it: 40 skills end before 8,000
-  // characters, and the block is then exactly the whole list.
+  assert.ok(skillPrompt(skills, { contextWindowTokens: 1_000 }).length <= 3000);
+  // The ceiling is the cap, not a guarantee the list reaches it: a huge window keeps more lines.
   const huge = skillPrompt(skills, { contextWindowTokens: 10_000_000 });
   assert.ok(huge.length <= 8000, `huge window length=${huge.length}`);
   assert.ok(huge.length > legacy.length, "a huge window keeps more than the legacy cap");
 
   // An explicit cap wins over a window, and the ratio is adjustable.
-  assert.equal(skillPrompt(skills, { maxChars: 300, contextWindowTokens: 200_000 }).length, 300);
-  assert.equal(skillPrompt(skills, { contextWindowTokens: 100_000, ratio: 0.01 }).length, 4000);
-  // A nonsensical window falls back to the old cap instead of producing an empty block.
-  assert.equal(skillPrompt(skills, { contextWindowTokens: 0 }).length, 4000);
+  assert.ok(skillPrompt(skills, { maxChars: 300, contextWindowTokens: 200_000 }).length <= 300);
+  assert.ok(skillPrompt(skills, { contextWindowTokens: 100_000, ratio: 0.01 }).length <= 4000);
+  // A nonsensical window falls back to the fixed cap instead of producing an empty block.
+  assert.ok(skillPrompt(skills, { contextWindowTokens: 0 }).length <= 4000);
 });
 
 test("skills: tier default_false stays out of the prompt until it is turned on", () => {

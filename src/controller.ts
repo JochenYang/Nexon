@@ -21,7 +21,7 @@ import {
 } from "./policy.js";
 import { buildApprovalPreview, type ApprovalPreview } from "./approval-preview.js";
 import { costOf, loadConfig } from "./config.js";
-import { listSkills, skillPrompt, expandSkill, searchSkills, type Skill } from "./skills.js";
+import { listSkills, skillPrompt, skillListPayload, expandSkill, searchSkills, type Skill, type SkillListPayload } from "./skills.js";
 import { listSubagents } from "./subagents.js";
 import { formatMentionedFilesHint, stripMentionedFilesHint } from "./mentions.js";
 import { globalInstructionsPrompt, instructionPrompt, listInstructions, type InstructionFile } from "./instructions.js";
@@ -2902,10 +2902,20 @@ export class SessionController {
     return this.skills;
   }
 
+  /** The settings view: each skill's current prompt presentation plus the block's truncation state. */
+  skillPayload(): SkillListPayload {
+    return skillListPayload(this.skills, {
+      contextWindowTokens: this.contextWindowTokens,
+      enabled: enabledSkills(this.store.home),
+    });
+  }
+
   /**
    * The skill block for this session: sized from the window known at build time, and listing the
    * `default_false` skills the person turned on in settings. With no window and no enabled names
-   * it is exactly the block a session produced before those options existed.
+   * it is exactly the block a session produced before those options existed. The block is
+   * deterministic for an unchanged list, so it stays byte-identical within a tool window; skills
+   * added later go through the existing pending-block append rather than a second mechanism.
    */
   private skillPromptBlock(skills: Skill[]): string {
     return skillPrompt(skills, {

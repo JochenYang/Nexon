@@ -38,9 +38,9 @@
 | C7 | P1 | 目标预算护栏：专用收尾回合；只有真实用户输入能改预算 | backend + 主智能体（目标面板） | [x] |
 | C8 | P2 | 顾问主动模式（默认沉默，命中才开口） | backend + 主智能体（设置与建议行） | [x] |
 | C9 | P2 | Plan 模式三细节：批准后计划不可变、运行时兜底提交审查、计划期间禁用撤回与编辑 | backend + 主智能体（计划条与输入框） | [x] |
-| D1 | P1 | 技能提示块截断时内置技能必须保留 | backend + 主智能体（技能页显示是否被截断） | [ ] |
-| D2 | P2 | 技能检索支持中文查询 | backend + 主智能体（技能页显示可检索的关键词） | [ ] |
-| D3 | P2 | 内置技能正文不随提示注入；提示块补「何时该用」与降级规则 | backend + 主智能体（技能页显示呈现方式） | [ ] |
+| D1 | P1 | 技能提示块截断时内置技能必须保留 | backend + 主智能体（技能页显示是否被截断） | [x] |
+| D2 | P2 | 技能检索支持中文查询 | backend + 主智能体（技能页显示可检索的关键词） | [x] |
+| D3 | P2 | 内置技能正文不随提示注入；提示块补「何时该用」与降级规则 | backend + 主智能体（技能页显示呈现方式） | [x] |
 | E1 | P2 | 线程归并器抽成可测模块；界面契约补行为级测试 | 主智能体 | [x] |
 
 ---
@@ -433,3 +433,14 @@
   - 正确性面：`retry` 等待时长/来源透传到 agent；harness 续跑/输出上限恢复消息不再计入用户消息；展开后的 `/command`、`$skill` 边界不被误拒；任务通知泵设置续跑定时器并移到回合交接之后；预算耗尽也拦住 external/通知回合；回合内压缩清空基线后不再被旧 `turnInjection` 重新武装；`code` 失败清单不重复且限额；压缩折叠时补输出上限续写提示。
   - 回归测试 `tests/borrowings-3-review-fixes.test.ts` 5/5；组合复跑 304 项 / 303 通过 / 1 跳过（Windows 大小写目录既有跳过）/ 0 失败；`build:core`、`build:renderer` 退出码均为 0。
   - 遗留 minor 项：团队结束后历史待领取行未显式清理（受每队 100 上限约束）；Plan 改动审查在无剩余调用预算时仅跳过未额外提示；overflow 压缩路径的续写提示与 auto 压缩路径基本一致但未单独覆盖。
+
+### 第六阶段（完成）
+
+- `tests/borrowings-3-phase6.test.ts`（5 项）与技能相关套件：内置五个技能在紧预算下始终保留描述、超限技能降级为只有名字且不丢不重排、硬上限下被省略名单与截断标记正确；提示块每行带「何时该用」与「正文需用技能工具读取」说明；中文查询命中内置技能且无关中文查询不误命中、英文排名不变、精确名字优先；技能接口带呈现方式/截断/降级/检索词，设置技能页展示并标出降级项；六语言词条一致。
+- `npx tsx --test tests/borrowings-3-phase6.test.ts tests/skills.test.ts tests/skill-search.test.ts tests/skill-controller-wiring.test.ts tests/skill-expand.test.ts tests/builtin-skills.test.ts tests/enabled-skills-api.test.ts tests/settings-strings.test.ts`：49/49 通过，退出码 0。
+- `npx tsx --test tests/compact-route.test.ts tests/compact.test.ts tests/review.test.ts tests/plugin-refresh.test.ts tests/plugins-api.test.ts tests/import-agents.test.ts tests/borrowings-3-ui.test.ts`：51/51 通过，退出码 0。
+- `npm run build:core`、`npm run build:renderer`：退出码 0。
+- 偏离与更新：
+  - 窗口预算地板由 2000 提到 3000：五个内置技能的描述 + 何时该用 + 正文读取说明 + 截断标记在 2000 放不下；显式 `maxChars` 仍以调用方为准。`tests/skill-controller-wiring.test.ts` 的地板断言随之更新。
+  - 内置技能始终带 `includeBuiltin: true` 进入会话技能列表，因此 `skill_search` 从一开始就提供（旧 `tests/skill-search.test.ts` 断言「无用户技能时不提供」与新契约冲突，改为断言始终提供并保留「后来新增的技能加入会话且经 pending-block 追加进系统提示」）。
+  - 技能目录在同一窗口内逐字节一致，会话中途新增技能复用既有 pending-block 追加路径，未另起冻结窗口机制；未单独新增技能目录冻结窗口。

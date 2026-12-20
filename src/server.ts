@@ -36,7 +36,7 @@ import { networkAllowlist } from "./policy.js";
 import { SUBAGENT_ID } from "./subagent-runs.js";
 import { searchSessions } from "./search.js";
 import { fileIndexFor } from "./file-index.js";
-import { listSkills } from "./skills.js";
+import { listSkills, skillListPayload } from "./skills.js";
 import { listCommands } from "./commands.js";
 import { listHooks, readHookSpecs, readUserHookRows, validateHookRows, writeUserHookRows } from "./hooks.js";
 import { parsePermissionRules, storedPermissionRules } from "./permission-rules.js";
@@ -2363,7 +2363,8 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   }
   if (parts.join("/") === "api/skills") {
     const opts = pluginOptions(hub);
-    return json(res, 200, { skills: listSkills({ ...opts, includeBuiltin: true }) });
+    const skills = listSkills({ ...opts, includeBuiltin: true });
+    return json(res, 200, skillListPayload(skills, { enabled: enabledSkills(hub.store.home) }));
   }
   if (parts.join("/") === "api/subagents") {
     const order = { user: 0, plugin: 1, builtin: 2 } as const;
@@ -2729,7 +2730,7 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   if (parts[0] === "api" && parts[1] === "sessions" && parts.length === 4) {
     const action = parts[3];
     const c = session(parts[2]);
-    if (action === "skills") return json(res, 200, { skills: c.skillList() });
+    if (action === "skills") return json(res, 200, c.skillPayload());
     if (action === "commands") return json(res, 200, { commands: c.commandList() });
     if (action === "hooks") return json(res, 200, c.hookList());
     if (action === "snapshots") return json(res, 200, c.snapshotOverview());
@@ -5597,9 +5598,9 @@ async function workbenchGet(res: http.ServerResponse, hub: WebHub, action: strin
     const c = sid ? hub.controller(sid) : null;
     // Without a session the folder's own skills are read only when it is trusted: an untrusted
     // folder's descriptions must not be offered to anyone.
-    return json(res, 200, {
-      skills: c ? c.skillList() : listSkills({ cwd, home: hub.store.home, trusted: isTrusted(cwd, hub.store.home), includeBuiltin: true }),
-    });
+    if (c) return json(res, 200, c.skillPayload());
+    const skills = listSkills({ cwd, home: hub.store.home, trusted: isTrusted(cwd, hub.store.home), includeBuiltin: true });
+    return json(res, 200, skillListPayload(skills, { enabled: enabledSkills(hub.store.home) }));
   }
   if (action === "scripts") return json(res, 200, { items: [] });
   if (action === "trash") return json(res, 200, { items: [] });

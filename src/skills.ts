@@ -35,10 +35,26 @@ export interface Skill {
   body: string;
   /** `frontmatter.tier`; absent or unrecognized means `always`, so existing skills keep showing. */
   tier: SkillTier;
+  /** `frontmatter.when_to_use` (or `whenToUse`): one line saying when the skill applies. */
+  whenToUse?: string;
+  /** Explicit search keywords (`keywords` / `searchKeywords`); built-ins carry Chinese terms. */
+  searchKeywords?: string[];
   /** `frontmatter.requires_mcp` (or `mcp`): MCP server names this skill relies on. Empty when none. */
   mcpServers?: string[];
   /** Human-readable reason the entry could not be used. The entry is still listed. */
   error?: string;
+}
+
+/** Keywords a skill declares for search: a YAML list or a comma-separated string. */
+function listedKeywords(value: unknown): string[] {
+  const raw = Array.isArray(value) ? value : typeof value === "string" ? value.split(/[,\uFF0C\u3001\n]/) : [];
+  const keywords: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== "string") continue;
+    const keyword = entry.trim();
+    if (keyword && !keywords.includes(keyword)) keywords.push(keyword);
+  }
+  return keywords.slice(0, 32);
 }
 
 /** MCP server names a skill declares it needs: a YAML list or a comma-separated string. */
@@ -150,6 +166,11 @@ function readSkillFile(input: ReadSkillInput): Skill {
   // and those must keep being listed exactly as they were.
   const tier: SkillTier = frontmatter.data.tier === "default_false" ? "default_false" : "always";
   const mcpServers = listedMcpServers(frontmatter.data.requires_mcp ?? frontmatter.data.mcp);
+  const rawWhen = frontmatter.data.when_to_use ?? frontmatter.data.whenToUse;
+  const whenToUse = typeof rawWhen === "string" ? rawWhen.trim() : "";
+  const searchKeywords = listedKeywords(
+    frontmatter.data.keywords ?? frontmatter.data.search_keywords ?? frontmatter.data.searchKeywords,
+  );
   return {
     ...base,
     // Keep frontmatter `name` when it is a usable skill token (or when the directory itself is not);
@@ -158,6 +179,8 @@ function readSkillFile(input: ReadSkillInput): Skill {
     description,
     body: frontmatter.body,
     tier,
+    ...(whenToUse ? { whenToUse } : {}),
+    ...(searchKeywords.length > 0 ? { searchKeywords } : {}),
     ...(mcpServers.length > 0 ? { mcpServers } : {}),
     ...(frontmatter.error ? { error: frontmatter.error } : {}),
   };
@@ -290,23 +313,57 @@ function oneLine(value: string, maxChars: number): string {
   return flat.length <= maxChars ? flat : `${flat.slice(0, Math.max(0, maxChars - 1))}…`;
 }
 
-function clampText(text: string, maxChars: number): string {
-  if (text.length <= maxChars) return text;
-  const marker = "\n… (skill list truncated)";
-  if (maxChars <= marker.length) return text.slice(0, Math.max(0, maxChars));
-  return text.slice(0, maxChars - marker.length) + marker;
+const SKILL_PROMPT_HEADER =
+  "Skills: when a description matches the task, call skill_search with its name when that tool is offered, or read that file, before following it. Do not assume its contents. "
+  + "Descriptions are when-to-use summaries only; read the full body with skill_search or read before following it.";
+const SKILL_DEGRADED_NOTE =
+  "Some skills are listed by name only over budget; call skill_search with their name or read their file for the full text.";
+const SKILL_TRUNCATED = "… (skill list truncated)";
+
+export type SkillPresentation = "description" | "name-only";
+
+export interface SkillPromptEntry {
+  name: string;
+  presentation: SkillPresentation;
+}
+
+export interface SkillPromptResult {
+  text: string;
+  /** True when the block degraded skills to name-only or left skills out. */
+  truncated: boolean;
+  /** True when at least one listed skill is shown by name only instead of with its description. */
+  degraded: boolean;
+  /** Names of usable skills that did not fit even as a name-only line. */
+  omitted: string[];
+  entries: SkillPromptEntry[];
+}
+
+export interface SkillView extends Skill {
+  whenToUse: string;
+  searchKeywords: string[];
+  presentation: SkillPresentation;
+}
+
+export interface SkillListPayload {
+  skills: SkillView[];
+  prompt: { truncated: boolean; degraded: boolean; omitted: string[] };
 }
 
 /**
- * The system-prompt block: names, descriptions and paths only. Full bodies are
- * intentionally excluded so the transcript stays small and the model reads a
- * skill on demand.
+ * The system-prompt block: names, descriptions, when-to-use lines and paths only. Full bodies are
+ * intentionally excluded so the transcript stays small and the model reads a skill on demand.
+ *
+ * Built-in skills are protected first: they keep their description under budget pressure. Other
+ * skills degrade to a name-only line before anything is dropped, preserving their relative order;
+ * only when even the name-only list cannot fit are trailing non-built-in skills left out and named
+ * in the truncation marker. The block is deterministic, so an unchanged skill list yields the same
+ * bytes on every turn.
  *
  * The size limit is a share of the model's context window when the caller knows it: the block is
  * counted in characters, so the window is taken in tokens and multiplied by a rough
  * characters-per-token estimate. The share is bounded below and above so a small window still
- * has room for a usable list and a large one cannot take over the prompt. Without a window the
- * old fixed cap is used, which keeps the prompt of an existing session byte-for-byte the same.
+ * has room for the built-in lines, when-to-use lines and degradation notes. Without a window the
+ * fixed cap is used.
  */
 export interface SkillPromptOptions {
   /** Explicit character cap; when present it wins over the window-based budget. */
@@ -323,19 +380,21 @@ export interface SkillPromptOptions {
 const CHARS_PER_TOKEN = 4;
 /** 0.5% of a 200k-token window is the 4,000 characters the block used before this option existed. */
 const DEFAULT_SKILL_RATIO = 0.005;
-/** Kept identical to the old cap so a caller that passes no window sees no change. */
+/** 0.5% of a 200k-token window is 4,000 characters; a caller with no window sees that cap. */
 const DEFAULT_SKILL_MAX_CHARS = 4000;
 /**
- * The window-based budget never drops below this, so a small window still has a usable list
- * (0.5% of an 8k-token window would otherwise be 160 characters), and never grows past the
- * ceiling, so the block cannot crowd out the conversation on a very large window.
+ * The window-based budget never drops below this, so a small window still holds the built-in
+ * skills with their descriptions, when-to-use lines, the read-body instruction and the degraded
+ * note/marker; it never grows past the ceiling, so the block cannot crowd out the conversation on
+ * a very large window. The floor was 2,000 before when-to-use lines and the read-body sentence
+ * were added; those additions alone need more room than 2,000 left after the built-ins.
  */
-const SKILL_BUDGET_FLOOR = 2000;
+const SKILL_BUDGET_FLOOR = 3000;
 const SKILL_BUDGET_CEILING = 8000;
 
 /**
  * The character cap for one prompt block, from an explicit cap or a share of the window.
- * Window form: `min(8000, max(2000, floor(tokens × 4 chars/token × ratio)))`.
+ * Window form: `min(8000, max(3000, floor(tokens × 4 chars/token × ratio)))`.
  * At 200k tokens that is the same 4,000 characters the fixed cap gave; at 8k it is the floor.
  */
 function skillBudget(opts?: SkillPromptOptions): number {
@@ -347,22 +406,143 @@ function skillBudget(opts?: SkillPromptOptions): number {
   return Math.min(SKILL_BUDGET_CEILING, Math.max(SKILL_BUDGET_FLOOR, share));
 }
 
-export function skillPrompt(skills: Skill[], opts?: SkillPromptOptions): string {
+interface RenderedSkill {
+  order: number;
+  skill: Skill;
+  full: string;
+  nameOnly: string;
+}
+
+function renderSkill(skill: Skill, order: number): RenderedSkill {
+  const name = oneLine(skill.name, 120);
+  const description = skill.description ? oneLine(skill.description, 300) : "(no description)";
+  const when = oneLine(
+    skill.whenToUse?.trim() || skill.description || "when the task matches this description",
+    200,
+  );
+  return {
+    order,
+    skill,
+    full: `- ${name}: ${description} [when to use: ${when}] (${skill.path})`,
+    nameOnly: `- ${name}`,
+  };
+}
+
+export function skillPromptResult(skills: Skill[], opts?: SkillPromptOptions): SkillPromptResult {
   const enabled = new Set(opts?.enabled ?? []);
   const usable = skills.filter((skill) => (
     !skill.error && (skill.tier !== "default_false" || enabled.has(skill.name))
   ));
-  if (usable.length === 0) return "";
+  if (usable.length === 0) {
+    return { text: "", truncated: false, degraded: false, omitted: [], entries: [] };
+  }
   const maxChars = skillBudget(opts);
-  const lines = usable.map((skill) => {
-    const description = skill.description ? oneLine(skill.description, 300) : "(no description)";
-    return `- ${oneLine(skill.name, 120)}: ${description} (${skill.path})`;
-  });
-  const text = [
-    "Skills: when a description matches the task, call skill_search with its name when that tool is offered, or read that file, before following it. Do not assume its contents.",
-    ...lines,
-  ].join("\n");
-  return clampText(text, maxChars);
+  const items = usable.map((skill, order) => renderSkill(skill, order));
+  const included = items.slice();
+  // Built-ins are protected first: every non-built-in description is given up before any
+  // non-built-in line is left out, and no built-in is left out while another can be kept.
+  const described = new Set<RenderedSkill>(items);
+  const omitted: RenderedSkill[] = [];
+
+  const omittedMarker = (names: string[], extra: number): string => {
+    const shown = names.join(", ");
+    const more = extra > 0 ? `${shown ? ", " : ""}… +${extra} more` : "";
+    return `… (skill list truncated; left out: ${shown}${more})`;
+  };
+
+  const render = (names = omitted.map((item) => item.skill.name), extra = 0): string => {
+    const degraded = included.some((item) => !described.has(item));
+    const lines = included.map((item) => (described.has(item) ? item.full : item.nameOnly));
+    const marker = omitted.length > 0
+      ? omittedMarker(names, extra)
+      : degraded
+        ? SKILL_TRUNCATED
+        : "";
+    return [
+      SKILL_PROMPT_HEADER,
+      ...(degraded ? [SKILL_DEGRADED_NOTE] : []),
+      ...lines,
+      ...(marker ? [marker] : []),
+    ].join("\n");
+  };
+
+  // Try the full block first; over budget, give up non-built-in descriptions from the end (the
+  // relative order never changes) while protected built-ins keep theirs.
+  if (render().length > maxChars) {
+    for (let index = included.length - 1; index >= 0 && render().length > maxChars; index--) {
+      const item = included[index];
+      if (item && item.skill.source !== "builtin") described.delete(item);
+    }
+  }
+
+  // Still over budget: leave out trailing non-built-in skills, naming them in the marker.
+  while (render().length > maxChars) {
+    let dropAt = -1;
+    for (let index = included.length - 1; index >= 0; index--) {
+      if (included[index]?.skill.source !== "builtin") {
+        dropAt = index;
+        break;
+      }
+    }
+    if (dropAt < 0) break;
+    const [dropped] = included.splice(dropAt, 1);
+    if (dropped) omitted.unshift(dropped);
+  }
+
+  let text = render();
+  if (text.length > maxChars && omitted.length > 0) {
+    // Name as many left-out skills as fit; when even that is too long, keep the marker itself and
+    // count the rest instead of exceeding the budget.
+    const all = omitted.map((item) => item.skill.name);
+    let best = "";
+    for (let count = all.length; count >= 0; count--) {
+      const candidate = render(all.slice(0, count), all.length - count);
+      if (candidate.length <= maxChars) {
+        best = candidate;
+        break;
+      }
+    }
+    if (best) text = best;
+  }
+  if (text.length > maxChars) text = text.slice(0, maxChars);
+
+  const degraded = included.some((item) => !described.has(item));
+  const omittedNames = omitted.map((item) => item.skill.name);
+  const entries: SkillPromptEntry[] = items.map((item) => ({
+    name: item.skill.name,
+    presentation: included.includes(item) && described.has(item) ? "description" : "name-only",
+  }));
+  return {
+    text,
+    truncated: degraded || omitted.length > 0,
+    degraded,
+    omitted: omittedNames,
+    entries,
+  };
+}
+
+export function skillPrompt(skills: Skill[], opts?: SkillPromptOptions): string {
+  return skillPromptResult(skills, opts).text;
+}
+
+/** The settings page's skill list: each skill's current prompt presentation plus block status. */
+export function skillListPayload(skills: Skill[], opts?: SkillPromptOptions): SkillListPayload {
+  const result = skillPromptResult(skills, opts);
+  const presentations = new Map(result.entries.map((entry) => [entry.name, entry.presentation]));
+  const omitted = new Set(result.omitted);
+  return {
+    skills: skills.map((skill) => ({
+      ...skill,
+      whenToUse: skill.whenToUse ?? "",
+      searchKeywords: skill.searchKeywords ?? [],
+      presentation: omitted.has(skill.name) ? "name-only" : presentations.get(skill.name) ?? "name-only",
+    })),
+    prompt: {
+      truncated: result.truncated,
+      degraded: result.degraded,
+      omitted: result.omitted,
+    },
+  };
 }
 
 export interface SkillSearchOptions {
@@ -374,10 +554,54 @@ export interface SkillSearchOptions {
   enabled?: string[];
 }
 
+const CJK_QUERY = /^[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+$/;
+
+/** A query with no spaces made only of CJK characters, which whitespace splitting cannot tokenize. */
+function isCjkQuery(query: string): boolean {
+  return CJK_QUERY.test(query);
+}
+
+/**
+ * Scores a Chinese query by its whole string plus adjacent character pairs (and single characters
+ * when the query is one character). Matching against curated keywords carries the most weight, so
+ * an unrelated Chinese prompt stays at zero instead of matching a stray common character.
+ */
+function scoreCjkQuery(skill: Skill, query: string): number {
+  const nameLower = skill.name.toLowerCase();
+  const description = skill.description.toLowerCase();
+  const body = skill.body.toLowerCase();
+  const keywords = (skill.searchKeywords ?? []).map((keyword) => keyword.toLowerCase()).join("\n");
+  const chars = [...query];
+  const bigrams: string[] = [];
+  for (let index = 0; index + 1 < chars.length; index++) {
+    bigrams.push(`${chars[index]}${chars[index + 1]}`);
+  }
+  let score = 0;
+  if (keywords.includes(query)) score += 12;
+  if (nameLower.includes(query)) score += 10;
+  if (description.includes(query)) score += 8;
+  if (body.includes(query)) score += 4;
+  for (const gram of bigrams) {
+    if (keywords.includes(gram)) score += 6;
+    if (nameLower.includes(gram)) score += 4;
+    if (description.includes(gram)) score += 3;
+    if (body.includes(gram)) score += 1;
+  }
+  for (const char of chars) {
+    if (keywords.includes(char)) score += 2;
+    if (nameLower.includes(char)) score += 2;
+    if (description.includes(char)) score += 1;
+  }
+  return score;
+}
+
+const CJK_MIN_SCORE = 4;
+
 /**
  * Finds skills for the `skill_search` tool: an exact name returns that skill, otherwise words rank
- * name, description and body matches. `default_false` skills are hidden unless the person enabled
- * them or the caller named the skill exactly.
+ * name, description and body matches. Chinese queries without spaces are also split into
+ * characters and character pairs and scored against search keywords. `default_false` skills are
+ * hidden unless the person enabled them or the caller named the skill exactly.
  */
 export function searchSkills(skills: Skill[], opts: SkillSearchOptions = {}): Skill[] {
   const enabled = new Set(opts.enabled ?? []);
@@ -392,6 +616,18 @@ export function searchSkills(skills: Skill[], opts: SkillSearchOptions = {}): Sk
   }
   const visible = usable.filter((skill) => skill.tier !== "default_false" || enabled.has(skill.name));
   if (!query) return visible.slice(0, 20);
+  // Keep the exact-name path first for every script.
+  const exactQuery = visible.find((skill) => skill.name.toLowerCase() === query);
+  if (exactQuery) return [exactQuery];
+  if (isCjkQuery(query)) {
+    const scoredCjk: Array<{ skill: Skill; score: number }> = [];
+    for (const skill of visible) {
+      const score = scoreCjkQuery(skill, query);
+      if (score >= CJK_MIN_SCORE) scoredCjk.push({ skill, score });
+    }
+    scoredCjk.sort((a, b) => b.score - a.score || a.skill.name.localeCompare(b.skill.name));
+    return scoredCjk.slice(0, 5).map((row) => row.skill);
+  }
   const terms = query.split(/\s+/).filter(Boolean).slice(0, 8);
   const scored: Array<{ skill: Skill; score: number }> = [];
   for (const skill of visible) {

@@ -3,6 +3,10 @@ import type { Skill } from "./skills.js";
 interface BuiltinSkillSeed {
   name: string;
   description: string;
+  /** One line telling the model when this skill applies; rendered in the prompt without the body. */
+  whenToUse: string;
+  /** Extra search terms, mostly Chinese, so a Chinese query finds the skill without changing its body. */
+  searchKeywords: readonly string[];
   body: string;
 }
 
@@ -11,6 +15,11 @@ const BUILTIN_SKILL_SEEDS: readonly BuiltinSkillSeed[] = [
     name: "ui-design",
     description:
       "Design discipline for web pages, dashboards, apps, and components: pre-code visual anchor, 60-30-10 color & typography hierarchy, anti-slop checklist, responsive layouts, complete UI states, and screenshot verification.",
+    whenToUse: "web pages, dashboards, apps and UI components",
+    searchKeywords: [
+      "界面设计", "界面", "网页", "仪表盘", "组件", "排版", "配色", "布局", "前端", "视觉", "美化",
+      "设计",
+    ],
     body: `# UI & Frontend Design
 
 You are both the designer and the engineer. Users judge a page in the first second; competent-but-generic templates (pale gray cards, random indigo buttons, purple gradients, cramped padding) lose to clean, intentional craft. Their stated brand, style, or project design system always wins; use these rules to fill every gap.
@@ -35,6 +44,10 @@ Never stop at compilation or unit tests for UI work. Run the real app or page, i
     name: "svg-diagram",
     description:
       "Architecture, flow, and mechanism diagramming with native inline SVG: viewBox scaling, currentColor light/dark theming, labeled action arrows, collision-free typography, and accessible captions.",
+    whenToUse: "architecture, flow or mechanism diagrams in SVG",
+    searchKeywords: [
+      "图示", "示意图", "流程图", "架构图", "机制图", "图表", "矢量图", "结构图", "内联图", "svg", "图",
+    ],
     body: `# Inline SVG & Mechanism Diagramming
 
 Draw as the engineer who has to live with the decision: a diagram earns its place when it shows data flow, boundaries, state transitions, or the exact structural difference between two options.
@@ -55,6 +68,10 @@ Draw as the engineer who has to live with the decision: a diagram earns its plac
     name: "gui-drawing",
     description:
       "Structured workflow for drawing illustrations, charts, and shapes via computer use or code: choose code vs GUI canvas, inspect canvas bounds first, draw in layers with stroke/drag, and verify visually via screenshots.",
+    whenToUse: "drawing illustrations, charts or shapes on a canvas",
+    searchKeywords: [
+      "绘图", "画图", "绘制", "插图", "插画", "画布", "手绘", "桌面绘图", "图像绘制", "画画", "画",
+    ],
     body: `# Drawing & Visual Creation Workflow
 
 ## 1. Choose the right medium first
@@ -79,6 +96,10 @@ Never draw blindly in one giant unverified batch:
     name: "verify-work",
     description:
       "Runtime verification checklist for coding and UI tasks: verify on the real execution surface (CLI, API, browser, or desktop pixels) rather than relying solely on unit tests or typechecks.",
+    whenToUse: "finishing a coding or UI task on its real surface",
+    searchKeywords: [
+      "运行验证", "验证", "实测", "运行", "端到端", "截图验证", "真实运行", "验收", "检查结果", "测试",
+    ],
     body: `# Runtime Surface Verification
 
 Compilation, lint, and unit tests prove syntax and isolated invariants — they do not prove the integrated feature works for a user.
@@ -94,6 +115,10 @@ Compilation, lint, and unit tests prove syntax and isolated invariants — they 
     name: "simplify",
     description:
       "Post-implementation diff cleanup: review changed files for duplicated logic, dead code, unnecessary abstractions, and missed edge-case guards, then simplify without altering behavior.",
+    whenToUse: "reviewing a diff for duplication and dead code",
+    searchKeywords: [
+      "简化", "精简", "重构", "清理", "去重", "代码审查", "整理", "删除冗余", "简化代码", "整理代码",
+    ],
     body: `# Diff Review & Simplification
 
 Before finishing a coding task, inspect your own changes (\`git diff\` / changed files) with a senior reviewer's eye:
@@ -109,6 +134,8 @@ export function builtinSkills(): Skill[] {
   return BUILTIN_SKILL_SEEDS.map((seed) => ({
     name: seed.name,
     description: seed.description,
+    whenToUse: seed.whenToUse,
+    searchKeywords: [...seed.searchKeywords],
     path: `builtin://${seed.name}`,
     dir: "builtin://",
     source: "builtin",

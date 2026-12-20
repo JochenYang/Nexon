@@ -65,7 +65,7 @@ test("controller: the skill block is sized from the session's context window", (
     assert.ok(at >= 0, "the session lists its skills");
     const block = prompt.slice(at);
     assert.ok(block.includes("skill list truncated"), "a list this long is cut at the budget");
-    assert.ok(block.length <= 2000, `skill block ${block.length} must respect the 2,000-character floor`);
+    assert.ok(block.length <= 3000, `skill block ${block.length} must respect the 3,000-character floor`);
   } finally {
     controller.close();
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
