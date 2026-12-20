@@ -14,7 +14,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { canonicalTargetOf } from "./tools/paths.js";
 
-export type ReadLedgerVerdict = "ok" | "unread" | "changed";
+export type ReadLedgerVerdict = "ok" | "unread" | "changed" | "partial";
 
 export interface FileIdentity {
   size: string;
@@ -51,17 +51,28 @@ function sameIdentity(one: FileIdentity, other: FileIdentity): boolean {
 }
 
 export class FileReadLedger {
-  private readonly entries = new Map<string, { path: string; identity: FileIdentity }>();
+  private readonly entries = new Map<string, { path: string; identity: FileIdentity; partial: boolean }>();
 
-  /** Remember the current identity of a file that was just read (or just written by us). */
-  record(absolute: string): void {
+  /**
+   * Remember the current identity of a file that was just read (or just written by us). A read
+   * that showed only part of the file is remembered as partial: seeing the first lines of a file
+   * is not having read it, and overwriting the rest on that basis loses what was never shown.
+   */
+  record(absolute: string, options: { partial?: boolean } = {}): void {
     const identity = fileIdentity(absolute);
     const key = pathKey(absolute);
     if (!identity) {
       this.entries.delete(key);
-    } else {
-      this.entries.set(key, { path: path.resolve(absolute), identity });
+      return;
     }
+    const existing = this.entries.get(key);
+    // A full read that is still current is not downgraded by a later look at one slice.
+    const staysFull = existing !== undefined && existing.partial === false && sameIdentity(existing.identity, identity);
+    this.entries.set(key, {
+      path: path.resolve(absolute),
+      identity,
+      partial: options.partial === true && !staysFull,
+    });
   }
 
   /** Forget one file; absent is a no-op. */
@@ -71,8 +82,8 @@ export class FileReadLedger {
 
   /**
    * Whether a write to `absolute` is allowed: `unread` when the file exists and the session never
-   * read it, `changed` when it was read and no longer has the same identity, `ok` otherwise (a
-   * missing file is a new file and needs no prior read).
+   * read it, `changed` when it was read and no longer has the same identity, `partial` when only
+   * part of it was read, `ok` otherwise (a missing file is a new file and needs no prior read).
    */
   check(absolute: string): ReadLedgerVerdict {
     const key = pathKey(absolute);
@@ -84,7 +95,8 @@ export class FileReadLedger {
     }
     const current = fileIdentity(absolute);
     if (!current) return "changed";
-    return sameIdentity(entry.identity, current) ? "ok" : "changed";
+    if (!sameIdentity(entry.identity, current)) return "changed";
+    return entry.partial ? "partial" : "ok";
   }
 
   clear(): void {

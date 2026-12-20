@@ -1194,6 +1194,7 @@ export class TeamService {
     });
     if (markExplicit && kind === "report") this.explicitReports.add(stored.report.worker_id);
     this.notifyChanged(stored.team);
+    this.wakeLeadForStoredReport(stored.team, stored.report);
     return {
       worker_id: stored.report.worker_id,
       session_id: workerSessionId,
@@ -1203,6 +1204,26 @@ export class TeamService {
       pending: true,
       review: stored.report.review,
     };
+  }
+
+  /**
+   * Wake the Lead when a conclusion is stored. The notice names the Worker and says a conclusion
+   * is waiting; it never carries the conclusion's text, so the claim gate stays closed while an
+   * idle Lead is no longer left waiting for a report that no longer arrives by itself.
+   */
+  private wakeLeadForStoredReport(team: { lead_session_id: string }, report: TeamReport): void {
+    const controller = this.deps.controller(team.lead_session_id);
+    if (!controller) return;
+    const what = report.kind === "progress" ? "progress update" : report.kind;
+    // The claim prefix belongs to a delivered conclusion, so the notice names the Worker without it.
+    const who = `Worker ${oneLineBrackets(report.role).slice(0, 32)} (${oneLineBrackets(report.label).slice(0, 32)})`;
+    const notice = `[nexon] team notice: a ${what} from ${who} is stored and waiting. `
+      + "Call claim_reports to read it; its text is not in your context yet.";
+    try {
+      controller.sendExternal(notice, { source: "worker", mode: "queue" });
+    } catch {
+      // The conclusion is stored either way; the person can claim it from the team panel.
+    }
   }
 
   /** Conclusions stored for the active team whose Lead is `leadSessionId`; unclaimed only. */

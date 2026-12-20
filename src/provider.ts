@@ -1,6 +1,6 @@
 import { REASONING_EFFORTS, type Config, type ChatMessage, type ContentPart, type ModelReply, type ReasoningEffort, type ToolArguments, type ToolCall, type Usage } from "./types.js";
 import {
-  announceRequestDegradation, announceRequestDegradeRetry, degradePreparedRequest, isRequestTooLargeError,
+  announceRequestDegradation, announceRequestDegradeRetry, assertBoundedRequest, degradePreparedRequest, isRequestTooLargeError,
   prepareBoundedRequest, resolveRequestMediaLimits, type MediaLimits,
 } from "./media.js";
 export { isRequestTooLargeError } from "./media.js";
@@ -995,6 +995,7 @@ export class OpenAIChatProvider implements Provider {
       ...maxTokensField(this.options.maxOutput),
     });
     let prepared = prepareBoundedRequest(messages, limits, buildBody);
+    assertBoundedRequest(prepared, limits);
     announceRequestDegradation(onEvent, prepared);
     let mediaRetryUsed = false;
     const headers = authHeader(cfg, this.options.apiKey);
@@ -1137,6 +1138,7 @@ export class OpenAIJsonProvider implements Provider {
       ...maxTokensField(this.options.maxOutput),
     });
     let prepared = prepareBoundedRequest(messages, limits, buildBody);
+    assertBoundedRequest(prepared, limits);
     announceRequestDegradation(onEvent, prepared);
     let mediaRetryUsed = false;
     // A caller's signal (the turn's stop) must not remove the timeout: combine both.

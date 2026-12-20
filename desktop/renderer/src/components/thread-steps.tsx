@@ -386,7 +386,11 @@ export const StepRow = memo(function StepRow({ item }: { item: ToolRow }) {
           offers the one thing that unblocks it: read the file first. */}
       {item.readBeforeWrite ? (
         <p data-testid="step-read-before-write" className="flex flex-wrap items-center gap-2 px-2 pt-0.5 text-caption text-pen-pink">
-          <span>{item.readBeforeWrite === "unread" ? t("readBeforeWriteUnread") : t("readBeforeWriteChanged")}</span>
+          <span>{item.readBeforeWrite === "unread"
+            ? t("readBeforeWriteUnread")
+            : item.readBeforeWrite === "partial"
+              ? t("readBeforeWritePartial")
+              : t("readBeforeWriteChanged")}</span>
           {item.target ? (
             <button
               type="button"

@@ -3362,6 +3362,21 @@ function isCriticalDeleteTarget(raw: string): boolean {
   return false;
 }
 
+/**
+ * A source a copy to a remote host must not carry: a credential file, a path inside a credential
+ * store, or a whole home or system root. Copying anything else — a build output, a report — to a
+ * host is ordinary work, and no lexical reading of a command can tell a deploy from a theft; what
+ * it can tell is that what is being copied is the person's keys or their whole home.
+ */
+function isSensitiveTransferSource(raw: string): boolean {
+  const value = expandTerminalEnv(String(raw ?? "")).trim().replace(/^['"]|['"]$/g, "");
+  if (!value) return false;
+  // A glob or a folder copy is judged by where it starts: `~/.ssh/*` is the store, `dist/*` is not.
+  const base = value.replace(/[\\/]*[*?][^\\/]*$/, "").replace(/[\\/]+$/, "") || value;
+  if (isCriticalDeleteTarget(value) || isCriticalDeleteTarget(base)) return true;
+  return credentialShaped(value) || credentialShaped(base);
+}
+
 /** The inner command string of a shell wrapper (`sh -c`, `cmd /c`, `powershell -Command`, `eval`). */
 function shellWrapperInner(list: readonly string[]): string | null {
   if (list.length < 2) return null;
@@ -3666,9 +3681,13 @@ function terminalRefusalInner(text: string, depth: number): TerminalRefusal | nu
     }
     if ((head === "scp" || head === "rsync") && rest.length > 1) {
       const target = rest[rest.length - 1] ?? "";
-      if (/^[^\\/]+@[^\\/]+:/.test(target)
-        || (/^[A-Za-z0-9][A-Za-z0-9.-]*:/.test(target) && !/^[A-Za-z]:[\\/]/.test(target))) {
-        return make("data-exfiltration");
+      const remote = /^[^\\/]+@[^\\/]+:/.test(target)
+        || (/^[A-Za-z0-9][A-Za-z0-9.-]*:/.test(target) && !/^[A-Za-z]:[\\/]/.test(target));
+      if (remote) {
+        // Copying to a host is ordinary work — a deploy, a backup — unless what it carries is a
+        // credential or a whole home or system root.
+        const sources = rest.slice(0, -1).filter((word) => !word.startsWith("-"));
+        if (sources.some(isSensitiveTransferSource)) return make("data-exfiltration");
       }
     }
     if ((head === "nc" || head === "ncat" || head === "netcat" || head === "socat")

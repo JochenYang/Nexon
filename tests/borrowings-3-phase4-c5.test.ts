@@ -107,10 +107,15 @@ test("C5: unclaimed conclusions stay out of the Lead context; claiming delivers 
       false,
       "an unclaimed conclusion is not in the Lead's next request context",
     );
+    const beforeClaim = journal(leadJournal).filter((event) => event.type === "user" && event.source === "worker");
     assert.equal(
-      journal(leadJournal).some((event) => event.type === "user" && event.source === "worker"),
+      beforeClaim.some((event) => String(event.text).includes("conclusion alpha")),
       false,
       "an unclaimed conclusion is not appended to the Lead's conversation",
+    );
+    assert.ok(
+      beforeClaim.length >= 1 && beforeClaim.every((event) => String(event.text).startsWith("[nexon] team notice:")),
+      "the Lead is woken by a notice, and the notice carries no conclusion text",
     );
 
     const first = hub.teams.claimReports(lead);
@@ -123,7 +128,9 @@ test("C5: unclaimed conclusions stay out of the Lead context; claiming delivers 
       () => provider.calls.some((messages) => JSON.stringify(messages).includes("conclusion alpha")) && !hub.isBusy(lead),
       "claimed conclusion reaches the Lead",
     );
-    const delivered = journal(leadJournal).filter((event) => event.type === "user" && event.source === "worker");
+    const delivered = journal(leadJournal).filter(
+      (event) => event.type === "user" && event.source === "worker" && String(event.text).startsWith("[From Worker"),
+    );
     assert.equal(delivered.length, 1);
     assert.match(String(delivered[0].text), /\[From Worker · developer · dev\] conclusion alpha/);
     assert.equal(hub.teams.readTeamsPayload().teams[0].pending_reports_count, 0);
@@ -139,7 +146,9 @@ test("C5: unclaimed conclusions stay out of the Lead context; claiming delivers 
     await wait(50);
     assert.equal(provider.calls.length, callsAfterClaim, "repeated claim does not start another delivery");
     assert.equal(
-      journal(leadJournal).filter((event) => event.type === "user" && event.source === "worker").length,
+      journal(leadJournal).filter(
+        (event) => event.type === "user" && event.source === "worker" && String(event.text).startsWith("[From Worker"),
+      ).length,
       1,
       "the conclusion is delivered only once",
     );
@@ -178,6 +187,8 @@ test("C5: pending conclusions survive a restart until the Lead claims them", asy
       const workerContext = hub.teams.teamContextFor(worker.session_id)!;
       assert.equal((await workerContext.call("send_to_lead", { message: "persisted conclusion", kind: "report" })).ok, true);
       assert.equal(hub.teams.listPendingReports(lead).count, 1);
+      // Storing a conclusion wakes the Lead; let that turn finish before the hub is closed.
+      await until(() => !hub.isBusy(lead), "the Lead settles after the notice");
     } finally {
       hub.close();
     }
@@ -238,8 +249,11 @@ test("C5: a review task's conclusion is gated on stored then claimed", async () 
     );
     const leadJournal = path.join(store.dir(lead), "log", "journal.jsonl");
     assert.equal(
-      journal(leadJournal).some((event) => event.type === "user" && event.source === "worker"),
+      journal(leadJournal).some(
+        (event) => event.type === "user" && event.source === "worker" && String(event.text).includes("no blocking findings"),
+      ),
       false,
+      "only a notice, never the conclusion, reaches the Lead before the claim",
     );
     assert.match(hub.teams.teamContextFor(lead)!.prompt, /Pending conclusions: 1/);
 

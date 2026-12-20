@@ -10,6 +10,7 @@
 
 import type { ChatMessage, ContentPart } from "./types.js";
 import { loadSettings } from "./session.js";
+import { isHarnessUserText, messageText } from "./harness-prefixes.js";
 
 /** Stable, machine-readable reasons media did not travel inline. */
 export const MEDIA_DEGRADE_REASONS = [
@@ -188,11 +189,25 @@ export interface MediaDegradeDetail {
   tool?: string;
 }
 
+/**
+ * One line with no control characters. A name or path comes from a file the person picked or from
+ * a tool call, and this text is read by the model as part of the conversation: a newline or a
+ * control character in it would read as a new line of the notice rather than as part of a name.
+ */
+function plainText(value: unknown, maxChars: number): string {
+  const flat = String(value ?? "")
+    .replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return flat.length <= maxChars ? flat : `${flat.slice(0, Math.max(0, maxChars - 1))}…`;
+}
+
 /** A model-visible line that always carries the enum reason token. */
 export function mediaDegradedNotice(reason: MediaDegradeReason, detail: MediaDegradeDetail = {}): string {
-  const label = typeof detail.name === "string" && detail.name ? `"${detail.name}"` : "the media";
+  const name = typeof detail.name === "string" && detail.name ? plainText(detail.name, 200) : "";
+  const label = name ? `"${name}"` : "the media";
   const where = typeof detail.path === "string" && detail.path
-    ? ` It was saved at ${detail.path} and can be read with bash.`
+    ? ` It was saved at ${plainText(detail.path, 400)} and can be read with bash.`
     : "";
   const omitted = typeof detail.omitted === "number" && detail.omitted > 0
     ? ` ${detail.omitted} item${detail.omitted === 1 ? "" : "s"} omitted.`
@@ -205,7 +220,7 @@ export function degradedFileReference(
   reason: MediaDegradeReason,
   item: { name: string; path: string },
 ): ContentPart {
-  const base = `Attachment "${item.name}" 已保存到 ${item.path}，可用 bash 读取。`;
+  const base = `Attachment "${plainText(item.name, 200)}" 已保存到 ${plainText(item.path, 400)}，可用 bash 读取。`;
   return { type: "text", text: `${base}\n${mediaDegradedNotice(reason, item)}` };
 }
 
@@ -293,9 +308,10 @@ export function replaceOldestImages(
   messages: ChatMessage[],
   count: number,
   reason: MediaDegradeReason = "history_image_dropped",
+  options: { protectMessageIndex?: number } = {},
 ): { messages: ChatMessage[]; omitted: number } {
   if (!Number.isFinite(count) || count <= 0) return { messages, omitted: 0 };
-  const spots = imageParts(messages);
+  const spots = imageParts(messages).filter((spot) => spot.message !== options.protectMessageIndex);
   if (spots.length === 0) return { messages, omitted: 0 };
   const omit = Math.min(Math.floor(count), spots.length);
   const replace = new Map<number, Set<number>>();
@@ -351,6 +367,12 @@ export interface BoundedRequestPlan<T> {
   omitted: number;
   /** Low-water target chosen for the count cap. */
   lowWater: number;
+  /** Images in the person's latest message: no limit drops these. */
+  protectedImages: number;
+  /** Serialized size of the body that was built. */
+  bodyBytes: number;
+  /** True when the protected attachments alone do not fit the body budget. */
+  overBudget: boolean;
 }
 
 function serializedBytes(value: string): number {
@@ -358,10 +380,26 @@ function serializedBytes(value: string): number {
 }
 
 /**
+ * The last message the person sent, or -1 when the request has none. Harness notes are user
+ * messages too, and a note written after the person's message does not turn that message into
+ * history.
+ */
+function latestPersonMessageIndex(messages: readonly ChatMessage[]): number {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (!message || message.role !== "user") continue;
+    if (isHarnessUserText(messageText(message))) continue;
+    return index;
+  }
+  return -1;
+}
+
+/**
  * Build a request body within the image count and serialized-byte limits. Count overflow drops
  * oldest images to the low-water mark; a body still over the byte cap then drops oldest history
- * images one at a time until it fits (or no image remains — a body made only of text is never
- * rejected here, because no further media degradation is possible).
+ * images one at a time until it fits. The pictures in the person's latest message are never
+ * dropped: they are what the request is about, and a request that cannot carry them is refused by
+ * `assertBoundedRequest` instead of being sent with them replaced by a note.
  */
 export function prepareBoundedRequest<T>(
   messages: ChatMessage[],
@@ -369,26 +407,29 @@ export function prepareBoundedRequest<T>(
   build: (messages: ChatMessage[]) => T,
 ): BoundedRequestPlan<T> {
   const limits = normalizeLimits(limitsInput);
+  const protectMessageIndex = latestPersonMessageIndex(messages);
   const total = imageParts(messages).length;
+  const droppable = imageParts(messages).filter((spot) => spot.message !== protectMessageIndex).length;
   let omittedForCount = 0;
   let lowWater = limits.maxImagesPerRequest;
   if (total > limits.maxImagesPerRequest) {
     lowWater = Math.max(1, Math.floor(limits.maxImagesPerRequest / 2));
-    omittedForCount = total - lowWater;
+    omittedForCount = Math.min(droppable, total - lowWater);
   }
   const buildAt = (omitted: number): { body: T; serialized: string; messages: ChatMessage[] } => {
     const bounded = omitted > 0
-      ? replaceOldestImages(messages, omitted, "history_image_dropped").messages
+      ? replaceOldestImages(messages, omitted, "history_image_dropped", { protectMessageIndex }).messages
       : messages;
     const body = build(bounded);
     return { body, serialized: JSON.stringify(body), messages: bounded };
   };
   let omitted = omittedForCount;
   let built = buildAt(omitted);
-  while (serializedBytes(built.serialized) > limits.maxRequestBodyBytes && omitted < total) {
+  while (serializedBytes(built.serialized) > limits.maxRequestBodyBytes && omitted < droppable) {
     omitted += 1;
     built = buildAt(omitted);
   }
+  const bodyBytes = serializedBytes(built.serialized);
   return {
     body: built.body,
     serialized: built.serialized,
@@ -398,34 +439,58 @@ export function prepareBoundedRequest<T>(
     omittedForBody: omitted - omittedForCount,
     omitted,
     lowWater,
+    protectedImages: total - droppable,
+    bodyBytes,
+    overBudget: bodyBytes > limits.maxRequestBodyBytes,
   };
 }
 
 /**
- * Drop every image still present in a prepared request (oldest first) and rebuild its body. Used
- * for the one degrade-and-resend after a provider refuses a request as too large: the actual
- * upstream ceiling is unknown, so removing the remaining media is the reliable way to fit.
- * Returns null when no image is left to drop.
+ * Drop every history image still present in a prepared request (oldest first) and rebuild its
+ * body. Used for the one degrade-and-resend after a provider refuses a request as too large: the
+ * actual upstream ceiling is unknown, so removing the remaining history media is the reliable way
+ * to fit. Returns null when only the person's own attachments are left.
  */
 export function degradePreparedRequest<T>(
   prepared: BoundedRequestPlan<T>,
   build: (messages: ChatMessage[]) => T,
 ): BoundedRequestPlan<T> | null {
-  const remaining = imageParts(prepared.messages).length;
+  const protectMessageIndex = latestPersonMessageIndex(prepared.messages);
+  const remaining = imageParts(prepared.messages).filter((spot) => spot.message !== protectMessageIndex).length;
   if (remaining === 0) return null;
-  const replaced = replaceOldestImages(prepared.messages, remaining, "history_image_dropped");
+  const replaced = replaceOldestImages(prepared.messages, remaining, "history_image_dropped", { protectMessageIndex });
   const messages = replaced.messages;
   const body = build(messages);
+  const serialized = JSON.stringify(body);
   return {
     body,
-    serialized: JSON.stringify(body),
+    serialized,
     messages,
     imageCount: prepared.imageCount,
     omittedForCount: prepared.omittedForCount,
     omittedForBody: prepared.omittedForBody + replaced.omitted,
     omitted: prepared.omitted + replaced.omitted,
     lowWater: prepared.lowWater,
+    protectedImages: prepared.protectedImages,
+    bodyBytes: serializedBytes(serialized),
+    overBudget: false,
   };
+}
+
+/**
+ * Refuse a request whose own attachments cannot fit. History media has already been dropped at
+ * this point, so what remains is what the person just attached and there is nothing left to
+ * degrade: the request fails here with the reason, rather than going out with that picture
+ * replaced by a note that calls it an earlier one.
+ */
+export function assertBoundedRequest<T>(plan: BoundedRequestPlan<T>, limits: MediaLimits): void {
+  if (!plan.overBudget) return;
+  const mb = (bytes: number): string => `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  throw new Error(
+    `[nexon] the ${plan.protectedImages} picture(s) in this message cannot be sent: the request needs about `
+    + `${mb(plan.bodyBytes)} and the request body limit is ${mb(limits.maxRequestBodyBytes)}. `
+    + "Remove or shrink an attachment, or raise the request body limit in Settings.",
+  );
 }
 
 /** Tell the event stream which media the request builder dropped and why. */

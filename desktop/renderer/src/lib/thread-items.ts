@@ -77,8 +77,8 @@ export type Item =
       /** When the command began and ended, for how long it took. */
       startedAt?: number;
       endedAt?: number;
-      /** A write refused because the file was never read here, or changed since it was. */
-      readBeforeWrite?: "unread" | "changed";
+      /** A write refused because the file was never read here, only partly read, or changed since it was. */
+      readBeforeWrite?: "unread" | "changed" | "partial";
       /** The result was too large for the history and was written out as an artifact. */
       artifact?: { id: string; bytes: number; digest: string; path: string };
       /** Of a batch tool, how many sub-calls already finished before a failure: they need no redo. */
@@ -876,7 +876,7 @@ export function reviewMetaOf(value: unknown): ToolRow["review"] | undefined {
 /** Why a write was refused for what had not been read; absent when the call was not such a refusal. */
 export function readBeforeWriteOf(value: unknown): ToolRow["readBeforeWrite"] | undefined {
   const raw = (value as { readBeforeWrite?: unknown } | null)?.readBeforeWrite;
-  return raw === "unread" || raw === "changed" ? raw : undefined;
+  return raw === "unread" || raw === "changed" || raw === "partial" ? raw : undefined;
 }
 
 /** The receipt of a result that was written out as an artifact; absent when nothing was. */

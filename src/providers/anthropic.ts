@@ -18,7 +18,7 @@ import { sanitizeText, sanitizeUrl } from "../trace.js";
 import { LoopDetectedError, createReplyLoopGuards, type ReplyLoopGuards } from "../reply-loop-guard.js";
 import { anthropicBaseUrl } from "./url.js";
 import {
-  announceRequestDegradation, announceRequestDegradeRetry, degradePreparedRequest, isRequestTooLargeError,
+  announceRequestDegradation, announceRequestDegradeRetry, assertBoundedRequest, degradePreparedRequest, isRequestTooLargeError,
   prepareBoundedRequest, resolveRequestMediaLimits,
 } from "../media.js";
 
@@ -744,6 +744,7 @@ export class AnthropicProvider implements Provider {
     const limits = resolveRequestMediaLimits(opts);
     const buildBody = (wireMessages: ChatMessage[]) => this.buildBody(wireMessages, tools, cfg, opts, stream);
     let prepared = prepareBoundedRequest(messages, limits, buildBody);
+    assertBoundedRequest(prepared, limits);
     announceRequestDegradation(onEvent, prepared);
 
     const headers: Record<string, string> = {

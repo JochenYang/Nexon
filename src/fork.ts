@@ -3,6 +3,7 @@ import path from "node:path";
 import { atomicWriteJson, checkWorkdirPath, SessionStore, type SessionRecord } from "./session.js";
 import { overlapMessage, workdirOverlapsHome } from "./unattended.js";
 import { SUBAGENT_ID } from "./subagent-runs.js";
+import { isHarnessUserText } from "./harness-prefixes.js";
 import type { ChatMessage } from "./types.js";
 
 /** A fork request that cannot be honoured, with the HTTP status the page expects. */
@@ -27,24 +28,10 @@ interface PersonMessage {
 }
 
 /**
- * User-role messages the harness writes into the transcript on its own. They are part of the
- * model's context but not messages the person sent, so they do not count as a conversation's
- * user messages when a fork picks one out.
+ * User-role messages the harness writes into the transcript on its own are listed in
+ * `harness-prefixes.ts`, which the request builder shares: what is not the person's message
+ * decides both a fork's boundary and which pictures a request may not drop.
  */
-const HARNESS_USER_PREFIXES = [
-  "[nexon] turn ",
-  "[nexon] earlier conversation (compacted):",
-  "[nexon] the current contents of the files this session read or changed most recently,",
-  "[nexon] You have repeated",
-  "[harness] You have repeated",
-  "[nexon] the goal reached its budget",
-  "[nexon] continuation:",
-  "[nexon] your previous reply was cut off at the output limit",
-  "[nexon] The user rewound workspace files",
-  "[nexon] message from another session",
-  "[nexon] Reviewer",
-];
-
 function textOf(message: ChatMessage): string {
   const content = message.content;
   if (typeof content === "string") return content;
@@ -61,7 +48,7 @@ function personMessages(messages: ChatMessage[]): PersonMessage[] {
   messages.forEach((message, index) => {
     if (message.role !== "user") return;
     const text = textOf(message);
-    if (HARNESS_USER_PREFIXES.some((prefix) => text.startsWith(prefix))) return;
+    if (isHarnessUserText(text)) return;
     rows.push({ index, text });
   });
   return rows;

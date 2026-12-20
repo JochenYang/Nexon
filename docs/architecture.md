@@ -193,7 +193,9 @@ hidden `[nexon]` user advice message, and is emitted as a `review_suggestion` ev
 `advice`) that is kept in the journal and drawn as one expandable localized line. A failure emits
 `review_suggestion` with one fixed cause and wording (`timeout`, `context_overflow`,
 `model_unavailable`) and the turn carries on; a stop while the review is pending or before
-injection leaves no advice, suggestion or review row. A completed check still records its review
+injection leaves no advice, suggestion or review row. An advisor switched on without a reviewer
+model reports the same fixed `model_unavailable` wording instead of staying silent. A completed
+check still records its review
 step row with model, tokens and verdict, like the existing automatic reviews.
 
 ### Permission modes
@@ -245,7 +247,13 @@ refused.
 
 The read-before-write ledger is kept in memory only (never on disk, where full access could forge
 it): `write`/`edit` refuse a file this session has not read or whose size, mtime, inode or ctime
-changed, and the check runs again after an approval card resolves. The small window between that
+changed, and the check runs again after an approval card resolves. A read that started past the
+first line or whose output was cut is a partial read: `write`/`edit` refuse it until the whole
+file has been read. A shell command that printed a file counts the same way: one simple command
+whose output was not cut, of the shape `cat`/`nl`/`type <file>`, records a full read, and
+`head`/`tail`/`sed -n '<range>p'`/`grep <pattern> <file>` records a partial read; a command with a
+pipe, a redirection, a second command, a substitution, a variable or a glob in the path records
+nothing. The small window between that
 recheck and the locked write is a known TOCTOU limitation. Terminal refusal categories (disk wipe,
 unrecoverable deletion, ransomware traits, data exfiltration) are refused in every mode and are a
 lexical approximation, defined and tested by `tests/terminal-refusal.test.ts` along six ways a
@@ -254,7 +262,10 @@ substitution or subshell, a variable or the home shortcut, and a path spelling. 
 lexical reading of a command can see are deliberately outside it: code an interpreter runs
 (`python -c "import os; os.remove('/')"`, a package script, a build tool), a target only a
 run-time variable names, text a substitution feeds to a remote command
-(`ssh host "$(cat secret.txt)"`), and a command the model builds at run time.
+(`ssh host "$(cat secret.txt)"`), and a command the model builds at run time. A copy to a remote
+host (`scp` / `rsync`) is refused for what it carries, not for where it goes: a credential-shaped
+path, a path inside a credential store, or a whole home or system root. A deploy
+(`scp build/out.tar user@host:/srv/app/`) is not that, and stays an ordinary command.
 
 Two settings turn these guards off for troubleshooting, both on by default: `read_before_write`
 (off: `write` and `edit` stop consulting the ledger; the symbolic-link recheck stays) and
@@ -292,9 +303,11 @@ against accidents, not a security boundary; run untrusted work in a container.
 
 - **Skills** are read from `~/.nexon/skills`, then `~/.agents/skills`, then `<project>/.nexon/skills`
   and `<project>/.agents/skills`; the first one wins when names collide. The system prompt lists
-  each skill's name, description, when-to-use line and path — descriptions are only summaries and
+  each skill's name, description, path and — for a skill that declares one — its when-to-use line;
+  descriptions are only summaries and
   the model reads the full body with the skill tool (`skill_search`) or the file when it needs it.
-  Under its context-window budget the list first degrades non-built-in skills to name-only (never
+  The block's budget is 2% of the model's context window in characters, floored at 3,000 and
+  capped at 20,000 (4,000 when the window is unknown). Under that budget the list first degrades non-built-in skills to name-only (never
   reordering or dropping them), keeping built-in skills' descriptions; only if even name-only lines
   do not fit are trailing non-built-in skills left out and named in the truncation marker. The
   block is deterministic within a window, and skills added mid-session are appended through the
@@ -406,7 +419,9 @@ write.
 Persistent Workers report to their Lead through `send_to_lead` or the automatic final reply for
 their turn. The report is a conclusion stored in `teams.json` first, with its Worker, kind, role,
 label, review flag and text; it is not appended to the Lead's conversation or queued onto its
-controller until the Lead explicitly claims it. A conclusion is claimed through the Lead tool
+controller until the Lead explicitly claims it. Storing one wakes the Lead with a
+`[nexon] team notice:` message that names the Worker and carries no conclusion text, so an idle
+Lead is not left waiting for a report that no longer arrives by itself. A conclusion is claimed through the Lead tool
 `claim_reports` (the tool result is the delivery, and repeating a claim delivers nothing twice) or
 through `POST /api/teams/reports/claim`, which marks the stored rows claimed and sends each claimed
 conclusion to the Lead once; `GET /api/teams/reports?session_id=<lead>` lists pending conclusions.
@@ -512,8 +527,12 @@ placeholder marked `history_image_dropped`, and earlier messages keep their byte
 prefix stays cache-stable. If the serialized request body exceeds the configured byte budget,
 history images are dropped from oldest until it fits; if a provider still answers 413 or
 `request_too_large`/payload-too-large, the harness removes the remaining history media and resends
-once. The transcript itself keeps its images; placeholders exist only in the request copy, except
-for the harness's own long-session pruning, which also leaves a placeholder.
+once. The pictures in the person's latest message are never dropped by any of these: when they
+alone do not fit the byte budget the request is refused with the reason, and a 413 on such a
+request is not answered by resending without them. The transcript itself keeps its images;
+placeholders exist only in the request copy, except for the harness's own long-session pruning,
+which also leaves a placeholder. A name or path in a degrade notice is flattened to one line with
+no control characters.
 
 **The tool window.** A session declares its tools from a window: the definition array a request
 carries stays byte-identical while the tool set is the one the window started with, so the request
@@ -572,7 +591,8 @@ status event with a close reason, so `GET /api/memory/ledger` keeps the full his
 status and `POST /api/memory/ledger/status` changes status; `DELETE /api/memory/:name` closes the
 active row instead of erasing it. A pre-write review runs through `src/review.ts`; a denial keeps
 the row out of the ledger, while a timeout or unavailable reviewer passes and writes a line to
-`ledger-review.log`. Active rows are replayed into the memory context block and the session's
+`ledger-review.log`. A row's name is one line, and the credential check covers the name,
+description, body and source excerpt. Active rows are replayed into the memory context block and the session's
 injection surface (`state.ledger`, `state.injection`, and the Context panel) when the setting is on.
 
 ## Security

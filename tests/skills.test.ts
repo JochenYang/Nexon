@@ -246,13 +246,12 @@ test("skillPrompt: the budget follows a share of the context window", () => {
   assert.ok(legacy.length <= 4000, `legacy length=${legacy.length} must respect the 4,000-character cap`);
   assert.ok(legacy.includes("skill list truncated"), "an oversized list marks itself");
   assert.ok(legacy.includes("name only"), "skills that do not fit are kept by name only");
-  assert.equal(
-    skillPrompt(skills, { contextWindowTokens: 200_000 }),
-    legacy,
-    "0.5% of a 200k-token window is the same 4,000-character cap",
-  );
+  // A 200k-token window takes 2% of itself: the same library keeps its descriptions there.
+  const wide = skillPrompt(skills, { contextWindowTokens: 200_000 });
+  assert.ok(wide.length <= 16000, `wide length=${wide.length} must respect the 16,000-character share`);
+  assert.ok(wide.length > legacy.length, "a large window keeps more than the fixed cap");
 
-  // An 8k-token window's 0.5% share would be 160 characters; the floor keeps the built-ins and the
+  // An 8k-token window's share would be 640 characters; the floor keeps the built-ins and the
   // when-to-use lines usable.
   const small = skillPrompt(skills, { contextWindowTokens: 8_000 });
   assert.ok(small.length <= 3000, `floor length=${small.length}`);
@@ -263,7 +262,7 @@ test("skillPrompt: the budget follows a share of the context window", () => {
   assert.ok(skillPrompt(skills, { contextWindowTokens: 1_000 }).length <= 3000);
   // The ceiling is the cap, not a guarantee the list reaches it: a huge window keeps more lines.
   const huge = skillPrompt(skills, { contextWindowTokens: 10_000_000 });
-  assert.ok(huge.length <= 8000, `huge window length=${huge.length}`);
+  assert.ok(huge.length <= 20000, `huge window length=${huge.length}`);
   assert.ok(huge.length > legacy.length, "a huge window keeps more than the legacy cap");
 
   // An explicit cap wins over a window, and the ratio is adjustable.

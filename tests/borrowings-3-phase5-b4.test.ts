@@ -216,12 +216,14 @@ test("B4: per-request image limiting uses the low-water mark, keeps history orde
   assert.equal(originalImages.length, 5);
 });
 
-test("B4: a 413/request_too_large response triggers one degrade-and-resend without images", async () => {
+test("B4: a 413/request_too_large response triggers one degrade-and-resend without history images", async () => {
   const root = tmp("nexon-b4-413-");
   try {
     const messages: ChatMessage[] = [
       { role: "system", content: "sys" },
-      user([{ type: "text", text: "look" }, picture("AAAA"), { type: "text", text: "now" }]),
+      user([{ type: "text", text: "look" }, picture("AAAA")]),
+      { role: "assistant", content: "ok" },
+      user([{ type: "text", text: "now" }]),
     ];
     const bodies: string[] = [];
     const originalFetch = globalThis.fetch;
@@ -266,12 +268,14 @@ test("B4: a 413/request_too_large response triggers one degrade-and-resend witho
   }
 });
 
-test("B4: a serialized body over the configured limit is degraded before sending", async () => {
+test("B4: a serialized body over the configured limit drops history images before sending", async () => {
   const root = tmp("nexon-b4-body-");
   try {
     const messages: ChatMessage[] = [
       { role: "system", content: "sys" },
       user([{ type: "text", text: "look" }, picture("A".repeat(5000))]),
+      { role: "assistant", content: "ok" },
+      user([{ type: "text", text: "now" }]),
     ];
     let captured = "";
     let calls = 0;
@@ -298,6 +302,66 @@ test("B4: a serialized body over the configured limit is degraded before sending
     assert.match(captured, /history_image_dropped/);
     const degraded = events.find((event) => event.type === "media_degraded");
     assert.equal(degraded?.reason, "request_body_too_large");
+  } finally {
+    cleanup(root);
+  }
+});
+
+test("B4: a body over the limit because of the person's own picture is refused before sending", async () => {
+  const root = tmp("nexon-b4-body-own-");
+  try {
+    const messages: ChatMessage[] = [
+      { role: "system", content: "sys" },
+      user([{ type: "text", text: "look" }, picture("A".repeat(5000))]),
+    ];
+    let calls = 0;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      calls += 1;
+      return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), { status: 200 });
+    }) as typeof fetch;
+    try {
+      const provider = new OpenAIJsonProvider({ apiKey: null, baseUrl: "https://example.test/v1", model: "test" });
+      await assert.rejects(
+        () => provider.chat(messages, [], testConfig(root), undefined, {
+          mediaLimits: { maxImageBytes: 100_000, maxImagesPerRequest: 12, maxRequestBodyBytes: 1000 },
+        }),
+        /cannot be sent/,
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    assert.equal(calls, 0, "nothing is sent when the person's own picture cannot fit");
+  } finally {
+    cleanup(root);
+  }
+});
+
+test("B4: a 413 on a request whose only picture is the person's own is not answered by dropping it", async () => {
+  const root = tmp("nexon-b4-413-own-");
+  try {
+    const messages: ChatMessage[] = [
+      { role: "system", content: "sys" },
+      user([{ type: "text", text: "look" }, picture("AAAA")]),
+    ];
+    let calls = 0;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      calls += 1;
+      return new Response(JSON.stringify({ error: { type: "request_too_large", message: "payload too large" } }), { status: 413 });
+    }) as typeof fetch;
+    try {
+      const provider = new OpenAIJsonProvider({ apiKey: null, baseUrl: "https://example.test/v1", model: "test" });
+      await assert.rejects(
+        () => provider.chat(messages, [], testConfig(root), undefined, {
+          mediaLimits: { maxImageBytes: 100_000, maxImagesPerRequest: 12, maxRequestBodyBytes: 1_000_000 },
+        }),
+        /413/,
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    assert.equal(calls, 1, "the person's own picture is not dropped to resend");
   } finally {
     cleanup(root);
   }

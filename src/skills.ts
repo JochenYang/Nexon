@@ -378,9 +378,13 @@ export interface SkillPromptOptions {
 
 /** A rough characters-per-token estimate, used only to turn a token window into a character cap. */
 const CHARS_PER_TOKEN = 4;
-/** 0.5% of a 200k-token window is the 4,000 characters the block used before this option existed. */
-const DEFAULT_SKILL_RATIO = 0.005;
-/** 0.5% of a 200k-token window is 4,000 characters; a caller with no window sees that cap. */
+/**
+ * 2% of the window. The listing is what tells the model a skill exists and when it applies; a
+ * share that degrades a normal library to name-only lines hides skills the model would have used,
+ * for a saving of a few thousand tokens on a large window.
+ */
+const DEFAULT_SKILL_RATIO = 0.02;
+/** A caller that does not know the window sees a fixed cap, kept modest because the window is unknown. */
 const DEFAULT_SKILL_MAX_CHARS = 4000;
 /**
  * The window-based budget never drops below this, so a small window still holds the built-in
@@ -390,12 +394,12 @@ const DEFAULT_SKILL_MAX_CHARS = 4000;
  * were added; those additions alone need more room than 2,000 left after the built-ins.
  */
 const SKILL_BUDGET_FLOOR = 3000;
-const SKILL_BUDGET_CEILING = 8000;
+const SKILL_BUDGET_CEILING = 20000;
 
 /**
  * The character cap for one prompt block, from an explicit cap or a share of the window.
- * Window form: `min(8000, max(3000, floor(tokens × 4 chars/token × ratio)))`.
- * At 200k tokens that is the same 4,000 characters the fixed cap gave; at 8k it is the floor.
+ * Window form: `min(20000, max(3000, floor(tokens × 4 chars/token × ratio)))`.
+ * At 200k tokens that is 16,000 characters; at 8k it is the floor.
  */
 function skillBudget(opts?: SkillPromptOptions): number {
   if (opts?.maxChars !== undefined) return Math.max(0, opts.maxChars);
@@ -416,14 +420,15 @@ interface RenderedSkill {
 function renderSkill(skill: Skill, order: number): RenderedSkill {
   const name = oneLine(skill.name, 120);
   const description = skill.description ? oneLine(skill.description, 300) : "(no description)";
-  const when = oneLine(
-    skill.whenToUse?.trim() || skill.description || "when the task matches this description",
-    200,
-  );
+  // Only a skill that says when it applies gets the segment. Repeating the description there would
+  // spend the block's budget twice on the same sentence, and the description already says it.
+  const when = skill.whenToUse?.trim() ? oneLine(skill.whenToUse, 200) : "";
   return {
     order,
     skill,
-    full: `- ${name}: ${description} [when to use: ${when}] (${skill.path})`,
+    full: when
+      ? `- ${name}: ${description} [when to use: ${when}] (${skill.path})`
+      : `- ${name}: ${description} (${skill.path})`,
     nameOnly: `- ${name}`,
   };
 }
@@ -616,10 +621,10 @@ export function searchSkills(skills: Skill[], opts: SkillSearchOptions = {}): Sk
   }
   const visible = usable.filter((skill) => skill.tier !== "default_false" || enabled.has(skill.name));
   if (!query) return visible.slice(0, 20);
-  // Keep the exact-name path first for every script.
-  const exactQuery = visible.find((skill) => skill.name.toLowerCase() === query);
-  if (exactQuery) return [exactQuery];
   if (isCjkQuery(query)) {
+    // A Chinese query that is a skill's own name takes that skill and nothing else.
+    const exactQuery = visible.find((skill) => skill.name.toLowerCase() === query);
+    if (exactQuery) return [exactQuery];
     const scoredCjk: Array<{ skill: Skill; score: number }> = [];
     for (const skill of visible) {
       const score = scoreCjkQuery(skill, query);

@@ -20,6 +20,7 @@ import type { ToolDiff } from "./diff.js";
 import { rankTools, type DeferredTool } from "./tool-search.js";
 import { modelEntry, modelInputs, getProvider, listProviders, parseKeyRef, unreadableProviderIds } from "./providers/store.js";
 import { runBash, truncateMiddle, filterEnv, type BashResult } from "./bash.js";
+import { collectBashReadSources } from "./bash-read-sources.js";
 import { runSshCommand } from "./ssh-transport.js";
 import { Transcript } from "./transcript.js";
 import { WorkspaceFingerprint } from "./workspace.js";
@@ -29,7 +30,7 @@ import { compactTranscript, foldInstruction, insertRestoredMessage, isRestoredMe
 /** How far up the fold threshold the conversation may be taken by the files a fold puts back. */
 const RESTORE_HEADROOM = 0.6;
 import { resolvePath, canonicalTargetOf } from "./tools/paths.js";
-import { FileReadLedger } from "./file-read-ledger.js";
+import { FileReadLedger, type ReadLedgerVerdict } from "./file-read-ledger.js";
 import { executionArgsOf } from "./execution-plan.js";
 import { LoopDetectedError } from "./reply-loop-guard.js";
 import { isMalformedConversation, isOverflow } from "./provider.js";
@@ -498,6 +499,8 @@ interface ResultReport {
 
 /** How many concern follow-ups one turn takes before the reviewer's word is final. */
 const AUTO_REVIEW_MAX_FOLLOW_UPS = 2;
+/** A shell read of a file larger than this is not recorded; its output would have been cut anyway. */
+const MAX_BASH_READ_FILE_BYTES = 10 * 1024 * 1024;
 /** One path as one line of data: control characters and line breaks cannot forge a report line. */
 function oneReportLine(value: string): string {
   return value
@@ -2311,9 +2314,7 @@ export class Agent {
     if (builtin && fileTarget && (tc.name === "write" || tc.name === "edit") && this.readBeforeWriteEnabled()) {
       const verdict = this.readLedger.check(fileTarget.absolute);
       if (verdict !== "ok") {
-        const text = verdict === "unread"
-          ? `[${tc.name}] ${fileTarget.relative}: this file has not been read in this session; read it before overwriting it. / 这个文件本会话还没读过，请先读一遍再写入。`
-          : `[${tc.name}] ${fileTarget.relative}: this file changed since it was read in this session; read it again before overwriting it. / 读后已被改动，请重新读一遍再写入。`;
+        const text = this.readBeforeWriteRefusal(tc.name, fileTarget, verdict) ?? "";
         this.observe("tool_start", { name: tc.name, args: card, callId: tc.id });
         this.observe("tool_end", {
           name: tc.name, args: card, callId: tc.id, output: text, ok: false, status: "denied",
@@ -2356,9 +2357,7 @@ export class Agent {
       // remaining milliseconds between this check and the locked write are a known limitation.
       const verdict = this.readLedger.check(fileTarget.absolute);
       if (verdict !== "ok") {
-        const text = verdict === "unread"
-          ? `[${tc.name}] ${fileTarget.relative}: this file has not been read in this session; read it before overwriting it. / 这个文件本会话还没读过，请先读一遍再写入。`
-          : `[${tc.name}] ${fileTarget.relative}: this file changed since it was read in this session; read it again before overwriting it. / 读后已被改动，请重新读一遍再写入。`;
+        const text = this.readBeforeWriteRefusal(tc.name, fileTarget, verdict) ?? "";
         this.observe("tool_start", { name: tc.name, args: card, callId: tc.id });
         this.observe("tool_end", {
           name: tc.name, args: card, callId: tc.id, output: text, ok: false, status: "denied",
@@ -2426,7 +2425,10 @@ export class Agent {
       this.rememberFile(tc.name, args);
       this.rememberChangedFile(tc.name, args);
       if (fileTarget && (tc.name === "read" || tc.name === "write" || tc.name === "edit")) {
-        this.readLedger.record(fileTarget.absolute);
+        this.readLedger.record(
+          fileTarget.absolute,
+          tc.name === "read" && this.readWasPartial(args, result.text) ? { partial: true } : {},
+        );
       }
     }
     // bash cuts its own output; every other tool's result is cut the same way here, with the whole
@@ -2636,10 +2638,7 @@ export class Agent {
           // the locked write are a known limitation.
           const verdict = this.readLedger.check(target.absolute);
           if (verdict !== "ok") {
-            const text = verdict === "unread"
-              ? `[${name}] ${target.relative}: this file has not been read in this session; read it before overwriting it. / 这个文件本会话还没读过，请先读一遍再写入。`
-              : `[${name}] ${target.relative}: this file changed since it was read in this session; read it again before overwriting it. / 读后已被改动，请重新读一遍再写入。`;
-            return { ok: false, text };
+            return { ok: false, text: this.readBeforeWriteRefusal(name, target, verdict) ?? "" };
           }
         }
         const innerArgs = name === "write" || name === "edit"
@@ -2655,7 +2654,10 @@ export class Agent {
           ...(sshTarget ? { ssh: { target: sshTarget } } : {}),
         });
         if (innerOutcome.ok && target && (name === "read" || name === "write" || name === "edit")) {
-          this.readLedger.record(target.absolute);
+          this.readLedger.record(
+            target.absolute,
+            name === "read" && this.readWasPartial(args, innerOutcome.text) ? { partial: true } : {},
+          );
         }
         if (this.hooks.postTool) await this.hooks.postTool(innerLabel, name, innerOutcome.text, innerOutcome.ok);
         return innerOutcome;
@@ -3527,7 +3529,14 @@ export class Agent {
     const advisor = settings.proactive_advisor === true;
     if (settings.review_mode !== "auto" && !advisor) return null;
     const model = typeof settings.review_model === "string" ? settings.review_model.trim() : "";
-    if (!model) return null;
+    if (!model) {
+      // The switch is on and nothing can answer: say so with the fixed wording. Silence here would
+      // read as "the advisor looked and found nothing".
+      if (advisor && !signal?.aborted) {
+        this.observe("review_suggestion", { kind, failure: "model_unavailable", text: advisorFailureText("model_unavailable") });
+      }
+      return null;
+    }
     return this.runAutomaticReviewer(
       kind,
       { description: kind === "final" ? "automatic review before delivery" : "automatic periodic review" },
@@ -3909,6 +3918,9 @@ export class Agent {
       : res.aborted ? "\n[nexon] command stopped: the turn was interrupted" : "";
     const content = `${body}${suffix}\n[nexon] exit code: ${res.exitCode}`;
     const ok = res.exitCode === 0 && !res.timedOut && !res.aborted;
+    // A command that printed a file shows the model what a `read` would; one whose output was cut
+    // shows only part of it and is not counted.
+    if (ok && !res.truncated && !cut.artifact && !sshTarget) this.recordBashReads(cmd);
     this.observe("tool_end", {
       name: "bash",
       args: { command: cmd, description: tc.arguments.description },
@@ -4125,6 +4137,55 @@ export class Agent {
 
   private readBeforeWriteEnabled(): boolean {
     return loadSettings(this.home).read_before_write !== false;
+  }
+
+  /** Why the read-before-write ledger refuses this write or edit, or null when it allows it. */
+  private readBeforeWriteRefusal(
+    tool: string,
+    target: { relative: string },
+    verdict: ReadLedgerVerdict,
+  ): string | null {
+    if (verdict === "ok") return null;
+    if (verdict === "unread") {
+      return `[${tool}] ${target.relative}: this file has not been read in this session; read it before overwriting it. / 这个文件本会话还没读过，请先读一遍再写入。`;
+    }
+    if (verdict === "partial") {
+      return `[${tool}] ${target.relative}: only part of this file was read in this session (the read started past the first line or was cut off); read the whole file before overwriting it. / 这个文件本会话只读了一部分，请先完整读一遍再写入。`;
+    }
+    return `[${tool}] ${target.relative}: this file changed since it was read in this session; read it again before overwriting it. / 读后已被改动，请重新读一遍再写入。`;
+  }
+
+  /**
+   * Whether a read result shows only part of the file: it started past the first line, or its
+   * output was cut. Such a read does not count as having read the file, so it cannot be followed
+   * by overwriting it.
+   */
+  /**
+   * Files a finished shell command printed. A file printed whole counts as read; one printed in
+   * part counts as a partial read. Which command shapes count is decided in
+   * `bash-read-sources.ts`; anything else leaves the ledger as it was.
+   */
+  private recordBashReads(command: string): void {
+    for (const source of collectBashReadSources(command)) {
+      const target = this.localFileTarget("read", { path: source.path });
+      if (!target) continue;
+      try {
+        const stat = fs.statSync(target.absolute);
+        if (!stat.isFile() || stat.size > MAX_BASH_READ_FILE_BYTES) continue;
+      } catch {
+        continue;
+      }
+      this.readLedger.record(target.absolute, source.whole ? {} : { partial: true });
+    }
+  }
+
+  private readWasPartial(args: unknown, text: string): boolean {
+    const offset = args && typeof args === "object" && !Array.isArray(args)
+      ? (args as { offset?: unknown }).offset
+      : undefined;
+    return (typeof offset === "number" && offset > 1)
+      || /\[truncated: /.test(text)
+      || /no lines: the file has/.test(text);
   }
 
   /** The resolved local target of a file tool call, or null when it cannot be checked locally. */

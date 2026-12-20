@@ -271,11 +271,15 @@ test("team service: start, workers, modes, queue/steer/interrupt, auto report, a
     assert.equal(pendingBefore.count, 1, "the Worker's final reply is stored as a pending conclusion");
     assert.equal(pendingBefore.reports[0].status, "pending");
     assert.equal(hub.teams.readTeamsPayload().teams.find((team) => team.id === created.team.id)?.pending_reports_count, 1);
-    const unclaimedEvents = journal(leadJournal);
+    const unclaimedEvents = journal(leadJournal).filter((ev) => ev.type === "user" && ev.source === "worker");
     assert.equal(
-      unclaimedEvents.some((ev) => ev.type === "user" && ev.source === "worker"),
+      unclaimedEvents.some((ev) => String(ev.text).startsWith("[From Worker")),
       false,
       "an unclaimed conclusion is not injected into the Lead's context",
+    );
+    assert.ok(
+      unclaimedEvents.length >= 1 && unclaimedEvents.every((ev) => String(ev.text).startsWith("[nexon] team notice:")),
+      "the Lead is woken by a notice, and the notice carries no conclusion",
     );
     const claimed = hub.teams.claimReports(lead);
     assert.equal(claimed.claimed.length, 1);
@@ -518,12 +522,15 @@ test("team service: report tool kind report suppresses the automatic duplicate",
     assert.match(pending.reports[0].text, /explicit final report/);
     const leadJournal = path.join(store.dir(lead), "log", "journal.jsonl");
     assert.equal(
-      journal(leadJournal).some((ev) => ev.type === "user" && ev.source === "worker"),
+      journal(leadJournal).some((ev) => ev.type === "user" && ev.source === "worker" && String(ev.text).startsWith("[From Worker")),
       false,
-      "nothing is delivered before the Lead claims it",
+      "no conclusion is delivered before the Lead claims it",
     );
     hub.teams.claimReports(lead);
-    await until(() => journal(leadJournal).some((ev) => ev.type === "user" && ev.source === "worker"), "claimed report arrives");
+    await until(
+      () => journal(leadJournal).some((ev) => ev.type === "user" && ev.source === "worker" && String(ev.text).startsWith("[From Worker")),
+      "claimed report arrives",
+    );
     await until(() => !hub.isBusy(lead), "lead settles after claim");
     const leadEvents = journal(leadJournal);
     const reports = leadEvents.filter((ev) => ev.type === "user" && ev.source === "worker" && /explicit final report/.test(String(ev.text)));
@@ -1069,13 +1076,19 @@ test("team service: a Worker reads bounded Lead history and Lead queue status", 
     const queued = JSON.parse((await workerContext.call("read_lead", {})).text) as {
       queue: { total: number; from_worker: number };
     };
-    assert.equal(queued.queue.total, 0, "unclaimed conclusions are stored, not queued onto the Lead");
-    assert.equal(queued.queue.from_worker, 0);
+    assert.equal(queued.queue.total, 1, "only the notice is queued; the conclusion itself is not");
+    assert.equal(queued.queue.from_worker, 1);
     const pending = hub.teams.listPendingReports(lead);
     assert.equal(pending.count, 1);
     assert.match(pending.reports[0].text, /pending worker report/);
     provider.release();
     await until(() => !hub.busy(), "lead settles again");
+    assert.equal(
+      journal(path.join(hub.store.dir(lead), "log", "journal.jsonl"))
+        .some((ev) => ev.type === "user" && ev.source === "worker" && String(ev.text).includes("pending worker report")),
+      false,
+      "the queued notice never carries the conclusion",
+    );
   } finally {
     hub.close();
   }
