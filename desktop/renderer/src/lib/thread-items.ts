@@ -18,6 +18,17 @@ import { generationRate } from "./rate";
 
 export type ToolStatus = "running" | "success" | "concerns" | "error" | "denied" | "stopped";
 
+/** The fixed proactive-advisor hit categories and failure causes a suggestion row may carry. */
+export const REVIEW_HIT_KEYS = [
+  "ignored_constraint",
+  "going_in_circles",
+  "candidate_as_fact",
+  "ignored_advice",
+  "misled_by_tool_result",
+  "answer_mismatch",
+] as const;
+export const REVIEW_FAILURE_KEYS = ["timeout", "context_overflow", "model_unavailable"] as const;
+
 export type Item =
   | { id: string; kind: "user"; text: string; at?: number; fresh?: boolean;
       /** The number the service gave this message: what taking it back is asked by. */
@@ -86,7 +97,11 @@ export type Item =
       rateApprox?: boolean; endedAt?: number }
   // A line the page adds between the messages, saying what happened around them. Which kind it is
   // decides its words: the page translates them, so they are not the service's own English.
-  | { id: string; kind: "note"; text: string; note?: "stall-warning" | "stall-stop" | "compacting" | "compacted" | "auto-compacted" | "context-edited" | "compact-failed" | "retracted" | "retract-failed" | "retract-no-files" | "retract-kept-files" | "subagent-finished" | "goal-continuation-limit" | "goal-continuation-held" | "loop-detected" | "output-limit" | "retry" | "tool-window"; tokens?: number; summary?: string; usage?: number; window?: number;
+  | { id: string; kind: "note"; text: string; note?: "stall-warning" | "stall-stop" | "compacting" | "compacted" | "auto-compacted" | "context-edited" | "compact-failed" | "retracted" | "retract-failed" | "retract-no-files" | "retract-kept-files" | "subagent-finished" | "goal-continuation-limit" | "goal-continuation-held" | "loop-detected" | "output-limit" | "retry" | "tool-window" | "media-degraded" | "review-suggestion"; tokens?: number; summary?: string; usage?: number; window?: number;
+      /** A media degradation note: its enumerated reason and where it came from. */
+      reason?: string; source?: string;
+      /** A proactive advisor's fixed category, failure cause and expandable advice. */
+      hit?: string; failure?: string; advice?: string; reviewKind?: "periodic" | "final";
       /** A retry's wait: how long, and where the wait was asked for. */
       waitMs?: number; waitSource?: string;
       /** How many things the note names; the line counts them without the page parsing its text. */
@@ -628,6 +643,21 @@ export function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
         ...(waitSource ? { waitSource } : {}),
       }];
     }
+    case "media_degraded": {
+      // A media item could not travel inline (unsupported mode/type, too large, or dropped from
+      // the request copy to stay within limits). The note carries the enumerated reason so the
+      // conversation says what happened without parsing the model's own tool output.
+      const reason = typeof ev.reason === "string" ? ev.reason : "";
+      const source = typeof ev.source === "string" ? ev.source : "";
+      const name = typeof ev.name === "string" ? ev.name : "";
+      const omitted = typeof ev.omitted === "number" && Number.isFinite(ev.omitted)
+        ? Math.max(0, Math.floor(ev.omitted)) : 0;
+      return [...items, {
+        id: nextId("n"), kind: "note", text: name, note: "media-degraded", reason,
+        ...(source ? { source } : {}),
+        ...(omitted > 0 ? { count: omitted } : {}),
+      }];
+    }
     case "output_limit_recovery":
       // The model hit its output limit: either a thought was cut and the turn asks it to go on,
       // or call arguments were half-written, those calls were dropped and are sent again in full.
@@ -644,6 +674,28 @@ export function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       return [...items, {
         id: nextId("n"), kind: "note", text: Array.isArray(ev.sample) ? ev.sample.map(String).join(" / ") : "", note: "loop-detected",
       }];
+    case "review_suggestion": {
+      // A proactive advisor spoke about one fixed category, or stayed quiet and gave a fixed
+      // failure cause. Unknown shapes are ignored so the row cannot invent its own category.
+      const hit = typeof ev.hit === "string" && (REVIEW_HIT_KEYS as readonly string[]).includes(ev.hit) ? ev.hit : undefined;
+      const failure = typeof ev.failure === "string" && (REVIEW_FAILURE_KEYS as readonly string[]).includes(ev.failure)
+        ? ev.failure
+        : undefined;
+      if (!hit && !failure) return items;
+      const advice = hit
+        ? (typeof ev.advice === "string" ? ev.advice : typeof ev.text === "string" ? ev.text : "")
+        : "";
+      return [...items, {
+        id: nextId("n"),
+        kind: "note",
+        text: typeof ev.text === "string" ? ev.text : "",
+        note: "review-suggestion",
+        ...(hit ? { hit } : {}),
+        ...(failure ? { failure } : {}),
+        ...(advice ? { advice } : {}),
+        ...(ev.kind === "periodic" || ev.kind === "final" ? { reviewKind: ev.kind } : {}),
+      }];
+    }
     case "tool_window_changed": {
       // A tool arrived, so the request declares a new tool window: the conversation says which
       // tools that added, rather than leaving the change invisible.

@@ -214,7 +214,7 @@ export function SidePanel({
         {panel === "files" && cwd ? <FilesPanel cwd={cwd} refreshKey={refreshKey} /> : null}
         {panel === "image" ? <ImagePanel source={imageSource} cwd={cwd} /> : null}
         {panel === "git" && cwd ? <GitPanel cwd={cwd} refreshKey={refreshKey} /> : null}
-        {panel === "context" && sessionId ? <ContextPanel sessionId={sessionId} refreshKey={refreshKey} injection={session?.injection} /> : null}
+        {panel === "context" && sessionId ? <ContextPanel sessionId={sessionId} refreshKey={refreshKey} injection={session?.injection} ledger={session?.ledger} /> : null}
         {panel === "activity" ? (
           <ActivityPanel
             overview={overview}

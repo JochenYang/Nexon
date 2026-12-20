@@ -17,7 +17,10 @@ import {
 import { sanitizeText, sanitizeUrl } from "../trace.js";
 import { LoopDetectedError, createReplyLoopGuards, type ReplyLoopGuards } from "../reply-loop-guard.js";
 import { anthropicBaseUrl } from "./url.js";
-import { limitRequestImages } from "./image-limit.js";
+import {
+  announceRequestDegradation, announceRequestDegradeRetry, degradePreparedRequest, isRequestTooLargeError,
+  prepareBoundedRequest, resolveRequestMediaLimits,
+} from "../media.js";
 
 export interface AnthropicOptions {
   /** Env var holding the API key (unset = no x-api-key header). */
@@ -738,7 +741,10 @@ export class AnthropicProvider implements Provider {
     const url = `${this.baseUrl}/messages`;
     const stream = Boolean(onEvent);
     const model = this.resolvedModel(cfg);
-    const body = this.buildBody(limitRequestImages(messages, MAX_IMAGES_PER_REQUEST).messages, tools, cfg, opts, stream);
+    const limits = resolveRequestMediaLimits(opts);
+    const buildBody = (wireMessages: ChatMessage[]) => this.buildBody(wireMessages, tools, cfg, opts, stream);
+    let prepared = prepareBoundedRequest(messages, limits, buildBody);
+    announceRequestDegradation(onEvent, prepared);
 
     const headers: Record<string, string> = {
       "content-type": "application/json",
@@ -749,35 +755,48 @@ export class AnthropicProvider implements Provider {
 
     const abort = linkAbort(opts?.signal);
     try {
-      let res: Response;
-      try {
-        res = await fetch(url, {
-          method: "POST",
-          headers,
-          body: JSON.stringify(body),
-          signal: abort.signal,
-          // A redirect could carry x-api-key to another host.
-          redirect: "manual",
-        });
-      } catch (err) {
-        if (err instanceof Error && err.name === "AbortError" && opts?.signal?.aborted) throw err;
-        throw keepMarks(
-          new Error(
-            `Anthropic request failed for ${sanitizeUrl(url)}: ${redactKey(
-              err instanceof Error ? err.message : String(err),
-              key,
-            )}`,
-          ),
-          err,
-        );
-      }
+      let res: Response | null = null;
+      let mediaRetryUsed = false;
+      for (;;) {
+        try {
+          res = await fetch(url, {
+            method: "POST",
+            headers,
+            body: prepared.serialized,
+            signal: abort.signal,
+            // A redirect could carry x-api-key to another host.
+            redirect: "manual",
+          });
+        } catch (err) {
+          if (err instanceof Error && err.name === "AbortError" && opts?.signal?.aborted) throw err;
+          throw keepMarks(
+            new Error(
+              `Anthropic request failed for ${sanitizeUrl(url)}: ${redactKey(
+                err instanceof Error ? err.message : String(err),
+                key,
+              )}`,
+            ),
+            err,
+          );
+        }
 
-      if (!res.ok) {
+        if (res.ok) break;
         const text = await res.text().catch(() => "");
         const err = new Error(`Anthropic HTTP ${res.status} from ${sanitizeUrl(url)}: ${redactKey(text, key)}`);
         (err as { status?: number }).status = res.status;
-        throw withRetryHint(err, res, text);
+        const hinted = withRetryHint(err, res, text);
+        if (!mediaRetryUsed && isRequestTooLargeError(hinted)) {
+          const next = degradePreparedRequest(prepared, buildBody);
+          if (next) {
+            mediaRetryUsed = true;
+            announceRequestDegradeRetry(onEvent, next.omitted - prepared.omitted, true);
+            prepared = next;
+            continue;
+          }
+        }
+        throw hinted;
       }
+      if (!res) throw new Error(`Anthropic request failed for ${sanitizeUrl(url)}`);
 
       if (stream) {
         return await this.readStream(res, onEvent as (e: unknown) => void, key, abort.touch, model,

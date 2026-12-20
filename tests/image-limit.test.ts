@@ -13,11 +13,14 @@ test("a request copy keeps the newest pictures and says the older ones were left
     user([picture("c"), { type: "text", text: "newest" }]),
   ];
   const limited = limitRequestImages(messages, 2);
-  assert.equal(limited.omitted, 1);
+  // Over the cap, the oldest pictures are dropped down to the low-water mark (half the cap, 1),
+  // not merely to the cap: that hysteresis keeps the next request from rewriting its prefix again.
+  assert.equal(limited.omitted, 2);
+  assert.equal(limited.lowWater, 1);
   const kept = limited.messages.flatMap((message) => (Array.isArray(message.content) ? message.content : []));
-  assert.equal(kept.filter((part) => part.type === "image_url").length, 2, "only the newest two are sent");
+  assert.equal(kept.filter((part) => part.type === "image_url").length, 1, "only the newest picture is sent");
   assert.ok(kept.some((part) => part.type === "text" && /left out of this request/.test(String((part as { text?: string }).text))),
-    "the oldest picture became a line saying so");
+    "the oldest pictures became lines saying so");
   // The conversation itself is untouched: history keeps every picture.
   const original = messages.flatMap((message) => (Array.isArray(message.content) ? message.content : []));
   assert.equal(original.filter((part) => part.type === "image_url").length, 3);

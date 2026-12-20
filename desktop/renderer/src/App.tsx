@@ -159,9 +159,15 @@ import { useSettingsStrings } from "./settings/use-settings-strings";
 
 type PermissionMode = "plan" | "confirm" | "autonomous" | "full";
 const MODES: PermissionMode[] = ["plan", "confirm", "autonomous", "full"];
-/** What one message may carry: the count and the size the attachment picker enforces. */
+/** Fallback limits for the attachment picker; Settings → Models can lower the image limit. */
 const MAX_ATTACHMENTS = 8;
 const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+
+/** Format a byte limit for the upload rejection line, keeping whole values short. */
+function byteLimitLabel(bytes: number): string {
+  const mb = bytes / (1024 * 1024);
+  return `${Number.isInteger(mb) ? mb : mb.toFixed(1)} MB`;
+}
 /** What each mode looks like in the composer: an icon, its name and the one line that says what it does. */
 const MODE_ICONS: Record<PermissionMode, LucideIcon> = {
   plan: ClipboardList, confirm: ShieldCheck, autonomous: Zap, full: Unlock,
@@ -1581,6 +1587,10 @@ function Workbench({ settings, changeSetting }: {
     if (!id) return;
     const room = Math.max(0, MAX_ATTACHMENTS - pendingItems.length);
     const chosen = files.slice(0, room);
+    const configuredImageLimit = typeof settings.media_max_image_bytes === "number"
+      && Number.isInteger(settings.media_max_image_bytes) && settings.media_max_image_bytes > 0
+      ? settings.media_max_image_bytes
+      : MAX_ATTACHMENT_BYTES;
     if (chosen.length < files.length) {
       showToast({
         title: t("attachmentsTitle"),
@@ -1589,8 +1599,14 @@ function Workbench({ settings, changeSetting }: {
       });
     }
     for (const file of chosen) {
-      if (file.size > MAX_ATTACHMENT_BYTES) {
-        showToast({ title: file.name, description: t("attachmentsTooLarge"), status: "error" });
+      const imageFile = (file.type || "").startsWith("image/");
+      const limit = imageFile ? configuredImageLimit : MAX_ATTACHMENT_BYTES;
+      if (file.size > limit) {
+        showToast({
+          title: file.name,
+          description: t("attachmentsTooLarge", { size: byteLimitLabel(limit) }),
+          status: "error",
+        });
         continue;
       }
       try {
@@ -1610,7 +1626,7 @@ function Workbench({ settings, changeSetting }: {
       }
     }
     await refreshAttachments(id);
-  }, [sessionId, create, pendingItems.length, refreshAttachments, showToast, t]);
+  }, [sessionId, create, pendingItems.length, refreshAttachments, showToast, t, settings.media_max_image_bytes]);
 
   /** Dropping a file from the list drops it in the service too; the list is the service's answer. */
   const removeAttachment = useCallback(async (attachmentId: string) => {
@@ -3494,6 +3510,14 @@ function Workbench({ settings, changeSetting }: {
                         <Paperclip className="size-icon-xs text-muted-foreground" aria-hidden="true" />
                       )}
                       <span className="max-w-40 truncate">{row.name}</span>
+                      {row.degraded_reason ? (
+                        <span
+                          data-testid="attachment-degraded-reason"
+                          className="max-w-48 truncate rounded-full bg-pen-orange/10 px-1.5 text-caption text-pen-orange"
+                        >
+                          {row.degraded_reason}
+                        </span>
+                      ) : null}
                       <TooltipButton label={t("attachmentsRemove")} variant="ghost" size="icon"
                         onClick={() => void removeAttachment(row.id)} className="size-5 rounded-full">
                         <X className="size-icon-xs" />
@@ -4571,6 +4595,62 @@ function ChangesCard({ files }: {
 function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
+  if (item.note === "review-suggestion") {
+    // A proactive advisor's line: one fixed hit category can open to its advice, or one fixed
+    // failure cause stays a quiet aside. No native title; every word is in the page's language.
+    if (item.failure) {
+      const failureKey = item.failure === "timeout" ? "advisorFailureTimeout"
+        : item.failure === "context_overflow" ? "advisorFailureContextOverflow"
+          : "advisorFailureModelUnavailable";
+      return (
+        <div
+          data-testid="thread-note"
+          data-note="review-suggestion"
+          data-failure={item.failure}
+          className="flex flex-col gap-1 text-caption text-tertiary"
+        >
+          <span className="italic">{t(failureKey)}</span>
+        </div>
+      );
+    }
+    const hitKey = item.hit === "ignored_constraint" ? "advisorHitIgnoredConstraint"
+      : item.hit === "going_in_circles" ? "advisorHitGoingInCircles"
+        : item.hit === "candidate_as_fact" ? "advisorHitCandidateAsFact"
+          : item.hit === "ignored_advice" ? "advisorHitIgnoredAdvice"
+            : item.hit === "misled_by_tool_result" ? "advisorHitMisledByToolResult"
+              : "advisorHitAnswerMismatch";
+    const line = t("advisorSuggestionLine", { category: t(hitKey) });
+    return (
+      <div
+        data-testid="thread-note"
+        data-note="review-suggestion"
+        data-hit={item.hit}
+        className="flex flex-col gap-1 text-caption text-tertiary"
+      >
+        <Button
+          variant="ghost"
+          size="sm"
+          data-testid="review-suggestion-toggle"
+          aria-expanded={open}
+          onClick={() => setOpen((value) => !value)}
+          className="h-auto w-fit gap-1.5 rounded px-0 py-0 text-caption font-normal text-tertiary hover:bg-transparent hover:text-foreground"
+        >
+          <ChevronRight className={cn("size-icon-xs transition-transform", open && "rotate-90")} aria-hidden="true" />
+          <span className="italic">{line}</span>
+        </Button>
+        {item.advice ? (
+          <AgentDisclosure open={open}>
+            <div
+              data-testid="review-suggestion-advice"
+              className="whitespace-pre-wrap pl-4 text-left text-caption text-muted-foreground"
+            >
+              {item.advice}
+            </div>
+          </AgentDisclosure>
+        ) : null}
+      </div>
+    );
+  }
   const line = item.note === "stall-warning" ? t("stallWarning")
     : item.note === "stall-stop" ? t("stallStop")
       : item.note === "compacting" ? t("compactingNote")
@@ -4597,6 +4677,11 @@ function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
                                       : item.waitSource === "retry-after-ms" || item.waitSource === "retry-after" ? "retryWaitServer"
                                         : "retryWaitBackoff", { seconds: Math.max(1, Math.ceil((item.waitMs ?? 0) / 1000)) }))
                               : item.note === "tool-window" ? t("toolWindowChanged", { count: item.count ?? 0, names: item.text })
+                              : item.note === "media-degraded"
+                                ? t("mediaDegradedNote", {
+                                  name: item.text || t("mediaRequestLabel"),
+                                  reason: item.reason ?? "",
+                                })
                               : item.text;
   // A compaction or a retraction that was refused, or one whose files stayed as they were, is a
   // line here that is not a quiet aside.
@@ -5694,6 +5779,14 @@ const PersonMessage = memo(function PersonMessage({ user, attachments, sessionId
       .map((name) => attachments.find((row) => row.name === name && row.kind === "image"))
       .filter((row): row is Attachment => row !== undefined);
   }, [user, attachments, sessionId]);
+  // Attachments the service kept as path references rather than inline media: the bubble says
+  // why, so the person knows the model received a path and an enumerated reason instead.
+  const degraded = useMemo(() => {
+    if (!user.attachments?.length) return [];
+    return user.attachments
+      .map((name) => attachments.find((row) => row.name === name && row.degraded_reason))
+      .filter((row): row is Attachment => row !== undefined);
+  }, [user, attachments]);
   // The message and its own actions under it, flush with the bubble's right edge. The wrapper is
   // what the hover is on: the actions show while the pointer is on the bubble or in the row right
   // under it, which is where it has to be to press one.
@@ -5715,6 +5808,15 @@ const PersonMessage = memo(function PersonMessage({ user, attachments, sessionId
                   />
                 ))}
               </div>
+            ) : null}
+            {degraded.length > 0 ? (
+              <p data-testid="message-media-degraded" className="mb-1.5 space-y-0.5 text-caption text-tertiary">
+                {degraded.map((row) => (
+                  <span key={row.id} className="block">
+                    {t("mediaDegradedAttachment", { name: row.name, reason: row.degraded_reason ?? "" })}
+                  </span>
+                ))}
+              </p>
             ) : null}
             <MessageContent><UserMessageBody text={user.text} /></MessageContent>
           </MessageBubbleContent>

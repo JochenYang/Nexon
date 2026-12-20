@@ -423,10 +423,10 @@ export function extractSummaryDeadEnds(items: ChatMessage[]): string[] {
   for (const m of items) {
     const text = textOf(m);
     if (m.role === "tool") {
-      if (failure.test(text)) found.push(text);
+      if (failure.test(text)) found.push(redactSecretsWithCount(text).text);
     } else if (m.role === "assistant") {
       for (const line of text.split(/\r?\n/)) {
-        if (prose.test(line)) found.push(line);
+        if (prose.test(line)) found.push(redactSecretsWithCount(line).text);
       }
     }
   }

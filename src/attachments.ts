@@ -2,6 +2,13 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import type { ContentPart } from "./types.js";
+import {
+  attachmentDegradeReason,
+  DEFAULT_MEDIA_LIMITS,
+  degradedFileReference,
+  isInlineImageMime,
+  type MediaDegradeReason,
+} from "./media.js";
 
 /**
  * Files the person attached to one session. Everything lives under
@@ -16,6 +23,8 @@ export interface Attachment {
   mime: string;
   kind: "image" | "text" | "file";
   createdAt: number;
+  /** Present when the service knows this attachment cannot travel inline; not persisted. */
+  degraded_reason?: MediaDegradeReason;
 }
 
 export interface AttachmentLimits {
@@ -25,6 +34,15 @@ export interface AttachmentLimits {
   maxCount?: number;
   /** How many characters of a text attachment are inlined (default 200k). */
   maxTextChars?: number;
+  /** Largest image kept inline in bytes (default 20 MB); larger images become path references. */
+  maxImageBytes?: number;
+}
+
+export interface AttachmentContentOptions {
+  /** Whether the model accepts inline images; false degrades each image to a path reference. */
+  takesImages?: boolean;
+  /** Override the single-image inline limit for this call. */
+  maxImageBytes?: number;
 }
 
 const DEFAULT_MAX_BYTES = 20 * 1024 * 1024;
@@ -193,7 +211,9 @@ function kindOf(mime: string, head: Buffer): Attachment["kind"] {
     return head.includes(0) ? "file" : "text";
   }
   if (mime === "image/svg+xml") return "text";
-  if (mime.startsWith("image/")) return "image";
+  // Only whitelisted image types are media; any other image/* degrades to an ordinary file so
+  // neither the model nor the page mistakes it for a format that can travel inline.
+  if (mime.startsWith("image/")) return isInlineImageMime(mime) ? "image" : "file";
   if (!isTextMime(mime)) return "file";
   // A declared text MIME must not make a binary inline as text.
   if (head.includes(0)) return "file";
@@ -263,7 +283,7 @@ function isAttachment(value: unknown): value is Attachment {
  */
 export class AttachmentStore {
   private readonly dir: string;
-  private readonly limits: Required<AttachmentLimits>;
+  private limits: Required<AttachmentLimits>;
   private readonly items = new Map<string, Attachment>();
 
   constructor(sessionDir: string, limits: AttachmentLimits = {}) {
@@ -275,9 +295,22 @@ export class AttachmentStore {
       maxBytes: positiveInt(limits.maxBytes, DEFAULT_MAX_BYTES, "maxBytes"),
       maxCount: positiveInt(limits.maxCount, DEFAULT_MAX_COUNT, "maxCount"),
       maxTextChars: positiveInt(limits.maxTextChars, DEFAULT_MAX_TEXT_CHARS, "maxTextChars"),
+      maxImageBytes: positiveInt(limits.maxImageBytes, DEFAULT_MEDIA_LIMITS.maxImageBytes, "maxImageBytes"),
     };
     fs.mkdirSync(this.dir, { recursive: true });
     this.loadIndex();
+  }
+
+  /** Apply changed limits to later uploads and message parts without reopening the session. */
+  setLimits(next: AttachmentLimits): void {
+    if (next.maxBytes !== undefined) this.limits.maxBytes = positiveInt(next.maxBytes, this.limits.maxBytes, "maxBytes");
+    if (next.maxCount !== undefined) this.limits.maxCount = positiveInt(next.maxCount, this.limits.maxCount, "maxCount");
+    if (next.maxTextChars !== undefined) this.limits.maxTextChars = positiveInt(next.maxTextChars, this.limits.maxTextChars, "maxTextChars");
+    if (next.maxImageBytes !== undefined) this.limits.maxImageBytes = positiveInt(next.maxImageBytes, this.limits.maxImageBytes, "maxImageBytes");
+  }
+
+  currentLimits(): Required<AttachmentLimits> {
+    return { ...this.limits };
   }
 
   private indexFile(): string {
@@ -447,17 +480,29 @@ export class AttachmentStore {
    * truncation marker; everything else is only referenced by path. Exactly one
    * part is emitted per stored attachment, in insertion order.
    */
-  contentParts(text: string): ContentPart[] {
+  contentParts(text: string, options: AttachmentContentOptions = {}): ContentPart[] {
     const parts: ContentPart[] = [];
     if (typeof text === "string" && text.length > 0) {
       parts.push({ type: "text", text });
     }
+    const takesImages = options.takesImages !== false;
+    const maxImageBytes = typeof options.maxImageBytes === "number" && Number.isFinite(options.maxImageBytes) && options.maxImageBytes > 0
+      ? options.maxImageBytes
+      : this.limits.maxImageBytes;
     for (const item of this.items.values()) {
       // Re-derive the kind from the bytes: the stored `kind`/`mime` came from
       // uploader-controlled data and from an index that may predate this rule,
       // so nothing downstream may turn SVG into an image data URL.
       const kind = this.kindOnDisk(item);
       if (kind === "image") {
+        const reason = attachmentDegradeReason(
+          { kind, mime: item.mime, bytes: item.bytes },
+          { takesImages, maxImageBytes },
+        );
+        if (reason) {
+          parts.push(degradedFileReference(reason, item));
+          continue;
+        }
         let payload: Buffer;
         try {
           payload = fs.readFileSync(item.path);
@@ -476,6 +521,14 @@ export class AttachmentStore {
           ? `\n… [truncated: showing the first ${this.limits.maxTextChars} of ${item.bytes} bytes]`
           : "";
         parts.push({ type: "text", text: `File ${item.name}:\n${body}${note}` });
+        continue;
+      }
+      const reason = attachmentDegradeReason(
+        { kind, mime: item.mime, bytes: item.bytes },
+        { takesImages, maxImageBytes },
+      );
+      if (reason) {
+        parts.push(degradedFileReference(reason, item));
         continue;
       }
       parts.push({ type: "text", text: `Attachment "${item.name}" 已保存到 ${item.path}，可用 bash 读取。` });

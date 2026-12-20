@@ -54,7 +54,8 @@ Additional modules: `src/server.ts` and `src/web.ts` (the local HTTP/SSE service
 protocol), `src/policy.ts` / `src/permission-rules.ts` / `src/approval-preview.ts` (permission
 modes and approval classification), `src/team*.ts` (persistent Agent Teams), `src/subagents.ts` /
 `src/subagent-runs.ts` (sub-agents), `src/mcp.ts`, `src/plugins.ts`, `src/marketplace.ts`,
-`src/scheduler.ts` (scheduled runs), `src/memory.ts` (cross-session memory), `src/git.ts`,
+`src/scheduler.ts` (scheduled runs), `src/memory.ts` (cross-session memory), `src/memory-ledger.ts`
+(append-only working-state ledger), `src/git.ts`,
 `src/diff.ts` / `src/review.ts` (change cards and review), `src/ssh-*.ts` (SSH connections),
 `src/terminal.ts` / `src/pty.ts` (terminal panel).
 
@@ -169,6 +170,31 @@ from everything else, in a file only the current account can read; the page is t
 key exists. Each model can be tested on its own with one shortest request, so a provider that is
 reachable does not hide a model that refuses every call. Models can be switched on or off all at
 once, and the ones that are off are not offered to a conversation.
+
+### Review and proactive advisor
+
+The reviewer is a separate model with no tools; it reads a flattened, tag-escaped copy of the
+conversation and answers a short verdict. Its tokens are counted apart from the working session,
+and an unreachable reviewer is reported as unavailable, never treated as a clearance. Settings →
+Models & agents → Review picks the reviewer provider/model and the review mode: `off` (default),
+`on_demand` (the working model may call the `review` tool), or `auto` (periodic checks every
+`review_every_steps` assistant steps plus one before the final reply, concerns becoming another
+turn). The legacy automatic shape reads `NO_CONCERNS` / `CONCERNS`.
+
+`proactive_advisor` (same card, off by default) drives that same automatic flow in the proactive
+advisor shape rather than adding a parallel mode: it uses the same reviewer model, interval and
+`runAutomaticReviewer` path, while `off` and `on_demand` keep their meaning. The advisor prompt asks
+for `CLEAR` or `HIT: <category>`/`CLEAR` with one of six fixed categories (`ignored_constraint`,
+`going_in_circles`, `candidate_as_fact`, `ignored_advice`, `misled_by_tool_result`,
+`answer_mismatch`); parsing is deterministic, aliases map to the same ids, and an unstructured or
+unknown answer stays silent. Only a structured hit with advice speaks: it passes an admission probe
+(about three characters per token against the remaining window), is appended to the transcript as a
+hidden `[nexon]` user advice message, and is emitted as a `review_suggestion` event (`kind`, `hit`,
+`advice`) that is kept in the journal and drawn as one expandable localized line. A failure emits
+`review_suggestion` with one fixed cause and wording (`timeout`, `context_overflow`,
+`model_unavailable`) and the turn carries on; a stop while the review is pending or before
+injection leaves no advice, suggestion or review row. A completed check still records its review
+step row with model, tokens and verdict, like the existing automatic reviews.
 
 ### Permission modes
 
@@ -462,6 +488,25 @@ images, and says so in words when it does not. Image payloads are excluded from 
 context-token estimate, and transcript validation rejects malformed image parts before they can
 400 the API.
 
+**Media budgets and degradation.** One shared media policy defines the inline image MIME
+whitelist, the model capability gate, and the three limits in Settings → Models (`Attachments and
+media`): `media_max_image_bytes`, `media_max_images_per_request`, and
+`media_max_request_body_bytes`. An unsupported image type, a model that does not accept images,
+or an image over the inline ceiling stays stored as a file and reaches the model as an ordinary
+path reference with an enumerated degrade reason; nothing is hard-rejected at upload or silently
+dropped when a message is sent. Every degradation is reported as a `media_degraded` event with
+its reason and omitted count, and the page shows it on the attachment, in the conversation note,
+or on the tool row.
+
+Per-request image limiting runs on a copy of the request: over the cap, oldest images are dropped
+until the request reaches half the cap (low-water hysteresis), each becomes a fixed text
+placeholder marked `history_image_dropped`, and earlier messages keep their bytes so the request
+prefix stays cache-stable. If the serialized request body exceeds the configured byte budget,
+history images are dropped from oldest until it fits; if a provider still answers 413 or
+`request_too_large`/payload-too-large, the harness removes the remaining history media and resends
+once. The transcript itself keeps its images; placeholders exist only in the request copy, except
+for the harness's own long-session pruning, which also leaves a placeholder.
+
 **The tool window.** A session declares its tools from a window: the definition array a request
 carries stays byte-identical while the tool set is the one the window started with, so the request
 prefix keeps its cache. A tool that disappears keeps its declaration slot and a call to it returns
@@ -509,6 +554,18 @@ restart. Session state carries `injection { added, total, full, addedEntries, en
 Context panel shows as "N new since the last turn" — with "baseline reset" when the whole set
 counts as new — and every entry one click away. Sending only the changes would need the change
 block to be kept in the transcript; until it is, the request stays whole.
+
+**Working-state ledger.** `working_ledger` (Settings → Memory) is off by default. When on, post-turn
+memory extraction and manual memory writes append rows to `<scope>/ledger.jsonl` instead of
+rewriting or deleting memory files; rows fall into four classes (`correction`, `constraint`,
+`open-question`, `context-gap`), anchor their source message (session id, message index, excerpt)
+and carry an idempotency operation id. Rows are never deleted: closing or superseding appends a
+status event with a close reason, so `GET /api/memory/ledger` keeps the full history grouped by
+status and `POST /api/memory/ledger/status` changes status; `DELETE /api/memory/:name` closes the
+active row instead of erasing it. A pre-write review runs through `src/review.ts`; a denial keeps
+the row out of the ledger, while a timeout or unavailable reviewer passes and writes a line to
+`ledger-review.log`. Active rows are replayed into the memory context block and the session's
+injection surface (`state.ledger`, `state.injection`, and the Context panel) when the setting is on.
 
 ## Security
 

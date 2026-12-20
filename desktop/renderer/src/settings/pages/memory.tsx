@@ -10,8 +10,9 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Button } from "@/components/motion/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/motion/select";
+import { Switch } from "@/components/motion/switch";
 import { Textarea } from "@/components/motion/textarea";
-import { api, type MemoryEntry, type MemoryKind, type ProjectGroup } from "../../api";
+import { api, type LedgerKind, type LedgerRow, type LedgerStatus, type MemoryEntry, type MemoryKind, type ProjectGroup } from "../../api";
 import { Card, Empty, Field, Input, Row } from "../shared";
 import { useSettingsStrings } from "../use-settings-strings";
 
@@ -22,11 +23,27 @@ const KIND_LABELS: Record<MemoryKind, string> = {
   project: "memoryKindProject",
   reference: "memoryKindReference",
 };
+const LEDGER_KIND_LABELS: Record<LedgerKind, string> = {
+  correction: "ledgerKindCorrection",
+  constraint: "ledgerKindConstraint",
+  "open-question": "ledgerKindOpenQuestion",
+  "context-gap": "ledgerKindContextGap",
+};
+const LEDGER_GROUPS: Array<{ status: LedgerStatus; label: string }> = [
+  { status: "active", label: "ledgerActive" },
+  { status: "superseded", label: "ledgerSuperseded" },
+  { status: "completed", label: "ledgerCompleted" },
+];
 
 /** The scope that is not a folder: the one set the assistant reads in every project. */
 const GLOBAL = "__global__";
 
-export function MemoryPage({ projects, current }: { projects: ProjectGroup[]; current: string }) {
+export function MemoryPage({ projects, current, settings, change }: {
+  projects: ProjectGroup[];
+  current: string;
+  settings: Record<string, unknown>;
+  change: (key: string, value: unknown) => Promise<string | null>;
+}) {
   const { t } = useSettingsStrings();
   const folders = useMemo(() => projects.filter((row) => row.path), [projects]);
   // The open folder when it is one of the projects; otherwise the first project, since memory is
@@ -42,6 +59,10 @@ export function MemoryPage({ projects, current }: { projects: ProjectGroup[]; cu
   const [entries, setEntries] = useState<MemoryEntry[]>([]);
   const [trusted, setTrusted] = useState(true);
   const [truncated, setTruncated] = useState(false);
+  const [ledgerRows, setLedgerRows] = useState<LedgerRow[]>([]);
+  const [ledgerAction, setLedgerAction] = useState<{ id: string; status: "superseded" | "completed" } | null>(null);
+  const [ledgerReason, setLedgerReason] = useState("");
+  const [ledgerBusy, setLedgerBusy] = useState(false);
   const [adding, setAdding] = useState(false);
   const [form, setForm] = useState({ name: "", description: "", type: "project" as MemoryKind, body: "" });
   const [askDelete, setAskDelete] = useState<string | null>(null);
@@ -62,16 +83,23 @@ export function MemoryPage({ projects, current }: { projects: ProjectGroup[]; cu
   /** Re-read the list. A load failure is reported; a success leaves the last action's message alone. */
   const reload = useCallback(async (): Promise<boolean> => {
     setAskDelete(null);
+    setLedgerAction(null);
+    setLedgerReason("");
     if (!global && (!folder || missing)) {
       setEntries([]);
       setTruncated(false);
+      setLedgerRows([]);
       return true;
     }
     try {
-      const data = global ? await api.memory(undefined, "global") : await api.memory(folder);
+      const [data, ledger] = await Promise.all([
+        global ? api.memory(undefined, "global") : api.memory(folder),
+        global ? api.memoryLedger(undefined, "global") : api.memoryLedger(folder),
+      ]);
       setEntries(data.entries);
       setTrusted(data.trusted);
       setTruncated(data.truncated);
+      setLedgerRows(ledger.rows);
       return true;
     } catch (failure) {
       setError(messageOf(failure));
@@ -113,10 +141,39 @@ export function MemoryPage({ projects, current }: { projects: ProjectGroup[]; cu
     if (await reload()) setError(failure === null ? "" : messageOf(failure));
   };
 
+  const commitLedgerAction = async () => {
+    if (!ledgerAction) return;
+    const reason = ledgerReason.trim();
+    if (!reason) return;
+    setLedgerBusy(true);
+    let failure: unknown = null;
+    try {
+      await api.updateLedgerStatus({
+        id: ledgerAction.id,
+        status: ledgerAction.status,
+        reason,
+        ...(global ? { scope: "global" as const } : { cwd: folder }),
+      });
+    } catch (error) {
+      failure = error;
+    }
+    setLedgerBusy(false);
+    if (await reload()) setError(failure === null ? "" : messageOf(failure));
+  };
+
   const writable = global || (folders.length > 0 && !missing && trusted);
 
   return (
+    <>
     <Card title={t("cardMemory")}>
+      <Row label={t("workingLedger")} hint={t("workingLedgerHint")}>
+        <Switch
+          checked={settings.working_ledger === true}
+          ariaLabel={t("workingLedger")}
+          data-testid="working-ledger"
+          onCheckedChange={(on) => void change("working_ledger", on)}
+        />
+      </Row>
       <Row label={t("memoryScope")} hint={global ? t("memoryGlobalHint") : folder}>
         <Select
           value={scope}
@@ -208,5 +265,81 @@ export function MemoryPage({ projects, current }: { projects: ProjectGroup[]; cu
 
       {error ? <p data-testid="memory-error" className="px-4 pb-3 text-caption text-pen-pink">{error}</p> : null}
     </Card>
+
+    <Card title={t("cardLedger")}>
+      {ledgerRows.length === 0 ? <Empty>{t("ledgerEmpty")}</Empty> : null}
+      {LEDGER_GROUPS.map((group) => {
+        const rows = ledgerRows.filter((row) => row.status === group.status);
+        if (rows.length === 0) return null;
+        return (
+          <div key={group.status} data-ledger-group={group.status}>
+            <p className="px-4 pt-3 text-caption font-medium text-tertiary">
+              {t(group.label)} · {rows.length}
+            </p>
+            {rows.map((row) => (
+              <div key={row.id} data-ledger-id={row.id} data-ledger-status={row.status}>
+                <Row
+                  label={row.name}
+                  hint={[
+                    t(LEDGER_KIND_LABELS[row.kind]),
+                    row.description,
+                    row.closeReason ? t("ledgerClosedReason", { reason: row.closeReason }) : "",
+                  ].filter(Boolean).join(" · ")}
+                >
+                  {group.status === "active" && ledgerAction?.id !== row.id ? (
+                    <div className="flex items-center gap-2">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        data-testid="ledger-supersede"
+                        onClick={() => { setLedgerAction({ id: row.id, status: "superseded" }); setLedgerReason(""); }}
+                      >
+                        {t("ledgerSupersede")}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        data-testid="ledger-close"
+                        onClick={() => { setLedgerAction({ id: row.id, status: "completed" }); setLedgerReason(""); }}
+                      >
+                        {t("ledgerClose")}
+                      </Button>
+                    </div>
+                  ) : null}
+                </Row>
+                {ledgerAction?.id === row.id ? (
+                  <div className="flex flex-wrap items-center gap-2 px-4 pb-3" data-testid="ledger-action">
+                    <Input
+                      value={ledgerReason}
+                      onChange={setLedgerReason}
+                      placeholder={t("ledgerReasonPlaceholder")}
+                      aria-label={t("ledgerReason")}
+                      className="min-w-48 flex-1"
+                      data-testid="ledger-reason"
+                    />
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => { setLedgerAction(null); setLedgerReason(""); }}
+                    >
+                      {t("providersCancel")}
+                    </Button>
+                    <Button
+                      size="sm"
+                      disabled={ledgerBusy || ledgerReason.trim() === ""}
+                      data-testid="ledger-action-save"
+                      onClick={() => void commitLedgerAction()}
+                    >
+                      {t("providersSave")}
+                    </Button>
+                  </div>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        );
+      })}
+    </Card>
+    </>
   );
 }

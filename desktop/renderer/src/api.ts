@@ -219,6 +219,8 @@ export interface SessionState {
   tasks?: { running: number; undelivered: number; confirming: boolean };
   /** What this turn's injection surface carried: the new entries, the entries in force, and whether it was a full send. */
   injection?: { added: number; total: number; full: boolean; addedEntries: string[]; entries: string[] };
+  /** Active working-state ledger entries for this session's store. */
+  ledger?: LedgerRow[];
 }
 
 /** The session's persisted plan snapshot: the latest plan card decision. */
@@ -727,6 +729,8 @@ export interface Attachment {
   mime: string;
   kind: "image" | "text" | "file";
   createdAt: number;
+  /** Enumerated reason the media cannot travel inline; absent when it is attached normally. */
+  degraded_reason?: string;
 }
 
 export type ProviderProtocol = "openai-chat" | "anthropic" | "openai-responses";
@@ -884,6 +888,35 @@ export interface MemoryDraft {
   cwd?: string;
   /** The one set that belongs to no project: what the assistant remembers across all of them. */
   scope?: "global";
+}
+
+export type LedgerKind = "correction" | "constraint" | "open-question" | "context-gap";
+export type LedgerStatus = "active" | "superseded" | "completed";
+
+export interface LedgerRow {
+  id: string;
+  operationId: string;
+  kind: LedgerKind;
+  name: string;
+  description: string;
+  body: string;
+  status: LedgerStatus;
+  closeReason: string | null;
+  closedAt: number | null;
+  source: { sessionId: string; messageIndex: number | null; excerpt: string };
+  createdAt: number;
+  updatedAt: number;
+  supersedes: string[];
+}
+
+export interface MemoryLedgerPayload {
+  cwd: string;
+  trusted: boolean;
+  rows: LedgerRow[];
+  active: LedgerRow[];
+  superseded: LedgerRow[];
+  completed: LedgerRow[];
+  working_ledger: boolean;
 }
 
 export type ScheduleOutcome = "done" | "error" | "skipped" | "stopped";
@@ -1528,6 +1561,14 @@ export const api = {
     request<{ ok: true }>(
       `/api/memory/${encodeURIComponent(name)}${scope === "global" ? "?scope=global" : cwd ? `?cwd=${encodeURIComponent(cwd)}` : ""}`, {}, "DELETE",
     ),
+  memoryLedger: (cwd?: string, scope?: "global") =>
+    request<MemoryLedgerPayload>(
+      `/api/memory/ledger${scope === "global" ? "?scope=global" : cwd ? `?cwd=${encodeURIComponent(cwd)}` : ""}`,
+    ),
+  updateLedgerStatus: (draft: {
+    id?: string; name?: string; status: "superseded" | "completed"; reason: string;
+    cwd?: string; scope?: "global"; operationId?: string;
+  }) => request<{ row: LedgerRow; rows: LedgerRow[] }>("/api/memory/ledger/status", draft),
 
   // Schedules: the service runs them in its own process and never catches up after a restart.
   schedules: () => request<{ schedules: ScheduleRow[] }>("/api/schedules"),

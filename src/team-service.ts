@@ -38,6 +38,9 @@ import {
   type TeamWorkerStatus,
   type TeamWorkerView,
 } from "./team.js";
+
+/** Unclaimed conclusions kept per team: a Worker cannot grow the pending list without bound. */
+const MAX_PENDING_REPORTS_PER_TEAM = 100;
 import {
   TEAM_LEAD_TOOL_NAMES,
   TEAM_WORKER_TOOL_NAMES,
@@ -1152,6 +1155,10 @@ export class TeamService {
       const worker = team.workers.find((row) => row.session_id === workerSessionId)
         ?? (link.worker_id ? team.workers.find((row) => row.id === link.worker_id) : undefined);
       if (!worker) throw new TeamError(409, "This Worker is no longer on the team.", "worker-not-found");
+      const pendingForTeam = data.reports.filter((row) => row.team_id === team.id && row.status === "pending").length;
+      if (pendingForTeam >= MAX_PENDING_REPORTS_PER_TEAM) {
+        throw new TeamError(409, "Too many unclaimed conclusions are waiting; the Lead must claim them before more arrive.", "reports-pending-full");
+      }
       const now = Date.now();
       const report: TeamReport = {
         id: newReportId(),
@@ -1247,23 +1254,14 @@ export class TeamService {
       return { team_id: team.id, claimed: [], already_claimed: already, missing, pending_count: remaining, delivered: false };
     }
     const deliver = opts.deliver !== false;
+    let controller: SessionController | null = null;
     if (deliver) {
-      const controller = this.deps.controller(team.lead_session_id);
+      controller = this.deps.controller(team.lead_session_id);
       if (!controller) throw new TeamError(409, "The Lead session is not available.", "lead-session-unavailable");
-      for (const report of pending) {
-        const prefixed = `${workerMessagePrefix(report.role, report.label)} ${report.text}`;
-        const sender: TeamMessageSender = {
-          workerId: report.worker_id,
-          sessionId: report.session_id,
-          role: report.role,
-          label: report.label,
-        };
-        const sent = controller.sendExternal(prefixed, { source: "worker", sender, mode: "queue" });
-        if (sent.result === "blocked") throw new TeamError(409, sent.error ?? "The Lead cannot receive the report.", "team-blocked");
-        if (sent.result === "empty") throw new TeamError(400, "A message is required.", "team-invalid");
-      }
     }
     const now = Date.now();
+    // Mark claimed before delivering: a crash after the claim loses a report rather than sending
+    // it twice, and a failed delivery puts the rows back to pending.
     const claimed = mutateTeamStore(this.home, (data) => {
       const current = data.teams.find((row) => row.id === team.id);
       if (!current || current.status !== "active") throw new TeamError(409, "The team is no longer active.", "team-not-active");
@@ -1278,6 +1276,41 @@ export class TeamService {
       current.updated_at = now;
       return out;
     });
+    try {
+      if (deliver && controller) {
+        for (const report of claimed) {
+          // Lines after the first are indented, so no line of a Worker's conclusion can stand at
+          // column zero as a host line or another speaker's prefix.
+          const [firstLine = "", ...restLines] = report.text.split(/\r?\n/);
+          const framed = `${firstLine}${restLines.map((line) => `\n  ${line}`).join("")}`;
+          const prefixed = `${workerMessagePrefix(report.role, report.label)} ${framed}`;
+          const sender: TeamMessageSender = {
+            workerId: report.worker_id,
+            sessionId: report.session_id,
+            role: report.role,
+            label: report.label,
+          };
+          const sent = controller.sendExternal(prefixed, { source: "worker", sender, mode: "queue" });
+          if (sent.result === "blocked") throw new TeamError(409, sent.error ?? "The Lead cannot receive the report.", "team-blocked");
+          if (sent.result === "empty") throw new TeamError(400, "A message is required.", "team-invalid");
+        }
+      }
+    } catch (err) {
+      const ids = new Set(claimed.map((row) => row.id));
+      try {
+        mutateTeamStore(this.home, (data) => {
+          for (const report of data.reports) {
+            if (ids.has(report.id) && report.status === "claimed" && report.claimed_at === now) {
+              report.status = "pending";
+              delete report.claimed_at;
+            }
+          }
+        });
+      } catch {
+        // The claim stays; the Lead can see it was claimed even though delivery failed.
+      }
+      throw err instanceof TeamError ? err : new TeamError(409, err instanceof Error ? err.message : String(err), "report-delivery-failed");
+    }
     const refreshedTeam = this.teamFromStore(team.id) ?? team;
     this.notifyChanged(refreshedTeam);
     const afterRead = this.readData();

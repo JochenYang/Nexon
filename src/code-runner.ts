@@ -295,10 +295,13 @@ export async function runCodeProgram(code: string, options: CodeRunOptions): Pro
     let result: { ok: boolean; value?: string; error?: string } | null = null;
     /** Inner calls that already finished successfully: a later failure must not make them run again. */
     const completed: string[] = [];
-    const completedText = (): string => completed.length === 0
-      ? ""
-      : `\n[completed] ${completed.length} sub-call(s) already done; do not redo them:\n${completed.map((row) => `- ${row}`).join("\n")}`;
-    const withCompleted = (text: string): string => `${text}${completedText()}`;
+    const completedText = (): string => {
+      if (completed.length === 0) return "";
+      const shown = completed.slice(0, 50);
+      const more = completed.length - shown.length;
+      return `\n[completed] ${completed.length} sub-call(s) already done; do not redo them:\n${shown.map((row) => `- ${row}`).join("\n")}${more > 0 ? `\n- … ${more} more` : ""}`;
+    };
+    const withCompleted = (text: string): string => text.includes("[completed]") ? text : `${text}${completedText()}`;
     const finish = (value: CodeRunResult): void => {
       if (settled) return;
       settled = true;

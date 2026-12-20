@@ -5,7 +5,7 @@
 import { useMemo, useState } from "react";
 import { Table, type TableColumn } from "@/components/motion/table";
 import { cn } from "@/lib/utils";
-import { api } from "../api";
+import { api, type LedgerRow } from "../api";
 import { PanelEmpty, PanelError, PanelLoading, useAsync } from "./shared";
 import { usePanelStrings } from "./use-panel-strings";
 
@@ -27,10 +27,12 @@ export function ContextPanel({
   sessionId,
   refreshKey = 0,
   injection,
+  ledger,
 }: {
   sessionId: string;
   refreshKey?: number;
   injection?: InjectionView;
+  ledger?: LedgerRow[];
 }) {
   const { t } = usePanelStrings();
   const [showEntries, setShowEntries] = useState(false);
@@ -110,6 +112,18 @@ export function ContextPanel({
               ))}
             </ul>
           ) : null}
+        </div>
+      ) : null}
+      {ledger && ledger.length > 0 ? (
+        <div data-testid="context-ledger" className="rounded-md border border-border px-2 py-1.5">
+          <p className="text-caption text-tertiary">{t("contextLedgerActive")}</p>
+          <ul className="mt-1 flex flex-col gap-0.5">
+            {ledger.map((row) => (
+              <li key={row.id} className="truncate text-caption text-foreground">
+                [{row.kind}] {row.name}{row.description ? ` — ${row.description}` : ""}
+              </li>
+            ))}
+          </ul>
         </div>
       ) : null}
       <p className="text-caption tabular-nums text-tertiary">

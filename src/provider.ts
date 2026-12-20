@@ -1,5 +1,9 @@
 import { REASONING_EFFORTS, type Config, type ChatMessage, type ContentPart, type ModelReply, type ReasoningEffort, type ToolArguments, type ToolCall, type Usage } from "./types.js";
-import { limitRequestImages } from "./providers/image-limit.js";
+import {
+  announceRequestDegradation, announceRequestDegradeRetry, degradePreparedRequest, isRequestTooLargeError,
+  prepareBoundedRequest, resolveRequestMediaLimits, type MediaLimits,
+} from "./media.js";
+export { isRequestTooLargeError } from "./media.js";
 import { LoopDetectedError, createReplyLoopGuards, type ReplyLoopGuards } from "./reply-loop-guard.js";
 import { sanitizeText, sanitizeUrl } from "./trace.js";
 
@@ -15,6 +19,8 @@ export interface ChatOpts {
    * would take it past this, the last error is thrown instead of retried. Defaults to five minutes.
    */
   retryBudgetMs?: number;
+  /** Media limits for this call; absent reads saved settings. */
+  mediaLimits?: MediaLimits;
 }
 
 /** Upper bound on configurable per-call model retries. */
@@ -979,15 +985,18 @@ export class OpenAIChatProvider implements Provider {
     opts?: ChatOpts,
   ): Promise<ModelReply> {
     const url = `${requestBase(cfg, this.options.baseUrl)}/chat/completions`;
-    const bounded = limitRequestImages(messages, MAX_WIRE_IMAGES).messages;
-    const body = {
-      model: requestModel(cfg, this.options.model), messages: chatWireMessages(bounded), tools,
+    const limits = resolveRequestMediaLimits(opts);
+    const buildBody = (wireMessages: ChatMessage[]) => ({
+      model: requestModel(cfg, this.options.model), messages: chatWireMessages(wireMessages), tools,
       tool_choice: opts?.toolChoice ?? "auto",
       stream: true, temperature: 0,
       stream_options: { include_usage: true },
       ...reasoningField(cfg),
       ...maxTokensField(this.options.maxOutput),
-    };
+    });
+    let prepared = prepareBoundedRequest(messages, limits, buildBody);
+    announceRequestDegradation(onEvent, prepared);
+    let mediaRetryUsed = false;
     const headers = authHeader(cfg, this.options.apiKey);
     const key = credentialOf(cfg, this.options.apiKey);
     const maxRetries = resolveMaxRetries(opts, 3);
@@ -1017,7 +1026,7 @@ export class OpenAIChatProvider implements Provider {
       let retryReason: "stream_dropped" | "error" | undefined;
       try {
         const res = await fetch(url, {
-          method: "POST", headers, body: JSON.stringify(body),
+          method: "POST", headers, body: prepared.serialized,
           signal: linked.signal,
           // A redirect could carry the Authorization header to another host.
           redirect: "manual",
@@ -1048,6 +1057,18 @@ export class OpenAIChatProvider implements Provider {
         // A stop is not a failure to retry: the backoff below would only make the person wait
         // seconds for a turn they already ended, and the retries cannot succeed.
         if (opts?.signal?.aborted) throw e;
+        // A body-over-limit refusal is recovered by dropping history media once and resending at
+        // once, without spending the ordinary retry backoff or the retry count.
+        if (!mediaRetryUsed && !emitted && isRequestTooLargeError(e)) {
+          const next = degradePreparedRequest(prepared, buildBody);
+          if (next) {
+            mediaRetryUsed = true;
+            announceRequestDegradeRetry(onEvent, next.omitted - prepared.omitted, true);
+            prepared = next;
+            attempt -= 1;
+            continue;
+          }
+        }
         if ((e as { idle?: unknown } | null)?.idle === true) break;
         const status = (e as { status?: number }).status;
         if (status && status < 500 && status !== 429) break; // non-retryable
@@ -1105,31 +1126,49 @@ export class OpenAIJsonProvider implements Provider {
   async chat(messages: ChatMessage[], tools: unknown[], cfg: Config, onEvent?: (e: unknown) => void, opts?: ChatOpts): Promise<ModelReply> {
     const url = `${requestBase(cfg, this.options.baseUrl)}/chat/completions`;
     const key = credentialOf(cfg, this.options.apiKey);
-    const res = await fetch(url, {
-      method: "POST",
-      headers: authHeader(cfg, this.options.apiKey),
-      body: JSON.stringify({
-        model: requestModel(cfg, this.options.model),
-        messages: chatWireMessages(limitRequestImages(messages, MAX_WIRE_IMAGES).messages),
-        tools,
-        tool_choice: opts?.toolChoice ?? "auto",
-        temperature: 0,
-        ...reasoningField(cfg),
-        ...maxTokensField(this.options.maxOutput),
-      }),
-      // A caller's signal (the turn's stop) must not remove the timeout: combine both.
-      signal: opts?.signal
-        ? AbortSignal.any([opts.signal, AbortSignal.timeout(300_000)])
-        : AbortSignal.timeout(300_000),
-      redirect: "manual",
+    const limits = resolveRequestMediaLimits(opts);
+    const buildBody = (wireMessages: ChatMessage[]) => ({
+      model: requestModel(cfg, this.options.model),
+      messages: chatWireMessages(wireMessages),
+      tools,
+      tool_choice: opts?.toolChoice ?? "auto",
+      temperature: 0,
+      ...reasoningField(cfg),
+      ...maxTokensField(this.options.maxOutput),
     });
-    if (!res.ok) {
+    let prepared = prepareBoundedRequest(messages, limits, buildBody);
+    announceRequestDegradation(onEvent, prepared);
+    let mediaRetryUsed = false;
+    // A caller's signal (the turn's stop) must not remove the timeout: combine both.
+    const requestSignal = opts?.signal
+      ? AbortSignal.any([opts.signal, AbortSignal.timeout(300_000)])
+      : AbortSignal.timeout(300_000);
+    let res: Response;
+    for (;;) {
+      res = await fetch(url, {
+        method: "POST",
+        headers: authHeader(cfg, this.options.apiKey),
+        body: prepared.serialized,
+        signal: requestSignal,
+        redirect: "manual",
+      });
+      if (res.ok) break;
       const text = await res.text();
       const hint = res.status >= 300 && res.status < 400
         ? " (redirects are not followed; point apiBase at the final address)" : "";
       const err = new Error(`HTTP ${res.status}${hint} from ${sanitizeUrl(url)}: ${redactKey(text.slice(0, 300), key)}`);
       (err as { status?: number }).status = res.status;
-      throw withRetryHint(err, res, text);
+      const hinted = withRetryHint(err, res, text);
+      if (!mediaRetryUsed && isRequestTooLargeError(hinted)) {
+        const next = degradePreparedRequest(prepared, buildBody);
+        if (next) {
+          mediaRetryUsed = true;
+          announceRequestDegradeRetry(onEvent, next.omitted - prepared.omitted, true);
+          prepared = next;
+          continue;
+        }
+      }
+      throw hinted;
     }
     let j: Record<string, unknown>;
     try {

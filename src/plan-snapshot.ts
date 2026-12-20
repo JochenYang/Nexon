@@ -129,19 +129,24 @@ export function clearPlanSnapshot(sessionDir: string): void {
  * The context block for an approved plan. The plan body is included verbatim between its markers;
  * the instruction says the plan is immutable and that an infeasible plan must stop and report.
  */
+/** Neutralize our own block markers inside plan data, so the block cannot be closed early. */
+function withoutPlanTags(text: string): string {
+  return text.replace(/<\/?\s*nexon:approved_plan\b[^>]*>/gi, "[approved_plan marker removed]");
+}
+
 export function approvedPlanContextText(snapshot: PlanSnapshot): string {
   if (snapshot.status !== "approved") return "";
   const lines = [
     "<nexon:approved_plan>",
-    `Approved plan: ${snapshot.title}`,
+    `Approved plan: ${withoutPlanTags(snapshot.title)}`,
     APPROVED_PLAN_INSTRUCTION,
   ];
-  if (snapshot.summary) lines.push(`Summary: ${snapshot.summary}`);
+  if (snapshot.summary) lines.push(`Summary: ${withoutPlanTags(snapshot.summary)}`);
   lines.push("Plan text (verbatim):");
-  lines.push(snapshot.body);
+  lines.push(withoutPlanTags(snapshot.body));
   if (snapshot.steps?.length) {
     lines.push("Approved steps:");
-    snapshot.steps.forEach((step, index) => lines.push(`${index + 1}. ${step}`));
+    snapshot.steps.forEach((step, index) => lines.push(`${index + 1}. ${withoutPlanTags(step)}`));
   }
   lines.push("</nexon:approved_plan>");
   return lines.join("\n");

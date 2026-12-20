@@ -284,7 +284,12 @@ export function SettingsWindow({
               {page === "subagents" ? <SubagentsPage settings={settings} change={change} /> : null}
               {page === "team" ? <TeamPage /> : null}
               {page === "memory" ? (
-                <MemoryPage projects={overview?.projects ?? []} current={session?.cwd ?? overview?.cwd ?? ""} />
+                <MemoryPage
+                  projects={overview?.projects ?? []}
+                  current={session?.cwd ?? overview?.cwd ?? ""}
+                  settings={settings}
+                  change={change}
+                />
               ) : null}
               {page === "mcp" ? <ToolsPage session={session} settings={settings} change={change} section="mcp" /> : null}
               {page === "tools" ? <ToolsPage session={session} settings={settings} change={change} section="tools" /> : null}

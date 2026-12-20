@@ -10,6 +10,7 @@
  */
 
 import { useEffect, useState } from "react";
+import { Input } from "../shared";
 import { Cpu, ScanSearch, SlidersHorizontal } from "lucide-react";
 import { Button } from "@/components/motion/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/motion/select";
@@ -197,6 +198,7 @@ export function ModelsPage({ settings, change, session, onSessionPatch }: {
             <p data-testid="effort-unsupported-hint" className="px-4 py-2.5 text-caption text-pen-orange">{t("effortUnsupportedHint")}</p>
           ) : null}
         </Card>
+        <MediaLimitsCard settings={settings} change={change} />
       </div>
       <div
         role="tabpanel"
@@ -215,6 +217,89 @@ export function ModelsPage({ settings, change, session, onSessionPatch }: {
         <ReviewCard settings={settings} change={change} session={session} />
       </div>
     </div>
+  );
+}
+
+/**
+ * Attachments and media: how large one inline image may be, how many images one request carries,
+ * and the serialized request-body budget. Limits are stored in bytes/count and read back as the
+ * effective value, so an unset default always has a concrete number to show here.
+ */
+function MediaLimitsCard({ settings, change }: {
+  settings: Record<string, unknown>;
+  change: (key: string, value: unknown, quiet?: boolean) => Promise<string | null>;
+}) {
+  const { t } = useSettingsStrings();
+  return (
+    <Card title={t("cardAttachments")}>
+      <MediaLimitRow
+        settings={settings}
+        change={change}
+        fieldKey="media_max_image_bytes"
+        label={t("mediaImageMaxBytes")}
+        hint={t("mediaImageMaxBytesHint")}
+        testId="media-image-max-bytes"
+      />
+      <MediaLimitRow
+        settings={settings}
+        change={change}
+        fieldKey="media_max_images_per_request"
+        label={t("mediaImagesPerRequest")}
+        hint={t("mediaImagesPerRequestHint")}
+        testId="media-images-per-request"
+      />
+      <MediaLimitRow
+        settings={settings}
+        change={change}
+        fieldKey="media_max_request_body_bytes"
+        label={t("mediaRequestBodyBytes")}
+        hint={t("mediaRequestBodyBytesHint")}
+        testId="media-request-body-bytes"
+      />
+    </Card>
+  );
+}
+
+function MediaLimitRow({ settings, change, fieldKey, label, hint, testId }: {
+  settings: Record<string, unknown>;
+  change: (key: string, value: unknown, quiet?: boolean) => Promise<string | null>;
+  fieldKey: string;
+  label: string;
+  hint: string;
+  testId: string;
+}) {
+  const raw = settings[fieldKey];
+  const saved = typeof raw === "number" && Number.isInteger(raw) && raw > 0 ? raw : 0;
+  const [text, setText] = useState(saved > 0 ? String(saved) : "");
+  useEffect(() => {
+    setText(saved > 0 ? String(saved) : "");
+  }, [saved]);
+  const commit = () => {
+    const trimmed = text.trim();
+    if (trimmed === "") {
+      if (saved > 0) void change(fieldKey, null);
+      return;
+    }
+    const parsed = /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+    if (!Number.isInteger(parsed) || parsed < 1) {
+      setText(saved > 0 ? String(saved) : "");
+      return;
+    }
+    if (parsed !== saved) void change(fieldKey, parsed);
+  };
+  return (
+    <Row label={label} hint={hint}>
+      <Input
+        value={text}
+        onChange={setText}
+        onBlur={commit}
+        onKeyDown={(event) => { if (event.key === "Enter") commit(); }}
+        className="w-40"
+        inputMode="numeric"
+        aria-label={label}
+        data-testid={testId}
+      />
+    </Row>
   );
 }
 
@@ -295,6 +380,7 @@ function ReviewCard({ settings, change, session }: {
   }, []);
   const mode = String(settings.review_mode ?? "off");
   const on = mode !== "off";
+  const proactiveOn = settings.proactive_advisor === true;
   const offered = providers.filter((row) => row.enabled !== false);
   const providerId = String(settings.review_provider ?? "");
   const model = String(settings.review_model ?? "");
@@ -331,7 +417,15 @@ function ReviewCard({ settings, change, session }: {
             onCheckedChange={(next) => void change("review_mode", next ? (mode === "auto" ? "auto" : "on_demand") : "off")}
           />
         </Row>
-        {on ? (
+        <Row label={t("proactiveAdvisor")} hint={t("proactiveAdvisorHint")}>
+          <Switch
+            checked={proactiveOn}
+            ariaLabel={t("proactiveAdvisor")}
+            data-testid="proactive-advisor"
+            onCheckedChange={(next) => void change("proactive_advisor", next)}
+          />
+        </Row>
+        {on || proactiveOn ? (
           <>
             <Row label={t("reviewProvider")} hint={t("reviewProviderHint")}>
               <Select value={providerId} onValueChange={(value) => {
@@ -364,16 +458,18 @@ function ReviewCard({ settings, change, session }: {
                 </SelectContent>
               </Select>
             </Row>
-            <Row label={t("reviewMode")} hint={t("reviewModeHint")}>
-              <Select value={mode === "auto" ? "auto" : "on_demand"} onValueChange={(value) => void change("review_mode", value)}>
-                <SelectTrigger compact className="w-44" aria-label={t("reviewMode")} data-testid="review-mode"><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="on_demand">{t("reviewModeOnDemand")}</SelectItem>
-                  <SelectItem value="auto">{t("reviewModeAuto")}</SelectItem>
-                </SelectContent>
-              </Select>
-            </Row>
-            {mode === "auto" ? (
+            {on ? (
+              <Row label={t("reviewMode")} hint={t("reviewModeHint")}>
+                <Select value={mode === "auto" ? "auto" : "on_demand"} onValueChange={(value) => void change("review_mode", value)}>
+                  <SelectTrigger compact className="w-44" aria-label={t("reviewMode")} data-testid="review-mode"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="on_demand">{t("reviewModeOnDemand")}</SelectItem>
+                    <SelectItem value="auto">{t("reviewModeAuto")}</SelectItem>
+                  </SelectContent>
+                </Select>
+              </Row>
+            ) : null}
+            {mode === "auto" || proactiveOn ? (
               <Row label={t("reviewEvery")} hint={t("reviewEveryHint")}>
                 <Select value={String(steps)} onValueChange={(value) => void change("review_every_steps", value === "10" ? null : Number(value))}>
                   <SelectTrigger compact className="w-44" aria-label={t("reviewEvery")} data-testid="review-every"><SelectValue /></SelectTrigger>

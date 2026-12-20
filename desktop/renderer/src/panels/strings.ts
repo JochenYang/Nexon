@@ -274,6 +274,7 @@ const en = {
   contextInjectionTotal: "{count} in force",
   contextInjectionShow: "Show all",
   contextInjectionHide: "Hide",
+  contextLedgerActive: "Active ledger entries",
 
   // Activity
   activityEmpty: "No session is running or pinned.",
@@ -610,6 +611,7 @@ const zhCN: Record<PanelStringKey, string> = {
   contextInjectionTotal: "共 {count} 条生效",
   contextInjectionShow: "展开全部",
   contextInjectionHide: "收起",
+  contextLedgerActive: "生效中的账本条目",
 
   activityEmpty: "没有正在运行或已置顶的会话。",
 
@@ -941,6 +943,7 @@ const ja: Record<PanelStringKey, string> = {
   contextInjectionTotal: "有効 {count} 件",
   contextInjectionShow: "すべて表示",
   contextInjectionHide: "閉じる",
+  contextLedgerActive: "有効な台帳項目",
 
   activityEmpty: "実行中またはピン留めされた会話はありません。",
 
@@ -1272,6 +1275,7 @@ const ko: Record<PanelStringKey, string> = {
   contextInjectionTotal: "적용 중 {count}개",
   contextInjectionShow: "전체 보기",
   contextInjectionHide: "접기",
+  contextLedgerActive: "활성 원장 항목",
 
   activityEmpty: "실행 중이거나 고정된 대화가 없습니다.",
 
@@ -1603,6 +1607,7 @@ const fr: Record<PanelStringKey, string> = {
   contextInjectionTotal: "{count} en vigueur",
   contextInjectionShow: "Tout afficher",
   contextInjectionHide: "Masquer",
+  contextLedgerActive: "Entrées actives du registre",
 
   activityEmpty: "Aucune conversation en cours ou épinglée.",
 
@@ -1934,6 +1939,7 @@ const es: Record<PanelStringKey, string> = {
   contextInjectionTotal: "{count} en vigor",
   contextInjectionShow: "Mostrar todo",
   contextInjectionHide: "Ocultar",
+  contextLedgerActive: "Entradas activas del registro",
 
   activityEmpty: "No hay ninguna conversación en curso ni fijada.",
 

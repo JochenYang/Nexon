@@ -154,6 +154,10 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["defaultModel", ["default", "model", "新会话", "默认模型"]],
     ["defaultModelHint", ["default", "model", "新会话", "默认模型"]],
     ["effortLabel", ["reasoning", "thinking", "推理"]],
+    ["cardAttachments", ["attachment", "media", "image", "limit", "附件", "媒体", "图片", "上限"]],
+    ["mediaImageMaxBytes", ["image", "size", "bytes", "limit", "图片", "字节", "上限"]],
+    ["mediaImagesPerRequest", ["images", "request", "limit", "图片", "请求", "上限"]],
+    ["mediaRequestBodyBytes", ["body", "request", "limit", "bytes", "请求体", "上限"]],
     ["cardReview", ["review", "reviewer", "复核", "审查"]],
     ["modelsTabProviders", ["provider", "tab", "供应商", "模型"]],
     ["modelsTabReview", ["review", "reviewer", "tab", "复核模型"]],
@@ -164,6 +168,7 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["reviewModel", ["model", "reviewer", "模型", "复核"], "cardReview"],
     ["reviewMode", ["mode", "automatic", "on demand", "模式", "自动", "按需"], "cardReview"],
     ["reviewEvery", ["steps", "interval", "frequency", "步数", "间隔", "频率"], "cardReview"],
+    ["proactiveAdvisor", ["proactive", "advisor", "review", "switch", "主动", "顾问", "复核", "开关"], "cardReview"],
     ["reviewAutoApprove", ["approval", "auto", "guardian", "审批", "自动", "复核"], "cardReview"],
   ]),
   ...page("models", "providers.tsx", [
@@ -202,6 +207,8 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
   ]),
   ...page("memory", "memory.tsx", [
     ["cardMemory", ["memory", "remember", "记忆"]],
+    ["workingLedger", ["ledger", "working", "state", "history", "账本", "工作状态"]],
+    ["cardLedger", ["ledger", "working", "state", "history", "账本", "工作状态"]],
     ["memoryScope", ["scope", "global", "project", "folder", "范围"]],
     ["memoryName", ["name", "名称"]],
     ["memoryType", ["kind", "type", "类型"]],

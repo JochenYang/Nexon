@@ -899,8 +899,15 @@ export interface Settings {
   review_mode?: string | null;
   /** Tool rounds between automatic periodic reviews (1..1000); absent means 10. */
   review_every_steps?: number | null;
+  /**
+   * Proactive advisor: run the automatic review flow (periodic + before the final reply) in the
+   * structured six-hit shape. Off by default; distances use `review_every_steps`.
+   */
+  proactive_advisor?: boolean | null;
   /** Whether approval questions are first judged by the reviewer model; absent means off. */
   auto_review_approvals?: boolean | null;
+  /** Whether post-turn memory writes go to the append-only working-state ledger; off by default. */
+  working_ledger?: boolean | null;
   /** Whether a question may be asked beside a running conversation (a side branch); off by default. */
   side_questions?: boolean | null;
   model?: string | null;
@@ -953,6 +960,12 @@ export interface Settings {
   compact_model?: string | null;
   /** Positive byte limit for one inline tool result; 0 means each tool's own default. */
   tool_inline_limit?: number | null;
+  /** Largest single inline image in bytes; absent uses the default (20 MB). */
+  media_max_image_bytes?: number | null;
+  /** Most images one request may carry; absent uses the default (12). */
+  media_max_images_per_request?: number | null;
+  /** Serialized request body byte limit; absent uses the default (32 MB). */
+  media_max_request_body_bytes?: number | null;
   /** Optional percentage (e.g. 80, 85, 90, 95) of the context window that triggers auto-compaction; null means auto. */
   auto_compact_threshold?: number | null;
   /** Optional explicit per-call retry count (0..999) across model wires; null means protocol defaults. */
@@ -1026,11 +1039,13 @@ const SETTINGS_KEYS = new Set([
   "terminal_shell", "terminal_prompt", "auto_compact", "auto_compact_threshold", "model_max_retries", "model_retry_budget_s", "search_url", "websearch_enabled", "disabled_tools",
   "loop_guard", "read_before_write",
   "tool_window_freeze", "compact_model", "tool_inline_limit",
+  "media_max_image_bytes", "media_max_images_per_request", "media_max_request_body_bytes",
   "enabled_skills", "show_thinking", "send_while_running", "close_action", "font_scale", "theme_preset", "message_width",
   "message_line_height", "code_font", "code_font_size", "terminal_font", "reduce_motion", "density",
   "keybindings", "update_channel", "update_url", "subagents", "subagent_overrides",
   "permission_rules", "tool_policies", "computer_enabled", "browser_enabled", "browser_backend", "developer_mode",
-  "review_model", "review_provider", "review_mode", "review_every_steps", "auto_review_approvals",
+  "review_model", "review_provider", "review_mode", "review_every_steps", "proactive_advisor", "auto_review_approvals",
+  "working_ledger",
   "token_budget", "side_questions",
 ]);
 

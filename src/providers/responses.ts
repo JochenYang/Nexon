@@ -29,7 +29,10 @@ import {
 } from "../provider.js";
 import { sanitizeText, sanitizeUrl } from "../trace.js";
 import { LoopDetectedError, createReplyLoopGuards, type ReplyLoopGuards } from "../reply-loop-guard.js";
-import { limitRequestImages } from "./image-limit.js";
+import {
+  announceRequestDegradation, announceRequestDegradeRetry, degradePreparedRequest, isRequestTooLargeError,
+  prepareBoundedRequest, resolveRequestMediaLimits,
+} from "../media.js";
 
 export interface ResponsesOptions {
   /**
@@ -681,7 +684,7 @@ export class OpenAIResponsesProvider implements Provider {
     opts: ChatOpts | undefined,
     stream: boolean,
   ): Block {
-    const converted = convertInput(limitRequestImages(messages, 12).messages);
+    const converted = convertInput(messages);
     const body: Block = {
       model: this.model && this.model !== "" ? this.model : cfg.model,
       input: converted.input,
@@ -782,7 +785,10 @@ export class OpenAIResponsesProvider implements Provider {
     const base = (this.baseUrl ?? cfg.apiBase).replace(/\/$/, "");
     const url = `${base}/responses`;
     const stream = Boolean(onEvent);
-    const body = this.buildBody(messages, tools, cfg, opts, stream);
+    const limits = resolveRequestMediaLimits(opts);
+    const buildBody = (wireMessages: ChatMessage[]) => this.buildBody(wireMessages, tools, cfg, opts, stream);
+    let prepared = prepareBoundedRequest(messages, limits, buildBody);
+    announceRequestDegradation(onEvent, prepared);
     const key = this.credential(cfg);
 
     const headers: Record<string, string> = { "content-type": "application/json" };
@@ -790,26 +796,39 @@ export class OpenAIResponsesProvider implements Provider {
 
     const abort = linkAbort(opts?.signal);
     try {
-      let res: Response;
-      try {
-        res = await fetch(url, {
-          method: "POST",
-          headers,
-          body: JSON.stringify(body),
-          signal: abort.signal,
-          redirect: "manual",
-        });
-      } catch (err) {
-        if (err instanceof Error && err.name === "AbortError" && opts?.signal?.aborted) throw err;
-        throw keepMarks(new Error(`Responses request failed for ${sanitizeUrl(url)}: ${redact(err, key)}`), err);
-      }
+      let res: Response | null = null;
+      let mediaRetryUsed = false;
+      for (;;) {
+        try {
+          res = await fetch(url, {
+            method: "POST",
+            headers,
+            body: prepared.serialized,
+            signal: abort.signal,
+            redirect: "manual",
+          });
+        } catch (err) {
+          if (err instanceof Error && err.name === "AbortError" && opts?.signal?.aborted) throw err;
+          throw keepMarks(new Error(`Responses request failed for ${sanitizeUrl(url)}: ${redact(err, key)}`), err);
+        }
 
-      if (!res.ok) {
+        if (res.ok) break;
         const text = await res.text().catch(() => "");
         const err = new Error(`Responses HTTP ${res.status} from ${sanitizeUrl(url)}: ${redact(text, key)}`);
         (err as { status?: number }).status = res.status;
-        throw withRetryHint(err, res, text);
+        const hinted = withRetryHint(err, res, text);
+        if (!mediaRetryUsed && isRequestTooLargeError(hinted)) {
+          const next = degradePreparedRequest(prepared, buildBody);
+          if (next) {
+            mediaRetryUsed = true;
+            announceRequestDegradeRetry(onEvent, next.omitted - prepared.omitted, true);
+            prepared = next;
+            continue;
+          }
+        }
+        throw hinted;
       }
+      if (!res) throw new Error(`Responses request failed for ${sanitizeUrl(url)}`);
 
       if (stream) {
         return await this.readStream(res, onEvent as (e: unknown) => void, key, abort.touch,

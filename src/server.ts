@@ -14,6 +14,10 @@ import { createSideSession, forkSession, ForkError } from "./fork.js";
 import { Transcript } from "./transcript.js";
 import { overlapMessage, workdirOverlapsHome } from "./unattended.js";
 import { MemoryStore, MemoryError } from "./memory.js";
+import {
+  MemoryLedgerStore, LedgerError, ledgerReviewRequest, resolveLedgerKind,
+  type LedgerReviewer, type LedgerStatus,
+} from "./memory-ledger.js";
 import { ASSISTANT_NAME } from "./prompt.js";
 import { Scheduler, ScheduleError, type ScheduledRunDelivery, type TaskCompletionNotice } from "./scheduler.js";
 import { AutomationManager, AutomationError } from "./automations.js";
@@ -80,6 +84,7 @@ import { searchKeyOf, websearchEnabled } from "./tools/search/config.js";
 import { credentialName } from "./tools/search/endpoint.js";
 import { lastSearchFailure } from "./tools/search/outcome.js";
 import { loadConfig, loadHomeConfig } from "./config.js";
+import { isMediaSettingKey, resolveMediaLimits, validateMediaSetting } from "./media.js";
 import { oneLine } from "./text.js";
 import { listModels } from "./providers/models.js";
 import { discoverProviderModels } from "./providers/discovery.js";
@@ -738,6 +743,38 @@ export class WebHub {
     return new MemoryStore({ home: this.store.home, scope: "global" });
   }
 
+  /** The working-state ledger for one project folder. */
+  memoryLedger(cwd = this.cwd): MemoryLedgerStore {
+    return new MemoryLedgerStore({ home: this.store.home, cwd });
+  }
+
+  /** The global working-state ledger the assistant reads and writes. */
+  globalMemoryLedger(): MemoryLedgerStore {
+    return new MemoryLedgerStore({ home: this.store.home, scope: "global" });
+  }
+
+  /** Pre-write review for ledger rows written through the service. */
+  ledgerReviewer(cwd?: string): LedgerReviewer {
+    const controller = cwd
+      ? [...this.controllers.values()].find((row) => sameFolder(row.cwd, cwd)) ?? null
+      : null;
+    return async (entry) => {
+      if (!controller) return { verdict: "unavailable", reason: "no reviewer model is set in settings" };
+      const request = ledgerReviewRequest(entry);
+      try {
+        const outcome = await controller.agent.reviewApproval({
+          tool: request.tool,
+          command: request.command,
+          reason: request.reason,
+        });
+        const timedOut = outcome.verdict === "unavailable" && /timed?\s*out|timeout/i.test(outcome.reason);
+        return { verdict: timedOut ? "timeout" : outcome.verdict, reason: outcome.reason };
+      } catch (error) {
+        return { verdict: "unavailable", reason: error instanceof Error ? error.message : String(error) };
+      }
+    };
+  }
+
   /**
    * The one assistant session, created on first use. It lives in Nexon's own scratch workspace,
    * belongs to no project, and is idempotent: every page load may ask for it. The read and the
@@ -778,13 +815,14 @@ export class WebHub {
       try { terminal.close(); } catch { /* already closed */ }
       this.terminals.delete(terminalId);
     }
-    this.cleanupWorktree(record);
     // A side branch asked beside this conversation goes with it: it is hidden from every list, so
-    // nothing else would ever reach it again.
+    // nothing else would ever reach it again. It goes before the worktree cleanup so a branch that
+    // shares the worktree is closed first.
     const branch = record.kind === "side" ? null : this.sideSessionId(id);
     if (branch && branch !== id) {
       try { this.deleteSession(branch); } catch { /* best effort: the branch is hidden either way */ }
     }
+    this.cleanupWorktree(record);
     this.store.remove(id);
     this.invalidateSessionFolders();
     return { ok: true };
@@ -1273,6 +1311,7 @@ export class WebHub {
 
   settings(): Record<string, unknown> {
     const s = loadSettings(this.store.home);
+    const media = resolveMediaLimits(s as unknown as Record<string, unknown>);
     const cfg = currentConfig(this.cwd, this.store.home);
     // A corrupt providers file must not take the whole settings page down: the
     // provider fields degrade to empty and the reason is reported separately.
@@ -1317,7 +1356,10 @@ export class WebHub {
         review_every_steps: typeof s.review_every_steps === "number" && Number.isInteger(s.review_every_steps)
           ? s.review_every_steps
           : null,
+        proactive_advisor: s.proactive_advisor === true,
         auto_review_approvals: s.auto_review_approvals === true,
+        // The working-state ledger is off unless the person turns it on.
+        working_ledger: s.working_ledger === true,
         token_budget: typeof s.token_budget === "number" && Number.isInteger(s.token_budget) && s.token_budget > 0
           ? s.token_budget
           : null,
@@ -1358,6 +1400,11 @@ export class WebHub {
         tool_inline_limit: typeof s.tool_inline_limit === "number" && Number.isInteger(s.tool_inline_limit) && s.tool_inline_limit > 0
           ? s.tool_inline_limit
           : 0,
+        // Media limits read back as the effective values (saved override or built-in default),
+        // so the settings page always has a concrete number to show and edit.
+        media_max_image_bytes: media.maxImageBytes,
+        media_max_images_per_request: media.maxImagesPerRequest,
+        media_max_request_body_bytes: media.maxRequestBodyBytes,
         auto_compact_threshold: typeof s.auto_compact_threshold === "number" && Number.isInteger(s.auto_compact_threshold)
           && s.auto_compact_threshold >= 50 && s.auto_compact_threshold <= 99
           ? s.auto_compact_threshold
@@ -2407,12 +2454,39 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
       store = hub.memory(folder.cwd);
     }
     const index = store.index();
+    const ledgerStore = scope === "global" ? hub.globalMemoryLedger() : hub.memoryLedger(store.cwd);
     return json(res, 200, {
       cwd: store.cwd,
       trusted: store.trusted,
       entries: store.list(),
       index: index.text,
       truncated: index.truncated,
+      ledger: ledgerStore.list(),
+      working_ledger: loadSettings(hub.store.home).working_ledger === true,
+    });
+  }
+  if (parts.join("/") === "api/memory/ledger") {
+    const scope = q.get("scope");
+    if (scope !== null && scope !== "project" && scope !== "global") {
+      return json(res, 400, { error: "The memory scope must be project or global." });
+    }
+    let store: MemoryLedgerStore;
+    if (scope === "global") {
+      store = hub.globalMemoryLedger();
+    } else {
+      const folder = memoryFolder(hub, q.get("cwd"));
+      if ("error" in folder) return json(res, 400, { error: folder.error });
+      store = hub.memoryLedger(folder.cwd);
+    }
+    const rows = store.list();
+    return json(res, 200, {
+      cwd: store.cwd,
+      trusted: store.trusted,
+      rows,
+      active: rows.filter((row) => row.status === "active"),
+      superseded: rows.filter((row) => row.status === "superseded"),
+      completed: rows.filter((row) => row.status === "completed"),
+      working_ledger: loadSettings(hub.store.home).working_ledger === true,
     });
   }
   if (parts.join("/") === "api/events/global") {
@@ -3045,10 +3119,12 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       "auto_compact_threshold", "model_max_retries", "model_retry_budget_s",
       "loop_guard", "read_before_write",
       "tool_window_freeze", "compact_model", "tool_inline_limit",
+      "media_max_image_bytes", "media_max_images_per_request", "media_max_request_body_bytes",
       "font_scale", "theme_preset", "message_width", "message_line_height", "code_font",
       "code_font_size", "terminal_font", "reduce_motion", "density",
       "keybindings", "update_channel", "update_url", "computer_enabled", "browser_enabled", "browser_backend", "developer_mode",
-      "review_model", "review_provider", "review_mode", "review_every_steps", "auto_review_approvals",
+      "review_model", "review_provider", "review_mode", "review_every_steps", "proactive_advisor", "auto_review_approvals",
+      "working_ledger",
       "token_budget", "tool_policies", "close_action", "side_questions",
     ]);
     if (key === "tool_policies") {
@@ -3202,12 +3278,34 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       saveSettings({ tool_inline_limit: parsed }, hub.store.home);
       return json(res, 200, hub.settings());
     }
+    if (isMediaSettingKey(key)) {
+      const checked = validateMediaSetting(key, value);
+      if (!checked.ok) return json(res, 400, { error: checked.error });
+      saveSettings({ [key]: checked.value }, hub.store.home);
+      return json(res, 200, hub.settings());
+    }
+    if (key === "proactive_advisor") {
+      // Proactive advisor: the same automatic review flow, in the silent-until-a-hit shape; off by default.
+      if (value !== null && typeof value !== "boolean") {
+        return json(res, 400, { error: "proactive_advisor must be a boolean." });
+      }
+      saveSettings({ proactive_advisor: value === true ? true : null }, hub.store.home);
+      return json(res, 200, hub.settings());
+    }
     if (key === "auto_review_approvals") {
       // Automatic approval review: a boolean switch, off when cleared.
       if (value !== null && typeof value !== "boolean") {
         return json(res, 400, { error: "auto_review_approvals must be a boolean." });
       }
       saveSettings({ auto_review_approvals: value === true ? true : null }, hub.store.home);
+      return json(res, 200, hub.settings());
+    }
+    if (key === "working_ledger") {
+      // Working-state ledger: a default-off boolean switch; null clears it back to off.
+      if (value !== null && typeof value !== "boolean") {
+        return json(res, 400, { error: "working_ledger must be a boolean." });
+      }
+      saveSettings({ working_ledger: value === true ? true : null }, hub.store.home);
       return json(res, 200, hub.settings());
     }
     if (key === "auto_compact_threshold") {
@@ -3408,6 +3506,55 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     setTimeout(() => { if (hub.onShutdown) hub.onShutdown(); else hub.close(); }, 50);
     return;
   }
+  if (parts.join("/") === "api/memory/ledger/status") {
+    const target = memoryLedgerFor(hub, data.scope, data.cwd);
+    if ("error" in target) return json(res, target.status, { error: target.error });
+    const status = String(data.status ?? "");
+    const reason = typeof data.reason === "string" ? data.reason : "";
+    const operationId = typeof data.operationId === "string" && data.operationId.trim() ? data.operationId : undefined;
+    try {
+      let row;
+      if (typeof data.id === "string" && data.id.trim()) {
+        row = target.store.transition(data.id, status, reason, operationId ? { operationId } : {});
+      } else if (typeof data.name === "string" && data.name.trim()) {
+        const rows = target.store.transitionActiveByName(data.name, status, reason, operationId ? { operationId } : {});
+        row = rows[0];
+      } else {
+        return json(res, 400, { error: "A ledger entry id or name is required." });
+      }
+      if (!row) return json(res, 404, { error: "No such ledger entry." });
+      return json(res, 200, { row, rows: target.store.list() });
+    } catch (err) {
+      return json(res, err instanceof LedgerError ? err.status : 500, { error: errorText(err) });
+    }
+  }
+  if (parts.join("/") === "api/memory/ledger") {
+    // Manual append into the ledger (the same shape as the settings page's memory form).
+    const target = memoryLedgerFor(hub, data.scope, data.cwd);
+    if ("error" in target) return json(res, target.status, { error: target.error });
+    const kind = resolveLedgerKind(data.kind, data.type);
+    const entry = String(data.name ?? "").trim();
+    try {
+      const review = hub.ledgerReviewer(target.store.scope === "global" ? undefined : target.store.cwd);
+      const row = await target.store.append({
+        operationId: typeof data.operationId === "string" && data.operationId.trim()
+          ? data.operationId
+          : `manual:${entry || "entry"}:${crypto.randomUUID()}`,
+        kind: kind ?? "constraint",
+        name: entry,
+        description: typeof data.description === "string" ? data.description : "",
+        body: String(data.body ?? ""),
+        source: {
+          sessionId: typeof data.sessionId === "string" ? data.sessionId : "",
+          messageIndex: typeof data.messageIndex === "number" && Number.isInteger(data.messageIndex) ? data.messageIndex : null,
+          excerpt: typeof data.excerpt === "string" ? data.excerpt : "",
+        },
+      }, { reviewer: review, supersedeActive: true });
+      return json(res, 200, { row, ledger: row });
+    } catch (err) {
+      return json(res, err instanceof LedgerError ? err.status : 500, { error: errorText(err) });
+    }
+  }
   if (parts.join("/") === "api/memory") {
     // `scope: "global"` is the assistant's store; otherwise the project named by `cwd`.
     const scope = data.scope;
@@ -3423,6 +3570,39 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       store = hub.memory(folder.cwd);
     }
     try {
+      if (loadSettings(hub.store.home).working_ledger === true) {
+        const ledger = scope === "global" ? hub.globalMemoryLedger() : hub.memoryLedger(store.cwd);
+        const kind = resolveLedgerKind(data.kind, data.type);
+        const name = String(data.name ?? "").trim();
+        const description = typeof data.description === "string" ? data.description : "";
+        const body = String(data.body ?? "");
+        const review = hub.ledgerReviewer(scope === "global" ? undefined : store.cwd);
+        const row = await ledger.append({
+          operationId: typeof data.operationId === "string" && data.operationId.trim()
+            ? data.operationId
+            : `manual:${name || "entry"}:${crypto.randomUUID()}`,
+          kind: kind ?? "constraint",
+          name,
+          description,
+          body,
+          source: {
+            sessionId: typeof data.sessionId === "string" ? data.sessionId : "",
+            messageIndex: typeof data.messageIndex === "number" && Number.isInteger(data.messageIndex) ? data.messageIndex : null,
+            excerpt: typeof data.excerpt === "string" ? data.excerpt : "",
+          },
+        }, { reviewer: review, supersedeActive: true });
+        const type = typeof data.type === "string" ? data.type : "user";
+        return json(res, 200, {
+          entry: {
+            name: row.name,
+            description: row.description,
+            type: ["user", "feedback", "project", "reference"].includes(type) ? type : "user",
+            file: "ledger.jsonl",
+            bytes: Buffer.byteLength(row.body, "utf8"),
+          },
+          ledger: row,
+        });
+      }
       const entry = store.write({
         name: String(data.name ?? ""),
         description: typeof data.description === "string" ? data.description : "",
@@ -3431,7 +3611,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       });
       return json(res, 200, { entry });
     } catch (err) {
-      return json(res, err instanceof MemoryError ? err.status : 500, { error: errorText(err) });
+      return json(res, err instanceof MemoryError || err instanceof LedgerError ? err.status : 500, { error: errorText(err) });
     }
   }
   if (parts.join("/") === "api/schedules") {
@@ -4162,10 +4342,25 @@ async function del(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
       store = hub.memory(folder.cwd);
     }
     try {
+      if (loadSettings(hub.store.home).working_ledger === true) {
+        // In ledger mode a delete closes the active entry instead of erasing anything.
+        const body = await bodyOf(req).catch(() => ({} as Record<string, unknown>));
+        const reason = typeof body.reason === "string" && body.reason.trim()
+          ? body.reason
+          : (url.searchParams.get("reason") ?? "").trim() || "closed by user (ledger keeps history)";
+        const wantedStatus = String(body.status ?? url.searchParams.get("status") ?? "completed");
+        const status: LedgerStatus = wantedStatus === "superseded" ? "superseded" : "completed";
+        const ledger = scope === "global" ? hub.globalMemoryLedger() : hub.memoryLedger(store.cwd);
+        const rows = ledger.transitionActiveByName(name, status, reason, {
+          ...(typeof body.operationId === "string" && body.operationId.trim() ? { operationId: body.operationId } : {}),
+        });
+        if (rows.length === 0) return json(res, 404, { error: "No such memory entry." });
+        return json(res, 200, { ok: true, closed: rows.length, rows });
+      }
       const removed = store.remove(name);
       return removed ? json(res, 200, { ok: true }) : json(res, 404, { error: "No such memory entry." });
     } catch (err) {
-      return json(res, err instanceof MemoryError ? err.status : 500, { error: errorText(err) });
+      return json(res, err instanceof MemoryError || err instanceof LedgerError ? err.status : 500, { error: errorText(err) });
     }
   }
   if (parts[0] === "api" && parts[1] === "schedules" && parts.length === 3) {
@@ -5052,6 +5247,21 @@ function memoryFolder(hub: WebHub, raw: string | null | undefined): { cwd: strin
   }
   if (!stat.isDirectory()) return { error: "That path is not a folder." };
   return { cwd };
+}
+
+/** The ledger store a memory request names: `scope=global` or the project folder. */
+function memoryLedgerFor(
+  hub: WebHub,
+  scope: unknown,
+  rawCwd: unknown,
+): { store: MemoryLedgerStore } | { error: string; status: number } {
+  if (scope !== undefined && scope !== "project" && scope !== "global") {
+    return { error: "The memory scope must be project or global.", status: 400 };
+  }
+  if (scope === "global") return { store: hub.globalMemoryLedger() };
+  const folder = memoryFolder(hub, typeof rawCwd === "string" ? rawCwd : null);
+  if ("error" in folder) return { error: folder.error, status: 400 };
+  return { store: hub.memoryLedger(folder.cwd) };
 }
 
 async function providersGet(res: http.ServerResponse, hub: WebHub, parts: string[]): Promise<void> {

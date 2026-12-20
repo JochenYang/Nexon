@@ -17,6 +17,7 @@ import path from "node:path";
 import { isUtf8 } from "node:buffer";
 
 import { sniffMime } from "../attachments.js";
+import { isInlineImageMime } from "../media.js";
 import type { ContentPart } from "../types.js";
 import { cleanControls, errorText, isCredentialTarget, resolvePath } from "./paths.js";
 
@@ -28,7 +29,6 @@ export const MAX_READ_BYTES = 100 * 1024;
 export const MAX_TEXT_BYTES = 20 * 1024 * 1024;
 export const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 const HEAD_BYTES = 4096;
-const IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 
 export const READ_TOOL = {
   type: "function",
@@ -99,7 +99,7 @@ function readHead(absolute: string, bytes: number): Buffer {
 
 function imageMime(absolute: string, head: Buffer): string | null {
   const mime = sniffMime(path.basename(absolute), undefined, head);
-  return IMAGE_MIMES.has(mime) ? mime : null;
+  return isInlineImageMime(mime) ? mime : null;
 }
 
 function headerFor(relative: string, detail: string): string {

@@ -15,7 +15,7 @@ import { lookupModelCached } from "./providers/model-catalog.js";
 import { loadSettings, disabledTools, isTrusted, nexonHome } from "./session.js";
 import { storedToolPolicies, toolPolicyFor } from "./tool-policies.js";
 import { resolveSubagent, listSubagents, installedSubagents, installedSubagentOverrides, effectiveSubagentTools, subagentToolsFor } from "./subagents.js";
-import { REVIEW_TOOL, REVIEW_TOOL_NAME, REVIEW_NOTE, REVIEW_EVERY_DEFAULT, REVIEW_EVERY_MAX, reviewSummary, reviewerAdvice, reviewApproval, runReview, type ReviewMeta, type ReviewResult } from "./review.js";
+import { REVIEW_TOOL, REVIEW_TOOL_NAME, REVIEW_NOTE, REVIEW_EVERY_DEFAULT, REVIEW_EVERY_MAX, reviewSummary, reviewerAdvice, reviewApproval, runReview, advisorFailureOf, advisorFailureText, adviceFitsContext, type ReviewMeta, type ReviewResult } from "./review.js";
 import type { ToolDiff } from "./diff.js";
 import { rankTools, type DeferredTool } from "./tool-search.js";
 import { modelEntry, modelInputs, getProvider, listProviders, parseKeyRef, unreadableProviderIds } from "./providers/store.js";
@@ -33,6 +33,10 @@ import { FileReadLedger } from "./file-read-ledger.js";
 import { executionArgsOf } from "./execution-plan.js";
 import { LoopDetectedError } from "./reply-loop-guard.js";
 import { isMalformedConversation, isOverflow } from "./provider.js";
+import {
+  DEFAULT_MEDIA_LIMITS, imageUrlInfo, isInlineImageMime, mediaDegradedNotice, resolveMediaLimits,
+  type MediaDegradeReason, type MediaLimits,
+} from "./media.js";
 import { validateToolArguments, toolParameters } from "./tool-args.js";
 import { parsePermissionRules } from "./permission-rules.js";
 import { stopReasonFor } from "./stop-reason.js";
@@ -55,6 +59,7 @@ import type { Config, ChatMessage, ContentPart, Meta, ModelReply, RequestPrefix,
 import { approvedPlanContextText, readPlanSnapshot } from "./plan-snapshot.js";
 import type { MemoryScope, } from "./memory.js";
 import { MemoryStore, redactSecrets } from "./memory.js";
+import { MemoryLedgerStore } from "./memory-ledger.js";
 import { artifactReceiptText, artifactFailureText, writeArtifact, type ArtifactReceipt } from "./artifacts.js";
 import {
   appendTraceLine,
@@ -173,6 +178,8 @@ export interface AgentOptions {
   imageInput?: () => boolean;
   /** Most image bytes the transcript may hold before a new image is withheld; defaults to 12 MB. */
   imageBudgetBytes?: number;
+  /** Per-call media limits override; absent reads saved settings (validated, falling back to defaults). */
+  mediaLimits?: () => MediaLimits;
   /** Wraps a provider built by `setModel`, so a session keeps its trace wrapper after a switch. */
   providerWrapper?: (provider: Provider) => Provider;
   /**
@@ -892,6 +899,7 @@ export class Agent {
   private summarizer: AgentOptions["summarizer"];
   private imageInput: () => boolean;
   private imageBudgetBytes: number;
+  private mediaLimitsOverride: (() => MediaLimits) | null = null;
   private readonly progressUpdates: boolean;
   /** Where this session's bash calls tell a spawned run to register itself; absent means nowhere. */
   private readonly subagentFolder: string | undefined;
@@ -1795,6 +1803,7 @@ export class Agent {
     this.imageInput = opts.imageInput
       ?? (() => defaultImageInput(this.home, this.providerId, this.cfg.model));
     this.imageBudgetBytes = opts.imageBudgetBytes ?? DEFAULT_IMAGE_BUDGET_BYTES;
+    this.mediaLimitsOverride = opts.mediaLimits ?? null;
 
     fs.mkdirSync(opts.sessionDir, { recursive: true });
     const logDir = path.join(opts.sessionDir, "log");
@@ -2456,8 +2465,40 @@ export class Agent {
       } catch {
         takesImages = true;
       }
+      const targetPath = path;
+      const imageName = targetPath ? targetPath.split(/[\\/]/).pop() ?? targetPath : "image";
+      const announceDegraded = (reason: MediaDegradeReason): void => {
+        this.observe("media_degraded", {
+          source: "tool", tool: tc.name, callId: tc.id, reason, omitted: 1,
+          ...(targetPath ? { name: imageName, path: targetPath } : {}),
+        });
+      };
+      const imageParts = result.parts.filter(
+        (part): part is Extract<ContentPart, { type: "image_url" }> => part.type === "image_url",
+      );
+      const limits = this.mediaLimits();
+      let mediaReason: MediaDegradeReason | null = null;
       if (!takesImages) {
-        content = `${result.text}\n[nexon] the file was read, but this model does not accept image input; only this text is attached.`;
+        mediaReason = "model_does_not_accept_image";
+      } else {
+        for (const part of imageParts) {
+          const info = imageUrlInfo(part.image_url.url);
+          if (!info) continue;
+          if (!isInlineImageMime(info.mime)) {
+            mediaReason = "media_type_unsupported";
+            break;
+          }
+          if (info.bytes > limits.maxImageBytes) {
+            mediaReason = "image_too_large";
+            break;
+          }
+        }
+      }
+      if (mediaReason) {
+        announceDegraded(mediaReason);
+        content = mediaReason === "model_does_not_accept_image"
+          ? `${result.text}\n[nexon] the file was read, but this model does not accept image input; only this text is attached. ${mediaDegradedNotice(mediaReason, { name: imageName, ...(targetPath ? { path: targetPath } : {}) })}`
+          : `${result.text}\n${mediaDegradedNotice(mediaReason, { name: imageName, ...(targetPath ? { path: targetPath } : {}) })}`;
       } else {
         // Images stay in the transcript forever, so a long session that keeps reading them would
         // grow the request body without bound. Prune older images beyond the newest 6 when approaching
@@ -2469,11 +2510,13 @@ export class Agent {
           existing = this.transcriptImageBytes();
         }
         if (existing + added > this.imageBudgetBytes) {
+          const reason: MediaDegradeReason = "transcript_image_budget_exceeded";
+          announceDegraded(reason);
           content = `${result.text}\n[nexon] the image was not attached: the transcript already holds about `
             + `${readableBytes(existing)} of image data and this image would add ${readableBytes(added)} `
             + `(limit ${readableBytes(this.imageBudgetBytes)}). `
             + "Remove old image parts from your editable transcript if you need to attach a new one; "
-            + "the image file is still on disk and only this text is attached.";
+            + `the image file is still on disk and only this text is attached. ${mediaDegradedNotice(reason, { name: imageName })}`;
         } else {
           // Keep the result's text (including an artifact receipt) beside its media parts.
           const parts = result.parts;
@@ -2899,13 +2942,29 @@ export class Agent {
       ...(this.memoryScope === "global" ? { scope: "global" as const } : {}),
     });
     const rows = store.trusted ? store.list() : [];
-    const entries: InjectionEntry[] = rows.map((row) => ({
+    const memoryEntries: InjectionEntry[] = rows.map((row) => ({
       signature: `${row.name}\u0000${row.type}\u0000${row.description}`,
       name: row.name,
       type: row.type,
       description: row.description,
       title: `${row.name} — ${row.description}`.slice(0, 120),
     }));
+    // Active working-state ledger rows ride the same injection surface when the ledger is on.
+    const ledgerOn = store.trusted && loadSettings(this.home).working_ledger === true;
+    const ledgerEntries: InjectionEntry[] = ledgerOn
+      ? new MemoryLedgerStore({
+        home: this.home,
+        cwd: this.cfg.workdir,
+        ...(this.memoryScope === "global" ? { scope: "global" as const } : {}),
+      }).active().map((row) => ({
+        signature: `ledger\u0000${row.id}\u0000${row.kind}\u0000${row.description}\u0000${row.updatedAt}`,
+        name: row.name,
+        type: row.kind,
+        description: row.description || row.body.slice(0, 200),
+        title: `[${row.kind}] ${row.name}${row.description ? ` — ${row.description}` : ""}`.slice(0, 120),
+      }))
+      : [];
+    const entries = [...memoryEntries, ...ledgerEntries];
     const team = this.team ? shortHash(this.team.prompt) : null;
     const base = this.injectionBaseline;
     const full = base === null;
@@ -2970,6 +3029,9 @@ export class Agent {
   clearInjectionBaseline(): void {
     this.injectionBaseline = null;
     this.injectedBaseline = null;
+    // The plan this turn was armed with described the history before the fold: it must not
+    // re-arm the cleared baseline on the next call of the same turn.
+    this.turnInjection = null;
     this.onInjectionBaseline?.(null);
   }
 
@@ -2982,7 +3044,7 @@ export class Agent {
     const environment = ssh
       ? environmentContextText({ workdir: ssh.remoteCwd, remote: ssh.alias })
       : environmentContextText({ workdir: this.cfg.workdir });
-    const plan = this.turnInjection ?? this.injectionPlan();
+    const plan = this.turnInjection ?? (this.turnInjection = this.injectionPlan());
     // An approved plan is immutable context for every later turn: the exact snapshot text travels
     // with the turn so the implementation cannot silently rewrite it.
     const snapshot = readPlanSnapshot(this.sessionDir);
@@ -3453,18 +3515,24 @@ export class Agent {
    * reply is delivered and concerns become one more turn; a periodic review runs every saved
    * `review_every_steps` tool rounds (10 by default). Only the main conversation is reviewed, and an
    * unreachable reviewer never blocks delivery — it is reported as unavailable, not as clearance.
+   *
+   * `proactive_advisor` drives this same automatic flow in the structured advisor shape (silence
+   * unless one of the six fixed hits is named), so the two switches never run duplicate reviews and
+   * `off` / `on_demand` keep their existing meaning.
    */
   private async autoReview(kind: "periodic" | "final", signal?: AbortSignal): Promise<ReviewResult | null> {
     if (signal?.aborted) return null;
     if (this.allowedTools !== null || this.depth !== 0 || this.sideBranch) return null;
     const settings = loadSettings(this.home);
-    if (settings.review_mode !== "auto") return null;
+    const advisor = settings.proactive_advisor === true;
+    if (settings.review_mode !== "auto" && !advisor) return null;
     const model = typeof settings.review_model === "string" ? settings.review_model.trim() : "";
     if (!model) return null;
     return this.runAutomaticReviewer(
       kind,
       { description: kind === "final" ? "automatic review before delivery" : "automatic periodic review" },
       signal,
+      advisor,
     );
   }
 
@@ -3485,9 +3553,16 @@ export class Agent {
     kind: "periodic" | "final",
     card: { description: string },
     signal?: AbortSignal,
+    advisor = false,
   ): Promise<ReviewResult | null> {
+    if (advisor && signal?.aborted) return null;
     const settings = loadSettings(this.home);
     const model = typeof settings.review_model === "string" ? settings.review_model.trim() : "";
+    // A silent failure still says why it stayed quiet, with the fixed wording of its cause.
+    const failQuietly = (failure: Parameters<typeof advisorFailureText>[0]): void => {
+      if (!advisor || signal?.aborted) return;
+      this.observe("review_suggestion", { kind, failure, text: advisorFailureText(failure) });
+    };
     let profile: { provider: Provider; cfg: Config; seesImages: boolean; maxChars?: number; providerId: string };
     try {
       const found = this.reviewerProfile();
@@ -3497,7 +3572,8 @@ export class Agent {
           { model: model || "unset", durationMs: 0 });
         this.observe("tool_start", { name: REVIEW_TOOL_NAME, args: card });
         this.observe("tool_end", { name: REVIEW_TOOL_NAME, args: card, output: text, ok: false, status: "error", review });
-        return { ok: false, clear: false, text, unavailable: "model_unavailable" };
+        failQuietly("model_unavailable");
+        return { ok: false, clear: false, text, unavailable: "model_unavailable", ...(advisor ? { injected: false } : {}) };
       }
       profile = found;
     } catch (error) {
@@ -3506,17 +3582,25 @@ export class Agent {
         { model: model || "unset", durationMs: 0 });
       this.observe("tool_start", { name: REVIEW_TOOL_NAME, args: card });
       this.observe("tool_end", { name: REVIEW_TOOL_NAME, args: card, output: text, ok: false, status: "error", review });
-      return { ok: false, clear: false, text, unavailable: "model_unavailable" };
+      failQuietly("model_unavailable");
+      return { ok: false, clear: false, text, unavailable: "model_unavailable", ...(advisor ? { injected: false } : {}) };
     }
-    this.observe("tool_start", { name: REVIEW_TOOL_NAME, args: card });
+    if (advisor && signal?.aborted) return null;
+    // A proactive check's row is emitted once it actually has a conclusion, so a stop while
+    // the reviewer is thinking leaves no live row behind either.
+    if (!advisor) this.observe("tool_start", { name: REVIEW_TOOL_NAME, args: card });
     const startedMs = Date.now();
     const result = await runReview(profile.provider, profile.cfg, this.transcript.get(), {
       signal, kind, seesImages: profile.seesImages,
       goal: readGoal(this.sessionDir),
+      ...(advisor ? { advisor: true } : {}),
       ...(profile.maxChars !== undefined ? { maxChars: profile.maxChars } : {}),
     });
     const durationMs = Date.now() - startedMs;
     this.recordReviewUsage(result, durationMs);
+    // A stopped turn leaves no trace of a proactive check: no tool row, suggestion or advice.
+    if (advisor && signal?.aborted) return null;
+    if (advisor) this.observe("tool_start", { name: REVIEW_TOOL_NAME, args: card });
     const review: ReviewMeta = reviewSummary(result, {
       model: profile.cfg.model, ...(profile.providerId ? { provider: profile.providerId } : {}), durationMs,
     });
@@ -3526,7 +3610,43 @@ export class Agent {
         output: `model_unavailable: ${result.unavailable}${result.text ? ` (${result.text})` : ""}`,
         ok: false, status: "error", review,
       });
+      if (advisor) {
+        failQuietly(advisorFailureOf(result));
+        return { ...result, injected: false };
+      }
       return result;
+    }
+    if (advisor) {
+      // Silence is the default: only a structured hit with a fixed category and advice speaks.
+      const hit = result.hit;
+      const advice = typeof result.advice === "string" ? result.advice.trim() : "";
+      if (hit && advice) {
+        const note = reviewerAdvice(kind, advice);
+        // Admission probe: the advice must still fit the remaining context before it is injected.
+        if (!adviceFitsContext(note, this.contextTokens(), this.cfg.contextWindow)) {
+          this.observe("tool_end", {
+            name: REVIEW_TOOL_NAME, args: card, output: result.text, ok: true,
+            status: "concerns", clear: false, review,
+          });
+          failQuietly("context_overflow");
+          return { ...result, injected: false };
+        }
+        // The person may have stopped the turn while the advice was being computed.
+        if (signal?.aborted) return null;
+        this.transcript.append({ role: "user", content: note });
+        this.transcript.save();
+        this.observe("tool_end", {
+          name: REVIEW_TOOL_NAME, args: card, output: result.text, ok: true,
+          status: "concerns", clear: false, review,
+        });
+        this.observe("review_suggestion", { kind, hit, advice, text: advice });
+        return { ...result, injected: true };
+      }
+      this.observe("tool_end", {
+        name: REVIEW_TOOL_NAME, args: card, output: result.text, ok: true,
+        status: result.clear ? "ok" : "concerns", clear: result.clear, review,
+      });
+      return { ...result, injected: false };
     }
     this.observe("tool_end", {
       name: REVIEW_TOOL_NAME, args: card, output: result.text, ok: true,
@@ -3573,6 +3693,29 @@ export class Agent {
     const saved = storedToolPolicies(this.home);
     if (saved.error) return false;
     return toolPolicyFor(saved.policies, tc.name) !== "always_ask";
+  }
+
+  private mediaLimits(): MediaLimits {
+    if (this.mediaLimitsOverride) {
+      try {
+        const limits = this.mediaLimitsOverride();
+        const positive = (value: unknown, fallback: number): number => (
+          typeof value === "number" && Number.isInteger(value) && value > 0 ? value : fallback
+        );
+        return {
+          maxImageBytes: positive(limits?.maxImageBytes, DEFAULT_MEDIA_LIMITS.maxImageBytes),
+          maxImagesPerRequest: positive(limits?.maxImagesPerRequest, DEFAULT_MEDIA_LIMITS.maxImagesPerRequest),
+          maxRequestBodyBytes: positive(limits?.maxRequestBodyBytes, DEFAULT_MEDIA_LIMITS.maxRequestBodyBytes),
+        };
+      } catch {
+        return { ...DEFAULT_MEDIA_LIMITS };
+      }
+    }
+    try {
+      return resolveMediaLimits(loadSettings(this.home) as unknown as Record<string, unknown>);
+    } catch {
+      return { ...DEFAULT_MEDIA_LIMITS };
+    }
   }
 
   private async executeTool(tc: ToolCall, signal?: AbortSignal): Promise<ChatMessage> {
@@ -3901,9 +4044,9 @@ export class Agent {
     // A turn is the budget's unit: an interactive session reuses one Agent across turns, so the
     // count must start over here too, not only in run().
     this.computerBudget.used = 0;
-    // A message the person typed is never turned away by a spent cap; only the automatic
-    // continuation (which calls send with `continuation`) is.
-    this.goalStopOnBudget = opts.continuation === true;
+    // A message the person typed is never turned away by a spent cap; every harness-driven turn
+    // (goal continuation, notices, reports, team messages) is stopped by it.
+    this.goalStopOnBudget = opts.continuation === true || opts.external === true;
     if (!String(text ?? "").trim()) {
       this.writeResultReport("failed", "");
       return { reply: "", meta: this.meta, status: "error" };
@@ -4383,6 +4526,9 @@ export class Agent {
     const window = this.cfg.contextWindow;
     const threshold = this.compactThreshold();
     if (threshold <= 0 || usage < threshold) return false;
+    const cutNote = (m: { role: string; content: unknown }): boolean =>
+      m.role === "user" && /cut off at the output limit/.test(String(m.content ?? ""));
+    const hadCutNote = this.transcript.get().some(cutNote);
     this.observe("compaction_start", { automatic: true, usage, window, threshold });
     await this.hooks.preCompact?.("automatic");
     let result: Awaited<ReturnType<typeof compactTranscript>>;
@@ -4424,6 +4570,12 @@ export class Agent {
       // The page animates the summary; `written` says whether the model wrote it.
       summary: summary.slice(0, 8000), written: Boolean(this.summarizer),
     });
+    if (hadCutNote && !this.transcript.get().some(cutNote)) {
+      this.transcript.append({
+        role: "user",
+        content: "[nexon] your previous reply was cut off at the output limit and that exchange was folded into the summary above. Continue from where it stopped; do not repeat what you already wrote.",
+      });
+    }
     this.transcript.save();
     return true;
   }
@@ -4521,7 +4673,7 @@ export class Agent {
         ...msg,
         content: msg.content.map((part, pIdx) => (
           parts.has(pIdx)
-            ? { type: "text" as const, text: "[nexon] earlier image pruned from long-session context." }
+            ? { type: "text" as const, text: "[nexon] earlier image pruned from long-session context. (media degraded: reason: history_image_dropped)" }
             : part
         )),
       };
@@ -4792,17 +4944,23 @@ export class Agent {
               // A server-side search is executed by the provider; it is reported through the same
               // tool events a local tool uses, so the page draws one card for it either way.
               if (ev?.type === "tool_start" || ev?.type === "tool_end") this.observe(ev.type, e);
+              if (ev?.type === "media_degraded") this.observe("media_degraded", e);
               if (ev?.type === "retry") {
-                const retry = e as { reason?: unknown; attempt?: unknown; maxRetries?: unknown };
+                const retry = e as { reason?: unknown; attempt?: unknown; maxRetries?: unknown; waitMs?: unknown; waitSource?: unknown };
+                const waitMs = typeof retry.waitMs === "number" && Number.isFinite(retry.waitMs) ? retry.waitMs : undefined;
+                const waitSource = typeof retry.waitSource === "string" && retry.waitSource ? retry.waitSource : undefined;
                 this.observe("retry", {
                   reason: String(retry.reason ?? "error"),
                   attempt: Number(retry.attempt ?? 0),
                   maxRetries: Number(retry.maxRetries ?? 0),
+                  ...(waitMs !== undefined ? { waitMs } : {}),
+                  ...(waitSource !== undefined ? { waitSource } : {}),
                 });
               }
               if (ev?.type !== "loop_detected") this.observe("stream", e);
             }, {
               signal: controller.signal,
+              mediaLimits: this.mediaLimits(),
               ...(lastStep ? { toolChoice: "none" as const } : {}),
               ...(maxRetries !== undefined ? { maxRetries } : {}),
               ...(retryBudgetMs !== undefined ? { retryBudgetMs } : {}),
@@ -5102,18 +5260,29 @@ export class Agent {
               return { reply: finalReply || lastReply, meta: this.meta, status: "interrupted" };
             }
             if (reviewed?.ok && !reviewed.clear) {
-              const note = reviewerAdvice("final", reviewed.text);
-              const approxAdded = Math.ceil(note.length / 3);
-              const overWindowWithoutCompaction = !autoCompact
-                && this.cfg.contextWindow > 0
-                && this.contextTokens() + approxAdded >= this.cfg.contextWindow;
-              if (!overWindowWithoutCompaction) {
+              // A proactive advisor already admitted and appended its note; the turn goes on.
+              if (reviewed.injected === true) {
                 reviewFollowUps += 1;
                 if (reply.content) lastReply = reply.content;
-                this.transcript.append({ role: "user", content: note });
                 this.meta.turn++;
                 this.transcript.save();
                 continue;
+              }
+              // injected === false means the proactive check stayed silent or failed: deliver.
+              if (reviewed.injected === undefined) {
+                const note = reviewerAdvice("final", reviewed.text);
+                const approxAdded = Math.ceil(note.length / 3);
+                const overWindowWithoutCompaction = !autoCompact
+                  && this.cfg.contextWindow > 0
+                  && this.contextTokens() + approxAdded >= this.cfg.contextWindow;
+                if (!overWindowWithoutCompaction) {
+                  reviewFollowUps += 1;
+                  if (reply.content) lastReply = reply.content;
+                  this.transcript.append({ role: "user", content: note });
+                  this.meta.turn++;
+                  this.transcript.save();
+                  continue;
+                }
               }
             }
           }
@@ -5238,7 +5407,7 @@ export class Agent {
             this.writeResultReport("interrupted", finalReply || lastReply);
             return { reply: finalReply || lastReply, meta: this.meta, status: "interrupted" };
           }
-          if (reviewed?.ok && !reviewed.clear) {
+          if (reviewed?.ok && !reviewed.clear && reviewed.injected === undefined) {
             const note = reviewerAdvice("periodic", reviewed.text);
             const approxAdded = Math.ceil(note.length / 3);
             const overWindowWithoutCompaction = !autoCompact

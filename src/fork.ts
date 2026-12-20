@@ -38,6 +38,11 @@ const HARNESS_USER_PREFIXES = [
   "[nexon] You have repeated",
   "[harness] You have repeated",
   "[nexon] the goal reached its budget",
+  "[nexon] continuation:",
+  "[nexon] your previous reply was cut off at the output limit",
+  "[nexon] The user rewound workspace files",
+  "[nexon] message from another session",
+  "[nexon] Reviewer",
 ];
 
 function textOf(message: ChatMessage): string {
@@ -191,7 +196,12 @@ function pinnedBoundary(sourceDir: string, beforeUserMessage: unknown, strict: b
     if (keptPeople.length !== beforeUserMessage - 1) {
       throw new ForkError(409, "The pinned prefix of this conversation is not in its context; the side question was refused.");
     }
-    if (target && !people.some((row) => row.index === cut && row.text === target.text)) {
+    // The journal keeps the command as typed while the transcript keeps its expansion, so the
+    // boundary may match by ordinal when the text differs.
+    const boundaryRow = people[beforeUserMessage - 1];
+    const matchesText = target ? people.some((row) => row.index === cut && row.text === target.text) : true;
+    const matchesOrdinal = boundaryRow !== undefined && boundaryRow.index === cut;
+    if (target && !matchesText && !matchesOrdinal) {
       throw new ForkError(409, "The pinned prefix of this conversation is not in its context; the side question was refused.");
     }
   }
@@ -278,6 +288,7 @@ export function forkSession(
     if (typeof record.provider_id === "string" && record.provider_id) changes.provider_id = record.provider_id;
     if (typeof record.mode === "string" && record.mode) changes.mode = record.mode;
     if (Array.isArray(record.extra_dirs) && record.extra_dirs.length > 0) changes.extra_dirs = [...record.extra_dirs];
+    if (typeof record.ssh_connection_id === "string" && record.ssh_connection_id) changes.ssh_connection_id = record.ssh_connection_id;
     if (record.worktree === true) changes.worktree = true;
     if (typeof record.worktree_branch === "string" && record.worktree_branch) changes.worktree_branch = record.worktree_branch;
     // An open source keeps its effort in memory; a later fork of this fork still finds it here.
@@ -339,6 +350,9 @@ export function createSideSession(
     if (typeof record.provider_id === "string" && record.provider_id) changes.provider_id = record.provider_id;
     if (typeof record.mode === "string" && record.mode) changes.mode = record.mode;
     if (Array.isArray(record.extra_dirs) && record.extra_dirs.length > 0) changes.extra_dirs = [...record.extra_dirs];
+    if (typeof record.ssh_connection_id === "string" && record.ssh_connection_id) changes.ssh_connection_id = record.ssh_connection_id;
+    if (record.worktree === true) changes.worktree = true;
+    if (typeof record.worktree_branch === "string" && record.worktree_branch) changes.worktree_branch = record.worktree_branch;
     if (!store.patch(created.id, changes)) throw new Error("The side session record could not be written.");
   } catch (err) {
     try {

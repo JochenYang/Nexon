@@ -8,6 +8,9 @@ import path from "node:path";
  * The files live under `<sessionDir>/artifacts/`, so a session folder stays portable.
  */
 export const ARTIFACT_ID = /^art_[a-f0-9]{16,64}$/;
+/** A single stored result may not exceed this many bytes; anything larger keeps only a preview. */
+export const MAX_ARTIFACT_BYTES = 16 * 1024 * 1024;
+const digests = new Map<string, { mtimeMs: number; size: number; digest: string }>();
 
 export interface ArtifactReceipt {
   id: string;
@@ -43,6 +46,9 @@ function digestOf(content: string | Buffer): string {
  */
 export function writeArtifact(sessionDir: string, content: string): ArtifactReceipt {
   const buffer = Buffer.from(content, "utf8");
+  if (buffer.length > MAX_ARTIFACT_BYTES) {
+    throw new Error(`the result is larger than the ${MAX_ARTIFACT_BYTES} byte artifact limit`);
+  }
   const digest = digestOf(buffer);
   const id = `art_${crypto.randomBytes(10).toString("hex")}`;
   const dir = artifactDir(sessionDir);
@@ -62,6 +68,13 @@ export function writeArtifact(sessionDir: string, content: string): ArtifactRece
 /** Read one artifact by character offset and limit. Throws on an unknown id or unreadable file. */
 export function readArtifact(sessionDir: string, id: string, offset = 0, limit = 4000): ArtifactRead {
   const file = artifactPath(sessionDir, id);
+  const stats = fs.statSync(file);
+  if (stats.size > MAX_ARTIFACT_BYTES) throw new Error("The artifact is larger than the supported limit.");
+  let cached = digests.get(file);
+  if (!cached || cached.mtimeMs !== stats.mtimeMs || cached.size !== stats.size) {
+    cached = { mtimeMs: stats.mtimeMs, size: stats.size, digest: digestOf(fs.readFileSync(file)) };
+    digests.set(file, cached);
+  }
   const buffer = fs.readFileSync(file);
   const content = buffer.toString("utf8");
   const start = Math.max(0, Math.min(content.length, Math.floor(offset)));
@@ -71,7 +84,7 @@ export function readArtifact(sessionDir: string, id: string, offset = 0, limit =
   return {
     id,
     bytes: buffer.length,
-    digest: digestOf(buffer),
+    digest: cached.digest,
     path: file,
     offset: start,
     limit: size,

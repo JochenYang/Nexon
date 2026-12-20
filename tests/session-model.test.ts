@@ -223,7 +223,7 @@ test("switching the model on an open session changes the request body and contex
   }
 });
 
-test("a model said not to take images refuses an image upload; one that was not said either way takes it", () => {
+test("a model said not to take images keeps an image upload as a degraded path reference; one that was not said either way takes it", () => {
   const home = tmpHome();
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-session-images-cwd-"));
   // One pixel, as a PNG.
@@ -238,8 +238,12 @@ test("a model said not to take images refuses an image upload; one that was not 
     saveSettings({ provider: provider.id, model: "text-only" }, home);
     const textOnly = sessionOn(home, cwd);
     try {
-      assert.throws(() => textOnly.addAttachment("dot.png", png.toString("base64"), "image/png"), /does not take images/);
-      assert.deepEqual(textOnly.attachments().items, [], "nothing of the refused upload is kept");
+      const item = textOnly.addAttachment("dot.png", png.toString("base64"), "image/png");
+      assert.equal(item.kind, "image", "the upload is kept, not rejected");
+      assert.equal(item.degraded_reason, "model_does_not_accept_image");
+      assert.equal(textOnly.attachments().items.length, 1, "the upload stays in the store");
+      assert.equal(textOnly.attachments().items[0].degraded_reason, "model_does_not_accept_image");
+      assert.deepEqual(textOnly.attachments().pending, [item.id], "the degraded upload is still pending");
     } finally {
       textOnly.close();
     }
@@ -250,6 +254,7 @@ test("a model said not to take images refuses an image upload; one that was not 
       try {
         const item = session.addAttachment("dot.png", png.toString("base64"), "image/png");
         assert.equal(item.kind, "image", model);
+        assert.equal(item.degraded_reason, undefined, model);
         assert.deepEqual(session.attachments().pending, [item.id], model);
       } finally {
         session.close();
