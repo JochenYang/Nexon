@@ -104,10 +104,20 @@ A **side question** is a hidden branch of the conversation: it copies the pinned
 (the same boundary definition a fork uses), runs its own turn, and never writes into the
 conversation it was asked from — the running turn is not interrupted. A boundary that is missing or
 incomplete is refused; the branch never falls back to an older prefix. One conversation has at most
-one branch, and asking again replaces it rather than resuming it. The branch does not inherit the
-review advisor, is filtered out of every session list on the service side, and closing its panel
-deletes it. `side_questions` (Settings → Sessions, off by default) shows the entry beside the
-composer; the panel says whether the parent turn is running.
+one branch, and it goes on: a question asked again is answered on the same branch, so what was
+asked before is still there. The branch does not inherit the review advisor and is filtered out of
+every session list on the service side. Nothing in the page destroys it: closing its panel keeps
+it, and it goes when the conversation it sits beside is deleted. `side_questions` (Settings →
+Sessions, off by default) shows the entry beside the composer; the panel opens in the right column
+beside the conversation, streams what the branch produces as it arrives, says whether the parent
+turn is running, and offers the slash panel with what a branch can be sent — skills, sub-agents,
+the person's own commands and the built-ins that only direct a tool; the commands that run a
+conversation itself (team, goal, compact, init, worktree) are not offered there. Its rows are drawn
+with the conversation's own step components (`desktop/renderer/src/components/thread-steps.tsx`:
+the same icons, status wording, folded stretch of work and thinking line) and its answers use the
+same Markdown components, so a table scrolls sideways instead of squeezing its columns. Opening
+the panel, sending a question or switching branch places the thread at its newest end, then
+follows what arrives while the reader stays at the end.
 
 How the service's stream of events becomes the rows on screen is one module,
 `desktop/renderer/src/lib/thread-items.ts`: it owns the row model and the reducer that folds an

@@ -779,6 +779,12 @@ export class WebHub {
       this.terminals.delete(terminalId);
     }
     this.cleanupWorktree(record);
+    // A side branch asked beside this conversation goes with it: it is hidden from every list, so
+    // nothing else would ever reach it again.
+    const branch = record.kind === "side" ? null : this.sideSessionId(id);
+    if (branch && branch !== id) {
+      try { this.deleteSession(branch); } catch { /* best effort: the branch is hidden either way */ }
+    }
     this.store.remove(id);
     this.invalidateSessionFolders();
     return { ok: true };
@@ -3697,9 +3703,16 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       }
       const question = typeof data.question === "string" ? data.question.trim() : "";
       if (!question) return json(res, 400, { ok: false, code: "side-empty", error: "A side question needs a question." });
-      // One branch per conversation: asking again replaces the old one rather than resuming it.
+      // One branch per conversation, and it goes on: a question asked beside a conversation that
+      // already has a branch is answered on that branch, so what was asked before is still there.
+      // The branch keeps its own history and never writes into the conversation it sits beside.
       const existing = hub.sideSessionId(parts[2]);
-      if (existing) hub.deleteSession(existing);
+      if (existing) {
+        const branch = hub.controller(existing);
+        if (!branch) return json(res, 500, { ok: false, error: "The side branch could not be opened." });
+        branch.send(question, "queue");
+        return json(res, 200, { id: existing, parent: { id: parts[2], busy: hub.isBusy(parts[2]) } });
+      }
       try {
         const created = createSideSession(hub.store, parts[2], data.before);
         hub.invalidateSessionFolders();

@@ -57,6 +57,8 @@ const en = {
   taskUndelivered: "notice not delivered",
   team: "Team",
   teamDesc: "The Lead's Workers: status, models, queues and workspaces.",
+  side: "Side question",
+  sideDesc: "Ask something without interrupting the running turn.",
 
   // The column's tab strip, and what a panel says when it has nothing to show.
   panelTabs: "Panels",
@@ -397,6 +399,8 @@ const zhCN: Record<PanelStringKey, string> = {
   taskUndelivered: "通知未送达",
   team: "团队",
   teamDesc: "Lead 的 Worker：状态、模型、队列和工作目录。",
+  side: "旁路提问",
+  sideDesc: "问一句，不打断正在跑的回合。",
 
   // 列顶的标签条，以及面板没有内容时说的话。
   panelTabs: "面板",
@@ -726,6 +730,8 @@ const ja: Record<PanelStringKey, string> = {
   taskUndelivered: "通知未達",
   team: "チーム",
   teamDesc: "Lead の Worker：状態、モデル、待ち行列、作業場所。",
+  side: "サイド質問",
+  sideDesc: "実行中のターンを中断せずに質問します。",
 
   // カラム上部のタブと、パネルに表示するものが無いときの言葉。
   panelTabs: "パネル",
@@ -1055,6 +1061,8 @@ const ko: Record<PanelStringKey, string> = {
   taskUndelivered: "알림 미전달",
   team: "팀",
   teamDesc: "Lead의 Worker: 상태, 모델, 대기열, 작업 공간.",
+  side: "곁가지 질문",
+  sideDesc: "실행 중인 턴을 끊지 않고 질문합니다.",
 
   // 열 상단의 탭과, 패널에 보여 줄 것이 없을 때의 문구.
   panelTabs: "패널",
@@ -1384,6 +1392,8 @@ const fr: Record<PanelStringKey, string> = {
   taskUndelivered: "notification non remise",
   team: "Équipe",
   teamDesc: "Les Workers du Lead : état, modèles, files et espaces de travail.",
+  side: "Question annexe",
+  sideDesc: "Poser une question sans interrompre le tour en cours.",
 
   // La barre d'onglets de la colonne, et ce qu'un panneau dit quand il n'a rien à montrer.
   panelTabs: "Panneaux",
@@ -1713,6 +1723,8 @@ const es: Record<PanelStringKey, string> = {
   taskUndelivered: "aviso no entregado",
   team: "Equipo",
   teamDesc: "Los Workers del Lead: estado, modelos, colas y espacios de trabajo.",
+  side: "Pregunta paralela",
+  sideDesc: "Pregunta sin interrumpir el turno en curso.",
 
   // La barra de pestañas de la columna, y lo que dice un panel cuando no tiene nada que mostrar.
   panelTabs: "Paneles",

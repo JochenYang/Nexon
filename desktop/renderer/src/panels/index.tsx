@@ -25,6 +25,7 @@ import {
   Image as ImageIcon,
   ListTodo,
   ListTree,
+  MessageCircle,
   Route,
   Server,
   SquareTerminal,
@@ -45,6 +46,7 @@ const ImagePanel = lazy(() => import("./image-panel").then((m) => ({ default: m.
 const GitPanel = lazy(() => import("./git-panel").then((m) => ({ default: m.GitPanel })));
 const McpPanel = lazy(() => import("./mcp-panel").then((m) => ({ default: m.McpPanel })));
 const ReviewPanel = lazy(() => import("./review-panel").then((m) => ({ default: m.ReviewPanel })));
+const SideQuestionPanel = lazy(() => import("./side-question-panel").then((m) => ({ default: m.SideQuestionPanel })));
 const SnapshotsPanel = lazy(() => import("./snapshots-panel").then((m) => ({ default: m.SnapshotsPanel })));
 const SubagentsPanel = lazy(() => import("./subagents-panel").then((m) => ({ default: m.SubagentsPanel })));
 const TasksPanel = lazy(() => import("./tasks-panel").then((m) => ({ default: m.TasksPanel })));
@@ -65,7 +67,8 @@ export type PanelId =
   | "tasks"
   | "team"
   | "browser"
-  | "image";
+  | "image"
+  | "side";
 
 /** One row of the launcher: `label` and `description` are keys of `strings.ts`, not finished words. */
 export interface PanelRow {
@@ -98,6 +101,9 @@ export const PANELS: PanelRow[] = [
   { id: "subagents", label: "subagents", description: "subagentsDesc", icon: Users },
   { id: "tasks", label: "tasks", description: "tasksDesc", icon: ListTodo },
   { id: "team", label: "team", description: "teamDesc", icon: UsersRound },
+  // The side question is opened from the composer, not from the launcher, and comes last so it
+  // takes no key from the panels that have one.
+  { id: "side", label: "side", description: "sideDesc", icon: MessageCircle },
 ];
 
 export { panelAccelerator, panelIndexForKey } from "./shortcuts";
@@ -124,6 +130,8 @@ export interface SidePanelProps {
   onOpenPanel: (id: PanelId) => void;
   /** The picture the image panel shows; the app sets it when a tool row's picture is pressed. */
   imageSource?: ImagePanelSource | null;
+  /** Whether a finished thought stays as a row that opens, as in the conversation. */
+  showThinking?: boolean;
   /** Agent Teams data for the Team panel. */
   teams?: readonly TeamView[];
   teamProviders?: readonly ProviderRow[];
@@ -132,7 +140,7 @@ export interface SidePanelProps {
 }
 
 /** The panels that read one conversation; without one they have nothing to show. */
-const NEEDS_SESSION: ReadonlySet<PanelId> = new Set(["context", "mcp", "trace", "snapshots", "subagents", "tasks", "team"]);
+const NEEDS_SESSION: ReadonlySet<PanelId> = new Set(["context", "mcp", "trace", "snapshots", "subagents", "tasks", "team", "side"]);
 /** The panels that read the open folder. */
 const NEEDS_FOLDER: ReadonlySet<PanelId> = new Set(["files", "git"]);
 
@@ -167,6 +175,7 @@ export function SidePanel({
   reviewFocus = null,
   onOpenPanel,
   imageSource = null,
+  showThinking = false,
   teams = [],
   teamProviders = [],
   teamTemplates = [],
@@ -228,6 +237,9 @@ export function SidePanel({
             onOpenSession={onOpenSession}
             onTeamChanged={onTeamChanged}
           />
+        ) : null}
+        {panel === "side" && sessionId ? (
+          <SideQuestionPanel sessionId={sessionId} parentBusy={session?.busy ?? false} cwd={cwd} showThinking={showThinking} />
         ) : null}
       </Suspense>
     </PanelShell>

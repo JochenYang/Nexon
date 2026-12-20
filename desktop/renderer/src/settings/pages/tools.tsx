@@ -1598,7 +1598,9 @@ export function DataPage({ overview, settings, session, change, section }: {
   overview: Overview | null;
   settings: Record<string, unknown>;
   session: SessionState | null;
-  change?: (key: string, value: unknown) => void;
+  // Required, not optional: a control that writes a setting must not be able to render on a page
+  // that was never given the write, which is how the side-question switch came to do nothing.
+  change: (key: string, value: unknown) => void;
   section?: DataPageSection;
 }) {
   const { t } = useSettingsStrings();
@@ -1647,7 +1649,7 @@ export function DataPage({ overview, settings, session, change, section }: {
                 checked={settings.side_questions === true}
                 ariaLabel={t("sideQuestions")}
                 data-testid="side-questions"
-                onCheckedChange={(on) => change?.("side_questions", on)}
+                onCheckedChange={(on) => change("side_questions", on)}
               />
             </Row>
           </Card>

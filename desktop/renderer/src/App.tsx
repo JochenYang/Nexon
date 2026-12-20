@@ -94,6 +94,7 @@ import { nextReveal, startReveal } from "@/lib/reveal";
 import { newTrack, place, type Track } from "@/lib/conversation/adapter";
 import {
   APPENDS,
+  approvalReasonKey,
   cutAt,
   diffLinesOf,
   nextId,
@@ -143,7 +144,6 @@ import { AboutModal } from "./components/about-modal";
 import { CloseConfirmModal } from "./components/close-confirm-modal";
 import { ConfirmModal } from "./components/confirm-modal";
 import { AddContextPanel, type AddContextSkill } from "./components/add-context-panel";
-import { SideQuestionPanel } from "./components/side-question";
 import { ModelPicker, ModelPickerButton } from "./components/model-picker";
 import { SlashKindIcon, SlashPanel, slashMatches, type SlashPanelSubagent } from "./components/slash-panel";
 import { MentionPanel } from "./components/mention-panel";
@@ -2910,8 +2910,6 @@ function Workbench({ settings, changeSetting }: {
   const todoItems = todos ?? [];
   /** What the goal bar's last action could not do; cleared by the next one. */
   const [goalNote, setGoalNote] = useState<string | null>(null);
-  /** The side question's panel; the branch itself lives in the service, one per conversation. */
-  const [sideAskOpen, setSideAskOpen] = useState(false);
   const sessionGoal = session?.goal ?? null;
   const goalUsage = sessionGoal ? [
     ...(sessionGoal.limits.requests !== undefined
@@ -3505,13 +3503,6 @@ function Workbench({ settings, changeSetting }: {
                 is the room a panel's shadow needs: without it the scroll box would cut the shadow
                 off at the panel's own edge. */}
             <div className="pointer-events-none absolute -inset-x-10 bottom-[calc(100%-2.5rem)] z-20 max-h-[calc(100dvh-10rem)] overflow-y-auto px-10 pb-10 pt-10 [&>*]:pointer-events-auto">
-              {/* A side question is a branch of the conversation, so it opens from the same edge as
-                  the other panels: the turn keeps running under it and the conversation is untouched. */}
-              {sideAskOpen && sessionId && settings.side_questions === true ? (
-                <div className="mb-2 w-full">
-                  <SideQuestionPanel sessionId={sessionId} onClose={() => setSideAskOpen(false)} />
-                </div>
-              ) : null}
               {/* The plan the model keeps opens over the conversation from the composer's top edge,
                   like the other panels here: it belongs to the whole conversation, not to the box
                   the person types into, and the conversation keeps its height while it is shown. */}
@@ -3820,8 +3811,7 @@ function Workbench({ settings, changeSetting }: {
                         <TooltipButton
                           label={t("sideAskEntry")}
                           variant="ghost" size="icon" data-testid="side-question-open"
-                          aria-expanded={sideAskOpen}
-                          onClick={() => setSideAskOpen((open) => !open)}
+                          onClick={() => openPanel("side")}
                         >
                           <MessageCircle className="size-icon-s" />
                         </TooltipButton>
@@ -4081,6 +4071,7 @@ function Workbench({ settings, changeSetting }: {
                 reviewFocus={reviewFocus}
                 onOpenPanel={openPanel}
                 imageSource={panelImage}
+                showThinking={settings.show_thinking === true}
                 teams={teamsPayload?.teams ?? []}
                 teamProviders={providerRows}
                 teamTemplates={selectableTemplates(teamsPayload)}
@@ -6599,14 +6590,7 @@ const ThreadItem = memo(function ThreadItem({ item, live, onApprove, showThinkin
   if (item.kind === "approval") {
     // A category the harness refuses in every mode has no "confirm this command" reason to give:
     // the card says it is refused for good instead, and offers no way to allow it.
-    const reason = item.terminal ? t("approvalTerminal")
-      : item.reason === "plan" ? t("approvalReasonPlan")
-        : item.reason === "outside" ? t("approvalReasonOutside")
-          : item.reason === "network" ? t("approvalReasonNetwork")
-            : item.reason === "broad" ? t("approvalReasonBroad")
-              : item.reason === "opaque" ? t("approvalReasonOpaque")
-                : item.reason === "risky" ? t("approvalReasonRisky")
-                  : item.reason === "dangerous" ? t("approvalReasonDangerous") : t("approvalReasonConfirm");
+    const reason = t(approvalReasonKey(item));
     return (
       <ToolApproval
         // A question as short as its command: the card is as wide as what it asks, up to a cap

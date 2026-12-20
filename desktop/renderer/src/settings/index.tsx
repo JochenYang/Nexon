@@ -297,8 +297,8 @@ export function SettingsWindow({
               {page === "web" ? <WebNetworkPage /> : null}
               {page === "plugins" ? <ExtensionsPage /> : null}
               {page === "usage" ? <UsagePage onOpenSession={onOpenSession} /> : null}
-              {page === "sessions" ? <DataPage overview={overview} settings={settings} session={session} section="sessions" /> : null}
-              {page === "import" ? <DataPage overview={overview} settings={settings} session={session} section="import" /> : null}
+              {page === "sessions" ? <DataPage overview={overview} settings={settings} session={session} change={change} section="sessions" /> : null}
+              {page === "import" ? <DataPage overview={overview} settings={settings} session={session} change={change} section="import" /> : null}
               {page === "advanced" ? <DataPage overview={overview} settings={settings} session={session} change={change} section="advanced" /> : null}
             </div>
           </div>

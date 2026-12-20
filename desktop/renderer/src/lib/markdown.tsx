@@ -67,7 +67,9 @@ export function createMarkdownComponents(opts: {
     },
     table: ({ children }) => (
       <div className="scrollbar-visible my-2 w-full overflow-x-auto">
-        <table className="w-full border-collapse text-caption">{children}</table>
+        {/* The table keeps at least each column's readable width and scrolls sideways instead of
+            squeezing Chinese cells into one character per line in a narrow column. */}
+        <table className="w-max min-w-full border-collapse text-caption">{children}</table>
       </div>
     ),
     thead: ({ children }) => <thead className="border-b border-border">{children}</thead>,
@@ -78,7 +80,7 @@ export function createMarkdownComponents(opts: {
       </th>
     ),
     td: ({ children, style }) => (
-      <td style={style} className="px-2.5 py-1.5 align-top text-foreground/90">
+      <td style={style} className="min-w-24 max-w-72 break-words px-2.5 py-1.5 align-top text-foreground/90">
         {children}
       </td>
     ),

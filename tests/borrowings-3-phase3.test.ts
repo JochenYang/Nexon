@@ -815,10 +815,13 @@ test("C1: the side turn never enters the parent history, and the parent turn kee
   }
 });
 
-test("C1: asking again replaces the old side branch", async () => {
-  const root = tmp("nexon-c1-replace-");
+test("C1: asking again continues the same branch, and the branch goes with its conversation", async () => {
+  const root = tmp("nexon-c1-continue-");
   const server = await sideServer(root, new ScriptProvider(() => reply("ok")));
   const { origin, headers, work } = server;
+  const transcriptOf = (id: string): string => {
+    try { return readTranscript(server.home, id); } catch { return ""; }
+  };
   try {
     const created = await (await fetch(`${origin}/api/sessions`, { method: "POST", headers, body: JSON.stringify({ cwd: work }) })).json() as { id: string };
     const parent = created.id;
@@ -829,17 +832,26 @@ test("C1: asking again replaces the old side branch", async () => {
     const second = await (await fetch(`${origin}/api/sessions/${parent}/side`, {
       method: "POST", headers, body: JSON.stringify({ question: "second question" }),
     })).json() as { id: string };
-    assert.notEqual(second.id, first.id, "a new question is a new branch");
-    assert.equal(server.running.hub.store.get(first.id), null, "the old branch is gone, not resumed");
+    assert.equal(second.id, first.id, "a second question is answered on the same branch");
 
     const read = await (await fetch(`${origin}/api/sessions/${parent}/side`, { headers })).json() as { id: string | null; parent: { id: string } };
-    assert.equal(read.id, second.id);
+    assert.equal(read.id, first.id);
     assert.equal(read.parent.id, parent);
 
-    const removed = await fetch(`${origin}/api/sessions/${parent}/side`, { method: "DELETE", headers });
+    // Both questions are on the branch, and neither is on the conversation it sits beside. The
+    // second turn may still be running, so the record is read until it has both.
+    let branchText = "";
+    for (let attempt = 0; attempt < 100 && !branchText.includes("second question"); attempt += 1) {
+      branchText = transcriptOf(first.id);
+      if (!branchText.includes("second question")) await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.match(branchText, /first question/, "the branch keeps what was asked before");
+    assert.match(branchText, /second question/, "and answers the new question on top of it");
+    assert.doesNotMatch(transcriptOf(parent), /first question|second question/, "the conversation beside it is untouched");
+
+    const removed = await fetch(`${origin}/api/sessions/${parent}`, { method: "DELETE", headers });
     assert.equal(removed.status, 200, await removed.text());
-    const after = await (await fetch(`${origin}/api/sessions/${parent}/side`, { headers })).json() as { id: string | null };
-    assert.equal(after.id, null);
+    assert.equal(server.running.hub.store.get(first.id), null, "the branch goes with the conversation it was asked beside");
   } finally {
     server.running.hub.close();
     server.running.http.close();

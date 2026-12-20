@@ -878,3 +878,33 @@ export function diffLinesOf(diff: NonNullable<ToolRow["diff"]>): FileDiffLine[] 
   });
   return lines;
 }
+
+/** The line an approval card gives as its reason, as a key of the app's strings. */
+export type ApprovalReasonKey =
+  | "approvalTerminal"
+  | "approvalReasonPlan"
+  | "approvalReasonOutside"
+  | "approvalReasonNetwork"
+  | "approvalReasonBroad"
+  | "approvalReasonOpaque"
+  | "approvalReasonRisky"
+  | "approvalReasonDangerous"
+  | "approvalReasonConfirm";
+
+/**
+ * Which reason an approval row carries. Every place that draws an approval card reads it from
+ * here, so the conversation and the side question cannot word the same request differently.
+ */
+export function approvalReasonKey(row: Extract<Item, { kind: "approval" }>): ApprovalReasonKey {
+  if (row.terminal) return "approvalTerminal";
+  switch (row.reason) {
+    case "plan": return "approvalReasonPlan";
+    case "outside": return "approvalReasonOutside";
+    case "network": return "approvalReasonNetwork";
+    case "broad": return "approvalReasonBroad";
+    case "opaque": return "approvalReasonOpaque";
+    case "risky": return "approvalReasonRisky";
+    case "dangerous": return "approvalReasonDangerous";
+    default: return "approvalReasonConfirm";
+  }
+}
