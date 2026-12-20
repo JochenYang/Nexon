@@ -12,6 +12,7 @@ import { cn } from "@/lib/utils";
 export interface PlanCardLabels {
   badgePending: string;
   badgeApproved: string;
+  badgeApprovedLocked: string;
   badgeRevise: string;
   badgeDismissed: string;
   badgeInfo: string;
@@ -36,8 +37,15 @@ export interface PlanCardProps {
   body: string;
   steps?: string[];
   requestApproval?: boolean;
+  /** True when this card is the session's approved, immutable plan snapshot. */
+  approvedImmutable?: boolean;
   labels: PlanCardLabels;
   onSendPrompt?: (text: string) => void;
+  /** Persists the plan decision server-side before the following turn runs. */
+  onPlanAction?: (
+    action: "approve" | "dismiss" | "revise",
+    plan: { id: string; title: string; summary?: string; body: string; steps?: string[] },
+  ) => Promise<void> | void;
 }
 
 type PlanStatus = "pending" | "approved" | "revise" | "dismissed";
@@ -100,8 +108,10 @@ export function PlanCard({
   body,
   steps,
   requestApproval = true,
+  approvedImmutable = false,
   labels,
   onSendPrompt,
+  onPlanAction,
 }: PlanCardProps) {
   const [status, setStatusState] = useState<PlanStatus>(() => readPlanStatus(id));
   const setStatus = (next: PlanStatus) => {
@@ -112,6 +122,14 @@ export function PlanCard({
   const [expanded, setExpanded] = useState(false);
   const [revising, setRevising] = useState(false);
   const [feedback, setFeedback] = useState("");
+  const effectiveStatus: PlanStatus = approvedImmutable ? "approved" : status;
+  const planPayload = {
+    id,
+    title,
+    ...(summary ? { summary } : {}),
+    body,
+    ...(steps && steps.length > 0 ? { steps } : {}),
+  };
 
   const copyMarkdown = () => {
     const full = `# ${title}\n\n${summary ? `${summary}\n\n` : ""}${body}`;
@@ -123,29 +141,39 @@ export function PlanCard({
 
   const badgeText = !requestApproval
     ? labels.badgeInfo
-    : status === "approved"
-      ? labels.badgeApproved
-      : status === "revise"
+    : effectiveStatus === "approved"
+      ? (approvedImmutable ? labels.badgeApprovedLocked : labels.badgeApproved)
+      : effectiveStatus === "revise"
         ? labels.badgeRevise
-        : status === "dismissed"
+        : effectiveStatus === "dismissed"
           ? labels.badgeDismissed
           : labels.badgePending;
 
   const badgeClass = !requestApproval
     ? "border-border bg-sidebar text-muted-foreground"
-    : status === "approved"
+    : effectiveStatus === "approved"
       ? "border-pen-green/40 bg-pen-green/10 text-pen-green"
-      : status === "revise"
+      : effectiveStatus === "revise"
         ? "border-pen-orange/40 bg-pen-orange/10 text-pen-orange"
-        : status === "dismissed"
+        : effectiveStatus === "dismissed"
           ? "border-border bg-muted text-tertiary"
           : "border-pen-blue/35 bg-pen-blue/10 text-pen-blue";
 
-  const handleApprove = () => {
+  const handleApprove = async () => {
+    try {
+      await onPlanAction?.("approve", planPayload);
+    } catch {
+      return;
+    }
     setStatus("approved");
     setRevising(false);
     setExpanded(false);
     onSendPrompt?.(labels.approvePrompt.replace("{title}", title));
+  };
+
+  const handleDismiss = () => {
+    setStatus("dismissed");
+    void Promise.resolve(onPlanAction?.("dismiss", planPayload)).catch(() => {});
   };
 
   const handleSendRevision = () => {
@@ -155,6 +183,7 @@ export function PlanCard({
     setRevising(false);
     setExpanded(false);
     setFeedback("");
+    void Promise.resolve(onPlanAction?.("revise", planPayload)).catch(() => {});
     onSendPrompt?.(`${labels.revisePromptPrefix.replace("{title}", title)}${trimmed}`);
   };
 
@@ -187,7 +216,7 @@ export function PlanCard({
   );
 
   const renderActions = () => {
-    if (!requestApproval || status !== "pending") return null;
+    if (!requestApproval || effectiveStatus !== "pending") return null;
     if (revising) {
       return (
         <div className="flex flex-col gap-2 border-t border-border bg-sidebar/40 px-4 py-3">
@@ -230,7 +259,7 @@ export function PlanCard({
           variant="ghost"
           size="sm"
           data-testid="plan-card-dismiss"
-          onClick={() => setStatus("dismissed")}
+          onClick={handleDismiss}
         >
           <X className="size-3.5" aria-hidden="true" />
           <span>{labels.dismiss}</span>
@@ -248,7 +277,7 @@ export function PlanCard({
           variant="primary"
           size="sm"
           data-testid="plan-card-approve"
-          onClick={handleApprove}
+          onClick={() => { void handleApprove(); }}
         >
           <Check className="size-3.5" aria-hidden="true" />
           <span>{labels.approve}</span>
@@ -261,7 +290,7 @@ export function PlanCard({
     <>
       <section
         data-testid="plan-card"
-        data-status={status}
+        data-status={effectiveStatus}
         className="w-full overflow-hidden rounded-lg border border-border-strong bg-card"
       >
         <header className="flex items-center gap-2 border-b border-border bg-sidebar/60 px-4 py-2.5">

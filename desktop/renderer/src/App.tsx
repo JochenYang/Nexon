@@ -196,6 +196,7 @@ function retractReason(failure: unknown, t: Translate): string {
     case "retract-files-partial": return t("retractFailedFilesPartial", { error: text });
     case "retract-record": return t("retractFailedRecord", { error: text });
     case "retract-changed": return t("retractFailedChanged");
+    case "plan-locked": return t("retractFailedPlanLocked");
     default: return text;
   }
 }
@@ -1221,6 +1222,10 @@ function Workbench({ settings, changeSetting }: {
         if (event.type === "goal") {
           const nextGoal = (event.goal ?? null) as SessionState["goal"];
           setSession((current) => (current ? { ...current, goal: nextGoal } : current));
+        }
+        if (event.type === "plan") {
+          const nextPlan = (event.plan ?? null) as SessionState["plan"];
+          setSession((current) => (current ? { ...current, plan: nextPlan } : current));
         }
         if (event.type === "attachments_changed") {
           void refreshAttachments(sessionId);
@@ -2762,6 +2767,18 @@ function Workbench({ settings, changeSetting }: {
   const sendWidgetPrompt = useCallback((text: string) => {
     setDraft(text);
   }, []);
+  const planAct = useCallback(async (
+    action: "approve" | "revise" | "dismiss",
+    plan: { id: string; title: string; summary?: string; body: string; steps?: string[] },
+  ) => {
+    if (!sessionId) return;
+    const data = await api.plan(sessionId, action, plan);
+    setSession(data.state);
+  }, [sessionId]);
+  const planContext = useMemo(() => ({
+    approvedPlanId: session?.plan?.status === "approved" ? session.plan.id : null,
+    act: planAct,
+  }), [session?.plan?.status, session?.plan?.id, planAct]);
 
   /**
    * Fills the open confirmation with what the service says a retraction would write back and
@@ -2908,6 +2925,8 @@ function Workbench({ settings, changeSetting }: {
   }, [breakdown, usedTokens, t]);
 
   const todoItems = todos ?? [];
+  /** Plan mode is read-only for the conversation too: retract and the edit it enables are locked. */
+  const planLocked = mode === "plan";
   /** What the goal bar's last action could not do; cleared by the next one. */
   const [goalNote, setGoalNote] = useState<string | null>(null);
   const sessionGoal = session?.goal ?? null;
@@ -3007,6 +3026,7 @@ function Workbench({ settings, changeSetting }: {
     }}>
     <AskAnswerContext.Provider value={answerAsk}>
     <WidgetSendContext.Provider value={sendWidgetPrompt}>
+    <PlanActionContext.Provider value={planContext}>
     <SubagentsContext.Provider value={subagentsApi}>
     <div className="flex h-dvh select-none flex-col overflow-hidden bg-background text-foreground">
       <TitleBar onCommand={(name, value) => void runCommand(name, value)}
@@ -3397,7 +3417,7 @@ function Workbench({ settings, changeSetting }: {
             {visibleTurns.map((turn, at) => {
               const turnIndex = hiddenTurns + at;
               return (
-                <TurnBlock
+                  <TurnBlock
                   key={turn.user?.id ?? `turn-${turnIndex}`}
                   turn={turn}
                   sessionId={sessionId}
@@ -3411,6 +3431,7 @@ function Workbench({ settings, changeSetting }: {
                   onFork={forkSession}
                   lastUserMessage={lastUserMessage}
                   showThinking={settings.show_thinking === true}
+                  planLocked={planLocked}
                 />
               );
             })}
@@ -3559,6 +3580,15 @@ function Workbench({ settings, changeSetting }: {
                     }}
                   />
                   {goalNote ? <p className="mt-1 text-xs text-muted-foreground">{goalNote}</p> : null}
+                </div>
+              ) : null}
+              {session?.plan?.status === "approved" ? (
+                <div
+                  data-testid="plan-approved-locked"
+                  className="mb-2 flex w-full items-center gap-2 rounded-lg border border-pen-green/40 bg-pen-green/10 px-3 py-2 text-caption text-pen-green"
+                >
+                  <ClipboardList className="size-icon-xs shrink-0" aria-hidden="true" />
+                  <span>{t("planApprovedImmutable")}</span>
                 </div>
               ) : null}
               {todoItems.length > 0 ? (
@@ -4228,6 +4258,7 @@ function Workbench({ settings, changeSetting }: {
       <AnimatedToastStack toasts={toasts} onDismiss={dismissToast} position="top-center" fixed />
     </div>
     </SubagentsContext.Provider>
+    </PlanActionContext.Provider>
     </WidgetSendContext.Provider>
     </AskAnswerContext.Provider>
     </OpenFileContext.Provider>
@@ -4556,6 +4587,15 @@ function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
                         : item.note === "goal-continuation-limit" ? t("goalContinuationLimit")
                           : item.note === "goal-continuation-held" ? t("goalContinuationHeld")
                             : item.note === "loop-detected" ? t("loopDetected", { sample: item.text })
+                              : item.note === "output-limit"
+                                ? t((item.count ?? 0) > 0 ? "outputLimitToolResend" : "outputLimitContinue")
+                              : item.note === "retry"
+                                ? (item.waitSource === "offline"
+                                  ? t("retryWaitingNetwork")
+                                  : t(item.waitSource === "body-hint" ? "retryWaitBody"
+                                    : item.waitSource === "rate-limit-reset" ? "retryWaitReset"
+                                      : item.waitSource === "retry-after-ms" || item.waitSource === "retry-after" ? "retryWaitServer"
+                                        : "retryWaitBackoff", { seconds: Math.max(1, Math.ceil((item.waitMs ?? 0) / 1000)) }))
                               : item.note === "tool-window" ? t("toolWindowChanged", { count: item.count ?? 0, names: item.text })
                               : item.text;
   // A compaction or a retraction that was refused, or one whose files stayed as they were, is a
@@ -4674,6 +4714,14 @@ const AskAnswerContext = createContext<(askId: string, answers: AskCardAnswer[],
   async () => {},
 );
 const WidgetSendContext = createContext<(text: string) => void>(() => {});
+/** The session's approved plan snapshot, for the plan card's immutable state and actions. */
+const PlanActionContext = createContext<{
+  approvedPlanId: string | null;
+  act: (
+    action: "approve" | "revise" | "dismiss",
+    plan: { id: string; title: string; summary?: string; body: string; steps?: string[] },
+  ) => Promise<void>;
+}>({ approvedPlanId: null, act: async () => {} });
 
 /** Known command, skill, and sub-agent names so sent pills match the composer's chip. */
 const InvocationCatalogContext = createContext<{
@@ -5107,6 +5155,9 @@ function StepRow({ item }: { item: ToolRow }) {
       >
         <span className="grid size-3.5 shrink-0 place-items-center"><StepIcon status={item.status} /></span>
         <span data-line className="min-w-0 max-w-[min(34rem,100%)] truncate text-caption">{line}</span>
+        {item.completed ? (
+          <span data-testid="step-completed" className="shrink-0 text-caption text-tertiary">{t("stepCompleted", { count: item.completed })}</span>
+        ) : null}
         {canOpen ? <RowTriangle open={open} /> : null}
         {review?.model ? (
           <span data-testid="review-model" className="min-w-0 shrink truncate text-caption text-tertiary">{review.model}</span>
@@ -5617,7 +5668,7 @@ function teamMessageBody(text: string): string {
   return stripped.trim() ? stripped : text;
 }
 
-const PersonMessage = memo(function PersonMessage({ user, attachments, sessionId, busy, onRetract }: {
+const PersonMessage = memo(function PersonMessage({ user, attachments, sessionId, busy, onRetract, planLocked = false }: {
   user: Extract<Item, { kind: "user" }>;
   /** Every attachment of the conversation, for the pictures a message carried. */
   attachments: Attachment[];
@@ -5626,6 +5677,8 @@ const PersonMessage = memo(function PersonMessage({ user, attachments, sessionId
   busy: boolean;
   /** Takes this message back, when it is one that can be taken back on its own. */
   onRetract?: (n: number) => void;
+  /** Plan mode refuses retract and message editing. */
+  planLocked?: boolean;
 }) {
   const { t } = useI18n();
   // The person's own message can be kept as text, the way a reply can.
@@ -5691,16 +5744,23 @@ const PersonMessage = memo(function PersonMessage({ user, attachments, sessionId
           {copied ? <Check className="size-icon-xs" aria-hidden="true" /> : <Copy className="size-icon-xs" aria-hidden="true" />}
         </TooltipButton>
         {onRetract && typeof user.n === "number" ? (
-          <TooltipButton
-            label={t("retractMessage")}
-            variant="ghost"
-            size="icon"
-            data-testid="message-retract"
-            disabled={busy}
-            onClick={() => onRetract(user.n as number)}
-          >
-            <Undo2 className="size-icon-xs" aria-hidden="true" />
-          </TooltipButton>
+          <>
+            <TooltipButton
+              label={planLocked ? t("planModeRetractLocked") : t("retractMessage")}
+              variant="ghost"
+              size="icon"
+              data-testid="message-retract"
+              disabled={busy || planLocked}
+              onClick={() => onRetract(user.n as number)}
+            >
+              <Undo2 className="size-icon-xs" aria-hidden="true" />
+            </TooltipButton>
+            {planLocked ? (
+              <span data-testid="message-retract-locked" className="text-caption text-tertiary">
+                {t("planModeRetractLocked")}
+              </span>
+            ) : null}
+          </>
         ) : null}
       </div>
     </div>
@@ -5716,7 +5776,7 @@ const PersonMessage = memo(function PersonMessage({ user, attachments, sessionId
  * It is memoized on its own props, and `threadTurns` hands back the same turn while nothing in it
  * changed: a long conversation is not redrawn from the top because its last reply grew.
  */
-const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, attachments, onApprove, onRetract, onFork, lastUserMessage, showThinking }: {
+const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, attachments, onApprove, onRetract, onFork, lastUserMessage, showThinking, planLocked = false }: {
   turn: ThreadTurn<Item>;
   sessionId: string | null;
   /** Whether the conversation is running a turn. */
@@ -5734,6 +5794,8 @@ const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, atta
   lastUserMessage: number;
   /** Whether a finished thought stays in the conversation as a line that opens. */
   showThinking: boolean;
+  /** Plan mode refuses retract and message editing. */
+  planLocked?: boolean;
 }) {
   const { t } = useI18n();
   const user = turn.user;
@@ -5788,7 +5850,7 @@ const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, atta
       {user?.kind === "user" ? (
         user.from
           ? <TeamMessageRow user={user} />
-          : <PersonMessage user={user} attachments={attachments} sessionId={sessionId} busy={busy} onRetract={onRetract} />
+          : <PersonMessage user={user} attachments={attachments} sessionId={sessionId} busy={busy} onRetract={onRetract} planLocked={planLocked} />
       ) : null}
       {shown.length === 0 && busy && current ? (
         <Message from="assistant" animateIn={false}>
@@ -6527,6 +6589,7 @@ function WidgetThreadItem({ item }: { item: Extract<Item, { kind: "widget" }> })
 function PlanThreadItem({ item }: { item: Extract<Item, { kind: "plan" }> }) {
   const { t } = useI18n();
   const sendPrompt = useContext(WidgetSendContext);
+  const { approvedPlanId, act } = useContext(PlanActionContext);
   return (
     <PlanCard
       id={item.planId}
@@ -6535,10 +6598,13 @@ function PlanThreadItem({ item }: { item: Extract<Item, { kind: "plan" }> }) {
       body={item.body}
       steps={item.steps}
       requestApproval={item.requestApproval}
+      approvedImmutable={approvedPlanId !== null && approvedPlanId === item.planId}
       onSendPrompt={sendPrompt}
+      onPlanAction={act}
       labels={{
         badgePending: t("planCardPending"),
         badgeApproved: t("planCardApproved"),
+        badgeApprovedLocked: t("planApprovedImmutable"),
         badgeRevise: t("planCardRevise"),
         badgeDismissed: t("planCardDismissed"),
         badgeInfo: t("planCardInfo"),

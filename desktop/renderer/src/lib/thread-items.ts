@@ -69,7 +69,9 @@ export type Item =
       /** A write refused because the file was never read here, or changed since it was. */
       readBeforeWrite?: "unread" | "changed";
       /** The result was too large for the history and was written out as an artifact. */
-      artifact?: { id: string; bytes: number; digest: string; path: string } }
+      artifact?: { id: string; bytes: number; digest: string; path: string };
+      /** Of a batch tool, how many sub-calls already finished before a failure: they need no redo. */
+      completed?: number }
   // `source` says where the list came from: a snapshot when the folder has no Git, and then each
   // file's diff is this conversation's to give.
   | { id: string; kind: "changes"; files: { path: string; added: number; deleted: number }[]; source?: "snapshot" }
@@ -84,7 +86,9 @@ export type Item =
       rateApprox?: boolean; endedAt?: number }
   // A line the page adds between the messages, saying what happened around them. Which kind it is
   // decides its words: the page translates them, so they are not the service's own English.
-  | { id: string; kind: "note"; text: string; note?: "stall-warning" | "stall-stop" | "compacting" | "compacted" | "auto-compacted" | "context-edited" | "compact-failed" | "retracted" | "retract-failed" | "retract-no-files" | "retract-kept-files" | "subagent-finished" | "goal-continuation-limit" | "goal-continuation-held" | "loop-detected" | "tool-window"; tokens?: number; summary?: string; usage?: number; window?: number;
+  | { id: string; kind: "note"; text: string; note?: "stall-warning" | "stall-stop" | "compacting" | "compacted" | "auto-compacted" | "context-edited" | "compact-failed" | "retracted" | "retract-failed" | "retract-no-files" | "retract-kept-files" | "subagent-finished" | "goal-continuation-limit" | "goal-continuation-held" | "loop-detected" | "output-limit" | "retry" | "tool-window"; tokens?: number; summary?: string; usage?: number; window?: number;
+      /** A retry's wait: how long, and where the wait was asked for. */
+      waitMs?: number; waitSource?: string;
       /** How many things the note names; the line counts them without the page parsing its text. */
       count?: number;
       /** What a fold kept for reuse, and what it already ruled out. */
@@ -520,6 +524,7 @@ export function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       const callSources = sourcesOf(ev.sources);
       const readBeforeWrite = readBeforeWriteOf(ev);
       const artifact = artifactOf(ev.artifact);
+      const completed = Number(ev.completed) > 0 ? Number(ev.completed) : undefined;
       const status: ToolStatus = ev.status === "denied" ? "denied"
         : ev.status === "stopped" ? "stopped"
           : ev.ok === false ? "error"
@@ -538,6 +543,7 @@ export function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
           ...(diff ? { diff } : {}),
           ...(readBeforeWrite ? { readBeforeWrite } : {}),
           ...(artifact ? { artifact } : {}),
+          ...(completed ? { completed } : {}),
           endedAt: at,
         }, ...items.slice(row + 1)];
       } else {
@@ -550,6 +556,7 @@ export function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
           ...(diff ? { diff } : {}),
           ...(readBeforeWrite ? { readBeforeWrite } : {}),
           ...(artifact ? { artifact } : {}),
+          ...(completed ? { completed } : {}),
         }];
       }
       if (widget) return [...nextItems, { id: nextId("w"), kind: "widget", ...widget }];
@@ -606,6 +613,30 @@ export function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       // not otherwise tell: the turn looked like it repeated itself and then ended.
       return [...items, {
         id: nextId("n"), kind: "note", text: "", note: ev.type === "stall_warning" ? "stall-warning" : "stall-stop",
+      }];
+    case "retry": {
+      // A retry is waiting: the line says how long and who asked for the wait, so a long pause
+      // during a rate limit is not mistaken for a stalled turn.
+      const waitSource = typeof ev.waitSource === "string" ? ev.waitSource : "";
+      const waitMs = typeof ev.waitMs === "number" && Number.isFinite(ev.waitMs) ? ev.waitMs : 0;
+      return [...items, {
+        id: nextId("n"),
+        kind: "note",
+        text: "",
+        note: "retry",
+        ...(waitMs > 0 ? { waitMs } : {}),
+        ...(waitSource ? { waitSource } : {}),
+      }];
+    }
+    case "output_limit_recovery":
+      // The model hit its output limit: either a thought was cut and the turn asks it to go on,
+      // or call arguments were half-written, those calls were dropped and are sent again in full.
+      return [...items, {
+        id: nextId("n"),
+        kind: "note",
+        text: "",
+        note: "output-limit",
+        count: Number(ev.toolCalls ?? 0),
       }];
     case "loop_detected":
       // The reply itself was going round in circles, so the stream was cut. The note says so, with

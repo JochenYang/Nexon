@@ -14,12 +14,16 @@
 
 import type { ChatMessage, Config, ModelReply, ToolCall, Usage } from "../types.js";
 import {
-  backoffDelayMs,
+  createRetryWindow,
   DEFAULT_RETRY_BUDGET_MS,
-  parseRetryAfter,
+  planRetryWait,
+  recordRetryWait,
   resolveMaxRetries,
   resolveReasoning,
+  retryBudgetExceeded,
   toolArguments,
+  waitForRetry,
+  withRetryHint,
   type ChatOpts,
   type Provider,
 } from "../provider.js";
@@ -463,19 +467,6 @@ function rejectedSearchTool(err: unknown): boolean {
   return /web_search/i.test(message);
 }
 
-/** Waits, or returns at once when the caller stops the call. */
-function wait(ms: number, signal: AbortSignal | undefined): Promise<void> {
-  return new Promise((resolve) => {
-    const done = () => {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", done);
-      resolve();
-    };
-    const timer = setTimeout(done, ms);
-    signal?.addEventListener("abort", done, { once: true });
-  });
-}
-
 /**
  * What an upstream error says, field by field: its reason is often split across `type`, `code`
  * and a request id that the provider's own log is keyed by — and the id is as often beside the
@@ -743,7 +734,7 @@ export class OpenAIResponsesProvider implements Provider {
       : undefined;
     const budget = opts?.retryBudgetMs ?? DEFAULT_RETRY_BUDGET_MS;
     const maxRetries = resolveMaxRetries(opts, RETRY_DELAYS_MS.length);
-    const startedAt = Date.now();
+    const retryWindow = createRetryWindow();
     // Guards live across reconnect attempts: a dropped stream must not reset the byte/time
     // ceilings or the repetition state it already accumulated.
     const guards = createReplyLoopGuards({ enabled: cfg.loopGuard !== false });
@@ -760,11 +751,21 @@ export class OpenAIResponsesProvider implements Provider {
           continue;
         }
         if (emitted || attempt >= maxRetries || opts?.signal?.aborted || !worthRetrying(err)) throw err;
-        // A response that asked for a longer wait gets it, unless the call as a whole would then
-        // run past its budget.
-        const delay = backoffDelayMs(attempt, err, RETRY_DELAYS_MS);
-        if (Date.now() - startedAt + delay > budget) throw err;
-        await wait(delay, opts?.signal);
+        const plan = planRetryWait(attempt, err, RETRY_DELAYS_MS);
+        if (plan.vetoed) throw err;
+        // A response that asked for a wait gets it, unless the call as a whole would then run
+        // past its budget. Offline waits are tracked separately and never spend the budget.
+        if (retryBudgetExceeded(retryWindow, plan.delayMs, plan.offline, budget)) throw err;
+        onEvent?.({
+          type: "retry",
+          reason: "error",
+          attempt: attempt + 1,
+          maxRetries,
+          waitMs: plan.delayMs,
+          waitSource: plan.waitSource,
+        });
+        const outcome = await waitForRetry(plan.delayMs, opts?.signal);
+        recordRetryWait(retryWindow, outcome, plan.offline);
         if (opts?.signal?.aborted) throw err;
       }
     }
@@ -807,9 +808,7 @@ export class OpenAIResponsesProvider implements Provider {
         const text = await res.text().catch(() => "");
         const err = new Error(`Responses HTTP ${res.status} from ${sanitizeUrl(url)}: ${redact(text, key)}`);
         (err as { status?: number }).status = res.status;
-        const wait = parseRetryAfter(res.headers);
-        if (wait !== undefined) (err as { retryAfterMs?: number }).retryAfterMs = wait;
-        throw err;
+        throw withRetryHint(err, res, text);
       }
 
       if (stream) {

@@ -3,7 +3,17 @@ import { test, type TestContext } from "node:test";
 
 import { AnthropicProvider } from "../src/providers/anthropic.js";
 import { OpenAIResponsesProvider } from "../src/providers/responses.js";
-import { OpenAIChatProvider, parseRetryAfter } from "../src/provider.js";
+import {
+  OpenAIChatProvider,
+  createRetryWindow,
+  parseRetryAfter,
+  parseRetryHint,
+  planRetryWait,
+  recordRetryWait,
+  retryBudgetExceeded,
+  retryWindowElapsedMs,
+  waitForRetry,
+} from "../src/provider.js";
 import type { ChatMessage, Config } from "../src/types.js";
 
 /**
@@ -73,6 +83,12 @@ const chatReply = () => streamOf([
   `data: ${JSON.stringify({ choices: [{ delta: { content: "hello" } }] })}\n\n`,
   `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n`,
   "data: [DONE]\n\n",
+]);
+
+/** Responses' stream shape: a text delta, then a completed response. */
+const responsesReply = () => streamOf([
+  sse({ type: "response.output_text.delta", delta: "hello" }),
+  sse({ type: "response.completed", response: { usage: { input_tokens: 1, output_tokens: 2 } } }),
 ]);
 
 test("Anthropic: a stream that fails before the model says anything is tried again", async (t) => {
@@ -361,4 +377,279 @@ test("maxRetries overrides retry count across Chat, Anthropic, and Responses (in
     /HTTP 503/,
   );
   assert.equal(chatZero.calls(), 1);
+});
+
+test("Retry wait priority: ms header, Retry-After, body hint, then rate-limit reset only for rate limits", () => {
+  const now = 1_700_000_000_000;
+  const all = new Headers({
+    "retry-after-ms": "250",
+    "retry-after": "5",
+    "x-ratelimit-reset": "7",
+  });
+  assert.deepEqual(
+    parseRetryHint(all, "try again in 9 seconds", { status: 429, now }),
+    { vetoed: false, waitMs: 250, waitSource: "retry-after-ms" },
+    "the millisecond header wins over everything else",
+  );
+  assert.deepEqual(
+    parseRetryHint(
+      new Headers({ "retry-after": "5", "x-ratelimit-reset": "7" }),
+      "try again in 9s",
+      { status: 429, now },
+    ),
+    { vetoed: false, waitMs: 5_000, waitSource: "retry-after" },
+    "Retry-After wins over a body hint and reset headers",
+  );
+  assert.deepEqual(
+    parseRetryHint(
+      new Headers({ "x-ratelimit-reset": "7" }),
+      "too many requests; try again in 20 seconds",
+      { status: 429, now },
+    ),
+    { vetoed: false, waitMs: 20_000, waitSource: "body-hint" },
+    "the body hint wins over rate-limit reset headers",
+  );
+  assert.deepEqual(
+    parseRetryHint(new Headers({ "x-ratelimit-reset": "7" }), "slow down", { status: 429, now }),
+    { vetoed: false, waitMs: 7_000, waitSource: "rate-limit-reset" },
+    "reset headers are read for a rate limit",
+  );
+  assert.deepEqual(
+    parseRetryHint(new Headers({ "x-ratelimit-reset": "7" }), "server error", { status: 500, now }),
+    { vetoed: false },
+    "reset headers are ignored when the error is not a rate limit",
+  );
+  assert.deepEqual(
+    parseRetryHint(new Headers({ "x-should-retry": "false" }), "try again in 2 seconds", { status: 429, now }),
+    { vetoed: true },
+    "the deny header vetoes the retry before any wait is considered",
+  );
+  assert.deepEqual(
+    parseRetryHint(new Headers({ "x-should-retry": "true" }), "try again in 2s", { status: 429, now }),
+    { vetoed: false, waitMs: 2_000, waitSource: "body-hint" },
+    "an explicit allow header does not veto",
+  );
+  assert.equal(
+    parseRetryHint(new Headers({ "retry-after-ms": "999999" }), "", { now }).waitMs,
+    60_000,
+    "the millisecond header is capped",
+  );
+  assert.equal(
+    parseRetryHint(new Headers({ "retry-after": "3600" }), "", { now }).waitMs,
+    60_000,
+    "Retry-After is capped",
+  );
+  assert.equal(
+    parseRetryHint(new Headers({ "retry-after": new Date(now + 2_000).toUTCString() }), "", { now }).waitSource,
+    "retry-after",
+    "an HTTP date is part of the Retry-After source",
+  );
+  assert.equal(
+    parseRetryHint(new Headers({ "x-ratelimit-reset-requests": "6m0s" }), "rate limit", { status: 429, now }).waitMs,
+    60_000,
+    "a reset duration is parsed and capped",
+  );
+  assert.equal(
+    parseRetryHint(new Headers({ "x-ratelimit-reset-tokens": "1.5s" }), "rate limited", { status: 429, now }).waitMs,
+    1_500,
+  );
+  assert.equal(
+    parseRetryHint(
+      new Headers({ "x-ratelimit-reset-requests": String(Math.floor(now / 1000) + 3) }),
+      "rate limit",
+      { status: 429, now },
+    ).waitMs,
+    3_000,
+    "an epoch-seconds reset is turned into a wait",
+  );
+  assert.equal(
+    parseRetryHint(new Headers({ "x-ratelimit-reset-requests": "1s", "x-ratelimit-reset-tokens": "2s" }), "rate limit", { status: 429, now }).waitMs,
+    1_000,
+    "the earliest reset wins",
+  );
+  assert.equal(
+    parseRetryHint(undefined, "rate limit: retry after 5s", { now }).waitMs,
+    5_000,
+    "a body hint is readable without headers, as on a stream error",
+  );
+  assert.equal(parseRetryHint(new Headers(), "no instruction here", { now }).waitMs, undefined);
+});
+
+test("planRetryWait turns error metadata, body hints and offline errors into waits", () => {
+  const fromHeader = Object.assign(new Error("busy"), {
+    retryAfterMs: 40,
+    retryWaitSource: "retry-after-ms",
+  });
+  assert.deepEqual(planRetryWait(0, fromHeader, [1_000]), {
+    delayMs: 40,
+    waitSource: "retry-after-ms",
+    offline: false,
+    vetoed: false,
+  });
+  assert.deepEqual(planRetryWait(0, new Error("rate limited; try again in 3 seconds"), [1_000]), {
+    delayMs: 3_000,
+    waitSource: "body-hint",
+    offline: false,
+    vetoed: false,
+  });
+  assert.equal(
+    planRetryWait(0, Object.assign(new Error("busy"), { retryVetoed: true }), [1_000]).vetoed,
+    true,
+  );
+  assert.deepEqual(planRetryWait(0, new TypeError("fetch failed"), [1_000]), {
+    delayMs: 1_000,
+    waitSource: "offline",
+    offline: true,
+    vetoed: false,
+  });
+});
+
+test("Sleep overshoot resets the retry window; offline waits stay outside the budget", async () => {
+  let now = 0;
+  let fire: (() => void) | undefined;
+  const sleptWait = waitForRetry(1_000, undefined, {
+    now: () => now,
+    setTimer: (fn) => { fire = fn; return 1; },
+    clearTimer: () => undefined,
+    sleepThresholdMs: 500,
+  });
+  now = 10_000;
+  fire?.();
+  const slept = await sleptWait;
+  assert.equal(slept.slept, true, "a timer firing long after it was asked to marks a sleep");
+  assert.equal(slept.waitedMs, 10_000);
+
+  let normalNow = 0;
+  let fireNormal: (() => void) | undefined;
+  const normalWait = waitForRetry(1_000, undefined, {
+    now: () => normalNow,
+    setTimer: (fn) => { fireNormal = fn; return 2; },
+    clearTimer: () => undefined,
+    sleepThresholdMs: 500,
+  });
+  normalNow = 1_300;
+  fireNormal?.();
+  const normal = await normalWait;
+  assert.equal(normal.slept, false, "an overshoot below the threshold is ordinary timer jitter");
+
+  const window = createRetryWindow(0);
+  recordRetryWait(window, slept, false, 10_000);
+  assert.equal(retryWindowElapsedMs(window, 10_500), 500, "sleep resets the window at wake time");
+  assert.equal(retryBudgetExceeded(window, 1_000, false, 1_500, 10_500), false);
+  assert.equal(retryBudgetExceeded(window, 1_000, false, 1_400, 10_500), true);
+
+  const offlineWindow = createRetryWindow(0);
+  recordRetryWait(offlineWindow, { waitedMs: 30_000, slept: false }, true, 30_000);
+  assert.equal(retryWindowElapsedMs(offlineWindow, 30_000), 0, "an offline wait is excluded from the budget");
+  assert.equal(retryBudgetExceeded(offlineWindow, 1_000, false, 2_000, 30_000), false);
+  assert.equal(
+    retryBudgetExceeded(createRetryWindow(0), 99_000, true, 1, 0),
+    false,
+    "an offline wait itself never trips the retry budget",
+  );
+});
+
+const adapterCases = [
+  {
+    name: "Chat Completions",
+    make: () => new OpenAIChatProvider({ apiKey: "k", baseUrl: "http://127.0.0.1:1/v1" }),
+    success: chatReply,
+    maxRetries: 3,
+  },
+  {
+    name: "Anthropic",
+    make: () => new AnthropicProvider({ apiKey: "k", baseUrl: "http://127.0.0.1:1/v1" }),
+    success: textReply,
+    maxRetries: 2,
+  },
+  {
+    name: "Responses",
+    make: () => new OpenAIResponsesProvider({ apiKey: "k", baseUrl: "http://127.0.0.1:1/v1" }),
+    success: responsesReply,
+    maxRetries: 2,
+  },
+] as const;
+
+test("All three adapters honour the four wait sources and emit their source on retry", async (t) => {
+  const sources = [
+    { source: "retry-after-ms", headers: { "retry-after-ms": "60" }, body: "busy" },
+    { source: "retry-after", headers: { "retry-after": "0.06" }, body: "busy" },
+    { source: "body-hint", headers: {}, body: "busy, try again in 0.06 seconds" },
+    { source: "rate-limit-reset", headers: { "x-ratelimit-reset-requests": "60ms" }, body: "busy" },
+  ];
+  for (const adapter of adapterCases) {
+    for (const busy of sources) {
+      const scripted = script(t, [
+        () => new Response(busy.body, { status: 429, headers: busy.headers }),
+        adapter.success,
+      ]);
+      const events: unknown[] = [];
+      const began = Date.now();
+      const reply = await adapter.make().chat(messages, [], baseCfg, (event) => events.push(event));
+      const elapsed = Date.now() - began;
+      assert.equal(reply.content, "hello", `${adapter.name}/${busy.source}`);
+      assert.equal(scripted.calls(), 2, `${adapter.name}/${busy.source}: retried once`);
+      const retry = events.find((event) => (event as { type?: string }).type === "retry") as
+        | { reason?: string; attempt?: number; maxRetries?: number; waitMs?: number; waitSource?: string }
+        | undefined;
+      assert.ok(retry, `${adapter.name}/${busy.source}: retry event emitted`);
+      assert.equal(retry?.reason, "error");
+      assert.equal(retry?.attempt, 1);
+      assert.equal(retry?.maxRetries, adapter.maxRetries);
+      assert.equal(retry?.waitMs, 60);
+      assert.equal(retry?.waitSource, busy.source);
+      assert.ok(
+        elapsed >= 45 && elapsed < 950,
+        `${adapter.name}/${busy.source}: waited ${elapsed}ms, expected the server's 60ms not the base backoff`,
+      );
+    }
+  }
+});
+
+test("All three adapters stop retrying when a response carries x-should-retry: false", async (t) => {
+  for (const adapter of adapterCases) {
+    const scripted = script(t, [
+      () => new Response("busy", { status: 429, headers: { "x-should-retry": "false" } }),
+      adapter.success,
+    ]);
+    const events: unknown[] = [];
+    await assert.rejects(
+      adapter.make().chat(messages, [], baseCfg, (event) => events.push(event)),
+      /HTTP 429/,
+      `${adapter.name}: the last error is surfaced`,
+    );
+    assert.equal(scripted.calls(), 1, `${adapter.name}: the deny header vetoes the retry`);
+    assert.ok(
+      !events.some((event) => (event as { type?: string }).type === "retry"),
+      `${adapter.name}: no retry event is emitted for a vetoed retry`,
+    );
+  }
+});
+
+test("All three adapters exclude offline waits from the retry budget", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const adapter of adapterCases) {
+    const scripted = script(t, [
+      () => { throw new TypeError("fetch failed"); },
+      adapter.success,
+    ]);
+    const events: unknown[] = [];
+    const pending = adapter.make().chat(
+      messages,
+      [],
+      baseCfg,
+      (event) => events.push(event),
+      { retryBudgetMs: 100 },
+    );
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(10_000);
+    const reply = await pending;
+    assert.equal(reply.content, "hello", `${adapter.name}: an offline wait does not exhaust the budget`);
+    assert.equal(scripted.calls(), 2, `${adapter.name}: retried after the offline error`);
+    const retry = events.find((event) => (event as { type?: string }).type === "retry") as
+      | { waitSource?: string; waitMs?: number }
+      | undefined;
+    assert.equal(retry?.waitSource, "offline", `${adapter.name}: the event reports waiting on the network`);
+    assert.ok((retry?.waitMs ?? 0) > 0);
+  }
 });

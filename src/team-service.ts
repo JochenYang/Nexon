@@ -11,7 +11,9 @@ import type { TeamMessageSender } from "./agent.js";
 import {
   MAX_TEAMS,
   MAX_SAVED_TEMPLATES,
+  MAX_TEAM_REPORTS,
   TeamError,
+  newReportId,
   newTeamId,
   newWorkerId,
   normalizeWorkerSpec,
@@ -27,6 +29,8 @@ import {
   type SavedTeamView,
   type TeamLink,
   type TeamPermissionMode,
+  type TeamReport,
+  type TeamReportKind,
   type TeamSettings,
   type TeamStoreData,
   type TeamView,
@@ -108,6 +112,31 @@ export interface ArchiveResult {
   worktree?: { kept: boolean; reason?: string };
 }
 
+export interface StoreLeadReportReceipt {
+  worker_id: string;
+  session_id: string;
+  kind: TeamReportKind;
+  report_id: string;
+  stored: true;
+  pending: true;
+  review: boolean;
+}
+
+export interface ClaimReportsReceipt {
+  team_id: string;
+  claimed: TeamReport[];
+  already_claimed: string[];
+  missing: string[];
+  pending_count: number;
+  delivered: boolean;
+}
+
+export interface PendingReportsPayload {
+  team_id: string;
+  reports: TeamReport[];
+  count: number;
+}
+
 interface WorkerLocation {
   team: TeamView;
   worker: TeamWorkerView;
@@ -115,6 +144,12 @@ interface WorkerLocation {
 
 const RELEVANT_EVENTS = new Set(["user", "tool_start", "queue_changed", "unqueued", "turn_end", "idle"]);
 const MAX_MESSAGE_CHARS = 50_000;
+const REVIEW_ROLE = /(?:^|[-_\s])(?:verif\w*|review\w*|audit\w*)(?:$|[-_\s])/i;
+
+/** Review/verification Workers produce review conclusions; their reports use the same claim gate. */
+function isReviewWorker(role: string, label: string): boolean {
+  return REVIEW_ROLE.test(role) || REVIEW_ROLE.test(label);
+}
 
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -338,11 +373,13 @@ export class TeamService {
     if (link.role === "lead" || team.lead_session_id === sessionId) {
       if (team.lead_session_id !== sessionId) return null;
       const leadLink: TeamLink = { team_id: team.id, role: "lead" };
+      const pendingReports = read.data.reports.filter((report) => report.team_id === team.id && report.status === "pending").length;
       const prompt = teamPromptText(leadLink, {
         leadTitle: record.title,
         members: team.workers.map((worker) => ({
           worker_id: worker.id, role: worker.role, label: worker.label, status: worker.status,
         })),
+        pendingReports,
       });
       return {
         link: leadLink,
@@ -429,6 +466,19 @@ export class TeamService {
         result = this.interruptWorker(leadSessionId, row.worker, row.message);
       } else if (name === "list_workers") {
         result = this.listWorkers(leadSessionId);
+      } else if (name === "claim_reports") {
+        if (row.report_ids !== undefined && !Array.isArray(row.report_ids)) {
+          throw new TeamError(400, "report_ids must be an array of conclusion ids.", "team-invalid");
+        }
+        const reportIds = Array.isArray(row.report_ids)
+          ? row.report_ids.map((id) => {
+            if (typeof id !== "string" || id.trim() === "") {
+              throw new TeamError(400, "report_ids must contain only non-empty strings.", "team-invalid");
+            }
+            return id.trim();
+          })
+          : undefined;
+        result = this.claimReports(leadSessionId, reportIds, { deliver: false });
       } else if (name === "team_control") {
         if (typeof row.action !== "string") throw new TeamError(400, "team_control needs an action.", "team-invalid");
         const changes = isRecord(row.changes) ? row.changes : undefined;
@@ -1042,8 +1092,11 @@ export class TeamService {
     team: TeamView;
     workers: TeamWorkerView[];
     lead: { session_id: string; title: string; mode: string; cwd: string };
+    pending_reports_count: number;
   } {
     const team = this.requireOpenTeam(leadSessionId);
+    const read = this.readData();
+    const pendingCount = read.error ? 0 : read.data.reports.filter((report) => report.team_id === team.id && report.status === "pending").length;
     const lead = this.deps.getRecord(leadSessionId);
     const workers = team.workers.map((worker) => {
       const controller = this.deps.peekController?.(worker.session_id) ?? null;
@@ -1052,7 +1105,7 @@ export class TeamService {
       return { ...worker, queued, queued_count: queued.length };
     });
     return {
-      team: { ...team, workers },
+      team: { ...team, workers, pending_reports_count: pendingCount },
       workers,
       lead: {
         session_id: leadSessionId,
@@ -1060,37 +1113,28 @@ export class TeamService {
         mode: lead?.mode ?? "confirm",
         cwd: lead?.cwd ?? "",
       },
+      pending_reports_count: pendingCount,
     };
   }
 
   sendToLead(
     workerSessionId: string,
     message: string,
-    kind: "report" | "question" | "progress" = "report",
-  ): {
-    worker_id: string;
-    session_id: string;
-    kind: "report" | "question" | "progress";
-    queued: boolean;
-    queued_message_id?: string;
-    wake_kind: "started" | "queued" | "steered";
-  } {
-    return this.deliverToLead(workerSessionId, message, kind, true);
+    kind: TeamReportKind = "report",
+  ): StoreLeadReportReceipt {
+    return this.storeLeadReport(workerSessionId, message, kind, true);
   }
 
-  private deliverToLead(
+  /**
+   * Store a Worker conclusion without delivering it to the Lead. Only an explicit claim
+   * (`claimReports`) puts it into the Lead's conversation; the stored record survives restarts.
+   */
+  private storeLeadReport(
     workerSessionId: string,
     message: string,
-    kind: "report" | "question" | "progress",
+    kind: TeamReportKind,
     markExplicit: boolean,
-  ): {
-    worker_id: string;
-    session_id: string;
-    kind: "report" | "question" | "progress";
-    queued: boolean;
-    queued_message_id?: string;
-    wake_kind: "started" | "queued" | "steered";
-  } {
+  ): StoreLeadReportReceipt {
     if (kind !== "report" && kind !== "question" && kind !== "progress") {
       throw new TeamError(400, "kind must be report, question or progress.", "team-invalid");
     }
@@ -1102,44 +1146,151 @@ export class TeamService {
     if (!link || link.role !== "worker") {
       throw new TeamError(409, "This session is not a Worker in a team.", "worker-not-in-team");
     }
-    const read = this.readData();
-    if (read.error) throw new TeamError(500, `${read.error}; refusing to change the team store.`, "team-store-corrupt");
-    const team = read.data.teams.find((row) => row.id === link.team_id && row.status === "active");
-    if (!team) throw new TeamError(409, "The team is no longer active.", "team-not-active");
-    const worker = team.workers.find((row) => row.session_id === workerSessionId)
-      ?? (link.worker_id ? team.workers.find((row) => row.id === link.worker_id) : undefined);
-    if (!worker) throw new TeamError(409, "This Worker is no longer on the team.", "worker-not-found");
-    const controller = this.deps.controller(team.lead_session_id);
-    if (!controller) throw new TeamError(409, "The Lead session is not available.", "lead-session-unavailable");
-    const prefixed = `${workerMessagePrefix(worker.role, worker.label)} ${clean}`;
-    const sender: TeamMessageSender = {
-      workerId: worker.id,
-      sessionId: workerSessionId,
-      role: worker.role,
-      label: worker.label,
-    };
-    const sent = controller.sendExternal(prefixed, { source: "worker", sender, mode: "queue" });
-    if (sent.result === "blocked") throw new TeamError(409, sent.error ?? "The Lead cannot receive the report.", "team-blocked");
-    if (sent.result === "empty") throw new TeamError(400, "A message is required.", "team-invalid");
-    if (markExplicit && kind === "report") this.explicitReports.add(worker.id);
-    if (kind === "report") {
+    const stored = mutateTeamStore(this.home, (data) => {
+      const team = data.teams.find((row) => row.id === link.team_id && row.status === "active");
+      if (!team) throw new TeamError(409, "The team is no longer active.", "team-not-active");
+      const worker = team.workers.find((row) => row.session_id === workerSessionId)
+        ?? (link.worker_id ? team.workers.find((row) => row.id === link.worker_id) : undefined);
+      if (!worker) throw new TeamError(409, "This Worker is no longer on the team.", "worker-not-found");
       const now = Date.now();
-      this.applyWorkerRuntime(team.id, worker.id, (row) => {
-        if (row.last_report_at === now) return false;
-        row.last_report_at = now;
-        return true;
-      }, false);
-      const refreshedTeam = this.teamFromStore(team.id);
-      if (refreshedTeam) this.notifyChanged(refreshedTeam);
-    }
-    const wakeKind = sent.result === "started" ? "started" : sent.result === "steered" ? "steered" : "queued";
+      const report: TeamReport = {
+        id: newReportId(),
+        team_id: team.id,
+        worker_id: worker.id,
+        session_id: workerSessionId,
+        role: worker.role,
+        label: worker.label,
+        kind,
+        text: clean,
+        review: isReviewWorker(worker.role, worker.label),
+        status: "pending",
+        created_at: now,
+      };
+      data.reports.push(report);
+      if (data.reports.length > MAX_TEAM_REPORTS) {
+        // Keep unclaimed conclusions forever; only old claimed rows make room for new ones.
+        let excess = data.reports.length - MAX_TEAM_REPORTS;
+        data.reports = data.reports.filter((row) => {
+          if (excess > 0 && row.status === "claimed") {
+            excess -= 1;
+            return false;
+          }
+          return true;
+        });
+      }
+      if (kind === "report") {
+        worker.last_report_at = now;
+        worker.updated_at = now;
+      }
+      team.updated_at = now;
+      return { report: clone(report), team: clone(team) };
+    });
+    if (markExplicit && kind === "report") this.explicitReports.add(stored.report.worker_id);
+    this.notifyChanged(stored.team);
     return {
-      worker_id: worker.id,
+      worker_id: stored.report.worker_id,
       session_id: workerSessionId,
       kind,
-      queued: sent.result === "queued",
-      ...(sent.queueId ? { queued_message_id: sent.queueId } : {}),
-      wake_kind: wakeKind,
+      report_id: stored.report.id,
+      stored: true,
+      pending: true,
+      review: stored.report.review,
+    };
+  }
+
+  /** Conclusions stored for the active team whose Lead is `leadSessionId`; unclaimed only. */
+  listPendingReports(leadSessionId: string): PendingReportsPayload {
+    if (typeof leadSessionId !== "string" || leadSessionId.trim() === "") {
+      throw new TeamError(400, "session_id is required.", "team-invalid");
+    }
+    const team = this.requireOpenTeam(leadSessionId);
+    const read = this.readData();
+    if (read.error) throw new TeamError(500, `${read.error}; refusing to read the team store.`, "team-store-corrupt");
+    const reports = read.data.reports
+      .filter((report) => report.team_id === team.id && report.status === "pending")
+      .map((report) => clone(report));
+    return { team_id: team.id, reports, count: reports.length };
+  }
+
+  /**
+   * Claim stored conclusions for the Lead. Claiming marks them read and delivers each one once;
+   * repeating a claim is idempotent and never delivers a conclusion a second time. The Lead's own
+   * `claim_reports` tool passes `deliver: false` because its tool result is the delivery.
+   */
+  claimReports(
+    leadSessionId: string,
+    reportIds?: readonly string[],
+    opts: { deliver?: boolean } = {},
+  ): ClaimReportsReceipt {
+    if (typeof leadSessionId !== "string" || leadSessionId.trim() === "") {
+      throw new TeamError(400, "session_id is required.", "team-invalid");
+    }
+    let wanted: Set<string> | undefined;
+    if (reportIds !== undefined) {
+      if (!Array.isArray(reportIds) || reportIds.length > 200
+        || reportIds.some((id) => typeof id !== "string" || id.trim() === "")) {
+        throw new TeamError(400, "report_ids must be an array of at most 200 non-empty strings.", "team-invalid");
+      }
+      wanted = new Set(reportIds.map((id) => id.trim()));
+    }
+    const team = this.requireOpenTeam(leadSessionId);
+    const read = this.readData();
+    if (read.error) throw new TeamError(500, `${read.error}; refusing to change the team store.`, "team-store-corrupt");
+    const scoped = read.data.reports.filter((report) => report.team_id === team.id);
+    const selected = wanted ? scoped.filter((report) => wanted.has(report.id)) : scoped;
+    const pending = selected.filter((report) => report.status === "pending").map((report) => clone(report));
+    const already = selected.filter((report) => report.status === "claimed").map((report) => report.id);
+    const known = new Set(scoped.map((report) => report.id));
+    const missing = wanted ? [...wanted].filter((id) => !known.has(id)) : [];
+    const remaining = scoped.filter((report) => report.status === "pending").length - pending.length;
+    if (pending.length === 0) {
+      return { team_id: team.id, claimed: [], already_claimed: already, missing, pending_count: remaining, delivered: false };
+    }
+    const deliver = opts.deliver !== false;
+    if (deliver) {
+      const controller = this.deps.controller(team.lead_session_id);
+      if (!controller) throw new TeamError(409, "The Lead session is not available.", "lead-session-unavailable");
+      for (const report of pending) {
+        const prefixed = `${workerMessagePrefix(report.role, report.label)} ${report.text}`;
+        const sender: TeamMessageSender = {
+          workerId: report.worker_id,
+          sessionId: report.session_id,
+          role: report.role,
+          label: report.label,
+        };
+        const sent = controller.sendExternal(prefixed, { source: "worker", sender, mode: "queue" });
+        if (sent.result === "blocked") throw new TeamError(409, sent.error ?? "The Lead cannot receive the report.", "team-blocked");
+        if (sent.result === "empty") throw new TeamError(400, "A message is required.", "team-invalid");
+      }
+    }
+    const now = Date.now();
+    const claimed = mutateTeamStore(this.home, (data) => {
+      const current = data.teams.find((row) => row.id === team.id);
+      if (!current || current.status !== "active") throw new TeamError(409, "The team is no longer active.", "team-not-active");
+      const out: TeamReport[] = [];
+      for (const report of data.reports) {
+        if (report.team_id !== team.id || report.status !== "pending") continue;
+        if (wanted && !wanted.has(report.id)) continue;
+        report.status = "claimed";
+        report.claimed_at = now;
+        out.push(clone(report));
+      }
+      current.updated_at = now;
+      return out;
+    });
+    const refreshedTeam = this.teamFromStore(team.id) ?? team;
+    this.notifyChanged(refreshedTeam);
+    const afterRead = this.readData();
+    const pendingCount = afterRead.error
+      ? 0
+      : afterRead.data.reports.filter((report) => report.team_id === team.id && report.status === "pending").length;
+    return {
+      team_id: team.id,
+      claimed,
+      already_claimed: already,
+      missing,
+      pending_count: pendingCount,
+      delivered: deliver,
     };
   }
 
@@ -1507,7 +1658,7 @@ export class TeamService {
         else if (reply) report = `Worker stopped (${rawStatus}):\n${reply}`;
         else report = `Worker stopped (${rawStatus})${summary ? `: ${summary}` : "."}`;
         try {
-          this.deliverToLead(controller.id, report, "report", false);
+          this.storeLeadReport(controller.id, report, "report", false);
         } catch { /* the Worker's own status is already recorded */ }
       }
       this.afterRuntimeChange(team.id);
@@ -1791,8 +1942,12 @@ export class TeamService {
 
   readTeamsPayload(): { teams: TeamView[]; templates: Record<string, unknown>[]; builtin_templates: Record<string, unknown>[]; settings: TeamSettings; error?: string } {
     const read = this.readData();
+    const pending = new Map<string, number>();
+    for (const report of read.data.reports) {
+      if (report.status === "pending") pending.set(report.team_id, (pending.get(report.team_id) ?? 0) + 1);
+    }
     return {
-      teams: read.data.teams,
+      teams: read.data.teams.map((team) => ({ ...team, pending_reports_count: pending.get(team.id) ?? 0 })),
       templates: savedTeamsToJson(read.data.saved_teams),
       builtin_templates: this.builtinTemplatesPayload(read.data.settings),
       settings: read.data.settings,

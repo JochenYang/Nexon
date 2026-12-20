@@ -346,6 +346,9 @@ export const StepRow = memo(function StepRow({ item }: { item: ToolRow }) {
       >
         <span className="grid size-3.5 shrink-0 place-items-center"><StepIcon status={item.status} /></span>
         <span data-line className="min-w-0 max-w-[min(34rem,100%)] truncate text-caption">{line}</span>
+        {item.completed ? (
+          <span data-testid="step-completed" className="shrink-0 text-caption text-tertiary">{t("stepCompleted", { count: item.completed })}</span>
+        ) : null}
         {canOpen ? <RowTriangle open={open} /> : null}
         {review?.model ? (
           <span data-testid="review-model" className="min-w-0 shrink truncate text-caption text-tertiary">{review.model}</span>

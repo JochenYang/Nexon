@@ -11,6 +11,7 @@ export const TEAM_LEAD_TOOL_NAMES = [
   "send_to_worker",
   "interrupt_worker",
   "list_workers",
+  "claim_reports",
   "team_control",
 ] as const;
 
@@ -147,10 +148,32 @@ function listWorkersTool(): Record<string, unknown> {
     function: {
       name: "list_workers",
       description:
-        "Read the active team's members, status, role/label, model, directory/worktree and queue counts. Do not poll this to wait for Worker reports: reports arrive automatically.",
+        "Read the active team's members, status, role/label, model, directory/worktree, queue counts and the number of pending conclusions. Worker reports are stored as pending conclusions and are not in your context until you claim them with claim_reports.",
       parameters: {
         type: "object",
         properties: {},
+        additionalProperties: false,
+      },
+    },
+  };
+}
+
+function claimReportsTool(): Record<string, unknown> {
+  return {
+    type: "function",
+    function: {
+      name: "claim_reports",
+      description:
+        "Claim pending Worker conclusions (reports, questions and review conclusions) for this Lead. Conclusions are stored first and do not enter your context until you claim them with this tool or the person claims them in the team panel. Claiming returns the conclusion text and marks it read; repeating a claim is safe and never delivers the same conclusion twice.",
+      parameters: {
+        type: "object",
+        properties: {
+          report_ids: {
+            type: "array",
+            items: { type: "string" },
+            description: "Pending conclusion ids to claim; omit to claim every pending conclusion.",
+          },
+        },
         additionalProperties: false,
       },
     },
@@ -217,7 +240,7 @@ function sendToLeadTool(): Record<string, unknown> {
     function: {
       name: "send_to_lead",
       description:
-        "Send a report, question or progress note from this Worker to its Lead. kind report marks this turn's report as sent so the automatic final report is not duplicated; question and progress do not suppress the automatic final report. A Worker cannot create teams, create Workers or end a team; it finishes by reporting through this tool or ending its turn (the final reply is reported automatically).",
+        "Send a report, question or progress note from this Worker to its Lead. The conclusion is stored first and delivered to the Lead only when the Lead explicitly claims it; unclaimed conclusions are not in the Lead's context. kind report marks this turn's report as sent so the automatic final report is not duplicated; question and progress do not suppress the automatic final report. A Worker cannot create teams, create Workers or end a team; it finishes by reporting through this tool or ending its turn (the final reply is stored automatically for the Lead to claim).",
       parameters: {
         type: "object",
         properties: {
@@ -254,7 +277,7 @@ function readLeadTool(): Record<string, unknown> {
 }
 
 export function teamLeadToolDefinitions(): unknown[] {
-  return [startTeamTool(), createWorkersTool(), sendToWorkerTool(), interruptWorkerTool(), listWorkersTool(), teamControlTool()];
+  return [startTeamTool(), createWorkersTool(), sendToWorkerTool(), interruptWorkerTool(), listWorkersTool(), claimReportsTool(), teamControlTool()];
 }
 
 export function teamWorkerToolDefinitions(): unknown[] {

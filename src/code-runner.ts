@@ -15,6 +15,8 @@ import { spawn } from "node:child_process";
 const ALLOWED_TOOLS = new Set(["read", "grep", "find", "write", "edit"]);
 const MAX_CODE_CHARS = 60_000;
 const MAX_OUTPUT_CHARS = 60_000;
+/** How large a value the child forwards before shortening; the full value still becomes an artifact. */
+const MAX_VALUE_CHARS = 200_000;
 const MAX_LOG_LINES = 200;
 const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_TIMEOUT_MS = 300_000;
@@ -75,7 +77,7 @@ const setup = new vm.Script(\`
   globalThis.__nexonFormat = (value) => (value === undefined ? "" : fmt(value));
   globalThis.__nexonClip = (value) => {
     const text = String(value);
-    return text.length > ${MAX_OUTPUT_CHARS} ? text.slice(0, ${MAX_OUTPUT_CHARS}) + " … (output truncated)" : text;
+    return text.length > ${MAX_VALUE_CHARS} ? text.slice(0, ${MAX_VALUE_CHARS}) + " … (output truncated)" : text;
   };
   globalThis.__nexonFormatError = (err) => (err && err.stack ? String(err.stack).slice(0, 4000) : String(err));
   return { tools, console };
@@ -147,6 +149,63 @@ rl.on("line", (line) => {
 });
 `;
 
+/** Cut the middle out of a string, keeping its beginning and end, and say how much went. */
+function keepEnds(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const room = Math.max(40, maxChars - 60);
+  const head = Math.ceil(room * 0.6);
+  const tail = room - head;
+  const omitted = text.length - head - tail;
+  return `${text.slice(0, head)}…[${omitted} chars omitted]… (output truncated)${tail > 0 ? text.slice(-tail) : ""}`;
+}
+
+/**
+ * Shorten a value that is too large to inline while keeping its shape: a long string keeps its
+ * beginning and end and says how many characters went, an array keeps its first and last items,
+ * an object keeps its first and last keys, and nesting deeper than four levels is folded. The
+ * result is bounded by `maxChars`; what does not fit as text is cut the same way.
+ */
+export function shortenStructured(value: string, maxChars = MAX_OUTPUT_CHARS): string {
+  if (value.length <= maxChars) return value;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return keepEnds(value, maxChars);
+  }
+  if (parsed === null || typeof parsed !== "object") return keepEnds(value, maxChars);
+  const stringCap = Math.max(80, Math.min(2000, Math.floor(maxChars / 8)));
+  const walk = (node: unknown, depth: number): unknown => {
+    if (typeof node === "string") return keepEnds(node, stringCap);
+    if (node === null || typeof node !== "object") return node;
+    if (depth >= 4) return Array.isArray(node) ? `[… ${node.length} nested items folded …]` : "[… nested object folded …]";
+    if (Array.isArray(node)) {
+      if (node.length <= 6) return node.map((item) => walk(item, depth + 1));
+      const first = node.slice(0, 2).map((item) => walk(item, depth + 1));
+      const last = node.slice(-2).map((item) => walk(item, depth + 1));
+      return [...first, `…[${node.length - 4} items omitted]…`, ...last];
+    }
+    const keys = Object.keys(node);
+    if (keys.length <= 6) {
+      const out: Record<string, unknown> = {};
+      for (const key of keys) out[key] = walk((node as Record<string, unknown>)[key], depth + 1);
+      return out;
+    }
+    const out: Record<string, unknown> = {};
+    for (const key of keys.slice(0, 3)) out[key] = walk((node as Record<string, unknown>)[key], depth + 1);
+    out[`…[${keys.length - 6} keys omitted]…`] = true;
+    for (const key of keys.slice(-3)) out[key] = walk((node as Record<string, unknown>)[key], depth + 1);
+    return out;
+  };
+  let text: string;
+  try {
+    text = JSON.stringify(walk(parsed, 0));
+  } catch {
+    return keepEnds(value, maxChars);
+  }
+  return text.length > maxChars ? keepEnds(text, maxChars) : text;
+}
+
 export interface CodeRunOptions {
   workdir: string;
   /** Runs one inner tool call under the session's normal path/policy rules. */
@@ -159,6 +218,10 @@ export interface CodeRunOptions {
 export interface CodeRunResult {
   ok: boolean;
   text: string;
+  /** Sub-calls the program finished successfully, in order; a failed run names them so they are not redone. */
+  completed?: string[];
+  /** The result value before shortening, when it was too large to inline; the full text to keep as an artifact. */
+  full?: string;
 }
 
 /** Reads the `code` tool arguments; the code is required and bounded. */
@@ -230,6 +293,12 @@ export async function runCodeProgram(code: string, options: CodeRunOptions): Pro
     let stderr = "";
     let logs: string[] = [];
     let result: { ok: boolean; value?: string; error?: string } | null = null;
+    /** Inner calls that already finished successfully: a later failure must not make them run again. */
+    const completed: string[] = [];
+    const completedText = (): string => completed.length === 0
+      ? ""
+      : `\n[completed] ${completed.length} sub-call(s) already done; do not redo them:\n${completed.map((row) => `- ${row}`).join("\n")}`;
+    const withCompleted = (text: string): string => `${text}${completedText()}`;
     const finish = (value: CodeRunResult): void => {
       if (settled) return;
       settled = true;
@@ -237,22 +306,29 @@ export async function runCodeProgram(code: string, options: CodeRunOptions): Pro
       options.signal?.removeEventListener("abort", onAbort);
       if (!runAbort.signal.aborted) runAbort.abort();
       try { child.kill(); } catch { /* gone */ }
-      resolve(value);
+      resolve(completed.length > 0 && !value.ok ? { ...value, text: withCompleted(value.text), completed: [...completed] } : value);
     };
     const timer = setTimeout(() => finish({ ok: false, text: `[code] the program did not finish within ${Math.round(timeoutMs / 1000)}s and was stopped.` }), timeoutMs);
     const onAbort = (): void => finish({ ok: false, text: "[code] the turn was interrupted; the program was stopped." });
     options.signal?.addEventListener("abort", onAbort, { once: true });
 
     const format = (): CodeRunResult => {
-      const parts: string[] = [];
-      if (result?.ok) parts.push("[code] done");
-      else parts.push(`[code] failed: ${result?.error ?? "the program ended without a result"}`);
-      if (logs.length > 0) parts.push(`[console]\n${logs.join("\n")}`);
+      const head: string[] = [];
+      if (result?.ok) head.push("[code] done");
+      else head.push(`[code] failed: ${result?.error ?? "the program ended without a result"}`);
+      if (logs.length > 0) head.push(`[console]\n${logs.join("\n")}`);
+      const tail = result?.ok ? [] : [completedText().trim()].filter(Boolean);
       const value = result?.value ?? "";
-      if (value) parts.push(`[result]\n${value}`);
-      let text = parts.join("\n");
-      if (text.length > MAX_OUTPUT_CHARS) text = `${text.slice(0, MAX_OUTPUT_CHARS)}\n… (output truncated)`;
-      return { ok: Boolean(result?.ok), text };
+      const build = (shown: string): string => [...head, ...(shown ? [`[result]\n${shown}`] : []), ...tail].join("\n");
+      let text = build(value);
+      let full: string | undefined;
+      if (text.length > MAX_OUTPUT_CHARS) {
+        full = text;
+        const room = Math.max(1000, MAX_OUTPUT_CHARS - (text.length - value.length) - 80);
+        text = build(value ? shortenStructured(value, room) : "");
+        if (text.length > MAX_OUTPUT_CHARS) text = keepEnds(text, MAX_OUTPUT_CHARS);
+      }
+      return { ok: Boolean(result?.ok), text, ...(full ? { full } : {}) };
     };
 
     const handleLine = (line: string): void => {
@@ -271,6 +347,11 @@ export async function runCodeProgram(code: string, options: CodeRunOptions): Pro
           return;
         }
         void options.runTool(name, msg.args ?? {}, runAbort.signal).then((outcome) => {
+          if (outcome.ok) {
+            let args = "";
+            try { args = JSON.stringify(msg.args ?? {}).slice(0, 120); } catch { args = "?"; }
+            completed.push(`${name}(${args})`);
+          }
           try { child.stdin?.write(`${JSON.stringify({ id, ok: outcome.ok, text: outcome.text, ...(outcome.ok ? {} : { error: outcome.text }) })}\n`); } catch { /* closed */ }
         }).catch((err: unknown) => {
           try { child.stdin?.write(`${JSON.stringify({ id, ok: false, error: err instanceof Error ? err.message : String(err) })}\n`); } catch { /* closed */ }

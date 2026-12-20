@@ -181,6 +181,15 @@ The composer's mode menu decides what happens before a bash command runs:
 | Autonomous | allowed | asks first | runs on its own | refused |
 | Full access | allowed | runs on its own | runs on its own | refused |
 
+Plan mode also locks the conversation itself: retract and the message edit it restores are refused
+with `code: "plan-locked"`, and a plan-mode turn that changes the `todo` block but ends with plain
+text (no `present_plan` card) is submitted to the reviewer automatically. A plan card approval is
+persisted per session in `<session>/plan.json` (`id`, `title`, `body`, `steps`, `status`) through
+`POST /api/sessions/:id/plan` and exposed as `state.plan`; the snapshot survives a restart, is
+replaced by the next approval/revise/dismiss, and is removed by `action: "clear"` (leaving plan
+mode keeps it, so the implementation turn in another mode still receives the exact immutable plan
+text and the stop-and-report instruction).
+
 Full access is the mode that stops asking, and it asks nothing: a command whose write location
 cannot be read from its text — an interpreter, a package script, a build tool — runs there too, and
 may write anywhere the person's own account can. What the text itself shows stays refused: a change
@@ -358,6 +367,20 @@ request the run itself acts on: the card says stopped only once the run has said
 no process is ever ended by a number taken from a registration, which is a file a command can
 write.
 
+### Agent Teams
+
+Persistent Workers report to their Lead through `send_to_lead` or the automatic final reply for
+their turn. The report is a conclusion stored in `teams.json` first, with its Worker, kind, role,
+label, review flag and text; it is not appended to the Lead's conversation or queued onto its
+controller until the Lead explicitly claims it. A conclusion is claimed through the Lead tool
+`claim_reports` (the tool result is the delivery, and repeating a claim delivers nothing twice) or
+through `POST /api/teams/reports/claim`, which marks the stored rows claimed and sends each claimed
+conclusion to the Lead once; `GET /api/teams/reports?session_id=<lead>` lists pending conclusions.
+Stored pending conclusions survive a restart, reports from review/verification/audit Workers use
+the same stored-then-claimed gate, and the team payload carries `pending_reports_count` for the
+Team panel's pending-conclusion banner and claim action. The endpoint follows the service's normal
+token check; claim in plan mode is denied like sending.
+
 ### Background tasks
 
 `bash` takes `run_in_background: true` for long-running commands (dev servers, watchers). It starts
@@ -409,6 +432,21 @@ tool arguments assemble exactly once. `streamMaxRetries` (default 3) caps reconn
 a `retry` event is emitted for observability. If nothing was collected after all retries, the
 last error is thrown.
 
+**Retry waits.** A retry's wait is taken in one priority: a millisecond header
+(`retry-after-ms`), then `Retry-After` seconds or an HTTP date, then a natural-language hint in the
+error body, and only for a rate limit the rate-limit reset headers; a server-specified wait is
+capped. `x-should-retry: false` vetoes the retry. Time spent waiting for the network is counted in
+its own window and does not spend the retry budget; a timer that fires far past its delay (the
+system slept) resets the window. Every adapter emits a `retry` event carrying the wait and its
+source, and the conversation shows a line naming that source or "waiting for the network".
+
+**Output limit.** A reply cut at the model's output limit is asked to continue from where it
+stopped, keeping the text that arrived; when the cut happened while writing a tool call, the
+unfinished call is dropped and the model is asked to send it again in full — a half-written call is
+never run. Continuations are counted for the whole turn (not per tool round) and fail the turn
+explicitly after three; each recovery is reported on the event stream and as a note saying which of
+the two cases happened.
+
 **Context compaction.** On a context-overflow API error, the harness compacts the transcript
 and retries the model call (up to `compactionMaxAttempts`, default 2). Compaction keeps the
 system message and the last `compactionKeepRecent` (default 12) items intact, serializes older
@@ -443,6 +481,15 @@ offset and answers with the next offset and whether more remains; the conversati
 open the file or read it on in place. When the folder refuses the write, the result degrades to a
 head-and-tail preview and nothing is lost. `tool_inline_limit` (Settings → Tools) sets the limit
 in bytes; empty means each tool's own default.
+
+**Code mode results.** The `code` tool's program runs the file and search tools as plain functions
+in a child process. Each sub-call that finishes successfully is recorded; when the program fails,
+times out or is stopped, the result lists those completed sub-calls so the model does not run them
+again. A result larger than the inline cap is shortened by shape — long strings keep their ends
+with the omitted count, arrays keep their first and last items, objects their first and last keys,
+and deep nesting is folded — while the full value goes through the artifact path (receipt included)
+for bounded reading; a result within the cap is unchanged. The tool row shows how many sub-calls
+were already done.
 
 **What a summary keeps.** A compaction's summary carries the commands worth reusing and the dead
 ends already ruled out as their own sections, with credential values redacted and images reduced

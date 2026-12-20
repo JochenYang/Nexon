@@ -196,6 +196,8 @@ export interface SessionState {
   skills?: number;
   /** The plan the model keeps in its replies; empty until it states one. */
   todos?: { id: string; title: string; status: "pending" | "in-progress" | "completed" | "cancelled" }[];
+  /** The plan card snapshot kept for this conversation; null when none was approved. */
+  plan?: PlanSnapshot | null;
   /** The objective this conversation works toward across turns; null when none is set. */
   goal?: GoalState | null;
   /** The global SSH connection this conversation runs through; null on this computer. */
@@ -219,9 +221,20 @@ export interface SessionState {
   injection?: { added: number; total: number; full: boolean; addedEntries: string[]; entries: string[] };
 }
 
+/** The session's persisted plan snapshot: the latest plan card decision. */
+export interface PlanSnapshot {
+  id: string;
+  title: string;
+  summary?: string;
+  body: string;
+  steps?: string[];
+  status: "approved" | "revise" | "dismissed";
+  approvedAt?: number;
+  updatedAt: number;
+}
+
 /** Team membership of one session. A Lead has `role: "lead"`; a Worker names its team and lead. */
-export interface TeamLink {
-  team_id: string;
+export interface TeamLink {  team_id: string;
   role: "lead" | "worker";
   lead_session_id?: string;
   worker_id?: string;
@@ -310,6 +323,25 @@ export interface TeamView {
   created_at: number;
   updated_at: number;
   workers: TeamWorkerView[];
+  /** Stored conclusions waiting for the Lead to claim them. */
+  pending_reports_count?: number;
+}
+
+export type TeamReportKind = "report" | "question" | "progress";
+
+export interface TeamReport {
+  id: string;
+  team_id: string;
+  worker_id: string;
+  session_id: string;
+  role: string;
+  label: string;
+  kind: TeamReportKind;
+  text: string;
+  review: boolean;
+  status: "pending" | "claimed";
+  created_at: number;
+  claimed_at?: number;
 }
 
 export interface TeamsPayload {
@@ -1077,6 +1109,16 @@ export const api = {
   ) => request<{ ok: boolean }>(`/api/sessions/${id}/ask`, { id: askId, answers, cancelled }),
   config: (id: string, key: string, value: unknown) =>
     request<{ state: SessionState }>(`/api/sessions/${id}/config`, { key, value }),
+  /** Approves, revises, dismisses or clears the session's plan snapshot. */
+  plan: (
+    id: string,
+    action: "approve" | "revise" | "dismiss" | "clear",
+    plan?: { id: string; title: string; summary?: string; body: string; steps?: string[] },
+  ) =>
+    request<{ ok: true; plan: PlanSnapshot | null; state: SessionState }>(
+      `/api/sessions/${encodeURIComponent(id)}/plan`,
+      { action, ...(plan ? { plan } : {}) },
+    ),
   title: (id: string, title: string) => request<{ state: SessionState }>(`/api/sessions/${id}/title`, { title }),
   flag: (id: string, name: "pinned" | "archived", on: boolean) =>
     request<{ state: SessionState }>(`/api/sessions/${id}/flag`, { name, on }),
@@ -1292,6 +1334,25 @@ export const api = {
     }),
   saveTeamSettings: (settings: TeamSettings) =>
     request<{ ok: true; settings: TeamSettings }>("/api/teams/settings", { settings }, "PUT"),
+  /** Stored Worker conclusions not yet claimed by this Lead. */
+  pendingTeamReports: (sessionId: string) =>
+    request<{ team_id: string; reports: TeamReport[]; count: number }>(
+      `/api/teams/reports?session_id=${encodeURIComponent(sessionId)}`,
+    ),
+  /** Claim pending conclusions: the Lead receives each once and it stops counting as pending. */
+  claimTeamReports: (sessionId: string, reportIds?: string[]) =>
+    request<{
+      ok: true;
+      team_id: string;
+      claimed: TeamReport[];
+      already_claimed: string[];
+      missing: string[];
+      pending_count: number;
+      delivered: boolean;
+    }>("/api/teams/reports/claim", {
+      session_id: sessionId,
+      ...(reportIds?.length ? { report_ids: reportIds } : {}),
+    }),
   saveTeamTemplates: (templates: Array<{ id?: string; name: string; revision?: number; command?: string; description?: string; members: TeamWorkerSpec[] }>) =>
     request<{ ok: true; templates: SavedTeamView[] }>("/api/teams/templates", { templates }, "PUT"),
   exportTeamTemplates: () =>

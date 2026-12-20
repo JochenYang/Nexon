@@ -2270,6 +2270,14 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   // The assistant's fixed entry point: the one session, created on first use. Safe on every load.
   if (parts.join("/") === "api/assistant") return json(res, 200, hub.assistant());
   if (parts.join("/") === "api/teams") return json(res, 200, hub.teams.readTeamsPayload());
+  if (parts.join("/") === "api/teams/reports") {
+    try {
+      return json(res, 200, hub.teams.listPendingReports(q.get("session_id") ?? ""));
+    } catch (err) {
+      if (err instanceof TeamError) return json(res, err.status, { ok: false, error: err.message, code: err.code, ...err.extra });
+      throw err;
+    }
+  }
   if (parts.join("/") === "api/teams/templates/export") {
     try {
       return json(res, 200, hub.teams.exportTemplates());
@@ -2704,6 +2712,17 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       }
       throw err;
     }
+  }
+
+  if (parts.join("/") === "api/teams/reports/claim") {
+    return teamReply(() => {
+      const sessionId = teamText(data.session_id, "session_id");
+      if (data.report_ids !== undefined && (!Array.isArray(data.report_ids) || data.report_ids.length > 200
+        || data.report_ids.some((id: unknown) => typeof id !== "string" || id.trim() === ""))) {
+        throw new TeamError(400, "report_ids must be an array of at most 200 non-empty strings.", "team-invalid");
+      }
+      return { ...hub.teams.claimReports(sessionId, Array.isArray(data.report_ids) ? data.report_ids as string[] : undefined) };
+    });
   }
 
   if (parts.join("/") === "api/teams/start") {
@@ -3741,6 +3760,14 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     }
     if (action === "approve") {
       return json(res, 200, { ok: c.approve(String(data.id ?? ""), data.allow === true) });
+    }
+    if (action === "plan") {
+      const planAction = data.action;
+      if (planAction !== "approve" && planAction !== "revise" && planAction !== "dismiss" && planAction !== "clear") {
+        return json(res, 400, { ok: false, code: "plan-invalid", error: "The plan action must be approve, revise, dismiss or clear." });
+      }
+      const result = c.actOnPlan(planAction, data.plan);
+      return json(res, result.ok ? 200 : 400, result);
     }
     if (action === "ask") {
       const id = typeof data.id === "string" ? data.id : "";

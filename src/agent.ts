@@ -5,7 +5,7 @@ import { RUNTIME_PROMPT, memoryContextText, AGENT_TOOL, AGENT_TOOL_NAME, GOAL_TO
 import type { BackgroundTaskManager } from "./tasks.js";
 import { environmentContextText } from "./environment.js";
 import { instructionContextText } from "./instructions.js";
-import { parseCodeArguments, runCodeProgram } from "./code-runner.js";
+import { parseCodeArguments, runCodeProgram, shortenStructured } from "./code-runner.js";
 import { addGoalUsage, budgetMessage, clearGoal, editGoal, goalBlock, goalBudgetReached, markGoalStopped, readGoal, sanitizeLimits, setGoalPaused, writeGoal } from "./goal.js";
 import { loadConfig, newMeta, costOf, statusLine } from "./config.js";
 import { FallbackProvider, OpenAIChatProvider, OpenAIJsonProvider, type Provider } from "./provider.js";
@@ -52,6 +52,7 @@ import type { BrowserBridge } from "./tools/browser.js";
 import { isReadOnlyToolCall } from "./policy.js";
 import { websearchEnabled } from "./tools/search/config.js";
 import type { Config, ChatMessage, ContentPart, Meta, ModelReply, RequestPrefix, RunResult, ToolCall, Usage } from "./types.js";
+import { approvedPlanContextText, readPlanSnapshot } from "./plan-snapshot.js";
 import type { MemoryScope, } from "./memory.js";
 import { MemoryStore, redactSecrets } from "./memory.js";
 import { artifactReceiptText, artifactFailureText, writeArtifact, type ArtifactReceipt } from "./artifacts.js";
@@ -249,6 +250,12 @@ export interface AgentOptions {
   renderWidget?: boolean;
   /** The conversation's background tasks (bash run_in_background); enables the `task` tool. */
   tasks?: BackgroundTaskManager;
+  /**
+   * The session's permission mode, read at turn time. Used to tell plan mode from the modes that
+   * may write, so a text-only plan change is reviewed and approved plans are immutable. Absent is
+   * treated as a non-plan mode.
+   */
+  permissionMode?: () => string;
   /**
    * What the last injected state of this conversation already carried: the memory entries and the
    * team block the model has been told about. Null means nothing was delivered yet, so the next
@@ -957,6 +964,11 @@ export class Agent {
   /** The tool list built with those settings; rebuilt when the loaded set or the model changes. */
   private toolsCache: { key: string; value: unknown[] } | null = null;
   /** The plan as of the last reply that carried a valid ```todo block. */  private currentTodos: TodoItem[] = [];
+  /** The session's permission mode, asked at turn time; defaults to a mode that is not plan. */
+  private readonly permissionMode: () => string;
+  /** Whether the current plan-mode turn changed the plan block and called `present_plan`. */
+  private planChangedThisTurn = false;
+  private presentPlanCalledThisTurn = false;
   /** Files this session successfully read or changed, newest first; restored after a fold. */
   private recentFiles: RecentFile[] = [];
   /**
@@ -1745,6 +1757,7 @@ export class Agent {
     this.askHandler = opts.ask;
     this.renderWidgetEnabled = opts.renderWidget === true;
     this.backgroundTasks = opts.tasks;
+    this.permissionMode = opts.permissionMode ?? (() => "confirm");
     this.injectionBaseline = opts.injectionBaseline ?? null;
     this.onInjectionBaseline = opts.onInjectionBaseline;
     this.skillSearch = opts.skillSearch ?? null;
@@ -2025,14 +2038,26 @@ export class Agent {
 
   /**
    * Adopt the plan of one assistant reply. A reply with no block, or with one
-   * that does not parse, changes nothing and says nothing.
+   * that does not parse, changes nothing and says nothing. Returns whether the
+   * plan actually changed, which plan mode uses to require a review.
    */
-  private adoptTodos(content: string | null): void {
-    if (typeof content !== "string") return;
+  private adoptTodos(content: string | null): boolean {
+    if (typeof content !== "string") return false;
     const todos = parseTodoBlock(content);
-    if (!todos) return;
+    if (!todos) return false;
+    const changed = JSON.stringify(todos) !== JSON.stringify(this.currentTodos);
     this.currentTodos = todos;
     this.observe("todo", { todos });
+    return changed;
+  }
+
+  /** Whether the session is in plan mode right now. */
+  private inPlanMode(): boolean {
+    try {
+      return this.permissionMode() === "plan";
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -2417,6 +2442,7 @@ export class Agent {
       // External pages this call read (websearch hits, a fetched URL), for the turn's source list.
       ...(result.sources?.length ? { sources: result.sources } : {}),
     });
+    if (builtin && tc.name === "present_plan" && result.ok) this.presentPlanCalledThisTurn = true;
     await this.hooks.postTool?.(label, tc.name, result.text, result.ok);
     let content: ChatMessage["content"] = result.text;
     if (result.parts?.length) {
@@ -2546,15 +2572,6 @@ export class Agent {
         }
         const innerLabel = describeToolCall(name, args);
         const target = this.localFileTarget(name, args);
-        if (target && (name === "write" || name === "edit") && this.readBeforeWriteEnabled()) {
-          const verdict = this.readLedger.check(target.absolute);
-          if (verdict !== "ok") {
-            const text = verdict === "unread"
-              ? `[${name}] ${target.relative}: this file has not been read in this session; read it before overwriting it. / 这个文件本会话还没读过，请先读一遍再写入。`
-              : `[${name}] ${target.relative}: this file changed since it was read in this session; read it again before overwriting it. / 读后已被改动，请重新读一遍再写入。`;
-            return { ok: false, text };
-          }
-        }
         if (this.hooks.preTool) {
           const verdict = await this.hooks.preTool(innerLabel, name);
           if (verdict.blocked) return { ok: false, text: `[nexon] ${name} not run: a hook blocked it${verdict.reason ? `: ${verdict.reason}` : ""}` };
@@ -2602,10 +2619,17 @@ export class Agent {
       },
     });
     await this.hooks.postTool?.(label, tc.name, outcome.text, outcome.ok);
+    // The code tool's large result goes through the same artifact path as any other tool result,
+    // so a shortened reply keeps its receipt and the whole value stays readable in pieces.
+    const stored = outcome.full ?? outcome.text;
+    const cut = this.cutToolOutput(stored, tc.id, "code");
+    const content = cut.artifact ? `${cut.text}\n[code] shortened result:\n${outcome.text}` : outcome.text;
     this.observe("tool_end", {
-      name: tc.name, args: card, output: outcome.text, ok: outcome.ok, status: outcome.ok ? "ok" : "error",
+      name: tc.name, args: card, output: content, ok: outcome.ok, status: outcome.ok ? "ok" : "error",
+      ...(cut.artifact ? { artifact: cut.artifact } : {}),
+      ...(outcome.completed?.length ? { completed: outcome.completed.length } : {}),
     });
-    return { role: "tool", tool_call_id: tc.id, content: outcome.text };
+    return { role: "tool", tool_call_id: tc.id, content };
   }
 
   /**
@@ -2959,7 +2983,11 @@ export class Agent {
       ? environmentContextText({ workdir: ssh.remoteCwd, remote: ssh.alias })
       : environmentContextText({ workdir: this.cfg.workdir });
     const plan = this.turnInjection ?? this.injectionPlan();
-    return [environment, instructionContextText(this.instructionFiles), this.injectionMemoryText(plan)].filter(Boolean).join("\n\n");
+    // An approved plan is immutable context for every later turn: the exact snapshot text travels
+    // with the turn so the implementation cannot silently rewrite it.
+    const snapshot = readPlanSnapshot(this.sessionDir);
+    const approvedPlan = snapshot ? approvedPlanContextText(snapshot) : "";
+    return [environment, approvedPlan, instructionContextText(this.instructionFiles), this.injectionMemoryText(plan)].filter(Boolean).join("\n\n");
   }
   /**
    * Hand a task to a fresh-context sub-agent and bring its report back. The child runs in this
@@ -3433,16 +3461,49 @@ export class Agent {
     if (settings.review_mode !== "auto") return null;
     const model = typeof settings.review_model === "string" ? settings.review_model.trim() : "";
     if (!model) return null;
-    const card = { description: kind === "final" ? "automatic review before delivery" : "automatic periodic review" };
+    return this.runAutomaticReviewer(
+      kind,
+      { description: kind === "final" ? "automatic review before delivery" : "automatic periodic review" },
+      signal,
+    );
+  }
+
+  /**
+   * A plan-mode turn that changed the plan block and ended with plain text (no `present_plan`
+   * card) submits the change for review on its own, so the change cannot silently take effect.
+   * This is mandatory safety rather than the optional `review_mode` gate: it runs whenever a
+   * reviewer model is configured, and an unavailable reviewer is still shown as a review step.
+   */
+  private async reviewPlanChange(signal?: AbortSignal): Promise<ReviewResult | null> {
+    if (signal?.aborted) return null;
+    if (this.allowedTools !== null || this.depth !== 0 || this.sideBranch) return null;
+    return this.runAutomaticReviewer("final", { description: "automatic review of a plan change" }, signal);
+  }
+
+  /** One automatic reviewer call shared by the optional final/periodic gate and plan changes. */
+  private async runAutomaticReviewer(
+    kind: "periodic" | "final",
+    card: { description: string },
+    signal?: AbortSignal,
+  ): Promise<ReviewResult | null> {
+    const settings = loadSettings(this.home);
+    const model = typeof settings.review_model === "string" ? settings.review_model.trim() : "";
     let profile: { provider: Provider; cfg: Config; seesImages: boolean; maxChars?: number; providerId: string };
     try {
       const found = this.reviewerProfile();
-      if (!found) return null;
+      if (!found) {
+        const text = "model_unavailable: no reviewer model is set in settings";
+        const review = reviewSummary({ ok: false, clear: false, text: "", unavailable: "model_unavailable" },
+          { model: model || "unset", durationMs: 0 });
+        this.observe("tool_start", { name: REVIEW_TOOL_NAME, args: card });
+        this.observe("tool_end", { name: REVIEW_TOOL_NAME, args: card, output: text, ok: false, status: "error", review });
+        return { ok: false, clear: false, text, unavailable: "model_unavailable" };
+      }
       profile = found;
     } catch (error) {
       const text = `model_unavailable: ${error instanceof Error ? error.message : String(error)}`;
       const review = reviewSummary({ ok: false, clear: false, text: "", unavailable: "model_unavailable" },
-        { model: model, durationMs: 0 });
+        { model: model || "unset", durationMs: 0 });
       this.observe("tool_start", { name: REVIEW_TOOL_NAME, args: card });
       this.observe("tool_end", { name: REVIEW_TOOL_NAME, args: card, output: text, ok: false, status: "error", review });
       return { ok: false, clear: false, text, unavailable: "model_unavailable" };
@@ -3992,7 +4053,9 @@ export class Agent {
       } catch {
         // The artifact is the authoritative copy; the legacy path is only for older readers.
       }
-      const preview = redactSecrets(truncateMiddle(value, Math.min(400, limit)).text);
+      const preview = redactSecrets(toolName === "code"
+        ? shortenStructured(value, Math.min(400, limit))
+        : truncateMiddle(value, Math.min(400, limit)).text);
       return {
         text: `${artifactReceiptText(receipt, path.basename(this.sessionDir), legacyPath)}\n[nexon] bounded preview: ${preview}`,
         artifact: receipt,
@@ -4494,6 +4557,8 @@ export class Agent {
     // stop or silence this one. What was seen stays seen (command shapes are per session).
     this.progress.reset();
     this.meta.emptyReplies = 0;
+    this.planChangedThisTurn = false;
+    this.presentPlanCalledThisTurn = false;
     // Tool settings are read once per turn, like the other per-turn settings.
     this.toolSettingsCache = null;
     this.toolsCache = null;
@@ -4559,6 +4624,8 @@ export class Agent {
     /** Automatic review: tool rounds since the last periodic review, and concern follow-ups this turn. */
     let roundsSinceReview = 0;
     let reviewFollowUps = 0;
+    /** Output-limit continuations this turn: counted for the whole turn, not per tool round. */
+    let outputLimitRecoveries = 0;
     // Whether the loop would make another call once the one in flight has been counted: both
     // limits are checked at its top. A message put into the conversation with no call to read it
     // would get no answer, so it is left unread for the caller to pass on.
@@ -4628,8 +4695,6 @@ export class Agent {
         let offeredTools: unknown[] = [];
         let reply;
         let compactedThisCall = 0;
-        /** How many times this call has already been asked to continue after the output limit. */
-        let recoveries = 0;
         /** What the next request's prefix is, against the request sent before it. */
         let prefixInfo: { prefix: RequestPrefix; prefixDiff: string | null } = { prefix: "first", prefixDiff: null };
         /** When the answer of the attempt that answered began and ended, from `t0`. */
@@ -4809,7 +4874,7 @@ export class Agent {
             // The provider cut this reply at the model's output limit. Keep what arrived and ask
             // for the rest rather than failing the turn over an answer that was almost whole.
             if (reply.cut === "output-limit") {
-              if (recoveries >= OUTPUT_LIMIT_MAX_RECOVERIES) {
+              if (outputLimitRecoveries >= OUTPUT_LIMIT_MAX_RECOVERIES) {
                 // Three continuations did not produce a whole reply either: stop and say so, with
                 // whatever the last attempt wrote, instead of pretending a cut reply is an answer.
                 const partial = String(reply.content ?? "").trim();
@@ -4822,8 +4887,8 @@ export class Agent {
                 this.writeResultReport("failed", stoppedReply);
                 return { reply: stoppedReply, meta: this.meta, status: "error" };
               }
-              recoveries += 1;
-              this.recoverFromOutputLimit(reply, recoveries);
+              outputLimitRecoveries += 1;
+              this.recoverFromOutputLimit(reply, outputLimitRecoveries);
               // The conversation the next attempt sends is the one a refused edit must return to.
               accepted = this.transcript.snapshot();
               continue;
@@ -4980,7 +5045,7 @@ export class Agent {
           if (reply.nativeModel) assistant.nativeModel = reply.nativeModel;
         }
         this.transcript.append(assistant);
-        this.adoptTodos(reply.content);
+        if (this.adoptTodos(reply.content)) this.planChangedThisTurn = true;
 
         if (reply.toolCalls.length === 0) {
           // A message the person sent while this answer was being written has not been read. The
@@ -4999,7 +5064,34 @@ export class Agent {
           // Automatic mode: before a reply is delivered, the reviewer reads the conversation. Only
           // CONCERNS turns it back into another turn; NO_CONCERNS, an unavailable reviewer or a
           // finished/budget-exhausted goal lets the reply through. A turn is not held back more than twice.
-          if (roomForAnotherCall()
+          let planReviewAttempted = false;
+          if (this.inPlanMode() && this.planChangedThisTurn && !this.presentPlanCalledThisTurn
+            && roomForAnotherCall() && !goalBudgetBlocked() && reviewFollowUps < AUTO_REVIEW_MAX_FOLLOW_UPS) {
+            planReviewAttempted = true;
+            const reviewed = await this.reviewPlanChange(controller.signal);
+            if (controller.signal.aborted) {
+              this.observe("interrupted", {});
+              this.writeResultReport("interrupted", finalReply || lastReply);
+              return { reply: finalReply || lastReply, meta: this.meta, status: "interrupted" };
+            }
+            if (reviewed?.ok && !reviewed.clear) {
+              const note = reviewerAdvice("final", reviewed.text);
+              const approxAdded = Math.ceil(note.length / 3);
+              const overWindowWithoutCompaction = !autoCompact
+                && this.cfg.contextWindow > 0
+                && this.contextTokens() + approxAdded >= this.cfg.contextWindow;
+              if (!overWindowWithoutCompaction) {
+                reviewFollowUps += 1;
+                if (reply.content) lastReply = reply.content;
+                this.transcript.append({ role: "user", content: note });
+                this.meta.turn++;
+                this.transcript.save();
+                continue;
+              }
+            }
+          }
+          if (!planReviewAttempted
+            && roomForAnotherCall()
             && !goalBudgetBlocked()
             && reviewFollowUps < AUTO_REVIEW_MAX_FOLLOW_UPS
             && readGoal(this.sessionDir)?.status !== "complete") {

@@ -265,9 +265,28 @@ test("team service: start, workers, modes, queue/steer/interrupt, auto report, a
     assert.match(String(leadMessage.text), /\[From Lead/);
     assert.match(String(leadMessage.text), /implement feature/);
 
-    const leadEvents = journal(path.join(store.dir(lead), "log", "journal.jsonl"));
+    // C5: the conclusion is stored persistently and not delivered until the Lead claims it.
+    const leadJournal = path.join(store.dir(lead), "log", "journal.jsonl");
+    const pendingBefore = hub.teams.listPendingReports(lead);
+    assert.equal(pendingBefore.count, 1, "the Worker's final reply is stored as a pending conclusion");
+    assert.equal(pendingBefore.reports[0].status, "pending");
+    assert.equal(hub.teams.readTeamsPayload().teams.find((team) => team.id === created.team.id)?.pending_reports_count, 1);
+    const unclaimedEvents = journal(leadJournal);
+    assert.equal(
+      unclaimedEvents.some((ev) => ev.type === "user" && ev.source === "worker"),
+      false,
+      "an unclaimed conclusion is not injected into the Lead's context",
+    );
+    const claimed = hub.teams.claimReports(lead);
+    assert.equal(claimed.claimed.length, 1);
+    assert.equal(claimed.claimed[0].worker_id, dev.id);
+    assert.equal(claimed.pending_count, 0);
+    await until(() => journal(leadJournal).some((ev) => ev.type === "user" && ev.source === "worker"
+      && (ev.sender as { workerId?: string } | undefined)?.workerId === dev.id), "claimed report arrives");
+    await until(() => !hub.isBusy(lead), "lead settles after claim");
+    const leadEvents = journal(leadJournal);
     const report = leadEvents.find((ev) => ev.type === "user" && ev.source === "worker" && (ev.sender as { workerId?: string } | undefined)?.workerId === dev.id);
-    assert.ok(report, "the Worker's final reply arrives at the Lead automatically");
+    assert.ok(report, "the claimed conclusion arrives at the Lead");
     assert.equal(report.n, undefined);
     assert.match(String(report.text), /\[From Worker · developer · dev\]/);
     assert.equal(store.get(lead)?.asked, 0, "reports do not count as person messages");
@@ -494,7 +513,19 @@ test("team service: report tool kind report suppresses the automatic duplicate",
     hub.teams.sendToWorker(lead, "rep", "do the task");
     await until(() => !hub.busy() && hub.teams.activeTeamFor(lead)?.workers.find((w) => w.id === worker.id)?.status === "done", "explicit report turn");
     await until(() => !hub.isBusy(lead), "lead settles");
-    const leadEvents = journal(path.join(store.dir(lead), "log", "journal.jsonl"));
+    const pending = hub.teams.listPendingReports(lead);
+    assert.equal(pending.count, 1, "the explicit report is the only stored conclusion");
+    assert.match(pending.reports[0].text, /explicit final report/);
+    const leadJournal = path.join(store.dir(lead), "log", "journal.jsonl");
+    assert.equal(
+      journal(leadJournal).some((ev) => ev.type === "user" && ev.source === "worker"),
+      false,
+      "nothing is delivered before the Lead claims it",
+    );
+    hub.teams.claimReports(lead);
+    await until(() => journal(leadJournal).some((ev) => ev.type === "user" && ev.source === "worker"), "claimed report arrives");
+    await until(() => !hub.isBusy(lead), "lead settles after claim");
+    const leadEvents = journal(leadJournal);
     const reports = leadEvents.filter((ev) => ev.type === "user" && ev.source === "worker" && /explicit final report/.test(String(ev.text)));
     assert.equal(reports.length, 1, "only the explicit report is delivered, not a duplicate auto report");
     assert.equal(workerToolCallSent, true);
@@ -1033,13 +1064,16 @@ test("team service: a Worker reads bounded Lead history and Lead queue status", 
     provider.holdNext();
     leadController.send("busy lead turn", "queue");
     await until(() => hub.isBusy(lead), "lead busy");
-    const report = await workerContext.call("send_to_lead", { message: "queued worker report" });
+    const report = await workerContext.call("send_to_lead", { message: "pending worker report" });
     assert.equal(report.ok, true);
     const queued = JSON.parse((await workerContext.call("read_lead", {})).text) as {
       queue: { total: number; from_worker: number };
     };
-    assert.equal(queued.queue.total, 1);
-    assert.equal(queued.queue.from_worker, 1);
+    assert.equal(queued.queue.total, 0, "unclaimed conclusions are stored, not queued onto the Lead");
+    assert.equal(queued.queue.from_worker, 0);
+    const pending = hub.teams.listPendingReports(lead);
+    assert.equal(pending.count, 1);
+    assert.match(pending.reports[0].text, /pending worker report/);
     provider.release();
     await until(() => !hub.busy(), "lead settles again");
   } finally {

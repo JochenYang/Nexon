@@ -3845,7 +3845,7 @@ const TOOLS_WITH_A_VERDICT: ReadonlySet<string> = new Set([
   "ask", "render_widget",
   // Team tools: read-only list/send and Worker reports are allowed; creating, dispatching interrupts
   // and managing members follow the permission mode (plan denies, confirm asks).
-  "start_team", "create_workers", "send_to_worker", "interrupt_worker", "list_workers", "team_control", "send_to_lead", "read_lead",
+  "start_team", "create_workers", "send_to_worker", "interrupt_worker", "list_workers", "claim_reports", "team_control", "send_to_lead", "read_lead",
 ]);
 
 export function hasBuiltinVerdict(name: string | undefined): boolean {
@@ -3880,8 +3880,9 @@ export function decideBuiltinTool(
   // so they stay directly usable across every mode (including plan mode).
   if (name === "ask" || name === "render_widget") return { action: "allow" };
   if (name === "list_workers" || name === "read_lead") return { action: "allow" };
-  if (name === "send_to_lead" || name === "send_to_worker") {
-    // Sending starts a Worker turn or wakes the Lead, so plan mode stays read-only.
+  if (name === "send_to_lead" || name === "send_to_worker" || name === "claim_reports") {
+    // Sending starts a Worker turn or wakes the Lead, and claiming delivers conclusions to the
+    // Lead or marks them read, so plan mode stays read-only.
     if (mode === "plan") return { action: "deny", reason: "plan" };
     return { action: "allow" };
   }

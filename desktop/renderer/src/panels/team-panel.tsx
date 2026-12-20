@@ -214,6 +214,24 @@ export function TeamPanel({
           {failure}
         </p>
       ) : null}
+      {(team.pending_reports_count ?? 0) > 0 ? (
+        <div
+          className="flex items-center justify-between gap-2 rounded-lg border border-border bg-background p-2.5 text-caption text-foreground"
+          data-testid="team-pending-reports"
+        >
+          <span>{t("teamPendingConclusions", { count: team.pending_reports_count ?? 0 })}</span>
+          <Button
+            size="sm"
+            variant="outline"
+            className="shrink-0 whitespace-nowrap"
+            data-testid="team-claim-reports"
+            disabled={Boolean(busy)}
+            onClick={() => void run("claim-reports", () => api.claimTeamReports(team.lead_session_id))}
+          >
+            {t("teamClaimConclusions")}
+          </Button>
+        </div>
+      ) : null}
       {team.workers.length === 0 ? (
         <p className="px-1 py-4 text-caption text-tertiary" data-testid="team-panel-roster-empty">{t("teamRosterEmpty")}</p>
       ) : team.workers.map((worker) => {

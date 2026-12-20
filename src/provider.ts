@@ -29,15 +29,19 @@ export function resolveMaxRetries(opts: ChatOpts | undefined, fallback: number):
   return fallback;
 }
 
+function backoffBaseMs(attempt: number, schedule: readonly number[]): number {
+  return attempt < schedule.length
+    ? schedule[attempt]
+    : Math.min(10_000, (schedule[schedule.length - 1] ?? 3_000) + (attempt - schedule.length + 1) * 2_000);
+}
+
 /** Computes retry wait for attempt `attempt`, respecting `Retry-After` headers. */
 export function backoffDelayMs(
   attempt: number,
   err: unknown,
   schedule: readonly number[] = [1_000, 3_000],
 ): number {
-  const base = attempt < schedule.length
-    ? schedule[attempt]
-    : Math.min(10_000, (schedule[schedule.length - 1] ?? 3_000) + (attempt - schedule.length + 1) * 2_000);
+  const base = backoffBaseMs(attempt, schedule);
   return Math.max(base, retryAfterOf(err) ?? 0);
 }
 
@@ -49,6 +53,8 @@ const CHAT_IDLE_TIMEOUT_MS = 180_000;
 const MAX_WIRE_IMAGES = 12;
 /** The longest `Retry-After` this harness will honour; a longer one is treated as this. */
 export const RETRY_AFTER_MAX_MS = 60_000;
+/** A timer that fires this much later than asked means the machine slept; the retry window starts fresh. */
+export const SLEEP_OVERSHOOT_THRESHOLD_MS = 5_000;
 
 function linkIdleAbort(signal: AbortSignal | undefined, timeoutMs: number): {
   signal: AbortSignal;
@@ -76,15 +82,22 @@ function linkIdleAbort(signal: AbortSignal | undefined, timeoutMs: number): {
   };
 }
 
+type HeaderSource = { get(name: string): string | null };
+
+function headerValue(headers: HeaderSource | undefined, name: string): string | undefined {
+  const raw = headers?.get(name);
+  if (typeof raw !== "string") return undefined;
+  const text = raw.trim();
+  return text === "" ? undefined : text;
+}
+
 /**
  * The wait a response asks for, from its `Retry-After` header. Both forms are accepted: a number of
  * seconds, or an HTTP date. Anything else is no instruction at all and yields `undefined`, and the
  * value is capped so a hostile or mistaken header cannot park a call for hours.
  */
-export function parseRetryAfter(headers: { get(name: string): string | null }): number | undefined {
-  const raw = headers.get("retry-after");
-  if (!raw) return undefined;
-  const text = raw.trim();
+export function parseRetryAfter(headers: HeaderSource, now = Date.now()): number | undefined {
+  const text = headerValue(headers, "retry-after");
   if (!text) return undefined;
   if (/^\d+(?:\.\d+)?$/.test(text)) {
     const seconds = Number(text);
@@ -93,8 +106,154 @@ export function parseRetryAfter(headers: { get(name: string): string | null }): 
   }
   const at = Date.parse(text);
   if (!Number.isFinite(at)) return undefined;
-  const ms = at - Date.now();
+  const ms = at - now;
   return ms <= 0 ? 0 : Math.min(RETRY_AFTER_MAX_MS, ms);
+}
+
+/** Where a retry wait came from; carried on `retry` events so a caller can say why it is waiting. */
+export type RetryWaitSource =
+  | "retry-after-ms"
+  | "retry-after"
+  | "body-hint"
+  | "rate-limit-reset"
+  | "offline"
+  | "backoff";
+
+export type ServerWaitSource = Exclude<RetryWaitSource, "offline" | "backoff">;
+
+const SERVER_WAIT_SOURCES = new Set<string>([
+  "retry-after-ms",
+  "retry-after",
+  "body-hint",
+  "rate-limit-reset",
+]);
+
+/** What the response headers and body asked for: a veto, a wait and its source, or nothing. */
+export interface RetryHint {
+  vetoed: boolean;
+  waitMs?: number;
+  waitSource?: ServerWaitSource;
+}
+
+function parseRetryAfterMsHeader(headers: HeaderSource | undefined): number | undefined {
+  const text = headerValue(headers, "retry-after-ms");
+  if (!text || !/^\d+(?:\.\d+)?$/.test(text)) return undefined;
+  const ms = Number(text);
+  if (!Number.isFinite(ms) || ms < 0) return undefined;
+  return Math.min(RETRY_AFTER_MAX_MS, Math.round(ms));
+}
+
+const DURATION_TOKEN_RE = /(\d+(?:\.\d+)?)(ms|s|m|h)/gi;
+
+function parseDurationMs(text: string): number | undefined {
+  const re = new RegExp(DURATION_TOKEN_RE.source, DURATION_TOKEN_RE.flags);
+  let total = 0;
+  let consumed = 0;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    if (match.index !== consumed) return undefined;
+    consumed = re.lastIndex;
+    const value = Number(match[1]);
+    if (!Number.isFinite(value) || value < 0) return undefined;
+    const unit = match[2].toLowerCase();
+    total += value * (unit === "ms" ? 1 : unit === "s" ? 1_000 : unit === "m" ? 60_000 : 3_600_000);
+  }
+  return consumed === text.length && consumed > 0 ? total : undefined;
+}
+
+function parseResetValue(text: string, now: number): number | undefined {
+  if (/^\d+(?:\.\d+)?$/.test(text)) {
+    const value = Number(text);
+    if (!Number.isFinite(value) || value < 0) return undefined;
+    // Bare numbers are ambiguous: epoch milliseconds and epoch seconds are timestamps, while a
+    // small number is a relative number of seconds (the common delta-seconds form).
+    if (value >= 1e12) return Math.min(RETRY_AFTER_MAX_MS, Math.max(0, Math.round(value - now)));
+    if (value >= 1e9) return Math.min(RETRY_AFTER_MAX_MS, Math.max(0, Math.round(value * 1000 - now)));
+    return Math.min(RETRY_AFTER_MAX_MS, Math.round(value * 1000));
+  }
+  const duration = parseDurationMs(text);
+  if (duration !== undefined) return Math.min(RETRY_AFTER_MAX_MS, Math.round(duration));
+  const at = Date.parse(text);
+  if (!Number.isFinite(at)) return undefined;
+  return Math.min(RETRY_AFTER_MAX_MS, Math.max(0, Math.round(at - now)));
+}
+
+const RATE_LIMIT_RESET_HEADERS = [
+  "x-ratelimit-reset-requests",
+  "x-ratelimit-reset-tokens",
+  "x-ratelimit-reset",
+  "x-rate-limit-reset",
+  "anthropic-ratelimit-requests-reset",
+  "anthropic-ratelimit-tokens-reset",
+  "anthropic-ratelimit-input-tokens-reset",
+  "anthropic-ratelimit-output-tokens-reset",
+] as const;
+
+const BODY_HINT_RE = /\b(?:try\s+again|retry|wait|back\s*off)\b[^.\n]{0,40}?\b(?:in\s+|after\s+|for\s+)?(\d+(?:\.\d+)?)\s*(milliseconds?|ms|seconds?|secs?|minutes?|mins?|hours?|hrs?|s|m|h)\b/i;
+
+function bodyHintUnitMs(unit: string): number | undefined {
+  const lower = unit.toLowerCase();
+  if (lower.startsWith("ms") || lower.startsWith("millisecond")) return 1;
+  if (lower.startsWith("s")) return 1_000;
+  if (lower.startsWith("m")) return 60_000;
+  if (lower.startsWith("h")) return 3_600_000;
+  return undefined;
+}
+
+/** A natural-language wait in an error body ("try again in 20 seconds", "retry after 5s"). */
+export function parseBodyRetryHint(body: string): number | undefined {
+  if (!body) return undefined;
+  const match = BODY_HINT_RE.exec(body);
+  if (!match) return undefined;
+  const value = Number(match[1]);
+  const unitMs = bodyHintUnitMs(match[2]);
+  if (!Number.isFinite(value) || value < 0 || unitMs === undefined) return undefined;
+  return Math.min(RETRY_AFTER_MAX_MS, Math.round(value * unitMs));
+}
+
+function looksRateLimited(status: number | undefined, text: string): boolean {
+  if (status === 429) return true;
+  return /rate[ _-]?limit|too many requests|quota exceeded|resource[ _-]?exhausted|requests per min|tokens per min/i.test(text);
+}
+
+/**
+ * Single priority table for a server-specified retry wait: a millisecond header, then
+ * `Retry-After` (seconds or HTTP date), then a natural-language hint in the body, and only for a
+ * rate-limited error the rate-limit reset headers. A `x-should-retry: false` header vetoes the
+ * retry before any wait is considered. Every value is capped by `RETRY_AFTER_MAX_MS`.
+ */
+export function parseRetryHint(
+  headers: HeaderSource | undefined,
+  body: string,
+  opts: { status?: number; now?: number } = {},
+): RetryHint {
+  const now = opts.now ?? Date.now();
+  const deny = headerValue(headers, "x-should-retry");
+  if (deny !== undefined && /^(?:false|0|no|off)$/i.test(deny)) return { vetoed: true };
+
+  if (headers) {
+    const ms = parseRetryAfterMsHeader(headers);
+    if (ms !== undefined) return { vetoed: false, waitMs: ms, waitSource: "retry-after-ms" };
+
+    const after = parseRetryAfter(headers, now);
+    if (after !== undefined) return { vetoed: false, waitMs: after, waitSource: "retry-after" };
+  }
+
+  const hint = parseBodyRetryHint(body);
+  if (hint !== undefined) return { vetoed: false, waitMs: hint, waitSource: "body-hint" };
+
+  if (headers && looksRateLimited(opts.status, body)) {
+    let earliest: number | undefined;
+    for (const name of RATE_LIMIT_RESET_HEADERS) {
+      const value = headerValue(headers, name);
+      if (value === undefined) continue;
+      const ms = parseResetValue(value, now);
+      if (ms === undefined) continue;
+      earliest = earliest === undefined ? ms : Math.min(earliest, ms);
+    }
+    if (earliest !== undefined) return { vetoed: false, waitMs: earliest, waitSource: "rate-limit-reset" };
+  }
+  return { vetoed: false };
 }
 
 /** The wait an error carries, when the response it came from asked for one. */
@@ -103,31 +262,175 @@ export function retryAfterOf(err: unknown): number | undefined {
   return typeof ms === "number" && Number.isFinite(ms) && ms >= 0 ? ms : undefined;
 }
 
-/** Keep the header's wait on the error that is about to be thrown, without changing its shape. */
-function withRetryAfter<T extends Error>(err: T, res: Response): T {
-  const ms = parseRetryAfter(res.headers);
-  if (ms !== undefined) (err as { retryAfterMs?: number }).retryAfterMs = ms;
+/** Keep the server's retry instruction on the error about to be thrown, without changing its shape. */
+export function withRetryHint<T extends Error>(err: T, res: Response, body: string): T {
+  const ownStatus = (err as { status?: unknown }).status;
+  const status = typeof ownStatus === "number" ? ownStatus : res.status;
+  const hint = parseRetryHint(res.headers, body, { status });
+  if (hint.vetoed) (err as { retryVetoed?: boolean }).retryVetoed = true;
+  if (hint.waitMs !== undefined) {
+    (err as { retryAfterMs?: number }).retryAfterMs = hint.waitMs;
+    if (hint.waitSource) (err as { retryWaitSource?: RetryWaitSource }).retryWaitSource = hint.waitSource;
+  }
   return err;
 }
 
-/** Wait before the next attempt, never shorter than the response asked for. */
-function retryDelayMs(fixed: number, err: unknown): number {
-  return Math.max(fixed, retryAfterOf(err) ?? 0);
+/** Whether an error is a transport failure with no HTTP response, i.e. the network is unavailable. */
+export function isOfflineError(err: unknown): boolean {
+  const status = err && typeof err === "object" ? (err as { status?: unknown }).status : undefined;
+  if (typeof status === "number") return false;
+  if (err instanceof Error && err.name === "AbortError") return false;
+  if ((err as { idle?: unknown } | null)?.idle === true) return false;
+  const text = providerErrorText(err);
+  return /fetch failed|getaddrinfo|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ECONNABORTED|ENETUNREACH|EHOSTUNREACH|ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT|network (?:is )?unreachable|network error|internet connection|offline|socket hang up|premature close|stream interrupted/i.test(text);
 }
 
-/** Wait, or return at once when the caller stops the call. */
-function waitOrStop(ms: number, signal: AbortSignal | undefined): Promise<void> {
-  // A signal that already fired must not wait out one more delay before the caller sees it.
-  if (signal?.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    const done = () => {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", done);
-      resolve();
+/** What one retry should wait for and where that wait came from. */
+export interface RetryPlan {
+  delayMs: number;
+  waitSource: RetryWaitSource;
+  offline: boolean;
+  vetoed: boolean;
+}
+
+/**
+ * The single retry decision shared by every adapter: honour a server wait when one was attached to
+ * the error (or announced in an error body), otherwise use the fixed backoff. Offline errors are
+ * marked so their wait can be kept outside the retry budget.
+ */
+export function planRetryWait(
+  attempt: number,
+  err: unknown,
+  schedule: readonly number[] = [1_000, 3_000],
+  now = Date.now(),
+): RetryPlan {
+  const base = backoffBaseMs(attempt, schedule);
+  const offline = isOfflineError(err);
+  const rec = (err && typeof err === "object" ? err : {}) as {
+    retryVetoed?: unknown;
+    retryWaitSource?: unknown;
+  };
+  if (rec.retryVetoed === true) {
+    return { delayMs: base, waitSource: offline ? "offline" : "backoff", offline, vetoed: true };
+  }
+
+  let waitMs = retryAfterOf(err);
+  let waitSource: ServerWaitSource | undefined = typeof rec.retryWaitSource === "string"
+    && SERVER_WAIT_SOURCES.has(rec.retryWaitSource)
+    ? rec.retryWaitSource as ServerWaitSource
+    : undefined;
+
+  if (waitMs === undefined) {
+    const status = err && typeof err === "object" ? (err as { status?: unknown }).status : undefined;
+    const hint = parseRetryHint(undefined, providerErrorText(err), {
+      status: typeof status === "number" ? status : undefined,
+      now,
+    });
+    if (hint.vetoed) return { delayMs: base, waitSource: offline ? "offline" : "backoff", offline, vetoed: true };
+    if (hint.waitMs !== undefined) {
+      waitMs = hint.waitMs;
+      waitSource = hint.waitSource;
+    }
+  }
+
+  if (waitMs !== undefined) {
+    return {
+      delayMs: Math.min(RETRY_AFTER_MAX_MS, Math.max(0, Math.round(waitMs))),
+      waitSource: waitSource ?? "retry-after",
+      offline,
+      vetoed: false,
     };
-    const timer = setTimeout(done, ms);
-    signal?.addEventListener("abort", done, { once: true });
+  }
+  return { delayMs: base, waitSource: offline ? "offline" : "backoff", offline, vetoed: false };
+}
+
+/** Retry budget bookkeeping: wall clock elapsed, excluding offline waits, reset after a sleep. */
+export interface RetryWindow {
+  startedAt: number;
+  offlineMs: number;
+}
+
+export function createRetryWindow(now = Date.now()): RetryWindow {
+  return { startedAt: now, offlineMs: 0 };
+}
+
+export function retryWindowElapsedMs(window: RetryWindow, now = Date.now()): number {
+  return Math.max(0, now - window.startedAt - window.offlineMs);
+}
+
+/** Whether the retry budget has no room for a wait; an offline wait uses its own window, not the budget. */
+export function retryBudgetExceeded(
+  window: RetryWindow,
+  delayMs: number,
+  offline: boolean,
+  budgetMs: number,
+  now = Date.now(),
+): boolean {
+  if (offline) return false;
+  return retryWindowElapsedMs(window, now) + delayMs > budgetMs;
+}
+
+export interface RetryWaitOutcome {
+  waitedMs: number;
+  /** The timer fired far later than requested: the machine slept, so the clock jumped. */
+  slept: boolean;
+}
+
+export interface RetryTimerOptions {
+  now?: () => number;
+  setTimer?: (fn: () => void, ms: number) => unknown;
+  clearTimer?: (handle: unknown) => void;
+  sleepThresholdMs?: number;
+}
+
+/**
+ * Wait before the next attempt, reporting how long the wait really took and whether the timer
+ * overshot by more than the sleep threshold. The clock and timers are injectable for tests.
+ */
+export function waitForRetry(
+  ms: number,
+  signal: AbortSignal | undefined,
+  opts: RetryTimerOptions = {},
+): Promise<RetryWaitOutcome> {
+  if (signal?.aborted) return Promise.resolve({ waitedMs: 0, slept: false });
+  const now = opts.now ?? (() => Date.now());
+  const setTimer = opts.setTimer ?? ((fn: () => void, delay: number) => setTimeout(fn, delay));
+  const clearTimer = opts.clearTimer ?? ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>));
+  const threshold = opts.sleepThresholdMs ?? SLEEP_OVERSHOOT_THRESHOLD_MS;
+  const startedAt = now();
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer: unknown;
+    const finish = (slept: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearTimer(timer);
+      signal?.removeEventListener("abort", onAbort);
+      const elapsed = Math.max(0, now() - startedAt);
+      resolve({ waitedMs: elapsed, slept });
+    };
+    const onAbort = (): void => finish(false);
+    timer = setTimer(() => {
+      const overshoot = now() - startedAt - ms;
+      finish(overshoot > threshold);
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
   });
+}
+
+/** Record a completed wait in the retry window: sleep resets it, offline time stays outside it. */
+export function recordRetryWait(
+  window: RetryWindow,
+  outcome: RetryWaitOutcome,
+  offline: boolean,
+  now = Date.now(),
+): void {
+  if (outcome.slept) {
+    window.startedAt = now;
+    window.offlineMs = 0;
+    return;
+  }
+  if (offline) window.offlineMs += outcome.waitedMs;
 }
 
 /** A provider that speaks OpenAI Chat Completions. */
@@ -689,7 +992,7 @@ export class OpenAIChatProvider implements Provider {
     const key = credentialOf(cfg, this.options.apiKey);
     const maxRetries = resolveMaxRetries(opts, 3);
     const budget = opts?.retryBudgetMs ?? DEFAULT_RETRY_BUDGET_MS;
-    const startedAt = Date.now();
+    const retryWindow = createRetryWindow();
     // State persists across reconnections: partial tool args survive a drop. The guards do too,
     // so the byte/time ceilings and the repetition state are not reset by a reconnect.
     const state = newStreamState();
@@ -711,6 +1014,7 @@ export class OpenAIChatProvider implements Provider {
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       const linked = linkIdleAbort(opts?.signal, CHAT_IDLE_TIMEOUT_MS);
+      let retryReason: "stream_dropped" | "error" | undefined;
       try {
         const res = await fetch(url, {
           method: "POST", headers, body: JSON.stringify(body),
@@ -724,7 +1028,7 @@ export class OpenAIChatProvider implements Provider {
             ? " (redirects are not followed; point apiBase at the final address)" : "";
           const err = new Error(`HTTP ${res.status}${hint} from ${sanitizeUrl(url)}: ${redactKey(text.slice(0, 300), key)}`);
           (err as { status?: number }).status = res.status;
-          throw withRetryAfter(err, res);
+          throw withRetryHint(err, res, text);
         }
         if (!res.body) throw new Error("empty response body");
         linked.touch();
@@ -733,9 +1037,9 @@ export class OpenAIChatProvider implements Provider {
         // The person stopped the turn: the stream closing is that, not a drop worth reconnecting
         // to. Reconnecting would ask the model again after they said to stop.
         if (opts?.signal?.aborted) throw new Error("the turn was stopped");
-        // Stream closed without [DONE]/finish: a mid-stream drop. Reconnect,
-        // keeping the accumulated state; emit a retry event for observability.
-        onEvent?.({ type: "retry", reason: "stream_dropped", attempt: attempt + 1, maxRetries });
+        // Stream closed without [DONE]/finish: a mid-stream drop. Reconnect, keeping the
+        // accumulated state; the retry event below is emitted with the wait it plans.
+        retryReason = "stream_dropped";
       } catch (e) {
         lastErr = e;
         // A loop is a deliberate stop, not a transport error to reconnect or retry here: the
@@ -749,25 +1053,34 @@ export class OpenAIChatProvider implements Provider {
         if (status && status < 500 && status !== 429) break; // non-retryable
         // Never resend the entire request from scratch after a thrown error once output streamed.
         if (emitted) break;
-        if (attempt >= maxRetries) break;
-        onEvent?.({ type: "retry", reason: "error", attempt: attempt + 1, maxRetries });
+        retryReason = "error";
       } finally {
         linked.cancel();
       }
-      if (attempt < maxRetries) {
-        // The person may have stopped the turn while the error was being handled; a wait they
-        // asked to end must not keep them waiting for the Retry-After.
-        if (opts?.signal?.aborted) throw lastErr instanceof Error ? lastErr : new Error("the turn was stopped");
-        // The upstream may have said how long to wait; a longer wait is honoured, but the call as a
-        // whole may not run past its budget.
-        const delay = backoffDelayMs(attempt, lastErr, [1_500, 3_000, 4_500]);
-        if (Date.now() - startedAt + delay > budget) {
-          budgetHit = true;
-          break;
-        }
-        await waitOrStop(delay, opts?.signal);
-        if (opts?.signal?.aborted) throw lastErr instanceof Error ? lastErr : new Error("the turn was stopped");
+      if (!retryReason || attempt >= maxRetries) break;
+      // The person may have stopped the turn while the error was being handled; a wait they
+      // asked to end must not keep them waiting for the Retry-After.
+      if (opts?.signal?.aborted) throw lastErr instanceof Error ? lastErr : new Error("the turn was stopped");
+      const errForPlan = retryReason === "stream_dropped" ? undefined : lastErr;
+      const plan = planRetryWait(attempt, errForPlan, [1_500, 3_000, 4_500]);
+      if (plan.vetoed) break;
+      // The upstream may have named a wait; the call as a whole may not run past its budget.
+      // Offline waits are tracked separately and never spend the budget.
+      if (retryBudgetExceeded(retryWindow, plan.delayMs, plan.offline, budget)) {
+        budgetHit = true;
+        break;
       }
+      onEvent?.({
+        type: "retry",
+        reason: retryReason,
+        attempt: attempt + 1,
+        maxRetries,
+        waitMs: plan.delayMs,
+        waitSource: plan.waitSource,
+      });
+      const outcome = await waitForRetry(plan.delayMs, opts?.signal);
+      recordRetryWait(retryWindow, outcome, plan.offline);
+      if (opts?.signal?.aborted) throw lastErr instanceof Error ? lastErr : new Error("the turn was stopped");
     }
     // The budget is a promise to the person waiting: an attempt that would start past it is not made.
     if (budgetHit) {
@@ -816,7 +1129,7 @@ export class OpenAIJsonProvider implements Provider {
         ? " (redirects are not followed; point apiBase at the final address)" : "";
       const err = new Error(`HTTP ${res.status}${hint} from ${sanitizeUrl(url)}: ${redactKey(text.slice(0, 300), key)}`);
       (err as { status?: number }).status = res.status;
-      throw withRetryAfter(err, res);
+      throw withRetryHint(err, res, text);
     }
     let j: Record<string, unknown>;
     try {

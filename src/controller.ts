@@ -54,6 +54,10 @@ import { MemoryStore, redactSecrets, redactSecretsWithCount, type MemoryOptions 
 import type { Scheduler } from "./scheduler.js";
 import type { BrowserBridge } from "./tools/browser.js";
 import type { Config, ChatMessage, ContentPart } from "./types.js";
+import {
+  clearPlanSnapshot, parsePlanSnapshotPayload, readPlanSnapshot, writePlanSnapshot,
+  type PlanSnapshot, type PlanSnapshotStatus,
+} from "./plan-snapshot.js";
 
 /** One event of the page's protocol. `seq` is set when it is emitted. */
 export interface UiEvent {
@@ -851,6 +855,8 @@ export class SessionController {
       providerWrapper: (provider) => this.tracedProvider(provider) ?? provider,
       // Every model call this session makes is recorded (sanitized) for the trace view.
       provider: this.tracedProvider(opts.provider),
+      // Plan mode is read at turn time: a mode change between turns applies to the next turn.
+      permissionMode: () => this.info()?.mode ?? "confirm",
       ...(opts.maxOutput !== undefined ? { maxOutput: opts.maxOutput } : {}),
       resume: hasTranscript,      onEvent: (kind, data) => this.onAgentEvent(kind, data),
       // What the model has already been told about this conversation's state; the next turn only
@@ -1659,6 +1665,20 @@ export class SessionController {
           reason: String(d.reason ?? "error"),
           attempt: Number(d.attempt ?? 0),
           maxRetries: Number(d.maxRetries ?? 0),
+          ...(typeof d.waitMs === "number" && Number.isFinite(d.waitMs) ? { waitMs: d.waitMs } : {}),
+          ...(typeof d.waitSource === "string" ? { waitSource: d.waitSource } : {}),
+          at: Date.now() / 1000,
+        });
+        break;
+      case "output_limit_recovery":
+        // The reply was cut at the output limit and the turn is asking the model to go on (or
+        // resending calls it had not finished writing). Kept on the stream so the page can say
+        // which of the two happened; it is not a message of the conversation.
+        this.emit({
+          type: "output_limit_recovery",
+          attempt: Number(d.attempt ?? 0),
+          toolCalls: Number(d.toolCalls ?? 0),
+          chars: Number(d.chars ?? 0),
           at: Date.now() / 1000,
         });
         break;
@@ -1782,6 +1802,7 @@ export class SessionController {
           ok: d.ok !== false, status: String(d.status ?? ""),
           ...(typeof d.callId === "string" ? { callId: d.callId } : {}),
           ...(readBeforeWrite ? { readBeforeWrite } : {}),
+          ...(typeof d.completed === "number" && Number.isFinite(d.completed) && d.completed > 0 ? { completed: d.completed } : {}),
           ...(artifact ? { artifact } : {}),
           // A computer batch's screenshot, for the tool row to show what it saw.
           ...(toolImage ? { image: toolImage } : {}),
@@ -1796,6 +1817,7 @@ export class SessionController {
           ok: d.ok !== false, status: String(d.status ?? ""), output: String(d.output ?? ""), at: Date.now() / 1000,
           ...(typeof d.callId === "string" ? { callId: d.callId } : {}),
           ...(readBeforeWrite ? { readBeforeWrite } : {}),
+          ...(typeof d.completed === "number" && Number.isFinite(d.completed) && d.completed > 0 ? { completed: d.completed } : {}),
           ...(artifact ? { artifact } : {}),
           ...(toolImage && !toolImage.startsWith("data:") ? { image: toolImage } : {}),
           // When the tool began, for how long it took on a reload. Approvals come before the start,
@@ -1976,6 +1998,8 @@ export class SessionController {
         ...(q.sender ? { sender: q.sender } : {}),
       })),
       todos: this.agent.todos,
+      /** The plan snapshot for this conversation; null when none was approved. */
+      plan: readPlanSnapshot(this.agent.sessionDir),
       goal: readGoal(this.agent.sessionDir),
       /** Why a cap stopped the goal, or null while nothing has stopped it. */
       goalStop: readGoal(this.agent.sessionDir)?.stop ?? null,
@@ -1997,6 +2021,45 @@ export class SessionController {
       toolWindow: this.agent.toolWindowInfo(),
       prefixReused: this.agent.prefixReused(),
     };
+  }
+
+  /**
+   * Plan card actions from the page: approve, revise or dismiss a presented plan, or clear the
+   * snapshot. An approval is persisted in the session folder before the following turn runs, so
+   * the implementation turn receives the exact approved text even after a restart.
+   */
+  actOnPlan(
+    action: "approve" | "revise" | "dismiss" | "clear",
+    rawPlan?: unknown,
+  ): { ok: true; plan: PlanSnapshot | null; state: Record<string, unknown> } | { ok: false; code: string; error: string } {
+    if (action === "clear") {
+      clearPlanSnapshot(this.agent.sessionDir);
+      this.emit({ type: "plan", plan: null, state: this.state() });
+      return { ok: true, plan: null, state: this.state() };
+    }
+    const payload = parsePlanSnapshotPayload(rawPlan);
+    if (!payload) {
+      return { ok: false, code: "plan-invalid", error: "A plan needs an id, a title and a non-empty body." };
+    }
+    const status: PlanSnapshotStatus = action === "approve" ? "approved" : action === "revise" ? "revise" : "dismissed";
+    const now = Date.now();
+    const snapshot: PlanSnapshot = {
+      ...payload,
+      status,
+      ...(status === "approved" ? { approvedAt: now } : {}),
+      updatedAt: now,
+    };
+    try {
+      writePlanSnapshot(this.agent.sessionDir, snapshot);
+    } catch (failure) {
+      return {
+        ok: false,
+        code: "plan-write",
+        error: failure instanceof Error ? failure.message : String(failure),
+      };
+    }
+    this.emit({ type: "plan", plan: snapshot, state: this.state() });
+    return { ok: true, plan: snapshot, state: this.state() };
   }
 
   /** Pauses, resumes or drops this conversation's goal from the page's goal bar. */
@@ -3020,6 +3083,11 @@ export class SessionController {
     | { ok: false; code: string; error: string } {
     if (!Number.isInteger(n) || n <= 0) return { ok: false, code: "retract-invalid", error: "A message number is required." };
     if (this.busy) return { ok: false, code: "retract-busy", error: "Stop the turn first." };
+    // Plan mode is for reading and planning only: taking a message back (and the edit it puts back
+    // into the composer) is refused until the session leaves plan mode.
+    if ((this.info()?.mode ?? "confirm") === "plan") {
+      return { ok: false, code: "plan-locked", error: "Retract and message editing are unavailable in plan mode." };
+    }
     // Nothing may touch a folder that overlaps Nexon's home, a restore included.
     if (this.overlapsHome()) return { ok: false, code: "retract-overlap", error: this.overlapReason() };
     let raw = "";

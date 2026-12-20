@@ -25,6 +25,28 @@ export type TeamPermissionMode = "plan" | "confirm" | "autonomous" | "full";
 export type TeamWorkerDefaultMode = "inherit" | TeamPermissionMode;
 export type TeamWorkerStatus = "idle" | "running" | "done" | "error";
 export type TeamStatus = "active" | "completed" | "cancelled";
+export type TeamReportKind = "report" | "question" | "progress";
+export type TeamReportStatus = "pending" | "claimed";
+
+/**
+ * A Worker conclusion stored in the team store until the Lead explicitly claims it.
+ * Unclaimed reports never enter the Lead's context; claiming marks them read and delivers them once.
+ */
+export interface TeamReport {
+  id: string;
+  team_id: string;
+  worker_id: string;
+  session_id: string;
+  role: string;
+  label: string;
+  kind: TeamReportKind;
+  text: string;
+  /** True when the conclusion comes from a review/verification/audit Worker role. */
+  review: boolean;
+  status: TeamReportStatus;
+  created_at: number;
+  claimed_at?: number;
+}
 
 export interface TeamSettings {
   worker_soft_limit: number;
@@ -93,6 +115,8 @@ export interface TeamView {
   created_at: number;
   updated_at: number;
   workers: TeamWorkerView[];
+  /** Payload-only count of stored conclusions not yet claimed by the Lead. */
+  pending_reports_count?: number;
 }
 
 export interface SavedTeamView {
@@ -123,6 +147,7 @@ export interface TeamStoreData {
   version: number;
   teams: TeamView[];
   saved_teams: SavedTeamView[];
+  reports: TeamReport[];
   settings: TeamSettings;
 }
 
@@ -140,6 +165,7 @@ export const DEFAULT_TEAM_SETTINGS: TeamSettings = {
 export const MAX_TEAMS = 200;
 export const MAX_SAVED_TEMPLATES = 500;
 export const MAX_TEMPLATE_MEMBERS = 32;
+export const MAX_TEAM_REPORTS = 1000;
 const TEAM_STORE_VERSION = 1;
 
 const LABEL = /^[a-z0-9_-]{1,32}$/i;
@@ -182,7 +208,7 @@ export function defaultTeamSettings(): TeamSettings {
 }
 
 export function defaultTeamStoreData(): TeamStoreData {
-  return { version: TEAM_STORE_VERSION, teams: [], saved_teams: [], settings: defaultTeamSettings() };
+  return { version: TEAM_STORE_VERSION, teams: [], saved_teams: [], reports: [], settings: defaultTeamSettings() };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -203,6 +229,10 @@ export function newWorkerId(): string {
 
 export function newSavedTeamId(): string {
   return newId("saved");
+}
+
+export function newReportId(): string {
+  return newId("report");
 }
 
 /** One normalised optional line of text: trimmed, no controls, bounded. */
@@ -607,6 +637,18 @@ function validSavedTeamView(value: unknown): value is SavedTeamView {
   return value.members.every((member) => isRecord(member) && typeof member.role === "string" && typeof member.label === "string");
 }
 
+function validTeamReport(value: unknown): value is TeamReport {
+  if (!isRecord(value)) return false;
+  if (typeof value.id !== "string" || typeof value.team_id !== "string" || typeof value.worker_id !== "string") return false;
+  if (typeof value.session_id !== "string" || typeof value.role !== "string" || typeof value.label !== "string") return false;
+  if (value.kind !== "report" && value.kind !== "question" && value.kind !== "progress") return false;
+  if (typeof value.text !== "string" || typeof value.review !== "boolean") return false;
+  if (value.status !== "pending" && value.status !== "claimed") return false;
+  if (typeof value.created_at !== "number") return false;
+  if (value.claimed_at !== undefined && typeof value.claimed_at !== "number") return false;
+  return true;
+}
+
 /**
  * Read the store. A missing file is an empty store; an unreadable or malformed one is reported as
  * `error` and returns defaults, and `mutateTeamStore` refuses to write over it.
@@ -636,11 +678,15 @@ export function readTeamStore(home = nexonHome()): { data: TeamStoreData; error?
   }
   const teams = parsed.teams === undefined ? [] : parsed.teams;
   const saved = parsed.saved_teams === undefined ? [] : parsed.saved_teams;
+  const reports = parsed.reports === undefined ? [] : parsed.reports;
   if (!Array.isArray(teams) || !teams.every(validTeamView)) {
     return { data: defaultTeamStoreData(), error: "teams.json has an invalid teams list" };
   }
   if (!Array.isArray(saved) || !saved.every(validSavedTeamView)) {
     return { data: defaultTeamStoreData(), error: "teams.json has an invalid saved_teams list" };
+  }
+  if (!Array.isArray(reports) || !reports.every(validTeamReport)) {
+    return { data: defaultTeamStoreData(), error: "teams.json has an invalid reports list" };
   }
   let settings: TeamSettings;
   try {
@@ -653,6 +699,7 @@ export function readTeamStore(home = nexonHome()): { data: TeamStoreData; error?
       version: typeof parsed.version === "number" ? parsed.version : TEAM_STORE_VERSION,
       teams: teams as TeamView[],
       saved_teams: saved as SavedTeamView[],
+      reports: reports as TeamReport[],
       settings,
     },
   };
