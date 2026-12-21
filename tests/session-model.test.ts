@@ -9,7 +9,7 @@ import { test } from "node:test";
 import { WebHub } from "../src/server.js";
 import { SessionStore, loadSettings, saveSettings } from "../src/session.js";
 import { resolveReasoning } from "../src/provider.js";
-import { saveProvider } from "../src/providers/store.js";
+import { getProvider, saveProvider } from "../src/providers/store.js";
 import type { Config } from "../src/types.js";
 
 /**
@@ -374,6 +374,39 @@ test("a session names the provider profile it sends to, and keeps it when the de
       assert.equal(controller.state().model, "second-model");
     } finally {
       controller.close();
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("switching the model in an open conversation leaves the saved default and provider default untouched", () => {
+  const home = tmpHome();
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-session-model-cwd-"));
+  try {
+    const provider = saveProvider(home, {
+      name: "Fixed Default",
+      protocol: "openai-chat",
+      apiBase: "https://fixed.example.test/v1",
+      models: [{ id: "default-model" }, { id: "other-model" }],
+      defaultModel: "default-model",
+    });
+    saveSettings({ provider: provider.id, model: "default-model" }, home);
+    const session = sessionOn(home, cwd);
+    try {
+      session.configure("model", "other-model");
+      assert.equal(session.agent.cfg.model, "other-model", "the open conversation switches");
+      assert.equal(getProvider(home, provider.id)?.defaultModel, "default-model", "the provider's default model is untouched");
+      assert.equal(loadSettings(home).model, "default-model", "the saved default is untouched");
+      const next = sessionOn(home, cwd);
+      try {
+        assert.equal(next.agent.cfg.model, "default-model", "a new conversation still starts on the saved default");
+      } finally {
+        next.close();
+      }
+    } finally {
+      session.close();
     }
   } finally {
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

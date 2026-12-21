@@ -43,11 +43,10 @@ const NOT_EVERYWHERE = new Set<string>(["xhigh", "max"]);
 
 type ModelsTab = "default" | "providers" | "review";
 
-export function ModelsPage({ settings, change, session, onSessionPatch, tabRequest }: {
+export function ModelsPage({ settings, change, session, tabRequest }: {
   settings: Record<string, unknown>;
   change: (key: string, value: unknown, quiet?: boolean) => Promise<string | null>;
   session: SessionState | null;
-  onSessionPatch?: (patch: Partial<SessionState>) => void;
   /** A search result or deep link asking for one of this page's tabs. */
   tabRequest?: { tab: string; nonce: number };
 }) {
@@ -107,18 +106,8 @@ export function ModelsPage({ settings, change, session, onSessionPatch, tabReque
       change("provider", providerId),
       change("model", modelId || null),
     ]);
-    if (!session) return;
-    try {
-      const data = await api.config(session.id, "model", { providerId, model: modelId });
-      onSessionPatch?.({
-        model: data.state.model,
-        provider_id: data.state.provider_id,
-        context_window: data.state.context_window,
-        context_share: data.state.context_share,
-      });
-    } catch {
-      // The default is saved; an open conversation that refused the switch stays as it was.
-    }
+    // The default model is for new conversations only: an open conversation keeps the model it
+    // was switched to, and switching a conversation never writes this default back.
   };
 
   return (

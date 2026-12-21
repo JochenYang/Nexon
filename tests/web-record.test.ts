@@ -52,6 +52,44 @@ test("writeWebRecord: the record is protected and readable back", async () => {
   }
 });
 
+test("writeWebRecord: does not tighten or rewrite the home directory's own permissions", () => {
+  const home = tempDir();
+  try {
+    const file = path.join(home, "web.json");
+    if (process.platform === "win32") {
+      // A shared home folder must keep its ACL: only the token file is restricted. Before the fix
+      // the write reset and re-granted the home directory, which on a large home triggers ACL
+      // propagation over every session file and stalls startup for seconds.
+      const grant = spawnSync("icacls.exe", [home, "/grant", "*S-1-1-0:(R)"], {
+        encoding: "utf8", windowsHide: true, timeout: 20_000,
+      });
+      assert.equal(grant.status, 0, `could not loosen the test folder: ${grant.stderr}`);
+      const before = spawnSync("icacls.exe", [home], { encoding: "utf8", windowsHide: true, timeout: 20_000 }).stdout;
+      writeWebRecord(home, "http://127.0.0.1:1234/?token=secret");
+      const after = spawnSync("icacls.exe", [home], { encoding: "utf8", windowsHide: true, timeout: 20_000 }).stdout;
+      assert.equal(after, before, "the home directory ACL is untouched by the write");
+      assertFileRestricted(file);
+    } else {
+      // On POSIX a home directory with group/world bits is normal; the write must not reject it
+      // (it did while the directory was treated as a credentials folder) and the file stays 0600.
+      fs.chmodSync(home, 0o755);
+      writeWebRecord(home, "http://127.0.0.1:1234/?token=secret");
+      assert.equal(fs.statSync(home).mode & 0o777, 0o755, "the home directory mode is unchanged");
+      assert.equal(fs.statSync(file).mode & 0o777, 0o600, "the record itself stays private");
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("writeWebRecord: the write path no longer treats the home folder as a private directory", () => {
+  const source = fs.readFileSync(path.join(process.cwd(), "src", "web.ts"), "utf8");
+  const body = source.match(/export function writeWebRecord[\s\S]*?\n\}/)?.[0] ?? "";
+  assert.ok(body.length > 0, "writeWebRecord exists");
+  assert.equal(/privateDirectory\s*:\s*true|withPrivateFileLock/.test(body), false, "the record write does not run directory ACL provisioning");
+  assert.match(body, /withFileLock\(file,/, "the record write still serializes on the record lock");
+});
+
 test("readWebRecord: a record other accounts can read is not reused", () => {
   const home = tempDir();
   try {

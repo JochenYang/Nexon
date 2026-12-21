@@ -1846,16 +1846,43 @@ function Workbench({ settings, changeSetting, setSettings }: {
   };
 
   /**
-   * A model chosen in the menu is what new conversations start with, and the open conversation
-   * follows at once: the service switches its provider and its model together, so the composer
-   * never shows one model while the conversation sends to another.
+   * A model chosen in the menu: inside an open conversation it changes only that conversation.
+   * The default model configured in Settings is the fixed pick for new conversations and never
+   * follows a per-conversation switch. On the blank page (no conversation yet) the same pick is
+   * the default used when the first message creates one.
    */
   const pickModel = useCallback(async (providerId: string, model: string) => {
     setPickerOpen(false);
-    // The choice is the profile's own default first, so what the service answers for the saved
-    // settings already names the new model: the button, the menu's mark and the track then read
-    // one value. The service does the read and the write in one step, so a save the settings page
-    // makes in between is not rolled back.
+    if (sessionId) {
+      try {
+        const data = await api.config(sessionId, "model", { providerId, model });
+        // Only the fields the pick decides are taken from the answer, so a turn event that arrives
+        // in between is not overwritten by a state that was a moment older.
+        setSession((current) => (current?.id === sessionId
+          ? {
+              ...current,
+              model: data.state.model,
+              provider_id: data.state.provider_id,
+              context_window: data.state.context_window,
+              context_share: data.state.context_share,
+            }
+          : current));
+      } catch (failure) {
+        // The service refused the pick, so the conversation still sends to what it had. The page
+        // says why and reads the conversation back, rather than showing a model it does not use.
+        showToast({
+          title: t("pickerSwitchFailed", { error: failure instanceof Error ? failure.message : String(failure) }),
+          status: "error",
+        });
+        void api.session(sessionId)
+          .then((data) => setSession((current) => (current?.id === sessionId ? data.state : current)))
+          .catch(() => undefined);
+      }
+      return;
+    }
+    // No conversation yet: the choice is the default for the conversation that will be created.
+    // The profile's own default is written first so the service answers for the saved settings
+    // already names the new model and the button, menu mark and track read one value.
     try {
       await api.setDefaultModel(providerId, model);
     } catch (failure) {
@@ -1866,31 +1893,6 @@ function Workbench({ settings, changeSetting, setSettings }: {
     }
     await Promise.all([change("provider", providerId), change("model", model)]);
     void loadOverview();
-    if (!sessionId) return;
-    try {
-      const data = await api.config(sessionId, "model", { providerId, model });
-      // Only the fields the pick decides are taken from the answer, so a turn event that arrives
-      // in between is not overwritten by a state that was a moment older.
-      setSession((current) => (current?.id === sessionId
-        ? {
-            ...current,
-            model: data.state.model,
-            provider_id: data.state.provider_id,
-            context_window: data.state.context_window,
-            context_share: data.state.context_share,
-          }
-        : current));
-    } catch (failure) {
-      // The service refused the pick, so the conversation still sends to what it had. The page
-      // says why and reads the conversation back, rather than showing a model it does not use.
-      showToast({
-        title: t("pickerSwitchFailed", { error: failure instanceof Error ? failure.message : String(failure) }),
-        status: "error",
-      });
-      void api.session(sessionId)
-        .then((data) => setSession((current) => (current?.id === sessionId ? data.state : current)))
-        .catch(() => undefined);
-    }
   }, [change, loadOverview, sessionId, showToast, t]);
 
   /**
@@ -4455,7 +4457,6 @@ function Workbench({ settings, changeSetting, setSettings }: {
             initialPageNonce={settingsTarget?.nonce}
             initialTab={settingsTarget?.tab}
             onClose={closeSettings}
-            onSessionPatch={(patch) => setSession((current) => (current ? { ...current, ...patch } : current))}
             onOpenSession={(id) => {
               closeSettings();
               void openSession(id);

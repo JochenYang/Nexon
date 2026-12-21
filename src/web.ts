@@ -9,7 +9,6 @@ import {
   assertFileRestricted,
   atomicWriteJson,
   fileRestrictedWithin,
-  withPrivateFileLock,
 } from "./providers/store.js";
 
 const webFile = (home: string) => path.join(home, "web.json");
@@ -345,8 +344,11 @@ export function writeWebRecord(home: string, url: string, startToken: string = n
   // then is the token written, so plaintext never exists under an inherited ACL. On POSIX the mode
   // is applied by `open`. A file that cannot be protected is never renamed into place.
   try {
-    withPrivateFileLock(file, () => {
-      atomicWriteJson(file, record, 0o600, { secureWindows: true, privateDirectory: true });
+    // Only the file carries the secret. Tightening the home directory's ACL here would propagate
+    // through every session file and stall startup for seconds on a large home; the temp file is
+    // restricted before the token is written and renamed into place instead.
+    withFileLock(file, () => {
+      atomicWriteJson(file, record, 0o600, { secureWindows: true });
     });
   } catch (err) {
     throw new Error(

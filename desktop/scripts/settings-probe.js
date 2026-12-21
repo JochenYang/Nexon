@@ -238,16 +238,25 @@ async function main() {
         const row = document.querySelector('[data-settings-located="true"]');
         if (row) {
           const r = row.getBoundingClientRect();
+          const style = getComputedStyle(row);
           return { page: document.querySelector('[data-testid^="settings-page-"][aria-current="page"]')?.dataset.testid ?? null,
-            text: (row.innerText ?? "").slice(0, 60),
-            inView: r.top >= 0 && r.bottom <= window.innerHeight + 1 };
+            text: (row.innerText ?? '').slice(0, 60),
+            inView: r.top >= 0 && r.bottom <= window.innerHeight + 1,
+            outlineStyle: style.outlineStyle,
+            outlineWidth: style.outlineWidth,
+            outlineColor: style.outlineColor,
+            background: style.backgroundColor };
         }
         await new Promise((resolve) => setTimeout(resolve, 40));
       }
       return null;
     })()`);
+    const outlined = located
+      && located.outlineStyle !== "none"
+      && parseFloat(located.outlineWidth) >= 1
+      && !/rgba?\([^)]*,\s*0(?:\.0+)?\)$/.test(located.outlineColor ?? "");
     check("a search result opens its page, scrolls to the setting and marks the row",
-      located && located.page === "settings-page-general" && located.text.includes("Token budget") && located.inView,
+      located && located.page === "settings-page-general" && located.text.includes("Token budget") && located.inView && outlined,
       located);
 
     // 4. Narrow layout: 420px wide keeps the section picker, back and search reachable.

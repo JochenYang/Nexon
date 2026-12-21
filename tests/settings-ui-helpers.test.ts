@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { handleTabListKeyDown } from "../desktop/renderer/src/lib/tabs-keyboard.js";
-import { settingTitles } from "../desktop/renderer/src/settings/locate.js";
+import { flashSettingRow, settingTitles } from "../desktop/renderer/src/settings/locate.js";
+
+const RENDERER = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "desktop", "renderer", "src");
 
 /** A minimal stand-in for one tab in the tablist DOM the keyboard handler walks. */
 interface FakeTab {
@@ -81,4 +86,42 @@ test("tablist keyboard: other keys are left alone", () => {
 test("settings locate: a row with a card context tries the specific title before the bare label", () => {
   assert.deepEqual(settingTitles({ label: "模型", within: "提供方" }), ["提供方 · 模型", "模型"]);
   assert.deepEqual(settingTitles({ label: " 模型  " }), ["模型"]);
+});
+
+test("settings locate: the highlight outlines the row with a CSS variable the theme actually defines", () => {
+  const css = fs.readFileSync(path.join(RENDERER, "index.css"), "utf8");
+  const element = {
+    style: {} as Record<string, string>,
+    attrs: new Map<string, string>(),
+    setAttribute(name: string, value: string) { element.attrs.set(name, value); },
+    removeAttribute(name: string) { element.attrs.delete(name); },
+  };
+  const timers: Array<() => void> = [];
+  const fakeWindow = {
+    setTimeout: (fn: () => void) => { timers.push(fn); return timers.length; },
+    clearTimeout: () => {},
+  };
+  const previousWindow = (globalThis as unknown as { window?: unknown }).window;
+  (globalThis as unknown as { window: unknown }).window = fakeWindow;
+  try {
+    const handle = flashSettingRow(element as unknown as HTMLElement, 10);
+    assert.equal(element.attrs.get("data-settings-located"), "true");
+    assert.ok(element.style.outline && element.style.outline.includes("solid"), "an outline is set");
+    for (const match of `${element.style.outline} ${element.style.backgroundColor ?? ""}`.matchAll(/var\((--[A-Za-z0-9-]+)\)/g)) {
+      const variable = match[1] ?? "";
+      assert.ok(
+        new RegExp(`${variable}\\s*:`).test(css),
+        `${variable} is used by the highlight but never defined in index.css`,
+      );
+    }
+    assert.ok(element.style.backgroundColor?.includes("var(--"), "the row also gets a tinted background");
+    assert.equal(timers.length, 1, "the outline is removed on a timer");
+    handle.cancel();
+    assert.equal(element.attrs.has("data-settings-located"), false, "cancel clears the marker");
+    assert.equal(element.style.outline, "", "cancel restores the outline");
+    assert.equal(element.style.backgroundColor, "", "cancel restores the background");
+  } finally {
+    if (previousWindow === undefined) delete (globalThis as unknown as { window?: unknown }).window;
+    else (globalThis as unknown as { window: unknown }).window = previousWindow;
+  }
 });

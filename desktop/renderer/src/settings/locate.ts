@@ -75,31 +75,33 @@ export interface HighlightHandle {
 }
 
 /** Outline a setting row for a moment, without changing its layout or leaving a class behind. */
-export function flashSettingRow(element: HTMLElement, durationMs = 1800): HighlightHandle {
+export function flashSettingRow(element: HTMLElement, durationMs = 2000): HighlightHandle {
   const previousOutline = element.style.outline;
   const previousOutlineOffset = element.style.outlineOffset;
+  const previousBackground = element.style.backgroundColor;
   const previousRadius = element.style.borderRadius;
   const previousTransition = element.style.transition;
   element.style.transition = "outline-color 160ms ease, background-color 160ms ease";
-  element.style.outline = "2px solid var(--highlighter-400)";
+  // Use the semantic accent token the theme defines for the highlighter: the outline was invisible
+  // while it named an undefined variable, and a transparent outline reads as no highlight at all.
+  element.style.outline = "2px solid var(--accent)";
   element.style.outlineOffset = "2px";
+  element.style.backgroundColor = "color-mix(in oklab, var(--accent) 18%, transparent)";
   if (!element.style.borderRadius) element.style.borderRadius = "8px";
   element.setAttribute("data-settings-located", "true");
-  const timer = window.setTimeout(() => {
-    element.style.outline = previousOutline;
-    element.style.outlineOffset = previousOutlineOffset;
-    element.style.borderRadius = previousRadius;
-    element.style.transition = previousTransition;
+  const restore = () => {
+    element.style.outline = previousOutline ?? "";
+    element.style.outlineOffset = previousOutlineOffset ?? "";
+    element.style.backgroundColor = previousBackground ?? "";
+    element.style.borderRadius = previousRadius ?? "";
+    element.style.transition = previousTransition ?? "";
     element.removeAttribute("data-settings-located");
-  }, durationMs);
+  };
+  const timer = window.setTimeout(restore, durationMs);
   return {
     cancel: () => {
       window.clearTimeout(timer);
-      element.style.outline = previousOutline;
-      element.style.outlineOffset = previousOutlineOffset;
-      element.style.borderRadius = previousRadius;
-      element.style.transition = previousTransition;
-      element.removeAttribute("data-settings-located");
+      restore();
     },
   };
 }

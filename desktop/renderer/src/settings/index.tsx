@@ -134,7 +134,6 @@ export interface SettingsWindowProps {
   session: SessionState | null;
   overview: Overview | null;
   onClose: () => void;
-  onSessionPatch?: (patch: Partial<SessionState>) => void;
   onOpenSession?: (id: string) => void;
   /** Optional page to open directly (e.g. "updates" from the tray menu). */
   initialPage?: SettingsPageId;
@@ -152,7 +151,6 @@ export function SettingsWindow({
   session,
   overview,
   onClose,
-  onSessionPatch,
   onOpenSession,
   initialPage,
   initialPageNonce,
@@ -472,7 +470,7 @@ export function SettingsWindow({
               {page === "appearance" ? <AppearancePage settings={settings} change={change} /> : null}
               {page === "shortcuts" ? <ShortcutsPage settings={settings} change={change} /> : null}
               {page === "terminal" ? <TerminalPage settings={settings} change={change} /> : null}
-              {page === "models" ? <ModelsPage settings={settings} change={change} session={session} onSessionPatch={onSessionPatch} tabRequest={tabRequest} /> : null}
+              {page === "models" ? <ModelsPage settings={settings} change={change} session={session} tabRequest={tabRequest} /> : null}
               {page === "subagents" ? <SubagentsPage settings={settings} change={change} /> : null}
               {page === "team" ? <TeamPage /> : null}
               {page === "memory" ? (
