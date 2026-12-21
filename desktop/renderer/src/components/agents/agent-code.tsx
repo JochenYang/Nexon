@@ -44,13 +44,24 @@ const DARK_THEME = "github-dark-high-contrast";
 let agentCodeHighlighter: Promise<HighlighterCore> | null = null;
 
 // Streamed code changes on every chunk, and each version is a new key, so the
-// cache keeps only the most recently used entries.
+// cache keeps only the most recently used entries within both a count and a source-size budget.
 const TOKEN_CACHE_LIMIT = 40;
+const TOKEN_CACHE_CHAR_LIMIT = 512_000;
+// Long command output changes every streamed frame; tokenizing tens of KB repeatedly allocates
+// token trees faster than they can be collected. Past this size plain text is clearer and cheaper.
+export const MAX_HIGHLIGHT_CHARS = 40_000;
 const tokenCache = new Map<string, AgentCodeTokenLines>();
+let tokenCacheChars = 0;
 
 /** Drop cached highlighted lines when leaving a conversation so old ASTs do not accumulate. */
 export function clearAgentCodeCache(): void {
   tokenCache.clear();
+  tokenCacheChars = 0;
+}
+
+function dropTokenEntry(key: string) {
+  if (!tokenCache.delete(key)) return;
+  tokenCacheChars = Math.max(0, tokenCacheChars - key.length);
 }
 
 function readTokens(key: string) {
@@ -63,12 +74,13 @@ function readTokens(key: string) {
 }
 
 function storeTokens(key: string, lines: AgentCodeTokenLines) {
-  tokenCache.delete(key);
+  dropTokenEntry(key);
   tokenCache.set(key, lines);
-  while (tokenCache.size > TOKEN_CACHE_LIMIT) {
+  tokenCacheChars += key.length;
+  while (tokenCache.size > TOKEN_CACHE_LIMIT || tokenCacheChars > TOKEN_CACHE_CHAR_LIMIT) {
     const oldest = tokenCache.keys().next().value;
     if (oldest === undefined) break;
-    tokenCache.delete(oldest);
+    dropTokenEntry(oldest);
   }
 }
 
@@ -118,7 +130,7 @@ export function useAgentCodeTokens(
   language: AgentCodeLanguage,
   enabled = true,
 ) {
-  const active = enabled && language !== "text";
+  const active = enabled && language !== "text" && code.length <= MAX_HIGHLIGHT_CHARS;
   const key = tokenCacheKey(code, language);
   const cached = active ? tokenCache.get(key) : undefined;
   const [result, setResult] = useState<{
@@ -217,6 +229,16 @@ export function AgentCode({
   className,
 }: AgentCodeProps) {
   const tokens = useAgentCodeTokens(code, language);
+  const preClass = "scrollbar-visible m-0 min-w-0 max-w-full overflow-x-auto whitespace-pre font-mono text-xs leading-5 text-foreground/85";
+  // Plain and oversized output stays one text node: a log with thousands of lines does not need a
+  // React element and token spans per line, and re-rendering it every streamed frame is costly.
+  if (!tokens) {
+    return (
+      <pre className={cn(preClass, className)}>
+        <code>{code}</code>
+      </pre>
+    );
+  }
   let offset = 0;
   const lines = code.split("\n").map((content) => {
     const line = { content, offset };
@@ -225,16 +247,11 @@ export function AgentCode({
   });
 
   return (
-    <pre
-      className={cn(
-        "scrollbar-visible m-0 min-w-0 max-w-full overflow-x-auto whitespace-pre font-mono text-xs leading-5 text-foreground/85",
-        className,
-      )}
-    >
+    <pre className={cn(preClass, className)}>
       <code>
         {lines.map((line, index) => (
           <Fragment key={line.offset}>
-            <AgentCodeLine code={line.content} tokens={tokens?.[index]} />
+            <AgentCodeLine code={line.content} tokens={tokens[index]} />
             {index < lines.length - 1 ? "\n" : null}
           </Fragment>
         ))}

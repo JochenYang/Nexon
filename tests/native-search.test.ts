@@ -173,6 +173,37 @@ test("Anthropic sends the server search tool only when the model declares native
   }
 });
 
+test("disableNativeSearch removes server search from Anthropic and Responses requests (side questions)", async () => {
+  const server = await stub((_req, res) => {
+    sendJson(res, 200, {
+      content: [{ type: "text", text: "ok" }],
+      output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }],
+      usage: { input_tokens: 1, output_tokens: 1 },
+    });
+  });
+  try {
+    const anthropic = new AnthropicProvider({
+      apiKeyEnv: "", baseUrl: `${server.url}/v1`, model: "claude-test", nativeSearch: true,
+    });
+    await anthropic.chat(messages, tools, makeCfg(), undefined, { disableNativeSearch: true });
+    const anthropicBody = bodyOf(server.requests[0]);
+    assert.deepEqual((anthropicBody.tools as Array<{ name?: string }>).map((row) => row.name), ["bash"],
+      "no web_search server tool is added for a side question");
+    assert.equal(JSON.stringify(anthropicBody).includes("web_search_20250305"), false);
+
+    const responses = new OpenAIResponsesProvider({
+      baseUrl: `${server.url}/v1`, model: "responses-model", nativeSearch: true,
+    });
+    await responses.chat(messages, tools, makeCfg(), undefined, { disableNativeSearch: true });
+    const responseBody = bodyOf(server.requests[1]);
+    assert.deepEqual((responseBody.tools as Array<{ name?: string; type?: string }>).map((row) => row.name ?? row.type), ["bash"],
+      "no web_search_preview tool is added for a side question");
+    assert.equal(JSON.stringify(responseBody).includes("web_search_preview"), false);
+  } finally {
+    await server.close();
+  }
+});
+
 test("a refusal that names the server search tool retries without it and lets the built-in search back", async () => {
   // An endpoint that does not implement the server tool refuses the whole request. The call must
   // still answer, and the provider must stop claiming it searches on its own side.

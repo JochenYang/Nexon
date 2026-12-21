@@ -19,6 +19,7 @@ import {
   type LedgerReviewer, type LedgerStatus,
 } from "./memory-ledger.js";
 import { ASSISTANT_NAME } from "./prompt.js";
+import { DEFAULT_AUTO_COMPACT_PERCENT } from "./agent.js";
 import { Scheduler, ScheduleError, type ScheduledRunDelivery, type TaskCompletionNotice } from "./scheduler.js";
 import { AutomationManager, AutomationError } from "./automations.js";
 import { SessionController, formatScheduledRunContext, gitRoot } from "./controller.js";
@@ -1422,7 +1423,8 @@ export class WebHub {
         auto_compact_threshold: typeof s.auto_compact_threshold === "number" && Number.isInteger(s.auto_compact_threshold)
           && s.auto_compact_threshold >= 50 && s.auto_compact_threshold <= 99
           ? s.auto_compact_threshold
-          : null,
+          : DEFAULT_AUTO_COMPACT_PERCENT,
+        file_opener_custom_app: typeof s.file_opener_custom_app === "string" ? s.file_opener_custom_app : "",
         model_max_retries: typeof s.model_max_retries === "number" && Number.isInteger(s.model_max_retries)
           && s.model_max_retries >= 0 && s.model_max_retries <= 999
           ? s.model_max_retries
@@ -3165,7 +3167,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     const allowed = new Set([
       "notify", "notify_tasks", "notify_sound", "web_theme", "progress_updates", "next_question", "prompt_prediction",
       "model", "language", "reasoning_effort", "provider", "terminal_prompt", "auto_compact",
-      "auto_compact_threshold", "model_max_retries", "model_retry_budget_s",
+      "auto_compact_threshold", "file_opener_custom_app", "model_max_retries", "model_retry_budget_s",
       "loop_guard", "read_before_write", "native_search",
       "tool_window_freeze", "compact_model", "tool_inline_limit",
       "media_max_image_bytes", "media_max_images_per_request", "media_max_request_body_bytes",
@@ -3367,6 +3369,17 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
         return json(res, 400, { error: "auto_compact_threshold must be an integer percentage between 50 and 99." });
       }
       saveSettings({ auto_compact_threshold: parsed }, hub.store.home);
+      return json(res, 200, hub.settings());
+    }
+    if (key === "file_opener_custom_app") {
+      if (value === null || value === "") {
+        saveSettings({ file_opener_custom_app: null }, hub.store.home);
+        return json(res, 200, hub.settings());
+      }
+      if (!validCustomApplicationPath(value)) {
+        return json(res, 400, { error: "The custom application must be an absolute path without control characters." });
+      }
+      saveSettings({ file_opener_custom_app: value.trim() }, hub.store.home);
       return json(res, 200, hub.settings());
     }
     if (key === "model_max_retries") {
@@ -5913,6 +5926,48 @@ export function buildSystemOpenSpec(
   };
 }
 
+/** Whether a saved custom opener names a local absolute application path without control or device prefix. */
+export function validCustomApplicationPath(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  return trimmed.length > 0
+    && trimmed.length <= 4096
+    && path.isAbsolute(trimmed)
+    && !/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\u2028\u2029]/.test(trimmed)
+    && !/^[\\/]{2}/.test(trimmed);
+}
+
+/**
+ * Build the direct launch for a chosen local application: Windows needs an `.exe`, macOS opens a
+ * `.app` bundle through `open -a`, and other platforms launch an executable directly. Arguments are
+ * separate array items; no shell ever parses a path.
+ */
+export function buildCustomOpenSpec(
+  platform: NodeJS.Platform,
+  appPath: string,
+  target: string,
+  isDirectory = false,
+): SystemOpenSpec | null {
+  if (!validCustomApplicationPath(appPath) || !target || /[\0\r\n]/.test(target)) return null;
+  const app = appPath.trim();
+  if (platform === "darwin" && /\.app$/i.test(app)) {
+    return {
+      command: "open",
+      args: ["-a", app, target],
+      windowsVerbatimArguments: false,
+      windowsHide: false,
+    };
+  }
+  if (isDirectory) return null;
+  if (platform === "win32" && !/\.(exe)$/i.test(app)) return null;
+  return {
+    command: app,
+    args: [target],
+    windowsVerbatimArguments: false,
+    windowsHide: true,
+  };
+}
+
 function launchSystemOpen(spec: SystemOpenSpec): Promise<{ ok: true } | { ok: false; error: string }> {
   return new Promise((resolve) => {
     let settled = false;
@@ -6099,12 +6154,51 @@ async function workbenchPost(res: http.ServerResponse, hub: WebHub, action: stri
   }
   if (action === "editor") {
     const editor = String(data.editor ?? "code");
-    if (!["code", "cursor", "windsurf", "zed"].includes(editor)) return json(res, 400, { error: "Choose a supported editor." });
+    if (!["code", "cursor", "windsurf", "zed", "custom"].includes(editor)) return json(res, 400, { error: "Choose a supported editor." });
     // The path the model wrote is usually relative to the conversation's folder, not to the
     // service's own working directory. One that leads out of the folder is refused.
     const asked = String(data.path ?? ".");
     const target = path.resolve(cwd, asked);
     if (!insideRoot(cwd, asked)) return json(res, 400, { error: "Select a file in this folder." });
+    if (/["\0\r\n]/.test(target)) return json(res, 400, { error: "Invalid file path." });
+    if (editor === "custom") {
+      const savedApp = loadSettings(hub.store.home).file_opener_custom_app;
+      const appPath = typeof savedApp === "string" ? savedApp.trim() : "";
+      if (!appPath) {
+        // Clearing the chosen application returns to the system's own association.
+        let isDirectory = false;
+        try {
+          isDirectory = fs.statSync(target).isDirectory();
+        } catch {
+          return json(res, 404, { error: "That file is not here." });
+        }
+        const started = await launchSystemOpen(buildSystemOpenSpec(process.platform, "open", target, isDirectory));
+        if (!started.ok) return json(res, 500, { error: started.error });
+        return json(res, 200, { ok: true });
+      }
+      if (!validCustomApplicationPath(appPath)) {
+        return json(res, 400, { error: "Choose a custom application in Settings first." });
+      }
+      let stat: fs.Stats;
+      try {
+        stat = fs.statSync(appPath);
+      } catch {
+        return json(res, 404, { error: "The custom application is no longer at that path." });
+      }
+      const spec = buildCustomOpenSpec(process.platform, appPath, target, stat.isDirectory());
+      if (!spec) return json(res, 400, { error: "Choose a local application that can open files." });
+      if (process.platform !== "win32" && !(process.platform === "darwin" && stat.isDirectory() && /\.app$/i.test(appPath))) {
+        if (!stat.isFile()) return json(res, 400, { error: "The custom application must be an executable file." });
+        try {
+          fs.accessSync(appPath, fs.constants.X_OK);
+        } catch {
+          return json(res, 400, { error: "The custom application is not executable." });
+        }
+      }
+      const started = await launchSystemOpen(spec);
+      if (!started.ok) return json(res, 500, { error: started.error });
+      return json(res, 200, { ok: true });
+    }
     const launcher = editorLauncher(editor);
     if (!launcher) return json(res, 404, { error: "That editor is not installed on this machine." });
     // A `.cmd` shim is run by the shell it needs. The paths travel as environment values, so a

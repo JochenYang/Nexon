@@ -176,7 +176,7 @@ export class Transcript {
    * would show a context that is far smaller than the one the provider bills, and a fold decided
    * on this number would come too late. Over-counting a little is the safe direction.
    */
-  estimateTokens(): number {
+  estimateTokens(items: ChatMessage[] = this.items): number {
     // Counted in quarter-tokens (integers): ASCII is one quarter, any other code point four.
     // Each message is counted once and kept by its object; a changed message is a new object.
     const countMessage = (message: ChatMessage): number => {
@@ -196,7 +196,7 @@ export class Transcript {
       return quarters;
     };
     let quarters = 0;
-    for (const message of this.items) {
+    for (const message of items) {
       let counted = this.messageQuarters.get(message);
       if (counted === undefined) {
         counted = countMessage(message);

@@ -215,7 +215,7 @@ test("a fold asks for its summary on the main request's own prefix, with the con
     const sessionDir = path.join(dir, "s");
     const provider = new RecordingProvider([
       // The call that crosses the fold threshold, then the summary written on the same prefix.
-      { ...reply("done"), usage: { promptTokens: 170_000, completionTokens: 5, cachedPromptTokens: 0 } },
+      { ...reply("done"), usage: { promptTokens: 185_000, completionTokens: 5, cachedPromptTokens: 0 } },
       { ...reply("SHARED-PREFIX-SUMMARY: the work so far, and what comes next."), usage: { promptTokens: 1, completionTokens: 1, cachedPromptTokens: 0 } },
     ]);
     const events: Array<{ kind: string; data: Record<string, unknown> }> = [];
@@ -268,7 +268,7 @@ test("a fold's shared-prefix attempt that answers with a tool call falls back to
     const home = path.join(dir, "home");
     const sessionDir = path.join(dir, "s");
     const provider = new RecordingProvider([
-      { ...reply("done"), usage: { promptTokens: 170_000, completionTokens: 5, cachedPromptTokens: 0 } },
+      { ...reply("done"), usage: { promptTokens: 185_000, completionTokens: 5, cachedPromptTokens: 0 } },
       // Long enough to be a summary the threshold would accept: only the tool call makes it
       // unusable, so the case proves that a tool call is not a summary.
       reply("This sentence is long enough to pass the minimum length check, but it calls a tool.",
@@ -300,7 +300,7 @@ test("a fold's shared-prefix answer that was cut at the output limit falls back 
     const home = path.join(dir, "home");
     const sessionDir = path.join(dir, "s");
     const provider = new RecordingProvider([
-      { ...reply("done"), usage: { promptTokens: 170_000, completionTokens: 5, cachedPromptTokens: 0 } },
+      { ...reply("done"), usage: { promptTokens: 185_000, completionTokens: 5, cachedPromptTokens: 0 } },
       {
         ...reply("A summary-looking answer long enough to pass the length check, but it stops mid-"),
         cut: "output-limit",

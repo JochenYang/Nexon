@@ -22,7 +22,7 @@ format lives in [plugins.md](plugins.md).
 
 ## The kernel
 
-- `src/prompt.ts` — the short model-facing description and the tool specs.
+- `src/prompt.ts` — the model-facing description (Nexon's desktop workbench identity and the behaviour contracts; no "minimal framework" wording) and the tool specs.
 - `src/tools/` — the built-in tools next to `bash`: `read` (text and images), `write`, `edit`
   (exact replacements, each old text unique in the file), `grep` and `find` (both honour
   `.gitignore`; outside a repository they walk the tree and say so), plus `fetch` (GET, or POST
@@ -118,7 +118,13 @@ success or failure state before restoring the label; confirmation buttons show a
 while the confirmed request runs. Actions that open a dialog or present their result immediately
 (for example fetching a provider's model list) remain plain buttons. Provider connection tests
 color their result green on success and pink on failure. The model editor dialog keeps its title
-and footer fixed while the form body scrolls, with a taller viewport cap and a footer separator.
+and footer fixed while the form body scrolls, with a taller viewport cap and a footer separator. The
+default file opener keeps its page choice in the page (`localStorage`, `file-opener.ts`), including
+the `custom` option: choosing it opens the shell's native application picker (`pick-application`
+IPC, filtered to `.exe` on Windows and starting in `/Applications` on macOS), saves the absolute
+application path as the `file_opener_custom_app` setting, and the service validates the saved path
+and launches it directly (argument array; `open -a` for macOS `.app` bundles, no shell
+concatenation). Clearing the setting returns to the system default.
 `default_mode` in Settings is persisted as `settings.json` and injected into new session records;
 the blank-page composer mirrors it until the person manually changes the mode.
 
@@ -148,13 +154,20 @@ A **side question** is a hidden branch of the conversation: it copies the pinned
 conversation it was asked from — the running turn is not interrupted. A boundary that is missing or
 incomplete is refused; the branch never falls back to an older prefix. One conversation has at most
 one branch, and it goes on: a question asked again is answered on the same branch, so what was
-asked before is still there. The branch does not inherit the review advisor and is filtered out of
-every session list on the service side. Nothing in the page destroys it: closing its panel keeps
-it, and it goes when the conversation it sits beside is deleted. `side_questions` (Settings →
-Sessions, off by default) shows the entry beside the composer; the panel opens in the right column
-beside the conversation, streams what the branch produces as it arrives, says whether the parent
-turn is running, and offers the slash panel with what a branch can be sent — skills, sub-agents,
-the person's own commands and the built-ins that only direct a tool; the commands that run a
+asked before is still there. The inherited prefix is model context only: the branch controller
+filters it out of `history()`, so the panel shows only what was asked and answered on the branch.
+A side branch may offer and run only the read-only tools `read`, `grep` and `find`; any other tool
+is refused at the execution gate (and is not offered in the tool list), and its system prompt says
+so. Every provider call made for a side branch suppresses provider-side native search, and the
+branch skips conversation naming, memory extraction and automatic turn-complete callbacks so a
+side question has no side effects outside its own branch. The branch does not inherit the review
+advisor and is filtered out of every session list on the service side. Nothing in the page destroys it: closing its panel keeps it, and it goes when the
+conversation it sits beside is deleted. `side_questions` (Settings → Sessions, off by default)
+shows the entry beside the composer; the UI, panel tab and settings card all use the same name
+("Side question" / 「旁路提问」) in all six languages. The panel opens in the right column beside
+the conversation, streams what the branch produces as it arrives, says whether the parent turn is
+running, and offers the slash panel with what a branch can be sent — skills, sub-agents, the
+person's own commands and the built-ins that only direct a tool; the commands that run a
 conversation itself (team, goal, compact, init, worktree) are not offered there. Its rows are drawn
 with the conversation's own step components (`desktop/renderer/src/components/thread-steps.tsx`:
 the same icons, status wording, folded stretch of work and thinking line) and its answers use the
@@ -177,8 +190,13 @@ The conversation and its side branch draw tool rows and stretches of work throug
 components (`components/thread-steps.tsx`) and pure wording helpers
 (`lib/step-text.ts`): a folded row reads as what the call was for (a command uses the model's
 `description`), opening it shows the exact `$ command` and full output or diff, and a finished
-stretch summarises how many items were looked at, how many commands ran or files were edited,
-followed by its elapsed time. Thoughts keep their own line and duration.
+stretch summarises how many items were looked at, how many commands ran or files were edited;
+generic tool calls are counted only when the stretch did nothing else concrete, and elapsed time is
+shown only while the stretch is still working. Thinking rows keep their own line and duration.
+Opening a call shows its command and output inside a rounded, softly filled scroll panel; output is
+treated as text (JSON-shaped output gets JSON colouring), plain or very long output renders as one
+text node, and highlighting is skipped past 40k characters so a growing command log is not
+re-tokenized on every streamed frame.
 
 ### The composer
 
@@ -567,12 +585,17 @@ explicitly after three; each recovery is reported on the event stream and as a n
 the two cases happened.
 
 **Context compaction.** On a context-overflow API error, the harness compacts the transcript
-and retries the model call (up to `compactionMaxAttempts`, default 2). Compaction keeps the
+and retries the model call (up to `compactionMaxAttempts`, default 2). Automatic compaction also
+runs when a successful call reaches the configured share of the window: `auto_compact_threshold`
+defaults to 90% and settings offer 80% / 85% / 90% / 95% as alternatives. Compaction keeps the
 system message and the last `compactionKeepRecent` (default 12) items intact, serializes older
 messages into one summary user message, and never splits an assistant tool-call from its tool
-result. It is deterministic (no extra API call); a `summarizer` hook is available to plug in an
-LLM-written summary later. `compactionEnabled: false` turns it off. `/compact` asks the model to
-do the same itself, in the way it manages its own context.
+result. A `summarizer` hook may write a model summary (the controller supplies one); the
+deterministic mechanical summary is the fallback, and `/compact` uses the transcript-level fold
+with the same restoration rules. `compactionEnabled: false` turns automatic folds off. While a
+fold runs the message area note and the bottom-left status both read 「正在压缩上下文」 and the
+fold text uses the body size; the `compaction_start` event carries the start time so the status
+counts from when the fold began.
 
 **Image input.** `ChatMessage.content` accepts OpenAI-style parts arrays, so the model can add
 `{"type":"image_url","image_url":{"url":"data:... or http..."}}` to its transcript and see the
@@ -605,11 +628,15 @@ which also leaves a placeholder. A name or path in a degrade notice is flattened
 no control characters.
 
 **Prompt caching.** Requests keep the system prompt, tool definitions and transcript as a stable
-prefix; environment, approved-plan and memory context, the goal block and wrap-up notes are
-appended as a per-call tail. The tail is rebuilt before each model round, so files written by the
+prefix; the stored transcript's status line is excluded from that prefix. Before each model round
+`requestMessages()` sends the transcript without framework status lines, then appends **one**
+dynamic tail message carrying the goal block, environment/approved-plan/memory context and the
+current status line/plan. Because that tail is rebuilt per call, a changing status line or context
+never moves an earlier message; the Agent passes `cacheTail` (the actual number of trailing
+messages added, 0 or 1, plus an optional final note) and a stable per-conversation `cacheKey` to
+the provider. Environment context is rebuilt before each model round, so files written by the
 previous round's tools are reflected in the next request's environment (git status included) while
-staying after the cache breakpoint. The Agent passes `cacheTail` (how many trailing messages are that
-volatile tail) and a stable per-conversation `cacheKey` to the provider. Anthropic Messages uses
+staying after the cache breakpoint. Anthropic Messages uses
 explicit `cache_control`: one breakpoint on the `system` block (caching tools and prompt) and one
 on the last stable history message before the tail; the tail never moves the breakpoint. Chat
 Completions and Responses rely on automatic prefix caching and the same stable layout; for the

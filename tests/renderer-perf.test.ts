@@ -60,7 +60,7 @@ test("renderer perf: running indicators animate with CSS keyframes, never an inf
   assert.match(read("components/agents/prompt-input.tsx"), /animate-spin text-primary/, "the stop-button arc spins via CSS");
   assert.match(read("components/agents/prompt-input.tsx"), /working = running/, "the button has a separate working state");
   assert.match(read("App.tsx"), /working=\{busy \|\| subagentRows\.some/, "background sub-agents keep the button's working ring");
-  assert.match(read("App.tsx"), /LoaderCircle className="size-3 animate-spin/, "running steps and status lines spin via CSS");
+  assert.match(read("components/thread-steps.tsx"), /LoaderCircle className="size-3 animate-spin/, "running steps and status lines spin via CSS");
   // Every running mark stops when the person asks for less motion: the class beside it, or the
   // element's own `reduce` guard where the mark is drawn conditionally.
   for (const file of files) {
@@ -90,6 +90,14 @@ test("renderer perf: motion guards, non-ASCII citation IDs, and hidden-tab polli
     assert.match(read(file), /document\.hidden/, `${file} pauses polling while window is hidden`);
   }
   assert.match(read("panels/tasks-panel.tsx"), /if \(!openTaskRunning\) return/, "TasksPanel stops output polling once a task has ended");
+  const agentCode = read("components/agents/agent-code.tsx");
+  assert.match(agentCode, /MAX_HIGHLIGHT_CHARS = 40_000/, "very long streaming output skips syntax tokenization");
+  assert.match(agentCode, /if \(!tokens\)[\s\S]*?<code>\{code\}<\/code>/, "plain and oversized output renders as one text node");
+  assert.match(read("components/agents/tool-result.tsx"), /useMemo\(\(\) => stripAnsi\(children\), \[children\]\)/, "ANSI stripping is memoized per output");
+  const steps = read("components/thread-steps.tsx");
+  assert.match(steps, /data-testid="step-output"/, "expanded command output sits in its own styled panel");
+  assert.match(steps, /outputLanguageFor\(item, output\)/, "tool output chooses JSON or plain text, not bash highlighting");
+  assert.match(steps, /max-h-64 min-w-0 overflow-y-auto overflow-x-hidden scrollbar-visible/, "the output panel scrolls inside a bounded height");
   const submenuMotion = read("components/motion/animated-sidebar/motion.ts");
   assert.ok(!/blur\(/.test(submenuMotion), "submenu item motion does not animate blur()");
 });

@@ -298,7 +298,7 @@ test("agent: an automatic fold restores recently read and written files", async 
       steps: [
         toolReply("read", { path: "read-me.txt" }),
         toolReply("write", { path: "written.txt", content: "written body" }),
-        finalReply(170_000),
+        finalReply(185_000),
       ],
     });
     const result = await agent.run();
@@ -332,7 +332,7 @@ test("agent: a file that vanished before the fold is skipped, and no message is 
       steps: [
         toolReply("read", { path: "short-lived.txt" }),
         toolReply("read", { path: "kept.txt" }),
-        finalReply(170_000),
+        finalReply(185_000),
       ],
     });
     fs.rmSync(path.join(workdir, "short-lived.txt"));
@@ -359,7 +359,7 @@ test("agent: a failed file tool is not restored and adds no message", async () =
       workdir,
       steps: [
         toolReply("read", { path: "missing.txt" }),
-        finalReply(170_000),
+        finalReply(185_000),
       ],
     });
     const result = await agent.run();
@@ -380,7 +380,7 @@ test("agent: a fold with nothing read adds no restored-files message", async () 
   const home = tempDir("nexon-restore-home-");
   const workdir = tempDir("nexon-restore-work-");
   try {
-    const { agent, events } = makeAgent({ home, workdir, steps: [finalReply(170_000)] });
+    const { agent, events } = makeAgent({ home, workdir, steps: [finalReply(185_000)] });
     await agent.run();
     const folded = events.filter((e) => e.kind === "compaction");
     assert.equal(folded.length, 1);

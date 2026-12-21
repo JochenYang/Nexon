@@ -32,6 +32,12 @@ export interface ChatOpts {
    * Chat Completions and Responses APIs). Derived per conversation; other endpoints ignore it.
    */
   cacheKey?: string;
+  /**
+   * Override the provider's model-level server search for this call. A side question carries this
+   * so a provider with `nativeSearch` enabled cannot add a server web-search tool beside its
+   * read-only tool list.
+   */
+  disableNativeSearch?: boolean;
 }
 
 /**

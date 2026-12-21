@@ -57,6 +57,8 @@ export interface DesktopBridge {
   clipboardReadText?: () => Promise<string>;
   clipboardWriteText?: (text: string) => Promise<void>;
   pickFolder?: () => Promise<string | null>;
+  /** A local application chosen through the system file picker, for the custom file opener. */
+  pickApplication?: () => Promise<string | null>;
   /** Family names of the fonts installed on this machine, for the appearance font pickers. */
   listFonts?: () => Promise<string[]>;
   browserExtensionStatus?: () => Promise<BrowserExtensionStatus>;

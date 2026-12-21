@@ -698,7 +698,7 @@ export class OpenAIResponsesProvider implements Provider {
     const mappedTools = convertTools(tools);
     // The server tool is declared next to the client's own; the API runs it itself, so it never
     // reaches the harness's tool runner.
-    if (this.nativeSearch && !this.nativeSearchRejected) mappedTools.push({ type: "web_search_preview" });
+    if (this.nativeSearch && !this.nativeSearchRejected && opts?.disableNativeSearch !== true) mappedTools.push({ type: "web_search_preview" });
     if (mappedTools.length) {
       body.tools = mappedTools;
       body.tool_choice = opts?.toolChoice === "none" ? "none" : "auto";
@@ -753,7 +753,7 @@ export class OpenAIResponsesProvider implements Provider {
         // An endpoint that does not implement `web_search_preview` refuses the whole request with
         // a shape error. Dropping the tool and asking again keeps the conversation working, and the
         // built-in search returns to the tool list on the next model call.
-        if (!emitted && this.nativeSearch && !this.nativeSearchRejected && rejectedSearchTool(err)) {
+        if (!emitted && this.nativeSearch && !this.nativeSearchRejected && opts?.disableNativeSearch !== true && rejectedSearchTool(err)) {
           this.nativeSearchRejected = true;
           continue;
         }

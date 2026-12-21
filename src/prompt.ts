@@ -24,8 +24,8 @@ function sessionFolder(transcriptPath: string): string | undefined {
 
 /**
  * What this session's limits are, as the model is told. They are stated as fact and nothing more:
- * the framework decides nothing about how the model works, but a limit it does not know is one it
- * has to guess, and a guess about how much fits in one reply shapes the whole plan.
+ * Nexon decides nothing about how the model works, but a limit it does not know is one it has to
+ * guess, and a guess about how much fits in one reply shapes the whole plan.
  */
 export interface PromptLimits {
   /** The model's output limit for one reply, when anything states one. */
@@ -43,7 +43,7 @@ const SSH_CLOSE = "</nexon:ssh>";
 export function limitsBlock(limits: PromptLimits): string {
   const reply = limits.maxOutput !== undefined
     ? `One reply may be at most ${limits.maxOutput} tokens, and what you think, what you write and what you pass to a tool in that reply all come out of that one allowance.`
-    : "The length of one reply is limited by the gateway this model is reached through; this framework states no figure.";
+    : "The length of one reply is limited by the gateway this model is reached through; Nexon states no figure.";
   return `${LIMITS_OPEN}\n${reply} A tool result longer than ${limits.toolOutputMaxChars} characters is cut in the middle.\n${LIMITS_CLOSE}`;
 }
 
@@ -364,7 +364,7 @@ export const RUNTIME_PROMPT = (
   const loadedOnDemand = lazyTools && onDemand
     ? ` Of them, ${onDemand} are loaded on demand: call ${TOOL_SEARCH_NAME} with a short query, or with the names you know.`
     : "";
-  const base = `You are a coding agent in a minimal framework: one loop sends this conversation to you, runs the tools you call, and appends their results. How you approach the task and manage context is yours.
+  const base = `You are Nexon, an engineering agent in the desktop workbench. Work across local and remote projects with offered tools: files, commands, search, browser, subagents, teams, skills, plugins, MCP, memory, schedules. Use backed tools only; own approach and context.
 
 ${role.assistant ? `${assistantSection()}\n\n` : ""}Tools: ${tools}.${loadedOnDemand}
 

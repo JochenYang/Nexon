@@ -29,6 +29,23 @@ export function GeneralPage({ settings, change }: ChoicePageProps) {
   const { t } = useSettingsStrings();
   const { t: appT } = useI18n();
   const [fileOpener, setFileOpener] = useFileOpener();
+  const savedCustomApp = typeof settings.file_opener_custom_app === "string" ? settings.file_opener_custom_app : "";
+  const customAppName = (() => {
+    const base = savedCustomApp.split(/[\\/]+/).filter(Boolean).at(-1) ?? "";
+    return base.replace(/\.(exe|app)$/i, "");
+  })();
+  const chooseCustomApp = async () => {
+    const pick = bridge()?.pickApplication;
+    if (!pick) return;
+    const picked = await pick();
+    if (!picked) return;
+    const reason = await change("file_opener_custom_app", picked);
+    if (!reason) setFileOpener("custom");
+  };
+  const resetCustomApp = async () => {
+    const reason = await change("file_opener_custom_app", null);
+    if (!reason) setFileOpener("system");
+  };
   const savedBudget = typeof settings.token_budget === "number" ? settings.token_budget : null;
   const [budgetText, setBudgetText] = useState(() => (savedBudget !== null ? String(savedBudget) : ""));
   useEffect(() => {
@@ -147,18 +164,17 @@ export function GeneralPage({ settings, change }: ChoicePageProps) {
         </Row>
         <Row label={t("autoCompactThreshold")} hint={t("autoCompactThresholdHint")}>
           <Select
-            value={typeof settings.auto_compact_threshold === "number" ? String(settings.auto_compact_threshold) : "auto"}
+            value={typeof settings.auto_compact_threshold === "number" ? String(settings.auto_compact_threshold) : "90"}
             disabled={settings.auto_compact === false}
-            onValueChange={(value) => change("auto_compact_threshold", value === "auto" ? null : Number(value))}
+            onValueChange={(value) => change("auto_compact_threshold", Number(value))}
           >
             <SelectTrigger compact className="w-44" aria-label={t("autoCompactThreshold")} data-testid="auto-compact-threshold-select">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="auto">{t("autoCompactThresholdAuto")}</SelectItem>
               <SelectItem value="80">80%</SelectItem>
               <SelectItem value="85">85%</SelectItem>
-              <SelectItem value="90">90%</SelectItem>
+              <SelectItem value="90">{t("autoCompactThresholdDefault")}</SelectItem>
               <SelectItem value="95">95%</SelectItem>
             </SelectContent>
           </Select>
@@ -296,7 +312,13 @@ export function GeneralPage({ settings, change }: ChoicePageProps) {
       </Card>
       <Card title={t("cardFiles")}>
         <Row label={t("fileOpener")} hint={t("fileOpenerHint")}>
-          <Select value={fileOpener} onValueChange={(value) => setFileOpener(value as FileOpenerId)}>
+          <Select
+            value={fileOpener}
+            onValueChange={(value) => {
+              if (value === "custom") { void chooseCustomApp(); return; }
+              setFileOpener(value as FileOpenerId);
+            }}
+          >
             <SelectTrigger compact className="w-48" aria-label={t("fileOpener")} data-testid="file-opener-select">
               <SelectValue />
             </SelectTrigger>
@@ -307,9 +329,22 @@ export function GeneralPage({ settings, change }: ChoicePageProps) {
               <SelectItem value="cursor">Cursor</SelectItem>
               <SelectItem value="windsurf">Windsurf</SelectItem>
               <SelectItem value="zed">Zed</SelectItem>
+              <SelectItem value="custom">{t("fileOpenerCustom")}</SelectItem>
             </SelectContent>
           </Select>
         </Row>
+        {fileOpener === "custom" ? (
+          <Row label={t("fileOpenerCustomApp")} hint={customAppName || t("fileOpenerCustomNone")}>
+            <div className="flex items-center gap-1.5">
+              <Button type="button" size="sm" variant="outline" data-testid="file-opener-custom-pick" onClick={() => { void chooseCustomApp(); }}>
+                {t("fileOpenerCustomChange")}
+              </Button>
+              <Button type="button" size="sm" variant="ghost" data-testid="file-opener-custom-reset" onClick={() => { void resetCustomApp(); }}>
+                {t("fileOpenerCustomReset")}
+              </Button>
+            </div>
+          </Row>
+        ) : null}
       </Card>
       {bridge() ? (
         <Card title={t("cardWindow")}>

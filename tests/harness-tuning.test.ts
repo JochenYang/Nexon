@@ -190,7 +190,8 @@ test("agent sends environment before memory in the trailing context, outside the
     assert.equal((await agent.run()).status, "done");
     const sent = provider.seen[0] ?? [];
     const system = String(sent[0]?.content ?? "");
-    assert.match(system, /You are a coding agent/);
+    assert.match(system, /You are Nexon/);
+    assert.equal(system.includes("minimal framework"), false, "the prompt no longer calls Nexon a minimal framework");
     assert.equal(system.includes("<nexon:environment>"), false, "the environment is not baked into the system prompt");
     const last = sent[sent.length - 1];
     assert.equal(last?.role, "user");

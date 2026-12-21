@@ -707,7 +707,7 @@ export class AnthropicProvider implements Provider {
         // An endpoint that does not implement the server tool refuses the whole request with a
         // shape error. Dropping the tool and asking again keeps the conversation working, and the
         // built-in search returns to the tool list on the next model call.
-        if (!emitted && this.nativeSearch && !this.nativeSearchRejected && rejectedSearchTool(err)) {
+        if (!emitted && this.nativeSearch && !this.nativeSearchRejected && opts?.disableNativeSearch !== true && rejectedSearchTool(err)) {
           this.nativeSearchRejected = true;
           continue;
         }
@@ -836,7 +836,7 @@ export class AnthropicProvider implements Provider {
     const mappedTools = convertTools(tools);
     // The server tool is declared next to the client's own; the API runs it itself, so it never
     // reaches the harness's tool runner.
-    if (this.nativeSearch && !this.nativeSearchRejected) mappedTools.push(nativeSearchTool());
+    if (this.nativeSearch && !this.nativeSearchRejected && opts?.disableNativeSearch !== true) mappedTools.push(nativeSearchTool());
     if (mappedTools.length) {
       body.tools = mappedTools;
       body.tool_choice = opts?.toolChoice === "none" ? { type: "none" } : { type: "auto" };

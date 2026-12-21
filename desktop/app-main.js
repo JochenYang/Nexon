@@ -2156,6 +2156,16 @@ ipcMain.handle("pick-file", async (event) => {
   const result = await dialog.showOpenDialog(win, { properties: ["openFile"] });
   return result.canceled || !result.filePaths[0] ? null : result.filePaths[0];
 });
+ipcMain.handle("pick-application", async (event) => {
+  if (!trusted(event)) return null;
+  const options = process.platform === "win32"
+    ? { properties: ["openFile"], filters: [{ name: "Applications", extensions: ["exe"] }] }
+    : process.platform === "darwin"
+      ? { properties: ["openFile"], defaultPath: "/Applications" }
+      : { properties: ["openFile"] };
+  const result = await dialog.showOpenDialog(win, options);
+  return result.canceled || !result.filePaths[0] ? null : result.filePaths[0];
+});
 ipcMain.handle("browser-clear-data", async (event) => {
   if (!trusted(event)) return { ok: false, reason: "not trusted" };
   const target = session.fromPartition(BROWSER_PARTITION);

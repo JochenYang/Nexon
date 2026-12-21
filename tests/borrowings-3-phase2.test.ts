@@ -200,7 +200,7 @@ test("A4: a shared-prefix shape failure retries the candidate isolated; compact_
     const work = path.join(root, "work");
     fs.mkdirSync(work, { recursive: true });
     const provider = new RecordingProvider([
-      { ...reply("done", [], 170_000) },
+      { ...reply("done", [], 185_000) },
       new Error("invalid tool_use_id: toolu_1"),
       reply("ISOLATED-SUMMARY: the isolated shape wrote a summary long enough to use."),
     ]);
@@ -240,7 +240,7 @@ test("A4: the summary request reuses the main request's prefix and says so", asy
     const work = path.join(root, "work");
     fs.mkdirSync(work, { recursive: true });
     const provider = new RecordingProvider([
-      { ...reply("done", [], 170_000) },
+      { ...reply("done", [], 185_000) },
       reply("SHARED-SUMMARY: the shared shape wrote a summary long enough to be used as one."),
     ]);
     const events: Array<{ kind: string; data: Record<string, unknown> }> = [];

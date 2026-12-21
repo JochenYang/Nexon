@@ -204,6 +204,7 @@ export function MessageScroller({
   const railIdRef = useRef(new WeakMap<HTMLElement, string>());
   const railIdCounterRef = useRef(0);
   const railTargetsRef = useRef(new Map<string, HTMLElement>());
+  const railPreviewRef = useRef(new WeakMap<HTMLElement, { label: string; description?: string }>());
   const [railItems, setRailItems] = useState<PreviewRailItem[]>([]);
   const [activeRailId, setActiveRailId] = useState("");
   const [railOverflowing, setRailOverflowing] = useState(false);
@@ -317,11 +318,15 @@ export function MessageScroller({
       targets.set(id, message);
       const sender = message.dataset.from ?? "conversation";
       const assistantResponse = sender === "user" ? nextAssistant.get(message) : undefined;
-      const preview = getMessagePreview(
+      // While a reply streams, assistant text mutates on every frame. Reuse the last preview
+      // until the turn settles instead of reading textContent for every message on each resize.
+      const cachedPreview = busy ? railPreviewRef.current.get(message) : undefined;
+      const preview = cachedPreview ?? getMessagePreview(
         message,
         tRef.current("preview"),
         assistantResponse,
       );
+      if (!cachedPreview) railPreviewRef.current.set(message, preview);
 
       return {
         id,
@@ -354,7 +359,7 @@ export function MessageScroller({
     setRailOverflowing(
       viewport.scrollHeight > viewport.clientHeight + 1 && messages.length > 1,
     );
-  }, [navigation, railMessages]);
+  }, [navigation, railMessages, busy]);
 
   const scheduleActiveRailUpdate = useCallback(() => {
     if (navigation !== "rail" || activeRailFrameRef.current !== undefined) return;
@@ -367,7 +372,8 @@ export function MessageScroller({
   const scheduleRailSync = useCallback(() => {
     if (navigation !== "rail") return;
     if (railTimerRef.current !== undefined) return;
-    // Coalesce burst mutations during streaming so the rail does not force layout every frame.
+    // Coalesce burst mutations during streaming so the rail does not force layout every frame;
+    // a running turn also settles less often than an idle edit.
     railTimerRef.current = window.setTimeout(() => {
       railTimerRef.current = undefined;
       if (railFrameRef.current) cancelAnimationFrame(railFrameRef.current);
@@ -375,8 +381,8 @@ export function MessageScroller({
         syncRailItems();
         updateActiveRailItem();
       });
-    }, 180);
-  }, [navigation, syncRailItems, updateActiveRailItem]);
+    }, busy ? 360 : 180);
+  }, [navigation, syncRailItems, updateActiveRailItem, busy]);
 
   useLayoutEffect(() => {
     tRef.current = t;

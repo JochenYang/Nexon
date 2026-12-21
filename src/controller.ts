@@ -608,6 +608,12 @@ export class SessionController {
   private readonly kind: "assistant" | undefined;
   /** This controller is a hidden side branch of another conversation. */
   private readonly sideBranch: boolean;
+  /** Lines of the inherited journal prefix a side branch does not show as its own history. */
+  private readonly sideHistoryStart: number;
+  /** Messages at the start of a side branch's transcript that belong to the inherited prefix. */
+  private readonly sideMessageStart: number;
+  /** The first inherited message object, so a rewritten side transcript is not sliced at a stale index. */
+  private readonly sideInheritedFirst: ChatMessage | undefined;
   /** The scheduler behind the assistant's `schedule` tool; an approval card names the job it would run. */
   private readonly scheduler: Scheduler | undefined;
   private readonly onTurnComplete: ((cwd: string) => void) | undefined;
@@ -818,6 +824,18 @@ export class SessionController {
     this.kind = record?.kind === "assistant" ? "assistant" : undefined;
     // A hidden branch beside a running conversation: it never asks for a review of its own.
     this.sideBranch = record?.kind === "side";
+    const sideBoundary = this.sideBranch ? record?.fork_boundary : undefined;
+    if (this.sideBranch && (!sideBoundary
+      || typeof sideBoundary.source !== "string" || !sideBoundary.source
+      || !Number.isInteger(sideBoundary.journal_lines) || sideBoundary.journal_lines < 0
+      || !Number.isInteger(sideBoundary.journal_bytes) || sideBoundary.journal_bytes < 0
+      || typeof sideBoundary.journal_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(sideBoundary.journal_sha256)
+      || !Number.isInteger(sideBoundary.messages) || sideBoundary.messages < 0
+      || !Number.isInteger(sideBoundary.captured_at) || sideBoundary.captured_at <= 0)) {
+      throw new Error("The side branch record has no usable inherited boundary.");
+    }
+    this.sideHistoryStart = this.sideBranch ? sideBoundary!.journal_lines : 0;
+    this.sideMessageStart = this.sideBranch ? sideBoundary!.messages : 0;
     this.providerId = opts.providerId ?? "";
     this.asked = record?.asked ?? 0;
     const hasTranscript = fs.existsSync(path.join(dir, "transcript.json"));
@@ -937,6 +955,7 @@ export class SessionController {
         renderWidget: true,
       } : {}),
     });
+    this.sideInheritedFirst = this.sideBranch ? this.agent.transcript.get()[0] : undefined;
     this.agent.setGate((command, tool) => this.gate(command, tool));
     this.agent.meta.turn = record?.turns ?? 0;
     this.adoptJournalUsage(openScan.usage);
@@ -1171,7 +1190,7 @@ export class SessionController {
     const summaryCfg = compactModel === this.agent.cfg.model ? this.agent.cfg : { ...this.agent.cfg, model: compactModel };
     try {
       const reply = await provider.chat([{ role: "user", content: prompt }], [], summaryCfg, undefined,
-        { signal: controller.signal });
+        { signal: controller.signal, ...(this.sideBranch ? { disableNativeSearch: true } : {}) });
       // A summary is a model call the person pays for: count it like the main loop does (session
       // totals, cost and the goal's budget), so a repeated fold cannot spend past a limit unseen.
       const usage = reply.usage;
@@ -1336,7 +1355,7 @@ export class SessionController {
    * the next queued message.
    */
   private startNaming(first: string, reply: string): void {
-    if (this.namingTitle) return;
+    if (this.sideBranch || this.namingTitle) return;
     const info = this.info();
     // The assistant's name is part of the record, not a guess: nothing names it, ever.
     if (!info || info.titleLocked || info.titleNamed || info.kind === "assistant") return;
@@ -1383,7 +1402,7 @@ export class SessionController {
     try {
       const cfg = { ...this.agent.cfg, reasoningEffort: extractionReasoningEffort(this.agent.cfg) };
       const answer = await provider.chat([{ role: "user", content: prompt }], [], cfg, undefined,
-        { signal: controller.signal });
+        { signal: controller.signal, ...(this.sideBranch ? { disableNativeSearch: true } : {}) });
       // Naming is a model call made for this conversation, so an active goal pays for it.
       addGoalUsage(this.agent.sessionDir, answer.usage.promptTokens + answer.usage.completionTokens, Date.now() - startedAt);
       const title = cleanGeneratedTitle(String(answer.content ?? ""));
@@ -1444,7 +1463,7 @@ export class SessionController {
    * read next, so the latest turn is never dropped and old ones are never queued up.
    */
   private scheduleMemoryExtraction(): void {
-    if (!this.provider) return;
+    if (this.sideBranch || !this.provider) return;
     // The assistant reads the one global store, which no folder's trust gate applies to.
     const memory = this.memoryStore();
     if (!memory.trusted) return;
@@ -1518,7 +1537,7 @@ export class SessionController {
     try {
       const cfg = { ...this.agent.cfg, reasoningEffort: extractionReasoningEffort(this.agent.cfg) };
       const reply = await provider.chat([{ role: "user", content: prompt }], [], cfg, undefined,
-        { signal: controller.signal });
+        { signal: controller.signal, ...(this.sideBranch ? { disableNativeSearch: true } : {}) });
       // The extraction pass reads this conversation, so it is metered against its goal as well.
       addGoalUsage(this.agent.sessionDir, reply.usage.promptTokens + reply.usage.completionTokens, Date.now() - startedAt);
       const answer = parseMemoryExtraction(String(reply.content ?? ""));
@@ -1597,7 +1616,7 @@ export class SessionController {
     try {
       const cfg = { ...this.agent.cfg, reasoningEffort: extractionReasoningEffort(this.agent.cfg) };
       const reply = await provider.chat([{ role: "user", content: prompt }], [], cfg, undefined,
-        { signal: controller.signal });
+        { signal: controller.signal, ...(this.sideBranch ? { disableNativeSearch: true } : {}) });
       addGoalUsage(this.agent.sessionDir, reply.usage.promptTokens + reply.usage.completionTokens, Date.now() - startedAt);
       const answer = parseMemoryExtraction(String(reply.content ?? ""));
       const transcript = this.agent.transcript.get();
@@ -2584,8 +2603,14 @@ export class SessionController {
   /** The conversation so far, from the journal. */
   history(): UiEvent[] {
     const out: UiEvent[] = [];
+    let lineNo = 0;
     try {
       forEachFileLine(this.journal, (line) => {
+        const current = lineNo;
+        lineNo += 1;
+        // The parent conversation copied into a side branch is the model's context, not the
+        // side panel's history: only what was asked and answered on the branch is shown.
+        if (current < this.sideHistoryStart) return;
         try {
           const ev = JSON.parse(line) as UiEvent;
           if (!HISTORY_TYPES.has(ev.type)) return;
@@ -2664,13 +2689,24 @@ export class SessionController {
 
   /** The transcript item by item, for looking at. */
   context(): { items: ReturnType<typeof itemSummary>[]; tokens: number; shown: number; actual: number | null; window: number; path: string; ledger: LedgerRow[] } {
-    const items = this.agent.transcript.get().map(itemSummary);
-    const tokens = this.agent.transcript.estimateTokens();
+    const all = this.agent.transcript.get();
+    // The side branch inherits the parent prefix as model context only; the context view shows
+    // what the branch added after the inherited messages. A fold or edit rewrites the transcript,
+    // so the original prefix is located by its first message object rather than a stale index.
+    const prefixIntact = !this.sideBranch || this.sideMessageStart === 0
+      || (all.length >= this.sideMessageStart && all[0] === this.sideInheritedFirst);
+    const visible = this.sideBranch && prefixIntact ? all.slice(this.sideMessageStart) : all;
+    const items = visible.map(itemSummary);
+    const tokens = visible.length === all.length && visible[0] === all[0]
+      ? this.agent.transcript.estimateTokens()
+      : this.agent.transcript.estimateTokens(visible);
     return {
       items, tokens,
-      // The size to show: the estimate, calibrated by the last real measurement.
-      shown: this.agent.contextTokens(),
-      actual: this.agent.lastRequestTokens(),
+      // The size to show: the estimate, calibrated by the last real measurement on a full
+      // conversation. A side branch shows only its own messages, so the parent's calibrated
+      // request size is not carried over.
+      shown: this.sideBranch ? tokens : this.agent.contextTokens(),
+      actual: this.sideBranch ? null : this.agent.lastRequestTokens(),
       window: this.agent.cfg.contextWindow,
       path: path.join(this.store.dir(this.id), "transcript.json"),
       ledger: this.activeLedger(),
@@ -3034,7 +3070,7 @@ export class SessionController {
 
   /** A few follow-up questions from the model; an empty list on any failure. */
   async suggest(count = 3, signal?: AbortSignal): Promise<Suggestion[]> {
-    if (!this.provider) return [];
+    if (!this.provider || this.sideBranch) return [];
     try {
       return await suggestNext(this.provider, this.agent.cfg, this.agent.transcript.get(), {
         count, timeoutMs: 8000, signal,
@@ -3046,7 +3082,7 @@ export class SessionController {
 
   /** The person's likely next prompt, or "" on any failure. */
   async predictPrompt(signal?: AbortSignal): Promise<string> {
-    if (!this.provider) return "";
+    if (!this.provider || this.sideBranch) return "";
     try {
       return await predictNextPrompt(this.provider, this.agent.cfg, this.agent.transcript.get(), {
         timeoutMs: 8000, signal,
@@ -4665,7 +4701,7 @@ export class SessionController {
       }
       if (status === "done") {
         this.scheduleMemoryExtraction();
-        if (!this.currentTurnNotice) {
+        if (!this.currentTurnNotice && !this.sideBranch) {
           try { this.onTurnComplete?.(this.cwd); } catch { /* automation hook must not break turn end */ }
         }
       }

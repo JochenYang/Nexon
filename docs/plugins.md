@@ -206,10 +206,10 @@ product's agent.
 
 - **Install** reads the plugin first and shows what it would bring; confirming installs it switched
   on, since the preview you confirmed is the consent. The file list and digest shown are the
-  final installed set: a translated layout strips upstream host configuration folders
-  (`.claude-plugin/`, `.zcode-plugin/`), the upstream manifest/hooks/MCP files it consumed and
-  upstream root docs (`README*`, `UPSTREAM.md`), keeps license files (`LICENSE`, `COPYING`,
-  `NOTICE`) and other files outside those host folders at every level, and adds a generated
+  final installed set: a translated layout strips upstream host configuration folders, the upstream
+  manifest/hooks/MCP files it consumed and upstream root docs (`README*`, `UPSTREAM.md`), keeps
+  license files (`LICENSE`, `COPYING`, `NOTICE`) and other files outside those host folders at every
+  level, and adds a generated
   `README.md` (plus `plugin.json`, and `hooks.json` when hooks were translated). A native
   `plugin.json` plugin keeps its own README and manifest; only clear upstream host residue is
   removed, and a native manifest path may not point inside those stripped host folders. The generated README names the plugin, version,
@@ -223,12 +223,12 @@ product's agent.
   that is checked against the checksum the catalogue gives. Nexon records where each one came from,
   and for a pick the commit and the folder's own contents.
 - **First load after an upgrade** cleans old user plugins in place when they still carry an
-  upstream host folder (`.claude-plugin/`, `.zcode-plugin/`) or a regular `UPSTREAM.md`: translated
-  installs get the new README and generated manifest/hooks restored, native plugins keep their
-  README and manifest, and license and user files outside the removed host folders and folders
-  sharing a doc name are kept. Staging and backup folders (`.staging-*`) are never touched. The
-  cleanup is idempotent and best effort per plugin, so a failure leaves an already usable plugin
-  as it was and a later load retries the leftover.
+  upstream host folder or a regular `UPSTREAM.md`: translated installs get the new README and
+  generated manifest/hooks restored, native plugins keep their README and manifest, and license
+  and user files outside the removed host folders and folders sharing a doc name are kept. Staging
+  and backup folders (`.staging-*`) are never touched. The cleanup is idempotent and best effort
+  per plugin, so a failure leaves an already usable plugin as it was and a later load retries the
+  leftover.
 - A package is downloaded over https from the address the catalogue gives, and a redirect may not
   lead to this machine or to the network around it. It is unpacked only when every entry in it is a
   plain file or folder under a plain name: one that carries a link, or a name Windows would rewrite,

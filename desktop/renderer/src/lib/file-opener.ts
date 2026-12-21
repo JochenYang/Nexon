@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api";
 
-export const FILE_OPENERS = ["system", "explorer", "code", "cursor", "windsurf", "zed"] as const;
+export const FILE_OPENERS = ["system", "explorer", "code", "cursor", "windsurf", "zed", "custom"] as const;
 export type FileOpenerId = (typeof FILE_OPENERS)[number];
 export const DEFAULT_FILE_OPENER: FileOpenerId = "system";
 

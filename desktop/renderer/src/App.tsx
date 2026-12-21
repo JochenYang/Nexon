@@ -271,15 +271,16 @@ function answerCitations(text: string): CitationItem[] {
 }
 
 /** What a running turn is doing, read from what it has produced so far — never assumed. */
-type TurnPhase = "thinking" | "executing" | "approval" | "writing";
+type TurnPhase = "thinking" | "executing" | "approval" | "writing" | "compacting";
 
 /**
  * The turn's phase from its rows, for the line that says what the agent is doing: a command waiting
- * for the person comes first, then a command running, then a reply being written; with none of
- * these the model is thinking.
+ * for the person comes first, then a fold in progress, then a command running, then a reply being
+ * written; with none of these the model is thinking.
  */
 function turnPhase(rows: Item[]): TurnPhase {
   if (rows.some((row) => (row.kind === "approval" || row.kind === "ask") && row.status === "pending")) return "approval";
+  if (rows.some((row) => row.kind === "note" && row.note === "compacting")) return "compacting";
   if (rows.some((row) => row.kind === "tool" && row.status === "running")) return "executing";
   if (rows.some((row) => row.kind === "assistant" && row.live === true)) return "writing";
   return "thinking";
@@ -298,6 +299,9 @@ function phaseStart(rows: Item[], phase: TurnPhase): number | undefined {
     }
     return undefined;
   };
+  if (phase === "compacting") {
+    return last((row) => (row.kind === "note" && row.note === "compacting" ? row.at : undefined));
+  }
   if (phase === "executing") {
     return last((row) => (row.kind === "tool" && row.status === "running" ? row.startedAt : undefined));
   }
@@ -317,6 +321,7 @@ const PHASE_LABEL = {
   executing: "phaseExecuting",
   approval: "phaseApproval",
   writing: "phaseWriting",
+  compacting: "phaseCompacting",
 } as const;
 
 /**
@@ -337,7 +342,7 @@ function TurnProgress({ items, activeStep }: { items: Item[]; activeStep?: strin
   // A question that waits for the person is its own status: the card says what is asked, and a
   // line under it repeating that the turn is waiting adds nothing.
   if (phase === "approval") return null;
-  const label = activeStep ? `${t(PHASE_LABEL[phase])} · ${activeStep}` : t(PHASE_LABEL[phase]);
+  const label = activeStep && phase !== "compacting" ? `${t(PHASE_LABEL[phase])} · ${activeStep}` : t(PHASE_LABEL[phase]);
   return (
     <div className="flex h-7 items-center text-muted-foreground">
       <AgentProgress label={label} elapsedText={durationText(seconds, t)} running={false} />
@@ -3510,7 +3515,7 @@ function Workbench({ settings, changeSetting }: {
             {/* What the agent is doing while the turn runs: one line that stays for the whole turn
                 and says which of its states it is in — thinking, running a command, waiting for an
                 answer, writing the reply. */}
-            {busy && (
+            {(busy || compacting) && (
               <TurnProgress
                 items={items}
                 activeStep={(() => {
@@ -4815,10 +4820,11 @@ function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
       {pending ? (
         <span className="flex items-center gap-2">
           <style>{TEXT_SHIMMER_KEYFRAMES}</style>
-          <Loader variant="dots" size={14} label={line} />
+          <Loader variant="dots" size={16} label={line} />
           {/* A fold that is running is waiting text like any other, so it carries the same one-way
-              sheen; the reduced-motion rule travels with the keyframes. */}
-          <span className={cn("italic", TEXT_SHIMMER_CLASS_NAME)} style={textShimmerStyle(2.2)}>{line}</span>
+              sheen; the reduced-motion rule travels with the keyframes. It uses the body size so
+              the fold reads as the same status as the other running lines, not a small caption. */}
+          <span className={cn("text-sm italic", TEXT_SHIMMER_CLASS_NAME)} style={textShimmerStyle(2.2)}>{line}</span>
         </span>
       ) : (
         <span className={cn(!failed && "italic")}>{line}</span>

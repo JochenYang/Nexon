@@ -126,6 +126,13 @@ function ReadImageFallback({ item }: { item: ToolRow }) {
   );
 }
 
+/** Output is arbitrary text: JSON gets colouring, while long command logs stay plain and cheap. */
+function outputLanguageFor(_item: ToolRow, output: string): "json" | "text" {
+  const trimmed = output.trim();
+  if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) return "json";
+  return "text";
+}
+
 /**
  * One call, as one line: what it did and what it worked on, with its output folded under it. A row
  * with nothing to open is the line alone.
@@ -356,30 +363,34 @@ export const StepRow = memo(function StepRow({ item }: { item: ToolRow }) {
               </div>
             ) : null}
             {showCommand || (cut && !showCommand) || hasOutput || item.image ? (
-              <div className="max-h-56 min-w-0 overflow-y-auto overflow-x-hidden scrollbar-visible">
-                {showCommand ? (
-                  <div data-testid="step-command">
-                    <ToolResultOutput language="bash">{`$ ${command}`}</ToolResultOutput>
-                  </div>
-                ) : null}
-                {cut && !showCommand ? (
-                  <p className="break-all px-2 pb-1 text-caption text-tertiary">{line}</p>
-                ) : null}
-                {hasOutput ? (
-                  <ToolResultOutput language={(item.name ?? "bash") === "bash" ? "bash" : "text"}>{output}</ToolResultOutput>
-                ) : null}
-                {/* A picture the tool came back with — a computer batch's screenshot, or a file the
-                    read tool opened — where the row stands. A press opens it full size, like a
-                    picture in the conversation. */}
-                {item.image ? (
-                  <div className="mt-1" data-testid="tool-image">
-                    <PreviewImage src={item.image} alt={item.target || t("imagePreview")} path={item.target} className="max-h-24 w-auto max-w-48 rounded-md border border-border bg-muted object-contain" />
-                  </div>
-                ) : (
-                  // A read of a picture from before the row carried its bytes: the file is still on
-                  // disk, so the row asks for it when opened instead of showing only the header.
-                  <ReadImageFallback item={item} />
-                )}
+              <div data-testid="step-output" className="mx-1 mb-1 mt-0.5 overflow-hidden rounded-xl border border-border/60 bg-muted/50">
+                <div className="max-h-64 min-w-0 overflow-y-auto overflow-x-hidden scrollbar-visible">
+                  {showCommand ? (
+                    <div data-testid="step-command" className="border-b border-border/50 bg-background/40 px-3 py-2">
+                      <ToolResultOutput language="bash">{`$ ${command}`}</ToolResultOutput>
+                    </div>
+                  ) : null}
+                  {cut && !showCommand ? (
+                    <p className="break-all px-3 py-2 text-caption text-tertiary">{line}</p>
+                  ) : null}
+                  {hasOutput ? (
+                    <div data-testid="step-output-body" className="px-3 py-2">
+                      <ToolResultOutput language={outputLanguageFor(item, output)}>{output}</ToolResultOutput>
+                    </div>
+                  ) : null}
+                  {/* A picture the tool came back with — a computer batch's screenshot, or a file the
+                      read tool opened — where the row stands. A press opens it full size, like a
+                      picture in the conversation. */}
+                  {item.image ? (
+                    <div className="px-3 py-2" data-testid="tool-image">
+                      <PreviewImage src={item.image} alt={item.target || t("imagePreview")} path={item.target} className="max-h-24 w-auto max-w-48 rounded-md border border-border bg-background object-contain" />
+                    </div>
+                  ) : (
+                    // A read of a picture from before the row carried its bytes: the file is still on
+                    // disk, so the row asks for it when opened instead of showing only the header.
+                    <ReadImageFallback item={item} />
+                  )}
+                </div>
               </div>
             ) : null}
           </div>
@@ -448,10 +459,10 @@ export function StepGroup({ rows, onApprove, showThinking, active = false, rende
   const seconds = first !== undefined && (last !== undefined || working)
     ? Math.max(0, Math.round((working ? now : (last ?? now)) - first))
     : null;
-  // What the line shows for the time: nothing for a run that was over at once.
-  const elapsed = seconds !== null && seconds > 0 ? durationText(seconds, t) : null;
-  // A finished stretch leads with what it did and how long it worked; a running one says what it
-  // is doing now. A stretch with nothing to count still says it is done.
+  // Time is shown only while the stretch is still working; once it ends the summary alone stays.
+  const elapsed = working && seconds !== null && seconds > 0 ? durationText(seconds, t) : null;
+  // A finished stretch leads with what it did; a running one says what it is doing now.
+  // A stretch with nothing to count still says it is done.
   const summary = working ? "" : groupSummary(tools, t);
   const baseLabel = waiting
     ? t("groupWaiting")

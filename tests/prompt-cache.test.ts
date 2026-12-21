@@ -29,6 +29,46 @@ class OptsProvider implements Provider {
   }
 }
 
+test("the status line stays in the trailing context and does not shift the cached prefix", async () => {
+  const root = tmp("nexon-cache-status-");
+  try {
+    const work = path.join(root, "work");
+    fs.mkdirSync(work, { recursive: true });
+    fs.writeFileSync(path.join(work, "a.txt"), "hello\n", "utf8");
+    let calls = 0;
+    const events: Array<Record<string, unknown>> = [];
+    const provider: Provider = {
+      async chat(messages: ChatMessage[]): Promise<ModelReply> {
+        calls += 1;
+        if (calls === 1 || calls === 2) {
+          return {
+            content: null,
+            toolCalls: [{ id: `r${calls}`, name: "read", arguments: { path: "a.txt" } }],
+            usage: { promptTokens: 10, completionTokens: 2, cachedPromptTokens: 0 },
+          };
+        }
+        assert.match(String(messages.at(-1)?.content ?? ""), /\[nexon\] turn /, "the status line is visible in the tail");
+        return { content: "done", toolCalls: [], usage: { promptTokens: 10, completionTokens: 2, cachedPromptTokens: 0 } };
+      },
+    };
+    const agent = new Agent({
+      sessionDir: path.join(root, "session"),
+      task: "read twice",
+      provider,
+      home: path.join(root, "home"),
+      onEvent: (kind, data) => {
+        if (kind === "model_call") events.push(data as Record<string, unknown>);
+      },
+      configOverride: { workdir: work, apiBase: "http://127.0.0.1:1/v1", maxTurns: 5, stallThreshold: 0 } as Partial<Config>,
+    });
+    assert.equal((await agent.run()).status, "done");
+    assert.deepEqual(events.map((event) => event.prefix), ["first", "append-only", "append-only"]);
+    assert.equal(events.filter((event) => event.prefix === "diverged").length, 0);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
 test("the agent marks its trailing context message as a per-call cache tail", async () => {
   const root = tmp("nexon-cache-tail-");
   try {

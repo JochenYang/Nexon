@@ -211,7 +211,7 @@ test("C7: an isolated-shape summary is metered against the goal", async () => {
     const work = path.join(root, "work");
     fs.mkdirSync(work, { recursive: true });
     const provider = new RecordingProvider([
-      { ...reply("done", [], 170_000) },
+      { ...reply("done", [], 185_000) },
       new Error("invalid tool_use_id: toolu_1"),
       reply("ISOLATED-SUMMARY: the isolated shape wrote a summary long enough to use."),
     ]);

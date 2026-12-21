@@ -97,7 +97,7 @@ export type Item =
       rateApprox?: boolean; endedAt?: number }
   // A line the page adds between the messages, saying what happened around them. Which kind it is
   // decides its words: the page translates them, so they are not the service's own English.
-  | { id: string; kind: "note"; text: string; note?: "stall-warning" | "stall-stop" | "compacting" | "compacted" | "auto-compacted" | "context-edited" | "compact-failed" | "retracted" | "retract-failed" | "retract-no-files" | "retract-kept-files" | "subagent-finished" | "goal-continuation-limit" | "goal-continuation-held" | "loop-detected" | "output-limit" | "retry" | "tool-window" | "media-degraded" | "review-suggestion"; tokens?: number; summary?: string; usage?: number; window?: number;
+  | { id: string; kind: "note"; text: string; at?: number; note?: "stall-warning" | "stall-stop" | "compacting" | "compacted" | "auto-compacted" | "context-edited" | "compact-failed" | "retracted" | "retract-failed" | "retract-no-files" | "retract-kept-files" | "subagent-finished" | "goal-continuation-limit" | "goal-continuation-held" | "loop-detected" | "output-limit" | "retry" | "tool-window" | "media-degraded" | "review-suggestion"; tokens?: number; summary?: string; usage?: number; window?: number;
       /** A media degradation note: its enumerated reason and where it came from. */
       reason?: string; source?: string;
       /** A proactive advisor's fixed category, failure cause and expandable advice. */
@@ -707,7 +707,7 @@ export function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
     }
     case "compaction_start":
       // The fold is running: the model may be writing the summary, which takes a while.
-      return [...items, { id: nextId("n"), kind: "note", text: "", note: "compacting" }];
+      return [...items, { id: nextId("n"), kind: "note", text: "", note: "compacting", at: typeof ev.at === "number" ? ev.at : undefined }];
     case "compaction_skipped":
       // Nothing was old enough to fold; the pending line goes without leaving a trace.
       return items.filter((item) => !(item.kind === "note" && item.note === "compacting"));

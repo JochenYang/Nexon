@@ -372,14 +372,10 @@ const TODO_STATUSES: readonly string[] = ["pending", "in-progress", "completed",
 const TODO_MAX_ITEMS = 50;
 const TODO_TITLE_MAX = 200;
 /**
- * An automatic fold starts at the window minus what the model's own answer may take and minus a
- * buffer, so neither the next call nor the summary call is cut off by the output limit. A share of
- * the window (85%) would fold too late on a small window and too early on a large one.
+ * The default share of the context window at which an automatic fold starts. The person can pick
+ * another percentage in settings; an absent setting means this 90% default.
  */
-const AUTO_COMPACT_BUFFER_TOKENS = 13_000;
-const AUTO_COMPACT_MIN_OUTPUT_RESERVE = 21_000;
-const AUTO_COMPACT_OUTPUT_RESERVE_RATIO = 0.08;
-const AUTO_COMPACT_DEFAULT_OUTPUT_RESERVE = 32_000;
+export const DEFAULT_AUTO_COMPACT_PERCENT = 90;
 
 /**
  * When a running command's output starts being streamed: not at all for the first second, so a
@@ -401,25 +397,20 @@ const LAZY_TOOL_NAMES: ReadonlySet<string> = new Set(["fetch", "websearch", "ses
 const ASSISTANT_LAZY_TOOL_NAMES: ReadonlySet<string> = new Set(["session_search", "schedule"]);
 
 /**
- * The usage an automatic fold starts at. `0` means never: an unknown window is not guessed.
- * The reserve is what the answer may take: the model's own output limit when it has one, never
- * less than 21K, and 8% of the window for a model with a very large one.
+ * The usage an automatic fold starts at: the default 90% of the window unless the person chose
+ * another explicit percentage. `0` means never: an unknown window is not guessed.
  */
 export function autoCompactThreshold(
   contextWindow: number,
-  maxOutput?: number,
+  _maxOutput?: number,
   thresholdPercent?: number | null,
 ): number {
   if (!(contextWindow > 0)) return 0;
-  if (typeof thresholdPercent === "number" && Number.isFinite(thresholdPercent) && thresholdPercent >= 50 && thresholdPercent <= 99) {
-    return Math.floor(contextWindow * (thresholdPercent / 100));
-  }
-  const reserve = Math.min(
-    maxOutput ?? AUTO_COMPACT_DEFAULT_OUTPUT_RESERVE,
-    Math.max(AUTO_COMPACT_MIN_OUTPUT_RESERVE, Math.floor(contextWindow * AUTO_COMPACT_OUTPUT_RESERVE_RATIO)),
-    contextWindow,
-  );
-  return Math.max(0, contextWindow - reserve - AUTO_COMPACT_BUFFER_TOKENS);
+  const percent = typeof thresholdPercent === "number" && Number.isFinite(thresholdPercent)
+    && thresholdPercent >= 50 && thresholdPercent <= 99
+    ? thresholdPercent
+    : DEFAULT_AUTO_COMPACT_PERCENT;
+  return Math.floor(contextWindow * (percent / 100));
 }
 
 /** How many times one model call may be recovered after it was cut at the output limit. */
@@ -764,6 +755,11 @@ export function lastPlanIn(items: ChatMessage[]): TodoItem[] {
   return plan;
 }
 
+/** The only tools a side question may run: reading and searching, never a command or a write. */
+export const SIDE_QUESTION_TOOL_NAMES: ReadonlySet<string> = new Set(["read", "grep", "find"]);
+/** The standing reminder put in a side branch's system prompt. */
+const SIDE_QUESTION_NOTE = "This conversation is a side question: it must answer without interrupting or changing the main conversation. Only the read-only tools read, grep and find are available; never attempt to edit files, run commands or change any state.";
+
 /** How a status line begins; the framework's own, so it can find its last one. */
 const STATUS_PREFIX = "[nexon] turn ";
 /** How a note about a call that ended badly begins; the framework's own, so it can replace it. */
@@ -781,7 +777,12 @@ function lastIndexWhere(items: readonly ChatMessage[], test: (item: ChatMessage)
 
 /** Whether an item is a line this framework wrote after a turn. */
 function isStatusLine(item: ChatMessage): boolean {
-  return item.role === "user" && typeof item.content === "string" && item.content.startsWith(STATUS_PREFIX);
+  if (item.role !== "user" || typeof item.content !== "string") return false;
+  if (item.status === true) return true;
+  if (!item.content.startsWith(STATUS_PREFIX)) return false;
+  // Older transcripts have no marker; match the complete status-line shape so a person's own
+  // message that merely begins with the same words is not mistaken for one.
+  return /^\[nexon\] turn \d+ · ctx \S+ · \d+[^\n]* in \/ \d+ out · \$\S+ · [\d.]+s(?:\n|$)/.test(item.content);
 }
 
 /** Whether an item is the note this framework wrote about a call that ended badly. */
@@ -1510,7 +1511,10 @@ export class Agent {
         // they are not run through the gate.
         if (denied.has(name.toLowerCase()) && !HARNESS_CONTROL_TOOLS.has(name.toLowerCase())) return false;
         // A sub-agent's list is also the offer: a tool it may not run is not shown in the first place.
-        return allowed === null || allowed.has(name);
+        if (allowed !== null && !allowed.has(name)) return false;
+        // A side question only offers its read-only tools; the execution gate refuses anything else
+        // that a model may still name from an earlier context.
+        return !this.sideBranch || SIDE_QUESTION_TOOL_NAMES.has(name);
       });
     this.toolsCache = { key, value };
     return value;
@@ -1669,18 +1673,16 @@ export class Agent {
    * a call that failed and a restart — the model's own replies may be folded away, this line is not.
    */
   private appendStatus(): void {
-    const line = statusLine(this.meta, this.contextTokens(), this.cfg);
-    const plan = planLine(this.currentTodos);
-    const content = plan ? `${line}\n${plan}` : line;
+    const content = this.statusContent();
     const items = this.transcript.get();
     const at = lastIndexWhere(items, isStatusLine);
     if (at < 0) {
-      this.transcript.append({ role: "user", content });
+      this.transcript.append({ role: "user", content, status: true });
       return;
     }
     // Keep the status/plan line at the tail of the transcript instead of mutating an earlier
     // position in place, so preceding assistant and tool turns stay immutable for prefix caching.
-    this.transcript.replaceAll([...items.slice(0, at), ...items.slice(at + 1), { role: "user", content }]);
+    this.transcript.replaceAll([...items.slice(0, at), ...items.slice(at + 1), { role: "user", content, status: true }]);
   }
 
   /**
@@ -1776,9 +1778,11 @@ export class Agent {
     if (this.cfg.loopGuard === undefined) this.cfg.loopGuard = loadSettings(this.home).loop_guard !== false;
     this.nativeSearchEnabled = opts.nativeSearch ?? (loadSettings(this.home).native_search !== false);
     this.allowedTools = opts.allowedTools ? new Set(opts.allowedTools) : null;
+    this.sideBranch = opts.sideBranch === true;
+    // A side question offers only its read-only tools; it has no loader to reach other tools.
     // A sub-agent's own list is already the offer: hiding one of its tools behind the loader would
     // mean a configured tool it can never reach. On-demand loading is for sessions with no list.
-    this.lazyTools = opts.lazyTools !== false && this.allowedTools === null;
+    this.lazyTools = opts.lazyTools !== false && this.allowedTools === null && !this.sideBranch;
     // Read once per session: the same names are described for the whole conversation, while a
     // settings change between sessions is picked up by the next one. A plugin switched on
     // meanwhile is picked up by `refreshSubagents`.
@@ -1786,7 +1790,6 @@ export class Agent {
     this.agentTool = AGENT_TOOL(listSubagents(this.home));
     this.memoryScope = opts.memoryScope ?? "project";
     this.sessionKind = opts.sessionKind;
-    this.sideBranch = opts.sideBranch === true;
     this.scheduler = opts.scheduler;
     this.browser = opts.browser ?? { bridge: null };
     this.askHandler = opts.ask;
@@ -2933,48 +2936,40 @@ export class Agent {
   }
 
   /**
-   * The conversation with the goal block added at its end, when a goal is set. The transcript
-   * itself is unchanged: the goal is context for this call, not part of history. It goes last on
-   * purpose — everything before it is what a provider can still serve from its cache, and the
-   * usage the block carries changes on every call.
+   * The conversation carried by the next request, plus one dynamic trailing message holding the
+   * goal block, the environment/memory context and the current status line. Everything before that
+   * message is the immutable transcript without framework status lines, so a changed status,
+   * goal or context never moves an earlier message and the provider's prefix cache stays intact.
    */
-  private withGoal(messages: ChatMessage[]): ChatMessage[] {
+  private requestMessages(contextText: string): { messages: ChatMessage[]; tail: number } {
+    const stored = this.transcript.get();
+    const hasStatus = stored.some(isStatusLine);
+    const messages = stored.filter((item) => !isStatusLine(item));
+    const parts: string[] = [];
     const goal = readGoal(this.sessionDir);
-    if (!goal || messages.length === 0) return messages;
-    const block = goalBlock(goal);
-    const last = messages[messages.length - 1];
-    if (!last || last.role !== "user") return [...messages, { role: "user", content: block }];
-    if (Array.isArray(last.content)) {
-      return [
-        ...messages.slice(0, -1),
-        { ...last, content: [...last.content, { type: "text", text: block }] },
-      ];
-    }
-    if (typeof last.content === "string") {
-      return [
-        ...messages.slice(0, -1),
-        { ...last, content: last.content ? `${last.content}\n\n${block}` : block },
-      ];
-    }
-    return [...messages, { role: "user", content: block }];
+    if (goal) parts.push(goalBlock(goal));
+    if (contextText) parts.push(contextText);
+    if (hasStatus) parts.push(this.statusContent());
+    const tail = parts.length > 0 ? 1 : 0;
+    if (tail > 0) messages.push({ role: "user", content: parts.join("\n\n") });
+    return { messages, tail };
   }
 
-  /**
-   * The context blocks (environment, memory) as one last message: the system prompt and the
-   * history before them stay byte-stable between turns, so a changed block only moves the tail of
-   * the next request.
-   */
-  private withContext(messages: ChatMessage[], contextText: string): ChatMessage[] {
-    return contextText ? [...messages, { role: "user", content: contextText }] : messages;
+  /** The status line and plan written to the transcript and appended as a request tail. */
+  private statusContent(): string {
+    const line = statusLine(this.meta, this.contextTokens(), this.cfg);
+    const plan = planLine(this.currentTodos);
+    return plan ? `${line}\n${plan}` : line;
   }
 
-  /**
-   * How many trailing messages the current call adds on top of the stored transcript: one when
-   * context or a goal is present (they share one message), plus any extra note. Explicit-cache
-   * providers keep their breakpoint before these.
-   */
+  /** Per-call options that keep a side question to its read-only tool list. */
+  private sideCallOpts(): { disableNativeSearch?: true } {
+    return this.sideBranch ? { disableNativeSearch: true } : {};
+  }
+
+  /** The number of trailing messages a request adds on top of the stored transcript. */
   private cacheTailFor(contextText: string, extra = 0): number {
-    return ((contextText !== "" || readGoal(this.sessionDir) !== null) ? 1 : 0) + extra;
+    return this.requestMessages(contextText).tail + extra;
   }
 
   /**
@@ -3848,6 +3843,13 @@ export class Agent {
       this.observe("tool_end", { name: tc.name, args: card, output: `Not run: ${why}.`, ok: false, status: "denied" });
       return { role: "tool", tool_call_id: tc.id, content: `[nexon] tool not run: ${why}.` };
     }
+    if (this.sideBranch && !SIDE_QUESTION_TOOL_NAMES.has(tc.name)) {
+      const why = "this side question is read-only; only read, grep and find may run";
+      const card = { command: describeToolCall(tc.name, tc.arguments), description: `tool ${tc.name}` };
+      this.observe("tool_start", { name: tc.name, args: card });
+      this.observe("tool_end", { name: tc.name, args: card, output: `Not run: ${why}.`, ok: false, status: "denied" });
+      return { role: "tool", tool_call_id: tc.id, content: `[nexon] tool not run: ${why}.` };
+    }
     if (tc.name === TOOL_SEARCH_NAME) return this.executeToolSearch(tc);
     if (tc.name === SKILL_SEARCH_NAME) return this.executeSkillSearch(tc);
     if (tc.name === CODE_TOOL_NAME) return this.executeCodeTool(tc, signal);
@@ -4042,7 +4044,8 @@ export class Agent {
     signal: AbortSignal,
   ): Promise<string> {
     const note = goalWrapUpNote(which);
-    const sent: ChatMessage[] = [...this.withGoal(this.withContext(this.transcript.get(), contextText)), { role: "user", content: note }];
+    const prepared = this.requestMessages(contextText);
+    const sent: ChatMessage[] = [...prepared.messages, { role: "user", content: note }];
     let text = "";
     const startedAt = Date.now();
     try {
@@ -4051,6 +4054,7 @@ export class Agent {
         signal,
         cacheTail: this.cacheTailFor(contextText, 1),
         cacheKey: this.promptCacheKey(),
+        ...this.sideCallOpts(),
         ...(this.configuredMaxRetries() !== undefined ? { maxRetries: this.configuredMaxRetries() } : {}),
       });
       const took = Date.now() - startedAt;
@@ -4083,10 +4087,11 @@ export class Agent {
   }
 
   /** One last tool-less call to obtain a real final answer from a stuck model. */
-  private async forceFinalAnswer(fallback: string, external?: AbortSignal): Promise<string> {
+  private async forceFinalAnswer(fallback: string, contextText: string, external?: AbortSignal): Promise<string> {
     if (!this.cfg.stallForceFinal) return fallback;
+    const prepared = this.requestMessages(contextText);
     const messages: ChatMessage[] = [
-      ...this.transcript.get(),
+      ...prepared.messages,
       { role: "user", content: WRAP_UP_INSTRUCTION },
     ];
     const controller = new AbortController();
@@ -4100,8 +4105,9 @@ export class Agent {
       const r = await this.provider.chat(messages, this.tools(), this.cfg, undefined, {
         toolChoice: "none",
         signal: controller.signal,
-        cacheTail: 1,
+        cacheTail: prepared.tail + 1,
         cacheKey: this.promptCacheKey(),
+        ...this.sideCallOpts(),
       });
       this.meta.modelCalls++;
       this.meta.outputTokens += r.usage.completionTokens;
@@ -4507,6 +4513,7 @@ export class Agent {
       const cfg = this.summaryCfg();
       const reply = await this.provider.chat([{ role: "user", content: prompt }], [], cfg, undefined, {
         signal: controller.signal,
+        ...this.sideCallOpts(),
         ...(this.configuredMaxRetries() !== undefined ? { maxRetries: this.configuredMaxRetries() } : {}),
       });
       this.meta.modelCalls += 1;
@@ -4548,8 +4555,9 @@ export class Agent {
     external?.addEventListener("abort", forward, { once: true });
     const startedAt = Date.now();
     try {
+      const prepared = this.requestMessages(contextText);
       const messages: ChatMessage[] = [
-        ...this.withGoal(this.withContext(this.transcript.get(), contextText)),
+        ...prepared.messages,
         { role: "user", content: instruction },
       ];
       const maxRetries = this.configuredMaxRetries();
@@ -4558,6 +4566,7 @@ export class Agent {
         signal: controller.signal,
         cacheTail: this.cacheTailFor(contextText, 1),
         cacheKey: this.promptCacheKey(cfg.model),
+        ...this.sideCallOpts(),
         ...(maxRetries !== undefined ? { maxRetries } : {}),
       });
       // This is a model call the person pays for, even when its answer is unusable. Counting it
@@ -4792,7 +4801,7 @@ export class Agent {
         this.promptToolNames(),
         this.promptOnDemandNames(),
       ) + (this.reviewOffered() ? `\n\n${REVIEW_NOTE}` : "") + this.globalInstructionsNote() + this.extraDirsNote() + this.promptSuffixText
-        + this.teamPromptBlock(), bindings),
+        + this.teamPromptBlock() + (this.sideBranch ? `\n\n${SIDE_QUESTION_NOTE}` : ""), bindings),
     };
   }
 
@@ -5083,12 +5092,13 @@ export class Agent {
             firstContentMs = undefined;
             estimateAtCall = this.transcript.estimateTokens();
             thought = "";
-            const beforeStep = this.withGoal(this.withContext(this.transcript.get(), contextText));
+            const prepared = this.requestMessages(contextText);
+            const beforeStep = prepared.messages;
             const finalNote: ChatMessage = { role: "user", content: LAST_STEP_NOTE };
             const sent: ChatMessage[] = lastStep ? [...beforeStep, finalNote] : beforeStep;
             const offered = this.tools();
             offeredTools = offered;
-            prefixInfo = this.requestPrefix(sent, offered, (contextText ? 1 : 0) + (lastStep ? 1 : 0));
+            prefixInfo = this.requestPrefix(sent, offered, prepared.tail + (lastStep ? 1 : 0));
             const maxRetries = this.configuredMaxRetries();
             const retryBudgetMs = this.configuredRetryBudgetMs();
             reply = await this.provider.chat(sent, offered, this.cfg, (e) => {
@@ -5143,8 +5153,9 @@ export class Agent {
             }, {
               signal: controller.signal,
               mediaLimits: this.mediaLimits(),
-              cacheTail: this.cacheTailFor(contextText, lastStep ? 1 : 0),
+              cacheTail: prepared.tail + (lastStep ? 1 : 0),
               cacheKey: this.promptCacheKey(),
+              ...this.sideCallOpts(),
               ...(lastStep ? { toolChoice: "none" as const } : {}),
               ...(maxRetries !== undefined ? { maxRetries } : {}),
               ...(retryBudgetMs !== undefined ? { retryBudgetMs } : {}),
@@ -5632,7 +5643,7 @@ export class Agent {
           this.transcript.save();
         } else if (verdict === "stop") {
           this.observe("stall_stop", { streak: this.progress.streak });
-          const modelFinal = await this.forceFinalAnswer(finalReply || lastReply, controller.signal);
+          const modelFinal = await this.forceFinalAnswer(finalReply || lastReply, contextText, controller.signal);
           if (controller.signal.aborted) {
             this.observe("interrupted", {});
             this.writeResultReport("interrupted", finalReply || lastReply);

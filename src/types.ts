@@ -174,6 +174,12 @@ export interface ChatMessage {
    * send `role` and `content` only, so the field never reaches a model.
    */
   line?: number;
+  /**
+   * Nexon: marks the framework-written status/plan line stored in the transcript. It is kept out
+   * of the request prefix and never reaches a provider; absent on older records, which are
+   * recognised by the complete status-line shape.
+   */
+  status?: true;
   tool_calls?: ToolCall[];
   tool_call_id?: string;
   /**

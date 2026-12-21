@@ -72,7 +72,7 @@ function makeAgent(opts: {
 
 test("agent: a call over the fold threshold compacts before the next call and marks it automatic", async () => {
   const many = historyItems(20);
-  const h = makeAgent({ reply: usageReply(170_000), items: many });
+  const h = makeAgent({ reply: usageReply(185_000), items: many });
   const result = await h.agent.run();
   assert.equal(result.status, "done");
   assert.equal(result.meta.compactions, 1, "one automatic compaction");
@@ -81,7 +81,7 @@ test("agent: a call over the fold threshold compacts before the next call and ma
   const events = h.events.filter((e) => e.kind === "compaction");
   assert.equal(events.length, 1, "one compaction event");
   assert.equal(events[0].data.automatic, true);
-  assert.equal(events[0].data.usage, 170_000);
+  assert.equal(events[0].data.usage, 185_000);
   assert.equal(events[0].data.window, 200_000);
   assert.ok(Number(events[0].data.removed) > 0);
   assert.ok(String(events[0].data.summary).startsWith(SUM_PREFIX), "the summary is carried for the page");
@@ -102,7 +102,7 @@ test("agent: a call below the threshold leaves the transcript alone", async () =
 test("agent: auto_compact false in settings turns the early fold off", async () => {
   const many = historyItems(20);
   const home = freshHome({ auto_compact: false });
-  const h = makeAgent({ reply: usageReply(170_000), items: many, home });
+  const h = makeAgent({ reply: usageReply(185_000), items: many, home });
   const result = await h.agent.run();
   assert.equal(result.status, "done");
   assert.equal(result.meta.compactions, 0);
@@ -132,7 +132,7 @@ test("agent: a fold that removes nothing is not reported as a compaction", async
     { role: "assistant", content: "a1" },
     { role: "user", content: "u2" },
   ];
-  const h = makeAgent({ reply: usageReply(170_000), items });
+  const h = makeAgent({ reply: usageReply(185_000), items });
   const result = await h.agent.run();
   assert.equal(result.status, "done");
   assert.equal(result.meta.compactions, 0);
@@ -176,7 +176,7 @@ test("agent: a stop while the automatic fold writes its summary runs no tool the
       return {
         content: "running it",
         toolCalls: [{ id: "c1", name: "bash", arguments: { command: "echo should-not-run", description: "x" } }],
-        usage: { promptTokens: 170_000, completionTokens: 5, cachedPromptTokens: 0 },
+        usage: { promptTokens: 185_000, completionTokens: 5, cachedPromptTokens: 0 },
       };
     },
   };
@@ -220,7 +220,7 @@ test("agent: a turn with several tool rounds folds at most once per model call",
         return {
           content: "",
           toolCalls: [{ id: `tc${calls}`, name: "probe_tool", arguments: {} }],
-          usage: { promptTokens: 170_000, completionTokens: 5, cachedPromptTokens: 0 },
+          usage: { promptTokens: 185_000, completionTokens: 5, cachedPromptTokens: 0 },
         };
       }
       return usageReply(10);
@@ -264,7 +264,7 @@ test("agent: a context edit refused after an automatic fold goes back to the fol
         return {
           content: "",
           toolCalls: [{ id: "tc1", name: "edit_ctx", arguments: {} }],
-          usage: { promptTokens: 170_000, completionTokens: 5, cachedPromptTokens: 0 },
+          usage: { promptTokens: 185_000, completionTokens: 5, cachedPromptTokens: 0 },
         };
       }
       // The conversation the model wrote is one the provider refuses.
@@ -304,7 +304,7 @@ test("agent: a context edit refused after an automatic fold goes back to the fol
 test("controller: an automatic fold reaches the page with automatic, usage and window", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-autocompact-home-"));
   const project = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-autocompact-project-"));
-  const provider: Provider = { async chat() { return usageReply(170_000); } };
+  const provider: Provider = { async chat() { return usageReply(185_000); } };
   const running = await startServer({
     store: new SessionStore(home),
     provider,
@@ -328,7 +328,7 @@ test("controller: an automatic fold reaches the page with automatic, usage and w
     const compaction = controller.history().find((event) => event.type === "compaction");
     assert.ok(compaction, "the page was told");
     assert.equal(compaction!.automatic, true);
-    assert.equal(compaction!.usage, 170_000);
+    assert.equal(compaction!.usage, 185_000);
     assert.equal(compaction!.window, 200_000);
     assert.equal(compaction!.removed, 16, "17 older items became one summary");
     assert.ok(String(compaction!.summary).startsWith(SUM_PREFIX), "the summary travels with it");
@@ -341,18 +341,18 @@ test("controller: an automatic fold reaches the page with automatic, usage and w
   }
 });
 
-test("autoCompactThreshold: the window minus the answer's reserve and a buffer", () => {
+test("autoCompactThreshold: the default is a fixed 90% of the window", () => {
   assert.equal(autoCompactThreshold(0), 0, "an unknown window never folds");
-  assert.equal(autoCompactThreshold(200_000), 166_000, "21K reserved for the answer, 13K of buffer");
-  assert.equal(autoCompactThreshold(128_000), 94_000);
-  assert.equal(autoCompactThreshold(200_000, 8_000), 179_000, "a smaller output limit reserves less");
-  assert.equal(autoCompactThreshold(1_000_000), 955_000, "a window with no output limit reserves the default 32K");
-  assert.equal(autoCompactThreshold(20_000), 0, "a window smaller than the reserve never folds");
+  assert.equal(autoCompactThreshold(200_000), 180_000, "default is 90% of the window");
+  assert.equal(autoCompactThreshold(128_000), 115_200);
+  assert.equal(autoCompactThreshold(200_000, 8_000), 180_000, "the default ignores the old reserve formula");
+  assert.equal(autoCompactThreshold(1_000_000), 900_000, "default 90% on a large window");
+  assert.equal(autoCompactThreshold(20_000), 18_000, "a small known window still folds at 90%");
 });
 
 test("agent: the page is told when a fold starts and how it ended", async () => {
   const many = historyItems(20);
-  const h = makeAgent({ reply: usageReply(170_000), items: many });
+  const h = makeAgent({ reply: usageReply(185_000), items: many });
   await h.agent.run();
   const kinds = h.events.map((e) => e.kind).filter((kind) => kind.startsWith("compaction"));
   assert.deepEqual(kinds, ["compaction_start", "compaction"]);
@@ -369,7 +369,7 @@ test("agent: a fold with nothing to remove says it was skipped", async () => {
     { role: "assistant", content: "a1" },
     { role: "user", content: "u2" },
   ];
-  const h = makeAgent({ reply: usageReply(170_000), items });
+  const h = makeAgent({ reply: usageReply(185_000), items });
   await h.agent.run();
   const kinds = h.events.map((e) => e.kind).filter((kind) => kind.startsWith("compaction"));
   assert.deepEqual(kinds, ["compaction_start", "compaction_skipped"]);
@@ -387,7 +387,7 @@ async function foldWithSummary(summary: string): Promise<{ items: ChatMessage[];
       if (first.startsWith("Summarize the conversation below")) {
         return { content: summary, toolCalls: [], usage: { promptTokens: 1, completionTokens: 1, cachedPromptTokens: 0 } };
       }
-      return usageReply(170_000);
+      return usageReply(185_000);
     },
   };
   const running = await startServer({
@@ -444,7 +444,7 @@ test("controller: a model-written summary leaves the pending event well ahead of
           toolCalls: [], usage: { promptTokens: 1, completionTokens: 1, cachedPromptTokens: 0 },
         };
       }
-      return usageReply(170_000);
+      return usageReply(185_000);
     },
   };
   const running = await startServer({
@@ -550,7 +550,7 @@ test("agent: auto-compaction falls back to estimated contextTokens when provider
     reply: usageReply(0),
     items: many,
     home,
-    cfg: { contextWindow: 40_000 },
+    cfg: { contextWindow: 10_000 },
   });
   const result = await h.agent.run();
   assert.equal(result.status, "done");
@@ -581,10 +581,10 @@ test("agent: pre-call auto-compaction folds oversized tool growth before sending
     sessionDir: path.join(home, "session"),
     provider,
     home,
-    configOverride: { ...baseCfg, contextWindow: 40_000, compactionKeepRecent: 2 },
+    configOverride: { ...baseCfg, contextWindow: 7_000, compactionKeepRecent: 2 },
     callTool: async () => ({ ok: true, text: "z".repeat(6_000) }),
   });
-  // ~18K chars (~4.5K tokens) initially, so Call 1 stays below 6K threshold, then 6K tool output crosses 6K before Call 2.
+  // ~18K chars (~4.5K tokens) initially, below the 6.3K threshold; the 6K tool output crosses it before Call 2.
   const seed: ChatMessage[] = [sys];
   for (let i = 0; i < 6; i += 1) {
     seed.push({ role: i % 2 ? "assistant" : "user", content: `turn ${i} ${"w".repeat(3_000)}` });
@@ -598,14 +598,14 @@ test("agent: pre-call auto-compaction folds oversized tool growth before sending
   fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 
-test("autoCompactThreshold and settings: explicit percent ratio overrides default reserve formula and validates via API", async () => {
+test("autoCompactThreshold and settings: explicit percent overrides the 90% default and validates via API", async () => {
   assert.equal(autoCompactThreshold(200_000, undefined, 80), 160_000);
   assert.equal(autoCompactThreshold(200_000, undefined, 85), 170_000);
   assert.equal(autoCompactThreshold(200_000, undefined, 90), 180_000);
   assert.equal(autoCompactThreshold(200_000, undefined, 95), 190_000);
-  assert.equal(autoCompactThreshold(200_000, undefined, null), 166_000);
+  assert.equal(autoCompactThreshold(200_000, undefined, null), 180_000, "absent setting uses 90%");
 
-  // At 80% on 200K (160K), 162K triggers compaction even though default reserve threshold (166K) would not.
+  // At 80% on 200K (160K), 162K triggers compaction even though the default 90% threshold (180K) would not.
   const home80 = freshHome({ auto_compact_threshold: 80 });
   const h80 = makeAgent({ reply: usageReply(162_000), items: historyItems(20), home: home80 });
   const r80 = await h80.agent.run();
@@ -638,7 +638,7 @@ test("autoCompactThreshold and settings: explicit percent ratio overrides defaul
       method: "POST", headers, body: JSON.stringify({ key: "auto_compact_threshold", value: null }),
     });
     assert.equal(reset.status, 200);
-    assert.equal((await reset.json() as { values?: { auto_compact_threshold?: unknown } }).values?.auto_compact_threshold, null);
+    assert.equal((await reset.json() as { values?: { auto_compact_threshold?: unknown } }).values?.auto_compact_threshold, 90);
 
     // model_max_retries validation & persistence
     const setRetries = await fetch(`${url.origin}/api/settings`, {

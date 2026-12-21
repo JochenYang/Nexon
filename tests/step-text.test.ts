@@ -33,13 +33,13 @@ const zh: Record<string, string> = {
   stepFailed: "失败：{step}",
   stepDenied: "被拒绝：{step}",
   stepStopped: "已停止：{step}",
-  groupLookedCount: "已查阅 {count} 项",
-  groupRanOne: "已执行 1 条命令",
-  groupRanMany: "已执行 {count} 条命令",
-  groupEditedCount: "已编辑 {count} 个文件",
-  groupOtherCount: "已调用 {count} 个工具",
+  groupLookedCount: "查阅 {count} 项",
+  groupRanOne: "执行 1 条命令",
+  groupRanMany: "执行 {count} 条命令",
+  groupEditedCount: "编辑 {count} 个文件",
+  groupOtherCount: "调用 {count} 个工具",
   groupJoin: "，",
-  groupDone: "完成",
+  groupDone: "已完成",
 };
 
 const t: StepTranslate = (key, values) => {
@@ -83,12 +83,17 @@ test("a finished group summarises counts and commands", () => {
     tool({ name: "edit", command: 'edit {"path":"c.ts"}', target: "c.ts" }),
     tool({ name: "mcp__server__tool", command: "mcp__server__tool {}" }),
   ];
-  assert.equal(groupSummary(tools, t), "已查阅 3 项，已执行 2 条命令，已编辑 1 个文件，已调用 1 个工具");
+  assert.equal(groupSummary(tools, t), "查阅 3 项，执行 2 条命令，编辑 1 个文件");
+  assert.equal(
+    groupSummary([tool({ name: "mcp__server__tool", command: "mcp__server__tool {}" })], t),
+    "调用 1 个工具",
+    "a run with only generic tools still says what happened",
+  );
 
   const many = [
     tool({ name: "read", command: 'read {"path":"a.ts"}', target: "a.ts" }),
     ...Array.from({ length: 63 }, (_, index) => tool({ name: "bash", command: `echo ${index}`, description: "检查" })),
   ];
-  assert.equal(groupSummary(many, t), "已查阅 1 项，已执行 63 条命令");
-  assert.equal(groupSummary([], t), "完成");
+  assert.equal(groupSummary(many, t), "查阅 1 项，执行 63 条命令");
+  assert.equal(groupSummary([], t), "已完成");
 });

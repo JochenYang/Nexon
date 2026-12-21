@@ -512,6 +512,7 @@ export function forkSession(
   reasoningEffort?: string,
   options: ForkOptions = {},
 ): { id: string } {
+  if (store.get(id)?.kind === "side") throw new ForkError(400, "A side branch cannot be forked.");
   const snapshot = captureSource(store, id, options, true);
   const record = snapshot.record;
   const sourceDir = store.dir(id);

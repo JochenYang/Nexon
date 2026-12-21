@@ -100,7 +100,9 @@ export function groupSummary<K extends string>(tools: ToolRow[], t: StepTranslat
   if (looked.size > 0) parts.push(t("groupLookedCount" as K, { count: looked.size }));
   if (commands > 0) parts.push(commands === 1 ? t("groupRanOne" as K) : t("groupRanMany" as K, { count: commands }));
   if (edited.size > 0) parts.push(t("groupEditedCount" as K, { count: edited.size }));
-  if (other > 0) parts.push(t("groupOtherCount" as K, { count: other }));
+  // Generic calls stay out of a summary that already names concrete work; a run made only of
+  // other tools still says something rather than collapsing to a bare "done".
+  if (parts.length === 0 && other > 0) return t("groupOtherCount" as K, { count: other });
   if (parts.length === 0) return t("groupDone" as K);
   return parts.join(t("groupJoin" as K));
 }

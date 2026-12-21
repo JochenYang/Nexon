@@ -1398,8 +1398,10 @@ export interface Settings {
   media_max_images_per_request?: number | null;
   /** Serialized request body byte limit; absent uses the default (32 MB). */
   media_max_request_body_bytes?: number | null;
-  /** Optional percentage (e.g. 80, 85, 90, 95) of the context window that triggers auto-compaction; null means auto. */
+  /** Optional percentage (e.g. 80, 85, 90, 95) of the context window that triggers auto-compaction; null uses the 90% default. */
   auto_compact_threshold?: number | null;
+  /** Absolute path of the local application chosen as the custom file opener; empty means none. */
+  file_opener_custom_app?: string | null;
   /** Optional explicit per-call retry count (0..999) across model wires; null means protocol defaults. */
   model_max_retries?: number | null;
   model_retry_budget_s?: number | null;
@@ -1468,7 +1470,7 @@ export interface Settings {
 const SETTINGS_KEYS = new Set([
   "notify", "notify_tasks", "notify_sound", "web_theme", "progress_updates", "next_question", "prompt_prediction",
   "model", "provider", "worker_model", "worker_provider", "worker_effort", "language", "reasoning_effort", "scheduled_mode", "default_mode",
-  "terminal_shell", "terminal_prompt", "auto_compact", "auto_compact_threshold", "model_max_retries", "model_retry_budget_s", "search_url", "websearch_enabled", "disabled_tools",
+  "terminal_shell", "terminal_prompt", "auto_compact", "auto_compact_threshold", "file_opener_custom_app", "model_max_retries", "model_retry_budget_s", "search_url", "websearch_enabled", "disabled_tools",
   "loop_guard", "read_before_write", "native_search",
   "tool_window_freeze", "compact_model", "tool_inline_limit",
   "media_max_image_bytes", "media_max_images_per_request", "media_max_request_body_bytes",

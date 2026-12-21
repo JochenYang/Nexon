@@ -87,8 +87,10 @@ npx tsx --test tests/<name>.test.ts   # one file
   (`tests/harness-pipeline.test.ts`), config validation/catalog (`tests/config-validation.test.ts`),
   session durability (`tests/session-durability.test.ts`), fork boundaries
   (`tests/fork-boundary.test.ts`), hook isolation (`tests/hooks-isolation.test.ts`), on-demand tool
-  loading (`tests/tool-loading.test.ts`) and prompt caching (`tests/prompt-cache.test.ts`,
-  `tests/provider-extra.test.ts`).
+  loading (`tests/tool-loading.test.ts`), prompt caching (`tests/prompt-cache.test.ts`,
+  `tests/provider-extra.test.ts`), and the desktop follow-up behaviours in
+  `tests/desktop-harness-followup.test.ts` (side-question read-only tools and filtered history,
+  goal/context single trailing message, custom opener path validation and settings API).
 
 ### Quality gates
 
@@ -101,8 +103,8 @@ node scripts/perf-gate.mjs --list      # list benchmark paths
 
 `run-gates.mjs` runs gates one at a time and stops at the first failure; `perf-gate.mjs` runs each
 path in an independent child process with a fixed seed so two runs can be compared.
-`tests/prompt-cache.test.ts` covers the cache-tail marker, Anthropic explicit breakpoints and the
-official-OpenAI-only cache key.
+`tests/prompt-cache.test.ts` covers the cache-tail marker, the status line staying out of the
+request prefix, Anthropic explicit breakpoints and the official-OpenAI-only cache key.
 
 ## Packaging
 

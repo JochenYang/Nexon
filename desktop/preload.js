@@ -67,6 +67,7 @@ contextBridge.exposeInMainWorld("nexonDesktop", {
   browserExtensionOpenPage: (browser) => ipcRenderer.invoke("browser-extension-open-page", String(browser ?? "")),
   browserExtensionOpenFolder: (browser) => ipcRenderer.invoke("browser-extension-open-folder", String(browser ?? "")),
   pickFile: () => ipcRenderer.invoke("pick-file"),
+  pickApplication: () => ipcRenderer.invoke("pick-application"),
   // The shell's own windows: a small always-on-top launcher, and a read-only view of a file. The
   // file is fetched by the page over the local API; the shell never reads a path itself, and the
   // view only ever receives text. An approval is not a window: it is the card in the conversation.

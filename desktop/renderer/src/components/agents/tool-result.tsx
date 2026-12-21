@@ -15,7 +15,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { motion, useReducedMotion } from "motion/react";
-import { type ReactNode, useId, useLayoutEffect, useRef } from "react";
+import { type ReactNode, useId, useLayoutEffect, useMemo, useRef } from "react";
 import {
   AgentCode,
   type AgentCodeLanguage,
@@ -160,9 +160,10 @@ export function ToolResultOutput({
   language = "bash",
   className,
 }: ToolResultOutputProps) {
+  const code = useMemo(() => stripAnsi(children), [children]);
   return (
     <AgentCode
-      code={stripAnsi(children)}
+      code={code}
       language={language}
       className={cn(
         "whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-foreground/80",

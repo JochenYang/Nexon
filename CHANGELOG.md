@@ -12,13 +12,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### Added
 - 增强 Find 和 Grep（`native_search`，默认开启）：`grep` 与 `find`（Windows 的 `find` 保持内置实现）在原生引擎可用时内部使用随包分发的 ripgrep 与可用的 `bfs`，缺失或无法处理时回退内置实现；工具名、参数、输出格式与凭据/越界/大文件/二进制过滤保持不变。设置在新会话或重启后恢复会话时固化，当前会话保持原有设置；原生二进制按平台随包分发、校验和固定并附许可说明。
 - 插件市场新增精选插件 **tear**：直接从 `https://github.com/anomalyco/tear` 的 `skills/tear` 安装与更新；支持没有插件清单的单技能目录布局，自动生成 Nexon `plugin.json`（含技能入口）与 README，补齐六语言介绍与 MIT 许可归属。
-- 插件安装包清理：翻译布局安装/更新时剥离上游宿主配置目录（`.claude-plugin/`、`.zcode-plugin/`）、已消费的清单/钩子/MCP 配置与上游说明文档，保留各层级许可文件并生成 Nexon README（名称、版本、描述、提供的扩展面、安装位置与使用提示）；已有旧安装首次加载自动清理并补齐 README，原生插件保留作者 README；预览文件清单与摘要按最终安装集合计算。
+- 插件安装包清理：翻译布局安装/更新时剥离上游宿主配置目录、已消费的清单/钩子/MCP 配置与上游说明文档，保留各层级许可文件并生成 Nexon README（名称、版本、描述、提供的扩展面、安装位置与使用提示）；已有旧安装首次加载自动清理并补齐 README，原生插件保留作者 README；预览文件清单与摘要按最终安装集合计算。
 
 #### Changed
-- 会话运行行改造：折叠时显示人类可读描述（Bash 使用模型给出的 `description`），展开后才显示完整 `$ 命令` 与完整输出；分组摘要显示「已查阅 N 项，已执行 N 条命令」等计数及耗时；主对话与侧边分支合并到同一套步骤组件与文案逻辑，六语言同步。
+- 会话运行行改造：折叠时显示人类可读描述（Bash 使用模型给出的 `description`），展开后才显示完整 `$ 命令` 与完整输出，输出装在带圆角边框、浅色底与独立滚动的面板内，命令区与输出区分隔，常见 JSON 输出带语法着色；分组摘要只列查阅、命令、编辑三类具体工作，通用工具调用不再单独占一项，耗时仅在运行中显示；主对话与侧边分支合并到同一套步骤组件与文案逻辑，六语言同步。
+- 默认自动压缩阈值固定为 90%，设置页默认项显示「默认 · 90%」并继续提供 80%/85%/90%/95% 自选；压缩期间消息区与左下角状态统一显示「正在压缩上下文」，压缩提示字号与运行状态一致。
+- 默认打开方式新增「选择应用…」，可在 Windows 选择可执行应用、在 macOS 选择 `.app`；路径由服务端保存并校验后直接启动，不经过 shell 拼接，可清除回系统默认。
+- 旁路提问统一命名为「旁路提问」，六语言界面入口、侧栏与设置项保持一致；旁路分支只开放 `read`/`grep`/`find` 只读工具，父会话历史仅供模型上下文使用，不再显示在旁路消息区；旁路的所有模型调用关闭原生服务端搜索，并跳过命名、记忆提取与自动任务完成回调。
+- 内置系统提示词更新为 Nexon 工作台身份，移除极简框架的表述，并保留行为约束与稳定缓存前缀。
+- 长会话优化：旁路分支不再加载并渲染父会话完整历史，消息导航栏在流式输出时复用预览并降低同步频率，代码高亮缓存增加字符总量上限；运行中的长命令输出不再反复做整段语法分词（超过 4 万字符跳过着色），纯文本与超长输出按单个文本节点渲染，避免流式增长时制造大量 token 节点。
 
 #### Fixed
 - 修复长回合中末尾环境上下文只在回合开始时计算一次，导致工具修改文件后模型仍看到旧的工作树/git 状态并反复检查工作树的问题；现在每次模型调用前都会重建尾部上下文，且仍位于缓存断点之后。
+- 修复每轮移动状态行导致请求前缀缓存反复失效的问题：历史状态行不再进入请求前缀，状态行、目标与动态上下文合并为同一条尾部消息，并修正缓存尾部消息计数。
 - 补齐设置搜索中缺失的默认权限模式、SSH 分组/标签/备注/Shell 与导入等条目，设置搜索覆盖检查通过。
 
 ### English
@@ -26,13 +32,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### Added
 - Enhanced Find and Grep (`native_search`, on by default): `grep` and `find` (Windows `find` keeps the built-in implementation) internally use a bundled ripgrep and an available `bfs` when present, falling back to the built-in implementation when missing or unable to express the call; tool names, arguments, output format and the credential/outside/large/binary filters stay unchanged. The setting is frozen when a session starts or cold-resumes after a restart, while an open session keeps its current value; native binaries ship per platform, pinned by checksum, with licence notices.
 - The marketplace gains the curated **tear** plugin, installed and updated directly from `https://github.com/anomalyco/tear` at `skills/tear`; repositories without a plugin manifest are supported as single-skill sources, generating a Nexon `plugin.json` (with the skill entry) and README, with six-language copy and MIT attribution.
-- Plugin package cleanup: translated layouts drop upstream host configuration folders (`.claude-plugin/`, `.zcode-plugin/`), consumed manifest/hooks/MCP files and upstream root docs, keep licence files at every level, and get a generated Nexon README (name, version, description, provided surfaces, install location and usage notes); existing installs are cleaned in place on first load while native plugins keep their own README; preview file lists and digests are computed over the final installed set.
+- Plugin package cleanup: translated layouts drop upstream host configuration folders, consumed manifest/hooks/MCP files and upstream root docs, keep licence files at every level, and get a generated Nexon README (name, version, description, provided surfaces, install location and usage notes); existing installs are cleaned in place on first load while native plugins keep their own README; preview file lists and digests are computed over the final installed set.
 
 #### Changed
-- Conversation step rows now fold to a human-readable description (Bash uses the model's `description`) and reveal the exact `$ command` and full output only when opened; a finished stretch summarises counts such as "Looked at N items, ran N commands" with its elapsed time; the main conversation and side branch share one set of step components and wording helpers, with six-language copy updated.
+- Conversation step rows now fold to a human-readable description (Bash uses the model's `description`) and reveal the exact `$ command` and full output only when opened, with the output inside a rounded bordered, softly filled scroll panel, command and output separated, and JSON output syntax-highlighted; a finished stretch summarises only looked-at items, commands run and files edited, generic tool calls no longer add a separate category, and elapsed time appears only while the stretch is working; the main conversation and side branch share one set of step components and wording helpers, with six-language copy updated.
+- Automatic compaction now defaults to a fixed 90% of the context window, the default option is labelled "Default · 90%", and 80%/85%/90%/95% remain selectable in settings; while a fold runs, the thread and the bottom-left status both read "Compacting context" and the fold note uses the body text size.
+- The default file opener gains "Choose application…": pick a local executable on Windows or a `.app` on macOS; the service stores and validates the path and launches it directly without shell concatenation, and the choice can be cleared back to the system default.
+- Side questions are consistently named "Side question" across entry points, panels and settings in all six languages; a side branch offers only the read-only `read`/`grep`/`find` tools, the inherited parent history is kept as model context without being displayed in the side panel, every side model call disables provider-side native search, and naming, memory extraction and automatic turn-complete callbacks are skipped.
+- The built-in system prompt now describes Nexon's desktop workbench identity instead of a minimal framework, while keeping its behavioural contracts and stable cache prefix.
+- Long-session work: side branches no longer load and render the parent's full history, the message navigation rail reuses previews and syncs less often while streaming, and the code-highlight cache has a character budget; live long command output no longer re-tokenizes the whole buffer (outputs over 40k characters skip highlighting) and plain or oversized output renders as a single text node, avoiding thousands of token spans while the stream grows.
 
 #### Fixed
 - Fixed the trailing environment context being computed only once at turn start, which left the model seeing a stale working-tree/git state after tools changed files and made it keep re-checking the tree; the tail is now rebuilt before each model call and stays after the cache breakpoint.
+- Fixed the status line moving each round and repeatedly breaking the request prefix cache: historical status lines stay out of the request prefix, the status line, goal and dynamic context share one trailing message, and the cache tail count reflects that message.
 - Added missing settings-search entries for the default permission mode, SSH group/tags/note/shell and import labels so the settings-search coverage check passes.
 
 ## [1.5.0] - 2026-12-21
