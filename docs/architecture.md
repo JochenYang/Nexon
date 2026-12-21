@@ -628,10 +628,14 @@ which also leaves a placeholder. A name or path in a degrade notice is flattened
 no control characters.
 
 **Prompt caching.** Requests keep the system prompt, tool definitions and transcript as a stable
-prefix; the stored transcript's status line is excluded from that prefix. Before each model round
-`requestMessages()` sends the transcript without framework status lines, then appends **one**
-dynamic tail message carrying the goal block, environment/approved-plan/memory context and the
-current status line/plan. Because that tail is rebuilt per call, a changing status line or context
+prefix; the stored transcript's status line is excluded from that prefix. Stable context that
+changes rarely — the plan line, approved plan, project instructions and memory index — is stored
+as durable marked user snapshots in the transcript: a section is appended only when its text
+changes, and its latest snapshot supersedes earlier ones while earlier messages keep their exact
+bytes, so unchanged context stays in the cached prefix instead of being re-sent every call. Before
+each model round `requestMessages()` sends the transcript without framework status lines, then
+appends **one** short live tail carrying the goal block, the freshly read environment block and the
+current status line. Because that tail is rebuilt per call, a changing status line or environment
 never moves an earlier message; the Agent passes `cacheTail` (the actual number of trailing
 messages added, 0 or 1, plus an optional final note) and a stable per-conversation `cacheKey` to
 the provider. Environment context is rebuilt before each model round, so files written by the

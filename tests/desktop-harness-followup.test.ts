@@ -9,8 +9,9 @@ import { Agent } from "../src/agent.js";
 import { SessionController } from "../src/controller.js";
 import { createSideSession, forkSession, ForkError } from "../src/fork.js";
 import { writeGoal } from "../src/goal.js";
+import { MemoryStore } from "../src/memory.js";
 import { buildCustomOpenSpec, startServer, validCustomApplicationPath, WebHub } from "../src/server.js";
-import { SessionStore } from "../src/session.js";
+import { SessionStore, trustFolder } from "../src/session.js";
 import type { Provider } from "../src/provider.js";
 import type { ChatMessage, Config, ModelReply } from "../src/types.js";
 
@@ -211,6 +212,74 @@ test("goal and environment context share one trailing message so the cached pref
       && message.content.includes("<nexon:goal>") && message.content.includes("<nexon:environment>"));
     assert.equal(tails.length, 1, "goal and environment are in the same trailing message");
     assert.equal(seen.at(-1)?.role, "user");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("context snapshots stay durable and are appended only when their section changes", async () => {
+  const root = tmp("nexon-context-snapshots-");
+  try {
+    const home = path.join(root, "home");
+    const work = path.join(root, "work");
+    fs.mkdirSync(work, { recursive: true });
+    trustFolder(work, home);
+    new MemoryStore({ home, cwd: work }).write({
+      name: "note", description: "project note", type: "project", body: "remember this",
+    });
+    fs.writeFileSync(path.join(work, "a.txt"), "hello\n", "utf8");
+    const calls: ChatMessage[][] = [];
+    let count = 0;
+    const provider: Provider = {
+      async chat(messages: ChatMessage[]): Promise<ModelReply> {
+        calls.push(messages.map((message) => ({ ...message })));
+        count += 1;
+        if (count === 1) {
+          return {
+            content: "```todo\n[{\"title\": \"read the file\", \"status\": \"in-progress\"}]\n```",
+            toolCalls: [{ id: "r1", name: "read", arguments: { path: "a.txt" } }],
+            usage: { promptTokens: 10, completionTokens: 2, cachedPromptTokens: 0 },
+          };
+        }
+        if (count === 2) {
+          return {
+            content: null,
+            toolCalls: [{ id: "r2", name: "read", arguments: { path: "a.txt" } }],
+            usage: { promptTokens: 10, completionTokens: 2, cachedPromptTokens: 0 },
+          };
+        }
+        return { content: "done", toolCalls: [], usage: { promptTokens: 10, completionTokens: 2, cachedPromptTokens: 0 } };
+      },
+    };
+    const agent = new Agent({
+      sessionDir: path.join(root, "session"),
+      task: "read twice",
+      provider,
+      home,
+      configOverride: { workdir: work, stallThreshold: 0 },
+    });
+    assert.equal((await agent.run()).status, "done");
+    assert.equal(calls.length, 3);
+    for (const sent of calls) {
+      const memories = sent.filter((message) => message.contextSnapshot === "memory");
+      assert.equal(memories.length, 1, "the memory snapshot is appended once and never re-sent as a duplicate");
+      assert.match(String(memories[0]?.content), /<nexon:memory>/);
+      assert.equal(String(sent.at(-1)?.content).includes("<nexon:memory>"), false, "the live tail carries no memory block");
+    }
+    const memoryAt = calls[0].findIndex((message) => message.contextSnapshot === "memory");
+    assert.ok(memoryAt >= 0);
+    assert.equal(calls[2][memoryAt]?.content, calls[0][memoryAt]?.content, "the snapshot keeps its bytes and position");
+    // The plan changed after the first reply: exactly one plan snapshot is appended and then reused.
+    assert.equal(calls[0].filter((message) => message.contextSnapshot === "plan").length, 0);
+    for (const sent of calls.slice(1)) {
+      const plans = sent.filter((message) => message.contextSnapshot === "plan");
+      assert.equal(plans.length, 1);
+      assert.match(String(plans[0]?.content), /\[nexon\] plan: \[~\] read the file/);
+    }
+    assert.equal(
+      calls[1].find((message) => message.contextSnapshot === "plan")?.content,
+      calls[2].find((message) => message.contextSnapshot === "plan")?.content,
+    );
   } finally {
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }

@@ -180,6 +180,12 @@ export interface ChatMessage {
    * recognised by the complete status-line shape.
    */
   status?: true;
+  /**
+   * Nexon: marks a durable context snapshot (plan, approved plan, project instructions or memory
+   * index) that stays in history. The latest snapshot for a section supersedes earlier ones while
+   * older messages keep their exact bytes, so the prefix stays cacheable across refreshes.
+   */
+  contextSnapshot?: string;
   tool_calls?: ToolCall[];
   tool_call_id?: string;
   /**

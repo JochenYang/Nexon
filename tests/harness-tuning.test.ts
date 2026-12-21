@@ -171,7 +171,7 @@ test("environment git lookup ignores a git executable dropped in the workdir", (
   }
 });
 
-test("agent sends environment before memory in the trailing context, outside the system prompt", async () => {
+test("agent sends memory as a durable context snapshot and keeps only the live environment in the tail", async () => {
   const home = tmp("nexon-env-agent-home-");
   const work = tmp("nexon-env-agent-work-");
   try {
@@ -193,13 +193,16 @@ test("agent sends environment before memory in the trailing context, outside the
     assert.match(system, /You are Nexon/);
     assert.equal(system.includes("minimal framework"), false, "the prompt no longer calls Nexon a minimal framework");
     assert.equal(system.includes("<nexon:environment>"), false, "the environment is not baked into the system prompt");
+    const memoryIndex = sent.findIndex((m) => m.role === "user" && String(m.content).includes("<nexon:memory>"));
+    assert.ok(memoryIndex >= 0, "memory travels as a durable user snapshot");
+    assert.match(String(sent[memoryIndex].content), /context snapshot \(memory;/);
     const last = sent[sent.length - 1];
     assert.equal(last?.role, "user");
     const text = String(last?.content ?? "");
     assert.match(text, /<nexon:environment>/);
     assert.match(text, /Working folder:/);
-    assert.match(text, /<nexon:memory>/);
-    assert.ok(text.indexOf("<nexon:environment>") < text.indexOf("<nexon:memory>"), "environment comes before memory");
+    assert.equal(text.includes("<nexon:memory>"), false, "memory is not repeated in the per-call tail");
+    assert.ok(memoryIndex < sent.length - 1, "the durable snapshot precedes the live tail");
     assert.equal(sent.filter((m) => m.role === "user" && String(m.content).includes("<nexon:environment>")).length, 1);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });

@@ -44,6 +44,7 @@
 | [provider-management.md](provider-management.md) | 供应商管理（对齐参考实现 models-advanced） | done |
 | [provider-models-and-trace.md](provider-models-and-trace.md) | 供应商管理的报错与模型设置、输入框上的浮层、分步调用轨迹 | in-review |
 | [ptc-optimization.md](ptc-optimization.md) | Code mode（PTC）并发、状态与引导优化 | in-review |
+| [context-snapshot-cache.md](context-snapshot-cache.md) | 上下文快照与请求前缀缓存优化 | in-review |
 | [provider-page-fill.md](provider-page-fill.md) | 供应商管理页铺满右侧面板，模型编辑后只留已保存的标记 | in-review |
 | [react-beui-desktop.md](react-beui-desktop.md) | React + beUI 桌面端、六语言与权限模式 | done |
 | [reasoning-levels-from-provider.md](reasoning-levels-from-provider.md) | 推理等级与模型能力取自供应商自己的模型列表 | done |

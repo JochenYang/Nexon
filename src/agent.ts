@@ -2946,10 +2946,11 @@ export class Agent {
   }
 
   /**
-   * The conversation carried by the next request, plus one dynamic trailing message holding the
-   * goal block, the environment/memory context and the current status line. Everything before that
-   * message is the immutable transcript without framework status lines, so a changed status,
-   * goal or context never moves an earlier message and the provider's prefix cache stays intact.
+   * The conversation carried by the next request: the stored transcript without framework status
+   * lines, plus one short trailing message holding the goal block, the live environment and the
+   * current status line. Stable context (plan, instructions, memory) travels as durable snapshots
+   * already in the transcript, so unchanged context is part of the cached prefix instead of a
+   * per-call tail.
    */
   private requestMessages(contextText: string): { messages: ChatMessage[]; tail: number } {
     const stored = this.transcript.get();
@@ -2959,17 +2960,61 @@ export class Agent {
     const goal = readGoal(this.sessionDir);
     if (goal) parts.push(goalBlock(goal));
     if (contextText) parts.push(contextText);
-    if (hasStatus) parts.push(this.statusContent());
+    if (hasStatus) parts.push(statusLine(this.meta, this.contextTokens(), this.cfg));
     const tail = parts.length > 0 ? 1 : 0;
     if (tail > 0) messages.push({ role: "user", content: parts.join("\n\n") });
     return { messages, tail };
   }
 
-  /** The status line and plan written to the transcript and appended as a request tail. */
+  /** The status line and plan written to the transcript. */
   private statusContent(): string {
     const line = statusLine(this.meta, this.contextTokens(), this.cfg);
     const plan = planLine(this.currentTodos);
     return plan ? `${line}\n${plan}` : line;
+  }
+
+  /**
+   * Durable context sections that change rarely and were previously resent inside every
+   * request's trailing message. Each section is appended to the transcript only when its text
+   * changes; older snapshots stay untouched so the provider prefix cache survives refreshes.
+   */
+  private stableContextSections(): Array<{ name: string; text: string }> {
+    const snapshot = readPlanSnapshot(this.sessionDir);
+    const plan = this.turnInjection ?? (this.turnInjection = this.injectionPlan());
+    return [
+      { name: "plan", text: planLine(this.currentTodos) },
+      { name: "approved_plan", text: snapshot ? approvedPlanContextText(snapshot) : "" },
+      { name: "instructions", text: instructionContextText(this.instructionFiles) },
+      { name: "memory", text: this.injectionMemoryText(plan) },
+    ];
+  }
+
+  private contextSnapshotContent(section: string, text: string): string {
+    if (text) {
+      return `[nexon] context snapshot (${section}; current — replaces earlier ${section} snapshots):\n${text}`;
+    }
+    return `[nexon] context snapshot (${section}): none — earlier ${section} snapshots no longer apply.`;
+  }
+
+  /** Append only sections whose current text differs from their newest snapshot in history. */
+  private syncContextSnapshots(): void {
+    const items = this.transcript.get();
+    let changed = false;
+    for (const { name, text } of this.stableContextSections()) {
+      const content = this.contextSnapshotContent(name, text);
+      let latest: ChatMessage | undefined;
+      for (let at = items.length - 1; at >= 0; at -= 1) {
+        if (items[at]?.contextSnapshot === name) {
+          latest = items[at];
+          break;
+        }
+      }
+      if (latest?.content === content) continue;
+      if (!latest && !text) continue;
+      this.transcript.append({ role: "user", content, contextSnapshot: name });
+      changed = true;
+    }
+    if (changed) this.transcript.save();
   }
 
   /** Per-call options that keep a side question to its read-only tool list. */
@@ -3107,26 +3152,20 @@ export class Agent {
   }
 
   /**
-   * The trailing context sent with a model call: environment first, then memory when the folder is
-   * trusted. Rebuilt each model round so it reflects files the tools changed; the goal block is
-   * appended after it per call.
+   * The volatile trailing context sent with a model call: the live environment. Rebuilt each
+   * model round so it reflects files the tools changed; the goal block and status line are
+   * appended after it per call, while stable context lives in durable snapshots.
    */
   private contextText(): string {
     // Bound SSH hosts are remote tools, not the working folder: only an explicit remote-workspace
     // target replaces the local environment block.
     const ssh = this.sshTarget();
     const targets = ssh ? this.sshTargetsNow() : [];
-    const environment = ssh && targets.length > 1
+    return ssh && targets.length > 1
       ? environmentContextText({ workdir: ssh.remoteCwd, remotes: targets.map(({ name, alias, remoteCwd, shell, isDefault }) => ({ ...(name ? { name } : {}), alias, remoteCwd, ...(shell ? { shell } : {}), isDefault })) })
       : ssh
         ? environmentContextText({ workdir: ssh.remoteCwd, remote: ssh.alias, remoteShell: ssh.shell })
         : environmentContextText({ workdir: this.cfg.workdir });
-    const plan = this.turnInjection ?? (this.turnInjection = this.injectionPlan());
-    // An approved plan is immutable context for every later turn: the exact snapshot text travels
-    // with the turn so the implementation cannot silently rewrite it.
-    const snapshot = readPlanSnapshot(this.sessionDir);
-    const approvedPlan = snapshot ? approvedPlanContextText(snapshot) : "";
-    return [environment, approvedPlan, instructionContextText(this.instructionFiles), this.injectionMemoryText(plan)].filter(Boolean).join("\n\n");
   }
   /**
    * Hand a task to a fresh-context sub-agent and bring its report back. The child runs in this
@@ -4740,8 +4779,9 @@ export class Agent {
     // The history the injected state went into is gone: the next turn sends everything again.
     this.clearInjectionBaseline();
     // A fold keeps the newest items and summarizes the rest; the plan goes back in with the status
-    // line, so what was decided is not something the model has to rediscover.
+    // line and the durable context snapshots are appended again when the fold removed them.
     this.appendStatus();
+    this.syncContextSnapshots();
     this.meta.compactions++;
     this.summaryPrefixReused = result.prefixReused;
     const summary = typeof result.items[1]?.content === "string" ? result.items[1].content : "";
@@ -5016,9 +5056,11 @@ export class Agent {
         // A finite maxTurns reserves its final call for a tool-less wrap-up. maxTurns=0 is unlimited
         // (Infinity here), so a long task managed by context size never enters this branch.
         lastStep = Number.isFinite(turnLimit) && this.meta.turn + 1 >= turnLimit;
-        // Refresh the trailing context after the tools of the previous round: its git status and
-        // memory describe the working tree as it is now, not as it was when the turn began.
+        // Refresh the trailing context after the tools of the previous round: its git status
+        // describes the working tree as it is now, not as it was when the turn began. Stable
+        // sections become durable snapshots only when their text changed.
         contextText = this.contextText();
+        this.syncContextSnapshots();
 
         // If large tool results from an earlier round pushed the calibrated transcript size past
         // the fold threshold before the next call, compact upfront instead of hitting an overflow.
@@ -5315,6 +5357,7 @@ export class Agent {
                 this.resetToolWindowAfterCompaction();
                 this.clearInjectionBaseline();
                 this.appendStatus();
+                this.syncContextSnapshots();
                 this.meta.compactions++;
                 this.summaryPrefixReused = result.prefixReused;
                 compactedThisCall++;
