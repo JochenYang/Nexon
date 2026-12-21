@@ -7,6 +7,7 @@
 | 开发与操作 | [development.md](development.md) | 环境、构建、测试、打包、发布检查 | 直达 | 手写 | 命令或验证流程变化时 |
 | UI / 设计系统 | [design.md](../design.md) | Token、字阶、动效、组件与页面规范、QA 清单 | 直达 | 手写 | 视觉规范或组件 API 变化时 |
 | 插件格式 | [plugins.md](plugins.md) | `plugin.json` 清单与扩展点约定 | 直达 | 手写 | 插件格式变化时 |
+| 凭据租约设计 | [oauth-lease-design.md](oauth-lease-design.md) | 未来 OAuth 登录与短期凭据租约的接口与边界（未实现） | 直达 | 手写 | 账号体系或租约方案确定时 |
 | 任务与计划 | [plans/README.md](plans/README.md) | 全部计划的状态、标题与入口 | 二级索引 | 手写 | 计划新增、状态变化时 |
 | 工作记录 | `.devflow/`（gitignored） | 过程记录、审查轮次、本地探针 | 不作为规范 | 只追加 | 只追加 |
 

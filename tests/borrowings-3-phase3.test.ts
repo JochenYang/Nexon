@@ -534,10 +534,16 @@ function saveMemory(root: string, name: string, description: string): void {
   memoryFor(root).write({ name, description, type: "project", body: `body of ${name}` });
 }
 
-/** The trailing context message of one request: what the injection surface carried this call. */
+/**
+ * The memory injection one request carried. Memory travels as a durable context snapshot in the
+ * transcript (so it stays inside the cached prefix) rather than in the per-call tail; collect
+ * every memory snapshot the request sent.
+ */
 function tailOf(call: RecordedCall): string {
-  const last = call.messages[call.messages.length - 1];
-  return typeof last?.content === "string" ? last.content : JSON.stringify(last?.content ?? "");
+  return call.messages
+    .filter((message) => message.contextSnapshot === "memory")
+    .map((message) => typeof message.content === "string" ? message.content : JSON.stringify(message.content ?? ""))
+    .join("\n");
 }
 
 test("C2: every turn carries the whole memory index, and the page is told what is new", async () => {

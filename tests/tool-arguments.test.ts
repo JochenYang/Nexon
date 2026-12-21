@@ -304,7 +304,7 @@ test("OpenAI Chat moves tool images into a following user message", async () => 
   assert.ok(Array.isArray(messages[2].content), "the transcript message is not rewritten");
 });
 
-test("bash with unusable arguments runs nothing and says so", async () => {
+test("bash with unusable arguments runs nothing", async () => {
   const dir = tmp();
   const work = tmp();
   const restore = queueFetch([
@@ -328,8 +328,7 @@ test("bash with unusable arguments runs nothing and says so", async () => {
     });
     await agent.run();
     const toolMessages = agent.transcript.get().filter((m) => m.role === "tool");
-    assert.equal(toolMessages.length, 1);
-    assert.match(String(toolMessages[0].content), /missing command/);
+    assert.equal(toolMessages.length, 0, "a call whose arguments are not JSON is dropped, never run");
     assert.deepEqual(fs.readdirSync(work), [], "nothing ran in the work directory");
   } finally {
     restore();

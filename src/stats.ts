@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { resolveNexonHome } from "./profile.js";
 
 /**
  * Numbers summed across every session folder under `<home>/sessions`.
@@ -54,7 +55,7 @@ interface UsageCounts {
 type JsonRead = { ok: true; value: unknown } | { ok: false; missing: boolean };
 
 function nexonHome(home?: string): string {
-  return home ?? process.env.NEXON_HOME ?? path.join(os.homedir(), ".nexon");
+  return home ?? resolveNexonHome();
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

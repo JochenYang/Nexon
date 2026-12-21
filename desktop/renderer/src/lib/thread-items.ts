@@ -97,9 +97,11 @@ export type Item =
       rateApprox?: boolean; endedAt?: number }
   // A line the page adds between the messages, saying what happened around them. Which kind it is
   // decides its words: the page translates them, so they are not the service's own English.
-  | { id: string; kind: "note"; text: string; at?: number; note?: "stall-warning" | "stall-stop" | "compacting" | "compacted" | "auto-compacted" | "context-edited" | "compact-failed" | "retracted" | "retract-failed" | "retract-no-files" | "retract-kept-files" | "subagent-finished" | "goal-continuation-limit" | "goal-continuation-held" | "loop-detected" | "output-limit" | "retry" | "tool-window" | "media-degraded" | "review-suggestion"; tokens?: number; summary?: string; usage?: number; window?: number;
+  | { id: string; kind: "note"; text: string; at?: number; note?: "stall-warning" | "stall-stop" | "compacting" | "compacted" | "auto-compacted" | "context-edited" | "compact-failed" | "retracted" | "retract-failed" | "retract-no-files" | "retract-kept-files" | "subagent-finished" | "goal-continuation-limit" | "goal-continuation-held" | "loop-detected" | "output-limit" | "retry" | "tool-window" | "media-degraded" | "review-suggestion" | "hook-message"; tokens?: number; summary?: string; usage?: number; window?: number;
       /** A media degradation note: its enumerated reason and where it came from. */
       reason?: string; source?: string;
+      /** A hook display message: the hook event that produced it. */
+      hookEvent?: string;
       /** A proactive advisor's fixed category, failure cause and expandable advice. */
       hit?: string; failure?: string; advice?: string; reviewKind?: "periodic" | "final";
       /** A retry's wait: how long, and where the wait was asked for. */
@@ -800,6 +802,14 @@ export function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       return [...items, { id: nextId("n"), kind: "note", text: "", note: "goal-continuation-limit" }];
     case "goal_continuation_held":
       return [...items, { id: nextId("n"), kind: "note", text: "", note: "goal-continuation-held" }];
+    case "hook_message":
+      // A hook's display-only systemMessage: a line for the person, never model context.
+      return [...items, {
+        id: nextId("n"), kind: "note", note: "hook-message",
+        text: String(ev.message ?? ""),
+        ...(typeof ev.event === "string" ? { hookEvent: ev.event } : {}),
+        ...(typeof ev.at === "number" ? { at: ev.at } : {}),
+      }];
     case "approval_result": {
       const id = String(ev.id ?? "");
       // The answer ends the question. What the command then did is the tool row's own story, so

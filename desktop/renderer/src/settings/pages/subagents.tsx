@@ -12,6 +12,7 @@
  */
 
 import { useEffect, useMemo, useState } from "react";
+import { Alert, AlertAction, AlertContent, AlertIcon, AlertTitle } from "@/components/motion/alert";
 import { Button } from "@/components/motion/button";
 import { Checkbox } from "@/components/motion/checkbox";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/motion/select";
@@ -122,16 +123,20 @@ export function SubagentsPage({ settings, change }: {
 }) {
   const { t } = useSettingsStrings();
   const [providers, setProviders] = useState<ProviderRow[]>([]);
+  const [providersError, setProvidersError] = useState(false);
+  const [providersReload, setProvidersReload] = useState(0);
   useEffect(() => {
     const load = () => {
-      void api.providers().then((data) => setProviders(data.providers)).catch(() => setProviders([]));
+      void api.providers()
+        .then((data) => { setProviders(data.providers); setProvidersError(false); })
+        .catch(() => { setProviders([]); setProvidersError(true); });
     };
     load();
     // A profile added on the providers page while this one was open must show up here without a
     // reload, so the list is read again whenever the window takes focus.
     window.addEventListener("focus", load);
     return () => window.removeEventListener("focus", load);
-  }, []);
+  }, [providersReload]);
 
   const profiles = useMemo(() => readProfiles(settings.subagents), [settings.subagents]);
   const builtins = useMemo(() => readBuiltins(settings.subagent_builtins), [settings.subagent_builtins]);
@@ -270,6 +275,19 @@ export function SubagentsPage({ settings, change }: {
 
   return (
     <>
+      {providersError ? (
+        <Alert variant="destructive" data-testid="subagent-providers-load-failed">
+          <AlertIcon />
+          <AlertContent>
+            <AlertTitle>{t("providersLoadFailed")}</AlertTitle>
+          </AlertContent>
+          <AlertAction>
+            <Button size="sm" variant="outline" onClick={() => setProvidersReload((value) => value + 1)}>
+              {t("settingsRetry")}
+            </Button>
+          </AlertAction>
+        </Alert>
+      ) : null}
       <Card
         title={t("cardSubagentInstalled")}
         actions={<Button variant="secondary" size="sm" data-testid="subagent-add" onClick={openNew}>{t("subagentAdd")}</Button>}

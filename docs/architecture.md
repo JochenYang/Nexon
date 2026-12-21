@@ -51,6 +51,23 @@ format lives in [plugins.md](plugins.md).
   model discovery; a per-call trace with secrets redacted.
 - `src/compact.ts` — compaction after a context-overflow error, keeping the system message and the
   most recent items intact. The model may write the summary; a deterministic one is the fallback.
+  Summaries follow an eight-section checkpoint protocol (`exact` or `soft_fallback` with
+  diagnostics), candidates degrade deterministically (strip media, strip old tool results, minimal
+  user-word skeleton), and admission measures the before/after footprint before the fold is
+  committed; host-projected Todo, running-work, background-task, sub-agent and recent-file facts are
+  appended without relying on model prose. Legacy summaries still fold.
+- `src/context-usage.ts` — six-component request breakdown (`SYSTEM_PROMPT`, `MEMORY`, `TOOLS`,
+  `SKILLS`, `MESSAGES`, `OTHER`) with `local_estimate` or `provider_usage_anchored` count source.
+  Provider usage anchors the total and later context growth is appended until compaction, reset or
+  another rewrite invalidates the anchor; exposed as `snapshot` on `/api/sessions/:id/context` and
+  `context_usage` on session state, and shown in the Context panel.
+- `src/exec-protocol.ts` — the versioned machine execution protocol (`schemaVersion: 1`) for
+  non-interactive CLI runs: a stable `ExecResult` envelope and JSONL events, `--output-format`,
+  `--output-schema`, `--output-last-message`, and fixed exit codes (see
+  [development.md](development.md#cli)); `sdk/index.ts` is the thin argv-only client over it.
+- `src/command-catalog.ts` — one catalog for user commands and application actions with category,
+  discoverability, visibility, run availability and side-question whitelist rules; pure builders
+  for the desktop slash panel, side panel and TUI.
 - `src/instructions.ts` — the project's `AGENTS.md` or `CLAUDE.md`, named in the prompt as the
   project's conventions. They rank below the person's request and below the permission rules, and
   are read only in a folder the person has trusted.
@@ -127,6 +144,21 @@ and launches it directly (argument array; `open -a` for macOS `.app` bundles, no
 concatenation). Clearing the setting returns to the system default.
 `default_mode` in Settings is persisted as `settings.json` and injected into new session records;
 the blank-page composer mirrors it until the person manually changes the mode.
+Every persisted setting is described once in `src/settings-schema.ts` (key, kind, enum/range,
+default, project-override rule, JSON Schema export); the session key set and the generic settings
+route derive from it. A trusted folder's `.nexon/settings.json` may override the overridable keys
+(scalars replace; incremental arrays accept `+name` / `-name` entries); `GET /api/settings` carries
+`settings_sources` and `settings_diagnostics`, and the settings window shows a folder note when a
+folder overrides settings or its file has problems. Permission and review automation keys
+(`default_mode`, `review_mode`, `auto_review_approvals`) are user-only and cannot be raised by a
+project file. Writes still go to the user-level file.
+Settings search covers every labelled setting of every page: picking a result opens its page (and
+the inner tab it names, such as a model tab), scrolls to the matching row and briefly outlines it.
+A narrow window (below the `md` breakpoint) swaps the sidebar for a page picker with back and
+search controls. A failed page read shows an inline alert with a retry action, while invalid number
+fields keep their text, show a field-level error and offer a reset-to-default action; the default
+model and reviewer model pickers are searchable comboboxes. The blank page and the model menu both
+offer a direct path to the provider settings when no provider is configured.
 
 ### The theme
 
@@ -310,6 +342,13 @@ may write anywhere the person's own account can. What the text itself shows stay
 written outside the folder, a credential file, a host the allowlist does not name. A question is
 never shown in a window of its own: it is the card in the conversation.
 
+`src/permission-gate.ts` resolves the ordered decision in one pure function: a terminal refusal
+stays denied, a deny rule beats every mode, `tool_policy` can force a question or answer one, plan
+mode keeps its questions, and a hidden side branch fails closed for anything but read-only tools
+(it has no approval card to show). When a person approves a card, the current mode, rules and tool
+policy are evaluated again before the call runs; a fresh denial is reported as `policy recheck
+after approval` and the call is not executed or remembered.
+
 Three rules sit on top of the table. A command that reads a credential file (`credentials.json`,
 `.env`, `id_rsa`, `*.pem`, `*.key`, …) is refused in **every** mode: a key that reaches the model
 can be echoed into a URL on the next call. The built-in `fetch` and `websearch` tools ask for
@@ -397,30 +436,57 @@ against accidents, not a security boundary; run untrusted work in a container.
   reordering or dropping them), keeping built-in skills' descriptions; only if even name-only lines
   do not fit are trailing non-built-in skills left out and named in the truncation marker. The
   block is deterministic within a window, and skills added mid-session are appended through the
-  existing pending-block path. Built-in skills carry Chinese search keywords; `skill_search` splits
-  a spaceless Chinese query into characters and character pairs and scores them, while English
-  queries keep the name/description/body ranking and exact names still load directly.
+  existing pending-block path. `src/skill-catalog-window.ts` freezes the rendered
+  `<available_skills>` block for a window (first turn, compaction, context-window change, upstream
+  risk or missing state starts a new window) and reports mid-window additions/changes/removals as a
+  per-turn user reminder with confirmed state persisted per session. Built-in skills carry Chinese
+  search keywords; `skill_search` splits a spaceless Chinese query into characters and character
+  pairs and scores them, while English queries keep the name/description/body ranking and exact
+  names still load directly.
+- **On-demand tools** (`src/tool-search.ts`) keeps lower-frequency built-in and MCP tools out of
+  the first request; the model calls `tool_search` with a query, exact names, a `namespace`
+  (`mcp__<server>`), `select:<name>,<name>` or paging. Ranking is BM25 over names, descriptions and
+  schema text (Chinese text as character pairs). `loaded_tools` persists on the session record
+  (and `<session>/loaded-tools.json`) and is inherited by forks; compaction keeps the loaded set
+  and resets the tool window. A tool that is not loaded is refused with the loader name.
 - **Hooks** (`~/.nexon/hooks.json`, `<project>/.nexon/hooks.json`) run on `SessionStart` (once,
   before the session's first turn), `PreToolUse`, `PostToolUse` and `TurnEnd` (after every turn);
   the payload arrives as JSON on stdin. A `PreToolUse` hook that exits non-zero, times out, fails
-  to start or floods its output blocks the command. Project hooks only run in a trusted folder.
+  to start or floods its output blocks the command. A hook may print one JSON object on stdout:
+  `decision` (`allow`/`deny`/`ask`/`block` on `PreToolUse`), `reason`, `updatedInput` (bounded
+  shallow merge; bash options validated, MCP arguments re-validated), `additionalContext` (bounded,
+  appended to the next request's trailing context only), `replaceResult` (`PostToolUse`, bounded)
+  and `systemMessage` (terminal controls stripped, bounded). A `systemMessage` goes only to the
+  display channel as a `hook_message` event in the journal and is excluded from model context,
+  compaction and exports; malformed JSON from a `PreToolUse` guard fails closed and unknown or
+  out-of-scope fields are diagnosed and ignored. Project hooks only run in a trusted folder.
 - **Commands** (`~/.nexon/commands/<name>.md`, `<project>/.nexon/commands/<name>.md`) join Nexon's
-  own in the composer's `/` panel; `$ARGUMENTS` and `$1..$9` expand into the prompt. A file with
-  the name of a built-in command replaces it.
+  own in the composer's `/` panel; `$ARGUMENTS` and `$1..$9` expand into the prompt, with
+  shell-like quoted arguments, `${N:-default}`, `${@:-default}`, `${@:N}` and `${@:N:L}`
+  (`src/commands.ts`), while `src/command-catalog.ts` describes user commands and application
+  actions with visibility, run availability and side-question whitelist rules. The desktop `/`
+  panel, the side-question branch and the TUI all read that catalog (`GET /api/command-catalog`
+  with `mode=session|side`; `POST /api/command-preview` expands a template without sending it,
+  and the composer shows the expansion preview for a command with arguments). A file with the
+  name of a built-in command replaces it.
 
 ### Plugins
 
 A **plugin** (`plugin.json`) packages MCP servers, skills, commands, agents and hooks so they
 install, switch off and uninstall as one; Settings → Extensions lists a marketplace — a few
-plugins picked from public repositories (each a folder of its repository, including a single
+plugins picked from public repositories (each a folder of their repository, including a single
 skill folder whose manifest is generated) and a public catalogue — and installs one after showing
 what it would bring; an installed one is compared with where it came from and offered an update
 when that changed. Installed translated layouts keep only their final file set: upstream host
 configuration folders and consumed manifest/hooks/MCP files are stripped, license files are kept,
 and Nexon writes its own README alongside the generated manifest (existing installs with old
 upstream leftovers are cleaned on first load; native plugins keep their own README). A plugin adds
-no new way to run code: its only program is an MCP server. Writing one is described in
-[plugins.md](plugins.md).
+no new way to run code: its only program is an MCP server. `schemas/plugin.schema.json` and
+`scripts/validate-plugin.mjs` state and check the manifest contract (exit codes 0/1/2, optional
+`--digest` check); `src/plugin-digest.ts` computes a deterministic `sha256-tree-v1:<hex>` over a
+plugin tree (regular files only, NFC paths, length-prefixed entries, links/conflicts refused), and
+`previewPlugin` exposes it as `contentDigest` while keeping the legacy 64-hex `digest` flow.
+Writing one is described in [plugins.md](plugins.md).
 
 ## Runtime behaviour
 
@@ -729,6 +795,65 @@ the row out of the ledger, while a timeout or unavailable reviewer passes and wr
 description, body and source excerpt. Active rows are replayed into the memory context block and the session's
 injection surface (`state.ledger`, `state.injection`, and the Context panel) when the setting is on.
 
+### Branches, rewinds, worklines and background work
+
+- **Branches and rewinds.** `src/branch-tree.ts` projects where a fork or side branch came from
+  (`branch_origin` on session state and rows), stores an optional `branch_label` on the record
+  through the existing patch path, and builds the read-only `GET /api/session-tree` projection
+  (roots, forks, side branches, previews; cycles refused). `rewindPreview` and `rewind` take
+  `scope: "conversation" | "files" | "both"` (legacy `mode: "retract"` maps to `both`); the preview
+  always reports both the file changes and the removed-message impact, and the Checkpoints panel
+  lets the person pick the scope before confirming. Conversation-only rewind checks no file list
+  and touches no file.
+- **Unified background work.** `src/background-work.ts` projects background tasks, team Workers
+  and sub-agents into one list with a status priority (waiting, running, failed, interrupted,
+  stopped, done, idle), a wait reason, a tool count where the source has one and an `unread` flag.
+  One session has `GET /api/sessions/:id/background-work`, the whole service
+  `GET /api/background-work`; the Tasks panel shows the unified rows plus their original lists.
+  User stop (`POST /api/sessions/:id/background-work/stop`, and per-task/per-subagent stop) cancels
+  every running item, suppresses its completion notice and keeps the stopped result unread until
+  marked read (`POST .../background-work/read`), persisted through journal events.
+- **Worklines (Spaces).** `src/workline.ts` keeps each Space under
+  `<NEXON_HOME>/spaces/<id>/`: `space.json` (name, objective, projects, sessions), `context.md`
+  with a `revision` metadata file whose writes require the expected revision, and `artifacts.json`
+  for the deliverable Library. IDs reject traversal and Windows reserved names; writes are locked
+  and atomic. `/api/spaces` exposes create/update, context read/write (409 `revision-conflict`),
+  session membership and artifacts; the Spaces panel is the minimal UI.
+- **Code tool orchestration.** `src/code-runner.ts` runs sub-calls from a `code` program through
+  the agent's own tool path (permission gate, approvals, hooks) with configurable parallel limit,
+  exclusive write/bash sub-calls, structured facts (approval, truncation, background task, error
+  code), bridge byte budget, approval-wait timer pause, and saved scripts under the project/user/
+  skill `scripts/` roots gated by an allowlist and SHA-256. Optional capability suppression
+  (`src/capability.ts`) and a tool input/result review port (`src/tool-review.ts`) are injected
+  explicitly; both default to no change. `src/telemetry.ts` records turn spans and
+  tool/compact/retry events only when a `TelemetryContext` is injected.
+
+### Profiles, versioned storage, telemetry and evaluation
+
+- **Named profiles.** `NEXON_PROFILE` or `--profile NAME` resolves the state folder to
+  `<NEXON_HOME|~/.nexon>/profiles/<lowercase>` (`src/profile.ts`). Names are path-segment-safe
+  (no separators, traversal, absolute paths, trailing dots, control characters or Windows device
+  names such as `CON`/`NUL`/`COM1`); an invalid value fails with a clear error and never falls
+  back to the default folder. The CLI applies the flag before any home access; the main
+  subsystems resolve the same home. A daemon spawned from a background start receives the resolved
+  `NEXON_HOME` without `NEXON_PROFILE`, so the profile is never applied twice.
+- **Versioned storage.** `src/storage-format.ts` writes `schemaVersion` metadata, runs registered
+  migrations with a `.v<from>.bak` backup of the original bytes, preserves corrupt files beside
+  the store (`.corrupt.bak`) and marks them read-only so callers report the backup path and refuse
+  to overwrite them. `info.json`, `settings.json`, `teams.json` and `schedules.json` (envelope)
+  use it. Persisting a migration takes the same file lock as writers and reports a conflict instead
+  of overwriting a concurrent update. `nexon doctor` and `/api/state` expose session storage
+  diagnostics (corrupt, read-only records with their backup paths). Settings gain
+  `DELETE /api/settings/override` to remove one key from a trusted folder's `.nexon/settings.json`,
+  restoring inheritance; the settings page lists folder overrides with a restore action.
+- **Retention.** `src/gc.ts` applies a shared retention policy (age, count and byte limits for
+  sessions and trash) in dry-run or apply mode, never deleting pinned, busy or unreadable items.
+- **Telemetry and eval.** `TelemetryContext` has no global state and ships no-op and in-memory
+  collectors; spans link only through explicit parents, attributes are size-bounded and errors
+  redacted, and any future upload projection requires opt-in plus the fixed counts/attribute
+  allowlist. `src/eval-runner.ts` and `scripts/evals/run-eval.mjs` run paired scripted arms into a
+  deterministic report and fail explicitly when an arm or reply is missing.
+
 ## Security
 
 Nexon **has no sandbox**: bash runs with your permissions. Env filtering keeps
@@ -736,7 +861,8 @@ tokens out of command output by default, but that is hygiene, not a boundary. Ru
 tasks in a container/VM.
 
 The page, the TUI, scheduled runs and the one-off CLI (`nexon "task"`) all go through the modes
-above. An unattended run cannot ask a question, so both scheduled and one-off runs use
+above. The TUI refuses a folder that overlaps `NEXON_HOME` or is not trusted, re-checks stored rules
+and tool policies after an approval, and only offers project commands from a trusted folder. An unattended run cannot ask a question, so both scheduled and one-off runs use
 `scheduled_mode` (autonomous by default) and refuse anything that would need an approval. A
 one-off run first passes a folder-trust gate: an untrusted folder is refused with exit code 3
 unless `--trust` is passed or `y` is typed on a terminal.
@@ -757,7 +883,13 @@ stay untrusted). A scratch folder that itself contains `NEXON_HOME` is still ref
 API keys live in `~/.nexon/credentials.json`, which Nexon restricts to the current account,
 SYSTEM and Administrators, and refuses to read when any other account can. The permissions are
 verified off the event loop, so a busy machine at startup delays a request instead of turning a
-saved provider into a missing one. A page session never sees a key, and a model test or a
+saved provider into a missing one. `src/providers/store.ts` also refuses a symlinked or
+over-permissive credential directory (POSIX requires 0700/current owner; Windows reuses the DACL
+proof and tightens when writing), serializes credential read-modify-write behind a private file
+lock, and writes atomically without truncating the target. `web.json` records a per-start token
+alongside pid/started (old records without the token are still matched by pid), so a reused pid
+is not mistaken for the same daemon; `/api/ping` reports the same token and an outdated daemon is
+signalled only after the token still matches. A page session never sees a key, and a model test or a
 connection test reports a status or a reason with the key removed.
 
 ## Packaging constraints

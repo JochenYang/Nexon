@@ -41,6 +41,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/motion/button";
 import { CommandPalette, type CommandItem } from "@/components/motion/command-palette";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/motion/select";
 import { TooltipButton } from "@/components/tooltip-button";
 import { OverlayScrollbar } from "@/components/overlay-scrollbar";
 import { useFocusReturn } from "@/lib/hooks/use-focus-return";
@@ -61,7 +62,9 @@ import { BrowserPage } from "./pages/browser";
 import { PersonalizationPage } from "./pages/personalization";
 import { UsagePage } from "./pages/usage";
 import { settingsCommands } from "./entries";
+import { findSettingRow, flashSettingRow, type HighlightHandle } from "./locate";
 import { useSettingsStrings } from "./use-settings-strings";
+import { projectOverrideKeys, settingDisplayLabel } from "./overrides";
 
 export type SettingsPageId =
   | "general"
@@ -137,6 +140,10 @@ export interface SettingsWindowProps {
   initialPage?: SettingsPageId;
   /** Incremented whenever the shell requests switching to `initialPage` again. */
   initialPageNonce?: number;
+  /** Optional inner tab of the initial page (for example "providers" on the models page). */
+  initialTab?: string;
+  /** Removes one setting from the folder's `.nexon/settings.json`; the reason when it failed. */
+  restoreOverride?: (key: string) => Promise<string | null>;
 }
 
 export function SettingsWindow({
@@ -149,12 +156,27 @@ export function SettingsWindow({
   onOpenSession,
   initialPage,
   initialPageNonce,
+  initialTab,
+  restoreOverride,
 }: SettingsWindowProps): JSX.Element {
   const { t } = useSettingsStrings();
   const [page, setPage] = useState<SettingsPageId>(initialPage ?? "general");
+  const [deepLinkTab, setDeepLinkTab] = useState<string | undefined>(initialTab);
+  /** Where a setting search result points inside the page, for the row scroll/highlight. */
+  const [focusRequest, setFocusRequest] = useState<{
+    page: SettingsPageId;
+    label: string;
+    within?: string;
+    tab?: string;
+    nonce: number;
+  } | null>(null);
   useEffect(() => {
-    if (initialPage) setPage(initialPage);
-  }, [initialPage, initialPageNonce]);
+    if (initialPage) {
+      setFocusRequest(null);
+      setDeepLinkTab(initialTab);
+      setPage(initialPage);
+    }
+  }, [initialPage, initialPageNonce, initialTab]);
   const current = PAGES.find((row) => row.id === page) ?? PAGES[0];
   const panel = useRef<HTMLDivElement>(null);
   const navScrollRef = useRef<HTMLElement>(null);
@@ -169,8 +191,93 @@ export function SettingsWindow({
     group: row.group,
     keywords: row.keywords,
     icon: PAGES.find((rowOfPage) => rowOfPage.id === row.page)?.icon,
-    onSelect: () => setPage(row.page),
+    onSelect: () => {
+      setPage(row.page);
+      setFocusRequest({
+        page: row.page,
+        label: t(row.key),
+        ...(row.within ? { within: t(row.within) } : {}),
+        ...(row.tab ? { tab: row.tab } : {}),
+        nonce: Date.now(),
+      });
+    },
   })), [t]);
+
+  // A trusted folder's `.nexon/settings.json` may override some settings; show that fact and any
+  // problems with that file above the pages rather than hiding them.
+  const folderSources = settings.settings_sources && typeof settings.settings_sources === "object" && !Array.isArray(settings.settings_sources)
+    ? settings.settings_sources as Record<string, unknown>
+    : {};
+  const overrideKeys = projectOverrideKeys(folderSources);
+  const folderOverrides = overrideKeys.length;
+  const [overrideFailure, setOverrideFailure] = useState<string | null>(null);
+  const [restoringOverride, setRestoringOverride] = useState<string | null>(null);
+  const restoreOne = async (key: string) => {
+    if (!restoreOverride || restoringOverride) return;
+    setRestoringOverride(key);
+    setOverrideFailure(null);
+    try {
+      const reason = await restoreOverride(key);
+      if (reason) setOverrideFailure(reason);
+    } finally {
+      setRestoringOverride(null);
+    }
+  };
+  const folderDiagnostics = Array.isArray(settings.settings_diagnostics)
+    ? (settings.settings_diagnostics as unknown[]).filter((value): value is string => typeof value === "string")
+    : [];
+
+  const changePage = (next: SettingsPageId) => {
+    setFocusRequest(null);
+    setDeepLinkTab(undefined);
+    setPage(next);
+  };
+  // A deep link or a search result carrying a tab asks that page to switch to it once it mounts.
+  const tabRequest = focusRequest?.page === page && focusRequest.tab
+    ? { tab: focusRequest.tab, nonce: focusRequest.nonce }
+    : deepLinkTab && page === "models" && !focusRequest
+      ? { tab: deepLinkTab, nonce: initialPageNonce ?? 0 }
+      : undefined;
+
+  // Keep the active page visible in the sidebar when a search result switches to a page far down.
+  useEffect(() => {
+    const nav = navScrollRef.current;
+    if (!nav) return;
+    nav.querySelector<HTMLElement>(`[data-testid="settings-page-${page}"]`)?.scrollIntoView({ block: "nearest" });
+  }, [page]);
+
+  // A search result opens its page and then finds the setting on that page; the page may need a
+  // frame to mount and switch a tab, so retry a bounded number of frames before giving up.
+  useEffect(() => {
+    if (!focusRequest || focusRequest.page !== page) return;
+    let cancelled = false;
+    let timeout: number | undefined;
+    let handle: HighlightHandle | null = null;
+    let tries = 0;
+    const locate = () => {
+      if (cancelled) return;
+      const root = contentScrollRef.current;
+      if (root) {
+        const row = findSettingRow(root, { label: focusRequest.label, ...(focusRequest.within ? { within: focusRequest.within } : {}) });
+        if (row) {
+          handle = flashSettingRow(row);
+          row.scrollIntoView({ block: "center", behavior: "smooth" });
+          return;
+        }
+      }
+      if (tries < 30) {
+        tries += 1;
+        timeout = window.setTimeout(locate, 50);
+      }
+    };
+    const frame = requestAnimationFrame(locate);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(frame);
+      if (timeout !== undefined) window.clearTimeout(timeout);
+      handle?.cancel();
+    };
+  }, [focusRequest, page, tabRequest?.nonce]);
 
   // The page takes focus when it opens, so typing at once works, and hands it back to what held it
   // before. It is one region of the window, not a layer above it, so it registers no trap and takes
@@ -187,7 +294,7 @@ export function SettingsWindow({
       className="absolute inset-0 z-20 flex min-h-0 min-w-0 overflow-hidden bg-card outline-none"
       aria-label={t("settingsTitle")}
     >
-      <aside className="flex min-h-0 w-56 shrink-0 flex-col border-r border-border bg-sidebar">
+      <aside className="hidden min-h-0 w-56 shrink-0 flex-col border-r border-border bg-sidebar md:flex">
         <div className="shrink-0 space-y-2 p-3 pb-2.5">
           <div className="flex items-center gap-1 px-0.5">
             <TooltipButton
@@ -239,7 +346,7 @@ export function SettingsWindow({
                     data-testid={`settings-page-${row.id}`}
                     aria-current={page === row.id ? "page" : undefined}
                     className={cn("h-7 w-full shrink-0 justify-start gap-2 rounded-md px-2", page === row.id && "bg-sidebar-accent text-foreground")}
-                    onClick={() => setPage(row.id)}
+                    onClick={() => changePage(row.id)}
                   >
                     <row.icon className="size-icon-s" aria-hidden="true" />
                     <span className="truncate">{t(row.title)}</span>
@@ -253,12 +360,97 @@ export function SettingsWindow({
       </aside>
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="flex items-start gap-3 border-b border-border px-5 py-4">
+        <header className="flex flex-col gap-3 border-b border-border px-5 py-4 md:flex-row md:items-start">
+          <div className="flex w-full items-center gap-2 md:hidden">
+            <TooltipButton
+              label={t("backToWorkspace")}
+              variant="ghost"
+              size="icon"
+              data-testid="settings-back-narrow"
+              onClick={onClose}
+              className="size-7 shrink-0 rounded-md"
+            >
+              <ArrowLeft className="size-icon-s" aria-hidden="true" />
+            </TooltipButton>
+            <Select value={page} onValueChange={(value) => changePage(value as SettingsPageId)}>
+              <SelectTrigger compact className="min-w-0 flex-1" aria-label={t("settingsSections")} data-testid="settings-narrow-picker">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {PAGES.map((row) => (
+                  <SelectItem key={row.id} value={row.id}>{t(row.section)} · {t(row.title)}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <TooltipButton
+              label={t("settingsSearchPlaceholder")}
+              variant="outline"
+              size="icon"
+              data-testid="settings-search-narrow"
+              onClick={() => setSearchOpen(true)}
+              className="size-7 shrink-0 rounded-full"
+            >
+              <Search className="size-3.5" aria-hidden="true" />
+            </TooltipButton>
+          </div>
           <div className="min-w-0 flex-1">
             <h2 className="font-serif text-title">{t(current.title)}</h2>
             <p className="text-caption text-muted-foreground">{t(current.lede)}</p>
           </div>
         </header>
+        {folderOverrides > 0 || folderDiagnostics.length > 0 ? (
+          <div
+            data-testid="settings-folder-note"
+            className="mx-5 mt-3 rounded-lg border border-border bg-muted/40 px-3 py-2 text-caption text-muted-foreground"
+          >
+            {folderOverrides > 0 ? (
+              <div data-testid="settings-folder-overrides">
+                <p>{t("settingsFromFolder", { count: folderOverrides })}</p>
+                <ul className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                  {overrideKeys.map((key) => (
+                    <li
+                      key={key}
+                      className="inline-flex items-center gap-1 rounded-full border border-border bg-background px-2 py-0.5 text-caption text-foreground"
+                      data-testid={`settings-override-${key}`}
+                    >
+                      <span className="rounded-full bg-muted px-1.5 text-caption text-muted-foreground">
+                        {t("settingsSourceFolder")}
+                      </span>
+                      <span className="max-w-48 truncate" data-testid={`settings-override-label-${key}`}>
+                        {settingDisplayLabel(key, (label) => t(label))}
+                      </span>
+                      {restoreOverride ? (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          data-testid={`settings-restore-override-${key}`}
+                          disabled={restoringOverride !== null}
+                          onClick={() => void restoreOne(key)}
+                          className="h-5 px-1.5 text-caption"
+                        >
+                          {t("settingsRestoreInherited")}
+                        </Button>
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
+                {overrideFailure ? (
+                  <p role="alert" data-testid="settings-override-error" className="mt-1 text-pen-pink">{overrideFailure}</p>
+                ) : null}
+              </div>
+            ) : null}
+            {folderDiagnostics.length > 0 ? (
+              <div data-testid="settings-folder-diagnostics" className="mt-1">
+                <p className="font-medium text-pen-orange">{t("settingsDiagnostics")}</p>
+                <ul className="mt-0.5 list-disc pl-4">
+                  {folderDiagnostics.map((line, index) => (
+                    <li key={`${index}-${line}`} className="break-words">{line}</li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
 
         {/* The providers page is a workspace of its own: it fills the panel and scrolls inside it.
             A window too small for that, narrow or short, scrolls the page as the others do. The
@@ -280,7 +472,7 @@ export function SettingsWindow({
               {page === "appearance" ? <AppearancePage settings={settings} change={change} /> : null}
               {page === "shortcuts" ? <ShortcutsPage settings={settings} change={change} /> : null}
               {page === "terminal" ? <TerminalPage settings={settings} change={change} /> : null}
-              {page === "models" ? <ModelsPage settings={settings} change={change} session={session} onSessionPatch={onSessionPatch} /> : null}
+              {page === "models" ? <ModelsPage settings={settings} change={change} session={session} onSessionPatch={onSessionPatch} tabRequest={tabRequest} /> : null}
               {page === "subagents" ? <SubagentsPage settings={settings} change={change} /> : null}
               {page === "team" ? <TeamPage /> : null}
               {page === "memory" ? (

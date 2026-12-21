@@ -17,6 +17,12 @@ import { blockedNetworkUrl, browserOpenHeld } from "../policy.js";
 import { isBlockedAddress } from "../providers/probe.js";
 import { sanitizeText, sanitizeUrl } from "../trace.js";
 import type { ContentPart } from "../types.js";
+import {
+  BrowserTransportError, createBrowserSnapshot, pageBlockedReasons, readPageState,
+} from "../browser-core.js";
+import type { BrowserPageProbe, BrowserSnapshot, BrowserTransport, BrowserTransportReply } from "../browser-core.js";
+import { classifyWriteOutcome, isBrowserWriteAction, nextRetryDecision } from "../browser-write-ledger.js";
+import type { BrowserWriteLedger, WriteFailureKind } from "../browser-write-ledger.js";
 
 export interface BrowserBridge {
   /** The bridge origin, e.g. `http://127.0.0.1:43123`; stored without a trailing slash. */
@@ -37,12 +43,20 @@ export interface BrowserOptions {
   /** Test-only: how a host name is resolved before an open; the system resolver by default. */
   lookup?: HostLookup;
   signal?: AbortSignal;
+  /** Optional backend seam; when absent, the desktop bridge over fetch is the default path. */
+  transport?: BrowserTransport;
+  /** Optional probe for dialog/loading state, checked before write actions. */
+  pageProbe?: BrowserPageProbe;
+  /** Optional write ledger; an uncertain earlier write of the same action blocks a blind retry. */
+  writeLedger?: BrowserWriteLedger;
 }
 
 export interface BrowserOutcome {
   ok: boolean;
   text: string;
   parts?: ContentPart[];
+  /** Semantic refs for a `read` result; the tool text format stays unchanged. */
+  snapshot?: BrowserSnapshot;
 }
 
 /** The most page text one `read` returns; longer text is cut and the cut is noted. */
@@ -234,6 +248,57 @@ function responseFields(value: unknown): Record<string, unknown> {
   return asRecord(value);
 }
 
+/** The desktop bridge as a transport; this stays the default path when no backend is injected. */
+function bridgeTransport(bridge: BrowserBridge, fetchImpl: typeof fetch): BrowserTransport {
+  return {
+    async send({ payload, signal }): Promise<BrowserTransportReply> {
+      const answer = await fetchImpl(`${bridge.url}/api/browser`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${bridge.token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(payload),
+        signal,
+      });
+      let body: unknown;
+      try {
+        body = await answer.json();
+      } catch (error) {
+        throw new BrowserTransportError("not-json", error instanceof Error ? error.message : String(error), {
+          cause: error,
+          status: answer.status,
+        });
+      }
+      return { status: answer.status, body };
+    },
+  };
+}
+
+/** The write-ledger label for a transport failure before any answer came back. */
+function writeFailureOf(error: unknown, signal: AbortSignal, callerSignal?: AbortSignal): WriteFailureKind {
+  if (error instanceof BrowserTransportError) {
+    return error.failure === "not-json" ? "response-lost" : error.failure;
+  }
+  if (signal.aborted || (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError"))) {
+    return callerSignal?.aborted ? "aborted" : "timeout";
+  }
+  return "network";
+}
+
+/**
+ * Identity of one intended write for the ledger. Typed text is deliberately left out: the
+ * ledger is not a place to keep a password, and the same target/field still names the retry.
+ */
+function browserWriteKey(action: string, payload: Record<string, unknown>): string {
+  const parts = [action];
+  if (typeof payload.target === "string") parts.push(`target=${payload.target}`);
+  if (action === "click" && typeof payload.text === "string") parts.push(`text=${payload.text}`);
+  if (action === "type") parts.push(`label=${typeof payload.label === "string" ? payload.label : ""}`);
+  if (action === "press" && typeof payload.key === "string") parts.push(`key=${payload.key}`);
+  return parts.join("|");
+}
+
 function formatControls(raw: unknown): string {
   const row = asRecord(raw);
   const cleanList = (value: unknown, limit: number): string[] => Array.isArray(value)
@@ -361,7 +426,8 @@ export async function runBrowser(args: unknown, options: BrowserOptions): Promis
 
   // Asked before any name is resolved: a service with no browser answers that, whatever the address.
   const bridge = options.bridge;
-  if (!bridge) {
+  const transport = options.transport ?? (bridge ? bridgeTransport(bridge, options.fetch ?? globalThis.fetch) : null);
+  if (!transport) {
     return failure(
       "the built-in browser is only available in the desktop app; this service has no browser attached.",
     );
@@ -390,43 +456,66 @@ export async function runBrowser(args: unknown, options: BrowserOptions): Promis
   if (offset !== undefined && offset > 0) payload.offset = offset;
   if (timeoutMs !== undefined) payload.timeout_ms = timeoutMs;
 
+  const ledger = options.writeLedger;
+  const writeAction = isBrowserWriteAction(action);
+  const writeKey = writeAction && ledger ? browserWriteKey(action, payload) : "";
+  if (ledger && writeAction) {
+    const previous = ledger.get(writeKey);
+    if (previous?.outcome === "uncertain") {
+      const decision = nextRetryDecision(previous);
+      if (decision.decision === "do-not-retry") return failure(decision.reason);
+    }
+  }
+  if (options.pageProbe && writeAction) {
+    try {
+      const state = await readPageState(options.pageProbe, null, options.signal);
+      const blocked = pageBlockedReasons(state);
+      if (blocked.length > 0) return failure(`the page is blocked (${blocked.join(", ")}); nothing was sent.`);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      return failure(`could not check whether the page can take input: ${short(sanitizeText(reason, 300), 300)}`);
+    }
+  }
+
   const signal = callSignal(options.signal);
-  const fetchImpl = options.fetch ?? globalThis.fetch;
-  let answer: Response;
+  let reply: BrowserTransportReply;
   try {
-    answer = await fetchImpl(`${bridge.url}/api/browser`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${bridge.token}`,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify(payload),
-      signal,
-    });
+    reply = await transport.send({ payload, signal });
   } catch (error) {
+    if (ledger && writeAction) {
+      ledger.record(writeKey, action, classifyWriteOutcome({
+        sent: true,
+        failure: writeFailureOf(error, signal, options.signal),
+      }));
+    }
     const aborted = signal.aborted
+      || (error instanceof BrowserTransportError && (error.failure === "aborted" || error.failure === "timeout"))
       || (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError"));
     if (aborted) {
       return options.signal?.aborted
         ? failure("the browser call was cancelled.")
         : failure(`the built-in browser did not answer within ${BRIDGE_TIMEOUT_MS / 1000} seconds.`);
     }
+    if (error instanceof BrowserTransportError && error.failure === "not-json") {
+      return failure(`the built-in browser answered with something that is not JSON (HTTP ${error.status ?? 0}).`);
+    }
     const reason = error instanceof Error ? error.message : String(error);
     return failure(`could not reach the built-in browser: ${short(reason, 300)}`);
   }
 
-  let parsed: unknown;
-  try {
-    parsed = await answer.json();
-  } catch {
-    return failure(`the built-in browser answered with something that is not JSON (HTTP ${answer.status}).`);
-  }
-  const body = responseFields(parsed);
+  const body = responseFields(reply.body);
   if (body.ok !== true) {
     // What the desktop says is an error string that may quote an address, and a page can shape it;
     // it is cleaned and bounded before it becomes the model's text.
     const raw = typeof body.note === "string" && body.note.trim() ? body.note.trim() : "";
-    return failure(raw ? sanitizeUrl(sanitizeText(raw, 400)) : `the built-in browser could not do that (HTTP ${answer.status}).`);
+    const cleaned = raw ? sanitizeUrl(sanitizeText(raw, 400)) : "";
+    if (ledger && writeAction) {
+      ledger.record(writeKey, action, classifyWriteOutcome({ sent: true, ok: false, note: cleaned }));
+    }
+    return failure(raw ? cleaned : `the built-in browser could not do that (HTTP ${reply.status}).`);
+  }
+  if (ledger && writeAction) {
+    ledger.record(writeKey, action, classifyWriteOutcome({ sent: true, ok: true }));
   }
 
   const finalUrl = safeUrl(typeof body.url === "string" && body.url ? body.url : url);
@@ -439,7 +528,10 @@ export async function runBrowser(args: unknown, options: BrowserOptions): Promis
   const totalChars = typeof body.total === "number" && Number.isInteger(body.total) ? body.total : undefined;
   const warning = `\n\n${UNTRUSTED_NOTE}`;
 
-  if (action === "read") return { ok: true, text: renderRead(finalUrl, title, page, offset ?? 0, totalChars, body.controls) };
+  if (action === "read") {
+    const snapshot = createBrowserSnapshot({ url: finalUrl, controls: body.controls });
+    return { ok: true, text: renderRead(finalUrl, title, page, offset ?? 0, totalChars, body.controls), snapshot };
+  }
   if (action === "screenshot") {
     const dataUrl = typeof body.image === "string" && /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(body.image)
       ? body.image

@@ -52,6 +52,8 @@ started. Sessions and settings live in `NEXON_HOME` (default `~/.nexon`).
 
 ```bash
 nexon "create a file hello.txt containing hello" --session ./demo-session   # one-shot task
+nexon exec "task" --output-format json --output-schema ./schema.json        # machine result
+nexon exec "task" --output-format stream-json --output-last-message ./last.txt
 nexon web --background                                                     # the page's service
 nexon stats [--json]        # sessions, turns, tokens, cost per project
 nexon doctor [--network]    # config, key variable, git, disk, endpoint
@@ -59,6 +61,17 @@ nexon gc [--older-than N] [--apply]   # dry-run by default; --apply deletes
 nexon update [--offline]    # reports; never installs
 nexon                       # interactive TUI when the terminal allows it
 ```
+
+`--profile NAME` (or `NEXON_PROFILE`) selects an isolated state folder under
+`<NEXON_HOME>/profiles/<name>`; invalid names exit with status 2 instead of falling back.
+
+`--output-format text` is the default; `json` writes one `ExecResult` envelope with
+`schemaVersion: 1`, and `stream-json` writes one JSONL event per line followed by that result.
+`--output-schema` validates the final answer against a JSON Schema subset; exit codes distinguish
+success (0), run failure (1), usage/schema definition error (2), refused folder (3), tamper write
+failure (4), output-schema mismatch (5) and last-message write failure (6). `sdk/index.ts` is the
+thin TypeScript client over this protocol (`NexonClient`, `Thread`, `run`, `runStreamed`,
+`resumeThread`); it invokes the CLI with argv and never reads private storage.
 
 ## Tests
 
@@ -79,6 +92,11 @@ npx tsx --test tests/<name>.test.ts   # one file
 - **Server tests** cover the page protocol, approvals, permission modes, per-folder trust, the
   provider API (a key never appears in a response) and the theme script.
 - **Integration test** runs the real loop against the configured model.
+- **Isolation**: `npm test`, `test:unit` and `test:server` load `tests/fixtures/test-isolation.ts`,
+  which creates a temporary `NEXON_HOME`, clears proxy variables, points git at empty global
+  config, and installs `tests/fixtures/network-guard.ts` (non-loopback `fetch`/`net.connect`
+  attempts fail with `ERR_NEXON_TEST_NETWORK_BLOCKED`; loopback and `NEXON_TEST_NETWORK_ALLOWLIST`
+  are allowed. `test:integration` and `NEXON_TEST_ALLOW_NETWORK=1` bypass it for real endpoints).
 - **Release tests** (`tests/release-pipeline.test.ts`) pin the release-chain invariants that broke
   earlier releases — workflow steps, builder config, mirror script, update feed and version
   sources. Any repeated bug or blocking release/build failure gets a deterministic test here or in
@@ -95,16 +113,32 @@ npx tsx --test tests/<name>.test.ts   # one file
 ### Quality gates
 
 ```bash
-node scripts/run-gates.mjs             # static invariants + core types + config-validation + harness-gates
+node scripts/run-gates.mjs             # static + types + config-validation + harness-gates + deps + deps-pinned
 node scripts/run-gates.mjs --list      # list gate names and descriptions
+node scripts/run-gates.mjs --only deps,deps-pinned  # source imports and dependency versions
 node scripts/perf-gate.mjs             # per-user-path synthetic benchmarks -> .tmp/perf-gate.json
 node scripts/perf-gate.mjs --list      # list benchmark paths
 ```
 
 `run-gates.mjs` runs gates one at a time and stops at the first failure; `perf-gate.mjs` runs each
-path in an independent child process with a fixed seed so two runs can be compared.
+path in an independent child process with a fixed seed so two runs can be compared. The `deps`
+gate uses `scripts/check-deps.mjs` (TypeScript compiler API) to require every external import under
+`src/` to be declared in `package.json`; `deps-pinned` checks version specs are explicit semver
+ranges or exact versions (no `*`/`latest`/URLs/`file:`/`workspace:`). Security boundaries and
+out-of-scope reports are documented in [SECURITY.md](../SECURITY.md).
 `tests/prompt-cache.test.ts` covers the cache-tail marker, the status line staying out of the
 request prefix, Anthropic explicit breakpoints and the official-OpenAI-only cache key.
+Further suites cover the contracts added with the harness batch: command catalog/template
+expansion (`tests/commands.test.ts`, `tests/command-catalog.test.ts`), rewind scope and branch
+projection (`tests/rewind-scope.test.ts`, `tests/branch-tree.test.ts`), unified background work
+and Spaces (`tests/background-work.test.ts`, `tests/workline.test.ts`), code tool orchestration
+and capability/tool-review ports (`tests/code-tool.test.ts`, `tests/conformance-code.test.ts`,
+`tests/conformance-permissions.test.ts`, `tests/tool-review.test.ts`), profiles and versioned
+storage (`tests/profile.test.ts`, `tests/storage-migration.test.ts`,
+`tests/storage-callers.test.ts`), telemetry/eval (`tests/telemetry.test.ts`,
+`tests/telemetry-hotpath.test.ts`) and the settings real-window probe
+(`node desktop/scripts/settings-probe.js`, which prints one line per check and leaves no daemon
+behind). Offline evaluations run with `node scripts/evals/run-eval.mjs --out <report.json>`.
 
 ## Packaging
 

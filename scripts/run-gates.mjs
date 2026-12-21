@@ -17,6 +17,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { checkDependencyDeclarations, checkDependencyPins } from "./check-deps.mjs";
+
 const rootDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const node = process.execPath;
 const tscBin = path.join(rootDir, "node_modules", "typescript", "bin", "tsc");
@@ -79,6 +81,24 @@ export const GATES = Object.freeze([
     name: "harness-gates",
     description: "Gate scripts tests (run-gates and perf-gate)",
     command: [node, tsxCli, "--test", "tests/harness-gates.test.ts"],
+  },
+  {
+    name: "deps",
+    description: "Source imports are declared in package.json dependencies",
+    run() {
+      const issues = checkDependencyDeclarations(rootDir);
+      if (issues.length > 0) return { ok: false, exitCode: 1, message: issues.join("; ") };
+      return { ok: true, exitCode: 0 };
+    },
+  },
+  {
+    name: "deps-pinned",
+    description: "Dependency specifiers use explicit pinned versions",
+    run() {
+      const issues = checkDependencyPins(rootDir);
+      if (issues.length > 0) return { ok: false, exitCode: 1, message: issues.join("; ") };
+      return { ok: true, exitCode: 0 };
+    },
   },
 ]);
 

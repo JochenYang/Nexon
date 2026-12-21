@@ -5,6 +5,7 @@ import path from "node:path";
 import { resolveTrustedBinary } from "./trusted-bin.js";
 import { filterEnv } from "./bash.js";
 import { listPluginsSafe, pluginContributions, type Plugin } from "./plugins.js";
+import { resolveNexonHome } from "./profile.js";
 import { withFileLock } from "./session.js";
 import { atomicWriteJson, restrictFileToCurrentUser } from "./providers/store.js";
 
@@ -47,7 +48,27 @@ export interface HookRow {
   timeoutMs?: number;
 }
 
-export interface HookResult {
+export type HookDecision = "allow" | "deny" | "ask" | "block";
+
+/**
+ * The validated JSON middleware payload a hook may print on stdout. In addition to the legacy
+ * exit-code contract, a hook that exits 0 may print one JSON object carrying these fields. The
+ * fields are scoped to the event that produced them: `updatedInput` only applies to PreToolUse,
+ * `replaceResult` only to PostToolUse, and `userPromptSubmit`/`SessionStart`-style events only
+ * contribute `additionalContext` and the display-only `systemMessage`.
+ */
+export interface HookProtocolResult {
+  decision?: HookDecision;
+  reason?: string;
+  updatedInput?: Record<string, unknown>;
+  additionalContext?: string;
+  replaceResult?: string;
+  systemMessage?: string;
+  /** Non-fatal protocol observations (unknown fields, fields ignored for this event). */
+  diagnostics?: string[];
+}
+
+export interface HookResult extends HookProtocolResult {
   command: string;
   event: HookEvent;
   ok: boolean;
@@ -55,7 +76,7 @@ export interface HookResult {
   stdout: string;
   stderr: string;
   durationMs: number;
-  /** True when a failed PreToolUse hook must stop the tool call. */
+  /** True when a failed or denying PreToolUse hook must stop the tool call. */
   blocked: boolean;
   reason?: string;
 }
@@ -76,6 +97,8 @@ export interface HookLogEvent {
   blocked?: boolean;
   durationMs?: number;
   reason?: string;
+  /** Non-fatal protocol diagnostics from the hook's JSON stdout. */
+  diagnostics?: string[];
 }
 
 export interface RunHooksOptions {
@@ -105,6 +128,34 @@ const HARD_OUTPUT_CHARS = 1_000_000;
 /** A config file bigger than this is a mistake or an attack, never a hook list. */
 const MAX_CONFIG_BYTES = 1 * 1024 * 1024;
 
+/** Bounds on the text fields of the JSON middleware protocol. */
+const MAX_REASON_CHARS = 1_000;
+const MAX_SYSTEM_MESSAGE_CHARS = 1_000;
+const MAX_ADDITIONAL_CONTEXT_CHARS = 2_000;
+const MAX_REPLACE_RESULT_CHARS = 4_000;
+const MAX_UPDATED_INPUT_DEPTH = 6;
+const MAX_UPDATED_INPUT_CHARS = 3_500;
+const PROTOCOL_FIELDS = new Set([
+  "decision", "reason", "updatedInput", "additionalContext", "replaceResult", "systemMessage",
+]);
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+// C0/C1 controls, DEL and bidi formatting characters; line breaks and tabs are kept for display.
+const CONTROL_CHARS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+/** Remove terminal escape sequences before stripping the control characters that remain. */
+function stripTerminalSequences(text: string): string {
+  return text
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, "")
+    .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/\u001b[@-Z\\-_]/g, "");
+}
+
+/** Sanitize hook-supplied display/context text: no terminal controls, bounded length. */
+function cleanHookText(value: string, maxChars: number): string {
+  const cleaned = stripTerminalSequences(value).replace(CONTROL_CHARS, "").trim();
+  return cleaned.length <= maxChars ? cleaned : `${cleaned.slice(0, maxChars - 1)}…`;
+}
+
 interface Shell {
   cmd: string;
   args: string[];
@@ -124,7 +175,7 @@ type ShellAttempt =
     };
 
 function nexonHome(opts?: { home?: string }): string {
-  return opts?.home ?? process.env.NEXON_HOME ?? path.join(os.homedir(), ".nexon");
+  return opts?.home ?? resolveNexonHome();
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -558,6 +609,128 @@ function failureResult(
   };
 }
 
+type ParsedHookOutput =
+  | { kind: "none" }
+  | { kind: "error"; reason: string }
+  | { kind: "ok"; fields: HookProtocolResult; diagnostics: string[] };
+
+/** Whether an object carries a key that could rewrite a prototype when merged into arguments. */
+function hasForbiddenKey(value: unknown, depth = 0): boolean {
+  if (depth > MAX_UPDATED_INPUT_DEPTH + 1) return true;
+  if (Array.isArray(value)) return value.some((entry) => hasForbiddenKey(entry, depth + 1));
+  if (!isRecord(value)) return false;
+  return Object.entries(value).some(([key, entry]) => FORBIDDEN_KEYS.has(key) || hasForbiddenKey(entry, depth + 1));
+}
+
+function exceedsDepth(value: unknown, depth = 0): boolean {
+  if (depth > MAX_UPDATED_INPUT_DEPTH) return true;
+  if (Array.isArray(value)) return value.some((entry) => exceedsDepth(entry, depth + 1));
+  if (isRecord(value)) return Object.values(value).some((entry) => exceedsDepth(entry, depth + 1));
+  return false;
+}
+
+/**
+ * Reads the JSON middleware object from a hook's stdout. A hook that prints ordinary text (or the
+ * input payload it echoed from stdin, followed by text) keeps the legacy semantics: stdout is
+ * ignored, exit code decides. A stdout that looks like JSON but does not parse, or parses to
+ * something other than an object, is a protocol error so a broken guard cannot pass by accident.
+ */
+function extractHookJson(raw: string): { kind: "none" } | { kind: "error"; reason: string } | { kind: "ok"; value: Record<string, unknown> } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { kind: "none" };
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return { kind: "none" };
+  // A legacy hook may print a bracketed log line such as `[hook] ok`. A JSON array is never a
+  // middleware payload (the protocol requires an object), so unparseable `[` text is ordinary
+  // stdout, not a broken guard.
+  const bracketText = trimmed.startsWith("[");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    // Legacy hooks sometimes echo their stdin payload: the first line is the JSON object and the
+    // remaining lines are output. That is not a middleware payload, so only its first line is read.
+    const first = trimmed.split(/\r?\n/).map((line) => line.trim()).find((line) => line !== "") ?? "";
+    if (first !== trimmed && (first.startsWith("{") || first.startsWith("["))) {
+      try {
+        parsed = JSON.parse(first);
+      } catch {
+        return bracketText ? { kind: "none" } : { kind: "error", reason: "invalid JSON in hook stdout" };
+      }
+    } else {
+      return bracketText ? { kind: "none" } : { kind: "error", reason: "invalid JSON in hook stdout" };
+    }
+  }
+  if (!isRecord(parsed)) return { kind: "error", reason: "hook stdout JSON must be an object" };
+  return { kind: "ok", value: parsed };
+}
+
+/** Validates and bounds the JSON middleware fields a hook printed for `event`. */
+function parseHookOutput(raw: string, event: HookEvent): ParsedHookOutput {
+  const extracted = extractHookJson(raw);
+  if (extracted.kind !== "ok") return extracted;
+  const value = extracted.value;
+  const diagnostics: string[] = [];
+  for (const key of Object.keys(value)) {
+    if (!PROTOCOL_FIELDS.has(key)) diagnostics.push(`ignored unknown hook output field "${key.slice(0, 60)}"`);
+  }
+
+  const fields: HookProtocolResult = {};
+  if (value.decision !== undefined) {
+    if (typeof value.decision !== "string" || !["allow", "deny", "ask", "block"].includes(value.decision)) {
+      return { kind: "error", reason: 'hook decision must be "allow", "deny", "ask" or "block"' };
+    }
+    if (event === "PreToolUse") fields.decision = value.decision as HookDecision;
+    else diagnostics.push(`decision is ignored for ${event}`);
+  }
+  if (value.reason !== undefined) {
+    if (typeof value.reason !== "string") return { kind: "error", reason: "hook reason must be a string" };
+    const reason = cleanHookText(value.reason, MAX_REASON_CHARS);
+    if (reason) fields.reason = reason;
+  }
+  if (value.updatedInput !== undefined) {
+    if (event !== "PreToolUse") {
+      diagnostics.push(`updatedInput is ignored for ${event}`);
+    } else if (!isRecord(value.updatedInput)) {
+      return { kind: "error", reason: "hook updatedInput must be an object" };
+    } else if (hasForbiddenKey(value.updatedInput)) {
+      return { kind: "error", reason: "hook updatedInput contains a forbidden key" };
+    } else if (exceedsDepth(value.updatedInput)) {
+      return { kind: "error", reason: `hook updatedInput is nested deeper than ${MAX_UPDATED_INPUT_DEPTH} levels` };
+    } else {
+      const serialized = JSON.stringify(value.updatedInput);
+      if (serialized === undefined || serialized.length > MAX_UPDATED_INPUT_CHARS) {
+        return { kind: "error", reason: `hook updatedInput is larger than ${MAX_UPDATED_INPUT_CHARS} characters` };
+      }
+      fields.updatedInput = value.updatedInput;
+    }
+  }
+  if (value.additionalContext !== undefined) {
+    if (typeof value.additionalContext !== "string") {
+      return { kind: "error", reason: "hook additionalContext must be a string" };
+    }
+    const text = cleanHookText(value.additionalContext, MAX_ADDITIONAL_CONTEXT_CHARS);
+    if (text) fields.additionalContext = text;
+  }
+  if (value.replaceResult !== undefined) {
+    if (event !== "PostToolUse") {
+      diagnostics.push(`replaceResult is ignored for ${event}`);
+    } else if (typeof value.replaceResult !== "string") {
+      return { kind: "error", reason: "hook replaceResult must be a string" };
+    } else {
+      fields.replaceResult = cleanHookText(value.replaceResult, MAX_REPLACE_RESULT_CHARS);
+    }
+  }
+  if (value.systemMessage !== undefined) {
+    if (typeof value.systemMessage !== "string") {
+      return { kind: "error", reason: "hook systemMessage must be a string" };
+    }
+    const text = cleanHookText(value.systemMessage, MAX_SYSTEM_MESSAGE_CHARS);
+    if (text) fields.systemMessage = text;
+  }
+  if (diagnostics.length > 0) fields.diagnostics = diagnostics;
+  return { kind: "ok", fields, diagnostics };
+}
+
 async function runOne(
   event: HookEvent,
   spec: HookSpec,
@@ -607,7 +780,7 @@ async function runOne(
       continue;
     }
 
-    const ok = !attempt.timedOut && !attempt.aborted && !attempt.startError && !attempt.overflow && attempt.code === 0;
+    let ok = !attempt.timedOut && !attempt.aborted && !attempt.startError && !attempt.overflow && attempt.code === 0;
     let stderr = attempt.stderr;
     if (attempt.startError) stderr = appendLine(stderr, attempt.startError);
     if (attempt.timedOut) stderr = appendLine(stderr, `hook timed out after ${timeoutMs}ms`);
@@ -628,7 +801,31 @@ async function runOne(
             : attempt.startError || `hook exited with code ${attempt.code ?? "null"}`);
     }
 
+    let fields: HookProtocolResult = {};
+    if (ok) {
+      const parsed = parseHookOutput(attempt.stdout, event);
+      if (parsed.kind === "error") {
+        // A broken guard must not pass by accident: malformed JSON on PreToolUse fails closed.
+        ok = false;
+        reason = parsed.reason;
+        stderr = appendLine(stderr, parsed.reason);
+      } else if (parsed.kind === "ok") {
+        fields = parsed.fields;
+        if (parsed.diagnostics.length > 0) fields.diagnostics = parsed.diagnostics;
+        if (fields.decision === "deny" || fields.decision === "block") {
+          reason = fields.reason ?? `hook denied the tool (${fields.decision})`;
+        } else if (fields.decision === "ask") {
+          // Approval escalation is not wired through this hook path; refusing is the fail-closed
+          // reading of a hook that asked for a person instead of silently allowing the call.
+          reason = fields.reason ?? "hook requested approval, which is unavailable here; the call was denied";
+        }
+      }
+    }
+
+    const blocked = event === "PreToolUse"
+      && (!ok || fields.decision === "deny" || fields.decision === "block" || fields.decision === "ask");
     return {
+      ...fields,
       command: spec.command,
       event,
       ok,
@@ -636,7 +833,7 @@ async function runOne(
       stdout: clampOutput(attempt.stdout),
       stderr: clampOutput(stderr),
       durationMs: Date.now() - started,
-      blocked: event === "PreToolUse" && !ok,
+      blocked,
       ...(reason ? { reason } : {}),
     };
   }
@@ -769,6 +966,7 @@ export async function runHooks(
       blocked: result.blocked,
       durationMs: result.durationMs,
       ...(result.reason !== undefined ? { reason: result.reason } : {}),
+      ...(result.diagnostics !== undefined ? { diagnostics: result.diagnostics } : {}),
     });
   }
   return results;

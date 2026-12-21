@@ -7,10 +7,29 @@
  */
 
 import { useEffect, useState } from "react";
-import { api, type BackgroundTaskRow } from "../api";
+import { api, type BackgroundTaskRow, type BackgroundWorkResponse } from "../api";
 import { Button } from "@/components/motion/button";
 import { PanelEmpty } from "./shared";
 import { usePanelStrings } from "./use-panel-strings";
+
+/** The label key for one kind of unified background work. */
+function workKindKey(kind: "task" | "worker" | "subagent"): string {
+  if (kind === "worker") return "taskKindWorker";
+  if (kind === "subagent") return "taskKindSubagent";
+  return "taskKindTask";
+}
+
+/** The status label key for one unified background status. */
+function workStatusKey(status: string): string {
+  if (status === "waiting") return "taskWaiting";
+  if (status === "idle") return "taskIdle";
+  if (status === "running") return "taskStatusRunning";
+  if (status === "failed") return "taskStatusFailed";
+  if (status === "interrupted") return "taskStatusInterrupted";
+  if (status === "stopped") return "taskStatusStopped";
+  if (status === "done") return "taskStatusExited";
+  return "taskWaiting";
+}
 
 function statusKey(status: BackgroundTaskRow["status"]): string {
   switch (status) {
@@ -25,9 +44,11 @@ function statusKey(status: BackgroundTaskRow["status"]): string {
 export function TasksPanel({ sessionId, confirming = false }: { sessionId: string; confirming?: boolean }) {
   const { t } = usePanelStrings();
   const [rows, setRows] = useState<BackgroundTaskRow[]>([]);
+  const [work, setWork] = useState<BackgroundWorkResponse | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [openId, setOpenId] = useState<string | null>(null);
   const [output, setOutput] = useState("");
+  const [stopping, setStopping] = useState(false);
 
   useEffect(() => {
     let alive = true;
@@ -36,6 +57,9 @@ export function TasksPanel({ sessionId, confirming = false }: { sessionId: strin
       api.tasks(sessionId)
         .then((data) => { if (alive) { setRows(data.tasks); setLoaded(true); } })
         .catch(() => { if (alive) setLoaded(true); });
+      api.backgroundWork(sessionId)
+        .then((data) => { if (alive) setWork(data); })
+        .catch(() => undefined);
     };
     const onVisible = () => { if (!document.hidden) poll(); };
     poll();
@@ -47,6 +71,25 @@ export function TasksPanel({ sessionId, confirming = false }: { sessionId: strin
       document.removeEventListener("visibilitychange", onVisible);
     };
   }, [sessionId]);
+
+  const refresh = () => {
+    void api.tasks(sessionId).then((data) => setRows(data.tasks)).catch(() => undefined);
+    void api.backgroundWork(sessionId).then((data) => setWork(data)).catch(() => undefined);
+  };
+  const stopAll = async () => {
+    setStopping(true);
+    try {
+      await api.stopBackgroundWork(sessionId);
+      refresh();
+    } catch {
+      // The list keeps what it shows until the next poll.
+    } finally {
+      setStopping(false);
+    }
+  };
+  const markRead = (id: string) => {
+    void api.readBackgroundWork(sessionId, [id]).then(refresh).catch(() => undefined);
+  };
 
   const openTaskRunning = openId ? rows.some((row) => row.id === openId && row.status === "running") : false;
   useEffect(() => {
@@ -70,12 +113,67 @@ export function TasksPanel({ sessionId, confirming = false }: { sessionId: strin
   }, [sessionId, openId, openTaskRunning]);
 
   if (!loaded) return null;
+  const workItems = work?.items ?? [];
   // A turn that just ended may still be registering what it started, so an empty list is not yet
   // an answer: the barrier says so instead of showing "no task".
-  if (rows.length === 0) return <PanelEmpty>{t(confirming ? "tasksConfirming" : "tasksEmpty")}</PanelEmpty>;
+  if (rows.length === 0 && workItems.length === 0) {
+    return <PanelEmpty>{t(confirming ? "tasksConfirming" : "tasksEmpty")}</PanelEmpty>;
+  }
 
   return (
     <div data-testid="tasks-panel" className="flex flex-col gap-1">
+      {workItems.length > 0 ? (
+        <div data-testid="background-work" className="mb-1 rounded-md border border-border bg-muted/20 p-1.5">
+          <div className="flex items-center justify-between gap-2 px-1 pb-1">
+            <span className="text-caption font-medium text-foreground">
+              {t("taskUnifiedTitle")} · {work?.counts.total ?? workItems.length}
+            </span>
+            {workItems.some((item) => item.stoppable) ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                data-testid="background-stop-all"
+                disabled={stopping}
+                onClick={() => void stopAll()}
+              >
+                {t("taskStopAll")}
+              </Button>
+            ) : null}
+          </div>
+          <ul className="flex flex-col gap-1">
+            {workItems.map((item) => (
+              <li
+                key={`${item.kind}:${item.id}`}
+                data-testid="background-work-row"
+                data-kind={item.kind}
+                data-status={item.status}
+                className="flex items-center gap-2 rounded border border-border/60 bg-background px-2 py-1 text-caption"
+              >
+                <span className="shrink-0 text-tertiary">{t(workKindKey(item.kind) as never)}</span>
+                <span className="min-w-0 flex-1 truncate text-foreground">{item.label || item.description || item.id}</span>
+                <span className="shrink-0 text-tertiary">
+                  {t(workStatusKey(item.status) as never)}
+                  {item.wait_reason ? ` · ${item.wait_reason}` : ""}
+                  {typeof item.tool_count === "number" ? ` · ${item.tool_count}` : ""}
+                </span>
+                {item.unread ? (
+                  <span data-testid="background-unread" className="flex shrink-0 items-center gap-1 text-pen-pink">
+                    {t("taskUnread")}
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-5 px-1.5 text-caption"
+                      onClick={() => markRead(item.id)}
+                    >
+                      {t("taskMarkRead")}
+                    </Button>
+                  </span>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
       {rows.map((row) => {
         const open = openId === row.id;
         const duration = Math.max(0, Math.round(((row.endedAt ?? Date.now()) - row.startedAt) / 1000));
@@ -104,7 +202,7 @@ export function TasksPanel({ sessionId, confirming = false }: { sessionId: strin
                   variant="secondary"
                   size="sm"
                   data-testid="task-stop"
-                  onClick={() => { void api.stopTask(sessionId, row.id).then(() => api.tasks(sessionId).then((data) => setRows(data.tasks))).catch(() => {}); }}
+                  onClick={() => { void api.stopTask(sessionId, row.id).then(refresh).catch(() => {}); }}
                 >
                   {t("taskStop")}
                 </Button>

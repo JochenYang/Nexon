@@ -1,0 +1,5 @@
+{
+  "name": "vector-nested",
+  "version": "1.2.0",
+  "description": "Digest test vector: nested folders, UTF-8 text and an empty file."
+}

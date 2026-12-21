@@ -96,7 +96,15 @@ test("download: a redirect is followed hop by hop, each one classified again", a
   }
 });
 
-test("download: a redirect that leads to this machine, the network around it or a metadata service is not followed", async () => {
+test("download: a redirect that leads to this machine, the network around it or a metadata service is not followed", async (t) => {
+  // The transport dials a local stub under the fake public host name; let the test network guard
+  // pass that host through while the redirect targets are still classified by the fetcher itself.
+  const previousAllow = process.env.NEXON_TEST_NETWORK_ALLOWLIST;
+  process.env.NEXON_TEST_NETWORK_ALLOWLIST = `${previousAllow ? `${previousAllow},` : ""}public.test`;
+  t.after(() => {
+    if (previousAllow === undefined) delete process.env.NEXON_TEST_NETWORK_ALLOWLIST;
+    else process.env.NEXON_TEST_NETWORK_ALLOWLIST = previousAllow;
+  });
   const targets = [
     "http://127.0.0.1:9/private",
     "http://10.0.0.1/private",

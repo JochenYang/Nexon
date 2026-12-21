@@ -10,6 +10,7 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { startTui, tuiAvailable, type TuiOptions } from "../src/tui.js";
+import { nexonHome, trustFolder } from "../src/session.js";
 import type { ChatOpts, Provider } from "../src/provider.js";
 import type { ChatMessage, Config, ModelReply, ToolCall } from "../src/types.js";
 
@@ -50,13 +51,20 @@ interface Harness {
   done: Promise<{ code: number }>;
 }
 
-function launch(opts: TuiOptions): Harness {
+function launch(opts: TuiOptions, trust = true): Harness {
   const input = new FakeInput();
   const output = new PassThrough();
   let buffer = "";
   output.on("data", (chunk: Buffer | string) => {
     buffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
   });
+  // The TUI enforces the folder trust gate like the window; tests that run commands trust the
+  // folder they launch it in. A dedicated test covers the refusal path without trusting it.
+  const home = typeof opts.home === "string" && opts.home.trim() ? opts.home : nexonHome();
+  const cwd = typeof opts.cwd === "string" && opts.cwd.trim() ? opts.cwd : process.cwd();
+  if (trust) {
+    try { trustFolder(cwd, home); } catch { /* an overlapping/invalid test folder still runs the TUI */ }
+  }
   const done = startTui({ ...opts, input, output });
   return { input, output, text: () => buffer, done };
 }
@@ -361,6 +369,26 @@ test("tool output cannot smuggle escape sequences into the terminal", async () =
     assert.equal(code, 0);
   } finally {
     cleanup(home);
+  }
+});
+
+test("an untrusted folder refuses tools before asking", async () => {
+  const { home, sessionDir } = tempSession();
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-tui-untrusted-"));
+  const file = path.join(work, "should-not-exist.txt");
+  const command = `echo x > "${shellPath(file)}"`;
+  const harness = launch({ cwd: work, sessionDir, provider: bashOnce(command) }, false);
+  try {
+    harness.input.write("go\n");
+    await waitFor(() => harness.text().includes("尚未信任"), "the untrusted refusal notice", harness.text);
+    await waitFor(() => harness.text().includes("done"), "the final reply after the refusal", harness.text);
+    assert.equal(fs.existsSync(file), false, "an untrusted folder never runs the command");
+    assert.equal(harness.text().includes("y/n"), false, "an untrusted folder never reaches the approval prompt");
+    harness.input.write("\x04");
+    const { code } = await harness.done;
+    assert.equal(code, 0);
+  } finally {
+    cleanup(home, work);
   }
 });
 

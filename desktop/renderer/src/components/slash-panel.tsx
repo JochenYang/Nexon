@@ -19,6 +19,8 @@ import { cn } from "@/lib/utils";
 export interface SlashPanelCommand {
   name: string;
   description: string;
+  /** The argument shape written after the name (`[team template] [task]`), from the catalog. */
+  argumentHint?: string;
   /** Where the command comes from: Nexon itself, the person's folders, or this project. A file
    * of the same name in a project replaces one Nexon offers, so the source is what tells them apart. */
   source?: string;
@@ -149,7 +151,12 @@ export function SlashPanel({
                         className={cn(ROW, index === active && "bg-muted")}>
                         <span className="flex shrink-0 items-center gap-1.5 font-mono text-caption font-semibold text-foreground">
                           <SlashKindIcon name={command.name} className="size-icon-s shrink-0 text-muted-foreground" />
-                          /{command.name}
+                          <span>/{command.name}</span>
+                          {command.argumentHint ? (
+                            <span className="font-normal text-tertiary" data-testid={`slash-command-hint-${command.name}`}>
+                              {command.argumentHint}
+                            </span>
+                          ) : null}
                         </span>
                         <span className="min-w-0 flex-1 truncate text-caption text-tertiary">
                           {sourceWord(command.source, labels)} · {command.description}

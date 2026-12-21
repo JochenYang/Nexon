@@ -486,7 +486,7 @@ export default function App() {
             sessionStorage.setItem("nexon.splashed", "1");
             setSplashed(true);
           }} />}
-          <Workbench settings={settings} changeSetting={changeSetting} />
+          <Workbench settings={settings} changeSetting={changeSetting} setSettings={(value) => setSettings(value)} />
         </>
       )}
       </I18nProvider>
@@ -494,10 +494,12 @@ export default function App() {
   );
 }
 
-function Workbench({ settings, changeSetting }: {
+function Workbench({ settings, changeSetting, setSettings }: {
   settings: Record<string, unknown>;
   /** Saves one setting; the reason the service refused it, or null when it was saved. */
   changeSetting: (key: string, value: unknown) => Promise<string | null>;
+  /** Replaces the settings snapshot after a service answer that returns it whole. */
+  setSettings: (value: Record<string, unknown>) => void;
 }) {
   const { t, locale } = useI18n();
   const [overview, setOverview] = useState<Overview | null>(null);
@@ -512,6 +514,16 @@ function Workbench({ settings, changeSetting }: {
   sessionIdRef.current = sessionId;
   const applyResetStateRef = useRef<(state: SessionState | null) => void>(() => {});
   const [session, setSession] = useState<SessionState | null>(null);
+  /** Removes one setting from the folder's `.nexon/settings.json`, restoring the inherited value. */
+  const restoreSettingOverride = useCallback(async (key: string): Promise<string | null> => {
+    try {
+      const data = await api.clearProjectOverride(key, session?.cwd ?? null);
+      setSettings({ ...data.settings, ...data.settings.values });
+      return null;
+    } catch (failure) {
+      return failure instanceof Error ? failure.message : String(failure);
+    }
+  }, [session?.cwd]);
   /**
    * The assistant's own conversation: it belongs to no project, keeps what it did across every
    * other conversation, and is never put away. The service makes it the first time it is asked
@@ -764,7 +776,7 @@ function Workbench({ settings, changeSetting }: {
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [terminalMounted, setTerminalMounted] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTarget, setSettingsTarget] = useState<{ page: "updates"; nonce: number } | null>(null);
+  const [settingsTarget, setSettingsTarget] = useState<{ page: "updates" | "models"; tab?: string; nonce: number } | null>(null);
   // The main area shows the thread, or the scheduled tasks the sidebar opens over it.
   const [view, setView] = useState<"chat" | "schedules" | "automations">("chat");
   const [aboutOpen, setAboutOpen] = useState(false);
@@ -772,6 +784,10 @@ function Workbench({ settings, changeSetting }: {
   const [helpOpen, setHelpOpen] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [renameText, setRenameText] = useState("");
+  /** Editing the label of a fork or side branch from the header chip. */
+  const [branchLabelEditing, setBranchLabelEditing] = useState(false);
+  const [branchLabelText, setBranchLabelText] = useState("");
+  const [branchLabelBusy, setBranchLabelBusy] = useState(false);
   // The conversation's id, for pasting into another conversation so that one can be read there.
   const { copied: idCopied, copy: copySessionId } = useCopy({
     onCopy: () => bridge()?.clipboardWriteText?.(sessionId ?? "") ?? Promise.reject(new Error("no clipboard")),
@@ -852,6 +868,7 @@ function Workbench({ settings, changeSetting }: {
   /** Bumped by "try again" on a conversation that could not be read: it is opened again from its first request. */
   const [reconnect, setReconnect] = useState(0);
   const [providerRows, setProviderRows] = useState<ProviderRow[]>([]);
+  const [providersLoaded, setProvidersLoaded] = useState(false);
   const { t: settingsT } = useSettingsStrings();
   const [teamsPayload, setTeamsPayload] = useState<TeamsPayload | null>(null);
   const [skills, setSkills] = useState<AddContextSkill[]>([]);
@@ -1404,8 +1421,8 @@ function Workbench({ settings, changeSetting }: {
     void read().then(() => {
       if (!alive) return;
       void refreshAttachments(sessionId);
-      void api.commands(sessionId)
-        .then((data) => setCommands(commandItems(data.commands)))
+      void api.commandCatalog({ session: sessionId })
+        .then((data) => setCommands(commandItems(data.catalog.commands)))
         .catch(() => setCommands([]));
     });
     return () => {
@@ -1726,6 +1743,31 @@ function Workbench({ settings, changeSetting }: {
   }, [addOpen, sessionId, sessionFailure, create, loadSkills]);
 
   /**
+   * Read the provider profiles the composer and the empty page use. A profile made from a preset
+   * keeps the preset's mark; one made by hand has none.
+   */
+  const refreshProviders = useCallback(async () => {
+    try {
+      const [data, catalogue] = await Promise.all([
+        api.providers(),
+        api.providerTemplates().catch(() => ({ templates: [] })),
+      ]);
+      const marks = new Map(catalogue.templates.map((row) => [`${normalizeBase(row.apiBase)}\u0000${row.protocol}`, row.logoKey]));
+      setProviderRows(data.providers.filter((row) => row.enabled !== false).map((row) => ({
+        ...row,
+        logoKey: marks.get(`${normalizeBase(row.apiBase)}\u0000${row.protocol}`),
+      })));
+    } catch {
+      // The menu opens without a list; the page's error toast already says why.
+    } finally {
+      setProvidersLoaded(true);
+    }
+  }, []);
+  useEffect(() => {
+    void refreshProviders();
+  }, [refreshProviders, settingsOpen]);
+
+  /**
    * The model menu: opening it closes the add-context panel, so one thing at a time sits above the
    * input, and reads the provider profiles the service has stored.
    */
@@ -1736,21 +1778,8 @@ function Workbench({ settings, changeSetting }: {
     }
     setAddOpen(false);
     setPickerOpen(true);
-    try {
-      const [data, catalogue] = await Promise.all([
-        api.providers(),
-        api.providerTemplates().catch(() => ({ templates: [] })),
-      ]);
-      // A profile made from a preset keeps the preset's mark; one made by hand has none.
-      const marks = new Map(catalogue.templates.map((row) => [`${normalizeBase(row.apiBase)}\u0000${row.protocol}`, row.logoKey]));
-      setProviderRows(data.providers.filter((row) => row.enabled !== false).map((row) => ({
-        ...row,
-        logoKey: marks.get(`${normalizeBase(row.apiBase)}\u0000${row.protocol}`),
-      })));
-    } catch {
-      // The menu opens without a list; the page's error toast already says why.
-    }
-  }, [pickerOpen]);
+    await refreshProviders();
+  }, [pickerOpen, refreshProviders]);
 
   const savedProviderId = String(settings.provider ?? "");
   const savedModel = String(settings.model ?? "");
@@ -1806,6 +1835,7 @@ function Workbench({ settings, changeSetting }: {
     noMatches: t("pickerNoMatches"),
     noModels: t("pickerNoModels"),
     noProviders: t("pickerNoProviders"),
+    configureProvider: settingsT("providersAdd"),
     effort: t("reasoningEffort"),
     effortDefault: t("reasoningEffortNone"),
     effortDefaultHint: t("pickerEffortDefaultHint"),
@@ -1980,6 +2010,33 @@ function Workbench({ settings, changeSetting }: {
     () => localizedCommands.filter((row) => slashMatches(slashQuery ?? "", row.value, row.description ?? "")),
     [localizedCommands, slashQuery],
   );
+  // A prompt that starts with an expandable template command shows what the service will send
+  // before it is sent: `$1`, `${N:-default}` and quoted arguments resolved the same way.
+  const [commandPreview, setCommandPreview] = useState<{ name: string; text: string; error?: string } | null>(null);
+  useEffect(() => {
+    const match = /^\/([A-Za-z0-9._-]+)[ \t]+([^\n]*)$/.exec(draft.trim());
+    const command = match ? commands.find((row) => row.value === match[1] && row.expandable) : null;
+    if (!match || !command) {
+      setCommandPreview(null);
+      return;
+    }
+    let alive = true;
+    const timer = window.setTimeout(() => {
+      void api.commandPreview(match[1]!, match[2]!, mentionCwd || undefined)
+        .then((data) => {
+          if (!alive) return;
+          const text = data.text.trim();
+          setCommandPreview(text || data.error
+            ? { name: match[1]!, text, ...(data.error ? { error: data.error } : {}) }
+            : null);
+        })
+        .catch(() => { if (alive) setCommandPreview(null); });
+    }, 180);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [draft, commands, mentionCwd]);
   const slashSkills = useMemo(
     () => skills.filter((row) => slashMatches(slashQuery ?? "", row.name, row.description)),
     [skills, slashQuery],
@@ -2034,8 +2091,8 @@ function Workbench({ settings, changeSetting }: {
       return;
     }
     void loadSkills(sessionId);
-    void api.commands(sessionId)
-      .then((data) => setCommands(commandItems(data.commands)))
+    void api.commandCatalog({ session: sessionId })
+      .then((data) => setCommands(commandItems(data.catalog.commands)))
       .catch(() => undefined);
   }), [sessionId, loadSkills, loadSubagents]);
   useEffect(() => {
@@ -2054,8 +2111,8 @@ function Workbench({ settings, changeSetting }: {
       void loadSkills(sessionId);
     }
     if (!sessionId && commands.length === 0) {
-      void api.folderCommands()
-        .then((data) => setCommands(commandItems(data.commands)))
+      void api.commandCatalog({ cwd: mentionCwd || undefined })
+        .then((data) => setCommands(commandItems(data.catalog.commands)))
         .catch(() => undefined);
     }
   }, [slashOpen, sessionId, sessionFailure, commands.length, loadSkills, loadSubagents]);
@@ -2382,6 +2439,39 @@ function Workbench({ settings, changeSetting }: {
       });
     }
   }, [sessionId, renameText, session?.title, loadOverview, showToast, t]);
+
+  const beginBranchLabel = useCallback(() => {
+    setBranchLabelText(session?.branch_origin?.label ?? "");
+    setBranchLabelEditing(true);
+  }, [session?.branch_origin?.label]);
+
+  const commitBranchLabel = useCallback(async () => {
+    if (!sessionId || !session?.branch_origin) {
+      setBranchLabelEditing(false);
+      return;
+    }
+    const label = branchLabelText.trim() || null;
+    if (label === (session.branch_origin.label ?? null)) {
+      setBranchLabelEditing(false);
+      return;
+    }
+    setBranchLabelBusy(true);
+    try {
+      const data = await api.setBranchLabel(sessionId, label);
+      setSession((current) => (current && current.id === sessionId
+        ? { ...current, branch_origin: data.branch_origin }
+        : current));
+      setBranchLabelEditing(false);
+    } catch (failure) {
+      showToast({
+        title: t("branchLabel"),
+        description: failure instanceof Error ? failure.message : String(failure),
+        status: "error",
+      });
+    } finally {
+      setBranchLabelBusy(false);
+    }
+  }, [sessionId, session?.branch_origin, branchLabelText, showToast, t]);
 
   const archive = useCallback(async () => {
     if (!sessionId) return;
@@ -3202,6 +3292,54 @@ function Workbench({ settings, changeSetting }: {
                   <h1 className="truncate font-serif text-body">
                     {assistantOpen ? t("assistantTitle") : session?.title || t("newConversation")}
                   </h1>
+                  {session?.branch_origin ? (
+                    branchLabelEditing ? (
+                      <Input
+                        value={branchLabelText}
+                        onChange={setBranchLabelText}
+                        autoFocus
+                        aria-label={t("branchLabel")}
+                        placeholder={t("branchLabel")}
+                        disabled={branchLabelBusy}
+                        data-testid="branch-label-input"
+                        classNames={{ field: "h-6 w-40", input: "text-caption" }}
+                        onBlur={() => void commitBranchLabel()}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") void commitBranchLabel();
+                          if (event.key === "Escape") setBranchLabelEditing(false);
+                        }}
+                      />
+                    ) : (
+                      <>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          data-testid="branch-origin-chip"
+                          className="h-6 shrink-0 gap-1 rounded-full border border-border/70 bg-muted/60 px-2 text-caption"
+                          onClick={() => {
+                            const source = session.branch_origin?.source_session_id;
+                            if (source && source !== sessionId) void openSession(source);
+                          }}
+                        >
+                          <GitBranch className="size-3" aria-hidden="true" />
+                          <span className="max-w-36 truncate">
+                            {session.branch_origin.label
+                              || t(session.branch_origin.side ? "branchSide" : "branchFork")}
+                          </span>
+                        </Button>
+                        <TooltipButton
+                          label={t("branchLabel")}
+                          variant="ghost"
+                          size="icon"
+                          data-testid="branch-label-edit"
+                          className="size-6 shrink-0"
+                          onClick={beginBranchLabel}
+                        >
+                          <PenLine className="size-3" aria-hidden="true" />
+                        </TooltipButton>
+                      </>
+                    )
+                  ) : null}
                   {session?.team?.role === "worker" ? (
                     <span
                       data-testid="worker-badge"
@@ -3406,6 +3544,22 @@ function Workbench({ settings, changeSetting }: {
                     </div>
                   ))}
                 </dl>
+                {providersLoaded && providerRows.length === 0 ? (
+                  <div data-testid="empty-no-provider" className="flex max-w-lg flex-col items-center gap-3">
+                    <p className="text-caption text-muted-foreground">{t("pickerNoProviders")}</p>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      data-testid="empty-configure-provider"
+                      onClick={() => {
+                        setSettingsTarget({ page: "models", tab: "providers", nonce: Date.now() });
+                        setSettingsOpen(true);
+                      }}
+                    >
+                      {settingsT("providersAdd")}
+                    </Button>
+                  </div>
+                ) : null}
               </div>
             )}
             {/* A conversation that cannot be read says so here, where it would be, with the reason
@@ -3444,6 +3598,11 @@ function Workbench({ settings, changeSetting }: {
                           reasoningOff={pickerOff}
                           onPick={(providerId, model) => void repairModel(providerId, model)}
                           onEffort={changeEffort}
+                          onConfigure={() => {
+                            setRepairOpen(false);
+                            setSettingsTarget({ page: "models", tab: "providers", nonce: Date.now() });
+                            setSettingsOpen(true);
+                          }}
                           onClose={() => setRepairOpen(false)}
                           labels={pickerLabels}
                         />
@@ -3763,7 +3922,10 @@ function Workbench({ settings, changeSetting }: {
               {slashOpen ? (
                 <SlashPanel
                   query={slashQuery ?? ""}
-                  commands={slashCommands.map((row) => ({ name: row.value, description: row.description ?? "", source: row.source }))}
+                  commands={slashCommands.map((row) => ({
+                    name: row.value, description: row.description ?? "",
+                    ...(row.argumentHint ? { argumentHint: row.argumentHint } : {}), source: row.source,
+                  }))}
                   skills={slashSkills.map((row) => ({ name: row.name, description: row.description, source: row.source }))}
                   subagents={slashSubagents}
                   active={slashActive}
@@ -3819,6 +3981,22 @@ function Workbench({ settings, changeSetting }: {
                   active={teamPickerActive}
                   onPick={pickTeamTemplate}
                 />
+              ) : null}
+              {commandPreview && (commandPreview.text || commandPreview.error) ? (
+                <div
+                  data-testid="command-preview"
+                  className="mx-2 mb-2 rounded-lg border border-border bg-muted/40 px-2.5 py-1.5 text-caption"
+                >
+                  <span className="text-tertiary">{t("commandPreviewLabel")}</span>
+                  {commandPreview.error ? (
+                    <span className="ml-2 text-pen-orange" data-testid="command-preview-error">{commandPreview.error}</span>
+                  ) : null}
+                  {commandPreview.text ? (
+                    <p className="mt-0.5 line-clamp-3 whitespace-pre-wrap break-words font-mono text-foreground">
+                      {commandPreview.text}
+                    </p>
+                  ) : null}
+                </div>
               ) : null}
             </div>
               <div className="@container" onKeyDownCapture={(event) => {
@@ -4146,6 +4324,11 @@ function Workbench({ settings, changeSetting }: {
                             reasoningOff={pickerOff}
                             onPick={(providerId, model) => void pickModel(providerId, model)}
                             onEffort={changeEffort}
+                            onConfigure={() => {
+                              setPickerOpen(false);
+                              setSettingsTarget({ page: "models", tab: "providers", nonce: Date.now() });
+                              setSettingsOpen(true);
+                            }}
                             onClose={() => setPickerOpen(false)}
                             labels={pickerLabels}
                           />
@@ -4265,10 +4448,12 @@ function Workbench({ settings, changeSetting }: {
           <SettingsWindow
             settings={settings}
             change={change}
+            restoreOverride={restoreSettingOverride}
             session={session}
             overview={overview}
             initialPage={settingsTarget?.page}
             initialPageNonce={settingsTarget?.nonce}
+            initialTab={settingsTarget?.tab}
             onClose={closeSettings}
             onSessionPatch={(patch) => setSession((current) => (current ? { ...current, ...patch } : current))}
             onOpenSession={(id) => {
@@ -4806,6 +4991,8 @@ function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
                                   name: item.text || t("mediaRequestLabel"),
                                   reason: item.reason ?? "",
                                 })
+                              : item.note === "hook-message"
+                                ? t("hookMessageLine", { message: item.text, event: item.hookEvent ?? "" })
                               : item.text;
   // A compaction or a retraction that was refused, or one whose files stayed as they were, is a
   // line here that is not a quiet aside.
@@ -5007,12 +5194,18 @@ interface SlashCommand {
   value: string;
   label: string;
   description?: string;
+  argumentHint?: string;
+  expandable?: boolean;
   source?: string;
 }
 
-function commandItems(rows: ReadonlyArray<{ name: string; description?: string; argumentHint?: string; source?: string }>): SlashCommand[] {
+function commandItems(rows: ReadonlyArray<{
+  name: string; description?: string; argumentHint?: string; expandable?: boolean; source?: string;
+}>): SlashCommand[] {
   return rows.map((row) => ({
-    value: row.name, label: row.name, description: row.description || row.argumentHint || "", source: row.source,
+    value: row.name, label: row.name, description: row.description || row.argumentHint || "",
+    ...(row.argumentHint ? { argumentHint: row.argumentHint } : {}),
+    ...(row.expandable ? { expandable: row.expandable } : {}), source: row.source,
   }));
 }
 

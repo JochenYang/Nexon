@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
 import { Agent } from "../src/agent.js";
-import { parseCodeArguments, runCodeProgram } from "../src/code-runner.js";
+import { parseCodeArguments, runCodeProgram, SCRIPT_ALLOWLIST_FILE } from "../src/code-runner.js";
 import { decideBuiltinTool } from "../src/policy.js";
 import type { Provider } from "../src/provider.js";
 import { saveSettings, trustFolder } from "../src/session.js";
@@ -42,6 +43,17 @@ test("code: parseCodeArguments validates code and rationale", () => {
     assert.equal(ok.rationale, "hello");
     assert.equal(ok.code, "result = 1;");
   }
+  const script = parseCodeArguments({ path: "tools/double.js", args: { n: 3 }, parallel: 2 });
+  assert.equal(script.ok, true);
+  if (script.ok) {
+    assert.equal(script.code, undefined);
+    assert.equal(script.path, "tools/double.js");
+    assert.deepEqual(script.args, { n: 3 });
+    assert.equal(script.parallel, 2);
+  }
+  assert.equal(parseCodeArguments({ code: "x", path: "y.js" }).ok, false);
+  assert.equal(parseCodeArguments({ path: "x.js", parallel: 0 }).ok, false);
+  assert.equal(parseCodeArguments({ path: "x.js", parallel: 17 }).ok, false);
 });
 
 test("code: a program calls tools in a loop, logs, and returns its result", async () => {
@@ -476,6 +488,171 @@ test("code tool: disabled_tools and a sub-agent's tool list also restrict inner 
     assert.match(allowedOutputs.at(-1) ?? "", /not in this sub-agent's tool list/);
   } finally {
     saveSettings({ disabled_tools: [] }, home);
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("code tool: bash and MCP/plugin tools inside code use the same gate and hooks", async () => {
+  const home = tmp("nexon-code-ext-home-");
+  const cwd = tmp("nexon-code-ext-cwd-");
+  try {
+    trustFolder(cwd, home);
+    const hookTools: string[] = [];
+    const gateCalls: Array<{ tool?: string; command: string }> = [];
+    const foreignCalls: Array<{ name: string; args: unknown }> = [];
+    const mcpTool = {
+      type: "function",
+      function: {
+        name: "mcp__demo__echo",
+        description: "[MCP server: demo] Echo text",
+        parameters: { type: "object", properties: { text: { type: "string" } }, required: ["text"], additionalProperties: false },
+      },
+    };
+    const provider = new ScriptProvider([
+      reply(null, [{
+        id: "call_1",
+        name: "code",
+        arguments: {
+          code: `const a = await tools.bash({ command: "echo code-bash" });
+const b = await tools["mcp__demo__echo"]({ text: "hi" });
+result = (a.includes("code-bash") ? "bash-ok" : a) + "|" + b;`,
+        },
+      }]),
+      reply("done"),
+    ]);
+    const outputs: string[] = [];
+    const agent = new Agent({
+      sessionDir: path.join(cwd, "s"),
+      task: "bash and mcp through code",
+      provider,
+      home,
+      configOverride: { workdir: cwd, stallThreshold: 0, bashTimeoutS: 20 },
+      lazyTools: false,
+      extraTools: [mcpTool],
+      callTool: async (name, args) => {
+        foreignCalls.push({ name, args });
+        return { ok: true, text: `echo:${(args as { text?: string }).text ?? ""}` };
+      },
+      hooks: {
+        preTool: async (_command, tool) => {
+          hookTools.push(tool);
+          return { blocked: false };
+        },
+      },
+      onEvent: (kind, data) => {
+        if (kind === "tool_end" && (data as { name?: string }).name === "code") {
+          outputs.push(String((data as { output?: unknown }).output ?? ""));
+        }
+      },
+    });
+    agent.setGate(async (command, tool) => {
+      gateCalls.push({ command, ...(tool ? { tool: tool.name } : {}) });
+      return "allow";
+    });
+    const result = await agent.run();
+    assert.equal(result.status, "done");
+    const output = outputs.at(-1) ?? "";
+    assert.match(output, /\[result\]\nbash-ok\|echo:hi/);
+    assert.match(output, /"name":"bash"[^}]*"approval":"allowed"/);
+    assert.match(output, /"name":"mcp__demo__echo"/);
+    assert.deepEqual(foreignCalls, [{ name: "mcp__demo__echo", args: { text: "hi" } }]);
+    assert.ok(hookTools.includes("code"), "outer code call reaches hooks");
+    assert.ok(hookTools.includes("bash"), "inner bash reaches hooks");
+    assert.ok(hookTools.includes("mcp__demo__echo"), "inner MCP tool reaches hooks");
+    assert.ok(gateCalls.some((row) => row.tool === "code"), "outer code reaches the gate");
+    assert.ok(gateCalls.some((row) => row.tool === undefined && row.command.includes("code-bash")), "inner bash reaches the gate");
+    assert.ok(gateCalls.some((row) => row.tool === "mcp__demo__echo"), "inner MCP tool reaches the gate");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("code tool: codeExtendedTools off keeps the legacy file-tool-only surface", async () => {
+  const home = tmp("nexon-code-legacy-home-");
+  const cwd = tmp("nexon-code-legacy-cwd-");
+  try {
+    trustFolder(cwd, home);
+    const provider = new ScriptProvider([
+      reply(null, [{
+        id: "call_1",
+        name: "code",
+        arguments: { code: `result = typeof tools.bash + "," + typeof tools.read;` },
+      }]),
+      reply("done"),
+    ]);
+    const outputs: string[] = [];
+    const agent = new Agent({
+      sessionDir: path.join(cwd, "s"),
+      task: "legacy code tools",
+      provider,
+      home,
+      configOverride: { workdir: cwd, stallThreshold: 0 },
+      codeExtendedTools: false,
+      onEvent: (kind, data) => {
+        if (kind === "tool_end" && (data as { name?: string }).name === "code") {
+          outputs.push(String((data as { output?: unknown }).output ?? ""));
+        }
+      },
+    });
+    agent.setGate(async () => "allow");
+    assert.equal((await agent.run()).status, "done");
+    assert.match(outputs.at(-1) ?? "", /\[result\]\nundefined,function/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("code tool: a saved script runs by path with args and is refused when the hash or location fails", async () => {
+  const home = tmp("nexon-code-script-home-");
+  const cwd = tmp("nexon-code-script-cwd-");
+  const scripts = path.join(home, "scripts");
+  const scriptPath = path.join(scripts, "double.js");
+  const scriptBody = `result = args && typeof args.n === "number" ? args.n * 2 : 0;`;
+  const writeAllowlist = (contents: string): void => {
+    fs.writeFileSync(path.join(scripts, SCRIPT_ALLOWLIST_FILE), JSON.stringify({ scripts: { "double.js": contents } }), "utf8");
+  };
+  try {
+    trustFolder(cwd, home);
+    fs.mkdirSync(scripts, { recursive: true });
+    fs.writeFileSync(scriptPath, scriptBody, "utf8");
+    writeAllowlist(crypto.createHash("sha256").update(scriptBody, "utf8").digest("hex"));
+
+    const outputs: string[] = [];
+    const makeAgent = (session: string, args: Record<string, unknown>): Agent => new Agent({
+      sessionDir: path.join(cwd, session),
+      task: "run a saved script",
+      provider: new ScriptProvider([
+        reply(null, [{ id: "call_1", name: "code", arguments: args }]),
+        reply("done"),
+      ]),
+      home,
+      configOverride: { workdir: cwd, stallThreshold: 0 },
+      onEvent: (kind, data) => {
+        if (kind === "tool_end" && (data as { name?: string }).name === "code") {
+          outputs.push(String((data as { output?: unknown }).output ?? ""));
+        }
+      },
+    });
+
+    const okAgent = makeAgent("s1", { path: "double.js", args: { n: 21 } });
+    okAgent.setGate(async () => "allow");
+    assert.equal((await okAgent.run()).status, "done");
+    assert.match(outputs.at(-1) ?? "", /\[result\]\n42/);
+
+    const traversal = makeAgent("s2", { path: "../double.js" });
+    traversal.setGate(async () => "allow");
+    await traversal.run();
+    assert.match(outputs.at(-1) ?? "", /may not contain "\.\."/);
+
+    fs.writeFileSync(scriptPath, `${scriptBody}\n// changed`, "utf8");
+    const tampered = makeAgent("s3", { path: "double.js", args: { n: 1 } });
+    tampered.setGate(async () => "allow");
+    await tampered.run();
+    assert.match(outputs.at(-1) ?? "", /failed sha256 verification/);
+  } finally {
     fs.rmSync(home, { recursive: true, force: true });
     fs.rmSync(cwd, { recursive: true, force: true });
   }

@@ -40,14 +40,18 @@ It sits at the plugin's root and is the only required file.
 | `name` | yes | The plugin's name, and the folder it is installed into. |
 | `version` | yes | Shown in the list. |
 | `description` | no | One line, shown in the list and in the install preview. |
+| `interface` | no | Presentation metadata for the extensions page: `displayName`, `shortDescription`, `description`, `category`, `capabilities`, `defaultPrompt`, `composerIcon`, `logo`, `brandColor`, `developerName`. |
+| `capabilities` | no | Array of host surfaces this plugin uses (`mcp`, `skills`, `commands`, `hooks`, `agents`). Left out, every surface the host has is offered; a name the host lacks blocks the plugin and names it. |
 | `mcpServers` | no | An object: each key is a server name, each value has the shape of one server in `mcp.json` (below). |
 | `skills` | no | Array of folders that hold skills, relative to the plugin's root. |
 | `commands` | no | Array of folders that hold commands, relative to the plugin's root. |
 | `agents` | no | Array of folders that hold sub-agents, relative to the plugin's root. |
 | `hooks` | no | Array of hook files, relative to the plugin's root. |
 
-Fields the manifest does not define are ignored. A path in `skills`, `commands`, `agents` or
-`hooks` may not be absolute and may not contain `..`.
+Fields the manifest does not define are ignored at runtime so newer manifests keep installing;
+`scripts/validate-plugin.mjs` reports them as warnings. Known fields with the wrong type, length or
+shape are refused. A path in `skills`, `commands`, `agents` or `hooks` may not be absolute, may not
+carry a drive letter, may not contain a NUL byte, and may not contain a `..` segment.
 
 ### Single-skill sources
 
@@ -61,6 +65,37 @@ refused by name instead of installing only part of it. The curated `tear` pick i
 source (`skills/tear` in its repository, MIT licensed): its skill adds deterministic model tests
 and property-based tests to a project, and the project's own package manager installs its
 packages.
+
+## Validating a plugin and content digests
+
+The manifest contract is published as JSON Schema at `schemas/plugin.schema.json`. The runtime
+rules live in `validateManifest` (`src/plugins.ts`), and the zero-dependency validator repeats the
+same bounds, path checks and tree checks so authors and CI can run it without installing packages:
+
+```bash
+node scripts/validate-plugin.mjs <plugin-dir | plugin.json> [--json] [--digest <sha256-tree-v1:...>]
+```
+
+- Exit `0`: manifest and folder valid (warnings do not fail).
+- Exit `1`: validation failed — malformed manifest, a tree that holds a symlink/junction or other
+  non-regular entry, files beyond the plugin limits, or a digest mismatch.
+- Exit `2`: usage or input error — missing path, unknown option, malformed `--digest`, or a target
+  that cannot be read.
+
+Every error carries the manifest field path (for example `skills[0]` or `interface.brandColor`)
+and a reason. Unknown manifest fields, capability names this host does not provide, and declared
+folders/files that do not exist are warnings: the runtime ignores unknown fields and missing
+targets, so they must not turn a working plugin into a hard failure.
+
+The content digest is `sha256-tree-v1:<hex>`. It hashes regular files only — empty folders carry no
+entries — with these rules: paths use `/` separators, are normalized to NFC, sorted by UTF-8 bytes
+rather than locale, and both the UTF-8 path and the file's bytes are length-prefixed under a
+`sha256-tree-v1\n` domain prefix. Symlinks, junctions, other non-regular entries, absolute or
+escaping paths, and names that collide after case/Unicode folding are refused rather than given an
+ambiguous digest. A preview reports this value as `contentDigest`; the earlier 64-hex `digest`
+remains for `expectDigest` compatibility. Frozen golden vectors live in
+`test-vectors/plugins/` (two folder fixtures, empty/nested entry sets, normalization cases, and
+rejection cases).
 
 ## The five extension points
 

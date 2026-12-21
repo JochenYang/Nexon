@@ -31,6 +31,7 @@ import { Button } from "@/components/motion/button";
 import { TooltipButton } from "@/components/tooltip-button";
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from "@/components/motion/context-menu";
 import { cn } from "@/lib/utils";
+import { handleTabListKeyDown } from "@/lib/tabs-keyboard";
 import { terminalFontFamily } from "@/lib/fonts";
 import { api } from "../api";
 import { bridge } from "../TitleBar";
@@ -508,7 +509,7 @@ export function TerminalPanel({ sessionId, cwd, open = true, onClose, font }: {
     <div className="flex h-full min-h-0 flex-col" data-testid="terminal-panel">
       <div className="flex h-9 shrink-0 items-center gap-1 border-b border-border pr-1 pl-2" data-testid="terminal-header">
         <span className="flex h-full shrink-0 items-center px-1 text-caption text-tertiary">{t("terminal")}</span>
-        <div role="tablist" aria-label={t("terminal")} className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+        <div role="tablist" aria-label={t("terminal")} className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto" onKeyDown={handleTabListKeyDown}>
           {tabs.map((tab, index) => {
             const { shell, folder } = textOfTab(tab, index);
             const selected = tab.key === active;
@@ -519,6 +520,8 @@ export function TerminalPanel({ sessionId, cwd, open = true, onClose, font }: {
                   <div
                     role="tab"
                     aria-selected={selected}
+                    aria-controls={`terminal-tabpanel-${tab.key}`}
+                    tabIndex={selected ? 0 : -1}
                     data-testid="terminal-tab"
                     data-shell={shell}
                     data-folder={folder}
@@ -537,15 +540,18 @@ export function TerminalPanel({ sessionId, cwd, open = true, onClose, font }: {
                   >
                     <span className="min-w-0 truncate">{shell}</span>
                     {folder ? <span className="min-w-0 truncate text-tertiary">{folder}</span> : null}
-                    <button
+                    <Button
                       type="button"
+                      variant="ghost"
+                      size="icon"
                       aria-label={t("terminalCloseTab")}
                       data-testid="terminal-tab-close"
+                      onPointerDown={(event) => event.stopPropagation()}
                       onClick={(event) => { event.stopPropagation(); closeTab(tab.key); }}
-                      className="ml-0.5 grid size-4 shrink-0 place-items-center rounded-sm opacity-0 transition-opacity hover:bg-foreground/10 focus-visible:opacity-100 group-hover/tab:opacity-100"
+                      className="ml-0.5 size-4 shrink-0 rounded-sm opacity-0 transition-opacity hover:bg-foreground/10 focus-visible:opacity-100 group-hover/tab:opacity-100"
                     >
                       <X className="size-3" aria-hidden="true" />
-                    </button>
+                    </Button>
                   </div>
                 </ContextMenuTrigger>
                 <ContextMenuContent ariaLabel={t("terminalTabActions")}>
@@ -568,7 +574,7 @@ export function TerminalPanel({ sessionId, cwd, open = true, onClose, font }: {
       </div>
 
       {tabs.map((tab) => (
-        <div key={tab.key} role="tabpanel" hidden={tab.key !== active} className="flex min-h-0 flex-1 flex-col">
+        <div key={tab.key} id={`terminal-tabpanel-${tab.key}`} role="tabpanel" hidden={tab.key !== active} className="flex min-h-0 flex-1 flex-col">
           <TerminalView
             sessionId={sessionId}
             cwd={cwd}

@@ -8,6 +8,10 @@ import {
 import { overlapMessage, workdirOverlapsHome } from "./unattended.js";
 import { SUBAGENT_ID } from "./subagent-runs.js";
 import { isHarnessUserText } from "./harness-prefixes.js";
+import {
+  BRANCH_SUMMARY_FILE, summarizeBranchMessages,
+  type BranchSummaryInfo, type BranchSummaryRecord,
+} from "./compact.js";
 import type { ChatMessage } from "./types.js";
 
 /** A fork request that cannot be honoured, with the HTTP status the page expects. */
@@ -28,6 +32,25 @@ export interface ForkOptions {
   drainMs?: number;
   /** Extra live-run check, for example the hub controller's busy flag. */
   isBusy?: () => boolean;
+  /**
+   * Optional summary of the branch being left, written beside the new session and injected into
+   * its trailing context. Off by default; `true` uses the deterministic mechanical summary.
+   */
+  branchSummary?: boolean | {
+    summarizer?: (items: ChatMessage[], info: BranchSummaryInfo) => string;
+    maxChars?: number;
+  };
+}
+
+function branchSummaryFor(
+  options: ForkOptions,
+  left: ChatMessage[],
+  info: BranchSummaryInfo,
+): BranchSummaryRecord | null {
+  const setting = options.branchSummary;
+  if (!setting) return null;
+  const config = typeof setting === "object" ? setting : {};
+  return summarizeBranchMessages(left, info, config);
 }
 
 interface SourceSnapshot {
@@ -412,6 +435,8 @@ function transcriptCut(
 interface PinnedBoundary {
   messages: ChatMessage[];
   journal: string;
+  /** Index in the source transcript where the inherited prefix ends. */
+  cut: number;
   /** How many messages of the person's the prefix keeps. */
   keptTurns: number;
 }
@@ -468,7 +493,7 @@ function pinnedBoundary(snapshot: SourceSnapshot, beforeUserMessage: unknown, st
   if (!journalRaw.startsWith(keptJournal)) {
     throw new ForkError(409, "The source journal changed while the fork boundary was being cut.");
   }
-  return { messages: keptMessages, journal: keptJournal, keptTurns: keptPeople.length };
+  return { messages: keptMessages, journal: keptJournal, cut, keptTurns: keptPeople.length };
 }
 
 function copyAttachments(sourceDir: string, targetDir: string): void {
@@ -530,6 +555,12 @@ export function forkSession(
   const keptMessages = boundary.messages;
   const keptTurns = boundary.keptTurns;
   const keptJournal = boundary.journal;
+  const sourceMessages = parseTranscript(snapshot.transcriptRaw) ?? [];
+  const branchSummary = branchSummaryFor(
+    options,
+    sourceMessages.slice(boundary.cut),
+    { source: id, reason: "fork", beforeUserMessage: typeof beforeUserMessage === "number" ? beforeUserMessage : null },
+  );
   const forkBoundary = makeBoundary(id, beforeUserMessage, whole, keptJournal, keptMessages, Date.now());
   const boundaryProblem = boundaryMatches(forkBoundary, keptJournal, keptMessages);
   if (boundaryProblem !== null) throw new ForkError(409, `The inherited boundary could not be verified: ${boundaryProblem}.`);
@@ -540,6 +571,7 @@ export function forkSession(
     copyAttachments(sourceDir, targetDir);
     if (keptMessages.length) atomicWriteJson(path.join(targetDir, "transcript.json"), keptMessages);
     atomicWriteText(path.join(targetDir, "log", "journal.jsonl"), keptJournal);
+    if (branchSummary) atomicWriteJson(path.join(targetDir, BRANCH_SUMMARY_FILE), branchSummary);
     copySubagentRuns(sourceDir, targetDir, keptJournal);
     const changes: Partial<SessionRecord> = {
       title: String(record.title ?? ""),
@@ -604,6 +636,12 @@ export function createSideSession(
 
   const whole = beforeUserMessage === undefined;
   const boundary = pinnedBoundary(snapshot, beforeUserMessage, true);
+  const sourceMessages = parseTranscript(snapshot.transcriptRaw) ?? [];
+  const branchSummary = branchSummaryFor(
+    options,
+    sourceMessages.slice(boundary.cut),
+    { source: id, reason: "side", beforeUserMessage: typeof beforeUserMessage === "number" ? beforeUserMessage : null },
+  );
   const forkBoundary = makeBoundary(id, beforeUserMessage, whole, boundary.journal, boundary.messages, Date.now());
   const boundaryProblem = boundaryMatches(forkBoundary, boundary.journal, boundary.messages);
   if (boundaryProblem !== null) throw new ForkError(409, `The inherited boundary could not be verified: ${boundaryProblem}.`);
@@ -612,6 +650,7 @@ export function createSideSession(
   try {
     if (boundary.messages.length) atomicWriteJson(path.join(targetDir, "transcript.json"), boundary.messages);
     atomicWriteText(path.join(targetDir, "log", "journal.jsonl"), boundary.journal);
+    if (branchSummary) atomicWriteJson(path.join(targetDir, BRANCH_SUMMARY_FILE), branchSummary);
     const changes: Partial<SessionRecord> = {
       kind: "side",
       side_of: id,

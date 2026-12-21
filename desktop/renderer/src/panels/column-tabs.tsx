@@ -14,7 +14,9 @@
 
 import { useEffect, useRef, useState, type JSX } from "react";
 import { Plus, X } from "lucide-react";
+import { Button } from "@/components/motion/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/motion/tooltip";
+import { handleTabListKeyDown } from "@/lib/tabs-keyboard";
 import { cn } from "@/lib/utils";
 import type { PanelId, PanelRow } from "./index";
 import { IconButton } from "./shared";
@@ -87,6 +89,7 @@ export function PanelTabs({
       aria-label={t("panelTabs")}
       data-testid="panel-tabs"
       className="flex min-w-0 flex-1 items-center gap-1"
+      onKeyDown={handleTabListKeyDown}
     >
       <div
         ref={viewport}
@@ -101,7 +104,7 @@ export function PanelTabs({
               key={row.id}
               role="tab"
               aria-selected={selected}
-              tabIndex={0}
+              tabIndex={selected ? 0 : -1}
               data-testid={`panel-tab-${row.id}`}
               onClick={() => onSelect(row.id)}
               onKeyDown={(event) => {
@@ -133,22 +136,24 @@ export function PanelTabs({
                 </TooltipTrigger>
                 <TooltipContent side="bottom" interactive={false}>{row.label}</TooltipContent>
               </Tooltip>
-              <button
+              <Button
                 type="button"
+                variant="ghost"
+                size="icon"
                 aria-label={t("closeTab", { title: row.label })}
                 data-testid={`panel-tab-close-${row.id}`}
                 onPointerDown={(event) => event.stopPropagation()}
                 onClick={(event) => { event.stopPropagation(); onCloseTab(row.id); }}
                 className={cn(
-                  "absolute right-1 top-1/2 grid size-5 -translate-y-1/2 place-items-center rounded-md text-muted-foreground",
-                  "hover:bg-background hover:text-foreground  ",
+                  "absolute right-1 top-1/2 size-5 -translate-y-1/2 rounded-md text-muted-foreground",
+                  "hover:bg-background hover:text-foreground",
                   selected
                     ? "opacity-100"
                     : "pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 focus:pointer-events-auto focus:opacity-100",
                 )}
               >
                 <X className="size-3" aria-hidden="true" />
-              </button>
+              </Button>
             </div>
           );
         })}

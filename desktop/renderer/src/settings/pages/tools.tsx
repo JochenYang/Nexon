@@ -16,8 +16,10 @@ import { Switch } from "@/components/motion/switch";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/motion/select";
 import { Textarea } from "@/components/motion/textarea";
 import { cn } from "@/lib/utils";
+import { handleTabListKeyDown } from "@/lib/tabs-keyboard";
 import { ActionButton, Card, ConfirmButton, Empty, Field, Input, Row, useScrollRestore, Value } from "../shared";
 import { DeveloperCard } from "./general";
+import { BranchesCard } from "./branches";
 import { useSettingsStrings, type SettingsTranslate } from "../use-settings-strings";
 
 type McpData = Awaited<ReturnType<typeof api.mcp>>;
@@ -1062,22 +1064,24 @@ function TabCard({ icon: Icon, label, count, active, onClick, testId }: {
   testId: string;
 }) {
   return (
-    <button
+    <Button
       type="button"
+      variant="ghost"
+      size="sm"
       role="tab"
       aria-selected={active}
+      tabIndex={active ? 0 : -1}
       data-testid={testId}
       onClick={onClick}
       className={cn(
-        "flex min-w-0 items-center gap-2 rounded-lg border border-border px-3 py-2 text-left outline-none transition-colors",
-        " ",
+        "h-auto min-w-0 flex-1 justify-start gap-2 rounded-lg border border-border px-3 py-2 text-left",
         active ? "bg-muted text-foreground" : "bg-background text-muted-foreground hover:bg-hover hover:text-foreground",
       )}
     >
       <Icon className="size-icon-s shrink-0" aria-hidden="true" />
       <span className="min-w-0 flex-1 truncate text-caption">{label}</span>
       {count === null ? null : <span className="shrink-0 text-caption text-tertiary">{count}</span>}
-    </button>
+    </Button>
   );
 }
 
@@ -1432,7 +1436,7 @@ export function ToolsPage({ session, settings, change, section }: {
   return (
     <>
       {section === undefined ? (
-        <div role="tablist" aria-label={t("pageTools")} className="grid grid-cols-4 gap-2">
+        <div role="tablist" aria-label={t("pageTools")} className="grid grid-cols-4 gap-2" onKeyDown={handleTabListKeyDown}>
           {tabs.map((row) => (
             <TabCard
               key={row.id}
@@ -1814,6 +1818,7 @@ export function DataPage({ overview, settings, session, change, section }: {
           </Row>
         ))}
       </Card>
+          <BranchesCard />
           <SessionDirsCard session={session} />
         </>
       ) : null}

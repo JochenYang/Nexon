@@ -34,7 +34,8 @@ test("changed files and review panel expose local open button, ThoughtRow thrott
     "open button is a sibling after the toggle button",
   );
 
-  const thoughtRow = app.match(/function ThoughtRow\([\s\S]*?\n\}\r?\n/)?.[0] ?? "";
+  const steps = read("desktop/renderer/src/components/thread-steps.tsx");
+  const thoughtRow = steps.match(/function ThoughtRow\([\s\S]*?\n\}\r?\n/)?.[0] ?? "";
   assert.ok(thoughtRow.length > 0, "ThoughtRow component exists");
   assert.match(thoughtRow, /const frame = requestAnimationFrame\(toNewest\)/, "streaming auto-scroll is rAF-throttled");
 

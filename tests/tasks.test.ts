@@ -146,7 +146,7 @@ test("notification and exit wiring: session name, task switch, sound, service cl
   const controller = read("src/controller.ts");
   const web = read("src/web.ts");
   const server = read("src/server.ts");
-  const settings = read("src/session.ts");
+  const settings = read("src/settings-schema.ts");
 
   // The desktop notice is titled by the completed conversation, not the generic placeholder.
   assert.match(app, /sessionTitleRef\.current \|\| t\("newConversation"\)/);
@@ -157,7 +157,9 @@ test("notification and exit wiring: session name, task switch, sound, service cl
   // Notification settings page exists and persists its keys.
   assert.match(read("desktop/renderer/src/settings/pages/notifications.tsx"), /change\("notify_tasks", on\)/);
   assert.match(read("desktop/renderer/src/settings/pages/notifications.tsx"), /change\("notify_sound", on\)/);
-  assert.match(settings, /"notify", "notify_tasks", "notify_sound"/);
+  assert.match(settings, /notify: \{/);
+  assert.match(settings, /notify_tasks: \{/);
+  assert.match(settings, /notify_sound: \{/);
   assert.match(server, /notify_tasks:/);
   assert.match(notice, /note\.kind === "task"/);
   assert.match(preload, /kind: String\(look\?\.kind \|\| "reply"\)/);

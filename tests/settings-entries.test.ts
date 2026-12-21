@@ -4,6 +4,7 @@ import path from "node:path";
 import { test } from "node:test";
 
 import { SETTINGS_ENTRIES, SETTINGS_PAGE_ORDER, SETTINGS_PAGE_TITLE, settingsCommands } from "../desktop/renderer/src/settings/entries.js";
+import { settingTitles } from "../desktop/renderer/src/settings/locate.js";
 import { SETTINGS_STRINGS } from "../desktop/renderer/src/settings/strings.js";
 import { searchCommands } from "../desktop/renderer/src/lib/command-search.js";
 
@@ -105,4 +106,21 @@ test("a query that names a page lists that page's settings, each grouped under t
 test("an empty query lists every setting and an unknown one lists nothing", () => {
   assert.equal(found("").length, SETTINGS_ENTRIES.length);
   assert.deepEqual(found("zzzz-no-such-setting"), []);
+});
+
+test("model settings carry the inner tab they live on, so a search result can open it", () => {
+  const byKey = new Map(SETTINGS_ENTRIES.filter((entry) => entry.page === "models").map((entry) => [entry.key, entry]));
+  assert.equal(byKey.get("defaultModel")?.tab, "default");
+  assert.equal(byKey.get("providersImport")?.tab, "providers");
+  assert.equal(byKey.get("reviewModel")?.tab, "review");
+  const commandsInEnglish = settingsCommands((key) => SETTINGS_STRINGS.en[key] ?? key);
+  assert.equal(commandsInEnglish.find((item) => item.key === "reviewModel")?.tab, "review");
+  for (const entry of SETTINGS_ENTRIES) {
+    if (entry.tab !== undefined) assert.ok(["default", "providers", "review"].includes(entry.tab), `${entry.key}: unknown tab`);
+  }
+});
+
+test("a nested setting searches by its own label and by the card that disambiguates it", () => {
+  assert.deepEqual(settingTitles({ label: "Name", within: "MCP servers" }), ["MCP servers · Name", "Name"]);
+  assert.deepEqual(settingTitles({ label: "Default model" }), ["Default model"]);
 });

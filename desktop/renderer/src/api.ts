@@ -129,6 +129,14 @@ export interface UsageReport {
   sessions: UsageSessionRow[];
 }
 
+/** Where a fork or side branch was cut from, with the label the person gave it. */
+export interface BranchOrigin {
+  source_session_id: string;
+  before_user_message: number | null;
+  side: boolean;
+  label: string | null;
+}
+
 export interface SessionRow {
   id: string;
   title: string;
@@ -145,6 +153,8 @@ export interface SessionRow {
   kind?: "assistant";
   /** Team membership of this session, when it is a Lead or Worker. */
   team?: TeamLink;
+  /** Fork/side origin and label, when this conversation is a branch. */
+  branch_origin?: BranchOrigin;
 }
 
 export interface ProjectGroup {
@@ -238,6 +248,12 @@ export interface SessionState {
   worktree_branch?: string;
   /** Team membership of this session, when it is a Lead or Worker. */
   team?: TeamLink;
+  /** Where this conversation branches from, with its label; null for a root conversation. */
+  branch_origin?: BranchOrigin | null;
+  /** Unified background work (tasks, Workers, sub-agents) for this conversation. */
+  background_work?: BackgroundWorkResponse;
+  /** Work ids whose result stayed unread after the person stopped them. */
+  unread_background?: string[];
   /** The tool window this session is in: its id and whether the declared list is frozen. */
   toolWindow?: { id: string; frozen: boolean };
   /** Whether the last compaction's summary request started with the main request's prefix. */
@@ -466,12 +482,25 @@ export interface SnapshotOverview {
   disabledReason?: string | null;
 }
 
+export interface RewindConversationImpact {
+  ok: boolean;
+  n: number | null;
+  message_n?: number;
+  removed_messages: number;
+  removed_user_messages: number;
+  at?: number;
+  code?: string;
+  error?: string;
+}
+
 export interface RewindPreviewResult {
   ok: boolean;
   id: string;
+  scope?: "conversation" | "files" | "both";
   restored: string[];
   removed: string[];
   changes: RetractChange[];
+  conversation?: RewindConversationImpact;
   code?: string;
   error?: string;
 }
@@ -480,9 +509,14 @@ export interface RewindResult {
   ok: boolean;
   restored: string[];
   removed: string[];
+  scope?: "conversation" | "files" | "both";
   safetyId?: string;
   unchanged?: boolean;
   retracted?: boolean;
+  n?: number;
+  files?: string;
+  keptFiles?: boolean;
+  note?: string;
   code?: string;
   error?: string;
 }
@@ -1087,6 +1121,135 @@ export interface BackgroundTaskRow {
   notified?: boolean;
 }
 
+/** One resource command in the shared catalog. */
+export interface CommandCatalogCommand {
+  kind: "command";
+  name: string;
+  source: string;
+  description: string;
+  argumentHint?: string;
+  expandable: boolean;
+  /** Whether a side-question branch may offer this command. */
+  sideAllowed: boolean;
+  error?: string;
+}
+
+/** One application action in the shared catalog. */
+export interface CommandCatalogAction {
+  kind: "action";
+  id: string;
+  category: string;
+  description?: string;
+  discoverability: string;
+  audience: string;
+  runAvailability: string;
+  sideAllowed: boolean;
+  argumentHint?: string;
+  shortcut?: string;
+}
+
+export interface CommandCatalog {
+  version: number;
+  commands: CommandCatalogCommand[];
+  actions: CommandCatalogAction[];
+}
+
+/** One unified background work item: a background task, a team Worker or a sub-agent. */
+export interface BackgroundWorkItem {
+  id: string;
+  kind: "task" | "worker" | "subagent";
+  session_id: string | null;
+  team_id: string | null;
+  label: string;
+  description: string;
+  status: "waiting" | "running" | "failed" | "interrupted" | "stopped" | "done" | "idle";
+  status_priority: number;
+  raw_status: string;
+  wait_reason: string | null;
+  tool_count: number | null;
+  started_at: number;
+  updated_at: number;
+  stoppable: boolean;
+  unread: boolean;
+}
+
+export interface BackgroundWorkSummary {
+  total: number;
+  active: number;
+  waiting: number;
+  running: number;
+  failed: number;
+  interrupted: number;
+  stopped: number;
+  done: number;
+  idle: number;
+  unread: number;
+  /** Unread results plus tasks whose completion notice has not reached the conversation yet. */
+  undelivered: number;
+  by_status: Record<string, number>;
+  by_kind: Record<string, number>;
+}
+
+export interface BackgroundWorkResponse {
+  items: BackgroundWorkItem[];
+  counts: BackgroundWorkSummary;
+}
+
+export interface SessionTreeNode {
+  id: string;
+  title: string;
+  project: string | null;
+  kind: "root" | "fork" | "side";
+  side: boolean;
+  source_session_id: string | null;
+  before_user_message: number | null;
+  label: string | null;
+  archived: boolean;
+  updated_at: number;
+  preview: string;
+  children: SessionTreeNode[];
+}
+
+export interface SessionTreeProjection {
+  roots: SessionTreeNode[];
+  labels: Array<{ id: string; label: string }>;
+  total: number;
+}
+
+export interface SpaceArtifact {
+  id: string;
+  title: string;
+  path: string;
+  kind: string;
+  session_id: string | null;
+  note: string;
+  added_at: number;
+}
+
+export interface SpaceView {
+  id: string;
+  name: string;
+  objective: string;
+  projects: string[];
+  sessions: string[];
+  created_at: number;
+  updated_at: number;
+  context_revision?: number;
+  artifact_count?: number;
+}
+
+export interface SpaceContext {
+  content: string;
+  revision: number;
+  updated_at?: number;
+}
+
+export interface SpaceBundle {
+  space: SpaceView;
+  context: SpaceContext;
+  artifacts: SpaceArtifact[];
+}
+
 export const api = {
   overview: (cwd?: string | null) =>
     request<Overview>(`/api/state${cwd === null ? "?no_project=1" : cwd ? `?cwd=${encodeURIComponent(cwd)}` : ""}`),
@@ -1094,6 +1257,13 @@ export const api = {
   /** `confirm` answers a refusal the service asks the person about; without it a refused save changes nothing. */
   saveSetting: (key: string, value: unknown, confirm = false) =>
     request<Settings>("/api/settings", confirm ? { key, value, confirm: true } : { key, value }),
+  /** Removes one key from the trusted folder's `.nexon/settings.json`, restoring the inherited value. */
+  clearProjectOverride: (key: string, cwd?: string | null) =>
+    request<{ ok: boolean; removed: boolean; settings: Settings }>(
+      "/api/settings/override",
+      { key, ...(cwd ? { cwd } : {}) },
+      "DELETE",
+    ),
   /** The global AGENTS.md under Nexon's home; empty text removes the file. */
   personalization: () => request<PersonalizationState>("/api/personalization"),
   savePersonalization: (instructions: string) =>
@@ -1283,7 +1453,19 @@ export const api = {
     request<{ path: string; removed: boolean }>("/api/projects", { path, remove: true }),
   git: (cwd: string) => request<GitStatus>(`/api/workbench/git?cwd=${encodeURIComponent(cwd)}`),
   context: (id: string) =>
-    request<{ items: { kind: string; chars: number; tokens: number; text: string }[]; tokens: number; shown?: number; actual?: number | null; window: number }>(
+    request<{
+      items: { kind: string; chars: number; tokens: number; text: string }[];
+      tokens: number;
+      shown?: number;
+      actual?: number | null;
+      window: number;
+      snapshot?: {
+        components: Record<"SYSTEM_PROMPT" | "MEMORY" | "TOOLS" | "SKILLS" | "MESSAGES" | "OTHER", number>;
+        totalTokens: number;
+        window: number;
+        totalCountSource: "local_estimate" | "provider_usage_anchored";
+      };
+    }>(
       `/api/sessions/${id}/context`,
     ),
   /**
@@ -1331,6 +1513,22 @@ export const api = {
   folderCommands: (cwd?: string | null) =>
     request<{ commands: { name: string; description: string; argumentHint?: string; source: string }[] }>(
       `/api/commands${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ""}`),
+  /** The shared command/action catalog: commands with their argument hints and side-branch visibility,
+   * narrowed by mode (session or side) and free text. Every slash surface reads this one shape. */
+  commandCatalog: (opts?: { cwd?: string | null; session?: string | null; mode?: "session" | "side"; text?: string }) => {
+    const params = new URLSearchParams();
+    if (opts?.cwd) params.set("cwd", opts.cwd);
+    if (opts?.session) params.set("session", opts.session);
+    if (opts?.mode) params.set("mode", opts.mode);
+    if (opts?.text) params.set("text", opts.text);
+    const query = params.toString();
+    return request<{ catalog: CommandCatalog }>(`/api/command-catalog${query ? `?${query}` : ""}`);
+  },
+  /** Expand a `/name args` command template as it will be sent, without sending it. */
+  commandPreview: (name: string, args: string, cwd?: string | null) =>
+    request<{ text: string; error?: string }>("/api/command-preview", {
+      name, args, ...(cwd ? { cwd } : {}),
+    }),
   hooks: (id: string) =>
     request<{ specs: { event: string; matcher?: string; command: string; source: string }[]; error?: string }>(
       `/api/sessions/${id}/hooks`),
@@ -1340,12 +1538,19 @@ export const api = {
   saveHooks: (hooks: HookRow[]) => request<{ hooks: HookRow[] }>("/api/hooks", { hooks }, "PUT"),
   snapshots: (id: string) =>
     request<SnapshotOverview>(`/api/sessions/${encodeURIComponent(id)}/snapshots`),
-  rewindPreview: (id: string, snapshotId: string) =>
-    request<RewindPreviewResult>(`/api/sessions/${encodeURIComponent(id)}/rewind-preview`, { id: snapshotId }),
+  rewindPreview: (id: string, snapshotId: string, scope?: "conversation" | "files" | "both") =>
+    request<RewindPreviewResult>(
+      `/api/sessions/${encodeURIComponent(id)}/rewind-preview`,
+      { id: snapshotId, ...(scope ? { scope } : {}) },
+    ),
   rewind: (
     id: string,
     snapshotId: string,
-    opts?: { expect?: { restored: string[]; removed: string[] }; mode?: "files" | "retract" },
+    opts?: {
+      expect?: { restored: string[]; removed: string[] };
+      mode?: "files" | "retract";
+      scope?: "conversation" | "files" | "both";
+    },
   ) =>
     request<RewindResult>(
       `/api/sessions/${encodeURIComponent(id)}/rewind`,
@@ -1353,6 +1558,7 @@ export const api = {
         id: snapshotId,
         ...(opts?.expect ? { expect: opts.expect } : {}),
         ...(opts?.mode ? { mode: opts.mode } : {}),
+        ...(opts?.scope ? { scope: opts.scope } : {}),
       },
     ),
   /**
@@ -1581,6 +1787,43 @@ export const api = {
     request<{ ok: true; task?: BackgroundTaskRow }>(
       `/api/sessions/${id}/tasks/${encodeURIComponent(taskId)}/stop`, {},
     ),
+  /** Unified background work (tasks, Workers, sub-agents) for one conversation or across all. */
+  backgroundWork: (id: string) => request<BackgroundWorkResponse>(`/api/sessions/${id}/background-work`),
+  allBackgroundWork: () => request<BackgroundWorkResponse>("/api/background-work"),
+  stopBackgroundWork: (id: string) =>
+    request<{ ok: true; stopped: { tasks: string[]; workers: string[]; subagents: string[] }; unread: string[] }>(
+      `/api/sessions/${id}/background-work/stop`, {},
+    ),
+  readBackgroundWork: (id: string, ids?: string[]) =>
+    request<{ ok: boolean; unread?: string[] }>(
+      `/api/sessions/${id}/background-work/read`, ids ? { ids } : {},
+    ),
+  /** Set or clear a branch label on a fork/side conversation. */
+  setBranchLabel: (id: string, label: string | null) =>
+    request<{ ok: boolean; id: string; branch_origin: BranchOrigin | null; error?: string }>(
+      `/api/sessions/${encodeURIComponent(id)}/branch-label`, { label },
+    ),
+  /** Read-only conversation tree: roots, forks, side branches, labels and previews. */
+  sessionTree: () => request<SessionTreeProjection>("/api/session-tree"),
+  /** Worklines (Spaces): objective, context.md revisions, sessions and the deliverable Library. */
+  spaces: () => request<{ spaces: SpaceView[] }>("/api/spaces"),
+  createSpace: (input: { id?: string; name: string; objective?: string; projects?: string[] }) =>
+    request<{ space: SpaceView }>("/api/spaces", input),
+  space: (id: string) => request<SpaceBundle>(`/api/spaces/${encodeURIComponent(id)}`),
+  updateSpace: (id: string, input: { name?: string; objective?: string; projects?: string[] }) =>
+    request<{ space: SpaceView }>(`/api/spaces/${encodeURIComponent(id)}/update`, input),
+  writeSpaceContext: (id: string, content: string, expectedRevision?: number) =>
+    request<{ context: SpaceContext }>(`/api/spaces/${encodeURIComponent(id)}/context`, {
+      content, ...(expectedRevision !== undefined ? { expected_revision: expectedRevision } : {}),
+    }, "PUT"),
+  addSpaceSession: (id: string, sessionId: string) =>
+    request<{ ok: boolean; space: SpaceView }>(`/api/spaces/${encodeURIComponent(id)}/sessions/add`, { session_id: sessionId }),
+  removeSpaceSession: (id: string, sessionId: string) =>
+    request<{ ok: boolean; space: SpaceView }>(`/api/spaces/${encodeURIComponent(id)}/sessions/remove`, { session_id: sessionId }),
+  addSpaceArtifact: (id: string, input: { path: string; title?: string; kind?: string; session_id?: string | null; note?: string }) =>
+    request<{ artifact: SpaceArtifact; artifacts: SpaceArtifact[] }>(`/api/spaces/${encodeURIComponent(id)}/artifacts/add`, input),
+  removeSpaceArtifact: (id: string, artifactId: string) =>
+    request<{ ok: boolean; artifacts: SpaceArtifact[] }>(`/api/spaces/${encodeURIComponent(id)}/artifacts/remove`, { artifact_id: artifactId }),
   models: () =>
     request<{ models: string[]; current: string; models_scope: string }>("/api/models"),
   // Providers: profiles never carry a key; `key` is what the service will say about one.

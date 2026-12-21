@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DICTIONARIES, LOCALES, LOCALE_NAMES, resolveLocale } from "../desktop/renderer/src/i18n";
+import { SETTINGS_STRINGS } from "../desktop/renderer/src/settings/strings";
 
 const NAMESPACES = ["app", "promptInput", "toolApproval", "toolResult", "codeBlock", "message", "aiSidebar"] as const;
 
@@ -40,5 +41,15 @@ test("i18n: a language is offered by its own name, never by its tag", () => {
     const name = LOCALE_NAMES[locale];
     assert.ok(typeof name === "string" && name.trim().length > 0, `${locale} has no name`);
     assert.notEqual(name, locale, `${locale} would be shown as its tag`);
+  }
+});
+
+test("i18n: the empty-provider hint names the real settings path in every language", () => {
+  for (const locale of LOCALES) {
+    const hint = String(DICTIONARIES[locale].app.pickerNoProviders ?? "");
+    const table = SETTINGS_STRINGS[locale];
+    assert.ok(hint.length > 0, `${locale} has no pickerNoProviders`);
+    assert.ok(hint.includes(table.pageModels), `${locale} hint should name the models & providers page`);
+    assert.ok(hint.includes(table.modelsTabProviders), `${locale} hint should name the model providers tab`);
   }
 });

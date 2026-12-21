@@ -12,13 +12,18 @@
 import { useEffect, useState } from "react";
 import { Input } from "../shared";
 import { Cpu, ScanSearch, SlidersHorizontal } from "lucide-react";
+import { Alert, AlertAction, AlertContent, AlertTitle, AlertIcon } from "@/components/motion/alert";
 import { Button } from "@/components/motion/button";
+import {
+  Combobox, ComboboxContent, ComboboxInput, ComboboxItem, ComboboxList, ComboboxTrigger, ComboboxValue,
+} from "@/components/motion/combobox";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/motion/select";
 import { Switch } from "@/components/motion/switch";
 import { cn } from "@/lib/utils";
 import { api, type ProviderRow, type SessionState } from "../../api";
 import { Card, Row } from "../shared";
 import { megabytesText, parseMegabytes } from "../byte-units";
+import { handleTabListKeyDown } from "@/lib/tabs-keyboard";
 import { useSettingsStrings } from "../use-settings-strings";
 import { ProvidersCard } from "./providers";
 
@@ -38,11 +43,13 @@ const NOT_EVERYWHERE = new Set<string>(["xhigh", "max"]);
 
 type ModelsTab = "default" | "providers" | "review";
 
-export function ModelsPage({ settings, change, session, onSessionPatch }: {
+export function ModelsPage({ settings, change, session, onSessionPatch, tabRequest }: {
   settings: Record<string, unknown>;
   change: (key: string, value: unknown, quiet?: boolean) => Promise<string | null>;
   session: SessionState | null;
   onSessionPatch?: (patch: Partial<SessionState>) => void;
+  /** A search result or deep link asking for one of this page's tabs. */
+  tabRequest?: { tab: string; nonce: number };
 }) {
   const { t } = useSettingsStrings();
   const effort = String(settings.reasoning_effort ?? "");
@@ -50,6 +57,12 @@ export function ModelsPage({ settings, change, session, onSessionPatch }: {
   const reviewOn = String(settings.review_mode ?? "off") !== "off";
   const [providers, setProviders] = useState<ProviderRow[]>([]);
   const [fallbackProvider, setFallbackProvider] = useState("");
+  const [providersError, setProvidersError] = useState(false);
+  const [providersReload, setProvidersReload] = useState(0);
+  useEffect(() => {
+    const requested = tabRequest?.tab;
+    if (requested === "default" || requested === "providers" || requested === "review") setTab(requested);
+  }, [tabRequest?.tab, tabRequest?.nonce]);
   useEffect(() => {
     if (tab !== "default") return;
     let alive = true;
@@ -58,10 +71,15 @@ export function ModelsPage({ settings, change, session, onSessionPatch }: {
         if (!alive) return;
         setProviders(data.providers.filter((row) => row.enabled !== false));
         setFallbackProvider(data.default);
+        setProvidersError(false);
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (!alive) return;
+        setProviders([]);
+        setProvidersError(true);
+      });
     return () => { alive = false; };
-  }, [tab]);
+  }, [tab, providersReload]);
   const savedProvider = String(settings.provider ?? "") || fallbackProvider;
   const provider = providers.find((row) => row.id === savedProvider) ?? providers[0];
   const savedModel = String(settings.model ?? "");
@@ -105,10 +123,12 @@ export function ModelsPage({ settings, change, session, onSessionPatch }: {
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-4">
-      <div role="tablist" aria-label={t("pageModels")} className="flex flex-col gap-3 sm:flex-row">
+      <div role="tablist" aria-label={t("pageModels")} className="flex flex-col gap-3 sm:flex-row" onKeyDown={handleTabListKeyDown}>
         <TabCard
           selected={tab === "default"}
           testId="models-tab-default"
+          panelId="models-panel-default"
+          tabIndex={tab === "default" ? 0 : -1}
           icon={<SlidersHorizontal className="size-icon-s" aria-hidden="true" />}
           title={t("modelsTabDefault")}
           hint={t("modelsTabDefaultHint")}
@@ -117,6 +137,8 @@ export function ModelsPage({ settings, change, session, onSessionPatch }: {
         <TabCard
           selected={tab === "providers"}
           testId="models-tab-providers"
+          panelId="models-panel-providers"
+          tabIndex={tab === "providers" ? 0 : -1}
           icon={<Cpu className="size-icon-s" aria-hidden="true" />}
           title={t("modelsTabProviders")}
           hint={t("modelsTabProvidersHint")}
@@ -125,6 +147,8 @@ export function ModelsPage({ settings, change, session, onSessionPatch }: {
         <TabCard
           selected={tab === "review"}
           testId="models-tab-review"
+          panelId="models-panel-review"
+          tabIndex={tab === "review" ? 0 : -1}
           icon={<ScanSearch className="size-icon-s" aria-hidden="true" />}
           title={t("modelsTabReview")}
           hint={t("modelsTabReviewHint")}
@@ -137,10 +161,24 @@ export function ModelsPage({ settings, change, session, onSessionPatch }: {
           what was typed when the person looks at another model setting and comes back. */}
       <div
         role="tabpanel"
+        id="models-panel-default"
         aria-labelledby="models-tab-default"
         data-testid="models-panel-default"
         className={cn("min-h-0 min-w-0 flex-1 flex-col gap-4", tab === "default" ? "flex" : "hidden")}
       >
+        {providersError ? (
+          <Alert variant="destructive" data-testid="providers-load-failed">
+            <AlertIcon />
+            <AlertContent>
+              <AlertTitle>{t("providersLoadFailed")}</AlertTitle>
+            </AlertContent>
+            <AlertAction>
+              <Button size="sm" variant="outline" data-testid="providers-load-retry" onClick={() => setProvidersReload((value) => value + 1)}>
+                {t("settingsRetry")}
+              </Button>
+            </AlertAction>
+          </Alert>
+        ) : null}
         <Card title={t("cardNewConversations")}>
           <Row label={t("defaultProvider")} hint={t("defaultProviderHint")}>
             <Select
@@ -163,21 +201,17 @@ export function ModelsPage({ settings, change, session, onSessionPatch }: {
             </Select>
           </Row>
           <Row label={t("defaultModel")} hint={t("defaultModelHint")}>
-            <Select
+            <ModelCombobox
               value={model}
-              disabled={!provider || modelIds.length === 0}
-              onValueChange={(modelId) => {
+              options={modelIds}
+              label={t("defaultModel")}
+              placeholder={t("defaultModel")}
+              testId="default-model-select"
+              onChange={(modelId) => {
                 if (!provider) return;
                 void applyDefaultModel(provider.id, modelId);
               }}
-            >
-              <SelectTrigger compact className="w-56" aria-label={t("defaultModel")} data-testid="default-model-select"><SelectValue /></SelectTrigger>
-              <SelectContent>
-                {modelIds.map((modelId) => (
-                  <SelectItem key={modelId} value={modelId}>{modelId}</SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            />
           </Row>
           <Row label={t("effortLabel")} hint={t("effortHint")}>
             <Select
@@ -204,6 +238,7 @@ export function ModelsPage({ settings, change, session, onSessionPatch }: {
       </div>
       <div
         role="tabpanel"
+        id="models-panel-providers"
         aria-labelledby="models-tab-providers"
         data-testid="models-panel-providers"
         className={cn("min-h-0 min-w-0 flex-1 flex-col gap-4", tab === "providers" ? "flex" : "hidden")}
@@ -212,6 +247,7 @@ export function ModelsPage({ settings, change, session, onSessionPatch }: {
       </div>
       <div
         role="tabpanel"
+        id="models-panel-review"
         aria-labelledby="models-tab-review"
         data-testid="models-panel-review"
         className={cn("min-h-0 min-w-0 flex-1 flex-col", tab === "review" ? "flex" : "hidden")}
@@ -273,16 +309,20 @@ function MediaLimitRow({ settings, change, fieldKey, label, hint, testId, unit }
   testId: string;
   unit?: "MB";
 }) {
+  const { t } = useSettingsStrings();
   const raw = settings[fieldKey];
   const saved = typeof raw === "number" && Number.isInteger(raw) && raw > 0 ? raw : 0;
   const display = (value: number) => (value > 0 ? (unit === "MB" ? megabytesText(value) : String(value)) : "");
   const [text, setText] = useState(display(saved));
+  const [invalid, setInvalid] = useState(false);
   useEffect(() => {
     setText(saved > 0 ? (unit === "MB" ? megabytesText(saved) : String(saved)) : "");
+    setInvalid(false);
   }, [saved, unit]);
   const commit = () => {
     const trimmed = text.trim();
     if (trimmed === "") {
+      setInvalid(false);
       if (saved > 0) void change(fieldKey, null);
       return;
     }
@@ -290,47 +330,114 @@ function MediaLimitRow({ settings, change, fieldKey, label, hint, testId, unit }
       ? parseMegabytes(trimmed)
       : (/^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN);
     if (!Number.isSafeInteger(parsed) || parsed < 1) {
-      setText(display(saved));
+      setInvalid(true);
       return;
     }
+    setInvalid(false);
     if (parsed !== saved) void change(fieldKey, parsed);
   };
   return (
-    <Row label={label} hint={hint}>
+    <Row label={label} hint={hint} error={invalid ? t("settingValueInvalid") : undefined}>
       {unit === "MB" ? (
         <div className="flex items-center gap-2">
           <Input
             value={text}
-            onChange={setText}
+            onChange={(next) => { setText(next); if (invalid) setInvalid(false); }}
             onBlur={commit}
             onKeyDown={(event) => { if (event.key === "Enter") commit(); }}
             className="w-32"
             inputMode="decimal"
             aria-label={label}
+            aria-invalid={invalid || undefined}
+            error={invalid}
             data-testid={testId}
           />
           <span className="w-6 text-caption text-tertiary">MB</span>
+          {saved > 0 ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              data-testid={`${testId}-reset`}
+              onClick={() => { setText(""); setInvalid(false); void change(fieldKey, null); }}
+            >
+              {t("settingResetDefault")}
+            </Button>
+          ) : null}
         </div>
       ) : (
-        <Input
-          value={text}
-          onChange={setText}
-          onBlur={commit}
-          onKeyDown={(event) => { if (event.key === "Enter") commit(); }}
-          className="w-40"
-          inputMode="numeric"
-          aria-label={label}
-          data-testid={testId}
-        />
+        <div className="flex items-center gap-2">
+          <Input
+            value={text}
+            onChange={(next) => { setText(next); if (invalid) setInvalid(false); }}
+            onBlur={commit}
+            onKeyDown={(event) => { if (event.key === "Enter") commit(); }}
+            className="w-40"
+            inputMode="numeric"
+            aria-label={label}
+            aria-invalid={invalid || undefined}
+            error={invalid}
+            data-testid={testId}
+          />
+          {saved > 0 ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              data-testid={`${testId}-reset`}
+              onClick={() => { setText(""); setInvalid(false); void change(fieldKey, null); }}
+            >
+              {t("settingResetDefault")}
+            </Button>
+          ) : null}
+        </div>
       )}
     </Row>
   );
 }
 
+/** A searchable model picker: a provider can list many models, so a long select is not enough. */
+function ModelCombobox({ value, options, onChange, label, placeholder, testId }: {
+  value: string;
+  options: string[];
+  onChange: (value: string) => void;
+  label: string;
+  placeholder: string;
+  testId: string;
+}) {
+  const { t } = useSettingsStrings();
+  return (
+    <div data-testid={testId} className="w-56">
+      <Combobox value={value} onValueChange={onChange} className="w-full">
+        <ComboboxTrigger className="h-8 min-w-0 rounded-lg px-2 text-body" aria-label={label}>
+          <ComboboxValue placeholder={placeholder} />
+        </ComboboxTrigger>
+        <ComboboxContent side="bottom" align="end" className="w-64">
+          <div className="p-2 pb-0">
+            <ComboboxInput
+              aria-label={label}
+              placeholder={t("modelsSearchPlaceholder")}
+              className="h-8 text-body"
+              wrapperClassName="min-w-0 rounded-lg border border-border bg-background px-2"
+            />
+          </div>
+          <ComboboxList ariaLabel={label}>
+            {options.map((id) => (
+              <ComboboxItem key={id} value={id} textValue={id}>{id}</ComboboxItem>
+            ))}
+          </ComboboxList>
+        </ComboboxContent>
+      </Combobox>
+    </div>
+  );
+}
+
 /** One of the two cards that switch the model pane: a title, a line on what it covers, and the active state. */
-function TabCard({ selected, testId, icon, title, hint, badge, badgeOn, onClick }: {
+function TabCard({ selected, testId, panelId, tabIndex, icon, title, hint, badge, badgeOn, onClick }: {
   selected: boolean;
   testId: string;
+  panelId: string;
+  tabIndex: number;
   icon: React.ReactNode;
   title: string;
   hint: string;
@@ -345,6 +452,8 @@ function TabCard({ selected, testId, icon, title, hint, badge, badgeOn, onClick 
       role="tab"
       id={testId}
       aria-selected={selected}
+      aria-controls={panelId}
+      tabIndex={tabIndex}
       data-testid={testId}
       pressScale={0.99}
       onClick={onClick}
@@ -394,14 +503,18 @@ function ReviewCard({ settings, change, session }: {
 }) {
   const { t } = useSettingsStrings();
   const [providers, setProviders] = useState<ProviderRow[]>([]);
+  const [providersError, setProvidersError] = useState(false);
+  const [providersReload, setProvidersReload] = useState(0);
   useEffect(() => {
     const load = () => {
-      void api.providers().then((data) => setProviders(data.providers)).catch(() => setProviders([]));
+      void api.providers()
+        .then((data) => { setProviders(data.providers); setProvidersError(false); })
+        .catch(() => { setProviders([]); setProvidersError(true); });
     };
     load();
     window.addEventListener("focus", load);
     return () => window.removeEventListener("focus", load);
-  }, []);
+  }, [providersReload]);
   const mode = String(settings.review_mode ?? "off");
   const on = mode !== "off";
   const proactiveOn = settings.proactive_advisor === true;
@@ -434,6 +547,19 @@ function ReviewCard({ settings, change, session }: {
   return (
     <Card title={t("cardReview")}>
       <div data-testid="review-card">
+        {providersError ? (
+          <Alert variant="destructive" data-testid="review-providers-load-failed">
+            <AlertIcon />
+            <AlertContent>
+              <AlertTitle>{t("providersLoadFailed")}</AlertTitle>
+            </AlertContent>
+            <AlertAction>
+              <Button size="sm" variant="outline" onClick={() => setProvidersReload((value) => value + 1)}>
+                {t("settingsRetry")}
+              </Button>
+            </AlertAction>
+          </Alert>
+        ) : null}
         <Row label={t("reviewEnabled")} hint={t("reviewEnabledHint")}>
           <Switch
             checked={on}
@@ -472,15 +598,14 @@ function ReviewCard({ settings, change, session }: {
               </Select>
             </Row>
             <Row label={t("reviewModel")} hint={t("reviewModelHint")}>
-              <Select value={model} onValueChange={(value) => void change("review_model", value || null)}>
-                <SelectTrigger compact className="w-52" aria-label={t("reviewModel")} data-testid="review-model"><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="">{t("reviewModelUnset")}</SelectItem>
-                  {models.map((id) => (
-                    <SelectItem key={id} value={id}>{id}</SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              <ModelCombobox
+                value={model}
+                options={models}
+                label={t("reviewModel")}
+                placeholder={t("reviewModelUnset")}
+                testId="review-model"
+                onChange={(value) => void change("review_model", value || null)}
+              />
             </Row>
             {on ? (
               <Row label={t("reviewMode")} hint={t("reviewModeHint")}>

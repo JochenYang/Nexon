@@ -8,10 +8,20 @@ import type { SubagentOverride, SubagentSetting } from "./subagents.js";
 import type { PermissionRule } from "./permission-rules.js";
 import type { TeamLink } from "./team.js";
 import type { ChatMessage, ToolCall } from "./types.js";
+import { SETTING_KEYS, SETTINGS_SCHEMA, isProjectSettingKey, validateSettingValue } from "./settings-schema.js";
+import { resolveNexonHome } from "./profile.js";
+import { withFileLock } from "./file-lock.js";
+import {
+  readVersionedJson, writeVersionedJson, type StorageReadResult, type StorageSchema,
+} from "./storage-format.js";
 
-/** Where Nexon keeps sessions and settings: `NEXON_HOME`, normally `~/.nexon`. */
+/**
+ * Where Nexon keeps sessions and settings: `NEXON_HOME`, normally `~/.nexon`, or the isolated
+ * folder of the active `NEXON_PROFILE` (`<base>/profiles/<name>`). An invalid profile throws:
+ * callers must never fall back to the default state folder.
+ */
 export function nexonHome(): string {
-  return process.env.NEXON_HOME || path.join(os.homedir(), ".nexon");
+  return resolveNexonHome();
 }
 
 export interface ForkBoundary {
@@ -109,6 +119,16 @@ export interface SessionRecord {
    * and status live in `teams.json`; this field is what the sidebar, prompt and restart look at.
    */
   team?: TeamLink;
+  /**
+   * Tool names loaded through `tool_search` in this conversation. Kept in the session record so a
+   * restart or fork offers them again without asking the model to load them twice.
+   */
+  loaded_tools?: string[];
+  /**
+   * The frozen skill catalog window state (`skill-catalog-window.ts`). Persisted so a restart
+   * keeps the same catalog bytes and deviation/reminder state.
+   */
+  skill_catalog_window?: unknown;
 }
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
@@ -426,7 +446,7 @@ function syncDirectory(dir: string): void {
 
 /** Atomic text write: a unique temp file created with `wx`, fsynced, renamed, then the folder synced. */
 export function atomicWriteText(file: string, text: string): void {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const tmp = tempPathFor(file);
   try {
     const fd = fs.openSync(tmp, "wx");
@@ -458,7 +478,7 @@ export function atomicWriteJson(file: string, value: unknown): void {
  * a newline, a newline is written first so bytes already recorded are never glued to or lost.
  */
 function appendTextDurable(file: string, text: string, ensureLineStart: boolean): void {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const existed = fs.existsSync(file);
   let prefix = "";
   if (ensureLineStart && existed) {
@@ -771,66 +791,7 @@ export function requestSnapshotFromJournal(dir: string, options: RequestSnapshot
   return out;
 }
 
-const LOCK_RETRY_MS = 15;
-const LOCK_TIMEOUT_MS = 5_000;
-/** A lock older than this cannot belong to a live writer: its owner crashed before unlinking it. */
-const LOCK_STALE_MS = 15_000;
-const sleepCell = new Int32Array(new SharedArrayBuffer(4));
-
-/**
- * Run `fn` while holding a cross-process lock next to `file`. The read-modify-write cycles on
- * `trusted.json`, `quarantine.json` and `settings.json` must not interleave: without the lock two
- * processes each read the old list and the later write silently drops the other's entry. A lock
- * that cannot be taken throws, so a caller on the tamper path fails closed instead of writing an
- * incomplete record.
- */
-export function withFileLock<T>(file: string, fn: () => T): T {
-  const lock = file + ".lock";
-  fs.mkdirSync(path.dirname(lock), { recursive: true });
-  const deadline = Date.now() + LOCK_TIMEOUT_MS;
-  let fd: number | null = null;
-  while (fd === null) {
-    try {
-      fd = fs.openSync(lock, "wx");
-      break;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-    }
-    // The lock exists. A stale one is removed; one that cannot be removed (a directory, or a file
-    // this account may not delete) is waited out until the timeout, never spun on forever.
-    let age: number | null = null;
-    try {
-      age = Date.now() - fs.statSync(lock).mtimeMs;
-    } catch {
-      // It may have disappeared between the failed open and the stat; retry below.
-    }
-    if (age !== null && age > LOCK_STALE_MS) {
-      try {
-        fs.rmSync(lock, { force: true });
-      } catch {
-        // Keep waiting: the deadline below turns this into a fail-closed error.
-      }
-    }
-    if (Date.now() >= deadline) {
-      throw new Error(`timed out waiting for the lock on ${file}; another Nexon process is writing it`);
-    }
-    Atomics.wait(sleepCell, 0, 0, LOCK_RETRY_MS);
-  }
-  try {
-    fs.writeSync(fd, String(process.pid));
-  } finally {
-    fs.closeSync(fd);
-  }
-  try {
-    return fn();
-  } finally {
-    try {
-      fs.rmSync(lock, { force: true });
-    } catch {
-      // The lock is advisory; a leftover one is removed once it is stale.
-    }
-  }
-}
+export { withFileLock };
 
 /** Folders the person has trusted. A session anywhere else starts untrusted and runs no commands. */
 export function trustedFile(home = nexonHome()): string {
@@ -1161,18 +1122,63 @@ export function sameFolder(a: string, b: string): boolean {
   }
 }
 
+function isStorageRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Version and migration contract for `<home>/sessions/<id>/info.json`. Version 0 is the
+ * unversioned record every older build wrote; the 0 -> 1 migration only stamps the metadata that
+ * the storage layer attaches on rewrite, so existing fields survive unchanged.
+ */
+const SESSION_RECORD_STORAGE: StorageSchema<SessionRecord> = {
+  name: "session record",
+  currentVersion: 1,
+  container: "inline",
+  legacyVersion: 0,
+  migrations: [{
+    from: 0,
+    to: 1,
+    description: "add schema version metadata to session records",
+    migrate: (data) => (isStorageRecord(data) ? { ...data } : data),
+  }],
+  validate: (data): data is SessionRecord => isStorageRecord(data),
+  invalidMessage: "info.json does not hold an object",
+};
+
+export interface SessionStorageIssue {
+  id: string;
+  file: string;
+  status: "corrupt" | "unsupported" | "unreadable";
+  /** A corrupt, newer-version or unreadable record is kept untouched and never overwritten. */
+  readOnly: true;
+  backupPath: string | null;
+  error: string;
+}
+
 /**
  * Sessions on disk: one folder each under `<home>/sessions/<id>/`, with an
  * `info.json` beside the transcript and the log. The same folder is what the
  * terminal's `--session` uses, so a session started here continues there.
+ *
+ * Reads go through the versioned storage helper: legacy records are migrated once (with a
+ * `.v0.bak` copy left beside them), and a corrupt/unreadable/newer record leaves the original
+ * untouched, surfaces its read-only recovery with the backup path via `storageDiagnostics()`,
+ * and is never overwritten by `patch`/`remove`.
  */
 export class SessionStore {
   readonly home: string;
   readonly sessionsDir: string;
+  private readonly storageIssues = new Map<string, SessionStorageIssue>();
 
   constructor(home = nexonHome()) {
     this.home = home;
     this.sessionsDir = path.join(home, "sessions");
+  }
+
+  /** Records observed in read-only recovery, newest state per session id. */
+  storageDiagnostics(): SessionStorageIssue[] {
+    return [...this.storageIssues.values()].sort((a, b) => a.id.localeCompare(b.id));
   }
 
   dir(id: string): string {
@@ -1182,6 +1188,29 @@ export class SessionStore {
 
   private infoPath(id: string): string {
     return path.join(this.dir(id), "info.json");
+  }
+
+  private recordReadIssue(id: string, file: string, result: StorageReadResult<SessionRecord>): void {
+    if (result.status === "corrupt" || result.status === "unsupported" || result.status === "unreadable") {
+      this.storageIssues.set(id, {
+        id,
+        file,
+        status: result.status,
+        readOnly: true,
+        backupPath: result.backupPath,
+        error: result.error ?? `${path.basename(file)} could not be read`,
+      });
+    } else {
+      this.storageIssues.delete(id);
+    }
+  }
+
+  private readRecord(id: string): SessionRecord | null {
+    const file = this.infoPath(id);
+    const result = readVersionedJson(file, SESSION_RECORD_STORAGE);
+    this.recordReadIssue(id, file, result);
+    if (result.status !== "ok" || result.data === null) return null;
+    return result.data;
   }
 
   create(cwd: string, project: string | null = cwd, extra: { kind?: "assistant" | "side"; title?: string; titleLocked?: boolean } = {}): SessionRecord {
@@ -1195,19 +1224,14 @@ export class SessionStore {
       ...(extra.titleLocked ? { titleLocked: true } : {}),
     };
     const dir = this.dir(id);
-    fs.mkdirSync(path.join(dir, "log", "outputs"), { recursive: true });
-    atomicWriteJson(this.infoPath(id), record);
+    fs.mkdirSync(path.join(dir, "log", "outputs"), { recursive: true, mode: 0o700 });
+    writeVersionedJson(this.infoPath(id), SESSION_RECORD_STORAGE, record);
     return record;
   }
 
   get(id: string): SessionRecord | null {
     if (!ID.test(id)) return null;
-    try {
-      const raw = JSON.parse(fs.readFileSync(this.infoPath(id), "utf8"));
-      return raw && typeof raw === "object" ? (raw as SessionRecord) : null;
-    } catch {
-      return null;
-    }
+    return this.readRecord(id);
   }
 
   /** Every session, newest first. A folder without a readable info.json is skipped. */
@@ -1238,7 +1262,23 @@ export class SessionStore {
       const current = this.get(id);
       if (!current) return null;
       const next: SessionRecord = { ...current, ...changes, id: current.id, updated: Date.now() };
-      atomicWriteJson(file, next);
+      // A fork inherits the loaded tool set and the frozen skill catalog window of its source.
+      // The fork writer passes only its boundary; copying the session-owned state here keeps a
+      // branch from advertising a different tool/catalog surface than the prefix it inherited.
+      const source = changes.fork_boundary?.source;
+      if (source && source !== current.id) {
+        const parent = this.get(source);
+        if (parent) {
+          if (changes.loaded_tools === undefined && Array.isArray(parent.loaded_tools)) {
+            const inherited = normalizeLoadedTools(parent.loaded_tools);
+            if (inherited.length > 0) next.loaded_tools = inherited;
+          }
+          if (changes.skill_catalog_window === undefined && parent.skill_catalog_window !== undefined) {
+            next.skill_catalog_window = parent.skill_catalog_window;
+          }
+        }
+      }
+      writeVersionedJson(file, SESSION_RECORD_STORAGE, next);
       return next;
     });
   }
@@ -1247,7 +1287,7 @@ export class SessionStore {
   remove(id: string): boolean {
     if (!this.get(id)) return false;
     const trash = path.join(this.home, "trash");
-    fs.mkdirSync(trash, { recursive: true });
+    fs.mkdirSync(trash, { recursive: true, mode: 0o700 });
     const target = path.join(trash, `${id}-${Date.now().toString(36)}`);
     fs.renameSync(this.dir(id), target);
     syncDirectory(this.sessionsDir);
@@ -1467,43 +1507,116 @@ export interface Settings {
   density?: string | null;
 }
 
-const SETTINGS_KEYS = new Set([
-  "notify", "notify_tasks", "notify_sound", "web_theme", "progress_updates", "next_question", "prompt_prediction",
-  "model", "provider", "worker_model", "worker_provider", "worker_effort", "language", "reasoning_effort", "scheduled_mode", "default_mode",
-  "terminal_shell", "terminal_prompt", "auto_compact", "auto_compact_threshold", "file_opener_custom_app", "model_max_retries", "model_retry_budget_s", "search_url", "websearch_enabled", "disabled_tools",
-  "loop_guard", "read_before_write", "native_search",
-  "tool_window_freeze", "compact_model", "tool_inline_limit",
-  "media_max_image_bytes", "media_max_images_per_request", "media_max_request_body_bytes",
-  "enabled_skills", "show_thinking", "send_while_running", "close_action", "font_scale", "theme_preset", "message_width",
-  "message_line_height", "code_font", "code_font_size", "terminal_font", "reduce_motion", "density",
-  "keybindings", "update_channel", "update_url", "subagents", "subagent_overrides",
-  "permission_rules", "tool_policies", "computer_enabled", "browser_enabled", "browser_backend", "developer_mode",
-  "review_model", "review_provider", "review_mode", "review_every_steps", "proactive_advisor", "auto_review_approvals",
-  "working_ledger",
-  "token_budget", "side_questions",
-]);
+const SETTINGS_KEYS = new Set(SETTING_KEYS);
+
+/** Version/migration contract for `<home>/settings.json`; legacy v0 files are plain objects. */
+const SETTINGS_STORAGE: StorageSchema<Settings> = {
+  name: "settings",
+  currentVersion: 1,
+  container: "inline",
+  legacyVersion: 0,
+  migrations: [{
+    from: 0,
+    to: 1,
+    description: "add schema version metadata to settings",
+    migrate: (data) => (isStorageRecord(data) ? { ...data } : data),
+  }],
+  validate: (data): data is Settings => isStorageRecord(data),
+  invalidMessage: "settings.json does not hold an object",
+};
+
+function settingsFromStorage(raw: Record<string, unknown>): Settings {
+  const out: Settings = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (SETTINGS_KEYS.has(k)) (out as Record<string, unknown>)[k] = v;
+  }
+  return out;
+}
 
 export function settingsPath(home = nexonHome()): string {
   return path.join(home, "settings.json");
 }
 
 export function loadSettings(home = nexonHome()): Settings {
-  try {
-    const raw = JSON.parse(fs.readFileSync(settingsPath(home), "utf8"));
-    const out: Settings = {};
-    for (const [k, v] of Object.entries(raw ?? {})) {
-      if (SETTINGS_KEYS.has(k)) (out as Record<string, unknown>)[k] = v;
-    }
-    return out;
-  } catch {
-    return {};
-  }
+  const result = readVersionedJson(settingsPath(home), SETTINGS_STORAGE);
+  if (result.status !== "ok" || result.data === null) return {};
+  return settingsFromStorage(result.data as unknown as Record<string, unknown>);
 }
 
 /** The tool names the person switched off, ignoring a hand-edited value of the wrong shape. */
 export function disabledTools(home = nexonHome()): string[] {
   const value = loadSettings(home).disabled_tools;
   return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
+}
+
+/** Valid model-facing tool names: built-in identifiers and `mcp__<server>__<tool>`. */
+const LOADED_TOOL_NAME = /^[A-Za-z0-9_-]{1,128}$/;
+const LOADED_TOOL_LIMIT = 256;
+
+/** Sanitises a persisted loaded-tool list: strings, valid names, unique, bounded. */
+export function normalizeLoadedTools(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  for (const entry of value) {
+    if (typeof entry !== "string") continue;
+    const name = entry.trim();
+    if (!LOADED_TOOL_NAME.test(name) || out.includes(name)) continue;
+    out.push(name);
+    if (out.length >= LOADED_TOOL_LIMIT) break;
+  }
+  return out;
+}
+
+/**
+ * Reads the loaded tool set for a session folder: the session record when it carries one, else
+ * the small sidecar an Agent-only run writes. Missing or corrupt files mean no loaded tools.
+ */
+export function readLoadedToolsMetadata(sessionDir: string): string[] {
+  try {
+    const info = JSON.parse(fs.readFileSync(path.join(sessionDir, "info.json"), "utf8")) as { loaded_tools?: unknown };
+    if (info && typeof info === "object" && Array.isArray(info.loaded_tools)) {
+      return normalizeLoadedTools(info.loaded_tools);
+    }
+  } catch {
+    // No session record (an Agent-only session) or an unreadable one: try the sidecar.
+  }
+  try {
+    const sidecar = JSON.parse(fs.readFileSync(path.join(sessionDir, "loaded-tools.json"), "utf8")) as { loaded_tools?: unknown };
+    return normalizeLoadedTools(sidecar?.loaded_tools);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Persists the loaded tool set beside the transcript. The sidecar keeps Agent-only sessions
+ * restartable; when a session record exists its `loaded_tools` field is updated under the same
+ * lock the store uses, so the controller and a direct Agent run never disagree.
+ */
+export function writeLoadedToolsMetadata(sessionDir: string, tools: readonly string[]): void {
+  const names = normalizeLoadedTools(tools);
+  const infoFile = path.join(sessionDir, "info.json");
+  try {
+    if (fs.existsSync(infoFile)) {
+      withFileLock(infoFile, () => {
+        const result = readVersionedJson(infoFile, SESSION_RECORD_STORAGE, { backupCorrupt: false });
+        if (result.status !== "ok" || result.data === null || typeof result.data.id !== "string") return;
+        const record: Record<string, unknown> = { ...(result.data as unknown as Record<string, unknown>) };
+        if (names.length > 0) record.loaded_tools = names;
+        else delete record.loaded_tools;
+        writeVersionedJson(infoFile, SESSION_RECORD_STORAGE, record as unknown as SessionRecord);
+      });
+    }
+  } catch {
+    // The controller's patch remains authoritative; the sidecar below still records the set.
+  }
+  const sidecar = path.join(sessionDir, "loaded-tools.json");
+  try {
+    if (names.length > 0) atomicWriteJson(sidecar, { loaded_tools: names });
+    else if (fs.existsSync(sidecar)) fs.rmSync(sidecar, { force: true });
+  } catch {
+    // A failed sidecar write only costs a direct Agent restart its loaded set.
+  }
 }
 
 /** The `default_false` skills the person turned on, ignoring a hand-edited value of the wrong shape. */
@@ -1524,27 +1637,27 @@ export function enabledSkills(home = nexonHome()): string[] {
  */
 export function settingsFileProblem(home = nexonHome()): string | null {
   const file = settingsPath(home);
-  let raw: string;
-  try {
-    raw = fs.readFileSync(file, "utf8");
-  } catch (error) {
-    const code = (error as { code?: string }).code;
-    return code === "ENOENT" ? null : `settings.json could not be read (${code ?? "error"})`;
+  const result = readVersionedJson(file, SETTINGS_STORAGE);
+  if (result.status === "ok" || result.status === "missing") return null;
+  if (result.status === "unreadable") {
+    return `settings.json could not be read (${result.code ?? "error"})`;
   }
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return "settings.json does not hold an object";
-    return null;
-  } catch {
-    return "settings.json is not valid JSON";
-  }
+  return result.error ?? "settings.json could not be read";
 }
 
 export function saveSettings(changes: Record<string, unknown>, home = nexonHome()): Settings {
   const file = settingsPath(home);
-  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(home, { recursive: true, mode: 0o700 });
   return withFileLock(file, () => {
-    const current = loadSettings(home);
+    const read = readVersionedJson(file, SETTINGS_STORAGE);
+    if (read.status === "corrupt" || read.status === "unsupported" || read.status === "unreadable") {
+      // A damaged or newer-version file is in read-only recovery: keep its bytes and backup path
+      // for the person instead of replacing it with a partial settings object.
+      throw new Error(`${read.error ?? "settings.json could not be read"}; refusing to overwrite settings.json`);
+    }
+    const current = read.status === "ok" && read.data !== null
+      ? settingsFromStorage(read.data as unknown as Record<string, unknown>)
+      : {};
     const next: Record<string, unknown> = { ...current };
     for (const [k, v] of Object.entries(changes)) {
       if (!SETTINGS_KEYS.has(k)) continue;
@@ -1557,7 +1670,227 @@ export function saveSettings(changes: Record<string, unknown>, home = nexonHome(
       if (changes.prompt_prediction === true) delete next.next_question;
       else delete next.prompt_prediction;
     }
-    atomicWriteJson(file, next);
+    writeVersionedJson(file, SETTINGS_STORAGE, next as unknown as Settings);
     return next as Settings;
   });
+}
+
+/** Path of the per-folder settings file; only read in a trusted folder. */
+export function projectSettingsPath(cwd: string): string {
+  return path.join(cwd, ".nexon", "settings.json");
+}
+
+const PROJECT_SETTINGS_MAX_BYTES = 256 * 1024;
+
+/** Reject symlinks, non-regular files, oversized files and paths resolving outside `<cwd>/.nexon`. */
+function projectSettingsFileProblem(cwd: string): { ok: true; file: string } | { ok: false; missing?: boolean; error?: string; file: string } {
+  const file = projectSettingsPath(cwd);
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(file);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return { ok: false, missing: true, file };
+    return { ok: false, error: `cannot inspect the folder settings file (${(err as NodeJS.ErrnoException).code ?? "error"})`, file };
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    return { ok: false, error: "the folder settings file is not a regular file", file };
+  }
+  if (stat.size > PROJECT_SETTINGS_MAX_BYTES) {
+    return { ok: false, error: `the folder settings file is too large (${stat.size} bytes)`, file };
+  }
+  try {
+    const realFile = fs.realpathSync.native(file);
+    const realCwd = fs.realpathSync.native(cwd);
+    const root = path.join(realCwd, ".nexon");
+    const relative = path.relative(root, realFile);
+    if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) {
+      return { ok: false, error: "the folder settings file resolves outside the folder's .nexon directory", file };
+    }
+  } catch (err) {
+    return { ok: false, error: `the folder settings file path cannot be resolved (${err instanceof Error ? err.message : String(err)})`, file };
+  }
+  return { ok: true, file };
+}
+
+function readProjectSettingsFile(cwd: string):
+  | { state: "missing"; file: string }
+  | { state: "ok"; file: string; raw: unknown }
+  | { state: "error"; file: string; error: string } {
+  const checked = projectSettingsFileProblem(cwd);
+  if (!checked.ok) {
+    if (checked.missing) return { state: "missing", file: checked.file };
+    return { state: "error", file: checked.file, error: checked.error ?? "unreadable" };
+  }
+  let text: string;
+  try {
+    text = fs.readFileSync(checked.file, "utf8");
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    return {
+      state: "error",
+      file: checked.file,
+      error: code ?? (err instanceof Error ? err.message : String(err)),
+    };
+  }
+  try {
+    return { state: "ok", file: checked.file, raw: JSON.parse(text) };
+  } catch (err) {
+    return {
+      state: "error",
+      file: checked.file,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/**
+ * Remove one key from a trusted folder's `.nexon/settings.json`, restoring inheritance from the
+ * user setting or the default. A corrupt file is left untouched (read-only recovery): the person
+ * sees the diagnostic and fixes the file rather than losing its other keys.
+ */
+export function clearProjectSettingOverride(
+  cwd: string,
+  home: string,
+  key: string,
+): { ok: true; removed: boolean; path: string } | { ok: false; error: string } {
+  if (!isProjectSettingKey(key)) return { ok: false, error: `${key} is not a setting a folder may override.` };
+  if (!isTrusted(cwd, home)) return { ok: false, error: "The folder is not trusted, so its settings are not edited here." };
+  const file = projectSettingsPath(cwd);
+  const initial = readProjectSettingsFile(cwd);
+  if (initial.state === "missing") return { ok: true, removed: false, path: file };
+  if (initial.state === "error") {
+    return { ok: false, error: `The folder settings file could not be edited: ${initial.error}` };
+  }
+  try {
+    return withFileLock(file, () => {
+      const read = readProjectSettingsFile(cwd);
+      if (read.state === "missing") return { ok: true as const, removed: false, path: file };
+      if (read.state === "error") return { ok: false as const, error: `The folder settings file could not be read: ${read.error}` };
+      const parsed = read.raw;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return { ok: false as const, error: "The folder settings file does not hold an object; it was left untouched." };
+      }
+      const record = parsed as Record<string, unknown>;
+      if (!(key in record)) return { ok: true as const, removed: false, path: file };
+      delete record[key];
+      if (Object.keys(record).length === 0) fs.rmSync(file, { force: true });
+      else atomicWriteJson(file, record);
+      return { ok: true as const, removed: true, path: file };
+    });
+  } catch (err) {
+    return { ok: false, error: `The folder settings file could not be edited: ${err instanceof Error ? err.message : String(err)}` };
+  }
+}
+
+/** Apply a project array entry list to the inherited value: `+name` adds, `-name` removes. */
+function applyIncrementalArray(base: readonly string[], entries: readonly string[]): string[] {
+  const plain = entries.filter((entry) => !entry.startsWith("+") && !entry.startsWith("-"));
+  const out = plain.length > 0 ? [...plain] : [...base];
+  for (const entry of entries) {
+    if (entry.startsWith("+")) {
+      const name = entry.slice(1);
+      if (name && !out.includes(name)) out.push(name);
+    } else if (entry.startsWith("-")) {
+      const name = entry.slice(1);
+      const at = out.indexOf(name);
+      if (at >= 0) out.splice(at, 1);
+    }
+  }
+  return out;
+}
+
+export interface ProjectSettingsResult {
+  /** Valid values the project file supplied, merged over the user values for this folder. */
+  values: Settings;
+  /** Keys this project overrode (or incrementally changed). */
+  sources: Record<string, "user" | "project" | "default">;
+  diagnostics: string[];
+  path: string;
+}
+
+/**
+ * Read the folder's `.nexon/settings.json` and merge the keys it may override over the user's
+ * settings. Only a trusted folder is read; an untrusted or missing file contributes nothing and
+ * is not reported as an error. Invalid entries are ignored with a diagnostic rather than failing
+ * the whole page.
+ */
+export function loadEffectiveSettings(cwd: string, home = nexonHome()): ProjectSettingsResult {
+  const user = loadSettings(home);
+  const values: Settings = { ...user };
+  const sources: Record<string, "user" | "project" | "default"> = {};
+  for (const key of Object.keys(user)) sources[key] = "user";
+  const diagnostics: string[] = [];
+  const file = cwd ? projectSettingsPath(cwd) : "";
+  let raw: unknown = null;
+  let trusted = false;
+  if (file) {
+    try {
+      trusted = isTrusted(cwd, home);
+    } catch {
+      trusted = false;
+    }
+  }
+  if (file && trusted) {
+    const read = readProjectSettingsFile(cwd);
+    if (read.state === "ok") raw = read.raw;
+    else if (read.state === "error") diagnostics.push(`The folder settings file could not be read: ${read.error}`);
+  } else if (file) {
+    try {
+      if (fs.existsSync(file)) diagnostics.push("Folder settings were ignored because the folder is not trusted.");
+    } catch {
+      // A path that cannot be checked contributes nothing.
+    }
+  }
+  if (raw !== null) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      diagnostics.push("The folder settings file does not hold an object.");
+    } else {
+      for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+        if (!SETTINGS_KEYS.has(key)) {
+          diagnostics.push(`${key} is not a setting.`);
+          continue;
+        }
+        if (!isProjectSettingKey(key)) {
+          diagnostics.push(`${key} cannot be overridden by a folder.`);
+          continue;
+        }
+        const field = SETTINGS_SCHEMA[key];
+        if (value === null || value === undefined) {
+          delete (values as Record<string, unknown>)[key];
+          sources[key] = "project";
+          continue;
+        }
+        if (field?.kind === "array") {
+          if (!Array.isArray(value) || value.some((entry) => typeof entry !== "string")) {
+            diagnostics.push(`${key} must be an array of strings.`);
+            continue;
+          }
+          const base = Array.isArray((user as Record<string, unknown>)[key])
+            ? ((user as Record<string, unknown>)[key] as unknown[]).filter((entry): entry is string => typeof entry === "string")
+            : [];
+          if (field.incremental) {
+            const entries = value.map((entry) => String(entry).trim()).filter(Boolean);
+            const cleaned = entries.map((entry) => (entry.startsWith("+") || entry.startsWith("-") ? entry.slice(1).trim() : entry));
+            if (cleaned.some((entry) => entry === "")) {
+              diagnostics.push(`${key} has an empty entry.`);
+              continue;
+            }
+            (values as Record<string, unknown>)[key] = applyIncrementalArray(base, entries);
+          } else {
+            (values as Record<string, unknown>)[key] = value;
+          }
+          sources[key] = "project";
+          continue;
+        }
+        const reason = validateSettingValue(key, value);
+        if (reason) {
+          diagnostics.push(reason);
+          continue;
+        }
+        (values as Record<string, unknown>)[key] = value;
+        sources[key] = "project";
+      }
+    }
+  }
+  return { values, sources, diagnostics, path: file };
 }

@@ -5,6 +5,8 @@ import { spawnSync } from "node:child_process";
 import { loadConfig, loadHomeConfig } from "./config.js";
 import { sanitizeUrl } from "./trace.js";
 import { resolveTrustedBinary } from "./trusted-bin.js";
+import { resolveNexonHome } from "./profile.js";
+import { SessionStore } from "./session.js";
 
 /**
  * Diagnostics for the pieces Nexon needs before a session can run: Node, the
@@ -36,7 +38,7 @@ const DEFAULT_TIMEOUT_MS = 5000;
 const MIN_FREE_BYTES = 512 * 1024 * 1024;
 
 function nexonHome(home?: string): string {
-  return home ?? process.env.NEXON_HOME ?? path.join(os.homedir(), ".nexon");
+  return home ?? resolveNexonHome();
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -205,6 +207,26 @@ function checkSessions(home: string): Check {
   }
 }
 
+/** Corrupt or newer session records are read-only; report them with their backup paths. */
+function checkSessionStorage(home: string): Check {
+  try {
+    const store = new SessionStore(home);
+    store.list();
+    const issues = store.storageDiagnostics();
+    if (issues.length === 0) return { name: "session-storage", ok: true, detail: "session records readable" };
+    const shown = issues.slice(0, 3).map((issue) =>
+      `${issue.id}: ${issue.error}${issue.backupPath ? ` (backup: ${issue.backupPath})` : ""}`).join("; ");
+    return {
+      name: "session-storage",
+      ok: false,
+      detail: `${issues.length} session record${issues.length === 1 ? "" : "s"} in read-only recovery: ${shown}`,
+      fix: "Repair the damaged info.json files or restore them from the .corrupt.bak copies; the originals were left untouched.",
+    };
+  } catch (err) {
+    return { name: "session-storage", ok: true, detail: `session storage diagnostics unavailable: ${messageOf(err)}` };
+  }
+}
+
 /** One request, status code only; the body is cancelled unread so nothing leaks. */
 async function checkNetwork(apiBase: string, envName: string, timeoutMs: number): Promise<Check> {
   const name = "network";
@@ -286,6 +308,7 @@ export async function runDoctor(opts: DoctorOptions = {}): Promise<Check[]> {
     checkDataDir(root),
     checkGit(root),
     checkSessions(root),
+    checkSessionStorage(root),
   ];
   if (opts.network) checks.push(await checkNetwork(apiBase, envName, timeoutMs));
   checks.push(checkDisk(root));

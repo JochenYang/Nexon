@@ -282,14 +282,15 @@ const HeatmapCard = memo(function HeatmapCard({
                   const level = heatLevel(val, heatmapStats.max);
                   const active = selectedDate === day.date;
                   return (
-                    <button
+                    <Button
                       key={day.date}
                       type="button"
+                      variant="ghost"
                       aria-label={`${day.date}: ${formatTokenCount(day.totalTokens)} tokens, ${day.calls}`}
                       data-date={day.date}
                       data-level={level}
                       className={cn(
-                        "aspect-square h-auto w-full min-w-0 cursor-pointer rounded-[2px] p-0 hover:outline hover:outline-1 hover:outline-offset-[-1px] hover:outline-foreground/75",
+                        "aspect-square h-auto w-full min-w-0 cursor-pointer rounded-[2px] p-0 hover:bg-transparent hover:outline hover:outline-1 hover:outline-offset-[-1px] hover:outline-foreground/75",
                         `heat-level-${level}`,
                         active && "outline outline-2 outline-offset-[-2px] outline-foreground",
                       )}
@@ -406,13 +407,14 @@ const TrendChartCard = memo(function TrendChartCard({
             const freshPct = day.totalTokens > 0 ? (day.freshTokens / day.totalTokens) * 100 : 0;
             const outPct = day.totalTokens > 0 ? (day.outputTokens / day.totalTokens) * 100 : 0;
             return (
-              <button
+              <Button
                 key={day.date}
                 type="button"
+                variant="ghost"
                 data-date={day.date}
                 aria-label={`${day.date}: ${formatTokenCount(day.totalTokens)} tokens`}
                 className={cn(
-                  "group flex h-full min-w-[3px] flex-1 cursor-pointer flex-col justify-end rounded-none bg-transparent p-0",
+                  "group flex h-full min-w-[3px] flex-1 cursor-pointer flex-col justify-end rounded-none bg-transparent p-0 hover:bg-transparent",
                   selected && "ring-1 ring-foreground/60",
                 )}
               >
@@ -430,7 +432,7 @@ const TrendChartCard = memo(function TrendChartCard({
                     </>
                   ) : null}
                 </div>
-              </button>
+              </Button>
             );
           })}
         </div>

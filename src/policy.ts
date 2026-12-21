@@ -905,7 +905,11 @@ function credentialShaped(value: string): boolean {
  * that cannot be resolved (a broken link, a loop) is skipped for the same reason: this process
  * cannot see the file, so it cannot vouch for what the command does with it.
  */
-function namesCredentialOnDisk(absolute: string, base: string): boolean {
+function namesCredentialOnDisk(
+  absolute: string,
+  base: string,
+  judge: (value: string) => boolean = credentialShaped,
+): boolean {
   const parts = path.relative(base, absolute).split(/[\\/]+/).filter(Boolean);
   let current = base;
   for (const part of parts) {
@@ -930,12 +934,33 @@ function namesCredentialOnDisk(absolute: string, base: string): boolean {
     } catch {
       return false;
     }
-    if (credentialShaped(real)) return true;
+    if (judge(real)) return true;
     // A link to an ordinary folder is followed so a later component can still reach a credential;
     // a link to a file with components after it fails at the next `lstat` and is skipped.
     current = real;
   }
   return false;
+}
+
+/**
+ * Whether a path reaches a credential store folder (`.aws`, `.ssh`) or something below it,
+ * following links like `resolvesToCredential`. Listing or stat-ing the store itself reveals its
+ * shape even though no file content is printed, so metadata-only commands are refused for it;
+ * metadata on an individual credential file stays readable.
+ */
+function resolvesToCredentialStore(value: string, cwd?: string): boolean {
+  const candidate = strippedTarget(value);
+  if (!candidate || candidate.includes("\0")) return false;
+  if (inCredentialStore(candidate)) return true;
+  if (!cwd) return false;
+  if (/<\(|>\(/.test(candidate)) return false;
+  if (win32UnresolvablePath(candidate)) return false;
+  if (path.isAbsolute(candidate)) {
+    const absolute = path.resolve(candidate);
+    return namesCredentialOnDisk(absolute, path.parse(absolute).root || path.sep, inCredentialStore);
+  }
+  const base = path.resolve(cwd);
+  return namesCredentialOnDisk(path.resolve(base, candidate), base, inCredentialStore);
 }
 
 /**
@@ -1043,8 +1068,11 @@ function readsCredential(text: string, cwd?: string): boolean {
     // command: there a credential file named anywhere in the text is a read attempt. A network
     // tool whose label is not a JSON object is shell text, so the same scan applies.
     const plain = !INTERPRETER.has(name) && !NETWORK_TOOLS.has(name) && !/\$\(|`/.test(segment);
-    // Metadata-only inspection of a credential path is not reading the credential.
-    if (plain && credentialMetadataOnly(name, args)) return false;
+    // Metadata-only inspection of a credential file is not reading the credential. A credential
+    // store folder is different: listing or stat-ing the store itself is still refused.
+    if (plain && credentialMetadataOnly(name, args)) {
+      return args.some((arg) => credentialPaths(arg).some((target) => resolvesToCredentialStore(target, cwd)));
+    }
     if (args.some((arg) => credentialPaths(arg).some((target) => resolvesToCredential(target, cwd)))) return true;
     if (plain) return false;
     return (segment.match(CODE_TOKEN) ?? []).some((token) => resolvesToCredential(token, cwd));

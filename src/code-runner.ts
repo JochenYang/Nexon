@@ -1,4 +1,7 @@
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 
 /**
  * Code mode: run one JavaScript program in a child process where the built-in file and search
@@ -12,11 +15,21 @@ import { spawn } from "node:child_process";
  * process APIs stay blocked even if the realm were escaped.
  */
 
+/** The legacy five file tools, offered inside code unless a session opts into extended tools. */
 const ALLOWED_TOOLS = new Set(["read", "grep", "find", "write", "edit"]);
-/** Reads and searches may overlap; writes and edits run one at a time and block later calls. */
+const LEGACY_ALLOWED_TOOLS: readonly string[] = ["read", "grep", "find", "write", "edit"];
+const MAX_ALLOWED_TOOLS = 64;
+const TOOL_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
+/** Reads and searches may overlap; writes, edits, bash and unknown tools run one at a time. */
 const PARALLEL_TOOLS = new Set(["read", "grep", "find"]);
-const MAX_CONCURRENT_SUBCALLS = 4;
+const DEFAULT_MAX_CONCURRENT_SUBCALLS = 4;
+const MAX_CONCURRENT_SUBCALLS = 16;
+const DEFAULT_BRIDGE_BYTES = 8_000_000;
+const MAX_BRIDGE_BYTES = 64_000_000;
 const MAX_CODE_CHARS = 60_000;
+const MAX_SCRIPT_PATH_CHARS = 400;
+/** Allowlist file kept inside each saved-script root: `{ "scripts": { "name.js": "<sha256>" } }`. */
+export const SCRIPT_ALLOWLIST_FILE = "scripts.allowlist.json";
 const MAX_OUTPUT_CHARS = 60_000;
 /** How large a value the child forwards before shortening; the full value still becomes an artifact. */
 const MAX_VALUE_CHARS = 200_000;
@@ -65,23 +78,46 @@ const setup = new vm.Script(\`
     if (typeof value === "string") return value;
     try { return JSON.stringify(value); } catch { return String(value); }
   };
+  const makeError = (message, factsJson) => {
+    const err = new Error(String(message));
+    if (factsJson) {
+      try {
+        const facts = JSON.parse(String(factsJson));
+        if (facts && typeof facts === "object") {
+          if (typeof facts.errorCode === "string") err.code = facts.errorCode;
+          err.facts = facts;
+        }
+      } catch { /* diagnostics only */ }
+    }
+    return err;
+  };
   const console = {};
   for (const level of ["log", "info", "warn", "error"]) {
     console[level] = (...args) => { hostLog(args.map(fmt).join(" ")); };
   }
   const tools = {};
-  for (const name of ["read", "grep", "find", "write", "edit"]) {
-    tools[name] = (args) => new Promise((resolve, reject) => {
-      let text;
-      try {
-        text = JSON.stringify(args === undefined ? {} : args);
-      } catch (err) {
-        reject(err);
-        return;
+  const makeTool = (name) => (args) => new Promise((resolve, reject) => {
+    let text;
+    try {
+      text = JSON.stringify(args === undefined ? {} : args);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    hostCall(name, text, resolve, (message, factsJson) => reject(makeError(message, factsJson)));
+  });
+  const define = (namesJson) => {
+    let names;
+    try { names = JSON.parse(String(namesJson)); } catch { names = []; }
+    if (!Array.isArray(names)) return;
+    for (const name of names) {
+      if (typeof name === "string" && /^[A-Za-z_][A-Za-z0-9_.-]*$/.test(name)
+        && !Object.prototype.hasOwnProperty.call(tools, name)) {
+        tools[name] = makeTool(name);
       }
-      hostCall(name, text, resolve, (message) => reject(new Error(String(message))));
-    });
-  }
+    }
+  };
+  const parseArgs = (text) => JSON.parse(String(text));
   const call = (name, payload) => new Promise((resolve, reject) => {
     let text;
     try {
@@ -90,7 +126,7 @@ const setup = new vm.Script(\`
       reject(err);
       return;
     }
-    hostCall(name, text, resolve, (message) => reject(new Error(String(message))));
+    hostCall(name, text, resolve, (message, factsJson) => reject(makeError(message, factsJson)));
   });
   // Session-scoped values: JSON only, written to the host when the program finishes.
   const store = (key, value, desc) => call("${STORE_WRITE}", {
@@ -108,17 +144,28 @@ const setup = new vm.Script(\`
     return text.length > ${MAX_VALUE_CHARS} ? text.slice(0, ${MAX_VALUE_CHARS}) + " … (output truncated)" : text;
   };
   globalThis.__nexonFormatError = (err) => (err && err.stack ? String(err.stack).slice(0, 4000) : String(err));
-  return { tools, console, store, load };
+  return { tools, define, parseArgs, console, store, load };
 })\`);
 const bridge = setup.runInContext(context)(hostCall, hostLog);
 
 let running = false;
-function run(code) {
+function run(code, argsJson, toolNames) {
   running = true;
+  try {
+    bridge.define(JSON.stringify(Array.isArray(toolNames) ? toolNames : []));
+  } catch { /* the host validates names before sending them */ }
+  let parsedArgs;
+  try {
+    parsedArgs = argsJson === undefined ? undefined : bridge.parseArgs(String(argsJson));
+  } catch (err) {
+    write({ type: "result", ok: false, error: "invalid program arguments: " + (err && err.message ? String(err.message) : String(err)), logs });
+    setTimeout(() => process.exit(0), 10);
+    return;
+  }
   let program;
   try {
     program = new vm.Script(
-      "(async function (tools, console, store, load) {\\n"
+      "(async function (tools, console, store, load, args) {\\n"
       + "try {\\n"
       + "const __value = await (async function () {\\nlet result;\\n"
       + code
@@ -136,7 +183,7 @@ function run(code) {
   }
   let pendingProgram;
   try {
-    pendingProgram = program.runInContext(context)(bridge.tools, bridge.console, bridge.store, bridge.load);
+    pendingProgram = program.runInContext(context)(bridge.tools, bridge.console, bridge.store, bridge.load, parsedArgs);
   } catch (err) {
     write({ type: "result", ok: false, error: err && err.stack ? String(err.stack).slice(0, 4000) : String(err), logs });
     setTimeout(() => process.exit(0), 10);
@@ -165,14 +212,18 @@ rl.on("line", (line) => {
   try { msg = JSON.parse(line); } catch { return; }
   if (msg.type === "run") {
     if (running) return;
-    run(String(msg.code || ""));
+    run(
+      String(msg.code || ""),
+      typeof msg.argsJson === "string" ? msg.argsJson : undefined,
+      Array.isArray(msg.toolNames) ? msg.toolNames : [],
+    );
     return;
   }
   const waiter = pending.get(msg.id);
   if (!waiter) return;
   pending.delete(msg.id);
   if (msg.ok) waiter.resolveText(String(msg.text === undefined ? "" : msg.text));
-  else waiter.rejectText(String(msg.error || "tool failed"));
+  else waiter.rejectText(String(msg.error || "tool failed"), msg.facts ? JSON.stringify(msg.facts) : "");
 });
 `;
 
@@ -238,33 +289,265 @@ export interface CodeRunControl {
   pause: () => () => void;
 }
 
+export type CodeApprovalStatus = "not-required" | "allowed" | "denied";
+
+/** Facts one inner tool call reports back through the code bridge. */
+export interface CodeToolFacts {
+  approval?: CodeApprovalStatus;
+  truncated?: boolean;
+  backgroundTaskId?: string;
+  errorCode?: string;
+}
+
+export interface CodeToolOutcome {
+  ok: boolean;
+  text: string;
+  facts?: CodeToolFacts;
+}
+
+/** One sub-call recorded on the program's result, ordered by its bridge id. */
+export interface SubcallFact {
+  id: number;
+  name: string;
+  ok: boolean;
+  approval: CodeApprovalStatus;
+  truncated: boolean;
+  backgroundTaskId?: string;
+  errorCode?: string;
+}
+
+export interface CodeScriptRoot {
+  root: string;
+  source?: string;
+}
+
 export interface CodeRunOptions {
   workdir: string;
   /** Runs one inner tool call under the session's normal path/policy rules. */
-  runTool: (name: string, args: unknown, signal?: AbortSignal, control?: CodeRunControl) => Promise<{ ok: boolean; text: string }>;
+  runTool: (name: string, args: unknown, signal?: AbortSignal, control?: CodeRunControl) => Promise<CodeToolOutcome>;
   signal?: AbortSignal;
   timeoutMs?: number;
   env?: NodeJS.ProcessEnv;
   /** Session-scoped JSON values for `store`/`load`; updated when a program finishes, not when it is stopped. */
   store?: Map<string, string>;
+  /** Tool names exposed as `tools.<name>`; absent keeps the legacy five file tools. */
+  allowedTools?: readonly string[];
+  /** Most independent read-only sub-calls running at once (default 4, capped at 16). */
+  maxConcurrent?: number;
+  /** Total bytes allowed across the parent/child bridge in both directions. */
+  bridgeByteBudget?: number;
+  /** JSON value visible to the program as `args` (used by saved scripts). */
+  args?: unknown;
 }
 
 export interface CodeRunResult {
   ok: boolean;
   text: string;
-  /** Sub-calls the program finished successfully, in order; a failed run names them so they are not redone. */
+  /** Sub-calls the program finished successfully, in call order; a failed run names them so they are not redone. */
   completed?: string[];
   /** The result value before shortening, when it was too large to inline; the full text to keep as an artifact. */
   full?: string;
+  /** Structured facts for every sub-call, ordered by bridge sub-call id. */
+  facts?: SubcallFact[];
+  /** Stable error classification when the run itself stopped (for example a bridge budget overrun). */
+  errorCode?: string;
 }
 
-/** Reads the `code` tool arguments; the code is required and bounded. */
-export function parseCodeArguments(args: unknown): { ok: true; code: string; rationale?: string } | { ok: false; reason: string } {
+export interface ParsedCodeArgumentsOk {
+  ok: true;
+  code?: string;
+  path?: string;
+  args?: unknown;
+  rationale?: string;
+  parallel?: number;
+}
+
+export type ParsedCodeArguments = ParsedCodeArgumentsOk | { ok: false; reason: string };
+
+function parsedParallel(value: unknown): { ok: true; parallel?: number } | { ok: false; reason: string } {
+  if (value === undefined || value === null) return { ok: true };
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > MAX_CONCURRENT_SUBCALLS) {
+    return { ok: false, reason: `parallel must be an integer from 1 to ${MAX_CONCURRENT_SUBCALLS}` };
+  }
+  return { ok: true, parallel: value };
+}
+
+/** Reads the `code` tool arguments: inline `code` or a saved `path`, plus optional `args`. */
+export function parseCodeArguments(args: unknown): ParsedCodeArguments {
   const row = args && typeof args === "object" && !Array.isArray(args) ? args as Record<string, unknown> : {};
-  if (typeof row.code !== "string" || !row.code.trim()) return { ok: false, reason: "code needs the JavaScript program in `code`" };
-  if (row.code.length > MAX_CODE_CHARS) return { ok: false, reason: `code may be at most ${MAX_CODE_CHARS} characters` };
   const rationale = typeof row.rationale === "string" ? row.rationale.trim().slice(0, 300) : undefined;
-  return { ok: true, code: row.code, ...(rationale ? { rationale } : {}) };
+  const hasCode = typeof row.code === "string";
+  const hasPath = typeof row.path === "string";
+  if (hasCode && hasPath) return { ok: false, reason: "code accepts either `code` or `path`, not both" };
+  const parallel = parsedParallel(row.parallel);
+  if (!parallel.ok) return { ok: false, reason: parallel.reason };
+  let parsedArgs: unknown;
+  if (Object.hasOwn(row, "args") && row.args !== undefined) {
+    try {
+      if (JSON.stringify(row.args) === undefined) return { ok: false, reason: "args must be JSON-serializable" };
+    } catch (err) {
+      return { ok: false, reason: `args are not JSON-serializable: ${err instanceof Error ? err.message : String(err)}` };
+    }
+    parsedArgs = row.args;
+  }
+  if (hasPath) {
+    const rawPath = (row.path as string).trim();
+    if (!rawPath) return { ok: false, reason: "path needs the saved script path in `path`" };
+    if (rawPath.length > MAX_SCRIPT_PATH_CHARS) return { ok: false, reason: `path may be at most ${MAX_SCRIPT_PATH_CHARS} characters` };
+    return {
+      ok: true,
+      path: rawPath,
+      ...(parsedArgs !== undefined ? { args: parsedArgs } : {}),
+      ...(rationale ? { rationale } : {}),
+      ...(parallel.parallel !== undefined ? { parallel: parallel.parallel } : {}),
+    };
+  }
+  if (!hasCode || !(row.code as string).trim()) return { ok: false, reason: "code needs the JavaScript program in `code`" };
+  if ((row.code as string).length > MAX_CODE_CHARS) return { ok: false, reason: `code may be at most ${MAX_CODE_CHARS} characters` };
+  return {
+    ok: true,
+    code: row.code as string,
+    ...(parsedArgs !== undefined ? { args: parsedArgs } : {}),
+    ...(rationale ? { rationale } : {}),
+    ...(parallel.parallel !== undefined ? { parallel: parallel.parallel } : {}),
+  };
+}
+
+function insideRoot(root: string, candidate: string): boolean {
+  const rel = path.relative(root, candidate);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+function normalizedScriptPath(raw: string): { ok: true; relative: string } | { ok: false; reason: string; errorCode: string } {
+  if (raw.includes("\0")) return { ok: false, reason: "the script path contains a NUL byte", errorCode: "invalid_path" };
+  if (path.isAbsolute(raw) || /^[A-Za-z]:[\\/]/.test(raw) || raw.startsWith("/") || raw.startsWith("\\") || raw.startsWith("~")) {
+    return { ok: false, reason: "the script path must be relative to an allowed script root", errorCode: "outside_root" };
+  }
+  if (/(^|[\\/])\.\.([\\/]|$)/.test(raw)) {
+    return { ok: false, reason: 'the script path may not contain ".."', errorCode: "outside_root" };
+  }
+  if (process.platform === "win32" && raw.includes(":")) {
+    return { ok: false, reason: 'the script path may not contain ":" on Windows', errorCode: "invalid_path" };
+  }
+  const relative = path.posix.normalize(raw.replace(/\\/g, "/").replace(/^\.\//, ""));
+  if (!relative || relative === "." || relative.startsWith("../") || relative === "..") {
+    return { ok: false, reason: "the script path is empty or leaves the allowed script root", errorCode: "outside_root" };
+  }
+  return { ok: true, relative };
+}
+
+function allowlistEntries(rootPath: string): { ok: true; entries: Map<string, string> } | { ok: false; reason: string; errorCode: string } {
+  const file = path.join(rootPath, SCRIPT_ALLOWLIST_FILE);
+  let raw: string;
+  try {
+    raw = fs.readFileSync(file, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return { ok: true, entries: new Map() };
+    return { ok: false, reason: `could not read the saved-script allowlist: ${err instanceof Error ? err.message : String(err)}`, errorCode: "unreadable_allowlist" };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { ok: false, reason: "the saved-script allowlist is not valid JSON", errorCode: "invalid_allowlist" };
+  }
+  const rows = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+    ? (parsed as Record<string, unknown>).scripts
+    : undefined;
+  if (!rows || typeof rows !== "object" || Array.isArray(rows)) {
+    return { ok: false, reason: 'the saved-script allowlist needs a "scripts" object', errorCode: "invalid_allowlist" };
+  }
+  const entries = new Map<string, string>();
+  for (const [key, value] of Object.entries(rows as Record<string, unknown>)) {
+    const normalized = path.posix.normalize(String(key).replace(/\\/g, "/").replace(/^\.\//, ""));
+    if (!normalized || normalized.startsWith("../") || typeof value !== "string") {
+      return { ok: false, reason: `the saved-script allowlist entry ${JSON.stringify(key)} is invalid`, errorCode: "invalid_allowlist" };
+    }
+    entries.set(normalized, value);
+  }
+  return { ok: true, entries };
+}
+
+export type SavedScriptResult =
+  | { ok: true; code: string; path: string; root: string; sha256: string }
+  | { ok: false; reason: string; errorCode: string };
+
+/**
+ * Load a saved script by its path relative to one of the allowed roots. The script must be named
+ * in the root's allowlist with its sha256 digest; traversal, absolute paths, symlink escapes and
+ * modified content are refused.
+ */
+export function loadSavedScript(rawPath: string, roots: readonly CodeScriptRoot[]): SavedScriptResult {
+  const normalized = normalizedScriptPath(rawPath);
+  if (!normalized.ok) return normalized;
+  const relative = normalized.relative;
+  let sawRoot = false;
+  for (const entry of roots) {
+    let rootPath: string;
+    try {
+      rootPath = path.resolve(entry.root);
+      if (!fs.statSync(rootPath).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    sawRoot = true;
+    const allow = allowlistEntries(rootPath);
+    if (!allow.ok) return allow;
+    const expected = allow.entries.get(relative);
+    if (expected === undefined) continue;
+    if (!/^[0-9a-f]{64}$/i.test(expected)) {
+      return { ok: false, reason: `the allowlist entry for ${relative} is not a sha256 hex digest`, errorCode: "invalid_allowlist" };
+    }
+    const lexical = path.resolve(rootPath, ...relative.split("/"));
+    if (!insideRoot(rootPath, lexical)) {
+      return { ok: false, reason: `saved script "${rawPath}" is outside its allowed script root`, errorCode: "outside_root" };
+    }
+    let realRoot: string;
+    let realFile: string;
+    try {
+      realRoot = fs.realpathSync.native(rootPath);
+      realFile = fs.realpathSync.native(lexical);
+    } catch {
+      return { ok: false, reason: `saved script "${rawPath}" could not be read`, errorCode: "unreadable" };
+    }
+    if (!insideRoot(realRoot, realFile)) {
+      return { ok: false, reason: `saved script "${rawPath}" resolves outside its allowed script root`, errorCode: "outside_root" };
+    }
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(realFile);
+    } catch {
+      return { ok: false, reason: `saved script "${rawPath}" could not be read`, errorCode: "unreadable" };
+    }
+    if (!stat.isFile()) {
+      return { ok: false, reason: `saved script "${rawPath}" is not a regular file`, errorCode: "unreadable" };
+    }
+    let bytes: Buffer;
+    try {
+      bytes = fs.readFileSync(realFile);
+    } catch (err) {
+      return { ok: false, reason: `saved script "${rawPath}" could not be read: ${err instanceof Error ? err.message : String(err)}`, errorCode: "unreadable" };
+    }
+    if (bytes.length > MAX_CODE_CHARS * 4) {
+      return { ok: false, reason: `saved script "${rawPath}" is larger than allowed`, errorCode: "too_large" };
+    }
+    const sha256 = crypto.createHash("sha256").update(bytes).digest("hex");
+    if (sha256 !== expected.toLowerCase()) {
+      return { ok: false, reason: `saved script "${rawPath}" failed sha256 verification`, errorCode: "sha256_mismatch" };
+    }
+    const code = bytes.toString("utf8");
+    if (code.length > MAX_CODE_CHARS) {
+      return { ok: false, reason: `saved script "${rawPath}" may be at most ${MAX_CODE_CHARS} characters`, errorCode: "too_large" };
+    }
+    return { ok: true, code, path: relative, root: rootPath, sha256 };
+  }
+  return {
+    ok: false,
+    reason: sawRoot
+      ? `saved script "${rawPath}" is not allowlisted; add it to ${SCRIPT_ALLOWLIST_FILE} with its sha256`
+      : `saved script "${rawPath}" is not inside an allowed script root`,
+    errorCode: "not_allowlisted",
+  };
 }
 
 let permissionFlag: Promise<string[] | null> | null = null;
@@ -304,19 +587,25 @@ interface ScheduledCall<T> {
 }
 
 /**
- * One program's queue of inner calls: at most four reads/searches run together, while a write or
- * edit waits for active calls, runs alone, and blocks later calls until it ends. A sequential
- * call therefore cannot be starved by a stream of parallel reads, and two writes never overlap.
+ * One program's queue of inner calls: up to the configured limit of read-only calls run together,
+ * while a write, edit, bash or unknown tool waits for active calls, runs alone, and blocks later
+ * calls until it ends. A sequential call therefore cannot be starved by a stream of parallel
+ * reads, and two writes never overlap.
  */
 class SubcallScheduler {
   private readonly queue: ScheduledCall<unknown>[] = [];
   private readonly active = new Set<ScheduledCall<unknown>>();
   private closed = false;
+  private readonly maxConcurrent: number;
 
   constructor(
     private readonly control: CodeRunControl,
-    private readonly maxConcurrent = MAX_CONCURRENT_SUBCALLS,
-  ) {}
+    maxConcurrent = DEFAULT_MAX_CONCURRENT_SUBCALLS,
+  ) {
+    this.maxConcurrent = Number.isInteger(maxConcurrent)
+      ? Math.min(MAX_CONCURRENT_SUBCALLS, Math.max(1, maxConcurrent))
+      : DEFAULT_MAX_CONCURRENT_SUBCALLS;
+  }
 
   run<T>(mode: "parallel" | "sequential", task: (signal: AbortSignal, control: CodeRunControl) => Promise<T>, signal: AbortSignal): Promise<T> {
     if (this.closed) return Promise.reject(new Error("the program has ended"));
@@ -378,6 +667,19 @@ class SubcallScheduler {
   }
 }
 
+function resolvedAllowedTools(configured: readonly string[] | undefined): Set<string> {
+  if (configured === undefined) return new Set(ALLOWED_TOOLS);
+  const out = new Set<string>();
+  for (const name of configured.slice(0, MAX_ALLOWED_TOOLS)) {
+    if (typeof name === "string" && TOOL_NAME_PATTERN.test(name)) out.add(name);
+  }
+  return out.size > 0 ? out : new Set(ALLOWED_TOOLS);
+}
+
+function boundedInt(value: unknown, fallback: number, min: number, max: number): number {
+  return typeof value === "number" && Number.isInteger(value) ? Math.min(max, Math.max(min, value)) : fallback;
+}
+
 /** Run one JavaScript program; inner tool calls go through `runTool`. */
 export async function runCodeProgram(code: string, options: CodeRunOptions): Promise<CodeRunResult> {
   if (options.signal?.aborted) return { ok: false, text: "[code] the turn was interrupted before the program started." };
@@ -387,10 +689,21 @@ export async function runCodeProgram(code: string, options: CodeRunOptions): Pro
     ELECTRON_RUN_AS_NODE: "1",
     NODE_OPTIONS: "",
   };
+  let argsJson: string | undefined;
+  if (options.args !== undefined) {
+    try {
+      argsJson = JSON.stringify(options.args);
+    } catch (err) {
+      return { ok: false, text: `[code] arguments are not JSON-serializable: ${err instanceof Error ? err.message : String(err)}` };
+    }
+  }
   const flags = await childFlags(process.execPath, env);
   if (flags === null) {
     return { ok: false, text: "[code] this runtime does not offer Node's permission model; refusing to run the program." };
   }
+  const allowedTools = resolvedAllowedTools(options.allowedTools);
+  const maxConcurrent = boundedInt(options.maxConcurrent, DEFAULT_MAX_CONCURRENT_SUBCALLS, 1, MAX_CONCURRENT_SUBCALLS);
+  const bridgeBudget = boundedInt(options.bridgeByteBudget, DEFAULT_BRIDGE_BYTES, 1024, MAX_BRIDGE_BYTES);
   return new Promise<CodeRunResult>((resolve) => {
     // Each program has its own abort scope: a timeout or interruption stops inner tool calls too.
     const runAbort = new AbortController();
@@ -417,13 +730,20 @@ export async function runCodeProgram(code: string, options: CodeRunOptions): Pro
     let remainingMs = timeoutMs;
     let timerStartedAt = Date.now();
     let pauseDepth = 0;
-    /** Inner calls that already finished successfully: a later failure must not make them run again. */
-    const completed: string[] = [];
+    /** Bytes crossing the bridge in both directions, capped by the budget below. */
+    let bridgeBytes = 0;
+    let nextOrder = 1;
+    /** Inner calls that already finished successfully, with their invocation order. */
+    const completed: Array<{ order: number; label: string }> = [];
+    const subcallFacts: Array<{ order: number; fact: SubcallFact }> = [];
+    const orderedCompleted = (): string[] => [...completed].sort((a, b) => a.order - b.order).map((row) => row.label);
+    const orderedFacts = (): SubcallFact[] => [...subcallFacts].sort((a, b) => a.order - b.order).map((row) => row.fact);
     const completedText = (): string => {
-      if (completed.length === 0) return "";
-      const shown = completed.slice(0, 50);
-      const more = completed.length - shown.length;
-      return `\n[completed] ${completed.length} sub-call(s) already done; do not redo them:\n${shown.map((row) => `- ${row}`).join("\n")}${more > 0 ? `\n- … ${more} more` : ""}`;
+      const rows = orderedCompleted();
+      if (rows.length === 0) return "";
+      const shown = rows.slice(0, 50);
+      const more = rows.length - shown.length;
+      return `\n[completed] ${rows.length} sub-call(s) already done; do not redo them:\n${shown.map((row) => `- ${row}`).join("\n")}${more > 0 ? `\n- … ${more} more` : ""}`;
     };
     const withCompleted = (text: string): string => text.includes("[completed]") ? text : `${text}${completedText()}`;
     const clearTimer = (): void => {
@@ -452,7 +772,7 @@ export async function runCodeProgram(code: string, options: CodeRunOptions): Pro
         };
       },
     };
-    const scheduler = new SubcallScheduler(control);
+    const scheduler = new SubcallScheduler(control, maxConcurrent);
     const finish = (value: CodeRunResult): void => {
       if (settled) return;
       settled = true;
@@ -461,8 +781,18 @@ export async function runCodeProgram(code: string, options: CodeRunOptions): Pro
       options.signal?.removeEventListener("abort", onAbort);
       if (!runAbort.signal.aborted) runAbort.abort();
       try { child.kill(); } catch { /* gone */ }
-      resolve(completed.length > 0 && !value.ok ? { ...value, text: withCompleted(value.text), completed: [...completed] } : value);
+      const facts = orderedFacts();
+      const withFacts = !value.facts && facts.length > 0 ? { ...value, facts } : value;
+      resolve(completed.length > 0 && !withFacts.ok
+        ? { ...withFacts, text: withCompleted(withFacts.text), completed: orderedCompleted() }
+        : withFacts);
     };
+    const bridgeBudgetText = `[code] the bridge byte budget (${bridgeBudget} bytes) was exceeded; the program was stopped.`;
+    const exceedBridgeBudget = (): void => finish({
+      ok: false,
+      text: bridgeBudgetText,
+      errorCode: "bridge_budget_exceeded",
+    });
     const onTimeout = (): void => finish({ ok: false, text: `[code] the program did not finish within ${Math.round(timeoutMs / 1000)}s and was stopped.` });
     const armTimer = (): void => {
       if (settled) return;
@@ -473,11 +803,29 @@ export async function runCodeProgram(code: string, options: CodeRunOptions): Pro
     options.signal?.addEventListener("abort", onAbort, { once: true });
     armTimer();
 
+    const writeToChild = (line: string): boolean => {
+      if (settled) return false;
+      const bytes = Buffer.byteLength(line, "utf8");
+      if (bridgeBytes + bytes > bridgeBudget) {
+        exceedBridgeBudget();
+        return false;
+      }
+      bridgeBytes += bytes;
+      try {
+        child.stdin?.write(line);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
     const format = (): CodeRunResult => {
       const head: string[] = [];
       if (result?.ok) head.push("[code] done");
       else head.push(`[code] failed: ${result?.error ?? "the program ended without a result"}`);
       if (logs.length > 0) head.push(`[console]\n${logs.join("\n")}`);
+      const facts = orderedFacts();
+      if (facts.length > 0) head.push(`[subcalls]\n${JSON.stringify(facts)}`);
       const tail = result?.ok ? [] : [completedText().trim()].filter(Boolean);
       const value = result?.value ?? "";
       const build = (shown: string): string => [...head, ...(shown ? [`[result]\n${shown}`] : []), ...tail].join("\n");
@@ -489,7 +837,7 @@ export async function runCodeProgram(code: string, options: CodeRunOptions): Pro
         text = build(value ? shortenStructured(value, room) : "");
         if (text.length > MAX_OUTPUT_CHARS) text = keepEnds(text, MAX_OUTPUT_CHARS);
       }
-      return { ok: Boolean(result?.ok), text, ...(full ? { full } : {}) };
+      return { ok: Boolean(result?.ok), text, ...(full ? { full } : {}), ...(facts.length > 0 ? { facts } : {}) };
     };
 
     const handleLine = (line: string): void => {
@@ -503,8 +851,11 @@ export async function runCodeProgram(code: string, options: CodeRunOptions): Pro
       if (msg.type === "call") {
         const id = msg.id;
         const name = typeof msg.name === "string" ? msg.name : "";
+        const order = nextOrder++;
+        const callId = typeof id === "number" && Number.isInteger(id) && id > 0 ? id : order;
         const reply = (payload: Record<string, unknown>): void => {
-          try { child.stdin?.write(`${JSON.stringify(payload)}\n`); } catch { /* closed */ }
+          if (settled) return;
+          writeToChild(`${JSON.stringify(payload)}\n`);
         };
         if (name === STORE_LOAD || name === STORE_WRITE) {
           const args = msg.args && typeof msg.args === "object" && !Array.isArray(msg.args)
@@ -555,7 +906,7 @@ export async function runCodeProgram(code: string, options: CodeRunOptions): Pro
           reply({ id, ok: true, text: "" });
           return;
         }
-        if (!ALLOWED_TOOLS.has(name)) {
+        if (!allowedTools.has(name)) {
           reply({ id, ok: false, error: `tool ${name} is not available inside code` });
           return;
         }
@@ -565,11 +916,41 @@ export async function runCodeProgram(code: string, options: CodeRunOptions): Pro
             if (outcome.ok) {
               let args = "";
               try { args = JSON.stringify(msg.args ?? {}).slice(0, 120); } catch { args = "?"; }
-              completed.push(`${name}(${args})`);
+              completed.push({ order, label: `${name}(${args})` });
             }
-            reply({ id, ok: outcome.ok, text: outcome.text, ...(outcome.ok ? {} : { error: outcome.text }) });
+            const reported = outcome.facts ?? {};
+            const fact: SubcallFact = {
+              id: callId,
+              name,
+              ok: outcome.ok,
+              approval: reported.approval ?? "not-required",
+              truncated: reported.truncated === true,
+              ...(reported.backgroundTaskId ? { backgroundTaskId: reported.backgroundTaskId } : {}),
+              ...(reported.errorCode
+                ? { errorCode: reported.errorCode }
+                : outcome.ok ? {} : { errorCode: "tool-failed" }),
+            };
+            subcallFacts.push({ order, fact });
+            reply({
+              id,
+              ok: outcome.ok,
+              text: outcome.text,
+              ...(outcome.ok ? {} : { error: outcome.text, facts: reported }),
+            });
           }).catch((err: unknown) => {
-            reply({ id, ok: false, error: err instanceof Error ? err.message : String(err) });
+            const failure = err instanceof Error ? err.message : String(err);
+            subcallFacts.push({
+              order,
+              fact: {
+                id: callId,
+                name,
+                ok: false,
+                approval: "not-required",
+                truncated: false,
+                errorCode: "tool-cancelled",
+              },
+            });
+            reply({ id, ok: false, error: failure });
           });
         return;
       }
@@ -589,6 +970,12 @@ export async function runCodeProgram(code: string, options: CodeRunOptions): Pro
       }
     };
     child.stdout?.on("data", (chunk: Buffer) => {
+      if (settled) return;
+      if (bridgeBytes + chunk.length > bridgeBudget) {
+        exceedBridgeBudget();
+        return;
+      }
+      bridgeBytes += chunk.length;
       buffer += chunk.toString("utf8");
       if (buffer.length > MAX_OUTPUT_CHARS * 24) {
         finish({ ok: false, text: "[code] the program produced far more output than allowed and was stopped." });
@@ -615,7 +1002,13 @@ export async function runCodeProgram(code: string, options: CodeRunOptions): Pro
       finish({ ok: false, text: `[code] the program ended before reporting a result: ${detail.slice(0, 600)}` });
     });
     try {
-      child.stdin?.write(`${JSON.stringify({ type: "run", code })}\n`);
+      const line = `${JSON.stringify({
+        type: "run",
+        code,
+        toolNames: [...allowedTools],
+        ...(argsJson !== undefined ? { argsJson } : {}),
+      })}\n`;
+      if (!writeToChild(line)) return;
     } catch (err) {
       finish({ ok: false, text: `[code] could not send the program: ${err instanceof Error ? err.message : String(err)}` });
     }

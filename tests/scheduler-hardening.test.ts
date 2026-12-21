@@ -40,7 +40,8 @@ test("scheduler: a due job advances its next run before dispatch, so a crash can
     const first = new Scheduler({ home, now: () => now, execute: async () => "" });
     const job = first.save({ prompt: "due now", everyMinutes: 10, cwd });
     // Force the occurrence into the past, as a restart would find it.
-    const rows = JSON.parse(fs.readFileSync(schedulesFile(home), "utf8")) as Array<Record<string, unknown>>;
+    const stored = JSON.parse(fs.readFileSync(schedulesFile(home), "utf8")) as Array<Record<string, unknown>> | { value: Array<Record<string, unknown>> };
+    const rows = Array.isArray(stored) ? stored : stored.value;
     for (const row of rows) if (row.id === job.id) row.nextRun = now - 60_000;
     fs.writeFileSync(schedulesFile(home), JSON.stringify(rows), "utf8");
 
@@ -53,7 +54,9 @@ test("scheduler: a due job advances its next run before dispatch, so a crash can
     const pass = running.tick(now);
     await until(() => calls === 1, "the run to start");
 
-    const written = (JSON.parse(fs.readFileSync(schedulesFile(home), "utf8")) as Array<{ id: string; nextRun: number }>)
+    const readStored = JSON.parse(fs.readFileSync(schedulesFile(home), "utf8")) as
+      Array<{ id: string; nextRun: number }> | { value: Array<{ id: string; nextRun: number }> };
+    const written = (Array.isArray(readStored) ? readStored : readStored.value)
       .find((row) => row.id === job.id)!;
     assert.ok(written.nextRun > now, "the next occurrence is persisted before the run finishes");
 

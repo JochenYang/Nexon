@@ -146,11 +146,13 @@ export function Card({ title, actions, children, className, fill = false }: {
   );
 }
 
-export function Row({ label, hint, children }: {
+export function Row({ label, hint, error, children }: {
   /** The row's name; a node, so an identifier can be shown in a monospace face. */
   label: ReactNode;
   /** The row's second line; a node, so a status can carry its own colour. */
   hint?: ReactNode;
+  /** A field-level error under the hint; announced when it appears. */
+  error?: ReactNode;
   children?: ReactNode;
 }) {
   return (
@@ -158,6 +160,7 @@ export function Row({ label, hint, children }: {
       <div className="min-w-0 flex-1">
         <p className="text-body text-foreground">{label}</p>
         {hint ? <p className="text-caption text-tertiary">{hint}</p> : null}
+        {error ? <p className="text-caption text-pen-pink" role="alert">{error}</p> : null}
       </div>
       {children ? <div className="shrink-0">{children}</div> : null}
     </div>

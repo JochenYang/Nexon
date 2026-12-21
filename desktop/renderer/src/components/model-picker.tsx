@@ -38,6 +38,8 @@ export interface ModelPickerLabels {
   noModels: string;
   /** Shown in place of the list before any provider is set up. */
   noProviders: string;
+  /** The action that opens the provider settings from the empty menu. */
+  configureProvider: string;
   effort: string;
   effortDefault: string;
   /** Said while no level is chosen, so the dimmed track is understood. */
@@ -77,6 +79,8 @@ export interface ModelPickerProps {
   onEffort: (level: string) => void;
   /** The menu closed without a choice: a press somewhere else on the page. */
   onClose: () => void;
+  /** Opens the provider settings when no provider is configured yet. */
+  onConfigure?: () => void;
   labels: ModelPickerLabels;
 }
 
@@ -136,7 +140,7 @@ function ProviderHead({ row, switchable, open, label, onToggle }: {
   );
 }
 
-export function ModelPicker({ open, providers, defaultProviderId, saved, session, effort, efforts, reasoningOff, onPick, onEffort, onClose, labels }: ModelPickerProps) {
+export function ModelPicker({ open, providers, defaultProviderId, saved, session, effort, efforts, reasoningOff, onPick, onEffort, onClose, onConfigure, labels }: ModelPickerProps) {
   /** The profile whose models are listed; the saved one, else the default, until another is chosen. */
   const [viewing, setViewing] = useState<string | null>(null);
   /** Whether the list of providers is unfolded under the header. */
@@ -210,7 +214,20 @@ export function ModelPicker({ open, providers, defaultProviderId, saved, session
         data-testid="model-picker-panel"
       >
         {providers.length === 0 || !shown ? (
-          <p className="px-1 py-2 text-body text-muted-foreground">{labels.noProviders}</p>
+          <div className="flex flex-col gap-2 px-1 py-2">
+            <p className="text-body text-muted-foreground">{labels.noProviders}</p>
+            {onConfigure ? (
+              <Button
+                variant="outline"
+                size="sm"
+                data-testid="model-picker-configure"
+                onClick={onConfigure}
+                className="self-start"
+              >
+                {labels.configureProvider}
+              </Button>
+            ) : null}
+          </div>
         ) : (
           <>
             <div className="flex items-center gap-2">

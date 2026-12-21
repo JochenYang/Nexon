@@ -4,6 +4,7 @@ import path from "node:path";
 import { parseFrontmatter } from "./frontmatter.js";
 import { listPluginsSafe, pluginContributions, type Plugin } from "./plugins.js";
 import { builtinSkills } from "./builtin-skills.js";
+import { resolveNexonHome } from "./profile.js";
 
 /**
  * Skills are prompt-time instructions discovered on disk. They are deliberately
@@ -87,7 +88,7 @@ interface ScanRoot {
 }
 
 function nexonHome(opts?: { home?: string }): string {
-  return opts?.home ?? process.env.NEXON_HOME ?? path.join(os.homedir(), ".nexon");
+  return opts?.home ?? resolveNexonHome();
 }
 
 /** Discovery order is also precedence order: the first root that defines a name wins. */

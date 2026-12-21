@@ -17,8 +17,10 @@ import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { Agent } from "./agent.js";
+import { expandCommand, listCommands } from "./commands.js";
 import { MODES, decide, decideBuiltinTool, hasBuiltinVerdict, type PermissionMode } from "./policy.js";
-import { nexonHome } from "./session.js";
+import { isScratch, isTrusted, nexonHome } from "./session.js";
+import { overlapMessage, workdirOverlapsHome } from "./unattended.js";
 import { storedRuleVerdict } from "./permission-rules.js";
 import { storedToolPolicies, toolPolicyFor } from "./tool-policies.js";
 import { buildApprovalPreview, formatApprovalPreview, type ApprovalPreview } from "./approval-preview.js";
@@ -349,7 +351,7 @@ class Tui {
       const text = await this.nextSubmitted();
       if (text === null || this.exitRequested) break;
       try {
-        if (text.startsWith("/")) this.handleCommand(text);
+        if (text.startsWith("/")) await this.handleCommand(text);
         else await this.runTurn(text);
       } catch (error) {
         // One bad turn must not end the session: report it and keep reading.
@@ -434,13 +436,37 @@ class Tui {
 
   // --- permission gate ---------------------------------------------------
 
+  /** Whether this folder may run tools: no home overlap, and trusted (or a scratch workspace). */
+  private folderTrusted(): "ok" | "overlap" | "untrusted" {
+    if (workdirOverlapsHome(this.home, this.cwd)) return "overlap";
+    try {
+      return isTrusted(this.cwd, this.home) || isScratch(this.cwd, this.home) ? "ok" : "untrusted";
+    } catch {
+      return "untrusted";
+    }
+  }
+
   /** The permission mode decides; `ask` becomes a y/n prompt in the input row. */
   private async gate(command: string, tool?: { name: string; args: unknown }): Promise<"allow" | "deny"> {
     if (typeof command !== "string" || !command.trim()) return "allow";
+    const folder = this.folderTrusted();
+    if (folder === "overlap") {
+      this.info(`未运行（${overlapMessage(this.home, this.cwd)}）: ${command}`);
+      this.renderNow();
+      return "deny";
+    }
+    if (folder === "untrusted") {
+      this.info(`未运行（文件夹 "${this.cwd}" 尚未信任；请先在桌面端或网页端信任这个文件夹）: ${command}`);
+      this.renderNow();
+      return "deny";
+    }
     const gated = tool !== undefined && hasBuiltinVerdict(tool.name);
     const verdict = gated
       ? decideBuiltinTool(tool!.name, tool!.args, this.mode, this.cwd, undefined, this.home, this.agent.sessionDir)
       : decide(command, this.mode, this.cwd, undefined, this.home);
+    const toolArgs = tool && typeof tool.args === "object" && tool.args !== null && !Array.isArray(tool.args)
+      ? tool.args as Record<string, unknown>
+      : {};
     // The person's own rules apply here exactly as they do in the window: a deny refuses, an
     // allow answers a question, and a list that cannot be read refuses rather than vanishing.
     let ruled: { action: "allow" | "ask" | "deny"; message?: string; reason?: string } = storedRuleVerdict(
@@ -448,9 +474,7 @@ class Tui {
       this.mode,
       tool?.name ?? "bash",
       command,
-      tool && typeof tool.args === "object" && tool.args !== null && !Array.isArray(tool.args)
-        ? tool.args as Record<string, unknown>
-        : {},
+      toolArgs,
       verdict,
     ) ?? verdict;
     const savedPolicy = storedToolPolicies(this.home);
@@ -483,7 +507,18 @@ class Tui {
     // approved once is not a standing permission to delete anything like it.
     if (verdict.reason !== "network" && verdict.reason !== "broad" && verdict.reason !== "dangerous"
       && !isFileTool(tool?.name ?? "") && this.allowedShapes.has(commandShape(command))) return "allow";
-    return this.askApproval(command, tool ? buildApprovalPreview(tool) : undefined, tool?.name);
+    const decision = await this.askApproval(command, tool ? buildApprovalPreview(tool) : undefined, tool?.name);
+    if (decision !== "allow") return "deny";
+    // Re-check policy after approval: a rule added or a policy file broken while the prompt was
+    // open refuses the call instead of running on a stale answer.
+    const afterRule = storedRuleVerdict(this.home, this.mode, tool?.name ?? "bash", command, toolArgs, verdict) ?? verdict;
+    const afterPolicy = storedToolPolicies(this.home);
+    if (afterPolicy.error || afterRule.action === "deny") {
+      this.info(`审批后复核拒绝（${afterPolicy.error ?? afterRule.message ?? "策略已变化"}）: ${command}`);
+      this.renderNow();
+      return "deny";
+    }
+    return "allow";
   }
 
   private askApproval(command: string, preview?: ApprovalPreview, toolName?: string): Promise<ApprovalAnswer> {
@@ -660,13 +695,20 @@ class Tui {
 
   // --- slash commands ----------------------------------------------------
 
-  private handleCommand(text: string): void {
+  private async handleCommand(text: string): Promise<void> {
     const splitAt = text.search(/\s/);
-    const name = (splitAt < 0 ? text : text.slice(0, splitAt)).toLowerCase();
+    const rawName = splitAt < 0 ? text : text.slice(0, splitAt);
+    const name = rawName.toLowerCase();
     const arg = splitAt < 0 ? "" : text.slice(splitAt + 1).trim();
 
     switch (name) {
-      case "/help":
+      case "/help": {
+        // Template commands come from the shared catalog, the same list the desktop slash panel
+        // offers, with the argument shape each one expects.
+        const templates = listCommands({ cwd: this.cwd, home: this.home, trusted: this.folderTrusted() === "ok" })
+          .filter((command) => command.body.trim() !== "" && command.error === undefined && command.name !== "compact");
+        const templateLines = templates.map((command) =>
+          `/${command.name}${command.argumentHint ? ` ${command.argumentHint}` : ""}  ${command.description}`);
         this.info([
           "/help  显示本帮助",
           "/exit  退出交互模式",
@@ -675,8 +717,10 @@ class Tui {
           "/model <name>  切换模型",
           "/interrupt  打断当前回合（同 Ctrl+C）",
           "/cwd  显示当前目录",
+          ...templateLines,
         ].join("\n"));
         break;
+      }
       case "/exit":
         this.requestExit(0);
         return;
@@ -717,9 +761,19 @@ class Tui {
       case "/cwd":
         this.info(`当前目录: ${this.cwd}`);
         break;
-      default:
-        this.info(`未知命令: ${name}。输入 /help 查看可用命令。`);
-        break;
+      default: {
+        // A resource command is expanded exactly as the desktop slash panel expands it and sent
+        // as the person's turn; an unknown name keeps the help hint.
+        const command = listCommands({ cwd: this.cwd, home: this.home, trusted: this.folderTrusted() === "ok" })
+          .find((row) => row.name === name.slice(1) && row.body.trim() !== "" && row.error === undefined);
+        if (!command) {
+          this.info(`未知命令: ${name}。输入 /help 查看可用命令。`);
+          break;
+        }
+        this.renderNow();
+        await this.runTurn(expandCommand(command, arg));
+        return;
+      }
     }
     this.renderNow();
   }

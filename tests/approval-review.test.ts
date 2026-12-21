@@ -268,7 +268,9 @@ test("auto review on: APPROVE lets the command run without an approval card", as
     assert.equal(events.filter((event) => event.type === "approval_request").length, 0, "no approval card is shown");
     assert.equal(stub.hits.length, 1, "the reviewer judged the request once");
     assert.deepEqual(stub.hits[0]?.tools ?? [], [], "the reviewer is given no tools");
-    assert.equal(stub.hits[0]?.toolChoice, "none");
+    // The provider omits tool_choice when no tools are offered, since the wire protocol rejects
+    // tool_choice without tools; no tools is what forbids a reviewer tool call.
+    assert.ok(stub.hits[0]?.toolChoice === undefined || stub.hits[0]?.toolChoice === "none", "no tool choice is sent for the reviewer");
     const user = String(stub.hits[0]?.messages[1]?.content ?? "");
     assert.match(user, /mkdir -p target-dir/);
     assert.match(user, /tool="bash"/);

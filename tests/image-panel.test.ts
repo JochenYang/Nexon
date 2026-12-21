@@ -34,6 +34,7 @@ test("a tool row's picture opens the panel, and a read of a picture row offers a
   // The picture context takes the path too, so the panel can re-read a file from the folder.
   assert.match(app, /const openPicture = useCallback\(\(src: string, alt: string, path\?: string\)/);
   assert.match(app, /openPanel\("image"\)/, "opening a picture opens that panel");
-  assert.match(app, /function ReadImageFallback\(/, "an old row can still fetch its picture by path");
-  assert.match(app, /data-testid="tool-image"/, "the tool row draws the picture");
+  const steps = fs.readFileSync(path.join(PAGES, "components", "thread-steps.tsx"), "utf8");
+  assert.match(steps, /function ReadImageFallback\(/, "an old row can still fetch its picture by path");
+  assert.match(steps, /data-testid="tool-image"/, "the tool row draws the picture");
 });

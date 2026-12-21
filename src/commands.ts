@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
+import { resolveNexonHome } from "./profile.js";
 import { listPluginsSafe, pluginContributions, type Plugin } from "./plugins.js";
 
 /**
@@ -25,7 +26,7 @@ export interface UserCommand {
  * model reads it and decides how to go about it. A file of the same name in a commands folder
  * replaces one, as a project may redefine `/review`.
  */
-const BUILTIN_COMMANDS: UserCommand[] = [
+export const BUILTIN_COMMANDS: readonly UserCommand[] = [
   {
     name: "init",
     description: "Write AGENTS.md for this project: what it is, how to build, test and run it",
@@ -150,10 +151,9 @@ interface CommandRoot {
 
 const FRONTMATTER_OPEN = /^---[ \t]*\r?\n/;
 const FRONTMATTER_BLOCK = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;
-const PLACEHOLDER = /\$(ARGUMENTS|[1-9])(?!\d)/g;
 
 function nexonHome(opts?: { home?: string }): string {
-  return opts?.home ?? process.env.NEXON_HOME ?? path.join(os.homedir(), ".nexon");
+  return opts?.home ?? resolveNexonHome();
 }
 
 function errorMessage(err: unknown): string {
@@ -296,16 +296,169 @@ export function listCommands(opts?: {
 }
 
 /**
- * Replaces `$ARGUMENTS` with the raw argument string and `$1..$9` with
- * whitespace-separated positions. Missing positions become empty strings. The
- * single pass avoids re-expanding placeholders that appear inside the user's
- * own arguments.
+ * Arguments parsed the way a shell splits a command line: whitespace separates tokens, single
+ * quotes keep everything literal, double quotes allow \" \\ \$ \` escapes, and a backslash
+ * outside quotes escapes the next character. Quotes are removed from the tokens; `raw` keeps the
+ * trimmed text exactly as typed for `$ARGUMENTS`.
  */
-export function expandCommand(command: UserCommand, args: string): string {
-  const raw = args.trim();
-  const positional = raw === "" ? [] : raw.split(/\s+/);
-  return command.body.replace(PLACEHOLDER, (_match, key: string) => {
-    if (key === "ARGUMENTS") return raw;
-    return positional[Number(key) - 1] ?? "";
-  });
+export interface ParsedCommandArguments {
+  raw: string;
+  args: string[];
+  /** Present when a quote was not closed; `args` is still a best-effort safe split. */
+  error?: string;
+}
+
+export interface TemplateExpansion {
+  text: string;
+  /** Present when argument parsing failed; `text` is still expanded with the best-effort split. */
+  error?: string;
+}
+
+export function parseCommandArguments(input: string): ParsedCommandArguments {
+  const raw = input.trim();
+  if (raw === "") return { raw, args: [] };
+  const chars = Array.from(raw);
+  const args: string[] = [];
+  let current = "";
+  let started = false;
+  let quote: "'" | "\"" | null = null;
+  let error: string | undefined;
+
+  for (let i = 0; i < chars.length; i += 1) {
+    const ch = chars[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      else current += ch;
+      continue;
+    }
+    if (quote === "\"") {
+      if (ch === "\"") {
+        quote = null;
+        continue;
+      }
+      if (ch === "\\") {
+        const next = chars[i + 1];
+        if (next === undefined) {
+          current += "\\";
+          continue;
+        }
+        if (next === "\"" || next === "\\" || next === "$" || next === "`") current += next;
+        else current += `\\${next}`;
+        i += 1;
+        continue;
+      }
+      current += ch;
+      continue;
+    }
+    if (ch === "'" || ch === "\"") {
+      quote = ch;
+      started = true;
+      continue;
+    }
+    if (ch === "\\") {
+      const next = chars[i + 1];
+      if (next === undefined) {
+        current += "\\";
+      } else {
+        current += next;
+        i += 1;
+      }
+      started = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (started) {
+        args.push(current);
+        current = "";
+        started = false;
+      }
+      continue;
+    }
+    current += ch;
+    started = true;
+  }
+  if (quote) {
+    error = `unterminated ${quote === "'" ? "single" : "double"} quote in command arguments`;
+  }
+  if (started) args.push(current);
+  return error ? { raw, args, error } : { raw, args };
+}
+
+const PLACEHOLDER = /\$(?:ARGUMENTS|@|[1-9](?!\d)|\{([^{}]*)\})/g;
+
+function positionalAt(args: readonly string[], index: number): string {
+  return args[index] ?? "";
+}
+
+function sliceArguments(args: readonly string[], spec: string): string | null {
+  const match = /^(-?\d+)(?::(\d+))?$/.exec(spec);
+  if (!match) return null;
+  const offset = Number(match[1]);
+  if (!Number.isSafeInteger(offset) || offset === 0) return null;
+  const start = offset > 0 ? offset - 1 : Math.max(0, args.length + offset);
+  if (match[2] === undefined) return args.slice(start).join(" ");
+  const length = Number(match[2]);
+  if (!Number.isSafeInteger(length) || length < 0) return null;
+  return args.slice(start, start + length).join(" ");
+}
+
+function expandBrace(content: string, parsed: ParsedCommandArguments): string | null {
+  if (/^\d+$/.test(content)) {
+    const index = Number(content);
+    if (!Number.isSafeInteger(index) || index < 1) return null;
+    return positionalAt(parsed.args, index - 1);
+  }
+  if (content === "ARGUMENTS") return parsed.raw;
+  if (content === "@") return parsed.args.join(" ");
+  const defaultMatch = /^(\d+):-([\s\S]*)$/.exec(content);
+  if (defaultMatch) {
+    const index = Number(defaultMatch[1]);
+    if (!Number.isSafeInteger(index) || index < 1) return null;
+    const value = positionalAt(parsed.args, index - 1);
+    return value === "" ? defaultMatch[2]! : value;
+  }
+  const allDefault = /^@:-([\s\S]*)$/.exec(content);
+  if (allDefault) return parsed.args.length === 0 ? allDefault[1]! : parsed.args.join(" ");
+  const slice = /^@:(.+)$/.exec(content);
+  if (slice) return sliceArguments(parsed.args, slice[1]!);
+  return null;
+}
+
+function replacePlaceholder(match: string, brace: string | undefined, parsed: ParsedCommandArguments): string {
+  if (brace !== undefined) {
+    const expanded = expandBrace(brace, parsed);
+    return expanded === null ? match : expanded;
+  }
+  if (match === "$ARGUMENTS") return parsed.raw;
+  if (match === "$@") return parsed.args.join(" ");
+  const index = Number(match.slice(1));
+  return positionalAt(parsed.args, index - 1);
+}
+
+/**
+ * Expands a command template with shell-like argument splitting. Substitution is a single pass,
+ * so placeholders that arrive through the person's arguments or a default are inserted literally
+ * rather than expanded again. Unclosed quotes return a best-effort expansion plus `error`.
+ */
+export function expandCommandTemplate(
+  body: string,
+  args: string | ParsedCommandArguments,
+): TemplateExpansion {
+  const parsed = typeof args === "string" ? parseCommandArguments(args) : args;
+  const text = body.replace(PLACEHOLDER, (match: string, brace: string | undefined) =>
+    replacePlaceholder(match, brace, parsed));
+  return parsed.error ? { text, error: parsed.error } : { text };
+}
+
+/** Alias for callers that treat a command body as a plain template. */
+export const expandTemplate = expandCommandTemplate;
+
+/**
+ * Replaces `$ARGUMENTS` with the raw argument string, `$1..$9` with parsed positions, `$@` with
+ * all parsed positions, and `${N:-default}` / `${@:-default}` / `${@:N}` / `${@:N:L}` with
+ * defaults and slices. Missing positions become empty strings. The single pass avoids
+ * re-expanding placeholders that appear inside the person's own arguments.
+ */
+export function expandCommand(command: Pick<UserCommand, "body">, args: string): string {
+  return expandCommandTemplate(command.body, args).text;
 }

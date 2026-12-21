@@ -16,8 +16,8 @@
  *   the wire protocol.
  */
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
+import { resolveNexonHome } from "./profile.js";
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -150,9 +150,7 @@ async function withTimeout<T>(promise: Promise<T>, ms: number, message: string):
 
 function configHome(opts?: { home?: string }): string {
   if (opts?.home) return path.resolve(opts.home);
-  const envHome = process.env.NEXON_HOME;
-  if (envHome) return path.resolve(envHome);
-  return path.join(os.homedir(), ".nexon");
+  return path.resolve(resolveNexonHome());
 }
 
 function readConfigFile(file: string): Record<string, unknown> | null {
@@ -810,6 +808,28 @@ export function parseQualified(name: string): { server: string; tool: string } |
   const tool = rest.slice(separator + 2);
   if (!server || !tool) return null;
   return { server, tool };
+}
+
+/** The model-facing server namespace of a qualified tool name: `mcp__<server>`. */
+export function mcpNamespaceOf(name: string): string | null {
+  const parsed = parseQualified(name);
+  return parsed ? `mcp__${parsed.server}` : null;
+}
+
+/** Group qualified MCP tool names by their server namespace, deterministic by name. */
+export function groupMcpToolsByNamespace(names: readonly string[]): Array<{ namespace: string; tools: string[] }> {
+  const groups = new Map<string, string[]>();
+  for (const name of names) {
+    const parsed = parseQualified(name);
+    if (!parsed) continue;
+    const namespace = `mcp__${parsed.server}`;
+    const rows = groups.get(namespace) ?? [];
+    if (!rows.includes(parsed.tool)) rows.push(parsed.tool);
+    groups.set(namespace, rows);
+  }
+  return [...groups.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([namespace, tools]) => ({ namespace, tools: tools.sort((a, b) => a.localeCompare(b)) }));
 }
 
 // ---------------------------------------------------------------------------

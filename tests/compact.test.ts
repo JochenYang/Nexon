@@ -184,3 +184,145 @@ test("agent: compaction disabled surfaces the overflow error", async () => {
   assert.equal(result.meta.compactions, 0);
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+/** Deterministic token estimate: 4 characters per token for text, one for other content. */
+function charTokens(items: ChatMessage[]): number {
+  return items.reduce((sum, item) => {
+    const text = typeof item.content === "string" ? item.content.length : 1;
+    const calls = item.tool_calls?.length ? JSON.stringify(item.tool_calls).length : 0;
+    return sum + Math.ceil((text + calls) / 4);
+  }, 0);
+}
+
+function wideConversation(count = 20, chars = 400): ChatMessage[] {
+  const items: ChatMessage[] = [sys];
+  for (let i = 0; i < count; i += 1) {
+    items.push({ role: i % 2 ? "assistant" : "user", content: `m${i} ${"x".repeat(chars)}` });
+  }
+  return items;
+}
+
+test("token budget retaining window: keeps the tail under both token budget and keepRecent, legacy unchanged", async () => {
+  const items = wideConversation();
+  const legacy = await compactTranscript(items, 4);
+  assert.ok(legacy);
+  assert.equal(legacy!.retention.strategy, "messages");
+  assert.equal(legacy!.retention.keepRecentTokens, null);
+  assert.equal(legacy!.retention.keptMessages, 4, "without a token budget the old count rule applies");
+  assert.equal(legacy!.retention.cutIndex, items.length - 4);
+
+  // Each message is ~100 tokens; a 250-token budget keeps two messages even though keepRecent is 12.
+  const budgeted = await compactTranscript(items, 12, undefined, undefined, {
+    keepRecentTokens: 250,
+    estimateTokens: charTokens,
+  });
+  assert.ok(budgeted, "the token budget folds the conversation");
+  assert.equal(budgeted!.retention.strategy, "tokens");
+  assert.equal(budgeted!.retention.keepRecentTokens, 250);
+  assert.equal(budgeted!.retention.budgetConstrained, true);
+  assert.ok(budgeted!.retention.keptMessages <= 2, `expected at most two kept messages (${budgeted!.retention.keptMessages})`);
+  assert.ok(budgeted!.retention.keptTokens <= 250);
+  assert.equal(budgeted!.items.length, 1 + 1 + budgeted!.retention.keptMessages);
+  assert.equal(budgeted!.items.at(-1), items.at(-1), "the newest message stays in the kept tail");
+
+  // A token budget larger than the count cap still cannot exceed keepRecent: both are conservative.
+  const capped = await compactTranscript(items, 4, undefined, undefined, {
+    keepRecentTokens: 10_000,
+    estimateTokens: charTokens,
+  });
+  assert.ok(capped);
+  assert.equal(capped!.retention.keptMessages, 4);
+  assert.equal(capped!.retention.budgetConstrained, false);
+});
+
+test("token budget retaining window: the cut never splits an assistant tool_call from its result", async () => {
+  const items: ChatMessage[] = [sys];
+  for (let i = 0; i < 12; i += 1) items.push({ role: i % 2 ? "assistant" : "user", content: `old ${i}` });
+  items.push({
+    role: "assistant", content: null,
+    tool_calls: [{ id: "tc-token", name: "bash", arguments: { command: "echo hi", description: "x" } }],
+  });
+  items.push({ role: "tool", tool_call_id: "tc-token", content: "r".repeat(1_200) });
+  items.push({ role: "assistant", content: "done" });
+  const result = await compactTranscript(items, 20, undefined, undefined, {
+    keepRecentTokens: 320,
+    estimateTokens: charTokens,
+  });
+  assert.ok(result, "the conversation folded");
+  const callAt = result!.items.findIndex((item) =>
+    item.role === "assistant" && item.tool_calls?.some((call) => call.id === "tc-token"));
+  assert.ok(callAt >= 0, "the tool call stays with the kept tail");
+  assert.equal(result!.items[callAt + 1]?.role, "tool");
+  assert.equal(result!.items[callAt + 1]?.tool_call_id, "tc-token");
+  assert.ok(result!.retention.keptMessages >= 3, "the safe cut moved back over the whole tool pair");
+});
+
+test("token budget retaining window: an over-long single turn is split into history and turn-prefix summaries", async () => {
+  const items: ChatMessage[] = [sys];
+  for (let i = 0; i < 8; i += 1) {
+    items.push({ role: i % 2 ? "assistant" : "user", content: `history ${i}` });
+  }
+  items.push({ role: "user", content: "please analyze the huge log" });
+  for (let i = 0; i < 4; i += 1) {
+    items.push({
+      role: "assistant", content: null,
+      tool_calls: [{ id: `tc${i}`, name: "bash", arguments: { command: "cat log", description: "x" } }],
+    });
+    items.push({ role: "tool", tool_call_id: `tc${i}`, content: "L".repeat(2_000) });
+  }
+  items.push({ role: "assistant", content: "analysis complete" });
+  const snapshot = JSON.stringify(items);
+  const result = await compactTranscript(items, 40, undefined, undefined, {
+    keepRecentTokens: 1_500,
+    estimateTokens: charTokens,
+  });
+  assert.ok(result, "the over-long turn folded");
+  assert.equal(JSON.stringify(items), snapshot, "input items are not mutated");
+  const split = result!.splitTurn;
+  assert.ok(split, "the turn prefix is summarized separately");
+  assert.equal(split!.merged, true);
+  assert.ok(split!.historyMessages > 0, "the older history has its own summary part");
+  assert.ok(split!.turnPrefixMessages > 0, "the folded prefix of the turn has its own summary part");
+  const summary = String(result!.items[1]?.content ?? "");
+  assert.ok(summary.startsWith(SUM_PREFIX));
+  assert.ok(summary.includes("history 0"), "the history summary is present");
+  assert.ok(summary.includes("please analyze the huge log"), "the turn prefix keeps the person's words");
+  assert.match(summary, /Current turn prefix \(folded into the tail summary\):/);
+  assert.ok(result!.items.slice(2).some((item) => item.role === "assistant" && item.content === "analysis complete"));
+
+  // An injected summarizer is called once per part and the two answers are merged.
+  const seen: number[] = [];
+  const custom = await compactTranscript(items, 40, async (older) => {
+    seen.push(older.length);
+    return older.some((item) => item.role === "tool") ? "turn prefix notes" : "history notes";
+  }, undefined, {
+    keepRecentTokens: 1_500,
+    estimateTokens: charTokens,
+  });
+  assert.ok(custom, "the split summary still folds");
+  assert.equal(seen.length, 2, "one summarizer call for each part");
+  const customSummary = String(custom!.items[1]?.content ?? "");
+  assert.ok(customSummary.includes("history notes"));
+  assert.ok(customSummary.includes("turn prefix notes"));
+  assert.ok(customSummary.includes("Current turn prefix"));
+});
+
+test("compaction metadata: tokensBefore, usage, source, candidate and candidate trail stay available", async () => {
+  const usage = { promptTokens: 120, completionTokens: 30, cachedPromptTokens: 10 };
+  const result = await compactTranscript(wideConversation(), 4, async () => "A short summary.", undefined, {
+    usage,
+    keepRecentTokens: 500,
+    estimateTokens: charTokens,
+  });
+  assert.ok(result, "the fold happened");
+  assert.equal(result!.source, "summarizer");
+  assert.equal(result!.candidate, "primary");
+  assert.ok(result!.candidatesEvaluated.includes("primary"));
+  assert.equal(typeof result!.tokensBefore, "number");
+  assert.equal(typeof result!.tokensAfter, "number");
+  assert.ok(result!.tokensBefore > result!.tokensAfter);
+  assert.deepEqual(result!.usage, usage);
+  assert.equal(result!.footprint.beforeTokens, result!.tokensBefore);
+  assert.equal(result!.footprint.afterTokens, result!.tokensAfter);
+  assert.equal(typeof result!.retention.keptMessages, "number");
+});

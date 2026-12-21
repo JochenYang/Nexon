@@ -330,7 +330,9 @@ test("controller: an automatic fold reaches the page with automatic, usage and w
     assert.equal(compaction!.automatic, true);
     assert.equal(compaction!.usage, 185_000);
     assert.equal(compaction!.window, 200_000);
-    assert.equal(compaction!.removed, 16, "17 older items became one summary");
+    // The request also carries the memory context snapshot appended to the transcript, so the
+    // last four kept messages begin one history item earlier: 18 older messages became one summary.
+    assert.equal(compaction!.removed, 17, "18 older items became one summary");
     assert.ok(String(compaction!.summary).startsWith(SUM_PREFIX), "the summary travels with it");
   } finally {
     running.hub.close();

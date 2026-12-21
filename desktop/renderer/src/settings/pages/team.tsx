@@ -16,6 +16,7 @@ import { Switch } from "@/components/motion/switch";
 import { api, type ProviderRow, type SavedTeamView, type TeamDefaultWorkerMode, type TeamSettings, type TeamWorkerSpec } from "@/api";
 import { TeamMemberFields } from "@/components/teams/team-member-fields";
 import { defaultRolePrompt, TEAM_DEFAULT_MODES, templateDescription, templateName } from "@/lib/team-ui";
+import { handleTabListKeyDown } from "@/lib/tabs-keyboard";
 import { ActionButton, Card, ConfirmButton, Empty, Field, Input, Row } from "../shared";
 import { useSettingsStrings } from "../use-settings-strings";
 
@@ -421,10 +422,13 @@ export function TeamPage() {
         {settingsSaved ? <p className="px-4 py-2 text-caption text-pen-green" data-testid="team-settings-saved">{t("teamSettingsSaved")}</p> : null}
       </Card>
 
-      <div role="tablist" aria-label={t("cardTeamTemplates")} className="flex items-center gap-1">
+      <div role="tablist" aria-label={t("cardTeamTemplates")} className="flex items-center gap-1" onKeyDown={handleTabListKeyDown}>
         <Button
           size="sm"
           variant={templateTab === "mine" ? "secondary" : "ghost"}
+          role="tab"
+          aria-selected={templateTab === "mine"}
+          tabIndex={templateTab === "mine" ? 0 : -1}
           data-testid="team-templates-tab-mine"
           onClick={() => setTemplateTab("mine")}
         >
@@ -433,6 +437,9 @@ export function TeamPage() {
         <Button
           size="sm"
           variant={templateTab === "builtin" ? "secondary" : "ghost"}
+          role="tab"
+          aria-selected={templateTab === "builtin"}
+          tabIndex={templateTab === "builtin" ? 0 : -1}
           data-testid="team-templates-tab-builtin"
           onClick={() => setTemplateTab("builtin")}
         >

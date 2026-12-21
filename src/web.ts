@@ -1,17 +1,43 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { BUILD_ID, startServer, VERSION } from "./server.js";
-import { nexonHome } from "./session.js";
-import { assertFileRestricted, atomicWriteJson, fileRestrictedWithin } from "./providers/store.js";
+import { nexonHome, withFileLock } from "./session.js";
+import {
+  assertFileRestricted,
+  atomicWriteJson,
+  fileRestrictedWithin,
+  withPrivateFileLock,
+} from "./providers/store.js";
 
 const webFile = (home: string) => path.join(home, "web.json");
 
-interface WebRecord {
+export interface WebRecord {
   url: string;
   pid: number;
   started: number;
+  /** Random per-start identity; distinguishes a reused PID from the daemon that wrote the record. */
+  startToken?: string;
+}
+
+/** A fresh identity for one daemon instance. */
+export function newStartToken(): string {
+  return crypto.randomBytes(16).toString("hex");
+}
+
+/** Whether a record names the same daemon instance as `identity`. Old records without a token are matched by pid. */
+export function isSameDaemonInstance(
+  record: WebRecord | null | undefined,
+  identity: { pid: number; startToken?: string },
+): boolean {
+  if (!record) return false;
+  if (Number(record.pid) !== identity.pid) return false;
+  if (typeof record.startToken === "string" && record.startToken !== "") {
+    return identity.startToken === record.startToken;
+  }
+  return true;
 }
 
 export interface WebRead {
@@ -30,8 +56,17 @@ function storedRecord(home: string): WebRecord | null {
   }
   try {
     const raw: unknown = JSON.parse(text);
-    if (!raw || typeof raw !== "object" || typeof (raw as WebRecord).url !== "string") return null;
-    return raw as WebRecord;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const row = raw as Record<string, unknown>;
+    if (typeof row.url !== "string") return null;
+    const record: WebRecord = {
+      url: row.url,
+      pid: typeof row.pid === "number" && Number.isFinite(row.pid) ? row.pid : 0,
+      started: typeof row.started === "number" && Number.isFinite(row.started) ? row.started : 0,
+    };
+    // Records written before startToken existed remain valid and are identified by pid alone.
+    if (typeof row.startToken === "string" && row.startToken !== "") record.startToken = row.startToken;
+    return record;
   } catch {
     return null;
   }
@@ -59,7 +94,7 @@ export function readWebRecord(home: string): WebRead {
 }
 
 /** Whether a server recorded in web.json still answers, and what build/busy state it reports. */
-async function alive(record: WebRecord): Promise<{ ok: boolean; busy: boolean; build: string }> {
+async function alive(record: WebRecord): Promise<{ ok: boolean; busy: boolean; build: string; startToken?: string }> {
   try {
     const url = new URL(record.url);
     const reply = await fetch(`${url.origin}/api/ping`, {
@@ -67,8 +102,13 @@ async function alive(record: WebRecord): Promise<{ ok: boolean; busy: boolean; b
       signal: AbortSignal.timeout(3000),
     });
     if (!reply.ok) return { ok: false, busy: false, build: "" };
-    const data = (await reply.json()) as { busy?: boolean; build?: unknown };
-    return { ok: true, busy: Boolean(data.busy), build: typeof data.build === "string" ? data.build : "" };
+    const data = (await reply.json()) as { busy?: boolean; build?: unknown; startToken?: unknown };
+    return {
+      ok: true,
+      busy: Boolean(data.busy),
+      build: typeof data.build === "string" ? data.build : "",
+      ...(typeof data.startToken === "string" && data.startToken !== "" ? { startToken: data.startToken } : {}),
+    };
   } catch {
     return { ok: false, busy: false, build: "" };
   }
@@ -93,9 +133,16 @@ async function retireDaemon(record: WebRecord): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   // Still answering after the polite request: end the recorded process so the fresh daemon does
-  // not run beside an old one that never let go of its port.
+  // not run beside an old one that never let go of its port. The ping carries the instance's
+  // startToken: a record whose PID was reused or edited must never signal an unrelated process.
   if (await listening(record)) {
-    try { process.kill(record.pid, "SIGTERM"); } catch { /* already gone */ }
+    const identity = await alive(record);
+    const sameInstance = identity.ok && (record.startToken
+      ? identity.startToken === record.startToken
+      : identity.startToken === undefined);
+    if (sameInstance) {
+      try { process.kill(record.pid, "SIGTERM"); } catch { /* already gone */ }
+    }
   }
 }
 
@@ -115,6 +162,8 @@ interface Background {
   started: boolean;
   /** The daemon process this call started, or the one recorded in web.json: the only process the caller may stop. */
   pid: number;
+  /** The recorded instance identity; absent for records written before startToken existed. */
+  startToken?: string;
 }
 
 /**
@@ -178,7 +227,13 @@ async function existingBackground(home: string): Promise<Background | null> {
   const running = await reusable(home, storedRecord(home));
   if (running.warning) process.stderr.write(running.warning + "\n");
   if (!running.record) return null;
-  return { url: running.record.url, stale: running.stale === true, started: false, pid: Number(running.record.pid) || 0 };
+  return {
+    url: running.record.url,
+    stale: running.stale === true,
+    started: false,
+    pid: Number(running.record.pid) || 0,
+    ...(running.record.startToken === undefined ? {} : { startToken: running.record.startToken }),
+  };
 }
 
 async function ensureBackground(): Promise<Background> {
@@ -191,12 +246,17 @@ async function ensureBackground(): Promise<Background> {
   // home folder could replace during this handshake. Its stderr is piped through as well: an ACL
   // failure on `web.json` is printed there, and swallowing it would turn a clear error into a
   // 45-second timeout.
+  const childEnv: NodeJS.ProcessEnv = { ...process.env, NEXON_HOME: home };
+  // `home` already names the active profile folder; letting the child see NEXON_PROFILE too would
+  // make it apply the profile a second time and write under `<home>/profiles/<name>`.
+  delete childEnv.NEXON_PROFILE;
   const child = spawn(run.command, run.args, {
     detached: true, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, cwd: process.cwd(),
-    env: { ...process.env, NEXON_HOME: home },
+    env: childEnv,
   });
   const daemonPid = child.pid ?? 0;
   let announced = "";
+  let announcedToken = "";
   let out = "";
   const readAnnouncement = (chunk: Buffer) => {
     out = (out + chunk.toString()).slice(0, 4_096);
@@ -204,8 +264,9 @@ async function ensureBackground(): Promise<Background> {
     const line = out.split("\n").find((candidate) => candidate.trim().startsWith("{"));
     if (line === undefined) return;
     try {
-      const url: unknown = (JSON.parse(line) as { url?: unknown }).url;
-      if (typeof url === "string") announced = url;
+      const parsed = JSON.parse(line) as { url?: unknown; startToken?: unknown };
+      if (typeof parsed.url === "string") announced = parsed.url;
+      if (typeof parsed.startToken === "string" && parsed.startToken !== "") announcedToken = parsed.startToken;
     } catch {
       // Not the address yet.
     }
@@ -234,7 +295,13 @@ async function ensureBackground(): Promise<Background> {
   while (Date.now() < deadline) {
     if (announced !== "" && (await alive({ url: announced, pid: daemonPid, started: 0 })).ok) {
       release();
-      return { url: announced, stale: false, started: true, pid: daemonPid };
+      return {
+        url: announced,
+        stale: false,
+        started: true,
+        pid: daemonPid,
+        ...(announcedToken === "" ? {} : { startToken: announcedToken }),
+      };
     }
     // A daemon that has exited cannot announce anything any more; waiting out the deadline would only
     // bury the reason it printed behind a timeout.
@@ -256,30 +323,37 @@ async function ensureBackground(): Promise<Background> {
  * Removes the record when it still belongs to this daemon. A file another process wrote is left
  * alone: stopping this process must never delete the address of a service that is still running.
  */
-export function removeWebRecord(home: string, pid: number = process.pid): void {
+export function removeWebRecord(home: string, pid: number = process.pid, startToken?: string): void {
   try {
-    const record = storedRecord(home);
-    if (record && Number(record.pid) !== pid) return;
-    fs.unlinkSync(webFile(home));
+    const file = webFile(home);
+    if (!fs.existsSync(file)) return;
+    withFileLock(file, () => {
+      const record = storedRecord(home);
+      if (record && !isSameDaemonInstance(record, { pid, startToken })) return;
+      fs.unlinkSync(file);
+    });
   } catch {
     // Already gone, or written by somebody else.
   }
 }
 
 /** Write `web.json` with its ACL applied before the token is written. Exported for tests. */
-export function writeWebRecord(home: string, url: string): void {
-  const record: WebRecord = { url, pid: process.pid, started: Date.now() };
+export function writeWebRecord(home: string, url: string, startToken: string = newStartToken()): WebRecord {
+  const record: WebRecord = { url, pid: process.pid, started: Date.now(), startToken };
   const file = webFile(home);
   // The address carries the token: the temp file is created EMPTY, its ACL is tightened, and only
   // then is the token written, so plaintext never exists under an inherited ACL. On POSIX the mode
   // is applied by `open`. A file that cannot be protected is never renamed into place.
   try {
-    atomicWriteJson(file, record, 0o600, { secureWindows: true });
+    withPrivateFileLock(file, () => {
+      atomicWriteJson(file, record, 0o600, { secureWindows: true, privateDirectory: true });
+    });
   } catch (err) {
     throw new Error(
       `cannot protect ${file}, which carries the local service token: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
+  return record;
 }
 
 /**
@@ -320,9 +394,10 @@ export async function runWeb(args: string[]): Promise<void> {
         process.exit(process.exitCode ?? 0);
       }
       let running: Awaited<ReturnType<typeof startServer>> | null = null;
+      const startToken = newStartToken();
       try {
-        running = await startServer({ port: 0 });
-        writeWebRecord(home, running.url);
+        running = await startServer({ port: 0, startToken });
+        writeWebRecord(home, running.url, startToken);
       } catch (err) {
         if (running) {
           running.hub.close();
@@ -332,9 +407,15 @@ export async function runWeb(args: string[]): Promise<void> {
         process.exitCode = 1;
         return;
       }
-      const started: Background = { url: running.url, stale: false, started: true, pid: process.pid };
+      const started: Background = {
+        url: running.url,
+        stale: false,
+        started: true,
+        pid: process.pid,
+        startToken,
+      };
       await new Promise<void>((resolve) => process.stdout.write(JSON.stringify(started) + "\n", () => resolve()));
-      keepServing(running, home, { watchParent: true });
+      keepServing(running, home, { watchParent: true, startToken });
       return;
     }
     let service: Background;
@@ -354,10 +435,12 @@ export async function runWeb(args: string[]): Promise<void> {
     return;
   }
   const port = Number(value("--port") || 0) || 0;
+  const home = nexonHome();
+  const startToken = newStartToken();
   let running: Awaited<ReturnType<typeof startServer>> | null = null;
   try {
-    running = await startServer({ port });
-    writeWebRecord(nexonHome(), running.url);
+    running = await startServer({ port, startToken });
+    writeWebRecord(home, running.url, startToken);
   } catch (err) {
     if (running) {
       running.hub.close();
@@ -368,7 +451,7 @@ export async function runWeb(args: string[]): Promise<void> {
     return;
   }
   if (!running) return;
-  const record = { url: running.url, version: VERSION };
+  const record = { url: running.url, version: VERSION, startToken };
   if (flag("--daemon") || flag("--json")) {
     process.stdout.write(JSON.stringify(record) + "\n");
     if (flag("--daemon")) {
@@ -390,7 +473,7 @@ export async function runWeb(args: string[]): Promise<void> {
     }
   }
 
-  keepServing(running, nexonHome(), { watchParent: flag("--exit-with-parent") });
+  keepServing(running, home, { watchParent: flag("--exit-with-parent"), startToken });
 }
 
 /**
@@ -400,14 +483,14 @@ export async function runWeb(args: string[]): Promise<void> {
 function keepServing(
   running: Awaited<ReturnType<typeof startServer>>,
   home: string,
-  opts: { watchParent?: boolean } = {},
+  opts: { watchParent?: boolean; startToken?: string } = {},
 ): void {
   let stopped = false;
   const stop = () => {
     if (stopped) return;
     stopped = true;
     clearInterval(idle);
-    removeWebRecord(home, process.pid);
+    removeWebRecord(home, process.pid, opts.startToken);
     // Close the hub first (background tasks, terminals, the computer helper and MCP children), then
     // the listener. The old path exited on the HTTP callback before MCP transports finished
     // closing, which could leave their child processes behind.

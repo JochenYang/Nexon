@@ -1,5 +1,5 @@
 import http from "node:http";
-import { isBackgroundTaskId } from "./tasks.js";
+import { isBackgroundTaskId, TASK_ID_PATTERN, type BackgroundTaskRecord } from "./tasks.js";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -7,10 +7,20 @@ import crypto from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
-  SessionStore, atomicWriteJson, checkWorkdirPath, loadSettings, saveSettings, nexonHome, isQuarantined, isTrusted,
-  isScratch, sameFolder, trustFolder, withFileLock, disabledTools, enabledSkills, canonicalPath,
+  SessionStore, atomicWriteJson, checkWorkdirPath, loadSettings, loadEffectiveSettings, saveSettings, nexonHome, isQuarantined, isTrusted,
+  isScratch, sameFolder, trustFolder, withFileLock, disabledTools, enabledSkills, canonicalPath, clearProjectSettingOverride,
 } from "./session.js";
+import { validateSettingValue } from "./settings-schema.js";
 import { createSideSession, forkSession, ForkError } from "./fork.js";
+import { branchOriginOf, buildSessionTree, setSessionBranchLabel, type BranchOrigin, type SessionTreeProjection } from "./branch-tree.js";
+import {
+  compareBackgroundWork, projectBackgroundWork, summarizeBackgroundWork,
+  type BackgroundWorkItem, type BackgroundWorkSummary,
+} from "./background-work.js";
+import {
+  WorklineError, addSpaceArtifact, addSpaceSession, createSpace, getSpaceContext, listSpaceArtifacts,
+  listSpaces, removeSpaceArtifact, removeSpaceSession, spaceBundle, updateSpace, writeSpaceContext,
+} from "./workline.js";
 import { Transcript } from "./transcript.js";
 import { overlapMessage, workdirOverlapsHome } from "./unattended.js";
 import { MemoryStore, MemoryError } from "./memory.js";
@@ -25,7 +35,7 @@ import { AutomationManager, AutomationError } from "./automations.js";
 import { SessionController, formatScheduledRunContext, gitRoot } from "./controller.js";
 import { aggregateUsage, normalizeUsageRange } from "./usage.js";
 import { TeamService } from "./team-service.js";
-import { TeamError, type TeamLink } from "./team.js";
+import { TeamError, readTeamStore, type TeamLink } from "./team.js";
 import { readGlobalInstructions, updateGlobalInstructions } from "./instructions.js";
 import { Terminal } from "./terminal.js";
 import { PtyTerminal, listShells, ptyAvailable, type TerminalListener } from "./pty.js";
@@ -34,11 +44,12 @@ import { insideRoot } from "./boundary.js";
 import { closeComputerHelper } from "./computer.js";
 import { McpRegistry, maskedServerConfig, readMcpConfig, mergeServerConfig, parseServerConfig, readMcpConfigFile, serverConfigEntry, updateUserMcpConfig, userMcpFile, DISABLED_SERVER_REASON, type McpTool } from "./mcp.js";
 import { networkAllowlist } from "./policy.js";
-import { SUBAGENT_ID } from "./subagent-runs.js";
+import { SUBAGENT_ID, readRuns, summaryOf, type SubagentSummary } from "./subagent-runs.js";
 import { searchSessions } from "./search.js";
 import { fileIndexFor } from "./file-index.js";
 import { listSkills, skillListPayload } from "./skills.js";
-import { listCommands } from "./commands.js";
+import { expandCommandTemplate, listCommands } from "./commands.js";
+import { buildCommandCatalog, queryCommandCatalog } from "./command-catalog.js";
 import { listHooks, readHookSpecs, readUserHookRows, validateHookRows, writeUserHookRows } from "./hooks.js";
 import { parsePermissionRules, storedPermissionRules } from "./permission-rules.js";
 import { parseToolPolicies } from "./tool-policies.js";
@@ -409,6 +420,8 @@ export interface ServerOptions {
   browserFetch?: typeof fetch;
   /** The user's home folder scanned for other agents' configs; defaults to os.homedir(). */
   userHome?: string;
+  /** Per-start identity returned by /api/ping so a recorded daemon can be killed only while it is that instance. */
+  startToken?: string;
 }
 
 interface SessionRow {
@@ -428,6 +441,8 @@ interface SessionRow {
   kind?: "assistant";
   /** Team membership link, when this session is a Lead or Worker. */
   team?: TeamLink;
+  /** Fork/side origin and label, when this conversation is a branch. */
+  branch_origin?: BranchOrigin;
 }
 
 function projectsFile(home: string): string {
@@ -546,6 +561,7 @@ export class WebHub {
   readonly token = crypto.randomBytes(24).toString("hex");
   readonly started = Date.now();
   readonly build = BUILD_ID;
+  readonly startToken: string | undefined;
   readonly webDir: string;
   private controllers = new Map<string, SessionController>();
   private readonly controllerLastUsed = new Map<string, number>();
@@ -618,6 +634,7 @@ export class WebHub {
 
   constructor(opts: ServerOptions = {}) {
     this.store = opts.store ?? new SessionStore();
+    this.startToken = typeof opts.startToken === "string" && opts.startToken !== "" ? opts.startToken : undefined;
     this.userHome = opts.userHome ?? os.homedir();
     this.provider = opts.provider;
     this.pluginClone = opts.pluginClone;
@@ -1251,6 +1268,7 @@ export class WebHub {
       archived: Boolean(record.archived),
       ...(record.kind === "assistant" ? { kind: "assistant" as const } : {}),
       ...(record.team ? { team: record.team } : {}),
+      ...(branchOriginOf(record) ? { branch_origin: branchOriginOf(record)! } : {}),
     };
   }
 
@@ -1270,6 +1288,141 @@ export class WebHub {
   /** The hidden side branch opened beside this conversation, when one exists. */
   sideSessionId(parentId: string): string | null {
     return this.store.list().find((record) => record.kind === "side" && record.side_of === parentId)?.id ?? null;
+  }
+
+  /** Read-only session tree projection: roots, forks, side branches, labels and previews. */
+  sessionTree(): SessionTreeProjection {
+    return buildSessionTree(this.store);
+  }
+
+  /** Set or clear a branch label on one session record, keeping the shared field in `patch`. */
+  setBranchLabel(id: string, label: unknown): ReturnType<typeof setSessionBranchLabel> {
+    const result = setSessionBranchLabel(this.store, id, label);
+    if (result.ok) {
+      const controller = this.controllers.get(id);
+      if (controller) controller.notifyState();
+    }
+    return result;
+  }
+
+  /**
+   * Background work for one session, including the Workers of a team it leads or belongs to.
+   * Opens the controller the same way the session routes do so task and sub-agent state is live.
+   */
+  backgroundWork(sessionId: string): { items: BackgroundWorkItem[]; counts: BackgroundWorkSummary } {
+    const controller = this.controller(sessionId);
+    const components = this.backgroundComponents(sessionId, controller);
+    const read = readTeamStore(this.store.home);
+    const teams = read.error ? [] : read.data.teams;
+    const reports = read.error ? [] : read.data.reports;
+    const relevantTeams = teams.filter((team) =>
+      team.lead_session_id === sessionId
+      || team.workers.some((worker) => worker.session_id === sessionId));
+    const items = projectBackgroundWork({
+      sessionId,
+      tasks: components.tasks,
+      subagents: components.subagents,
+      teams: relevantTeams,
+      reports,
+      unread: controller ? controller.unreadWorkIds() : [],
+    });
+    return { items, counts: summarizeBackgroundWork(items) };
+  }
+
+  /** Background work across every session, including all teams, for the global work panel. */
+  allBackgroundWork(): { items: BackgroundWorkItem[]; counts: BackgroundWorkSummary } {
+    const read = readTeamStore(this.store.home);
+    const teams = read.error ? [] : read.data.teams;
+    const reports = read.error ? [] : read.data.reports;
+    const unread = new Set<string>();
+    const items: BackgroundWorkItem[] = [];
+    for (const record of this.store.list()) {
+      const controller = this.controllers.get(record.id) ?? null;
+      const components = this.backgroundComponents(record.id, controller);
+      const sessionUnread = controller ? controller.unreadWorkIds() : [];
+      for (const id of sessionUnread) unread.add(id);
+      items.push(...projectBackgroundWork({
+        sessionId: record.id,
+        tasks: components.tasks,
+        subagents: components.subagents,
+        unread: sessionUnread,
+      }));
+    }
+    items.push(...projectBackgroundWork({ teams, reports, unread }));
+    const sorted = items.sort(compareBackgroundWork);
+    return { items: sorted, counts: summarizeBackgroundWork(sorted) };
+  }
+
+  /**
+   * The user's stop across background work: the session's tasks and sub-agents plus every Worker
+   * of a team the session leads or belongs to. Stopped results stay unread; notices are suppressed
+   * by the existing stopped-task and stopped-sub-agent paths.
+   */
+  async stopBackgroundWork(sessionId: string): Promise<{
+    ok: true;
+    stopped: { tasks: string[]; workers: string[]; subagents: string[] };
+    unread: string[];
+  }> {
+    const controller = this.controller(sessionId);
+    if (!controller) {
+      return { ok: true, stopped: { tasks: [], workers: [], subagents: [] }, unread: [] };
+    }
+    const own = await controller.stopBackgroundWork();
+    const workers: string[] = [];
+    const team = this.teams.activeTeamFor(sessionId);
+    if (team) {
+      for (const worker of team.workers) {
+        if (worker.session_id === sessionId) continue;
+        const workerController = this.controllers.get(worker.session_id) ?? null;
+        if (!workerController || !workerController.busy) continue;
+        workerController.interrupt();
+        workers.push(worker.session_id);
+      }
+    }
+    const stopped = [...own.tasks, ...own.subagents, ...workers];
+    const unread = controller.markWorkUnread(stopped);
+    return {
+      ok: true,
+      stopped: { tasks: own.tasks, workers, subagents: own.subagents },
+      unread: unread.length ? unread : stopped,
+    };
+  }
+
+  /** Acknowledge unread background work for one session. */
+  markBackgroundWorkRead(sessionId: string, ids?: readonly string[]): { ok: boolean; removed: string[] } {
+    const controller = this.controller(sessionId);
+    if (!controller) return { ok: false, removed: [] };
+    return { ok: true, removed: controller.markWorkRead(ids) };
+  }
+
+  /** Task and sub-agent components for a session, read from disk when no controller is open. */
+  private backgroundComponents(sessionId: string, controller: SessionController | null): {
+    tasks: BackgroundTaskRecord[];
+    subagents: SubagentSummary[];
+  } {
+    if (controller) {
+      return { tasks: controller.taskList(), subagents: controller.subagentSummaries() };
+    }
+    const dir = this.store.dir(sessionId);
+    const subagents = readRuns(path.join(dir, "log", "subagents")).map(summaryOf);
+    const tasks: BackgroundTaskRecord[] = [];
+    try {
+      const raw: unknown = JSON.parse(fs.readFileSync(path.join(dir, "log", "tasks", "index.json"), "utf8"));
+      if (Array.isArray(raw)) {
+        for (const row of raw) {
+          if (!row || typeof row !== "object" || Array.isArray(row)) continue;
+          const record = row as BackgroundTaskRecord;
+          if (typeof record.id !== "string" || !TASK_ID_PATTERN.test(record.id)) continue;
+          // A task recorded as running that this process did not start is gone with its old service.
+          tasks.push(record.status === "running"
+            ? { ...record, status: "interrupted", endedAt: record.endedAt ?? Date.now() }
+            : record);
+        }
+      }
+    } catch {
+      // No task index yet.
+    }
+    return { tasks, subagents };
   }
 
   private projectRows(cwd: string | null): { path: string | null; name: string; missing: boolean; sessions: SessionRow[]; count: number; archived: number } {
@@ -1303,6 +1456,8 @@ export class WebHub {
       cwd,
       no_project: { path: null, name: "No project", missing: false, sessions: noProject.sessions, count: noProject.count, archived: noProject.archived },
       home: os.homedir(),
+      /** Session records in read-only recovery (corrupt/newer info.json), with backup paths. */
+      storage_diagnostics: this.store.storageDiagnostics(),
       sessions: cwd === null ? noProject.sessions : this.projectRows(cwd).sessions,
       model: cfg.model,
       reasoning_effort: "",
@@ -1321,7 +1476,8 @@ export class WebHub {
   }
 
   settings(): Record<string, unknown> {
-    const s = loadSettings(this.store.home);
+    const effective = loadEffectiveSettings(this.cwd, this.store.home);
+    const s = effective.values;
     const media = resolveMediaLimits(s as unknown as Record<string, unknown>);
     const cfg = currentConfig(this.cwd, this.store.home);
     // A corrupt providers file must not take the whole settings page down: the
@@ -1482,6 +1638,8 @@ export class WebHub {
       instructions: null,
       home: this.store.home,
       version: VERSION,
+      settings_sources: effective.sources,
+      settings_diagnostics: effective.diagnostics,
       paths: {
         // The kernel's real configuration file is `config.json`, not the page's `settings.json`.
         config: path.join(this.store.home, "config.json"),
@@ -1815,6 +1973,19 @@ function json(res: http.ServerResponse, status: number, body: unknown): void {
 function text(res: http.ServerResponse, status: number, body: string, type = "text/plain; charset=utf-8", headers: Record<string, string> = {}): void {
   res.writeHead(status, { "Content-Type": type, "Cache-Control": "no-store", ...headers });
   res.end(body);
+}
+
+/** Run one workline handler and map its typed error to the stable API error shape. */
+function worklineReply(res: http.ServerResponse, fn: () => unknown): void {
+  try {
+    json(res, 200, fn());
+  } catch (err) {
+    if (err instanceof WorklineError) {
+      json(res, err.status, { ok: false, error: err.message, code: err.code, ...err.extra });
+      return;
+    }
+    throw err;
+  }
 }
 
 /** The Host header of a request this service should accept: loopback on either supported name. */
@@ -2333,13 +2504,33 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   }
   if (parts.join("/") === "api/boot.js") return text(res, 200, bootScript(hub), "text/javascript; charset=utf-8");
   if (parts.join("/") === "api/ping") {
-    return json(res, 200, { build: hub.build, version: VERSION, busy: hub.busy(), pid: process.pid });
+    return json(res, 200, {
+      build: hub.build,
+      version: VERSION,
+      busy: hub.busy(),
+      pid: process.pid,
+      ...(hub.startToken ? { startToken: hub.startToken } : {}),
+    });
   }
   if (parts.join("/") === "api/state") {
     const cwd = q.get("no_project") === "1" ? null : q.get("cwd");
     return json(res, 200, hub.overview(cwd));
   }
   if (parts.join("/") === "api/archived") return json(res, 200, { sessions: hub.archived() });
+  if (parts.join("/") === "api/session-tree") return json(res, 200, hub.sessionTree());
+  if (parts.join("/") === "api/background-work") return json(res, 200, hub.allBackgroundWork());
+  // Spaces / worklines: list, one bundle, context, and the deliverable Library.
+  if (parts[0] === "api" && parts[1] === "spaces") {
+    if (parts.length === 2) return worklineReply(res, () => ({ spaces: listSpaces(hub.store.home) }));
+    const spaceId = decodeSegment(parts[2]) ?? "";
+    if (parts.length === 3) return worklineReply(res, () => spaceBundle(hub.store.home, spaceId));
+    if (parts.length === 4 && parts[3] === "context") {
+      return worklineReply(res, () => ({ context: getSpaceContext(hub.store.home, spaceId) }));
+    }
+    if (parts.length === 4 && parts[3] === "artifacts") {
+      return worklineReply(res, () => ({ space_id: spaceId, artifacts: listSpaceArtifacts(hub.store.home, spaceId) }));
+    }
+  }
   if (parts.join("/") === "api/usage") {
     return json(
       res,
@@ -2612,6 +2803,17 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
     const cwd = q.get("cwd") ?? hub.cwd;
     return json(res, 200, { commands: listCommands({ cwd, home: hub.store.home, trusted: isTrusted(cwd, hub.store.home) }) });
   }
+  // The shared command/action catalog: commands with argument hints and side-branch visibility,
+  // actions with their conditions, narrowed by mode and free text. Slash surfaces read this.
+  if (parts.join("/") === "api/command-catalog") {
+    const sessionId = q.get("session") ?? "";
+    const record = sessionId ? hub.store.get(sessionId) : null;
+    const cwd = q.get("cwd") ?? record?.cwd ?? hub.cwd;
+    const mode = q.get("mode") === "side" ? "side" as const : "session" as const;
+    const text = q.get("text") ?? "";
+    const catalog = buildCommandCatalog(listCommands({ cwd, home: hub.store.home, trusted: isTrusted(cwd, hub.store.home) }));
+    return json(res, 200, { catalog: queryCommandCatalog(catalog, { mode, text }) });
+  }
   if (parts.join("/") === "api/search") {
     const needle = q.get("q") ?? "";
     return json(res, 200, {
@@ -2632,7 +2834,12 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
     // The read carries what a running turn has produced so far, and the number of the last event
     // it covers, so the page can go on from it without losing or repeating a piece.
     const read = c.conversation();
-    return json(res, 200, { state: c.state(), history: read.events, seq: read.seq });
+    return json(res, 200, {
+      state: c.state(),
+      history: read.events,
+      seq: read.seq,
+      branch_origin: branchOriginOf(hub.store.get(parts[2])),
+    });
   }
   if (parts[0] === "api" && parts[1] === "sessions" && parts[3] === "events" && parts.length === 4) {
     const id = parts[2];
@@ -2766,6 +2973,7 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   }
   if (parts[0] === "api" && parts[1] === "sessions" && parts.length === 4) {
     const action = parts[3];
+    if (action === "background-work") { session(parts[2]); return json(res, 200, hub.backgroundWork(parts[2])); }
     const c = session(parts[2]);
     if (action === "skills") return json(res, 200, c.skillPayload());
     if (action === "commands") return json(res, 200, { commands: c.commandList() });
@@ -2813,6 +3021,48 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     }
     return value;
   };
+
+  // Spaces / worklines: create, update, session membership and the deliverable Library.
+  if (parts[0] === "api" && parts[1] === "spaces") {
+    if (parts.length === 2) {
+      return worklineReply(res, () => ({ space: createSpace(hub.store.home, data) }));
+    }
+    const spaceId = decodeSegment(parts[2]) ?? "";
+    if (parts.length === 4 && parts[3] === "update") {
+      return worklineReply(res, () => ({ space: updateSpace(hub.store.home, spaceId, data) }));
+    }
+    if (parts.length === 5 && parts[3] === "sessions" && parts[4] === "add") {
+      return worklineReply(res, () => ({ ...addSpaceSession(hub.store.home, spaceId, data.session_id), session_id: data.session_id }));
+    }
+    if (parts.length === 5 && parts[3] === "sessions" && parts[4] === "remove") {
+      return worklineReply(res, () => ({ ...removeSpaceSession(hub.store.home, spaceId, data.session_id), session_id: data.session_id }));
+    }
+    if (parts.length === 5 && parts[3] === "artifacts" && parts[4] === "add") {
+      return worklineReply(res, () => addSpaceArtifact(hub.store.home, spaceId, data));
+    }
+    if (parts.length === 5 && parts[3] === "artifacts" && parts[4] === "remove") {
+      return worklineReply(res, () => removeSpaceArtifact(hub.store.home, spaceId, data.artifact_id));
+    }
+    return json(res, 404, { error: "Not found." });
+  }
+
+  // The user's stop across background work (tasks, Workers and sub-agents), and unread ack.
+  if (parts[0] === "api" && parts[1] === "sessions" && parts.length === 5 && parts[3] === "background-work") {
+    const id = parts[2];
+    session(id);
+    if (parts[4] === "stop") {
+      const result = await hub.stopBackgroundWork(id);
+      return json(res, 200, result);
+    }
+    if (parts[4] === "read") {
+      if (data.ids !== undefined && (!Array.isArray(data.ids) || data.ids.some((row) => typeof row !== "string"))) {
+        return json(res, 400, { ok: false, code: "background-invalid", error: "ids must be an array of strings." });
+      }
+      const result = hub.markBackgroundWorkRead(id, Array.isArray(data.ids) ? data.ids as string[] : undefined);
+      return json(res, 200, result);
+    }
+    return json(res, 404, { error: "Not found." });
+  }
 
   if (parts.join("/") === "api/teams/templates/import") {
     try {
@@ -3566,6 +3816,11 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     if (key === "reasoning_effort" && value !== null && (typeof value !== "string" || !isReasoningChoice(value))) {
       return json(res, 400, { error: `The default reasoning effort must be one of ${REASONING_EFFORTS.join(", ")}, off, or null.` });
     }
+    // Every remaining generic write is checked against the shared settings schema before it lands.
+    if (value !== null) {
+      const invalid = validateSettingValue(key, value);
+      if (invalid) return json(res, 400, { error: invalid });
+    }
     // "Model default" is a choice, not "no choice": for the reasoning effort it is stored as an
     // empty value so a new conversation does not fall back to the level `config.json` names.
     saveSettings({ [key]: key === "reasoning_effort" && value === null ? "" : value }, hub.store.home);
@@ -4096,6 +4351,14 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
         : { title, titleLocked: false, titleNamed: false, titleAttempts: 0 });
       return json(res, 200, { state: c.state() });
     }
+    if (action === "branch-label") {
+      if (!("label" in data)) {
+        return json(res, 400, { ok: false, code: "branch-label-invalid", error: "A label (text or null) is required." });
+      }
+      const result = hub.setBranchLabel(parts[2], data.label);
+      if (!result.ok) return json(res, result.status, { ok: false, code: result.code, error: result.error });
+      return json(res, 200, { ok: true, id: parts[2], branch_origin: result.branch_origin });
+    }
     if (action === "flag") {
       const name = String(data.name ?? "");
       if (!["pinned", "archived"].includes(name)) return json(res, 400, { error: "A session is pinned or archived." });
@@ -4182,8 +4445,24 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     }
     if (action === "rewind-preview") {
       const id = typeof data.id === "string" ? data.id : "";
-      if (!id) return json(res, 400, { ok: false, id: "", restored: [], removed: [], changes: [], code: "rewind-invalid", error: "A checkpoint id is required." });
-      const result = await c.rewindPreview(id);
+      const emptyConversation = { ok: false, n: null, removed_messages: 0, removed_user_messages: 0 };
+      if (!id) {
+        return json(res, 400, {
+          ok: false, id: "", restored: [], removed: [], changes: [], conversation: emptyConversation,
+          code: "rewind-invalid", error: "A checkpoint id is required.",
+        });
+      }
+      let scope: "conversation" | "files" | "both" | "retract" | undefined;
+      if (data.scope !== undefined) {
+        if (data.scope !== "conversation" && data.scope !== "files" && data.scope !== "both" && data.scope !== "retract") {
+          return json(res, 400, {
+            ok: false, id, restored: [], removed: [], changes: [], conversation: emptyConversation,
+            code: "rewind-invalid", error: "Rewind scope must be 'conversation', 'files' or 'both'.",
+          });
+        }
+        scope = data.scope;
+      }
+      const result = await c.rewindPreview(id, scope ? { scope } : {});
       return json(res, result.ok ? 200 : 400, result);
     }
     if (action === "rewind") {
@@ -4201,11 +4480,21 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
         }
         expected = { restored, removed };
       }
-      const mode = data.mode === undefined ? undefined : data.mode === "files" || data.mode === "retract" ? data.mode : null;
-      if (mode === null) {
-        return json(res, 400, { ok: false, restored: [], removed: [], code: "rewind-invalid", error: "Rewind mode must be 'files' or 'retract'." });
+      const rawScope = data.scope !== undefined ? data.scope : data.mode;
+      let scope: "conversation" | "files" | "both" | "retract" | undefined;
+      if (rawScope !== undefined) {
+        if (rawScope !== "conversation" && rawScope !== "files" && rawScope !== "both" && rawScope !== "retract") {
+          return json(res, 400, {
+            ok: false, restored: [], removed: [], code: "rewind-invalid",
+            error: "Rewind scope must be 'conversation', 'files' or 'both'.",
+          });
+        }
+        scope = rawScope;
       }
-      const result = await c.rewind(id, { ...(expected ? { expect: expected } : {}), ...(mode ? { mode } : {}) });
+      const result = await c.rewind(id, {
+        ...(expected ? { expect: expected } : {}),
+        ...(scope ? { scope } : {}),
+      });
       return json(res, result.ok ? 200 : 400, result);
     }
     if (action === "retract" || action === "retract-preview") {
@@ -4403,6 +4692,20 @@ async function put(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   if (parts.join("/") === "api/hooks") {
     return json(res, 200, putUserHooks(hub, data));
   }
+  if (parts.join("/") === "api/command-preview") {
+    const name = typeof data.name === "string" ? data.name.trim().replace(/^\//, "") : "";
+    const args = typeof data.args === "string" ? data.args : "";
+    const cwd = typeof data.cwd === "string" && data.cwd ? data.cwd : hub.cwd;
+    if (!name) return json(res, 400, { text: "", error: "A command name is required." });
+    const command = listCommands({ cwd, home: hub.store.home, trusted: isTrusted(cwd, hub.store.home) })
+      .find((row) => row.name === name);
+    if (!command) return json(res, 404, { text: "", error: "No such command." });
+    if (!command.body.trim() || command.error) {
+      return json(res, 200, { text: "", error: command.error ?? "This command has no template body to expand." });
+    }
+    const expanded = expandCommandTemplate(command.body, args);
+    return json(res, 200, { text: expanded.text, ...(expanded.error ? { error: expanded.error } : {}) });
+  }
   if (parts.join("/") === "api/permission-rules") {
     try {
       const rules = parsePermissionRules(data.rules);
@@ -4412,11 +4715,26 @@ async function put(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
       return json(res, 400, { error: error instanceof Error ? error.message : String(error) });
     }
   }
+  if (parts[0] === "api" && parts[1] === "spaces" && parts.length === 4 && parts[3] === "context") {
+    const spaceId = decodeSegment(parts[2]) ?? "";
+    return worklineReply(res, () => ({ context: writeSpaceContext(hub.store.home, spaceId, data) }));
+  }
   json(res, 404, { error: "Not found." });
 }
 
 /** DELETE carries its target in the JSON body, like POST does. */
 async function del(req: http.IncomingMessage, res: http.ServerResponse, hub: WebHub, url: URL, parts: string[]): Promise<void> {
+  // Restore inheritance for one setting a trusted folder overrode: removes the key from that
+  // folder's `.nexon/settings.json` and answers the freshly merged settings.
+  if (parts.join("/") === "api/settings/override") {
+    const data = await bodyOf(req);
+    const key = typeof data.key === "string" ? data.key : "";
+    const cwd = typeof data.cwd === "string" && data.cwd ? data.cwd : hub.cwd;
+    if (!key) return json(res, 400, { ok: false, error: "A setting key is required." });
+    const result = clearProjectSettingOverride(cwd, hub.store.home, key);
+    if (!result.ok) return json(res, 400, { ok: false, error: result.error });
+    return json(res, 200, { ok: true, removed: result.removed, settings: hub.settings() });
+  }
   // Remove exactly one key from a built-in engine's list. The id came from the status read, so
   // the page can delete a specific key without ever having seen it.
   if (parts.join("/") === "api/search-engine-key") {

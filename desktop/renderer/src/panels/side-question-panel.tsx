@@ -53,10 +53,7 @@ import { Textarea } from "@/components/motion/textarea";
 import { TextShimmer } from "@/components/motion/text-shimmer";
 import { cn } from "@/lib/utils";
 
-/** The built-in commands a branch is not offered: they run a conversation, not a question. */
-const LEFT_OUT = new Set(["team", "goal", "compact", "init", "worktree"]);
-
-interface CommandRow { name: string; description: string; source?: string }
+interface CommandRow { name: string; description: string; argumentHint?: string; source?: string }
 interface SkillRow { name: string; description: string; source?: string }
 
 type Translate = ReturnType<typeof useI18n>["t"];
@@ -325,10 +322,13 @@ export function SideQuestionPanel({
   useEffect(() => {
     if (!slashOpen || listsLoaded.current) return;
     listsLoaded.current = true;
-    void api.commands(sessionId)
-      .then((data) => setCommands(data.commands
-        .filter((row) => !(row.source === "builtin" && LEFT_OUT.has(row.name)))
-        .map((row) => ({ name: row.name, description: row.description || row.argumentHint || "", source: row.source }))))
+    // The side-branch view of the shared catalog: the same metadata the main slash panel uses,
+    // already narrowed to the commands a branch may offer (read/search/inspect only).
+    void api.commandCatalog({ session: sessionId, mode: "side" })
+      .then((data) => setCommands(data.catalog.commands.map((row) => ({
+        name: row.name, description: row.description || row.argumentHint || "",
+        ...(row.argumentHint ? { argumentHint: row.argumentHint } : {}), source: row.source,
+      }))))
       .catch(() => setCommands([]));
     void api.skills(sessionId)
       .then((data) => setSkills(data.skills

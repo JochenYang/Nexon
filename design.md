@@ -179,8 +179,8 @@ Nexon 是一个「把判断还给模型、把决权留给人」的个人智能�
 ## 3. Typography
 
 - **字体栈**
-  - UI：`'Geist Variable', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif`
-  - 标题/品牌：`'Noto Serif SC', 'Source Han Serif SC', Georgia, 'Times New Roman', serif`
+  - UI：`'MiSans Latin', 'MiSans', 'Geist Variable', sans-serif`（MiSans 随应用打包，为唯一 UI 字体来源；见 `desktop/NOTICE.md`）
+  - 标题/品牌：`'Noto Serif SC', 'Source Han Serif SC', Georgia, 'Times New Roman', serif`（`--font-serif`）
   - 等宽（代码、命令、路径、ID、版本号）：`ui-monospace, 'SF Mono', 'Cascadia Mono', Menlo, Consolas, monospace`
 - **字阶**（基准 14px，公比 ≈1.2，禁止档外字号）
 
@@ -196,7 +196,7 @@ Nexon 是一个「把判断还给模型、把决权留给人」的个人智能�
 - **中文排版**：中文正文行高 1.6（高于西文 1.5）；中西文与数字之间不手动打空格；全角标点用于中文语境。
 - **数字**：计数、token 用量、耗时、Git 增删行数使用 `tabular-nums`。
 - **截断**：每个文本容器必须声明策略——单行省略（`truncate`）、多行上限（`line-clamp-N`）、或换行扩展；截断必须有全文入口（悬停 title 仅作兜底）。
-- **加载**：`Geist Variable` 走 `font-display: swap`；中文不引入 Web 字体（系统字体优先）。
+- **加载**：`MiSans` 走 `font-display: swap`；中文不引入 Web 字体（系统字体优先）。
 
 ---
 
@@ -362,7 +362,7 @@ Nexon 是一个「把判断还给模型、把决权留给人」的个人智能�
 
 - **层级**：页面 H1 = 线程标题（`title`）；H2 = 面板标题（`subtitle`）；H3 = 卡片标题（`body` + medium）。全页层级数 ≤3。
 - **间距节奏**：线程头 `space-4` 内边距；消息流 `space-3` 间距；面板 `space-3` 内边距；Section 间距（`space-6`）> Section 内元素间距（`space-2`）。
-- **空态**：只有品牌标记 + 一条 slogan（`display` + `body`），无重复标题；空态不放插画。
+- **空态**：只有品牌标记 + 一条 slogan（`display` + `body`）+ 三条原则，无重复标题；空态不放插画；尚未配置供应商时在原则下方补一条配置入口（说明 + 主按钮），配置完成后消失。
 - **加载**：会话列表用骨架行；消息流用 `thinking-shimmer`；面板用 `loader`。
 - **错误**：会话不存在、文件夹不可读、Git 不可用 → 就地一行错误（`feedback-error` + 图标 + 文字 + 重试动作），不弹模态。
 - **响应式**：最小宽度 420px；<900px 时侧栏默认收起、侧面板覆盖主区（Drawer）；不出现意外横向滚动。
@@ -374,7 +374,7 @@ Nexon 是一个「把判断还给模型、把决权留给人」的个人智能�
 | 侧栏 | 有会话 / 无会话 / 搜索无结果 / 会话运行中 / 已置顶 / 已归档 |
 | 线程 | 空态 / 流式中 / 等待审批 / 工具运行中 / 工具失败 / 被拒绝 / 回合结束 / 已中断 / 上下文已压缩 |
 | Composer | 空 / 有草稿 / 发送中 / 回合中（可排队）/ 禁用 |
-| 设置 | 四个分区 / 语言切换即时生效 / 模型保存成功与失败 / 只读项（API 地址、密钥变量） |
+| 设置 | 五个分区、25 个页面 / 侧栏当前项可见 / 搜索定位并高亮设置 / 语言切换即时生效 / 模型保存成功与失败 / 设置读取失败可重试 / 窄窗口分区选择器 / 输入非法有字段级提示与恢复默认 |
 | 面板 | 加载 / 空 / 错误 / 只读（无 Git 仓库） |
 | 标题栏 | 菜单展开 / 菜单关闭 / 窗口最大化 / macOS（无自绘按钮） |
 

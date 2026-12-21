@@ -1,0 +1,126 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:nexon:schema:plugin-manifest:v1",
+  "title": "Nexon plugin manifest (plugin.json)",
+  "description": "Schema for the plugin.json manifest of a Nexon plugin. Field bounds and path rules match validateManifest in src/plugins.ts and scripts/validate-plugin.mjs. Unknown fields are allowed for forward compatibility: the host ignores them and the validator CLI reports them as warnings.",
+  "type": "object",
+  "required": ["name", "version"],
+  "additionalProperties": true,
+  "properties": {
+    "name": {
+      "type": "string",
+      "description": "Plugin name and installer folder name.",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+    },
+    "version": {
+      "type": "string",
+      "description": "Plugin version shown in the extensions list.",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "description": {
+      "type": "string",
+      "description": "One-line description shown in the list and install preview.",
+      "maxLength": 500
+    },
+    "interface": {
+      "type": "object",
+      "description": "Presentation metadata for the extensions page.",
+      "additionalProperties": true,
+      "properties": {
+        "displayName": { "$ref": "#/$defs/shortText" },
+        "shortDescription": { "$ref": "#/$defs/shortText" },
+        "description": { "$ref": "#/$defs/longText" },
+        "category": { "$ref": "#/$defs/shortText" },
+        "developerName": { "$ref": "#/$defs/shortText" },
+        "defaultPrompt": { "$ref": "#/$defs/longText" },
+        "composerIcon": { "$ref": "#/$defs/imageRef" },
+        "logo": { "$ref": "#/$defs/imageRef" },
+        "brandColor": {
+          "type": "string",
+          "description": "Hex colour such as #3366ff.",
+          "pattern": "^#[0-9a-fA-F]{3,8}$"
+        },
+        "capabilities": {
+          "type": "array",
+          "description": "Short capability labels shown on the card; duplicates are dropped by the host.",
+          "maxItems": 24,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120,
+            "pattern": "\\S"
+          }
+        }
+      }
+    },
+    "capabilities": {
+      "type": "array",
+      "description": "Host surfaces this plugin uses. Absent means every surface the host provides; names this host lacks block the plugin at load time.",
+      "maxItems": 16,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 64
+      }
+    },
+    "mcpServers": {
+      "type": "object",
+      "description": "Server name to server config; each value must be an object. Deeper server validation belongs to the MCP parser.",
+      "additionalProperties": {
+        "type": "object"
+      }
+    },
+    "skills": {
+      "type": "array",
+      "description": "Folders holding skills, relative to the plugin root.",
+      "maxItems": 32,
+      "items": { "$ref": "#/$defs/relativePath" }
+    },
+    "commands": {
+      "type": "array",
+      "description": "Folders holding commands, relative to the plugin root.",
+      "maxItems": 32,
+      "items": { "$ref": "#/$defs/relativePath" }
+    },
+    "hooks": {
+      "type": "array",
+      "description": "Hook files, relative to the plugin root.",
+      "maxItems": 32,
+      "items": { "$ref": "#/$defs/relativePath" }
+    },
+    "agents": {
+      "type": "array",
+      "description": "Folders holding sub-agent files, relative to the plugin root.",
+      "maxItems": 32,
+      "items": { "$ref": "#/$defs/relativePath" }
+    }
+  },
+  "$defs": {
+    "shortText": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 240,
+      "pattern": "\\S"
+    },
+    "longText": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4000,
+      "pattern": "\\S"
+    },
+    "imageRef": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1000,
+      "pattern": "\\S"
+    },
+    "relativePath": {
+      "type": "string",
+      "description": "Relative path inside the plugin: no leading slash/backslash, no drive letter, no NUL, and no \"..\" segment.",
+      "minLength": 1,
+      "maxLength": 200,
+      "pattern": "^(?![A-Za-z]:)(?![/\\\\])(?![\\s\\S]*\\u0000)(?![\\s\\S]*(?:^|[/\\\\])\\.\\.(?:[/\\\\]|$))[\\s\\S]*$"
+    }
+  }
+}

@@ -3,38 +3,155 @@
  *
  * A model that has never seen a tool cannot name it, and a list of every tool costs context on
  * every request. The loader therefore answers two ways: exact names, and a short query scored
- * against each deferred tool's name and description. The score is deliberately plain — word
- * overlap, with the name weighted above the description, and Chinese text cut into character
- * pairs because it has no spaces — so the result is explainable and has no model call of its own.
+ * with BM25 over each deferred tool's name, description and JSON schema text. Chinese runs are
+ * indexed as character pairs because they have no spaces. The scoring stays deterministic and
+ * explainable: no model call, no external index.
  */
 
 export interface DeferredTool {
   name: string;
   description: string;
+  /** Optional JSON schema; keys, descriptions and enum values are indexed with the tool. */
+  schema?: unknown;
+  /** Optional namespace (for MCP tools, `mcp__<server>`). */
+  namespace?: string;
 }
 
-/** A word of at least two letters, or one character pair of a run of Chinese characters. */
-function tokens(text: string): string[] {
+const BM25_K1 = 1.5;
+const BM25_B = 0.6;
+const NAME_WEIGHT = 3;
+const DESCRIPTION_WEIGHT = 1;
+const SCHEMA_WEIGHT = 0.5;
+const MAX_FIELD_TOKENS = 400;
+const MAX_SCHEMA_CHARS = 8_000;
+
+/** Words of at least two ASCII letters, plus adjacent character pairs of each Chinese run. */
+function tokenize(text: string): string[] {
   const out: string[] = [];
   const lower = text.toLowerCase();
   for (const word of lower.match(/[a-z_][a-z0-9_]{1,}/g) ?? []) out.push(word);
-  for (const run of lower.match(/[\u4e00-\u9fff]+/g) ?? []) {
-    if (run.length === 1) out.push(run);
+  for (const run of lower.match(/[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+/g) ?? []) {
+    if (run.length === 1) {
+      out.push(run);
+      continue;
+    }
     for (let at = 0; at + 1 < run.length; at += 1) out.push(run.slice(at, at + 2));
   }
-  return [...new Set(out)];
+  return out;
+}
+
+/** Unique tokens of a query, in first-seen order. */
+function queryTokens(query: string): string[] {
+  return [...new Set(tokenize(query))];
+}
+
+/** Text carried inside a JSON schema: property keys, descriptions, enum values and defaults. */
+function schemaStrings(value: unknown, out: string[], seen: WeakSet<object>, depth = 0): void {
+  if (depth > 8 || out.length >= 200) return;
+  if (typeof value === "string") {
+    out.push(value);
+    return;
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    out.push(String(value));
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) schemaStrings(item, out, seen, depth + 1);
+    return;
+  }
+  if (!value || typeof value !== "object") return;
+  if (seen.has(value)) return;
+  seen.add(value);
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    out.push(key);
+    schemaStrings(entry, out, seen, depth + 1);
+  }
+}
+
+function schemaText(schema: unknown): string {
+  if (schema === undefined) return "";
+  const parts: string[] = [];
+  schemaStrings(schema, parts, new WeakSet());
+  return parts.join(" ").slice(0, MAX_SCHEMA_CHARS);
+}
+
+interface TokenizedTool {
+  counts: Map<string, number>;
+  length: number;
+}
+
+function weightedTokens(tokens: readonly string[], weight: number, counts: Map<string, number>): number {
+  let length = 0;
+  for (const token of tokens) {
+    counts.set(token, (counts.get(token) ?? 0) + weight);
+    length += weight;
+  }
+  return length;
+}
+
+function tokenizeTool(tool: DeferredTool): TokenizedTool {
+  const counts = new Map<string, number>();
+  const nameTokens = tokenize(tool.name).slice(0, MAX_FIELD_TOKENS);
+  const descriptionTokens = tokenize(tool.description ?? "").slice(0, MAX_FIELD_TOKENS);
+  const schemaTokens = tokenize(schemaText(tool.schema)).slice(0, MAX_FIELD_TOKENS);
+  let length = 0;
+  length += weightedTokens(nameTokens, NAME_WEIGHT, counts);
+  length += weightedTokens(descriptionTokens, DESCRIPTION_WEIGHT, counts);
+  length += weightedTokens(schemaTokens, SCHEMA_WEIGHT, counts);
+  return { counts, length };
 }
 
 /** How well one tool answers a query: name hits count three times a description hit. */
 export function scoreTool(query: readonly string[], tool: DeferredTool): number {
   const name = tool.name.toLowerCase();
-  const description = tool.description.toLowerCase();
+  const description = (tool.description ?? "").toLowerCase();
+  const schema = schemaText(tool.schema).toLowerCase();
   let score = 0;
-  for (const token of query) {
-    if (name.includes(token)) score += 3;
-    else if (description.includes(token)) score += 1;
+  for (const raw of query) {
+    const token = raw.toLowerCase();
+    if (!token) continue;
+    if (name.includes(token)) score += NAME_WEIGHT;
+    else if (description.includes(token)) score += DESCRIPTION_WEIGHT;
+    else if (schema.includes(token)) score += SCHEMA_WEIGHT;
   }
   return score;
+}
+
+interface RankedTool {
+  tool: DeferredTool;
+  score: number;
+}
+
+function rankedTools(query: string, tools: readonly DeferredTool[]): RankedTool[] {
+  const words = queryTokens(query);
+  if (words.length === 0 || tools.length === 0) return [];
+  const docs = tools.map((tool) => tokenizeTool(tool));
+  const documentFrequency = new Map<string, number>();
+  for (const doc of docs) {
+    for (const token of doc.counts.keys()) {
+      documentFrequency.set(token, (documentFrequency.get(token) ?? 0) + 1);
+    }
+  }
+  const total = tools.length;
+  const averageLength = docs.reduce((sum, doc) => sum + doc.length, 0) / Math.max(1, total);
+  const rows: RankedTool[] = [];
+  for (let index = 0; index < tools.length; index += 1) {
+    const doc = docs[index]!;
+    const tool = tools[index]!;
+    let score = 0;
+    for (const token of words) {
+      const df = documentFrequency.get(token) ?? 0;
+      const tf = doc.counts.get(token) ?? 0;
+      if (df === 0 || tf === 0) continue;
+      const idf = Math.log(1 + (total - df + 0.5) / (df + 0.5));
+      const norm = 1 - BM25_B + BM25_B * (doc.length / Math.max(1e-9, averageLength));
+      score += idf * ((tf * (BM25_K1 + 1)) / (tf + BM25_K1 * norm));
+    }
+    if (score > 0) rows.push({ tool, score });
+  }
+  rows.sort((a, b) => b.score - a.score || a.tool.name.localeCompare(b.tool.name));
+  return rows;
 }
 
 /**
@@ -42,14 +159,19 @@ export function scoreTool(query: readonly string[], tool: DeferredTool): number 
  * query is left out: a short arbitrary list would look like a recommendation it cannot support.
  */
 export function rankTools(query: string, tools: readonly DeferredTool[], limit: number): DeferredTool[] {
-  const words = tokens(query);
-  if (words.length === 0) return [];
-  return tools
-    .map((tool) => ({ tool, score: scoreTool(words, tool) }))
-    .filter((row) => row.score > 0)
-    .sort((a, b) => b.score - a.score || a.tool.name.localeCompare(b.tool.name))
+  if (queryTokens(query).length === 0) return [];
+  return rankedTools(query, tools)
     .slice(0, Math.max(1, limit))
     .map((row) => row.tool);
+}
+
+/** The MCP server namespace of a qualified tool name (`mcp__<server>`), or null. */
+export function toolNamespace(name: string): string | null {
+  if (!name.startsWith("mcp__")) return null;
+  const rest = name.slice("mcp__".length);
+  const separator = rest.indexOf("__");
+  if (separator <= 0 || separator + 2 >= rest.length) return null;
+  return `mcp__${rest.slice(0, separator)}`;
 }
 
 /** What the session's on-demand loading state says about one request's tool list. */
@@ -106,6 +228,9 @@ export interface ToolLoadContext {
 export interface ToolLoadRequest {
   names?: unknown;
   query?: unknown;
+  namespace?: unknown;
+  limit?: unknown;
+  offset?: unknown;
 }
 
 export interface ToolLoadPlan {
@@ -116,11 +241,50 @@ export interface ToolLoadPlan {
   /** Names added by the query, in score order (a subset of `toLoad`). */
   fromQuery: string[];
   error?: string;
+  /** Names that matched but did not fit this page. Present on valid plans. */
+  deferred?: string[];
+  /** Namespace filter that was applied, when one was requested. */
+  namespace?: string;
+  /** Exact names selected through `select:<name>,<name>`, when used. */
+  selected?: string[];
+  offset?: number;
+  limit?: number;
+  total?: number;
+  hasMore?: boolean;
+  nextOffset?: number | null;
 }
 
 const EMPTY_TOOL_LOAD_PLAN = (): ToolLoadPlan => ({
   toLoad: [], already: [], unavailable: [], unknown: [], fromQuery: [],
 });
+
+/** The default number of query matches loaded by one call. */
+export const TOOL_SEARCH_DEFAULT_QUERY_LIMIT = 3;
+/** The default number of exact names loaded by one call. */
+export const TOOL_SEARCH_DEFAULT_NAMES_LIMIT = 20;
+/** Hard cap on one loader page, whatever the caller asks for. */
+export const TOOL_SEARCH_MAX_PAGE_SIZE = 20;
+
+const NAMESPACE_RE = /^mcp__[A-Za-z0-9_-]+$/;
+
+function parsePositiveInteger(value: unknown, field: string): number | string {
+  if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) {
+    return `${field} must be a positive integer. Nothing was loaded.`;
+  }
+  return value;
+}
+
+function parseNonNegativeInteger(value: unknown, field: string): number | string {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    return `${field} must be a non-negative integer. Nothing was loaded.`;
+  }
+  return value;
+}
+
+function matchesNamespace(tool: DeferredTool, namespace: string): boolean {
+  if (tool.namespace !== undefined) return tool.namespace === namespace;
+  return toolNamespace(tool.name) === namespace;
+}
 
 /**
  * Resolves one loader request into names to load, names already offered and names that
@@ -128,16 +292,60 @@ const EMPTY_TOOL_LOAD_PLAN = (): ToolLoadPlan => ({
  * tools that could be loaded right now and skips ones the request already offers, so a
  * loaded tool is never reported as newly loaded. Invalid input is returned as `error` with
  * nothing loaded; one unknown name does not cancel the names that can be loaded.
+ *
+ * `namespace` restricts query and name selection to one MCP server prefix (`mcp__<server>`).
+ * `query: "select:<name>,<name>"` selects exact names like `names`. `limit`/`offset` page the
+ * loadable matches; one page is capped by `TOOL_SEARCH_MAX_PAGE_SIZE`.
  */
 export function planToolLoadRequest(request: ToolLoadRequest, context: ToolLoadContext): ToolLoadPlan {
-  const query = typeof request.query === "string" ? request.query.trim() : "";
+  const rawQuery = typeof request.query === "string" ? request.query.trim() : "";
   const raw = request.names;
-  if (!query && (!Array.isArray(raw) || raw.length === 0)) {
+
+  let namespace: string | undefined;
+  if (request.namespace !== undefined && request.namespace !== null && request.namespace !== "") {
+    if (typeof request.namespace !== "string" || !NAMESPACE_RE.test(request.namespace.trim())) {
+      return {
+        ...EMPTY_TOOL_LOAD_PLAN(),
+        error: 'namespace must be a server prefix like "mcp__<server>". Nothing was loaded.',
+      };
+    }
+    namespace = request.namespace.trim();
+  }
+
+  let offset = 0;
+  if (request.offset !== undefined && request.offset !== null) {
+    const parsed = parseNonNegativeInteger(request.offset, "offset");
+    if (typeof parsed === "string") return { ...EMPTY_TOOL_LOAD_PLAN(), error: parsed };
+    offset = parsed;
+  }
+  let explicitLimit: number | undefined;
+  if (request.limit !== undefined && request.limit !== null) {
+    const parsed = parsePositiveInteger(request.limit, "limit");
+    if (typeof parsed === "string") return { ...EMPTY_TOOL_LOAD_PLAN(), error: parsed };
+    explicitLimit = Math.min(parsed, TOOL_SEARCH_MAX_PAGE_SIZE);
+  }
+
+  let query = rawQuery;
+  let selected: string[] = [];
+  const select = /^select:(.*)$/is.exec(query);
+  if (select) {
+    selected = select[1]!.split(",").map((entry) => entry.trim()).filter((entry) => entry !== "");
+    query = "";
+    if (selected.length === 0 && (!Array.isArray(raw) || raw.length === 0)) {
+      return {
+        ...EMPTY_TOOL_LOAD_PLAN(),
+        error: "select: needs one or more tool names. Nothing was loaded.",
+      };
+    }
+  }
+  const limit = explicitLimit ?? (query ? TOOL_SEARCH_DEFAULT_QUERY_LIMIT : TOOL_SEARCH_DEFAULT_NAMES_LIMIT);
+  if (!query && selected.length === 0 && (!Array.isArray(raw) || raw.length === 0)) {
     return {
       ...EMPTY_TOOL_LOAD_PLAN(),
       error: "pass a query describing the tool, or a non-empty list of names. Nothing was loaded.",
     };
   }
+
   const requested: string[] = [];
   if (Array.isArray(raw)) {
     for (const entry of raw) {
@@ -147,28 +355,70 @@ export function planToolLoadRequest(request: ToolLoadRequest, context: ToolLoadC
           error: "names must be a list of tool names. Nothing was loaded.",
         };
       }
-      requested.push(entry.trim());
+      const name = entry.trim();
+      // `select:<name>,<name>` is accepted in `names` too, matching the query form.
+      const inline = /^select:(.*)$/is.exec(name);
+      if (inline) {
+        const listed = inline[1]!.split(",").map((item) => item.trim()).filter((item) => item !== "");
+        if (listed.length === 0) {
+          return {
+            ...EMPTY_TOOL_LOAD_PLAN(),
+            error: "select: needs one or more tool names. Nothing was loaded.",
+          };
+        }
+        requested.push(...listed);
+      } else {
+        requested.push(name);
+      }
     }
   }
+  for (const entry of selected) requested.push(entry);
 
-  const plan = EMPTY_TOOL_LOAD_PLAN();
   const offered = new Set(context.offered);
-  const loadable = new Map(context.loadable.map((tool) => [tool.name, tool]));
-  const unavailable = new Set(context.unavailable ?? []);
-  for (const name of new Set(requested)) {
-    if (offered.has(name)) plan.already.push(name);
-    else if (loadable.has(name)) plan.toLoad.push(name);
-    else if (unavailable.has(name)) plan.unavailable.push(name);
-    else plan.unknown.push(name);
-  }
-
-  if (query && loadable.size > 0) {
-    const candidates = [...loadable.values()].filter((tool) => !offered.has(tool.name));
-    for (const found of rankTools(query, candidates, 3)) {
-      if (plan.toLoad.includes(found.name)) continue;
-      plan.toLoad.push(found.name);
-      plan.fromQuery.push(found.name);
+  const loadableAll = new Map(context.loadable.map((tool) => [tool.name, tool]));
+  const unavailableKnown = new Set(context.unavailable ?? []);
+  const plan = EMPTY_TOOL_LOAD_PLAN();
+  const exactCandidates: string[] = [];
+  const seenRequested = new Set<string>();
+  for (const name of requested) {
+    if (seenRequested.has(name)) continue;
+    seenRequested.add(name);
+    if (offered.has(name)) {
+      plan.already.push(name);
+    } else if (loadableAll.has(name)) {
+      const tool = loadableAll.get(name)!;
+      if (namespace && !matchesNamespace(tool, namespace)) plan.unavailable.push(name);
+      else exactCandidates.push(name);
+    } else if (unavailableKnown.has(name)) {
+      plan.unavailable.push(name);
+    } else {
+      plan.unknown.push(name);
     }
   }
+
+  const queryMatches: string[] = [];
+  if (query && loadableAll.size > 0) {
+    const candidates = [...loadableAll.values()].filter((tool) =>
+      !offered.has(tool.name)
+      && !seenRequested.has(tool.name)
+      && (!namespace || matchesNamespace(tool, namespace)));
+    for (const found of rankedTools(query, candidates)) queryMatches.push(found.tool.name);
+  }
+
+  const sequence = [...exactCandidates, ...queryMatches];
+  const page = sequence.slice(offset, offset + limit);
+  plan.toLoad = page;
+  const querySet = new Set(queryMatches);
+  plan.fromQuery = page.filter((name) => querySet.has(name));
+  const deferred = sequence.slice(offset + limit);
+  const hasMore = offset + page.length < sequence.length;
+  plan.deferred = deferred;
+  if (namespace !== undefined) plan.namespace = namespace;
+  if (selected.length > 0) plan.selected = selected;
+  plan.offset = offset;
+  plan.limit = limit;
+  plan.total = sequence.length;
+  plan.hasMore = hasMore;
+  plan.nextOffset = hasMore ? offset + page.length : null;
   return plan;
 }

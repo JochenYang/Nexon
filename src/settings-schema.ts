@@ -1,0 +1,210 @@
+/**
+ * One schema for every setting Nexon persists in `settings.json`.
+ *
+ * The keys, types, ranges, defaults and project-override rules live here once. The session store
+ * derives its accepted-key set from this table, the HTTP settings route validates generic writes
+ * through it, and tests compare the table with the keys the pages show.
+ *
+ * This module is plain data and pure functions; it imports nothing so a Node test and the browser
+ * bundle can use it directly.
+ */
+
+export type SettingKind = "boolean" | "string" | "number" | "array" | "object" | "json";
+
+export interface SettingField {
+  kind: SettingKind;
+  /** Allowed values for a closed string enum. */
+  values?: readonly string[];
+  min?: number;
+  max?: number;
+  integer?: boolean;
+  /** Array entries are strings; `+name` / `-name` entries extend or remove inherited project values. */
+  incremental?: boolean;
+  /** A project `.nexon/settings.json` may override this key. */
+  project?: boolean;
+  /** Default when the setting is absent; used by documentation and diagnostics. */
+  default?: unknown;
+  description?: string;
+}
+
+export const SETTINGS_SCHEMA: Readonly<Record<string, SettingField>> = {
+  // Conversation
+  default_mode: { kind: "string", values: ["plan", "confirm", "autonomous", "full"], default: "confirm" },
+  scheduled_mode: { kind: "string", values: ["plan", "confirm", "autonomous", "full"], default: "autonomous" },
+  language: { kind: "string", default: "system", project: true },
+  reasoning_effort: { kind: "string", values: ["", "off", "minimal", "low", "medium", "high", "xhigh", "max"], default: "" },
+  progress_updates: { kind: "boolean", default: true, project: true },
+  next_question: { kind: "boolean", default: false, project: true },
+  prompt_prediction: { kind: "boolean", default: false, project: true },
+  auto_compact: { kind: "boolean", default: true, project: true },
+  auto_compact_threshold: { kind: "number", integer: true, min: 50, max: 99, default: 90, project: true },
+  compact_model: { kind: "string", project: true },
+  token_budget: { kind: "number", integer: true, min: 1, max: 1_000_000_000 },
+  model_max_retries: { kind: "number", integer: true, min: 0, max: 999, project: true },
+  model_retry_budget_s: { kind: "number", integer: true, min: 0, max: 86_400, project: true },
+  show_thinking: { kind: "boolean", default: false, project: true },
+  send_while_running: { kind: "string", values: ["steer", "queue"], default: "steer", project: true },
+  side_questions: { kind: "boolean", default: false, project: true },
+
+  // Guards
+  loop_guard: { kind: "boolean", default: true, project: true },
+  read_before_write: { kind: "boolean", default: true, project: true },
+  native_search: { kind: "boolean", default: true, project: true },
+  tool_window_freeze: { kind: "boolean", default: true, project: true },
+  tool_inline_limit: { kind: "number", integer: true, min: 1, max: 100_000_000, project: true },
+
+  // Models and providers
+  model: { kind: "string" },
+  provider: { kind: "string" },
+  worker_model: { kind: "string" },
+  worker_provider: { kind: "string" },
+  worker_effort: { kind: "string" },
+  review_model: { kind: "string", project: true },
+  review_provider: { kind: "string", project: true },
+  review_mode: { kind: "string", values: ["off", "on_demand", "auto"], default: "off" },
+  review_every_steps: { kind: "number", integer: true, min: 1, max: 1000, default: 10, project: true },
+  proactive_advisor: { kind: "boolean", default: false, project: true },
+  auto_review_approvals: { kind: "boolean", default: false },
+  media_max_image_bytes: { kind: "number", integer: true, min: 1, project: true },
+  media_max_images_per_request: { kind: "number", integer: true, min: 1, project: true },
+  media_max_request_body_bytes: { kind: "number", integer: true, min: 1, project: true },
+
+  // Tools and extensions
+  disabled_tools: { kind: "array", incremental: true, project: true },
+  enabled_skills: { kind: "array", incremental: true, project: true },
+  computer_enabled: { kind: "boolean", default: true, project: true },
+  browser_enabled: { kind: "boolean", default: true, project: true },
+  browser_backend: { kind: "string", values: ["builtin", "chrome", "edge", "auto"], default: "builtin", project: true },
+  websearch_enabled: { kind: "boolean", default: true, project: true },
+  search_url: { kind: "string" },
+  subagents: { kind: "array" },
+  subagent_overrides: { kind: "object" },
+
+  // Permissions (kept global only: a repository may not grant itself permissions)
+  permission_rules: { kind: "array" },
+  tool_policies: { kind: "object" },
+
+  // Appearance and terminal
+  web_theme: { kind: "string", values: ["system", "light", "dark"], default: "light", project: true },
+  theme_preset: { kind: "string", values: ["warm", "frost", "moss", "dusk"], default: "warm", project: true },
+  font_scale: { kind: "string", values: ["small", "default", "large"], default: "default", project: true },
+  message_width: { kind: "string", values: ["narrow", "standard", "wide"], default: "standard", project: true },
+  message_line_height: { kind: "string", values: ["compact", "default", "relaxed"], default: "default", project: true },
+  code_font: { kind: "string", default: "system", project: true },
+  code_font_size: { kind: "string", values: ["small", "default", "large"], default: "default", project: true },
+  terminal_font: { kind: "string", default: "jetbrains", project: true },
+  reduce_motion: { kind: "string", values: ["system", "always", "off"], default: "system", project: true },
+  density: { kind: "string", values: ["compact", "comfortable", "spacious"], default: "comfortable", project: true },
+  terminal_shell: { kind: "string" },
+  terminal_prompt: { kind: "boolean", default: true, project: true },
+  keybindings: { kind: "object" },
+
+  // Notifications and updates
+  notify: { kind: "string", values: ["system", "off"], default: "system", project: true },
+  notify_tasks: { kind: "boolean", default: true, project: true },
+  notify_sound: { kind: "boolean", default: true, project: true },
+  update_channel: { kind: "string", values: ["stable", "beta"], default: "stable" },
+  update_url: { kind: "string" },
+
+  // Files and window
+  file_opener_custom_app: { kind: "string" },
+  close_action: { kind: "string", values: ["ask", "minimize", "quit"], default: "ask", project: true },
+  developer_mode: { kind: "boolean", default: false },
+  working_ledger: { kind: "boolean", default: false, project: true },
+};
+
+/** Every key accepted in `settings.json`, in schema order. */
+export const SETTING_KEYS: readonly string[] = Object.keys(SETTINGS_SCHEMA);
+
+/** Keys a trusted project `.nexon/settings.json` may override. */
+export const PROJECT_SETTING_KEYS: readonly string[] = SETTING_KEYS.filter((key) => SETTINGS_SCHEMA[key]?.project === true);
+
+export function isSettingKey(key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(SETTINGS_SCHEMA, key);
+}
+
+export function isProjectSettingKey(key: string): boolean {
+  return isSettingKey(key) && SETTINGS_SCHEMA[key]?.project === true;
+}
+
+/**
+ * Validate one setting value. Returns a readable reason when the value is refused, or null when
+ * it is acceptable. `null` and `""` clear optional keys unless the key is a boolean switch whose
+ * explicit `null` means the default; callers keep their per-key clearing rules where they differ.
+ */
+export function validateSettingValue(key: string, value: unknown): string | null {
+  const field = SETTINGS_SCHEMA[key];
+  if (!field) return `${key} is not a setting.`;
+  if (value === null || value === undefined) {
+    // Clearing an optional key is always accepted; the per-key route decides what the default is.
+    return null;
+  }
+  switch (field.kind) {
+    case "boolean":
+      return typeof value === "boolean" ? null : `${key} must be a boolean.`;
+    case "string": {
+      if (typeof value !== "string") return `${key} must be a string.`;
+      if (value.length > 4096) return `${key} is too long.`;
+      if (field.values && value !== "" && !field.values.includes(value)) {
+        return `${key} must be one of ${field.values.join(", ")}.`;
+      }
+      return null;
+    }
+    case "number": {
+      if (value === "" || value === "auto") return null;
+      if (typeof value !== "number" || !Number.isFinite(value)) return `${key} must be a number.`;
+      if (field.integer && !Number.isInteger(value)) return `${key} must be an integer.`;
+      if (field.min !== undefined && value < field.min) return `${key} must be at least ${field.min}.`;
+      if (field.max !== undefined && value > field.max) return `${key} must be at most ${field.max}.`;
+      return null;
+    }
+    case "array": {
+      if (!Array.isArray(value)) return `${key} must be an array.`;
+      if (value.length > 4096) return `${key} is too long.`;
+      const stringsOnly = ["disabled_tools", "enabled_skills"].includes(key);
+      if (stringsOnly && value.some((entry) => typeof entry !== "string")) {
+        return `${key} must be an array of strings.`;
+      }
+      return null;
+    }
+    case "object":
+      return value && typeof value === "object" && !Array.isArray(value) ? null : `${key} must be an object.`;
+    default:
+      return null;
+  }
+}
+
+/** A JSON Schema for editor completion of `settings.json`. */
+export function settingsJsonSchema(): Record<string, unknown> {
+  const properties: Record<string, unknown> = {};
+  for (const [key, field] of Object.entries(SETTINGS_SCHEMA)) {
+    const property: Record<string, unknown> = { description: field.description ?? key };
+    if (field.values) {
+      property.type = "string";
+      property.enum = [...field.values];
+    } else if (field.kind === "boolean") {
+      property.type = ["boolean", "null"];
+    } else if (field.kind === "number") {
+      property.type = ["number", "null"];
+      if (field.integer) property.multipleOf = 1;
+      if (field.min !== undefined) property.minimum = field.min;
+      if (field.max !== undefined) property.maximum = field.max;
+    } else if (field.kind === "array") {
+      property.type = ["array", "null"];
+      property.items = { type: "string" };
+    } else if (field.kind === "object") {
+      property.type = ["object", "null"];
+    } else {
+      property.type = ["string", "null"];
+    }
+    if (field.default !== undefined) property.default = field.default;
+    properties[key] = property;
+  }
+  return {
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    title: "Nexon settings",
+    type: "object",
+    properties,
+    additionalProperties: true,
+  };
+}

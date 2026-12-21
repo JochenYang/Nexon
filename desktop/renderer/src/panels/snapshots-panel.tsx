@@ -14,7 +14,7 @@ import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, CircleCheck, History, RefreshCw, ShieldCheck, X } from "lucide-react";
 import { Button } from "@/components/motion/button";
 import { Loader } from "@/components/motion/loader";
-import { Switch } from "@/components/motion/switch";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/motion/select";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/motion/tooltip";
 import { cn } from "@/lib/utils";
 import { api, type RetractChange, type RewindPreviewResult, type SnapshotItem, type SnapshotOverview } from "../api";
@@ -55,13 +55,15 @@ const ACTION_CLASS = {
   delete: "text-pen-pink",
 } as const;
 
+type RewindScope = "conversation" | "files" | "both";
+
 interface PendingRewind {
   snapshot: SnapshotItem;
   preview: RewindPreviewResult | null;
   previewError: string | null;
   loading: boolean;
   changedNotice: boolean;
-  mode: "files" | "retract";
+  scope: RewindScope;
 }
 
 function PreviewFileRow({
@@ -103,6 +105,7 @@ export function SnapshotsPanel({ sessionId, refreshKey = 0 }: { sessionId: strin
     removed: number;
     safetySaved: boolean;
     unchanged: boolean;
+    conversationRemoved: number;
   } | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
 
@@ -135,14 +138,14 @@ export function SnapshotsPanel({ sessionId, refreshKey = 0 }: { sessionId: strin
     return () => window.clearTimeout(timer);
   }, [state.loading, overview]);
 
-  const loadPreview = async (snapshot: SnapshotItem, mode: "files" | "retract", changedNotice = false) => {
+  const loadPreview = async (snapshot: SnapshotItem, scope: RewindScope, changedNotice = false) => {
     setFailure(null);
     setStatusNote(null);
-    setPending({ snapshot, preview: null, previewError: null, loading: true, changedNotice, mode });
+    setPending({ snapshot, preview: null, previewError: null, loading: true, changedNotice, scope });
     try {
-      const preview = await api.rewindPreview(sessionId, snapshot.id);
+      const preview = await api.rewindPreview(sessionId, snapshot.id, scope);
       setPending((current) => {
-        if (!current || current.snapshot.id !== snapshot.id) return current;
+        if (!current || current.snapshot.id !== snapshot.id || current.scope !== scope) return current;
         if (!preview.ok) {
           return { ...current, loading: false, preview: null, previewError: preview.error || t("snapshotsFailed") };
         }
@@ -150,32 +153,40 @@ export function SnapshotsPanel({ sessionId, refreshKey = 0 }: { sessionId: strin
       });
     } catch (error) {
       setPending((current) => {
-        if (!current || current.snapshot.id !== snapshot.id) return current;
+        if (!current || current.snapshot.id !== snapshot.id || current.scope !== scope) return current;
         return { ...current, loading: false, preview: null, previewError: errorText(error) };
       });
     }
+  };
+
+  const changeScope = (next: RewindScope) => {
+    if (!pending || pending.scope === next) return;
+    void loadPreview(pending.snapshot, next, pending.changedNotice);
   };
 
   const confirmRewind = async () => {
     const preview = pending?.preview;
     if (!pending || pending.loading || !preview) return;
     const target = pending;
+    const scope = target.scope;
+    const conversationRemoved = scope === "files" ? 0 : (preview.conversation?.removed_messages ?? 0);
     setBusy(true);
     setFailure(null);
     setStatusNote(null);
     try {
-      const expect = {
-        restored: preview.restored,
-        removed: preview.removed,
-      };
+      // The previewed file lists guard a files-changing rewind; a conversation-only rewind touches
+      // no files and has no list to check.
+      const expect = scope === "conversation"
+        ? undefined
+        : { restored: preview.restored, removed: preview.removed };
       const data = await api.rewind(sessionId, target.snapshot.id, {
-        expect,
-        mode: target.mode,
+        ...(expect ? { expect } : {}),
+        scope,
       });
       if (data.ok === false) {
         if (data.code === "rewind-changed" || data.code === "retract-changed") {
           setBusy(false);
-          await loadPreview(target.snapshot, target.mode, true);
+          await loadPreview(target.snapshot, scope, true);
           return;
         }
         setFailure(data.error || t("snapshotsFailed"));
@@ -187,7 +198,8 @@ export function SnapshotsPanel({ sessionId, refreshKey = 0 }: { sessionId: strin
         restored: data.restored.length,
         removed: data.removed.length,
         safetySaved: Boolean(data.safetyId),
-        unchanged: data.unchanged === true,
+        unchanged: data.unchanged === true && conversationRemoved === 0,
+        conversationRemoved,
       });
       state.reload();
     } catch (error) {
@@ -244,10 +256,17 @@ export function SnapshotsPanel({ sessionId, refreshKey = 0 }: { sessionId: strin
             {statusNote.unchanged ? (
               <p>{t("snapshotsUnchanged")}</p>
             ) : (
-              <p>
-                {t("snapshotsRestored", { count: statusNote.restored })}{" "}
-                {t("snapshotsRemoved", { count: statusNote.removed })}
-              </p>
+              <>
+                {statusNote.restored > 0 || statusNote.removed > 0 ? (
+                  <p>
+                    {t("snapshotsRestored", { count: statusNote.restored })}{" "}
+                    {t("snapshotsRemoved", { count: statusNote.removed })}
+                  </p>
+                ) : null}
+                {statusNote.conversationRemoved > 0 ? (
+                  <p>{t("snapshotsConversationRemoved", { count: statusNote.conversationRemoved })}</p>
+                ) : null}
+              </>
             )}
             {statusNote.safetySaved ? (
               <p className="text-tertiary">{t("snapshotsSafetySaved")}</p>
@@ -267,15 +286,16 @@ export function SnapshotsPanel({ sessionId, refreshKey = 0 }: { sessionId: strin
                 <p className="mt-0.5 truncate text-caption text-tertiary">{pending.snapshot.summary}</p>
               ) : null}
             </div>
-            <button
-              type="button"
+            <Button
+              variant="ghost"
+              size="icon"
               aria-label={t("cancel")}
               disabled={busy}
               onClick={() => setPending(null)}
-              className="grid size-6 shrink-0 place-items-center rounded text-muted-foreground hover:bg-hover hover:text-foreground"
+              className="size-6 shrink-0"
             >
               <X className="size-3.5" aria-hidden="true" />
-            </button>
+            </Button>
           </div>
 
           {pending.changedNotice ? (
@@ -290,36 +310,68 @@ export function SnapshotsPanel({ sessionId, refreshKey = 0 }: { sessionId: strin
               <span>{t("snapshotsPreviewLoading")}</span>
             </div>
           ) : pending.previewError ? (
-            <PanelError message={pending.previewError} onRetry={() => void loadPreview(pending.snapshot, pending.mode)} />
+            <PanelError message={pending.previewError} onRetry={() => void loadPreview(pending.snapshot, pending.scope)} />
           ) : pending.preview ? (
             <>
-              {pending.preview.changes.length === 0 && pending.preview.restored.length === 0 && pending.preview.removed.length === 0 ? (
-                <p className="rounded bg-muted/50 px-2.5 py-2 text-caption text-muted-foreground" data-testid="snapshots-no-changes">
-                  {t("snapshotsNoChanges")}
-                </p>
-              ) : (
-                <ul className="max-h-48 overflow-y-auto rounded-md border border-border bg-background/60 p-1" data-testid="snapshots-preview-list">
-                  {pending.preview.changes.map((change) => (
-                    <PreviewFileRow key={`${change.action}:${change.path}`} change={change} label={t(ACTION_LABEL[change.action])} />
-                  ))}
-                </ul>
-              )}
-
-              {pending.snapshot.canRetract ? (
-                <label className="flex cursor-pointer items-center justify-between gap-2 rounded-md border border-border bg-muted/35 px-2.5 py-2 text-caption text-foreground">
-                  <span className="min-w-0">
-                    {pending.mode === "retract" ? t("snapshotsModeRetract") : t("snapshotsModeFiles")}
-                  </span>
-                  <Switch
-                    checked={pending.mode === "retract"}
-                    disabled={busy}
-                    onCheckedChange={(checked) => {
-                      setPending((current) => (current ? { ...current, mode: checked ? "retract" : "files" } : current));
-                    }}
-                    data-testid="snapshots-mode-retract"
-                  />
-                </label>
+              {pending.scope !== "conversation" ? (
+                pending.preview.changes.length === 0 && pending.preview.restored.length === 0 && pending.preview.removed.length === 0 ? (
+                  <p className="rounded bg-muted/50 px-2.5 py-2 text-caption text-muted-foreground" data-testid="snapshots-no-changes">
+                    {t("snapshotsNoChanges")}
+                  </p>
+                ) : (
+                  <ul className="max-h-48 overflow-y-auto rounded-md border border-border bg-background/60 p-1" data-testid="snapshots-preview-list">
+                    {pending.preview.changes.map((change) => (
+                      <PreviewFileRow key={`${change.action}:${change.path}`} change={change} label={t(ACTION_LABEL[change.action])} />
+                    ))}
+                  </ul>
+                )
               ) : null}
+
+              {pending.scope !== "files" && pending.preview.conversation ? (
+                pending.preview.conversation.ok ? (
+                  pending.preview.conversation.removed_messages > 0 ? (
+                    <p
+                      data-testid="snapshots-conversation-impact"
+                      className="rounded bg-muted/50 px-2.5 py-2 text-caption text-muted-foreground"
+                    >
+                      {t("snapshotsConversationImpact", {
+                        messages: pending.preview.conversation.removed_messages,
+                        user: pending.preview.conversation.removed_user_messages,
+                      })}
+                    </p>
+                  ) : pending.scope === "conversation" ? (
+                    <p className="rounded bg-muted/50 px-2.5 py-2 text-caption text-muted-foreground" data-testid="snapshots-no-changes">
+                      {t("snapshotsNoConversationChanges")}
+                    </p>
+                  ) : null
+                ) : (
+                  <p className="rounded bg-pen-orange/10 px-2.5 py-2 text-caption text-pen-orange">
+                    {pending.preview.conversation.error || t("snapshotsFailed")}
+                  </p>
+                )
+              ) : null}
+
+              <div className="flex items-center justify-between gap-2 rounded-md border border-border bg-muted/35 px-2.5 py-2 text-caption text-foreground">
+                <span className="min-w-0">{t("snapshotsScopeLabel")}</span>
+                <Select
+                  value={pending.scope}
+                  disabled={busy}
+                  onValueChange={(value) => changeScope(value as RewindScope)}
+                >
+                  <SelectTrigger compact className="w-44" aria-label={t("snapshotsScopeLabel")} data-testid="snapshots-scope">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="files">{t("snapshotsScopeFiles")}</SelectItem>
+                    {pending.snapshot.canRetract ? (
+                      <>
+                        <SelectItem value="conversation">{t("snapshotsScopeConversation")}</SelectItem>
+                        <SelectItem value="both">{t("snapshotsScopeBoth")}</SelectItem>
+                      </>
+                    ) : null}
+                  </SelectContent>
+                </Select>
+              </div>
 
               <div className="flex items-center justify-end gap-2 pt-0.5">
                 <Button
@@ -338,7 +390,13 @@ export function SnapshotsPanel({ sessionId, refreshKey = 0 }: { sessionId: strin
                   data-testid="snapshots-confirm-apply"
                 >
                   {busy ? <Loader variant="dots" size={14} label={t("working")} /> : null}
-                  <span>{pending.mode === "retract" ? t("snapshotsRewindAll") : t("snapshotsRewindFilesOnly")}</span>
+                  <span>
+                    {pending.scope === "both"
+                      ? t("snapshotsRewindAll")
+                      : pending.scope === "conversation"
+                        ? t("snapshotsRewindConversationOnly")
+                        : t("snapshotsRewindFilesOnly")}
+                  </span>
                 </Button>
               </div>
             </>

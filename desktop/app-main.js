@@ -23,6 +23,23 @@ const {
   openLanded, openLoadFailed, historyStepRefused, historyStepOutcome,
 } = require("./browser-guard");
 
+/**
+ * The state folder the shell reads: `NEXON_HOME` plus a valid `NEXON_PROFILE` applied the same
+ * way as the kernel (`<base>/profiles/<lowercase>`). An invalid profile is left for the service
+ * to refuse; shell-level reads stay on the base folder rather than inventing a nested path.
+ */
+function nexonHomeDir() {
+  const base = process.env.NEXON_HOME || path.join(os.homedir(), ".nexon");
+  const raw = process.env.NEXON_PROFILE;
+  if (raw === undefined) return base;
+  const name = String(raw).trim();
+  if (!name || name.length > 64 || name === "." || name === ".." || /[\\/]/.test(name)
+    || path.isAbsolute(name) || /^[A-Za-z]:/.test(name) || name.endsWith(".")
+    || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name)
+    || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(name.split(".")[0])) return base;
+  return path.join(base, "profiles", name.toLowerCase());
+}
+
 // The file viewer is served over a scheme of its own so its response carries the policy that forbids
 // everything the page could load or run. The scheme has to be declared before the app is ready.
 const FILE_SCHEME = "nexon-file";
@@ -113,7 +130,7 @@ function updateFeed() {
   let override = String(process.env.NEXON_UPDATE_URL || "").trim();
   let channel = "latest";
   try {
-    const home = process.env.NEXON_HOME || path.join(os.homedir(), ".nexon");
+    const home = nexonHomeDir();
     const saved = JSON.parse(fs.readFileSync(path.join(home, "settings.json"), "utf8"));
     if (!override && typeof saved.update_url === "string" && saved.update_url.trim()) override = saved.update_url.trim();
     if (saved.update_channel === "beta") channel = "beta";
@@ -248,7 +265,7 @@ let fileSession = null;
 let unseenTurns = 0;
 let serviceBin = null, restarting = null, serviceChild = null;
 // The daemon behind `address`: stopped on quit only when this app started it, and only by its recorded pid.
-let serviceStarted = false, servicePid = 0, stoppingService = null, startingService = null;
+let serviceStarted = false, servicePid = 0, serviceStartToken = "", stoppingService = null, startingService = null;
 let address = null;
 let allowedOrigin = null;
 // The built-in browser: the one webview the page creates, and the control endpoint the model's
@@ -523,6 +540,13 @@ async function exportDiagnostics() {
 function startServer(bin) {
   return new Promise((resolve, reject) => {
     let out = "", err = "";
+    // The child gets the resolved home (profile already applied) and no NEXON_PROFILE, so it does
+    // not apply the profile a second time. An invalid profile stays in the environment so the
+    // service reports the refusal itself.
+    const baseHome = process.env.NEXON_HOME || path.join(os.homedir(), ".nexon");
+    const serviceHome = nexonHomeDir();
+    const serviceEnv = { ...process.env, ELECTRON_RUN_AS_NODE: "1", NEXON_HOME: serviceHome };
+    if (process.env.NEXON_PROFILE !== undefined && serviceHome !== baseHome) delete serviceEnv.NEXON_PROFILE;
     const run = spawn(bin.command, bin.args, {
       // stdin is the pipe the service watches: when this app goes away, even by being killed, the
       // pipe closes and the service exits instead of staying behind holding the record.
@@ -531,7 +555,7 @@ function startServer(bin) {
       // Windows uses taskkill /T for the same thing.
       detached: process.platform !== "win32",
       // In a packaged app process.execPath is Electron itself; this makes it run the CLI as Node.
-      env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+      env: serviceEnv,
     });
     serviceChild = run;
     let settled = false;
@@ -557,7 +581,12 @@ function startServer(bin) {
         if (url.protocol !== "http:" || url.hostname !== "127.0.0.1" || !url.searchParams.get("token")) {
           throw new Error("The CLI returned an invalid local service address.");
         }
-        finish(() => resolve({ url: url.href, started: server.started === true, pid: Number(server.pid) || 0 }));
+        finish(() => resolve({
+          url: url.href,
+          started: server.started === true,
+          pid: Number(server.pid) || 0,
+          startToken: typeof server.startToken === "string" ? server.startToken : "",
+        }));
       } catch {
         // not the address yet
       }
@@ -575,6 +604,41 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 function processAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try { process.kill(pid, 0); return true; } catch (error) { return error?.code === "EPERM"; }
+}
+
+function readWebRecordRaw() {
+  try {
+    const home = nexonHomeDir();
+    const raw = JSON.parse(fs.readFileSync(path.join(home, "web.json"), "utf8"));
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+// Old records carry no token and are matched by pid; a record with a token names exactly one
+// instance, so the same pid with another token is a different process that reused the pid.
+function sameServiceInstance(record, pid, startToken) {
+  if (!record || Number(record.pid) !== pid) return false;
+  if (typeof record.startToken === "string" && record.startToken !== "") {
+    return startToken === record.startToken;
+  }
+  return true;
+}
+
+function serviceProcessOwned(pid, startToken) {
+  // A daemon this app spawned is tracked by its child handle: once it exited, a live pid is a
+  // reused pid and must never be stopped.
+  if (serviceChild && serviceChild.pid === pid) {
+    if (serviceChild.exitCode !== null || serviceChild.signalCode !== null) return false;
+    const record = readWebRecordRaw();
+    if (record && Number(record.pid) === pid
+      && typeof record.startToken === "string" && record.startToken !== ""
+      && startToken && record.startToken !== startToken) return false;
+    return true;
+  }
+  if (!startToken) return true;
+  return sameServiceInstance(readWebRecordRaw(), pid, startToken);
 }
 
 // Ask the service to close its hub. This does not end the daemon process, so the pid check that follows decides.
@@ -612,9 +676,10 @@ function killService(pid) {
 // Stop the daemon only when this app started it. A service the user ran themselves must survive the app.
 function stopService() {
   if (stoppingService) return stoppingService;
-  const started = serviceStarted, pid = servicePid, url = address;
+  const started = serviceStarted, pid = servicePid, url = address, startToken = serviceStartToken;
   serviceStarted = false;
   servicePid = 0;
+  serviceStartToken = "";
   if (!started) return Promise.resolve();
   stoppingService = (async () => {
     const asked = url ? await requestShutdown(url) : false;
@@ -623,6 +688,10 @@ function stopService() {
       while (Date.now() < deadline && processAlive(pid)) await delay(100);
     }
     if (processAlive(pid)) {
+      if (!serviceProcessOwned(pid, startToken)) {
+        console.error(`[nexon:desktop] not stopping pid ${pid}: it is no longer the service this app started`);
+        return;
+      }
       await killService(pid);
       if (processAlive(pid)) console.error(`[nexon:desktop] the local service (pid ${pid}) did not stop`);
     }
@@ -660,9 +729,11 @@ function keepServer(bin) {
       // that is gone will not come back by waiting, so a confirmed exit restarts at once instead of
       // costing three more minutes. Only a failed ping can mean the process is gone.
       const gone = misses > 0 && serviceStarted && servicePid > 0 && !processAlive(servicePid);
-      if (gone || misses >= 3) {
+      const childExited = serviceStarted && serviceChild && serviceChild.pid === servicePid
+        && (serviceChild.exitCode !== null || serviceChild.signalCode !== null);
+      if (gone || childExited || misses >= 3) {
         misses = 0;
-        console.error(gone
+        console.error(gone || childExited
           ? "[nexon:desktop] restarting local service: its process is gone"
           : "[nexon:desktop] restarting local service after 3 consecutive missed pings");
         try { await restartService(bin); } catch { /* tried again in a minute */ }
@@ -675,7 +746,7 @@ const tell = (name, value) => { if (win && !win.isDestroyed?.()) win.webContents
 
 function readSavedSettings() {
   try {
-    const home = process.env.NEXON_HOME || path.join(os.homedir(), ".nexon");
+    const home = nexonHomeDir();
     const saved = JSON.parse(fs.readFileSync(path.join(home, "settings.json"), "utf8"));
     return saved && typeof saved === "object" ? saved : {};
   } catch {
@@ -751,7 +822,7 @@ function looksLikeAccelerator(value) {
 /** The accelerator for one command: the person's saved key when it is usable, else the default. */
 function keyAccelerator(action) {
   try {
-    const home = process.env.NEXON_HOME || path.join(os.homedir(), ".nexon");
+    const home = nexonHomeDir();
     const saved = JSON.parse(fs.readFileSync(path.join(home, "settings.json"), "utf8")).keybindings;
     const value = saved && typeof saved === "object" ? saved[action] : null;
     if (looksLikeAccelerator(value)) return value;
@@ -842,7 +913,7 @@ function childWebPreferences() {
 function developerModeEnabled() {
   if (DEVELOPMENT || process.env.NEXON_DEVTOOLS === "1") return true;
   try {
-    const home = process.env.NEXON_HOME || path.join(os.homedir(), ".nexon");
+    const home = nexonHomeDir();
     return JSON.parse(fs.readFileSync(path.join(home, "settings.json"), "utf8")).developer_mode === true;
   } catch {
     return false;
@@ -2475,6 +2546,7 @@ async function restartService() {
     address = server.url;
     serviceStarted = server.started;
     servicePid = server.pid;
+    serviceStartToken = server.startToken || "";
     if (app.isQuitting) { await stopService(); return; }
     allowedOrigin = new URL(address).origin;
     void registerBrowserBridge();
@@ -2508,6 +2580,7 @@ async function launchWithRecovery() {
       address = server.url;
       serviceStarted = server.started;
       servicePid = server.pid;
+      serviceStartToken = server.startToken || "";
       if (app.isQuitting) { await stopService(); return; }
       void registerBrowserBridge();
       await replayRecovery();
@@ -2528,7 +2601,7 @@ async function launchWithRecovery() {
       detail: diagnostics.sanitize(error) + "\n\nConversations and credentials were not removed.",
       buttons: ["Retry", "Open data folder", "Quit"], defaultId: 0, cancelId: 2 });
     if (answer.response === 2) { app.quit(); return; }
-    if (answer.response === 1) await shell.openPath(process.env.NEXON_HOME || path.join(os.homedir(), ".nexon"));
+    if (answer.response === 1) await shell.openPath(nexonHomeDir());
   }
 }
 ipcMain.handle("save-as", async (event, name) => {

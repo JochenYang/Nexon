@@ -1,23 +1,44 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { RUNTIME_PROMPT, memoryContextText, AGENT_TOOL, AGENT_TOOL_NAME, GOAL_TOOL, GOAL_TOOL_NAME, BASH_TOOL, TASK_TOOL, TASK_TOOL_NAME, ON_DEMAND_TOOL_NOTE, SEND_MESSAGE_TOOL, SEND_MESSAGE_TOOL_NAME, TOOL_SEARCH_NAME, TOOL_SEARCH_TOOL, SKILL_SEARCH_NAME, SKILL_SEARCH_TOOL, CODE_TOOL_NAME, CODE_TOOL, withLimits, withSshNote, withSshBindings, type PromptLimits } from "./prompt.js";
 import type { BackgroundTaskManager } from "./tasks.js";
 import { environmentContextText } from "./environment.js";
 import { instructionContextText } from "./instructions.js";
-import { parseCodeArguments, runCodeProgram, shortenStructured } from "./code-runner.js";
+import {
+  loadSavedScript,
+  parseCodeArguments,
+  runCodeProgram,
+  shortenStructured,
+  type CodeApprovalStatus,
+  type CodeRunControl,
+  type CodeScriptRoot,
+  type CodeToolFacts,
+  type CodeToolOutcome,
+} from "./code-runner.js";
+import { suppressedCapabilities, type ModelCapabilityFlags } from "./capability.js";
+import type { TelemetryContext, TelemetrySpanHandle } from "./telemetry.js";
+import {
+  emptyToolReviewMetrics,
+  normalizeToolInputDecision,
+  normalizeToolResultDecision,
+  type ToolReviewMetrics,
+  type ToolReviewPort,
+} from "./tool-review.js";
+import { listSkills } from "./skills.js";
 import { addGoalUsage, budgetMessage, clearGoal, editGoal, goalBlock, goalBudgetReached, markGoalStopped, readGoal, sanitizeLimits, setGoalPaused, writeGoal } from "./goal.js";
 import { loadConfig, newMeta, costOf, statusLine } from "./config.js";
 import { FallbackProvider, OpenAIChatProvider, OpenAIJsonProvider, type Provider } from "./provider.js";
 import { providerForResolved } from "./providers/factory.js";
 import { resolveProvider, type ResolvedProvider } from "./providers/resolve.js";
 import { lookupModelCached } from "./providers/model-catalog.js";
-import { loadSettings, disabledTools, isTrusted, nexonHome } from "./session.js";
+import { loadSettings, disabledTools, isTrusted, nexonHome, normalizeLoadedTools, readLoadedToolsMetadata, writeLoadedToolsMetadata } from "./session.js";
 import { storedToolPolicies, toolPolicyFor } from "./tool-policies.js";
 import { resolveSubagent, listSubagents, installedSubagents, installedSubagentOverrides, effectiveSubagentTools, subagentToolsFor, SUBAGENT_IDENTITY } from "./subagents.js";
 import { REVIEW_TOOL, REVIEW_TOOL_NAME, REVIEW_NOTE, REVIEW_EVERY_DEFAULT, REVIEW_EVERY_MAX, reviewSummary, reviewerAdvice, reviewApproval, runReview, advisorFailureOf, advisorFailureText, adviceFitsContext, type ReviewMeta, type ReviewResult } from "./review.js";
 import type { ToolDiff } from "./diff.js";
-import { rankTools, type DeferredTool } from "./tool-search.js";
+import { planToolLoadRequest, toolNamespace, type DeferredTool } from "./tool-search.js";
 import { modelEntry, modelInputs, getProvider, listProviders, parseKeyRef, unreadableProviderIds } from "./providers/store.js";
 import { runBash, truncateMiddle, filterEnv, type BashResult } from "./bash.js";
 import { collectBashReadSources } from "./bash-read-sources.js";
@@ -25,7 +46,8 @@ import { runSshCommand } from "./ssh-transport.js";
 import { Transcript } from "./transcript.js";
 import { WorkspaceFingerprint } from "./workspace.js";
 import { ProgressTracker, STALL_NUDGE, WRAP_UP_INSTRUCTION, commandShape, errorNudge, pollingNudge, type TurnFailure } from "./progress.js";
-import { compactTranscript, foldInstruction, insertRestoredMessage, isRestoredMessage, isSummaryMessage, recentFilesMessage, recordRecentFile, stripJournalPointer, JOURNAL_POINTER_PREFIX, RESTORE_OVERHEAD_CHARS, RESTORE_TOTAL_CHARS, type FoldPrefixSummarizer, type RecentFile } from "./compact.js";
+import { BRANCH_SUMMARY_PREFIX, compactTranscript, foldInstruction, insertRestoredMessage, isRestoredMessage, isSummaryMessage, recentFilesMessage, recordRecentFile, stripJournalPointer, JOURNAL_POINTER_PREFIX, RESTORE_OVERHEAD_CHARS, RESTORE_TOTAL_CHARS, type CheckpointHostState, type CompactionUsage, type FoldPrefixSummarizer, type RecentFile } from "./compact.js";
+import { estimateContextUsage, type ContextUsageAnchor, type ContextUsageParts, type ContextUsageSnapshot } from "./context-usage.js";
 
 /** How far up the fold threshold the conversation may be taken by the files a fold puts back. */
 const RESTORE_HEADROOM = 0.6;
@@ -76,6 +98,7 @@ import {
 } from "./subagent-runs.js";
 import type { Scheduler } from "./scheduler.js";
 import { TEAM_TOOL_ORDER, isTeamToolName } from "./team-tools.js";
+import { stripControls } from "./text.js";
 
 /** Where a message came from when it was not typed by the person in this session. */
 export type TeamMessageSource = "lead" | "worker";
@@ -102,11 +125,27 @@ export interface TeamToolBridge {
 /** Runs a tool that is not bash (an MCP tool, by its qualified name). */
 export type ToolRunner = (name: string, args: unknown, signal?: AbortSignal) => Promise<{ ok: boolean; text: string }>;
 
+export interface AgentPreToolVerdict {
+  blocked: boolean;
+  reason?: string;
+  /** Shallow patch merged into the tool's arguments before approval and execution. */
+  updatedInput?: Record<string, unknown>;
+  /** Context for the next model request; never written to the system prompt or transcript. */
+  additionalContext?: string;
+}
+
+export interface AgentPostToolVerdict {
+  /** Replaces the tool result text the model reads (already bounded/sanitized by the hook runner). */
+  replaceResult?: string;
+  /** Context for the next model request. */
+  additionalContext?: string;
+}
+
 /** Hooks around tool execution; the session's hooks.json answers them. */
 export interface AgentHooks {
   /** Before a tool runs. A blocked verdict stops it and the reason goes back to the model. */
-  preTool?: (command: string, tool: string) => Promise<{ blocked: boolean; reason?: string }>;
-  postTool?: (command: string, tool: string, output: string, ok: boolean) => Promise<void>;
+  preTool?: (command: string, tool: string, args?: unknown) => Promise<AgentPreToolVerdict>;
+  postTool?: (command: string, tool: string, output: string, ok: boolean) => Promise<AgentPostToolVerdict | void>;
   /** Before a fold rewrites the transcript (`automatic` or `overflow`). */
   preCompact?: (reason: string) => Promise<void> | void;
   /** A sub-agent run ended: a foreground run, a background run's completion, or a continued run. */
@@ -175,8 +214,28 @@ export interface AgentOptions {
    */
   allowedTools?: string[];
   hooks?: AgentHooks;
+  /** Model/provider capabilities that make redundant harness tools unnecessary; absent suppresses none. */
+  capabilities?: ModelCapabilityFlags;
+  /**
+   * Offer `bash` and the session's MCP/plugin tools inside `code` programs, through the same
+   * permission gate, approval and hooks as direct calls. Defaults to true; false keeps the legacy
+   * five file tools.
+   */
+  codeExtendedTools?: boolean;
+  /** Most independent read-only `code` sub-calls at once (1-16); defaults to 4. */
+  codeMaxConcurrent?: number;
+  /** Total bytes allowed across the `code` bridge in both directions; defaults to 8 MB. */
+  codeBridgeBytes?: number;
+  /** Optional content review port for tool arguments and results; absent is a no-op. */
+  toolReview?: ToolReviewPort;
+  /** Optional explicit telemetry context; absent disables recording with no global state. */
+  telemetry?: TelemetryContext;
   /** Writes the compaction summary with the model instead of the mechanical serializer. */
   summarizer?: (older: ChatMessage[], previous: string) => Promise<string>;
+  /** Token budget for the kept tail; absent derives 20% of a known context window. */
+  compactionKeepRecentTokens?: number;
+  /** Branch summary metadata text to carry in the trailing context; never in the transcript prefix. */
+  branchSummary?: string;
   /** Whether the selected model accepts image input; defaults to true. */
   imageInput?: () => boolean;
   /** Most image bytes the transcript may hold before a new image is withheld; defaults to 12 MB. */
@@ -255,6 +314,20 @@ export interface AgentOptions {
    * tool. Absent means this session has no skills to search and the tool is not offered.
    */
   skillSearch?: (query: { query?: string; name?: string }) => Promise<{ ok: boolean; text: string }> | { ok: boolean; text: string };
+  /** Loaded on-demand tool names restored from the session record. */
+  loadedTools?: readonly string[];
+  /** Persists the loaded tool set when `tool_search` changes it. */
+  onLoadedTools?: (names: string[]) => void;
+  /**
+   * Whether MCP tools participate in on-demand disclosure. Absent means they do when their
+   * definition carries the MCP server marker from `mcpToolDefinitions`; false keeps the old
+   * always-offered behaviour for generic extra tools.
+   */
+  lazyMcpTools?: boolean;
+  /** Read-only reminder for skill catalog deviations not yet confirmed; included as a user tail. */
+  skillCatalogReminder?: () => { text: string; ids: string[] } | null;
+  /** Reports reminder delivery phases so the session can persist attempted/told/confirmed. */
+  onSkillCatalogReminder?: (phase: "attempted" | "told" | "confirmed", ids: string[]) => void;
   /** Extra writable directories this session may use besides its workdir (absolute paths). */
   extraDirs?: string[];
   /**
@@ -359,6 +432,38 @@ export type ToolGate = (
   command: string,
   tool?: { name: string; args: unknown },
 ) => Promise<GateVerdict>;
+
+/** State carried across awaits of one `code` sub-call: events stay quiet and facts accumulate. */
+interface SubcallScope {
+  suppressEvents: boolean;
+  pause?: () => () => void;
+  facts: CodeToolFacts;
+  ok?: boolean;
+}
+
+/** A tool call's own tool_end event is held until the optional result review has decided. */
+interface ToolCallScope {
+  pendingToolEnd: { kind: string; data: unknown } | null;
+}
+
+function chatContentText(content: ChatMessage["content"]): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .filter((part): part is Extract<ContentPart, { type: "text" }> => part.type === "text")
+      .map((part) => part.text)
+      .join("\n");
+  }
+  return "";
+}
+
+function looksLikeToolFailureText(text: string): boolean {
+  const trimmed = text.trim();
+  return trimmed.startsWith("[nexon] unknown tool")
+    || trimmed.startsWith("[nexon] tool not run:")
+    || trimmed.startsWith("[nexon] tool failed:")
+    || trimmed.startsWith("[nexon] command not run:");
+}
 
 /** One entry of the plan the model keeps in its replies; the page's todo list draws it. */
 export interface TodoItem {
@@ -928,18 +1033,46 @@ export class Agent {
   private lazyTools: boolean;
   /** The lower-frequency built-in names this session has loaded, in this conversation's life. */
   private readonly loadedTools = new Set<string>();
+  private readonly onLoadedTools: AgentOptions["onLoadedTools"];
+  private readonly lazyMcpTools: boolean | undefined;
+  private readonly skillCatalogReminder: AgentOptions["skillCatalogReminder"];
+  private readonly onSkillCatalogReminder: AgentOptions["onSkillCatalogReminder"];
+  /** The skill catalog reminder prepared for the next request, if any. */
+  private activeSkillReminder: { text: string; ids: string[] } | null = null;
   private readonly home: string;
   private readonly memoryScope: MemoryScope;
   private readonly sessionKind: "assistant" | undefined;
   /** A hidden branch beside another conversation: no reviewer of its own. */
   private readonly sideBranch: boolean;
+  /** Optional token budget for the compaction tail; absent derives from the context window. */
+  private readonly compactionKeepRecentTokensOption: number | undefined;
+  /** Summary of the branch this conversation left, injected as a per-call cache tail. */
+  private readonly branchSummaryText: string;
   /** Values one session keeps between `code` programs (`store` / `load`); held in memory only. */
   private readonly codeStore = new Map<string, string>();
+  private readonly codeExtendedTools: boolean;
+  private readonly codeMaxConcurrent: number | undefined;
+  private readonly codeBridgeBytes: number | undefined;
+  private readonly capabilityFlags: ModelCapabilityFlags;
+  private readonly toolReview: ToolReviewPort | null;
+  private readonly telemetry: TelemetryContext | undefined;
+  /** The turn span in flight, for events emitted on the hot path to link to. */
+  private activeTurnSpan: TelemetrySpanHandle | null = null;
+  private readonly toolReviewCounters: ToolReviewMetrics = emptyToolReviewMetrics();
+  private nextSubcallSeq = 0;
+  private readonly subcallScope = new AsyncLocalStorage<SubcallScope>();
+  private readonly toolCallScope = new AsyncLocalStorage<ToolCallScope>();
   private readonly scheduler: Scheduler | undefined;
   private readonly browser: NonNullable<AgentOptions["browser"]>;
   private readonly askHandler: AskHandler | undefined;
   private readonly renderWidgetEnabled: boolean;
   private readonly backgroundTasks: BackgroundTaskManager | undefined;
+  /**
+   * Hook additionalContext waiting for the next normal model request. It rides in the trailing
+   * context message rather than a durable snapshot, so the cached prefix is untouched and the text
+   * is read once; it never enters the system prompt, transcript or compaction summary.
+   */
+  private pendingHookContexts: Array<{ event?: string; text: string }> = [];
   /** What the injection surface has already delivered; null until something has been. */
   private injectionBaseline: InjectionBaseline | null;
   /** What the last request carried and the model answered; it becomes the baseline once a user message follows. */
@@ -969,6 +1102,12 @@ export class Agent {
    */
   private lastRequest: { tokens: number; estimate: number } | null = null;
   private lastCache: { cached: number; input: number } | null = null;
+  /** The provider measurement anchoring the context usage snapshot, dropped when context is rewritten. */
+  private contextUsageAnchor: ContextUsageAnchor | null = null;
+  /** The last trailing context text sent with a request, for the OTHER component between calls. */
+  private contextUsageTailText = "";
+  /** Usage of the latest fold summary call, recorded on the compaction result when known. */
+  private lastFoldUsage: CompactionUsage | null = null;
   private readonly providerWrapper: (provider: Provider) => Provider;
   /** Whether the caller built the provider: the shared-prefix fold is only safe when it did. */
   private readonly injectedProvider: boolean;
@@ -1243,6 +1382,18 @@ export class Agent {
     return this.toolSettings().disabled;
   }
 
+  /** Tool names hidden because the model/provider natively provides the same capability. */
+  private suppressedToolNames(): Set<string> {
+    const flags: ModelCapabilityFlags = { ...this.capabilityFlags };
+    if (this.provider?.searchesItself === true) flags.nativeSearch = true;
+    return new Set(suppressedCapabilities(flags).map((row) => row.tool));
+  }
+
+  /** Observable content-review counters for the configured tool review port. */
+  toolReviewMetrics(): ToolReviewMetrics {
+    return { ...this.toolReviewCounters };
+  }
+
   /**
    * Whether on-demand loading applies right now: this session allows it and the loader itself is
    * not switched off. With the loader disabled the full list is sent, so the prompt must not tell
@@ -1358,18 +1509,62 @@ export class Agent {
     return this.sessionKind === "assistant" ? ASSISTANT_LAZY_TOOL_NAMES : LAZY_TOOL_NAMES;
   }
 
+  /** Whether a tool waits for `tool_search` while on-demand loading is on. */
+  private isLazyToolName(name: string): boolean {
+    return this.lazyToolNames().has(name) || this.isLazyMcpName(name);
+  }
+
+  /** Whether a name is an MCP tool the session discloses on demand rather than offering always. */
+  private isLazyMcpName(name: string): boolean {
+    if (!name.startsWith("mcp__")) return false;
+    if (this.lazyMcpTools === false) return false;
+    if (this.lazyMcpTools === true) return true;
+    const definition = this.extraTools.find((entry) => toolDefinitionName(entry) === name);
+    const description = (definition as { function?: { description?: unknown } } | undefined)?.function?.description;
+    // Only tool definitions produced by the MCP registry carry this marker. Foreign extra tools a
+    // test or embedding passes under an mcp__ name keep their old always-offered behavior.
+    return typeof description === "string" && description.startsWith("[MCP server:");
+  }
+
+  /** Whether any MCP tool is currently part of the on-demand surface. */
+  private hasLazyMcpTools(): boolean {
+    if (!this.loadingOn()) return false;
+    return this.extraTools.some((definition) => {
+      const name = toolDefinitionName(definition);
+      return name !== null && this.isLazyMcpName(name);
+    });
+  }
+
   private loadableToolNames(): Set<string> {
     const off = this.disabledToolNames();
     const denied = this.toolSettings().wholeDenied;
+    const suppressed = this.suppressedToolNames();
     const allowed = this.allowedTools;
     const lazyNames = this.lazyToolNames();
-    return new Set(this.builtinDefinitions()
-      .map((definition) => toolDefinitionName(definition))
-      .filter((name): name is string => name !== null
+    const names = new Set<string>();
+    for (const definition of this.builtinDefinitions()) {
+      const name = toolDefinitionName(definition);
+      if (name !== null
         && lazyNames.has(name)
         && !off.has(name)
         && !denied.has(name.toLowerCase())
-        && (allowed === null || allowed.has(name))));
+        && !suppressed.has(name)
+        && (allowed === null || allowed.has(name))) {
+        names.add(name);
+      }
+    }
+    for (const definition of this.extraTools) {
+      const name = toolDefinitionName(definition);
+      if (name !== null
+        && this.isLazyMcpName(name)
+        && !off.has(name)
+        && !denied.has(name.toLowerCase())
+        && !suppressed.has(name)
+        && (allowed === null || allowed.has(name))) {
+        names.add(name);
+      }
+    }
+    return names;
   }
 
   private newToolWindowId(): string {
@@ -1468,22 +1663,22 @@ export class Agent {
     const off = this.disabledToolNames();
     const denied = this.toolSettings().wholeDenied;
     const allowed = this.allowedTools;
+    const suppressed = this.suppressedToolNames();
     // The list only changes when tool_search loads a tool (or the session's model/settings
     // change, which clears the cache). The same array is reused so the request's tools keep one
     // identity for the prefix fingerprint too.
-    const key = [...this.loadedTools].sort().join("\u0000");
+    const key = `${[...this.loadedTools].sort().join("\u0000")}\u0001${[...suppressed].sort().join("\u0000")}`;
     if (this.toolsCache !== null && this.toolsCache.key === key) return this.toolsCache.value;
     // Switching the loader off in settings must not leave the tools it loads unreachable: with no
     // loader to call, the full set is offered, exactly as if loading were off.
     const lazy = this.loadingOn();
-    const lazyNames = this.lazyToolNames();
     const reviewOnDemand = this.reviewOffered();
     const value = [
       ...(this.allowAgentTool ? [this.agentTool, SEND_MESSAGE_TOOL()] : []),
       GOAL_TOOL(),
       this.bashTool,
       ...(this.backgroundTasks ? [TASK_TOOL()] : []),
-      CODE_TOOL(),
+      CODE_TOOL({ extended: this.codeExtendedTools, scripts: true }),
       ...(this.skillSearch ? [SKILL_SEARCH_TOOL()] : []),
       ...(reviewOnDemand ? [REVIEW_TOOL()] : []),
       ...this.builtinDefinitions().filter((definition) => {
@@ -1491,8 +1686,8 @@ export class Agent {
         if (name === null) return true;
         if (this.denySessionSearch && name === "session_search") return false;
         // While on-demand loading is on, a lower-frequency tool is described only after
-        // `tool_search` loaded it. MCP and plugin tools are always offered as before.
-        return !lazy || !lazyNames.has(name) || this.loadedTools.has(name);
+        // `tool_search` loaded it. MCP tools follow the same rule when disclosed on demand.
+        return !lazy || !this.isLazyToolName(name) || this.loadedTools.has(name);
       }),
       // Remote-host tools exist only while the session has at least one SSH binding.
       ...(this.sshTargetsNow().length > 0 ? [SSH_EXEC_TOOL(), SSH_READ_TOOL(), SSH_WRITE_TOOL()] : []),
@@ -1503,11 +1698,17 @@ export class Agent {
       ...(this.team?.definitions ?? []),
       ...(reviewOnDemand
         ? this.extraTools.filter((definition) => toolDefinitionName(definition) !== REVIEW_TOOL_NAME)
-        : this.extraTools),
+        : this.extraTools)
+        .filter((definition) => {
+          const name = toolDefinitionName(definition);
+          if (name === null) return true;
+          return !lazy || !this.isLazyMcpName(name) || this.loadedTools.has(name);
+        }),
     ]
       .filter((definition) => {
         const name = toolDefinitionName(definition);
         if (name === null) return true;
+        if (suppressed.has(name)) return false;
         if (off.has(name)) return false;
         // A whole-tool deny rule hides a gated tool; harness-control tools stay visible because
         // they are not run through the gate.
@@ -1525,6 +1726,29 @@ export class Agent {
   /** Whether this session offers the model a built-in tool by this name. */
   private offers(name: string): boolean {
     return this.tools().some((definition) => toolDefinitionName(definition) === name);
+  }
+
+  /** The session model's current context window in tokens (0 when unknown). */
+  contextWindowSize(): number {
+    return this.cfg.contextWindow;
+  }
+
+  /** Rebuild the system message now; used after a fold resets a frozen catalog window. */
+  refreshSystemPrompt(): void {
+    this.promptDirty = true;
+    this.syncSystemPrompt();
+  }
+
+  /** Persist the loaded tool set through the caller and beside the transcript. */
+  private persistLoadedTools(): void {
+    const names = [...this.loadedTools].sort();
+    this.onLoadedTools?.(names);
+    writeLoadedToolsMetadata(this.sessionDir, names);
+  }
+
+  /** The loaded on-demand tool names, sorted; used for persistence checks and state. */
+  loadedToolNames(): string[] {
+    return [...this.loadedTools].sort();
   }
 
   /**
@@ -1630,6 +1854,7 @@ export class Agent {
     if (switched) {
       this.lastRequest = null;
       this.lastCache = null;
+      this.contextUsageAnchor = null;
     }
     // The offered tools depend on the model (a model that searches by itself has no websearch
     // tool): read the settings and rebuild the list on the next use.
@@ -1656,6 +1881,104 @@ export class Agent {
     if (!last || last.estimate <= 0) return estimate;
     const factor = Math.min(100, Math.max(0.1, last.tokens / last.estimate));
     return Math.round(estimate * factor);
+  }
+
+  /**
+   * The six-component context snapshot. Its total is anchored to the last provider measurement
+   * while that measurement still describes the conversation; a fold, reset or restored edit drops
+   * the anchor so the snapshot falls back to its local estimate.
+   */
+  contextUsage(): ContextUsageSnapshot {
+    const parts = this.contextUsageParts(this.transcript.get());
+    return estimateContextUsage(parts, { window: this.cfg.contextWindow, anchor: this.contextUsageAnchor });
+  }
+
+  /** The local snapshot before any provider anchor is applied. */
+  private contextUsageLocal(): ContextUsageSnapshot {
+    const parts = this.contextUsageParts(this.transcript.get());
+    return estimateContextUsage(parts, { window: this.cfg.contextWindow, anchor: null });
+  }
+
+  /** Drop a provider anchor because the conversation it measured was rewritten. */
+  invalidateContextUsageAnchor(): void {
+    this.contextUsageAnchor = null;
+    this.lastRequest = null;
+    this.lastCache = null;
+  }
+
+  /** The skills block inside the prompt suffix, apart from project instructions. */
+  private skillsPromptText(): string {
+    const suffix = this.promptSuffixText.trim();
+    if (!suffix) return "";
+    const instructions = this.instructionPromptText.trim();
+    if (instructions && suffix.endsWith(instructions)) {
+      return suffix.slice(0, suffix.length - instructions.length).trim();
+    }
+    return suffix;
+  }
+
+  /** Split the stored transcript and request tail into the six usage components. */
+  private contextUsageParts(items: readonly ChatMessage[]): ContextUsageParts {
+    let systemPrompt = "";
+    let memory = "";
+    const messages: ChatMessage[] = [];
+    const other: ChatMessage[] = [];
+    for (const item of items) {
+      if (item.role === "system") {
+        if (typeof item.content === "string") {
+          let text = item.content;
+          const embedded = /<nexon:memory>[\s\S]*?<\/nexon:memory>/.exec(text);
+          if (embedded) {
+            memory += embedded[0];
+            text = text.slice(0, embedded.index) + text.slice(embedded.index + embedded[0].length);
+          }
+          systemPrompt += text;
+        }
+        continue;
+      }
+      if (item.contextSnapshot === "memory") {
+        memory += typeof item.content === "string" ? item.content : JSON.stringify(item.content ?? "");
+        continue;
+      }
+      if (item.contextSnapshot !== undefined || item.status === true || isStatusLine(item)) {
+        // Status lines are rebuilt in the trailing context; other snapshots are framework context.
+        if (!isStatusLine(item)) other.push(item);
+        continue;
+      }
+      messages.push(item);
+    }
+    const skills = this.skillsPromptText();
+    if (skills) {
+      const at = systemPrompt.indexOf(skills);
+      if (at >= 0) systemPrompt = systemPrompt.slice(0, at) + systemPrompt.slice(at + skills.length);
+    }
+    if (this.contextUsageTailText) other.push({ role: "user", content: this.contextUsageTailText });
+    const tools = this.toolWindowData?.snapshot ?? this.toolsCache?.value ?? this.liveTools();
+    return { systemPrompt, memory, tools, skills, messages, other };
+  }
+
+  /** Host-owned state projected into a compaction checkpoint without relying on model text. */
+  checkpointHostState(): CheckpointHostState {
+    const tasks = this.backgroundTasks?.list() ?? [];
+    const runningAgents = [...this.liveAgents.entries()].filter(([, entry]) => entry.status === "running");
+    return {
+      todos: this.currentTodos.map((todo) => ({ title: todo.title, status: todo.status })),
+      backgroundTasks: tasks.map((task) => ({
+        id: task.id,
+        status: task.status,
+        ...(task.description ? { description: task.description } : {}),
+        ...(task.command ? { command: task.command } : {}),
+      })),
+      subagents: [...this.liveAgents.entries()].map(([id, entry]) => ({
+        id,
+        name: entry.run.name,
+        status: entry.status,
+        ...(entry.description ? { description: entry.description } : {}),
+      })),
+      runningWork: runningAgents.map(([id, entry]) =>
+        `${id} (${entry.run.name}): ${entry.description}${entry.background ? " (background)" : ""}`),
+      recentFiles: this.recentFiles.map((file) => file.path),
+    };
   }
 
   /** What the last call's request really weighed; null until a call has been answered. */
@@ -1732,6 +2055,12 @@ export class Agent {
     if (tokens > 0) {
       this.lastCache = { cached: Math.max(0, Math.min(tokens, cachedTokens)), input: tokens };
       if (estimate > 0) this.lastRequest = { tokens, estimate };
+      this.contextUsageAnchor = {
+        promptTokens: tokens,
+        estimate: estimate > 0 ? estimate : 0,
+        cachedTokens: Math.max(0, Math.min(tokens, cachedTokens)),
+        at: Date.now(),
+      };
     }
   }
 
@@ -1780,11 +2109,38 @@ export class Agent {
     if (this.cfg.loopGuard === undefined) this.cfg.loopGuard = loadSettings(this.home).loop_guard !== false;
     this.nativeSearchEnabled = opts.nativeSearch ?? (loadSettings(this.home).native_search !== false);
     this.allowedTools = opts.allowedTools ? new Set(opts.allowedTools) : null;
+    this.capabilityFlags = { ...(opts.capabilities ?? {}) };
+    this.codeExtendedTools = opts.codeExtendedTools !== false;
+    this.codeMaxConcurrent = typeof opts.codeMaxConcurrent === "number"
+      && Number.isInteger(opts.codeMaxConcurrent) && opts.codeMaxConcurrent >= 1 && opts.codeMaxConcurrent <= 16
+      ? opts.codeMaxConcurrent
+      : undefined;
+    this.codeBridgeBytes = typeof opts.codeBridgeBytes === "number"
+      && Number.isInteger(opts.codeBridgeBytes) && opts.codeBridgeBytes >= 1024
+      ? opts.codeBridgeBytes
+      : undefined;
+    this.toolReview = opts.toolReview ?? null;
+    this.telemetry = opts.telemetry;
     this.sideBranch = opts.sideBranch === true;
+    this.compactionKeepRecentTokensOption = typeof opts.compactionKeepRecentTokens === "number"
+      && Number.isFinite(opts.compactionKeepRecentTokens) && opts.compactionKeepRecentTokens > 0
+      ? Math.floor(opts.compactionKeepRecentTokens)
+      : undefined;
+    this.branchSummaryText = typeof opts.branchSummary === "string" && opts.branchSummary.trim()
+      ? opts.branchSummary.trim()
+      : "";
     // A side question offers only its read-only tools; it has no loader to reach other tools.
     // A sub-agent's own list is already the offer: hiding one of its tools behind the loader would
     // mean a configured tool it can never reach. On-demand loading is for sessions with no list.
     this.lazyTools = opts.lazyTools !== false && this.allowedTools === null && !this.sideBranch;
+    this.onLoadedTools = opts.onLoadedTools;
+    this.lazyMcpTools = opts.lazyMcpTools;
+    this.skillCatalogReminder = opts.skillCatalogReminder;
+    this.onSkillCatalogReminder = opts.onSkillCatalogReminder;
+    const initialLoaded = opts.loadedTools !== undefined
+      ? normalizeLoadedTools(opts.loadedTools)
+      : readLoadedToolsMetadata(opts.sessionDir);
+    for (const name of initialLoaded) this.loadedTools.add(name);
     // Read once per session: the same names are described for the whole conversation, while a
     // settings change between sessions is picked up by the next one. A plugin switched on
     // meanwhile is picked up by `refreshSubagents`.
@@ -2041,6 +2397,42 @@ export class Agent {
   }
 
   private observe(kind: string, data: unknown): void {
+    // A tool call's tool_end is held until the optional result review has decided; the reviewed
+    // output (possibly redacted or withheld) is what the page, journal and transcript see.
+    const toolScope = this.toolCallScope.getStore();
+    if (toolScope && kind === "tool_end") {
+      toolScope.pendingToolEnd = { kind, data };
+      return;
+    }
+    // Streaming output would reach the page before the result review decides; with a review port
+    // configured the reviewed result is the only output the page or journal sees.
+    if (this.toolReview?.reviewToolResult && kind === "tool_output") return;
+    this.observeNow(kind, data);
+  }
+
+  private observeNow(kind: string, data: unknown): void {
+    const subcall = this.subcallScope.getStore();
+    if (subcall) {
+      if (kind === "tool_end") {
+        const row = data as { ok?: unknown; status?: unknown; args?: unknown; artifact?: unknown } | null;
+        subcall.ok = row?.ok === true;
+        if (row?.artifact) subcall.facts.truncated = true;
+        if (row?.status === "denied") {
+          if (subcall.facts.approval !== "allowed") subcall.facts.approval = "denied";
+          if (!subcall.facts.errorCode) subcall.facts.errorCode = "tool-denied";
+        } else if (row?.ok === false && !subcall.facts.errorCode) {
+          const status = typeof row.status === "string" ? row.status : "";
+          subcall.facts.errorCode = status === "stopped"
+            ? "tool-cancelled"
+            : status.startsWith("timed out") ? "tool-timeout" : "tool-failed";
+        }
+        const args = row?.args && typeof row.args === "object" && !Array.isArray(row.args)
+          ? row.args as Record<string, unknown>
+          : {};
+        if (typeof args.task_id === "string" && args.task_id) subcall.facts.backgroundTaskId = args.task_id;
+      }
+      if (subcall.suppressEvents && (kind === "tool_start" || kind === "tool_end" || kind === "tool_output")) return;
+    }
     // A failed call is what the progress guard watches for next; `tool_end` is the one place every
     // path of a tool call passes through, so its `ok` is the truth of how the call ended.
     if (kind === "tool_end") {
@@ -2053,7 +2445,138 @@ export class Agent {
       const row = data as Record<string, unknown>;
       data = { ...row, stop_reason: row.stop_reason ?? stopReasonFor(String(row.status ?? "")) };
     }
+    this.recordTelemetry(kind, data);
     this.onEvent(kind, data);
+  }
+
+  /**
+   * Map the agent's own observations onto the explicit telemetry contract. Only names, counts and
+   * statuses cross the boundary: no prompts, tool arguments, outputs or keys.
+   */
+  private recordTelemetry(kind: string, data: unknown): void {
+    const telemetry = this.telemetry;
+    if (!telemetry) return;
+    const row = data && typeof data === "object" && !Array.isArray(data) ? data as Record<string, unknown> : {};
+    const options = this.activeTurnSpan ? { parent: this.activeTurnSpan } : {};
+    if (kind === "tool_end") {
+      const name = typeof row.name === "string" && row.name ? row.name : "tool";
+      const ok = row.ok === true;
+      telemetry.recordEvent("tool", ok ? "tool_end" : "tool_failed", {
+        tool: name, ok, status: typeof row.status === "string" ? row.status : ok ? "ok" : "error",
+      }, options);
+    } else if (kind === "retry") {
+      telemetry.recordEvent("retry", "retry_scheduled", {
+        attempt: typeof row.attempt === "number" ? row.attempt : 0,
+        reason: typeof row.reason === "string" ? row.reason : "error",
+      }, options);
+    } else if (kind === "compaction") {
+      telemetry.recordEvent("compact", "compaction", {
+        removed: typeof row.removed === "number" ? row.removed : 0,
+        ...(typeof row.tokensBefore === "number" ? { before_tokens: row.tokensBefore } : {}),
+        ...(typeof row.tokensAfter === "number" ? { after_tokens: row.tokensAfter } : {}),
+      }, options);
+    }
+  }
+
+  /** Run one turn under a telemetry span when a context was injected; without one this is the loop. */
+  private runLoopWithTelemetry(signal?: AbortSignal): Promise<RunResult> {
+    const telemetry = this.telemetry;
+    if (!telemetry) return this.loop(signal);
+    const span = telemetry.startSpan("turn", "turn", { attributes: { model: this.cfg.model } });
+    const previous = this.activeTurnSpan;
+    this.activeTurnSpan = span;
+    const finish = (result: RunResult) => {
+      this.activeTurnSpan = previous;
+      span.end(result.status === "done" ? "ok" : "error", { status: result.status });
+      return result;
+    };
+    const fail = (error: unknown) => {
+      this.activeTurnSpan = previous;
+      span.end("error", { status: "error" }, error instanceof Error ? error.message : String(error));
+      return Promise.reject(error);
+    };
+    return this.loop(signal).then(finish, fail);
+  }
+
+  private recordToolReview(
+    phase: "input" | "result",
+    tool: string,
+    action: "allow" | "deny" | "redact" | "error",
+    durationMs: number,
+    reason?: string,
+  ): void {
+    const metrics = this.toolReviewCounters;
+    metrics.durationMs += Math.max(0, durationMs);
+    if (phase === "input") {
+      metrics.inputReviews += 1;
+      if (action === "deny" || action === "error") metrics.inputBlocked += 1;
+      else if (action === "redact") metrics.inputRedacted += 1;
+    } else {
+      metrics.resultReviews += 1;
+      if (action === "deny" || action === "error") metrics.resultBlocked += 1;
+      else if (action === "redact") metrics.resultRedacted += 1;
+    }
+    if (action === "error") metrics.errors += 1;
+    const snapshot = { ...metrics };
+    (this.meta as unknown as Record<string, unknown>).tool_review = snapshot;
+    this.observeNow("tool_review", {
+      phase,
+      tool,
+      action,
+      ...(reason ? { reason } : {}),
+      durationMs: Math.round(durationMs),
+      metrics: snapshot,
+    });
+  }
+
+  private async reviewToolInput(
+    tc: ToolCall,
+    args: unknown,
+  ): Promise<{ action: "allow" } | { action: "deny"; reason: string } | { action: "redact"; args: unknown }> {
+    const port = this.toolReview;
+    if (!port?.reviewToolInput) return { action: "allow" };
+    const startedAt = Date.now();
+    try {
+      const decision = normalizeToolInputDecision(await port.reviewToolInput({ tool: tc.name, args }));
+      const elapsed = Date.now() - startedAt;
+      this.recordToolReview("input", tc.name, decision.action, elapsed, decision.reason);
+      if (decision.action === "redact") return { action: "redact", args: decision.args };
+      if (decision.action === "deny") return { action: "deny", reason: decision.reason ?? "tool input denied by review" };
+      return { action: "allow" };
+    } catch (err) {
+      const elapsed = Date.now() - startedAt;
+      const reason = `tool input review failed: ${err instanceof Error ? err.message : String(err)}`;
+      this.recordToolReview("input", tc.name, "error", elapsed, reason);
+      return { action: "deny", reason };
+    }
+  }
+
+  private async reviewToolResult(
+    tc: ToolCall,
+    output: string,
+    ok: boolean,
+  ): Promise<{ action: "allow" } | { action: "deny"; reason: string } | { action: "redact"; output: string }> {
+    const port = this.toolReview;
+    if (!port?.reviewToolResult) return { action: "allow" };
+    const startedAt = Date.now();
+    try {
+      const decision = normalizeToolResultDecision(await port.reviewToolResult({
+        tool: tc.name,
+        args: tc.arguments ?? {},
+        output,
+        ok,
+      }));
+      const elapsed = Date.now() - startedAt;
+      this.recordToolReview("result", tc.name, decision.action, elapsed, decision.reason);
+      if (decision.action === "redact") return { action: "redact", output: decision.output ?? "" };
+      if (decision.action === "deny") return { action: "deny", reason: decision.reason ?? "tool result denied by review" };
+      return { action: "allow" };
+    } catch (err) {
+      const elapsed = Date.now() - startedAt;
+      const reason = `tool result review failed: ${err instanceof Error ? err.message : String(err)}`;
+      this.recordToolReview("result", tc.name, "error", elapsed, reason);
+      return { action: "deny", reason };
+    }
   }
 
   /**
@@ -2223,9 +2746,9 @@ export class Agent {
    * the service. Approval follows the same gate as built-ins, without the MCP prefix.
    */
   private async executeTeamTool(tc: ToolCall, signal?: AbortSignal): Promise<ChatMessage> {
-    const args = (tc.arguments ?? {}) as unknown;
+    let args = (tc.arguments ?? {}) as unknown;
     const rawLabel = this.team?.describe?.(tc.name, args) ?? describeToolCall(tc.name, args);
-    const label = rawLabel.length > 1200 ? `${rawLabel.slice(0, 1197)}...` : rawLabel;
+    let label = rawLabel.length > 1200 ? `${rawLabel.slice(0, 1197)}...` : rawLabel;
     const card = { command: label, description: `Team tool ${tc.name}` };
     const deny = (why: string): ChatMessage => {
       this.observe("tool_start", { name: tc.name, args: card, callId: tc.id });
@@ -2251,8 +2774,23 @@ export class Agent {
       return { role: "tool", tool_call_id: tc.id, content: `[nexon] tool not run: ${problem}` };
     }
     if (this.hooks.preTool) {
-      const verdict = await this.hooks.preTool(label, tc.name);
+      const verdict = await this.hooks.preTool(label, tc.name, args);
+      this.notePreToolVerdict(verdict);
       if (verdict.blocked) return deny(`a hook blocked it${verdict.reason ? `: ${verdict.reason}` : ""}`);
+      if (verdict.updatedInput) {
+        const applied = this.applyHookUpdatedInput(tc.name, args, verdict.updatedInput);
+        if (!applied.ok) return deny(`a hook's updatedInput was rejected: ${applied.reason}`);
+        args = applied.value;
+        const rewritten = this.team?.describe?.(tc.name, args) ?? describeToolCall(tc.name, args);
+        label = rewritten.length > 1200 ? `${rewritten.slice(0, 1197)}...` : rewritten;
+        card.command = label;
+        const revalidated = validateToolArguments(tc.name, toolParameters(definition), args);
+        if (revalidated) {
+          this.observe("tool_start", { name: tc.name, args: card, callId: tc.id });
+          this.observe("tool_end", { name: tc.name, args: card, callId: tc.id, output: revalidated, ok: false, status: "error" });
+          return { role: "tool", tool_call_id: tc.id, content: `[nexon] tool not run: ${revalidated}` };
+        }
+      }
     }
     if (this.gate) {
       const verdict = await this.gate(label, { name: tc.name, args });
@@ -2276,12 +2814,13 @@ export class Agent {
       result = { ok: false, text: `[nexon] team tool ${tc.name} failed: ${err instanceof Error ? err.message : String(err)}` };
     }
     const cut = this.cutToolOutput(result.text, tc.id, tc.name);
+    const replacedTeam = await this.runPostTool(label, tc.name, cut.text, result.ok === true);
+    const teamText = replacedTeam ?? cut.text;
     this.observe("tool_end", {
-      name: tc.name, args: card, callId: tc.id, output: cut.text, ok: result.ok === true, status: result.ok ? "ok" : "error",
+      name: tc.name, args: card, callId: tc.id, output: teamText, ok: result.ok === true, status: result.ok ? "ok" : "error",
       ...(cut.artifact ? { artifact: cut.artifact } : {}),
     });
-    await this.hooks.postTool?.(label, tc.name, cut.text, result.ok === true);
-    return { role: "tool", tool_call_id: tc.id, content: cut.text };
+    return { role: "tool", tool_call_id: tc.id, content: teamText };
   }
 
   /** A tool that is not bash (a built-in tool or an MCP tool). It answers to the same modes and hooks as a command. */
@@ -2313,14 +2852,22 @@ export class Agent {
       }
       return { role: "tool", tool_call_id: tc.id, content: `[nexon] unknown tool: ${tc.name}` };
     }
-    const args = (tc.arguments ?? {}) as unknown;
-    const label = describeToolCall(tc.name, args);
+    if (!builtin && this.isLazyMcpName(tc.name) && !this.liveOffers(tc.name)) {
+      return {
+        role: "tool", tool_call_id: tc.id,
+        content: `[nexon] tool not loaded: "${tc.name}". Call ${TOOL_SEARCH_NAME} with its name first; it becomes available on the next model call.`,
+      };
+    }
+    let args = (tc.arguments ?? {}) as unknown;
+    let label = describeToolCall(tc.name, args);
+    const pathOf = (value: unknown): string | undefined =>
+      value && typeof value === "object" && !Array.isArray(value) && typeof (value as { path?: unknown }).path === "string"
+        ? (value as { path: string }).path
+        : undefined;
     // The path is what the call worked on, for the row and for the files a turn lists at its end;
     // the command text above names it only inside its arguments.
-    const path = args && typeof args === "object" && !Array.isArray(args) && typeof (args as { path?: unknown }).path === "string"
-      ? (args as { path: string }).path
-      : undefined;
-    const card = {
+    let path = pathOf(args);
+    let card = {
       command: label,
       description: `${builtin ? "Built-in" : "MCP"} tool ${tc.name}`,
       ...(path ? { path } : {}),
@@ -2340,11 +2887,38 @@ export class Agent {
       return { role: "tool", tool_call_id: tc.id, content: `[nexon] tool not run: ${why}.` };
     };
     if (this.hooks.preTool) {
-      const verdict = await this.hooks.preTool(label, tc.name);
+      const verdict = await this.waitForSubcall(() => this.hooks.preTool!(label, tc.name, args));
+      this.notePreToolVerdict(verdict);
       if (verdict.blocked) return deny(`a hook blocked it${verdict.reason ? `: ${verdict.reason}` : ""}`);
+      if (verdict.updatedInput) {
+        const applied = this.applyHookUpdatedInput(tc.name, args, verdict.updatedInput);
+        if (!applied.ok) return deny(`a hook's updatedInput was rejected: ${applied.reason}`);
+        args = applied.value;
+        label = describeToolCall(tc.name, args);
+        path = pathOf(args);
+        card = {
+          command: label,
+          description: `${builtin ? "Built-in" : "MCP"} tool ${tc.name}`,
+          ...(path ? { path } : {}),
+        };
+        // The rewritten arguments are checked again before they reach approval or the tool: a
+        // hook cannot smuggle a malformed MCP payload past the schema it validated against.
+        if (!builtin) {
+          const definition = this.liveTools().find((entry) => toolDefinitionName(entry) === tc.name);
+          const problem = validateToolArguments(tc.name, toolParameters(definition), args);
+          if (problem) {
+            this.observe("tool_start", { name: tc.name, args: card, callId: tc.id });
+            this.observe("tool_end", { name: tc.name, args: card, callId: tc.id, output: problem, ok: false, status: "error" });
+            return { role: "tool", tool_call_id: tc.id, content: `[nexon] tool not run: ${problem}` };
+          }
+        }
+      }
     }
     const fileTarget = builtin ? this.localFileTarget(tc.name, args) : null;
-    if (builtin && fileTarget && (tc.name === "write" || tc.name === "edit") && this.readBeforeWriteEnabled()) {
+    // A `code` sub-call asks the gate before the read-before-write check (the historical order
+    // inside code programs); the post-approval recheck below still refuses an unread target.
+    if (!this.subcallScope.getStore()
+      && builtin && fileTarget && (tc.name === "write" || tc.name === "edit") && this.readBeforeWriteEnabled()) {
       const verdict = this.readLedger.check(fileTarget.absolute);
       if (verdict !== "ok") {
         const text = this.readBeforeWriteRefusal(tc.name, fileTarget, verdict) ?? "";
@@ -2366,7 +2940,7 @@ export class Agent {
       // the server, so it is prefixed: a server that calls its tool `cat` must not inherit the
       // read-only treatment the shell's `cat` gets. Every call also passes its own name and
       // arguments, so a person's rule can name the tool it is about.
-      const verdict = await this.gate(
+      const verdict = await this.gateForSubcall(
         builtin ? label : `mcp:${label}`,
         { name: tc.name, args },
       );
@@ -2481,6 +3055,9 @@ export class Agent {
     // of it stored as an artifact. An MCP server can return anything, and one unbounded result
     // would take the rest of the conversation's room with it.
     const cut = this.cutToolOutput(result.text, tc.id, tc.name);
+    if (this.subcallScope.getStore() && (cut.artifact || cut.text !== result.text)) {
+      this.subcallScope.getStore()!.facts.truncated = true;
+    }
     result = { ...result, text: cut.text };
     // A tool that came back with a picture — a computer batch's screenshot, or a file the read
     // tool opened — shows it on its row: the page can then open it full size, the way a picture in
@@ -2502,7 +3079,8 @@ export class Agent {
       ...(result.sources?.length ? { sources: result.sources } : {}),
     });
     if (builtin && tc.name === "present_plan" && result.ok) this.presentPlanCalledThisTurn = true;
-    await this.hooks.postTool?.(label, tc.name, result.text, result.ok);
+    const replaced = await this.runPostTool(label, tc.name, result.text, result.ok);
+    if (replaced !== undefined) result = { ...result, text: replaced };
     let content: ChatMessage["content"] = result.text;
     if (result.parts?.length) {
       // The file was read; only the model's own input capability is the reason the image is not
@@ -2588,18 +3166,27 @@ export class Agent {
       return { role: "tool", tool_call_id: tc.id, content: text };
     };
     if (!this.skillSearch) return answer(`[${SKILL_SEARCH_NAME}] no skills are available in this session.`, false);
-    const raw = (tc.arguments ?? {}) as Record<string, unknown>;
-    const query = typeof raw.query === "string" ? raw.query.trim() : "";
-    const name = typeof raw.name === "string" ? raw.name.trim() : "";
-    const label = describeToolCall(tc.name, tc.arguments ?? {});
+    let raw = (tc.arguments ?? {}) as Record<string, unknown>;
+    let label = describeToolCall(tc.name, tc.arguments ?? {});
     if (this.hooks.preTool) {
-      const verdict = await this.hooks.preTool(label, tc.name);
+      const verdict = await this.hooks.preTool(label, tc.name, raw);
+      this.notePreToolVerdict(verdict);
       if (verdict.blocked) {
         return answer(`[nexon] ${SKILL_SEARCH_NAME} not run: a hook blocked it${verdict.reason ? `: ${verdict.reason}` : ""}`, false, "denied");
       }
+      if (verdict.updatedInput) {
+        const applied = this.applyHookUpdatedInput(tc.name, raw, verdict.updatedInput);
+        if (!applied.ok) {
+          return answer(`[nexon] ${SKILL_SEARCH_NAME} not run: a hook's updatedInput was rejected: ${applied.reason}`, false, "denied");
+        }
+        raw = applied.value as Record<string, unknown>;
+        label = describeToolCall(tc.name, raw);
+      }
     }
+    const query = typeof raw.query === "string" ? raw.query.trim() : "";
+    const name = typeof raw.name === "string" ? raw.name.trim() : "";
     if (this.gate) {
-      const verdict = await this.gate(label, { name: tc.name, args: tc.arguments ?? {} });
+      const verdict = await this.gate(label, { name: tc.name, args: raw });
       if (verdict !== "allow") {
         const why = typeof verdict === "string" ? "the session's permission mode stopped it" : verdict.deny;
         return answer(`[nexon] ${SKILL_SEARCH_NAME} not run: ${why}`, false, "denied");
@@ -2613,15 +3200,51 @@ export class Agent {
     }
   }
 
+  /** Saved-script roots: the trusted project, the person's home and each skill's scripts folder. */
+  private codeScriptRoots(): CodeScriptRoot[] {
+    const roots: CodeScriptRoot[] = [];
+    let trusted = false;
+    try {
+      trusted = isTrusted(this.cfg.workdir, this.home);
+    } catch {
+      trusted = false;
+    }
+    if (trusted) {
+      roots.push({ root: path.join(this.cfg.workdir, ".nexon", "scripts"), source: "project" });
+    }
+    roots.push({ root: path.join(this.home, "scripts"), source: "user" });
+    try {
+      for (const skill of listSkills({ cwd: this.cfg.workdir, home: this.home, trusted })) {
+        if (skill.dir) roots.push({ root: path.join(skill.dir, "scripts"), source: "skill" });
+      }
+    } catch {
+      // A skills folder that cannot be listed contributes no script roots.
+    }
+    return roots;
+  }
+
+  /** Tool names exposed to `code`: the legacy five plus bash and authorized MCP/plugin tools. */
+  private codeInnerToolNames(): string[] {
+    const names = new Set<string>(["read", "grep", "find", "write", "edit"]);
+    if (!this.codeExtendedTools) return [...names];
+    names.add("bash");
+    for (const definition of this.extraTools) {
+      const name = toolDefinitionName(definition);
+      if (name !== null && name !== CODE_TOOL_NAME) names.add(name);
+    }
+    return [...names];
+  }
+
   /**
-   * Code mode: run one JavaScript program whose `tools.*` calls go through the same built-in
-   * executors (and path/credential rules) as ordinary tool calls. The call follows the write rule
-   * at the gate and a checkpoint is taken before it; inner calls are read/write/edit/grep/find only.
+   * Code mode: run one JavaScript program whose `tools.*` calls go through the same execution
+   * path (gate, approval, hooks, path/credential rules) as ordinary tool calls. The call follows
+   * the write rule at the gate and a checkpoint is taken before it; inline code or an allowlisted
+   * saved script can run, with bash/MCP/plugin tools when the session enables extended tools.
    */
   private async executeCodeTool(tc: ToolCall, signal?: AbortSignal): Promise<ChatMessage> {
-    const parsed = parseCodeArguments(tc.arguments ?? {});
-    const card = {
-      command: parsed.ok ? `code: ${parsed.rationale ?? `${parsed.code.length} chars`}` : "code",
+    let codeArgs = (tc.arguments ?? {}) as ToolCall["arguments"];
+    let card = {
+      command: describeToolCall(tc.name, codeArgs),
       description: "Run a JavaScript program over the built-in tools",
     };
     const deny = (why: string): ChatMessage => {
@@ -2629,108 +3252,115 @@ export class Agent {
       this.observe("tool_end", { name: tc.name, args: card, output: `Not run: ${why}.`, ok: false, status: "denied" });
       return { role: "tool", tool_call_id: tc.id, content: `[nexon] code not run: ${why}.` };
     };
-    if (!parsed.ok) return deny(parsed.reason);
-    const label = describeToolCall(tc.name, tc.arguments ?? {});
+    // The hook runs on the original arguments; its updatedInput is merged and re-parsed before
+    // anything (saved-script lookup, gate, execution) sees the program.
     if (this.hooks.preTool) {
-      const verdict = await this.hooks.preTool(label, tc.name);
+      const verdict = await this.hooks.preTool(describeToolCall(tc.name, codeArgs), tc.name, codeArgs);
+      this.notePreToolVerdict(verdict);
       if (verdict.blocked) return deny(`a hook blocked it${verdict.reason ? `: ${verdict.reason}` : ""}`);
+      if (verdict.updatedInput) {
+        const applied = this.applyHookUpdatedInput(tc.name, codeArgs, verdict.updatedInput);
+        if (!applied.ok) return deny(`a hook's updatedInput was rejected: ${applied.reason}`);
+        codeArgs = applied.value;
+      }
     }
+    const parsed = parseCodeArguments(codeArgs);
+    card = {
+      command: parsed.ok
+        ? `code: ${parsed.rationale ?? (parsed.path ? parsed.path : `${parsed.code?.length ?? 0} chars`)}`
+        : "code",
+      description: "Run a JavaScript program over the built-in tools",
+    };
+    if (!parsed.ok) return deny(parsed.reason);
+    let codeText = "";
+    if (parsed.path !== undefined) {
+      const loaded = loadSavedScript(parsed.path, this.codeScriptRoots());
+      if (!loaded.ok) return deny(loaded.reason);
+      codeText = loaded.code;
+      card = {
+        command: `code: ${parsed.rationale ?? loaded.path} (sha256 ${loaded.sha256.slice(0, 12)})`,
+        description: "Run an allowlisted saved JavaScript script",
+      };
+    } else {
+      codeText = parsed.code ?? "";
+    }
+    const label = parsed.path !== undefined
+      ? `code ${parsed.path}`
+      : describeToolCall(tc.name, codeArgs);
     this.beforeCall?.();
     if (this.gate) {
-      const verdict = await this.gate(label, { name: tc.name, args: tc.arguments ?? {} });
+      const verdict = await this.gate(label, { name: tc.name, args: codeArgs });
       if (verdict !== "allow") return deny(typeof verdict === "string" ? "the session's permission mode stopped it" : verdict.deny);
     }
     this.observe("tool_start", { name: tc.name, args: card });
     await this.beforeWrite?.();
-    const sshTarget = this.sshTarget();
-    const outcome = await runCodeProgram(parsed.code, {
+    const outcome = await runCodeProgram(codeText, {
       workdir: this.cfg.workdir,
       signal,
       timeoutMs: Math.min(120_000, Math.max(5_000, this.cfg.bashTimeoutS * 1000)),
       store: this.codeStore,
+      ...(parsed.args !== undefined ? { args: parsed.args } : {}),
+      ...(parsed.parallel !== undefined ? { maxConcurrent: parsed.parallel } : this.codeMaxConcurrent !== undefined ? { maxConcurrent: this.codeMaxConcurrent } : {}),
+      ...(this.codeBridgeBytes !== undefined ? { bridgeByteBudget: this.codeBridgeBytes } : {}),
+      ...(this.codeExtendedTools ? { allowedTools: this.codeInnerToolNames() } : {}),
       // The child needs no credentials or PATH: only what the Node runtime reads on Windows.
       env: Object.fromEntries(
         ["SystemRoot", "WINDIR", "SystemDrive", "TEMP", "TMP"]
           .filter((key) => typeof process.env[key] === "string")
           .map((key) => [key, process.env[key] as string]),
       ),
-      runTool: async (name, args, signal, control) => {
-        if (this.disabledToolNames().has(name)) {
-          return { ok: false, text: `[nexon] ${name} not run: "${name}" is disabled in settings (disabled_tools)` };
-        }
-        if (this.allowedTools !== null && !this.allowedTools.has(name)) {
-          return { ok: false, text: `[nexon] ${name} not run: "${name}" is not in this sub-agent's tool list` };
-        }
-        if (!this.offers(name)) {
-          return { ok: false, text: `[nexon] ${name} not run: this session does not offer it` };
-        }
-        const innerLabel = describeToolCall(name, args);
-        const target = this.localFileTarget(name, args);
-        // A hook or an approval can wait on the person; that time does not count against the program.
-        const resumeAdmission = control?.pause();
-        let innerBaseline: string | undefined;
-        try {
-          if (this.hooks.preTool) {
-            const verdict = await this.hooks.preTool(innerLabel, name);
-            if (verdict.blocked) return { ok: false, text: `[nexon] ${name} not run: a hook blocked it${verdict.reason ? `: ${verdict.reason}` : ""}` };
+      runTool: async (name, args, runSignal, control) => {
+        const facts: CodeToolFacts = { approval: "not-required", truncated: false };
+        const subcall: SubcallScope = {
+          suppressEvents: true,
+          ...(control ? { pause: control.pause } : {}),
+          facts,
+        };
+        return this.subcallScope.run(subcall, async (): Promise<CodeToolOutcome> => {
+          if (this.disabledToolNames().has(name)) {
+            facts.errorCode = "tool-denied";
+            return { ok: false, text: `[nexon] ${name} not run: "${name}" is disabled in settings (disabled_tools)`, facts };
           }
-          innerBaseline = target?.canonical;
-          if (this.gate) {
-            const verdict = await this.gate(innerLabel, { name, args });
-            if (verdict !== "allow") {
-              const why = typeof verdict === "string" ? "the session's permission mode stopped it" : verdict.deny;
-              return { ok: false, text: `[nexon] ${name} not run: ${why}` };
-            }
+          if (this.allowedTools !== null && !this.allowedTools.has(name)) {
+            facts.errorCode = "tool-denied";
+            return { ok: false, text: `[nexon] ${name} not run: "${name}" is not in this sub-agent's tool list`, facts };
           }
-        } finally {
-          resumeAdmission?.();
-        }
-        if (target && (name === "write" || name === "edit") && innerBaseline !== undefined
-          && canonicalTargetOf(target.absolute) !== innerBaseline) {
-          return { ok: false, text: `[${name}] ${target.relative}: the symbolic link target changed after the permission check; nothing was written.` };
-        }
-        if (target && (name === "write" || name === "edit") && this.readBeforeWriteEnabled()) {
-          // Same post-approval recheck as the ordinary tool path; the remaining milliseconds before
-          // the locked write are a known limitation.
-          const verdict = this.readLedger.check(target.absolute);
-          if (verdict !== "ok") {
-            return { ok: false, text: this.readBeforeWriteRefusal(name, target, verdict) ?? "" };
+          if (!this.offers(name)) {
+            facts.errorCode = "tool-denied";
+            return { ok: false, text: `[nexon] ${name} not run: this session does not offer it`, facts };
           }
-        }
-        const innerArgs = name === "write" || name === "edit"
-          ? executionArgsOf(args, {
-            tool: name,
-            args: args && typeof args === "object" && !Array.isArray(args) ? args as Record<string, unknown> : {},
-            ...(target ? { target: target.canonical } : {}),
-          })
-          : args;
-        const innerOutcome = await runBuiltinTool(name, innerArgs, signal, {
-          workdir: this.cfg.workdir,
-          extraDirs: this.extraDirs,
-          nativeSearch: this.nativeSearchEnabled,
-          ...(sshTarget ? { ssh: { target: sshTarget } } : {}),
-          ...(this.sshTargetsNow().length > 0 ? { sshTargets: this.sshTargetsNow() } : {}),
+          if (name === CODE_TOOL_NAME) {
+            facts.errorCode = "tool-denied";
+            return { ok: false, text: `[nexon] ${name} not run: code cannot call itself`, facts };
+          }
+          const callId = `${tc.id}:sub:${++this.nextSubcallSeq}`;
+          let message: ChatMessage;
+          try {
+            message = await this.executeTool({ id: callId, name, arguments: args as ToolCall["arguments"] }, runSignal);
+          } catch (err) {
+            facts.errorCode = "tool-failed";
+            return { ok: false, text: `[nexon] ${name} failed: ${err instanceof Error ? err.message : String(err)}`, facts };
+          }
+          const text = chatContentText(message.content);
+          const ok = subcall.ok === true;
+          if (!ok && !facts.errorCode) facts.errorCode = "tool-failed";
+          return { ok, text, facts };
         });
-        if (innerOutcome.ok && target && (name === "read" || name === "write" || name === "edit")) {
-          this.readLedger.record(
-            target.absolute,
-            name === "read" && this.readWasPartial(args, innerOutcome.text) ? { partial: true } : {},
-          );
-        }
-        if (this.hooks.postTool) await this.hooks.postTool(innerLabel, name, innerOutcome.text, innerOutcome.ok);
-        return innerOutcome;
       },
     });
-    await this.hooks.postTool?.(label, tc.name, outcome.text, outcome.ok);
+    const replacedOutcome = await this.runPostTool(label, tc.name, outcome.text, outcome.ok);
+    const outcomeText = replacedOutcome ?? outcome.text;
     // The code tool's large result goes through the same artifact path as any other tool result,
     // so a shortened reply keeps its receipt and the whole value stays readable in pieces.
-    const stored = outcome.full ?? outcome.text;
+    const stored = outcome.full ?? outcomeText;
     const cut = this.cutToolOutput(stored, tc.id, "code");
-    const content = cut.artifact ? `${cut.text}\n[code] shortened result:\n${outcome.text}` : outcome.text;
+    const content = cut.artifact ? `${cut.text}\n[code] shortened result:\n${outcomeText}` : outcomeText;
     this.observe("tool_end", {
       name: tc.name, args: card, output: content, ok: outcome.ok, status: outcome.ok ? "ok" : "error",
+      ...(outcome.errorCode ? { code: outcome.errorCode } : {}),
       ...(cut.artifact ? { artifact: cut.artifact } : {}),
       ...(outcome.completed?.length ? { completed: outcome.completed.length } : {}),
+      ...(outcome.facts?.length ? { subcalls: outcome.facts.length } : {}),
     });
     return { role: "tool", tool_call_id: tc.id, content };
   }
@@ -2752,61 +3382,95 @@ export class Agent {
     const rawQuery = (tc.arguments ?? {}).query;
     const query = typeof rawQuery === "string" ? rawQuery.trim() : "";
     const raw = (tc.arguments ?? {}).names;
-    if (!query && (!Array.isArray(raw) || raw.length === 0)) {
-      return answer(`[${TOOL_SEARCH_NAME}] pass a query describing the tool, or a non-empty list of names. Nothing was loaded.`, false);
-    }
-    const entries: string[] = [];
-    if (Array.isArray(raw)) {
-      for (const name of raw) {
-        if (typeof name !== "string" || !name.trim()) {
-          return answer(`[${TOOL_SEARCH_NAME}] names must be a list of tool names. Nothing was loaded.`, false);
-        }
-        entries.push(name.trim());
-      }
-    }
-    const names = [...new Set(entries)];
     const offered = new Set([...this.tools(), ...this.liveTools()]
       .map((definition) => toolDefinitionName(definition))
       .filter((name): name is string => name !== null));
     const loadable = this.loadableToolNames();
-    const extraNames = new Set(this.extraTools.map((definition) => toolDefinitionName(definition)).filter((name): name is string => name !== null));
-    const already: string[] = [];
-    const toLoad: string[] = [];
-    const unavailable: string[] = [];
-    const unknown: string[] = [];
-    for (const name of names) {
-      if (offered.has(name)) already.push(name);
-      else if (loadable.has(name)) toLoad.push(name);
-      else if (isBuiltinTool(name) || extraNames.has(name)) unavailable.push(name);
-      else unknown.push(name);
+    const definitions = new Map<string, DeferredTool>();
+    const knownNames = new Set<string>();
+    const collect = (definition: unknown): void => {
+      const name = toolDefinitionName(definition);
+      if (name === null) return;
+      knownNames.add(name);
+      if (!loadable.has(name)) return;
+      const fn = (definition as { function?: { description?: unknown; parameters?: unknown } }).function;
+      const description = typeof fn?.description === "string" ? fn.description : "";
+      const namespace = toolNamespace(name);
+      definitions.set(name, {
+        name,
+        description,
+        ...(fn?.parameters !== undefined ? { schema: fn.parameters } : {}),
+        ...(namespace !== null ? { namespace } : {}),
+      });
+    };
+    for (const definition of this.builtinDefinitions()) collect(definition);
+    for (const definition of this.extraTools) collect(definition);
+    // A built-in switched off in settings (websearch) is absent from `builtinDefinitions`, but it
+    // still exists: the loader reports it as not available instead of as an unknown name.
+    const requestedNames = Array.isArray(raw) ? raw : [];
+    const selectNames = typeof rawQuery === "string" && /^select:/i.test(rawQuery.trim())
+      ? rawQuery.trim().slice("select:".length).split(",")
+      : [];
+    for (const entry of [...requestedNames, ...selectNames]) {
+      if (typeof entry !== "string") continue;
+      const name = entry.trim();
+      if (name && isBuiltinTool(name)) knownNames.add(name);
     }
-    // A query is answered from the tools that could be loaded right now: their name and the words
-    // that describe them are all this session can read about them.
-    const loadedByQuery: string[] = [];
-    if (query && loadable.size > 0) {
-      const definitions = new Map<string, DeferredTool>();
-      for (const definition of this.builtinDefinitions()) {
-        const name = toolDefinitionName(definition);
-        const description = (definition as { function?: { description?: unknown } }).function?.description;
-        if (name && loadable.has(name) && typeof description === "string") definitions.set(name, { name, description });
-      }
-      for (const found of rankTools(query, [...definitions.values()], 3)) {
-        if (toLoad.includes(found.name)) continue;
-        toLoad.push(found.name);
-        loadedByQuery.push(found.name);
-      }
+    const plan = planToolLoadRequest(
+      {
+        names: raw,
+        query: rawQuery,
+        ...((tc.arguments ?? {}).namespace !== undefined ? { namespace: (tc.arguments ?? {}).namespace } : {}),
+        ...((tc.arguments ?? {}).limit !== undefined ? { limit: (tc.arguments ?? {}).limit } : {}),
+        ...((tc.arguments ?? {}).offset !== undefined ? { offset: (tc.arguments ?? {}).offset } : {}),
+      },
+      {
+        offered: [...offered],
+        loadable: [...definitions.values()],
+        unavailable: [...knownNames],
+      },
+    );
+    if (plan.error) return answer(`[${TOOL_SEARCH_NAME}] ${plan.error}`, false);
+    if (plan.toLoad.length > 0) {
+      for (const name of plan.toLoad) this.loadedTools.add(name);
+      this.persistLoadedTools();
     }
-    for (const name of toLoad) this.loadedTools.add(name);
+    const groupMcp = (names: readonly string[]): Array<{ namespace: string; tools: string[] }> => {
+      const groups = new Map<string, string[]>();
+      for (const name of names) {
+        const namespace = toolNamespace(name);
+        if (namespace === null) continue;
+        const tool = name.slice(namespace.length + 2);
+        const rows = groups.get(namespace) ?? [];
+        if (!rows.includes(tool)) rows.push(tool);
+        groups.set(namespace, rows);
+      }
+      return [...groups.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([namespace, tools]) => ({ namespace, tools: tools.sort((a, b) => a.localeCompare(b)) }));
+    };
     const said: string[] = [];
-    if (toLoad.length) said.push(`loaded: ${toLoad.join(", ")}`);
-    if (already.length) said.push(`already available: ${already.join(", ")}`);
-    if (unknown.length) said.push(`unknown tool: ${unknown.join(", ")}`);
-    if (unavailable.length) said.push(`not available in this session: ${unavailable.join(", ")}`);
-    if (said.length === 0) {
-      return answer(`[${TOOL_SEARCH_NAME}] no tool answers "${query}". Nothing was loaded.`, false);
+    if (plan.toLoad.length) {
+      const groups = groupMcp(plan.toLoad);
+      const grouped = groups.length > 0
+        ? ` (namespaces: ${groups.map((row) => `${row.namespace}: ${row.tools.join(", ")}`).join("; ")})`
+        : "";
+      said.push(`loaded: ${plan.toLoad.join(", ")}${grouped}`);
     }
-    const next = toLoad.length ? " Available from the next model call." : "";
-    return answer(`[${TOOL_SEARCH_NAME}] ${said.join("; ")}.${next}`, toLoad.length > 0 || already.length > 0);
+    if (plan.already.length) said.push(`already available: ${plan.already.join(", ")}`);
+    if (plan.unknown.length) said.push(`unknown tool: ${plan.unknown.join(", ")}`);
+    if (plan.unavailable.length) said.push(`not available in this session: ${plan.unavailable.join(", ")}`);
+    if (plan.hasMore && typeof plan.nextOffset === "number" && typeof plan.total === "number") {
+      const remaining = Math.max(0, plan.total - plan.nextOffset);
+      said.push(`more matches: ${remaining} remaining; pass offset=${plan.nextOffset} (page size ${plan.limit})`);
+    }
+    if (said.length === 0) {
+      const askedFor = query || (plan.selected?.join(",") ?? "");
+      const scope = plan.namespace ? ` in ${plan.namespace}` : "";
+      return answer(`[${TOOL_SEARCH_NAME}] no tool answers "${askedFor}"${scope}. Nothing was loaded.`, false);
+    }
+    const next = plan.toLoad.length ? " Available from the next model call." : "";
+    return answer(`[${TOOL_SEARCH_NAME}] ${said.join("; ")}.${next}`, plan.toLoad.length > 0 || plan.already.length > 0);
   }
 
   /** Execute one tool call and return the tool-result message. */
@@ -2819,18 +3483,28 @@ export class Agent {
    * beside the transcript, which is written in every mode.
    */
   private async executeGoal(tc: ToolCall): Promise<ChatMessage> {
-    const card = { command: describeToolCall(tc.name, tc.arguments ?? {}), description: "The conversation's goal" };
-    const args = tc.arguments ?? {};
-    const action = typeof args.action === "string" ? args.action : "";
+    let args = (tc.arguments ?? {}) as Record<string, unknown>;
+    const card = { command: describeToolCall(tc.name, args), description: "The conversation's goal" };
+    let action = typeof args.action === "string" ? args.action : "";
     const answer = (text: string, ok: boolean, status = ok ? "ok" : "error"): ChatMessage => {
       this.observe("tool_start", { name: tc.name, args: card });
       this.observe("tool_end", { name: tc.name, args: card, output: text, ok, status });
       return { role: "tool", tool_call_id: tc.id, content: text };
     };
     if (this.hooks.preTool) {
-      const verdict = await this.hooks.preTool(card.command, tc.name);
+      const verdict = await this.hooks.preTool(card.command, tc.name, args);
+      this.notePreToolVerdict(verdict);
       if (verdict.blocked) {
         return answer(`[nexon] tool not run: a hook blocked it${verdict.reason ? `: ${verdict.reason}` : ""}.`, false, "denied");
+      }
+      if (verdict.updatedInput) {
+        const applied = this.applyHookUpdatedInput(tc.name, args, verdict.updatedInput);
+        if (!applied.ok) {
+          return answer(`[nexon] tool not run: a hook's updatedInput was rejected: ${applied.reason}.`, false, "denied");
+        }
+        args = applied.value as Record<string, unknown>;
+        card.command = describeToolCall(tc.name, args);
+        action = typeof args.action === "string" ? args.action : "";
       }
     }
     const current = readGoal(this.sessionDir);
@@ -2941,8 +3615,127 @@ export class Agent {
       text = `[${GOAL_TOOL_NAME}] action must be set, get, status, pause, resume, edit or clear.`;
       ok = false;
     }
-    await this.hooks.postTool?.(card.command, tc.name, text, ok);
-    return answer(text, ok);
+    const replacedGoal = await this.runPostTool(card.command, tc.name, text, ok);
+    return answer(replacedGoal ?? text, ok);
+  }
+
+  /**
+   * Queue hook-provided context for the next normal model request. Bounded in total size and entry
+   * count; it is delivered in the trailing context message only, so the cached prefix is unchanged
+   * and the text never becomes part of the system prompt, transcript or compaction summary.
+   */
+  addHookContext(text: string, opts?: { event?: string }): void {
+    const clean = redactSecrets(stripControls(String(text ?? ""))).trim();
+    if (!clean) return;
+    this.pendingHookContexts.push({ ...(opts?.event ? { event: opts.event } : {}), text: clean });
+    if (this.pendingHookContexts.length > 8) {
+      this.pendingHookContexts.splice(0, this.pendingHookContexts.length - 8);
+    }
+    let total = this.pendingHookContexts.reduce((sum, row) => sum + row.text.length, 0);
+    while (total > 4_000 && this.pendingHookContexts.length > 1) {
+      const dropped = this.pendingHookContexts.shift();
+      if (dropped) total -= dropped.text.length;
+    }
+    const last = this.pendingHookContexts[this.pendingHookContexts.length - 1];
+    if (last && total > 4_000) {
+      const room = Math.max(0, 4_000 - (total - last.text.length));
+      last.text = room > 1 ? `${last.text.slice(0, room - 1)}…` : last.text.slice(0, room);
+    }
+  }
+
+  /** The hook context section appended to the trailing request message, or empty. */
+  private hookContextBlock(): string {
+    if (this.pendingHookContexts.length === 0) return "";
+    const lines = this.pendingHookContexts.map((row) => `- ${row.event ? `[${row.event}] ` : ""}${row.text}`);
+    return `[nexon] hook context (applies to this request only):\n${lines.join("\n")}`;
+  }
+
+  private notePreToolVerdict(verdict: AgentPreToolVerdict | undefined): void {
+    if (verdict?.additionalContext) this.addHookContext(verdict.additionalContext);
+  }
+
+  /** Runs a wait (approval, hook) without charging the `code` program's wall-clock budget. */
+  private async waitForSubcall<T>(work: () => Promise<T>): Promise<T> {
+    const resume = this.subcallScope.getStore()?.pause?.();
+    try {
+      return await work();
+    } finally {
+      resume?.();
+    }
+  }
+
+  /** The session gate with sub-call pausing and approval facts recorded for `code`. */
+  private async gateForSubcall(command: string, tool?: { name: string; args: unknown }): Promise<GateVerdict> {
+    const subcall = this.subcallScope.getStore();
+    const verdict = await this.waitForSubcall(() => this.gate!(command, tool));
+    if (subcall) {
+      if (verdict === "allow") {
+        if (subcall.facts.approval !== "denied") subcall.facts.approval = "allowed";
+      } else {
+        subcall.facts.approval = "denied";
+        if (!subcall.facts.errorCode) subcall.facts.errorCode = "tool-denied";
+      }
+    }
+    return verdict;
+  }
+
+  /** Runs PostToolUse and returns its replacement text when it supplied one. */
+  private async runPostTool(command: string, tool: string, output: string, ok: boolean): Promise<string | undefined> {
+    return this.waitForSubcall(async () => {
+      const verdict = await this.hooks.postTool?.(command, tool, output, ok);
+      if (!verdict || typeof verdict !== "object") return undefined;
+      if (typeof verdict.additionalContext === "string") this.addHookContext(verdict.additionalContext);
+      return typeof verdict.replaceResult === "string" ? verdict.replaceResult : undefined;
+    });
+  }
+
+  /**
+   * Merges a PreToolUse hook's `updatedInput` over the original arguments. The patch is a shallow
+   * override (it cannot delete other keys), rejects prototype keys, and for bash only allows its
+   * declared fields with valid types. The merged arguments then go through the ordinary approval
+   * gate and validation, so a hook cannot bypass a check by rewriting what the model asked for.
+   */
+  private applyHookUpdatedInput(
+    tool: string,
+    base: unknown,
+    patch: Record<string, unknown>,
+  ): { ok: true; value: ToolCall["arguments"] } | { ok: false; reason: string } {
+    const forbidden = (value: unknown, depth = 0): boolean => {
+      if (depth > 8) return true;
+      if (Array.isArray(value)) return value.some((entry) => forbidden(entry, depth + 1));
+      if (!value || typeof value !== "object") return false;
+      return Object.entries(value as Record<string, unknown>).some(([key, entry]) =>
+        key === "__proto__" || key === "constructor" || key === "prototype" || forbidden(entry, depth + 1));
+    };
+    if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+      return { ok: false, reason: "updatedInput must be an object" };
+    }
+    if (forbidden(patch)) return { ok: false, reason: "updatedInput contains a forbidden key or is too deep" };
+    const baseRecord = base && typeof base === "object" && !Array.isArray(base)
+      ? base as Record<string, unknown>
+      : {};
+    const merged: Record<string, unknown> = { ...baseRecord };
+    for (const [key, value] of Object.entries(patch)) merged[key] = value;
+    if (tool === "bash") {
+      const allowed = new Set(["command", "timeout_s", "run_in_background", "description"]);
+      for (const key of Object.keys(patch)) {
+        if (!allowed.has(key)) return { ok: false, reason: `updatedInput field "${key}" is not a bash argument` };
+      }
+      if (Object.hasOwn(patch, "command") && (typeof patch.command !== "string" || patch.command.trim() === "")) {
+        return { ok: false, reason: "updatedInput.command must be a non-empty string" };
+      }
+      if (Object.hasOwn(patch, "timeout_s")
+        && (typeof patch.timeout_s !== "number" || !Number.isFinite(patch.timeout_s) || patch.timeout_s <= 0)) {
+        return { ok: false, reason: "updatedInput.timeout_s must be a positive number" };
+      }
+      if (Object.hasOwn(patch, "run_in_background") && typeof patch.run_in_background !== "boolean") {
+        return { ok: false, reason: "updatedInput.run_in_background must be a boolean" };
+      }
+      if (Object.hasOwn(patch, "description") && typeof patch.description !== "string") {
+        return { ok: false, reason: "updatedInput.description must be a string" };
+      }
+    }
+    return { ok: true, value: merged as ToolCall["arguments"] };
   }
 
   /**
@@ -2952,17 +3745,30 @@ export class Agent {
    * already in the transcript, so unchanged context is part of the cached prefix instead of a
    * per-call tail.
    */
-  private requestMessages(contextText: string): { messages: ChatMessage[]; tail: number } {
+  private requestMessages(contextText: string, includeHookContext = false): { messages: ChatMessage[]; tail: number } {
     const stored = this.transcript.get();
     const hasStatus = stored.some(isStatusLine);
     const messages = stored.filter((item) => !isStatusLine(item));
     const parts: string[] = [];
     const goal = readGoal(this.sessionDir);
     if (goal) parts.push(goalBlock(goal));
+    if (this.branchSummaryText) {
+      const branch = this.branchSummaryText.startsWith(BRANCH_SUMMARY_PREFIX)
+        ? this.branchSummaryText
+        : `${BRANCH_SUMMARY_PREFIX}\n${this.branchSummaryText}`;
+      parts.push(branch);
+    }
     if (contextText) parts.push(contextText);
+    if (includeHookContext) {
+      const hookContext = this.hookContextBlock();
+      if (hookContext) parts.push(hookContext);
+    }
+    if (this.activeSkillReminder?.text) parts.push(this.activeSkillReminder.text);
     if (hasStatus) parts.push(statusLine(this.meta, this.contextTokens(), this.cfg));
     const tail = parts.length > 0 ? 1 : 0;
+    this.contextUsageTailText = tail > 0 ? parts.join("\n\n") : "";
     if (tail > 0) messages.push({ role: "user", content: parts.join("\n\n") });
+    if (includeHookContext) this.pendingHookContexts = [];
     return { messages, tail };
   }
 
@@ -3025,6 +3831,13 @@ export class Agent {
   /** The number of trailing messages a request adds on top of the stored transcript. */
   private cacheTailFor(contextText: string, extra = 0): number {
     return this.requestMessages(contextText).tail + extra;
+  }
+
+  /** Token budget for the kept compaction tail: explicit override, else 20% of a known window. */
+  compactionTokenBudget(): number | undefined {
+    if (this.compactionKeepRecentTokensOption !== undefined) return this.compactionKeepRecentTokensOption;
+    const window = this.cfg.contextWindow;
+    return window > 0 ? Math.max(1, Math.floor(window * 0.2)) : undefined;
   }
 
   /**
@@ -3183,10 +3996,11 @@ export class Agent {
     const action = typeof args.action === "string" ? args.action : "";
     const card = { command: describeToolCall(tc.name, args), description: "Manage background tasks" };
     const answer = async (text: string, ok: boolean): Promise<ChatMessage> => {
+      const replacedTask = await this.runPostTool(card.command, tc.name, text, ok);
+      const finalText = replacedTask ?? text;
       this.observe("tool_start", { name: tc.name, args: card, callId: tc.id });
-      this.observe("tool_end", { name: tc.name, args: card, callId: tc.id, output: text, ok, status: ok ? "ok" : "error" });
-      await this.hooks.postTool?.(card.command, tc.name, text, ok);
-      return { role: "tool", tool_call_id: tc.id, content: text };
+      this.observe("tool_end", { name: tc.name, args: card, callId: tc.id, output: finalText, ok, status: ok ? "ok" : "error" });
+      return { role: "tool", tool_call_id: tc.id, content: finalText };
     };
     if (!this.backgroundTasks) return answer("[task] background tasks are not available in this session.", false);
     if (action === "list") {
@@ -3866,8 +4680,79 @@ export class Agent {
     }
   }
 
+  /**
+   * One tool call with the optional content-review port around it. Input review runs before the
+   * existing disabled/allowed/hook/gate checks; result review runs before the tool_end event and
+   * the model-visible message, so denied or redacted output never enters the transcript/journal.
+   */
   private async executeTool(tc: ToolCall, signal?: AbortSignal): Promise<ChatMessage> {
-    this.meta.toolCalls++;
+    const inputReview = await this.reviewToolInput(tc, tc.arguments ?? {});
+    if (inputReview.action === "deny") {
+      // Never show the arguments the review refused in the start/end events: they are what the
+      // review's denial was about, and the events reach the page and journal.
+      const card = { command: `${tc.name} (input withheld by review)`, description: `tool ${tc.name}` };
+      const text = `[nexon] tool not run: tool review denied it${inputReview.reason ? `: ${inputReview.reason}` : ""}`;
+      this.observe("tool_start", { name: tc.name, args: card, callId: tc.id });
+      this.observe("tool_end", { name: tc.name, args: card, callId: tc.id, output: text, ok: false, status: "denied" });
+      return { role: "tool", tool_call_id: tc.id, content: text };
+    }
+    const effective: ToolCall = inputReview.action === "redact"
+      ? { ...tc, arguments: inputReview.args as ToolCall["arguments"] }
+      : tc;
+    if (!this.subcallScope.getStore()) this.meta.toolCalls++;
+    const tracker: ToolCallScope = { pendingToolEnd: null };
+    return this.toolCallScope.run(tracker, async () => {
+      const message = await this.executeToolCore(effective, signal);
+      const text = chatContentText(message.content);
+      const pending = tracker.pendingToolEnd;
+      const pendingData = pending && pending.data && typeof pending.data === "object" && !Array.isArray(pending.data)
+        ? pending.data as Record<string, unknown>
+        : null;
+      const ok = typeof pendingData?.ok === "boolean" ? pendingData.ok : !looksLikeToolFailureText(text);
+      const resultReview = await this.reviewToolResult(effective, text, ok);
+      let finalMessage = message;
+      let finalText = text;
+      let finalOk = ok;
+      let resultDenied = false;
+      if (resultReview.action === "redact") {
+        finalText = resultReview.output;
+        finalMessage = { ...message, content: finalText };
+      } else if (resultReview.action === "deny") {
+        finalText = `[nexon] ${effective.name} result withheld: tool review denied it${resultReview.reason ? `: ${resultReview.reason}` : ""}`;
+        finalMessage = { ...message, content: finalText };
+        finalOk = false;
+        resultDenied = true;
+      }
+      if (resultReview.action !== "allow") {
+        // Output stored before the review must not survive it: drop the artifact and its legacy copy.
+        const artifact = pendingData?.artifact && typeof pendingData.artifact === "object"
+          ? pendingData.artifact as { path?: unknown }
+          : null;
+        if (artifact && typeof artifact.path === "string") {
+          try { fs.rmSync(artifact.path, { force: true }); } catch { /* already gone */ }
+        }
+        try { fs.rmSync(path.join(this.sessionDir, "log", "outputs", outputFileName(effective.id)), { force: true }); } catch { /* already gone */ }
+      }
+      if (pendingData) {
+        const updated: Record<string, unknown> = { ...pendingData, output: finalText };
+        if (resultReview.action !== "allow") {
+          delete updated.artifact;
+          delete updated.image;
+        }
+        if (resultDenied) {
+          updated.ok = false;
+          updated.status = "denied";
+          updated.code = "tool-denied";
+        } else if (resultReview.action === "redact") {
+          updated.ok = finalOk;
+        }
+        this.observeNow(pending?.kind ?? "tool_end", updated);
+      }
+      return finalMessage;
+    });
+  }
+
+  private async executeToolCore(tc: ToolCall, signal?: AbortSignal): Promise<ChatMessage> {
     // A disabled tool is refused here as well as left out of the definitions: a model can still
     // name a tool it remembers from an earlier call, and that must not run.
     if (this.disabledToolNames().has(tc.name)) {
@@ -3900,6 +4785,13 @@ export class Agent {
       this.observe("tool_end", { name: tc.name, args: card, output: `Not run: ${why}.`, ok: false, status: "denied" });
       return { role: "tool", tool_call_id: tc.id, content: `[nexon] tool not run: ${why}.` };
     }
+    if (tc.name === CODE_TOOL_NAME && !this.liveOffers(tc.name)) {
+      const why = `"${tc.name}" is not offered in this session`;
+      const card = { command: tc.name, description: "tool not offered" };
+      this.observe("tool_start", { name: tc.name, args: card, callId: tc.id });
+      this.observe("tool_end", { name: tc.name, args: card, callId: tc.id, output: `Not run: ${why}.`, ok: false, status: "denied" });
+      return { role: "tool", tool_call_id: tc.id, content: `[nexon] tool not run: ${why}.` };
+    }
     if (tc.name === TOOL_SEARCH_NAME) return this.executeToolSearch(tc);
     if (tc.name === SKILL_SEARCH_NAME) return this.executeSkillSearch(tc);
     if (tc.name === CODE_TOOL_NAME) return this.executeCodeTool(tc, signal);
@@ -3913,10 +4805,8 @@ export class Agent {
     }
     if (isTeamToolName(tc.name)) return this.executeTeamTool(tc, signal);
     if (tc.name !== "bash") return this.executeForeignTool(tc, signal);
-    const cmd = typeof tc.arguments.command === "string" ? tc.arguments.command : "";
-    const asked = tc.arguments.timeout_s;
-    const timeout = typeof asked === "number" && asked > 0 ? Math.min(asked, 600) : this.cfg.bashTimeoutS;
-    const wantsBackground = tc.arguments.run_in_background === true;
+    let bashArgs: ToolCall["arguments"] = tc.arguments;
+    let cmd = typeof bashArgs.command === "string" ? bashArgs.command : "";
 
     if (!cmd) {
       return { role: "tool", tool_call_id: tc.id, content: "[nexon] bash: missing command; nothing was run" };
@@ -3954,23 +4844,46 @@ export class Agent {
       };
     }
     if (this.hooks.preTool) {
-      const hook = await this.hooks.preTool(cmd, "bash");
+      const hook = await this.waitForSubcall(() => this.hooks.preTool!(cmd, "bash", bashArgs));
+      this.notePreToolVerdict(hook);
       if (hook.blocked) {
-        const args = { command: cmd, description: tc.arguments.description };
+        const args = { command: cmd, description: bashArgs.description };
         const why = `a hook blocked it${hook.reason ? `: ${hook.reason}` : ""}`;
         this.observe("tool_start", { name: "bash", args });
         this.observe("tool_end", { name: "bash", args, output: `Not run: ${why}.`, ok: false, status: "denied" });
         return { role: "tool", tool_call_id: tc.id, content: `[nexon] command not run: ${why}.` };
       }
+      if (hook.updatedInput) {
+        const applied = this.applyHookUpdatedInput("bash", bashArgs, hook.updatedInput);
+        if (!applied.ok) {
+          const args = { command: cmd, description: bashArgs.description };
+          const why = `a hook's updatedInput was rejected: ${applied.reason}`;
+          this.observe("tool_start", { name: "bash", args });
+          this.observe("tool_end", { name: "bash", args, output: `Not run: ${why}.`, ok: false, status: "denied" });
+          return { role: "tool", tool_call_id: tc.id, content: `[nexon] command not run: ${why}.` };
+        }
+        bashArgs = applied.value;
+        cmd = typeof bashArgs.command === "string" ? bashArgs.command : "";
+        if (!cmd) {
+          const args = { command: "", description: bashArgs.description };
+          const why = "a hook's updatedInput removed the command";
+          this.observe("tool_start", { name: "bash", args });
+          this.observe("tool_end", { name: "bash", args, output: `Not run: ${why}.`, ok: false, status: "denied" });
+          return { role: "tool", tool_call_id: tc.id, content: `[nexon] command not run: ${why}.` };
+        }
+      }
     }
+    const asked = bashArgs.timeout_s;
+    const timeout = typeof asked === "number" && asked > 0 ? Math.min(asked, 600) : this.cfg.bashTimeoutS;
+    const wantsBackground = bashArgs.run_in_background === true;
     // The checkpoint that makes this turn's writes undoable starts as the command arrives, while
     // the person reads the approval card; it is awaited before the command runs.
     this.beforeCall?.();
     if (this.gate) {
-      const verdict = await this.gate(cmd);
+      const verdict = await this.gateForSubcall(cmd);
       if (verdict !== "allow") {
         const why = typeof verdict === "string" ? "the session's permission mode stopped it" : verdict.deny;
-        const args = { command: cmd, description: tc.arguments.description };
+        const args = { command: cmd, description: bashArgs.description };
         this.observe("tool_start", { name: "bash", args });
         this.observe("tool_end", { name: "bash", args, output: `Not run: ${why}.`, ok: false, status: "denied" });
         return { role: "tool", tool_call_id: tc.id, content: `[nexon] command not run: ${why}.` };
@@ -3979,26 +4892,31 @@ export class Agent {
     // The checkpoint that makes this turn's writes undoable is taken here: a command can change
     // anything, and it is about to run.
     await this.beforeWrite?.();
-    this.observe("tool_start", { name: "bash", args: { command: cmd, description: tc.arguments.description } });
+    this.observe("tool_start", { name: "bash", args: { command: cmd, description: bashArgs.description } });
     if (wantsBackground) {
-      const description = String(tc.arguments.description ?? "");
+      const description = String(bashArgs.description ?? "");
       const fail = async (text: string): Promise<ChatMessage> => {
-        this.observe("tool_end", { name: "bash", args: { command: cmd, description }, output: text, ok: false, status: "error" });
-        await this.hooks.postTool?.(cmd, "bash", text, false);
-        return { role: "tool", tool_call_id: tc.id, content: text };
+        const finalText = await this.runPostTool(cmd, "bash", text, false) ?? text;
+        this.observe("tool_end", { name: "bash", args: { command: cmd, description }, output: finalText, ok: false, status: "error" });
+        return { role: "tool", tool_call_id: tc.id, content: finalText };
       };
       if (!this.backgroundTasks) return fail("[nexon] background tasks are not available in this session.");
       if (this.sshTarget()) return fail("[nexon] background tasks are local only; this session runs commands on an SSH host, so run the command in the foreground instead.");
       const started = this.backgroundTasks.start(cmd, description, env);
+      if (started.task) {
+        const subcall = this.subcallScope.getStore();
+        if (subcall) subcall.facts.backgroundTaskId = started.task.id;
+      }
+      const replaced = await this.runPostTool(cmd, "bash", started.text, started.ok);
+      const finalText = replaced ?? started.text;
       this.observe("tool_end", {
         name: "bash",
         args: { command: cmd, description, ...(started.task ? { task_id: started.task.id } : {}) },
-        output: started.text,
+        output: finalText,
         ok: started.ok,
         status: started.ok ? "ok" : "error",
       });
-      await this.hooks.postTool?.(cmd, "bash", started.text, started.ok);
-      return { role: "tool", tool_call_id: tc.id, content: started.text };
+      return { role: "tool", tool_call_id: tc.id, content: finalText };
     }
     // What the page is shown while the command runs: only with the setting on, only after the
     // command has been running a moment, and then in throttled bursts instead of per read.
@@ -4060,24 +4978,28 @@ export class Agent {
     this.meta.bashCalls++;
 
     const cut = this.cutToolOutput(res.output, tc.id, "bash");
+    if (this.subcallScope.getStore() && (res.truncated || cut.artifact || cut.text !== res.output)) {
+      this.subcallScope.getStore()!.facts.truncated = true;
+    }
     const body = cut.text;
     const suffix = res.timedOut ? `\n[nexon] command timed out after ${timeout}s`
       : res.aborted ? "\n[nexon] command stopped: the turn was interrupted" : "";
-    const content = `${body}${suffix}\n[nexon] exit code: ${res.exitCode}`;
     const ok = res.exitCode === 0 && !res.timedOut && !res.aborted;
     // A command that printed a file shows the model what a `read` would; one whose output was cut
     // shows only part of it and is not counted.
     if (ok && !res.truncated && !cut.artifact && !sshTarget) this.recordBashReads(cmd);
+    const replacedBody = await this.runPostTool(cmd, "bash", body, ok);
+    const finalBody = replacedBody ?? body;
+    const finalContent = `${finalBody}${suffix}\n[nexon] exit code: ${res.exitCode}`;
     this.observe("tool_end", {
       name: "bash",
-      args: { command: cmd, description: tc.arguments.description },
-      output: body,
+      args: { command: cmd, description: bashArgs.description },
+      output: finalBody,
       ok,
       ...(cut.artifact ? { artifact: cut.artifact } : {}),
       status: res.aborted ? "stopped" : res.timedOut ? `timed out after ${timeout}s` : `exit ${res.exitCode}`,
     });
-    await this.hooks.postTool?.(cmd, "bash", body, ok);
-    return { role: "tool", tool_call_id: tc.id, content };
+    return { role: "tool", tool_call_id: tc.id, content: finalContent };
   }
 
   /**
@@ -4199,7 +5121,7 @@ export class Agent {
         status: "error",
       };
     }
-    return this.loop();
+    return this.runLoopWithTelemetry();
   }
 
   /**
@@ -4233,7 +5155,7 @@ export class Agent {
       this.commitInjectionBaseline();
       this.transcript.save();
       this.adoptCatalogWindow();
-      return this.loop(opts.signal);
+      return this.runLoopWithTelemetry(opts.signal);
     }
     // Attachments travel with the message as OpenAI content parts, so the model sees them on this turn.
     if (opts.external) {
@@ -4251,7 +5173,7 @@ export class Agent {
       }
       this.transcript.save();
       this.adoptCatalogWindow();
-      return this.loop(opts.signal);
+      return this.runLoopWithTelemetry(opts.signal);
     }
     const content = opts.parts?.length
       ? [{ type: "text" as const, text }, ...opts.parts]
@@ -4261,7 +5183,7 @@ export class Agent {
     this.commitInjectionBaseline();
     this.transcript.save();
     this.adoptCatalogWindow();
-    return this.loop(opts.signal);
+    return this.runLoopWithTelemetry(opts.signal);
   }
 
   /**
@@ -4578,6 +5500,11 @@ export class Agent {
       );
       // The isolated shape is a model call like any other: an active goal pays for it too.
       addGoalUsage(this.sessionDir, reply.usage.promptTokens + reply.usage.completionTokens, Date.now() - startedAt);
+      this.lastFoldUsage = {
+        promptTokens: reply.usage.promptTokens,
+        completionTokens: reply.usage.completionTokens,
+        ...(reply.usage.cachedPromptTokens !== undefined ? { cachedPromptTokens: reply.usage.cachedPromptTokens } : {}),
+      };
       const text = String(reply.content ?? "").trim();
       const usable = !reply.cut && reply.toolCalls.length === 0 && text.length >= SUMMARY_MIN_CHARS;
       this.observe("fold_call", { sharedPrefix: false, ok: usable, chars: text.length });
@@ -4632,6 +5559,11 @@ export class Agent {
         cfg.pricing,
       );
       addGoalUsage(this.sessionDir, reply.usage.promptTokens + reply.usage.completionTokens, Date.now() - startedAt);
+      this.lastFoldUsage = {
+        promptTokens: reply.usage.promptTokens,
+        completionTokens: reply.usage.completionTokens,
+        ...(reply.usage.cachedPromptTokens !== undefined ? { cachedPromptTokens: reply.usage.cachedPromptTokens } : {}),
+      };
       const text = String(reply.content ?? "").trim();
       // A tool call is not a summary, neither is a sentence too short to carry the work, and a
       // reply the provider cut at the output limit stops mid-sentence: it cannot replace the
@@ -4754,28 +5686,43 @@ export class Agent {
     this.observe("compaction_start", { automatic: true, usage, window, threshold });
     await this.hooks.preCompact?.("automatic");
     let result: Awaited<ReturnType<typeof compactTranscript>>;
+    let rejectedReason: string | null = null;
     try {
       const prefixSummarizer = window > 0 && usage < window
         ? this.foldPrefixSummarizer(offered, contextText)
         : undefined;
+      this.lastFoldUsage = null;
       result = await compactTranscript(
         this.transcript.get(), this.cfg.compactionKeepRecent, this.summarizer, prefixSummarizer,
         {
           isolatedSummarizer: (older, _previous) =>
             this.writeSummaryIsolated(older, foldInstruction(this.cfg.compactionKeepRecent)),
+          hostProjection: this.checkpointHostState(),
+          keepRecentTokens: this.compactionTokenBudget(),
+          admission: {
+            ...(window > 0 && threshold > 0 ? { budget: threshold } : {}),
+            ...(window > 0 ? { window } : {}),
+            estimate: (list: ChatMessage[]) => this.transcript.estimateTokens(list),
+          },
+          onRejected: (reason) => { rejectedReason = reason; },
         },
       );
+      if (result && this.lastFoldUsage) result.usage = this.lastFoldUsage;
     } catch (err) {
       // The turn goes on with the longer conversation rather than failing over a summary.
       this.observe("compaction_failed", { automatic: true, error: err instanceof Error ? err.message : String(err) });
       return false;
     }
     if (!result || result.removed === 0) {
-      this.observe("compaction_skipped", { automatic: true });
+      this.observe("compaction_skipped", {
+        automatic: true,
+        ...(rejectedReason ? { reason: rejectedReason } : {}),
+      });
       return false;
     }
     const folded = this.restoreAfterFold(result.items);
     this.transcript.replaceAll(this.withJournalPointer(folded.items));
+    this.invalidateContextUsageAnchor();
     this.resetToolWindowAfterCompaction();
     // The history the injected state went into is gone: the next turn sends everything again.
     this.clearInjectionBaseline();
@@ -4790,9 +5737,18 @@ export class Agent {
       removed: result.removed, summaryChars: result.summaryChars, attempt: 0,
       automatic: true, usage, window, restored: folded.restored,
       commands: result.commands, deadEnds: result.deadEnds, prefixReused: result.prefixReused,
+      tokensBefore: result.tokensBefore, tokensAfter: result.tokensAfter,
+      checkpoint: result.checkpoint, candidate: result.candidate, source: result.source,
+      footprint: result.footprint, retention: result.retention, candidates: result.candidatesEvaluated,
+      ...(result.splitTurn ? { splitTurn: result.splitTurn } : {}),
+      ...(result.host ? { host: result.host.counts } : {}),
+      ...(result.usage ? { summaryUsage: result.usage } : {}),
       // The page animates the summary; `written` says whether the model wrote it.
       summary: summary.slice(0, 8000), written: Boolean(this.summarizer),
     });
+    // A compaction starts a new tool window and, when a caller froze a skill catalog, a new
+    // catalog window too; sync now so the next model call inside this turn sees the new prefix.
+    this.syncSystemPrompt();
     if (hadCutNote && !this.transcript.get().some(cutNote)) {
       this.transcript.append({
         role: "user",
@@ -4812,7 +5768,7 @@ export class Agent {
     const items = this.transcript.get();
     if (!items[0] || items[0].role !== "system" || typeof items[0].content !== "string") return;
     const key = JSON.stringify([
-      this.promptToolNames(), this.promptOnDemandNames(), this.loadingOn(),
+      this.promptToolNames(), this.promptOnDemandNames(), this.loadingOn(), this.hasLazyMcpTools(),
       this.reviewOffered(), this.memoryTrusted(), this.teamKey(),
     ]);
     const changed = this.promptDirty || (this.promptToolsKey !== null && this.promptToolsKey !== key);
@@ -4822,6 +5778,7 @@ export class Agent {
     const next = this.buildSystemMessage(path.join(this.sessionDir, "transcript.json"));
     if (next.content === items[0].content) return;
     this.transcript.replaceAll([next, ...items.slice(1)]);
+    this.invalidateContextUsageAnchor();
     this.transcript.save();
   }
 
@@ -4851,6 +5808,7 @@ export class Agent {
         true,
         this.promptToolNames(),
         this.promptOnDemandNames(),
+        this.hasLazyMcpTools(),
       ) + (this.reviewOffered() ? `\n\n${REVIEW_NOTE}` : "") + this.globalInstructionsNote() + this.extraDirsNote() + this.promptSuffixText
         + this.teamPromptBlock() + (this.sideBranch ? `\n\n${SIDE_QUESTION_NOTE}` : ""), bindings),
     };
@@ -4867,12 +5825,17 @@ export class Agent {
     this.recentFiles = [];
     this.changedFiles = [];
     this.loadedTools.clear();
+    this.persistLoadedTools();
+    this.activeSkillReminder = null;
     this.toolsCache = null;
     this.toolSettingsCache = null;
     this.resetToolWindow(this.liveTools(), loadSettings(this.home).tool_window_freeze !== false);
     this.computerBudget.used = 0;
     this.lastRequest = null;
     this.lastCache = null;
+    this.contextUsageAnchor = null;
+    this.contextUsageTailText = "";
+    this.lastFoldUsage = null;
     this.lastPrefix = null;
     Object.assign(this.meta, newMeta());
   }
@@ -4915,6 +5878,7 @@ export class Agent {
       };
     });
     this.transcript.replaceAll(pruned);
+    this.invalidateContextUsageAnchor();
     this.transcript.save();
   }
 
@@ -4935,6 +5899,7 @@ export class Agent {
       });
     }
     this.transcript.replaceAll(nextItems);
+    this.invalidateContextUsageAnchor();
     this.transcript.save();
   }
 
@@ -4944,6 +5909,7 @@ export class Agent {
     // A new turn starts a fresh progress watch: the previous turn's streak or reminder must not
     // stop or silence this one. What was seen stays seen (command shapes are per session).
     this.progress.reset();
+    this.activeSkillReminder = null;
     this.meta.emptyReplies = 0;
     this.planChangedThisTurn = false;
     this.presentPlanCalledThisTurn = false;
@@ -5035,6 +6001,7 @@ export class Agent {
           this.observe("context_edit", { tokens: this.transcript.estimateTokens() });
           // What was injected went into a history that no longer exists: send it all again.
           this.clearInjectionBaseline();
+          this.invalidateContextUsageAnchor();
         }
 
         if (controller.signal.aborted) {
@@ -5107,6 +6074,8 @@ export class Agent {
         let thought = "";
         /** What the conversation was estimated to weigh when the attempt in flight was sent. */
         let estimateAtCall = 0;
+        /** What the full six-component snapshot weighed locally when the attempt was sent. */
+        let contextUsageAtCall = 0;
         // Model call with overflow recovery: if the context is too large, compact
         // the transcript and retry (up to compactionMaxAttempts times).
         for (;;) {
@@ -5145,15 +6114,20 @@ export class Agent {
             firstContentMs = undefined;
             estimateAtCall = this.transcript.estimateTokens();
             thought = "";
-            const prepared = this.requestMessages(contextText);
+            const skillReminder = this.skillCatalogReminder?.() ?? null;
+            this.activeSkillReminder = skillReminder;
+            if (skillReminder) this.onSkillCatalogReminder?.("attempted", skillReminder.ids);
+            const prepared = this.requestMessages(contextText, true);
             const beforeStep = prepared.messages;
             const finalNote: ChatMessage = { role: "user", content: LAST_STEP_NOTE };
             const sent: ChatMessage[] = lastStep ? [...beforeStep, finalNote] : beforeStep;
             const offered = this.tools();
             offeredTools = offered;
+            contextUsageAtCall = this.contextUsageLocal().totalTokens;
             prefixInfo = this.requestPrefix(sent, offered, prepared.tail + (lastStep ? 1 : 0));
             const maxRetries = this.configuredMaxRetries();
             const retryBudgetMs = this.configuredRetryBudgetMs();
+            if (skillReminder) this.onSkillCatalogReminder?.("told", skillReminder.ids);
             reply = await this.provider.chat(sent, offered, this.cfg, (e) => {
               const ev = e as { type?: string; text?: string; sample?: unknown };
               const text = typeof ev?.text === "string" ? ev.text : "";
@@ -5215,6 +6189,7 @@ export class Agent {
             });
             // What this request really weighed, against what was estimated for the same
             // conversation: the next size shown between calls is scaled by it.
+            if (skillReminder) this.onSkillCatalogReminder?.("confirmed", skillReminder.ids);
             if (reply.usage.promptTokens > 0) {
               this.lastCache = {
                 cached: Math.max(0, Math.min(reply.usage.promptTokens, reply.usage.cachedPromptTokens ?? 0)),
@@ -5223,6 +6198,13 @@ export class Agent {
               if (estimateAtCall > 0) {
                 this.lastRequest = { tokens: reply.usage.promptTokens, estimate: estimateAtCall };
               }
+              this.contextUsageAnchor = {
+                promptTokens: reply.usage.promptTokens,
+                estimate: estimateAtCall,
+                ...(contextUsageAtCall > 0 ? { localTotal: contextUsageAtCall } : {}),
+                cachedTokens: Math.max(0, Math.min(reply.usage.promptTokens, reply.usage.cachedPromptTokens ?? 0)),
+                at: Date.now(),
+              };
             }
             // The person may have stopped the turn while the model was answering, and the answer
             // may still have come back whole rather than as a failure. That is a stopped turn all
@@ -5325,6 +6307,7 @@ export class Agent {
             // way and the turn ends with the provider's reason.
             if (!undone && accepted && isMalformedConversation(err)) {
               this.transcript.restore(accepted);
+              this.invalidateContextUsageAnchor();
               // What the person queued during the turn was taken out of the conversation with the
               // rest: it goes back in, in the same order, so the model reads it on the retry.
               for (const item of steeredPending) this.transcript.append({ role: "user", content: item.text });
@@ -5343,8 +6326,21 @@ export class Agent {
               let keep = Math.max(2, Math.floor(this.cfg.compactionKeepRecent * shrinkSteps[Math.min(compactedThisCall, shrinkSteps.length - 1)]));
               let aggression = Math.min(4, compactedThisCall);
               let result: Awaited<ReturnType<typeof compactTranscript>> = null;
+              const overflowWindow = this.cfg.contextWindow;
+              const overflowThreshold = this.compactThreshold();
               for (;;) {
-                result = await compactTranscript(items, keep, this.summarizer, undefined, { aggression });
+                this.lastFoldUsage = null;
+                result = await compactTranscript(items, keep, this.summarizer, undefined, {
+                  aggression,
+                  hostProjection: this.checkpointHostState(),
+                  keepRecentTokens: this.compactionTokenBudget(),
+                  admission: {
+                    ...(overflowWindow > 0 && overflowThreshold > 0 ? { budget: overflowThreshold } : {}),
+                    ...(overflowWindow > 0 ? { window: overflowWindow } : {}),
+                    estimate: (list: ChatMessage[]) => this.transcript.estimateTokens(list),
+                  },
+                });
+                if (result && this.lastFoldUsage) result.usage = this.lastFoldUsage;
                 if (result && (result.removed > 0 || keep <= 2)) break;
                 if (keep <= 2) break;
                 keep = Math.max(2, Math.floor(keep / 2));
@@ -5355,6 +6351,7 @@ export class Agent {
                 // keep it where it was: nothing is put back, and an earlier copy is dropped.
                 const folded = this.restoreAfterFold(result.items, 0);
                 this.transcript.replaceAll(this.withJournalPointer(folded.items));
+                this.invalidateContextUsageAnchor();
                 this.resetToolWindowAfterCompaction();
                 this.clearInjectionBaseline();
                 this.appendStatus();
@@ -5366,10 +6363,17 @@ export class Agent {
                 this.observe("compaction", {
                   removed: result.removed, summaryChars: result.summaryChars, attempt: compactedThisCall,
                   commands: result.commands, deadEnds: result.deadEnds, prefixReused: result.prefixReused,
+                  tokensBefore: result.tokensBefore, tokensAfter: result.tokensAfter,
+                  checkpoint: result.checkpoint, candidate: result.candidate, source: result.source,
+                  footprint: result.footprint, retention: result.retention, candidates: result.candidatesEvaluated,
+                  ...(result.splitTurn ? { splitTurn: result.splitTurn } : {}),
+                  ...(result.host ? { host: result.host.counts } : {}),
+                  ...(result.usage ? { summaryUsage: result.usage } : {}),
                   // The page animates the summary; `written` says whether the model wrote it.
                   summary: summary.slice(0, 8000), written: Boolean(this.summarizer),
                   restored: folded.restored,
                 });
+                this.syncSystemPrompt();
                 this.transcript.save();
                 continue; // retry the model call with a smaller context
               }
@@ -5634,6 +6638,7 @@ export class Agent {
           this.observe("context_edit", { tokens: this.transcript.estimateTokens(), source: "tool" });
           shrank = this.transcript.estimateTokens() < tokensBefore * 0.95;
           this.clearInjectionBaseline();
+          this.invalidateContextUsageAnchor();
         }
 
         // A message the person sent while this ran is read on the next call. What is taken here is

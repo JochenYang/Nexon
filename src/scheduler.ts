@@ -2,7 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { Agent } from "./agent.js";
-import { atomicWriteJson, isQuarantined, isScratch, isTrusted, isUnresolvableWorkdirPath, nexonHome, loadSettings, recordTamper, trustedFile } from "./session.js";
+import { isQuarantined, isScratch, isTrusted, isUnresolvableWorkdirPath, nexonHome, loadSettings, recordTamper, trustedFile } from "./session.js";
+import { readVersionedJson, writeVersionedJson, type StorageSchema } from "./storage-format.js";
 import { redactSecretsWithCount } from "./memory.js";
 import { loadHomeConfig } from "./config.js";
 import { listHooks } from "./hooks.js";
@@ -162,6 +163,17 @@ export interface RunResult {
 export function schedulesFile(home = nexonHome()): string {
   return path.join(home, "schedules.json");
 }
+
+/** The legacy root is a bare array, so its schema uses the envelope container. */
+const SCHEDULES_STORAGE: StorageSchema<Schedule[]> = {
+  name: "schedules.json",
+  currentVersion: 1,
+  legacyVersion: 0,
+  container: "envelope",
+  migrations: [{ from: 0, to: 1, description: "wrap the schedule array in a versioned envelope", migrate: (data) => data }],
+  validate: (data): data is Schedule[] => Array.isArray(data),
+  invalidMessage: "schedules.json is not an array; starting empty",
+};
 
 /** The append-only record of every scheduled attempt. */
 export function scheduleLogFile(home = nexonHome()): string {
@@ -672,6 +684,8 @@ export class Scheduler {
   private timer: NodeJS.Timeout | null = null;
   /** Read errors are kept for callers that want to explain an empty list. */
   readonly loadError: string | null = null;
+  /** A corrupt or future-version file is read-only: saving refuses rather than overwriting it. */
+  private readonly storageReadOnly: boolean = false;
 
   constructor(opts: SchedulerOptions = {}) {
     this.home = opts.home ?? nexonHome();
@@ -684,23 +698,16 @@ export class Scheduler {
     this.clock = opts.now ?? Date.now;
     this.tickMs = Math.max(1_000, opts.tickMs ?? DEFAULT_TICK_MS);
     this.watchdogMs = Math.max(1, opts.watchdogMs ?? SCHEDULE_WATCHDOG_MS);
-    let raw: unknown = [];
-    let loadError: string | null = null;
-    try {
-      raw = JSON.parse(fs.readFileSync(this.file, "utf8"));
-    } catch (err) {
-      loadError = (err as NodeJS.ErrnoException).code === "ENOENT" ? null : `could not read schedules: ${errorMessage(err)}`;
-      raw = [];
-    }
-    this.loadError = loadError;
-    if (Array.isArray(raw)) {
-      for (const row of raw) {
+    const read = readVersionedJson(this.file, SCHEDULES_STORAGE);
+    this.storageReadOnly = read.readOnly;
+    this.loadError = read.status === "ok" || read.status === "missing"
+      ? null
+      : read.error ?? "could not read schedules";
+    if (read.status === "ok" && Array.isArray(read.data)) {
+      for (const row of read.data) {
         const job = normalize(row);
         if (job) this.jobs.push(job);
       }
-    } else {
-      // A corrupt file must not stop the service; the next save replaces it.
-      this.loadError = this.loadError ?? "schedules.json is not an array; starting empty";
     }
   }
 
@@ -1027,7 +1034,7 @@ export class Scheduler {
   /** Append one attempt to `<home>/schedules.log.jsonl`; a failure here never fails the run. */
   private appendLedger(row: ScheduleLedgerRow): void {
     try {
-      fs.mkdirSync(path.dirname(this.ledgerFile), { recursive: true });
+      fs.mkdirSync(path.dirname(this.ledgerFile), { recursive: true, mode: 0o700 });
       fs.appendFileSync(this.ledgerFile, `${JSON.stringify(row)}\n`, "utf8");
     } catch {
       // The ledger is a diagnostic record; the schedule itself was already updated.
@@ -1056,7 +1063,12 @@ export class Scheduler {
   }
 
   private persist(): void {
-    fs.mkdirSync(this.home, { recursive: true });
-    atomicWriteJson(this.file, this.jobs);
+    if (this.storageReadOnly) {
+      throw new ScheduleError(
+        `schedules.json is read-only until it is repaired: ${this.loadError ?? "it could not be read"}`,
+      );
+    }
+    fs.mkdirSync(this.home, { recursive: true, mode: 0o700 });
+    writeVersionedJson(this.file, SCHEDULES_STORAGE, this.jobs);
   }
 }

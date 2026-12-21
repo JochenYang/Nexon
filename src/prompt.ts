@@ -174,26 +174,39 @@ export function SKILL_SEARCH_TOOL(): Record<string, unknown> {
   };
 }
 
-/** One JavaScript program that calls the built-in file and search tools as functions. */
-export function CODE_TOOL(): Record<string, unknown> {
+/** One JavaScript program that calls the session's file, search and authorized tools as functions. */
+export function CODE_TOOL(opts: { extended?: boolean; scripts?: boolean } = {}): Record<string, unknown> {
+  const extended = opts.extended === true;
+  const scripts = opts.scripts !== false;
+  const innerTools = extended
+    ? "`tools.read`, `tools.grep`, `tools.find`, `tools.write` and `tools.edit`; `tools.bash` runs shell commands through the same permission gate and approval as a direct call, and any MCP or plugin tool this session offers is available as `tools.<name>`"
+    : "`tools.read`, `tools.grep`, `tools.find`, `tools.write` and `tools.edit`";
+  const scopeNote = extended
+    ? "All tools exposed inside code follow the same permission, approval and hook path as direct calls. The program is not offered raw filesystem or network APIs; use the tools for every effect."
+    : "Only these tools exist inside code; shell commands still go through bash. The program is not offered raw filesystem or network APIs; use the tools for every effect.";
   return {
     type: "function",
     function: {
       name: CODE_TOOL_NAME,
       description:
         "Run one JavaScript program in a fresh child process to combine the built-in read, write, edit, grep and find tools in code: loops, filters, branching and multiple calls happen inside one tool call, so only the final result and console output reach the model context. "
-        + "Prefer this for several reads/searches or filtering many results: put independent calls in Promise.all (reads and searches run up to four at a time; writes and edits run one at a time in call order, even inside Promise.all). "
-        + "The program body may use await; `tools.read`, `tools.grep`, `tools.find`, `tools.write` and `tools.edit` take the same arguments as those tools and return their text as a string (throwing on failure). "
+        + "Prefer this for several reads/searches or filtering many results: put independent calls in Promise.all (reads and searches run up to the configured limit at a time; writes, edits and shell calls run one at a time in call order, even inside Promise.all). "
+        + `The program body may use await; ${innerTools} take the same arguments as those tools and return their text as a string (throwing on failure); a failure also carries structured facts. `
         + "Set `result = value` (or use `return value`) for what comes back; `console.log` output goes to the console section, all capped. "
         + "`await store(key, value, desc?)` keeps a JSON-serializable value for later code calls in this session and `await load(key)` reads it back (undefined when missing); values are kept when the program returns or throws, and discarded on timeout or stop. "
-        + "Only these tools exist inside code; shell commands still go through bash. The program is not offered raw filesystem or network APIs; use the tools for every effect.",
+        + (scripts
+          ? "Pass `path` instead of `code` to run a saved script from an allowlisted scripts directory (verified by sha256); `args` is then available to the program as JSON. "
+          : "")
+        + scopeNote,
       parameters: {
         type: "object",
         properties: {
-          code: { type: "string", description: "JavaScript program body; `tools` and `console` are available and `await` may be used." },
+          code: { type: "string", description: "JavaScript program body; `tools`, `console` and `args` are available and `await` may be used." },
+          path: { type: "string", description: "Saved script path relative to an allowed scripts directory; use instead of `code`." },
+          args: { description: "JSON value passed to the program as `args` (mainly for saved scripts)." },
           rationale: { type: "string", description: "One line on why this program, for the person approving it." },
+          parallel: { type: "integer", description: "Most independent read-only sub-calls at once (1-16; default 4)." },
         },
-        required: ["code"],
         additionalProperties: false,
       },
     },
@@ -280,24 +293,62 @@ export function TOOL_SEARCH_TOOL(): Record<string, unknown> {
     function: {
       name: TOOL_SEARCH_NAME,
       description:
-        "Find and load tools that are not in this request yet. Pass a short query describing what you need (for example \"search the web\"), or the exact names you know; the tools are offered from the next model call. A name that cannot be loaded does not cancel the others: the answer says which were loaded and which were not.",
+        "Find and load tools that are not in this request yet. Pass a short query describing what you need (for example \"search the web\"), the exact names you know, or select:<name>,<name>; the tools are offered from the next model call. Pass namespace to search one MCP server prefix such as mcp__<server>, and limit/offset to page results. A name that cannot be loaded does not cancel the others: the answer says which were loaded and which were not.",
       parameters: {
         type: "object",
         properties: {
           query: {
             type: "string",
-            description: "What the tool should do, in a few words. Use this when you do not know a tool's name.",
+            description: "What the tool should do, in a few words. Use this when you do not know a tool's name. Also accepts select:<name>,<name> for exact names.",
           },
           names: {
             type: "array",
             items: { type: "string" },
             description: "Exact tool names to load, for example [\"fetch\", \"websearch\"].",
           },
+          namespace: {
+            type: "string",
+            description: "Restrict results to one MCP server namespace, for example \"mcp__github\".",
+          },
+          limit: {
+            type: "integer",
+            description: "Maximum number of tools to load in this call; the page size is bounded.",
+          },
+          offset: {
+            type: "integer",
+            description: "Number of matches to skip; use with limit to page through results.",
+          },
         },
         additionalProperties: false,
       },
     },
   };
+}
+
+/** Delimiters of the frozen skill catalog window inside the system prompt. */
+export const AVAILABLE_SKILLS_OPEN = "<available_skills>";
+export const AVAILABLE_SKILLS_CLOSE = "</available_skills>";
+
+/**
+ * Wrap a rendered skill listing as the frozen catalog block. An empty listing contributes no
+ * block at all, so a session without skills keeps its prompt bytes unchanged.
+ */
+export function availableSkillsBlock(skillsText: string): string {
+  const body = skillsText.trim();
+  return body ? `${AVAILABLE_SKILLS_OPEN}\n${body}\n${AVAILABLE_SKILLS_CLOSE}` : "";
+}
+
+/** A user-role reminder that the live skill catalog moved away from the frozen window. */
+export function skillCatalogReminderText(deviation: {
+  added: readonly string[];
+  modified: readonly string[];
+  removed: readonly string[];
+}): string {
+  const parts: string[] = [];
+  if (deviation.added.length > 0) parts.push(`added: ${deviation.added.join(", ")}`);
+  if (deviation.modified.length > 0) parts.push(`modified: ${deviation.modified.join(", ")}`);
+  if (deviation.removed.length > 0) parts.push(`removed: ${deviation.removed.join(", ")}`);
+  return `[nexon] skill catalog reminder: ${parts.join("; ")}. The ${AVAILABLE_SKILLS_OPEN} list is frozen for this window; call skill_search with a name to read current instructions before relying on a changed skill.`;
 }
 
 /** Which kind of session this prompt is for; an ordinary conversation in a folder is the default. */
@@ -336,6 +387,8 @@ export const RUNTIME_PROMPT = (
   availableTools?: readonly string[],
   // The on-demand tools that can still be loaded; without it the historical fixed list is used.
   lazyNames?: readonly string[],
+  // Whether lazy MCP tools exist for this session; adds one sentence on namespace/select loading.
+  mcpToolsOnDemand = false,
 ): string => {
   const index = memoryIndexText({ ...memory, cwd: memory.cwd ?? sessionFolder(transcriptPath) });
   const ledgerText = memoryLedgerPromptText({ ...memory, cwd: memory.cwd ?? sessionFolder(transcriptPath) });
@@ -372,9 +425,12 @@ export const RUNTIME_PROMPT = (
   const loadedOnDemand = lazyTools && onDemand
     ? ` Of them, ${onDemand} are loaded on demand: call ${TOOL_SEARCH_NAME} with a short query, or with the names you know.`
     : "";
+  const mcpOnDemand = lazyTools && mcpToolsOnDemand
+    ? ` MCP tools are not listed here: call ${TOOL_SEARCH_NAME} with a query, a namespace (mcp__<server>), or select:<tool>[,<tool>].`
+    : "";
   const base = `You are Nexon, an engineering agent in the desktop workbench. Work across local and remote projects with the tools offered here; manage your approach and context. Reply in the person's language unless asked otherwise.
 
-${role.assistant ? `${assistantSection()}\n\n` : ""}Tools: ${tools}.${loadedOnDemand}
+${role.assistant ? `${assistantSection()}\n\n` : ""}Tools: ${tools}.${loadedOnDemand}${mcpOnDemand}
 
 Batch independent tool calls in one response; sequence dependent calls.${fileLine ? `\n\n${fileLine}` : ""}${computerLine ? `\n\n${computerLine}` : ""}${codeLine ? `\n\n${codeLine}` : ""}${interactiveLines ? `\n\n${interactiveLines}` : ""}
 

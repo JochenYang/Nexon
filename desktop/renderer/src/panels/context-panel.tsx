@@ -3,6 +3,7 @@
 /** The Context panel: what the session's transcript is made of, and what it costs. */
 
 import { useMemo, useState } from "react";
+import { Button } from "@/components/motion/button";
 import { Table, type TableColumn } from "@/components/motion/table";
 import { cn } from "@/lib/utils";
 import { api, type LedgerRow } from "../api";
@@ -72,6 +73,7 @@ export function ContextPanel({
   if (!state.data) return <PanelEmpty>{t("contextEmpty")}</PanelEmpty>;
 
   const usedTokens = state.data.shown ?? state.data.tokens;
+  const snapshot = state.data.snapshot;
   return (
     <div className="flex flex-col gap-2">
       {/* What this turn's injection reported: which entries are new since the last turn. The
@@ -86,15 +88,17 @@ export function ContextPanel({
               {` · ${t("contextInjectionTotal", { count: injection.total })}`}
             </span>
             {injection.entries.length > 0 ? (
-              <button
+              <Button
                 type="button"
+                variant="ghost"
+                size="sm"
                 data-testid="context-injection-toggle"
                 aria-expanded={showEntries}
-                className="shrink-0 text-caption underline underline-offset-2 outline-none"
+                className="h-auto shrink-0 px-1 text-caption underline underline-offset-2"
                 onClick={() => setShowEntries((open) => !open)}
               >
                 {t(showEntries ? "contextInjectionHide" : "contextInjectionShow")}
-              </button>
+              </Button>
             ) : null}
           </div>
           {showEntries ? (
@@ -131,6 +135,31 @@ export function ContextPanel({
           ? t("contextUsage", { used: usedTokens, total: state.data.window })
           : `${usedTokens} ${t("contextTokens").toLowerCase()}`}
       </p>
+      {snapshot ? (
+        <div data-testid="context-components" className="rounded-md border border-border px-2 py-1.5">
+          <div className="flex items-center gap-2">
+            <p className="min-w-0 flex-1 truncate text-caption text-tertiary">{t("contextComponents")}</p>
+            <span className="shrink-0 text-caption text-tertiary" data-testid="context-source">
+              {t("contextSource")}: {t(snapshot.totalCountSource === "provider_usage_anchored" ? "contextSourceAnchored" : "contextSourceLocal")}
+            </span>
+          </div>
+          <ul className="mt-1 grid grid-cols-2 gap-x-3 gap-y-0.5">
+            {([
+              ["SYSTEM_PROMPT", "contextComponentSystem"],
+              ["MEMORY", "contextComponentMemory"],
+              ["TOOLS", "contextComponentTools"],
+              ["SKILLS", "contextComponentSkills"],
+              ["MESSAGES", "contextComponentMessages"],
+              ["OTHER", "contextComponentOther"],
+            ] as const).map(([kind, label]) => (
+              <li key={kind} data-component={kind} className="flex items-center justify-between gap-2 text-caption">
+                <span className="truncate text-tertiary">{t(label)}</span>
+                <span className="shrink-0 tabular-nums text-foreground">{snapshot.components[kind]}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
       {items.length === 0 ? (
         <PanelEmpty>{t("contextEmpty")}</PanelEmpty>
       ) : (

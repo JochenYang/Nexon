@@ -24,14 +24,17 @@ export interface SettingsEntry {
   keywords?: string[];
   /** The card the setting sits on, when its own label says too little alone ("Name", "Command"). */
   within?: SettingsStringKey;
+  /** The page's inner tab the setting is shown on, when the page has tabs. */
+  tab?: string;
 }
 
 /** The entries of one page file: each a label key, the words a person may type for it, and the card it sits on. */
-function page(id: SettingsPageId, file: string, rows: Array<[SettingsStringKey, string[]?, SettingsStringKey?]>): SettingsEntry[] {
-  return rows.map(([key, keywords, within]) => ({
+function page(id: SettingsPageId, file: string, rows: Array<[SettingsStringKey, string[]?, SettingsStringKey?, string?]>): SettingsEntry[] {
+  return rows.map(([key, keywords, within, tab]) => ({
     page: id, file, key,
     ...(keywords ? { keywords } : {}),
     ...(within ? { within } : {}),
+    ...(tab ? { tab } : {}),
   }));
 }
 
@@ -153,36 +156,36 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["terminalPrompt", ["prompt", "color", "提示符"]],
   ]),
   ...page("models", "models.tsx", [
-    ["modelsTabDefault", ["default", "model", "new conversation", "默认", "模型"]],
-    ["modelsTabDefaultHint", ["default", "model", "new conversation", "默认", "模型"]],
-    ["cardNewConversations", ["default", "model", "new conversation", "默认", "模型"]],
-    ["defaultProvider", ["default", "provider", "供应商", "默认"]],
-    ["defaultProviderHint", ["default", "provider", "供应商", "默认"]],
-    ["defaultModel", ["default", "model", "新会话", "默认模型"]],
-    ["defaultModelHint", ["default", "model", "新会话", "默认模型"]],
-    ["effortLabel", ["reasoning", "thinking", "推理"]],
-    ["cardAttachments", ["attachment", "media", "image", "limit", "附件", "媒体", "图片", "上限"]],
-    ["mediaImageMaxBytes", ["image", "size", "bytes", "limit", "图片", "字节", "上限"]],
-    ["mediaImagesPerRequest", ["images", "request", "limit", "图片", "请求", "上限"]],
-    ["mediaRequestBodyBytes", ["body", "request", "limit", "bytes", "请求体", "上限"]],
-    ["cardReview", ["review", "reviewer", "复核", "审查"]],
-    ["modelsTabProviders", ["provider", "tab", "供应商", "模型"]],
-    ["modelsTabReview", ["review", "reviewer", "tab", "复核模型"]],
-    ["reviewEnabled", ["review", "switch", "复核", "开关"], "cardReview"],
-    ["reviewOn", ["review", "status", "已开启"], "cardReview"],
-    ["reviewOff", ["review", "status", "未开启"], "cardReview"],
-    ["reviewProvider", ["provider", "供应商", "服务商"], "cardReview"],
-    ["reviewModel", ["model", "reviewer", "模型", "复核"], "cardReview"],
-    ["reviewMode", ["mode", "automatic", "on demand", "模式", "自动", "按需"], "cardReview"],
-    ["reviewEvery", ["steps", "interval", "frequency", "步数", "间隔", "频率"], "cardReview"],
-    ["proactiveAdvisor", ["proactive", "advisor", "review", "switch", "主动", "顾问", "复核", "开关"], "cardReview"],
-    ["reviewAutoApprove", ["approval", "auto", "guardian", "审批", "自动", "复核"], "cardReview"],
+    ["modelsTabDefault", ["default", "model", "new conversation", "默认", "模型"], undefined, "default"],
+    ["modelsTabDefaultHint", ["default", "model", "new conversation", "默认", "模型"], undefined, "default"],
+    ["cardNewConversations", ["default", "model", "new conversation", "默认", "模型"], undefined, "default"],
+    ["defaultProvider", ["default", "provider", "供应商", "默认"], undefined, "default"],
+    ["defaultProviderHint", ["default", "provider", "供应商", "默认"], undefined, "default"],
+    ["defaultModel", ["default", "model", "新会话", "默认模型"], undefined, "default"],
+    ["defaultModelHint", ["default", "model", "新会话", "默认模型"], undefined, "default"],
+    ["effortLabel", ["reasoning", "thinking", "推理"], undefined, "default"],
+    ["cardAttachments", ["attachment", "media", "image", "limit", "附件", "媒体", "图片", "上限"], undefined, "default"],
+    ["mediaImageMaxBytes", ["image", "size", "bytes", "limit", "图片", "字节", "上限"], undefined, "default"],
+    ["mediaImagesPerRequest", ["images", "request", "limit", "图片", "请求", "上限"], undefined, "default"],
+    ["mediaRequestBodyBytes", ["body", "request", "limit", "bytes", "请求体", "上限"], undefined, "default"],
+    ["cardReview", ["review", "reviewer", "复核", "审查"], undefined, "review"],
+    ["modelsTabProviders", ["provider", "tab", "供应商", "模型"], undefined, "providers"],
+    ["modelsTabReview", ["review", "reviewer", "tab", "复核模型"], undefined, "review"],
+    ["reviewEnabled", ["review", "switch", "复核", "开关"], "cardReview", "review"],
+    ["reviewOn", ["review", "status", "已开启"], "cardReview", "review"],
+    ["reviewOff", ["review", "status", "未开启"], "cardReview", "review"],
+    ["reviewProvider", ["provider", "供应商", "服务商"], "cardReview", "review"],
+    ["reviewModel", ["model", "reviewer", "模型", "复核"], "cardReview", "review"],
+    ["reviewMode", ["mode", "automatic", "on demand", "模式", "自动", "按需"], "cardReview", "review"],
+    ["reviewEvery", ["steps", "interval", "frequency", "步数", "间隔", "频率"], "cardReview", "review"],
+    ["proactiveAdvisor", ["proactive", "advisor", "review", "switch", "主动", "顾问", "复核", "开关"], "cardReview", "review"],
+    ["reviewAutoApprove", ["approval", "auto", "guardian", "审批", "自动", "复核"], "cardReview", "review"],
   ]),
   ...page("models", "providers.tsx", [
-    ["cardProviders", ["api", "key", "provider", "模型", "服务商"]],
-    ["providersPickAll", ["select", "选择"]],
-    ["providersTransfer", ["import", "export", "导入", "导出"]],
-    ["providersImport", ["import", "provider", "导入", "服务商"]],
+    ["cardProviders", ["api", "key", "provider", "模型", "服务商"], undefined, "providers"],
+    ["providersPickAll", ["select", "选择"], undefined, "providers"],
+    ["providersTransfer", ["import", "export", "导入", "导出"], undefined, "providers"],
+    ["providersImport", ["import", "provider", "导入", "服务商"], undefined, "providers"],
   ]),
   ...page("subagents", "subagents.tsx", [
     ["cardSubagentInstalled", ["sub-agent", "subagent", "子智能体", "installed", "已安装"]],

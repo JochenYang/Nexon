@@ -20,13 +20,15 @@ import {
   type PermissionMode,
 } from "./policy.js";
 import { approvalOutcomeAllows, normalizeApprovalOutcome, type ApprovalOutcome } from "./harness-contracts.js";
+import { resolveGateAction, recheckAfterApproval } from "./permission-gate.js";
 import { buildApprovalPreview, type ApprovalPreview } from "./approval-preview.js";
 import { costOf, loadConfig } from "./config.js";
 import { listSkills, skillPrompt, skillListPayload, expandSkill, searchSkills, type Skill, type SkillListPayload } from "./skills.js";
+import { SkillCatalogWindow, type SkillCatalogWindowReason } from "./skill-catalog-window.js";
 import { listSubagents } from "./subagents.js";
 import { formatMentionedFilesHint, stripMentionedFilesHint } from "./mentions.js";
 import { globalInstructionsPrompt, instructionPrompt, listInstructions, type InstructionFile } from "./instructions.js";
-import { listHooks, runHooks, type HookLogEvent, type HookSpec } from "./hooks.js";
+import { listHooks, runHooks, type HookEvent, type HookLogEvent, type HookResult, type HookSpec } from "./hooks.js";
 import { listCommands, expandCommand, type UserCommand } from "./commands.js";
 import { resolveTeamCommand, teamCommandInstruction } from "./team-command.js";
 import { SnapshotStore, type RetractChange, type Snapshot } from "./snapshots.js";
@@ -39,7 +41,10 @@ import { attachmentDegradeReason, resolveMediaLimits, type MediaDegradeReason, t
 import { suggestNext, type Suggestion } from "./suggestions.js";
 import { predictNextPrompt } from "./prediction.js";
 import { TraceCollector, withTrace, sanitizeUrl, sanitizeText, type TraceEntry } from "./trace.js";
-import { compactTranscript } from "./compact.js";
+import {
+  BRANCH_SUMMARY_FILE, CHECKPOINT_SECTIONS, branchSummaryContextText, compactTranscript,
+  readBranchSummaryMetadata, summarizeBranchMessages, type BranchSummaryInfo, type BranchSummaryRecord,
+} from "./compact.js";
 import { readArtifact, type ArtifactRead } from "./artifacts.js";
 import { addGoalUsage, clearGoal, readGoal, relaxGoalBudget, setGoalPaused, type GoalBudgetPatch } from "./goal.js";
 import { listSshAliases, describeSshAlias } from "./ssh-config.js";
@@ -51,6 +56,13 @@ import {
   SUBAGENT_ID, TRACE_READ_LIMIT, alive, readRuns, readTrace, requestStop, summaryOf, tracePath, traceToUiEvents, writeRun,
   type SubagentRun, type SubagentStatus, type SubagentSummary,
 } from "./subagent-runs.js";
+import { branchOriginOf, type BranchOrigin } from "./branch-tree.js";
+import type { TelemetryContext } from "./telemetry.js";
+import { isHarnessUserText } from "./harness-prefixes.js";
+import {
+  projectBackgroundWork, summarizeBackgroundWork,
+  type BackgroundWorkItem, type BackgroundWorkSummary,
+} from "./background-work.js";
 import type { Provider } from "./provider.js";
 import { modelEntry, modelInputs } from "./providers/store.js";
 import { MemoryStore, redactSecrets, redactSecretsWithCount, type MemoryOptions } from "./memory.js";
@@ -66,12 +78,69 @@ import {
   type PlanSnapshot, type PlanSnapshotStatus,
 } from "./plan-snapshot.js";
 
+/** Text of a chat message from a string or the first text part, for impact counts. */
+function userTextOf(message: ChatMessage): string {
+  const content = message.content;
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    const first = content.find((part) => part && part.type === "text");
+    return first && first.type === "text" ? first.text : "";
+  }
+  return "";
+}
+
 /** One event of the page's protocol. `seq` is set when it is emitted. */
 export interface UiEvent {
   type: string;
   seq?: number;
   at?: number;
   [key: string]: unknown;
+}
+
+/** What a checkpoint rewind rolls back: conversation only, files only, or both. */
+export type RewindScope = "conversation" | "files" | "both";
+
+/** What rewinding to a checkpoint would remove from the conversation. */
+export interface RewindConversationImpact {
+  ok: boolean;
+  /** The 1-based user message ordinal the checkpoint belongs to, when it has one. */
+  n: number | null;
+  message_n?: number;
+  removed_messages: number;
+  removed_user_messages: number;
+  /** Zero-based line in the journal where the removed turns begin. */
+  at?: number;
+  code?: string;
+  error?: string;
+}
+
+export interface RewindPreviewResult {
+  ok: boolean;
+  id: string;
+  scope?: RewindScope;
+  restored: string[];
+  removed: string[];
+  changes: RetractChange[];
+  conversation: RewindConversationImpact;
+  code?: string;
+  error?: string;
+}
+
+export interface RewindResult {
+  ok: boolean;
+  restored: string[];
+  removed: string[];
+  scope?: RewindScope;
+  safetyId?: string;
+  unchanged?: boolean;
+  retracted?: boolean;
+  n?: number;
+  files?: string;
+  wrote?: boolean;
+  keptFiles?: boolean;
+  note?: string;
+  code?: string;
+  error?: string;
 }
 
 /**
@@ -128,6 +197,8 @@ export interface ControllerOptions {
   configOverride?: Partial<Config>;
   /** The configured context window, kept apart from a model's own window folded into the override. */
   configuredContextWindow?: number;
+  /** Explicit token budget for the compaction tail; absent derives from the context window. */
+  compactionKeepRecentTokens?: number;
   provider?: Provider;
   /** The output limit the session plans with for the model the injected provider was built for, so it can state it. */
   maxOutput?: number;
@@ -158,6 +229,8 @@ export interface ControllerOptions {
    * defaults unless given; `now` is a clock the tests move by hand.
    */
   taskDelivery?: { windowMs?: number; maxPerWindow?: number; now?: () => number };
+  /** Optional explicit telemetry context; absent disables recording. */
+  telemetry?: TelemetryContext;
 }
 
 /** What a team session (Lead or Worker) gives its controller. */
@@ -187,15 +260,19 @@ export interface ExternalSendResult {
 const HISTORY_TYPES = new Set([
   "user", "assistant", "reasoning", "model_call", "tool", "finish", "compaction", "interrupt", "turn_end", "changes", "context_edit", "shared", "retract",
   "approval_request", "approval_result", "ask_request", "ask_result", "stall_warning", "stall_stop", "scheduled_run", "steer_read", "steer_withdrawn",
-  "loop_detected", "tool_window_changed", "media_degraded",
+  "loop_detected", "tool_window_changed", "skill_catalog_changed", "media_degraded",
   // A proactive advisor's spoken hit or quiet failure belongs beside the messages it checked.
   "review_suggestion",
+  // A hook's display-only systemMessage is kept for the page and reloads, never for the model.
+  "hook_message",
   // A sub-agent's card and its result belong to the conversation: a reopened page draws both.
   "subagent_start", "subagent_end",
   // The line that says a background run finished and its report is arriving.
   "subagent_notice",
   // Why an active goal is not continuing itself: the chain's length, or a mode that cannot run.
   "goal_continuation_limit", "goal_continuation_held",
+  // Background work the person stopped stays unread until they acknowledge it.
+  "background_unread", "background_read",
 ]);
 
 /**
@@ -642,6 +719,8 @@ export class SessionController {
   private liveReasoningEnded = 0;
   /** True while the model is naming the conversation, so one turn cannot start a second call. */
   private namingTitle = false;
+  /** Identical display-only hook messages already shown in this session, bounded. */
+  private hookMessageSeen = new Set<string>();
   /** When the tool that is running began. */
   private liveToolStarted = 0;
   /** The tool that is running right now, for a read taken while it runs. Its call id goes with it,
@@ -662,6 +741,8 @@ export class SessionController {
   private pending: Record<string, unknown> = {};
   /** Skills a mid-session trust brought in, waiting for the turn that owns the transcript to end. */
   private pendingSkillBlock = "";
+  /** The frozen skill catalog window for this conversation, restored lazily on the first turn. */
+  private skillWindow: SkillCatalogWindow | null = null;
   /** Commands waiting for the person's answer, by approval id. */
   private approvals = new Map<string, { command: string; resolve: (outcome: ApprovalOutcome) => void }>();
   /** Interactive `ask` tool cards waiting for the user's answer, by ask id. */
@@ -750,6 +831,8 @@ export class SessionController {
   private currentTurnNotice = false;
   /** This conversation's background commands (bash run_in_background) and the `task` tool. */
   private readonly backgroundTasks: BackgroundTaskManager;
+  /** Work ids whose result was retained as unread when the person stopped or left it. */
+  private unreadWork = new Set<string>();
   /** Moments a task notice was delivered, oldest first; the rate limit reads them. */
   private taskDeliveries: number[] = [];
   /** Deliveries wait until this moment when the window filled up or a delivery kept failing. */
@@ -808,6 +891,7 @@ export class SessionController {
     const openScan = this.scanJournalOnOpen();
     this.seq = openScan.seq;
     this.journalLines = openScan.lines;
+    this.unreadWork = new Set(openScan.unreadWork);
     for (const id of openScan.unansweredApprovals) {
       this.seq += 1;
       this.write({ type: "approval_result", id, allow: false, seq: this.seq, at: Date.now() / 1000 });
@@ -868,6 +952,7 @@ export class SessionController {
       this.snapshotError = error instanceof Error ? error.message : String(error);
     }
     this.teamCtx = opts.team ?? null;
+    const branchSummary = readBranchSummaryMetadata(dir);
     this.agent = new Agent({
       team: this.teamCtx ? {
         definitions: this.teamCtx.definitions,
@@ -879,6 +964,9 @@ export class SessionController {
       configPath: opts.configPath,
       configOverride: { workdir: opts.cwd, ...(opts.configOverride ?? {}) },
       ...(opts.configuredContextWindow !== undefined ? { configuredContextWindow: opts.configuredContextWindow } : {}),
+      ...(opts.compactionKeepRecentTokens !== undefined ? { compactionKeepRecentTokens: opts.compactionKeepRecentTokens } : {}),
+      ...(opts.telemetry ? { telemetry: opts.telemetry } : {}),
+      ...(branchSummary ? { branchSummary: branchSummaryContextText(branchSummary) } : {}),
       home,
       providerId: this.providerId || undefined,
       // A session pointed at a global SSH connection runs its bash there. The targets are resolved
@@ -921,6 +1009,17 @@ export class SessionController {
       instructionFiles: this.projectInstructions().map((file) => file.path),
       globalInstructions: globalInstructionsPrompt(this.store.home),
       skillSearch: this.skillSearchHandler(),
+      ...(record?.loaded_tools !== undefined ? { loadedTools: record.loaded_tools } : {}),
+      onLoadedTools: (names: string[]) => {
+        try {
+          this.store.patch(this.id, { loaded_tools: names.length > 0 ? names : undefined });
+        } catch {
+          // A record write failure only costs the next restart the loaded set.
+        }
+      },
+      ...(opts.mcp ? { lazyMcpTools: true } : {}),
+      skillCatalogReminder: () => this.skillCatalogReminderPlan(),
+      onSkillCatalogReminder: (phase, ids) => this.noteSkillCatalogReminder(phase, ids),
       // Parallel read-only calls skip the card; a read policy that always asks must run alone.
       concurrentAllowed: (call) => {
         const saved = storedToolPolicies(this.store.home);
@@ -935,20 +1034,48 @@ export class SessionController {
         preTool: async (command, tool) => {
           const results = await runHooks("PreToolUse", { tool, input: { command } },
             { cwd: this.cwd, home, matcher: tool, trusted: this.trusted(), onLog: this.hookLog });
+          this.emitHookMessages("PreToolUse", results);
           const blocked = results.find((row) => row.blocked);
-          return { blocked: Boolean(blocked), reason: blocked?.reason };
+          if (blocked) {
+            return { blocked: true, ...(blocked.reason ? { reason: blocked.reason } : {}) };
+          }
+          const updatedInput: Record<string, unknown> = {};
+          let hasUpdate = false;
+          for (const row of results) {
+            if (!row.ok || !row.updatedInput) continue;
+            Object.assign(updatedInput, row.updatedInput);
+            hasUpdate = true;
+          }
+          const additionalContext = this.hookContextOf(results);
+          return {
+            blocked: false,
+            ...(hasUpdate ? { updatedInput } : {}),
+            ...(additionalContext ? { additionalContext } : {}),
+          };
         },
         postTool: async (command, tool, output, ok) => {
-          await runHooks("PostToolUse", { tool, input: { command }, output, ok },
+          const results = await runHooks("PostToolUse", { tool, input: { command }, output, ok },
             { cwd: this.cwd, home, matcher: tool, trusted: this.trusted(), onLog: this.hookLog });
+          this.emitHookMessages("PostToolUse", results);
+          let replaceResult: string | undefined;
+          for (const row of results) {
+            if (row.ok && row.replaceResult !== undefined) replaceResult = row.replaceResult;
+          }
+          const additionalContext = this.hookContextOf(results);
+          return {
+            ...(replaceResult !== undefined ? { replaceResult } : {}),
+            ...(additionalContext ? { additionalContext } : {}),
+          };
         },
         preCompact: async (reason) => {
-          await runHooks("PreCompact", { session: this.id, reason },
+          const results = await runHooks("PreCompact", { session: this.id, reason },
             { cwd: this.cwd, home, trusted: this.trusted(), onLog: this.hookLog });
+          this.recordHookOutcome("PreCompact", results);
         },
         subagentStop: async (info) => {
-          await runHooks("SubagentStop", { session: this.id, ...info },
+          const results = await runHooks("SubagentStop", { session: this.id, ...info },
             { cwd: this.cwd, home, trusted: this.trusted(), onLog: this.hookLog });
+          this.recordHookOutcome("SubagentStop", results);
         },
       },
       summarizer: (older, previous) => this.writeSummary(older, previous),
@@ -985,6 +1112,7 @@ export class SessionController {
       last: { promptTokens: number; cachedPromptTokens: number; estimateTokens: number } | null;
     };
     subagents: { starts: Set<string>; ends: Set<string> };
+    unreadWork: Set<string>;
   } {
     const settled = new Set<string>();
     const open = new Set<string>();
@@ -992,6 +1120,7 @@ export class SessionController {
     const askOpen = new Set<string>();
     const starts = new Set<string>();
     const ends = new Set<string>();
+    const unreadWork = new Set<string>();
     let seq = 0;
     let lines = 0;
     let inputTokens = 0;
@@ -1007,6 +1136,7 @@ export class SessionController {
           seq?: number;
           usage?: { promptTokens?: number; completionTokens?: number; cachedPromptTokens?: number };
           estimateTokens?: number;
+          ids?: unknown;
         };
         try {
           event = JSON.parse(line) as typeof event;
@@ -1024,7 +1154,11 @@ export class SessionController {
           askOpen.delete(event.id);
         } else if (event.type === "subagent_start" && typeof event.id === "string") starts.add(event.id);
         else if (event.type === "subagent_end" && typeof event.id === "string") ends.add(event.id);
-        else if (event.type === "model_call") {
+        else if (event.type === "background_unread" && Array.isArray(event.ids)) {
+          for (const id of event.ids) if (typeof id === "string" && id) unreadWork.add(id);
+        } else if (event.type === "background_read" && Array.isArray(event.ids)) {
+          for (const id of event.ids) if (typeof id === "string" && id) unreadWork.delete(id);
+        } else if (event.type === "model_call") {
           const promptTokens = Number(event.usage?.promptTokens ?? 0);
           const cachedPromptTokens = Number(event.usage?.cachedPromptTokens ?? 0);
           const completionTokens = Number(event.usage?.completionTokens ?? 0);
@@ -1048,6 +1182,7 @@ export class SessionController {
       unansweredAsks: [...askOpen].filter((id) => !askSettled.has(id)),
       usage: { inputTokens, cachedTokens, outputTokens, last },
       subagents: { starts, ends },
+      unreadWork,
     };
   }
 
@@ -1166,19 +1301,10 @@ export class SessionController {
       "Summarize the conversation below so it can replace those messages in the context.",
       "Keep the task, the decisions, the files and commands that matter, the state of the work, and anything that must not be forgotten.",
       "Write the summary only: no tools, no preamble, no questions, no offer to help.",
-      "Use these sections, in this order; when a section has nothing to say, write `(none)`:",
-      "1. Primary request and intent",
-      "2. Key technical concepts",
-      "3. Files and code sections (the paths, and what matters in each)",
-      "4. Decisions settled, and questions still open",
-      "5. Errors and fixes",
-      "6. Pending tasks",
-      "7. Current work",
-      "8. Next step",
-      "9. Commands worth reusing (copyable command shapes only; name the credential source, never its value)",
-      "10. Dead ends already ruled out",
+      "Use these eight checkpoint sections, in this exact order and with these exact titles; when a section has nothing to say, write `(none)`:",
+      ...CHECKPOINT_SECTIONS.map((section, index) => `${index + 1}. ${section}`),
+      "Decisions settled, and questions still open: put settled decisions under Key Decisions and open questions under Pending User Asks; an open question is not a decision, and must not be written as one.",
       "Keep every constraint the person stated, and every command, path and decision the work depends on; carry a constraint in the words the person used.",
-      "Keep a decision and an open question apart: an open question is not a decision, and must not be written as one.",
       "Anything the conversation says is finished but that was never run or checked goes under an explicit `unverified` mark, not among the things that are done.",
       "The plan of record is put back from its live source after this summary, so do not copy a task list into it.",
       "If the messages already contain an earlier summary of this conversation, merge it: keep what is still true, drop what is stale, and do not copy it as it is.",
@@ -1363,6 +1489,10 @@ export class SessionController {
    */
   private startNaming(first: string, reply: string): void {
     if (this.sideBranch || this.namingTitle) return;
+    // A spent session token budget forbids another model call, naming included.
+    const budget = loadSettings(this.store.home).token_budget;
+    if (typeof budget === "number" && Number.isInteger(budget) && budget > 0
+      && this.agent.meta.inputTokens + this.agent.meta.outputTokens >= budget) return;
     const info = this.info();
     // The assistant's name is part of the record, not a guess: nothing names it, ever.
     if (!info || info.titleLocked || info.titleNamed || info.kind === "assistant") return;
@@ -1436,6 +1566,47 @@ export class SessionController {
     } catch {
       // The journal is a convenience for reloads; the transcript is the record.
     }
+  }
+
+  /**
+   * Hook `systemMessage` is display-only: it reaches the page and the journal for replay, never the
+   * transcript, a model request, compaction or an export. Identical messages are shown once.
+   */
+  private emitHookMessages(event: HookEvent, results: readonly HookResult[]): void {
+    for (const result of results) {
+      if (!result.ok || !result.systemMessage) continue;
+      const message = redactSecrets(result.systemMessage).trim();
+      if (!message) continue;
+      const key = `${event}\u0000${message}`;
+      if (this.hookMessageSeen.has(key)) continue;
+      if (this.hookMessageSeen.size >= 200) {
+        const oldest = this.hookMessageSeen.values().next().value;
+        if (oldest !== undefined) this.hookMessageSeen.delete(oldest);
+      }
+      this.hookMessageSeen.add(key);
+      this.emit({
+        type: "hook_message",
+        event,
+        message,
+        command: result.command,
+        at: Date.now() / 1000,
+      });
+    }
+  }
+
+  /** The bounded additionalContext carried by successful hooks, ready for the next model request. */
+  private hookContextOf(results: readonly HookResult[]): string | undefined {
+    const parts = results
+      .filter((row) => row.ok && typeof row.additionalContext === "string" && row.additionalContext.trim() !== "")
+      .map((row) => row.additionalContext!.trim());
+    return parts.length > 0 ? parts.join("\n") : undefined;
+  }
+
+  /** Records display messages and queue any context a non-tool hook supplied. */
+  private recordHookOutcome(event: HookEvent, results: readonly HookResult[]): void {
+    this.emitHookMessages(event, results);
+    const context = this.hookContextOf(results);
+    if (context) this.agent.addHookContext(context, { event });
   }
 
   /** Writes a hook's log-only start/end pair into the journal; a failed write never affects the turn. */
@@ -2061,8 +2232,20 @@ export class SessionController {
           ...(commands.length ? { commands } : {}),
           ...(deadEnds.length ? { deadEnds } : {}),
           ...(typeof d.prefixReused === "boolean" ? { prefixReused: d.prefixReused } : {}),
+          ...(typeof d.tokensBefore === "number" ? { tokensBefore: d.tokensBefore } : {}),
+          ...(typeof d.tokensAfter === "number" ? { tokensAfter: d.tokensAfter } : {}),
+          ...(d.checkpoint && typeof d.checkpoint === "object" ? { checkpoint: d.checkpoint } : {}),
+          ...(typeof d.candidate === "string" ? { candidate: d.candidate } : {}),
+          ...(typeof d.source === "string" ? { source: d.source } : {}),
+          ...(d.footprint && typeof d.footprint === "object" ? { footprint: d.footprint } : {}),
+          ...(d.retention && typeof d.retention === "object" ? { retention: d.retention } : {}),
+          ...(Array.isArray(d.candidates) ? { candidates: d.candidates } : {}),
+          ...(d.splitTurn && typeof d.splitTurn === "object" ? { splitTurn: d.splitTurn } : {}),
+          ...(d.host && typeof d.host === "object" ? { host: d.host } : {}),
+          ...(d.summaryUsage && typeof d.summaryUsage === "object" ? { summaryUsage: d.summaryUsage } : {}),
           at: Date.now() / 1000,
         };
+        this.resetSkillCatalogWindowAfterCompaction();
         if (d.automatic === true) {
           event.automatic = true;
           if (typeof d.usage === "number") event.usage = d.usage;
@@ -2165,6 +2348,8 @@ export class SessionController {
       context_share: window ? Math.min(1, tokens / window) : null,
       /** What the last call's request really weighed; null until a call has been answered. */
       context_actual: this.agent.lastRequestTokens(),
+      /** Six-component context usage snapshot, anchored to the last provider measurement when valid. */
+      context_usage: this.agent.contextUsage(),
       /** Latest request cache-hit pair `{ cached, input }`, matching the current context snapshot. */
       context_cache: this.agent.lastRequestCacheHit(),
       /** Session-wide cache-hit pair: everything this conversation has sent, and how much of it
@@ -2224,9 +2409,16 @@ export class SessionController {
       worktree: info?.worktree === true,
       worktree_branch: info?.worktree_branch ?? "",
       team: info?.team ?? null,
+      /** Where this conversation branches from, with its label; null for a root conversation. */
+      branch_origin: info ? branchOriginOf(info) : null,
+      /** Unified background work (tasks + sub-agents) as this controller knows it. */
+      background_work: this.backgroundWork(),
+      /** Work ids whose result was retained as unread after a stop. */
+      unread_background: [...this.unreadWork],
       pending: this.pending,
       trace: this.trace.list().length,
       toolWindow: this.agent.toolWindowInfo(),
+      skillCatalog: this.skillWindow?.summary() ?? null,
       prefixReused: this.agent.prefixReused(),
     };
   }
@@ -2697,7 +2889,16 @@ export class SessionController {
   }
 
   /** The transcript item by item, for looking at. */
-  context(): { items: ReturnType<typeof itemSummary>[]; tokens: number; shown: number; actual: number | null; window: number; path: string; ledger: LedgerRow[] } {
+  context(): {
+    items: ReturnType<typeof itemSummary>[];
+    tokens: number;
+    shown: number;
+    actual: number | null;
+    window: number;
+    path: string;
+    ledger: LedgerRow[];
+    snapshot: ReturnType<Agent["contextUsage"]>;
+  } {
     const all = this.agent.transcript.get();
     // The side branch inherits the parent prefix as model context only; the context view shows
     // what the branch added after the inherited messages. A fold or edit rewrites the transcript,
@@ -2719,6 +2920,8 @@ export class SessionController {
       window: this.agent.cfg.contextWindow,
       path: path.join(this.store.dir(this.id), "transcript.json"),
       ledger: this.activeLedger(),
+      // Six-component breakdown of the same context, anchored when a provider measurement exists.
+      snapshot: this.agent.contextUsage(),
     };
   }
 
@@ -3133,6 +3336,113 @@ export class SessionController {
     });
   }
 
+  /** The context window that sizes the frozen skill catalog window. */
+  private skillContextWindowTokens(): number {
+    const live = this.agent?.contextWindowSize?.();
+    return typeof live === "number" && live > 0 ? live : this.contextWindowTokens;
+  }
+
+  private skillCatalogInput() {
+    return {
+      skills: this.skills,
+      enabled: enabledSkills(this.store.home),
+      contextWindowTokens: this.skillContextWindowTokens(),
+    };
+  }
+
+  /** Whether this session already had turns before a catalog window was persisted. */
+  private hasPriorSkillContext(): boolean {
+    if (this.asked > 0) return true;
+    const record = this.store.get(this.id);
+    if ((record?.turns ?? 0) > 0) return true;
+    try {
+      return this.agent.transcript.get().length > 1;
+    } catch {
+      return false;
+    }
+  }
+
+  private persistSkillCatalogWindow(): void {
+    if (!this.skillWindow) return;
+    try {
+      this.patch({ skill_catalog_window: this.skillWindow.exportState() });
+    } catch {
+      // A record write failure only costs the next restart the frozen window state.
+    }
+  }
+
+  /**
+   * Restore or open the skill catalog window and reconcile it with the live skill list. Runs at
+   * the first turn of a session and whenever skills can change; before the first turn no window
+   * exists, so the existing live prompt path keeps working.
+   */
+  private ensureSkillCatalogWindow(force?: SkillCatalogWindowReason): SkillCatalogWindow {
+    if (this.skillWindow === null) {
+      const saved = this.store.get(this.id)?.skill_catalog_window;
+      const existing = SkillCatalogWindow.fromState(saved);
+      const fresh = saved === undefined && !this.hasPriorSkillContext();
+      this.skillWindow = existing
+        ?? SkillCatalogWindow.open(this.skillCatalogInput(), fresh ? "first_turn" : "no_state_restart");
+      this.persistSkillCatalogWindow();
+    }
+    const change = this.skillWindow.reconcile({
+      ...this.skillCatalogInput(),
+      ...(force ? { reason: force } : {}),
+    });
+    if (change.changed) {
+      this.persistSkillCatalogWindow();
+      this.emit({
+        type: "skill_catalog_changed",
+        reason: change.resetReason ?? "deviations",
+        ...(change.resetReason ? { windowId: this.skillWindow.stateSnapshot().id } : {}),
+        ...(change.newDeviations.length ? { deviations: change.newDeviations } : {}),
+        state: this.skillWindow.summary(),
+        at: Date.now() / 1000,
+      });
+    }
+    return this.skillWindow;
+  }
+
+  /** The frozen catalog block when a window exists, else the legacy live skill block. */
+  private skillCatalogPromptBlock(): string {
+    return this.skillWindow ? this.skillWindow.catalogText() : this.skillPromptBlock(this.skills);
+  }
+
+  /** Keep the system prompt's skill suffix aligned with the current window. */
+  private applySkillPromptSuffix(): void {
+    const listed = this.trusted() ? instructionPrompt(this.projectInstructions()) : "";
+    const block = this.skillCatalogPromptBlock();
+    this.agent.setPromptSuffix([block, listed].filter(Boolean).join("\n\n"));
+  }
+
+  /** Read-only reminder plan for the next request; never mutates the window. */
+  private skillCatalogReminderPlan(): { text: string; ids: string[] } | null {
+    return this.skillWindow?.planReminder() ?? null;
+  }
+
+  /** Record reminder delivery phases and persist the window state. */
+  private noteSkillCatalogReminder(phase: "attempted" | "told" | "confirmed", ids: string[]): void {
+    if (!this.skillWindow || ids.length === 0) return;
+    const changed = phase === "attempted"
+      ? this.skillWindow.markAttempted(ids)
+      : phase === "told"
+        ? this.skillWindow.markTold(ids)
+        : this.skillWindow.markConfirmed(ids);
+    if (changed) this.persistSkillCatalogWindow();
+  }
+
+  /** A compaction starts a new skill catalog window and updates the prompt suffix for it. */
+  private resetSkillCatalogWindowAfterCompaction(): void {
+    if (this.skillWindow === null) return;
+    this.ensureSkillCatalogWindow("compacted");
+    this.applySkillPromptSuffix();
+  }
+
+  /** Public view of the frozen skill catalog window for state and tests. */
+  skillCatalogWindowInfo(): Record<string, unknown> | null {
+    return this.skillWindow?.summary() ?? null;
+  }
+
   /** Which of a skill's declared MCP servers are neither running nor enabled right now. */
   private missingSkillServers(skill: Skill | undefined): string[] {
     const required = skill?.mcpServers ?? [];
@@ -3383,77 +3693,172 @@ export class SessionController {
   }
 
   /** Preview what rewinding the working folder to `id` would modify or delete, without touching files. */
-  async rewindPreview(id: string): Promise<{
-    ok: boolean; id: string; restored: string[]; removed: string[]; changes: RetractChange[]; code?: string; error?: string;
-  }> {
-    if (!this.snapshots) {
-      return { ok: false, id, restored: [], removed: [], changes: [], code: "rewind-disabled", error: "This session keeps no file checkpoints." };
-    }
-    if (this.busy) {
-      return { ok: false, id, restored: [], removed: [], changes: [], code: "rewind-busy", error: "Stop the turn first." };
-    }
-    try {
-      const target = this.snapshots.get(id);
-      if (!target) {
-        return { ok: false, id, restored: [], removed: [], changes: [], code: "rewind-missing", error: `Snapshot not found: ${id}` };
-      }
-      const res = await this.snapshots.preview(id);
-      if (!res.ok) {
-        return { ok: false, id, restored: [], removed: [], changes: [], code: "rewind-files", error: res.error ?? "The files could not be looked at." };
-      }
-      return { ok: true, id, restored: res.restored, removed: res.removed, changes: res.changes ?? [] };
-    } catch (failure) {
+  /** Accept the new scope names and the legacy `retract` mode (which meant conversation + files). */
+  private rewindScopeOf(value: unknown): RewindScope | null {
+    if (value === undefined) return "files";
+    if (value === "conversation" || value === "files" || value === "both") return value;
+    if (value === "retract") return "both";
+    return null;
+  }
+
+  /** The conversation impact a checkpoint's user message would have, without touching anything. */
+  private conversationImpactOf(target: Snapshot): RewindConversationImpact {
+    const messageN = target.messageId ? Number(target.messageId) : NaN;
+    if (!Number.isInteger(messageN) || messageN <= 0) {
       return {
-        ok: false, id, restored: [], removed: [], changes: [], code: "rewind-files",
-        error: failure instanceof Error ? failure.message : String(failure),
+        ok: false, n: null, removed_messages: 0, removed_user_messages: 0,
+        code: "rewind-no-message", error: "This checkpoint is not tied to a user message.",
       };
     }
+    const found = this.locateRetract(messageN);
+    if (!found.ok) {
+      return {
+        ok: false, n: messageN, message_n: messageN, removed_messages: 0, removed_user_messages: 0,
+        code: found.code, error: found.error,
+      };
+    }
+    const removed = found.items.slice(found.cut);
+    return {
+      ok: true, n: messageN, message_n: messageN,
+      removed_messages: removed.length,
+      removed_user_messages: removed.filter((item) => item.role === "user" && !isHarnessUserText(userTextOf(item))).length,
+      at: found.at,
+    };
   }
 
   /**
-   * Put the working folder back to a checkpoint. Nothing runs while a turn is working.
+   * Preview what rewinding to `id` would change: both the files written back/removed and the
+   * messages taken out of the conversation. `scope` selects which half the rewind would apply;
+   * the preview always reports both so the page can show the difference accurately.
+   */
+  async rewindPreview(
+    id: string,
+    opts: { scope?: RewindScope | "retract" } = {},
+  ): Promise<RewindPreviewResult> {
+    const scope = this.rewindScopeOf(opts.scope);
+    const emptyConversation: RewindConversationImpact = {
+      ok: false, n: null, removed_messages: 0, removed_user_messages: 0,
+    };
+    if (!scope) {
+      const error = "Rewind scope must be 'conversation', 'files' or 'both'.";
+      return { ok: false, id, restored: [], removed: [], changes: [], conversation: emptyConversation, code: "rewind-invalid", error };
+    }
+    if (!this.snapshots) {
+      return { ok: false, id, scope, restored: [], removed: [], changes: [], conversation: emptyConversation, code: "rewind-disabled", error: "This session keeps no file checkpoints." };
+    }
+    if (this.busy) {
+      return { ok: false, id, scope, restored: [], removed: [], changes: [], conversation: emptyConversation, code: "rewind-busy", error: "Stop the turn first." };
+    }
+    let target: Snapshot | null = null;
+    try {
+      target = this.snapshots.get(id);
+    } catch (failure) {
+      return {
+        ok: false, id, scope, restored: [], removed: [], changes: [], conversation: emptyConversation, code: "rewind-files",
+        error: failure instanceof Error ? failure.message : String(failure),
+      };
+    }
+    if (!target) {
+      return { ok: false, id, scope, restored: [], removed: [], changes: [], conversation: emptyConversation, code: "rewind-missing", error: `Snapshot not found: ${id}` };
+    }
+
+    let files: { ok: boolean; restored: string[]; removed: string[]; changes: RetractChange[]; error?: string };
+    try {
+      const res = await this.snapshots.preview(id);
+      files = res.ok
+        ? { ok: true, restored: res.restored, removed: res.removed, changes: res.changes ?? [] }
+        : { ok: false, restored: [], removed: [], changes: [], error: res.error ?? "The files could not be looked at." };
+    } catch (failure) {
+      files = {
+        ok: false, restored: [], removed: [], changes: [],
+        error: failure instanceof Error ? failure.message : String(failure),
+      };
+    }
+    const conversation = this.conversationImpactOf(target);
+    const wantsFiles = scope === "files" || scope === "both";
+    const wantsConversation = scope === "conversation" || scope === "both";
+    if (wantsFiles && !files.ok) {
+      return {
+        ok: false, id, scope, restored: [], removed: [], changes: [], conversation,
+        code: "rewind-files", error: files.error ?? "The files could not be looked at.",
+      };
+    }
+    if (wantsConversation && !conversation.ok) {
+      return {
+        ok: false, id, scope,
+        restored: files.ok ? files.restored : [], removed: files.ok ? files.removed : [], changes: files.ok ? files.changes : [],
+        conversation, code: conversation.code ?? "rewind-no-message",
+        error: conversation.error ?? "That message cannot be taken back.",
+      };
+    }
+    return {
+      ok: true, id, scope,
+      restored: files.ok ? files.restored : [],
+      removed: files.ok ? files.removed : [],
+      changes: files.ok ? files.changes : [],
+      conversation,
+    };
+  }
+
+  /**
+   * Put the working folder and/or conversation back to a checkpoint. Nothing runs while a turn is
+   * working.
    *
-   * - `mode: "retract"` delegates to `retract()` for the checkpoint's user message so both files
-   *   and conversation history are rolled back together.
-   * - `mode: "files"` (default) restores workspace files while preserving conversation history,
+   * - `scope: "files"` (default) restores workspace files while preserving conversation history,
    *   first validating `expect` (when given), recording a `"before rewind"` safety snapshot for
    *   redo, and appending a harness notice to the model transcript so it knows files changed.
+   * - `scope: "conversation"` takes back the checkpoint's user message and everything after it
+   *   without looking at or touching any file.
+   * - `scope: "both"` delegates to `retract()` for the checkpoint's user message so files and
+   *   conversation are rolled back together. Legacy `mode: "retract"` maps to this scope.
    */
   async rewind(
     id: string,
-    opts: { expect?: { restored: string[]; removed: string[] }; mode?: "files" | "retract" } = {},
-  ): Promise<{
-    ok: boolean; restored: string[]; removed: string[]; safetyId?: string;
-    unchanged?: boolean; retracted?: boolean; code?: string; error?: string;
-  }> {
+    opts: {
+      expect?: { restored: string[]; removed: string[] };
+      mode?: "files" | "retract" | RewindScope;
+      scope?: RewindScope | "retract";
+    } = {},
+  ): Promise<RewindResult> {
+    const scope = this.rewindScopeOf(opts.scope ?? opts.mode);
+    if (!scope) {
+      return { ok: false, restored: [], removed: [], code: "rewind-invalid", error: "Rewind scope must be 'conversation', 'files' or 'both'." };
+    }
     if (!this.snapshots) {
-      return { ok: false, restored: [], removed: [], code: "rewind-disabled", error: "This session keeps no file checkpoints." };
+      return { ok: false, restored: [], removed: [], scope, code: "rewind-disabled", error: "This session keeps no file checkpoints." };
     }
     if (this.busy) {
-      return { ok: false, restored: [], removed: [], code: "rewind-busy", error: "Stop the turn first." };
+      return { ok: false, restored: [], removed: [], scope, code: "rewind-busy", error: "Stop the turn first." };
     }
 
     let target: Snapshot | null = null;
     try {
       target = this.snapshots.get(id);
     } catch (failure) {
-      return { ok: false, restored: [], removed: [], code: "rewind-invalid", error: failure instanceof Error ? failure.message : String(failure) };
+      return { ok: false, restored: [], removed: [], scope, code: "rewind-invalid", error: failure instanceof Error ? failure.message : String(failure) };
     }
     if (!target) {
-      return { ok: false, restored: [], removed: [], code: "rewind-missing", error: `Snapshot not found: ${id}` };
+      return { ok: false, restored: [], removed: [], scope, code: "rewind-missing", error: `Snapshot not found: ${id}` };
     }
 
-    if (opts.mode === "retract") {
+    if (scope === "conversation" || scope === "both") {
       const messageN = target.messageId ? Number(target.messageId) : NaN;
       if (!Number.isInteger(messageN) || messageN <= 0) {
-        return { ok: false, restored: [], removed: [], code: "rewind-no-message", error: "This checkpoint is not tied to a user message." };
+        return { ok: false, restored: [], removed: [], scope, code: "rewind-no-message", error: "This checkpoint is not tied to a user message." };
       }
-      const res = await this.retract(messageN, opts.expect, { files: true });
+      const takeFiles = scope === "both";
+      const res = await this.retract(messageN, takeFiles ? opts.expect : undefined, { files: takeFiles });
       return {
         ok: res.ok,
         restored: res.restored,
         removed: res.removed,
+        scope,
         ...(res.ok ? { retracted: true } : {}),
+        ...(typeof res.n === "number" ? { n: res.n } : {}),
+        ...(typeof res.files === "string" ? { files: res.files } : {}),
+        ...(typeof res.wrote === "boolean" ? { wrote: res.wrote } : {}),
+        ...(res.keptFiles ? { keptFiles: true } : {}),
+        ...(res.note ? { note: res.note } : {}),
         ...(res.code ? { code: res.code } : {}),
         ...(res.error ? { error: res.error } : {}),
       };
@@ -3467,17 +3872,17 @@ export class SessionController {
     }
     if (opts.expect) {
       if (!preview.ok) {
-        return { ok: false, restored: [], removed: [], code: "rewind-files", error: preview.error ?? "The files could not be looked at." };
+        return { ok: false, restored: [], removed: [], scope, code: "rewind-files", error: preview.error ?? "The files could not be looked at." };
       }
       if (!sameNames(preview.restored, opts.expect.restored) || !sameNames(preview.removed, opts.expect.removed)) {
         return {
-          ok: false, restored: [], removed: [], code: "rewind-changed",
+          ok: false, restored: [], removed: [], scope, code: "rewind-changed",
           error: "The folder changed since the list was shown; look at the list again.",
         };
       }
     }
     if (preview.ok && preview.restored.length === 0 && preview.removed.length === 0) {
-      return { ok: true, restored: [], removed: [], unchanged: true };
+      return { ok: true, restored: [], removed: [], scope, unchanged: true };
     }
 
     let safety: Snapshot | null = null;
@@ -3506,7 +3911,7 @@ export class SessionController {
         type: "rewind", id, ok: false, restored: result.restored, removed: result.removed,
         error: result.error, state: this.state(),
       });
-      return { ...result, code: "rewind-files" };
+      return { ...result, scope, code: "rewind-files" };
     }
 
     this.turnSnapshot = null;
@@ -3532,7 +3937,7 @@ export class SessionController {
       type: "rewind", id, ok: true, restored: result.restored, removed: result.removed,
       ...(safety ? { safetyId: safety.id } : {}), state: this.state(),
     });
-    return { ...result, ...(safety ? { safetyId: safety.id } : {}) };
+    return { ...result, scope, ...(safety ? { safetyId: safety.id } : {}) };
   }
 
   /**
@@ -3786,6 +4191,7 @@ export class SessionController {
 
     try {
       this.agent.transcript.replaceAll(items.slice(0, cut));
+      this.agent.invalidateContextUsageAnchor();
       this.agent.transcript.save();
       // A message was taken back: what was injected into the history that is gone is sent again.
       this.agent.clearInjectionBaseline();
@@ -3795,6 +4201,7 @@ export class SessionController {
       // could not be put back is in the reason.
       const undone: string[] = [];
       try { this.agent.transcript.restore(items); } catch (problem) { undone.push(problem instanceof Error ? problem.message : String(problem)); }
+      this.agent.invalidateContextUsageAnchor();
       if (safety && store) {
         try {
           const back = await store.restore(safety.id);
@@ -3877,20 +4284,29 @@ export class SessionController {
     const known = new Set(this.skills.map((skill) => `${skill.name}\u0000${skill.description}\u0000${skill.path}`));
     this.skills = listSkills({ cwd: this.cwd, home: this.store.home, trusted: true, includeBuiltin: true });
     this.agent.setSkillSearch(this.skillSearchHandler() ?? null);
-    const block = this.skillPromptBlock(this.skills.filter(
-      (skill) => !known.has(`${skill.name}\u0000${skill.description}\u0000${skill.path}`),
-    ));
-    if (block) this.pendingSkillBlock = block;
+    if (this.skillWindow === null) {
+      const block = this.skillPromptBlock(this.skills.filter(
+        (skill) => !known.has(`${skill.name}\u0000${skill.description}\u0000${skill.path}`),
+      ));
+      if (block) this.pendingSkillBlock = block;
+    } else {
+      this.ensureSkillCatalogWindow();
+    }
     // The same for the folder's instruction files: none were named while it was untrusted, so the
     // whole list is new. It goes in with the skills' block, or on its own when there are no new ones.
     this.instructions = listInstructions(this.cwd, { trustedRoot: this.cwd, home: this.store.home });
     this.agent.setInstructionPrompt(instructionPrompt(this.projectInstructions()));
     this.agent.setInstructionFiles(this.projectInstructions().map((file) => file.path));
-    const instructions = instructionPrompt(this.projectInstructions());
-    if (instructions) {
-      this.pendingSkillBlock = this.pendingSkillBlock ? `${this.pendingSkillBlock}\n\n${instructions}` : instructions;
+    if (this.skillWindow !== null) {
+      this.applySkillPromptSuffix();
+      if (!this.busy) this.agent.refreshSystemPrompt();
+    } else {
+      const instructions = instructionPrompt(this.projectInstructions());
+      if (instructions) {
+        this.pendingSkillBlock = this.pendingSkillBlock ? `${this.pendingSkillBlock}\n\n${instructions}` : instructions;
+      }
+      this.flushSkillBlock();
     }
-    this.flushSkillBlock();
     this.emit({ type: "trust", cwd: this.cwd, state: this.state() });
     return { state: this.state() };
   }
@@ -3943,10 +4359,16 @@ export class SessionController {
       // reports the reason, and the session keeps the skills and commands it already had.
       return;
     }
-    const block = this.skillPromptBlock(this.skills.filter(
-      (skill) => !known.has(`${skill.name}\u0000${skill.description}\u0000${skill.path}`),
-    ));
-    if (block) this.pendingSkillBlock = block;
+    if (this.skillWindow === null) {
+      const block = this.skillPromptBlock(this.skills.filter(
+        (skill) => !known.has(`${skill.name}\u0000${skill.description}\u0000${skill.path}`),
+      ));
+      if (block) this.pendingSkillBlock = block;
+    } else {
+      this.ensureSkillCatalogWindow();
+      this.applySkillPromptSuffix();
+      if (!this.busy) this.agent.refreshSystemPrompt();
+    }
     this.flushSkillBlock();
     this.emit({ type: "state", state: this.state() });
   }
@@ -3956,6 +4378,12 @@ export class SessionController {
    * and the instruction files that were left out while the folder was untrusted.
    */
   private flushSkillBlock(): void {
+    if (this.skillWindow !== null) {
+      // Inside an open window, skill changes travel as a user reminder instead of rewriting the
+      // frozen system-prompt catalog.
+      this.pendingSkillBlock = "";
+      return;
+    }
     const block = this.pendingSkillBlock;
     if (!block || this.busy) return;
     const first = this.agent.transcript.get()[0];
@@ -3967,6 +4395,7 @@ export class SessionController {
       { ...first, content: `${first.content}\n\n${block}` },
       ...this.agent.transcript.get().slice(1),
     ]);
+    this.agent.invalidateContextUsageAnchor();
     this.agent.transcript.save();
     this.pendingSkillBlock = "";
   }
@@ -4164,23 +4593,27 @@ export class SessionController {
       ? decideBuiltinTool(toolName, tool.args, mode, this.cwd, this.approvalLedger, this.store.home, this.agent.sessionDir)
       : decide(command, mode, this.cwd, this.approvalLedger, this.store.home);
     // The person's own rules sit on top of the mode's answer: a deny refuses in every mode, an ask
-    // adds a question, an allow answers one the policy asked but could place.
-    let ruled: { action: "allow" | "ask" | "deny"; message?: string; reason?: string } = verdict;
+    // adds a question, an allow answers one the policy asked but could place. The ordering lives in
+    // one pure function so the approval recheck below uses exactly the same rules.
     const args = tool && typeof tool.args === "object" && tool.args !== null && !Array.isArray(tool.args)
       ? tool.args as Record<string, unknown>
       : {};
     const decided = storedRuleVerdict(this.store.home, mode, toolName, command, args, verdict);
-    if (decided) ruled = decided;
     const savedPolicy = storedToolPolicies(this.store.home);
     if (savedPolicy.error) return { deny: `the saved tool policies could not be read (${savedPolicy.error})` };
     const toolPolicy = toolPolicyFor(savedPolicy.policies, toolName);
-    if (ruled.action === "allow") {
-      if (toolPolicy === "always_ask") ruled = { action: "ask", reason: "confirm" };
-      else return "allow";
-    }
+    const readOnlyTool = toolName === "read" || toolName === "grep" || toolName === "find" || toolName === "session_search";
+    let ruled = resolveGateAction({
+      verdict,
+      ...(decided ? { rule: decided } : {}),
+      toolPolicy,
+      mode,
+      ...(this.sideBranch ? { sideBranch: true } : {}),
+      readOnlyTool,
+    });
+    if (ruled.action === "allow") return "allow";
     // Hard refusals above (deny) are never turned into an allow by a per-tool policy, and plan
     // mode's own network question is kept: the mode is the person's read-only promise.
-    if (ruled.action === "ask" && toolPolicy === "always_allow" && mode !== "plan") return "allow";
     // Automatic approval review: an ask may be handed to the reviewer model when the person
     // switched it on. Plan mode's refusals never reach here; unavailable falls through to asking,
     // and so does an action whose content cannot be shown to the reviewer whole.
@@ -4254,6 +4687,30 @@ export class SessionController {
     this.emit(request, approvalForPage(request));
     const outcome = await answer;
     const allowed = approvalOutcomeAllows(outcome);
+    if (allowed) {
+      // Re-run the policy after the approval: a rule, mode or tool-policy change while the card
+      // was open must not be bypassed by an old answer.
+      const nowInfo = this.info();
+      const nowMode = (nowInfo?.mode ?? "confirm") as PermissionMode;
+      const freshVerdict = gated
+        ? decideBuiltinTool(toolName, tool?.args, nowMode, this.cwd, this.approvalLedger, this.store.home, this.agent.sessionDir)
+        : decide(command, nowMode, this.cwd, this.approvalLedger, this.store.home);
+      const freshRule = storedRuleVerdict(this.store.home, nowMode, toolName, command, args, freshVerdict);
+      const freshSaved = storedToolPolicies(this.store.home);
+      if (freshSaved.error) return { deny: `policy recheck after approval: the saved tool policies could not be read (${freshSaved.error})` };
+      const recheck = recheckAfterApproval({
+        verdict: freshVerdict,
+        ...(freshRule ? { rule: freshRule } : {}),
+        toolPolicy: toolPolicyFor(freshSaved.policies, toolName),
+        mode: nowMode,
+        ...(this.sideBranch ? { sideBranch: true } : {}),
+        readOnlyTool,
+      });
+      if (recheck.action === "deny") {
+        this.emit({ type: "approval_result", id, allow: false });
+        return { deny: recheck.message ?? "policy recheck after approval refused this call" };
+      }
+    }
     // A team tool can create sessions or change permissions; its approval is for this one call,
     // never a standing grant the next call would reuse unseen.
     const teamMutating = tool !== undefined
@@ -4326,19 +4783,59 @@ export class SessionController {
    * Fold the older conversation into one summary without a model call. Returns
    * null while a turn is running (the HTTP route answers 409).
    */
-  async compact(): Promise<{ removed: number; summaryChars: number; tokens: number } | null> {
+  async compact(): Promise<{
+    removed: number;
+    summaryChars: number;
+    tokens: number;
+    tokensBefore?: number;
+    tokensAfter?: number;
+    checkpoint?: unknown;
+    candidate?: string;
+    source?: string;
+    footprint?: unknown;
+    retention?: unknown;
+    candidates?: unknown;
+    splitTurn?: unknown;
+    summaryUsage?: unknown;
+    reason?: string;
+  } | null> {
     if (this.busy) return null;
     // The page shows the same pending line it shows for an automatic fold.
     this.emit({ type: "compaction_start", at: Date.now() / 1000 });
-    await runHooks("PreCompact", { session: this.id, reason: "manual" },
+    const preCompactHooks = await runHooks("PreCompact", { session: this.id, reason: "manual" },
       { cwd: this.cwd, home: this.store.home, trusted: this.trusted(), onLog: this.hookLog });
-    const result = await compactTranscript(this.agent.transcript.get(), this.agent.cfg.compactionKeepRecent);
+    this.recordHookOutcome("PreCompact", preCompactHooks);
+    const window = this.agent.cfg.contextWindow;
+    let rejectedReason: string | null = null;
+    const result = await compactTranscript(
+      this.agent.transcript.get(),
+      this.agent.cfg.compactionKeepRecent,
+      undefined,
+      undefined,
+      {
+        hostProjection: this.agent.checkpointHostState(),
+        keepRecentTokens: this.agent.compactionTokenBudget(),
+        admission: {
+          ...(window > 0 ? { window } : {}),
+          estimate: (list: ChatMessage[]) => this.agent.transcript.estimateTokens(list),
+        },
+        onRejected: (reason) => { rejectedReason = reason; },
+      },
+    );
     if (!result) {
-      this.emit({ type: "compaction_skipped", at: Date.now() / 1000 });
-      return { removed: 0, summaryChars: 0, tokens: this.agent.transcript.estimateTokens() };
+      this.emit({
+        type: "compaction_skipped",
+        ...(rejectedReason ? { reason: rejectedReason } : {}),
+        at: Date.now() / 1000,
+      });
+      return {
+        removed: 0, summaryChars: 0, tokens: this.agent.transcript.estimateTokens(),
+        ...(rejectedReason ? { reason: rejectedReason } : {}),
+      };
     }
     const folded = this.agent.restoreAfterFold(result.items);
     this.agent.transcript.replaceAll(this.agent.withJournalPointer(folded.items));
+    this.agent.invalidateContextUsageAnchor();
     this.agent.resetToolWindowAfterCompaction();
     // A manual fold rewrites the history the injected state went into: send it all again next turn.
     this.agent.clearInjectionBaseline();
@@ -4354,6 +4851,17 @@ export class SessionController {
       ...(result.commands.length ? { commands: result.commands } : {}),
       ...(result.deadEnds.length ? { deadEnds: result.deadEnds } : {}),
       prefixReused: result.prefixReused,
+      tokensBefore: result.tokensBefore,
+      tokensAfter: result.tokensAfter,
+      checkpoint: result.checkpoint,
+      candidate: result.candidate,
+      source: result.source,
+      footprint: result.footprint,
+      retention: result.retention,
+      candidates: result.candidatesEvaluated,
+      ...(result.splitTurn ? { splitTurn: result.splitTurn } : {}),
+      ...(result.usage ? { summaryUsage: result.usage } : {}),
+      ...(result.host ? { host: result.host.counts } : {}),
       context_tokens: tokens,
       context_window: this.agent.cfg.contextWindow,
     });
@@ -4361,7 +4869,46 @@ export class SessionController {
       removed: result.removed,
       summaryChars: result.summaryChars,
       tokens,
+      tokensBefore: result.tokensBefore,
+      tokensAfter: result.tokensAfter,
+      checkpoint: result.checkpoint,
+      candidate: result.candidate,
+      source: result.source,
+      footprint: result.footprint,
+      retention: result.retention,
+      candidates: result.candidatesEvaluated,
+      ...(result.splitTurn ? { splitTurn: result.splitTurn } : {}),
+      ...(result.usage ? { summaryUsage: result.usage } : {}),
     };
+  }
+
+  /**
+   * Optional summary of this branch when returning to its parent. It reads this branch's own
+   * messages, writes the audit metadata beside this session and returns it; it never writes the
+   * parent conversation.
+   */
+  summarizeBranchForParent(options: {
+    summarizer?: (items: ChatMessage[], info: BranchSummaryInfo) => string;
+    maxChars?: number;
+  } = {}): BranchSummaryRecord | null {
+    const record = this.store.get(this.id);
+    const all = this.agent.transcript.get();
+    const prefixIntact = !this.sideBranch || this.sideMessageStart === 0
+      || (all.length >= this.sideMessageStart && all[0] === this.sideInheritedFirst);
+    const messages = this.sideBranch && prefixIntact ? all.slice(this.sideMessageStart) : all;
+    const info: BranchSummaryInfo = {
+      source: record?.fork_boundary?.source ?? record?.side_of ?? this.id,
+      reason: this.sideBranch ? "return" : "fork",
+      beforeUserMessage: record?.fork_boundary?.before_user_message ?? null,
+    };
+    const summary = summarizeBranchMessages(messages, info, options);
+    if (!summary) return null;
+    try {
+      fs.writeFileSync(path.join(this.store.dir(this.id), BRANCH_SUMMARY_FILE), JSON.stringify(summary, null, 2), "utf8");
+    } catch {
+      // The audit copy is best effort; the returned metadata is still usable.
+    }
+    return summary;
   }
 
   /** Clear the conversation transcript and UI journal while keeping saved memory, schedules, and workspace files. */
@@ -4428,7 +4975,9 @@ export class SessionController {
     this.queue = [];
     this.goalContinuations = 0;
     this.pendingAgentReports = [];
-    this.store.patch(this.id, { asked: 0, turns: 0 });
+    this.skillWindow = null;
+    this.pendingSkillBlock = "";
+    this.store.patch(this.id, { asked: 0, turns: 0, skill_catalog_window: undefined });
     const state = this.state();
     // Broadcast without bumping seq or writing back to the freshly truncated journal.
     this.notify({ type: "reset", seq: 0, at: Date.now() / 1000, state });
@@ -4598,6 +5147,16 @@ export class SessionController {
     // Only a message the person typed counts as theirs: reports, continuations and team messages
     // spend no number and never name the conversation.
     const counted = !notice && !external;
+    // Skills can be added, changed or removed between turns: re-read them so the catalog window
+    // can report deviations through a user reminder instead of rewriting the frozen prompt.
+    try {
+      this.skills = listSkills({ cwd: this.cwd, home: this.store.home, trusted: this.trusted(), includeBuiltin: true });
+      this.agent.setSkillSearch(this.skillSearchHandler() ?? null);
+    } catch {
+      // A skill store that cannot be read leaves the previous list in place.
+    }
+    // Freeze or restore the skill catalog window before this turn's first model request.
+    this.ensureSkillCatalogWindow();
     // Instruction files can be created, edited or removed between turns in a trusted folder:
     // refresh the list and let the agent read the current contents for this turn's context.
     if (this.trusted()) {
@@ -4605,7 +5164,9 @@ export class SessionController {
       this.agent.setInstructionFiles(this.projectInstructions().map((file) => file.path));
       const listed = instructionPrompt(this.projectInstructions());
       this.agent.setInstructionPrompt(listed);
-      this.agent.setPromptSuffix([this.skillPromptBlock(this.skills), listed].filter(Boolean).join("\n\n"));
+      this.agent.setPromptSuffix([this.skillCatalogPromptBlock(), listed].filter(Boolean).join("\n\n"));
+    } else {
+      this.agent.setPromptSuffix(this.skillCatalogPromptBlock());
     }
     this.busy = true;
     this.stopping = false;
@@ -4648,16 +5209,18 @@ export class SessionController {
     if (counted) {
       // Every prompt the person submits, before the model is asked. Non-blocking like SessionStart:
       // hooks here observe or prepare (a note, a notification), they do not refuse the message.
-      await runHooks("UserPromptSubmit", { session: this.id, prompt: text.slice(0, 4000), cwd: this.cwd },
+      const promptHookResults = await runHooks("UserPromptSubmit", { session: this.id, prompt: text.slice(0, 4000), cwd: this.cwd },
         { cwd: this.cwd, home: this.store.home, trusted: this.trusted(), onLog: this.hookLog });
+      this.recordHookOutcome("UserPromptSubmit", promptHookResults);
     }
     if (!this.started) {
       // SessionStart runs once, before this session's first turn, and after the message is on
       // screen: a hook that takes its time must not hold back the turn's first sign of life.
       // Hooks never throw, and project hooks only run in a trusted folder.
       this.started = true;
-      await runHooks("SessionStart", { session: this.id, cwd: this.cwd },
+      const startHookResults = await runHooks("SessionStart", { session: this.id, cwd: this.cwd },
         { cwd: this.cwd, home: this.store.home, trusted: this.trusted(), onLog: this.hookLog });
+      this.recordHookOutcome("SessionStart", startHookResults);
     }
     // A checkpoint before the model may write anything, so this message can be undone. It is
     // taken when the turn first reaches for the folder, not here: a turn that only talks costs no
@@ -4741,8 +5304,9 @@ export class SessionController {
       this.flushSkillBlock();
       this.emit({ type: "idle", state: this.state() });
       // TurnEnd runs once the page knows the turn is over, before the next queued turn.
-      await runHooks("TurnEnd", { session: this.id, status },
+      const turnEndHooks = await runHooks("TurnEnd", { session: this.id, status },
         { cwd: this.cwd, home: this.store.home, trusted: this.trusted(), onLog: this.hookLog });
+      this.recordHookOutcome("TurnEnd", turnEndHooks);
       // A message that arrived while the hooks ran has started its own turn. This one is over and
       // must not take the queue or the unread steers out from under it.
       if (this.busy) {
@@ -5142,9 +5706,96 @@ export class SessionController {
     return this.backgroundTasks.output(id, maxChars);
   }
 
-  /** Stop one background task from the page (the user's own stop, not the model's). */
-  stopTask(id: string): Promise<{ ok: boolean; task?: BackgroundTaskRecord; text: string }> {
-    return this.backgroundTasks.stop(id, "user");
+  /** Stop one background task from the page (the user's own stop, not the model's). Its result stays unread. */
+  async stopTask(id: string): Promise<{ ok: boolean; task?: BackgroundTaskRecord; text: string }> {
+    const result = await this.backgroundTasks.stop(id, "user");
+    if (result.ok) this.markWorkUnread([id]);
+    return result;
+  }
+
+  /** Unified background work for this conversation: tasks and sub-agents, newest/live first. */
+  backgroundWork(): { items: BackgroundWorkItem[]; counts: BackgroundWorkSummary } {
+    const items = projectBackgroundWork({
+      sessionId: this.id,
+      tasks: this.backgroundTasks.list(),
+      subagents: this.subagentSummaries(),
+      unread: this.unreadWork,
+    });
+    return { items, counts: summarizeBackgroundWork(items) };
+  }
+
+  /** Work ids whose result was retained as unread. */
+  unreadWorkIds(): string[] {
+    return [...this.unreadWork];
+  }
+
+  /** Retain the results of stopped work as unread; recorded in the journal so a reload keeps it. */
+  markWorkUnread(ids: readonly string[]): string[] {
+    const added: string[] = [];
+    for (const raw of ids) {
+      if (typeof raw !== "string") continue;
+      const id = raw.trim();
+      if (!id || this.unreadWork.has(id)) continue;
+      this.unreadWork.add(id);
+      added.push(id);
+    }
+    if (added.length > 0) {
+      this.emit({ type: "background_unread", ids: added, at: Date.now() / 1000, state: this.state() });
+    }
+    return added;
+  }
+
+  /** Acknowledge unread work (all of it when `ids` is omitted). */
+  markWorkRead(ids?: readonly string[]): string[] {
+    const removed: string[] = [];
+    if (ids === undefined) {
+      removed.push(...this.unreadWork);
+      this.unreadWork.clear();
+    } else {
+      for (const raw of ids) {
+        if (typeof raw !== "string") continue;
+        const id = raw.trim();
+        if (!id || !this.unreadWork.delete(id)) continue;
+        removed.push(id);
+      }
+    }
+    if (removed.length > 0) {
+      this.emit({ type: "background_read", ids: removed, at: Date.now() / 1000, state: this.state() });
+    }
+    return removed;
+  }
+
+  /**
+   * User stop across every background kind this controller owns: running background commands and
+   * running sub-agents. Each is asked to stop; whatever was stopped stays unread and its notices
+   * are suppressed (stopped tasks are filtered by the notice pump, stopped runs never report).
+   */
+  async stopBackgroundWork(): Promise<{ tasks: string[]; subagents: string[] }> {
+    const tasks: string[] = [];
+    for (const task of this.backgroundTasks.list()) {
+      if (task.status !== "running") continue;
+      try {
+        const result = await this.backgroundTasks.stop(task.id, "user");
+        if (result.ok) tasks.push(task.id);
+      } catch {
+        // Keep stopping the rest; a failed stop is reported by the remaining list.
+      }
+    }
+    const running = [...this.subagents.values()]
+      .filter((tracked) => !tracked.endEmitted && tracked.status === "running" && !tracked.stopping)
+      .map((tracked) => tracked.id);
+    const outcomes = await Promise.all(running.map(async (id) => {
+      try {
+        const result = await this.stopSubagent(id);
+        return result.ok ? id : null;
+      } catch {
+        return null;
+      }
+    }));
+    const subagents = outcomes.filter((id): id is string => id !== null);
+    const stopped = [...tasks, ...subagents];
+    if (stopped.length > 0) this.markWorkUnread(stopped);
+    return { tasks, subagents };
   }
 
   subagentSummaries(): SubagentSummary[] {
@@ -5219,6 +5870,7 @@ export class SessionController {
       const updated: SubagentRun = { ...current, status: "stopped" };
       writeRun(this.subagentFolder, updated);
       this.finishSubagent(tracked, updated);
+      this.markWorkUnread([runId]);
       return { ok: true };
     } finally {
       tracked.stopping = false;
@@ -5233,7 +5885,9 @@ export class SessionController {
     if (this.taskPumpTimer) { clearTimeout(this.taskPumpTimer); this.taskPumpTimer = undefined; }
     // SessionEnd is fire-and-forget: close() is synchronous and its callers are shutting down.
     void runHooks("SessionEnd", { session: this.id, cwd: this.cwd },
-      { cwd: this.cwd, home: this.store.home, trusted: this.trusted(), onLog: this.hookLog }).catch(() => undefined);
+      { cwd: this.cwd, home: this.store.home, trusted: this.trusted(), onLog: this.hookLog })
+      .then((results) => this.recordHookOutcome("SessionEnd", results))
+      .catch(() => undefined);
     if (this.subagentTimer !== null) {
       clearInterval(this.subagentTimer);
       this.subagentTimer = null;

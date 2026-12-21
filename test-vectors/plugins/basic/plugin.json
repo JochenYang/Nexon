@@ -1,0 +1,16 @@
+{
+  "name": "vector-basic",
+  "version": "0.1.0",
+  "description": "Digest test vector: a small plugin with every native surface.",
+  "interface": {
+    "displayName": "Vector Basic",
+    "category": "testing",
+    "capabilities": ["digest", "vector"],
+    "brandColor": "#3366ff"
+  },
+  "capabilities": ["skills", "commands", "hooks", "agents"],
+  "skills": ["skills"],
+  "commands": ["commands"],
+  "hooks": ["hooks/hooks.json"],
+  "agents": ["agents"]
+}

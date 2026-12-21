@@ -7,6 +7,7 @@ import type { ChatMessage } from "./types.js";
  */
 export const HARNESS_USER_PREFIXES = [
   "[nexon] turn ",
+  "[nexon] context snapshot (",
   "[nexon] earlier conversation (compacted):",
   "[nexon] the current contents of the files this session read or changed most recently,",
   "[nexon] You have repeated",

@@ -39,7 +39,7 @@ test("run-gates lists gates by name and rejects unknown names with exit code 2",
   const list = runNode([runGatesPath, "--list"]);
   assert.equal(list.status, 0, list.stderr);
   const names = list.stdout.trim().split(/\r?\n/).map((line) => line.split("\t")[0]);
-  assert.deepEqual(names, ["static", "types", "config-validation", "harness-gates"]);
+  assert.deepEqual(names, ["static", "types", "config-validation", "harness-gates", "deps", "deps-pinned"]);
 
   const json = runNode([runGatesPath, "--list", "--json"]);
   assert.equal(json.status, 0, json.stderr);

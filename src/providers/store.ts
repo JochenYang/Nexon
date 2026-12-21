@@ -18,6 +18,7 @@ import { execFile, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { withFileLock } from "../session.js";
 import { REASONING_EFFORTS, type ReasoningEffort } from "../types.js";
 
 export type ProviderProtocol = "openai-chat" | "anthropic" | "openai-responses";
@@ -245,6 +246,163 @@ export function assertCredentialsMode(file: string, mode: number): void {
   }
 }
 
+function assertDirectoryShape(dir: string, stat: fs.Stats): void {
+  if (stat.isSymbolicLink()) {
+    throw new Error(
+      `Refusing to use ${dir}: it is a symbolic link; the credentials directory must be a real directory.`,
+    );
+  }
+  if (!stat.isDirectory()) {
+    throw new Error(`Refusing to use ${dir}: it is not a directory.`);
+  }
+}
+
+function assertPosixPrivateDirectory(dir: string, stat: fs.Stats): void {
+  const permission = stat.mode & 0o777;
+  if ((permission & 0o077) !== 0) {
+    const found = permission.toString(8).padStart(3, "0");
+    throw new Error(
+      `Refusing to use ${dir}: it must be a private directory (mode 0700, found ${found}). ` +
+        `Run: chmod 700 "${dir}"`,
+    );
+  }
+  const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+  if (uid !== undefined && stat.uid !== uid) {
+    throw new Error(
+      `Refusing to use ${dir}: it is owned by uid ${stat.uid}, not the current user (uid ${uid}). ` +
+        `Run: chown ${uid} "${dir}"`,
+    );
+  }
+}
+
+/**
+ * Refuse a directory other accounts can read or write. On Windows the existing DACL check is
+ * reused; on POSIX the mode must be 0700 and the owner must be the current user. The message
+ * names the path and the command that fixes it. Always inspects fresh, so a caller can prove a
+ * directory after it was changed.
+ */
+export function assertPrivateDirectory(dir: string): void {
+  const stat = fs.lstatSync(dir);
+  assertDirectoryShape(dir, stat);
+  if (process.platform === "win32") {
+    assertWindowsCredentialsAcl(dir);
+    return;
+  }
+  assertPosixPrivateDirectory(dir, stat);
+}
+
+/**
+ * Windows directories verified or secured by this process. The DACL inspection starts PowerShell
+ * (seconds on a busy machine) and directory mtimes change on every entry written beside the
+ * credential, so the proof is remembered per path rather than per directory stat.
+ */
+const windowsPrivateDirectories = new Set<string>();
+
+function secureWindowsDirectory(dir: string): void {
+  try {
+    secureWindowsAcl(dir, { reset: true });
+  } catch (err) {
+    // Another process may have been tightening the same directory at the same time. Accept only
+    // when the DACL now proves private; otherwise the original failure is the actionable one.
+    try {
+      assertWindowsCredentialsAcl(dir);
+    } catch {
+      throw err;
+    }
+  }
+  windowsPrivateDirectories.add(dir);
+}
+
+/** The read path: on Windows a directory already proven this run is not inspected again. */
+function assertPrivateDirectoryForRead(dir: string): void {
+  const stat = fs.lstatSync(dir);
+  assertDirectoryShape(dir, stat);
+  if (process.platform === "win32") {
+    if (windowsPrivateDirectories.has(dir)) return;
+    assertWindowsCredentialsAcl(dir);
+    windowsPrivateDirectories.add(dir);
+    return;
+  }
+  assertPosixPrivateDirectory(dir, stat);
+}
+
+/**
+ * Make sure a directory exists and is private before a credential file is written. A missing
+ * directory is created 0700 (and with the explicit Windows DACL). On POSIX an existing directory
+ * with group/other bits is refused with an actionable message; on Windows the existing ACL is
+ * tightened with `icacls` before anything is written, and a failure to restrict it is fatal.
+ */
+export function preparePrivateDirectory(dir: string): void {
+  let stat: fs.Stats | undefined;
+  try {
+    stat = fs.lstatSync(dir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+
+  if (!stat) {
+    fs.mkdirSync(dir, { recursive: true, mode: DIR_MODE });
+    if (process.platform === "win32") {
+      secureWindowsDirectory(dir);
+    } else {
+      try {
+        fs.chmodSync(dir, DIR_MODE);
+      } catch (err) {
+        throw new Error(
+          `Could not restrict ${dir} to mode 0700: ${err instanceof Error ? err.message : String(err)}. ` +
+            `Run: chmod 700 "${dir}"`,
+        );
+      }
+      assertPrivateDirectory(dir);
+    }
+    return;
+  }
+
+  assertDirectoryShape(dir, stat);
+  if (process.platform === "win32") {
+    if (windowsPrivateDirectories.has(dir)) return;
+    // Inherited permissions on a temp or home folder can otherwise let another account replace
+    // the credential file between writes, so the directory is tightened before the first write.
+    secureWindowsDirectory(dir);
+    return;
+  }
+  assertPrivateDirectory(dir);
+}
+
+/** Run `fn` under the cross-process lock next to `file`, after making its directory private. */
+export function withPrivateFileLock<T>(file: string, fn: () => T): T {
+  preparePrivateDirectory(path.dirname(file));
+  return withFileLock(file, fn);
+}
+
+/** The file-side half of the permission checks, shared by the credential reader. */
+function assertCredentialsFile(file: string, stat: fs.Stats): void {
+  if (stat.isSymbolicLink()) {
+    throw new Error(`Refusing to read ${file}: it is a symbolic link; credentials must be a regular file.`);
+  }
+  if (!stat.isFile()) throw new Error(`Refusing to read ${file}: it is not a regular file.`);
+
+  if (process.platform === "win32") {
+    const signature = statSignature(stat);
+    if (aclVerified.get(file) !== signature) {
+      const refusal = aclRefused.get(file);
+      if (refusal?.signature === signature) throw refusal.error;
+      assertWindowsCredentialsAcl(file);
+      aclVerified.set(file, signature);
+    }
+    return;
+  }
+
+  assertCredentialsMode(file, stat.mode);
+  const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+  if (uid !== undefined && stat.uid !== uid) {
+    throw new Error(
+      `Refusing to read ${file}: it is owned by uid ${stat.uid}, not the current user (uid ${uid}). ` +
+        `Run: chown ${uid} ${file}`,
+    );
+  }
+}
+
 /* -------------------------------------------------------------------------- */
 /* Windows ACLs                                                                */
 /* -------------------------------------------------------------------------- */
@@ -327,17 +485,35 @@ function currentWindowsUserSid(): string {
 }
 
 /** Restrict one file/directory to the current account, SYSTEM and Administrators. */
-function secureWindowsAcl(target: string): void {
+function secureWindowsAcl(target: string, opts: { reset?: boolean } = {}): void {
   const sid = currentWindowsUserSid();
+  if (opts.reset === true) {
+    // Drop any explicit ACEs first (e.g. a directory that was loosened by hand) so only the
+    // three allowed principals remain after the grant below.
+    const reset = spawnSync(systemPath("icacls.exe"), [target, "/reset"], {
+      encoding: "utf8", windowsHide: true, timeout: 20_000,
+    });
+    if (reset.error || reset.status !== 0) {
+      const detail = (reset.error?.message ?? reset.stderr ?? "").trim().slice(0, 200);
+      throw new Error(
+        `Could not restrict ${target} to the current user, SYSTEM and Administrators` +
+          (detail === "" ? "." : `: ${detail}`),
+      );
+    }
+  }
+  let isDirectory = false;
+  try { isDirectory = fs.statSync(target).isDirectory(); } catch { /* handled by icacls */ }
+  // Directory ACEs need inheritance flags or files created inside would get no ACEs at all.
+  const grant = isDirectory ? "(OI)(CI)(F)" : "(F)";
   const result = spawnSync(
     systemPath("icacls.exe"),
     [
       target,
       "/inheritance:r",
       "/grant:r",
-      `*${sid}:(F)`,
-      `*${SYSTEM_SID}:(F)`,
-      `*${ADMINISTRATORS_SID}:(F)`,
+      `*${sid}:${grant}`,
+      `*${SYSTEM_SID}:${grant}`,
+      `*${ADMINISTRATORS_SID}:${grant}`,
     ],
     { encoding: "utf8", windowsHide: true, timeout: 20_000 },
   );
@@ -684,22 +860,85 @@ export function fileRestrictedWithin(file: string, budgetMs: number): Promise<bo
 /* atomic file writes                                                          */
 /* -------------------------------------------------------------------------- */
 
+const WINDOWS_RENAME_RETRY_DELAYS_MS = [10, 25, 50, 100, 200] as const;
+const lockSleepCell = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSync(ms: number): void {
+  if (ms > 0) Atomics.wait(lockSleepCell, 0, 0, ms);
+}
+
+function syncDirectory(dir: string): void {
+  if (process.platform === "win32") return;
+  let fd: number;
+  try {
+    fd = fs.openSync(dir, "r");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw err;
+  }
+  try {
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export interface RenameRetryOptions {
+  platform?: NodeJS.Platform;
+  delaysMs?: readonly number[];
+  sleep?: (ms: number) => void;
+}
+
+/**
+ * Rename with bounded backoff on Windows, where antivirus and indexers briefly hold a freshly
+ * written file and the rename fails with EPERM/EACCES/EBUSY. Exported so the retry policy can be
+ * exercised on every platform by injecting `platform` and `sleep`.
+ */
+export function renameWithRetry(from: string, to: string, opts: RenameRetryOptions = {}): void {
+  const platform = opts.platform ?? process.platform;
+  const delays = opts.delaysMs ?? WINDOWS_RENAME_RETRY_DELAYS_MS;
+  const sleep = opts.sleep ?? sleepSync;
+  if (platform !== "win32") {
+    fs.renameSync(from, to);
+    return;
+  }
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      const retryable = code === "EPERM" || code === "EACCES" || code === "EBUSY";
+      if (!retryable || attempt >= delays.length) throw err;
+      sleep(delays[attempt]);
+    }
+  }
+}
+
+export interface AtomicWriteJsonOptions {
+  secureWindows?: boolean;
+  /** Require/repair a private (0700 / explicit ACL) directory before writing. */
+  privateDirectory?: boolean;
+}
+
 /**
  * Write JSON atomically. On Windows a credentials temp file is created EMPTY,
  * restricted with its final DACL, and only then written, so plaintext never
  * exists under an inherited ACL; on POSIX the mode is applied by `open`.
  * Either way the temp file is fsynced and renamed over the target, so a reader
  * never observes a partial file and never a credentials file without its
- * final permissions.
+ * final permissions. The target is never opened or truncated.
  */
 export function atomicWriteJson(
   file: string,
   value: unknown,
   mode: number,
-  opts: { secureWindows?: boolean } = {},
+  opts: AtomicWriteJsonOptions = {},
 ): void {
   const dir = path.dirname(file);
-  if (!fs.existsSync(dir)) {
+  if (opts.privateDirectory === true) {
+    preparePrivateDirectory(dir);
+  } else if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true, mode: DIR_MODE });
     if (process.platform === "win32") {
       secureWindowsAcl(dir);
@@ -707,11 +946,12 @@ export function atomicWriteJson(
       try {
         fs.chmodSync(dir, DIR_MODE);
       } catch {
-        // Best effort: the write itself must still succeed if chmod is denied.
+        // Best effort for non-credential callers: the write itself must still succeed.
       }
     }
   }
 
+  const text = JSON.stringify(value, null, 1) + "\n";
   const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   try {
     // "wx" (fail if it exists) keeps a stale/symlinked temp path from being reused.
@@ -721,13 +961,14 @@ export function atomicWriteJson(
         // Empty at this point: no secret has been written under the inherited ACL.
         secureWindowsAcl(tmp);
       }
-      fs.writeFileSync(fd, JSON.stringify(value, null, 1) + "\n", "utf8");
+      fs.writeFileSync(fd, text, "utf8");
       fs.fsyncSync(fd);
     } finally {
       fs.closeSync(fd);
     }
     if (process.platform !== "win32") fs.chmodSync(tmp, mode);
-    fs.renameSync(tmp, file);
+    renameWithRetry(tmp, file);
+    syncDirectory(dir);
   } catch (err) {
     try {
       fs.unlinkSync(tmp);
@@ -991,7 +1232,9 @@ export function unreadableProviderIds(home: string): string[] {
 }
 
 function writeProviders(home: string, rows: ProviderProfile[]): void {
-  atomicWriteJson(providersPath(home), { version: PROVIDERS_VERSION, providers: rows }, FILE_MODE);
+  atomicWriteJson(providersPath(home), { version: PROVIDERS_VERSION, providers: rows }, FILE_MODE, {
+    privateDirectory: true,
+  });
 }
 
 /** Copy only the public fields, so an accidental extra property never escapes. */
@@ -1117,10 +1360,11 @@ export function saveProvider(home: string, draft: ProviderDraft): ProviderProfil
     throw new Error("Invalid provider id.");
   }
 
-  const rows = loadProviders(home);
-  const current = requestedId === undefined ? undefined : rows.find((row) => row.id === requestedId);
-  const now = Date.now();
-  const id = current ? current.id : requestedId ?? uniqueId(name, rows);
+  return withPrivateFileLock(providersPath(home), () => {
+    const rows = loadProviders(home);
+    const current = requestedId === undefined ? undefined : rows.find((row) => row.id === requestedId);
+    const now = Date.now();
+    const id = current ? current.id : requestedId ?? uniqueId(name, rows);
 
   const ref = keyRef === undefined ? null : parseKeyRef(keyRef);
   if (ref?.kind === "store" && ref.id !== id) {
@@ -1180,9 +1424,10 @@ export function saveProvider(home: string, draft: ProviderDraft): ProviderProfil
   if (pinned !== undefined) profile.pinned = pinned;
   if (enabled !== undefined) profile.enabled = enabled;
 
-  const next = current ? rows.map((row) => (row.id === id ? profile : row)) : [...rows, profile];
-  writeProviders(home, next);
-  return profile;
+    const next = current ? rows.map((row) => (row.id === id ? profile : row)) : [...rows, profile];
+    writeProviders(home, next);
+    return profile;
+  });
 }
 
 /**
@@ -1213,12 +1458,17 @@ export function deleteProvider(
   id: string,
   opts: { dropKey?: boolean } = {},
 ): boolean {
-  const rows = loadProviders(home);
-  const next = rows.filter((row) => row.id !== id);
-  if (next.length === rows.length) return false;
+  if (!loadProviders(home).some((row) => row.id === id)) return false;
+  // The credential is removed before the profile, and outside the profile lock: setKey takes the
+  // credential lock before the profile lock, so taking them in the opposite order here could deadlock.
   if (opts.dropKey === true) deleteKey(home, id);
-  writeProviders(home, next);
-  return true;
+  return withPrivateFileLock(providersPath(home), () => {
+    const rows = loadProviders(home);
+    const next = rows.filter((row) => row.id !== id);
+    if (next.length === rows.length) return false;
+    writeProviders(home, next);
+    return true;
+  });
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1239,8 +1489,8 @@ interface CredentialRead {
 function readCredentials(home: string): CredentialRead {
   const file = credentialsPath(home);
   let stat: fs.Stats;
+  // lstat: a symlink must not be followed to a file we do not control.
   try {
-    // lstat: a symlink must not be followed to a file we do not control.
     stat = fs.lstatSync(file);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") {
@@ -1248,29 +1498,9 @@ function readCredentials(home: string): CredentialRead {
     }
     throw err;
   }
-  if (stat.isSymbolicLink()) {
-    throw new Error(`Refusing to read ${file}: it is a symbolic link; credentials must be a regular file.`);
-  }
-  if (!stat.isFile()) throw new Error(`Refusing to read ${file}: it is not a regular file.`);
-
-  if (process.platform === "win32") {
-    const signature = statSignature(stat);
-    if (aclVerified.get(file) !== signature) {
-      const refusal = aclRefused.get(file);
-      if (refusal?.signature === signature) throw refusal.error;
-      assertWindowsCredentialsAcl(file);
-      aclVerified.set(file, signature);
-    }
-  } else {
-    assertCredentialsMode(file, stat.mode);
-    const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
-    if (uid !== undefined && stat.uid !== uid) {
-      throw new Error(
-        `Refusing to read ${file}: it is owned by uid ${stat.uid}, not the current user (uid ${uid}). ` +
-          `Run: chown ${uid} ${file}`,
-      );
-    }
-  }
+  // The directory holding the credentials must not let another account replace the file.
+  assertPrivateDirectoryForRead(path.dirname(file));
+  assertCredentialsFile(file, stat);
 
   let parsed: unknown;
   try {
@@ -1311,7 +1541,10 @@ function readCredentialsForWrite(home: string): Record<string, CredentialEntry> 
 }
 
 function writeCredentials(home: string, entries: Record<string, CredentialEntry>): void {
-  atomicWriteJson(credentialsPath(home), entries, FILE_MODE, { secureWindows: true });
+  atomicWriteJson(credentialsPath(home), entries, FILE_MODE, {
+    secureWindows: true,
+    privateDirectory: true,
+  });
 }
 
 /**
@@ -1321,9 +1554,11 @@ function writeCredentials(home: string, entries: Record<string, CredentialEntry>
  */
 export function putStoredSecret(home: string, id: string, secret: string): void {
   assertStorableKey(secret);
-  const entries = readCredentialsForWrite(home);
-  entries[id] = { key: secret, createdAt: Date.now() };
-  writeCredentials(home, entries);
+  withPrivateFileLock(credentialsPath(home), () => {
+    const entries = readCredentialsForWrite(home);
+    entries[id] = { key: secret, createdAt: Date.now() };
+    writeCredentials(home, entries);
+  });
 }
 
 /** Reads one stored secret, or null when there is none. */
@@ -1339,11 +1574,13 @@ export function getStoredSecret(home: string, id: string): string | null {
 
 /** Removes one stored secret. True when there was one. */
 export function deleteStoredSecret(home: string, id: string): boolean {
-  const entries = readCredentialsForWrite(home);
-  if (!Object.hasOwn(entries, id)) return false;
-  delete entries[id];
-  writeCredentials(home, entries);
-  return true;
+  return withPrivateFileLock(credentialsPath(home), () => {
+    const entries = readCredentialsForWrite(home);
+    if (!Object.hasOwn(entries, id)) return false;
+    delete entries[id];
+    writeCredentials(home, entries);
+    return true;
+  });
 }
 
 function hasStoredCredential(home: string, id: string): boolean {
@@ -1375,40 +1612,44 @@ export function setKey(home: string, id: string, key: string): KeyDescription {
     );
   }
 
-  const entries = readCredentialsForWrite(home);
-  const previous = Object.hasOwn(entries, id) ? { ...entries[id] } : undefined;
-  const createdAt = previous && previous.createdAt > 0 ? previous.createdAt : Date.now();
-  entries[id] = { key, createdAt };
-  writeCredentials(home, entries);
+  return withPrivateFileLock(credentialsPath(home), () => {
+    const entries = readCredentialsForWrite(home);
+    const previous = Object.hasOwn(entries, id) ? { ...entries[id] } : undefined;
+    const createdAt = previous && previous.createdAt > 0 ? previous.createdAt : Date.now();
+    entries[id] = { key, createdAt };
+    writeCredentials(home, entries);
 
-  if (provider.keyRef !== `store:${id}`) {
-    try {
-      // Spread keeps the other fields; saveProvider bumps updatedAt.
-      saveProvider(home, { ...provider, keyRef: `store:${id}` });
-    } catch (err) {
-      // Roll back the credential: a failed profile write must not leave an
-      // orphan key behind (or overwrite the key that was there before).
+    if (provider.keyRef !== `store:${id}`) {
       try {
-        const current = readCredentialsForWrite(home);
-        if (previous) current[id] = previous;
-        else delete current[id];
-        writeCredentials(home, current);
-      } catch {
-        // Best effort; the profile-write error is the actionable one.
+        // Spread keeps the other fields; saveProvider bumps updatedAt.
+        saveProvider(home, { ...provider, keyRef: `store:${id}` });
+      } catch (err) {
+        // Roll back the credential: a failed profile write must not leave an
+        // orphan key behind (or overwrite the key that was there before).
+        try {
+          const current = readCredentialsForWrite(home);
+          if (previous) current[id] = previous;
+          else delete current[id];
+          writeCredentials(home, current);
+        } catch {
+          // Best effort; the profile-write error is the actionable one.
+        }
+        throw err;
       }
-      throw err;
     }
-  }
-  return describeKey(home, id);
+    return describeKey(home, id);
+  });
 }
 
 /** Remove the stored credential for a provider. Returns whether one existed. */
 export function deleteKey(home: string, id: string): boolean {
-  const entries = readCredentialsForWrite(home);
-  if (!Object.hasOwn(entries, id)) return false;
-  delete entries[id];
-  writeCredentials(home, entries);
-  return true;
+  return withPrivateFileLock(credentialsPath(home), () => {
+    const entries = readCredentialsForWrite(home);
+    if (!Object.hasOwn(entries, id)) return false;
+    delete entries[id];
+    writeCredentials(home, entries);
+    return true;
+  });
 }
 
 /**
@@ -1433,20 +1674,24 @@ function assertStorableKey(key: string): void {
  */
 export function setSearchKey(home: string, key: string): KeyDescription {
   assertStorableKey(key);
-  const entries = readCredentialsForWrite(home);
-  const previous = Object.hasOwn(entries, SEARCH_KEY_ID) ? { ...entries[SEARCH_KEY_ID] } : undefined;
-  entries[SEARCH_KEY_ID] = { key, createdAt: previous && previous.createdAt > 0 ? previous.createdAt : Date.now() };
-  writeCredentials(home, entries);
-  return describeSearchKey(home);
+  return withPrivateFileLock(credentialsPath(home), () => {
+    const entries = readCredentialsForWrite(home);
+    const previous = Object.hasOwn(entries, SEARCH_KEY_ID) ? { ...entries[SEARCH_KEY_ID] } : undefined;
+    entries[SEARCH_KEY_ID] = { key, createdAt: previous && previous.createdAt > 0 ? previous.createdAt : Date.now() };
+    writeCredentials(home, entries);
+    return describeSearchKey(home);
+  });
 }
 
 /** Remove the stored search key. Returns whether one existed. */
 export function deleteSearchKey(home: string): boolean {
-  const entries = readCredentialsForWrite(home);
-  if (!Object.hasOwn(entries, SEARCH_KEY_ID)) return false;
-  delete entries[SEARCH_KEY_ID];
-  writeCredentials(home, entries);
-  return true;
+  return withPrivateFileLock(credentialsPath(home), () => {
+    const entries = readCredentialsForWrite(home);
+    if (!Object.hasOwn(entries, SEARCH_KEY_ID)) return false;
+    delete entries[SEARCH_KEY_ID];
+    writeCredentials(home, entries);
+    return true;
+  });
 }
 
 /**
@@ -1543,19 +1788,21 @@ export function describeSearchEngineKeys(
 export function addSearchEngineKey(home: string, engine: SearchEngineId, key: string): { id: string; createdAt: number } {
   if (!isSearchEngineId(engine)) throw new Error(`Unknown search engine: ${String(engine)}`);
   assertStorableKey(key);
-  const current = readSearchEngineKeys(home, engine);
-  if (current.some((entry) => entry.key === key)) {
-    throw new Error("That key is already stored for this search engine.");
-  }
-  if (current.length >= MAX_SEARCH_ENGINE_KEYS) {
-    throw new Error(`This search engine already has ${MAX_SEARCH_ENGINE_KEYS} keys; remove one before adding another.`);
-  }
-  const keyId = crypto.randomBytes(8).toString("hex");
-  const entries = readCredentialsForWrite(home);
-  const createdAt = Date.now();
-  entries[engineKeyEntry(engine, keyId)] = { key, createdAt };
-  writeCredentials(home, entries);
-  return { id: keyId, createdAt };
+  return withPrivateFileLock(credentialsPath(home), () => {
+    const current = readSearchEngineKeys(home, engine);
+    if (current.some((entry) => entry.key === key)) {
+      throw new Error("That key is already stored for this search engine.");
+    }
+    if (current.length >= MAX_SEARCH_ENGINE_KEYS) {
+      throw new Error(`This search engine already has ${MAX_SEARCH_ENGINE_KEYS} keys; remove one before adding another.`);
+    }
+    const keyId = crypto.randomBytes(8).toString("hex");
+    const entries = readCredentialsForWrite(home);
+    const createdAt = Date.now();
+    entries[engineKeyEntry(engine, keyId)] = { key, createdAt };
+    writeCredentials(home, entries);
+    return { id: keyId, createdAt };
+  });
 }
 
 /** Remove exactly one key from an engine. Returns whether it existed. */
@@ -1563,11 +1810,13 @@ export function deleteSearchEngineKey(home: string, engine: SearchEngineId, keyI
   if (!isSearchEngineId(engine)) throw new Error(`Unknown search engine: ${String(engine)}`);
   if (!ENGINE_KEY_ID.test(keyId)) throw new Error("The key id is not valid.");
   const entryId = keyId === "default" ? legacyEngineKeyEntry(engine) : engineKeyEntry(engine, keyId);
-  const entries = readCredentialsForWrite(home);
-  if (!Object.hasOwn(entries, entryId)) return false;
-  delete entries[entryId];
-  writeCredentials(home, entries);
-  return true;
+  return withPrivateFileLock(credentialsPath(home), () => {
+    const entries = readCredentialsForWrite(home);
+    if (!Object.hasOwn(entries, entryId)) return false;
+    delete entries[entryId];
+    writeCredentials(home, entries);
+    return true;
+  });
 }
 
 /**
@@ -1729,11 +1978,12 @@ export function importProviders(home: string, data: unknown): ProviderProfile[] 
     incoming.push({ profile, rawKeyRef });
   }
 
-  const local = loadProviders(home);
-  const localById = new Map(local.map((row) => [row.id, row]));
-  const localIdsByLower = new Map(local.map((row) => [row.id.toLowerCase(), row.id]));
-  const storedIds = new Set(Object.keys(readCredentials(home).entries));
-  const incomingIdsByLower = new Map<string, string>();
+  return withPrivateFileLock(providersPath(home), () => {
+    const local = loadProviders(home);
+    const localById = new Map(local.map((row) => [row.id, row]));
+    const localIdsByLower = new Map(local.map((row) => [row.id.toLowerCase(), row.id]));
+    const storedIds = new Set(Object.keys(readCredentials(home).entries));
+    const incomingIdsByLower = new Map<string, string>();
 
   for (const [index, { profile, rawKeyRef }] of incoming.entries()) {
     // Two ids that differ only by case are easy to confuse and can collide on
@@ -1802,18 +2052,19 @@ export function importProviders(home: string, data: unknown): ProviderProfile[] 
     }
   }
 
-  const now = Date.now();
-  const merged = local;
-  for (const { profile } of incoming) {
-    const next: ProviderProfile = {
-      ...profile,
-      createdAt: profile.createdAt > 0 ? profile.createdAt : now,
-      updatedAt: now,
-    };
-    const index = merged.findIndex((row) => row.id === next.id);
-    if (index >= 0) merged[index] = next;
-    else merged.push(next);
-  }
-  writeProviders(home, merged);
-  return merged;
+    const now = Date.now();
+    const merged = local;
+    for (const { profile } of incoming) {
+      const next: ProviderProfile = {
+        ...profile,
+        createdAt: profile.createdAt > 0 ? profile.createdAt : now,
+        updatedAt: now,
+      };
+      const index = merged.findIndex((row) => row.id === next.id);
+      if (index >= 0) merged[index] = next;
+      else merged.push(next);
+    }
+    writeProviders(home, merged);
+    return merged;
+  });
 }

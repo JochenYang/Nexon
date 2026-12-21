@@ -5,7 +5,7 @@ import { Agent } from "./agent.js";
 import { loadConfig, loadHomeConfig } from "./config.js";
 import { isReasoningChoice } from "./types.js";
 import { listHooks, type HookSpec } from "./hooks.js";
-import { loadSettings, nexonHome, recordTamper, trustedFile } from "./session.js";
+import { atomicWriteText, loadSettings, nexonHome, recordTamper, trustedFile } from "./session.js";
 import { resolveSubagent, effectiveSubagentTools, subagentToolsFor, SUBAGENT_EXECUTE_CEILING, SUBAGENT_IDENTITY } from "./subagents.js";
 import { globalInstructionsPrompt, instructionPrompt, listInstructions } from "./instructions.js";
 import { scheduledMode, unattendedGate } from "./scheduler.js";
@@ -17,14 +17,30 @@ import {
   type NexonDirPin,
 } from "./unattended.js";
 import { oneLine } from "./text.js";
+import { applyCliProfile } from "./profile.js";
 import { redactSecrets } from "./memory.js";
 import {
   appendTraceLine, newSubagentId, stopPath, SUBAGENT_ID, tracePath, TRACED_EVENTS, writeRun,
   type SubagentRun, type SubagentStatus,
 } from "./subagent-runs.js";
-import type { Config } from "./types.js";
+import {
+  EXIT_CODES, makeExecEvent, makeExecResult, mapExecEvent, newExecId, serializeExecLine,
+  validateExecOutput, validateExecSchema,
+  type ExecError, type ExecErrorCode, type ExecResult, type ExecResultInit, type ExecStatus, type ExecUsage,
+} from "./exec-protocol.js";
+import type { Config, RunResult } from "./types.js";
 
-const args = process.argv.slice(2);
+// A named profile selects an isolated state directory before anything reads Nexon's home.
+// An invalid name is a usage error and never falls back to the default profile.
+const profileResult = applyCliProfile(process.argv.slice(2));
+if (!profileResult.ok) {
+  console.error(`nexon: ${oneLine(profileResult.error ?? "invalid profile")}`);
+  process.exit(2);
+}
+const rawArgs = profileResult.argv;
+/** `nexon exec` is the explicit machine-run entry point; it never opens the TUI. */
+const execCommand = rawArgs[0] === "exec";
+const args = execCommand ? rawArgs.slice(1) : rawArgs;
 const has = (flag: string): boolean => args.includes(flag);
 const val = (flag: string): string | undefined => {
   const i = args.indexOf(flag);
@@ -32,11 +48,104 @@ const val = (flag: string): string | undefined => {
 };
 const help = has("--help") || has("-h");
 
+type OutputFormat = "text" | "json" | "stream-json";
+
+interface OutputOptions {
+  ok: boolean;
+  format: OutputFormat;
+  error?: string;
+  schema?: { present: boolean; raw?: string };
+  lastMessagePath?: string;
+}
+
+const VALUE_FLAGS = new Set([
+  "--task", "--task-file", "--session", "--config", "--model", "--workdir", "--max-turns", "--subagent",
+  "--output-format", "--output-schema", "--output-last-message",
+]);
+
+/** Read a value-taking flag and distinguish "absent" from "present with no value". */
+function flagOption(flag: string): { present: boolean; value: string | undefined } {
+  const i = args.indexOf(flag);
+  if (i < 0) return { present: false, value: undefined };
+  const next = args[i + 1];
+  if (next === undefined || next.startsWith("--")) return { present: true, value: undefined };
+  return { present: true, value: next };
+}
+
+function positionalArgs(): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg.startsWith("-")) {
+      if (VALUE_FLAGS.has(arg)) i += 1;
+      continue;
+    }
+    out.push(arg);
+  }
+  return out;
+}
+
+function parseOutputOptions(): OutputOptions {
+  const formatOption = flagOption("--output-format");
+  let format: OutputFormat = "text";
+  if (formatOption.present) {
+    if (formatOption.value === undefined) {
+      return { ok: false, format, error: "--output-format requires a value: text, json or stream-json" };
+    }
+    if (formatOption.value !== "text" && formatOption.value !== "json" && formatOption.value !== "stream-json") {
+      return { ok: false, format, error: `--output-format must be text, json or stream-json (got "${oneLine(formatOption.value)}")` };
+    }
+    format = formatOption.value;
+  }
+  const schemaOption = flagOption("--output-schema");
+  if (schemaOption.present && schemaOption.value === undefined) {
+    return { ok: false, format, error: "--output-schema requires a schema path or inline JSON" };
+  }
+  const lastMessageOption = flagOption("--output-last-message");
+  if (lastMessageOption.present && lastMessageOption.value === undefined) {
+    return { ok: false, format, error: "--output-last-message requires a file path" };
+  }
+  return {
+    ok: true,
+    format,
+    schema: schemaOption.present ? { present: true, raw: schemaOption.value } : { present: false },
+    lastMessagePath: lastMessageOption.present && lastMessageOption.value !== undefined
+      ? path.resolve(lastMessageOption.value)
+      : undefined,
+  };
+}
+
+function outputFlagsPresent(): boolean {
+  return args.includes("--output-format") || args.includes("--output-schema") || args.includes("--output-last-message");
+}
+
+/** Report a pre-run failure; machine formats also get a complete result envelope on stdout. */
+function reportUsageFailure(output: OutputOptions, message: string, exitCode = EXIT_CODES.USAGE, errorCode: ExecErrorCode = "usage_error"): void {
+  console.error(`nexon: ${oneLine(message)}`);
+  if (output.format !== "text") {
+    const now = Date.now();
+    process.stdout.write(serializeExecLine(makeExecResult({
+      runId: newExecId("run"),
+      sessionId: null,
+      turnId: null,
+      status: "error",
+      ok: false,
+      output: "",
+      error: { code: errorCode, message },
+      durationMs: 0,
+      exitCode,
+      startedAt: new Date(now).toISOString(),
+    })));
+  }
+  process.exitCode = exitCode;
+}
+
 function usage(): string {
   return `nexon — a personal agent harness: autonomous execution, steered by you
 
 Usage:
   nexon "task description" [options]
+  nexon exec "task description" [options]   non-interactive machine run (never opens the TUI)
   nexon --task "one word"   [options]   (a single bare word is read as a command name)
   nexon --task-file path.md [options]
   nexon                     interactive terminal UI (when on a TTY)
@@ -50,6 +159,7 @@ Usage:
 
 Task options:
   --session DIR       Session directory (default: .nexon-session in the working directory)
+  --profile NAME      Use an isolated state folder under <NEXON_HOME>/profiles/<name> (or NEXON_PROFILE)
   --config FILE       JSON config file
   --model NAME        Model name (overrides config)
   --subagent NAME     Run this task as the named sub-agent: its model, provider, effort, tools and instructions
@@ -57,6 +167,10 @@ Task options:
   --max-turns N       Max loop iterations per message (0 = no limit)
   --json-provider     Use non-streaming Chat Completions (for relays without SSE)
   --resume            Continue an existing session (default: refuse to overwrite)
+  --output-format FMT text (default), json (one result envelope) or stream-json (JSONL events + result)
+  --output-schema X   JSON Schema path or inline JSON; the final answer must be valid JSON matching it
+  --output-last-message FILE
+                      atomically write the final answer to FILE
   --trust             Trust the working directory and continue without asking
   --quiet             Suppress event log on stderr
   -h, --help          Show this help
@@ -64,9 +178,11 @@ Task options:
 Exit codes:
   0  success
   1  stopped (for example, the project's .nexon/ changed during the run)
-  2  invalid usage
+  2  invalid usage (including an unreadable or invalid --output-schema)
   3  the folder was refused (not trusted, quarantined after a tamper, or its .nexon/ could not be checked)
   4  the tamper was detected but its record could not be written; remove <NEXON_HOME>/trusted.json by hand
+  5  the final answer did not match --output-schema
+  6  --output-last-message could not be written
 
 During an unattended run the project's .nexon/ is treated as read-only: hooks.json and
 the scripts it calls are pinned before the run starts, and any change stops the whole run.
@@ -141,7 +257,13 @@ async function runUpdate(): Promise<number> {
 /** A bare lowercase first token is a command name, not a task: a typo must not start an agent run. */
 const SUBCOMMAND = /^[a-z][a-z0-9-]*$/;
 
-if (args[0] === "web") {
+if (execCommand) {
+  if (help) {
+    console.log(usage());
+    process.exit(0);
+  }
+  await runExec();
+} else if (args[0] === "web") {
   const { runWeb } = await import("./web.js");
   await runWeb(args.slice(1));
   // The background mode prints an address and ends; the page's own server keeps running in its own process.
@@ -175,35 +297,72 @@ if (args[0] === "web") {
     console.error("nexon: --subagent and --json-provider cannot be used together.");
     process.exitCode = 2;
   } else {
-    let task = val("--task");
-    if (!task) {
-      const tf = val("--task-file");
-      if (tf) {
-        const fs = await import("node:fs");
-        task = fs.readFileSync(tf, "utf8");
-      } else {
-        const positional = args.filter((a) => !a.startsWith("-") && a !== val("--session") && a !== val("--config") && a !== val("--model") && a !== val("--workdir") && a !== val("--max-turns") && a !== val("--subagent"));
-        task = positional[0];
-      }
+    let task: string | undefined;
+    let taskError: string | null = null;
+    try {
+      task = readTaskFromArgs();
+    } catch (err) {
+      taskError = err instanceof Error ? err.message : String(err);
     }
-    if (!task) {
-      const { tuiAvailable, startTui } = await import("./tui.js");
-      if (tuiAvailable()) {
-        const { code } = await startTui({
-          cwd: process.cwd(),
-          sessionDir: val("--session"),
-          home: process.env.NEXON_HOME,
-          model: val("--model"),
-        });
-        process.exitCode = code;
+    if (taskError !== null) {
+      reportUsageFailure(parseOutputOptions(), taskError);
+    } else if (!task) {
+      if (outputFlagsPresent()) {
+        const output = parseOutputOptions();
+        reportUsageFailure(output, output.ok ? "no task given. See --help." : (output.error ?? "invalid output options"));
       } else {
-        console.error("nexon: no task given. See --help.");
-        process.exitCode = 2;
+        const { tuiAvailable, startTui } = await import("./tui.js");
+        if (tuiAvailable()) {
+          const { code } = await startTui({
+            cwd: process.cwd(),
+            sessionDir: val("--session"),
+            home: nexonHome(),
+            model: val("--model"),
+          });
+          process.exitCode = code;
+        } else {
+          console.error("nexon: no task given. See --help.");
+          process.exitCode = 2;
+        }
       }
     } else {
       await runTask(task);
     }
   }
+}
+
+function readTaskFromArgs(): string | undefined {
+  let task = val("--task");
+  if (!task) {
+    const tf = val("--task-file");
+    if (tf) {
+      task = fs.readFileSync(tf, "utf8");
+    } else {
+      task = positionalArgs()[0];
+    }
+  }
+  return task;
+}
+
+/** `nexon exec`: a non-interactive task run with a structured failure if no task was given. */
+async function runExec(): Promise<void> {
+  let task: string | undefined;
+  let taskError: string | null = null;
+  try {
+    task = readTaskFromArgs();
+  } catch (err) {
+    taskError = err instanceof Error ? err.message : String(err);
+  }
+  if (taskError !== null) {
+    reportUsageFailure(parseOutputOptions(), taskError);
+    return;
+  }
+  if (!task) {
+    const output = parseOutputOptions();
+    reportUsageFailure(output, output.ok ? "no task given. See --help." : (output.error ?? "invalid output options"));
+    return;
+  }
+  await runTask(task);
 }
 
 /** Ask once, on a TTY. EOF or a closed stdin resolves to an empty answer, which is a refusal. */
@@ -237,18 +396,104 @@ function textSetting(value: unknown): string | undefined {
 
 /** The one-off task path: one agent loop, its reply on stdout. */
 async function runTask(task: string): Promise<void> {
+  const output = parseOutputOptions();
+  const format = output.format;
   const quiet = args.includes("--quiet");
   const useJson = args.includes("--json-provider");
   const cfgPath = val("--config");
   const home = nexonHome();
   const settings = loadSettings(home);
+  const runId = newExecId("run");
+  const startedAtMs = Date.now();
+  const startedAt = new Date(startedAtMs).toISOString();
+  let sessionId: string | null = val("--session") ? path.basename(path.resolve(val("--session")!)) : null;
+  let turnId: string | null = null;
+  let eventSeq = 0;
+  let resultEmitted = false;
+  const emitResult = (result: ExecResult): void => {
+    if (format === "text" || resultEmitted) return;
+    resultEmitted = true;
+    process.stdout.write(serializeExecLine(result));
+  };
+  const emitFailureEnvelope = (
+    code: ExecErrorCode,
+    message: string,
+    exitCode: number,
+    extra: Partial<ExecResultInit> = {},
+    details?: unknown,
+  ): void => {
+    if (format === "text") return;
+    emitResult(makeExecResult({
+      runId,
+      sessionId,
+      turnId,
+      status: extra.status ?? "error",
+      ok: false,
+      output: extra.output ?? "",
+      model: extra.model ?? null,
+      provider: extra.provider ?? null,
+      usage: extra.usage ?? null,
+      turns: extra.turns ?? null,
+      bashCalls: extra.bashCalls ?? null,
+      toolCalls: extra.toolCalls ?? null,
+      error: { code, message, ...(details !== undefined ? { details } : {}) },
+      exitCode,
+      durationMs: Date.now() - startedAtMs,
+      startedAt,
+    }));
+  };
+  if (!output.ok) {
+    const message = output.error ?? "invalid output options";
+    console.error(`nexon: ${oneLine(message)}`);
+    emitFailureEnvelope("usage_error", message, EXIT_CODES.USAGE);
+    process.exitCode = EXIT_CODES.USAGE;
+    return;
+  }
+  let schemaPresent = false;
+  let outputSchema: unknown = undefined;
+  if (output.schema?.present) {
+    schemaPresent = true;
+    const raw = output.schema.raw ?? "";
+    let text = raw;
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith("{") && !trimmed.startsWith("[") && trimmed !== "true" && trimmed !== "false") {
+      try {
+        text = fs.readFileSync(path.resolve(raw), "utf8");
+      } catch (err) {
+        const message = `cannot read output schema "${raw}": ${err instanceof Error ? err.message : String(err)}`;
+        console.error(`nexon: ${oneLine(message)}`);
+        emitFailureEnvelope("output_schema_invalid", message, EXIT_CODES.USAGE, {}, { reason: "read_failed" });
+        process.exitCode = EXIT_CODES.USAGE;
+        return;
+      }
+    }
+    try {
+      outputSchema = JSON.parse(text);
+    } catch (err) {
+      const message = `output schema is not valid JSON: ${err instanceof Error ? err.message : String(err)}`;
+      console.error(`nexon: ${oneLine(message)}`);
+      emitFailureEnvelope("output_schema_invalid", message, EXIT_CODES.USAGE, {}, { reason: "invalid_json" });
+      process.exitCode = EXIT_CODES.USAGE;
+      return;
+    }
+    const schemaErrors = validateExecSchema(outputSchema);
+    if (schemaErrors.length > 0) {
+      const first = schemaErrors[0];
+      const message = `invalid output schema at ${first.path}: ${first.message}`;
+      console.error(`nexon: ${oneLine(message)}`);
+      emitFailureEnvelope("output_schema_invalid", message, EXIT_CODES.USAGE, {}, { errors: schemaErrors });
+      process.exitCode = EXIT_CODES.USAGE;
+      return;
+    }
+  }
   // A named sub-agent is resolved before anything else: an unknown name is a usage error, the
   // same way an unknown provider is, and must not start a run on the wrong model.
   const subagentName = val("--subagent");
   const subagent = subagentName === undefined ? null : resolveSubagent(home, subagentName);
   if (subagentName !== undefined && subagent === null) {
     console.error(`nexon: Unknown sub-agent: ${oneLine(subagentName)}. Run nexon --help for the names.`);
-    process.exitCode = 2;
+    emitFailureEnvelope("usage_error", `Unknown sub-agent: ${oneLine(subagentName)}`, EXIT_CODES.USAGE);
+    process.exitCode = EXIT_CODES.USAGE;
     return;
   }
   // Where a spawned run registers itself. An empty or relative value is not a folder: the run then
@@ -299,7 +544,8 @@ async function runTask(task: string): Promise<void> {
     const n = Number(val("--max-turns"));
     if (!Number.isInteger(n) || n < 0) {
       console.error("nexon: --max-turns must be a non-negative integer (0 = no limit)");
-      process.exitCode = 2;
+      emitFailureEnvelope("usage_error", "--max-turns must be a non-negative integer (0 = no limit)", EXIT_CODES.USAGE);
+      process.exitCode = EXIT_CODES.USAGE;
       return;
     }
     override.maxTurns = n;
@@ -321,7 +567,12 @@ async function runTask(task: string): Promise<void> {
       `nexon: NEXON_HOME ("${oneLine(home)}") overlaps the working directory ("${oneLine(cwd)}"), so a model could `
       + `rewrite the trust and settings files there. Set NEXON_HOME to a folder outside "${oneLine(cwd)}" and try again.`,
     );
-    process.exitCode = 3;
+    emitFailureEnvelope(
+      "folder_refused",
+      `NEXON_HOME ("${oneLine(home)}") overlaps the working directory ("${oneLine(cwd)}")`,
+      EXIT_CODES.FOLDER_REFUSED,
+    );
+    process.exitCode = EXIT_CODES.FOLDER_REFUSED;
     return;
   }
 
@@ -350,7 +601,8 @@ async function runTask(task: string): Promise<void> {
   });
   if (!trust.ok) {
     console.error(`nexon: ${oneLine(trust.message)}`);
-    process.exitCode = 3;
+    emitFailureEnvelope("folder_refused", trust.message, EXIT_CODES.FOLDER_REFUSED);
+    process.exitCode = EXIT_CODES.FOLDER_REFUSED;
     return;
   }
 
@@ -359,12 +611,15 @@ async function runTask(task: string): Promise<void> {
   try {
     ({ pin, specs: hookSpecs } = prepare(trust.trusted));
   } catch (err) {
-    console.error(`nexon: ${oneLine(err instanceof Error ? err.message : String(err))}`);
-    process.exitCode = 3;
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`nexon: ${oneLine(message)}`);
+    emitFailureEnvelope("folder_refused", message, EXIT_CODES.FOLDER_REFUSED);
+    process.exitCode = EXIT_CODES.FOLDER_REFUSED;
     return;
   }
 
   const sessionDir = val("--session") ?? path.join(cwd, ".nexon-session");
+  sessionId = path.basename(path.resolve(sessionDir));
   const resume = args.includes("--resume");
   let tampered: string | null = null;
   let tamperRecordFailure: string | null = null;
@@ -435,6 +690,20 @@ async function runTask(task: string): Promise<void> {
       resume,
       hooks,
       onEvent: (kind, data) => {
+        if (format === "stream-json") {
+          const mapped = mapExecEvent(kind, data);
+          if (mapped !== null) {
+            const event = makeExecEvent({
+              event: mapped.event,
+              runId,
+              sessionId,
+              turnId,
+              seq: ++eventSeq,
+              data: mapped.data,
+            });
+            process.stdout.write(serializeExecLine(event));
+          }
+        }
         if (traceFile !== null) {
           if (kind === "reasoning") {
             if (!thought) thoughtStartedAt = Date.now() / 1000;
@@ -461,8 +730,10 @@ async function runTask(task: string): Promise<void> {
   } catch (err) {
     // A worker setting names an outside value (an environment variable or settings.json); an unknown
     // or disabled provider must be a readable usage error, not a stack trace.
-    console.error(`nexon: ${oneLine(err instanceof Error ? err.message : String(err))}`);
-    process.exitCode = 2;
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`nexon: ${oneLine(message)}`);
+    emitFailureEnvelope("usage_error", message, EXIT_CODES.USAGE);
+    process.exitCode = EXIT_CODES.USAGE;
     return;
   }
 
@@ -554,24 +825,72 @@ async function runTask(task: string): Promise<void> {
   agent.setGate(async (command, tool) => unattendedGate(command, scheduledMode(home), cwd, home, tool));
 
   // A run that throws still says so in its registration before the error goes on.
-  const result = await agent.run().catch((err: unknown) => {
+  turnId = newExecId("turn");
+  if (format === "stream-json") {
+    const started = makeExecEvent({
+      event: "run_started",
+      runId,
+      sessionId,
+      turnId,
+      seq: ++eventSeq,
+      data: { model: agent.cfg.model, provider: agent.currentProviderId() },
+    });
+    process.stdout.write(serializeExecLine(started));
+  }
+  let result: RunResult;
+  try {
+    result = await agent.run();
+  } catch (err) {
     finishRegistration("error", agent.meta);
-    throw err;
-  });
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`nexon: ${oneLine(message)}`);
+    emitFailureEnvelope("run_failed", message, EXIT_CODES.RUN_FAILED, {
+      model: agent.cfg.model,
+      provider: agent.currentProviderId(),
+      usage: {
+        inputTokens: agent.meta.inputTokens,
+        outputTokens: agent.meta.outputTokens,
+        cachedTokens: agent.meta.cachedTokens,
+        costUsd: agent.meta.costUsd,
+        modelCalls: agent.meta.modelCalls,
+        toolCalls: agent.meta.toolCalls,
+      },
+      turns: agent.meta.turn,
+      bashCalls: agent.meta.bashCalls,
+      toolCalls: agent.meta.toolCalls,
+    });
+    process.exitCode = EXIT_CODES.RUN_FAILED;
+    return;
+  }
   finishRegistration(result.status, result.meta);
+  const usage: ExecUsage = {
+    inputTokens: result.meta.inputTokens,
+    outputTokens: result.meta.outputTokens,
+    cachedTokens: result.meta.cachedTokens,
+    costUsd: result.meta.costUsd,
+    modelCalls: result.meta.modelCalls,
+    toolCalls: result.meta.toolCalls,
+  };
+  const model = agent.cfg.model;
+  const provider = agent.currentProviderId();
+  let exitCode: number = result.status === "done" ? EXIT_CODES.OK : EXIT_CODES.RUN_FAILED;
+  let error: ExecError | null = null;
+  if (result.status === "interrupted") {
+    error = { code: "cancelled", message: "run was interrupted" };
+  } else if (result.status !== "done") {
+    error = { code: "run_failed", message: `run ended with status ${result.status}`, details: { status: result.status } };
+  }
   // The report is the folder's record; the command line is where its absence ends a process.
   // An embedded service session keeps running with the run's own status instead.
-  const reportFailure = agent?.reportFailure ?? null;
+  const reportFailure = agent.reportFailure ?? null;
   if (reportFailure !== null) {
     console.error(
       `nexon: the run report at ${oneLine(path.join(sessionDir, "log", "result.md"))} could not be written: `
       + oneLine(reportFailure),
     );
-    process.exitCode = 1;
+    exitCode = EXIT_CODES.RUN_FAILED;
+    if (error === null) error = { code: "run_report_failed", message: `run report could not be written: ${reportFailure}` };
   }
-  // A one-off run tells its caller how it ended through the exit code too: a report that says
-  // "failed" must not exit 0, or a shell pipeline takes a half-finished task as done.
-  if (result.status !== "done") process.exitCode = 1;
   if (tampered !== null) {
     // A half-finished answer must not look like a complete one.
     console.error(`nexon: Stopped: the project's .nexon/ changed during the run (${oneLine(tampered)}).`);
@@ -580,14 +899,58 @@ async function runTask(task: string): Promise<void> {
         `nexon: ${oneLine(tamperRecordFailure)}. The folder may still be listed as trusted; `
         + `remove "${oneLine(trustedFile(home))}" by hand before running Nexon here again.`,
       );
-      process.exitCode = 4;
-      return;
+      exitCode = EXIT_CODES.TAMPER_RECORD_FAILED;
+      error = { code: "tamper_record_failed", message: tamperRecordFailure };
+    } else {
+      exitCode = EXIT_CODES.RUN_FAILED;
+      error = { code: "tamper_detected", message: `the project's .nexon/ changed during the run (${oneLine(tampered)})` };
     }
-    process.exitCode = 1;
+    if (format !== "text") {
+      emitResult(makeExecResult({
+        runId, sessionId, turnId, status: result.status, ok: false, output: result.reply, error,
+        model, provider, usage, durationMs: Date.now() - startedAtMs, turns: result.meta.turn,
+        bashCalls: result.meta.bashCalls, toolCalls: result.meta.toolCalls, exitCode, startedAt,
+      }));
+    }
+    process.exitCode = exitCode;
+    return;
+  }
+  if (result.status === "done" && reportFailure === null) {
+    if (output.lastMessagePath !== undefined) {
+      try {
+        atomicWriteText(output.lastMessagePath, result.reply);
+      } catch (err) {
+        const message = `could not write --output-last-message ${oneLine(output.lastMessagePath)}: `
+          + (err instanceof Error ? err.message : String(err));
+        console.error(`nexon: ${message}`);
+        exitCode = EXIT_CODES.OUTPUT_WRITE_FAILED;
+        error = { code: "output_write_failed", message };
+      }
+    }
+    if (exitCode === EXIT_CODES.OK && schemaPresent) {
+      const validation = validateExecOutput(result.reply, outputSchema);
+      if (!validation.ok) {
+        const message = "output did not match --output-schema";
+        console.error(`nexon: ${message}`);
+        exitCode = EXIT_CODES.OUTPUT_SCHEMA_MISMATCH;
+        error = { code: "output_schema_mismatch", message, details: { errors: validation.errors } };
+      }
+    }
+  }
+  if (format !== "text") {
+    emitResult(makeExecResult({
+      runId, sessionId, turnId, status: result.status, ok: exitCode === EXIT_CODES.OK && error === null,
+      output: result.reply, error, model, provider, usage,
+      durationMs: Date.now() - startedAtMs, turns: result.meta.turn,
+      bashCalls: result.meta.bashCalls, toolCalls: result.meta.toolCalls,
+      exitCode, startedAt,
+    }));
+    process.exitCode = exitCode;
     return;
   }
   process.stdout.write(result.reply + "\n");
   if (!quiet) {
     console.error(`\n[nexon] status=${result.status} turns=${result.meta.turn} bash=${result.meta.bashCalls} edits=${result.meta.transcriptEdits} cost=$${result.meta.costUsd.toFixed(4)}`);
   }
+  process.exitCode = exitCode;
 }

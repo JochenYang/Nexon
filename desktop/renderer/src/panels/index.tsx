@@ -19,6 +19,7 @@ import {
   Activity,
   FileSearch,
   FileText,
+  FolderKanban,
   GitBranch,
   Globe,
   History,
@@ -48,6 +49,7 @@ const McpPanel = lazy(() => import("./mcp-panel").then((m) => ({ default: m.McpP
 const ReviewPanel = lazy(() => import("./review-panel").then((m) => ({ default: m.ReviewPanel })));
 const SideQuestionPanel = lazy(() => import("./side-question-panel").then((m) => ({ default: m.SideQuestionPanel })));
 const SnapshotsPanel = lazy(() => import("./snapshots-panel").then((m) => ({ default: m.SnapshotsPanel })));
+const SpacesPanel = lazy(() => import("./spaces-panel").then((m) => ({ default: m.SpacesPanel })));
 const SubagentsPanel = lazy(() => import("./subagents-panel").then((m) => ({ default: m.SubagentsPanel })));
 const TasksPanel = lazy(() => import("./tasks-panel").then((m) => ({ default: m.TasksPanel })));
 const TeamPanel = lazy(() => import("./team-panel").then((m) => ({ default: m.TeamPanel })));
@@ -66,6 +68,7 @@ export type PanelId =
   | "subagents"
   | "tasks"
   | "team"
+  | "spaces"
   | "browser"
   | "image"
   | "side";
@@ -101,6 +104,7 @@ export const PANELS: PanelRow[] = [
   { id: "subagents", label: "subagents", description: "subagentsDesc", icon: Users },
   { id: "tasks", label: "tasks", description: "tasksDesc", icon: ListTodo },
   { id: "team", label: "team", description: "teamDesc", icon: UsersRound },
+  { id: "spaces", label: "spaces", description: "spacesDesc", icon: FolderKanban },
   // The side question is opened from the composer, not from the launcher, and comes last so it
   // takes no key from the panels that have one.
   { id: "side", label: "side", description: "sideDesc", icon: MessageCircle },
@@ -227,6 +231,7 @@ export function SidePanel({
         {panel === "snapshots" && sessionId ? <SnapshotsPanel sessionId={sessionId} refreshKey={refreshKey} /> : null}
         {panel === "subagents" && sessionId ? <SubagentsPanel /> : null}
         {panel === "tasks" && sessionId ? <TasksPanel sessionId={sessionId} confirming={session?.tasks?.confirming ?? false} /> : null}
+        {panel === "spaces" ? <SpacesPanel /> : null}
         {panel === "team" && sessionId ? (
           <TeamPanel
             sessionId={sessionId}

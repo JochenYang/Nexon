@@ -514,7 +514,8 @@ test("scheduler: disabled and deleted jobs never trigger; an untrusted folder do
 
   // Force the disabled job's nextRun into the past without enabling it.
   const file = schedulesFile(home);
-  const rows = JSON.parse(fs.readFileSync(file, "utf8")) as Array<Record<string, unknown>>;
+  const stored = JSON.parse(fs.readFileSync(file, "utf8")) as Array<Record<string, unknown>> | { value: Array<Record<string, unknown>> };
+  const rows = Array.isArray(stored) ? stored : stored.value;
   for (const row of rows) if (row.id === disabled.id) row.nextRun = now - 60_000;
   fs.writeFileSync(file, JSON.stringify(rows), "utf8");
 

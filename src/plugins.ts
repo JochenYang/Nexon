@@ -12,6 +12,7 @@
  *   must stay inside it, with links followed (the rule is `insideRoot` in `boundary.ts`).
  */
 import { execFile } from "node:child_process";
+import { resolveNexonHome } from "./profile.js";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -19,6 +20,7 @@ import path from "node:path";
 import { promisify, isDeepStrictEqual } from "node:util";
 
 import { insideRoot } from "./boundary.js";
+import { digestEntries, TreeDigestError } from "./plugin-digest.js";
 import { withFileLock } from "./session.js";
 import { atomicWriteJson, restrictFileToCurrentUser } from "./providers/store.js";
 import {
@@ -30,6 +32,16 @@ import {
 import { unpackArchive, UnpackError } from "./unpack.js";
 import { downloadGuarded } from "./tools/fetch.js";
 import { gitEnvironment, resolveTrustedBinary } from "./trusted-bin.js";
+
+export {
+  TREE_DIGEST_PREFIX,
+  TreeDigestError,
+  digestEntries,
+  digestTree,
+  isTreeDigest,
+  normalizeTreePath,
+  type TreeDigestEntry,
+} from "./plugin-digest.js";
 
 export type PluginScope = "user" | "project";
 
@@ -316,7 +328,7 @@ interface FetchedSource {
 }
 
 function nexonHome(opts?: PluginOptions): string {
-  return opts?.home ?? process.env.NEXON_HOME ?? path.join(os.homedir(), ".nexon");
+  return opts?.home ?? resolveNexonHome();
 }
 
 function limitsOf(opts?: PluginOptions): PluginLimits {
@@ -1239,16 +1251,15 @@ function finalFileSet(root: string, limits: PluginLimits, cloned: boolean, read:
 }
 
 /**
- * A fingerprint of exactly the bytes an install would write: each final file's relative path and
- * its contents, sorted. Preview and install each compute it over the source they fetched, so an
- * install that follows a preview can refuse a source that changed in between — a remote branch
- * that moved, or a local folder someone edited while the preview was open.
+ * Exactly the bytes an install would write: each final file's relative path and its contents, in
+ * sorted order. Preview, install and the digest all read this one list, with generated files
+ * taking their final bytes from the translated layout.
  */
-function finalDigest(root: string, files: FinalFiles): string {
+function finalFileContents(root: string, files: FinalFiles): { path: string; content: Buffer }[] {
   const generated = new Map(
     files.generated.map((file) => [file.name, Buffer.from(generatedContent(file), "utf8")]),
   );
-  const hash = createHash("sha256");
+  const entries: { path: string; content: Buffer }[] = [];
   for (const rel of files.names) {
     let content = generated.get(rel);
     if (content === undefined) {
@@ -1258,11 +1269,33 @@ function finalDigest(root: string, files: FinalFiles): string {
         throw new PluginError(400, `cannot read source file ${rel}: ${errorMessage(err)}`);
       }
     }
+    entries.push({ path: rel, content });
+  }
+  return entries;
+}
+
+/**
+ * The pre-v1 fingerprint kept as `preview.digest` and `expectDigest` so existing previews and
+ * callers keep working; new consumers read `contentDigest` (`sha256-tree-v1:<hex>`).
+ */
+function legacyFinalDigest(entries: readonly { path: string; content: Buffer }[]): string {
+  const hash = createHash("sha256");
+  for (const { path: rel, content } of entries) {
     // The length-prefixed name keeps two different file layouts from hashing the same.
     hash.update(`${rel.length}:${rel}\u0000${content.length}:`);
     hash.update(content);
   }
   return hash.digest("hex");
+}
+
+/**
+ * A fingerprint of exactly the bytes an install would write. Preview and install each compute it
+ * over the source they fetched, so an install that follows a preview can refuse a source that
+ * changed in between — a remote branch that moved, or a local folder someone edited while the
+ * preview was open.
+ */
+function finalDigest(root: string, files: FinalFiles): string {
+  return legacyFinalDigest(finalFileContents(root, files));
 }
 
 function removeQuietly(target: string): void {
@@ -1321,7 +1354,10 @@ export interface PluginPreview {
   contributes: PluginContributes;
   /** Agent files that could not be used, each with its reason. */
   agentProblems: string[];
+  /** Legacy 64-hex fingerprint used by `expectDigest`. */
   digest: string;
+  /** Versioned final-content digest (`sha256-tree-v1:<hex>`) of the same installed bytes. */
+  contentDigest: string;
 }
 
 export async function previewPlugin(source: string, opts?: PluginOptions): Promise<PluginPreview> {
@@ -1341,12 +1377,21 @@ export async function previewPlugin(source: string, opts?: PluginOptions): Promi
       contributes.agents = agents.names;
     }
     opts?.judge?.({ manifest, contributes });
+    const entries = finalFileContents(fetched.root, files);
+    let contentDigest: string;
+    try {
+      contentDigest = digestEntries(entries);
+    } catch (err) {
+      if (err instanceof TreeDigestError) throw new PluginError(400, err.message);
+      throw err;
+    }
     return {
       manifest,
       files: files.names.slice(0, PREVIEW_FILE_LIMIT),
       contributes,
       agentProblems: agents?.problems ?? [],
-      digest: finalDigest(fetched.root, files),
+      digest: legacyFinalDigest(entries),
+      contentDigest,
     };
   } finally {
     fetched.dispose();

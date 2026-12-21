@@ -572,7 +572,7 @@ export class AutomationManager {
 
   private appendLedger(row: AutomationLedgerRow): void {
     try {
-      fs.mkdirSync(path.dirname(this.ledgerFile), { recursive: true });
+      fs.mkdirSync(path.dirname(this.ledgerFile), { recursive: true, mode: 0o700 });
       fs.appendFileSync(this.ledgerFile, `${JSON.stringify(row)}\n`, "utf8");
     } catch {
       // diagnostic ledger write must not break the run
@@ -580,7 +580,7 @@ export class AutomationManager {
   }
 
   private persist(): void {
-    fs.mkdirSync(this.home, { recursive: true });
+    fs.mkdirSync(this.home, { recursive: true, mode: 0o700 });
     atomicWriteJson(this.file, this.items);
   }
 }

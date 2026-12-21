@@ -1,0 +1,137 @@
+{
+  "algorithm": "sha256-tree-v1",
+  "description": "Golden digest vectors for Nexon plugin content. Paths are relative; entries use UTF-8 content strings. Directory vectors hash every regular file under the named fixture folder. Keep this file frozen once reviewed: tests compare both the TypeScript implementation and scripts/validate-plugin.mjs against it.",
+  "vectors": [
+    {
+      "name": "empty-tree",
+      "kind": "entries",
+      "entries": [],
+      "digest": "sha256-tree-v1:938f82d49792fb0eade86b8e59aaf33d1081abeac1177b517b2992b35acc5061"
+    },
+    {
+      "name": "basic-directory",
+      "kind": "directory",
+      "dir": "basic",
+      "digest": "sha256-tree-v1:6f060800f258a6ade632c8dbd5b9475d5940eb7d781b5052658232d5ee99fb9e"
+    },
+    {
+      "name": "nested-directory",
+      "kind": "directory",
+      "dir": "nested",
+      "digest": "sha256-tree-v1:b866c164b913fd55b3c5a7ba3b00b23be5307e0196bb136969d807043172ea81"
+    },
+    {
+      "name": "nested-entries",
+      "kind": "entries",
+      "entries": [
+        { "path": "z.txt", "content": "z\n" },
+        { "path": "a/b/deep.txt", "content": "d\n" }
+      ],
+      "digest": "sha256-tree-v1:3ee00639faf3b44445edff8bcde142cda940e6006a2b16d15f666d7349028ffd"
+    },
+    {
+      "name": "slash-backslash-normalize",
+      "kind": "entries",
+      "entries": [
+        { "path": "a\\b.txt", "content": "one\n" }
+      ],
+      "digest": "sha256-tree-v1:b79204751c0697772c71622bb6e43017adfe74db19781bd083eb1ba91b9e20b3"
+    },
+    {
+      "name": "unicode-nfc",
+      "kind": "entries",
+      "entries": [
+        { "path": "café.txt", "content": "x" }
+      ],
+      "digest": "sha256-tree-v1:b56feef263fe57f7a41bf447375d9c36541b17d70378219ad4f0ad44011a92f0"
+    },
+    {
+      "name": "unicode-nfd-normalizes-to-nfc",
+      "kind": "entries",
+      "entries": [
+        { "path": "cafe\u0301.txt", "content": "x" }
+      ],
+      "digest": "sha256-tree-v1:b56feef263fe57f7a41bf447375d9c36541b17d70378219ad4f0ad44011a92f0"
+    },
+    {
+      "name": "length-prefix-ambiguity-a",
+      "kind": "entries",
+      "entries": [
+        { "path": "a", "content": "bc" }
+      ],
+      "digest": "sha256-tree-v1:79d6a663659f6eb911282b1d281f4b9ce0b14039129670a7ff19996fe43163c4"
+    },
+    {
+      "name": "length-prefix-ambiguity-b",
+      "kind": "entries",
+      "entries": [
+        { "path": "ab", "content": "c" }
+      ],
+      "digest": "sha256-tree-v1:c192e18358395da48545d3663a12d432ddd15a9cd55ab12b25586c88604e7859"
+    },
+    {
+      "name": "reject-case-collision",
+      "kind": "reject",
+      "entries": [
+        { "path": "A.txt", "content": "one" },
+        { "path": "a.txt", "content": "two" }
+      ],
+      "reason": "collide"
+    },
+    {
+      "name": "reject-unicode-case-collision",
+      "kind": "reject",
+      "entries": [
+        { "path": "café.txt", "content": "one" },
+        { "path": "CAFÉ.txt", "content": "two" }
+      ],
+      "reason": "collide"
+    },
+    {
+      "name": "reject-absolute-path",
+      "kind": "reject",
+      "entries": [
+        { "path": "/abs.txt", "content": "x" }
+      ],
+      "reason": "relative"
+    },
+    {
+      "name": "reject-drive-path",
+      "kind": "reject",
+      "entries": [
+        { "path": "C:\\abs.txt", "content": "x" }
+      ],
+      "reason": "relative"
+    },
+    {
+      "name": "reject-parent-segment",
+      "kind": "reject",
+      "entries": [
+        { "path": "a/../b.txt", "content": "x" }
+      ],
+      "reason": "segments"
+    },
+    {
+      "name": "reject-empty-segment",
+      "kind": "reject",
+      "entries": [
+        { "path": "a//b.txt", "content": "x" }
+      ],
+      "reason": "segments"
+    },
+    {
+      "name": "reject-nul",
+      "kind": "reject",
+      "entries": [
+        { "path": "a\u0000b.txt", "content": "x" }
+      ],
+      "reason": "NUL"
+    },
+    {
+      "name": "reject-symlink-entry",
+      "kind": "special",
+      "special": "symlink",
+      "reason": "symbolic link or junction"
+    }
+  ]
+}

@@ -7,11 +7,11 @@ import { getProvider } from "./providers/store.js";
 import { isBuiltinTemplateCommand, isBuiltinTemplateId } from "./team-templates.js";
 import { overlapMessage, workdirOverlapsHome } from "./unattended.js";
 import {
-  atomicWriteJson,
   checkWorkdirPath,
   nexonHome,
   withFileLock,
 } from "./session.js";
+import { readVersionedJson, writeVersionedJson, type StorageSchema } from "./storage-format.js";
 
 /**
  * Agent Teams: a Lead session plus persistent Worker sessions, kept in `<home>/teams.json`.
@@ -202,6 +202,14 @@ export function isTeamWorkerDefaultMode(value: unknown): value is TeamWorkerDefa
 export function teamStorePath(home = nexonHome()): string {
   return path.join(home, "teams.json");
 }
+
+/** teams.json keeps its own data `version` field; `schemaVersion` is storage metadata beside it. */
+const TEAM_STORAGE: StorageSchema<TeamStoreData> = {
+  name: "teams.json",
+  currentVersion: 1,
+  legacyVersion: 0,
+  migrations: [{ from: 0, to: 1, description: "add storage version metadata", migrate: (data) => data }],
+};
 
 export function defaultTeamSettings(): TeamSettings {
   return { ...DEFAULT_TEAM_SETTINGS, enabled_builtin_templates: [...DEFAULT_TEAM_SETTINGS.enabled_builtin_templates] };
@@ -655,24 +663,17 @@ function validTeamReport(value: unknown): value is TeamReport {
  */
 export function readTeamStore(home = nexonHome()): { data: TeamStoreData; error?: string } {
   const file = teamStorePath(home);
-  let raw: string;
-  try {
-    raw = fs.readFileSync(file, "utf8");
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-      return { data: defaultTeamStoreData() };
-    }
-    return {
-      data: defaultTeamStoreData(),
-      error: `teams.json could not be read (${(err as NodeJS.ErrnoException).code ?? "error"})`,
-    };
+  const read = readVersionedJson(file, TEAM_STORAGE);
+  if (read.status === "missing") return { data: defaultTeamStoreData() };
+  if (read.status !== "ok" || read.data === null) {
+    const fallback = read.code === "invalid-json"
+      ? "teams.json is not valid JSON"
+      : read.code === "invalid-shape"
+        ? "teams.json does not hold an object"
+        : `teams.json could not be read (${read.code ?? read.status})`;
+    return { data: defaultTeamStoreData(), error: read.error ?? fallback };
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return { data: defaultTeamStoreData(), error: "teams.json is not valid JSON" };
-  }
+  const parsed = read.data as unknown;
   if (!isRecord(parsed)) {
     return { data: defaultTeamStoreData(), error: "teams.json does not hold an object" };
   }
@@ -723,7 +724,7 @@ export function mutateTeamStore<T>(home: string, fn: (data: TeamStoreData) => T)
     const data = read.data;
     const result = fn(data);
     data.version = TEAM_STORE_VERSION;
-    atomicWriteJson(file, data);
+    writeVersionedJson(file, TEAM_STORAGE, data);
     return result;
   });
 }

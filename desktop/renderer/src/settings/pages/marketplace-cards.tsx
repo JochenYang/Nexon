@@ -118,11 +118,12 @@ export function MarketCard({ entry, source, badges, testId, onOpen, children }: 
       )}
     >
       {onOpen !== undefined ? (
-        <button
+        <Button
           type="button"
+          variant="ghost"
           aria-label={entry.name}
           onClick={onOpen}
-          className="absolute inset-0 rounded-xl   "
+          className="absolute inset-0 h-auto w-auto rounded-xl border-0 p-0 opacity-0"
         />
       ) : null}
       <div className="pointer-events-none flex min-w-0 items-start gap-3">

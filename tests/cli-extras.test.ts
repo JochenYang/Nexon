@@ -182,6 +182,23 @@ test("doctor: a missing settings file fails the config check with a fix", async 
   }
 });
 
+test("doctor: a corrupt session record fails session-storage and names its backup", async () => {
+  const home = tmpHome();
+  try {
+    const badDir = path.join(home, "sessions", "bad-one");
+    fs.mkdirSync(path.join(badDir, "log", "outputs"), { recursive: true });
+    fs.writeFileSync(path.join(badDir, "info.json"), "{ not json", "utf8");
+    const checks = await runDoctor({ home });
+    const storage = checkNamed(checks, "session-storage");
+    assert.equal(storage.ok, false);
+    assert.match(storage.detail, /bad-one/);
+    assert.ok(storage.detail.includes(path.join(badDir, "info.json.corrupt.bak")));
+    assert.ok(storage.fix && storage.fix.includes(".corrupt.bak"));
+  } finally {
+    cleanup(home);
+  }
+});
+
 test("doctor: an unset key variable fails the api-key check with a fix naming the variable", async () => {
   const home = tmpHome();
   const envName = `NEXON_DOCTOR_ABSENT_${process.pid}`;
