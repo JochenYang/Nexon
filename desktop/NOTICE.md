@@ -16,6 +16,9 @@ application. The licence requires this notice: this software uses the MiSans fon
   registry, MIT licensed, and keep their upstream licence headers.
 - The terminal panel renders with `@xterm/xterm` and `@xterm/addon-fit` (MIT licensed, bundled into
   the page).
+- The enhanced search engine bundles **ripgrep** (https://github.com/BurntSushi/ripgrep), dual
+  licensed under MIT or Unlicense; the binaries are unmodified official releases and their licence
+  texts travel in `resources/native-search/`.
 
 ## Third-party provider marks
 

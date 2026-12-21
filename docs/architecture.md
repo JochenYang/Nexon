@@ -30,6 +30,15 @@ format lives in [plugins.md](plugins.md).
   Every path is resolved inside the working directory; `..`, absolute paths and links that leave
   the folder are refused. `browser` drives the desktop app's own browser through a loopback
   bridge; a standalone service has none.
+- `src/tools/native-search.ts` — optional native engines behind the same tools: a bundled,
+  checksum-pinned ripgrep binary answers `grep` for literal patterns and JavaScript-compatible
+  regular expressions (other syntax falls back so semantics match), and `bfs` answers the
+  non-git walk shared by `grep` and `find` on macOS/Linux when installed. They only replace
+  matching/listing; the tools keep their arguments, security checks, output format and fallback
+  to their built-in implementation. `native_search`
+  (Settings → Tools, on by default) is read when a session starts, so a change applies to new or
+  cold-resumed sessions while an open one keeps its setting; Windows `find` always uses the
+  built-in walk.
 - `src/agent.ts` — the one ReAct loop: call model → run tool calls → append results → adopt any
   transcript edit → append the status line → repeat until the model replies without a tool. Also
   `send()` for interactive sessions, `interrupt()`, and mid-turn `steer()`.
@@ -163,6 +172,13 @@ row) — so a later change to the page cannot quietly change what a row says. Th
 the notes that are not messages: a changed tool window, a compaction with the commands and dead
 ends it kept, and a tool result too large for the history, which keeps a receipt and can be read
 back in bounded pieces from the conversation.
+
+The conversation and its side branch draw tool rows and stretches of work through the same
+components (`components/thread-steps.tsx`) and pure wording helpers
+(`lib/step-text.ts`): a folded row reads as what the call was for (a command uses the model's
+`description`), opening it shows the exact `$ command` and full output or diff, and a finished
+stretch summarises how many items were looked at, how many commands ran or files were edited,
+followed by its elapsed time. Thoughts keep their own line and duration.
 
 ### The composer
 
@@ -374,10 +390,15 @@ against accidents, not a security boundary; run untrusted work in a container.
 
 A **plugin** (`plugin.json`) packages MCP servers, skills, commands, agents and hooks so they
 install, switch off and uninstall as one; Settings → Extensions lists a marketplace — a few
-plugins picked from public repositories and a public catalogue — and installs one after showing
+plugins picked from public repositories (each a folder of its repository, including a single
+skill folder whose manifest is generated) and a public catalogue — and installs one after showing
 what it would bring; an installed one is compared with where it came from and offered an update
-when that changed. A plugin adds no new way to run code: its only program is an MCP server. Writing
-one is described in [plugins.md](plugins.md).
+when that changed. Installed translated layouts keep only their final file set: upstream host
+configuration folders and consumed manifest/hooks/MCP files are stripped, license files are kept,
+and Nexon writes its own README alongside the generated manifest (existing installs with old
+upstream leftovers are cleaned on first load; native plugins keep their own README). A plugin adds
+no new way to run code: its only program is an MCP server. Writing one is described in
+[plugins.md](plugins.md).
 
 ## Runtime behaviour
 
@@ -585,7 +606,9 @@ no control characters.
 
 **Prompt caching.** Requests keep the system prompt, tool definitions and transcript as a stable
 prefix; environment, approved-plan and memory context, the goal block and wrap-up notes are
-appended as a per-call tail. The Agent passes `cacheTail` (how many trailing messages are that
+appended as a per-call tail. The tail is rebuilt before each model round, so files written by the
+previous round's tools are reflected in the next request's environment (git status included) while
+staying after the cache breakpoint. The Agent passes `cacheTail` (how many trailing messages are that
 volatile tail) and a stable per-conversation `cacheKey` to the provider. Anthropic Messages uses
 explicit `cache_control`: one breakpoint on the `system` block (caching tools and prompt) and one
 on the last stable history message before the tail; the tail never moves the breakpoint. Chat

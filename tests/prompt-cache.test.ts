@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -48,6 +49,48 @@ test("the agent marks its trailing context message as a per-call cache tail", as
     assert.match(String(sent.at(-1)?.content), /<nexon:environment>/);
     assert.equal(provider.calls[0].opts?.cacheTail, 1, "the context tail is excluded from the explicit cache prefix");
     assert.match(String(provider.calls[0].opts?.cacheKey), /^nexon-[a-f0-9]{24}$/, "the agent passes a stable per-conversation cache key");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("the agent refreshes its trailing environment context between tool rounds", async () => {
+  const root = tmp("nexon-context-refresh-");
+  try {
+    const work = path.join(root, "work");
+    fs.mkdirSync(work, { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: work });
+    let calls: ChatMessage[][] = [];
+    const provider: Provider = {
+      async chat(messages: ChatMessage[]): Promise<ModelReply> {
+        calls = [...calls, structuredClone(messages)];
+        if (calls.length === 1) {
+          return {
+            content: null,
+            toolCalls: [{ id: "w1", name: "write", arguments: { path: "fresh-file.txt", content: "hello\n" } }],
+            usage: { promptTokens: 10, completionTokens: 2, cachedPromptTokens: 0 },
+          };
+        }
+        return { content: "done", toolCalls: [], usage: { promptTokens: 10, completionTokens: 2, cachedPromptTokens: 0 } };
+      },
+    };
+    const agent = new Agent({
+      sessionDir: path.join(root, "session"),
+      task: "create a file",
+      provider,
+      home: path.join(root, "home"),
+      configOverride: { workdir: work, apiBase: "http://127.0.0.1:1/v1", maxTurns: 5, stallThreshold: 0 } as Partial<Config>,
+    });
+    const result = await agent.run();
+    assert.equal(result.status, "done");
+    assert.equal(calls.length, 2);
+    const tailOf = (messages: ChatMessage[]) => String(messages.at(-1)?.content ?? "");
+    const first = tailOf(calls[0]);
+    const second = tailOf(calls[1]);
+    assert.match(first, /<nexon:environment>/);
+    assert.equal(first.includes("fresh-file.txt"), false, "the first request sees the tree before the write");
+    assert.match(second, /<nexon:environment>/);
+    assert.match(second, /fresh-file\.txt/, "the next request sees the file the tool just wrote");
   } finally {
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }

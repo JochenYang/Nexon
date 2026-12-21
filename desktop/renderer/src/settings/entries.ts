@@ -77,6 +77,8 @@ export const SETTINGS_PAGE_TITLE: Record<SettingsPageId, SettingsStringKey> = {
 export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
   ...page("general", "general.tsx", [
     ["cardConversation", ["chat", "对话"]],
+    ["defaultMode", ["permission", "mode", "default", "new conversation", "权限", "模式", "默认"]],
+    ["defaultModeHint", ["permission", "mode", "default", "new conversation", "权限", "模式", "默认"]],
     ["progressUpdates", ["progress", "live", "进度"]],
     ["nextQuestion", ["question", "suggest", "follow-up", "追问"]],
     ["promptPrediction", ["prediction", "predict", "ghost", "tab", "composer", "提示词预测", "补全"]],
@@ -175,6 +177,7 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["cardProviders", ["api", "key", "provider", "模型", "服务商"]],
     ["providersPickAll", ["select", "选择"]],
     ["providersTransfer", ["import", "export", "导入", "导出"]],
+    ["providersImport", ["import", "provider", "导入", "服务商"]],
   ]),
   ...page("subagents", "subagents.tsx", [
     ["cardSubagentInstalled", ["sub-agent", "subagent", "子智能体", "installed", "已安装"]],
@@ -204,6 +207,7 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["teamTemplateCommand", ["team", "template", "command", "alias", "模板", "别名", "调用"]],
     ["teamTemplateDescription", ["team", "template", "description", "模板", "说明"]],
     ["teamTemplateDelete", ["team", "template", "delete", "remove", "模板", "删除"]],
+    ["teamTemplateImport", ["team", "template", "import", "模板", "导入"]],
   ]),
   ...page("memory", "memory.tsx", [
     ["cardMemory", ["memory", "remember", "记忆"]],
@@ -239,6 +243,8 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["toolInlineLimitHint", ["inline", "limit", "bytes", "output", "内联", "上限", "字节"]],
     ["toolInlineLimitAuto", ["inline", "limit", "default", "内联", "上限", "默认"]],
     ["toolWindowCurrent", ["window", "tool", "current", "窗口", "工具", "当前"]],
+    ["nativeSearch", ["enhanced", "native", "search", "grep", "find", "增强", "原生", "搜索"]],
+    ["nativeSearchHint", ["enhanced", "native", "search", "grep", "find", "增强", "原生", "搜索"]],
   ]),
   ...page("skills", "tools.tsx", [
     ["cardSkills", ["skill", "技能"]],
@@ -282,6 +288,10 @@ export const SETTINGS_ENTRIES: readonly SettingsEntry[] = [
     ["sshRemove", ["ssh", "remove", "drop", "移除"], "cardSsh"],
     ["sshVerified", ["ssh", "verified", "confirmed", "已确认"], "cardSsh"],
     ["sshUnverified", ["ssh", "unconfirmed", "尚未确认"], "cardSsh"],
+    ["sshGroup", ["ssh", "group", "分组"], "cardSsh"],
+    ["sshTags", ["ssh", "tag", "tags", "标签"], "cardSsh"],
+    ["sshNote", ["ssh", "note", "remark", "备注"], "cardSsh"],
+    ["sshShell", ["ssh", "shell", "主机", "命令"], "cardSsh"],
   ]),
   ...page("computer", "computer.tsx", [
     ["cardComputer", ["computer", "desktop", "control", "电脑", "桌面"]],

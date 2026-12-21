@@ -2266,7 +2266,20 @@ ipcMain.on("attention", (event) => {
   win.flashFrame(true);
 });
 
-if (SMOKE) app.setPath("userData", fs.mkdtempSync(path.join(os.tmpdir(), "nexon-smoke-")));
+if (SMOKE) {
+  const userData = fs.mkdtempSync(path.join(os.tmpdir(), "nexon-smoke-"));
+  app.setPath("userData", userData);
+  // A smoke run that exercises a conversation can start in a small project folder instead of the
+  // home directory, whose first snapshot would otherwise dominate the run.
+  const folder = process.env.NEXON_DESKTOP_FOLDER;
+  if (folder && isFolder(folder)) {
+    try {
+      fs.writeFileSync(path.join(userData, "state.json"), JSON.stringify({ folder }) + "\n");
+    } catch {
+      // A state that cannot be seeded only leaves the run on the default folder.
+    }
+  }
+}
 // Crash records live under the app's own data directory. The reporter starts before the app is ready so
 // a crash during startup is collected too; `uploadToServer: false` is the whole outbound policy: Nexon
 // never sends a report. The `ignoreSystemCrashHandler` option is set as well, but Electron documents

@@ -16,13 +16,16 @@ import {
   pluginContributions,
   pluginsPath,
   previewPlugin,
+  readPluginManifest,
   removePlugin,
   setPluginEnabled,
   updatePlugin,
   type PluginOptions,
 } from "../src/plugins.js";
+import { readCommunityManifest } from "../src/plugin-upstream.js";
 import { unpackArchive } from "../src/unpack.js";
 import { readHookSpecs } from "../src/hooks.js";
+import { listSkills } from "../src/skills.js";
 import { listSubagents } from "../src/subagents.js";
 
 /** The community plugin layout, in one place so the test sources use one spelling. */
@@ -204,7 +207,12 @@ test("upstream: the community layout translates to capabilities and writes a man
   const clone = cloneFrom(template);
   const preview = await previewPlugin("https://example.test/repo.git", { home, clone });
   assert.deepEqual([...(preview.manifest.capabilities ?? [])].sort(), ["agents", "commands"]);
-  assert.ok(preview.files.includes(COMMUNITY_MANIFEST));
+  // The upstream manifest is translated and not carried into the installed folder; a Nexon README
+  // is generated in its place and the consumed paths are left out of the final file list.
+  assert.equal(preview.files.includes(COMMUNITY_MANIFEST), false);
+  assert.equal(preview.files.includes("README.md"), true);
+  assert.deepEqual(preview.files, ["README.md", "agents/scout.md", "commands/one.md", "plugin.json"]);
+  assert.equal(preview.digest, (await previewPlugin(template, { home })).digest, "the digest covers the final files only");
 
   const installed = await installPlugin("https://example.test/repo.git", {
     home,
@@ -1029,4 +1037,490 @@ test("upstream: a source's revision is read without the caller's git location ov
   } finally {
     process.env.GIT_DIR = saved;
   }
+});
+
+function makeLink(target: string, link: string, kind: "file" | "directory"): boolean {
+  try {
+    fs.symlinkSync(target, link, kind === "directory" ? "junction" : "file");
+    return true;
+  } catch {
+    try {
+      fs.symlinkSync(target, link, kind === "directory" ? "dir" : "file");
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+test("single-skill layout: a repository folder holding one SKILL.md becomes a Nexon plugin", async () => {
+  const { home, cwd } = sandbox();
+  const clone = async (_url: string, dir: string, options: { subdirectory?: string; checkout: boolean }) => {
+    assert.equal(options.subdirectory, "skills/tear");
+    const folder = path.join(dir, "skills", "tear");
+    writeText(path.join(folder, "SKILL.md"), "---\nname: tear\ndescription: Use when testing real apps.\n---\n\n# tear\n");
+    writeText(path.join(folder, "README.md"), "# Old upstream readme\n");
+    writeText(path.join(folder, "UPSTREAM.md"), "# Upstream notes\n");
+    writeText(path.join(folder, "LICENSE"), "MIT License\n");
+    writeText(path.join(folder, "references", "guide.md"), "# Guide\n");
+    writeText(path.join(folder, ".zcode-plugin", "leftover.txt"), "upstream config\n");
+  };
+  const preview = await previewPlugin("https://example.test/tear.git", {
+    home,
+    subdirectory: "skills/tear",
+    clone,
+  });
+  assert.deepEqual(preview.manifest, {
+    name: "tear",
+    version: "0.0.0",
+    description: "Use when testing real apps.",
+    capabilities: ["skills"],
+    skills: ["."],
+  });
+  assert.deepEqual(preview.contributes.skills, ["."]);
+  assert.deepEqual(preview.files, ["LICENSE", "README.md", "SKILL.md", "plugin.json", "references/guide.md"]);
+
+  await installPlugin("https://example.test/tear.git", {
+    home,
+    cwd,
+    subdirectory: "skills/tear",
+    clone,
+    revision: () => ({ ref: "r1", tree: "t1" }),
+    expectDigest: preview.digest,
+  });
+  const target = path.join(home, "plugins", "tear");
+  assert.equal(fs.existsSync(path.join(target, "SKILL.md")), true);
+  assert.equal(fs.existsSync(path.join(target, "LICENSE")), true);
+  assert.equal(fs.existsSync(path.join(target, "references", "guide.md")), true);
+  assert.equal(fs.existsSync(path.join(target, "UPSTREAM.md")), false);
+  assert.equal(fs.existsSync(path.join(target, ".zcode-plugin")), false);
+  const readme = fs.readFileSync(path.join(target, "README.md"), "utf8");
+  assert.ok(readme.includes("# tear"));
+  assert.ok(readme.includes("Version: `0.0.0`"));
+  assert.ok(readme.includes("Installed in: `~/.nexon/plugins/tear/`"));
+  assert.ok(readme.includes("Skills: `.`"));
+  assert.ok(readme.includes("Settings → Extensions"));
+  assert.equal(readme.includes("Old upstream readme"), false);
+
+  setPluginEnabled("tear", true, { home, cwd });
+  const skills = listSkills({ home, cwd, includeBuiltin: false }).filter((skill) => skill.source === "plugin");
+  assert.deepEqual(skills.map((skill) => skill.name), ["tear"]);
+  assert.equal(skills[0]?.source, "plugin");
+  assert.equal(skills[0]?.error, undefined);
+});
+
+test("single-skill layout: a repository root with skills/<name>/SKILL.md maps that skill folder", async () => {
+  const { root, home } = sandbox();
+  const source = path.join(root, "single-repo");
+  writeText(path.join(source, "skills", "tear", "SKILL.md"), "---\nname: tear\ndescription: Repo-root single skill.\n---\nBody.\n");
+  writeText(path.join(source, "README.md"), "# Old repo readme\n");
+  writeText(path.join(source, "UPSTREAM.md"), "# Old upstream\n");
+  writeText(path.join(source, "LICENSE"), "MIT\n");
+  writeText(path.join(source, "package.json"), "{}\n");
+
+  const preview = await previewPlugin(source, { home });
+  assert.deepEqual(preview.manifest.skills, ["skills/tear"]);
+  assert.deepEqual(preview.manifest.capabilities, ["skills"]);
+  assert.deepEqual(preview.files, [
+    "LICENSE",
+    "README.md",
+    "package.json",
+    "plugin.json",
+    "skills/tear/SKILL.md",
+  ]);
+
+  await installPlugin(source, { home, expectDigest: preview.digest });
+  const target = path.join(home, "plugins", "tear");
+  assert.equal(fs.existsSync(path.join(target, "skills", "tear", "SKILL.md")), true);
+  assert.equal(fs.existsSync(path.join(target, "UPSTREAM.md")), false);
+  const readme = fs.readFileSync(path.join(target, "README.md"), "utf8");
+  assert.ok(readme.includes("Skills: `skills/tear`"));
+  assert.equal(readme.includes("Old repo readme"), false);
+
+  setPluginEnabled("tear", true, { home });
+  assert.deepEqual(
+    listSkills({ home, includeBuiltin: false })
+      .filter((skill) => skill.source === "plugin")
+      .map((skill) => skill.name),
+    ["tear"],
+  );
+});
+
+test("single-skill layout: unsupported surfaces and multiple skills are refused by name", async () => {
+  const cases: Array<{ label: string; keyword: string; setup: (dir: string) => void }> = [
+    {
+      label: "an MCP configuration",
+      keyword: ".mcp.json",
+      setup: (dir) => {
+        writeText(path.join(dir, "SKILL.md"), "---\nname: bad\ndescription: Bad.\n---\n");
+        writeJson(path.join(dir, ".mcp.json"), { mcpServers: { echo: { command: "node" } } });
+      },
+    },
+    {
+      label: "a hooks folder",
+      keyword: "hooks",
+      setup: (dir) => {
+        writeText(path.join(dir, "SKILL.md"), "---\nname: bad\ndescription: Bad.\n---\n");
+        writeJson(path.join(dir, "hooks", "hooks.json"), {
+          hooks: { SessionStart: [{ hooks: [{ type: "command", command: "echo no" }] }] },
+        });
+      },
+    },
+    {
+      label: "a commands folder",
+      keyword: "commands",
+      setup: (dir) => {
+        writeText(path.join(dir, "SKILL.md"), "---\nname: bad\ndescription: Bad.\n---\n");
+        writeText(path.join(dir, "commands", "run.md"), "# run\n");
+      },
+    },
+    {
+      label: "an agents folder",
+      keyword: "agents",
+      setup: (dir) => {
+        writeText(path.join(dir, "SKILL.md"), "---\nname: bad\ndescription: Bad.\n---\n");
+        writeText(path.join(dir, "agents", "one.md"), "---\nname: one\ndescription: One.\n---\n");
+      },
+    },
+    {
+      label: "more than one skill folder",
+      keyword: "more than one",
+      setup: (dir) => {
+        writeText(path.join(dir, "skills", "one", "SKILL.md"), "---\nname: one\ndescription: One.\n---\n");
+        writeText(path.join(dir, "skills", "two", "SKILL.md"), "---\nname: two\ndescription: Two.\n---\n");
+      },
+    },
+  ];
+  for (const { label, keyword, setup } of cases) {
+    const { root, home } = sandbox();
+    const source = path.join(root, "source");
+    setup(source);
+    await rejectsWith(previewPlugin(source, { home }), 400, keyword);
+    await rejectsWith(installPlugin(source, { home }), 400, keyword);
+    assert.equal(fs.existsSync(path.join(home, "plugins")), false, `${label}: nothing was installed`);
+  }
+});
+
+test("translated install: upstream config and docs are stripped, licenses and references are kept", async () => {
+  const { root, home } = sandbox();
+  const template = path.join(root, "template");
+  writeCommunityPlugin(template, {
+    name: "cleaned",
+    version: "2.0.0",
+    description: "A cleaned plugin",
+    skills: ["skills"],
+    commands: ["commands"],
+  }, {
+    "skills/one/SKILL.md": "---\nname: one\ndescription: One skill.\n---\nBody.\n",
+    "skills/one/README.md": "nested skill readme\n",
+    "skills/one/references/guide.md": "# Reference guide\n",
+    "skills/one/LICENSE": "nested license\n",
+    "commands/run.md": "---\ndescription: Run.\n---\nRun.\n",
+    "LICENSE": "root license\n",
+    "COPYING": "copying terms\n",
+    "README.md": "# Old upstream readme\n",
+    "README.zh-CN.md": "# 旧的上游说明\n",
+    "UPSTREAM.md": "# Upstream\n",
+    "notes/user.txt": "user data\n",
+  });
+  writeJson(path.join(template, ".mcp.json"), {
+    mcpServers: { echo: { command: "node", args: ["server.js"], enabled: false } },
+  });
+  writeJson(path.join(template, "hooks", "hooks.json"), {
+    hooks: { SessionStart: [{ hooks: [{ type: "command", command: "echo started" }] }] },
+  });
+  const clone = cloneFrom(template);
+  const preview = await previewPlugin("https://example.test/cleaned.git", { home, clone });
+  assert.deepEqual([...(preview.manifest.capabilities ?? [])].sort(), ["commands", "hooks", "mcp", "skills"]);
+  assert.deepEqual(preview.contributes.hooks, ["hooks.json"]);
+  assert.deepEqual(preview.contributes.mcpServers, ["echo"]);
+  assert.deepEqual(preview.contributes.skills, ["skills"]);
+  assert.deepEqual(preview.contributes.commands, ["commands"]);
+  for (const removed of [".claude-plugin/plugin.json", ".mcp.json", "hooks/hooks.json", "README.zh-CN.md", "UPSTREAM.md"]) {
+    assert.equal(preview.files.includes(removed), false, `${removed} is not installed`);
+  }
+  for (const kept of ["LICENSE", "COPYING", "README.md", "commands/run.md", "hooks.json", "plugin.json", "notes/user.txt", "skills/one/LICENSE", "skills/one/README.md", "skills/one/SKILL.md", "skills/one/references/guide.md"]) {
+    assert.equal(preview.files.includes(kept), true, `${kept} is installed`);
+  }
+
+  await installPlugin("https://example.test/cleaned.git", {
+    home,
+    clone,
+    revision: () => ({ ref: "r1", tree: "t1" }),
+    expectDigest: preview.digest,
+  });
+  const target = path.join(home, "plugins", "cleaned");
+  assert.equal(fs.existsSync(path.join(target, ".claude-plugin")), false);
+  assert.equal(fs.existsSync(path.join(target, ".mcp.json")), false);
+  assert.equal(fs.existsSync(path.join(target, "hooks", "hooks.json")), false);
+  assert.equal(fs.existsSync(path.join(target, "UPSTREAM.md")), false);
+  assert.equal(fs.existsSync(path.join(target, "README.zh-CN.md")), false);
+  assert.equal(fs.readFileSync(path.join(target, "LICENSE"), "utf8"), "root license\n");
+  assert.equal(fs.readFileSync(path.join(target, "COPYING"), "utf8"), "copying terms\n");
+  assert.equal(fs.readFileSync(path.join(target, "skills", "one", "LICENSE"), "utf8"), "nested license\n");
+  assert.equal(fs.readFileSync(path.join(target, "skills", "one", "README.md"), "utf8"), "nested skill readme\n");
+  assert.equal(fs.readFileSync(path.join(target, "skills", "one", "references", "guide.md"), "utf8"), "# Reference guide\n");
+  assert.equal(fs.readFileSync(path.join(target, "notes", "user.txt"), "utf8"), "user data\n");
+  const readme = fs.readFileSync(path.join(target, "README.md"), "utf8");
+  assert.ok(readme.includes("# cleaned"));
+  assert.ok(readme.includes("Version: `2.0.0`"));
+  assert.ok(readme.includes("Skills: `skills`"));
+  assert.ok(readme.includes("Commands: `commands`"));
+  assert.ok(readme.includes("MCP servers: `echo`"));
+  assert.ok(readme.includes("Hooks: `hooks.json`"));
+  assert.equal(readme.includes("Old upstream readme"), false);
+});
+
+test("native plugin: only clear upstream residue is removed and the author's README is kept", async () => {
+  const { root, home } = sandbox();
+  const source = path.join(root, "native");
+  writeNativePlugin(source, { name: "native", version: "1.0.0", description: "Author plugin", skills: ["skills"] }, {
+    "README.md": "# Author README\n",
+    "UPSTREAM.md": "# Upstream notes\n",
+    "skills/SKILL.md": "---\nname: s\ndescription: d\n---\nBody.\n",
+  });
+  writeJson(path.join(source, ".claude-plugin", "plugin.json"), {
+    name: "native",
+    version: "0.0.0",
+    description: "A different layout's manifest",
+  });
+  writeText(path.join(source, ".zcode-plugin", "notes.txt"), "residue\n");
+
+  const preview = await previewPlugin(source, { home });
+  assert.deepEqual(preview.files, ["README.md", "plugin.json", "skills/SKILL.md"]);
+  assert.equal(preview.files.includes("UPSTREAM.md"), false);
+  await installPlugin(source, { home, expectDigest: preview.digest });
+  const target = path.join(home, "plugins", "native");
+  assert.equal(fs.readFileSync(path.join(target, "README.md"), "utf8"), "# Author README\n");
+  assert.equal(fs.existsSync(path.join(target, ".claude-plugin")), false);
+  assert.equal(fs.existsSync(path.join(target, ".zcode-plugin")), false);
+  assert.equal(fs.existsSync(path.join(target, "UPSTREAM.md")), false);
+  assert.deepEqual(readPluginManifest(target), {
+    name: "native",
+    version: "1.0.0",
+    description: "Author plugin",
+    skills: ["skills"],
+  });
+});
+
+test("translated cleanup does not bypass symlink or size refusals", async (t) => {
+  const { root, home } = sandbox();
+  const outside = path.join(root, "outside");
+  writeText(path.join(outside, "secret.txt"), "secret");
+  const linked = path.join(root, "linked");
+  writeCommunityPlugin(linked, { name: "linked", version: "1.0.0" });
+  if (!makeLink(outside, path.join(linked, ".claude-plugin", "link"), "directory")) {
+    t.skip("this account cannot create directory links");
+    return;
+  }
+  await rejectsWith(previewPlugin(linked, { home }), 400, "symlink");
+  await rejectsWith(installPlugin(linked, { home }), 400, "symlink");
+  assert.equal(fs.existsSync(path.join(home, "plugins")), false);
+
+  const big = path.join(root, "big");
+  writeCommunityPlugin(big, { name: "big", version: "1.0.0" });
+  writeText(path.join(big, ".claude-plugin", "huge.bin"), "x".repeat(300));
+  await rejectsWith(
+    previewPlugin(big, { home, limits: { maxFileBytes: 100 } }),
+    400,
+    "larger than 100",
+  );
+});
+
+test("legacy install migration cleans upstream remnants and writes the Nexon README and manifest", () => {
+  const { home, cwd } = sandbox();
+  const legacy = path.join(home, "plugins", "legacy");
+  writeJson(path.join(legacy, "plugin.json"), {
+    name: "legacy",
+    version: "1.0.0",
+    description: "Legacy plugin",
+    capabilities: ["skills"],
+    skills: ["skills"],
+  });
+  writeText(path.join(legacy, "skills", "one", "SKILL.md"), "---\nname: one\ndescription: One.\n---\nBody.\n");
+  writeText(path.join(legacy, "skills", "one", "references", "guide.md"), "# Guide\n");
+  writeText(path.join(legacy, "skills", "one", "LICENSE"), "nested license\n");
+  writeText(path.join(legacy, "LICENSE"), "root license\n");
+  writeText(path.join(legacy, "README.md"), "# Old upstream readme\n");
+  writeText(path.join(legacy, "UPSTREAM.md"), "# Upstream\n");
+  writeText(path.join(legacy, "notes.txt"), "keep me\n");
+  writeJson(path.join(legacy, ".claude-plugin", "plugin.json"), {
+    name: "legacy",
+    version: "1.0.0",
+    description: "Legacy plugin",
+    skills: ["skills"],
+  });
+  writeJson(path.join(legacy, ".zcode-plugin", "plugin.json"), {
+    name: "legacy",
+    version: "1.0.0",
+    description: "Legacy plugin",
+    skills: ["skills"],
+  });
+
+  const second = path.join(home, "plugins", "second");
+  writeJson(path.join(second, "plugin.json"), {
+    name: "second",
+    version: "0.0.0",
+    description: "Second legacy plugin",
+    capabilities: ["skills"],
+    skills: ["skills"],
+  });
+  writeText(path.join(second, "skills", "two", "SKILL.md"), "---\nname: two\ndescription: Two.\n---\n");
+  writeText(path.join(second, "README.md"), "# Second old readme\n");
+  writeJson(path.join(second, ".zcode-plugin", "plugin.json"), {
+    name: "second",
+    version: "0.0.0",
+    description: "Second legacy plugin",
+    skills: ["skills"],
+  });
+
+  const stateFile = pluginsPath(home);
+  writeJson(stateFile, {
+    legacy: { enabled: false, source: "https://example.test/legacy.git" },
+    second: { enabled: true, source: "https://example.test/second.git" },
+  });
+  const stateBefore = fs.readFileSync(stateFile, "utf8");
+
+  const listed = listPlugins({ home, cwd });
+  const legacyRow = listed.find((plugin) => plugin.name === "legacy");
+  const secondRow = listed.find((plugin) => plugin.name === "second");
+  assert.equal(legacyRow?.blocked, undefined);
+  assert.equal(legacyRow?.enabled, false);
+  assert.equal(legacyRow?.version, "1.0.0");
+  assert.equal(secondRow?.blocked, undefined);
+  assert.equal(secondRow?.enabled, true);
+  assert.equal(secondRow?.version, "0.0.0");
+  assert.equal(fs.readFileSync(stateFile, "utf8"), stateBefore, "migration does not rewrite plugin state");
+
+  for (const dir of [legacy, second]) {
+    assert.equal(fs.existsSync(path.join(dir, ".claude-plugin")), false);
+    assert.equal(fs.existsSync(path.join(dir, ".zcode-plugin")), false);
+    assert.equal(fs.existsSync(path.join(dir, "UPSTREAM.md")), false);
+  }
+  const readme = fs.readFileSync(path.join(legacy, "README.md"), "utf8");
+  assert.ok(readme.includes("# legacy"));
+  assert.ok(readme.includes("Skills: `skills`"));
+  assert.equal(readme.includes("Old upstream readme"), false);
+  assert.equal(fs.readFileSync(path.join(legacy, "LICENSE"), "utf8"), "root license\n");
+  assert.equal(fs.readFileSync(path.join(legacy, "skills", "one", "LICENSE"), "utf8"), "nested license\n");
+  assert.equal(fs.readFileSync(path.join(legacy, "skills", "one", "references", "guide.md"), "utf8"), "# Guide\n");
+  assert.equal(fs.readFileSync(path.join(legacy, "notes.txt"), "utf8"), "keep me\n");
+  const secondReadme = fs.readFileSync(path.join(second, "README.md"), "utf8");
+  assert.ok(secondReadme.includes("# second"));
+  assert.equal(secondReadme.includes("Second old readme"), false);
+
+  // A second load sees no remnant and changes nothing.
+  const readmeBefore = fs.readFileSync(path.join(legacy, "README.md"), "utf8");
+  const again = listPlugins({ home, cwd });
+  assert.deepEqual(again.map((plugin) => plugin.name).sort(), ["legacy", "second"]);
+  assert.equal(fs.readFileSync(path.join(legacy, "README.md"), "utf8"), readmeBefore);
+  assert.deepEqual(fs.readdirSync(legacy).filter((name) => name.includes(".tmp")), []);
+});
+
+test("legacy migration keeps a native plugin's README and survives an unreadable layout", () => {
+  const { home, cwd } = sandbox();
+  const nativeDir = path.join(home, "plugins", "native-kept");
+  writeNativePlugin(nativeDir, { name: "native-kept", version: "1.0.0", description: "Mine", skills: ["skills"] }, {
+    "README.md": "# My own readme\n",
+    "skills/SKILL.md": "---\nname: s\ndescription: d\n---\n",
+    "UPSTREAM.md": "# Upstream\n",
+  });
+  writeJson(path.join(nativeDir, ".zcode-plugin", "plugin.json"), {
+    name: "native-kept",
+    version: "0.0.0",
+    description: "A different manifest",
+  });
+
+  const brokenDir = path.join(home, "plugins", "still-usable");
+  writeNativePlugin(brokenDir, { name: "still-usable", version: "1.0.0", description: "Works", skills: ["skills"] }, {
+    "README.md": "# Author readme\n",
+    "skills/SKILL.md": "---\nname: s\ndescription: d\n---\n",
+    "UPSTREAM.md": "# Upstream\n",
+  });
+  writeText(path.join(brokenDir, ".claude-plugin", "plugin.json"), "{not json");
+  writeJson(pluginsPath(home), {
+    "native-kept": { enabled: false, source: "https://example.test/native.git" },
+    "still-usable": { enabled: true, source: "https://example.test/broken.git" },
+  });
+
+  const listed = listPlugins({ home, cwd });
+  const nativeRow = listed.find((plugin) => plugin.name === "native-kept");
+  const brokenRow = listed.find((plugin) => plugin.name === "still-usable");
+  assert.equal(nativeRow?.blocked, undefined);
+  assert.equal(nativeRow?.enabled, false);
+  assert.equal(brokenRow?.blocked, undefined);
+  assert.equal(brokenRow?.enabled, true);
+  assert.equal(fs.readFileSync(path.join(nativeDir, "README.md"), "utf8"), "# My own readme\n");
+  assert.equal(fs.readFileSync(path.join(brokenDir, "README.md"), "utf8"), "# Author readme\n");
+  assert.equal(fs.existsSync(path.join(nativeDir, ".zcode-plugin")), false);
+  assert.equal(fs.existsSync(path.join(brokenDir, ".claude-plugin")), false);
+  assert.equal(fs.existsSync(path.join(nativeDir, "UPSTREAM.md")), false);
+  assert.equal(fs.existsSync(path.join(brokenDir, "UPSTREAM.md")), false);
+  assert.equal(fs.readFileSync(path.join(nativeDir, "README.md"), "utf8").includes("Installed in"), false);
+});
+
+test("legacy migration skips interrupted update backup folders", () => {
+  const { home, cwd } = sandbox();
+  const backup = path.join(home, "plugins", ".staging-old-backup");
+  writeJson(path.join(backup, "plugin.json"), {
+    name: "backup",
+    version: "1.0.0",
+    description: "Backup",
+    capabilities: ["skills"],
+    skills: ["skills"],
+  });
+  writeText(path.join(backup, "skills", "one", "SKILL.md"), "---\nname: one\ndescription: One.\n---\n");
+  writeText(path.join(backup, "README.md"), "# Backup readme\n");
+  writeText(path.join(backup, "UPSTREAM.md"), "# Upstream\n");
+  writeJson(path.join(backup, ".claude-plugin", "plugin.json"), { name: "backup", version: "0.0.0" });
+  listPlugins({ home, cwd });
+  assert.equal(fs.existsSync(path.join(backup, ".claude-plugin", "plugin.json")), true);
+  assert.equal(fs.existsSync(path.join(backup, "UPSTREAM.md")), true);
+  assert.equal(fs.readFileSync(path.join(backup, "README.md"), "utf8"), "# Backup readme\n");
+});
+
+test("a native manifest may not point at files inside the stripped upstream host folders", async () => {
+  const { root, home } = sandbox();
+  const source = path.join(root, "native-ref");
+  writeNativePlugin(source, {
+    name: "native-ref",
+    version: "1.0.0",
+    description: "References upstream config",
+    capabilities: ["hooks"],
+    hooks: [".claude-plugin/hooks.json"],
+  }, {
+    ".claude-plugin/hooks.json": JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: "command", command: "echo hi" }] }] } }),
+  });
+  await rejectsWith(previewPlugin(source, { home }), 400, "upstream host configuration folder");
+});
+
+test("legacy migration removes only regular upstream docs, never a folder sharing a doc name", () => {
+  const { home, cwd } = sandbox();
+  const legacy = path.join(home, "plugins", "folder-doc");
+  writeJson(path.join(legacy, ".claude-plugin", "plugin.json"), {
+    name: "folder-doc",
+    version: "1.0.0",
+    description: "Has folders with doc names",
+    skills: ["skills"],
+  });
+  writeText(path.join(legacy, "skills", "one", "SKILL.md"), "---\nname: one\ndescription: One.\n---\n");
+  writeText(path.join(legacy, "README.zh-CN.md", "keep.txt"), "user files\n");
+  const translation = readCommunityManifest(legacy, PLUGIN_LIMITS);
+  assert.ok(translation);
+  writeJson(path.join(legacy, "plugin.json"), translation.manifest);
+
+  const nativeDir = path.join(home, "plugins", "folder-upstream");
+  writeNativePlugin(nativeDir, { name: "folder-upstream", version: "1.0.0", description: "Native", skills: ["skills"] }, {
+    "skills/one/SKILL.md": "---\nname: one\ndescription: One.\n---\n",
+    "UPSTREAM.md/keep.txt": "user files\n",
+  });
+  writeJson(path.join(nativeDir, ".zcode-plugin", "plugin.json"), { name: "old", version: "0.0.0" });
+
+  const listed = listPlugins({ home, cwd });
+  assert.ok(listed.find((plugin) => plugin.name === "folder-doc"));
+  assert.ok(listed.find((plugin) => plugin.name === "folder-upstream"));
+  assert.equal(fs.readFileSync(path.join(legacy, "README.zh-CN.md", "keep.txt"), "utf8"), "user files\n");
+  assert.equal(fs.existsSync(path.join(legacy, ".claude-plugin")), false);
+  assert.equal(fs.readFileSync(path.join(nativeDir, "UPSTREAM.md", "keep.txt"), "utf8"), "user files\n");
+  assert.equal(fs.existsSync(path.join(nativeDir, ".zcode-plugin")), false);
 });

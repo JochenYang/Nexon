@@ -321,6 +321,47 @@ test("marketplace api: a pick that is a whole repository is read from its root, 
   }
 });
 
+test("marketplace api: a single-skill pick previews and installs from its folder with a generated manifest and README", async () => {
+  const { home, cwd } = sandbox();
+  const upstream = fakeUpstream();
+  const pick: MarketplaceEntry = {
+    id: "tear",
+    description: "A single-skill pick.",
+    category: "developer-tools",
+    surfaces: ["skills"],
+    segment: "public",
+    source: { kind: "git", repo: "https://example.test/owner/tear.git", path: "skills/tear" },
+  };
+  const env = await start(home, cwd, upstream, undefined, [pick], async (_url, dir) => {
+    const folder = path.join(dir, "skills", "tear");
+    writeText(path.join(folder, "SKILL.md"), "---\nname: tear\ndescription: Single skill.\n---\n\nBody.\n");
+    writeText(path.join(folder, "README.md"), "# Old upstream readme\n");
+  });
+  try {
+    const preview = await env.call("POST", "/api/plugins/marketplace/preview", { id: "tear" });
+    assert.equal(preview.status, 200, String(preview.body.error ?? ""));
+    assert.equal((preview.body.manifest as Record<string, unknown>).name, "tear");
+    assert.deepEqual((preview.body.manifest as Record<string, unknown>).skills, ["."]);
+    assert.deepEqual(preview.body.files, ["README.md", "SKILL.md", "plugin.json"]);
+    assert.deepEqual((preview.body.contributes as Record<string, unknown>).skills, ["."]);
+    assert.equal(fs.existsSync(path.join(home, "plugins", "tear")), false);
+
+    const installed = await env.call("POST", "/api/plugins/marketplace/install", {
+      id: "tear",
+      digest: String(preview.body.digest),
+    });
+    assert.equal(installed.status, 200, String(installed.body.error ?? ""));
+    assert.deepEqual(installed.body, { name: "tear", installed: true, updated: false });
+    const target = path.join(home, "plugins", "tear");
+    assert.equal(fs.existsSync(path.join(target, "SKILL.md")), true);
+    assert.equal(fs.readFileSync(path.join(target, "README.md"), "utf8").includes("Installed in: `~/.nexon/plugins/tear/`"), true);
+    assert.equal(fs.readFileSync(path.join(target, "README.md"), "utf8").includes("Old upstream readme"), false);
+    assert.equal(stateOf(home).tear.source, pick.source.kind === "git" ? pick.source.repo : "");
+  } finally {
+    env.close();
+  }
+});
+
 test("marketplace api: a pick whose source now offers a part its entry does not list is refused", async () => {
   const { home, cwd } = sandbox();
   const upstream = fakeUpstream();

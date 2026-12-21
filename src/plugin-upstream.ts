@@ -10,7 +10,8 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { PluginError, isRelativeInside, validateManifest } from "./plugins.js";
+import { parseFrontmatter } from "./frontmatter.js";
+import { PluginError, isPluginName, isRelativeInside, validateManifest } from "./plugins.js";
 import type { PluginLimits, PluginManifest } from "./plugins.js";
 
 /** The first layout's manifest, relative to the plugin folder. */
@@ -29,13 +30,18 @@ const MAX_HOOK_TIMEOUT_MS = 10 * 60_000;
 /** A file the translation must write at the installed folder's root. */
 export interface GeneratedFile {
   name: string;
-  data: unknown;
+  /** JSON data written with two-space indentation and a trailing newline. */
+  data?: unknown;
+  /** Exact text written as is. */
+  text?: string;
 }
 
 /** The host manifest plus the files that make the source's parts readable natively. */
 export interface TranslatedPlugin {
   manifest: PluginManifest;
   generated: GeneratedFile[];
+  /** Source-relative paths consumed by the translation and not kept in the installed plugin. */
+  excluded: string[];
 }
 
 /** Layout-only keys this host does not implement, with the reason each refusal names. */
@@ -80,6 +86,13 @@ function layoutRefusal(reason: string): PluginError {
   return new PluginError(
     400,
     `community plugin layout: ${reason} are not supported by this host; the plugin was not installed`,
+  );
+}
+
+function singleSkillRefusal(reason: string): PluginError {
+  return new PluginError(
+    400,
+    `single-skill plugin layout: ${reason} are not supported by this host; the plugin was not installed`,
   );
 }
 
@@ -207,6 +220,96 @@ function readLayoutObject(file: string, limits: PluginLimits, label: string): Re
   }
   if (!isRecord(raw)) throw new PluginError(400, `${label}: must be a JSON object`);
   return raw;
+}
+
+/** A source text file inside the layout, capped by the install's per-file bound. */
+function readSourceText(file: string, limits: PluginLimits, label: string): string {
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(file);
+  } catch (err) {
+    throw new PluginError(400, `${label}: cannot read: ${errorMessage(err)}`);
+  }
+  if (!stat.isFile()) throw new PluginError(400, `${label}: not a regular file`);
+  if (stat.size > limits.maxFileBytes) {
+    throw new PluginError(400, `${label}: larger than ${limits.maxFileBytes} bytes`);
+  }
+  try {
+    return fs.readFileSync(file, "utf8");
+  } catch (err) {
+    throw new PluginError(400, `${label}: cannot read: ${errorMessage(err)}`);
+  }
+}
+
+/** Skill folders under `skills/` that carry a regular `SKILL.md`, in sorted name order. */
+function skillFoldersWithSkill(dir: string): string[] {
+  const skills = path.join(dir, "skills");
+  if (!isDirectory(skills)) return [];
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(skills, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  const found: string[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    if (isFile(path.join(skills, entry.name, "SKILL.md"))) found.push(entry.name);
+  }
+  return found;
+}
+
+/** A conventional plugin surface a single-skill source cannot map without a manifest. */
+function singleSkillUnsupported(dir: string): string | null {
+  if (isFile(path.join(dir, ".mcp.json"))) return "an MCP configuration (.mcp.json file)";
+  if (isFile(path.join(dir, "hooks.json")) || isFile(path.join(dir, "hooks", "hooks.json"))) {
+    return "a hook configuration (hooks.json file)";
+  }
+  if (isDirectory(path.join(dir, "commands"))) return "a commands/ folder";
+  if (isDirectory(path.join(dir, "agents"))) return "an agents/ folder";
+  if (isDirectory(path.join(dir, "hooks"))) return "a hooks/ folder";
+  return null;
+}
+
+function inlinePaths(values: readonly string[]): string {
+  return values.map((value) => `\`${value}\``).join(", ");
+}
+
+/**
+ * The README written for a translated plugin's installed folder. It names what was installed and
+ * how to manage it here; the source layout's own root documentation is not carried over.
+ */
+function pluginReadme(manifest: PluginManifest): string {
+  const lines: string[] = [`# ${manifest.name}`, ""];
+  const description = manifest.description?.trim();
+  if (description) lines.push(description, "");
+  lines.push(
+    `- Version: \`${manifest.version}\``,
+    `- Installed in: \`~/.nexon/plugins/${manifest.name}/\``,
+    "",
+    "This folder is installed and managed by Nexon. An update replaces its files from the source it came from.",
+    "",
+    "## What it provides",
+    "",
+  );
+  const parts: string[] = [];
+  const servers = Object.keys(manifest.mcpServers ?? {});
+  if (servers.length > 0) parts.push(`- MCP servers: ${inlinePaths(servers)}`);
+  if (manifest.skills?.length) parts.push(`- Skills: ${inlinePaths(manifest.skills)}`);
+  if (manifest.commands?.length) parts.push(`- Commands: ${inlinePaths(manifest.commands)}`);
+  if (manifest.agents?.length) parts.push(`- Agents: ${inlinePaths(manifest.agents)}`);
+  if (manifest.hooks?.length) parts.push(`- Hooks: ${inlinePaths(manifest.hooks)}`);
+  if (parts.length === 0) parts.push("- No extension points are declared.");
+  lines.push(
+    ...parts,
+    "",
+    "## Using this plugin",
+    "",
+    "Open Settings → Extensions to switch it on or off or remove it; a plugin installed from the marketplace can also be updated there. Changes take effect without restarting Nexon: open conversations reload the plugin's contributions when it changes.",
+    "",
+  );
+  return lines.join("\n");
 }
 
 /** The manifest of whichever layout the source carries; the first layout wins when both exist. */
@@ -376,14 +479,15 @@ function translatedHookEvents(events: Record<string, unknown>): Record<string, A
 /**
  * The source's hooks, from the manifest's `hooks` (a path or an event map) or `hooks/hooks.json`.
  * Only the events this host runs are accepted; any other event is refused by name rather than
- * silently dropped.
+ * silently dropped. `source` is the upstream hooks file the translation consumed, if any.
  */
 function translatedHooks(
   dir: string,
   raw: Record<string, unknown>,
   limits: PluginLimits,
-): Record<string, Array<Record<string, unknown>>> | null {
+): { hooks: Record<string, Array<Record<string, unknown>>>; source: string | null } | null {
   let events: unknown;
+  let source: string | null = null;
   if (raw.hooks !== undefined) {
     if (typeof raw.hooks === "string") {
       if (!isRelativeInside(raw.hooks)) {
@@ -394,6 +498,7 @@ function translatedHooks(
         throw new PluginError(400, `community plugin layout: hooks file ${JSON.stringify(raw.hooks)} was not found`);
       }
       events = readLayoutObject(file, limits, "community plugin layout: hooks file").hooks;
+      source = path.posix.normalize(raw.hooks.replace(/\\/g, "/"));
     } else if (isRecord(raw.hooks)) {
       // The manifest may carry the event map itself or wrap it the way the hooks file does.
       events = isRecord(raw.hooks.hooks) ? raw.hooks.hooks : raw.hooks;
@@ -404,11 +509,12 @@ function translatedHooks(
     const file = path.join(dir, "hooks", "hooks.json");
     if (!isFile(file)) return null;
     events = readLayoutObject(file, limits, "community plugin layout: hooks/hooks.json").hooks;
+    source = "hooks/hooks.json";
   }
   if (!isRecord(events)) {
     throw new PluginError(400, "community plugin layout: hooks must be an object keyed by event");
   }
-  return translatedHookEvents(events);
+  return { hooks: translatedHookEvents(events), source };
 }
 
 /**
@@ -471,8 +577,87 @@ export function readCommunityManifest(dir: string, limits: PluginLimits): Transl
   // Only the surfaces that were found: a plugin offering nothing still installs, but does not
   // claim every surface the host has.
   manifest.capabilities = capabilities;
+  const validated = validateManifest(manifest);
 
-  const generated: GeneratedFile[] = [{ name: "plugin.json", data: manifest }];
-  if (hooks !== null) generated.push({ name: "hooks.json", data: { hooks } });
-  return { manifest: validateManifest(manifest), generated };
+  const generated: GeneratedFile[] = [{ name: "plugin.json", data: validated }];
+  if (hooks !== null) generated.push({ name: "hooks.json", data: { hooks: hooks.hooks } });
+  generated.push({ name: "README.md", text: pluginReadme(validated) });
+
+  // The upstream manifest and hooks/MCP configuration are consumed by the translation; the
+  // installed folder keeps only what Nexon reads plus the generated files above.
+  const excluded: string[] = [];
+  if (hooks?.source) excluded.push(hooks.source);
+  if (
+    hooks?.source !== "hooks/hooks.json" &&
+    isFile(path.join(dir, "hooks", "hooks.json")) &&
+    !excluded.includes("hooks/hooks.json")
+  ) {
+    excluded.push("hooks/hooks.json");
+  }
+  if (isFile(path.join(dir, ".mcp.json"))) excluded.push(".mcp.json");
+  return { manifest: validated, generated, excluded };
+}
+
+/**
+ * The host manifest for a single-skill source: no native manifest and none of the community
+ * layouts, but a `SKILL.md` at the source root or under one `skills/<name>/` folder. Its
+ * generated manifest maps that folder as the plugin's one skill.
+ */
+export function readSingleSkillManifest(dir: string, limits: PluginLimits): TranslatedPlugin | null {
+  const hasRootSkill = isFile(path.join(dir, "SKILL.md"));
+  const nestedSkills = skillFoldersWithSkill(dir);
+  if (!hasRootSkill && nestedSkills.length === 0) return null;
+  if (hasRootSkill && nestedSkills.length > 0) {
+    throw singleSkillRefusal("a source carrying both a root SKILL.md and a skills/ folder");
+  }
+  if (nestedSkills.length > 1) {
+    throw singleSkillRefusal("more than one skills/<name>/SKILL.md folder");
+  }
+
+  const unsupported = singleSkillUnsupported(dir);
+  if (unsupported !== null) throw singleSkillRefusal(unsupported);
+  const rootVariableFile = firstRootVariableFile(dir, limits);
+  if (rootVariableFile !== null) {
+    throw new PluginError(
+      400,
+      `single-skill plugin layout: ${rootVariableFile} refers to ${COMMUNITY_ROOT_VARIABLE}; this host does not set that variable`,
+    );
+  }
+
+  const skillFolder = hasRootSkill ? null : nestedSkills[0] ?? null;
+  if (!hasRootSkill && skillFolder === null) return null;
+  const skillRel = skillFolder === null ? "." : `skills/${skillFolder}`;
+  const skillFileRel = skillFolder === null ? "SKILL.md" : `skills/${skillFolder}/SKILL.md`;
+  const skillFile = skillFolder === null ? path.join(dir, "SKILL.md") : path.join(dir, "skills", skillFolder, "SKILL.md");
+  const text = readSourceText(skillFile, limits, `single-skill plugin layout: ${skillFileRel}`);
+  const parsed = parseFrontmatter(text);
+  if (parsed.error) {
+    throw new PluginError(400, `single-skill plugin layout: ${skillFileRel}: ${parsed.error}`);
+  }
+
+  const folderName = skillFolder ?? path.basename(path.resolve(dir));
+  const declared = typeof parsed.data.name === "string" ? parsed.data.name.trim() : "";
+  const name = isPluginName(declared) ? declared : isPluginName(folderName) ? folderName : null;
+  if (name === null) {
+    const shown = declared === "" ? "no name" : JSON.stringify(declared);
+    throw new PluginError(
+      400,
+      `single-skill plugin layout: ${skillFileRel} declares ${shown} and ${JSON.stringify(folderName)} is not a valid plugin name`,
+    );
+  }
+  const rawVersion = parsed.data.version;
+  const version = typeof rawVersion === "string" && rawVersion.length > 0 && rawVersion.length <= 64
+    ? rawVersion
+    : "0.0.0";
+  const rawDescription = parsed.data.description;
+  const description = typeof rawDescription === "string" ? rawDescription.slice(0, MAX_DESCRIPTION_CHARS) : undefined;
+
+  const manifest: Record<string, unknown> = { name, version, capabilities: ["skills"], skills: [skillRel] };
+  if (description !== undefined) manifest.description = description;
+  const validated = validateManifest(manifest);
+  const generated: GeneratedFile[] = [
+    { name: "plugin.json", data: validated },
+    { name: "README.md", text: pluginReadme(validated) },
+  ];
+  return { manifest: validated, generated, excluded: [] };
 }

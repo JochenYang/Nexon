@@ -37,7 +37,7 @@ function recordingWindow() {
   const guard = setTimeout(() => {
     console.error("the probe did not finish against the stand-in window");
     process.exit(2);
-  }, 20000);
+  }, 40000);
   try {
     await runStates(win);
   } catch (error) {

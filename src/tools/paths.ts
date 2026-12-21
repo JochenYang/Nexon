@@ -39,7 +39,7 @@ const GIT_CHECK_BUFFER = 1024 * 1024;
 /** A fallback walk stops here rather than turning into an unbounded scan. */
 // shortcut: the walk lists at most 100k files; a bigger tree is reported as truncated. Revisit if
 // a repository without git needs a complete listing.
-const FALLBACK_MAX_FILES = 100_000;
+export const FALLBACK_MAX_FILES = 100_000;
 
 export interface ResolvedPath {
   /** The absolute path to hand to the filesystem. */
@@ -348,9 +348,19 @@ export interface FileListing {
  * for a junction, still lists as an ordinary file. `grep` therefore checks the
  * real path of every file again before it reads one.
  */
-export async function listFiles(root: string, workdir: string, signal?: AbortSignal, deadline?: number): Promise<FileListing> {
+export async function listFiles(
+  root: string,
+  workdir: string,
+  signal?: AbortSignal,
+  deadline?: number,
+  nativeWalk?: (root: string, workdir: string, signal: AbortSignal | undefined, deadline: number | undefined) => Promise<FileListing | null>,
+): Promise<FileListing> {
   const fromGit = await gitFiles(root, workdir, signal, deadline);
   if (fromGit) return fromGit;
+  if (nativeWalk) {
+    const fromNative = await nativeWalk(root, workdir, signal, deadline);
+    if (fromNative) return fromNative;
+  }
   return walkFiles(root, workdir, signal, deadline);
 }
 

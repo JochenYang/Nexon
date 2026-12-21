@@ -661,3 +661,15 @@ test("skills: frontmatter display name with spaces falls back to valid directory
   assert.equal(entry?.description, "Content calendar");
   assert.ok(expandSkill("social-media-scheduler-1.0.0", "weekly plan", { home, cwd })?.includes("SKILL.md"));
 });
+
+test("skills: a stray SKILL.md at a shared skills root does not hide child skills", () => {
+  const cwd = tmpDir("skill-root-cwd");
+  const home = tmpDir("skill-root-home");
+  const root = path.join(home, "skills");
+  write(path.join(root, "SKILL.md"), "---\nname: stray\ndescription: Stray.\n---\nStray.\n");
+  writeSkill(root, "real-skill", "REAL_BODY", { description: "A real skill." });
+
+  const skills = listSkills({ home, cwd });
+  assert.ok(skills.some((skill) => skill.name === "real-skill"), "the child skill is still listed");
+  assert.equal(skills.some((skill) => skill.name === "skills"), false, "the shared root is not treated as one skill");
+});

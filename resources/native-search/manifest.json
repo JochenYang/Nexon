@@ -1,0 +1,38 @@
+{
+  "name": "ripgrep",
+  "version": "16.0.0",
+  "license": "MIT OR Unlicense",
+  "homepage": "https://github.com/BurntSushi/ripgrep",
+  "baseUrl": "https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/",
+  "licenseFiles": ["LICENSE-MIT", "UNLICENSE"],
+  "targets": {
+    "win32-x64": {
+      "file": "rg.exe",
+      "binSha256": "a140ac0ec5346e6aa59e13bdb09f001237632bafcede54c13b885e08efcecf64",
+      "archive": "ripgrep-16.0.0-x86_64-pc-windows-msvc.zip",
+      "archiveSha256": "f418ae83e63046a94a7b5f3a44bf3a169f66e689164856ecee02547131c73931",
+      "entry": "ripgrep-16.0.0-x86_64-pc-windows-msvc/rg.exe"
+    },
+    "darwin-x64": {
+      "file": "rg",
+      "binSha256": "dabb6baa856f1c84690d87485618f536d13412fab097057390cce46988832cb4",
+      "archive": "ripgrep-16.0.0-x86_64-apple-darwin.tar.gz",
+      "archiveSha256": "aa9183b0e0bfac03c5818895ad18b75001c402d230063898abfe5a58cd413caa",
+      "entry": "ripgrep-16.0.0-x86_64-apple-darwin/rg"
+    },
+    "darwin-arm64": {
+      "file": "rg",
+      "binSha256": "de3a7aa933fb5f2ddfcbf6043b4276fe59d0df08bc91d9003e64050e834e4b24",
+      "archive": "ripgrep-16.0.0-aarch64-apple-darwin.tar.gz",
+      "archiveSha256": "5a145656d5067144001bfce6648767fd3254599aa736f1ffdb7fb907760b8ca1",
+      "entry": "ripgrep-16.0.0-aarch64-apple-darwin/rg"
+    },
+    "linux-x64": {
+      "file": "rg",
+      "binSha256": "a60f4ad2206cb0234c077d9789231fd8a0f9895ff2e2dbbb3d2c944dc14b2613",
+      "archive": "ripgrep-16.0.0-x86_64-unknown-linux-musl.tar.gz",
+      "archiveSha256": "54268ab4643c00a290a29b0086066d64b3f56236dd805ec64629a86f9bd29fd0",
+      "entry": "ripgrep-16.0.0-x86_64-unknown-linux-musl/rg"
+    }
+  }
+}

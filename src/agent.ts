@@ -257,6 +257,12 @@ export interface AgentOptions {
   skillSearch?: (query: { query?: string; name?: string }) => Promise<{ ok: boolean; text: string }> | { ok: boolean; text: string };
   /** Extra writable directories this session may use besides its workdir (absolute paths). */
   extraDirs?: string[];
+  /**
+   * Use the native search engine behind grep and (outside Windows) find. Read from saved settings
+   * once when the session starts, so a change made while it is open applies to the next session,
+   * not to the one already running.
+   */
+  nativeSearch?: boolean;
   /** Team tools and the identity block offered while this session is part of an active team. */
   team?: TeamToolBridge;
   /** Interactive question handler (set only by interactive UI sessions). */
@@ -883,6 +889,8 @@ export class Agent {
   /** Every host bound to this session, default first; null when the caller supplies only `sshTarget`. */
   private readonly sshTargets: (() => import("./ssh-transport.js").SshTarget[]) | null;
   private extraTools: unknown[];
+  /** Frozen when this session starts: the enhanced search setting as it was then. */
+  private readonly nativeSearchEnabled: boolean;
   /** The names this session may run, when a sub-agent named its tools; null means every tool. */
   private allowedTools: Set<string> | null;
   /** The bash definition carrying this session's sub-agent list, built once at construction. */
@@ -1766,6 +1774,7 @@ export class Agent {
     this.denySessionSearch = opts.denySessionSearch === true;
     this.home = opts.home ?? nexonHome();
     if (this.cfg.loopGuard === undefined) this.cfg.loopGuard = loadSettings(this.home).loop_guard !== false;
+    this.nativeSearchEnabled = opts.nativeSearch ?? (loadSettings(this.home).native_search !== false);
     this.allowedTools = opts.allowedTools ? new Set(opts.allowedTools) : null;
     // A sub-agent's own list is already the offer: hiding one of its tools behind the loader would
     // mean a configured tool it can never reach. On-demand loading is for sessions with no list.
@@ -2417,6 +2426,7 @@ export class Agent {
           execute: () => runBuiltinTool(tc.name, executionArgs, signal, {
             workdir: this.cfg.workdir,
             extraDirs: this.extraDirs,
+            nativeSearch: this.nativeSearchEnabled,
             websearch: this.searchOptions(),
             memory: {
               home: this.home,
@@ -2684,6 +2694,7 @@ export class Agent {
         const innerOutcome = await runBuiltinTool(name, innerArgs, signal, {
           workdir: this.cfg.workdir,
           extraDirs: this.extraDirs,
+          nativeSearch: this.nativeSearchEnabled,
           ...(sshTarget ? { ssh: { target: sshTarget } } : {}),
           ...(this.sshTargetsNow().length > 0 ? { sshTargets: this.sshTargetsNow() } : {}),
         });
@@ -3091,8 +3102,9 @@ export class Agent {
   }
 
   /**
-   * The trailing context for one turn: environment first, then memory when the folder is trusted.
-   * Read once per turn so every call in that turn shares the same tail.
+   * The trailing context sent with a model call: environment first, then memory when the folder is
+   * trusted. Rebuilt each model round so it reflects files the tools changed; the goal block is
+   * appended after it per call.
    */
   private contextText(): string {
     // Bound SSH hosts are remote tools, not the working folder: only an explicit remote-workspace
@@ -3276,6 +3288,7 @@ export class Agent {
       subagentId: id,
       depth,
       extraDirs: this.extraDirs,
+      nativeSearch: this.nativeSearchEnabled,
       globalInstructions: this.globalInstructionsText,
       ...(this.skillSearch ? { skillSearch: this.skillSearch } : {}),
       // A sub-agent does not start one of its own: depth is 1, as the reference harness has it.
@@ -4911,8 +4924,11 @@ export class Agent {
       this.writeResultReport("failed", finalReply || lastReply);
       return { reply: stopped, meta: this.meta, status: "token_budget" };
     };
-    // Environment and memory are read once per turn and sent as the last context message of each call.
-    const contextText = this.contextText();
+    // The trailing context is rebuilt before each model round: a long turn can edit or create
+    // files between calls, and a cached environment snapshot would contradict the tool results the
+    // model just saw (it then keeps re-checking the working tree instead of finishing). The tail
+    // stays after the cache breakpoint, so refreshing it does not move the cached prefix.
+    let contextText = "";
     // How many tool rounds apart automatic reviews run, read once per turn like the settings above.
     const reviewEvery = this.reviewEverySteps();
     // The conversation as the provider last accepted it. Null until a call has worked: an edit
@@ -4981,6 +4997,9 @@ export class Agent {
         // A finite maxTurns reserves its final call for a tool-less wrap-up. maxTurns=0 is unlimited
         // (Infinity here), so a long task managed by context size never enters this branch.
         lastStep = Number.isFinite(turnLimit) && this.meta.turn + 1 >= turnLimit;
+        // Refresh the trailing context after the tools of the previous round: its git status and
+        // memory describe the working tree as it is now, not as it was when the turn began.
+        contextText = this.contextText();
 
         // If large tool results from an earlier round pushed the calibrated transcript size past
         // the fold threshold before the next call, compact upfront instead of hitting an overflow.

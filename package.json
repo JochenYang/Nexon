@@ -10,7 +10,8 @@
   "main": "desktop/main.js",
   "scripts": {
     "build": "npm run build:core && npm run build:renderer",
-    "build:core": "tsc -p tsconfig.json && node scripts/copy-computer-helper.mjs",
+    "build:core": "node scripts/fetch-native-search.mjs && tsc -p tsconfig.json && node scripts/copy-computer-helper.mjs",
+    "native:search": "node scripts/fetch-native-search.mjs",
     "build:renderer": "npm --prefix desktop/renderer run build",
     "setup": "npm install && npm --prefix desktop/renderer install",
     "version:bump": "node scripts/bump-version.mjs",

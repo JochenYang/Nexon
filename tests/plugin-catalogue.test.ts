@@ -313,6 +313,27 @@ test("catalogue: the complete list is the picks, then the catalogue's entries, w
   );
 });
 
+test("catalogue: tear is a curated single-skill pick from its repository folder with all six locales", () => {
+  const tear = CURATED_PLUGINS.find((entry) => entry.id === "tear");
+  assert.ok(tear, "tear is in the curated picks");
+  assert.equal(tear.displayName, "Tear: Deterministic and Property-Based Testing");
+  assert.deepEqual(tear.surfaces, ["skills"]);
+  assert.equal(tear.category, "developer-tools");
+  assert.equal(tear.homepage, "https://github.com/anomalyco/tear");
+  assert.deepEqual(tear.source, {
+    kind: "git",
+    repo: "https://github.com/anomalyco/tear",
+    path: "skills/tear",
+  });
+  for (const locale of ["en", "zh-CN", "ja", "ko", "fr", "es"]) {
+    assert.ok(tear.displayNameI18n?.[locale], `name in ${locale}`);
+    assert.ok(tear.descriptionI18n?.[locale], `description in ${locale}`);
+    assert.match(tear.descriptionI18n?.[locale] ?? "", /MIT/, `MIT attribution in ${locale}`);
+  }
+  assert.match(tear.descriptionI18n?.["zh-CN"] ?? "", /包管理器/);
+  assert.match(tear.descriptionI18n?.en ?? "", /package manager/);
+});
+
 test("catalogue: every pick is one this host can list and install as it is", () => {
   const locales = ["en", "zh-CN", "ja", "ko", "fr", "es"];
   const groups = ["developer-tools", "development", "productivity", "security", "utilities"];

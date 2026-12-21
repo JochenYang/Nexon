@@ -20,10 +20,16 @@ npm --prefix desktop install   # Electron shell dependency (desktop/package.json
 ## Build
 
 ```bash
-npm run build:core     # tsc -p tsconfig.json && copy computer helper -> dist/
+npm run build:core     # verify bundled search engine, tsc -> dist/, copy computer helper
 npm run build:renderer # Vite build of desktop/renderer -> desktop/renderer/dist
 npm run build          # both
 ```
+
+`build:core` first runs `scripts/fetch-native-search.mjs`: it verifies each platform's bundled
+ripgrep binary in `resources/native-search/` against `manifest.json` (downloading and checksum-
+checking a missing or mismatched file from the pinned release) and marks Unix binaries executable.
+The enhanced search setting uses that binary for `grep` (and for `find` outside git on macOS/Linux
+when `bfs` is installed); without an engine the tools keep their built-in implementation.
 
 The desktop app reads the renderer bundle at startup and runs the kernel from `dist/cli.js`. After
 editing `src/`, run `build:core`; after editing `desktop/renderer/src`, run `build:renderer`;
@@ -113,6 +119,12 @@ npm run dist:linux   # AppImage + deb
 - `npmRebuild` is off: `node-pty` ships a prebuilt binary for Electron's ABI. After an Electron
   upgrade that changes the ABI, run `npm run rebuild:electron` (needs the MSVC Spectre-mitigated
   libraries).
+- The bundled search engine is copied outside the archive by each target's `extraResources`
+  (`win`, `mac`, `linux`) from `resources/native-search/<platform>-<arch>` to
+  `resources/native-search/`, together with its `LICENSE-MIT` and `UNLICENSE` texts. Update the
+  pin in `resources/native-search/manifest.json` and run `npm run native:search` after bumping
+  ripgrep; `tests/packaging.test.ts` checks the mapping and the checksums, and `release-check.cjs`
+  checks the packaged binary and licence texts exist.
 
 ### Release check
 
@@ -121,8 +133,9 @@ node scripts/release-check.cjs release/win-unpacked
 ```
 
 Checks that `app.asar` contains the shell's CommonJS marker, the licence notice, the built page
-and every module on the startup chain, and that `Nexon.exe` carries a product version. Run it
-before publishing a build.
+and every module on the startup chain, that `resources/native-search/rg` (or `rg.exe`) and its
+licence texts were copied, and that `Nexon.exe` carries a product version. Run it before
+publishing a build.
 
 ### How to ship a release
 
@@ -268,6 +281,10 @@ than moving the published tag. macOS notarization and staged rollouts are still 
 - `desktop/diagnostics.js`, `desktop/code-cache.js` and `desktop/recovery.js` handle renderer
   cache, diagnostics and startup recovery; `desktop/scripts/*` hold the probes that check them.
 - `npm run desktop:cache-probe` and `npm run desktop:diagnostics-probe` exercise those paths.
+- A scripted smoke/state run can start in a small project with `NEXON_DESKTOP_FOLDER=<dir>` (used
+  with `NEXON_BIN=desktop/scripts/mock-service.mjs` and an isolated `NEXON_HOME`), so the first
+  snapshot does not scan the home folder; `tests/enhanced-search.test.ts` and
+  `tests/step-text.test.ts` cover the search engine switch and run-row wording without a window.
 
 ## Harness engineering rules
 

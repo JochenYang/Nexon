@@ -54,6 +54,12 @@ function main() {
 
   const exe = fs.existsSync(path.join(unpacked, "Nexon.exe")) ? path.join(unpacked, "Nexon.exe") : null;
   check(Boolean(exe), "Nexon.exe exists");
+  const searchBinary = path.join(unpacked, "resources", "native-search", process.platform === "win32" ? "rg.exe" : "rg");
+  check(fs.existsSync(searchBinary), `the native search engine is packaged: ${searchBinary}`);
+  for (const license of ["LICENSE-MIT", "UNLICENSE"]) {
+    const file = path.join(unpacked, "resources", "native-search", license);
+    check(fs.existsSync(file), `the search engine licence text is packaged: ${file}`);
+  }
   if (exe) {
     const pkgVersion = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8")).version || "";
     const version = execFileSync("powershell", ["-NoProfile", "-Command",

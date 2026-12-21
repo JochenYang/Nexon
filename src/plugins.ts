@@ -12,16 +12,21 @@
  *   must stay inside it, with links followed (the rule is `insideRoot` in `boundary.ts`).
  */
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
+import { promisify, isDeepStrictEqual } from "node:util";
 
 import { insideRoot } from "./boundary.js";
 import { withFileLock } from "./session.js";
 import { atomicWriteJson, restrictFileToCurrentUser } from "./providers/store.js";
-import { readCommunityManifest, type GeneratedFile } from "./plugin-upstream.js";
+import {
+  readCommunityManifest,
+  readSingleSkillManifest,
+  type GeneratedFile,
+  type TranslatedPlugin,
+} from "./plugin-upstream.js";
 import { unpackArchive, UnpackError } from "./unpack.js";
 import { downloadGuarded } from "./tools/fetch.js";
 import { gitEnvironment, resolveTrustedBinary } from "./trusted-bin.js";
@@ -438,9 +443,14 @@ interface ReadManifest {
   manifest: PluginManifest;
   /** Files a translated layout must write at the installed folder's root; empty for a native manifest. */
   generated: GeneratedFile[];
+  /** True when the manifest was translated from a source layout rather than read natively. */
+  translated: boolean;
+  /** Source-relative files a translated layout consumed and the installed folder does not keep. */
+  excluded: string[];
 }
 
-function readManifest(dir: string, limits: PluginLimits): ReadManifest {
+/** Reads a native root `plugin.json`; null when there is none. Invalid ones throw like before. */
+function readNativeManifestFile(dir: string, limits: PluginLimits): PluginManifest | null {
   const file = path.join(dir, "plugin.json");
   let stat: fs.Stats;
   try {
@@ -449,11 +459,7 @@ function readManifest(dir: string, limits: PluginLimits): ReadManifest {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
       throw new PluginError(400, `plugin.json: cannot read: ${errorMessage(err)}`);
     }
-    // A source with another layout has no native manifest at the folder root. Translating it here
-    // keeps preview, install and listing on one validation path.
-    const translated = readCommunityManifest(dir, limits);
-    if (translated !== null) return translated;
-    throw new PluginError(400, "plugin.json: missing from the plugin folder");
+    return null;
   }
   // lstat, not stat: a manifest that is a link to a file elsewhere is not the plugin's manifest.
   if (!stat.isFile()) throw new PluginError(400, "plugin.json: not a regular file");
@@ -472,7 +478,36 @@ function readManifest(dir: string, limits: PluginLimits): ReadManifest {
   } catch (err) {
     throw new PluginError(400, `plugin.json: invalid JSON: ${errorMessage(err)}`);
   }
-  return { manifest: validateManifest(raw), generated: [] };
+  return validateManifest(raw);
+}
+
+function readManifest(dir: string, limits: PluginLimits): ReadManifest {
+  const native = readNativeManifestFile(dir, limits);
+  if (native !== null) {
+    for (const surface of ["skills", "commands", "agents", "hooks"] as const) {
+      for (const rel of native[surface] ?? []) {
+        if (isUpstreamConfigPath(rel)) {
+          throw new PluginError(
+            400,
+            `plugin.json: ${surface} path ${JSON.stringify(rel)} is inside an upstream host configuration folder, which is not installed`,
+          );
+        }
+      }
+    }
+    return { manifest: native, generated: [], translated: false, excluded: [] };
+  }
+  // A source with another layout has no native manifest at the folder root. Translating it here
+  // keeps preview, install and listing on one validation path.
+  const translated = readCommunityManifest(dir, limits) ?? readSingleSkillManifest(dir, limits);
+  if (translated !== null) {
+    return {
+      manifest: translated.manifest,
+      generated: translated.generated,
+      translated: true,
+      excluded: translated.excluded,
+    };
+  }
+  throw new PluginError(400, "plugin.json: missing from the plugin folder");
 }
 
 function readManifestFile(dir: string, limits: PluginLimits): PluginManifest {
@@ -712,6 +747,7 @@ export function listPlugins(opts?: PluginOptions): Plugin[] {
   const cwd = path.resolve(opts?.cwd ?? process.cwd());
   const limits = limitsOf(opts);
   const state = readStateFile(pluginsPath(home));
+  migrateUserPlugins(home, limits);
   const user = listScope(path.join(home, "plugins"), "user", state, limits);
   const project = listScope(path.join(cwd, ".nexon", "plugins"), "project", {}, limits);
 
@@ -1140,20 +1176,87 @@ function copySourceFiles(sourceRoot: string, destRoot: string, files: string[]):
   }
 }
 
+/** Upstream host configuration folders that are never part of an installed plugin. */
+const UPSTREAM_CONFIG_DIRECTORIES = [".claude-plugin", ".zcode-plugin"] as const;
+
+/** License files carry the source's terms and are kept wherever the source put them. */
+function isLicenseFile(rel: string): boolean {
+  const name = path.posix.basename(rel);
+  return /^(LICENSE|COPYING|NOTICE)(\.[A-Za-z0-9._-]+)?$/i.test(name);
+}
+
+/** A source path inside one of the upstream host configuration folders. */
+function isUpstreamConfigPath(rel: string): boolean {
+  const first = rel.split("/")[0] ?? "";
+  return (UPSTREAM_CONFIG_DIRECTORIES as readonly string[]).includes(first);
+}
+
 /**
- * A fingerprint of exactly the bytes an install would copy: each file's relative path and its
- * contents, in the order the walker produced. Preview and install each compute it over the source
- * they fetched, so an install that follows a preview can refuse a source that changed in between
- * — a remote branch that moved, or a local folder someone edited while the preview was open.
+ * Root-level documentation from the upstream package: `UPSTREAM.md` is never plugin content,
+ * and a translated layout's own README files are replaced by the generated README.
  */
-function sourceDigest(root: string, files: string[]): string {
+function isRootUpstreamDoc(rel: string, translated: boolean): boolean {
+  if (rel.includes("/")) return false;
+  const name = rel.toLowerCase();
+  if (name === "upstream.md") return true;
+  return translated && (name === "readme" || name.startsWith("readme."));
+}
+
+/** The bytes of a generated file: JSON in the manifest style, or exact text. */
+function generatedContent(file: GeneratedFile): string {
+  return file.text !== undefined ? file.text : `${JSON.stringify(file.data, null, 2)}\n`;
+}
+
+interface FinalFiles {
+  /** Source files to copy, already stripped of upstream config and overwritten generated paths. */
+  source: string[];
+  generated: GeneratedFile[];
+  /** Every installed relative path, sorted, including generated files. */
+  names: string[];
+}
+
+/**
+ * The exact files an install would leave in the plugin folder: source files minus upstream host
+ * residue (and the layout's consumed configuration), plus the generated manifest, hooks and README.
+ * Preview, install, update and the digest all use this one set, so none of them promise a file
+ * list or bytes that the installed folder does not have.
+ */
+function finalFileSet(root: string, limits: PluginLimits, cloned: boolean, read: ReadManifest): FinalFiles {
+  const generatedNames = new Set(read.generated.map((file) => file.name));
+  const consumed = new Set(read.excluded);
+  const source = sourceFiles(root, limits, cloned).filter((rel) => {
+    if (generatedNames.has(rel)) return false;
+    // Upstream host folders are removed whole, including any licence or user file inside them;
+    // licences anywhere else in the plugin are kept.
+    if (isUpstreamConfigPath(rel)) return false;
+    if (isLicenseFile(rel)) return true;
+    if (isRootUpstreamDoc(rel, read.translated)) return false;
+    if (read.translated && consumed.has(rel)) return false;
+    return true;
+  });
+  const names = [...source, ...generatedNames].sort();
+  return { source, generated: read.generated, names };
+}
+
+/**
+ * A fingerprint of exactly the bytes an install would write: each final file's relative path and
+ * its contents, sorted. Preview and install each compute it over the source they fetched, so an
+ * install that follows a preview can refuse a source that changed in between — a remote branch
+ * that moved, or a local folder someone edited while the preview was open.
+ */
+function finalDigest(root: string, files: FinalFiles): string {
+  const generated = new Map(
+    files.generated.map((file) => [file.name, Buffer.from(generatedContent(file), "utf8")]),
+  );
   const hash = createHash("sha256");
-  for (const rel of files) {
-    let content: Buffer;
-    try {
-      content = fs.readFileSync(path.join(root, ...rel.split("/")));
-    } catch (err) {
-      throw new PluginError(400, `cannot read source file ${rel}: ${errorMessage(err)}`);
+  for (const rel of files.names) {
+    let content = generated.get(rel);
+    if (content === undefined) {
+      try {
+        content = fs.readFileSync(path.join(root, ...rel.split("/")));
+      } catch (err) {
+        throw new PluginError(400, `cannot read source file ${rel}: ${errorMessage(err)}`);
+      }
     }
     // The length-prefixed name keeps two different file layouts from hashing the same.
     hash.update(`${rel.length}:${rel}\u0000${content.length}:`);
@@ -1170,6 +1273,48 @@ function removeQuietly(target: string): void {
   }
 }
 
+/**
+ * Removes one path inside a plugin folder without traversing a link in an intermediate component.
+ * A link at the final component is unlinked itself; a directory is removed recursively only after
+ * every component was verified to be a real folder.
+ */
+function removeEntry(root: string, relative: string): void {
+  if (!isRelativeInside(relative)) return;
+  const parts = relative.split("/").filter(Boolean);
+  if (parts.length === 0) return;
+  let current = root;
+  for (let index = 0; index < parts.length; index += 1) {
+    current = path.join(current, parts[index] ?? "");
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(current);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw err;
+    }
+    if (stat.isSymbolicLink()) {
+      if (index === parts.length - 1) fs.unlinkSync(current);
+      return;
+    }
+    if (index < parts.length - 1) {
+      if (!stat.isDirectory()) return;
+    } else if (stat.isDirectory()) {
+      fs.rmSync(current, { recursive: true, force: true, maxRetries: 3 });
+    } else {
+      fs.unlinkSync(current);
+    }
+  }
+}
+
+/** Whether an entry directly in `dir` is a regular file, never a link or folder. */
+function isRegularFileEntry(dir: string, name: string): boolean {
+  try {
+    return fs.lstatSync(path.join(dir, name)).isFile();
+  } catch {
+    return false;
+  }
+}
+
 export interface PluginPreview {
   manifest: PluginManifest;
   files: string[];
@@ -1183,11 +1328,13 @@ export async function previewPlugin(source: string, opts?: PluginOptions): Promi
   const limits = limitsOf(opts);
   const fetched = await fetchSource(source, opts);
   try {
-    const { manifest } = readManifest(fetched.root, limits);
+    const read = readManifest(fetched.root, limits);
+    const { manifest } = read;
     const refusal = capabilityRefusal(manifest);
     if (refusal !== null) throw new PluginError(400, refusal);
-    const files = sourceFiles(fetched.root, limits, fetched.cloned);
-    const contributes = resolvedContributes(fetched.root, manifest);
+    const files = finalFileSet(fetched.root, limits, fetched.cloned, read);
+    const generatedNames = new Set(read.generated.map((file) => file.name));
+    const contributes = resolvedContributes(fetched.root, manifest, generatedNames);
     const agents = opts?.agents?.(fetched.root, manifest);
     if (agents) {
       // What a preview counts is what would be offered: agent files, not the folders holding them.
@@ -1196,10 +1343,10 @@ export async function previewPlugin(source: string, opts?: PluginOptions): Promi
     opts?.judge?.({ manifest, contributes });
     return {
       manifest,
-      files: files.slice(0, PREVIEW_FILE_LIMIT),
+      files: files.names.slice(0, PREVIEW_FILE_LIMIT),
       contributes,
       agentProblems: agents?.problems ?? [],
-      digest: sourceDigest(fetched.root, files),
+      digest: finalDigest(fetched.root, files),
     };
   } finally {
     fetched.dispose();
@@ -1221,7 +1368,11 @@ export interface PluginContributes {
  * file, and one that is missing or of the other kind contributes nothing. Counting the manifest
  * alone would let a preview promise parts the installed row then shows as absent.
  */
-function resolvedContributes(root: string, manifest: PluginManifest): PluginContributes {
+function resolvedContributes(
+  root: string,
+  manifest: PluginManifest,
+  generatedNames: ReadonlySet<string> = new Set(),
+): PluginContributes {
   // The declared list is the callable surface: a manifest that names only some of the parts it
   // carries still hands over only those, so the preview promises exactly what the host would load.
   const declared = new Set(declaredCapabilities(manifest));
@@ -1234,7 +1385,9 @@ function resolvedContributes(root: string, manifest: PluginManifest): PluginCont
       ? (manifest.commands ?? []).filter((rel) => existingTarget(root, rel, "directory") !== null)
       : [],
     hooks: declared.has("hooks")
-      ? (manifest.hooks ?? []).filter((rel) => existingTarget(root, rel, "file") !== null)
+      ? (manifest.hooks ?? []).filter(
+        (rel) => existingTarget(root, rel, "file") !== null || generatedNames.has(rel),
+      )
       : [],
     agents: declared.has("agents")
       ? (manifest.agents ?? []).filter((rel) => existingTarget(root, rel, "directory") !== null)
@@ -1247,8 +1400,17 @@ function resolvedContributes(root: string, manifest: PluginManifest): PluginCont
  * what a preview was shown — for agents, the files that could be used and not the folder — so
  * the rule decides here exactly what it decided at the preview.
  */
-function judgeSource(fetched: FetchedSource, manifest: PluginManifest, opts?: PluginOptions): void {
-  const contributes = resolvedContributes(fetched.root, manifest);
+function judgeSource(
+  fetched: FetchedSource,
+  manifest: PluginManifest,
+  generated: GeneratedFile[],
+  opts?: PluginOptions,
+): void {
+  const contributes = resolvedContributes(
+    fetched.root,
+    manifest,
+    new Set(generated.map((file) => file.name)),
+  );
   const agents = opts?.agents?.(fetched.root, manifest);
   if (agents) contributes.agents = agents.names;
   opts?.judge?.({ manifest, contributes });
@@ -1257,8 +1419,158 @@ function judgeSource(fetched: FetchedSource, manifest: PluginManifest, opts?: Pl
 /** The generated files, written at the installed folder's root so the host reads them natively. */
 function writeGeneratedFiles(staging: string, generated: GeneratedFile[]): void {
   for (const file of generated) {
-    // Two-space indentation and a trailing newline, like a manifest a person would write.
-    fs.writeFileSync(path.join(staging, file.name), `${JSON.stringify(file.data, null, 2)}\n`);
+    const target = path.join(staging, ...file.name.split("/"));
+    fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(target, generatedContent(file), "utf8");
+  }
+}
+
+/** The root entry names of a plugin folder; an unreadable folder has none. */
+function rootEntryNames(dir: string): string[] {
+  try {
+    return fs.readdirSync(dir);
+  } catch {
+    return [];
+  }
+}
+
+/** Whether a user plugin folder carries upstream host remnants to clean up. */
+function hasMigrationRemnant(dir: string): boolean {
+  for (const name of rootEntryNames(dir)) {
+    if ((UPSTREAM_CONFIG_DIRECTORIES as readonly string[]).includes(name)) return true;
+    if (name.toLowerCase() === "upstream.md") return true;
+  }
+  return false;
+}
+
+/** Writes one generated file in place, leaving the previous contents untouched on failure. */
+function writeGeneratedFile(targetDir: string, file: GeneratedFile): void {
+  if (!isRelativeInside(file.name) || file.name === "" || file.name === ".") {
+    throw new PluginError(400, `generated file has an invalid path: ${JSON.stringify(file.name)}`);
+  }
+  const target = path.join(targetDir, ...file.name.split("/"));
+  const content = generatedContent(file);
+  let same = false;
+  try {
+    const stat = fs.lstatSync(target);
+    if (stat.isFile()) same = fs.readFileSync(target, "utf8") === content;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  if (same) return;
+  fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+  const tmp = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  let fd: number | null = null;
+  try {
+    // "wx" keeps a stale or linked temp path from being reused, as the other config writes do.
+    fd = fs.openSync(tmp, "wx", 0o600);
+    fs.writeFileSync(fd, content, "utf8");
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmp, target);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // The original failure is the one worth reporting.
+      }
+    }
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      // A leftover temp file must not mask the write failure.
+    }
+    throw err;
+  }
+}
+
+/** Removes only the upstream host configuration and upstream-only documentation left behind. */
+function cleanNativeRemnants(dir: string): void {
+  for (const name of UPSTREAM_CONFIG_DIRECTORIES) removeEntry(dir, name);
+  for (const name of rootEntryNames(dir)) {
+    if (name.toLowerCase() === "upstream.md" && isRegularFileEntry(dir, name)) removeEntry(dir, name);
+  }
+}
+
+/** Cleans an old translated install in place and restores the Nexon README, manifest and hooks. */
+function migrateTranslatedPlugin(dir: string, translation: TranslatedPlugin): void {
+  const generatedNames = new Set(translation.generated.map((file) => file.name));
+  for (const file of translation.generated) writeGeneratedFile(dir, file);
+  for (const name of rootEntryNames(dir)) {
+    if (generatedNames.has(name)) continue;
+    if (isRootUpstreamDoc(name, true) && isRegularFileEntry(dir, name)) removeEntry(dir, name);
+  }
+  for (const rel of translation.excluded) {
+    if (!isRelativeInside(rel)) continue;
+    const normalized = path.posix.normalize(rel);
+    if (normalized === "" || normalized === "." || normalized.startsWith("../")) continue;
+    if (isLicenseFile(normalized) || generatedNames.has(normalized)) continue;
+    removeEntry(dir, normalized);
+  }
+  for (const name of UPSTREAM_CONFIG_DIRECTORIES) removeEntry(dir, name);
+}
+
+/**
+ * One-time cleanup for plugins installed by an earlier layout. A translated install carries its
+ * upstream configuration folder (and possibly upstream docs); a native plugin with only a stray
+ * remnant keeps its author's manifest and README. Work is in place and per plugin, so a failure
+ * leaves the plugin as usable as it was, and a later load retries any leftover.
+ */
+function migrateUserPlugins(home: string, limits: PluginLimits): void {
+  const pluginsDir = path.join(home, "plugins");
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(pluginsDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  const candidates: string[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    // A staging or backup folder is an install or update in progress, not an installed plugin.
+    if (entry.name.startsWith(".staging-")) continue;
+    const dir = path.join(pluginsDir, entry.name);
+    if (hasMigrationRemnant(dir)) candidates.push(dir);
+  }
+  if (candidates.length === 0) return;
+
+  try {
+    withFileLock(pluginsPath(home), () => {
+      for (const dir of candidates) {
+        try {
+          if (!hasMigrationRemnant(dir)) continue;
+          let rootManifest: PluginManifest | null = null;
+          try {
+            rootManifest = readNativeManifestFile(dir, limits);
+          } catch {
+            // An unreadable root manifest is regenerated only when a layout can be translated.
+            rootManifest = null;
+          }
+          let translation: TranslatedPlugin | null = null;
+          try {
+            translation = readCommunityManifest(dir, limits) ?? readSingleSkillManifest(dir, limits);
+          } catch {
+            // A layout that cannot be read is left for the normal listing to report; a usable
+            // native plugin keeps working, and only clear remnants are removed below.
+            translation = null;
+          }
+          if (
+            translation !== null &&
+            (rootManifest === null || isDeepStrictEqual(rootManifest, translation.manifest))
+          ) {
+            migrateTranslatedPlugin(dir, translation);
+          } else if (rootManifest !== null) {
+            cleanNativeRemnants(dir);
+          }
+        } catch {
+          // Migration is best effort per plugin and never hides the others. A leftover remnant
+          // makes the next load try that plugin again.
+        }
+      }
+    });
+  } catch {
+    // A lock timeout or filesystem failure while migrating must not break listing the plugins.
   }
 }
 
@@ -1299,15 +1611,16 @@ export async function installPlugin(
   const limits = limitsOf(opts);
   const fetched = await fetchSource(source, opts);
   try {
-    const { manifest, generated } = readManifest(fetched.root, limits);
+    const read = readManifest(fetched.root, limits);
+    const { manifest, generated } = read;
     const refusal = capabilityRefusal(manifest);
     if (refusal !== null) throw new PluginError(400, refusal);
-    const files = sourceFiles(fetched.root, limits, fetched.cloned);
+    const files = finalFileSet(fetched.root, limits, fetched.cloned, read);
     // The caller's rule about sources, shown what a preview showed it.
-    judgeSource(fetched, manifest, opts);
+    judgeSource(fetched, manifest, generated, opts);
     // A preview is what the person decided on; installing something else would make the decision
     // meaningless. Only checked when the caller carried a digest, so a direct install still works.
-    if (opts?.expectDigest !== undefined && sourceDigest(fetched.root, files) !== opts.expectDigest) {
+    if (opts?.expectDigest !== undefined && finalDigest(fetched.root, files) !== opts.expectDigest) {
       throw new PluginError(
         409,
         "the source changed since it was previewed; preview it again to see what would be installed",
@@ -1328,9 +1641,9 @@ export async function installPlugin(
     const staging = fs.mkdtempSync(path.join(pluginsDir, ".staging-"));
     let placed = false;
     try {
-      copySourceFiles(fetched.root, staging, files);
-      // Written after the copy: a source that carried a root hooks.json is replaced by the one the
-      // translator generated, which is the file the manifest now names.
+      copySourceFiles(fetched.root, staging, files.source);
+      // Written after the copy: generated files replace any source file of the same name and are
+      // the ones the manifest names.
       writeGeneratedFiles(staging, generated);
       withFileLock(pluginsPath(home), () => {
         // Checked again under the lock: another process may have installed the same name meanwhile.
@@ -1389,13 +1702,14 @@ export async function updatePlugin(
 
   const fetched = await fetchSource(source, opts);
   try {
-    const { manifest, generated } = readManifest(fetched.root, limits);
+    const read = readManifest(fetched.root, limits);
+    const { manifest, generated } = read;
     const refusal = capabilityRefusal(manifest);
     if (refusal !== null) throw new PluginError(400, refusal);
-    const files = sourceFiles(fetched.root, limits, fetched.cloned);
+    const files = finalFileSet(fetched.root, limits, fetched.cloned, read);
     // The caller's rule about sources, shown what a preview showed it.
-    judgeSource(fetched, manifest, opts);
-    if (opts?.expectDigest !== undefined && sourceDigest(fetched.root, files) !== opts.expectDigest) {
+    judgeSource(fetched, manifest, generated, opts);
+    if (opts?.expectDigest !== undefined && finalDigest(fetched.root, files) !== opts.expectDigest) {
       throw new PluginError(
         409,
         "the source changed since it was previewed; preview it again to see what would be installed",
@@ -1413,7 +1727,7 @@ export async function updatePlugin(
 
     const staging = fs.mkdtempSync(path.join(pluginsDir, ".staging-"));
     try {
-      copySourceFiles(fetched.root, staging, files);
+      copySourceFiles(fetched.root, staging, files.source);
       writeGeneratedFiles(staging, generated);
       withFileLock(pluginsPath(home), () => {
         const stateFile = pluginsPath(home);

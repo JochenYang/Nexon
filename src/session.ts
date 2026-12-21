@@ -1382,6 +1382,8 @@ export interface Settings {
   auto_compact?: boolean | null;
   /** Stop a reply that repeats itself in a loop; absent or true means on (off disables watching and cutting). */
   loop_guard?: boolean | null;
+  /** Use the native search engine behind grep and find when available; absent or true means on. */
+  native_search?: boolean | null;
   /** Refuse to overwrite a file the session has not read or that changed since; absent or true means on. */
   read_before_write?: boolean | null;
   /** Keep the tool definitions and catalog frozen between compactions; absent or true means on. */
@@ -1467,7 +1469,7 @@ const SETTINGS_KEYS = new Set([
   "notify", "notify_tasks", "notify_sound", "web_theme", "progress_updates", "next_question", "prompt_prediction",
   "model", "provider", "worker_model", "worker_provider", "worker_effort", "language", "reasoning_effort", "scheduled_mode", "default_mode",
   "terminal_shell", "terminal_prompt", "auto_compact", "auto_compact_threshold", "model_max_retries", "model_retry_budget_s", "search_url", "websearch_enabled", "disabled_tools",
-  "loop_guard", "read_before_write",
+  "loop_guard", "read_before_write", "native_search",
   "tool_window_freeze", "compact_model", "tool_inline_limit",
   "media_max_image_bytes", "media_max_images_per_request", "media_max_request_body_bytes",
   "enabled_skills", "show_thinking", "send_while_running", "close_action", "font_scale", "theme_preset", "message_width",

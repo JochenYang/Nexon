@@ -15,12 +15,14 @@ import {
   cleanControls,
   displayPath,
   errorText,
+  FALLBACK_MAX_FILES,
   filterWithin,
   globMatcher,
   linkInfo,
   listFiles,
   resolvePath,
 } from "./paths.js";
+import { bfsFiles, resolveBfs } from "./native-search.js";
 
 export const DEFAULT_FIND_LIMIT = 200;
 export const MAX_FIND_LIMIT = 2000;
@@ -67,6 +69,8 @@ export interface FindOptions {
   workdir: string;
   /** Extra writable directories: absolute paths inside them are accepted too. */
   extraDirs?: string[];
+  /** Use a native file walker when one is available (never on Windows); false keeps the built-in walk. */
+  nativeSearch?: boolean;
   /** The turn's abort signal: stops the file walk. */
   signal?: AbortSignal;
 }
@@ -135,7 +139,20 @@ export async function runFind(rawArgs: unknown, options: FindOptions): Promise<F
         candidates = matches(root.relative) ? [root.relative] : [];
       }
     } else if (stat.isDirectory()) {
-      const listing = await listFiles(root.absolute, boundary, options.signal, deadline);
+      const bfsBinary = options.nativeSearch === true ? resolveBfs(options.workdir) : null;
+      const listing = await listFiles(
+        root.absolute,
+        boundary,
+        options.signal,
+        deadline,
+        bfsBinary
+          ? (listedRoot, listedWorkdir, walkSignal, walkDeadline) => bfsFiles(listedRoot, listedWorkdir, bfsBinary, {
+            signal: walkSignal,
+            deadline: walkDeadline ?? deadline,
+            maxFiles: FALLBACK_MAX_FILES,
+          })
+          : undefined,
+      );
       gitignore = listing.gitignore;
       listingTruncated = listing.truncated || listing.deadlineHit;
       skippedCredential = listing.skippedCredentials;

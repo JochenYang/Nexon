@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 中文
+
+#### Added
+- 增强 Find 和 Grep（`native_search`，默认开启）：`grep` 与 `find`（Windows 的 `find` 保持内置实现）在原生引擎可用时内部使用随包分发的 ripgrep 与可用的 `bfs`，缺失或无法处理时回退内置实现；工具名、参数、输出格式与凭据/越界/大文件/二进制过滤保持不变。设置在新会话或重启后恢复会话时固化，当前会话保持原有设置；原生二进制按平台随包分发、校验和固定并附许可说明。
+- 插件市场新增精选插件 **tear**：直接从 `https://github.com/anomalyco/tear` 的 `skills/tear` 安装与更新；支持没有插件清单的单技能目录布局，自动生成 Nexon `plugin.json`（含技能入口）与 README，补齐六语言介绍与 MIT 许可归属。
+- 插件安装包清理：翻译布局安装/更新时剥离上游宿主配置目录（`.claude-plugin/`、`.zcode-plugin/`）、已消费的清单/钩子/MCP 配置与上游说明文档，保留各层级许可文件并生成 Nexon README（名称、版本、描述、提供的扩展面、安装位置与使用提示）；已有旧安装首次加载自动清理并补齐 README，原生插件保留作者 README；预览文件清单与摘要按最终安装集合计算。
+
+#### Changed
+- 会话运行行改造：折叠时显示人类可读描述（Bash 使用模型给出的 `description`），展开后才显示完整 `$ 命令` 与完整输出；分组摘要显示「已查阅 N 项，已执行 N 条命令」等计数及耗时；主对话与侧边分支合并到同一套步骤组件与文案逻辑，六语言同步。
+
+#### Fixed
+- 修复长回合中末尾环境上下文只在回合开始时计算一次，导致工具修改文件后模型仍看到旧的工作树/git 状态并反复检查工作树的问题；现在每次模型调用前都会重建尾部上下文，且仍位于缓存断点之后。
+- 补齐设置搜索中缺失的默认权限模式、SSH 分组/标签/备注/Shell 与导入等条目，设置搜索覆盖检查通过。
+
+### English
+
+#### Added
+- Enhanced Find and Grep (`native_search`, on by default): `grep` and `find` (Windows `find` keeps the built-in implementation) internally use a bundled ripgrep and an available `bfs` when present, falling back to the built-in implementation when missing or unable to express the call; tool names, arguments, output format and the credential/outside/large/binary filters stay unchanged. The setting is frozen when a session starts or cold-resumes after a restart, while an open session keeps its current value; native binaries ship per platform, pinned by checksum, with licence notices.
+- The marketplace gains the curated **tear** plugin, installed and updated directly from `https://github.com/anomalyco/tear` at `skills/tear`; repositories without a plugin manifest are supported as single-skill sources, generating a Nexon `plugin.json` (with the skill entry) and README, with six-language copy and MIT attribution.
+- Plugin package cleanup: translated layouts drop upstream host configuration folders (`.claude-plugin/`, `.zcode-plugin/`), consumed manifest/hooks/MCP files and upstream root docs, keep licence files at every level, and get a generated Nexon README (name, version, description, provided surfaces, install location and usage notes); existing installs are cleaned in place on first load while native plugins keep their own README; preview file lists and digests are computed over the final installed set.
+
+#### Changed
+- Conversation step rows now fold to a human-readable description (Bash uses the model's `description`) and reveal the exact `$ command` and full output only when opened; a finished stretch summarises counts such as "Looked at N items, ran N commands" with its elapsed time; the main conversation and side branch share one set of step components and wording helpers, with six-language copy updated.
+
+#### Fixed
+- Fixed the trailing environment context being computed only once at turn start, which left the model seeing a stale working-tree/git state after tools changed files and made it keep re-checking the tree; the tail is now rebuilt before each model call and stays after the cache breakpoint.
+- Added missing settings-search entries for the default permission mode, SSH group/tags/note/shell and import labels so the settings-search coverage check passes.
+
 ## [1.5.0] - 2026-12-21
 
 ### 中文

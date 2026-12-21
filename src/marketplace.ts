@@ -191,6 +191,32 @@ export const CURATED_PLUGINS: readonly MarketplaceEntry[] = [
       es: "Patrones para JavaScript moderno, los tipos avanzados de TypeScript, backends de Node.js y pruebas; dos subagentes para las cuestiones difíciles de JS y TS; un comando que crea un proyecto TypeScript con pnpm, pruebas y herramientas.",
     },
   }),
+  // Deterministic model tests and property-based tests for real software in one skill. The skill
+    // adds tests to a project and reads their failures; the project's own package manager installs
+    // the tear package. MIT licensed; the repository is the entry's homepage.
+  pick({
+    id: "tear",
+    repo: "https://github.com/anomalyco/tear",
+    path: "skills/tear",
+    category: "developer-tools",
+    surfaces: ["skills"],
+    names: {
+      en: "Tear: Deterministic and Property-Based Testing",
+      "zh-CN": "Tear：确定性测试与基于属性的测试",
+      ja: "Tear：決定論的テストとプロパティベーステスト",
+      ko: "Tear: 결정적 테스트 및 속성 기반 테스트",
+      fr: "Tear : tests déterministes et tests basés sur les propriétés",
+      es: "Tear: pruebas deterministas y basadas en propiedades",
+    },
+    descriptions: {
+      en: "A testing toolkit for finding concurrency, state and protocol bugs in real software: deterministic model tests drive a real app, a system of processes or a browser component, while property-based tests run in TypeScript, Rust, Swift or Kotlin and failures shrink to a minimal replayable case. This skill guides adding tear tests to a project and reading their failures; each project installs the tear package with its own package manager. MIT licensed.",
+      "zh-CN": "在真实软件里查找并发、状态与协议缺陷的测试工具：确定性模型测试驱动真实应用、多进程系统或浏览器组件，基于属性的测试覆盖 TypeScript、Rust、Swift 与 Kotlin，失败会收缩到最小可复现用例。本技能指导为项目添加 tear 测试并读懂失败；项目需用自己的包管理器安装对应的 tear 包。MIT 许可。",
+      ja: "実ソフトウェアの並行性・状態・プロトコルの不具合を見つけるテストツールキット。決定論的なモデルテストが実アプリ、プロセスのシステム、ブラウザコンポーネントを動かし、プロパティベーステストは TypeScript・Rust・Swift・Kotlin で実行され、失敗は最小の再現ケースまで縮小されます。このスキルはプロジェクトに tear テストを追加して失敗を読む手順を案内します。各プロジェクトが自分のパッケージマネージャーで tear パッケージを導入します。MIT ライセンス。",
+      ko: "실제 소프트웨어에서 동시성, 상태, 프로토콜 버그를 찾는 테스트 툴킷입니다. 결정론적 모델 테스트는 실제 앱, 프로세스 시스템, 브라우저 컴포넌트를 구동하고, 속성 기반 테스트는 TypeScript, Rust, Swift, Kotlin에서 실행되며, 실패는 최소 재현 사례로 축소됩니다. 이 스킬은 프로젝트에 tear 테스트를 추가하고 실패를 읽는 방법을 안내합니다. 각 프로젝트는 자체 패키지 관리자로 tear 패키지를 설치합니다. MIT 라이선스.",
+      fr: "Une boîte à outils de test pour trouver les bugs de concurrence, d'état et de protocole dans du vrai logiciel : des tests de modèle déterministes pilotent une vraie application, un système de processus ou un composant de navigateur, tandis que les tests basés sur les propriétés tournent en TypeScript, Rust, Swift ou Kotlin et les échecs se réduisent à un cas minimal rejouable. Cette compétence explique comment ajouter des tests tear à un projet et lire leurs échecs ; chaque projet installe le paquet tear avec son propre gestionnaire de paquets. Licence MIT.",
+      es: "Un conjunto de herramientas de pruebas para encontrar errores de concurrencia, estado y protocolo en software real: las pruebas de modelo deterministas ejecutan una aplicación real, un sistema de procesos o un componente de navegador, mientras que las pruebas basadas en propiedades se ejecutan en TypeScript, Rust, Swift o Kotlin y los fallos se reducen a un caso mínimo reproducible. Esta habilidad guía cómo añadir pruebas tear a un proyecto y leer sus fallos; cada proyecto instala el paquete tear con su propio gestor de paquetes. Licencia MIT.",
+    },
+  }),
 ];
 
 /**

@@ -1407,6 +1407,7 @@ export class WebHub {
         // Both guards are on unless the person turned them off.
         loop_guard: s.loop_guard !== false,
         read_before_write: s.read_before_write !== false,
+        native_search: s.native_search !== false,
         // Tool window freeze, summary model and inline result limit.
         tool_window_freeze: s.tool_window_freeze !== false,
         compact_model: typeof s.compact_model === "string" ? s.compact_model : "",
@@ -3165,7 +3166,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       "notify", "notify_tasks", "notify_sound", "web_theme", "progress_updates", "next_question", "prompt_prediction",
       "model", "language", "reasoning_effort", "provider", "terminal_prompt", "auto_compact",
       "auto_compact_threshold", "model_max_retries", "model_retry_budget_s",
-      "loop_guard", "read_before_write",
+      "loop_guard", "read_before_write", "native_search",
       "tool_window_freeze", "compact_model", "tool_inline_limit",
       "media_max_image_bytes", "media_max_images_per_request", "media_max_request_body_bytes",
       "font_scale", "theme_preset", "message_width", "message_line_height", "code_font",
@@ -3295,7 +3296,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       saveSettings({ websearch_enabled: value }, hub.store.home);
       return json(res, 200, hub.settings());
     }
-    if (key === "loop_guard" || key === "read_before_write" || key === "tool_window_freeze") {
+    if (key === "loop_guard" || key === "read_before_write" || key === "tool_window_freeze" || key === "native_search") {
       // Safety guards, on by default; `null` clears the override and means on again.
       if (value !== null && typeof value !== "boolean") {
         return json(res, 400, { error: `${key} must be a boolean.` });

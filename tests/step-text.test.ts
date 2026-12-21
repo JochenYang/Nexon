@@ -1,0 +1,94 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { groupSummary, stepLine, stepPhrase, stepTarget, type StepTranslate } from "../desktop/renderer/src/lib/step-text.js";
+
+type Row = Parameters<typeof stepTarget>[0];
+
+function tool(row: Partial<Row> & { command: string; output?: string }): Row {
+  return { id: "t", kind: "tool", command: row.command, output: row.output ?? "", status: "success", ...row } as Row;
+}
+
+const zh: Record<string, string> = {
+  stepRead: "读取了 {target}",
+  stepReadRunning: "正在读取 {target}",
+  stepWrite: "写入了 {target}",
+  stepWriteRunning: "正在写入 {target}",
+  stepEdit: "编辑了 {target}",
+  stepEditRunning: "正在编辑 {target}",
+  stepCommand: "已执行 {target}",
+  stepCommandRunning: "正在执行 {target}",
+  stepSearch: "搜索了 {target}",
+  stepSearchRunning: "正在搜索 {target}",
+  stepFetch: "抓取了 {target}",
+  stepFetchRunning: "正在抓取 {target}",
+  stepWeb: "联网搜索了 {target}",
+  stepWebRunning: "正在联网搜索 {target}",
+  stepMcp: "调用了 {server} 的 {tool}",
+  stepMcpRunning: "正在调用 {server} 的 {tool}",
+  stepOther: "运行了 {tool}",
+  stepOtherRunning: "正在运行 {tool}",
+  stepReview: "复核了工作",
+  stepReviewRunning: "正在复核工作",
+  stepFailed: "失败：{step}",
+  stepDenied: "被拒绝：{step}",
+  stepStopped: "已停止：{step}",
+  groupLookedCount: "已查阅 {count} 项",
+  groupRanOne: "已执行 1 条命令",
+  groupRanMany: "已执行 {count} 条命令",
+  groupEditedCount: "已编辑 {count} 个文件",
+  groupOtherCount: "已调用 {count} 个工具",
+  groupJoin: "，",
+  groupDone: "完成",
+};
+
+const t: StepTranslate = (key, values) => {
+  const template = zh[key] ?? key;
+  return template.replace(/\{(\w+)\}/g, (match, name: string) =>
+    values && name in values ? String(values[name]) : match);
+};
+
+test("a command's folded line uses the model's description and falls back to its first line", () => {
+  const described = tool({ name: "bash", command: "ls -la", description: "查看项目文件" });
+  assert.equal(stepTarget(described), "查看项目文件");
+  assert.equal(stepPhrase(described, t, false), "已执行 查看项目文件");
+  assert.equal(stepLine(described, t), "已执行 查看项目文件");
+  assert.equal(stepPhrase(described, t, true), "正在执行 查看项目文件");
+
+  const plain = tool({ name: "bash", command: "git status\ngit diff" });
+  assert.equal(stepTarget(plain), "git status");
+  assert.equal(stepPhrase(plain, t, false), "已执行 git status");
+  const failed = tool({ name: "bash", command: "false", description: "运行测试", status: "error" });
+  assert.equal(stepLine(failed, t), "失败：已执行 运行测试");
+});
+
+test("built-in tools keep their verbs and the term they searched for", () => {
+  assert.equal(
+    stepPhrase(tool({ name: "grep", command: 'grep {"path":"src","pattern":"needle"}' }), t, false),
+    "搜索了 needle",
+  );
+  assert.equal(
+    stepPhrase(tool({ name: "read", command: 'read {"path":"src/a.ts"}', target: "src/a.ts" }), t, false),
+    "读取了 src/a.ts",
+  );
+});
+
+test("a finished group summarises counts and commands", () => {
+  const tools = [
+    tool({ name: "read", command: 'read {"path":"a.ts"}', target: "a.ts" }),
+    tool({ name: "read", command: 'read {"path":"b.ts"}', target: "b.ts" }),
+    tool({ name: "grep", command: 'grep {"pattern":"needle"}', target: "needle" }),
+    tool({ name: "bash", command: "ls", description: "查看目录" }),
+    tool({ name: "bash", command: "pwd", description: "查看路径" }),
+    tool({ name: "edit", command: 'edit {"path":"c.ts"}', target: "c.ts" }),
+    tool({ name: "mcp__server__tool", command: "mcp__server__tool {}" }),
+  ];
+  assert.equal(groupSummary(tools, t), "已查阅 3 项，已执行 2 条命令，已编辑 1 个文件，已调用 1 个工具");
+
+  const many = [
+    tool({ name: "read", command: 'read {"path":"a.ts"}', target: "a.ts" }),
+    ...Array.from({ length: 63 }, (_, index) => tool({ name: "bash", command: `echo ${index}`, description: "检查" })),
+  ];
+  assert.equal(groupSummary(many, t), "已查阅 1 项，已执行 63 条命令");
+  assert.equal(groupSummary([], t), "完成");
+});

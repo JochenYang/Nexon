@@ -10,7 +10,7 @@
 
 import { Fragment, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { motion, useReducedMotion } from "motion/react";
-import { Ban, Check, ChevronRight, CircleAlert, CircleCheck, CircleX, LoaderCircle, PenLine, Sparkles } from "lucide-react";
+import { Ban, Check, ChevronRight, CircleAlert, CircleCheck, CircleX, LoaderCircle, Sparkles } from "lucide-react";
 import { useI18n } from "../i18n";
 import { api } from "../api";
 import type { Item, ReasoningRow, ToolRow, ToolStatus } from "@/lib/thread-items";
@@ -35,8 +35,10 @@ import {
   OpenReviewContext,
   WidgetSendContext,
 } from "@/lib/thread-context";
+import { groupSummary, stepKind, stepLine, stepPhrase, stepTarget } from "@/lib/step-text";
 
-type Translate = ReturnType<typeof useI18n>["t"];
+export { groupSummary, stepKind, stepLine, stepPhrase, stepTarget };
+export type { StepKind } from "@/lib/step-text";
 
 /** A picture in the conversation: a press opens it centred, at its own size. */
 export function PreviewImage({ src, alt, path, className }: { src: string; alt: string; path?: string; className?: string }) {
@@ -59,130 +61,6 @@ export function PreviewImage({ src, alt, path, className }: { src: string; alt: 
 }
 
 /** What kind of step a call is, from the tool's name. */
-export type StepKind = "read" | "write" | "edit" | "command" | "search" | "fetch" | "web" | "mcp" | "review" | "other";
-
-export function stepKind(name: string): StepKind {
-  if (name === "read") return "read";
-  if (name === "write") return "write";
-  if (name === "edit") return "edit";
-  if (name === "bash") return "command";
-  if (name === "grep" || name === "find") return "search";
-  if (name === "fetch") return "fetch";
-  if (name === "websearch") return "web";
-  if (name === "review") return "review";
-  if (name.startsWith("mcp__")) return "mcp";
-  return "other";
-}
-
-/** The thing a call worked on, in one line: a path, a pattern, a query, an address or a command. */
-export function stepTarget(item: ToolRow): string {
-  const name = item.name ?? "bash";
-  const kind = stepKind(name);
-  if (kind === "command") return item.command.split("\n")[0].trim();
-  // A built-in tool's row keeps its arguments as the service wrote them (`read {"path":"…"}`).
-  const match = /^\S+\s+(\{[\s\S]*\})$/.exec(item.command.trim());
-  let args: Record<string, unknown> | null = null;
-  if (match) {
-    try {
-      args = JSON.parse(match[1]) as Record<string, unknown>;
-    } catch {
-      // Not arguments after all; the label itself is what is left to show.
-    }
-  }
-  const fromArgs = (keys: string[]): string => {
-    for (const key of keys) {
-      const value = args?.[key];
-      if (typeof value === "string" && value.trim()) return value.trim();
-    }
-    return "";
-  };
-  // What a search looked for is the term, not the folder it looked in: the term comes first, even
-  // when the service's own target for the call is the folder.
-  if (kind === "search" || kind === "web") {
-    const term = fromArgs(["pattern", "query"]);
-    if (term) return term;
-  }
-  if (item.target) return item.target;
-  const value = fromArgs(["path", "pattern", "query", "url"]);
-  if (value) return value;
-  return item.command.split("\n")[0].trim() || name;
-}
-
-/** What a call says in one line: the verb for what it did, in the tense of its state, and its object. */
-export function stepPhrase(item: ToolRow, t: Translate, running: boolean): string {
-  const name = item.name ?? "bash";
-  const kind = stepKind(name);
-  if (kind === "mcp") {
-    const [, server = "", tool = name] = name.split("__");
-    return t(running ? "stepMcpRunning" : "stepMcp", { server, tool });
-  }
-  if (kind === "other") return t(running ? "stepOtherRunning" : "stepOther", { tool: name });
-  if (kind === "review") return t(running ? "stepReviewRunning" : "stepReview");
-  const suffix = running ? "Running" : "";
-  const key = { read: "Read", write: "Write", edit: "Edit", command: "Command", search: "Search", fetch: "Fetch", web: "Web" }[kind];
-  return t(`step${key}${suffix}`, { target: stepTarget(item) });
-}
-
-/** The line a call's row shows: its phrase, or that phrase said to have failed, been refused or stopped. */
-export function stepLine(item: ToolRow, t: Translate): string {
-  const phrase = stepPhrase(item, t, item.status === "running");
-  if (item.status === "error") return t("stepFailed", { step: phrase });
-  if (item.status === "denied") return t("stepDenied", { step: phrase });
-  if (item.status === "stopped") return t("stepStopped", { step: phrase });
-  return phrase;
-}
-
-/** Up to two names, and how many more there are: `a.ts, b.ts +3`. */
-function fileList(names: string[], t: Translate): string {
-  const unique = [...new Set(names)];
-  const shown = unique.slice(0, 2).join(", ");
-  const rest = unique.length - 2;
-  return rest > 0 ? t("groupFilesMore", { files: shown, count: rest }) : shown;
-}
-
-/** What a finished group of calls did, in one line: read these, searched for those, ran that many, edited those. */
-export function groupSummary(tools: ToolRow[], t: Translate): string {
-  const explored: string[] = [];
-  const searched: string[] = [];
-  const edited: string[] = [];
-  let commands = 0;
-  let other = 0;
-  for (const tool of tools) {
-    const kind = stepKind(tool.name ?? "bash");
-    const target = stepTarget(tool);
-    // A search names a pattern, not a file: it has a line of its own rather than a place among the
-    // files that were read.
-    if (kind === "read") { if (!explored.includes(target)) explored.push(target); }
-    else if (kind === "search") { if (!searched.includes(target)) searched.push(target); }
-    else if (kind === "write" || kind === "edit") { if (!edited.includes(target)) edited.push(target); }
-    else if (kind === "command") commands += 1;
-    else other += 1;
-  }
-  const parts: string[] = [];
-  // A file is named by its last part: the row above still shows where it is. A large stretch
-  // keeps to counts per kind instead of naming every file or falling back to a bare step count.
-  const short = (name: string) => name.split(/[\\/]/).pop() || name;
-  const large = tools.length > 4;
-  if (explored.length > 0) {
-    parts.push(large
-      ? t("groupReadCount", { count: explored.length })
-      : t("groupExplored", { files: fileList(explored.map(short), t) }));
-  }
-  if (searched.length > 0) {
-    parts.push(large
-      ? t("groupSearchCount", { count: searched.length })
-      : t("groupSearched", { queries: fileList(searched, t) }));
-  }
-  if (commands > 0) parts.push(commands === 1 ? t("groupRanOne") : t("groupRanMany", { count: commands }));
-  if (edited.length > 0) {
-    parts.push(large
-      ? t("groupEditedCount", { count: edited.length })
-      : t("groupEdited", { files: fileList(edited.map(short), t) }));
-  }
-  if (other > 0) parts.push(t("groupOtherCount", { count: other }));
-  if (parts.length === 0) return t("groupDone");
-  return parts.join(t("groupJoin"));
-}
 
 export function StepIcon({ status }: { status: ToolStatus }) {
   if (status === "running") return <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />;
@@ -321,11 +199,11 @@ export const StepRow = memo(function StepRow({ item }: { item: ToolRow }) {
     observer.observe(node);
     return () => observer.disconnect();
   }, [line]);
-  // A command is shown whole in the panel when its line is cut or when it has more than one line:
-  // the row carries its first line, and the rest would otherwise be unread.
+  // The command itself belongs in the panel for every call: the folded line says what the command
+  // is for (its description), and opening the row shows the exact command before its output.
   const command = stepKind(item.name ?? "bash") === "command" ? item.command : "";
-  const wholeCommand = command !== "" && (cut || command.includes("\n"));
-  const canOpen = hasOutput || cut || wholeCommand || diffLines.length > 0;
+  const showCommand = command !== "";
+  const canOpen = hasOutput || cut || showCommand || diffLines.length > 0;
   const [open, setOpen] = useStatusOpen({
     status: running ? "running" : "done",
     initialStatus: "done",
@@ -477,10 +355,14 @@ export const StepRow = memo(function StepRow({ item }: { item: ToolRow }) {
                 </button>
               </div>
             ) : null}
-            {wholeCommand || (cut && !wholeCommand) || hasOutput || item.image ? (
+            {showCommand || (cut && !showCommand) || hasOutput || item.image ? (
               <div className="max-h-56 min-w-0 overflow-y-auto overflow-x-hidden scrollbar-visible">
-                {wholeCommand ? <ToolResultOutput language="bash">{command}</ToolResultOutput> : null}
-                {cut && !wholeCommand ? (
+                {showCommand ? (
+                  <div data-testid="step-command">
+                    <ToolResultOutput language="bash">{`$ ${command}`}</ToolResultOutput>
+                  </div>
+                ) : null}
+                {cut && !showCommand ? (
                   <p className="break-all px-2 pb-1 text-caption text-tertiary">{line}</p>
                 ) : null}
                 {hasOutput ? (
@@ -568,8 +450,8 @@ export function StepGroup({ rows, onApprove, showThinking, active = false, rende
     : null;
   // What the line shows for the time: nothing for a run that was over at once.
   const elapsed = seconds !== null && seconds > 0 ? durationText(seconds, t) : null;
-  // A finished stretch leads with how long it worked, then what it did; a running one says what it
-  // is doing now. A stretch over at once has no time to lead with and leads with the summary.
+  // A finished stretch leads with what it did and how long it worked; a running one says what it
+  // is doing now. A stretch with nothing to count still says it is done.
   const summary = working ? "" : groupSummary(tools, t);
   const baseLabel = waiting
     ? t("groupWaiting")
@@ -577,9 +459,7 @@ export function StepGroup({ rows, onApprove, showThinking, active = false, rende
       ? stepPhrase(current, t, true)
       : thinking || active
         ? t("phaseThinking")
-        : !working && elapsed !== null
-          ? t("groupWorked", { duration: elapsed })
-          : summary;
+        : summary;
   // Keep the group open smoothly across thinking <-> command steps within the same active stretch,
   // folding once when the stretch ends (a reply begins or the turn finishes).
   const [open, setOpen] = useStatusOpen({
@@ -627,24 +507,16 @@ export function StepGroup({ rows, onApprove, showThinking, active = false, rende
                     ? <Ban className="size-3" aria-hidden="true" />
                     : <Check className="size-3" aria-hidden="true" />}
           </span>
-          <span data-line className={cn("min-w-0 max-w-[min(38rem,100%)] truncate text-caption", working && "animate-pulse motion-reduce:animate-none")}>{baseLabel}</span>
+          <span data-line data-testid={!working ? "group-summary" : undefined} className={cn("min-w-0 max-w-[min(38rem,100%)] truncate text-caption", working && "animate-pulse motion-reduce:animate-none")}>{baseLabel}</span>
           <RowTriangle open={open} />
           {/* The triangle and what follows both belong to the name: nothing of a step sits at the far end. */}
-          {working && elapsed !== null ? (
-            <span className="shrink-0 text-caption tabular-nums text-tertiary">{elapsed}</span>
+          {elapsed !== null ? (
+            <span data-testid="group-elapsed" className="shrink-0 text-caption tabular-nums text-tertiary">{elapsed}</span>
           ) : null}
           {!working && issueCount > 0 ? (
             <span data-testid="group-issues" className="shrink-0 text-caption text-pen-orange">{t("groupIssues", { count: issueCount })}</span>
           ) : null}
         </span>
-        {/* What the finished stretch did sits on its own line under the time, shown once the group
-            is opened: folded, the row stays one line and says only how long it worked. */}
-        {open && !working && elapsed !== null && summary ? (
-          <span className="flex min-w-0 w-full items-center gap-1.5 border-t border-border/60 pb-1 pl-[1.25rem] pt-1 text-caption text-tertiary">
-            <PenLine className="size-3 shrink-0" aria-hidden="true" />
-            <span data-testid="group-summary" className="min-w-0 truncate">{summary}</span>
-          </span>
-        ) : null}
       </button>
       <AgentDisclosure open={open} className="pl-3">
         <div className="grid min-w-0 grid-cols-1 gap-0.5">

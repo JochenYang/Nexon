@@ -695,6 +695,15 @@ function ToolRuntimeCard({ settings, change, session }: {
           <Value>{session.toolWindow.id}</Value>
         </Row>
       ) : null}
+      <Row label={t("nativeSearch")} hint={t("nativeSearchHint")}>
+        <span data-testid="native-search" className="inline-flex">
+          <Switch
+            checked={settings.native_search !== false}
+            ariaLabel={t("nativeSearch")}
+            onCheckedChange={(on) => change("native_search", on)}
+          />
+        </span>
+      </Row>
       <Row label={t("toolWindowFreeze")} hint={t("toolWindowFreezeHint")}>
         <Switch
           checked={settings.tool_window_freeze !== false}

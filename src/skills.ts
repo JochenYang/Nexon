@@ -220,6 +220,39 @@ function scanRoot(root: string, source: SkillSource, seen: Set<string>, found: S
   } catch {
     return;
   }
+  // A root can itself be one skill folder: a single-skill plugin maps its own root so SKILL.md
+  // sits there beside the plugin's README and reference files, which are not skills of their own.
+  // A shared skills root that also holds child skill folders keeps scanning those instead, so a
+  // stray SKILL.md at the root cannot hide every installed skill.
+  const hasNestedSkill = entries.some((entry) => {
+    if (!entry.isDirectory() && !entry.isSymbolicLink()) return false;
+    try {
+      return fs.statSync(path.join(root, entry.name, "SKILL.md")).isFile();
+    } catch {
+      return false;
+    }
+  });
+  const selfFile = path.join(root, "SKILL.md");
+  const selfReal = realpathOrNull(selfFile);
+  if (selfReal !== null && !hasNestedSkill) {
+    let selfStat: fs.Stats | null = null;
+    try {
+      selfStat = fs.statSync(selfReal);
+    } catch {
+      selfStat = null;
+    }
+    if (selfStat !== null && selfStat.isFile()) {
+      const name = path.basename(root);
+      if (seen.has(name)) return;
+      seen.add(name);
+      if (!isWithin(rootReal, selfReal)) {
+        found.push(escapingEntry(rootReal, selfFile, selfReal, name, root, source));
+        return;
+      }
+      found.push(readSkillFile({ name, file: selfFile, dir: root, source }));
+      return;
+    }
+  }
   entries.sort((a, b) => a.name.localeCompare(b.name));
 
   for (const entry of entries) {

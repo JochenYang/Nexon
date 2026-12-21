@@ -287,6 +287,8 @@ export interface BuiltinToolOptions {
   workdir?: string;
   /** Extra writable directories: absolute paths inside them are accepted by the five file tools. */
   extraDirs?: string[];
+  /** Let grep and the non-Windows find walk use a native search engine when one is available. */
+  nativeSearch?: boolean;
   /** Which home and folder the memory tool works in; trust is resolved from them. */
   memory?: MemoryOptions;
   /** Where `session_search` reads saved sessions from. */
@@ -377,11 +379,11 @@ export async function runBuiltinTool(
   }
   if (name === "grep") {
     if (!options.workdir) return missingWorkdir(name);
-    return runGrep(args, { workdir: options.workdir, extraDirs: options.extraDirs, signal });
+    return runGrep(args, { workdir: options.workdir, extraDirs: options.extraDirs, signal, nativeSearch: options.nativeSearch === true });
   }
   if (name === "find") {
     if (!options.workdir) return missingWorkdir(name);
-    return runFind(args, { workdir: options.workdir, extraDirs: options.extraDirs, signal });
+    return runFind(args, { workdir: options.workdir, extraDirs: options.extraDirs, signal, nativeSearch: options.nativeSearch === true });
   }
   if (name === "fetch") {
     // The gate hears the label, not these arguments, so the destination is checked again here:

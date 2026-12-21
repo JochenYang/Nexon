@@ -60,6 +60,12 @@ asarUnpack:
   - node_modules/node-pty/**
   - "**/*.node"
 
+# Licence texts shared by the per-target search engine below.
+extraResources:
+  - from: resources/native-search
+    to: native-search
+    filter: [LICENSE-MIT, UNLICENSE]
+
 # node-pty ships a prebuilt binary that already loads under this Electron's ABI (checked with
 # ELECTRON_RUN_AS_NODE). Rebuilding it from source needs the Spectre-mitigated MSVC libraries, which a
 # plain build machine may not have, so the packager must not try. Run `npm run rebuild:electron` by hand
@@ -73,6 +79,13 @@ extraMetadata:
 artifactName: ${productName}-${version}-${os}-${arch}.${ext}
 
 win:
+  # The bundled search engine and its licence texts live outside the archive so the kernel can
+  # run it directly. Each target names its own folder: electron-builder's platform macro is the
+  # host platform, which is wrong when a cross-platform target is built from another OS.
+  extraResources:
+    - from: resources/native-search/win32-x64
+      to: native-search
+      filter: [rg.exe]
   target:
     - target: nsis
       arch: [x64]
@@ -90,6 +103,10 @@ nsis:
   createDesktopShortcut: true
 
 mac:
+  extraResources:
+    - from: resources/native-search/darwin-${arch}
+      to: native-search
+      filter: [rg]
   target:
     - target: dmg
       arch: [x64, arm64]
@@ -102,6 +119,10 @@ mac:
   entitlements: null
 
 linux:
+  extraResources:
+    - from: resources/native-search/linux-x64
+      to: native-search
+      filter: [rg]
   target:
     - target: AppImage
       arch: [x64]

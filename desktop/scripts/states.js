@@ -513,6 +513,79 @@ async function runStates(win) {
     };
   });
 
+  // The enhanced search switch lives on the Tools settings page, starts on, and persists both ways.
+  await step("nativeSearchSetting", async () => {
+    await key(",", { modifiers: ["control"] });
+    const shown = await wait("document.querySelector('[data-testid=settings-page]')", 6000);
+    await js("document.querySelector('[data-testid=settings-page-tools]')?.click()");
+    await sleep(400);
+    const sw = "document.querySelector('[data-testid=settings-page] [data-testid=native-search] [role=switch]')";
+    const found = await wait(`Boolean(${sw})`, 6000);
+    await sleep(300);
+    const read = () => js(
+      `(() => { const el = ${sw}; return { role: el?.getAttribute('role') || '', checked: el?.getAttribute('aria-checked'), label: el?.getAttribute('aria-label') || '' }; })()`,
+    );
+    const before = await read();
+    const saved = () => js("fetch('/api/settings', { cache: 'no-store' }).then(r => r.json()).then(d => d.values?.native_search)");
+    const toggled = await js(`(() => { const el = ${sw}; if (!el) return false; el.click(); return true; })()`);
+    await sleep(600);
+    const off = await saved();
+    const after = await read();
+    const restored = await js(`(() => { const el = ${sw}; if (!el) return false; el.click(); return true; })()`);
+    await sleep(600);
+    const on = await saved();
+    await key("Escape");
+    await sleep(300);
+    const closed = await js("!document.querySelector('[data-testid=settings-page]')");
+    return {
+      ok: shown && found && before.role === "switch" && before.checked === "true" && before.label.length > 0
+        && toggled && off === false && after.checked === "false" && restored && on === true && closed,
+      shown, found, before, toggled, off, after, restored, on, closed,
+    };
+  });
+
+  // A finished stretch reads as what it did and how long it took; a call's folded line says what it
+  // was for, and only opening it shows the command and its output.
+  await step("runRows", async () => {
+    await say("nexon-state-run-rows");
+    const replied = await wait("(document.querySelector('[data-testid=thread]')?.innerText || '').includes('Run rows verified.')", 25000);
+    await wait("document.querySelector('[data-testid=step-group] [data-testid=group-summary]')", 8000);
+    await sleep(250);
+    const group = await js(
+      `(() => { const box = [...document.querySelectorAll('[data-testid=step-group]')].pop(); if (!box) return null; `
+      + `const line = box.querySelector('[data-testid=group-summary]'); const elapsed = box.querySelector('[data-testid=group-elapsed]'); `
+      + `return { summary: (line?.textContent || '').trim(), elapsed: (elapsed?.textContent || '').trim() }; })()`,
+    );
+    const openedGroup = await js(
+      `(() => { const box = [...document.querySelectorAll('[data-testid=step-group]')].pop(); `
+      + `const button = box?.querySelector('button'); if (!button) return false; button.click(); return true; })()`,
+    );
+    const rowShown = await wait("document.querySelector('[data-testid=step-row]')", 6000);
+    await sleep(350);
+    const folded = await js(
+      "(() => { const row = document.querySelector('[data-testid=step-row]'); return { text: (row?.querySelector('[data-line]')?.textContent || '').trim(), state: row?.dataset.state || '' }; })()",
+    );
+    const openedRow = await js(
+      `(() => { const row = document.querySelector('[data-testid=step-row]'); const button = row?.querySelector('button'); `
+      + `if (!button) return false; button.click(); return true; })()`,
+    );
+    const commandShown = await wait("document.querySelector('[data-testid=step-command]')", 6000);
+    await sleep(350);
+    const expanded = await js(
+      `(() => { const row = document.querySelector('[data-testid=step-row]'); `
+      + `return { command: (row?.querySelector('[data-testid=step-command]')?.textContent || '').trim(), `
+      + `output: (row?.innerText || '').replace(/\\s+/g, ' ').trim() }; })()`,
+    );
+    return {
+      ok: replied && Boolean(group) && /2/.test(group.summary)
+        && openedGroup && rowShown && folded.text.includes("查看项目文件并运行测试")
+        && !folded.text.includes("echo hello-from-mock") && folded.state === "success"
+        && openedRow && commandShown && expanded.command.includes("$ echo hello-from-mock")
+        && expanded.output.includes("hello-from-mock"),
+      replied, group, openedGroup, rowShown, folded, openedRow, commandShown, expanded,
+    };
+  });
+
   // The `/` panel opens over the conversation from the composer: the conversation keeps its height.
   await step("slashFloats", async () => {
     const before = await js("document.querySelector('[data-testid=thread]')?.getBoundingClientRect().height ?? 0");

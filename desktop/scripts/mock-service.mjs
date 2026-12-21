@@ -14,7 +14,15 @@ const delay = Number(process.env.NEXON_MOCK_DELAY_MS ?? 0);
  * after every turn, so the last user message is usually that line and not the request.
  */
 function askedInTurn(messages) {
-  const line = [...messages].reverse().find((m) => m.role === "user" && !(typeof m.content === "string" && m.content.startsWith("[nexon]")));
+  const line = [...messages].reverse().find((m) => {
+    if (m.role !== "user") return false;
+    const text = typeof m.content === "string"
+      ? m.content
+      : Array.isArray(m.content) ? m.content.map((part) => (typeof part?.text === "string" ? part.text : "")).join(" ") : "";
+    // The harness adds a status line after every turn and the dynamic trailing context as a
+    // separate user message; neither is what the person asked.
+    return !text.startsWith("[nexon]") && !text.includes("<nexon:");
+  });
   const content = line?.content;
   if (typeof content === "string") return content;
   if (Array.isArray(content)) return content.map((part) => (typeof part?.text === "string" ? part.text : "")).join(" ");
@@ -122,6 +130,33 @@ const provider = {
       const error = new Error("This model's maximum context length is 128000 tokens. However, your messages resulted in 150000 tokens.");
       error.status = 400;
       throw error;
+    }
+    if (state === "run-rows") {
+      // Two described calls in one stretch, so the group summary has counts and enough work to time.
+      const toolResults = messages.filter((m) => m.role === "tool").length;
+      if (toolResults === 0) {
+        onEvent?.({ type: "delta", text: "Running the described command." });
+        return {
+          content: "Running the described command.",
+          toolCalls: [{
+            id: "call_run_rows_1", name: "bash",
+            arguments: { command: "echo hello-from-mock", description: "查看项目文件并运行测试", timeout_s: 10 },
+          }],
+          usage,
+        };
+      }
+      if (toolResults === 1) {
+        return {
+          content: null,
+          toolCalls: [{
+            id: "call_run_rows_2", name: "bash",
+            arguments: { command: "echo second-line", description: "检查 README", timeout_s: 10 },
+          }],
+          usage,
+        };
+      }
+      onEvent?.({ type: "delta", text: "Run rows verified." });
+      return { content: "Run rows verified.", toolCalls: [], usage };
     }
     if (state === "diff") {
       // A turn that changes a file, so the conversation's change card has a diff to show. The first
