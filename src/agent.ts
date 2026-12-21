@@ -933,6 +933,8 @@ export class Agent {
   private readonly sessionKind: "assistant" | undefined;
   /** A hidden branch beside another conversation: no reviewer of its own. */
   private readonly sideBranch: boolean;
+  /** Values one session keeps between `code` programs (`store` / `load`); held in memory only. */
+  private readonly codeStore = new Map<string, string>();
   private readonly scheduler: Scheduler | undefined;
   private readonly browser: NonNullable<AgentOptions["browser"]>;
   private readonly askHandler: AskHandler | undefined;
@@ -2645,13 +2647,14 @@ export class Agent {
       workdir: this.cfg.workdir,
       signal,
       timeoutMs: Math.min(120_000, Math.max(5_000, this.cfg.bashTimeoutS * 1000)),
+      store: this.codeStore,
       // The child needs no credentials or PATH: only what the Node runtime reads on Windows.
       env: Object.fromEntries(
         ["SystemRoot", "WINDIR", "SystemDrive", "TEMP", "TMP"]
           .filter((key) => typeof process.env[key] === "string")
           .map((key) => [key, process.env[key] as string]),
       ),
-      runTool: async (name, args) => {
+      runTool: async (name, args, signal, control) => {
         if (this.disabledToolNames().has(name)) {
           return { ok: false, text: `[nexon] ${name} not run: "${name}" is disabled in settings (disabled_tools)` };
         }
@@ -2663,17 +2666,24 @@ export class Agent {
         }
         const innerLabel = describeToolCall(name, args);
         const target = this.localFileTarget(name, args);
-        if (this.hooks.preTool) {
-          const verdict = await this.hooks.preTool(innerLabel, name);
-          if (verdict.blocked) return { ok: false, text: `[nexon] ${name} not run: a hook blocked it${verdict.reason ? `: ${verdict.reason}` : ""}` };
-        }
-        const innerBaseline = target?.canonical;
-        if (this.gate) {
-          const verdict = await this.gate(innerLabel, { name, args });
-          if (verdict !== "allow") {
-            const why = typeof verdict === "string" ? "the session's permission mode stopped it" : verdict.deny;
-            return { ok: false, text: `[nexon] ${name} not run: ${why}` };
+        // A hook or an approval can wait on the person; that time does not count against the program.
+        const resumeAdmission = control?.pause();
+        let innerBaseline: string | undefined;
+        try {
+          if (this.hooks.preTool) {
+            const verdict = await this.hooks.preTool(innerLabel, name);
+            if (verdict.blocked) return { ok: false, text: `[nexon] ${name} not run: a hook blocked it${verdict.reason ? `: ${verdict.reason}` : ""}` };
           }
+          innerBaseline = target?.canonical;
+          if (this.gate) {
+            const verdict = await this.gate(innerLabel, { name, args });
+            if (verdict !== "allow") {
+              const why = typeof verdict === "string" ? "the session's permission mode stopped it" : verdict.deny;
+              return { ok: false, text: `[nexon] ${name} not run: ${why}` };
+            }
+          }
+        } finally {
+          resumeAdmission?.();
         }
         if (target && (name === "write" || name === "edit") && innerBaseline !== undefined
           && canonicalTargetOf(target.absolute) !== innerBaseline) {

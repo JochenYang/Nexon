@@ -13,6 +13,9 @@ import { spawn } from "node:child_process";
  */
 
 const ALLOWED_TOOLS = new Set(["read", "grep", "find", "write", "edit"]);
+/** Reads and searches may overlap; writes and edits run one at a time and block later calls. */
+const PARALLEL_TOOLS = new Set(["read", "grep", "find"]);
+const MAX_CONCURRENT_SUBCALLS = 4;
 const MAX_CODE_CHARS = 60_000;
 const MAX_OUTPUT_CHARS = 60_000;
 /** How large a value the child forwards before shortening; the full value still becomes an artifact. */
@@ -20,6 +23,11 @@ const MAX_VALUE_CHARS = 200_000;
 const MAX_LOG_LINES = 200;
 const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_TIMEOUT_MS = 300_000;
+const MAX_STORE_KEY_CHARS = 200;
+const MAX_STORE_VALUE_CHARS = 512_000;
+const MAX_STORE_KEYS = 200;
+const STORE_LOAD = "__nexon_store_load";
+const STORE_WRITE = "__nexon_store_write";
 
 /** The program the child runs: a tiny JSON-line bridge on stdin/stdout around the user's code. */
 const BOOTSTRAP = `
@@ -74,15 +82,34 @@ const setup = new vm.Script(\`
       hostCall(name, text, resolve, (message) => reject(new Error(String(message))));
     });
   }
+  const call = (name, payload) => new Promise((resolve, reject) => {
+    let text;
+    try {
+      text = JSON.stringify(payload);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    hostCall(name, text, resolve, (message) => reject(new Error(String(message))));
+  });
+  // Session-scoped values: JSON only, written to the host when the program finishes.
+  const store = (key, value, desc) => call("${STORE_WRITE}", {
+    key: String(key),
+    value,
+    ...(desc === undefined ? {} : { desc: String(desc) }),
+  }).then(() => undefined);
+  const load = (key) => call("${STORE_LOAD}", { key: String(key) }).then((text) => {
+    const parsed = JSON.parse(String(text));
+    return parsed && parsed.found ? parsed.value : undefined;
+  });
   globalThis.__nexonFormat = (value) => (value === undefined ? "" : fmt(value));
   globalThis.__nexonClip = (value) => {
     const text = String(value);
     return text.length > ${MAX_VALUE_CHARS} ? text.slice(0, ${MAX_VALUE_CHARS}) + " … (output truncated)" : text;
   };
   globalThis.__nexonFormatError = (err) => (err && err.stack ? String(err.stack).slice(0, 4000) : String(err));
-  return { tools, console };
-})
-\`);
+  return { tools, console, store, load };
+})\`);
 const bridge = setup.runInContext(context)(hostCall, hostLog);
 
 let running = false;
@@ -91,7 +118,7 @@ function run(code) {
   let program;
   try {
     program = new vm.Script(
-      "(async function (tools, console) {\\n"
+      "(async function (tools, console, store, load) {\\n"
       + "try {\\n"
       + "const __value = await (async function () {\\nlet result;\\n"
       + code
@@ -109,7 +136,7 @@ function run(code) {
   }
   let pendingProgram;
   try {
-    pendingProgram = program.runInContext(context)(bridge.tools, bridge.console);
+    pendingProgram = program.runInContext(context)(bridge.tools, bridge.console, bridge.store, bridge.load);
   } catch (err) {
     write({ type: "result", ok: false, error: err && err.stack ? String(err.stack).slice(0, 4000) : String(err), logs });
     setTimeout(() => process.exit(0), 10);
@@ -206,13 +233,20 @@ export function shortenStructured(value: string, maxChars = MAX_OUTPUT_CHARS): s
   return text.length > maxChars ? keepEnds(text, maxChars) : text;
 }
 
+export interface CodeRunControl {
+  /** Pauses the program's wall clock while an approval or hook waits; call the returned function to resume. */
+  pause: () => () => void;
+}
+
 export interface CodeRunOptions {
   workdir: string;
   /** Runs one inner tool call under the session's normal path/policy rules. */
-  runTool: (name: string, args: unknown, signal?: AbortSignal) => Promise<{ ok: boolean; text: string }>;
+  runTool: (name: string, args: unknown, signal?: AbortSignal, control?: CodeRunControl) => Promise<{ ok: boolean; text: string }>;
   signal?: AbortSignal;
   timeoutMs?: number;
   env?: NodeJS.ProcessEnv;
+  /** Session-scoped JSON values for `store`/`load`; updated when a program finishes, not when it is stopped. */
+  store?: Map<string, string>;
 }
 
 export interface CodeRunResult {
@@ -260,6 +294,90 @@ function childFlags(execPath: string, env: NodeJS.ProcessEnv): Promise<string[] 
   return permissionFlag;
 }
 
+interface ScheduledCall<T> {
+  readonly mode: "parallel" | "sequential";
+  readonly task: (signal: AbortSignal, control: CodeRunControl) => Promise<T>;
+  readonly resolve: (value: T) => void;
+  readonly reject: (reason: unknown) => void;
+  readonly controller: AbortController;
+  readonly removeAbort?: () => void;
+}
+
+/**
+ * One program's queue of inner calls: at most four reads/searches run together, while a write or
+ * edit waits for active calls, runs alone, and blocks later calls until it ends. A sequential
+ * call therefore cannot be starved by a stream of parallel reads, and two writes never overlap.
+ */
+class SubcallScheduler {
+  private readonly queue: ScheduledCall<unknown>[] = [];
+  private readonly active = new Set<ScheduledCall<unknown>>();
+  private closed = false;
+
+  constructor(
+    private readonly control: CodeRunControl,
+    private readonly maxConcurrent = MAX_CONCURRENT_SUBCALLS,
+  ) {}
+
+  run<T>(mode: "parallel" | "sequential", task: (signal: AbortSignal, control: CodeRunControl) => Promise<T>, signal: AbortSignal): Promise<T> {
+    if (this.closed) return Promise.reject(new Error("the program has ended"));
+    if (signal.aborted) return Promise.reject(new Error("the program was stopped"));
+    return new Promise<T>((resolve, reject) => {
+      const controller = new AbortController();
+      const item: ScheduledCall<T> = { mode, task, resolve, reject, controller };
+      if (signal.aborted) {
+        reject(new Error("the program was stopped"));
+        return;
+      }
+      const onAbort = (): void => {
+        const at = this.queue.indexOf(item as ScheduledCall<unknown>);
+        if (at >= 0) this.queue.splice(at, 1);
+        controller.abort();
+        reject(new Error("the program was stopped"));
+        this.pump();
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      (item as { removeAbort?: () => void }).removeAbort = () => signal.removeEventListener("abort", onAbort);
+      this.queue.push(item as ScheduledCall<unknown>);
+      this.pump();
+    });
+  }
+
+  stop(): void {
+    if (this.closed) return;
+    this.closed = true;
+    for (const item of this.queue.splice(0)) {
+      item.removeAbort?.();
+      item.controller.abort();
+      item.reject(new Error("the program has ended"));
+    }
+    for (const item of this.active) item.controller.abort();
+  }
+
+  private pump(): void {
+    if (this.closed) return;
+    for (;;) {
+      const next = this.queue[0];
+      if (!next) return;
+      if (next.mode === "sequential") {
+        if (this.active.size > 0) return;
+        this.start(this.queue.shift()!);
+        return;
+      }
+      if (this.active.size >= this.maxConcurrent) return;
+      this.start(this.queue.shift()!);
+    }
+  }
+
+  private start(item: ScheduledCall<unknown>): void {
+    this.active.add(item);
+    void item.task(item.controller.signal, this.control).then(item.resolve, item.reject).finally(() => {
+      item.removeAbort?.();
+      this.active.delete(item);
+      this.pump();
+    });
+  }
+}
+
 /** Run one JavaScript program; inner tool calls go through `runTool`. */
 export async function runCodeProgram(code: string, options: CodeRunOptions): Promise<CodeRunResult> {
   if (options.signal?.aborted) return { ok: false, text: "[code] the turn was interrupted before the program started." };
@@ -293,6 +411,12 @@ export async function runCodeProgram(code: string, options: CodeRunOptions): Pro
     let stderr = "";
     let logs: string[] = [];
     let result: { ok: boolean; value?: string; error?: string } | null = null;
+    /** Values written by this program; committed only when the program reports its own result. */
+    const staged = new Map<string, string>();
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+    let remainingMs = timeoutMs;
+    let timerStartedAt = Date.now();
+    let pauseDepth = 0;
     /** Inner calls that already finished successfully: a later failure must not make them run again. */
     const completed: string[] = [];
     const completedText = (): string => {
@@ -302,18 +426,52 @@ export async function runCodeProgram(code: string, options: CodeRunOptions): Pro
       return `\n[completed] ${completed.length} sub-call(s) already done; do not redo them:\n${shown.map((row) => `- ${row}`).join("\n")}${more > 0 ? `\n- … ${more} more` : ""}`;
     };
     const withCompleted = (text: string): string => text.includes("[completed]") ? text : `${text}${completedText()}`;
+    const clearTimer = (): void => {
+      if (timeoutTimer !== undefined) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = undefined;
+      }
+    };
+    const control: CodeRunControl = {
+      pause: () => {
+        if (settled) return () => {};
+        if (pauseDepth === 0) {
+          clearTimer();
+          remainingMs = Math.max(0, remainingMs - (Date.now() - timerStartedAt));
+        }
+        pauseDepth += 1;
+        let released = false;
+        return () => {
+          if (released) return;
+          released = true;
+          pauseDepth = Math.max(0, pauseDepth - 1);
+          if (pauseDepth === 0 && !settled) {
+            if (remainingMs <= 0) onTimeout();
+            else armTimer();
+          }
+        };
+      },
+    };
+    const scheduler = new SubcallScheduler(control);
     const finish = (value: CodeRunResult): void => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      clearTimer();
+      scheduler.stop();
       options.signal?.removeEventListener("abort", onAbort);
       if (!runAbort.signal.aborted) runAbort.abort();
       try { child.kill(); } catch { /* gone */ }
       resolve(completed.length > 0 && !value.ok ? { ...value, text: withCompleted(value.text), completed: [...completed] } : value);
     };
-    const timer = setTimeout(() => finish({ ok: false, text: `[code] the program did not finish within ${Math.round(timeoutMs / 1000)}s and was stopped.` }), timeoutMs);
+    const onTimeout = (): void => finish({ ok: false, text: `[code] the program did not finish within ${Math.round(timeoutMs / 1000)}s and was stopped.` });
+    const armTimer = (): void => {
+      if (settled) return;
+      timerStartedAt = Date.now();
+      timeoutTimer = setTimeout(onTimeout, Math.max(0, remainingMs));
+    };
     const onAbort = (): void => finish({ ok: false, text: "[code] the turn was interrupted; the program was stopped." });
     options.signal?.addEventListener("abort", onAbort, { once: true });
+    armTimer();
 
     const format = (): CodeRunResult => {
       const head: string[] = [];
@@ -345,20 +503,74 @@ export async function runCodeProgram(code: string, options: CodeRunOptions): Pro
       if (msg.type === "call") {
         const id = msg.id;
         const name = typeof msg.name === "string" ? msg.name : "";
-        if (!ALLOWED_TOOLS.has(name)) {
-          try { child.stdin?.write(`${JSON.stringify({ id, ok: false, error: `tool ${name} is not available inside code` })}\n`); } catch { /* closed */ }
+        const reply = (payload: Record<string, unknown>): void => {
+          try { child.stdin?.write(`${JSON.stringify(payload)}\n`); } catch { /* closed */ }
+        };
+        if (name === STORE_LOAD || name === STORE_WRITE) {
+          const args = msg.args && typeof msg.args === "object" && !Array.isArray(msg.args)
+            ? msg.args as Record<string, unknown>
+            : {};
+          const key = typeof args.key === "string" ? args.key : "";
+          if (!options.store) {
+            reply({ id, ok: false, error: "store and load are not available in this session" });
+            return;
+          }
+          if (!key.trim() || key.length > MAX_STORE_KEY_CHARS || /[\u0000-\u001f\u007f]/.test(key)) {
+            reply({ id, ok: false, error: `store key must be 1-${MAX_STORE_KEY_CHARS} printable characters` });
+            return;
+          }
+          if (name === STORE_LOAD) {
+            const valueJson = staged.get(key) ?? options.store.get(key);
+            if (valueJson === undefined) {
+              reply({ id, ok: true, text: JSON.stringify({ found: false }) });
+            } else {
+              try {
+                reply({ id, ok: true, text: JSON.stringify({ found: true, value: JSON.parse(valueJson) }) });
+              } catch {
+                reply({ id, ok: false, error: "the stored value is unreadable" });
+              }
+            }
+            return;
+          }
+          if (!("value" in args) || args.value === undefined) {
+            reply({ id, ok: false, error: "store needs a JSON-serializable value" });
+            return;
+          }
+          let valueJson: string;
+          try {
+            valueJson = JSON.stringify(args.value);
+          } catch (err) {
+            reply({ id, ok: false, error: `store value is not JSON-serializable: ${err instanceof Error ? err.message : String(err)}` });
+            return;
+          }
+          if (valueJson === undefined || valueJson.length > MAX_STORE_VALUE_CHARS) {
+            reply({ id, ok: false, error: `store value must be JSON and at most ${MAX_STORE_VALUE_CHARS} characters` });
+            return;
+          }
+          if (!staged.has(key) && !options.store.has(key) && options.store.size + staged.size >= MAX_STORE_KEYS) {
+            reply({ id, ok: false, error: `a session may keep at most ${MAX_STORE_KEYS} stored values` });
+            return;
+          }
+          staged.set(key, valueJson);
+          reply({ id, ok: true, text: "" });
           return;
         }
-        void options.runTool(name, msg.args ?? {}, runAbort.signal).then((outcome) => {
-          if (outcome.ok) {
-            let args = "";
-            try { args = JSON.stringify(msg.args ?? {}).slice(0, 120); } catch { args = "?"; }
-            completed.push(`${name}(${args})`);
-          }
-          try { child.stdin?.write(`${JSON.stringify({ id, ok: outcome.ok, text: outcome.text, ...(outcome.ok ? {} : { error: outcome.text }) })}\n`); } catch { /* closed */ }
-        }).catch((err: unknown) => {
-          try { child.stdin?.write(`${JSON.stringify({ id, ok: false, error: err instanceof Error ? err.message : String(err) })}\n`); } catch { /* closed */ }
-        });
+        if (!ALLOWED_TOOLS.has(name)) {
+          reply({ id, ok: false, error: `tool ${name} is not available inside code` });
+          return;
+        }
+        const mode = PARALLEL_TOOLS.has(name) ? "parallel" : "sequential";
+        void scheduler.run(mode, (signal, runControl) => options.runTool(name, msg.args ?? {}, signal, runControl), runAbort.signal)
+          .then((outcome) => {
+            if (outcome.ok) {
+              let args = "";
+              try { args = JSON.stringify(msg.args ?? {}).slice(0, 120); } catch { args = "?"; }
+              completed.push(`${name}(${args})`);
+            }
+            reply({ id, ok: outcome.ok, text: outcome.text, ...(outcome.ok ? {} : { error: outcome.text }) });
+          }).catch((err: unknown) => {
+            reply({ id, ok: false, error: err instanceof Error ? err.message : String(err) });
+          });
         return;
       }
       if (msg.type === "result") {
@@ -368,6 +580,12 @@ export async function runCodeProgram(code: string, options: CodeRunOptions): Pro
           ...(typeof msg.error === "string" ? { error: msg.error } : {}),
         };
         if (Array.isArray(msg.logs)) logs = msg.logs.filter((row): row is string => typeof row === "string").slice(0, MAX_LOG_LINES);
+        // The program reached its own result (returned or threw): keep what it stored. A stop,
+        // timeout or crash never gets here, so partial state is discarded.
+        if (options.store && staged.size > 0) {
+          for (const [key, value] of staged) options.store.set(key, value);
+          staged.clear();
+        }
       }
     };
     child.stdout?.on("data", (chunk: Buffer) => {

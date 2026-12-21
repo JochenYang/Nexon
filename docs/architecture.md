@@ -668,13 +668,19 @@ head-and-tail preview and nothing is lost. `tool_inline_limit` (Settings → Too
 in bytes; empty means each tool's own default.
 
 **Code mode results.** The `code` tool's program runs the file and search tools as plain functions
-in a child process. Each sub-call that finishes successfully is recorded; when the program fails,
-times out or is stopped, the result lists those completed sub-calls so the model does not run them
-again. A result larger than the inline cap is shortened by shape — long strings keep their ends
-with the omitted count, arrays keep their first and last items, objects their first and last keys,
-and deep nesting is folded — while the full value goes through the artifact path (receipt included)
-for bounded reading; a result within the cap is unchanged. The tool row shows how many sub-calls
-were already done.
+in a child process. Independent reads and searches run together up to four at a time; writes and
+edits run one at a time in call order and block later calls until they finish. Time spent in a
+pre-tool hook or waiting for an approval pauses the program's wall clock rather than consuming its
+timeout. Each sub-call that finishes successfully is recorded; when the program fails, times out or
+is stopped, the result lists those completed sub-calls so the model does not run them again.
+`store(key, value, desc?)` and `load(key)` keep JSON-serializable values across `code` calls in the
+same session (in memory, bounded per value and key count); a program's writes are committed when it
+reports its own result, including when it throws, and discarded when it is stopped or times out.
+A result larger than the inline cap is shortened by shape — long strings keep their ends with the
+omitted count, arrays keep their first and last items, objects their first and last keys, and deep
+nesting is folded — while the full value goes through the artifact path (receipt included) for
+bounded reading; a result within the cap is unchanged. The tool row shows how many sub-calls were
+already done.
 
 **What a summary keeps.** A compaction's summary carries the commands worth reusing and the dead
 ends already ruled out as their own sections, with credential values redacted and images reduced

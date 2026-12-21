@@ -181,10 +181,12 @@ export function CODE_TOOL(): Record<string, unknown> {
     function: {
       name: CODE_TOOL_NAME,
       description:
-        "Run one JavaScript program in a fresh child process to combine the built-in read, write, edit, grep and find tools in code: loops, filters, branching and multiple calls happen inside one tool call. "
+        "Run one JavaScript program in a fresh child process to combine the built-in read, write, edit, grep and find tools in code: loops, filters, branching and multiple calls happen inside one tool call, so only the final result and console output reach the model context. "
+        + "Prefer this for several reads/searches or filtering many results: put independent calls in Promise.all (reads and searches run up to four at a time; writes and edits run one at a time in call order, even inside Promise.all). "
         + "The program body may use await; `tools.read`, `tools.grep`, `tools.find`, `tools.write` and `tools.edit` take the same arguments as those tools and return their text as a string (throwing on failure). "
-        + "Set `result = value` (or use `return value`) for what comes back; `console.log` output goes to the console section, all capped. Only these tools exist inside code; shell commands still go through bash. "
-        + "The program is not offered raw filesystem or network APIs; use the tools for every effect.",
+        + "Set `result = value` (or use `return value`) for what comes back; `console.log` output goes to the console section, all capped. "
+        + "`await store(key, value, desc?)` keeps a JSON-serializable value for later code calls in this session and `await load(key)` reads it back (undefined when missing); values are kept when the program returns or throws, and discarded on timeout or stop. "
+        + "Only these tools exist inside code; shell commands still go through bash. The program is not offered raw filesystem or network APIs; use the tools for every effect.",
       parameters: {
         type: "object",
         properties: {

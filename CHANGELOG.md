@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 旁路提问统一命名为「旁路提问」，六语言界面入口、侧栏与设置项保持一致；旁路分支只开放 `read`/`grep`/`find` 只读工具，父会话历史仅供模型上下文使用，不再显示在旁路消息区；旁路的所有模型调用关闭原生服务端搜索，并跳过命名、记忆提取与自动任务完成回调。
 - 内置系统提示词更新为 Nexon 工作台身份，移除极简框架的表述，并保留行为约束与稳定缓存前缀。
 - 长会话优化：旁路分支不再加载并渲染父会话完整历史，消息导航栏在流式输出时复用预览并降低同步频率，代码高亮缓存增加字符总量上限；运行中的长命令输出不再反复做整段语法分词（超过 4 万字符跳过着色），纯文本与超长输出按单个文本节点渲染，避免流式增长时制造大量 token 节点。
+- Code mode（PTC）优化：`code` 程序内读/搜索最多 4 路并行，写/编辑串行并阻塞后续调用；审批与前置钩子等待期间暂停程序计时；同一会话支持 `store`/`load` 保存 JSON 状态并在程序结束时提交；工具说明引导批量读取、搜索与过滤使用 `code`。
 
 #### Fixed
 - 修复长回合中末尾环境上下文只在回合开始时计算一次，导致工具修改文件后模型仍看到旧的工作树/git 状态并反复检查工作树的问题；现在每次模型调用前都会重建尾部上下文，且仍位于缓存断点之后。
@@ -41,6 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Side questions are consistently named "Side question" across entry points, panels and settings in all six languages; a side branch offers only the read-only `read`/`grep`/`find` tools, the inherited parent history is kept as model context without being displayed in the side panel, every side model call disables provider-side native search, and naming, memory extraction and automatic turn-complete callbacks are skipped.
 - The built-in system prompt now describes Nexon's desktop workbench identity instead of a minimal framework, while keeping its behavioural contracts and stable cache prefix.
 - Long-session work: side branches no longer load and render the parent's full history, the message navigation rail reuses previews and syncs less often while streaming, and the code-highlight cache has a character budget; live long command output no longer re-tokenizes the whole buffer (outputs over 40k characters skip highlighting) and plain or oversized output renders as a single text node, avoiding thousands of token spans while the stream grows.
+- Code mode (PTC) improvements: inside a `code` program reads and searches run together up to four at a time while writes and edits run sequentially and block later calls; time spent waiting on approvals or pre-tool hooks pauses the program clock; session-scoped `store`/`load` keeps JSON state across calls and commits it when the program ends; the tool description guides batching and filtering through `code`.
 
 #### Fixed
 - Fixed the trailing environment context being computed only once at turn start, which left the model seeing a stale working-tree/git state after tools changed files and made it keep re-checking the tree; the tail is now rebuilt before each model call and stays after the cache breakpoint.

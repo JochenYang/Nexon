@@ -188,6 +188,105 @@ test("code: a timeout aborts an inner tool call that is still running", async ()
   assert.equal(aborted, true, "the inner tool's abort signal fired when the program timed out");
 });
 
+test("code: reads run concurrently with a cap, while writes run alone and block later reads", async () => {
+  let activeReads = 0;
+  let maxReads = 0;
+  let activeWrites = 0;
+  let maxWrites = 0;
+  let writesStarted = 0;
+  let writesFinished = 0;
+  let readDuringWrite = false;
+  const outcome = await runCodeProgram(`
+    const jobs = [];
+    for (let i = 0; i < 6; i++) jobs.push(tools.read({ path: "r" + i }));
+    jobs.push(tools.write({ path: "w1", content: "a" }));
+    jobs.push(tools.write({ path: "w2", content: "b" }));
+    jobs.push(tools.read({ path: "after" }));
+    const out = await Promise.all(jobs);
+    result = out.length;
+  `, {
+    workdir: os.tmpdir(),
+    timeoutMs: 5000,
+    runTool: async (name) => {
+      if (name === "read") {
+        if (writesStarted > 0 && writesFinished < 2) readDuringWrite = true;
+        activeReads += 1;
+        maxReads = Math.max(maxReads, activeReads);
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        activeReads -= 1;
+        return { ok: true, text: "read" };
+      }
+      activeWrites += 1;
+      writesStarted += 1;
+      maxWrites = Math.max(maxWrites, activeWrites);
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      activeWrites -= 1;
+      writesFinished += 1;
+      return { ok: true, text: "written" };
+    },
+  });
+  assert.equal(outcome.ok, true, outcome.text);
+  assert.match(outcome.text, /\[result\]\n9/);
+  assert.ok(maxReads >= 2, "independent reads overlap");
+  assert.ok(maxReads <= 4, `reads stay within the cap (${maxReads})`);
+  assert.equal(maxWrites, 1, "writes never overlap");
+  assert.equal(readDuringWrite, false, "a write blocks later reads until it ends");
+});
+
+test("code: time spent waiting for approval does not count against the program", async () => {
+  const outcome = await runCodeProgram(`result = await tools.read({ path: "a.txt" });`, {
+    workdir: os.tmpdir(),
+    timeoutMs: 1000,
+    runTool: async (_name, _args, _signal, control) => {
+      const resume = control?.pause();
+      // Longer than the program timeout: the wait on the person must not stop the program.
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      resume?.();
+      return { ok: true, text: "approved" };
+    },
+  });
+  assert.equal(outcome.ok, true, outcome.text);
+  assert.match(outcome.text, /\[result\]\napproved/);
+});
+
+test("code: store and load keep JSON values across calls and discard writes from a stopped run", async () => {
+  const store = new Map<string, string>();
+  const runTool = async () => ({ ok: true, text: "" });
+  const first = await runCodeProgram(`
+    await store("counts", { total: 3, items: ["a", "b"] }, "cached counts");
+    const got = await load("counts");
+    result = got.total + ":" + got.items.join(",");
+  `, { workdir: os.tmpdir(), store, runTool });
+  assert.equal(first.ok, true, first.text);
+  assert.match(first.text, /\[result\]\n3:a,b/);
+  assert.equal(store.has("counts"), true, "values are committed when the program finishes");
+
+  const second = await runCodeProgram(`result = (await load("counts")).total;`, {
+    workdir: os.tmpdir(), store, runTool,
+  });
+  assert.equal(second.ok, true, second.text);
+  assert.match(second.text, /\[result\]\n3/);
+  const missing = await runCodeProgram(`result = String(await load("missing"));`, {
+    workdir: os.tmpdir(), store, runTool,
+  });
+  assert.match(missing.text, /\[result\]\nundefined/);
+
+  const stopped = await runCodeProgram(`await store("partial", 1); await new Promise(() => {});`, {
+    workdir: os.tmpdir(), store, timeoutMs: 1000, runTool,
+  });
+  assert.equal(stopped.ok, false);
+  assert.equal(store.has("partial"), false, "a timed-out program commits nothing");
+
+  const tooBig = await runCodeProgram(`
+    let caught = "";
+    try { await store("big", "x".repeat(520000)); } catch (err) { caught = err.message; }
+    result = caught;
+  `, { workdir: os.tmpdir(), store, runTool });
+  assert.equal(tooBig.ok, true, tooBig.text);
+  assert.match(tooBig.text, /at most 512000 characters/);
+  assert.equal(store.has("big"), false);
+});
+
 test("code: policy refuses it in plan, asks in confirm, allows in autonomous and full", () => {
   assert.equal(decideBuiltinTool("code", {}, "plan").action, "deny");
   assert.equal(decideBuiltinTool("code", {}, "confirm").action, "ask");
@@ -275,6 +374,47 @@ test("code tool: a denied inner write does not touch the file and is reported to
     await agent.run();
     assert.equal(fs.readFileSync(path.join(cwd, "guard.txt"), "utf8"), "original\n");
     assert.match(outputs.at(-1) ?? "", /user refused the write/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("code tool: store values persist across code calls in the same session", async () => {
+  const home = tmp("nexon-code-store-home-");
+  const cwd = tmp("nexon-code-store-cwd-");
+  try {
+    trustFolder(cwd, home);
+    const provider = new ScriptProvider([
+      reply(null, [{
+        id: "call_1",
+        name: "code",
+        arguments: { code: `await store("answer", { value: 41 }); result = "saved";` },
+      }]),
+      reply(null, [{
+        id: "call_2",
+        name: "code",
+        arguments: { code: `result = (await load("answer")).value + 1;` },
+      }]),
+      reply("done"),
+    ]);
+    const outputs: string[] = [];
+    const agent = new Agent({
+      sessionDir: path.join(cwd, "s"),
+      task: "save and reuse state",
+      provider,
+      home,
+      configOverride: { workdir: cwd, stallThreshold: 0 },
+      onEvent: (kind, data) => {
+        if (kind === "tool_end" && (data as { name?: string }).name === "code") {
+          outputs.push(String((data as { output?: unknown }).output ?? ""));
+        }
+      },
+    });
+    agent.setGate(async () => "allow");
+    assert.equal((await agent.run()).status, "done");
+    assert.equal(outputs.length, 2);
+    assert.match(outputs[1], /\[result\]\n42/);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
     fs.rmSync(cwd, { recursive: true, force: true });
