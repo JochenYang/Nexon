@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-21
+
+### 中文
+
+#### Fixed
+- 修复设置搜索定位到设置行时没有高亮的问题：描边改用主题实际定义的强调色（高亮黄）并加淡黄背景，定位样式现在可被真实计算并显示。
+- 修复启动变慢约 1–2 秒的问题：写 `web.json` 时不再对整个 `NEXON_HOME` 目录重置并重新授权 ACL，只收紧 `web.json` 临时文件本身，避免在会话文件较多时触发全目录 ACL 传播。
+- 修复在已打开的会话里切换模型会改写默认模型的问题：会话内切换只作用于当前会话；设置里的默认模型只用于新会话，空白页选择模型时才写入默认；设置页修改默认模型不再切换已打开的会话。
+
+### English
+
+#### Fixed
+- Fixed settings search not highlighting the located setting row: the outline now uses the theme's defined accent colour (highlighter yellow) with a light yellow background, so the located style renders and measures.
+- Fixed startup slowing down by about 1–2 seconds: writing `web.json` no longer resets and re-grants ACLs on the whole `NEXON_HOME` directory, only tightening the `web.json` temp file itself and avoiding directory-wide ACL propagation on large session stores.
+- Fixed switching the model in an open conversation rewriting the default model: in-conversation switches now apply to that conversation only; the default model in Settings is for new conversations and is written only from the blank page; changing the default model in Settings no longer switches an open conversation.
+
 ## [1.7.0] - 2026-12-21
 
 ### 中文
@@ -401,7 +417,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - More: SSH connections, built-in browser with an optional Chrome / Edge extension bridge, and automatic updates via GitHub Releases and a ModelScope mirror.
 - Documentation: multilingual READMEs, documentation index, architecture and development guides, design system and plan index.
 
-[Unreleased]: https://github.com/JochenYang/Nexon/compare/v1.7.0...HEAD
+[Unreleased]: https://github.com/JochenYang/Nexon/compare/v1.7.1...HEAD
+[1.7.1]: https://github.com/JochenYang/Nexon/compare/v1.7.0...v1.7.1
 [1.7.0]: https://github.com/JochenYang/Nexon/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/JochenYang/Nexon/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/JochenYang/Nexon/compare/v1.4.0...v1.5.0
