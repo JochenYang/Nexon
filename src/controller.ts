@@ -353,6 +353,13 @@ function messageChars(value: unknown): number {
 }
 
 /** The transcript item by item, for the context drawer. */
+/** Framework-managed transcript rows: status lines and durable context snapshots are not conversation text. */
+function isFrameworkTranscriptItem(item: ChatMessage): boolean {
+  if (item.contextSnapshot !== undefined || item.status === true) return true;
+  if (item.role !== "user" || typeof item.content !== "string") return false;
+  return /^\[nexon\] (?:turn \d+ · ctx |plan:|context snapshot)/.test(item.content);
+}
+
 function itemSummary(item: ChatMessage): { kind: string; chars: number; tokens: number; text: string } {
   const chars = messageChars(item);
   const texts: string[] = [];
@@ -1143,7 +1150,7 @@ export class SessionController {
   private async writeSummary(older: ChatMessage[], previous: string): Promise<string> {
     const provider = this.provider;
     if (!provider) return "";
-    const lines = older.map((m) => {
+    const lines = older.filter((message) => !isFrameworkTranscriptItem(message)).map((m) => {
       const text = typeof m.content === "string" ? m.content
         : Array.isArray(m.content) ? m.content.map((p) => (p.type === "text" ? p.text : "[image]")).join("") : "";
       const calls = m.role === "assistant" && m.tool_calls?.length
@@ -1470,7 +1477,9 @@ export class SessionController {
     // A folder that overlaps Nexon's own home is never trusted, whatever `trusted.json` says. The
     // global store belongs to no folder, so that rule has nothing to say about it.
     if (this.memoryOptions().scope !== "global" && this.overlapsHome()) return;
-    const messages = this.agent.transcript.get().filter((item) => item.role !== "system").slice(-MEMORY_EXTRACTION_MESSAGES);
+    const messages = this.agent.transcript.get()
+      .filter((item) => item.role !== "system" && !isFrameworkTranscriptItem(item))
+      .slice(-MEMORY_EXTRACTION_MESSAGES);
     if (!messages.some((item) => item.role === "user")) return;
     if (this.extracting) {
       this.extractionPending = messages;
@@ -1622,7 +1631,7 @@ export class SessionController {
       const transcript = this.agent.transcript.get();
       let anchorIndex = Math.max(0, transcript.length - 1);
       for (let at = transcript.length - 1; at >= 0; at -= 1) {
-        if (transcript[at].role === "user") { anchorIndex = at; break; }
+        if (transcript[at].role === "user" && !isFrameworkTranscriptItem(transcript[at])) { anchorIndex = at; break; }
       }
       const anchor = transcript[anchorIndex];
       const anchorText = anchor

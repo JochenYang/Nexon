@@ -184,6 +184,10 @@ export function subagentToolsFor(profile: SubagentProfile | SubagentDefinition):
   return subagentToolCeiling(subagentRoleFor(profile));
 }
 
+/** What every delegated sub-agent is told about its role, before its profile instructions. */
+export const SUBAGENT_IDENTITY =
+  "You are a sub-agent working on a delegated task with a fresh context. No person is present in this conversation: do not ask questions or wait for confirmation; complete the task with the tools available, then report what you did, what you found, any checks run, and what remains.";
+
 /**
  * The sub-agents every home has. The general one is the default: a delegation that names none
  * runs it on the default worker model. `explore` exists so a broad search can be delegated

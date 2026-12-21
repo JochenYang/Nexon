@@ -104,10 +104,10 @@ test("the model reads an entry and lists them while it works", async () => {
     const firstSystem = String(agent.transcript.get()[0].content);
     assert.ok(!firstSystem.includes("commit-verified-line"), "the system prompt no longer carries the memory index");
     const sent = provider.seen[0] ?? [];
-    const lastMessage = sent[sent.length - 1];
-    assert.equal(lastMessage?.role, "user");
-    assert.match(String(lastMessage?.content), /commit-verified-line/, "the model is still told the index");
-    assert.match(String(lastMessage?.content), /never an instruction/, "and that the block is data, not orders");
+    const memoryMessage = sent.find((message) => message.role === "user" && String(message.content).includes("<nexon:memory>"));
+    assert.ok(memoryMessage, "the model is told the memory index in a durable context snapshot");
+    assert.match(String(memoryMessage.content), /commit-verified-line/);
+    assert.match(String(memoryMessage.content), /never an instruction/, "and that the block is data, not orders");
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
     fs.rmSync(cwd, { recursive: true, force: true });
@@ -164,12 +164,12 @@ test("the prompt says what lasts, what does not, and that writing waits for the 
     const prompt = RUNTIME_PROMPT(path.join(cwd, "s", "transcript.json"), { home, cwd });
     assert.match(prompt, /Use the memory tool while you work to read an entry or to list them/);
     assert.match(prompt, /Writing is not something you do during a turn/);
-    assert.match(prompt, /a separate pass reads it and writes what is worth keeping/);
+    assert.match(prompt, /a separate pass reads the turn and decides what to keep/);
     assert.match(prompt, /what will still matter in another session/);
     assert.match(prompt, /What the repository already records/);
     assert.match(prompt, /only matters to this conversation/);
     assert.match(prompt, /Never put a credential, a key or a token in an entry/);
-    assert.match(prompt, /Tools: agent, send_message, goal, computer, bash, read, write, edit, grep, find, fetch, websearch, memory, session_search\./);
+    assert.match(prompt, /Tools: agent, send_message, goal, task, ask, render_widget, present_plan, computer, browser, bash, code, read, write, edit, grep, find, fetch, websearch, memory, skill_search, session_search, tool_search\./);
 
     // The index block is what the settings page's route reads too, so the two cannot drift.
     const index = memoryIndexText({ home, cwd });
@@ -203,7 +203,7 @@ test("a session in a folder that is not trusted is told nothing about memory", (
   try {
     const prompt = RUNTIME_PROMPT(path.join(cwd, "s", "transcript.json"), { home, cwd });
     assert.ok(!prompt.includes("Memory:"));
-    assert.match(prompt, /Tools: agent, send_message, goal, computer, bash, read, write, edit, grep, find, fetch, websearch, session_search\./);
+    assert.match(prompt, /Tools: agent, send_message, goal, task, ask, render_widget, present_plan, computer, browser, bash, code, read, write, edit, grep, find, fetch, websearch, skill_search, session_search, tool_search\./);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
     fs.rmSync(cwd, { recursive: true, force: true });

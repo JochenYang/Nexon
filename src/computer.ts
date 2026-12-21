@@ -886,7 +886,7 @@ export const COMPUTER_TOOL = {
     name: "computer",
     description:
       "Drive this computer's visible desktop with the real mouse and keyboard: inspect UI Automation controls (`tree`), trigger controls (`invoke`, `set_value`), or run one batch of mouse, keyboard and wait actions, then read the returned element table, tree and screenshot. "
-      + "For ordinary web pages or localhost URLs, prefer the `browser` tool when available; use `computer` for native desktop apps and for a desktop browser the person asks you to drive. "
+      + "For public web pages, prefer the `browser` tool when available; for localhost or private services, use `bash` HTTP checks (the browser and fetch tools refuse loopback/private addresses). Use `computer` for native desktop apps and for a desktop browser the person asks you to drive. "
       + "Every batch returns an interactive element table for the window it worked on (`[ui-elements]`): numbered ids `#N`, role, name, value and centre coordinates in screenshot pixels. Prefer acting on those ids (`click`/`double_click`/`type`/`invoke`/`set_value` with `element_id`) over guessed pixel coordinates; the helper re-checks the control before acting and refuses a changed or vanished one as `stale_target` — read the next table and retry. Password fields are left out of the table. "
       + "Prefer `tree` followed by `invoke` / `set_value` on Windows UI controls before falling back to raw pixel clicks; `tree` also reports `@(x,y)` coordinates in screenshot pixels from the last frame. "
       + "A batch runs whole or not at all, is approved by the person before anything moves, "

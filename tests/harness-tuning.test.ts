@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
+import { COMPUTER_TOOL } from "../src/computer.js";
 import { Agent } from "../src/agent.js";
 import { environmentContextText, gitEnvironment } from "../src/environment.js";
 import { editGoal, goalBlock, readGoal, writeGoal, type Goal } from "../src/goal.js";
@@ -60,6 +61,26 @@ test("runtime prompt carries the agent-loop guidance within its word bound", () 
   assert.match(p, /never use mkdir, touch, tee, heredocs or shell redirection/);
   assert.match(p, /Always close the fence/);
   assert.match(p, /never bash for GUI work/);
+  assert.match(p, /Reply in the person's language/);
+  assert.match(p, /Never claim a check or test passed unless you ran it/);
+  assert.match(p, /context snapshots and the goal\/environment\/status tail are harness-managed/);
+  assert.match(p, /use bash HTTP checks for localhost\/private services/);
+});
+
+test("runtime prompt adds plan-card guidance only when present_plan is offered", () => {
+  const withPlan = RUNTIME_PROMPT(
+    "/x/transcript.json", { home: "/nonexistent-nexon-home", cwd: "/nonexistent-nexon-cwd" },
+    undefined, {}, false, false, ["present_plan", "read", "write", "edit", "grep", "find"],
+  );
+  assert.match(withPlan, /Use present_plan for a reviewable plan card/);
+  const without = RUNTIME_PROMPT(
+    "/x/transcript.json", { home: "/nonexistent-nexon-home", cwd: "/nonexistent-nexon-cwd" },
+    undefined, {}, false, false, ["read"],
+  );
+  assert.equal(without.includes("present_plan"), false);
+  const computer = String((COMPUTER_TOOL as { function: { description: string } }).function.description);
+  assert.match(computer, /for localhost or private services, use `bash` HTTP checks/);
+  assert.equal(/localhost URLs, prefer the `browser`/.test(computer), false);
 });
 
 test("environment block is data, bounded, dated locally and escapes its own tags", () => {

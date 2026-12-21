@@ -71,7 +71,7 @@ export function teamCommandInstruction(match: TeamCommandMatch): string {
   const task = match.task.trim();
   return [
     "No saved team template matched the first argument, so the person wants a team planned for this task.",
-    "Plan 1-3 Worker roles from the task, create them in one create_workers call, and dispatch their tasks with send_to_worker. Do not ask whether to create Workers when the task is clear; only ask when the task itself is missing or ambiguous.",
+    "Plan the roles the task actually needs from the task (for example product, design, developer, tester and reviewer), create them in one create_workers call within the team's Worker limits, and dispatch their tasks with send_to_worker. Do not ask whether to create Workers when the task is clear; only ask when the task itself is missing or ambiguous.",
     task ? `Task: ${task}` : "No task was given: ask the person what the team should do instead of creating Workers blindly.",
   ].join("\n");
 }

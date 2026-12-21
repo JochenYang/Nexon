@@ -55,6 +55,30 @@ export interface StepRun<T> {
 }
 
 /**
+ * The leading work of a finished turn, folded to one summary line: every row before its final
+ * assistant reply (calls, thoughts, intermediate replies, notes and steered messages), excluding
+ * the invisible totals row. Null while the turn is running, when no reply exists, or when nothing
+ * precedes the reply.
+ */
+export function turnProcessFold<T extends { kind: string }>(rows: T[], turnOver: boolean): {
+  at: number;
+  replyAt: number;
+  rows: { item: T; index: number }[];
+} | null {
+  if (!turnOver) return null;
+  let replyAt = -1;
+  for (let index = rows.length - 1; index >= 0; index -= 1) {
+    if (rows[index].kind === "assistant") { replyAt = index; break; }
+  }
+  if (replyAt <= 0) return null;
+  const held = rows.slice(0, replyAt)
+    .map((item, index) => ({ item, index }))
+    .filter(({ item }) => item.kind !== "stats");
+  if (held.length === 0) return null;
+  return { at: held[0].index, replyAt, rows: held };
+}
+
+/**
  * The rows of one turn as stretches of work. A thought between two calls does not end the stretch:
  * it happened while the model was working, and a hidden thought must not cut one run of calls into
  * several summary lines. An answer does end it — what the model said between two calls is read by

@@ -22,7 +22,7 @@ format lives in [plugins.md](plugins.md).
 
 ## The kernel
 
-- `src/prompt.ts` — the model-facing description (Nexon's desktop workbench identity and the behaviour contracts; no "minimal framework" wording) and the tool specs.
+- `src/prompt.ts` — the model-facing description (Nexon's desktop workbench identity and the behaviour contracts; no "minimal framework" wording) and the tool specs. Conditional guidance names only tools offered in the current surface: `present_plan` for reviewable plan cards, public pages via `browser` versus loopback/private services via `bash`, `code` for batched reads/searches/edits, and the durable context snapshots plus goal/environment/status tail as harness-managed editable context. The ending states language and verification rules, including exercising real UI behaviour before claiming completion.
 - `src/tools/` — the built-in tools next to `bash`: `read` (text and images), `write`, `edit`
   (exact replacements, each old text unique in the file), `grep` and `find` (both honour
   `.gitignore`; outside a repository they walk the tree and say so), plus `fetch` (GET, or POST
@@ -193,7 +193,11 @@ components (`components/thread-steps.tsx`) and pure wording helpers
 stretch summarises how many items were looked at, how many commands ran or files were edited;
 generic tool calls are counted only when the stretch did nothing else concrete, and elapsed time is
 shown only while the stretch is still working. Thinking rows keep their own line and duration.
-Opening a call shows its command and output inside a rounded, softly filled scroll panel; output is
+While a turn runs its steps stay visible as live groups; once it ends with a final reply, every row
+before that reply — calls, thoughts, intermediate replies, notes and steered messages — folds into
+one summary line. Opening that line restores the full work in order, while the closed turn shows
+only the summary line, final reply, later rows (sources, changes) and turn footer. Opening a call
+shows its command and output inside a rounded, softly filled scroll panel; output is
 treated as text (JSON-shaped output gets JSON colouring), plain or very long output renders as one
 text node, and highlighting is skipped past 40k characters so a growing command log is not
 re-tokenized on every streamed frame.
@@ -471,7 +475,10 @@ person), `prompt` (the task, written so that someone who has read none of the co
 it) and an optional `subagent_type` (the built-ins are `general-purpose` and `explore`; installed
 and plugin agents are listed by name). The child runs in the same process, with its own session
 folder and only its agent type's instructions plus that task — none of the conversation reaches it,
-and it cannot search for it either. Its tool calls go through the same permission mode and hooks.
+and it cannot search for it either. Every child starts with a shared sub-agent identity: no person
+is present, so it must not ask questions or wait for confirmation, and it reports what it did,
+what it found, checks run and what remains. Its tool calls go through the same permission mode and
+hooks.
 A sub-agent does not start one of its own: depth is 1.
 
 The tool surface of a sub-agent is decided by one pure role-to-ceiling function in
@@ -503,6 +510,9 @@ write.
 
 ### Agent Teams
 
+The Lead's team prompt plans Workers from the roles the task actually needs (for example product,
+design, developer, tester and reviewer) within the team's configured Worker limits when no saved
+template is used; a saved template's Workers stay exact unless the person asks to add roles.
 Persistent Workers report to their Lead through `send_to_lead` or the automatic final reply for
 their turn. The report is a conclusion stored in `teams.json` first, with its Worker, kind, role,
 label, review flag and text; it is not appended to the Lead's conversation or queued onto its
@@ -688,8 +698,9 @@ already done.
 
 **What a summary keeps.** A compaction's summary carries the commands worth reusing and the dead
 ends already ruled out as their own sections, with credential values redacted and images reduced
-to file names, so what the fold dropped can still be copied out of the conversation. When the
-model writes the summary, the request reuses the main request's prefix where it can; a provider
+to file names, so what the fold dropped can still be copied out of the conversation. Framework
+context snapshots and status lines are excluded from the summary input, from post-turn memory
+extraction and from the source anchor chosen for ledger rows. When the model writes the summary, the request reuses the main request's prefix where it can; a provider
 that refuses that shared-prefix shape gets the same summary request isolated and retried. The
 compaction event says whether the prefix was reused, and `compact_model` (Settings → General)
 picks the model that writes summaries; empty follows the conversation's model.

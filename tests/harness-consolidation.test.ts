@@ -303,11 +303,16 @@ test("instruction context is bounded, escaped, refreshed on the next turn, and e
       instructionFiles: [file],
     });
     await agent.run();
-    assert.match(String(provider.seen[0]?.at(-1)?.content ?? ""), /rule-one/);
+    const firstInstructions = provider.seen[0]?.filter((message) => message.contextSnapshot === "instructions") ?? [];
+    assert.equal(firstInstructions.length, 1);
+    assert.match(String(firstInstructions[0]?.content ?? ""), /rule-one/);
     fs.writeFileSync(file, "rule-two", "utf8");
     await agent.send("second");
-    assert.match(String(provider.seen[1]?.at(-1)?.content ?? ""), /rule-two/);
-    assert.equal(String(provider.seen[1]?.at(-1)?.content ?? "").includes("rule-one"), false);
+    const secondInstructions = provider.seen[1]?.filter((message) => message.contextSnapshot === "instructions") ?? [];
+    assert.equal(secondInstructions.length, 2, "a changed section appends one snapshot and keeps the earlier bytes");
+    assert.match(String(secondInstructions[0]?.content ?? ""), /rule-one/);
+    assert.match(String(secondInstructions[1]?.content ?? ""), /rule-two/);
+    assert.equal(String(secondInstructions[1]?.content ?? "").includes("rule-one"), false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -383,10 +388,10 @@ test("a fold keeps a note about background sub-agents that are still running", (
 test("prompt is built from the tools actually offered, while the default still names every tool", () => {
   const few = RUNTIME_PROMPT("/x/t.json", { home: "/nonexistent", cwd: "/nonexistent" }, undefined, {}, false, false, ["bash", "read"]);
   assert.match(few, /Tools: bash, read\./);
-  assert.match(few, /Use read for files/);
+  assert.match(few, /Use read for file contents/);
   assert.equal(/Use computer/.test(few), false);
   const full = RUNTIME_PROMPT("/x/t.json", { home: "/nonexistent", cwd: "/nonexistent" });
-  assert.match(full, /Tools: agent, send_message, goal, computer, bash/);
+  assert.match(full, /Tools: agent, send_message, goal, task, ask, render_widget, present_plan, computer, browser, bash, code/);
   assert.match(full, /Use computer/);
 });
 

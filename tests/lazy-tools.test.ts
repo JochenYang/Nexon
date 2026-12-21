@@ -341,7 +341,7 @@ test("the prompt tells the model what is loaded on demand, and the loader schema
     {},
     true,
   );
-  assert.match(p, /Tools: agent, send_message, goal, computer, bash, read, write, edit, grep, find, fetch, websearch, session_search\./);
+  assert.match(p, /Tools: agent, send_message, goal, task, ask, render_widget, present_plan, computer, browser, bash, code, read, write, edit, grep, find, fetch, websearch, skill_search, session_search, tool_search\./);
   assert.match(p, /fetch, websearch, session_search are loaded on demand/);
   assert.match(p, /a short query, or with the names you know/);
 

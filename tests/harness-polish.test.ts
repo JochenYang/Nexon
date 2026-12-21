@@ -140,8 +140,17 @@ test("a fold summary's model call is counted in the session totals, cost and goa
     controller = new SessionController({ id: record.id, cwd, store, provider });
     const summary = await (controller as unknown as {
       writeSummary: (older: ChatMessage[], previous: string) => Promise<string>;
-    }).writeSummary([{ role: "user", content: "hi" }], "");
+    }).writeSummary([
+      { role: "user", content: "hi" },
+      { role: "user", content: "[nexon] context snapshot (memory; current):\n<nexon:memory>\nSECRET-SNAPSHOT\n</nexon:memory>", contextSnapshot: "memory" },
+      { role: "user", content: "[nexon] turn 1 · ctx 10 · 5 in / 3 out · $0 · 1.2s", status: true },
+    ], "");
     assert.match(summary, /summary long enough/);
+    const summaryPrompt = String(provider.seen[0]?.at(-1)?.content ?? "");
+    assert.match(summaryPrompt, /\[user\] hi/);
+    assert.ok(!summaryPrompt.includes("SECRET-SNAPSHOT"), "context snapshots do not leak into the fold summary");
+    assert.ok(!summaryPrompt.includes("[nexon] context snapshot"));
+    assert.ok(!summaryPrompt.includes("[nexon] turn 1"));
     assert.equal(controller.agent.meta.modelCalls, 1, "the summary call is a model call");
     assert.equal(controller.agent.meta.inputTokens, 100);
     assert.equal(controller.agent.meta.outputTokens, 50);

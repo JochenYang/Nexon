@@ -1144,6 +1144,29 @@ test("team service: templates export and import as new entries with unique names
   }
 });
 
+test("team prompts plan all task-needed roles when free-forming, while a saved template stays exact", () => {
+  const lead = teamPromptText({ team_id: "team_1", role: "lead" });
+  assert.doesNotMatch(lead, /1-3(?:\s+|\u2013|-)(?:roles|Workers)/i);
+  assert.match(lead, /roles the task actually needs/i);
+  assert.match(lead, /product, design, developer, tester and reviewer/i);
+  assert.match(lead, /saved team template/i);
+  assert.match(lead, /exactly that template's Workers/i);
+
+  const home = tmpDir("team-roles-home");
+  const freeform = teamCommandInstruction(resolveTeamCommand(home, "build a landing page"));
+  assert.doesNotMatch(freeform, /1-3(?:\s+|\u2013|-)(?:roles|Workers)/i);
+  assert.match(freeform, /roles the task actually needs/i);
+  assert.match(freeform, /product, design, developer, tester and reviewer/i);
+
+  const templated = teamCommandInstruction({
+    template: { id: "saved-1", name: "Five-role team", revision: 1, members: [], created_at: 0, updated_at: 0 },
+    task: "ship it",
+    first: "five",
+  });
+  assert.match(templated, /exactly this template's Workers/i);
+  assert.doesNotMatch(templated, /roles the task actually needs/i);
+});
+
 test("team templates: built-ins start disabled, enable explicitly, and resolve /team aliases", async () => {
   const home = tmpDir("team-builtin-home");
   const cwd = tmpDir("team-builtin-cwd");

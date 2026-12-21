@@ -6,7 +6,7 @@ import { loadConfig, loadHomeConfig } from "./config.js";
 import { isReasoningChoice } from "./types.js";
 import { listHooks, type HookSpec } from "./hooks.js";
 import { loadSettings, nexonHome, recordTamper, trustedFile } from "./session.js";
-import { resolveSubagent, effectiveSubagentTools, subagentToolsFor, SUBAGENT_EXECUTE_CEILING } from "./subagents.js";
+import { resolveSubagent, effectiveSubagentTools, subagentToolsFor, SUBAGENT_EXECUTE_CEILING, SUBAGENT_IDENTITY } from "./subagents.js";
 import { globalInstructionsPrompt, instructionPrompt, listInstructions } from "./instructions.js";
 import { scheduledMode, unattendedGate } from "./scheduler.js";
 import {
@@ -414,7 +414,7 @@ async function runTask(task: string): Promise<void> {
       ? instructionPrompt(listInstructions(cwd, { trustedRoot: cwd, home }).filter((file) => file.scope !== "every folder"))
       : "";
     const subagentSuffix = subagent
-      ? [inheritedInstructions, subagent.instructions.trim()].filter(Boolean).join("\n\n")
+      ? [SUBAGENT_IDENTITY, inheritedInstructions, subagent.instructions.trim()].filter(Boolean).join("\n\n")
       : "";
     const subagentAllowedTools = subagent ? effectiveSubagentTools(subagent) : null;
     agent = new Agent({

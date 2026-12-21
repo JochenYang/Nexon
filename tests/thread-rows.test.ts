@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { stepRuns, threadTurns } from "../desktop/renderer/src/lib/thread-rows.js";
+import { stepRuns, threadTurns, turnProcessFold } from "../desktop/renderer/src/lib/thread-rows.js";
 
 type Row = { kind: string; name: string };
 const row = (kind: string, name: string): Row => ({ kind, name });
@@ -99,6 +99,34 @@ test("an answer ends the stretch, and a run that holds no call is not a fold", (
   assert.deepEqual(runs.map((run) => [run.at, run.tools]), [[1, 1], [3, 1]], "a reply separates two runs");
   const thoughtOnly = stepRuns([row("reasoning", "th"), row("user", "u")]);
   assert.equal(thoughtOnly[0].tools, 0, "a thought alone is not a run of calls");
+});
+
+// At the end of a turn only its summary line and final reply stand out: every step, thought,
+// intermediate reply and note before that reply belongs to one fold and opens together.
+test("a finished turn folds everything before its final reply into one process stretch", () => {
+  const rows = [
+    row("reasoning", "th"), row("tool", "t1"), row("assistant", "draft"),
+    row("stats", "s"), row("note", "n"), row("tool", "t2"), row("assistant", "final"),
+    row("changes", "files"), row("stats", "s2"),
+  ];
+  const fold = turnProcessFold(rows, true);
+  assert.ok(fold);
+  assert.equal(fold.at, 0);
+  assert.equal(fold.replyAt, 6);
+  assert.equal(names(fold.rows.map((held) => held.item)), "th t1 draft n t2",
+    "every pre-reply row except totals is in the fold, in order");
+  assert.deepEqual(fold.rows.map((held) => held.index), [0, 1, 2, 4, 5], "indices stay original");
+});
+
+test("a running or replyless turn is not folded, and nothing after the reply joins the fold", () => {
+  const rows = [row("tool", "t1"), row("assistant", "final"), row("changes", "files")];
+  assert.equal(turnProcessFold(rows, false), null, "a running turn keeps its live steps");
+  assert.equal(turnProcessFold([row("tool", "t1")], true), null, "no final reply, nothing to fold");
+  assert.equal(turnProcessFold([row("stats", "s"), row("assistant", "final")], true), null,
+    "only invisible totals precede the reply");
+  const fold = turnProcessFold(rows, true)!;
+  assert.equal(names(fold.rows.map((held) => held.item)), "t1", "rows after the final reply stay outside");
+  assert.equal(fold.replyAt, 1);
 });
 
 test("invisible stats after the first thought keep that leading thought inside the stretch", () => {

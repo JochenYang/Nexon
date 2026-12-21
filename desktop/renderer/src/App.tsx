@@ -70,7 +70,7 @@ import { FileTypeIcon, isImageFilePath, splitFilePath } from "@/lib/file-badge";
 import { openFileWithOpener } from "@/lib/file-opener";
 import { TEXT_SHIMMER_CLASS_NAME, TEXT_SHIMMER_KEYFRAMES, textShimmerStyle } from "@/lib/text-shimmer";
 import { createMarkdownComponents } from "@/lib/markdown";
-import { stepRuns, threadTurns, type ThreadTurn } from "@/lib/thread-rows";
+import { stepRuns, threadTurns, turnProcessFold, type ThreadTurn } from "@/lib/thread-rows";
 import {
   SubagentsContext,
   subagentStatusKey,
@@ -5395,6 +5395,9 @@ const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, atta
   // the thoughts they had. Any stretch with more than one row — two calls, or a call with the
   // thought that led to it — folds into one line, so the same work never changes shape just
   // because it happened to contain one call. A lone call with no thought is drawn as itself.
+  // Once the turn is over and a final reply exists, all work before that reply folds into one line
+  // so only the summary line, the final reply and the stats below it remain visible.
+  const fold = turnProcessFold(shown, turnOver);
   const runs = stepRuns(shown);
   const runAt = new Map(runs
     .filter((run) => run.rows.length > 1)
@@ -5424,6 +5427,18 @@ const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, atta
         <Message from="assistant" animateIn={false}>
           <MessageContent className="w-full gap-2">
             {shown.map((item, index) => {
+              if (fold && index < fold.replyAt) {
+                if (index !== fold.at) return null;
+                return (
+                  <StepGroup key={`process-${shown[fold.at]?.id ?? index}`} rows={fold.rows}
+                    onApprove={onApprove} showThinking={showThinking}
+                    renderRow={(row, live) => row.kind === "user"
+                      ? (row.from
+                          ? <TeamMessageRow user={row} />
+                          : <PersonMessage user={row} attachments={attachments} sessionId={sessionId} busy={busy} onRetract={onRetract} planLocked={planLocked} />)
+                      : <ThreadItem item={row} live={live} onApprove={onApprove} showThinking={showThinking} />} />
+                );
+              }
               // A message steered into the running turn stays inside the turn it was sent into,
               // drawn where it was sent. Taking it back on its own is refused: it goes with the
               // message that opened the turn.

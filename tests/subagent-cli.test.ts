@@ -167,6 +167,7 @@ test("a named sub-agent runs on its own provider, model, effort and instructions
     assert.equal(body.model, "profile-model", "the profile's model wins over worker_model");
     assert.equal(body.reasoning_effort, "high", "the profile's effort reaches the request");
     assert.match(systemText(body), /PROFILE-INSTRUCTIONS-VERBATIM/, "the profile's instructions reach the system prompt");
+    assert.match(systemText(body), /sub-agent working on a delegated task/, "the generic sub-agent identity reaches the prompt too");
     assert.ok(!toolNames(body).includes("agent"), "an execution sub-agent drops delegation");
     assert.ok(toolNames(body).includes("bash"), "and keeps the shell");
 

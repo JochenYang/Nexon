@@ -43,6 +43,7 @@ function lastUserText(messages: ChatMessage[]): string {
 function systemPrompt(count: number, lastUser: string): string {
   const lines = [
     "You suggest what the person could ask next in this coding session.",
+    "Write in the same language the person has been using.",
     `Return ONLY a JSON array of up to ${count} short questions, each at most ${MAX_QUESTION_CHARS} characters.`,
     "No prose, no markdown fences, no numbering.",
     "Each question must be directly actionable and useful right now.",

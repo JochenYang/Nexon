@@ -5,6 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 
 import { predictNextPrompt } from "../src/prediction.js";
+import { suggestNext } from "../src/suggestions.js";
 import { loadSettings, saveSettings } from "../src/session.js";
 import type { ChatMessage, ChatOpts, Config, ModelReply } from "../src/types.js";
 import type { Provider } from "../src/provider.js";
@@ -78,6 +79,13 @@ test("prediction: provider errors and timeouts degrade to an empty prediction", 
 test("prediction: an echo of the person's last message is dropped", async () => {
   const { provider: p } = provider(() => ({ content: "Fix the failing test.", toolCalls: [], usage }));
   assert.equal(await predictNextPrompt(p, cfg, history), "");
+});
+
+test("suggestions: asks for questions in the person's language", async () => {
+  const { provider: p, seen } = provider(() => ({ content: "[\"运行完整测试套件\"]", toolCalls: [], usage }));
+  const result = await suggestNext(p, cfg, history);
+  assert.deepEqual(result.map((row) => row.text), ["运行完整测试套件"]);
+  assert.match(String(seen[0]?.messages[0]?.content), /same language the person has been using/);
 });
 
 test("settings: prompt prediction and next question never stay on together", () => {

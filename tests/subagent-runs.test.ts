@@ -531,6 +531,7 @@ test("the agent tool hands a task to a fresh context and returns its report fram
     )) as ChatMessage[];
     const childSystem = childTranscript.find((message) => message.role === "system");
     assert.match(String(childSystem?.content ?? ""), /AGENTS\.md/, "the project instruction file is named for the child");
+    assert.match(String(childSystem?.content ?? ""), /sub-agent working on a delegated task/, "the child is told it is a sub-agent with no person present");
     const trace = traceToUiEvents(readTrace(path.join(folder, `${run.id}.jsonl`), {}).records);
     assert.equal(trace[0].type, "user");
     assert.equal(trace[0].text, "Look at notes.txt");

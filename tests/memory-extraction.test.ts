@@ -130,6 +130,25 @@ test("a finished turn is followed by one extraction, and what it names is kept f
   }
 });
 
+test("memory extraction ignores framework context snapshots", async () => {
+  const provider = new TurnProvider(
+    () => ({ content: "好。", toolCalls: [], usage: usage() }),
+    () => json({ save: [], remove: [] }),
+  );
+  const f = fixture(true, provider);
+  try {
+    f.store.write({ name: "seed-note", description: "seed", type: "project", body: "seed body" });
+    await turn(f.controller, "普通对话");
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const extraction = provider.prompts.find((p) => p.startsWith(EXTRACTION_PREFIX)) ?? "";
+    assert.match(extraction, /\[user\] 普通对话/);
+    assert.ok(!extraction.includes("[nexon] context snapshot"), "framework snapshots are not conversation text");
+    assert.ok(!extraction.includes("<nexon:memory>"), "the memory index is not fed back into memory extraction");
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("the extraction sees the entries already saved, and may update or remove one", async () => {
   const provider = new TurnProvider(
     () => ({ content: "好。", toolCalls: [], usage: usage() }),

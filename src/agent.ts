@@ -14,7 +14,7 @@ import { resolveProvider, type ResolvedProvider } from "./providers/resolve.js";
 import { lookupModelCached } from "./providers/model-catalog.js";
 import { loadSettings, disabledTools, isTrusted, nexonHome } from "./session.js";
 import { storedToolPolicies, toolPolicyFor } from "./tool-policies.js";
-import { resolveSubagent, listSubagents, installedSubagents, installedSubagentOverrides, effectiveSubagentTools, subagentToolsFor } from "./subagents.js";
+import { resolveSubagent, listSubagents, installedSubagents, installedSubagentOverrides, effectiveSubagentTools, subagentToolsFor, SUBAGENT_IDENTITY } from "./subagents.js";
 import { REVIEW_TOOL, REVIEW_TOOL_NAME, REVIEW_NOTE, REVIEW_EVERY_DEFAULT, REVIEW_EVERY_MAX, reviewSummary, reviewerAdvice, reviewApproval, runReview, advisorFailureOf, advisorFailureText, adviceFitsContext, type ReviewMeta, type ReviewResult } from "./review.js";
 import type { ToolDiff } from "./diff.js";
 import { rankTools, type DeferredTool } from "./tool-search.js";
@@ -3314,6 +3314,7 @@ export class Agent {
       };
     })();
     const childSuffix = [
+      SUBAGENT_IDENTITY,
       profile.inheritInstructions ? this.instructionPromptText : "",
       profile.instructions.trim(),
     ].filter(Boolean).join("\n\n");
