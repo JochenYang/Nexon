@@ -7,6 +7,72 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-21
+
+### 中文
+
+#### Added
+- 机器执行协议与 SDK：`nexon exec` 支持 `--output-format text/json/stream-json`、`--output-schema` 与 `--output-last-message`；结果信封带 `schemaVersion`，退出码区分运行失败、用法错误、工作目录被拒、篡改记录写入失败、输出不符合 schema 与结果写入失败；新增薄 TypeScript SDK（`sdk/index.ts`），通过 CLI 协议运行、续跑与流式读取，不读取内部状态。
+- 设置单一 Schema 与项目级覆盖：所有持久设置由 `src/settings-schema.ts` 统一描述（类型、范围、默认值、项目覆盖规则），导出 JSON Schema；可信文件夹的 `.nexon/settings.json` 可覆盖允许的键（标量替换、数组支持 `+/-` 增量），设置页显示来源、诊断与「恢复继承值」。
+- Hook JSON 中间件：stdout JSON 支持 `decision`、`updatedInput`、`additionalContext`、`replaceResult`，`updatedInput` 在 gate 与执行前生效（bash、code、skill_search、goal、team）；`systemMessage` 只进入展示历史，不进入模型上下文、压缩或导出；旧式 stdout 保持兼容，非法 JSON 仍然 fail-closed。
+- 权限与工具策略硬化：权限来源顺序固定为终态拒绝 > 规则（`allow` 仅回应询问）> 旁路写拒绝 > 工具策略；旁路分支只允许只读工具；审批后重新检查规则与策略；可按模型能力抑制冗余工具（`edit`/`websearch`/`code`），被抑制的 `code` 不能按名直接执行；新增可注入的工具输入/结果审核端口与指标（默认关闭）。
+- 插件与凭据契约：插件 manifest 发布 JSON Schema 与零依赖校验器（`scripts/validate-plugin.mjs`），新增 `sha256-tree-v1` 内容摘要、`interface` 展示元数据与能力声明，测试向量位于 `test-vectors/plugins/`；凭据存储统一为私有目录权限、原子写与跨进程锁；daemon 记录增加每次启动的 `startToken`，`/api/ping` 返回同一令牌，停止旧 daemon 前核对身份。
+- 上下文用量与压缩协议：新增 `src/context-usage.ts` 按系统提示、记忆、工具、技能、消息与其他分解并标注估算/供应商锚点；压缩 checkpoint 固定八段 schema，缺段走 `soft_fallback` 并校验准入；保留窗口升级为 token 预算且不拆 tool call/result 对；fork/旁路返回主线可按需生成并注入分支摘要；压缩元数据记录压缩前 token、用量与来源。
+- 工具搜索与渐进披露：已加载工具持久化到会话并随 fork 继承；`tool-search` 升级为 BM25（包含 schema 文本与中文）；MCP 工具按需披露，支持 namespace 与 `select:` 精确加载；技能目录窗口在会话内冻结，偏差进入提醒，压缩/恢复时重置。
+- `code` 工具编排增强：子调用扩展到 bash、MCP/插件等已授权工具并复用权限门、审批与 hook；调度器读/搜索并行、写/编辑独占；子调用输出结构化事实（审批、截断、后台任务、错误）；审批等待暂停程序计时；桥接字节预算；saved scripts 目录、allowlist、sha256 与 `path`/`args` 调用。
+- 命令/动作目录与模板参数：slash 命令统一元数据（分类、可见性、旁路白名单、参数提示、快捷键），桌面 slash 面板、旁路与 TUI 共用；模板参数支持引号、`$1`、`${N:-default}`、`${@:N:L}` 与发送前展开预览。
+- 分支、回退与后台工作：fork/旁路来源关系与分支标签、会话树只读视图；rewind 支持「仅对话 / 对话+文件」范围选择与差异预览；后台任务、Worker、子代理统一投影（状态优先级、等待原因、工具计数），用户停止级联取消并保留未读；新增 Space/workline 实体、上下文 revision、会话归属与交付物 Library 及最小面板。
+- 数据可靠性与维护：会话、设置、团队与调度文件使用带 `schemaVersion` 的存储格式，迁移前生成备份，损坏文件保留影子副本并只读恢复；`nexon doctor` 与 `/api/state` 暴露会话存储诊断；`gc` 接入统一保留策略；新增 `NEXON_PROFILE`/`--profile` 隔离状态目录；遥测上下文与离线 eval runner（`scripts/evals/run-eval.mjs`）作为最小切片；浏览器核心抽离 transport/快照/写操作账本。
+- 设置页与界面体验：设置搜索定位到具体设置并高亮、模型页 tab 深链、无供应商配置入口、420px 窄窗口分区选择器、加载失败就地告警与重试、tablist 键盘方向键、默认/复核模型可搜索 Combobox、输入非法显示字段级错误与恢复默认；六语言文案同步；`design.md` 同步字体栈与状态清单；新增 `SECURITY.md` 信任边界与依赖声明/精确版本门禁，测试使用隔离 `NEXON_HOME` 与离线网络守卫。
+
+#### Changed
+- 长程上下文与压缩体验更新：压缩期间统一显示「正在压缩上下文」，尾部状态行不进请求前缀；`code` 程序内读写调度与状态保存默认生效；设置页显示项目覆盖来源徽标，恢复继承后回到用户值/默认值。
+- daemon 后台启动时父进程已按 profile 解析出实际目录，子进程只接收解析后的 `NEXON_HOME` 且不带 `NEXON_PROFILE`，避免重复套用 profile。
+- TUI 与桌面端统一信任门：TUI 拒绝未信任或与 `NEXON_HOME` 重叠的目录，审批后复核规则与策略，只从可信项目提供项目命令；桌面主进程同样按 profile 解析 home。
+
+#### Fixed
+- 修复项目级 `.nexon/settings.json` 可覆盖 `default_mode`、`review_mode`、`auto_review_approvals` 提升自动放行的问题；这些键现在仅允许用户级设置。
+- 修复旁路分支在 `always_allow` 下可能放行写工具、以及规则 `allow` 覆盖非终态拒绝的问题；权限裁决按固定顺序执行。
+- 修复迁移写回时并发更新可能被旧迁移结果覆盖的问题：迁移持久化加文件锁并检测内容变化，冲突时保留新内容并报告。
+- 修复工具审核拒绝输入时 `tool_start`/`tool_end` 事件仍带原始参数、以及启用结果审核时流式输出提前到达页面的问题；现在拒绝事件参数脱敏，结果审核开启时关闭原始流式输出。
+- 修复 hook 旧式 `[...]` stdout 被误判为非法 JSON 导致 fail-closed 的问题；非法 JSON 仍按失败关闭处理。
+- 修复 profile 在 `web --background` 子进程被重复应用、TUI/测试隔离/探针/mcp/桌面端 home 解析不一致的问题。
+- 修复切换到 profile 后后台 daemon 仍可能使用基础目录的问题；停止过期 daemon 前通过 `/api/ping` 的 `startToken` 确认同一实例。
+- 修复后台工作汇总与消息区计数只统计 `unread`、遗漏 `notice-owed` 的问题；统一计数为 `undelivered`。
+- 修复 Spaces 保存上下文冲突时覆盖未保存草稿的问题；冲突后保留编辑内容并刷新服务端状态。
+
+### English
+
+#### Added
+- Machine execution protocol and SDK: `nexon exec` supports `--output-format text/json/stream-json`, `--output-schema` and `--output-last-message`; the result envelope carries `schemaVersion` and exit codes distinguish run failure, usage errors, refused folders, tamper-record write failure, schema mismatch and last-message write failure; a thin TypeScript SDK (`sdk/index.ts`) runs, resumes and streams through the CLI protocol without reading private state.
+- Single settings schema and project overrides: every persisted setting is described once in `src/settings-schema.ts` (type, range, default, project-override rule) with an exported JSON Schema; a trusted folder's `.nexon/settings.json` may override allowed keys (scalar replacement, `+/-` array increments), and the settings page shows sources, diagnostics and a restore-inheritance action.
+- Hook JSON middleware: stdout JSON supports `decision`, `updatedInput`, `additionalContext` and `replaceResult`; `updatedInput` applies before the gate and execution (bash, code, skill_search, goal, team); `systemMessage` reaches display history only and stays out of model context, compaction and exports; legacy stdout stays compatible and invalid JSON still fails closed.
+- Permission and tool-policy hardening: source order is fixed as terminal deny > rules (`allow` answers only an ask) > side-branch write denial > tool policy; side branches allow read-only tools only; rules and policies are rechecked after approval; redundant tools (`edit`/`websearch`/`code`) can be suppressed by model capability, and a suppressed `code` cannot run by name; an injectable tool input/result review port with metrics is available (off by default).
+- Plugin and credential contracts: plugin manifests get a JSON Schema and zero-dependency validator (`scripts/validate-plugin.mjs`), plus a `sha256-tree-v1` content digest, `interface` presentation metadata and capability declarations, with frozen vectors under `test-vectors/plugins/`; credentials use private directory permissions, atomic writes and a cross-process lock; daemon records gain a per-start `startToken`, `/api/ping` reports the same token and a stale daemon is signalled only after its identity is confirmed.
+- Context usage and compaction protocol: `src/context-usage.ts` breaks usage into system prompt, memory, tools, skills, messages and other with estimate/provider-anchored provenance; compaction checkpoints use a fixed eight-section schema with `soft_fallback` for missing sections and admission checks; the kept window moves to a token budget without splitting tool call/result pairs; fork/side-branch return can optionally summarize and inject branch history; compaction metadata records tokens-before, usage and source.
+- Tool search and progressive disclosure: loaded tools persist to the session and inherit across forks; `tool-search` moves to BM25 (including schema text and Chinese); MCP tools are disclosed on demand with namespace and `select:` loading; the skill catalog window freezes per session, deviations enter reminders, and compaction/restore resets it.
+- `code` tool orchestration: sub-calls extend to bash, MCP/plugin and other authorised tools through the same gate, approval and hooks; the scheduler runs reads/searches in parallel and writes/edits exclusively; sub-calls report structured facts (approval, truncation, background tasks, errors); approval waits pause the program clock; bridge bytes are budgeted; saved scripts use a directory, allowlist, sha256 and `path`/`args` invocation.
+- Command/action catalog and template arguments: slash commands share one metadata source (category, visibility, side-branch allowlist, argument hint, shortcut) across the desktop slash panel, side branch and TUI; template arguments support quotes, `$1`, `${N:-default}`, `${@:N:L}` and an expansion preview before sending.
+- Branches, rewind and background work: fork/side-branch origin and branch labels plus a read-only session tree; rewind offers conversation-only or conversation+files scopes with diff preview; background tasks, Workers and subagents project into one view (status priority, wait reason, tool counts), user stop cascades cancellation and keeps unread; Space/workline entities, context revisions, session membership, a deliverable Library and minimal panels are added.
+- Data reliability and maintenance: sessions, settings, teams and schedules use a `schemaVersion` storage format with pre-migration backups, corrupt files preserved beside the store for read-only recovery; `nexon doctor` and `/api/state` expose session storage diagnostics; `gc` uses a shared retention policy; `NEXON_PROFILE`/`--profile` isolates state folders; a telemetry context and offline eval runner (`scripts/evals/run-eval.mjs`) ship as minimal slices; the browser core splits out transport, snapshots and the write-operations ledger.
+- Settings and UI polish: settings search locates and highlights the exact setting, model-tab deep links, a no-provider setup entry, a 420px narrow-window section picker, inline load-failure alerts with retry, keyboard tablists, searchable default/reviewer model comboboxes and field-level validation with reset-to-default; six-language copy is in sync; `design.md` matches the font stack and state list; `SECURITY.md` documents trust boundaries, dependency declaration and pinned-version gates run in CI, and tests use an isolated `NEXON_HOME` plus an offline network guard.
+
+#### Changed
+- Long-session and compaction experience: "Compacting context" is shown consistently while folding, the trailing status line stays out of the request prefix; `code` in-program scheduling and state persistence are on by default; the settings page shows project-override source badges and restores inherited values.
+- A background daemon started from a profile receives the already-resolved `NEXON_HOME` and no `NEXON_PROFILE`, so the profile is never applied twice.
+- TUI and desktop share the trust gate: the TUI refuses untrusted folders or ones overlapping `NEXON_HOME`, rechecks rules and policies after approval and offers project commands only from trusted projects; the desktop main process resolves its home through the profile too.
+
+#### Fixed
+- Fixed project `.nexon/settings.json` overriding `default_mode`, `review_mode` and `auto_review_approvals` to raise auto-approval; those keys are now user-level only.
+- Fixed side branches possibly allowing write tools under `always_allow` and rule `allow` overriding a non-terminal deny; gate resolution now follows the fixed order.
+- Fixed migration write-back overwriting a concurrent update: persisting a migration takes the file lock and detects content changes, keeping newer bytes and reporting the conflict.
+- Fixed tool-review input denials leaking raw arguments through `tool_start`/`tool_end` and streaming output reaching the page before result review; denied events are redacted and raw streaming is disabled while result review is configured.
+- Fixed legacy `[...]` hook stdout being treated as invalid JSON and failing closed; invalid JSON still fails closed.
+- Fixed profiles being applied twice in `web --background` children and inconsistent home resolution across TUI, test isolation, probes, MCP and the desktop shell.
+- Fixed the background daemon still using the base folder after switching profiles; a stale daemon is now signalled only after `/api/ping` confirms its `startToken`.
+- Fixed background-work summaries and the thread counter counting only `unread` and dropping `notice-owed` items; both now use `undelivered`.
+- Fixed Spaces overwriting an unsaved context draft on save conflict; the draft is kept and server state refreshed.
+
 ## [1.6.0] - 2026-12-21
 
 ### 中文
@@ -335,7 +401,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - More: SSH connections, built-in browser with an optional Chrome / Edge extension bridge, and automatic updates via GitHub Releases and a ModelScope mirror.
 - Documentation: multilingual READMEs, documentation index, architecture and development guides, design system and plan index.
 
-[Unreleased]: https://github.com/JochenYang/Nexon/compare/v1.6.0...HEAD
+[Unreleased]: https://github.com/JochenYang/Nexon/compare/v1.7.0...HEAD
+[1.7.0]: https://github.com/JochenYang/Nexon/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/JochenYang/Nexon/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/JochenYang/Nexon/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/JochenYang/Nexon/compare/v1.3.0...v1.4.0
