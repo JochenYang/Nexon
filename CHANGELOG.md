@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-22
+
+### 中文
+
+#### Added
+- Nex精灵任务派发与工作线：新增 `task_create`、`task_send`、`task_stop`、`task_cancel`、`task_take_over`、`task_summary` 与 `space_*` 工具；派发任务可选择模型或继承 Nex精灵当前模型，带任务槽位与排队；右侧任务面板显示任务状态、工作线、结论与对话框操作，侧边栏「派出的任务」分组独立于项目列表。
+- 设置「会话与工作区 → 会话分支」新增逐节点删除；会话分支卡片排版对齐，归档标记与「打开」按钮不再错位溢出。
+- 卡片弹窗、命令面板、抽屉和图片预览的遮罩加入轻微高斯模糊，背景仍隐约可见。
+
+#### Changed
+- 桌面端启动固定进入新建会话空页，不再自动恢复上次会话，从侧栏仍可打开历史会话；空页内容整体上移，Logo 放大，问候改为按本地时间切换的单句大号文案，空页输入框更高。
+- 消息导航轨道刻度改为从左向右生长入场，消息区从无滚动切到可滚动时以展开动画出现；两个可滚动会话之间切换不重播。
+- 空页输入框选择的模型与目录仅作用于本次新建会话；供应商默认模型只在设置中修改，新建会话使用该默认值。
+
+#### Fixed
+- 修复消息和工具行图片无法点击查看的问题：统一线程上下文，让消息图片打开居中放大预览，工具返回的图片在右侧图片面板查看；刷新或重载会话后工具缩略图仍保留，旧记录可按路径回退读取。
+- 修复 `code` 工具（PTC）内层读取图片时丢失图片的问题：内层图片随外层 `code` 结果回到模型并显示在工具行。
+- 修复图片超限重复提示：图片数量超过每请求上限时按低水位一次性裁剪并写入 transcript，只提示一次；旧会话中的重复降级提示在界面归并为一条并显示最新数量，图片在对话中仍可查看。
+- 凭据读取路径移除同步 PowerShell/ACL 校验，保留写入时的 ACL/权限收紧、原子写与跨进程锁；`/api/state` 与启动状态读取不再被密钥读取阻塞。
+
+### English
+
+#### Added
+- Coordinator task dispatch and spaces: added `task_create`, `task_send`, `task_stop`, `task_cancel`, `task_take_over`, `task_summary` and `space_*` tools; dispatched tasks can choose a model or inherit Nex Sprite's current model, with task slots and queueing; the Tasks panel shows status, space, conclusion and conversation actions, and the sidebar's "Dispatched tasks" group stays separate from projects.
+- Settings → Sessions & workspaces → Conversation branches now supports per-node deletion; branch rows align cleanly and the archived badge and Open button no longer overflow.
+- Card modals, command palette, drawers and image previews use a light Gaussian blur over the backdrop while keeping the page faintly visible.
+
+#### Changed
+- Desktop launch always opens a fresh conversation page instead of restoring the previous conversation, while history conversations remain reachable from the sidebar; the blank page sits higher with a larger brand mark, a single large time-of-day greeting and a taller composer.
+- Message navigation rail ticks grow in from left to right, and a transcript entering from a non-scrollable state unfolds into place; switching between two scrollable conversations does not replay it.
+- The model and folder picked on the blank page apply only to the conversation being created; the provider default model changes only in Settings and is used for new conversations.
+
+#### Fixed
+- Fixed message and tool-row images not opening on click: thread contexts are shared, message pictures open the centred lightbox and tool pictures open the right-side image panel; tool thumbnails survive reloads and older records fall back to reading their file path.
+- Fixed `code` tool (PTC) inner image reads being lost: inner images now travel with the outer `code` result to the model and appear on the tool row.
+- Fixed repeated image-limit notices: overflow images are pruned once to the low-water mark and persisted in the transcript with one notice; repeated historical notices collapse into one rolling line with the latest count, and images remain viewable in the conversation.
+- Credential reads no longer launch a synchronous PowerShell/ACL check; write-time ACL/permission tightening, atomic writes and cross-process locks remain; `/api/state` and startup state reads are no longer blocked by key access.
+
 ## [1.7.1] - 2026-12-21
 
 ### 中文
@@ -417,7 +455,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - More: SSH connections, built-in browser with an optional Chrome / Edge extension bridge, and automatic updates via GitHub Releases and a ModelScope mirror.
 - Documentation: multilingual READMEs, documentation index, architecture and development guides, design system and plan index.
 
-[Unreleased]: https://github.com/JochenYang/Nexon/compare/v1.7.1...HEAD
+[Unreleased]: https://github.com/JochenYang/Nexon/compare/v1.8.0...HEAD
+[1.8.0]: https://github.com/JochenYang/Nexon/compare/v1.7.1...v1.8.0
 [1.7.1]: https://github.com/JochenYang/Nexon/compare/v1.7.0...v1.7.1
 [1.7.0]: https://github.com/JochenYang/Nexon/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/JochenYang/Nexon/compare/v1.5.0...v1.6.0

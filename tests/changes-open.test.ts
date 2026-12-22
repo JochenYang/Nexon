@@ -12,7 +12,7 @@ function read(rel: string): string {
 
 test("changed files and review panel expose local open button, ThoughtRow throttles scroll, keepServer logs misses", () => {
   const app = read("desktop/renderer/src/App.tsx");
-  assert.match(app, /const OpenFileContext = createContext/);
+  assert.match(app, /OpenFileContext[\s\S]*from "@\/lib\/thread-context"/, "the page uses the shared open-file context");
   assert.match(app, /void openFileWithOpener\(cwd, filePath\)\.catch/);
 
   const changedFile = app.match(/function ChangedFile\([\s\S]*?\n\}\r?\n/)?.[0] ?? "";

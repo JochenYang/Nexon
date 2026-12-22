@@ -1,7 +1,7 @@
 {
   "name": "nexon-desktop",
   "productName": "Nexon",
-  "version": "1.7.1",
+  "version": "1.8.0",
   "description": "A local-first AI workbench with the Nexon harness.",
   "license": "MIT",
   "private": true,
