@@ -68,6 +68,14 @@ test("searchSkills: exact name loads a skill, queries rank name over description
   assert.deepEqual(searchSkills(skills, { name: "not-a-skill", query: "deploy" }).map((row) => row.name), ["deploy-app", "pdf-tools"], "a query still ranks when the name is unknown");
 });
 
+test("searchSkills: a Chinese query equal to a skill name returns only that skill", () => {
+  const skills = [
+    skill("我的评审", "评审改动", "检查边界"),
+    skill("评审助手", "配合我的评审", "我的评审 辅助"),
+  ];
+  assert.deepEqual(searchSkills(skills, { query: "我的评审" }).map((row) => row.name), ["我的评审"]);
+});
+
 test("skill_search tool is offered only when the session has a search callback and returns its text", async () => {
   const home = tmp("nexon-skill-search-home-");
   const cwd = tmp("nexon-skill-search-cwd-");

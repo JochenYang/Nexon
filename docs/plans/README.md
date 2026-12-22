@@ -24,6 +24,7 @@
 | [background-tasks.md](background-tasks.md) | 后台命令任务与完成通知（含通知弹窗与会话名、通知设置开关） | done |
 | [borrowings-2.md](borrowings-2.md) | 借鉴项补全（第二批） | done |
 | [borrowings-3.md](borrowings-3.md) | Harness 能力补全（第三批） | draft |
+| [builtin-skills-and-plugin-creator.md](builtin-skills-and-plugin-creator.md) | 内置技能自动触发与插件创建器 | in-review |
 | [ui-and-engineering-baseline.md](ui-and-engineering-baseline.md) | 设置与界面打磨 + 工程基线 | done |
 | [context-compaction-and-tools.md](context-compaction-and-tools.md) | 上下文、压缩与工具调度 | done |
 | [exec-protocol-and-security.md](exec-protocol-and-security.md) | 机器协议、设置契约与安全硬化 | done |

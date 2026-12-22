@@ -133,8 +133,22 @@ entry in Keep a Changelog format.
 ```
 
 The system prompt carries only a skill's name, description and path; the model reads the file with
-`read` when the task matches. A skill whose frontmatter is missing or broken is still listed, with
-the reason, and does not hide the others.
+`read` when the task matches. Built-in skills carry bilingual trigger wording and a fixed route
+line (see `docs/architecture.md`), and the built-in `plugin-creator` skill lets a model draft a
+plugin in the working folder. The `plugin` tool then validates, previews and installs a draft:
+
+- `action: "validate"` checks `plugin.json` and the contributed files with the same manifest and
+  layout rules as the marketplace; the draft must stay inside the working folder (or an added
+  directory).
+- `action: "preview"` returns the contributed skills, commands, agents, hooks, MCP servers and both
+  digests (`contentDigest` for the final tree and the legacy `digest`).
+- `action: "install"` requires the digest from the preview and installs into `~/.nexon/plugins`
+  only when the source still matches that digest; it always starts the plugin switched off for the
+  user to review and enable in Settings → Extensions. `validate` and `preview` are read-only;
+  `install` follows the write rule (ask in confirm mode, denied in plan mode).
+
+A skill whose frontmatter is missing or broken is still listed, with the reason, and does not hide
+the others.
 
 ### Commands (`commands`)
 

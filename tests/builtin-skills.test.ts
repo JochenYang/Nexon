@@ -19,7 +19,7 @@ test("builtin skills: listed when opted in, searchable, expandable, and overridd
 
     const withBuiltin = listSkills({ home, cwd, includeBuiltin: true });
     const names = withBuiltin.map((s) => s.name);
-    for (const expected of ["ui-design", "svg-diagram", "gui-drawing", "verify-work", "simplify"]) {
+    for (const expected of ["ui-design", "svg-diagram", "gui-drawing", "verify-work", "simplify", "plugin-creator"]) {
       assert.ok(names.includes(expected), `missing builtin skill ${expected}`);
     }
     const ui = withBuiltin.find((s) => s.name === "ui-design");

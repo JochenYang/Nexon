@@ -2,7 +2,7 @@
 
 ## 项目概述
 
-- 一句话：Nexon 是一个 TypeScript 的 agent harness，外加一层 Electron 桌面壳与本地面板；内核保持小而完整，把策略交给模型。
+- 一句话：Nexon 是一个 TypeScript 的 agent harness，外加一层 Electron 桌面壳与本地面板；内核是成熟完整的运行时，把策略交给模型。
 - 技术栈与运行时：TypeScript 5.7 / ESM（内核）；Node ≥ 20；Electron 39.8.10；桌面页面 React 19 + Tailwind v4 + beUI（Vite）。
 - 主要入口：内核 `src/cli.ts`、本地服务 `src/server.ts` + `src/web.ts`、桌面主进程 `desktop/main.js`、页面 `desktop/renderer/src/App.tsx`。
 

@@ -31,12 +31,12 @@ Los harness habituales incorporan reglas de estrategia, decenas de herramientas,
 | Decisión | Nexon |
 |---|---|
 | Cómo abordar la tarea | un prompt puramente descriptivo, **sin reglas** |
-| Qué herramientas usar | un conjunto fijo pequeño: `bash`, `read`, `write`, `edit`, `grep`, `find`, `fetch`, `websearch` y `browser` (el navegador propio de la app de escritorio) |
+| Qué herramientas usar | las herramientas que pide la tarea: integradas como `bash`, `read`, `write`, `edit`, `grep`, `find`, `fetch`, `websearch`, `browser`, `code` y `plugin`, además de skills, subagentes y servidores MCP cargados bajo demanda |
 | Cuánto dura un comando | el modelo fija `timeout_s` en cada llamada |
 | Qué queda en el contexto | el modelo edita `transcript.json` él mismo; el harness adopta el cambio |
 | Cuando el contexto es demasiado largo | el error del proveedor y después una compactación determinista con reintento |
 
-El núcleo se mantiene pequeño a propósito. Lo que Nexon añade se elige pieza a pieza, y cada pieza es algo que el modelo no podría hacer por sí solo: ser detenido, saber por qué se rechazó una petición, leer el `AGENTS.md` de un proyecto o entregar una subtarea a un contexto nuevo.
+El núcleo es un runtime completo y maduro, no una capa fina: ofrece las herramientas, la gestión de contexto, los límites de permisos y los puntos de extensión que exige el trabajo real. Lo que Nexon añade se elige pieza a pieza, y cada pieza es algo que el modelo no podría hacer por sí solo: ser detenido, saber por qué se rechazó una petición, leer el `AGENTS.md` de un proyecto, entregar una subtarea a un contexto nuevo o empaquetar un flujo de trabajo como plugin.
 
 ## Qué obtienes
 

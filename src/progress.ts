@@ -1,5 +1,5 @@
 /**
- * Stall detection for a minimal harness: the model is left to decide everything, so the one thing
+ * Stall detection for a mature agent runtime: the model decides how to work, so the one thing
  * watched for is a run of turns that get nowhere.
  *
  * The bug it solves: after finishing the real work, a model can spiral into

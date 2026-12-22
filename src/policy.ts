@@ -3909,7 +3909,7 @@ const TOOLS_WITH_A_VERDICT: ReadonlySet<string> = new Set([
   "read", "grep", "find", "session_search", "memory", "browser", "write", "edit", "schedule", "computer", "code", "skill_search",
   "space_list", "space_get", "space_create", "space_update", "space_context_read", "space_context_write",
   "task_create", "task_send", "task_stop", "task_cancel", "task_take_over", "task_summary",
-  "ask", "render_widget", "ssh_read", "ssh_write", "ssh_exec",
+  "ask", "render_widget", "ssh_read", "ssh_write", "ssh_exec", "plugin",
   // Team tools: read-only list/send and Worker reports are allowed; creating, dispatching interrupts
   // and managing members follow the permission mode (plan denies, confirm asks).
   "start_team", "create_workers", "send_to_worker", "interrupt_worker", "list_workers", "claim_reports", "team_control", "send_to_lead", "read_lead",
@@ -4038,6 +4038,14 @@ export function decideBuiltinTool(
     if (mode === "confirm") return { action: "ask", reason: "confirm" };
     return { action: "allow" };
   }
+  if (name === "plugin") {
+    // Reading/validating a draft changes nothing; installing writes to the user's plugin store.
+    const action = typeof row.action === "string" ? row.action : "";
+    if (action === "validate" || action === "preview") return { action: "allow" };
+    if (mode === "plan") return { action: "deny", reason: "plan" };
+    if (mode === "confirm") return { action: "ask", reason: "confirm" };
+    return { action: "allow" };
+  }
   if (name === "write" || name === "edit" || name === "schedule"
     || name === "space_create" || name === "space_update" || name === "space_context_write"
     || name === "task_create" || name === "task_send" || name === "task_stop" || name === "task_cancel"
@@ -4089,6 +4097,12 @@ export function isReadOnlyToolCall(name: string, args?: unknown): boolean {
       ? args as Record<string, unknown>
       : {};
     return isBrowserReadAction(row.action);
+  }
+  if (name === "plugin") {
+    const row = args && typeof args === "object" && !Array.isArray(args)
+      ? args as Record<string, unknown>
+      : {};
+    return row.action === "validate" || row.action === "preview";
   }
   return READ_ONLY_TOOL_NAMES.has(name);
 }

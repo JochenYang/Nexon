@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 中文
+
+#### Added
+- 内置 `plugin-creator` 技能与 `plugin` 工具：模型可在工作区草稿目录创建插件，经 `validate` / `preview` 校验后用预览摘要 `install`，安装后默认关闭，由用户在「设置 → 扩展」中确认启用。
+- 内置技能补充中英双语触发描述、明确排除边界与固定路由提示，常见中文或英文请求会先加载对应技能再动手。
+
+#### Changed
+- 「更新已就绪」提示下移到标题栏下方并留出间距，不再遮住标题栏。
+- 项目定位文案从「精简/极简」改为成熟完整的 runtime agent：六语言 README、AGENTS.md、源码注释与相关文档同步更新。
+
+### English
+
+#### Added
+- Built-in `plugin-creator` skill and `plugin` tool: a model can draft a plugin in the workspace, validate and preview it, then install it with the preview digest; installed plugins start switched off for the user to confirm in Settings → Extensions.
+- Built-in skills now carry bilingual trigger wording, explicit negative boundaries and a fixed route line so common Chinese or English requests load the matching skill first.
+
+#### Changed
+- The update-ready toast now sits below the title bar with a small gap instead of covering it.
+- Positioning copy now presents Nexon as a mature, complete runtime agent instead of a minimal one, across all six READMEs, AGENTS.md, source comments and related docs.
+
 ## [1.9.0] - 2026-12-22
 
 ### 中文

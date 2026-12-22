@@ -89,7 +89,7 @@ import {
 import { builtinToolSummaries, runWebsearch, searchEndpointOf } from "./tools/index.js";
 import type { BrowserBridge } from "./tools/browser.js";
 import {
-  BUILTIN_SUBAGENTS, agentFileSlots, agentFilesOf, installedSubagentOverrides, installedSubagents, listSubagents, singleLine,
+  BUILTIN_SUBAGENTS, agentFileSlots, installedSubagentOverrides, installedSubagents, listSubagents, pluginAgentsHook, singleLine,
   takenSubagentNames, validateSubagentOverrides, validateSubagents,
 } from "./subagents.js";
 import { lastQuotaFailure } from "./tools/search/quota.js";
@@ -5527,17 +5527,6 @@ function putUserHooks(hub: WebHub, data: Record<string, unknown>): { hooks: unkn
     throw writeFailure(err);
   }
   return { hooks: rows };
-}
-
-/** Reads an agent folder the way the sub-agent module would, for a source that is not installed yet. */
-function pluginAgentsHook(home: string): NonNullable<PluginOptions["agents"]> {
-  return (root, manifest) => {
-    const slots = agentFilesOf(root, manifest, takenSubagentNames(home));
-    return {
-      names: slots.flatMap((slot) => (slot.profile !== null ? [slot.profile.name] : [])),
-      problems: slots.flatMap((slot) => (slot.problem !== null ? [`${slot.file}: ${slot.problem}`] : [])),
-    };
-  };
 }
 
 interface MarketplaceRow extends Omit<MarketplaceEntry, "source"> {

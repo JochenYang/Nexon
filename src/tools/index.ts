@@ -33,6 +33,7 @@ import { BROWSER_TOOL, runBrowser, type BrowserBridge, type BrowserOutcome } fro
 import { ASK_TOOL, runAsk, type AskHandler, type AskOutcome } from "./ask.js";
 import { RENDER_WIDGET_TOOL, runRenderWidget, type RenderWidgetOutcome, type RenderWidgetPayload } from "./render-widget.js";
 import { PRESENT_PLAN_TOOL, runPresentPlan, type PlanCardPayload, type PresentPlanOutcome } from "./present-plan.js";
+import { PLUGIN_TOOL, runPluginTool, type PluginToolOptions } from "./plugin.js";
 import {
   COMPUTER_TOOL, MAX_COMPUTER_CALLS_PER_TURN, computerBatchForbidden, parseComputerBatch,
   runComputerBatch, type ComputerExecutorOptions, type ComputerOverlayEvent,
@@ -75,6 +76,8 @@ export type { SessionSearchOptions, SessionSearchOutcome } from "./session-searc
 export type { ScheduleToolOptions, ScheduleToolOutcome } from "./schedule.js";
 export type { BrowserBridge, BrowserOutcome } from "./browser.js";
 export { COMPUTER_TOOL } from "../computer.js";
+export { PLUGIN_TOOL, runPluginTool } from "./plugin.js";
+export type { PluginToolOptions } from "./plugin.js";
 export type { FetchOptions, FetchOutcome } from "./fetch.js";
 export type { WebsearchOptions, WebsearchOutcome } from "./websearch.js";
 export type { ReadOptions, ReadOutcome } from "./read.js";
@@ -110,6 +113,7 @@ export const BUILTIN_TOOL_DEFINITIONS: readonly unknown[] = [
   ASK_TOOL,
   RENDER_WIDGET_TOOL,
   PRESENT_PLAN_TOOL,
+  PLUGIN_TOOL,
 ];
 
 /**
@@ -161,6 +165,7 @@ export function isBuiltinTool(name: string): boolean {
   return isFileTool(name) || name === "fetch" || name === "websearch" || name === "memory"
     || name === "session_search" || name === "schedule" || name === "browser" || name === "computer"
     || name === "ask" || name === "render_widget" || name === "present_plan"
+    || name === "plugin"
     || SSH_TOOL_NAMES.has(name) || SPACE_TOOL_NAMES.has(name) || COORDINATOR_TASK_TOOL_NAMES.has(name);
 }
 
@@ -367,6 +372,8 @@ export interface BuiltinToolOptions {
   space?: SpaceToolOptions;
   /** Coordinator task tools; absent outside the assistant conversation. */
   tasks?: CoordinatorTaskToolOptions;
+  /** Where the plugin tool writes installed plugins; absent means the plugin tool cannot run. */
+  plugin?: Pick<PluginToolOptions, "home">;
   /** The desktop app's browser bridge, when this service was started by the desktop app. */
   browser?: { bridge: BrowserBridge | null; fetch?: typeof fetch; enabled?: boolean; target?: string };
   /**
@@ -417,6 +424,14 @@ export async function runBuiltinTool(
   options: BuiltinToolOptions = {},
 ): Promise<BuiltinToolOutcome> {
   if (SSH_TOOL_NAMES.has(name)) return runSshTool(name, args, options.sshTargets ?? [], signal);
+  if (name === "plugin") {
+    const outcome = await runPluginTool(args, {
+      workdir: options.workdir,
+      extraDirs: options.extraDirs,
+      home: options.plugin?.home,
+    });
+    return { ok: outcome.ok, text: outcome.text };
+  }
   if (SPACE_TOOL_NAMES.has(name)) {
     if (!options.space) {
       return { ok: false, text: `[${name}] spaces are only available in the assistant conversation.` };

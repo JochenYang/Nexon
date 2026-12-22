@@ -12,7 +12,7 @@ format lives in [plugins.md](plugins.md).
 |---|---|---|
 | Kernel | `src/` | The agent loop, tools, providers, sessions, permissions, scheduler, teams, HTTP service |
 | Providers | `src/providers/` | Protocol adapters: Anthropic Messages, Chat Completions, Responses, Gemini API, Gemini Interactions |
-| Built-in tools | `src/tools/` | `read`, `write`, `edit`, `grep`, `find`, `fetch`, `websearch`, `browser`, `memory`, `schedule`, session search, assistant-only spaces (`space_*`) and coordinator tasks (`task_*`) |
+| Built-in tools | `src/tools/` | `read`, `write`, `edit`, `grep`, `find`, `fetch`, `websearch`, `browser`, `memory`, `schedule`, `plugin`, session search, assistant-only spaces (`space_*`) and coordinator tasks (`task_*`) |
 | Desktop shell | `desktop/` | Electron main process, preloads, browser extension bridge, guard, updater wiring |
 | Desktop UI | `desktop/renderer/` | React + beUI page (conversation, composer, panels, settings) |
 | Tests | `tests/` | Node test runner suites (unit, server, feature, integration) |
@@ -22,7 +22,7 @@ format lives in [plugins.md](plugins.md).
 
 ## The kernel
 
-- `src/prompt.ts` — the model-facing description (Nexon's desktop workbench identity and the behaviour contracts; no "minimal framework" wording) and the tool specs. Conditional guidance names only tools offered in the current surface: `present_plan` for reviewable plan cards, public pages via `browser` versus loopback/private services via `bash`, `code` for batched reads/searches/edits, and the durable context snapshots plus goal/environment/status tail as harness-managed editable context. The ending states language and verification rules, including exercising real UI behaviour before claiming completion.
+- `src/prompt.ts` — the model-facing description (Nexon's desktop workbench identity and the behaviour contracts) and the tool specs. Conditional guidance names only tools offered in the current surface: `present_plan` for reviewable plan cards, public pages via `browser` versus loopback/private services via `bash`, `code` for batched reads/searches/edits, and the durable context snapshots plus goal/environment/status tail as harness-managed editable context. The ending states language and verification rules, including exercising real UI behaviour before claiming completion.
 - `src/tools/` — the built-in tools next to `bash`: `read` (text and images), `write`, `edit`
   (exact replacements, each old text unique in the file), `grep` and `find` (both honour
   `.gitignore`; outside a repository they walk the tree and say so), plus `fetch` (GET, or POST
@@ -464,8 +464,12 @@ against accidents, not a security boundary; run untrusted work in a container.
 - **Skills** are read from `~/.nexon/skills`, then `~/.agents/skills`, then `<project>/.nexon/skills`
   and `<project>/.agents/skills`; the first one wins when names collide. The system prompt lists
   each skill's name, description, path and — for a skill that declares one — its when-to-use line;
-  descriptions are only summaries and
-  the model reads the full body with the skill tool (`skill_search`) or the file when it needs it.
+  descriptions are when-to-use summaries (Chinese + English trigger wording for the built-ins), and
+  the model first calls `skill_search` with the exact name or reads the file to load the full body
+  before following it. A fixed route line beside the catalogue points common cases to the present
+  built-in skills (`ui-design`, `svg-diagram`, `gui-drawing`, `verify-work`, `simplify`,
+  `plugin-creator`) so a matching Chinese or English request does not depend on inferring a skill
+  from its name alone.
   The block's budget is 2% of the model's context window in characters, floored at 3,000 and
   capped at 20,000 (4,000 when the window is unknown). Under that budget the list first degrades non-built-in skills to name-only (never
   reordering or dropping them), keeping built-in skills' descriptions; only if even name-only lines
@@ -521,7 +525,11 @@ no new way to run code: its only program is an MCP server. `schemas/plugin.schem
 `--digest` check); `src/plugin-digest.ts` computes a deterministic `sha256-tree-v1:<hex>` over a
 plugin tree (regular files only, NFC paths, length-prefixed entries, links/conflicts refused), and
 `previewPlugin` exposes it as `contentDigest` while keeping the legacy 64-hex `digest` flow.
-Writing one is described in [plugins.md](plugins.md).
+The built-in `plugin-creator` skill plus the `plugin` tool let a model author a plugin inside the
+working folder (`.nexon/plugin-drafts/<name>/`) with ordinary file tools, run `validate`/`preview`,
+and install it with the preview digest; installation is pinned to the previewed tree and always
+starts switched off, with `validate`/`preview` read-only and `install` following the write rule
+(ask in confirm mode, denied in plan mode). Writing one is described in [plugins.md](plugins.md).
 
 ## Runtime behaviour
 

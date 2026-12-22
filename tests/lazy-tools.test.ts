@@ -31,7 +31,7 @@ function toolNames(tools: unknown[]): string[] {
 }
 
 /** The first request every ordinary session makes: the shell, the file tools and the loader. */
-const FIRST_REQUEST = ["agent", "send_message", "goal", "bash", "code", "read", "write", "edit", "grep", "find", "computer", TOOL_SEARCH_NAME];
+const FIRST_REQUEST = ["agent", "send_message", "goal", "bash", "code", "read", "write", "edit", "grep", "find", "computer", "plugin", TOOL_SEARCH_NAME];
 
 function reply(content: string | null, toolCalls: ModelReply["toolCalls"] = []): ModelReply {
   return { content, toolCalls, usage };
@@ -185,7 +185,7 @@ test("switch loading off and on between messages: the full list returns, loaded 
 
     const agent = agentFor(root, work, provider, { lazyTools: false });
     await agent.run();
-    assert.deepEqual(snapshots[0], ["agent", "send_message", "goal", "bash", "code", "read", "write", "edit", "grep", "find", "fetch", "websearch", "session_search", "computer", TOOL_SEARCH_NAME],
+    assert.deepEqual(snapshots[0], ["agent", "send_message", "goal", "bash", "code", "read", "write", "edit", "grep", "find", "fetch", "websearch", "session_search", "computer", "plugin", TOOL_SEARCH_NAME],
       "loading off: every built-in the session has is offered, beside the loader");
 
     agent.setLazyTools(true);
@@ -341,7 +341,7 @@ test("the prompt tells the model what is loaded on demand, and the loader schema
     {},
     true,
   );
-  assert.match(p, /Tools: agent, send_message, goal, task, ask, render_widget, present_plan, computer, browser, bash, code, read, write, edit, grep, find, fetch, websearch, skill_search, session_search, tool_search\./);
+  assert.match(p, /Tools: agent, send_message, goal, task, ask, render_widget, present_plan, computer, browser, bash, code, read, write, edit, grep, find, fetch, websearch, skill_search, session_search, plugin, tool_search\./);
   assert.match(p, /fetch, websearch, session_search are loaded on demand/);
   assert.match(p, /a short query, or with the names you know/);
 

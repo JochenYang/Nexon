@@ -231,6 +231,8 @@ export interface PluginOptions {
    * source that changed between the two steps is refused, so what is installed is what was read.
    */
   expectDigest?: string;
+  /** The versioned content digest (`sha256-tree-v1:<hex>`) a preview showed. */
+  expectContentDigest?: string;
   /**
    * Names the agent files of a source would offer, read while a preview still has the fetched
    * folder. The format of an agent file belongs to the sub-agent module, which reads the plugin
@@ -1298,6 +1300,31 @@ function finalDigest(root: string, files: FinalFiles): string {
   return legacyFinalDigest(finalFileContents(root, files));
 }
 
+function contentDigestOf(root: string, files: FinalFiles): string {
+  try {
+    return digestEntries(finalFileContents(root, files));
+  } catch (err) {
+    if (err instanceof TreeDigestError) throw new PluginError(400, err.message);
+    throw err;
+  }
+}
+
+/**
+ * Check a previewed source against the digests the caller carried. Called once on the source and
+ * again on the staged bytes, so a source edited while it is being copied cannot install bytes the
+ * preview never showed.
+ */
+function assertExpectedDigests(root: string, files: FinalFiles, opts?: PluginOptions): void {
+  const changed = (): never => {
+    throw new PluginError(
+      409,
+      "the source changed since it was previewed; preview it again to see what would be installed",
+    );
+  };
+  if (opts?.expectDigest !== undefined && finalDigest(root, files) !== opts.expectDigest) changed();
+  if (opts?.expectContentDigest !== undefined && contentDigestOf(root, files) !== opts.expectContentDigest) changed();
+}
+
 function removeQuietly(target: string): void {
   try {
     fs.rmSync(target, { recursive: true, force: true, maxRetries: 3 });
@@ -1665,12 +1692,7 @@ export async function installPlugin(
     judgeSource(fetched, manifest, generated, opts);
     // A preview is what the person decided on; installing something else would make the decision
     // meaningless. Only checked when the caller carried a digest, so a direct install still works.
-    if (opts?.expectDigest !== undefined && finalDigest(fetched.root, files) !== opts.expectDigest) {
-      throw new PluginError(
-        409,
-        "the source changed since it was previewed; preview it again to see what would be installed",
-      );
-    }
+    assertExpectedDigests(fetched.root, files, opts);
     // Before the clone is disposed.
     const upstream = await upstreamOf(fetched, opts);
 
@@ -1690,6 +1712,7 @@ export async function installPlugin(
       // Written after the copy: generated files replace any source file of the same name and are
       // the ones the manifest names.
       writeGeneratedFiles(staging, generated);
+      assertExpectedDigests(staging, files, opts);
       withFileLock(pluginsPath(home), () => {
         // Checked again under the lock: another process may have installed the same name meanwhile.
         if (userPluginDir(pluginsDir, manifest.name) !== null) {
@@ -1754,12 +1777,7 @@ export async function updatePlugin(
     const files = finalFileSet(fetched.root, limits, fetched.cloned, read);
     // The caller's rule about sources, shown what a preview showed it.
     judgeSource(fetched, manifest, generated, opts);
-    if (opts?.expectDigest !== undefined && finalDigest(fetched.root, files) !== opts.expectDigest) {
-      throw new PluginError(
-        409,
-        "the source changed since it was previewed; preview it again to see what would be installed",
-      );
-    }
+    assertExpectedDigests(fetched.root, files, opts);
     // The name the settings page acted on must be the name this source carries: updating a
     // different plugin under that name would silently swap what the person sees.
     if (manifest.name !== name) {
@@ -1774,6 +1792,7 @@ export async function updatePlugin(
     try {
       copySourceFiles(fetched.root, staging, files.source);
       writeGeneratedFiles(staging, generated);
+      assertExpectedDigests(staging, files, opts);
       withFileLock(pluginsPath(home), () => {
         const stateFile = pluginsPath(home);
         // Read before the swap so a corrupt state file fails with the old plugin still in place.

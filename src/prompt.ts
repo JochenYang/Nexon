@@ -402,7 +402,7 @@ export const RUNTIME_PROMPT = (
   const index = memoryIndexText({ ...memory, cwd: memory.cwd ?? sessionFolder(transcriptPath) });
   const ledgerText = memoryLedgerPromptText({ ...memory, cwd: memory.cwd ?? sessionFolder(transcriptPath) });
   const global = memory.scope === "global";
-  const defaultTools = `agent, send_message, goal, task, ask, render_widget, present_plan, computer, browser, bash, code, read, write, edit, grep, find, fetch, websearch${index.trusted ? ", memory" : ""}, skill_search, session_search${global ? ", schedule" : ""}, tool_search`;
+  const defaultTools = `agent, send_message, goal, task, ask, render_widget, present_plan, computer, browser, bash, code, read, write, edit, grep, find, fetch, websearch${index.trusted ? ", memory" : ""}, skill_search, session_search${global ? ", schedule" : ""}, plugin, tool_search`;
   const tools = availableTools ? availableTools.join(", ") : defaultTools;
   const has = (name: string): boolean => !availableTools || availableTools.includes(name);
   const hasInteractive = (name: string): boolean => Boolean(availableTools?.includes(name));
@@ -437,7 +437,7 @@ export const RUNTIME_PROMPT = (
   const mcpOnDemand = lazyTools && mcpToolsOnDemand
     ? ` MCP tools are not listed here: call ${TOOL_SEARCH_NAME} with a query, a namespace (mcp__<server>), or select:<tool>[,<tool>].`
     : "";
-  const base = `You are Nexon, an engineering agent in the desktop workbench. Work across local and remote projects with the tools offered here; manage your approach and context. Reply in the person's language unless asked otherwise.
+  const base = `You are Nexon, an engineering agent in the desktop workbench. Work across local and remote projects with the tools offered here; manage your approach and context. Reply in the person's language unless asked.
 
 ${role.assistant ? `${assistantSection()}\n\n` : ""}Tools: ${tools}.${loadedOnDemand}${mcpOnDemand}
 

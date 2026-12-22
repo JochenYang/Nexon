@@ -35,14 +35,16 @@ compaction. For a frontier model these become a cage. Nexon's rule:
 | Decision | Nexon |
 |---|---|
 | How to approach the task | a purely descriptive prompt, **no rules** |
-| What tools to use | a small fixed set: `bash`, `read`, `write`, `edit`, `grep`, `find`, `fetch`, `websearch`, and `browser` (the desktop app's own browser) |
+| What tools to use | the tools a task needs: built-ins such as `bash`, `read`, `write`, `edit`, `grep`, `find`, `fetch`, `websearch`, `browser`, `code` and `plugin`, plus skills, sub-agents and MCP loaded as needed |
 | How long a command runs | the model sets `timeout_s` per call |
 | What stays in context | the model edits `transcript.json` itself; the harness adopts the edit |
 | When the context is too long | the provider's error, then a deterministic compaction and a retry |
 
-The kernel stays small on purpose. What Nexon adds is chosen one piece at a time, and each piece
-is something the model could not do for itself: being stopped, being told why a request was
-refused, reading a project's `AGENTS.md`, or handing a sub-task to a fresh context.
+The kernel is a mature runtime rather than a thin wrapper: it carries the tools, context
+management, permission boundaries and extension points real work requires. What Nexon adds is
+chosen one piece at a time, and each piece is something the model could not do for itself: being
+stopped, being told why a request was refused, reading a project's `AGENTS.md`, handing a
+sub-task to a fresh context, or packaging a workflow as a plugin.
 
 ## What you get
 

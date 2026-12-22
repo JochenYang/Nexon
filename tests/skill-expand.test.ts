@@ -56,7 +56,7 @@ test("a leading $skill is expanded before the model sees the message; an unknown
   try {
     await send("$review src/server.ts");
     const expanded = lastUserText(seen[0] ?? []);
-    assert.match(expanded, /Skills: when a description matches the task/);
+    assert.match(expanded, /Skills: when a request matches a skill's when-to-use/);
     assert.match(expanded, /- review: Code review/);
     assert.match(expanded, /src\/server\.ts/, "the person's own text is kept");
     assert.equal(store.get(record.id)?.title, "src/server.ts", "the picker's $skill prefix is not part of the title");

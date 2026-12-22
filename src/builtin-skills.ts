@@ -14,8 +14,8 @@ const BUILTIN_SKILL_SEEDS: readonly BuiltinSkillSeed[] = [
   {
     name: "ui-design",
     description:
-      "Design discipline for web pages, dashboards, apps, and components: pre-code visual anchor, 60-30-10 color & typography hierarchy, anti-slop checklist, responsive layouts, complete UI states, and screenshot verification.",
-    whenToUse: "web pages, dashboards, apps and UI components",
+      "设计、实现、改版、美化或视觉评审网页/Dashboard/App 界面与组件时使用（Use for UI/web design, redesign or visual review）：先定视觉锚点、配色层级与完整状态并截图验证。不用于架构图或桌面画布绘图。",
+    whenToUse: "界面/网页/组件设计、改版、视觉评审 · UI/web design & visual review",
     searchKeywords: [
       "界面设计", "界面", "网页", "仪表盘", "组件", "排版", "配色", "布局", "前端", "视觉", "美化",
       "设计",
@@ -43,8 +43,8 @@ Never stop at compilation or unit tests for UI work. Run the real app or page, i
   {
     name: "svg-diagram",
     description:
-      "Architecture, flow, and mechanism diagramming with native inline SVG: viewBox scaling, currentColor light/dark theming, labeled action arrows, collision-free typography, and accessible captions.",
-    whenToUse: "architecture, flow or mechanism diagrams in SVG",
+      "画架构图、流程图、机制图或方案对比图时使用（Use for architecture/flow/mechanism diagrams or option comparisons in inline SVG）：画清流向、边界与动作箭头，适配明暗主题且标签不重叠。不用于桌面画布绘图。",
+    whenToUse: "架构图/流程图/机制图/方案对比图 · architecture/flow/mechanism diagrams",
     searchKeywords: [
       "图示", "示意图", "流程图", "架构图", "机制图", "图表", "矢量图", "结构图", "内联图", "svg", "图",
     ],
@@ -67,8 +67,8 @@ Draw as the engineer who has to live with the decision: a diagram earns its plac
   {
     name: "gui-drawing",
     description:
-      "Structured workflow for drawing illustrations, charts, and shapes via computer use or code: choose code vs GUI canvas, inspect canvas bounds first, draw in layers with stroke/drag, and verify visually via screenshots.",
-    whenToUse: "drawing illustrations, charts or shapes on a canvas",
+      "用桌面 GUI（画图、白板、设计工具）或脚本绘制插图、图表、形状时使用（Use for drawing illustrations, charts or shapes on a desktop canvas/GUI）：先定位画布边界，分层绘制并逐层截图检查。不用于网页或组件界面设计。",
+    whenToUse: "桌面画布绘图、插图、图表、形状 · desktop canvas drawing and illustrations",
     searchKeywords: [
       "绘图", "画图", "绘制", "插图", "插画", "画布", "手绘", "桌面绘图", "图像绘制", "画画", "画",
     ],
@@ -95,8 +95,8 @@ Never draw blindly in one giant unverified batch:
   {
     name: "verify-work",
     description:
-      "Runtime verification checklist for coding and UI tasks: verify on the real execution surface (CLI, API, browser, or desktop pixels) rather than relying solely on unit tests or typechecks.",
-    whenToUse: "finishing a coding or UI task on its real surface",
+      "完成编码或界面改动、宣布完成前使用（Use before claiming a coding/UI change is done）：在真实 CLI/API/浏览器/桌面表面运行并检查边界、截图与最终 diff；单测通过不等于完成。",
+    whenToUse: "收尾前真实运行、截图、端到端验收 · real-surface run, screenshot and verification",
     searchKeywords: [
       "运行验证", "验证", "实测", "运行", "端到端", "截图验证", "真实运行", "验收", "检查结果", "测试",
     ],
@@ -114,8 +114,8 @@ Compilation, lint, and unit tests prove syntax and isolated invariants — they 
   {
     name: "simplify",
     description:
-      "Post-implementation diff cleanup: review changed files for duplicated logic, dead code, unnecessary abstractions, and missed edge-case guards, then simplify without altering behavior.",
-    whenToUse: "reviewing a diff for duplication and dead code",
+      "完成一轮改动后、提交前清理 diff 时使用（Use for post-change diff cleanup and simplification before commit）：检查重复逻辑、死代码、多余抽象和遗漏边界，行为不变并重跑测试。",
+    whenToUse: "清理改动、精简、去重、提交前 diff 审查 · diff cleanup and simplification",
     searchKeywords: [
       "简化", "精简", "重构", "清理", "去重", "代码审查", "整理", "删除冗余", "简化代码", "整理代码",
     ],
@@ -127,6 +127,60 @@ Before finishing a coding task, inspect your own changes (\`git diff\` / changed
 2. **Reuse existing utilities**: Replace hand-rolled parsing, formatting, or guards if the repository already provides a standard helper.
 3. **Flatten and trim**: Prefer early returns over deep nesting; remove unused imports, dead branches, speculative flags, and debug leftovers.
 4. **Preserve behavior & comments**: Keep unrelated existing comments intact, keep edge-case guards when unifying variants, and re-run the relevant tests/build after cleaning up.`,
+  },
+  {
+    name: "plugin-creator",
+    description:
+      "创建、修改或打包 Nexon 插件（把技能、命令、子代理、钩子或 MCP 封装为插件）时使用（Use to create, edit or package a Nexon plugin）：在工作区写草稿，用 plugin 工具校验、预览，确认后安装；不要直接写 ~/.nexon/plugins。",
+    whenToUse: "创建/修改/打包 Nexon 插件 · create, edit or package a Nexon plugin",
+    searchKeywords: [
+      "插件", "创建插件", "制作插件", "封装插件", "plugin", "plugin-creator", "扩展", "技能包", "命令插件", "插件开发",
+    ],
+    body: `# Nexon Plugin Creator
+
+Build a Nexon plugin as a folder draft inside the working directory, validate it, preview what it contributes, then install it with the \`plugin\` tool. A plugin is a package of the extension points Nexon already has; it adds no new runtime.
+
+## Workflow
+
+1. **Draft in the workspace.** Write the plugin under \`.nexon/plugin-drafts/<name>/\` in the current working folder using the file tools. Never write directly into \`~/.nexon/plugins\`.
+2. **Validate.** Call \`plugin\` with \`{"action":"validate","path":".nexon/plugin-drafts/<name>"}\`. Fix every reported error before continuing.
+3. **Preview.** Call \`plugin\` with \`{"action":"preview","path":"..."}\`. It returns the manifest, contributed parts, files, and the \`contentDigest\` / \`digest\`. Make sure the description and contribution counts match what the user asked for.
+4. **Show the user what will be installed.** Report the plugin name, version, each surface it contributes, and — when included — the exact hook files and MCP commands/URLs that would run once it is enabled.
+5. **Install.** Call \`plugin\` with \`{"action":"install","path":"...","digest":"<contentDigest from preview>"}\`. Installation writes to \`~/.nexon/plugins/<name>\` and leaves the plugin **switched off**; tell the user to review and enable it in Settings → Extensions. If the name is already installed, say so and ask the user to remove or update it in Extensions instead of overwriting it.
+
+## Manifest (\`plugin.json\`)
+
+Required: \`name\` (letters/digits/._-, at most 64 chars, starts alphanumeric) and \`version\` (non-empty string). Optional: \`description\` (max 500), \`interface\` (\`displayName\`, \`shortDescription\`, \`description\`, \`category\`, \`capabilities\`, \`defaultPrompt\`, \`composerIcon\`/\`logo\`, \`brandColor\`, \`developerName\`), \`capabilities\` (subset of \`mcp\`, \`skills\`, \`commands\`, \`hooks\`, \`agents\`; omit to offer all), and the path lists \`skills\`, \`commands\`, \`agents\`, \`hooks\`.
+
+Paths must be relative to the plugin root: no absolute paths, no drive letters, no \`..\`, no NUL. Keep the whole plugin under 5,000 files / 50 MiB, each file under 5 MiB and \`plugin.json\` under 1 MiB; ordinary files only (no symlinks or junctions).
+
+Example:
+
+\`\`\`json
+{
+  "name": "release-helper",
+  "version": "0.1.0",
+  "description": "Release notes skill and command.",
+  "capabilities": ["skills", "commands"],
+  "skills": ["skills"],
+  "commands": ["commands"]
+}
+\`\`\`
+
+## Surface formats
+
+- **Skill** (\`skills\` folder): \`<name>/SKILL.md\` with YAML frontmatter \`name\`, \`description\` (start with when to use it, include trigger words and boundaries, keep under ~300 characters), optional \`when_to_use\` and \`keywords\`; body is the instructions the model reads only when the skill is loaded.
+- **Command** (\`commands\` folder): \`<name>.md\`; optional frontmatter \`description\`, \`argument-hint\`; body may use \`$ARGUMENTS\` and \`$1\`..\`$9\`.
+- **Agent** (\`agents\` folder): \`<name>.md\`; frontmatter \`name\` (3-50 letters/digits/hyphens) and required \`description\`; optional \`tools\` (Read/Grep/Glob/WebFetch/Bash names are mapped; unsupported names are dropped). Model/provider/effort are not read.
+- **Hooks** (\`hooks\` files): JSON shape \`{"hooks":{"SessionStart":[{"command":"..."}],"PreToolUse":[{"matcher":"bash","command":"...","timeoutMs":5000}]}}\`; events \`SessionStart\`, \`PreToolUse\`, \`PostToolUse\`, \`TurnEnd\`.
+- **MCP servers** (\`mcpServers\` object): stdio \`{ "command": "...", "args": [...], "env": {...}, "cwd": "..." }\` or http \`{ "type": "http", "url": "https://...", "headers": {...} }\`; env/header values may use \`$VAR\` from Nexon's environment and are masked by the settings page.
+
+## Safety rules
+
+- Never put API keys, tokens, passwords or private data in a plugin manifest, skill, command, sample or test; env/header values should be \`$VAR\` references when a secret is needed.
+- Do not add hooks or MCP servers unless the user asked for them; if included, preview must make their commands/URLs visible before install.
+- Never enable the plugin silently after install. Installation starts disabled; the user enables it in Settings → Extensions.
+- Do not claim a plugin is installed until the \`plugin\` install call succeeded; report the returned name and where the user can enable it.`,
   },
 ];
 

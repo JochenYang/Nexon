@@ -348,8 +348,30 @@ function oneLine(value: string, maxChars: number): string {
 }
 
 const SKILL_PROMPT_HEADER =
-  "Skills: when a description matches the task, call skill_search with its name when that tool is offered, or read that file, before following it. Do not assume its contents. "
+  "Skills: when a request matches a skill's when-to-use, even partially, FIRST call skill_search with the skill's exact name (when that tool is offered) or read its file to load the full instructions, then do the work. Do not answer from the description alone. "
   + "Descriptions are when-to-use summaries only; read the full body with skill_search or read before following it.";
+
+/**
+ * Fixed routing hints for Nexon's built-in skills. Like a plugin's session-start reminder, they
+ * sit beside the frozen catalogue so a common request reaches the right built-in skill without
+ * waiting for the model to infer it from a name alone. Only built-ins present in this session are
+ * named; the line is part of the frozen block, so it does not rewrite the prompt prefix per turn.
+ */
+const BUILTIN_SKILL_ROUTES: ReadonlyArray<{ name: string; when: string }> = [
+  { name: "ui-design", when: "界面/网页/组件设计 UI/web design" },
+  { name: "svg-diagram", when: "架构/流程图 diagrams" },
+  { name: "gui-drawing", when: "画布绘图 canvas drawing" },
+  { name: "verify-work", when: "完成前实测 real-surface verification" },
+  { name: "simplify", when: "清理改动 diff cleanup" },
+  { name: "plugin-creator", when: "创建/修改插件 plugin creation" },
+];
+
+function builtinSkillRoutingLine(skills: readonly Skill[]): string {
+  const present = new Set(skills.filter((skill) => skill.source === "builtin" && !skill.error).map((skill) => skill.name));
+  const routes = BUILTIN_SKILL_ROUTES.filter((route) => present.has(route.name));
+  if (routes.length === 0) return "";
+  return `Routes (load with skill_search(name) first): ${routes.map((route) => `${route.when} → ${route.name}`).join("; ")}.`;
+}
 const SKILL_DEGRADED_NOTE =
   "Some skills are listed by name only over budget; call skill_search with their name or read their file for the full text.";
 const SKILL_TRUNCATED = "… (skill list truncated)";
@@ -499,10 +521,11 @@ export function skillPromptResult(skills: Skill[], opts?: SkillPromptOptions): S
         : "";
     return [
       SKILL_PROMPT_HEADER,
+      builtinSkillRoutingLine(included.map((item) => item.skill)),
       ...(degraded ? [SKILL_DEGRADED_NOTE] : []),
       ...lines,
       ...(marker ? [marker] : []),
-    ].join("\n");
+    ].filter(Boolean).join("\n");
   };
 
   // Try the full block first; over budget, give up non-built-in descriptions from the end (the

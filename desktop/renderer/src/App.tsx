@@ -4733,7 +4733,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
       />
       <HelpModal open={helpOpen} onOpenChange={setHelpOpen} />
       <ImageLightbox picture={picture} onClose={() => setPicture(null)} />
-      <AnimatedToastStack toasts={toasts} onDismiss={dismissToast} position="top-center" fixed />
+      <AnimatedToastStack toasts={toasts} onDismiss={dismissToast} position="top-center" fixed className="top-[calc(2.25rem+0.75rem)]" />
     </div>
     </SubagentsContext.Provider>
     </PlanActionContext.Provider>

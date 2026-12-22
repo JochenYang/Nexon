@@ -8,7 +8,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { parseFrontmatter } from "./frontmatter.js";
-import { listPluginsSafe, pluginContributions, type Plugin, type PluginManifest } from "./plugins.js";
+import { listPluginsSafe, pluginContributions, type Plugin, type PluginManifest, type PluginOptions } from "./plugins.js";
 import { getProvider } from "./providers/store.js";
 import { loadSettings } from "./session.js";
 import { isReasoningChoice, REASONING_EFFORTS, type ReasoningChoice } from "./types.js";
@@ -129,13 +129,13 @@ export type SubagentRole = "execute" | "explore" | "verify";
 export const SUBAGENT_ALL_TOOLS: readonly string[] = [
   "agent", "send_message", "goal", "task", "ask", "render_widget", "present_plan",
   "computer", "browser", "bash", "code", "read", "write", "edit", "grep", "find",
-  "fetch", "websearch", "memory", "skill_search", "session_search", "schedule",
+  "fetch", "websearch", "memory", "skill_search", "session_search", "schedule", "plugin",
   "review", "tool_search",
 ];
 
 const SUBAGENT_DELEGATION_TOOLS: ReadonlySet<string> = new Set(["agent", "send_message"]);
 const SUBAGENT_READ_ONLY_EXCLUDED: ReadonlySet<string> = new Set([
-  "write", "edit", "agent", "send_message", "ask", "computer", "browser",
+  "write", "edit", "agent", "send_message", "ask", "computer", "browser", "plugin",
 ]);
 
 export const SUBAGENT_EXECUTE_CEILING: readonly string[] = SUBAGENT_ALL_TOOLS
@@ -550,6 +550,17 @@ export function takenSubagentNames(home: string): Set<string> {
 /** The agent files of one folder that is not installed yet, as a preview reads them. */
 export function agentFilesOf(dir: string, manifest: PluginManifest, taken: Set<string>): AgentFileSlot[] {
   return agentFileSlots([{ name: manifest.name, version: manifest.version, dir, scope: "user", enabled: true, source: "", manifest }], taken);
+}
+
+/** Reads an agent folder the way the sub-agent module would, for a source that is not installed yet. */
+export function pluginAgentsHook(home: string): NonNullable<PluginOptions["agents"]> {
+  return (root, manifest) => {
+    const slots = agentFilesOf(root, manifest, takenSubagentNames(home));
+    return {
+      names: slots.flatMap((slot) => (slot.profile !== null ? [slot.profile.name] : [])),
+      problems: slots.flatMap((slot) => (slot.problem !== null ? [`${slot.file}: ${slot.problem}`] : [])),
+    };
+  };
 }
 
 /**

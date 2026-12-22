@@ -31,12 +31,12 @@ Les harnais courants intègrent des règles de stratégie, des dizaines d'outils
 | Décision | Nexon |
 |---|---|
 | Comment mener la tâche | un prompt purement descriptif, **aucune règle** |
-| Quels outils utiliser | un petit ensemble fixe : `bash`, `read`, `write`, `edit`, `grep`, `find`, `fetch`, `websearch`, et `browser` (le navigateur intégré de l'application de bureau) |
+| Quels outils utiliser | les outils nécessaires à la tâche : des outils intégrés comme `bash`, `read`, `write`, `edit`, `grep`, `find`, `fetch`, `websearch`, `browser`, `code` et `plugin`, plus les skills, sous-agents et serveurs MCP chargés selon le besoin |
 | Durée d'une commande | le modèle fixe `timeout_s` à chaque appel |
 | Ce qui reste dans le contexte | le modèle modifie `transcript.json` lui-même ; le harnais adopte sa modification |
 | Contexte trop long | l'erreur du fournisseur, puis une compaction déterministe et une nouvelle tentative |
 
-Le noyau reste volontairement petit. Ce que Nexon ajoute est choisi une pièce à la fois, et chaque pièce est quelque chose que le modèle ne peut pas faire seul : être arrêté, savoir pourquoi une requête a été refusée, lire l'`AGENTS.md` d'un projet, ou confier une sous-tâche à un contexte neuf.
+Le noyau est un runtime complet et mature, pas une fine couche d'abstraction : il fournit les outils, la gestion du contexte, les frontières de permission et les points d'extension nécessaires à un vrai travail. Ce que Nexon ajoute est choisi une pièce à la fois, et chaque pièce est quelque chose que le modèle ne peut pas faire seul : être arrêté, savoir pourquoi une requête a été refusée, lire l'`AGENTS.md` d'un projet, confier une sous-tâche à un contexte neuf ou packager un flux de travail en plugin.
 
 ## Ce que vous obtenez
 

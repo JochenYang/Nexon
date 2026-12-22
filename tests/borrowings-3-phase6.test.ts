@@ -9,7 +9,7 @@ import { listSkills, searchSkills, skillListPayload, skillPrompt, skillPromptRes
 import { startServer, type RunningServer } from "../src/server.js";
 import { SessionStore } from "../src/session.js";
 
-const BUILTIN_NAMES = ["ui-design", "svg-diagram", "gui-drawing", "verify-work", "simplify"] as const;
+const BUILTIN_NAMES = ["ui-design", "svg-diagram", "gui-drawing", "verify-work", "simplify", "plugin-creator"] as const;
 const NEW_SETTINGS_KEYS = [
   "skillPresentation",
   "skillPresentationDescription",
@@ -81,12 +81,12 @@ function assertBuiltinsDescribed(prompt: string): void {
   }
 }
 
-test("D1: the five built-ins stay with descriptions under a tight budget; cut skills are named; user order holds", () => {
+test("D1: the six built-ins stay with descriptions under a tight budget; cut skills are named; user order holds", () => {
   const builtins = builtinSkills();
   const users = Array.from({ length: 10 }, (_, index) => userSkill(index));
-  const result = skillPromptResult([...users, ...builtins], { maxChars: 2000 });
+  const result = skillPromptResult([...users, ...builtins], { maxChars: 2400 });
 
-  assert.ok(result.text.length <= 2000, `tight block length=${result.text.length}`);
+  assert.ok(result.text.length <= 2400, `tight block length=${result.text.length}`);
   assert.equal(result.truncated, true);
   assertBuiltinsDescribed(result.text);
   for (const name of BUILTIN_NAMES) assert.ok(result.text.includes(name));
