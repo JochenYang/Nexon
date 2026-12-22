@@ -12,7 +12,7 @@ format lives in [plugins.md](plugins.md).
 |---|---|---|
 | Kernel | `src/` | The agent loop, tools, providers, sessions, permissions, scheduler, teams, HTTP service |
 | Providers | `src/providers/` | Protocol adapters: Anthropic Messages, Chat Completions, Responses |
-| Built-in tools | `src/tools/` | `read`, `write`, `edit`, `grep`, `find`, `fetch`, `websearch`, `browser`, `memory`, `schedule`, session search |
+| Built-in tools | `src/tools/` | `read`, `write`, `edit`, `grep`, `find`, `fetch`, `websearch`, `browser`, `memory`, `schedule`, session search, assistant-only spaces (`space_*`) and coordinator tasks (`task_*`) |
 | Desktop shell | `desktop/` | Electron main process, preloads, browser extension bridge, guard, updater wiring |
 | Desktop UI | `desktop/renderer/` | React + beUI page (conversation, composer, panels, settings) |
 | Tests | `tests/` | Node test runner suites (unit, server, feature, integration) |
@@ -110,7 +110,8 @@ work with `nexon --session DIR --resume`.
 
 `NEXON_HOME` must be on a volume where an explicit Windows ACL can be applied (NTFS or ReFS, not a
 FAT/exFAT stick or a network share that ignores `icacls`): `web.json` carries the service token and
-Nexon refuses to start the service when that file cannot be restricted to the current account.
+Nexon applies its DACL before writing the token. Reads do not run PowerShell or re-inspect ACLs;
+those restrictions are applied on write.
 
 The shell keeps its own modules on the startup chain (`main.js` → `app-main.js` → `preload.js`,
 browser bridge/guard, code cache, recovery, notices); `scripts/startup-chain.cjs` lists them and
@@ -794,6 +795,9 @@ the row out of the ledger, while a timeout or unavailable reviewer passes and wr
 `ledger-review.log`. A row's name is one line, and the credential check covers the name,
 description, body and source excerpt. Active rows are replayed into the memory context block and the session's
 injection surface (`state.ledger`, `state.injection`, and the Context panel) when the setting is on.
+Memory entries also record `metadata.source` (`user` or `assistant`) and an optional
+`metadata.confirmed` boolean, so the memory tool's list/read output and the extraction pass keep
+the person's own words, their confirmation and the assistant's inference apart.
 
 ### Branches, rewinds, worklines and background work
 
@@ -818,7 +822,59 @@ injection surface (`state.ledger`, `state.injection`, and the Context panel) whe
   with a `revision` metadata file whose writes require the expected revision, and `artifacts.json`
   for the deliverable Library. IDs reject traversal and Windows reserved names; writes are locked
   and atomic. `/api/spaces` exposes create/update, context read/write (409 `revision-conflict`),
-  session membership and artifacts; the Spaces panel is the minimal UI.
+  session membership and artifacts; the Spaces panel shows the brief's `最新进展` / `推进建议`
+  sections above the full editor. The assistant conversation alone is offered the `space_*` tools
+  (`src/tools/space.ts`): reads are always allowed, writes follow the permission mode, and a brief
+  write requires the revision it read so a stale write returns the latest content instead of
+  overwriting a person's edit. Other conversations and task sessions never see these tools.
+- **Coordinator tasks.** `src/coordinator-tasks.ts` keeps dispatched tasks in
+  `<NEXON_HOME>/tasks.json` (versioned store, atomic writes) with one independent session each.
+  The assistant alone holds the `task_*` tools (`src/tools/coordinator.ts`): `task_create` requires
+  an explicit project chosen by the person (absolute, trusted or scratch, not overlapping
+  `NEXON_HOME`; `scratch: true` is allowed only for an explicitly requested temporary task),
+  checks attachments (inside the project, no alternate data streams or credential shapes) and
+  worktree availability before creating the session; the task session inherits the assistant's
+  mode but never `full` (it starts in `confirm` when the assistant is in `full`), and task/space
+  mutating tools are never remembered as standing approvals. `task_create` also accepts optional
+  `model`/`provider_id`: without them the task inherits the assistant's current model/provider,
+  and an explicit choice is validated against an enabled provider and its enabled models.
+  `task_send` supports `queue` (next
+  turn) or `steer` (current turn), `task_stop` keeps the task open, `task_cancel` closes it
+  permanently, `task_take_over` closes it for the coordinator, and `task_summary` records the
+  verified conclusion with deliverables and evidence apart. Only tasks whose turn is running take
+  a slot (setting `task_slots`, default 20); waiting for approval or an answer, failed, stopped,
+  done-awaiting-review and cancelled tasks take none, and extra tasks wait in dispatch order.
+  Task sessions carry `task_id`, appear in their own sidebar "Dispatched tasks" group
+  (`overview.dispatched`), and never hold the coordinator tools, so dispatch depth is 1. A
+  finished round reports into the assistant conversation as a framed `task` message; a person's
+  own turn in a finished task conversation does not rewrite the report. Deleting a task session
+  closes its task and frees its slot; a corrupt or newer tasks.json stays read-only and never
+  blocks service startup. `/api/tasks` exposes the list, one task, stop, cancel, take-over and
+  send; task events append to `<NEXON_HOME>/tasks-events.jsonl`. The Tasks panel shows a
+  "Dispatched tasks" area with each task's status, space, open-session, stop, cancel, continue and
+  recorded conclusion. The assistant conversation also has "Start new segment"
+  (`POST /api/assistant/new-segment`): the current assistant session is archived (history stays on
+  disk and searchable) and a fresh assistant session becomes active; global memory, spaces and
+  task records live outside the session and carry over. Coordinator tools share a per-turn budget
+  (24 calls) so a turn reports its state instead of chaining dispatches forever.
+- **New conversation page.** With no conversation open, the page hides the conversation header and
+  shows a large brand mark over a composer that sits above the vertical centre (no slogan or
+  principle cards). Between them sits a single-sentence greeting that scales like a headline
+  (22–30 px) and follows the local time of day (early/morning/noon/afternoon/evening/night,
+  `src/lib/greeting.ts`). Under the composer
+  a directory row shows the current scope: the remembered recent project (localStorage
+  `nexon.recent-project`) or a temporary workspace, with a picker for recent projects, choosing a
+  folder, or no project, and the full path at the right. The sidebar "New task" entry opens this
+  blank page directly (no project picker popup); the desktop shell always launches on this blank
+  page instead of restoring the previous conversation, while reopening a conversation from the
+  sidebar still loads it. Sending the first message creates the conversation
+  in that folder. A model picked in the blank-page composer is kept as a draft, applied to that
+  new conversation via `api.config(id, "model", ...)`, and never writes the supplier default; only
+  Settings → Models changes the default model for new conversations. When a conversation with a
+  scrollable transcript takes over from the blank page or from a short conversation without one,
+  the message scroller itself animates in from its bottom edge (`clip-path` + opacity, 320 ms,
+  skipped under reduced motion); a swap between two already scrollable conversations does not
+  replay it.
 - **Code tool orchestration.** `src/code-runner.ts` runs sub-calls from a `code` program through
   the agent's own tool path (permission gate, approvals, hooks) with configurable parallel limit,
   exclusive write/bash sub-calls, structured facts (approval, truncation, background task, error
@@ -881,12 +937,12 @@ of the person's, and run without a trust prompt (project-level hooks, MCP server
 stay untrusted). A scratch folder that itself contains `NEXON_HOME` is still refused.
 
 API keys live in `~/.nexon/credentials.json`, which Nexon restricts to the current account,
-SYSTEM and Administrators, and refuses to read when any other account can. The permissions are
-verified off the event loop, so a busy machine at startup delays a request instead of turning a
-saved provider into a missing one. `src/providers/store.ts` also refuses a symlinked or
-over-permissive credential directory (POSIX requires 0700/current owner; Windows reuses the DACL
-proof and tightens when writing), serializes credential read-modify-write behind a private file
-lock, and writes atomically without truncating the target. `web.json` records a per-start token
+SYSTEM and Administrators when writing. Reads rely on the restrictions applied at write time and
+never start PowerShell or inspect Windows ACLs, so opening a conversation is a plain file read.
+POSIX reads still refuse a symlink, wrong owner, or too-open credential file/directory (0600 file
+inside a 0700 directory); Windows relies on the DACL applied on write. `src/providers/store.ts`
+serializes credential read-modify-write behind a private file lock and writes atomically without
+truncating the target. `web.json` records a per-start token
 alongside pid/started (old records without the token are still matched by pid), so a reused pid
 is not mistaken for the same daemon; `/api/ping` reports the same token and an outdated daemon is
 signalled only after the token still matches. A page session never sees a key, and a model test or a

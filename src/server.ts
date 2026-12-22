@@ -22,6 +22,7 @@ import {
   listSpaces, removeSpaceArtifact, removeSpaceSession, spaceBundle, updateSpace, writeSpaceContext,
 } from "./workline.js";
 import { Transcript } from "./transcript.js";
+import { CoordinatorTaskService, TaskError } from "./coordinator-tasks.js";
 import { overlapMessage, workdirOverlapsHome } from "./unattended.js";
 import { MemoryStore, MemoryError } from "./memory.js";
 import {
@@ -114,7 +115,6 @@ import {
   deleteSearchKey,
   describeSearchEngineKeys,
   describeSearchKey,
-  ensureCredentialsReadable,
   exportProviders,
   getProvider,
   importProviders,
@@ -443,6 +443,8 @@ interface SessionRow {
   team?: TeamLink;
   /** Fork/side origin and label, when this conversation is a branch. */
   branch_origin?: BranchOrigin;
+  /** The coordinator task this conversation runs, when the assistant dispatched it. */
+  task_id?: string;
 }
 
 function projectsFile(home: string): string {
@@ -629,6 +631,8 @@ export class WebHub {
   private readonly globalListeners = new Set<(event: unknown) => void>();
   /** Agent Teams: persistent Workers, dispatch, reports and saved templates. */
   readonly teams: TeamService;
+  /** Coordinator tasks: independent sessions the assistant dispatches work to. */
+  readonly coordinatorTasks: CoordinatorTaskService;
   readonly userHome: string;
   lastActive = Date.now();
 
@@ -687,6 +691,17 @@ export class WebHub {
       },
     });
     this.teams.restartReconcile();
+    this.coordinatorTasks = new CoordinatorTaskService({
+      home: this.store.home,
+      store: this.store,
+      createSession: (cwd, createOpts) => this.create(cwd, createOpts),
+      getRecord: (id) => this.store.get(id),
+      patchSession: (id, changes) => this.store.patch(id, changes),
+      deleteSession: (id) => this.deleteSession(id),
+      controller: (id) => this.controller(id),
+      assistant: () => this.assistant(),
+    });
+    this.coordinatorTasks.restartReconcile();
     // Idle Worker controllers are released after the configured quiet minutes; unref keeps the
     // timer from holding a test process open.
     this.idleSweep = setInterval(() => {
@@ -814,6 +829,37 @@ export class WebHub {
   }
 
   /**
+   * Start a new assistant conversation segment: the current assistant session is archived (its
+   * history stays on disk and searchable) and a fresh assistant session becomes the active one.
+   * Global memory, spaces and coordinator tasks live outside the session and carry over.
+   */
+  newAssistantSegment(): { ok: true; id: string; previous: string | null } | { ok: false; code: string; error: string } {
+    const lock = path.join(this.store.home, "assistant.json");
+    return withFileLock(lock, () => {
+      const existing = this.store.list().find((record) => record.kind === "assistant");
+      let previous: string | null = null;
+      if (existing) {
+        const controller = this.controllers.get(existing.id);
+        if (controller && (controller.busy || controller.hasActiveWork())) {
+          return { ok: false, code: "assistant-busy", error: "The assistant is running; stop it before starting a new segment." };
+        }
+        previous = existing.id;
+        if (controller) {
+          try { controller.close(); } catch { /* already closed */ }
+          this.controllers.delete(existing.id);
+          this.controllerLastUsed.delete(existing.id);
+        }
+        this.store.patch(existing.id, { kind: undefined, archived: true, titleLocked: true });
+      }
+      const cwd = path.join(this.store.home, "workspaces", "assistant");
+      fs.mkdirSync(cwd, { recursive: true });
+      const record = this.store.create(cwd, null, { kind: "assistant", title: ASSISTANT_NAME, titleLocked: true });
+      this.invalidateSessionFolders();
+      return { ok: true as const, id: record.id, previous };
+    });
+  }
+
+  /**
    * Delete one session. The assistant session is part of the app, not a conversation the person
    * opened, so it is refused with a code the page can translate.
    */
@@ -825,6 +871,9 @@ export class WebHub {
     }
     // Drop team membership (or end the Lead's team) while the record is still readable.
     try { this.teams.onSessionRemoved(id); } catch { /* best effort */ }
+    if (record.task_id) {
+      try { this.coordinatorTasks.onSessionRemoved(id); } catch { /* best effort */ }
+    }
     this.controllers.get(id)?.close();
     this.controllers.delete(id);
     this.teams?.forgetController(id);
@@ -1011,6 +1060,7 @@ export class WebHub {
         configuredContextWindow: this.configOverride.contextWindow ?? 0,
         ...(this.mcp ? { mcp: this.mcp } : {}),
         scheduler: this.scheduler,
+        coordinatorTasks: this.coordinatorTasks,
         onTurnComplete: (cwd) => this.automations.onSessionTurnEnd(cwd),
         enableMcpServers: (names) => this.enableMcpServersForSkill(names),
         browser: {
@@ -1019,6 +1069,7 @@ export class WebHub {
         } });
       this.controllers.set(id, c);
       this.teams?.attachController(c);
+      this.coordinatorTasks?.attachController(c);
       c.setTeamContext(this.teams?.teamContextFor(id) ?? null);
     }
     this.controllerLastUsed.set(id, Date.now());
@@ -1267,6 +1318,7 @@ export class WebHub {
       pinned: Boolean(record.pinned),
       archived: Boolean(record.archived),
       ...(record.kind === "assistant" ? { kind: "assistant" as const } : {}),
+      ...(record.task_id ? { task_id: record.task_id } : {}),
       ...(record.team ? { team: record.team } : {}),
       ...(branchOriginOf(record) ? { branch_origin: branchOriginOf(record)! } : {}),
     };
@@ -1425,8 +1477,11 @@ export class WebHub {
     return { tasks, subagents };
   }
 
-  private projectRows(cwd: string | null): { path: string | null; name: string; missing: boolean; sessions: SessionRow[]; count: number; archived: number } {
-    const all = this.listed();
+  private projectRows(
+    cwd: string | null,
+    records?: ReturnType<SessionStore["list"]>,
+  ): { path: string | null; name: string; missing: boolean; sessions: SessionRow[]; count: number; archived: number } {
+    const all = (records ?? this.listed()).filter((s) => !s.task_id);
     const inProject = all.filter((s) => (cwd === null ? s.project === null : s.project === cwd));
     const loose = inProject.filter((s) => !s.archived).sort((a, b) => Number(b.pinned) - Number(a.pinned));
     const archived = inProject.filter((s) => s.archived).length;
@@ -1443,13 +1498,21 @@ export class WebHub {
   overview(cwd: string | null): Record<string, unknown> {
     const settings = loadSettings(this.store.home);
     const cfg = currentConfig(cwd ?? this.cwd, this.store.home);
+    // One disk scan of the session records per overview; every list below reads the same snapshot.
+    const all = this.listed();
+    const projectRows = (project: string | null) => this.projectRows(project, all);
     const projects = readProjects(this.store.home)
-      .map((p) => this.projectRows(p))
+      .map((p) => projectRows(p))
       .filter((p) => p.count || p.archived || fs.existsSync(p.path ?? ""));
-    const noProject = this.projectRows(null);
-    const pinned = this.listed()
-      .filter((s) => s.pinned && !s.archived)
+    const noProject = projectRows(null);
+    const pinned = all
+      .filter((s) => s.pinned && !s.archived && !s.task_id)
       .map((s) => this.row(s));
+    const dispatched = all
+      .filter((s) => s.task_id && !s.archived)
+      .sort((a, b) => Number(b.pinned) - Number(a.pinned))
+      .map((s) => this.row(s));
+    const selected = cwd === null ? noProject : projectRows(cwd);
     return {
       version: VERSION,
       message_modes: ["steer", "queue"],
@@ -1458,13 +1521,14 @@ export class WebHub {
       home: os.homedir(),
       /** Session records in read-only recovery (corrupt/newer info.json), with backup paths. */
       storage_diagnostics: this.store.storageDiagnostics(),
-      sessions: cwd === null ? noProject.sessions : this.projectRows(cwd).sessions,
+      sessions: selected.sessions,
       model: cfg.model,
       reasoning_effort: "",
       models_scope: "config",
       projects,
       projects_total: projects.length,
       pinned,
+      dispatched,
       trust: cwd ? isTrusted(cwd, this.store.home) : true,
       quarantined: cwd ? isQuarantined(cwd, this.store.home) : false,
       project: cwd,
@@ -1935,6 +1999,7 @@ export class WebHub {
     if (this.idleSweep) { clearInterval(this.idleSweep); this.idleSweep = undefined; }
     this.scheduler.stop();
     this.automations.stop();
+    this.coordinatorTasks?.close();
     this.teams?.close();
     for (const c of this.controllers.values()) c.close();
     for (const t of this.terminals.values()) t.close();
@@ -1981,6 +2046,18 @@ function worklineReply(res: http.ServerResponse, fn: () => unknown): void {
     json(res, 200, fn());
   } catch (err) {
     if (err instanceof WorklineError) {
+      json(res, err.status, { ok: false, error: err.message, code: err.code, ...err.extra });
+      return;
+    }
+    throw err;
+  }
+}
+
+function taskReply(res: http.ServerResponse, fn: () => unknown): void {
+  try {
+    json(res, 200, fn());
+  } catch (err) {
+    if (err instanceof TaskError) {
       json(res, err.status, { ok: false, error: err.message, code: err.code, ...err.extra });
       return;
     }
@@ -2165,14 +2242,6 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
   return { http: server, hub, url: `http://127.0.0.1:${port}/?token=${hub.token}` };
 }
 
-/** The api routes through which a key can be read. */
-const READS_CREDENTIALS = new Set([
-  "state", "settings", "models", "providers", "sessions", "search-key",
-  "search-status", "search-engine-key", "search-test",
-]);
-/** The ones among them that cannot answer at all without a key. */
-const NEEDS_CREDENTIALS = new Set(["providers", "sessions"]);
-
 /** The languages the page has; a saved setting naming anything else follows the system. */
 const PAGE_LANGUAGES = new Set(["en", "zh-CN", "ja", "ko", "fr", "es"]);
 
@@ -2261,19 +2330,6 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, hub: 
 
   if (req.method === "GET" && parts.length === 0) return staticFile(res, hub.webDir, "/index.html");
   if (req.method === "GET" && !["api"].includes(parts[0] ?? "")) return staticFile(res, hub.webDir, url.pathname);
-
-  // The routes that may read a key wait until the credentials file's permissions are verified, so
-  // that the read itself never starts an inspection of its own (see `ensureCredentialsReadable`).
-  // A route that only shows the model keeps working without a key, so for those the failure is
-  // left to the read. A conversation or the provider list cannot be shown without one: those say
-  // at once why, instead of starting a second inspection of their own and waiting through it.
-  if (parts[0] === "api" && READS_CREDENTIALS.has(parts[1] ?? "")) {
-    try {
-      await ensureCredentialsReadable(hub.store.home);
-    } catch (error) {
-      if (NEEDS_CREDENTIALS.has(parts[1] ?? "")) return json(res, 500, { error: errorText(error) });
-    }
-  }
 
   if (req.method === "GET") return get(req, res, hub, url, parts);
   if (req.method === "POST") return post(req, res, hub, url, parts);
@@ -2518,6 +2574,25 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
   }
   if (parts.join("/") === "api/archived") return json(res, 200, { sessions: hub.archived() });
   if (parts.join("/") === "api/session-tree") return json(res, 200, hub.sessionTree());
+  if (parts[0] === "api" && parts[1] === "tasks") {
+    if (parts.length === 2) {
+      return taskReply(res, () => {
+        const names = new Map(listSpaces(hub.store.home).map((row) => [row.id, row.name]));
+        return {
+          tasks: hub.coordinatorTasks.list().map((task) => ({
+            ...task,
+            ...(task.space_id && names.has(task.space_id) ? { space_name: names.get(task.space_id) } : {}),
+          })),
+        };
+      });
+    }
+    const taskId = decodeSegment(parts[2]) ?? "";
+    if (parts.length === 3) {
+      const task = hub.coordinatorTasks.get(taskId);
+      if (!task) return json(res, 404, { ok: false, error: "No such task.", code: "task-not-found" });
+      return json(res, 200, { task });
+    }
+  }
   if (parts.join("/") === "api/background-work") return json(res, 200, hub.allBackgroundWork());
   // Spaces / worklines: list, one bundle, context, and the deliverable Library.
   if (parts[0] === "api" && parts[1] === "spaces") {
@@ -2792,8 +2867,8 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
     const cfg: Config = { ...currentConfig(undefined, hub.store.home), ...hub.configOverride };
     return json(res, 200, await discoverModels(cfg));
   }
-  // The public catalog, matched locally: this route reads no key, so it is not in
-  // READS_CREDENTIALS; the token check in `handle` still guards it like every API route.
+  // The public catalog, matched locally: this route reads no key; the token check in `handle`
+  // still guards it like every API route.
   if (parts.join("/") === "api/model-catalog") {
     const model = (q.get("model") ?? "").trim();
     if (!model) return json(res, 200, { found: false });
@@ -3022,6 +3097,12 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     return value;
   };
 
+  // Assistant conversation segments: archive the current one and create a fresh assistant session.
+  if (parts[0] === "api" && parts[1] === "assistant" && parts.length === 3 && parts[2] === "new-segment") {
+    const result = hub.newAssistantSegment();
+    return json(res, result.ok ? 200 : 409, result);
+  }
+
   // Spaces / worklines: create, update, session membership and the deliverable Library.
   if (parts[0] === "api" && parts[1] === "spaces") {
     if (parts.length === 2) {
@@ -3042,6 +3123,24 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
     }
     if (parts.length === 5 && parts[3] === "artifacts" && parts[4] === "remove") {
       return worklineReply(res, () => removeSpaceArtifact(hub.store.home, spaceId, data.artifact_id));
+    }
+    return json(res, 404, { error: "Not found." });
+  }
+
+  // Coordinator tasks: stop the current round, cancel permanently, take over, or send a message.
+  if (parts[0] === "api" && parts[1] === "tasks") {
+    const taskId = decodeSegment(parts[2]) ?? "";
+    if (parts.length === 4 && parts[3] === "stop") {
+      return taskReply(res, () => ({ task: hub.coordinatorTasks.stop(taskId) }));
+    }
+    if (parts.length === 4 && parts[3] === "cancel") {
+      return taskReply(res, () => ({ task: hub.coordinatorTasks.cancel(taskId) }));
+    }
+    if (parts.length === 4 && parts[3] === "take-over") {
+      return taskReply(res, () => ({ task: hub.coordinatorTasks.takeOver(taskId) }));
+    }
+    if (parts.length === 4 && parts[3] === "send") {
+      return taskReply(res, () => ({ task: hub.coordinatorTasks.send(taskId, data.message) }));
     }
     return json(res, 404, { error: "Not found." });
   }

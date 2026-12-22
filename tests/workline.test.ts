@@ -11,6 +11,9 @@ import {
 } from "../src/workline.js";
 import { SessionStore } from "../src/session.js";
 import { startServer } from "../src/server.js";
+import { decideBuiltinTool } from "../src/policy.js";
+import { runBuiltinTool } from "../src/tools/index.js";
+import { parseSpaceBrief } from "../desktop/renderer/src/lib/space-brief.js";
 
 function tmp(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -210,4 +213,113 @@ test("space API: create, get, update, context conflict, sessions and artifacts o
   const missing = await call("GET", "/api/spaces/no-such-space");
   assert.equal(missing.status, 404);
   assert.equal(missing.body.code, "space-not-found");
+});
+
+test("space tools: assistant-only workline tools guard the brief with revisions and keep the person's edit", async () => {
+  const root = tmp("nexon-space-tools-");
+  const home = path.join(root, "home");
+  const work = path.join(root, "work");
+  fs.mkdirSync(work, { recursive: true });
+  try {
+    // Outside the assistant conversation there is no space configuration: the runner refuses.
+    const outside = await runBuiltinTool("space_list", {}, undefined, {});
+    assert.equal(outside.ok, false);
+    assert.match(outside.text, /assistant conversation/);
+
+    const opts = { space: { home } };
+    const empty = await runBuiltinTool("space_list", {}, undefined, opts);
+    assert.equal(empty.ok, true);
+    assert.match(empty.text, /No spaces yet/);
+
+    const created = await runBuiltinTool("space_create", {
+      name: "Launch", objective: "Ship the slice", projects: [work],
+    }, undefined, opts);
+    assert.equal(created.ok, true, created.text);
+    const id = /space (sp-[a-z0-9-]+)/.exec(created.text)?.[1];
+    assert.ok(id, created.text);
+
+    const list = await runBuiltinTool("space_list", {}, undefined, opts);
+    assert.equal(list.ok, true);
+    assert.ok(list.text.includes(id as string), list.text);
+    assert.match(list.text, /Ship the slice/);
+
+    const got = await runBuiltinTool("space_get", { id }, undefined, opts);
+    assert.equal(got.ok, true, got.text);
+    assert.match(got.text, /brief revision: 1/);
+    assert.match(got.text, /objective: Ship the slice/);
+
+    const updated = await runBuiltinTool("space_update", { id, objective: "Ship safely" }, undefined, opts);
+    assert.equal(updated.ok, true, updated.text);
+    assert.match(updated.text, /Ship safely/);
+
+    const read = await runBuiltinTool("space_context_read", { id }, undefined, opts);
+    assert.equal(read.ok, true, read.text);
+    assert.match(read.text, /revision: 1/);
+
+    // The brief write requires the revision the caller read.
+    const noRevision = await runBuiltinTool("space_context_write", { id, content: "x" }, undefined, opts);
+    assert.equal(noRevision.ok, false);
+    assert.match(noRevision.text, /expected_revision/);
+
+    const wrote = await runBuiltinTool("space_context_write", {
+      id,
+      expected_revision: 1,
+      content: "## 最新进展\nBuilt the parser.\n\n## 推进建议\nWire the panel.",
+    }, undefined, opts);
+    assert.equal(wrote.ok, true, wrote.text);
+    assert.match(wrote.text, /revision is now 2/);
+
+    // The person saves an edit in the panel while the assistant still holds revision 2.
+    writeSpaceContext(home, id as string, {
+      content: "## 最新进展\nPerson's edit.", expected_revision: 2,
+    });
+
+    const stale = await runBuiltinTool("space_context_write", {
+      id,
+      expected_revision: 2,
+      content: "## 最新进展\nAssistant's stale write.",
+    }, undefined, opts);
+    assert.equal(stale.ok, false);
+    assert.match(stale.text, /conflict/);
+    assert.match(stale.text, /revision 3/);
+    assert.match(stale.text, /Person's edit\./, "the conflict returns the latest content");
+    assert.match(stale.text, /expected_revision 3/);
+    // Nothing was overwritten: the person's edit stays the brief.
+    assert.equal(getSpaceContext(home, id).content, "## 最新进展\nPerson's edit.");
+    assert.equal(getSpaceContext(home, id).revision, 3);
+
+    // Merging on the latest revision succeeds.
+    const merged = await runBuiltinTool("space_context_write", {
+      id,
+      expected_revision: 3,
+      content: "## 最新进展\nPerson's edit.\n\n## 推进建议\nWire the panel.",
+    }, undefined, opts);
+    assert.equal(merged.ok, true, merged.text);
+    assert.equal(getSpaceContext(home, id).revision, 4);
+
+    // The panel pulls the two sections out for display; other text stays in the editor.
+    assert.deepEqual(parseSpaceBrief(getSpaceContext(home, id).content), {
+      progress: "Person's edit.",
+      advice: "Wire the panel.",
+    });
+    assert.deepEqual(parseSpaceBrief("plain text with no headings"), { progress: "", advice: "" });
+    assert.deepEqual(parseSpaceBrief("## Latest progress\nDone.\n## Next steps:\n1. Ship"), {
+      progress: "Done.", advice: "1. Ship",
+    });
+    assert.deepEqual(parseSpaceBrief("## 最新进展\n### 子标题\n细节\n\n### 另一节\n更多\n## 推进建议\n下一步"), {
+      progress: "### 子标题\n细节\n\n### 另一节\n更多", advice: "下一步",
+    });
+
+    // Reads are allowed in every mode; writes follow the mode's write rule.
+    assert.equal(decideBuiltinTool("space_list", {}, "plan").action, "allow");
+    assert.equal(decideBuiltinTool("space_get", { id }, "plan").action, "allow");
+    assert.equal(decideBuiltinTool("space_context_read", { id }, "plan").action, "allow");
+    assert.equal(decideBuiltinTool("space_context_write", { id }, "plan").action, "deny");
+    assert.equal(decideBuiltinTool("space_context_write", { id }, "confirm").action, "ask");
+    assert.equal(decideBuiltinTool("space_context_write", { id }, "autonomous").action, "allow");
+    assert.equal(decideBuiltinTool("space_create", { name: "x" }, "confirm").action, "ask");
+    assert.equal(decideBuiltinTool("space_update", { id }, "plan").action, "deny");
+  } finally {
+    cleanup(root);
+  }
 });

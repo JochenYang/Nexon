@@ -43,6 +43,24 @@ test("a fresh home has no model or endpoint until a provider or config names one
   assert.equal(override.model, "explicit/model");
 });
 
+test("resolving a profile reads its stored key without a permission check", () => {
+  const home = tmpHome();
+  const saved = saveProvider(home, {
+    name: "Direct Key",
+    protocol: "openai-chat",
+    apiBase: "https://direct.example.test/v1",
+    defaultModel: "direct-model",
+  });
+  setKey(home, saved.id, "sk-direct-secret-123456789");
+
+  const started = Date.now();
+  const resolved = resolveProvider({ home, env: {}, providerId: saved.id });
+  assert.ok(Date.now() - started < 1000, "reading the key is a file read, not a shell check");
+  assert.equal(resolved.apiKey, "sk-direct-secret-123456789");
+  assert.equal(resolved.keySource, "store");
+  assert.equal(resolved.model, "direct-model");
+});
+
 test("a configured provider supplies its base, model and stored key", () => {
   const home = tmpHome();
   const saved = saveProvider(home, {

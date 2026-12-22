@@ -67,6 +67,7 @@
 | [subagent-profiles.md](subagent-profiles.md) | 具名子代理（内置两个 + 自己添加的，每个有自己的模型、工具与说明） | active |
 | [subagent-status.md](subagent-status.md) | 子智能体的状态与过程 | active |
 | [terminal-and-agent-ui.md](terminal-and-agent-ui.md) | 系统终端 + beUI agents 组件接线 | done |
+| [sprite-coordinator.md](sprite-coordinator.md) | Nex精灵协调者与来源语义 | draft |
 | [unattended-guard.md](unattended-guard.md) | 无人值守运行的授权门（CLI 一次性任务 + `.nexon` 指纹） | draft |
 
 > 状态分布以各文件的 `- Status:` 为准；本表在新增计划或状态变化时同步更新。计划的过程记录与审查轮次在 `.devflow/<slug>/`（本地，已 gitignore）。

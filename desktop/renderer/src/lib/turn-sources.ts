@@ -1,14 +1,13 @@
 /**
  * The external pages a turn read, gathered from its tool events for the conversation's Sources
  * panel. Kept apart from the page so the validation and de-duplication can be checked on their own.
+ * A local file is working material, not a source; older rows that carried a path are skipped.
  */
 
 export interface TurnSource {
   title: string;
-  /** A web link; absent for a local file source. */
-  url?: string;
-  /** A local file path the read tool opened; absent for a web link. */
-  path?: string;
+  /** A web link. */
+  url: string;
 }
 
 const MAX_PER_CALL = 20;
@@ -35,11 +34,6 @@ function cleanUrl(raw: string): string {
   }
 }
 
-function cleanPath(raw: string): string {
-  // A local source is a display label, never a link: drop control characters and cap its length.
-  return raw.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 500);
-}
-
 /** Read the `sources` field an event or journal row carries; unreadable entries are dropped. */
 export function sourcesOf(raw: unknown): TurnSource[] | undefined {
   if (!Array.isArray(raw)) return undefined;
@@ -47,46 +41,29 @@ export function sourcesOf(raw: unknown): TurnSource[] | undefined {
   const out: TurnSource[] = [];
   for (const row of raw) {
     if (!row || typeof row !== "object" || Array.isArray(row)) continue;
-    const item = row as { title?: unknown; url?: unknown; path?: unknown };
-    if (typeof item.title !== "string") continue;
-    if (typeof item.url === "string") {
-      const url = cleanUrl(item.url);
-      if (!url || seen.has(`u:${url}`)) continue;
-      seen.add(`u:${url}`);
-      out.push({ title: item.title.trim().slice(0, 200) || url, url });
-    } else if (typeof item.path === "string") {
-      const filePath = cleanPath(item.path);
-      if (!filePath || seen.has(`f:${filePath}`)) continue;
-      seen.add(`f:${filePath}`);
-      out.push({ title: item.title.trim().slice(0, 200) || filePath, path: filePath });
-    } else {
-      continue;
-    }
+    const item = row as { title?: unknown; url?: unknown };
+    if (typeof item.title !== "string" || typeof item.url !== "string") continue;
+    const url = cleanUrl(item.url);
+    if (!url || seen.has(`u:${url}`)) continue;
+    seen.add(`u:${url}`);
+    out.push({ title: item.title.trim().slice(0, 200) || url, url });
     if (out.length >= MAX_PER_CALL) break;
   }
   return out.length > 0 ? out : undefined;
 }
 
-/** Every source the given rows read, in first-seen order, de-duplicated by link or path. */
+/** Every external source the given rows read, in first-seen order, de-duplicated by link. */
 export function collectTurnSources(rows: ReadonlyArray<{ kind?: string; sources?: TurnSource[] }>): TurnSource[] {
   const seen = new Set<string>();
   const out: TurnSource[] = [];
   for (const row of rows) {
     if (row.kind !== "tool" || !row.sources?.length) continue;
     for (const source of row.sources) {
-      if (typeof source.url === "string") {
-        const url = cleanUrl(source.url);
-        if (!url || seen.has(`u:${url}`)) continue;
-        seen.add(`u:${url}`);
-        out.push({ title: source.title || url, url });
-      } else if (typeof source.path === "string") {
-        const filePath = cleanPath(source.path);
-        if (!filePath || seen.has(`f:${filePath}`)) continue;
-        seen.add(`f:${filePath}`);
-        out.push({ title: source.title || filePath, path: filePath });
-      } else {
-        continue;
-      }
+      if (typeof source?.url !== "string") continue;
+      const url = cleanUrl(source.url);
+      if (!url || seen.has(`u:${url}`)) continue;
+      seen.add(`u:${url}`);
+      out.push({ title: source.title || url, url });
       if (out.length >= MAX_PER_TURN) return out;
     }
   }

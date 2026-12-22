@@ -6,6 +6,7 @@ import {
   type PointerEvent,
   type ReactNode,
   useCallback,
+  useEffect,
   useId,
   useRef,
   useState,
@@ -141,6 +142,16 @@ export function PreviewRail({
   // whether the activation was a tap. Keyboard activation has none at all.
   const tap = useTapGesture<boolean>();
   const hover = useHoverGesture();
+  // Ticks grow out of their start edge when the rail is (re)built; once the entrance has settled,
+  // selection changes glide without the stagger delay.
+  const [entranceSettled, setEntranceSettled] = useState(false);
+  const itemKey = items.map((item) => item.id).join("|");
+  useEffect(() => {
+    setEntranceSettled(false);
+    if (!items.length) return;
+    const timer = window.setTimeout(() => setEntranceSettled(true), 900);
+    return () => window.clearTimeout(timer);
+  }, [itemKey, items.length]);
 
   const clearPinned = useCallback(() => setPinnedId(null), []);
 
@@ -223,9 +234,22 @@ export function PreviewRail({
               <motion.span
                 data-slot="preview-rail-tick"
                 aria-hidden="true"
-                initial={false}
+                initial={
+                  reduce
+                    ? false
+                    : isHorizontal
+                      ? { scaleY: 0 }
+                      : { scaleX: 0 }
+                }
                 animate={isHorizontal ? { scaleY: scale } : { scaleX: scale }}
-                transition={reduce ? { duration: 0 } : SPRING_LAYOUT}
+                transition={
+                  reduce
+                    ? { duration: 0 }
+                    : {
+                        ...SPRING_LAYOUT,
+                        delay: entranceSettled ? 0 : Math.min(index, 16) * 0.022,
+                      }
+                }
                 className={cn(
                   "block bg-current",
                   isHorizontal

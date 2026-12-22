@@ -32,9 +32,10 @@ Please do not include real credentials, tokens, or personal data.
   `NEXON_HOME/workspaces/` are the documented exception and keep project-level hooks, MCP servers
   and memory untrusted.
 - **Credentials.** API keys live in `NEXON_HOME/credentials.json`, which Nexon restricts to the
-  current account (and SYSTEM/Administrators on Windows) and refuses to read when another account
-  can. A page session never receives a key, and status or error messages redact it. Keys are read
-  from the environment variable named by a provider profile, never stored in plain config.
+  current account (and SYSTEM/Administrators on Windows) when writing. Reads do not start
+  PowerShell or re-inspect Windows ACLs; POSIX still refuses a too-open credential file or
+  directory. A page session never receives a key, and status or error messages redact it. Keys are
+  read from the environment variable named by a provider profile, never stored in plain config.
 - **Local service.** The HTTP/SSE service binds loopback only and authenticates requests with a
   per-run bearer token (kept in memory, and in a restricted `web.json` when run in the background).
   It rejects non-loopback `Host` headers and cross-origin browser requests.

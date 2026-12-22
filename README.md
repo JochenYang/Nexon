@@ -76,7 +76,8 @@ one folder each, and the same folders work with `nexon --session DIR --resume`.
 
 `NEXON_HOME` must be on a volume where an explicit Windows ACL can be applied (NTFS or ReFS, not a
 FAT/exFAT stick or a network share that ignores `icacls`): `web.json` carries the service token and
-Nexon refuses to start the service when that file cannot be restricted to the current account.
+Nexon applies its DACL before writing the token. Reads do not run PowerShell or re-inspect ACLs;
+those restrictions are applied on write.
 
 ### CLI
 

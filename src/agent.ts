@@ -67,6 +67,7 @@ import {
   builtinToolDefinitions,
   describeToolCall,
   isBuiltinTool,
+  isCoordinatorTool,
   isFileTool,
   runBuiltinTool,
   toolDefinitionName,
@@ -101,7 +102,7 @@ import { TEAM_TOOL_ORDER, isTeamToolName } from "./team-tools.js";
 import { stripControls } from "./text.js";
 
 /** Where a message came from when it was not typed by the person in this session. */
-export type TeamMessageSource = "lead" | "worker";
+export type TeamMessageSource = "lead" | "worker" | "task" | "coordinator";
 
 /** Host-supplied identity of the Lead or Worker that sent an external message. */
 export interface TeamMessageSender {
@@ -258,6 +259,10 @@ export interface AgentOptions {
   sideBranch?: boolean;
   /** The scheduler behind the assistant's `schedule` tool. */
   scheduler?: Scheduler;
+  /** Coordinator task service behind the assistant's `task_*` tools. */
+  coordinatorTasks?: import("./coordinator-tasks.js").CoordinatorTaskService;
+  /** Tool calls the assistant's coordinator tools may make in one turn; defaults to 24. */
+  coordinatorToolBudget?: number;
   /**
    * The built-in desktop browser's bridge, when the service was started by the desktop app. Null
    * (or absent) still offers the `browser` tool: a call then says no browser is attached.
@@ -415,7 +420,7 @@ export interface SendOptions {
    */
   external?: boolean;
   /** Which outside session sent an external message: selects the transcript framing. */
-  externalSource?: "lead" | "worker";
+  externalSource?: TeamMessageSource;
   /**
    * The text is the harness's own continuation of an active goal, not the person's message. A
    * spent goal cap stops this turn before the model is called; a message the person typed is
@@ -1063,6 +1068,10 @@ export class Agent {
   private readonly subcallScope = new AsyncLocalStorage<SubcallScope>();
   private readonly toolCallScope = new AsyncLocalStorage<ToolCallScope>();
   private readonly scheduler: Scheduler | undefined;
+  private readonly coordinatorTasks: import("./coordinator-tasks.js").CoordinatorTaskService | undefined;
+  /** Coordinator tool calls spent in the current turn; reset with the computer budget. */
+  private coordinatorToolCalls = 0;
+  private readonly coordinatorToolBudget: number;
   private readonly browser: NonNullable<AgentOptions["browser"]>;
   private readonly askHandler: AskHandler | undefined;
   private readonly renderWidgetEnabled: boolean;
@@ -1497,6 +1506,10 @@ export class Agent {
       // and searches across all of them, and only the assistant repeats a task on a timer.
       sessionSearch: true,
       schedule: this.sessionKind === "assistant",
+      // Spaces (worklines) and coordinator tasks belong to the assistant's coordinator role; no
+      // other conversation, task session or sub-agent is offered them.
+      spaces: this.sessionKind === "assistant",
+      tasks: this.sessionKind === "assistant" && this.coordinatorTasks !== undefined,
       // Only the desktop app attaches a browser: elsewhere every call could only fail.
       browser: tools.browser,
       computer: tools.computer,
@@ -1772,6 +1785,8 @@ export class Agent {
     const order = [
       "agent", "send_message", "goal", "task", "ask", "render_widget", "present_plan", "computer", "browser", "bash", "code", "read", "write", "edit",
       "grep", "find", "fetch", "websearch", "memory", "skill_search", "session_search", "schedule",
+      "space_list", "space_get", "space_create", "space_update", "space_context_read", "space_context_write",
+      "task_create", "task_send", "task_stop", "task_cancel", "task_take_over", "task_summary",
       "review", "tool_search",
       ...TEAM_TOOL_ORDER,
     ];
@@ -2149,6 +2164,10 @@ export class Agent {
     this.memoryScope = opts.memoryScope ?? "project";
     this.sessionKind = opts.sessionKind;
     this.scheduler = opts.scheduler;
+    this.coordinatorTasks = opts.coordinatorTasks;
+    this.coordinatorToolBudget = typeof opts.coordinatorToolBudget === "number" && Number.isFinite(opts.coordinatorToolBudget)
+      ? Math.max(1, Math.floor(opts.coordinatorToolBudget))
+      : 24;
     this.browser = opts.browser ?? { bridge: null };
     this.askHandler = opts.ask;
     this.renderWidgetEnabled = opts.renderWidget === true;
@@ -2697,7 +2716,10 @@ export class Agent {
   private appendExternalTranscript(text: string, source: TeamMessageSource): void {
     const callId = `subagent_${crypto.randomBytes(6).toString("hex")}`;
     const description = source === "worker" ? "message from a Worker"
-      : source === "lead" ? "message from the Lead" : "message from another session";
+      : source === "lead" ? "message from the Lead"
+        : source === "task" ? "report from a task"
+          : source === "coordinator" ? "message from the coordinator"
+            : "message from another session";
     this.transcript.append({
       role: "assistant",
       content: null,
@@ -2851,6 +2873,18 @@ export class Agent {
         };
       }
       return { role: "tool", tool_call_id: tc.id, content: `[nexon] unknown tool: ${tc.name}` };
+    }
+    // The coordinator's own tools share a per-turn budget: a coordinator that keeps chaining
+    // checks or dispatches should report where things stand instead of spending the turn on them.
+    if (builtin && this.sessionKind === "assistant" && isCoordinatorTool(tc.name)) {
+      if (this.coordinatorToolCalls >= this.coordinatorToolBudget) {
+        const text = `[nexon] coordinator tool budget for this turn is spent (${this.coordinatorToolBudget} calls); report where things stand and ask the person before continuing.`;
+        const card = { command: describeToolCall(tc.name, tc.arguments), description: `tool ${tc.name}` };
+        this.observe("tool_start", { name: tc.name, args: card, callId: tc.id });
+        this.observe("tool_end", { name: tc.name, args: card, callId: tc.id, output: text, ok: false, status: "denied" });
+        return { role: "tool", tool_call_id: tc.id, content: text };
+      }
+      this.coordinatorToolCalls += 1;
     }
     if (!builtin && this.isLazyMcpName(tc.name) && !this.liveOffers(tc.name)) {
       return {
@@ -3015,6 +3049,14 @@ export class Agent {
             sessionSearch: { home: this.home, requireSessionId: this.sessionKind !== "assistant" },
             schedule: this.sessionKind === "assistant"
               ? { scheduler: this.scheduler, home: this.home, defaultWorkdir: this.cfg.workdir }
+              : undefined,
+            space: this.sessionKind === "assistant" ? { home: this.home } : undefined,
+            tasks: this.sessionKind === "assistant" && this.coordinatorTasks
+              ? {
+                  service: this.coordinatorTasks,
+                  mode: this.permissionMode(),
+                  inheritModel: { providerId: this.currentProviderId(), model: this.cfg.model },
+                }
               : undefined,
             browser: { ...this.browser, enabled: this.toolSettings().browser, target: this.toolSettings().browserTarget },
             computer: {
@@ -5105,6 +5147,7 @@ export class Agent {
   /** Run the loop for the task given at construction. */
   async run(): Promise<RunResult> {
     this.computerBudget.used = 0;
+    this.coordinatorToolCalls = 0;
     this.adoptCatalogWindow();
     this.startedAt = new Date().toISOString();
     // A report that is already in the folder belongs to an earlier run, or to whoever put it
@@ -5134,6 +5177,7 @@ export class Agent {
     // A turn is the budget's unit: an interactive session reuses one Agent across turns, so the
     // count must start over here too, not only in run().
     this.computerBudget.used = 0;
+    this.coordinatorToolCalls = 0;
     // A message the person typed is never turned away by a spent cap; every harness-driven turn
     // (goal continuation, notices, reports, team messages) is stopped by it.
     this.goalStopOnBudget = opts.continuation === true || opts.external === true;
@@ -5831,6 +5875,7 @@ export class Agent {
     this.toolSettingsCache = null;
     this.resetToolWindow(this.liveTools(), loadSettings(this.home).tool_window_freeze !== false);
     this.computerBudget.used = 0;
+    this.coordinatorToolCalls = 0;
     this.lastRequest = null;
     this.lastCache = null;
     this.contextUsageAnchor = null;

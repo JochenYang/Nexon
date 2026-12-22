@@ -196,7 +196,7 @@ test("switching the model on an open session changes the request body and contex
         { id: "plain" },
       ],
     });
-    saveSettings({ provider: provider.id, model: "old" }, home);
+    saveSettings({ provider: provider.id, model: "old", auto_compact: false }, home);
     const session = sessionOn(home, cwd);
     try {
       assert.equal(session.agent.cfg.contextWindow, 1000, "the session starts on the old model's window");

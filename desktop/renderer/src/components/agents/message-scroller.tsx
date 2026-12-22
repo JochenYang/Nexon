@@ -201,6 +201,12 @@ export function MessageScroller({
   const activeRailFrameRef = useRef<number | undefined>(undefined);
   const railTimerRef = useRef<number | undefined>(undefined);
   const wakeHoldRef = useRef<(() => void) | null>(null);
+  // Nexon: whether the transcript on screen was scrollable before the current conversation was
+  // placed. A conversation that becomes scrollable after the blank page or a short conversation
+  // grows its scroll area in from the bottom edge; one that was already scrollable simply swaps.
+  const lastScrollableRef = useRef(false);
+  const reduceRef = useRef(reduce);
+  reduceRef.current = reduce;
   const railIdRef = useRef(new WeakMap<HTMLElement, string>());
   const railIdCounterRef = useRef(0);
   const railTargetsRef = useRef(new Map<string, HTMLElement>());
@@ -520,6 +526,20 @@ export function MessageScroller({
     placingRef.current = true;
     setAtLiveEdge(true);
     scrollToEnd("auto");
+    const viewport = viewportRef.current;
+    if (viewport && viewport.clientHeight > 0) {
+      const scrollable = viewport.scrollHeight > viewport.clientHeight + 1;
+      if (scrollable && !lastScrollableRef.current && !reduceRef.current && typeof viewport.animate === "function") {
+        viewport.animate(
+          [
+            { opacity: 0, clipPath: "inset(100% 0 0 0)" },
+            { opacity: 1, clipPath: "inset(0 0 0 0)" },
+          ],
+          { duration: 320, easing: "cubic-bezier(0.16, 1, 0.3, 1)" },
+        );
+      }
+      lastScrollableRef.current = scrollable;
+    }
     if (typeof requestAnimationFrame !== "function") return;
     const settle = requestAnimationFrame(() => {
       if (placingRef.current || followingRef.current) scrollToEnd("auto");
@@ -559,6 +579,7 @@ export function MessageScroller({
     const observer = new ResizeObserver(() => {
       wakeHoldRef.current?.();
       scheduleRailSync();
+      if (viewport && viewport.clientHeight === 0) lastScrollableRef.current = false;
       if (!followOutput || (!followingRef.current && !placingRef.current)) return;
       // Nexon: automatic edge-following on resize is always instant so sending a message,
       // clearing the composer, or layout settling never triggers a smooth scroll animation.

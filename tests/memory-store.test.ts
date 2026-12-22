@@ -80,6 +80,38 @@ test("memory: an entry round-trips through disk, the index and the prompt", () =
   assert.ok(viaSession.includes(index.text), "the session's folder is what the trust gate checks");
 });
 
+test("memory: entries record whose words they rest on and whether the person confirmed them", () => {
+  const { store } = trustedStore();
+  const fromPerson = store.write({
+    name: "pref", description: "Prefers tabs", type: "feedback", body: "Use tabs.",
+    source: "user", confirmed: true,
+  });
+  assert.equal(fromPerson.source, "user");
+  assert.equal(fromPerson.confirmed, true);
+  const raw = fs.readFileSync(path.join(store.dir, "pref.md"), "utf8");
+  assert.match(raw, /metadata:\n {2}type: feedback\n {2}source: user\n {2}confirmed: true/);
+  const inferred = store.write({
+    name: "guess", description: "Maybe dark mode", type: "user", body: "Dark mode.",
+    source: "assistant", confirmed: false,
+  });
+  assert.equal(inferred.source, "assistant");
+  assert.equal(inferred.confirmed, false);
+  const plain = store.write({ name: "plain", description: "Plain", type: "project", body: "Body." });
+  assert.equal(plain.source, undefined);
+  assert.equal(plain.confirmed, undefined);
+  const listed = store.list().find((entry) => entry.name === "pref");
+  assert.equal(listed?.source, "user");
+  assert.equal(listed?.confirmed, true);
+  assert.throws(
+    () => store.write({ name: "bad", description: "Bad", type: "user", body: "x", source: "rumor" }),
+    (err: unknown) => err instanceof MemoryError && /source/.test(err.message),
+  );
+  assert.throws(
+    () => store.write({ name: "faked", description: "Faked", type: "user", body: "x", source: "assistant", confirmed: true }),
+    (err: unknown) => err instanceof MemoryError && /confirmed/.test(err.message),
+  );
+});
+
 test("memory: the prompt index truncates by entry count and by characters", () => {
   const { home, cwd, store } = trustedStore();
   for (let i = 0; i < MAX_PROMPT_ENTRIES + 5; i++) {

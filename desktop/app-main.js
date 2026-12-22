@@ -2584,7 +2584,8 @@ async function launchWithRecovery() {
       if (app.isQuitting) { await stopService(); return; }
       void registerBrowserBridge();
       await replayRecovery();
-      createWindow(address + (readState().session || ""));
+      // Open a fresh conversation page on launch; reopening a conversation from the sidebar still loads it.
+      createWindow(address);
       if (!SMOKE) trayCtrl.init();
       keepServer(serviceBin);
       return;

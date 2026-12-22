@@ -3,12 +3,16 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { MotionConfig, motion, useReducedMotion } from "motion/react";
 import { codeFontFamily, customFontFamily, resolveTerminalFont } from "./lib/fonts";
+import { greetingKeys } from "./lib/greeting";
 import {
   Archive,
   CalendarClock,
   Check,
   ChevronDown,
   ChevronRight,
+  Circle,
+  FolderOpen,
+  FolderPlus,
   CircleAlert,
   ClipboardList,
   Copy,
@@ -616,6 +620,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
       () => undefined,
     );
   }, []);
+  void appFolder;
   /** Full access is asked for before it is turned on: it is the one mode that stops asking. */
   const [askFullAccess, setAskFullAccess] = useState(false);
   /** The picture opened from the conversation, shown centred over the page (the fallback when
@@ -839,7 +844,15 @@ function Workbench({ settings, changeSetting, setSettings }: {
   // The panel the composer's plus opens: what this prompt can be given, beyond the text.
   const [addOpen, setAddOpen] = useState(false);
   /** The model menu above the input, and the provider profiles it lists. */
+  /** What the page opened at: the blank-page greeting follows the local hour of that moment. */
+  const [greetingAt] = useState(() => new Date());
+  const greeting = greetingKeys(greetingAt);
   const [pickerOpen, setPickerOpen] = useState(false);
+  /**
+   * A model chosen for the next conversation before it exists: applied to that conversation when
+   * the first message creates it, never written to the supplier default.
+   */
+  const [draftModel, setDraftModel] = useState<{ providerId: string; model: string } | null>(null);
   /** The SSH host picker's panel above the composer, and the hosts it offers. */
   const [sshOpen, setSshOpen] = useState(false);
   const sshPickerRef = useRef<HTMLDivElement | null>(null);
@@ -1491,11 +1504,22 @@ function Workbench({ settings, changeSetting, setSettings }: {
   const [nextCwd, setNextCwd] = useState<string | null | undefined>(undefined);
   /** The folder of the conversation last opened or started: what an unchosen task continues in. */
   const [lastCwd, setLastCwd] = useState("");
+  /** The project folder last opened: the default scope shown on the blank page. */
+  const [recentProject, setRecentProject] = useState<string>(() => {
+    try { return localStorage.getItem("nexon.recent-project") ?? ""; } catch { return ""; }
+  });
+  const rememberProject = useCallback((project: string) => {
+    if (!project) return;
+    setRecentProject(project);
+    try { localStorage.setItem("nexon.recent-project", project); } catch { /* storage may be unavailable */ }
+  }, []);
   /** Whether the sidebar's project picker is open; the shortcut and the menu open it too. */
-  const [newTaskOpen, setNewTaskOpen] = useState(false);
   useEffect(() => {
     if (session?.id === sessionId && session.cwd) setLastCwd(session.cwd);
-  }, [session, sessionId]);
+    if (session?.id === sessionId && typeof session.project === "string" && session.project) rememberProject(session.project);
+  }, [session, sessionId, rememberProject]);
+  /** The folder the blank page will start in: the recent project, else no project (temporary workspace). */
+  const draftCwd = nextCwd === undefined ? (recentProject || lastCwd || null) : nextCwd;
 
   const create = useCallback(async (opts?: { worktree?: boolean }): Promise<string | null> => {
     setView("chat");
@@ -1505,9 +1529,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
     // choice to work without a project: the service then makes an isolated workspace.
     const here = session?.id === sessionId
       ? session.cwd
-      : nextCwd === undefined
-        ? (lastCwd || appFolder || overview?.cwd || null)
-        : nextCwd;
+      : draftCwd;
     const useWorktree = opts?.worktree ?? worktreeMode;
     // A drafted SSH connection attaches only when the conversation is made from the blank
     // page: continuing inside an open conversation must never rebind it silently.
@@ -1517,6 +1539,18 @@ function Workbench({ settings, changeSetting, setSettings }: {
         ...(useWorktree ? { worktree: true } : {}),
         ...(draftSsh ? { sshConnectionId: draftSsh } : {}),
       });
+      // A model chosen on the blank page belongs to this conversation only.
+      if (draftModel) {
+        try {
+          await api.config(made.id, "model", { providerId: draftModel.providerId, model: draftModel.model });
+        } catch (failure) {
+          showToast({
+            title: t("pickerSwitchFailed", { error: failure instanceof Error ? failure.message : String(failure) }),
+            status: "error",
+          });
+        }
+        setDraftModel(null);
+      }
       location.hash = made.id;
       setSessionId(made.id);
       setNextCwd(undefined);
@@ -1534,7 +1568,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
       });
       return null;
     }
-  }, [overview?.cwd, appFolder, session, sessionId, nextCwd, lastCwd, worktreeMode, draftSshId, loadOverview, showToast, t]);
+  }, [draftCwd, draftModel, session, sessionId, worktreeMode, draftSshId, loadOverview, showToast, t]);
 
   /**
    * A new task starts on the blank page with the logo, as the app does when it opens, in the folder
@@ -1543,19 +1577,19 @@ function Workbench({ settings, changeSetting, setSettings }: {
    */
   const newTask = useCallback((cwd?: string | null) => {
     setNextCwd(cwd === undefined ? undefined : cwd);
+    setDraftModel(null);
     setWorktreeMode(false);
     setDraftSshId(null);
-    setNewTaskOpen(false);
     setView("chat");
     location.hash = "";
     setSessionId(null);
   }, []);
 
-  /** The shortcut and the native menu's entry ask where the task runs, like the sidebar's button. */
+  /** The shortcut and the native menu's entry open a fresh blank page in the recent project. */
   const askNewTask = useCallback(() => {
     setSideOpen(true);
-    setNewTaskOpen(true);
-  }, []);
+    newTask();
+  }, [newTask]);
 
   /** What Enter does while a turn is running; the General settings page chooses it. Ctrl+Enter does the other. */
   const runningMode: "steer" | "queue" = settings.send_while_running === "queue" ? "queue" : "steer";
@@ -1800,10 +1834,17 @@ function Workbench({ settings, changeSetting, setSettings }: {
         })()
       : t("sshThisComputer");
   const pickerEffort = liveSession ? String(liveSession.reasoning_effort ?? "") : String(settings.reasoning_effort ?? "");
+  const activeProviderId = liveSession?.provider_id || (!sessionId && draftModel?.providerId) || savedProviderId;
+  const activeModelId = liveSession?.model || (!sessionId && draftModel?.model) || savedModel;
   // The track offers the levels of the model the effort is for: the open conversation's, else the
-  // one saved for new conversations. A model nothing was said about offers every level.
-  const effortProfile = providerRows.find((row) => row.id === (liveSession?.provider_id || savedProviderId));
-  const pickerModel = effortProfile?.models?.find((model) => model.id === (liveSession?.model || savedModel));
+  // draft / saved pick for new conversations. A model nothing was said about offers every level.
+  const effortProfile = providerRows.find((row) => row.id === activeProviderId);
+  const pickerModel = effortProfile?.models?.find((model) => model.id === activeModelId);
+  const draftProjectName = draftCwd
+    ? (overview?.projects.find((project) => project.path === draftCwd)?.name
+      ?? draftCwd.split(/[\\/]/).filter(Boolean).pop()
+      ?? draftCwd)
+    : t("composerDirNoProject");
   const pickerEfforts = pickerModel?.efforts;
   /** Whether the model refuses being told not to reason: off is offered unless its entry says so. */
   const pickerOff = pickerModel?.reasoningOff !== false;
@@ -1846,10 +1887,9 @@ function Workbench({ settings, changeSetting, setSettings }: {
   };
 
   /**
-   * A model chosen in the menu: inside an open conversation it changes only that conversation.
-   * The default model configured in Settings is the fixed pick for new conversations and never
-   * follows a per-conversation switch. On the blank page (no conversation yet) the same pick is
-   * the default used when the first message creates one.
+   * A model chosen in the menu: inside an open conversation it changes only that conversation;
+   * on the blank page it is kept as a draft for the conversation the first message creates and
+   * never rewrites the supplier default model.
    */
   const pickModel = useCallback(async (providerId: string, model: string) => {
     setPickerOpen(false);
@@ -1880,20 +1920,8 @@ function Workbench({ settings, changeSetting, setSettings }: {
       }
       return;
     }
-    // No conversation yet: the choice is the default for the conversation that will be created.
-    // The profile's own default is written first so the service answers for the saved settings
-    // already names the new model and the button, menu mark and track read one value.
-    try {
-      await api.setDefaultModel(providerId, model);
-    } catch (failure) {
-      showToast({
-        title: t("pickerDefaultFailed", { error: failure instanceof Error ? failure.message : String(failure) }),
-        status: "error",
-      });
-    }
-    await Promise.all([change("provider", providerId), change("model", model)]);
-    void loadOverview();
-  }, [change, loadOverview, sessionId, showToast, t]);
+    setDraftModel({ providerId, model });
+  }, [sessionId, showToast, t]);
 
   /**
    * A conversation whose own provider was deleted cannot be opened at all. Picking a model again is
@@ -1974,7 +2002,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
   }, [mentionKey, mentionDismissed]);
   const mentionQuery = mentionMatch ? mentionMatch.query : null;
   const mentionOpen = mentionMatch !== null && mentionKey !== mentionDismissed;
-  const mentionCwd = session?.cwd || nextCwd || lastCwd || overview?.cwd || appFolder || "";
+  const mentionCwd = session?.cwd || draftCwd || "";
   const [mentionFiles, setMentionFiles] = useState<string[]>([]);
   const [mentionLoading, setMentionLoading] = useState(false);
   const [mentionError, setMentionError] = useState<string | null>(null);
@@ -2296,6 +2324,26 @@ function Workbench({ settings, changeSetting, setSettings }: {
     setSessionId(id);
   }, []);
 
+  /** Archive the current assistant conversation (still searchable) and open a fresh segment. */
+  const startNewAssistantSegment = useCallback(async () => {
+    try {
+      const data = await api.newAssistantSegment();
+      if (!data.ok) {
+        showToast({ title: t("newSegment"), description: data.error ?? "", status: "error" });
+        return;
+      }
+      setAssistantId(data.id);
+      await loadOverview();
+      await openSession(data.id);
+    } catch (failure) {
+      showToast({
+        title: t("newSegment"),
+        description: failure instanceof Error ? failure.message : String(failure),
+        status: "error",
+      });
+    }
+  }, [loadOverview, openSession, showToast, t]);
+
   // Settings asks for a freshly created conversation (for example a worktree session) to open.
   useEffect(() => {
     const open = (event: Event) => {
@@ -2503,6 +2551,26 @@ function Workbench({ settings, changeSetting, setSettings }: {
     // folder the service refuses is not kept in the list either: nothing could ever start in it.
     await createIn(picked);
   }, [t, createIn]);
+
+  /** Pick a project folder for the blank-page conversation; it joins the project list and recent group. */
+  const chooseDraftProject = useCallback(async () => {
+    const shell = bridge();
+    const picked = shell?.pickFolder ? await shell.pickFolder() : window.prompt(t("composerDirPick")) ?? null;
+    if (!picked) return;
+    try {
+      await api.addProject(picked);
+    } catch (failure) {
+      showToast({
+        title: t("projects"),
+        description: failure instanceof Error ? failure.message : String(failure),
+        status: "error",
+      });
+      return;
+    }
+    rememberProject(picked);
+    setNextCwd(picked);
+    await loadOverview();
+  }, [loadOverview, rememberProject, showToast, t]);
 
   const trust = useCallback(async () => {
     if (!sessionId) return;
@@ -2810,9 +2878,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
   const columnCwd =
     session?.id === sessionId
       ? session.cwd
-      : nextCwd === null
-        ? ""
-        : nextCwd || lastCwd || overview?.cwd || appFolder || "";
+      : draftCwd ?? "";
 
   const paletteItems = useMemo<CommandItem[]>(() => {
     const actions: CommandItem[] = [
@@ -3233,15 +3299,6 @@ function Workbench({ settings, changeSetting, setSettings }: {
           width={sidebarWidth}
           onWidth={setSidebarWidth}
           onNew={newTask}
-          newTaskOpen={newTaskOpen}
-          onNewTaskOpen={setNewTaskOpen}
-          currentCwd={
-            session?.id === sessionId
-              ? session.cwd
-              : nextCwd === null
-                ? ""
-                : nextCwd || lastCwd || appFolder || ""
-          }
           onSchedules={() => setView("schedules")}
           onAutomations={() => setView("automations")}
           onAddProject={() => void addProject()}
@@ -3273,6 +3330,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
               </Suspense>
             </div>
           )}
+          {sessionId ? (
           <header data-testid="thread-header" className="flex items-center gap-3 border-b border-border px-5 py-2">
             <div className="min-w-0 flex-1">
               {renaming ? (
@@ -3452,6 +3510,15 @@ function Workbench({ settings, changeSetting, setSettings }: {
                         <DropdownMenuSeparator />
                         <DropdownMenuItem
                           className="gap-2"
+                          data-testid="assistant-new-segment"
+                          disabled={busy || !sessionId}
+                          onSelect={() => { if (!busy && sessionId) void startNewAssistantSegment(); }}
+                        >
+                          <Plus className="size-icon-s" />
+                          {t("newSegment")}
+                        </DropdownMenuItem>
+                        <DropdownMenuItem
+                          className="gap-2"
                           data-testid="assistant-clear"
                           disabled={busy || !sessionId}
                           onSelect={() => {
@@ -3492,6 +3559,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
               </div>
             )}
           </header>
+          ) : null}
 
           {/* Why a fork asked for from the conversation's own menu was refused: it is about this
               conversation, so it is said here and not in a toast. */}
@@ -3504,9 +3572,11 @@ function Workbench({ settings, changeSetting, setSettings }: {
 
           <MessageScroller
             data-testid="thread"
-            className="min-h-0 flex-1"
+            className={cn("min-h-0", sessionId ? "flex-1" : "hidden")}
             viewportRef={threadViewportRef}
-            viewportClassName="scrollbar-visible px-5"
+            // The navigation rail keeps its gutter on every conversation, so switching between a
+            // long and a short one never shifts the transcript sideways.
+            viewportClassName="scrollbar-visible pl-10 pr-5"
             contentClassName="mx-auto flex min-h-full w-full max-w-[var(--conversation-width)] select-text flex-col gap-3 py-6"
             followOutput
             // While a turn runs the content grows on every frame, so a smooth scroll is started
@@ -3528,42 +3598,6 @@ function Workbench({ settings, changeSetting, setSettings }: {
             // Inset 12 px from the left edge while `pl-10` on the viewport keeps messages clear of it.
             railClassName="left-3"
           >
-            {!sessionId && (
-              <div data-testid="empty-state" className="mx-auto flex w-full max-w-2xl flex-1 flex-col items-center justify-center gap-8 text-center">
-                <div className="flex flex-col items-center gap-4">
-                  <BrandMarkLarge />
-                  <p className="text-body text-muted-foreground">{t("welcomeTagline")}</p>
-                </div>
-                {/* What makes this agent different, in three lines a person can read before typing:
-                    the model is given a shell and left to decide. Stated as what it does for them,
-                    with no borders or shading: the blank space separates the lines here, as the
-                    design asks of an empty page. */}
-                <dl data-testid="empty-principles" className="grid w-full gap-5 sm:grid-cols-3 sm:gap-6">
-                  {PRINCIPLES.map((principle) => (
-                    <div key={principle.title} className="flex flex-col gap-1">
-                      <dt className="text-body font-medium text-foreground">{t(principle.title)}</dt>
-                      <dd className="text-caption leading-relaxed text-tertiary">{t(principle.body)}</dd>
-                    </div>
-                  ))}
-                </dl>
-                {providersLoaded && providerRows.length === 0 ? (
-                  <div data-testid="empty-no-provider" className="flex max-w-lg flex-col items-center gap-3">
-                    <p className="text-caption text-muted-foreground">{t("pickerNoProviders")}</p>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      data-testid="empty-configure-provider"
-                      onClick={() => {
-                        setSettingsTarget({ page: "models", tab: "providers", nonce: Date.now() });
-                        setSettingsOpen(true);
-                      }}
-                    >
-                      {settingsT("providersAdd")}
-                    </Button>
-                  </div>
-                ) : null}
-              </div>
-            )}
             {/* A conversation that cannot be read says so here, where it would be, with the reason
                 and the two ways on: reading it again, or starting another. */}
             {sessionFailure !== null && sessionId && (
@@ -3687,12 +3721,41 @@ function Workbench({ settings, changeSetting, setSettings }: {
             )}
           </MessageScroller>
 
-          <div className="border-t border-border px-5 py-3">
+          <div className={cn(!sessionId
+            ? "flex min-h-0 flex-1 flex-col justify-center px-5 pb-[11dvh] pt-8"
+            : "border-t border-border px-5 py-3")}>
+            {!sessionId ? (
+              <div data-testid="empty-state" className="mb-10 flex w-full flex-col items-center gap-5 text-center sm:mb-8">
+                <div data-testid="empty-brand" className="flex items-center gap-3 text-ink dark:text-paper">
+                  <BrandMark className="size-20 -mx-4" />
+                  <span className="font-sans text-5xl font-[650] leading-none tracking-[-0.05em]">Nexon</span>
+                </div>
+                <p data-testid="empty-greeting" className="mx-auto max-w-2xl text-balance text-center text-[length:clamp(22px,2.6vw,30px)] font-medium leading-[1.2] text-foreground">
+                  {t(greeting.key as never)}
+                </p>
+                {providersLoaded && providerRows.length === 0 ? (
+                  <div data-testid="empty-no-provider" className="flex max-w-lg flex-col items-center gap-2">
+                    <p className="text-caption text-muted-foreground">{t("pickerNoProviders")}</p>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      data-testid="empty-configure-provider"
+                      onClick={() => {
+                        setSettingsTarget({ page: "models", tab: "providers", nonce: Date.now() });
+                        setSettingsOpen(true);
+                      }}
+                    >
+                      {settingsT("providersAdd")}
+                    </Button>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
             {/* The panels above the input and the input itself share this element, so Escape reaches
                 it from a panel's own search box as well as from the prompt. The composer is wider
                 than the thread above it: a prompt is read and written here, and the room matters
                 more than the measure of the replies. */}
-            <div className="relative mx-auto max-w-[var(--conversation-width)]" onKeyDownCapture={(event) => {
+            <div className="relative mx-auto w-full max-w-[var(--conversation-width)]" onKeyDownCapture={(event) => {
               if (event.key === "Escape" && (addOpen || pickerOpen || slashOpen || mentionOpen)) {
                 event.preventDefault();
                 event.stopPropagation();
@@ -4057,6 +4120,8 @@ function Workbench({ settings, changeSetting, setSettings }: {
               }}>
                 <PromptInput
                   value={draft}
+                  minRows={sessionId ? 2 : 3}
+                  className={cn(!sessionId && "p-2.5")}
                   onValueChange={setDraft}
                   onCaretChange={setDraftCaret}
                   selectionRequest={selectionRequest}
@@ -4308,7 +4373,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
                           ) : null}
                         </div>
                         <ModelPickerButton
-                          model={liveSession?.model || overview?.model || savedModel}
+                          model={liveSession?.model || (!sessionId && draftModel?.model) || overview?.model || savedModel}
                           placeholder={t("modelNotConfigured")}
                           open={pickerOpen}
                           label={t("modelMenu")}
@@ -4319,7 +4384,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
                             open={pickerOpen}
                             providers={providerRows}
                             defaultProviderId={providerRows.find((row) => row.pinned)?.id ?? providerRows[0]?.id ?? ""}
-                            saved={{ providerId: savedProviderId, model: savedModel }}
+                            saved={!sessionId && draftModel ? draftModel : { providerId: savedProviderId, model: savedModel }}
                             session={liveSession?.provider_id ? { providerId: liveSession.provider_id, model: liveSession.model } : null}
                             effort={pickerEffort}
                             efforts={pickerEfforts}
@@ -4345,6 +4410,71 @@ function Workbench({ settings, changeSetting, setSettings }: {
                   }}
                 />
               </div>
+            </div>
+            {!sessionId ? (
+              <div className="mx-auto mt-2 flex w-full max-w-[var(--conversation-width)] items-center justify-between gap-3 px-1 text-caption" data-testid="composer-directory">
+                <DropdownMenu>
+                  <DropdownMenuTrigger>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      data-testid="composer-project-picker"
+                      aria-label={t("composerDirProject")}
+                      className="h-7 max-w-[55%] gap-1.5 px-2 text-caption text-muted-foreground"
+                    >
+                      <FolderOpen className="size-icon-xs shrink-0" aria-hidden="true" />
+                      <span className="min-w-0 truncate">{draftProjectName}</span>
+                      <ChevronDown className="size-icon-xs shrink-0" aria-hidden="true" />
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="start" className="w-72">
+                    {(() => {
+                      const recent = (overview?.projects ?? [])
+                        .filter((project): project is typeof project & { path: string } => project.path !== null)
+                        .slice(0, 8);
+                      if (recent.length === 0) return null;
+                      return (
+                        <>
+                          <div className="px-2 py-1 text-caption text-tertiary">{t("composerDirRecent")}</div>
+                          {recent.map((project) => (
+                            <DropdownMenuItem
+                              key={project.path}
+                              data-testid={`composer-project-${project.name}`}
+                              className="gap-2"
+                              onSelect={() => {
+                                rememberProject(project.path);
+                                setNextCwd(project.path);
+                              }}
+                            >
+                              <FolderOpen className="size-icon-s shrink-0" aria-hidden="true" />
+                              <span className="min-w-0 flex-1 truncate">{project.name}</span>
+                              {project.path === draftCwd ? <Check className="size-icon-s shrink-0" aria-hidden="true" /> : null}
+                            </DropdownMenuItem>
+                          ))}
+                          <DropdownMenuSeparator />
+                        </>
+                      );
+                    })()}
+                    <DropdownMenuItem className="gap-2" data-testid="composer-project-choose" onSelect={() => void chooseDraftProject()}>
+                      <FolderPlus className="size-icon-s shrink-0" aria-hidden="true" />
+                      {t("composerDirPick")}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem className="gap-2" data-testid="composer-project-none" onSelect={() => setNextCwd(null)}>
+                      <Circle className="size-icon-s shrink-0" aria-hidden="true" />
+                      {t("composerDirNoProject")}
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+                <span
+                  className="min-w-0 flex-1 truncate text-right font-mono text-caption text-tertiary"
+                  data-testid="composer-directory-path"
+                  aria-label={t("composerDirPath")}
+                >
+                  {draftCwd ?? t("composerDirTemp")}
+                </span>
+              </div>
+            ) : null}
+            {sessionId ? (
               <ul data-testid="composer-hint" className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 px-1 text-caption text-tertiary">
                 {/* Each key with what it does, as its own item: a narrow composer wraps between
                     items instead of breaking a sentence in the middle. */}
@@ -4359,7 +4489,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
                 <SubagentStatusChip />
                 <BackgroundTasksStatusChip sessionId={sessionId} onOpen={() => openPanel("tasks")} />
               </ul>
-            </div>
+            ) : null}
           </div>
 
           {/* The terminal docks at the bottom of the session page; it mounts on its first opening, so
@@ -4610,32 +4740,12 @@ function SplashGate({ onDone }: { onDone: () => void }) {
   return <Splash tagline={t("welcomeTagline")} onDone={onDone} />;
 }
 
-/**
- * What the empty page says about how this agent works: the model is given a shell and decides for
- * itself how to go about the task, and the person keeps a say over what runs. Three lines, each
- * a claim and what it means in practice.
- */
-const PRINCIPLES = [
-  { title: "principleMinimal", body: "principleMinimalBody" },
-  { title: "principleResults", body: "principleResultsBody" },
-  { title: "principleControl", body: "principleControlBody" },
-] as const;
-
 /** The keys shown under the composer, each with what it does. The keys are the same in every language. */
 const SHORTCUTS = [
   { keys: "Enter", label: "hintSend" },
   { keys: "Shift+Enter", label: "hintNewLine" },
   { keys: "Ctrl+Enter", label: "hintQueue" },
 ] as const;
-
-function BrandMarkLarge() {
-  return (
-    <div className="mb-2 flex items-center gap-3">
-      <BrandMark className="h-14 w-14 text-ink dark:text-paper" />
-      <span className="font-sans text-4xl font-[650] tracking-[-0.047em] text-ink dark:text-paper">Nexon</span>
-    </div>
-  );
-}
 
 /**
  * The permission mode as a menu: an icon, the name and the one line that says what it does, with the
@@ -5373,9 +5483,12 @@ function TeamMessageRow({ user }: { user: Extract<Item, { kind: "user" }> }) {
       <div className="flex min-w-0 items-center gap-2 text-caption text-tertiary">
         <UsersRound className="size-3.5 shrink-0" aria-hidden="true" />
         <span className="min-w-0 flex-1 truncate">
-          {user.from === "worker" ? t("teamFromWorker", { who: who || t("teamWorker") }) : t("teamFromLead")}
+          {user.from === "worker" ? t("teamFromWorker", { who: who || t("teamWorker") })
+            : user.from === "task" ? t("taskFromTask")
+              : user.from === "coordinator" ? t("taskFromCoordinator")
+                : t("teamFromLead")}
         </span>
-        {openSessionId && user.from === "worker" ? (
+        {openSessionId && (user.from === "worker" || user.from === "task") ? (
           <Button
             size="sm"
             variant="ghost"
@@ -5383,7 +5496,7 @@ function TeamMessageRow({ user }: { user: Extract<Item, { kind: "user" }> }) {
             className="h-6 shrink-0 px-1.5 text-caption"
             onClick={() => window.dispatchEvent(new CustomEvent("nexon:open-session", { detail: { id: openSessionId } }))}
           >
-            {t("teamOpenWorker")}
+            {user.from === "task" ? t("taskOpenSession") : t("teamOpenWorker")}
           </Button>
         ) : null}
       </div>
@@ -5398,7 +5511,7 @@ function TeamMessageRow({ user }: { user: Extract<Item, { kind: "user" }> }) {
 
 /** The host prefix already appears in the row header; drop it from the rendered body. */
 function teamMessageBody(text: string): string {
-  const stripped = text.replace(/^\[From (?:Lead|Worker)[^\]]*\]\s*/, "");
+  const stripped = text.replace(/^\[(?:From (?:Lead|Worker)|Task report|Coordinator task)[^\]]*\]\s*/, "");
   return stripped.trim() ? stripped : text;
 }
 
@@ -5669,13 +5782,12 @@ const TurnBlock = memo(function TurnBlock({ turn, sessionId, busy, current, atta
               );
             })}
             {/* The external pages this turn read: search hits and fetched URLs, listed once per turn
-                with the library's Citations disclosure. A turn with no outside source shows nothing. */}
+                with the library's Citations disclosure. Local files stay in the files/change panels;
+                a turn with no outside source shows nothing. */}
             {sources.length > 0 ? (
               <div data-testid="turn-sources">
                 <Citations citations={sources.map((source) => (
-                  source.url
-                    ? { id: source.url, title: source.title, domain: sourceDomain(source.url), url: source.url }
-                    : { id: `file:${source.path}`, title: source.title, icon: <FileCode2 className="size-3.5" /> }
+                  { id: source.url, title: source.title, domain: sourceDomain(source.url), url: source.url }
                 ))} />
               </div>
             ) : null}

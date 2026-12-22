@@ -155,6 +155,8 @@ export interface SessionRow {
   team?: TeamLink;
   /** Fork/side origin and label, when this conversation is a branch. */
   branch_origin?: BranchOrigin;
+  /** The coordinator task this conversation runs, when the assistant dispatched it. */
+  task_id?: string;
 }
 
 export interface ProjectGroup {
@@ -173,6 +175,8 @@ export interface Overview {
   no_project: ProjectGroup;
   projects: ProjectGroup[];
   pinned: SessionRow[];
+  /** Sessions the assistant dispatched as coordinator tasks, kept apart from projects. */
+  dispatched?: SessionRow[];
   model: string;
   theme: string;
   ready: boolean;
@@ -1226,6 +1230,42 @@ export interface SpaceArtifact {
   added_at: number;
 }
 
+export interface CoordinatorTaskRow {
+  id: string;
+  title: string;
+  brief: string;
+  user_words: string;
+  done_when: string;
+  project: string;
+  space_id: string | null;
+  space_name?: string;
+  attachments: string[];
+  worktree: boolean;
+  session_id: string | null;
+  cwd: string;
+  model?: string;
+  provider_id?: string | null;
+  status: "queued" | "running" | "waiting_approval" | "waiting_answer" | "done" | "failed" | "stopped" | "cancelled";
+  closed: boolean;
+  stop_reason: string | null;
+  created_at: number;
+  updated_at: number;
+  queued_at: number;
+  started_at: number | null;
+  ended_at: number | null;
+  round: number;
+  last_reply: string;
+  report: { at: number; status: string; text: string } | null;
+  summary: {
+    conclusion: string;
+    accepted: boolean;
+    deliverables: { path: string; note?: string }[];
+    evidence: { path: string; note?: string }[];
+    at: number;
+  } | null;
+  pending_messages: string[];
+}
+
 export interface SpaceView {
   id: string;
   name: string;
@@ -1286,6 +1326,10 @@ export const api = {
     ),
   /** The fixed assistant conversation: made the first time it is asked for, never archived or deleted. */
   assistant: () => request<{ id: string }>("/api/assistant"),
+  newAssistantSegment: () =>
+    request<{ ok: boolean; id: string; previous: string | null; code?: string; error?: string }>(
+      "/api/assistant/new-segment", {},
+    ),
   /** One piece of a stored artifact, by character offset; the answer says where the next piece starts. */
   artifact: (id: string, artifactId: string, offset = 0, limit = 4000) =>
     request<{ id: string; bytes: number; digest: string; path: string; offset: number; limit: number; content: string; nextOffset: number; more: boolean }>(
@@ -1824,6 +1868,16 @@ export const api = {
     request<{ artifact: SpaceArtifact; artifacts: SpaceArtifact[] }>(`/api/spaces/${encodeURIComponent(id)}/artifacts/add`, input),
   removeSpaceArtifact: (id: string, artifactId: string) =>
     request<{ ok: boolean; artifacts: SpaceArtifact[] }>(`/api/spaces/${encodeURIComponent(id)}/artifacts/remove`, { artifact_id: artifactId }),
+  /** Coordinator tasks dispatched by the assistant, across every session. */
+  coordinatorTasks: () => request<{ tasks: CoordinatorTaskRow[] }>("/api/tasks"),
+  stopCoordinatorTask: (id: string) =>
+    request<{ task: CoordinatorTaskRow }>(`/api/tasks/${encodeURIComponent(id)}/stop`, {}),
+  cancelCoordinatorTask: (id: string) =>
+    request<{ task: CoordinatorTaskRow }>(`/api/tasks/${encodeURIComponent(id)}/cancel`, {}),
+  takeOverCoordinatorTask: (id: string) =>
+    request<{ task: CoordinatorTaskRow }>(`/api/tasks/${encodeURIComponent(id)}/take-over`, {}),
+  sendCoordinatorTask: (id: string, message: string) =>
+    request<{ task: CoordinatorTaskRow }>(`/api/tasks/${encodeURIComponent(id)}/send`, { message }),
   models: () =>
     request<{ models: string[]; current: string; models_scope: string }>("/api/models"),
   // Providers: profiles never carry a key; `key` is what the service will say about one.

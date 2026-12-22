@@ -61,6 +61,8 @@ export interface SessionRecord {
   kind?: "assistant" | "side";
   /** The conversation a `side` branch was opened beside. */
   side_of?: string;
+  /** The coordinator task this conversation runs, when the assistant dispatched it. */
+  task_id?: string;
   /**
    * The exact inherited prefix of a conversation this session was branched from: where the
    * branch was cut, how much journal and how many messages it inherited, and a digest of that

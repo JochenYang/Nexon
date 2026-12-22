@@ -784,7 +784,11 @@ const GIT_READ = new Set(["status", "log", "diff", "show", "branch", "remote", "
 const NETWORK_TOOLS = new Set(["fetch", "websearch"]);
 
 /** A built-in tool's label is not a shell program: its own gate answers for it. */
-const BUILTIN_LABELS = new Set([...NETWORK_TOOLS, "memory", "session_search", "schedule"]);
+const BUILTIN_LABELS = new Set([
+  ...NETWORK_TOOLS, "memory", "session_search", "schedule",
+  "space_list", "space_get", "space_create", "space_update", "space_context_read", "space_context_write",
+  "task_create", "task_send", "task_stop", "task_cancel", "task_take_over", "task_summary",
+]);
 
 /**
  * Files that hold credentials or private keys. Reading one is refused in every
@@ -3903,6 +3907,8 @@ export const BROWSER_OPEN_SCHEME = '"open" needs a url that starts with http:// 
  */
 const TOOLS_WITH_A_VERDICT: ReadonlySet<string> = new Set([
   "read", "grep", "find", "session_search", "memory", "browser", "write", "edit", "schedule", "computer", "code", "skill_search",
+  "space_list", "space_get", "space_create", "space_update", "space_context_read", "space_context_write",
+  "task_create", "task_send", "task_stop", "task_cancel", "task_take_over", "task_summary",
   "ask", "render_widget", "ssh_read", "ssh_write", "ssh_exec",
   // Team tools: read-only list/send and Worker reports are allowed; creating, dispatching interrupts
   // and managing members follow the permission mode (plan denies, confirm asks).
@@ -3986,6 +3992,12 @@ export function decideBuiltinTool(
   if (name === "memory") return { action: "allow" };
   // Listing schedules reads; creating or running one is a change and follows the write rule.
   if (name === "schedule" && row.action === "list") return { action: "allow" };
+  // Reading spaces or their brief changes nothing; creating, updating or writing the brief follows
+  // the write rule below.
+  if (name === "space_list" || name === "space_get" || name === "space_context_read") return { action: "allow" };
+  // Reading a task record changes nothing; dispatch, messages, stopping and summaries follow the
+  // write rule below.
+  if (name === "task_summary" && row.conclusion === undefined) return { action: "allow" };
   if (name === "browser") {
     // `read` looks at the page that is already open. Every navigating action can reach a new site
     // with the browser's cookies, so it asks like any other network read. Clicks and typing change
@@ -4026,7 +4038,10 @@ export function decideBuiltinTool(
     if (mode === "confirm") return { action: "ask", reason: "confirm" };
     return { action: "allow" };
   }
-  if (name === "write" || name === "edit" || name === "schedule") {
+  if (name === "write" || name === "edit" || name === "schedule"
+    || name === "space_create" || name === "space_update" || name === "space_context_write"
+    || name === "task_create" || name === "task_send" || name === "task_stop" || name === "task_cancel"
+    || name === "task_take_over" || name === "task_summary") {
     // A file tool cannot leave its folder, but a folder that is the store itself would put the
     // store's own files in reach; the same refusal stands, whatever the mode.
     if ((name === "write" || name === "edit") && typeof row.path === "string" && toolPathIsStore(row.path, cwd, home)) {
@@ -4061,6 +4076,7 @@ export function isBrowserReadAction(action: unknown): boolean {
  */
 const READ_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set([
   "read", "grep", "find", "fetch", "websearch", "session_search", "schedule", "ask", "render_widget",
+  "space_list", "space_get", "space_context_read",
 ]);
 
 /**

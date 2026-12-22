@@ -64,7 +64,7 @@ test("a conversation switched to another provider's model sends there, and keeps
       apiBase: second.apiBase,
       models: [{ id: "beta-model", contextWindow: 2000 }],
     });
-    saveSettings({ provider: alpha.id, model: "alpha-model" }, home);
+    saveSettings({ provider: alpha.id, model: "alpha-model", auto_compact: false }, home);
 
     const hub = new WebHub({ store: new SessionStore(home) });
     const id = hub.store.create(cwd).id;

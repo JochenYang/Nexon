@@ -11,7 +11,6 @@ import {
   deleteKey,
   deleteProvider,
   describeKey,
-  ensureCredentialsReadable,
   exportProviders,
   getProvider,
   importProviders,
@@ -1328,121 +1327,13 @@ test("Windows credentials ACL removes inheritance and allows only the user, SYST
   assert.equal(dirAcl.protected, true, "a directory this code created must not inherit ACEs");
   assert.deepEqual(dirAcl.entries.map((entry) => entry.sid).sort(), allowed);
 
-  // An extra readable principal must make the file unreadable to us.
+  // Adding a readable principal later must not make a read start a shell ACL check: reads trust
+  // the DACL applied when writing and never inspect permissions on Windows.
   grantWindowsAce(credentialsPath(home), "*S-1-1-0:(R)");
-  let message = "";
-  assert.throws(
-    () => readKey(home, provider.id),
-    (err: unknown) => {
-      message = err instanceof Error ? err.message : String(err);
-      return true;
-    },
-  );
-  assert.ok(message.includes(credentialsPath(home)), "the error names the path");
-  assert.ok(/icacls|read access|permissions/i.test(message), "the error explains the fix");
-  assert.ok(!message.includes(secret), "the error never echoes the key");
-});
-
-test("Windows ACL refuses WRITE_DAC and WRITE_OWNER grants on credentials", { skip: !WINDOWS }, () => {
-  for (const ace of ["*S-1-1-0:(WDAC)", "*S-1-1-0:(WO)"]) {
-    const home = tmpHome("nexon-win-acl-ace-");
-    const provider = saveProvider(home, {
-      name: `Ace ${ace.replace(/[^A-Za-z]/g, "")}`,
-      protocol: "openai-chat",
-      apiBase: "https://acl-ace.example.test/v1",
-    });
-    const secret = "sk-windows-ace-secret-123456789";
-    setKey(home, provider.id, secret);
-    grantWindowsAce(credentialsPath(home), ace);
-
-    // Either of these rights can re-grant read, so both must count as "readable".
-    const readers: Array<() => unknown> = [
-      () => readKey(home, provider.id),
-      () => describeKey(home, provider.id),
-    ];
-    for (const read of readers) {
-      let message = "";
-      assert.throws(
-        read,
-        (err: unknown) => {
-          message = err instanceof Error ? err.message : String(err);
-          return true;
-        },
-      );
-      assert.ok(/read access|icacls/i.test(message), `${ace}: ${message}`);
-      assert.ok(!message.includes(secret), `${ace}: the error never echoes the key`);
-    }
-  }
-});
-
-test("Windows: a read waits for the permissions check, which runs once per file version and refuses what a read refuses", { skip: !WINDOWS }, async () => {
-  const home = tmpHome("nexon-win-acl-wait-");
-  // No credentials file yet: nothing to verify, and nothing is refused.
-  await ensureCredentialsReadable(home);
-
-  const provider = saveProvider(home, {
-    name: "Wait For Check",
-    protocol: "openai-chat",
-    apiBase: "https://wait.example.test/v1",
-  });
-  const secret = "sk-wait-for-check-123456789";
-  setKey(home, provider.id, secret);
-  // A file version nobody has verified yet is what a start finds: touching it makes it one.
-  const file = credentialsPath(home);
-  const touched = new Date(Date.now() + 1000);
-  fs.utimesSync(file, touched, touched);
-
-  const first = ensureCredentialsReadable(home);
-  const second = ensureCredentialsReadable(home);
-  assert.strictEqual(second, first, "callers that arrive while one check runs wait on that check");
-  await first;
-  assert.equal(readKey(home, provider.id), secret);
-
-  grantWindowsAce(file, "*S-1-1-0:(R)");
-  await assert.rejects(
-    () => ensureCredentialsReadable(home, 60_000),
-    (err: unknown) => {
-      const message = err instanceof Error ? err.message : String(err);
-      return /read access to principals other than/.test(message) && !message.includes(secret);
-    },
-  );
-  // The read that follows the failed check says the same thing at once, without a second inspection.
   const started = Date.now();
-  assert.throws(() => readKey(home, provider.id), /read access to principals other than/);
-  assert.ok(Date.now() - started < 1000, "a refusal already given is not waited for again");
-});
-
-test("Windows: the permissions check still works when the app was started from PowerShell 7", { skip: !WINDOWS }, async () => {
-  // A terminal running PowerShell 7 passes its module path on to everything started from it.
-  // Windows PowerShell started with that path cannot load `Get-Acl`, which the app then reports as
-  // "could not verify its Windows permissions"; the check starts it without the variable instead.
-  const home = tmpHome("nexon-win-acl-ps7-");
-  const provider = saveProvider(home, {
-    name: "Started From PowerShell 7",
-    protocol: "openai-chat",
-    apiBase: "https://ps7.example.test/v1",
-  });
-  setKey(home, provider.id, "sk-ps7-module-path-123456789");
-  // A file version nobody has verified yet is what a start finds: touching it makes it one.
-  const file = credentialsPath(home);
-  const touched = new Date(Date.now() + 1000);
-  fs.utimesSync(file, touched, touched);
-
-  const before = process.env.PSModulePath;
-  process.env.PSModulePath = [
-    path.join(os.homedir(), "Documents", "PowerShell", "Modules"),
-    "C:\\Program Files\\PowerShell\\Modules",
-    "c:\\program files\\powershell\\7\\Modules",
-    "C:\\Program Files\\WindowsPowerShell\\Modules",
-    "C:\\WINDOWS\\system32\\WindowsPowerShell\\v1.0\\Modules",
-  ].join(";");
-  try {
-    await ensureCredentialsReadable(home, 60_000);
-    assert.equal(readKey(home, provider.id), "sk-ps7-module-path-123456789");
-  } finally {
-    if (before === undefined) delete process.env.PSModulePath;
-    else process.env.PSModulePath = before;
-  }
+  assert.equal(readKey(home, provider.id), secret, "the stored key is still readable");
+  assert.ok(Date.now() - started < 1000, "reading does not wait for PowerShell");
+  assert.ok(!String(describeKey(home, provider.id).masked ?? "").includes(secret), "the description never echoes the key");
 });
 
 test("a model keeps the reasoning levels and input types said for it, and refuses names it does not know", () => {

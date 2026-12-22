@@ -7,7 +7,6 @@
  * `websearch` reach the network; the five file tools stay inside the workdir.
  */
 
-import path from "node:path";
 import type { ContentPart } from "../types.js";
 import type { ToolDiff } from "../diff.js";
 import { sanitizeUrl } from "../trace.js";
@@ -23,6 +22,13 @@ import { FIND_TOOL, runFind } from "./find.js";
 import { MEMORY_TOOL, runMemory, type MemoryToolOutcome } from "./memory.js";
 import { SESSION_SEARCH_TOOL, runSessionSearch, type SessionSearchOptions, type SessionSearchOutcome } from "./session-search.js";
 import { SCHEDULE_TOOL, runScheduleTool, type ScheduleToolOptions, type ScheduleToolOutcome } from "./schedule.js";
+import {
+  SPACE_TOOL_DEFINITIONS, SPACE_TOOL_NAMES, runSpaceTool, type SpaceToolOptions,
+} from "./space.js";
+import {
+  COORDINATOR_TASK_TOOL_DEFINITIONS, COORDINATOR_TASK_TOOL_NAMES, runCoordinatorTaskTool,
+  type CoordinatorTaskToolOptions,
+} from "./coordinator.js";
 import { BROWSER_TOOL, runBrowser, type BrowserBridge, type BrowserOutcome } from "./browser.js";
 import { ASK_TOOL, runAsk, type AskHandler, type AskOutcome } from "./ask.js";
 import { RENDER_WIDGET_TOOL, runRenderWidget, type RenderWidgetOutcome, type RenderWidgetPayload } from "./render-widget.js";
@@ -48,6 +54,15 @@ export { FIND_TOOL, runFind } from "./find.js";
 export { MEMORY_TOOL, runMemory } from "./memory.js";
 export { SESSION_SEARCH_TOOL, runSessionSearch } from "./session-search.js";
 export { SCHEDULE_TOOL, runScheduleTool } from "./schedule.js";
+export {
+  SPACE_CONTEXT_READ_TOOL, SPACE_CONTEXT_WRITE_TOOL, SPACE_CREATE_TOOL, SPACE_GET_TOOL, SPACE_LIST_TOOL,
+  SPACE_TOOL_DEFINITIONS, SPACE_TOOL_NAMES, SPACE_UPDATE_TOOL, runSpaceTool,
+} from "./space.js";
+export type { SpaceToolOptions, SpaceToolOutcome } from "./space.js";
+export {
+  COORDINATOR_TASK_TOOL_DEFINITIONS, COORDINATOR_TASK_TOOL_NAMES, runCoordinatorTaskTool,
+} from "./coordinator.js";
+export type { CoordinatorTaskToolOptions, CoordinatorTaskToolOutcome } from "./coordinator.js";
 export { BROWSER_TOOL, runBrowser } from "./browser.js";
 export { ASK_TOOL, parseAskArgs, runAsk } from "./ask.js";
 export { MAX_WIDGET_HTML_BYTES, RENDER_WIDGET_TOOL, runRenderWidget } from "./render-widget.js";
@@ -102,7 +117,8 @@ export const BUILTIN_TOOL_DEFINITIONS: readonly unknown[] = [
  * `memory` when the folder is not trusted, so a model is never offered a tool that can only fail:
  * it would spend a turn on it. `sessionSearch` is enabled per caller (every conversation can read
  * a session the person named, while only the assistant browses across all of them); `schedule` is
- * off unless the caller asks for it, so only the assistant session carries it.
+ * off unless the caller asks for it, so only the assistant session carries it. `spaces` and
+ * `tasks` likewise add the workline and coordinator task tools only to the assistant conversation.
  * `browser` is left out when no desktop bridge is attached: every other caller (CLI, TUI, a
  * standalone service) would only be able to fail with it.
  */
@@ -111,12 +127,14 @@ export function builtinToolDefinitions(opts: {
   memory?: boolean;
   sessionSearch?: boolean;
   schedule?: boolean;
+  spaces?: boolean;
+  tasks?: boolean;
   browser?: boolean;
   computer?: boolean;
   ask?: boolean;
   renderWidget?: boolean;
 } = {}): unknown[] {
-  return BUILTIN_TOOL_DEFINITIONS.filter((definition) => {
+  const base = BUILTIN_TOOL_DEFINITIONS.filter((definition) => {
     const fn = definition && typeof definition === "object"
       ? (definition as { function?: { name?: unknown } }).function
       : undefined;
@@ -131,6 +149,11 @@ export function builtinToolDefinitions(opts: {
     if (fn?.name === "present_plan") return opts.renderWidget === true;
     return true;
   });
+  return [
+    ...base,
+    ...(opts.spaces === true ? SPACE_TOOL_DEFINITIONS : []),
+    ...(opts.tasks === true ? COORDINATOR_TASK_TOOL_DEFINITIONS : []),
+  ];
 }
 
 /** Whether a name belongs to a built-in tool. */
@@ -138,7 +161,12 @@ export function isBuiltinTool(name: string): boolean {
   return isFileTool(name) || name === "fetch" || name === "websearch" || name === "memory"
     || name === "session_search" || name === "schedule" || name === "browser" || name === "computer"
     || name === "ask" || name === "render_widget" || name === "present_plan"
-    || SSH_TOOL_NAMES.has(name);
+    || SSH_TOOL_NAMES.has(name) || SPACE_TOOL_NAMES.has(name) || COORDINATOR_TASK_TOOL_NAMES.has(name);
+}
+
+/** Whether a name is one of the assistant's coordinator tools (spaces or dispatched tasks). */
+export function isCoordinatorTool(name: string): boolean {
+  return SPACE_TOOL_NAMES.has(name) || COORDINATOR_TASK_TOOL_NAMES.has(name);
 }
 
 /** The model-facing name of one tool definition, or null for a shape we do not recognize. */
@@ -267,6 +295,41 @@ function redactArgs(name: string, args: unknown): unknown {
       ...(typeof args.requestApproval === "boolean" ? { requestApproval: args.requestApproval } : {}),
     };
   }
+  // The shared brief can be long; the card and journal carry its size and revision, not a second
+  // copy of the text.
+  if (name === "space_context_write") {
+    return { id: args.id, expected_revision: args.expected_revision, bytes: textBytes(args.content) };
+  }
+  if (name.startsWith("space_")) {
+    return {
+      ...(typeof args.id === "string" ? { id: args.id } : {}),
+      ...(typeof args.name === "string" ? { name: args.name.slice(0, 120) } : {}),
+    };
+  }
+  if (name === "task_create") {
+    return {
+      ...(typeof args.title === "string" ? { title: args.title.slice(0, 120) } : {}),
+      ...(typeof args.project === "string" ? { project: args.project } : {}),
+      ...(args.scratch === true ? { scratch: true } : {}),
+      ...(typeof args.space_id === "string" ? { space_id: args.space_id } : {}),
+      ...(Array.isArray(args.attachments)
+        ? { attachments: args.attachments.filter((row): row is string => typeof row === "string").map((row) => row.slice(0, 200)).slice(0, 20) }
+        : {}),
+      ...(typeof args.worktree === "boolean" ? { worktree: args.worktree } : {}),
+      ...(typeof args.model === "string" ? { model: args.model.slice(0, 200) } : {}),
+      ...(typeof args.provider_id === "string" ? { provider_id: args.provider_id.slice(0, 128) } : {}),
+      bytes: textBytes(args.brief),
+    };
+  }
+  if (name === "task_send") {
+    return {
+      ...(typeof args.task_id === "string" ? { task_id: args.task_id } : {}),
+      bytes: textBytes(args.message),
+    };
+  }
+  if (COORDINATOR_TASK_TOOL_NAMES.has(name)) {
+    return { ...(typeof args.task_id === "string" ? { task_id: args.task_id } : {}) };
+  }
   if (name !== "fetch") return args;
   // The card keeps the parameter's name: a fetch that carries data out under `?key=` has to be
   // visible to the person reading the card, even though the value itself never shows. A POST
@@ -295,6 +358,10 @@ export interface BuiltinToolOptions {
   sessionSearch?: SessionSearchOptions;
   /** The scheduler `schedule` drives, when this session has one. */
   schedule?: ScheduleToolOptions;
+  /** The home `space_*` reads and writes; absent outside the assistant conversation. */
+  space?: SpaceToolOptions;
+  /** Coordinator task tools; absent outside the assistant conversation. */
+  tasks?: CoordinatorTaskToolOptions;
   /** The desktop app's browser bridge, when this service was started by the desktop app. */
   browser?: { bridge: BrowserBridge | null; fetch?: typeof fetch; enabled?: boolean; target?: string };
   /**
@@ -312,11 +379,10 @@ export interface BuiltinToolOptions {
   renderWidget?: boolean;
 }
 
-/** One source a tool read, for the conversation's per-turn citation list: a URL or a local file path. */
+/** One external page a tool read, for the conversation's per-turn citation list. */
 export interface ToolSource {
   title: string;
-  url?: string;
-  path?: string;
+  url: string;
 }
 
 export interface BuiltinToolOutcome {
@@ -346,6 +412,20 @@ export async function runBuiltinTool(
   options: BuiltinToolOptions = {},
 ): Promise<BuiltinToolOutcome> {
   if (SSH_TOOL_NAMES.has(name)) return runSshTool(name, args, options.sshTargets ?? [], signal);
+  if (SPACE_TOOL_NAMES.has(name)) {
+    if (!options.space) {
+      return { ok: false, text: `[${name}] spaces are only available in the assistant conversation.` };
+    }
+    const outcome = runSpaceTool(name, args, options.space);
+    return { ok: outcome.ok, text: outcome.text };
+  }
+  if (COORDINATOR_TASK_TOOL_NAMES.has(name)) {
+    if (!options.tasks) {
+      return { ok: false, text: `[${name}] task tools are only available in the assistant conversation.` };
+    }
+    const outcome = runCoordinatorTaskTool(name, args, options.tasks);
+    return { ok: outcome.ok, text: outcome.text };
+  }
   // A session pointed at an SSH connection works on that host's files: the same five tools,
   // over SFTP and remote search instead of this disk. The gate above still judges the path.
   if (options.ssh?.target && (name === "read" || name === "write" || name === "edit" || name === "grep" || name === "find")) {
@@ -358,16 +438,9 @@ export async function runBuiltinTool(
   }
   if (name === "read") {
     if (!options.workdir) return missingWorkdir(name);
-    const outcome = runRead(args, { workdir: options.workdir, extraDirs: options.extraDirs, signal });
-    // A file the model opened is one of the turn's sources: normalize separators and leading `./`
-    // so `./notes.md` and `notes.md` deduplicate in the Citations list.
-    const rawPath = isRecord(args) && typeof args.path === "string" ? args.path.trim() : "";
-    const normalizedPath = rawPath
-      ? path.posix.normalize(rawPath.replace(/\\/g, "/")).replace(/^\.\//, "")
-      : "";
-    return outcome.ok && normalizedPath
-      ? { ...outcome, sources: [{ title: normalizedPath.slice(0, 200), path: normalizedPath.slice(0, 500) }] }
-      : outcome;
+    // A local file the model opened is working material, not an external source: the turn's
+    // source list is for pages the reader can open and check, so read returns no sources.
+    return runRead(args, { workdir: options.workdir, extraDirs: options.extraDirs, signal });
   }
   if (name === "write") {
     if (!options.workdir) return missingWorkdir(name);

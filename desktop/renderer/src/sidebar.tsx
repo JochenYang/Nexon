@@ -10,14 +10,12 @@ import {
   CalendarClock,
   Check,
   ChevronRight,
-  Circle,
   CircleAlert,
   Copy,
   Download,
   Folder,
   FolderMinus,
   FolderOpen,
-  FolderPlus,
   LoaderCircle,
   MessageSquare,
   MoreHorizontal,
@@ -49,13 +47,6 @@ import { MarqueeLabel } from "@/components/agents/ai-sidebar/marquee-label";
 import { ResourceMenuAction } from "@/components/agents/ai-sidebar/resource-menu-action";
 import { CitationList } from "@/components/agents/citations";
 import { Button } from "@/components/motion/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "@/components/motion/dropdown-menu";
 import { Input } from "@/components/motion/input";
 import {
   MorphPopover,
@@ -107,13 +98,8 @@ export interface SidebarProps {
   /** The width the sidebar was last dragged to, and where a new one goes. */
   width: number;
   onWidth: (next: number) => void;
-  /** A new task in a project, or in no project when `cwd` is null: the picker chooses. */
-  onNew: (cwd: string | null) => void;
-  /** Whether the project picker is open; the shortcut opens it as well. */
-  newTaskOpen: boolean;
-  onNewTaskOpen: (open: boolean) => void;
-  /** The folder a new task would start in now, marked in the picker. */
-  currentCwd: string;
+  /** A new task: `cwd` picks a project, `null` forces no project, omitted uses the recent project. */
+  onNew: (cwd?: string | null) => void;
   onSchedules: () => void;
   onAutomations: () => void;
   onAddProject: () => void;
@@ -144,7 +130,7 @@ type SessionVisualStatus = "approval" | "running" | "error" | "idle";
 interface SidebarFoldState {
   /** Projects explicitly folded by the user (`true` means collapsed; absent means expanded). */
   collapsedProjects: Record<string, boolean>;
-  categories: { projects: boolean; tasks: boolean };
+  categories: { projects: boolean; tasks: boolean; dispatched: boolean };
 }
 
 function loadFoldState(): SidebarFoldState {
@@ -167,6 +153,7 @@ function loadFoldState(): SidebarFoldState {
       categories: {
         projects: cats.projects !== false,
         tasks: tasksDefault ? false : cats.tasks === true,
+        dispatched: cats.dispatched !== false,
       },
     };
   };
@@ -174,12 +161,12 @@ function loadFoldState(): SidebarFoldState {
     return (
       extract(localStorage.getItem(SIDEBAR_FOLD_KEY), false)
       ?? extract(localStorage.getItem(LEGACY_SIDEBAR_FOLD_KEY), true)
-      ?? { collapsedProjects: {}, categories: { projects: true, tasks: false } }
+      ?? { collapsedProjects: {}, categories: { projects: true, tasks: false, dispatched: true } }
     );
   } catch {
     // Ignore damaged local state and start with projects expanded and tasks collapsed.
   }
-  return { collapsedProjects: {}, categories: { projects: true, tasks: false } };
+  return { collapsedProjects: {}, categories: { projects: true, tasks: false, dispatched: true } };
 }
 
 function saveFoldState(next: SidebarFoldState): void {
@@ -380,9 +367,6 @@ export function Sidebar({
   width,
   onWidth,
   onNew,
-  newTaskOpen,
-  onNewTaskOpen,
-  currentCwd,
   onSchedules,
   onAutomations,
   onAddProject,
@@ -400,20 +384,12 @@ export function Sidebar({
   const needle = search.trim().toLowerCase();
   const searching = needle.length > 0;
 
-  /** What the new-task picker filters its projects by; cleared whenever the picker opens. */
-  const [newTaskFilter, setNewTaskFilter] = useState("");
-  const pickerProjects = (overview?.projects ?? [])
-    .filter((project) => project.path !== null && !project.missing)
-    .filter((project) => {
-      const wanted = newTaskFilter.trim().toLowerCase();
-      return wanted === "" || project.name.toLowerCase().includes(wanted);
-    });
-
-  const { projects, tasks, tasksSummary, parentOf, taskIds } = useMemo(() => {
+  const { projects, tasks, dispatched, tasksSummary, parentOf, taskIds } = useMemo(() => {
     const parentOf = new Map<string, string>();
     const taskIds = new Set<string>();
     const projects: { id: string; group: ProjectGroup; sessions: SessionRow[]; summary: WorkspaceSummary }[] = [];
     const tasks: SessionRow[] = [];
+    const dispatched: SessionRow[] = [];
     let allTasks: SessionRow[] = [];
     // Workers stay right under their Lead in the list; a Worker whose Lead is not in the same
     // list (archived or filtered out) stays where it is instead of disappearing.
@@ -461,8 +437,13 @@ export function Sidebar({
       }
       const orderedTasks = withWorkers(tasks);
       tasks.splice(0, tasks.length, ...orderedTasks);
+      const delegatedHeading = t("dispatchedGroup").toLowerCase();
+      for (const row of listed(overview.dispatched ?? [])) {
+        if (needle && !row.title.toLowerCase().includes(needle) && !delegatedHeading.includes(needle)) continue;
+        dispatched.push(row);
+      }
     }
-    return { projects, tasks, tasksSummary: summarizeWorkspace(allTasks), parentOf, taskIds };
+    return { projects, tasks, dispatched, tasksSummary: summarizeWorkspace(allTasks), parentOf, taskIds };
   }, [overview, needle, t]);
 
   // Persistent fold state across reloads; newly seen workspaces default to expanded.
@@ -504,11 +485,19 @@ export function Sidebar({
       updateFold((current) => (current.categories.tasks
         ? current
         : { ...current, categories: { ...current.categories, tasks: true } }));
+      return;
     }
-  }, [sessionId, parentOf, taskIds, updateFold]);
+    if (dispatched.some((row) => row.id === sessionId)) {
+      lastAutoSession.current = sessionId;
+      updateFold((current) => (current.categories.dispatched
+        ? current
+        : { ...current, categories: { ...current.categories, dispatched: true } }));
+    }
+  }, [sessionId, parentOf, taskIds, dispatched, updateFold]);
 
   const projectsOpen = fold.categories.projects || searching;
   const tasksOpen = fold.categories.tasks || searching;
+  const dispatchedOpen = fold.categories.dispatched || searching;
   const isProjectOpen = useCallback(
     (id: string, count: number) => count > 0 && (searching || fold.collapsedProjects[id] !== true),
     [fold.collapsedProjects, searching],
@@ -558,13 +547,18 @@ export function Sidebar({
         }
       }
     }
+    if (dispatchedOpen) {
+      for (const row of dispatched) {
+        out.push({ id: row.id, kind: "session", parentId: null, hasChildren: false });
+      }
+    }
     if (tasksOpen) {
       for (const row of tasks) {
         out.push({ id: row.id, kind: "session", parentId: null, hasChildren: false });
       }
     }
     return out;
-  }, [projectsOpen, projects, isProjectOpen, tasksOpen, tasks]);
+  }, [projectsOpen, projects, isProjectOpen, dispatchedOpen, dispatched, tasksOpen, tasks]);
 
   const effectiveFocusedId =
     focusedId !== null && visibleNodes.some((node) => node.id === focusedId)
@@ -785,60 +779,11 @@ export function Sidebar({
               {t("assistantTitle")}
             </AnimatedSidebarMenuButton>
           </AnimatedSidebarMenuItem>
-          <DropdownMenu
-            open={newTaskOpen}
-            onOpenChange={(open) => {
-              if (open) setNewTaskFilter("");
-              onNewTaskOpen(open);
-            }}
-          >
-            <DropdownMenuTrigger>
-              <AnimatedSidebarMenuItem data-testid="nav-new">
-                <AnimatedSidebarMenuButton icon={<SquarePen className="size-icon-s" />}>
-                  {t("newTask")}
-                </AnimatedSidebarMenuButton>
-              </AnimatedSidebarMenuItem>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="start" className="w-64">
-              <div className="px-1 pb-1">
-                <Input
-                  data-testid="new-task-filter"
-                  value={newTaskFilter}
-                  onChange={setNewTaskFilter}
-                  placeholder={t("searchProjects")}
-                  aria-label={t("searchProjects")}
-                  leftIcon={<Search className="size-icon-xs" />}
-                  classNames={{ field: "h-7", input: "text-caption" }}
-                  onKeyDown={(event) => event.stopPropagation()}
-                />
-              </div>
-              <div className="max-h-64 overflow-y-auto" data-testid="new-task-projects">
-                {pickerProjects.map((project) => (
-                  <DropdownMenuItem
-                    key={project.path}
-                    data-testid={`new-task-project-${project.name}`}
-                    onSelect={() => onNew(project.path)}
-                  >
-                    <FolderOpen className="size-icon-s shrink-0" aria-hidden="true" />
-                    <span className="min-w-0 flex-1 truncate">{project.name}</span>
-                    {project.path === currentCwd ? <Check className="size-icon-s shrink-0" aria-hidden="true" /> : null}
-                  </DropdownMenuItem>
-                ))}
-                {pickerProjects.length === 0 ? (
-                  <p className="px-2 py-1.5 text-caption text-tertiary">{t("projectsNone")}</p>
-                ) : null}
-              </div>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem data-testid="new-task-create-project" onSelect={onAddProject}>
-                <FolderPlus className="size-icon-s shrink-0" aria-hidden="true" />
-                <span className="min-w-0 flex-1 truncate">{t("createProject")}</span>
-              </DropdownMenuItem>
-              <DropdownMenuItem data-testid="new-task-no-project" onSelect={() => onNew(null)}>
-                <Circle className="size-icon-s shrink-0" aria-hidden="true" />
-                <span className="min-w-0 flex-1 truncate">{t("workWithoutProject")}</span>
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
+          <AnimatedSidebarMenuItem data-testid="nav-new">
+            <AnimatedSidebarMenuButton icon={<SquarePen className="size-icon-s" />} onSelect={() => onNew()}>
+              {t("newTask")}
+            </AnimatedSidebarMenuButton>
+          </AnimatedSidebarMenuItem>
           <AnimatedSidebarMenuItem data-testid="nav-schedules">
             <AnimatedSidebarMenuButton icon={<CalendarClock className="size-icon-s" />} isActive={schedulesOpen} onSelect={onSchedules}>
               {t("scheduledTasks")}
@@ -995,6 +940,37 @@ export function Sidebar({
               </AgentDisclosure>
             </AnimatedSidebarGroupContent>
           </AnimatedSidebarGroup>
+
+          {dispatched.length > 0 ? (
+            <AnimatedSidebarGroup
+              data-testid="sidebar-dispatched"
+              className={cn(
+                !searching && "relative shrink-0 border-t border-sidebar-border/80 bg-sidebar px-3 py-1.5",
+                !searching && dispatchedOpen && "flex min-h-0 flex-col",
+              )}
+            >
+              <CategoryHeading
+                label={t("dispatchedGroup")}
+                open={dispatchedOpen}
+                onToggle={() => {
+                  if (!searching) {
+                    updateFold((current) => ({
+                      ...current,
+                      categories: { ...current.categories, dispatched: !current.categories.dispatched },
+                    }));
+                  }
+                }}
+                testId="sidebar-category-dispatched"
+              />
+              <AnimatedSidebarGroupContent className={cn(!searching && dispatchedOpen && "scrollbar-visible min-h-0 overflow-y-auto overflow-x-hidden")}>
+                <AgentDisclosure open={dispatchedOpen}>
+                  <div className="flex min-w-0 flex-col gap-0.5">
+                    {dispatched.map((row) => renderSessionRow(row, 1, null))}
+                  </div>
+                </AgentDisclosure>
+              </AnimatedSidebarGroupContent>
+            </AnimatedSidebarGroup>
+          ) : null}
 
           {(!searching || tasks.length > 0) && (
             <AnimatedSidebarGroup

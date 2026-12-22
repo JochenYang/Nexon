@@ -5,43 +5,35 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
-import { assertFileRestricted, fileRestrictedWithin } from "../src/providers/store.js";
+import { assertFileRestricted } from "../src/providers/store.js";
 import { readWebRecord, writeWebRecord } from "../src/web.js";
 
 /**
- * `web.json` carries the local service token. It must be written with its final ACL before the
- * token exists, and a record whose permissions cannot be proven must not be reused.
+ * `web.json` carries the local service token. It must be written with its final permissions
+ * before the token exists, and POSIX refuses a record other users can read. Windows applies the
+ * DACL at write time and reuses the record without starting a shell to inspect its ACL.
  */
 
 function tempDir(prefix = "nexon-web-"): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-/** Make a file readable by other accounts, so the ACL check has something to refuse. */
+/** Make a file readable by other POSIX users. */
 function loosen(file: string): void {
-  if (process.platform !== "win32") {
-    fs.chmodSync(file, 0o644);
-    return;
-  }
-  const run = spawnSync("icacls.exe", [file, "/grant", "*S-1-1-0:(R)"], {
-    encoding: "utf8", windowsHide: true, timeout: 20_000,
-  });
-  assert.equal(run.status, 0, `could not loosen the test file: ${run.stderr}`);
+  if (process.platform === "win32") return;
+  fs.chmodSync(file, 0o644);
 }
 
-test("writeWebRecord: the record is protected and readable back", async () => {
+test("writeWebRecord: the record is protected and readable back", () => {
   const home = tempDir();
   try {
     writeWebRecord(home, "http://127.0.0.1:1234/?token=secret");
     const file = path.join(home, "web.json");
     assert.equal(fs.existsSync(file), true);
-    // A file with a token must pass the same check the reader applies.
     assertFileRestricted(file);
     const read = readWebRecord(home);
     assert.equal(read.warning, null);
     assert.equal(read.record?.url, "http://127.0.0.1:1234/?token=secret");
-    // The writer protected it in this process, so the bounded check needs no inspection at all.
-    assert.equal(await fileRestrictedWithin(file, 0), true);
     assert.deepEqual(
       fs.readdirSync(home).filter((name) => name.endsWith(".tmp")),
       [],
@@ -76,6 +68,7 @@ test("writeWebRecord: does not tighten or rewrite the home directory's own permi
       writeWebRecord(home, "http://127.0.0.1:1234/?token=secret");
       assert.equal(fs.statSync(home).mode & 0o777, 0o755, "the home directory mode is unchanged");
       assert.equal(fs.statSync(file).mode & 0o777, 0o600, "the record itself stays private");
+      assertFileRestricted(file);
     }
   } finally {
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
@@ -90,7 +83,7 @@ test("writeWebRecord: the write path no longer treats the home folder as a priva
   assert.match(body, /withFileLock\(file,/, "the record write still serializes on the record lock");
 });
 
-test("readWebRecord: a record other accounts can read is not reused", () => {
+test("readWebRecord: on POSIX a record other users can read is not reused", { skip: process.platform === "win32" }, () => {
   const home = tempDir();
   try {
     const file = path.join(home, "web.json");
@@ -108,52 +101,32 @@ test("readWebRecord: a record other accounts can read is not reused", () => {
   }
 });
 
+test("readWebRecord: on Windows a loosened ACL does not block a record and starts no shell", { skip: process.platform !== "win32" }, () => {
+  const home = tempDir();
+  try {
+    const file = path.join(home, "web.json");
+    writeWebRecord(home, "http://127.0.0.1:1234/?token=secret");
+    const loosened = spawnSync("icacls.exe", [file, "/grant", "*S-1-1-0:(R)"], {
+      encoding: "utf8", windowsHide: true, timeout: 20_000,
+    });
+    assert.equal(loosened.status, 0, `could not loosen the test file: ${loosened.stderr}`);
+
+    const started = Date.now();
+    const read = readWebRecord(home);
+    assert.ok(Date.now() - started < 1000, "reading the record does not start PowerShell");
+    assert.equal(read.warning, null);
+    assert.equal(read.record?.url, "http://127.0.0.1:1234/?token=secret");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
 test("readWebRecord: a missing or malformed file is simply not a record", () => {
   const home = tempDir();
   try {
     assert.deepEqual(readWebRecord(home), { record: null, warning: null });
     fs.writeFileSync(path.join(home, "web.json"), "{ truncated", "utf8");
     assert.deepEqual(readWebRecord(home), { record: null, warning: null });
-  } finally {
-    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-  }
-});
-
-/** Restrict a file the way the service does, without going through the code under test. */
-function tighten(file: string): void {
-  if (process.platform !== "win32") {
-    fs.chmodSync(file, 0o600);
-    return;
-  }
-  // Named by full path: a Git Bash PATH puts an MSYS `whoami` first, and it prints no SID.
-  const system32 = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32");
-  const whoami = spawnSync(path.join(system32, "whoami.exe"), ["/user", "/fo", "csv", "/nh"], {
-    encoding: "utf8", windowsHide: true,
-  });
-  const sid = /S-1-\d+(?:-\d+)+/.exec(whoami.stdout ?? "")?.[0];
-  assert.ok(sid, "could not read the current account's SID");
-  const run = spawnSync(path.join(system32, "icacls.exe"), [
-    file, "/inheritance:r", "/grant:r", `*${sid}:(F)`, "*S-1-5-18:(F)", "*S-1-5-32-544:(F)",
-  ], { encoding: "utf8", windowsHide: true, timeout: 20_000 });
-  assert.equal(run.status, 0, `could not tighten the test file: ${run.stderr}`);
-}
-
-test("fileRestrictedWithin: proven within the budget, refused once loose, and never waited for", async () => {
-  const home = tempDir();
-  try {
-    const file = path.join(home, "web.json");
-    fs.writeFileSync(file, "{}", "utf8");
-    tighten(file);
-    // The desktop's startup handshake calls this with a deadline: a budget that is already spent
-    // answers "not proven" at once instead of blocking on the inspection.
-    const started = Date.now();
-    assert.equal(await fileRestrictedWithin(file, 0), false);
-    assert.ok(Date.now() - started < 2_000, "an expired budget must not wait for PowerShell");
-    assert.equal(await fileRestrictedWithin(file, 60_000), true, "a protected file is proven by inspection");
-    assert.equal(await fileRestrictedWithin(file, 0), true, "a proven file version is remembered");
-
-    loosen(file);
-    assert.equal(await fileRestrictedWithin(file, 60_000), false, "a loosened file is not proven");
   } finally {
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }

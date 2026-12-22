@@ -8,7 +8,6 @@ import { nexonHome, withFileLock } from "./session.js";
 import {
   assertFileRestricted,
   atomicWriteJson,
-  fileRestrictedWithin,
 } from "./providers/store.js";
 
 const webFile = (home: string) => path.join(home, "web.json");
@@ -41,7 +40,7 @@ export function isSameDaemonInstance(
 
 export interface WebRead {
   record: WebRecord | null;
-  /** Why an existing record was not reused (its permissions could not be verified). */
+  /** Why an existing record was not reused. Kept for the handshake callers; normally null. */
   warning: string | null;
 }
 
@@ -71,11 +70,10 @@ function storedRecord(home: string): WebRecord | null {
   }
 }
 
-/** The record once its permissions are proven, or the reason it must not be used. */
+/** The record once its POSIX mode is proven; Windows relies on the mode applied at write time. */
 function verifiedRecord(home: string, record: WebRecord | null): WebRead {
   if (!record) return { record: null, warning: null };
   const file = webFile(home);
-  // The address carries the token, so a record whose permissions cannot be proven is not reused.
   try {
     assertFileRestricted(file);
   } catch (err) {
@@ -87,7 +85,7 @@ function verifiedRecord(home: string, record: WebRecord | null): WebRead {
   return { record, warning: null };
 }
 
-/** Read `web.json`, refusing a record whose permissions cannot be proven. Exported for tests. */
+/** Read `web.json`, refusing a POSIX record whose permissions are too open. Exported for tests. */
 export function readWebRecord(home: string): WebRead {
   return verifiedRecord(home, storedRecord(home));
 }
@@ -166,18 +164,9 @@ interface Background {
 }
 
 /**
- * How long the handshake waits for the permission inspection of a record left by an earlier run.
- * Past it the record is not reused and a fresh daemon is started instead: slower, but it always
- * starts. PowerShell takes about a second on an idle machine and several on a busy one; a budget
- * that a loaded machine can miss turns one healthy service into two, and the abandoned one keeps
- * running. Eight seconds still leaves the desktop's own 45-second start-up bound untouched.
- */
-const INSPECT_BUDGET_MS = 8_000;
-
-/**
  * Whether a service of this kind answers at the record's origin. The probe carries no token: the
- * token is only sent once the record's permissions are proven, so a record somebody rewrote cannot
- * use this handshake to collect it.
+ * token is only sent after the record's POSIX mode is checked and a service has answered there,
+ * so a record somebody rewrote cannot use the handshake to collect it.
  */
 async function listening(record: WebRecord): Promise<boolean> {
   try {
@@ -192,21 +181,18 @@ async function listening(record: WebRecord): Promise<boolean> {
 }
 
 /**
- * A record left by an earlier run, once it is known to be served and its permissions are proven, or
- * the reason it must not be used. The inspection starts PowerShell, which takes about a second on
- * an idle machine and far longer on a loaded one; it runs only for a service that already answered,
- * and the wait for it is bounded. An earlier version ran it synchronously on every 200 ms poll, and
- * a loaded machine turned every desktop start into a 45-second timeout.
+ * A record left by an earlier run, once a service answers at its address. The record's POSIX mode
+ * is checked cheaply; Windows does not start a shell to re-inspect its ACL on reuse.
  */
 async function reusable(home: string, record: WebRecord | null): Promise<WebRead & { stale?: boolean }> {
   if (!record || !(await listening(record))) return { record: null, warning: null };
   const file = webFile(home);
-  // The address carries the token, so a record left behind is reused only once its permissions are proven.
-  if (!(await fileRestrictedWithin(file, INSPECT_BUDGET_MS))) {
+  try {
+    assertFileRestricted(file);
+  } catch (err) {
     return {
       record: null,
-      warning: `nexon web: not reusing ${file}: its permissions could not be verified within `
-        + `${INSPECT_BUDGET_MS / 1000} seconds; starting a new service instead.`,
+      warning: `nexon web: not reusing ${file}: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
   const status = await alive(record);

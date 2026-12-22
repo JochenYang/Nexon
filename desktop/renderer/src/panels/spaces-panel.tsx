@@ -10,6 +10,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { FolderKanban, Plus } from "lucide-react";
 import { api, type SpaceArtifact, type SpaceBundle, type SpaceView } from "../api";
+import { parseSpaceBrief } from "../lib/space-brief";
 import { Button } from "@/components/motion/button";
 import { Input } from "@/components/motion/input";
 import { Textarea } from "@/components/motion/textarea";
@@ -124,6 +125,7 @@ export function SpacesPanel() {
   };
 
   if (!loaded) return null;
+  const brief = bundle ? parseSpaceBrief(bundle.context.content) : null;
   return (
     <div className="flex flex-col gap-3" data-testid="spaces-panel">
       {error ? <PanelError message={error} onRetry={() => void refresh()} /> : null}
@@ -205,6 +207,23 @@ export function SpacesPanel() {
                   </ul>
                 )}
               </div>
+
+              {brief && (brief.progress || brief.advice) ? (
+                <div className="flex flex-col gap-2 rounded-md border border-border bg-card p-2" data-testid="space-brief">
+                  {brief.progress ? (
+                    <div data-testid="space-brief-progress">
+                      <p className="mb-0.5 text-caption font-medium text-foreground">{t("spacesBriefProgress")}</p>
+                      <p className="whitespace-pre-wrap break-words text-caption text-muted-foreground">{brief.progress}</p>
+                    </div>
+                  ) : null}
+                  {brief.advice ? (
+                    <div data-testid="space-brief-advice">
+                      <p className="mb-0.5 text-caption font-medium text-foreground">{t("spacesBriefAdvice")}</p>
+                      <p className="whitespace-pre-wrap break-words text-caption text-muted-foreground">{brief.advice}</p>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
 
               <div>
                 <div className="mb-1 flex items-center justify-between gap-2">

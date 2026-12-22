@@ -6,7 +6,9 @@
  * `env:NAME`). Secrets live in `<home>/credentials.json`, written atomically
  * with mode 0600 inside a 0700 directory on POSIX, and with an explicit DACL on
  * Windows (inheritance removed; only the current account, SYSTEM and
- * Administrators). An over-permissive credentials file is refused on read.
+ * Administrators). The write path is where those restrictions are applied;
+ * reads do not inspect Windows permissions, so opening a conversation never
+ * starts a shell or waits on a permission check.
  *
  * The functions that return a secret are `readKey`, `readSearchKey`, and
  * `readSearchEngineKeys`. Every other surface (list/get/export/describe, and
@@ -14,7 +16,7 @@
  * message ever echoes a key.
  */
 
-import { execFile, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -146,21 +148,6 @@ const MAX_ENV_NAME_CHARS = 128;
 
 const SYSTEM_SID = "S-1-5-18";
 const ADMINISTRATORS_SID = "S-1-5-32-544";
-/**
- * Rights that grant reading: ReadData, ReadEA, ReadAttributes, ReadPermissions,
- * GenericAll, plus WRITE_DAC/WRITE_OWNER (either can re-grant read) and
- * GENERIC_READ. Unsigned, because the high bit must not be lost to int32.
- */
-const READ_RIGHTS_MASK = (
-  0x1 | 0x8 | 0x80 | 0x20000 | 0x40000 | 0x80000 | 0x10000000 | 0x80000000
-) >>> 0;
-const READ_RIGHTS_BIG = BigInt(READ_RIGHTS_MASK);
-
-function grantsRead(rights: number): boolean {
-  if (!Number.isFinite(rights)) return false;
-  const normalized = rights < 0 ? rights >>> 0 : Math.trunc(rights);
-  return (BigInt(normalized) & READ_RIGHTS_BIG) !== 0n;
-}
 
 export function providersPath(home: string): string {
   return path.join(home, "providers.json");
@@ -276,54 +263,23 @@ function assertPosixPrivateDirectory(dir: string, stat: fs.Stats): void {
 }
 
 /**
- * Refuse a directory other accounts can read or write. On Windows the existing DACL check is
- * reused; on POSIX the mode must be 0700 and the owner must be the current user. The message
- * names the path and the command that fixes it. Always inspects fresh, so a caller can prove a
- * directory after it was changed.
+ * Refuse a directory other accounts can read or write. POSIX checks mode and ownership; Windows
+ * applies its explicit DACL on write, not here. The message names the path and the command that
+ * fixes it. Always inspects fresh, so a caller can prove a directory after it was changed.
  */
 export function assertPrivateDirectory(dir: string): void {
   const stat = fs.lstatSync(dir);
   assertDirectoryShape(dir, stat);
-  if (process.platform === "win32") {
-    assertWindowsCredentialsAcl(dir);
-    return;
-  }
+  if (process.platform === "win32") return;
   assertPosixPrivateDirectory(dir, stat);
 }
 
-/**
- * Windows directories verified or secured by this process. The DACL inspection starts PowerShell
- * (seconds on a busy machine) and directory mtimes change on every entry written beside the
- * credential, so the proof is remembered per path rather than per directory stat.
- */
+/** Windows directories already tightened by this process, so repeated writes do not re-run icacls. */
 const windowsPrivateDirectories = new Set<string>();
 
 function secureWindowsDirectory(dir: string): void {
-  try {
-    secureWindowsAcl(dir, { reset: true });
-  } catch (err) {
-    // Another process may have been tightening the same directory at the same time. Accept only
-    // when the DACL now proves private; otherwise the original failure is the actionable one.
-    try {
-      assertWindowsCredentialsAcl(dir);
-    } catch {
-      throw err;
-    }
-  }
+  secureWindowsAcl(dir, { reset: true });
   windowsPrivateDirectories.add(dir);
-}
-
-/** The read path: on Windows a directory already proven this run is not inspected again. */
-function assertPrivateDirectoryForRead(dir: string): void {
-  const stat = fs.lstatSync(dir);
-  assertDirectoryShape(dir, stat);
-  if (process.platform === "win32") {
-    if (windowsPrivateDirectories.has(dir)) return;
-    assertWindowsCredentialsAcl(dir);
-    windowsPrivateDirectories.add(dir);
-    return;
-  }
-  assertPosixPrivateDirectory(dir, stat);
 }
 
 /**
@@ -375,23 +331,13 @@ export function withPrivateFileLock<T>(file: string, fn: () => T): T {
   return withFileLock(file, fn);
 }
 
-/** The file-side half of the permission checks, shared by the credential reader. */
+/** The file-side half of the permission checks: shape only on read; POSIX mode/owner still apply. */
 function assertCredentialsFile(file: string, stat: fs.Stats): void {
   if (stat.isSymbolicLink()) {
     throw new Error(`Refusing to read ${file}: it is a symbolic link; credentials must be a regular file.`);
   }
   if (!stat.isFile()) throw new Error(`Refusing to read ${file}: it is not a regular file.`);
-
-  if (process.platform === "win32") {
-    const signature = statSignature(stat);
-    if (aclVerified.get(file) !== signature) {
-      const refusal = aclRefused.get(file);
-      if (refusal?.signature === signature) throw refusal.error;
-      assertWindowsCredentialsAcl(file);
-      aclVerified.set(file, signature);
-    }
-    return;
-  }
+  if (process.platform === "win32") return;
 
   assertCredentialsMode(file, stat.mode);
   const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
@@ -413,51 +359,11 @@ function systemPath(...parts: string[]): string {
   return fs.existsSync(candidate) ? candidate : parts[parts.length - 1];
 }
 
-function psQuote(value: string): string {
-  return "'" + value.replace(/'/g, "''") + "'";
-}
-
 let cachedUserSid: string | undefined;
-
-/** Windows PowerShell, wherever it is on this machine. */
-function windowsPowerShell(): string {
-  return systemPath("WindowsPowerShell", "v1.0", "powershell.exe");
-}
-
-/**
- * Windows PowerShell started with the one module path that can be trusted: its own. Started with
- * the module path of PowerShell 7 in its environment, as it is when the app was launched from that
- * shell, it finds that shell's copy of a module first and cannot load it, so `Get-Acl` fails.
- * Started without the variable it would also look in the person's own documents folder, where
- * anything could stand in for a command the permission check relies on. Whatever spelling of the
- * variable the environment already holds is replaced.
- */
-function windowsPowerShellOptions(timeout: number): { encoding: "utf8"; windowsHide: true; env: NodeJS.ProcessEnv; timeout: number } {
-  const env: NodeJS.ProcessEnv = {};
-  for (const [name, value] of Object.entries(process.env)) {
-    if (name.toLowerCase() !== "psmodulepath") env[name] = value;
-  }
-  env.PSModulePath = systemPath("WindowsPowerShell", "v1.0", "Modules");
-  return { encoding: "utf8", windowsHide: true, env, timeout };
-}
-
-/**
- * The arguments for one command. Its output is asked for in UTF-8 first, so that an error the shell
- * reports on the way is readable whatever encoding the console uses.
- */
-function windowsPowerShellArgs(command: string): string[] {
-  return [
-    "-NoProfile",
-    "-NonInteractive",
-    "-Command",
-    `try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}; ${command}`,
-  ];
-}
 
 /** The current account's SID. Uses the SID, never a localized account name. */
 function currentWindowsUserSid(): string {
   if (cachedUserSid !== undefined) return cachedUserSid;
-
   const whoami = spawnSync(systemPath("whoami.exe"), ["/user", "/fo", "csv", "/nh"], {
     encoding: "utf8",
     windowsHide: true,
@@ -465,22 +371,10 @@ function currentWindowsUserSid(): string {
   });
   const fromWhoami =
     !whoami.error && whoami.status === 0 ? /S-1-\d+(?:-\d+)+/.exec(whoami.stdout ?? "") : null;
-  if (fromWhoami) {
-    cachedUserSid = fromWhoami[0];
-    return cachedUserSid;
-  }
-
-  const powershell = spawnSync(windowsPowerShell(), windowsPowerShellArgs(
-    "[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
-  ), windowsPowerShellOptions(20_000));
-  const fromPwsh =
-    !powershell.error && powershell.status === 0
-      ? /S-1-\d+(?:-\d+)+/.exec(powershell.stdout ?? "")
-      : null;
-  if (!fromPwsh) {
+  if (!fromWhoami) {
     throw new Error("Could not determine the current Windows user SID; refusing to touch credentials.");
   }
-  cachedUserSid = fromPwsh[0];
+  cachedUserSid = fromWhoami[0];
   return cachedUserSid;
 }
 
@@ -538,237 +432,17 @@ export function restrictFileToCurrentUser(file: string, mode = FILE_MODE): void 
   fs.chmodSync(file, mode);
 }
 
-const aclVerified = new Map<string, string>();
-function statSignature(stat: fs.Stats): string {
-  // Any DACL change on NTFS updates the change time, so this invalidates the
-  // cached verification when an ACE is added or removed externally.
-  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
-}
-
-/** A file that was looked at and found open to another account. Marked so that it alone is remembered. */
-function insecureAclError(file: string, userSid: string): Error {
-  return Object.assign(
-    new Error(
-      `Refusing to read ${file}: it grants read access to principals other than this account, `
-        + `SYSTEM or Administrators. Restrict it with: `
-        + `icacls "${file}" /inheritance:r /grant:r "*${userSid}:(F)" `
-        + `"*${SYSTEM_SID}:(F)" "*${ADMINISTRATORS_SID}:(F)"`,
-    ),
-    { kind: "insecure-acl" as const },
-  );
-}
-
-function unverifiableAclError(file: string, detail: string): Error {
-  return new Error(
-    `Refusing to read ${file}: could not verify its Windows permissions` +
-      (detail === "" ? "" : ` (${detail})`) +
-      ". It must be readable only by this account, SYSTEM and Administrators.",
-  );
-}
+/* -------------------------------------------------------------------------- */
+/* file permissions (write path only)                                          */
+/* -------------------------------------------------------------------------- */
 
 /**
- * Why an inspection answered nothing usable: it was stopped for running out of time (reported by
- * its signal, not by a code), could not start, exited without an answer and said why, or printed
- * nothing. What the shell said is passed on in its first line, the one a person can read; the
- * lines after it only say where in the script it happened and how the shell classifies it. The
- * command it was asked to run is not passed on, since it is long and says nothing to act on. The
- * shell's output names the file at most, never what it holds.
- */
-function inspectionFailure(
-  error: { code?: unknown; message: string; killed?: boolean; signal?: string | null } | undefined,
-  status: number | null,
-  stderr: string,
-): string {
-  let said = "";
-  for (const raw of stderr.split(/\r?\n/)) {
-    const line = raw.trim();
-    if (line === "" || /^[+|~]/.test(line) || /^(at |in |categoryinfo|fullyqualifiederrorid)/i.test(line)) continue;
-    said = line.replace(/\s+/g, " ").slice(0, 200);
-    break;
-  }
-  if (error) {
-    if (error.killed || error.signal) return "it did not finish in time";
-    if (said !== "") return `the inspection failed: ${said}`;
-    if (typeof error.code === "string" && error.code !== "") return error.code;
-    return "the inspection could not run";
-  }
-  if (status !== 0) {
-    return said === "" ? `the inspection exited with status ${status}` : `the inspection exited with status ${status}: ${said}`;
-  }
-  return "the inspection printed nothing";
-}
-
-/** The PowerShell that lists a file's ACEs as `sid|type|rights`, one per line. */
-function aclInspectionScript(file: string): string {
-  return [
-    "$ErrorActionPreference = 'Stop';",
-    `$acl = Get-Acl -LiteralPath ${psQuote(file)};`,
-    "$acl.Access | ForEach-Object {",
-    "$sid = $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value;",
-    "Write-Output ($sid + '|' + [int]$_.AccessControlType + '|' + [int]$_.FileSystemRights)",
-    "}",
-  ].join(" ");
-}
-
-/**
- * Refuse an inspection that shows a principal other than the current user, SYSTEM or Administrators
- * with read access. Deny ACEs do not grant anything. An inspection that listed nothing proves
- * nothing either, and says so with what it did print.
- */
-function refuseInsecureAcl(file: string, userSid: string, stdout: string): void {
-  let seen = 0;
-  for (const rawLine of stdout.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (line === "") continue;
-    const [sid, type, rightsText] = line.split("|");
-    if (sid === undefined || type === undefined || rightsText === undefined) continue;
-    seen++;
-    if (type !== "0") continue; // 0 = Allow; a Deny ACE never grants.
-    if (sid === userSid || sid === SYSTEM_SID || sid === ADMINISTRATORS_SID) continue;
-    const rights = Number(rightsText);
-    if (!Number.isFinite(rights)) continue;
-    if (grantsRead(rights)) throw insecureAclError(file, userSid);
-  }
-  if (seen === 0) {
-    const printed = stdout.replace(/\s+/g, " ").trim().slice(0, 200);
-    throw unverifiableAclError(file, printed === "" ? "the inspection printed nothing" : `the inspection printed: ${printed}`);
-  }
-}
-
-/**
- * Inspect the DACL and refuse the file when another account can read it. This holds the event loop
- * for as long as the inspection takes — about a second on an idle machine, far longer while the
- * desktop is starting — so a request that reads credentials waits for `ensureCredentialsReadable`
- * first, and finds the answer remembered here.
- */
-function assertWindowsCredentialsAcl(file: string): void {
-  const userSid = currentWindowsUserSid();
-  const result = spawnSync(
-    windowsPowerShell(),
-    windowsPowerShellArgs(aclInspectionScript(file)),
-    windowsPowerShellOptions(20_000),
-  );
-  if (result.error || result.status !== 0) {
-    throw unverifiableAclError(file, inspectionFailure(result.error, result.status, result.stderr ?? ""));
-  }
-  refuseInsecureAcl(file, userSid, result.stdout ?? "");
-}
-
-const ensuring = new Map<string, Promise<void>>();
-/**
- * The refusal a waiting check gave for one version of the file, by file. The read that follows
- * reports it at once, instead of starting an inspection of its own and waiting through its
- * timeout a second time.
- */
-const aclRefused = new Map<string, { signature: string; error: Error }>();
-/** How many times an inspection that ran out of time is tried again before its failure stands. */
-const INSPECTION_ATTEMPTS = 3;
-
-/**
- * One inspection. An answer that the file itself is open to another account is marked as such,
- * so that it is never tried again; anything else is the inspection failing, not a verdict.
- */
-function inspectOnce(file: string, signature: string, budgetMs: number): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    let userSid: string;
-    try {
-      userSid = currentWindowsUserSid();
-    } catch (error) {
-      reject(error);
-      return;
-    }
-    execFile(
-      windowsPowerShell(),
-      windowsPowerShellArgs(aclInspectionScript(file)),
-      windowsPowerShellOptions(budgetMs),
-      (error, stdout, stderr) => {
-        if (error) {
-          // Not remembered as a refusal of the file: the inspection itself failed — most often by
-          // running out of time on a busy machine — and the next read inspects the file again.
-          reject(unverifiableAclError(file, inspectionFailure(error ?? undefined, null, stderr ?? "")));
-          return;
-        }
-        try {
-          refuseInsecureAcl(file, userSid, stdout ?? "");
-        } catch (refused) {
-          // Only a file that was looked at and found open to another account is refused from now
-          // on, for as long as it stays as it is. An answer that could not be read is not that.
-          if ((refused as { kind?: unknown } | null)?.kind === "insecure-acl") {
-            aclRefused.set(file, { signature, error: refused as Error });
-          }
-          reject(refused);
-          return;
-        }
-        // A file that changed while it was inspected was not proven for what it holds now; the
-        // next read inspects that version instead.
-        try {
-          const after = statSignature(fs.lstatSync(file));
-          if (after === signature) aclVerified.set(file, after);
-        } catch {
-          // It is gone; nothing to remember.
-        }
-        resolve();
-      },
-    );
-  });
-}
-
-/**
- * An inspection that is tried again when it fails without reaching a verdict. Starting the app
- * loads the machine, and the shell that lists a file's permissions is slow to come up, or fails
- * to start, exactly then; the next attempt usually finds it free. A verdict about the file stands
- * at once.
- */
-async function inspectWithPatience(file: string, signature: string, budgetMs: number): Promise<void> {
-  for (let attempt = 1; ; attempt += 1) {
-    try {
-      return await inspectOnce(file, signature, budgetMs);
-    } catch (error) {
-      const verdict = (error as { kind?: unknown } | null)?.kind === "insecure-acl";
-      if (verdict || attempt >= INSPECTION_ATTEMPTS) throw error;
-    }
-  }
-}
-
-/**
- * Verify the credentials file's permissions without holding the event loop, so that the first read
- * after a start does not depend on how busy the machine is at that moment. Concurrent callers share
- * one inspection; the reads that follow find its answer remembered for that version of the file.
- * An inspection that fails, or does not finish within `budgetMs`, is refused with the reason.
- */
-export function ensureCredentialsReadable(home: string, budgetMs = 30_000): Promise<void> {
-  if (process.platform !== "win32") return Promise.resolve();
-  const file = credentialsPath(home);
-  let signature: string;
-  try {
-    const stat = fs.lstatSync(file);
-    // Gone, or not a regular file: `readCredentials` reports that in its own words.
-    if (!stat.isFile()) return Promise.resolve();
-    signature = statSignature(stat);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return Promise.resolve();
-    throw error;
-  }
-  if (aclVerified.get(file) === signature) return Promise.resolve();
-
-  const running = ensuring.get(file);
-  if (running) return running;
-  const inspection = inspectWithPatience(file, signature, budgetMs).finally(() => {
-    ensuring.delete(file);
-  });
-  ensuring.set(file, inspection);
-  return inspection;
-}
-
-/**
- * Refuse a file that other accounts can read. Used before reusing a file that carries a secret
- * (the web service token): on Windows the DACL is inspected, on POSIX the mode bits.
+ * Refuse a file that other POSIX users can read. Used before reusing a file that carries a secret
+ * (the web service token): mode bits are a cheap stat. Windows relies on the DACL applied when
+ * the file was written and does not start a shell to re-inspect it.
  */
 export function assertFileRestricted(file: string): void {
-  if (process.platform === "win32") {
-    assertWindowsCredentialsAcl(file);
-    return;
-  }
+  if (process.platform === "win32") return;
   const mode = fs.statSync(file).mode & 0o777;
   if ((mode & 0o077) !== 0) {
     throw new Error(
@@ -776,84 +450,6 @@ export function assertFileRestricted(file: string): void {
         `Restrict it with: chmod 600 "${file}"`,
     );
   }
-}
-
-/**
- * Whether `file` is restricted, answered within `budgetMs` — or `false` when the inspection did
- * not finish in time. The desktop's startup handshake asks this before reusing a record: the
- * inspection starts PowerShell (about a second on an idle machine, far longer on a loaded one), and
- * a caller with a deadline must never wait on it. An inspection that proves out is remembered for
- * that file version, so the handshake pays for it at most once.
- */
-export function fileRestrictedWithin(file: string, budgetMs: number): Promise<boolean> {
-  if (process.platform !== "win32") {
-    try {
-      assertFileRestricted(file);
-    } catch {
-      return Promise.resolve(false);
-    }
-    return Promise.resolve(true);
-  }
-  let before: string;
-  try {
-    before = statSignature(fs.statSync(file));
-  } catch {
-    return Promise.resolve(false);
-  }
-  if (aclVerified.get(file) === before) return Promise.resolve(true);
-  // The account's SID is looked up first, outside the budget: it is a short native command, and a
-  // synchronous call made after the timer was armed would hold its callback back.
-  let userSid: string;
-  try {
-    userSid = currentWindowsUserSid();
-  } catch {
-    return Promise.resolve(false);
-  }
-  return new Promise<boolean>((resolve) => {
-    let settled = false;
-    let inspection: ReturnType<typeof execFile> | null = null;
-    const answer = (proven: boolean) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve(proven);
-    };
-    // The budget is a hard limit: when it runs out the inspection is stopped, so that it cannot
-    // compete with the daemon being started for a loaded machine's CPU.
-    const timer = setTimeout(() => {
-      inspection?.kill();
-      answer(false);
-    }, budgetMs);
-    const onInspected = (error: unknown, stdout: string) => {
-      if (error) return answer(false);
-      try {
-        refuseInsecureAcl(file, userSid, stdout ?? "");
-      } catch {
-        return answer(false);
-      }
-      // A file that changed while it was inspected was not proven for what it holds now.
-      let unchanged = false;
-      try {
-        const after = statSignature(fs.statSync(file));
-        unchanged = after === before;
-        if (unchanged) aclVerified.set(file, after);
-      } catch {
-        // It is gone; nothing to remember.
-      }
-      answer(unchanged);
-    };
-    try {
-      inspection = execFile(
-        windowsPowerShell(),
-        windowsPowerShellArgs(aclInspectionScript(file)),
-        windowsPowerShellOptions(20_000),
-        onInspected,
-      );
-    } catch {
-      // An inspection that cannot start leaves the file unproven; the caller's handshake goes on.
-      answer(false);
-    }
-  });
 }
 
 /* -------------------------------------------------------------------------- */
@@ -978,13 +574,6 @@ export function atomicWriteJson(
     throw err;
   }
 
-  if (opts.secureWindows === true && process.platform === "win32") {
-    try {
-      aclVerified.set(file, statSignature(fs.statSync(file)));
-    } catch {
-      // If the stat fails, the next read re-verifies from scratch.
-    }
-  }
 }
 
 type JsonRead =
@@ -1498,8 +1087,11 @@ function readCredentials(home: string): CredentialRead {
     }
     throw err;
   }
-  // The directory holding the credentials must not let another account replace the file.
-  assertPrivateDirectoryForRead(path.dirname(file));
+  // POSIX checks stay cheap and local; on Windows the directory and file restrictions are applied
+  // when credentials are written, so opening a conversation never runs a shell ACL check.
+  if (process.platform !== "win32") {
+    assertPosixPrivateDirectory(path.dirname(file), fs.lstatSync(path.dirname(file)));
+  }
   assertCredentialsFile(file, stat);
 
   let parsed: unknown;

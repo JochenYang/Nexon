@@ -13,7 +13,7 @@ import type { UiEvent } from "../api";
 import { endsThought, liveAssistantIndex, openReasoningIndex, settleLiveAssistant } from "./conversation/adapter";
 import { toolRowIndex } from "./conversation/tool-rows";
 import { foldSubagentStart, subagentEnded, type SubagentRow } from "./subagents";
-import { sourcesOf } from "./turn-sources";
+import { sourcesOf, type TurnSource } from "./turn-sources";
 import { generationRate } from "./rate";
 
 export type ToolStatus = "running" | "success" | "concerns" | "error" | "denied" | "stopped";
@@ -41,8 +41,8 @@ export type Item =
       steer?: boolean;
       /** Said by the service once that call has it; until then the row says it is waiting. */
       steerPending?: boolean;
-      /** Team messages come from a Lead or Worker, not the person: drawn as an attributed note. */
-      from?: "lead" | "worker";
+      /** Team or coordinator messages come from another session, not the person: drawn as an attributed note. */
+      from?: "lead" | "worker" | "task" | "coordinator";
       sender?: { workerId?: string; sessionId?: string; role?: string; label?: string } }
   // `streamStart` / `streamEnd` are when the first and the last piece of this block arrived.
   | { id: string; kind: "assistant"; text: string; live?: boolean; at?: number; fresh?: boolean;
@@ -53,8 +53,8 @@ export type Item =
       streamStart?: number; streamEnd?: number }
   | { id: string; kind: "tool"; command: string; description?: string; output: string;
       status: ToolStatus;
-      /** Sources this call read (web links or local files), for the turn's source list. */
-      sources?: { title: string; url?: string; path?: string }[];
+      /** External pages this call read, for the turn's source list. */
+      sources?: TurnSource[];
       /** Which tool ran, from the event; a built-in file tool is not a shell command. */
       name?: string;
       /** What it worked on (a path, a pattern, a query), for rows whose tool takes no `command`. */
@@ -331,7 +331,8 @@ export function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
     case "user": {
       const names = Array.isArray(ev.attachments) ? ev.attachments.map((name) => String(name)) : undefined;
       const text = String(ev.text ?? "");
-      const from = ev.source === "lead" || ev.source === "worker" ? ev.source : undefined;
+      const from = ev.source === "lead" || ev.source === "worker" || ev.source === "task" || ev.source === "coordinator"
+        ? ev.source : undefined;
       const rawSender = ev.sender && typeof ev.sender === "object" && !Array.isArray(ev.sender)
         ? ev.sender as Record<string, unknown>
         : null;

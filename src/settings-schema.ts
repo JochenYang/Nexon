@@ -45,6 +45,8 @@ export const SETTINGS_SCHEMA: Readonly<Record<string, SettingField>> = {
   show_thinking: { kind: "boolean", default: false, project: true },
   send_while_running: { kind: "string", values: ["steer", "queue"], default: "steer", project: true },
   side_questions: { kind: "boolean", default: false, project: true },
+  // Coordinator tasks: how many task sessions may run at once; the rest wait in dispatch order.
+  task_slots: { kind: "number", integer: true, min: 1, max: 100, default: 20 },
 
   // Guards
   loop_guard: { kind: "boolean", default: true, project: true },

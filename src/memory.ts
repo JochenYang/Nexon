@@ -41,6 +41,8 @@ const NAME_RE = /^[a-z0-9-]{1,64}$/;
 const INDEX_FILE = "MEMORY.md";
 const FRONTMATTER = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;
 
+export type MemorySource = "user" | "assistant";
+
 export interface MemoryEntry {
   name: string;
   description: string;
@@ -49,6 +51,10 @@ export interface MemoryEntry {
   file: string;
   /** The entry file's size in bytes. */
   bytes: number;
+  /** Whose words the entry rests on: the person's or the assistant's own inference. */
+  source?: MemorySource;
+  /** Whether the person confirmed the entry; absent when it was not recorded. */
+  confirmed?: boolean;
 }
 
 export interface MemoryEntryInput {
@@ -56,6 +62,8 @@ export interface MemoryEntryInput {
   description?: string;
   type?: string;
   body: string;
+  source?: string;
+  confirmed?: boolean;
 }
 
 export interface MemoryIndex {
@@ -440,7 +448,13 @@ function writeAtomic(file: string, text: string): void {
 }
 
 /** Frontmatter is optional on read but always written; a broken file is skipped by the caller. */
-function parseEntryFile(text: string): { description: string; type: MemoryType; body: string } {
+function parseEntryFile(text: string): {
+  description: string;
+  type: MemoryType;
+  body: string;
+  source?: MemorySource;
+  confirmed?: boolean;
+} {
   const match = FRONTMATTER.exec(text);
   let data: Record<string, unknown> = {};
   let body = text;
@@ -456,14 +470,18 @@ function parseEntryFile(text: string): { description: string; type: MemoryType; 
     }
   }
   const description = typeof data.description === "string" ? data.description : "";
-  const metadata = data.metadata;
-  const rawType = metadata && typeof metadata === "object" && !Array.isArray(metadata)
-    ? (metadata as Record<string, unknown>).type
-    : data.type;
+  const metadata = data.metadata && typeof data.metadata === "object" && !Array.isArray(data.metadata)
+    ? data.metadata as Record<string, unknown>
+    : {};
+  const rawType = metadata.type ?? data.type;
+  const rawSource = metadata.source ?? data.source;
+  const rawConfirmed = metadata.confirmed ?? data.confirmed;
   return {
     description,
     type: isMemoryType(rawType) ? rawType : "user",
     body: body.replace(/^\r?\n/, ""),
+    ...(rawSource === "user" || rawSource === "assistant" ? { source: rawSource } : {}),
+    ...(typeof rawConfirmed === "boolean" ? { confirmed: rawConfirmed } : {}),
   };
 }
 
@@ -522,7 +540,11 @@ export class MemoryStore {
         continue;
       }
       const parsed = parseEntryFile(text);
-      entries.push({ name, description: parsed.description, type: parsed.type, file, bytes: stat.size });
+      entries.push({
+        name, description: parsed.description, type: parsed.type, file, bytes: stat.size,
+        ...(parsed.source ? { source: parsed.source } : {}),
+        ...(parsed.confirmed !== undefined ? { confirmed: parsed.confirmed } : {}),
+      });
     }
     return entries.sort((a, b) => a.name.localeCompare(b.name));
   }
@@ -588,6 +610,23 @@ export class MemoryStore {
     }
     const body = String(input.body ?? "");
     if (!body.trim()) throw new MemoryError("A memory entry needs a body.");
+    let source: MemorySource | undefined;
+    if (input.source !== undefined) {
+      if (input.source !== "user" && input.source !== "assistant") {
+        throw new MemoryError("A memory source must be one of: user, assistant.");
+      }
+      source = input.source;
+    }
+    let confirmed: boolean | undefined;
+    if (input.confirmed !== undefined) {
+      if (typeof input.confirmed !== "boolean") {
+        throw new MemoryError("A memory confirmed flag must be a boolean.");
+      }
+      if (input.confirmed && source !== "user") {
+        throw new MemoryError("A memory entry can only be confirmed when its source is user.");
+      }
+      confirmed = input.confirmed;
+    }
 
     const existing = this.list();
     const already = existing.some((row) => row.name === name);
@@ -595,7 +634,10 @@ export class MemoryStore {
       throw new MemoryError(`The memory index already holds ${MAX_INDEX_LINES} entries; remove one first.`);
     }
 
-    const frontmatter = stringifyYaml({ name, description, metadata: { type } });
+    const metadata: Record<string, unknown> = { type };
+    if (source) metadata.source = source;
+    if (confirmed !== undefined) metadata.confirmed = confirmed;
+    const frontmatter = stringifyYaml({ name, description, metadata });
     const content = `---\n${frontmatter}---\n\n${body.trim()}\n`;
     const bytes = Buffer.byteLength(content, "utf8");
     if (bytes > MAX_ENTRY_BYTES) {

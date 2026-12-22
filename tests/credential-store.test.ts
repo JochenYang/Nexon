@@ -228,31 +228,23 @@ test("POSIX: credentials under a loosened directory or file are refused without 
   }
 });
 
-test("Windows: an insecure directory ACL is refused by assertPrivateDirectory and repaired by prepare", { skip: !WINDOWS }, () => {
+test("Windows: reading credentials after a directory is loosened never starts a shell check", { skip: !WINDOWS }, () => {
   const home = tmpHome();
   try {
-    grantEveryoneRead(home);
-    let message = "";
-    assert.throws(
-      () => assertPrivateDirectory(home),
-      (err: unknown) => {
-        message = err instanceof Error ? err.message : String(err);
-        return /read access|icacls|permissions/i.test(message) && message.includes(home);
-      },
-    );
-
-    preparePrivateDirectory(home);
-    assert.doesNotThrow(() => assertPrivateDirectory(home), "prepare leaves a directory only the allowed principals can read");
-
-    // A write under the repaired directory succeeds and the credentials carry their own ACL.
     const provider = saveProvider(home, {
-      name: "Win Dir",
+      name: "Win Read",
       protocol: "openai-chat",
-      apiBase: "https://win-dir.example.test/v1",
+      apiBase: "https://win-read.example.test/v1",
     });
-    const secret = "sk-windows-dir-secret-123456";
+    const secret = "sk-windows-read-secret-123456";
     setKey(home, provider.id, secret);
+    grantEveryoneRead(home);
+
+    const started = Date.now();
     assert.equal(readKey(home, provider.id), secret);
+    assert.ok(Date.now() - started < 1000, "a read is a file read, not a PowerShell ACL inspection");
+    // assertPrivateDirectory on Windows only checks the directory shape now, not its DACL.
+    assert.doesNotThrow(() => assertPrivateDirectory(home));
   } finally {
     cleanup(home);
   }
@@ -433,8 +425,7 @@ test("concurrent processes writing keys serialize behind the credential lock", {
 });
 
 test("concurrent processes under withPrivateFileLock serialize a read-modify-write", { timeout: 120_000 }, async () => {
-  // On Windows a credential read may run the (slow) ACL inspection; this exercises the lock itself
-  // without that unrelated inspection so lock contention is deterministic on every platform.
+  // This exercises the lock itself, independently of credential storage.
   const home = tmpHome("nexon-lock-concurrent-");
   try {
     const file = path.join(home, "counter.json");

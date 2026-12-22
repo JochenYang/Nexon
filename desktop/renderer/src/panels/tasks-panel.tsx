@@ -7,7 +7,7 @@
  */
 
 import { useEffect, useState } from "react";
-import { api, type BackgroundTaskRow, type BackgroundWorkResponse } from "../api";
+import { api, type BackgroundTaskRow, type BackgroundWorkResponse, type CoordinatorTaskRow } from "../api";
 import { Button } from "@/components/motion/button";
 import { PanelEmpty } from "./shared";
 import { usePanelStrings } from "./use-panel-strings";
@@ -41,10 +41,25 @@ function statusKey(status: BackgroundTaskRow["status"]): string {
   }
 }
 
+function delegatedStatusKey(status: CoordinatorTaskRow["status"]): string {
+  switch (status) {
+    case "queued": return "delegatedStatusQueued";
+    case "running": return "delegatedStatusRunning";
+    case "waiting_approval": return "delegatedStatusWaitingApproval";
+    case "waiting_answer": return "delegatedStatusWaitingAnswer";
+    case "done": return "delegatedStatusDone";
+    case "failed": return "delegatedStatusFailed";
+    case "stopped": return "delegatedStatusStopped";
+    default: return "delegatedStatusCancelled";
+  }
+}
+
 export function TasksPanel({ sessionId, confirming = false }: { sessionId: string; confirming?: boolean }) {
   const { t } = usePanelStrings();
   const [rows, setRows] = useState<BackgroundTaskRow[]>([]);
   const [work, setWork] = useState<BackgroundWorkResponse | null>(null);
+  const [delegated, setDelegated] = useState<CoordinatorTaskRow[]>([]);
+  const [openConclusion, setOpenConclusion] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [openId, setOpenId] = useState<string | null>(null);
   const [output, setOutput] = useState("");
@@ -59,6 +74,9 @@ export function TasksPanel({ sessionId, confirming = false }: { sessionId: strin
         .catch(() => { if (alive) setLoaded(true); });
       api.backgroundWork(sessionId)
         .then((data) => { if (alive) setWork(data); })
+        .catch(() => undefined);
+      api.coordinatorTasks()
+        .then((data) => { if (alive) setDelegated(data.tasks); })
         .catch(() => undefined);
     };
     const onVisible = () => { if (!document.hidden) poll(); };
@@ -75,6 +93,7 @@ export function TasksPanel({ sessionId, confirming = false }: { sessionId: strin
   const refresh = () => {
     void api.tasks(sessionId).then((data) => setRows(data.tasks)).catch(() => undefined);
     void api.backgroundWork(sessionId).then((data) => setWork(data)).catch(() => undefined);
+    void api.coordinatorTasks().then((data) => setDelegated(data.tasks)).catch(() => undefined);
   };
   const stopAll = async () => {
     setStopping(true);
@@ -116,12 +135,119 @@ export function TasksPanel({ sessionId, confirming = false }: { sessionId: strin
   const workItems = work?.items ?? [];
   // A turn that just ended may still be registering what it started, so an empty list is not yet
   // an answer: the barrier says so instead of showing "no task".
-  if (rows.length === 0 && workItems.length === 0) {
+  if (rows.length === 0 && workItems.length === 0 && delegated.length === 0) {
     return <PanelEmpty>{t(confirming ? "tasksConfirming" : "tasksEmpty")}</PanelEmpty>;
   }
 
   return (
     <div data-testid="tasks-panel" className="flex flex-col gap-1">
+      {delegated.length > 0 ? (
+        <div data-testid="delegated-tasks" className="mb-1 rounded-md border border-border bg-muted/20 p-1.5">
+          <div className="flex items-center justify-between gap-2 px-1 pb-1">
+            <span className="text-caption font-medium text-foreground">
+              {t("delegatedTitle")} · {delegated.length}
+            </span>
+          </div>
+          <ul className="flex flex-col gap-1">
+            {delegated.map((task) => {
+              const active = task.status === "running" || task.status === "waiting_approval" || task.status === "waiting_answer";
+              const resumable = !task.closed && (task.status === "done" || task.status === "failed" || task.status === "stopped");
+              const open = openConclusion === task.id;
+              return (
+                <li
+                  key={task.id}
+                  data-testid="delegated-task-row"
+                  data-status={task.status}
+                  className="rounded border border-border/60 bg-background px-2 py-1 text-caption"
+                >
+                  <div className="flex items-center gap-1.5">
+                    <span className="min-w-0 flex-1 truncate text-foreground">{task.title}</span>
+                    <span className="shrink-0 text-tertiary">
+                      {t(delegatedStatusKey(task.status) as never)}
+                      {task.space_id ? ` · ${t("delegatedSpace", { name: task.space_name || task.space_id })}` : ""}
+                      {task.model ? ` · ${task.model}` : ""}
+                      {task.round > 0 ? ` · ${t("delegatedRound", { round: task.round })}` : ""}
+                    </span>
+                    {task.session_id ? (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="h-5 px-1.5 text-caption"
+                        data-testid="delegated-open"
+                        onClick={() => window.dispatchEvent(new CustomEvent("nexon:open-session", { detail: { id: task.session_id } }))}
+                      >
+                        {t("delegatedOpen")}
+                      </Button>
+                    ) : null}
+                    {active || task.status === "queued" ? (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        className="h-5 px-1.5 text-caption"
+                        data-testid="delegated-stop"
+                        onClick={() => { void api.stopCoordinatorTask(task.id).then(refresh).catch(() => undefined); }}
+                      >
+                        {t("delegatedStop")}
+                      </Button>
+                    ) : null}
+                    {resumable ? (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        className="h-5 px-1.5 text-caption"
+                        data-testid="delegated-continue"
+                        onClick={() => {
+                          void api.sendCoordinatorTask(task.id, "Continue working toward the completion criteria.")
+                            .then(refresh).catch(() => undefined);
+                        }}
+                      >
+                        {t("delegatedContinue")}
+                      </Button>
+                    ) : null}
+                    {!task.closed && task.status !== "cancelled" ? (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="h-5 px-1.5 text-caption"
+                        data-testid="delegated-cancel"
+                        onClick={() => { void api.cancelCoordinatorTask(task.id).then(refresh).catch(() => undefined); }}
+                      >
+                        {t("delegatedCancel")}
+                      </Button>
+                    ) : null}
+                    {task.summary ? (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="h-5 px-1.5 text-caption"
+                        data-testid="delegated-conclusion"
+                        onClick={() => setOpenConclusion(open ? null : task.id)}
+                      >
+                        {t("delegatedConclusion")}
+                      </Button>
+                    ) : null}
+                  </div>
+                  {open && task.summary ? (
+                    <div data-testid="delegated-conclusion-body" className="mt-1 flex flex-col gap-0.5 border-t border-border/60 pt-1 text-tertiary">
+                      <p className="whitespace-pre-wrap break-words text-foreground">{task.summary.conclusion}</p>
+                      {task.summary.deliverables.length > 0 ? (
+                        <p className="break-words">
+                          {t("delegatedDeliverables")}: {task.summary.deliverables.map((row) => row.path).join(" · ")}
+                        </p>
+                      ) : null}
+                      {task.summary.evidence.length > 0 ? (
+                        <p className="break-words">
+                          {t("delegatedEvidence")}: {task.summary.evidence.map((row) => row.path).join(" · ")}
+                        </p>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      ) : null}
       {workItems.length > 0 ? (
         <div data-testid="background-work" className="mb-1 rounded-md border border-border bg-muted/20 p-1.5">
           <div className="flex items-center justify-between gap-2 px-1 pb-1">
