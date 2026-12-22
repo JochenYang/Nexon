@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { Agent } from "../src/agent.js";
 import type { Provider } from "../src/provider.js";
 import type { ChatMessage, ModelReply } from "../src/types.js";
+import { reduceEvent } from "../desktop/renderer/src/lib/thread-items.js";
 
 const PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
@@ -26,6 +27,18 @@ function imageCount(messages: ChatMessage[]): number {
   return messages.flatMap((message) => (Array.isArray(message.content) ? message.content : []))
     .filter((part) => part.type === "image_url").length;
 }
+
+test("media: repeated request image notes collapse into one rolling line", () => {
+  let items: ReturnType<typeof reduceEvent> = [];
+  for (const omitted of [20, 21, 22, 23, 24]) {
+    items = reduceEvent(items, {
+      type: "media_degraded", source: "request", reason: "images_per_request_exceeded", omitted,
+    }, false);
+  }
+  const notes = items.filter((item) => item.kind === "note" && item.note === "media-degraded");
+  assert.equal(notes.length, 1, "old journals with one note per call show a single line");
+  assert.equal(notes[0]?.kind === "note" ? notes[0].count : null, 24, "the line carries the latest count");
+});
 
 test("media: the transcript is pruned to the low-water mark once instead of re-pruned on every call", async () => {
   const root = tmp("nexon-media-limit-");

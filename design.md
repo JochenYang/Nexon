@@ -49,7 +49,7 @@ Nexon 是一个「把判断还给模型、把决权留给人」的个人智能�
 | 排除 | 理由 |
 |---|---|
 | 其他 agent 产品的渐变与配色 | 品牌必须独立 |
-| 毛玻璃 / 大面积模糊 | 与纸面质感冲突，且在低端机掉帧 |
+| 大面积毛玻璃面板 | 与纸面质感冲突，且在低端机掉帧；模态与图片预览的遮罩另用高斯模糊压暗背景 |
 | 多套图标风格混用 | 漂移最显眼 |
 | 页面级自绘按钮/输入框 | 用户要求统一使用 beUI 组件库 |
 
@@ -135,7 +135,7 @@ Nexon 是一个「把判断还给模型、把决权留给人」的个人智能�
 | `--approval-pending` | `feedback-warning` | 审批等待态 |
 | `--approval-approved` | `feedback-success` | 审批通过态 |
 | `--approval-denied` | `feedback-error` | 审批拒绝态 |
-| `--scrim` | `rgb(0 0 0 / .4)`（暗色 `.55`） | 模态遮罩；全站唯一允许的中性黑，明暗两套都不参与主题 |
+| `--scrim` | `rgb(0 0 0 / .4)`（暗色 `.55`） | 模态遮罩；全站唯一允许的中性黑，明暗两套都不参与主题；卡片弹出时叠加 `backdrop-blur-xs` 高斯模糊（让背景隐约可见），图片预览遮罩可用 `backdrop-blur-lg/xl` |
 
 ### 2.5 Z-index 分层（禁止散值）
 
@@ -303,6 +303,7 @@ Nexon 是一个「把判断还给模型、把决权留给人」的个人智能�
 #### Dialog / Drawer（beUI `dialog` / `drawer`）
 - Purpose：Dialog 用于需要决策的模态（设置、确认丢弃改动）；Drawer 用于不打断主任务的侧面板（文件、Git、终端）。
 - States：Closed / Opening（base，decelerate）/ Open / Closing（base，accelerate）。
+- Backdrop：`bg-scrim` + `backdrop-blur-xs`；卡片浮在轻微失焦的背景之上（仍能隐约看到背景内容），图片预览可用更大档位。
 - Accessibility：焦点陷阱、Esc 关闭、关闭后焦点回到触发处；遮罩点击可关闭（破坏性确认除外）。
 
 #### ToolApproval / ToolResult（beUI `tool-approval` / `tool-result`）

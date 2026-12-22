@@ -394,9 +394,9 @@ export function CommandPalette({
               transition={PANEL_IN}
               {...gate}
               onClick={() => setOpen(false)}
-              // A plain dim, no full-viewport blur: it keeps the page legible
-              // behind the panel and costs nothing to paint on mobile.
-              className="pointer-events-auto fixed inset-0 z-[100] bg-black/25 dark:bg-black/50"
+              // A dim with a Gaussian blur: the card stays readable while the page behind it
+              // softens out of focus.
+              className="pointer-events-auto fixed inset-0 z-[100] bg-black/25 backdrop-blur-xs dark:bg-black/50"
             />
           )}
         </PresenceGate>

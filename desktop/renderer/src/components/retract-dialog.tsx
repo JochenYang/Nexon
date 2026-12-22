@@ -148,7 +148,7 @@ export function RetractDialog({ ask, onCancel, onConfirm }: {
                 {...gate}
                 transition={{ duration: reduce ? 0.1 : 0.2, ease: EASE_OUT }}
                 onClick={cancel}
-                className="pointer-events-auto fixed inset-0 z-modal h-full w-full cursor-default bg-scrim"
+                className="pointer-events-auto fixed inset-0 z-modal h-full w-full cursor-default bg-scrim backdrop-blur-xs"
               />
               <div
                 inert={!isPresent}

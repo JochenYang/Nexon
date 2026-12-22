@@ -126,7 +126,7 @@ export function Drawer({
               transition={{ duration: 0.25, ease: EASE_OUT }}
               {...gate}
               className={cn(
-                "fixed inset-0 z-50 h-full w-full cursor-default bg-scrim",
+                "fixed inset-0 z-50 h-full w-full cursor-default bg-scrim backdrop-blur-xs",
                 backdropClassName,
               )}
             />

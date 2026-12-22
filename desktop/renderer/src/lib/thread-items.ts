@@ -665,17 +665,33 @@ export function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
     case "media_degraded": {
       // A media item could not travel inline (unsupported mode/type, too large, or dropped from
       // the request copy to stay within limits). The note carries the enumerated reason so the
-      // conversation says what happened without parsing the model's own tool output.
+      // conversation says what happened without parsing the model's own tool output. Request-side
+      // image trimming keeps one rolling note instead of one per model round (old journals carry
+      // one for every call), so a long screenshot-heavy turn stays readable.
       const reason = typeof ev.reason === "string" ? ev.reason : "";
       const source = typeof ev.source === "string" ? ev.source : "";
       const name = typeof ev.name === "string" ? ev.name : "";
       const omitted = typeof ev.omitted === "number" && Number.isFinite(ev.omitted)
         ? Math.max(0, Math.floor(ev.omitted)) : 0;
-      return [...items, {
+      const note: Extract<Item, { kind: "note" }> = {
         id: nextId("n"), kind: "note", text: name, note: "media-degraded", reason,
         ...(source ? { source } : {}),
         ...(omitted > 0 ? { count: omitted } : {}),
-      }];
+      };
+      if (source === "request" && reason === "images_per_request_exceeded") {
+        const previous = items.findIndex((item) => item.kind === "note"
+          && item.note === "media-degraded" && item.source === source && item.reason === reason);
+        if (previous >= 0) {
+          const current = items[previous] as Extract<Item, { kind: "note" }>;
+          const merged: Extract<Item, { kind: "note" }> = {
+            ...current,
+            ...(name ? { text: name } : {}),
+            ...(omitted > 0 ? { count: omitted } : {}),
+          };
+          return [...items.slice(0, previous), ...items.slice(previous + 1), merged];
+        }
+      }
+      return [...items, note];
     }
     case "output_limit_recovery":
       // The model hit its output limit: either a thought was cut and the turn asks it to go on,

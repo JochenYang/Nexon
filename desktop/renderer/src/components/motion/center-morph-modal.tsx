@@ -284,7 +284,7 @@ export function CenterMorphModalContent({
                 }}
                 onClick={() => context.setOpen(false)}
                 className={cn(
-                  "pointer-events-auto fixed inset-0 z-[100] h-full w-full cursor-default bg-scrim",
+                  "pointer-events-auto fixed inset-0 z-[100] h-full w-full cursor-default bg-scrim backdrop-blur-xs",
                   backdropClassName,
                 )}
               />

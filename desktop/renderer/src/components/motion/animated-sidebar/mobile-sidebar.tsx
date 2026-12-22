@@ -83,7 +83,7 @@ export function MobileSidebar({
         }
         onClick={() => context.setOpenMobile(false)}
         className={cn(
-          "fixed inset-0 bg-black/40",
+          "fixed inset-0 bg-black/40 backdrop-blur-xs",
           context.openMobile
             ? "pointer-events-auto"
             : "pointer-events-none",

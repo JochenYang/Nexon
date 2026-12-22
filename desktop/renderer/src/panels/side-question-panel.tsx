@@ -552,7 +552,7 @@ export function SideQuestionPanel({
                     role="dialog"
                     aria-label={t("imagePreview")}
                     data-testid="side-image-preview"
-                    className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-6"
+                    className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-6 backdrop-blur-xs"
                     onClick={() => setPicture(null)}
                   >
                     <button
