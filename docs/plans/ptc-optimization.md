@@ -44,6 +44,12 @@
 - `npx tsc --noEmit -p tsconfig.json` exit 0；`npm run build:core` exit 0。
 - 新增测试去掉对应实现时按预期失败（一次临时关闭并行调度、计时暂停与 store 提交后运行 `tests/code-tool.test.ts`：13 pass / 4 fail，失败项即并发、审批暂停与两项 store/load 用例；恢复后 17/17 通过）。
 
+## 后续优化（2026-12-22，对照本机参考实现源码）
+- 程序内子调用不再受“面向模型的窄截断”限制：`read` 在程序内可读整文件至 3 MiB / 100,000 行（普通调用仍为 100 KB / 2000 行），内层结果在程序 bridge 预算内不经 artifact 裁剪，避免把一次大读取拆成多次往返。
+- `tools.<name>.safe(args)` 返回 `{ ok, text, facts }` 而不抛错；原有抛错调用保持兼容，一个循环中的失败不再终止整个程序。
+- 参考实现明确在程序中删除 `setTimeout`/`setInterval`、不提供 `sleep`，等待通过返回后在新的 `run_code` 调用中进行，因此不添加计时器；参考实现以 QuickJS 的 1000 ms 纯计算预算限制死循环，Nexon 当前 Node vm 无法准确拦截 await 之后的纯计算，保留墙钟超时与 256 MB 堆上限，待引入独立沙箱运行时再评估。
+- 验证：`tests/code-tool.test.ts` 新增 `safe` 与 300 KB 宽读用例，反向移除宽读预算时该用例失败；定向测试 166 tests / 161 pass / 0 fail / 5 skipped；`npx tsc -p tsconfig.json --noEmit` exit 0。
+
 ## Deferred
 | 项 | 为什么本轮不做 | 何时该回来 |
 |---|---|---|

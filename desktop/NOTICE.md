@@ -24,5 +24,6 @@ application. The licence requires this notice: this software uses the MiSans fon
 
 The provider picker shows an icon for each built-in provider. Each mark is the property of its
 owner and is used here only to identify the corresponding provider; no licence to them is granted
-by this project. Anyone redistributing this application is responsible for confirming the right to
-use each mark.
+by this project. A provider with no bundled mark may show the favicon fetched from its own address
+for the same purpose. Anyone redistributing this application is responsible for confirming the
+right to use each mark.

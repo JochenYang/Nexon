@@ -10,11 +10,29 @@
  * service says only whether one exists.
  */
 
-import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { motion, useReducedMotion } from "motion/react";
-import { Activity, ChevronRight, Eye, EyeOff, GripVertical, Loader2, MoreHorizontal, Pencil, Plus, Search, Star } from "lucide-react";
+import {
+  Activity,
+  Check,
+  ChevronRight,
+  Copy,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  GripVertical,
+  Loader2,
+  LogIn,
+  LogOut,
+  MoreHorizontal,
+  Pencil,
+  Plus,
+  Search,
+  Star,
+  Trash2,
+} from "lucide-react";
 import { Button } from "@/components/motion/button";
-import { DeleteButton } from "@/components/motion/delete-button";
+import { Checkbox } from "@/components/motion/checkbox";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -23,13 +41,22 @@ import {
   DropdownMenuTrigger,
 } from "@/components/motion/dropdown-menu";
 import { CenterMorphModal, CenterMorphModalContent } from "@/components/motion/center-morph-modal";
+import { MorphPopover, MorphPopoverContent, MorphPopoverTrigger } from "@/components/motion/popover-morph";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/motion/select";
+import { Tabs, TabsList, TabsTrigger } from "@/components/motion/tabs";
 import { Switch } from "@/components/motion/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/motion/tooltip";
 import { TooltipButton } from "@/components/tooltip-button";
 import { cn } from "@/lib/utils";
 import { EASE_OUT } from "@/lib/ease";
-import type { KeyDescription, ModelProbe, ProviderProtocol } from "../api";
+import type {
+  KeyDescription,
+  ModelProbe,
+  ProviderOAuthCredentialStatus,
+  ProviderOAuthDescriptor,
+  ProviderOAuthLoginStatus,
+  ProviderProtocol,
+} from "../api";
 import { ProviderLogo } from "./provider-logo";
 import { ActionButton, Field, Input } from "./shared";
 import { useSettingsStrings } from "./use-settings-strings";
@@ -39,6 +66,8 @@ const PROTOCOLS: Array<{ value: ProviderProtocol; label: string; path: string }>
   { value: "anthropic", label: "Anthropic Messages", path: "/v1/messages" },
   { value: "openai-chat", label: "Chat Completions", path: "/chat/completions" },
   { value: "openai-responses", label: "Responses", path: "/responses" },
+  { value: "google-generative-ai", label: "Gemini API", path: "/models/:model:generateContent" },
+  { value: "google-interactions", label: "Gemini Interactions", path: "/interactions:createPerUserQuota" },
 ];
 
 /**
@@ -107,6 +136,16 @@ function inputsOf(model: ProviderModelView): string[] {
 /** What testing a model came to: it is still being asked, or it answered or refused. */
 type ModelTest = { running: true } | { running: false; ok: boolean; text: string };
 
+/** Opens an authorization page in the system browser when the desktop bridge is there. */
+function openExternalUrl(url: string): void {
+  const bridge = (window as { nexonDesktop?: { openExternal?: (url: string) => Promise<unknown> } }).nexonDesktop;
+  if (bridge?.openExternal) {
+    void bridge.openExternal(url).catch(() => undefined);
+    return;
+  }
+  window.open(url, "_blank", "noopener");
+}
+
 /** A built-in preset: what a new profile starts from. */
 export interface ProviderPresetView {
   id: string;
@@ -121,6 +160,9 @@ export interface ProviderPresetView {
   logoKey?: string;
   /** The models the provider lists, so a profile made from the preset starts with them. */
   models?: string[];
+  /** `oauth` when the preset signs in with an account instead of an API key. */
+  auth?: "oauth";
+  oauth?: ProviderOAuthDescriptor;
 }
 
 /** One profile, as the page shows it. */
@@ -139,6 +181,9 @@ export interface ProviderViewRow {
   keyUrl?: string;
   /** The mark of the preset this profile was made from, when one matches. */
   logoKey?: string;
+  /** `oauth` for a profile that signs in with an account; absent/`apiKey` for a keyed profile. */
+  auth?: "apiKey" | "oauth";
+  oauth?: ProviderOAuthCredentialStatus;
 }
 
 /** What a profile's fields may change to; the page turns this into a draft. */
@@ -166,6 +211,10 @@ export interface ProviderViewProps {
   presets: ProviderPresetView[];
   /** The profile whose settings show on the right; `null` shows the catalogue. */
   selectedId: string | null;
+  /** The custom-provider form is showing. */
+  creating: boolean;
+  onStartCustom: () => void;
+  onCancelCustom: () => void;
   onSelect: (id: string | null) => void;
   onCreateFromPreset: (preset: ProviderPresetView) => Promise<boolean>;
   onCreateCustom: (draft: { name: string; protocol: ProviderProtocol; apiBase: string; key: string }) => Promise<boolean>;
@@ -184,6 +233,11 @@ export interface ProviderViewProps {
   onFetchModels: (id: string) => Promise<boolean> | void;
   onMakeDefault: (id: string) => Promise<boolean> | void;
   onDelete: (id: string, withKey: boolean) => Promise<boolean> | void;
+  onOAuthLogin: (id: string) => Promise<ProviderOAuthLoginStatus>;
+  onOAuthStatus: (id: string) => Promise<{ status: ProviderOAuthLoginStatus; oauth: ProviderOAuthCredentialStatus }>;
+  onOAuthCancel: (id: string) => Promise<void>;
+  onOAuthLogout: (id: string) => Promise<boolean>;
+  onReload: () => Promise<void>;
   /** The profile new conversations reach first. */
   defaultId?: string;
   /** What the last action on a profile said, by profile id. */
@@ -205,6 +259,9 @@ export function ProviderView({
   providers,
   presets,
   selectedId,
+  creating,
+  onStartCustom,
+  onCancelCustom,
   onSelect,
   onCreateFromPreset,
   onCreateCustom,
@@ -218,6 +275,11 @@ export function ProviderView({
   onFetchModels,
   onMakeDefault,
   onDelete,
+  onOAuthLogin,
+  onOAuthStatus,
+  onOAuthCancel,
+  onOAuthLogout,
+  onReload,
   defaultId,
   notes,
   error,
@@ -225,11 +287,10 @@ export function ProviderView({
 }: ProviderViewProps) {
   const { t } = useSettingsStrings();
   const selected = providers.find((row) => row.id === selectedId) ?? null;
-  const [creating, setCreating] = useState(false);
 
   return (
     <div className="flex flex-col overflow-hidden rounded-lg border border-border bg-background md:flex-row">
-      <aside className="flex shrink-0 flex-col justify-between border-b border-border bg-muted/20 md:w-56 md:border-b-0 md:border-r">
+      <aside className="flex shrink-0 flex-col border-b border-border bg-muted/20 md:w-56 md:border-b-0 md:border-r">
         <ul className="space-y-0.5 p-2">
           {providers.map((row) => {
             const active = row.id === selectedId && !creating;
@@ -239,7 +300,7 @@ export function ProviderView({
                   variant="ghost"
                   data-testid={`provider-row-${row.id}`}
                   aria-current={row.id === selectedId ? "true" : undefined}
-                  onClick={() => { setCreating(false); onSelect(row.id); }}
+                  onClick={() => onSelect(row.id)}
                   className={cn(
                     ROW,
                     "gap-2 text-foreground transition-colors",
@@ -248,7 +309,7 @@ export function ProviderView({
                       : "hover:bg-muted/60",
                   )}
                 >
-                  <ProviderLogo logoKey={row.logoKey} name={row.name} />
+                  <ProviderLogo logoKey={row.logoKey} name={row.name} providerId={row.id} />
                   <span className="min-w-0 flex-1 truncate text-caption">{row.name}</span>
                   {row.id === defaultId ? (
                     <span className="shrink-0 rounded bg-primary/10 px-1.5 py-0.5 text-[11px] font-medium text-primary">
@@ -257,29 +318,18 @@ export function ProviderView({
                   ) : null}
                   <span
                     aria-hidden="true"
-                    className={cn("size-1.5 shrink-0 rounded-full", row.key.configured ? "bg-pen-green" : "bg-pen-orange")}
+                    className={cn("size-1.5 shrink-0 rounded-full", row.key.configured || row.oauth?.configured ? "bg-pen-green" : "bg-pen-orange")}
                   />
                   <span className="sr-only" data-testid="provider-key-state">
-                    {row.key.configured ? (row.key.source === "env" ? t("providersKeyEnv") : t("providersKeySet")) : t("providersKeyMissing")}
+                    {row.auth === "oauth"
+                      ? (row.oauth?.configured ? t("providersOAuthSignedIn") : t("providersOAuthSignedOut"))
+                      : (row.key.configured ? (row.key.source === "env" ? t("providersKeyEnv") : t("providersKeySet")) : t("providersKeyMissing"))}
                   </span>
                 </Button>
               </li>
             );
           })}
         </ul>
-        <div className="border-t border-border p-2">
-          <Button
-            variant={!selected && !creating ? "secondary" : "outline"}
-            size="sm"
-            data-testid="provider-add"
-            aria-current={!selected && !creating ? "true" : undefined}
-            onClick={() => { setCreating(false); onSelect(null); }}
-            className="w-full justify-start gap-2 text-caption font-normal"
-          >
-            <Plus className="size-icon-xs shrink-0 text-muted-foreground" aria-hidden="true" />
-            <span className="truncate">{t("providersAdd")}</span>
-          </Button>
-        </div>
       </aside>
 
       <section className="min-w-0 flex-1 p-5">
@@ -288,10 +338,10 @@ export function ProviderView({
         ) : null}
         {creating ? (
           <CustomProviderForm
-            onCancel={() => setCreating(false)}
+            onCancel={onCancelCustom}
             onCreate={async (draft) => {
               const ok = await onCreateCustom(draft);
-              if (ok) setCreating(false);
+              if (ok) onCancelCustom();
               return ok;
             }}
           />
@@ -310,9 +360,14 @@ export function ProviderView({
             onFetchModels={() => onFetchModels(selected.id)}
             onMakeDefault={() => onMakeDefault(selected.id)}
             onDelete={(withKey) => onDelete(selected.id, withKey)}
+            onOAuthLogin={() => onOAuthLogin(selected.id)}
+            onOAuthStatus={() => onOAuthStatus(selected.id)}
+            onOAuthCancel={() => onOAuthCancel(selected.id)}
+            onOAuthLogout={() => onOAuthLogout(selected.id)}
+            onReload={onReload}
           />
         ) : (
-          <ProviderCatalog presets={presets} onPick={onCreateFromPreset} onCustom={() => setCreating(true)} />
+          <ProviderCatalog presets={presets} onPick={onCreateFromPreset} onCustom={onStartCustom} />
         )}
         {error && error !== broken ? (
           <p data-testid="provider-error" className="pt-3 text-caption text-pen-pink">{error}</p>
@@ -326,6 +381,8 @@ export function ProviderView({
  * The presets to add from, as one list behind a search: Nexon has no providers of its own, so
  * nothing in the catalogue ranks above the rest. The custom profile is the first card.
  */
+type ProviderCatalogTab = "all" | "account" | "apiKey";
+
 function ProviderCatalog({ presets, onPick, onCustom }: {
   presets: ProviderPresetView[];
   onPick: (preset: ProviderPresetView) => Promise<boolean>;
@@ -333,12 +390,33 @@ function ProviderCatalog({ presets, onPick, onCustom }: {
 }) {
   const { t } = useSettingsStrings();
   const [needle, setNeedle] = useState("");
+  const [tab, setTab] = useState<ProviderCatalogTab>("all");
+  /** Guards a second click while the first create request is still in flight, without dimming the list. */
+  const picking = useRef(false);
   const query = needle.trim().toLowerCase();
-  const shown = query ? presets.filter((preset) => preset.keywords.includes(query)) : presets;
+  const inTab = (preset: ProviderPresetView) =>
+    tab === "all" ? true : tab === "account" ? preset.auth === "oauth" : preset.auth !== "oauth";
+  const shown = presets.filter((preset) => inTab(preset) && (!query || preset.keywords.includes(query)));
   const card = "h-auto w-full justify-start gap-3 rounded-lg px-3 py-3 text-left font-normal";
+  const pick = async (preset: ProviderPresetView) => {
+    if (picking.current) return;
+    picking.current = true;
+    try {
+      await onPick(preset);
+    } finally {
+      picking.current = false;
+    }
+  };
   return (
     <div className="space-y-3">
       <h3 className="text-subtitle font-medium text-foreground">{t("providersAdd")}</h3>
+      <Tabs<ProviderCatalogTab> value={tab} onValueChange={setTab} variant="segment" className="w-fit">
+        <TabsList>
+          <TabsTrigger value="all" data-testid="provider-tab-all">{t("providersTabAll")}</TabsTrigger>
+          <TabsTrigger value="account" data-testid="provider-tab-account">{t("providersTabAccount")}</TabsTrigger>
+          <TabsTrigger value="apiKey" data-testid="provider-tab-api-key">{t("providersTabApiKey")}</TabsTrigger>
+        </TabsList>
+      </Tabs>
       <Input
         data-testid="provider-search"
         value={needle}
@@ -349,28 +427,30 @@ function ProviderCatalog({ presets, onPick, onCustom }: {
         classNames={{ field: "h-7", input: "text-caption" }}
       />
       <div className="grid gap-2 sm:grid-cols-2">
-        <Button variant="outline" data-testid="provider-preset-custom" onClick={onCustom} className={card}>
-          <span className="grid size-8 shrink-0 place-items-center rounded-md border border-border text-tertiary">
-            <Plus className="size-icon-s" aria-hidden="true" />
-          </span>
-          <span className="min-w-0 flex-1 truncate text-body">{t("providersPresetCustom")}</span>
-          <ChevronRight className="size-icon-s shrink-0 text-tertiary" aria-hidden="true" />
-        </Button>
+        {tab !== "account" ? (
+          <Button variant="outline" data-testid="provider-preset-custom" onClick={onCustom} className={card}>
+            <span className="grid size-8 shrink-0 place-items-center rounded-md border border-border text-tertiary">
+              <Plus className="size-icon-s" aria-hidden="true" />
+            </span>
+            <span className="min-w-0 flex-1 truncate text-body">{t("providersPresetCustom")}</span>
+            <ChevronRight className="size-icon-s shrink-0 text-tertiary" aria-hidden="true" />
+          </Button>
+        ) : null}
         {shown.map((preset) => (
-          <ActionButton
+          <Button
             key={preset.id}
             variant="outline"
             data-testid={`provider-preset-${preset.id}`}
-            onAction={() => onPick(preset)}
+            onClick={() => void pick(preset)}
             className={card}
           >
             <ProviderLogo logoKey={preset.logoKey} name={preset.name} />
             <span className="min-w-0 flex-1 truncate text-caption">{preset.name}</span>
             <ChevronRight className="size-icon-s shrink-0 text-tertiary" aria-hidden="true" />
-          </ActionButton>
+          </Button>
         ))}
       </div>
-      {presets.length > 0 && shown.length === 0 ? (
+      {shown.length === 0 && (presets.length > 0 || tab !== "all") ? (
         <p data-testid="provider-no-matches" className="text-caption text-tertiary">{t("providersNoMatches")}</p>
       ) : null}
     </div>
@@ -407,6 +487,8 @@ function resolvedEndpointUrl(raw: string, protocol: ProviderProtocol): string {
     return `${root}/messages`;
   }
   if (protocol === "openai-responses") return `${base}/responses`;
+  if (protocol === "google-generative-ai") return `${base}/models/:model:generateContent`;
+  if (protocol === "google-interactions") return `${base}/interactions:createPerUserQuota`;
   return `${base}/chat/completions`;
 }
 
@@ -563,6 +645,11 @@ function ProviderDetail({
   onFetchModels,
   onMakeDefault,
   onDelete,
+  onOAuthLogin,
+  onOAuthStatus,
+  onOAuthCancel,
+  onOAuthLogout,
+  onReload,
 }: {
   row: ProviderViewRow;
   note: ProviderNote | null;
@@ -577,6 +664,11 @@ function ProviderDetail({
   onFetchModels: () => Promise<boolean> | void;
   onMakeDefault: () => Promise<boolean> | void;
   onDelete: (withKey: boolean) => Promise<boolean> | void;
+  onOAuthLogin: () => Promise<ProviderOAuthLoginStatus>;
+  onOAuthStatus: () => Promise<{ status: ProviderOAuthLoginStatus; oauth: ProviderOAuthCredentialStatus }>;
+  onOAuthCancel: () => Promise<void>;
+  onOAuthLogout: () => Promise<boolean>;
+  onReload: () => Promise<void>;
 }) {
   const { t } = useSettingsStrings();
   const reduce = useReducedMotion();
@@ -590,12 +682,14 @@ function ProviderDetail({
   /** A narrowed list shows a part of the saved order, so it is not reordered while it is narrowed. */
   const filtering = needle.trim() !== "";
   const [askDelete, setAskDelete] = useState(false);
-  /**
-   * Models whose removal was confirmed and whose row stays until the delete control has shown its
-   * result. The list is saved without them at once, so without this the row would leave before its
-   * spinner and its check were seen.
-   */
-  const [leaving, setLeaving] = useState<Record<string, { model: ProviderModelView; index: number; wasDefault: boolean }>>({});
+  const [deleteKeyToo, setDeleteKeyToo] = useState(false);
+  /** The model whose delete confirmation popover is open, if any. */
+  const [confirming, setConfirming] = useState<string | null>(null);
+  /** The account sign-in in progress on this profile, if any. */
+  const [oauth, setOauth] = useState<ProviderOAuthLoginStatus | null>(null);
+  const [oauthBusy, setOauthBusy] = useState(false);
+  const [oauthError, setOauthError] = useState("");
+  const [copied, setCopied] = useState(false);
   /**
    * The row being dragged: the index it started at, the index it would land at, and how far the
    * pointer has moved it. The list keeps its saved order while this is set — the rows are moved
@@ -628,10 +722,92 @@ function ProviderDetail({
     setEditing(null);
     setNeedle("");
     setAskDelete(false);
+    setDeleteKeyToo(false);
+    setConfirming(null);
+    setOauth(null);
+    setOauthBusy(false);
+    setOauthError("");
+    setCopied(false);
     setDrag(null);
     setTests({});
-    setLeaving({});
   }, [row.id, row.apiBase]);
+
+  // A pending sign-in is polled until it settles; the callbacks are read through a ref so a
+  // re-render of the page never restarts the timer.
+  const pendingOAuth = oauth !== null && (oauth.state === "starting" || oauth.state === "device" || oauth.state === "browser");
+  const oauthPoll = useRef({ onOAuthStatus, onReload, t });
+  oauthPoll.current = { onOAuthStatus, onReload, t };
+  useEffect(() => {
+    if (!pendingOAuth) return;
+    let alive = true;
+    let timer: number | undefined;
+    // One request at a time: a slow answer delays the next poll instead of racing it.
+    const schedule = () => {
+      if (alive) timer = window.setTimeout(() => { void tick(); }, 1500);
+    };
+    const tick = async () => {
+      try {
+        const answer = await oauthPoll.current.onOAuthStatus();
+        if (!alive) return;
+        setOauth(answer.status);
+        if (answer.status.state === "success") {
+          setOauthError("");
+          await oauthPoll.current.onReload();
+          return;
+        }
+        if (answer.status.state === "error") {
+          setOauthError(answer.status.error || oauthPoll.current.t("providersOAuthFailed", { error: "" }));
+          return;
+        }
+      } catch (failure) {
+        if (alive) setOauthError(failure instanceof Error ? failure.message : String(failure));
+      }
+      schedule();
+    };
+    schedule();
+    return () => { alive = false; if (timer !== undefined) window.clearTimeout(timer); };
+  }, [pendingOAuth, row.id]);
+
+  const startOAuth = async () => {
+    if (oauthBusy) return;
+    setOauthBusy(true);
+    setOauthError("");
+    setCopied(false);
+    try {
+      const status = await onOAuthLogin();
+      setOauth(status);
+      if (status.state === "browser" && status.verificationUrl) {
+        openExternalUrl(status.verificationUrl);
+      }
+      if (status.state === "error") setOauthError(status.error || t("providersOAuthFailed", { error: "" }));
+    } catch (failure) {
+      setOauthError(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      setOauthBusy(false);
+    }
+  };
+  const cancelOAuth = async () => {
+    try {
+      await onOAuthCancel();
+    } catch {
+      // The session is dropped on the page either way; the service owns its own cleanup.
+    }
+    setOauth(null);
+    setOauthError("");
+  };
+  const logoutOAuth = async () => {
+    if (oauthBusy) return;
+    setOauthBusy(true);
+    setOauthError("");
+    try {
+      await onOAuthLogout();
+      setOauth(null);
+    } catch (failure) {
+      setOauthError(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      setOauthBusy(false);
+    }
+  };
 
   // While a row is dragged the pointer keeps the grabbing cursor wherever it goes, and nothing
   // can be selected under it. A browser drag is not involved at all: it draws a "no drop" cursor
@@ -792,9 +968,8 @@ function ProviderDetail({
   const moveModel = (id: string, target: string) => saveOrder(movedOrder(id, target));
   /** One step up or down, for the handle's arrow keys. */
   const moveModelBy = (id: string, step: number) => {
-    // A row on its way out still holds a place the saved order no longer has, so the rows are left
-    // where they are until it is gone. A narrowed list is left alone for the same reason.
-    if (Object.keys(leaving).length > 0 || filtering) return;
+    // A narrowed list is left alone: its visible places are not the saved order.
+    if (filtering) return;
     const at = models.findIndex((model) => model.id === id);
     const to = at + step;
     if (at < 0 || to < 0 || to >= models.length) return;
@@ -808,9 +983,8 @@ function ProviderDetail({
    */
   const startRowDrag = (index: number) => (event: ReactPointerEvent<HTMLLIElement>) => {
     if (event.button !== 0) return;
-    // The same reason the arrow keys wait: the places on screen and the saved order differ while a
-    // removed row is still showing its result, and while the list shows only part of itself.
-    if (Object.keys(leaving).length > 0 || filtering) return;
+    // A narrowed list shows only part of the saved order, so it is not reordered while narrowed.
+    if (filtering) return;
     const target = event.target as HTMLElement;
     if (target.closest("button, a, input, textarea, select, [data-no-drag]")) return;
     const startY = event.clientY;
@@ -884,31 +1058,14 @@ function ProviderDetail({
     if (drag.to < drag.from && index >= drag.to && index < drag.from) return height;
     return 0;
   };
-  const stopLeaving = (id: string) => setLeaving((current) => {
-    if (!(id in current)) return current;
-    const rest = { ...current };
-    delete rest[id];
-    return rest;
-  });
-  /** The rows on screen: the saved list, plus a removed model whose control is still showing its result. */
-  const shown = useMemo(() => {
-    const extra = Object.values(leaving)
-      .filter((entry) => !models.some((model) => model.id === entry.model.id))
-      .sort((a, b) => a.index - b.index);
-    if (extra.length === 0) return models;
-    const merged = [...models];
-    for (const entry of extra) merged.splice(Math.min(entry.index, merged.length), 0, entry.model);
-    return merged;
-  }, [leaving, models]);
-  /** The rows the list shows: all of them, or the ones whose id contains what was typed. */
   const visible = filtering
-    ? shown.filter((model) => model.id.toLowerCase().includes(needle.trim().toLowerCase()))
-    : shown;
+    ? models.filter((model) => model.id.toLowerCase().includes(needle.trim().toLowerCase()))
+    : models;
 
   return (
     <div className="space-y-4">
       <header className="flex flex-wrap items-center gap-2.5 border-b border-border pb-3">
-        <ProviderLogo logoKey={row.logoKey} name={row.name} />
+        <ProviderLogo logoKey={row.logoKey} name={row.name} providerId={row.id} />
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
             <h3 className="min-w-0 truncate text-body font-medium text-foreground">{row.name}</h3>
@@ -946,14 +1103,18 @@ function ProviderDetail({
               <DropdownMenuItem data-testid="provider-menu-default" disabled={isDefault} onSelect={onMakeDefault}>
                 {t("providersMakeDefault")}
               </DropdownMenuItem>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem
-                data-testid="provider-menu-clear-key"
-                disabled={!row.key.configured || row.key.source === "env"}
-                onSelect={onClearKey}
-              >
-                {t("providersClearKey")}
-              </DropdownMenuItem>
+              {row.auth !== "oauth" ? (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem
+                    data-testid="provider-menu-clear-key"
+                    disabled={!row.key.configured || row.key.source === "env"}
+                    onSelect={onClearKey}
+                  >
+                    {t("providersClearKey")}
+                  </DropdownMenuItem>
+                </>
+              ) : null}
               <DropdownMenuSeparator />
               <DropdownMenuItem data-testid="provider-menu-delete" tone="destructive" onSelect={() => setAskDelete(true)}>
                 {t("providersDelete")}
@@ -976,24 +1137,59 @@ function ProviderDetail({
       ) : null}
 
       {askDelete ? (
-        <div className="flex flex-wrap items-center gap-2 rounded-md border border-border px-3 py-2" data-testid="provider-delete-ask">
-          <span className="text-caption text-muted-foreground">{t("providersDeleteAsk")}</span>
-          <Button variant="ghost" size="sm" onClick={() => setAskDelete(false)}>{t("providersCancel")}</Button>
-          <ActionButton variant="secondary" size="sm" data-testid="provider-delete-keep" onAction={async () => {
-            const ok = await onDelete(false);
-            if (ok !== false) setAskDelete(false);
-            return ok;
-          }}>
-            {t("providersDelete")}
-          </ActionButton>
-          <ActionButton variant="outline" size="sm" data-testid="provider-delete-with-key" className="text-destructive" onAction={async () => {
-            const ok = await onDelete(true);
-            if (ok !== false) setAskDelete(false);
-            return ok;
-          }}>
-            {t("providersDeleteWithKey")}
-          </ActionButton>
-        </div>
+        <CenterMorphModal open onOpenChange={(next) => {
+          if (!next) {
+            setAskDelete(false);
+            setDeleteKeyToo(false);
+          }
+        }}>
+          <CenterMorphModalContent
+            ariaLabel={t("providersDeleteAsk")}
+            className="w-full max-w-md border border-border bg-card p-0 shadow-elevation-high"
+          >
+            <div className="p-5" data-testid="provider-delete-ask">
+              <h3 className="text-subtitle font-medium text-foreground">{t("providersDeleteAsk")}</h3>
+              <p className="mt-2 text-body text-muted-foreground">
+                {t(row.auth === "oauth" ? "providersDeleteBodyOAuth" : "providersDeleteBody")}
+              </p>
+              {row.auth !== "oauth" ? (
+                <div className="mt-4" data-testid="provider-delete-drop-key">
+                  <Checkbox
+                    checked={deleteKeyToo}
+                    onCheckedChange={(checked) => setDeleteKeyToo(checked)}
+                    label={t("providersDeleteWithKey")}
+                  />
+                </div>
+              ) : null}
+              <div className="mt-5 flex justify-end gap-2">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  data-testid="provider-delete-cancel"
+                  onClick={() => { setAskDelete(false); setDeleteKeyToo(false); }}
+                >
+                  {t("providersCancel")}
+                </Button>
+                <ActionButton
+                  variant="outline"
+                  size="sm"
+                  className="text-destructive"
+                  data-testid="provider-delete-confirm"
+                  onAction={async () => {
+                    const ok = await onDelete(row.auth === "oauth" ? true : deleteKeyToo);
+                    if (ok !== false) {
+                      setAskDelete(false);
+                      setDeleteKeyToo(false);
+                    }
+                    return ok;
+                  }}
+                >
+                  {t("providersDelete")}
+                </ActionButton>
+              </div>
+            </div>
+          </CenterMorphModalContent>
+        </CenterMorphModal>
       ) : null}
 
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -1053,6 +1249,110 @@ function ProviderDetail({
         />
       </Field>
 
+      {row.auth === "oauth" ? (
+        <div className="space-y-2" data-testid="provider-oauth">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-caption text-muted-foreground">{t("providersOAuthTitle")}</span>
+            <span
+              data-testid="provider-oauth-state"
+              className={cn("text-caption", row.oauth?.configured ? "text-pen-green" : "text-tertiary")}
+            >
+              {row.oauth?.configured ? t("providersOAuthSignedIn") : t("providersOAuthSignedOut")}
+            </span>
+          </div>
+          {pendingOAuth ? (
+            <div className="space-y-2 rounded-lg border border-border bg-card/40 p-3" data-testid="provider-oauth-pending">
+              {oauth.state === "device" && oauth.userCode ? (
+                <>
+                  <p className="text-caption text-muted-foreground">{t("providersOAuthDeviceHint")}</p>
+                  <div className="flex items-center gap-2">
+                    <code
+                      data-testid="provider-oauth-code"
+                      className="rounded bg-muted px-2 py-1 font-mono text-subtitle font-medium tracking-wider text-foreground"
+                    >
+                      {oauth.userCode}
+                    </code>
+                    <TooltipButton
+                      label={copied ? t("providersOAuthCopied") : t("providersOAuthCopy")}
+                      variant="ghost"
+                      size="icon"
+                      className="size-7 text-tertiary"
+                      onClick={() => {
+                        const value = oauth.userCode ?? "";
+                        void navigator.clipboard?.writeText(value).then(() => {
+                          setCopied(true);
+                          window.setTimeout(() => setCopied(false), 1500);
+                        }).catch(() => undefined);
+                      }}
+                    >
+                      {copied ? <Check className="size-icon-xs" aria-hidden="true" /> : <Copy className="size-icon-xs" aria-hidden="true" />}
+                    </TooltipButton>
+                  </div>
+                  {oauth.verificationUrl ? (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      data-testid="provider-oauth-open"
+                      onClick={() => openExternalUrl(oauth.verificationUrl ?? "")}
+                    >
+                      <ExternalLink className="size-icon-xs" aria-hidden="true" /> {t("providersOAuthOpen")}
+                    </Button>
+                  ) : null}
+                </>
+              ) : (
+                <p className="text-caption text-muted-foreground" data-testid="provider-oauth-waiting">
+                  {t("providersOAuthWaiting")}
+                </p>
+              )}
+              <div className="flex items-center gap-2">
+                {oauth.state === "browser" && oauth.verificationUrl ? (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    data-testid="provider-oauth-open"
+                    onClick={() => openExternalUrl(oauth.verificationUrl ?? "")}
+                  >
+                    <ExternalLink className="size-icon-xs" aria-hidden="true" /> {t("providersOAuthOpen")}
+                  </Button>
+                ) : null}
+                <Button variant="ghost" size="sm" data-testid="provider-oauth-cancel" onClick={() => void cancelOAuth()}>
+                  {t("providersOAuthCancel")}
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center gap-2">
+              {row.oauth?.configured ? (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  data-testid="provider-oauth-logout"
+                  disabled={oauthBusy}
+                  onClick={() => void logoutOAuth()}
+                >
+                  <LogOut className="size-icon-xs" aria-hidden="true" /> {t("providersOAuthLogout")}
+                </Button>
+              ) : (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  data-testid="provider-oauth-login"
+                  disabled={oauthBusy}
+                  onClick={() => void startOAuth()}
+                >
+                  <LogIn className="size-icon-xs" aria-hidden="true" /> {t("providersOAuthLogin")}
+                </Button>
+              )}
+              {row.oauth?.account ? (
+                <span className="text-caption text-tertiary">{row.oauth.account}</span>
+              ) : null}
+            </div>
+          )}
+          {oauthError ? (
+            <p data-testid="provider-oauth-error" className="text-caption text-pen-pink">{oauthError}</p>
+          ) : null}
+        </div>
+      ) : (
       <div className="space-y-1">
         <div className="flex items-center justify-between gap-2">
           <span className="text-caption text-muted-foreground">{t("providersKey")}</span>
@@ -1086,6 +1386,7 @@ function ProviderDetail({
           }
         />
       </div>
+      )}
 
       <div className="space-y-2">
         <div className="flex items-center justify-between gap-2">
@@ -1101,7 +1402,7 @@ function ProviderDetail({
             </Button>
           </div>
         </div>
-        {shown.length === 0 ? (
+        {models.length === 0 ? (
           <p className="text-caption text-tertiary">{t("providersModelsEmpty")}</p>
         ) : (
           <Input
@@ -1117,7 +1418,11 @@ function ProviderDetail({
         {filtering && visible.length === 0 ? (
           <p data-testid="provider-model-no-matches" className="text-caption text-tertiary">{t("providersModelNoMatches")}</p>
         ) : null}
-        <ul ref={listRef} className="divide-y divide-border rounded-lg border border-border bg-card/30" data-testid="provider-model-list">
+        <ul
+          ref={listRef}
+          className="max-h-[32rem] divide-y divide-border overflow-y-auto overscroll-contain rounded-lg border border-border bg-card/30"
+          data-testid="provider-model-list"
+        >
           {visible.map((model, index) => {
             const test = tests[model.id];
             const off = model.enabled === false;
@@ -1160,7 +1465,7 @@ function ProviderDetail({
                 className={cn(
                   // A row is dragged by pressing on it, so its text must not turn into a selection
                   // that follows the pointer instead.
-                  "group select-none px-3 py-2.5 transition-colors hover:bg-muted/35",
+                  "group min-h-16 select-none px-3 py-2.5 transition-colors hover:bg-muted/35",
                   // The whole row is the drag source; its own buttons keep their clicks. A row
                   // that is dragged follows the pointer at once, the others slide aside.
                   lifted ? "relative z-10 cursor-grabbing bg-card shadow-elevation-high" : "cursor-grab",
@@ -1184,7 +1489,7 @@ function ProviderDetail({
                       {off ? (
                         <span data-testid="provider-model-off-tag" className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[11px] text-tertiary">{t("providersModelOff")}</span>
                       ) : null}
-                      {model.id === defaultModel || leaving[model.id]?.wasDefault === true ? (
+                      {model.id === defaultModel ? (
                         <span data-testid="provider-model-default-tag" className="shrink-0 rounded bg-primary/10 px-1.5 py-0.5 text-[11px] font-medium text-primary">
                           {t("providersDefaultTag")}
                         </span>
@@ -1240,21 +1545,21 @@ function ProviderDetail({
                   <span className="ml-auto flex shrink-0 items-center justify-end gap-1 opacity-75 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
                     {/* A row on its way out is already gone from the profile: testing it would ask
                         about a model that is not there, and saving an edit would put it back. */}
-                    {model.id !== defaultModel && !off && leaving[model.id] === undefined ? (
+                    {model.id !== defaultModel && !off ? (
                       <TooltipButton label={t("providersMakeDefault")} variant="ghost" size="icon" className="text-muted-foreground"
                         data-testid="provider-model-make-default" onClick={() => onChange({ defaultModel: model.id })}>
                         <Star className="size-icon-s" aria-hidden="true" />
                       </TooltipButton>
                     ) : null}
                     <TooltipButton label={test?.running ? t("providersTesting") : t("providersTestModel")} variant="ghost" size="icon"
-                      className="text-muted-foreground" data-testid="provider-test-model" disabled={leaving[model.id] !== undefined}
+                      className="text-muted-foreground" data-testid="provider-test-model"
                       onClick={testModel(model.id)}>
                       {test?.running
                         ? <Loader2 className="size-icon-s animate-spin motion-reduce:animate-none" aria-hidden="true" />
                         : <Activity className="size-icon-s" aria-hidden="true" />}
                     </TooltipButton>
                     <TooltipButton label={t("providersEditModel")} variant="ghost" size="icon" className="text-muted-foreground"
-                      data-testid="provider-edit-model" disabled={leaving[model.id] !== undefined} onClick={() => setEditing(model.id)}>
+                      data-testid="provider-edit-model" onClick={() => setEditing(model.id)}>
                       <Pencil className="size-icon-s" aria-hidden="true" />
                     </TooltipButton>
                     {/* A model that is off stays listed and is switched back on here, so the row
@@ -1263,45 +1568,67 @@ function ProviderDetail({
                     <span className="inline-flex items-center px-1" data-no-drag data-testid="provider-model-enabled-switch">
                       <Switch
                         checked={!off}
-                        disabled={leaving[model.id] !== undefined}
                         onCheckedChange={(enabled) => onChange({ models: models.map((item) => (item.id === model.id ? { ...item, enabled } : item)) })}
                         ariaLabel={t("providersModelEnabledLabel")}
                       />
                     </span>
-                    {/* The delete control opens to the left over the buttons beside it, so the row's
-                        other actions stay where they are while it asks. The slot keeps its width.
-                        `data-no-drag`: a press on the gap between the cross and the tick is not on
-                        a button, and would otherwise start dragging the row. */}
-                    <span className="relative inline-flex size-8 shrink-0" data-no-drag>
-                      <DeleteButton
-                        size="sm"
-                        testId="provider-remove-model"
-                        className="absolute top-1/2 right-0 z-10 -translate-y-1/2"
-                        labels={{
-                          delete: t("providersRemoveModel"),
-                          cancel: t("providersCancel"),
-                          confirm: t("providersRemoveModelConfirm"),
-                          deleting: t("providersRemoveModelDeleting"),
-                          deleted: t("providersRemoveModelDeleted"),
-                        }}
-                        onDelete={async () => {
-                          setLeaving((current) => ({ ...current, [model.id]: { model, index: models.findIndex((item) => item.id === model.id), wasDefault: model.id === defaultModel } }));
-                          const saved = await onChange({
-                            models: models.filter((item) => item.id !== model.id),
-                            // A default that was removed must not linger as a choice nobody can pick.
-                            ...(model.id === defaultModel ? { defaultModel: null } : {}),
-                          });
-                          // The page says why; the control only goes back to the bin.
-                          if (!saved) {
-                            stopLeaving(model.id);
-                            throw new Error("The model was not removed.");
-                          }
-                          // A removed model takes its test result with it: a model added under the
-                          // same name later starts with none.
-                          forgetTests([model.id]);
-                        }}
-                        onDeleted={() => stopLeaving(model.id)}
-                      />
+                    {/* The delete confirmation floats above the bin instead of sliding over the
+                        switch beside it. `data-no-drag`: a press inside the control is not a
+                        press on the row. */}
+                    <span className="inline-flex size-8 shrink-0 items-center justify-center" data-no-drag>
+                      <MorphPopover
+                        open={confirming === model.id}
+                        onOpenChange={(next) => setConfirming(next ? model.id : null)}
+                        className="inline-flex"
+                      >
+                        <MorphPopoverTrigger>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            data-testid="provider-remove-model"
+                            aria-label={t("providersRemoveModel")}
+                            className="size-8 text-muted-foreground hover:text-destructive"
+                          >
+                            <Trash2 className="size-icon-s" aria-hidden="true" />
+                          </Button>
+                        </MorphPopoverTrigger>
+                        <MorphPopoverContent side="top" align="end" sideOffset={6} className="w-56 p-3">
+                          <div data-testid="provider-remove-model-panel">
+                            <p className="text-caption text-foreground">{t("providersRemoveModelAsk")}</p>
+                            <div className="mt-3 flex justify-end gap-2">
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                data-testid="provider-remove-model-cancel"
+                                onClick={() => setConfirming(null)}
+                              >
+                                {t("providersCancel")}
+                              </Button>
+                              <ActionButton
+                                variant="outline"
+                                size="sm"
+                                className="text-destructive"
+                                data-testid="provider-remove-model-confirm"
+                                onAction={async () => {
+                                  const saved = await onChange({
+                                    models: models.filter((item) => item.id !== model.id),
+                                    // A default that was removed must not linger as a choice nobody can pick.
+                                    ...(model.id === defaultModel ? { defaultModel: null } : {}),
+                                  });
+                                  if (!saved) return false;
+                                  // A removed model takes its test result with it: a model added under the
+                                  // same name later starts with none.
+                                  forgetTests([model.id]);
+                                  setConfirming(null);
+                                  return true;
+                                }}
+                              >
+                                {t("providersRemoveModelConfirm")}
+                              </ActionButton>
+                            </div>
+                          </div>
+                        </MorphPopoverContent>
+                      </MorphPopover>
                     </span>
                   </span>
                 </div>

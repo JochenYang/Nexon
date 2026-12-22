@@ -22,8 +22,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { withFileLock } from "../session.js";
 import { REASONING_EFFORTS, type ReasoningEffort } from "../types.js";
+import type { OAuthCredentialStatus, OAuthDescriptor, OAuthTokenBlob } from "./oauth-types.js";
+import { validateOAuthDescriptor } from "./oauth.js";
 
-export type ProviderProtocol = "openai-chat" | "anthropic" | "openai-responses";
+export type ProviderProtocol = "openai-chat" | "anthropic" | "openai-responses" | "google-generative-ai" | "google-interactions";
+
+/** How a profile authenticates. `apiKey` is the historical shape and the default. */
+export type ProviderAuth = "apiKey" | "oauth";
 
 /** What a model can be said to take as input. Only images reach the model today; the rest is said about a model and not yet used. */
 export const MODEL_INPUTS = ["text", "image", "file", "audio", "video"] as const;
@@ -73,6 +78,13 @@ export interface ProviderProfile {
   apiBase: string;
   /** `store:<own id>` (this credentials file) or `env:NAME`. Absent = not configured. */
   keyRef?: string;
+  /** How this profile authenticates. Absent means `apiKey`, so old rows read unchanged. */
+  auth?: ProviderAuth;
+  /**
+   * The login endpoints a `auth: "oauth"` profile uses. Public configuration (endpoints, client id,
+   * scopes); the token lives in the credential file, never here.
+   */
+  oauth?: OAuthDescriptor;
   models?: ProviderModel[];
   defaultModel?: string;
   pinned?: boolean;
@@ -90,6 +102,10 @@ export interface ProviderDraft {
   protocol: ProviderProtocol;
   apiBase: string;
   keyRef?: string | null;
+  /** `"oauth"` marks a signed-in profile; it may not carry a keyRef. */
+  auth?: ProviderAuth | null;
+  /** Required when `auth` is `"oauth"`; dropped for an API-key profile. */
+  oauth?: OAuthDescriptor | null;
   models?: (string | ProviderModel)[] | null;
   defaultModel?: string | null;
   pinned?: boolean | null;
@@ -133,7 +149,65 @@ const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 /** Mask reveal threshold: shorter keys disclose no characters. */
 const MASK_REVEAL_MIN = 20;
 /** Fields that would smuggle a secret into an import payload. */
-const SECRET_FIELDS = ["key", "apiKey", "api_key", "secret"] as const;
+const SECRET_FIELDS = ["key", "apiKey", "api_key", "secret", "accessToken", "refreshToken", "idToken"] as const;
+const OAUTH_ENDPOINT_FIELDS = ["tokenUrl", "deviceAuthorizationUrl", "authorizeUrl", "modelsDiscoveryUrl"] as const;
+
+interface OAuthEndpointSnapshot {
+  field: (typeof OAUTH_ENDPOINT_FIELDS)[number];
+  href: string;
+  origin: string;
+  host: string;
+}
+
+function oauthEndpointSnapshots(descriptor: OAuthDescriptor | undefined): OAuthEndpointSnapshot[] {
+  if (!descriptor) return [];
+  const out: OAuthEndpointSnapshot[] = [];
+  for (const field of OAUTH_ENDPOINT_FIELDS) {
+    const value = descriptor[field];
+    if (typeof value !== "string" || value === "") continue;
+    try {
+      const url = new URL(value);
+      out.push({ field, href: url.href, origin: url.origin.toLowerCase(), host: url.host });
+    } catch {
+      // A malformed descriptor does not parse; validation already refused it elsewhere.
+    }
+  }
+  return out;
+}
+
+/** Where a changed sign-in endpoint now points, or null when the descriptor's endpoints match. */
+function changedOAuthEndpoint(
+  before: OAuthDescriptor | undefined,
+  after: OAuthDescriptor | undefined,
+): { field: string; origin: string; host: string; beforeOrigin: string | null } | null {
+  if (after !== undefined && (before?.contract ?? "generic") !== (after.contract ?? "generic")) {
+    const target = oauthEndpointSnapshots(after).find((row) => row.field === "tokenUrl")
+      ?? oauthEndpointSnapshots(after)[0];
+    const source = oauthEndpointSnapshots(before).find((row) => row.field === "tokenUrl")
+      ?? oauthEndpointSnapshots(before)[0];
+    return {
+      field: "sign-in contract",
+      origin: target?.origin ?? "",
+      host: target?.host ?? "",
+      beforeOrigin: source?.origin ?? null,
+    };
+  }
+  const previous = new Map(oauthEndpointSnapshots(before).map((row) => [row.field, row]));
+  const next = new Map(oauthEndpointSnapshots(after).map((row) => [row.field, row]));
+  for (const field of OAUTH_ENDPOINT_FIELDS) {
+    const from = previous.get(field);
+    const to = next.get(field);
+    if ((from?.href ?? "") !== (to?.href ?? "")) {
+      return {
+        field,
+        origin: to?.origin ?? from?.origin ?? "",
+        host: to?.host ?? from?.host ?? "",
+        beforeOrigin: from?.origin ?? null,
+      };
+    }
+  }
+  return null;
+}
 /** C0 controls and DEL are never valid in a key. */
 const CONTROL_CHARS = /[\u0000-\u001F\u007F]/;
 /** Field bounds: readable failures instead of unexpected files. */
@@ -601,6 +675,7 @@ function readJson(file: string): JsonRead {
 
 function protocolOf(value: unknown): ProviderProtocol | undefined {
   return value === "openai-chat" || value === "anthropic" || value === "openai-responses"
+    || value === "google-generative-ai" || value === "google-interactions"
     ? value
     : undefined;
 }
@@ -725,6 +800,50 @@ function defaultModelOf(value: unknown): string | undefined {
   return trimmed === "" ? undefined : trimmed;
 }
 
+/**
+ * The auth fields one stored row carries. An absent `auth` means `apiKey` and no descriptor; a row
+ * that names another value, or one whose descriptor cannot be validated, is unreadable (undefined)
+ * so it is skipped exactly like any other malformed row instead of silently becoming a key profile.
+ */
+function storedAuthOf(
+  row: Record<string, unknown>,
+): { auth?: ProviderAuth; oauth?: OAuthDescriptor } | undefined {
+  if (row.auth === undefined || row.auth === null) return {};
+  if (row.auth !== "apiKey" && row.auth !== "oauth") return undefined;
+  if (row.auth === "apiKey") return { auth: "apiKey" };
+  try {
+    return { auth: "oauth", oauth: validateOAuthDescriptor(row.oauth) };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether a profile's endpoint and protocol are the ones its sign-in contract pins. A contract
+ * named here sends its token to one host only; a profile that points elsewhere would hand that
+ * token to whatever the row names. Every path that creates or reads a profile runs this.
+ */
+function oauthBindingFits(oauth: OAuthDescriptor | undefined, protocol: ProviderProtocol, apiBase: string): boolean {
+  if (oauth?.contract === "openai-codex") {
+    try {
+      const base = new URL(apiBase);
+      return base.protocol === "https:" && base.hostname === "chatgpt.com" && base.pathname.startsWith("/backend-api");
+    } catch {
+      return false;
+    }
+  }
+  if (oauth?.contract === "google-ai-ultra") {
+    try {
+      const base = new URL(apiBase);
+      return base.protocol === "https:" && base.hostname === "generativelanguage.googleapis.com"
+        && base.pathname.startsWith("/v1beta") && protocol === "google-interactions";
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** Strict-ish read of one stored row. One malformed row is skipped, not fatal. */
 function parseStoredProvider(raw: unknown): ProviderProfile | undefined {
   const row = asRecord(raw);
@@ -747,6 +866,14 @@ function parseStoredProvider(raw: unknown): ProviderProfile | undefined {
     // reference and is dropped rather than carried forward.
     if (!(parsed.kind === "store" && parsed.id !== id)) keyRef = (row.keyRef as string).trim();
   }
+  const auth = storedAuthOf(row);
+  if (!auth) return undefined;
+  // A signed-in profile never reads a stored key: whatever row carried one had two credentials.
+  if (auth.auth === "oauth") keyRef = undefined;
+  // The endpoint and protocol a contract pins are checked on read too, so a row that reached the
+  // file by any path (an import written by an older build, a hand edit) cannot target a token host
+  // the contract forbids.
+  if (auth.auth === "oauth" && !oauthBindingFits(auth.oauth, protocol, apiBase)) return undefined;
 
   let models: ProviderModel[] | undefined;
   try {
@@ -765,6 +892,8 @@ function parseStoredProvider(raw: unknown): ProviderProfile | undefined {
   const updatedAt = finite(row.updatedAt) ?? createdAt;
   const profile: ProviderProfile = { id, name, protocol, apiBase, createdAt, updatedAt };
   if (keyRef !== undefined) profile.keyRef = keyRef;
+  if (auth.auth !== undefined) profile.auth = auth.auth;
+  if (auth.oauth !== undefined) profile.oauth = auth.oauth;
   if (models !== undefined) profile.models = models;
   if (defaultModel !== undefined) profile.defaultModel = defaultModel;
   if (typeof row.pinned === "boolean") profile.pinned = row.pinned;
@@ -821,9 +950,17 @@ export function unreadableProviderIds(home: string): string[] {
 }
 
 function writeProviders(home: string, rows: ProviderProfile[]): void {
-  atomicWriteJson(providersPath(home), { version: PROVIDERS_VERSION, providers: rows }, FILE_MODE, {
-    privateDirectory: true,
-  });
+  // Providers hold no secret (keys and OAuth tokens live in credentials.json), so this write does
+  // not tighten the directory's Windows ACL first: that icacls pass is reserved for credentials.
+  atomicWriteJson(providersPath(home), { version: PROVIDERS_VERSION, providers: rows }, FILE_MODE);
+}
+
+/** A copy of one descriptor's maps, so a caller cannot mutate what a reader handed back. */
+function copyDescriptor(descriptor: OAuthDescriptor): OAuthDescriptor {
+  const out: OAuthDescriptor = { ...descriptor };
+  if (descriptor.extraAuthParams) out.extraAuthParams = { ...descriptor.extraAuthParams };
+  if (descriptor.extraDeviceParams) out.extraDeviceParams = { ...descriptor.extraDeviceParams };
+  return out;
 }
 
 /** Copy only the public fields, so an accidental extra property never escapes. */
@@ -837,6 +974,8 @@ function publicProfile(profile: ProviderProfile): ProviderProfile {
     updatedAt: profile.updatedAt,
   };
   if (profile.keyRef !== undefined) out.keyRef = profile.keyRef;
+  if (profile.auth !== undefined) out.auth = profile.auth;
+  if (profile.oauth !== undefined) out.oauth = copyDescriptor(profile.oauth);
   if (profile.models !== undefined) out.models = profile.models.map((model) => ({ ...model }));
   if (profile.defaultModel !== undefined) out.defaultModel = profile.defaultModel;
   if (profile.pinned !== undefined) out.pinned = profile.pinned;
@@ -907,7 +1046,7 @@ export function saveProvider(home: string, draft: ProviderDraft): ProviderProfil
   }
   const protocol = protocolOf(input.protocol);
   if (!protocol) {
-    throw new Error('protocol must be "openai-chat", "anthropic" or "openai-responses".');
+    throw new Error('protocol must be "openai-chat", "anthropic", "openai-responses", "google-generative-ai" or "google-interactions".');
   }
 
   const parsedBase = parseHttpUrl(input.apiBase);
@@ -921,6 +1060,35 @@ export function saveProvider(home: string, draft: ProviderDraft): ProviderProfil
   }
 
   const keyRef = normalizeKeyRef(input.keyRef);
+  // Two credentials on one profile would leave it unclear which one a request sends; a signed-in
+  // profile therefore never carries a key reference, and an API-key profile never carries a
+  // descriptor. The descriptor is public configuration, so it is kept as validated.
+  const authRaw = input.auth;
+  if (authRaw !== undefined && authRaw !== null && authRaw !== "apiKey" && authRaw !== "oauth") {
+    throw new Error('auth must be "apiKey" or "oauth".');
+  }
+  const wantsOAuth = authRaw === "oauth";
+  if (wantsOAuth) {
+    if (keyRef !== undefined) {
+      throw new Error("A signed-in provider cannot also store an API key; clear the key first.");
+    }
+    if (input.oauth === undefined || input.oauth === null) {
+      throw new Error("auth \"oauth\" requires an oauth descriptor.");
+    }
+  }
+  const auth: ProviderAuth | undefined = wantsOAuth ? "oauth" : authRaw === "apiKey" ? "apiKey" : undefined;
+  const oauth = wantsOAuth ? validateOAuthDescriptor(input.oauth) : undefined;
+  if (!oauthBindingFits(oauth, protocol, apiBase)) {
+    // The token such a contract carries belongs to one host; a profile that points elsewhere would
+    // hand it to whatever the row names.
+    if (oauth?.contract === "openai-codex") {
+      throw new Error("A ChatGPT Codex profile must use an https://chatgpt.com/backend-api endpoint.");
+    }
+    if (protocol !== "google-interactions") {
+      throw new Error('A Google AI Ultra profile must use the "google-interactions" protocol.');
+    }
+    throw new Error("A Google AI Ultra profile must use https://generativelanguage.googleapis.com/v1beta.");
+  }
   let models: ProviderModel[] | undefined;
   try {
     models = modelsOf(input.models);
@@ -949,7 +1117,7 @@ export function saveProvider(home: string, draft: ProviderDraft): ProviderProfil
     throw new Error("Invalid provider id.");
   }
 
-  return withPrivateFileLock(providersPath(home), () => {
+  return withFileLock(providersPath(home), () => {
     const rows = loadProviders(home);
     const current = requestedId === undefined ? undefined : rows.find((row) => row.id === requestedId);
     const now = Date.now();
@@ -968,21 +1136,53 @@ export function saveProvider(home: string, draft: ProviderDraft): ProviderProfil
   const currentRef = current?.keyRef === undefined ? null : parseKeyRef(current.keyRef);
   const draftReadsEnv = ref?.kind === "env";
   const currentReadsEnv = currentRef?.kind === "env";
-  const hasKeySource = draftReadsEnv || currentReadsEnv || hasStoredCredential(home, id);
+  const hasKeySource = draftReadsEnv || currentReadsEnv || hasStoredCredential(home, id)
+    // A signed-in profile's token is a credential too: moving its endpoint must be confirmed the
+    // same way, so the page cannot silently send the token to another host.
+    || (wantsOAuth && readOAuthCredential(home, id) !== null);
   const origin = parsedBase.origin.toLowerCase();
   const before = current === undefined ? null : new URL(current.apiBase).origin.toLowerCase();
   // A profile being created has no previous origin, so its endpoint always counts as changed.
   const originChanged = before === null || before !== origin;
-  if (hasKeySource && originChanged && input.confirmKeyRedirect !== true) {
-    const host = parsedBase.host;
-    const plainText = parsedBase.protocol === "http:" ? " in plain text" : "";
-    // The message names origins, never the stored addresses: an address may carry a query string.
-    const change = before === null
-      ? `its key is sent to ${origin}`
-      : `changing the endpoint from ${before} to ${origin} sends that key there`;
+  // A stored account token also lives at the login endpoints: moving tokenUrl (or the device /
+  // authorization endpoint a Copilot token is derived from) to another host is the same kind of
+  // credential redirect as moving apiBase, even when the API host is unchanged.
+  const hasStoredOAuth = readOAuthCredential(home, id) !== null;
+  if (current?.auth === "oauth" && !wantsOAuth && hasStoredOAuth) {
+    // Switching a signed-in profile to API-key mode would leave the token behind and let a later
+    // save re-attach it to any endpoint. The person must sign out first.
+    throw new Error(
+      `Provider "${id}" has a stored sign-in; sign out before switching it to an API key.`,
+    );
+  }
+  // When a token exists, the baseline is the saved descriptor (even if the current row is not
+  // marked oauth): with no previous descriptor every endpoint counts as a move needing confirmation.
+  const oauthChange = hasStoredOAuth && wantsOAuth
+    ? changedOAuthEndpoint(current?.auth === "oauth" ? current.oauth : undefined, oauth)
+    : null;
+  if (((hasKeySource && originChanged) || oauthChange !== null) && input.confirmKeyRedirect !== true) {
+    if (originChanged) {
+      const host = parsedBase.host;
+      const plainText = parsedBase.protocol === "http:" ? " in plain text" : "";
+      // The message names origins, never the stored addresses: an address may carry a query string.
+      const change = before === null
+        ? `its key is sent to ${origin}`
+        : `changing the endpoint from ${before} to ${origin} sends that key there`;
+      throw Object.assign(
+        new Error(
+          `Provider "${id}" has a key; ${change}${plainText}. Confirm the change to proceed.`,
+        ),
+        { code: "key-redirect" as const, host },
+      );
+    }
+    const host = oauthChange?.host ?? parsedBase.host;
+    const to = oauthChange?.origin ?? origin;
+    const from = oauthChange?.beforeOrigin;
     throw Object.assign(
       new Error(
-        `Provider "${id}" has a key; ${change}${plainText}. Confirm the change to proceed.`,
+        `Provider "${id}" has a stored sign-in; changing its ${oauthChange?.field ?? "login endpoint"} ` +
+          `${from === null ? `sends the credential to ${to}` : `from ${from} to ${to} sends the credential there`}. ` +
+          "Confirm the change to proceed.",
       ),
       { code: "key-redirect" as const, host },
     );
@@ -992,6 +1192,13 @@ export function saveProvider(home: string, draft: ProviderDraft): ProviderProfil
     throw new Error(
       `A stored key already exists for "${id}" but no provider profile; ` +
         "remove the key and re-enter it after creating the profile.",
+    );
+  }
+  // An account token left under this id belongs to a profile that no longer exists: a new OAuth
+  // profile must not silently take it over.
+  if (!current && wantsOAuth && readOAuthCredential(home, id) !== null) {
+    throw new Error(
+      `A stored sign-in already exists for "${id}" but no provider profile; remove it before reusing that id.`,
     );
   }
 
@@ -1004,6 +1211,8 @@ export function saveProvider(home: string, draft: ProviderDraft): ProviderProfil
     updatedAt: now,
   };
   if (keyRef !== undefined) profile.keyRef = keyRef;
+  if (auth !== undefined) profile.auth = auth;
+  if (oauth !== undefined) profile.oauth = oauth;
   if (models !== undefined) profile.models = models;
   if (defaultModelSet) {
     if (defaultModel !== undefined) profile.defaultModel = defaultModel;
@@ -1047,11 +1256,15 @@ export function deleteProvider(
   id: string,
   opts: { dropKey?: boolean } = {},
 ): boolean {
-  if (!loadProviders(home).some((row) => row.id === id)) return false;
+  const current = loadProviders(home).find((row) => row.id === id);
+  if (!current) return false;
   // The credential is removed before the profile, and outside the profile lock: setKey takes the
   // credential lock before the profile lock, so taking them in the opposite order here could deadlock.
   if (opts.dropKey === true) deleteKey(home, id);
-  return withPrivateFileLock(providersPath(home), () => {
+  // A signed-in profile never keeps its token after removal, whatever dropKey says: a token that
+  // outlives the profile could be adopted by a later import or recreated profile with the same id.
+  if (current.auth === "oauth" || opts.dropKey === true) deleteOAuthCredential(home, id);
+  return withFileLock(providersPath(home), () => {
     const rows = loadProviders(home);
     const next = rows.filter((row) => row.id !== id);
     if (next.length === rows.length) return false;
@@ -1194,6 +1407,11 @@ export function maskKey(key: string): string {
 export function setKey(home: string, id: string, key: string): KeyDescription {
   const provider = getProvider(home, id);
   if (!provider) throw new Error(`Unknown provider: ${id}`);
+  // A signed-in profile authenticates with its token; a key stored beside it would have no reader
+  // and would leave which credential a request sends ambiguous.
+  if (provider.auth === "oauth") {
+    throw new Error(`Provider "${provider.name}" signs in with an account; sign out before storing an API key.`);
+  }
   assertStorableKey(key);
 
   const ref = provider.keyRef === undefined ? null : parseKeyRef(provider.keyRef);
@@ -1245,10 +1463,189 @@ export function deleteKey(home: string, id: string): boolean {
 }
 
 /**
- * The credential entry the built-in web search key lives under. A provider id may not contain a
- * colon, so this entry can never be a provider's own key, whichever way the ids are spelled.
+ * The built-in search key entry, and the entry one provider's OAuth token lives under. A provider
+ * id may not contain a colon, so neither reserved name can collide with a provider's own key
+ * whichever way the ids are spelled.
  */
 const SEARCH_KEY_ID = ":search";
+
+/** The credential entry id a provider's OAuth token blob is stored under. */
+export function oauthCredentialId(providerId: string): string {
+  return `:oauth:${providerId}`;
+}
+
+/** Bounds for one token blob: a JSON value well under the key ceiling, so a header stays sane. */
+const MAX_OAUTH_BLOB_BYTES = 16384;
+const MAX_OAUTH_TOKEN_CHARS = 8192;
+const MAX_OAUTH_ID_TOKEN_CHARS = 8192;
+const MAX_OAUTH_ACCOUNT_ID_CHARS = 200;
+const MAX_OAUTH_ACCOUNT_CHARS = 200;
+const MAX_SCOPE_CHARS = 2048;
+
+/** Validate one token blob before it can be written. Errors name the field, never the token. */
+export function assertOAuthTokenBlob(blob: unknown): OAuthTokenBlob {
+  const row = asRecord(blob);
+  if (!row) throw new Error("The token blob must be an object.");
+  const access = row.accessToken;
+  if (typeof access !== "string" || access.trim() === "") {
+    throw new Error("The token blob needs a non-empty accessToken.");
+  }
+  if (CONTROL_CHARS.test(access)) throw new Error("The access token contains control characters.");
+  if (Buffer.byteLength(access, "utf8") > MAX_OAUTH_TOKEN_CHARS) {
+    throw new Error(`The access token must be at most ${MAX_OAUTH_TOKEN_CHARS} bytes.`);
+  }
+  const out: OAuthTokenBlob = { accessToken: access, obtainedAt: 0 };
+  // `obtainedAt` is what tells a later reader whether a token predates a sign-out; a blob that
+  // does not say when it was written is refused rather than stamped with the current clock.
+  const obtainedAt = finite(row.obtainedAt);
+  if (obtainedAt === undefined || obtainedAt <= 0) {
+    throw new Error("The token blob needs a positive obtainedAt.");
+  }
+  out.obtainedAt = obtainedAt;
+  if (row.refreshToken !== undefined && row.refreshToken !== null) {
+    const refresh = row.refreshToken;
+    if (typeof refresh !== "string" || refresh.trim() === "") {
+      throw new Error("refreshToken must be a non-empty string when present.");
+    }
+    if (CONTROL_CHARS.test(refresh)) throw new Error("The refresh token contains control characters.");
+    if (Buffer.byteLength(refresh, "utf8") > MAX_OAUTH_TOKEN_CHARS) {
+      throw new Error(`The refresh token must be at most ${MAX_OAUTH_TOKEN_CHARS} bytes.`);
+    }
+    out.refreshToken = refresh;
+  }
+  if (row.expiresAt !== undefined && row.expiresAt !== null) {
+    const expires = finite(row.expiresAt);
+    if (expires === undefined || expires <= 0) throw new Error("expiresAt must be a positive number.");
+    out.expiresAt = expires;
+  }
+  if (row.scope !== undefined && row.scope !== null) {
+    if (typeof row.scope !== "string" || CONTROL_CHARS.test(row.scope)) {
+      throw new Error("scope must be a string without control characters.");
+    }
+    if (row.scope.length > MAX_SCOPE_CHARS) {
+      throw new Error(`scope must be at most ${MAX_SCOPE_CHARS} characters.`);
+    }
+    out.scope = row.scope;
+  }
+  if (row.account !== undefined && row.account !== null) {
+    if (typeof row.account !== "string" || CONTROL_CHARS.test(row.account)) {
+      throw new Error("account must be a string without control characters.");
+    }
+    if (row.account.length > MAX_OAUTH_ACCOUNT_CHARS) {
+      throw new Error(`account must be at most ${MAX_OAUTH_ACCOUNT_CHARS} characters.`);
+    }
+    out.account = row.account;
+  }
+  if (row.accountId !== undefined && row.accountId !== null) {
+    if (typeof row.accountId !== "string" || CONTROL_CHARS.test(row.accountId)) {
+      throw new Error("accountId must be a string without control characters.");
+    }
+    if (row.accountId.length > MAX_OAUTH_ACCOUNT_ID_CHARS) {
+      throw new Error(`accountId must be at most ${MAX_OAUTH_ACCOUNT_ID_CHARS} characters.`);
+    }
+    out.accountId = row.accountId;
+  }
+  if (row.idToken !== undefined && row.idToken !== null) {
+    if (typeof row.idToken !== "string" || row.idToken.trim() === "") {
+      throw new Error("idToken must be a non-empty string when present.");
+    }
+    if (CONTROL_CHARS.test(row.idToken)) throw new Error("The id token contains control characters.");
+    if (Buffer.byteLength(row.idToken, "utf8") > MAX_OAUTH_ID_TOKEN_CHARS) {
+      throw new Error(`The id token must be at most ${MAX_OAUTH_ID_TOKEN_CHARS} bytes.`);
+    }
+    out.idToken = row.idToken;
+  }
+  if (row.dpopKey !== undefined && row.dpopKey !== null) {
+    const key = asRecord(row.dpopKey);
+    if (!key || key.kty !== "EC" || key.crv !== "P-256") {
+      throw new Error("dpopKey must be a P-256 EC key.");
+    }
+    for (const field of ["x", "y", "d"] as const) {
+      const value = key[field];
+      if (typeof value !== "string" || value.length === 0 || value.length > 256 || CONTROL_CHARS.test(value)) {
+        throw new Error(`dpopKey.${field} must be a non-empty base64url string.`);
+      }
+    }
+    out.dpopKey = { kty: "EC", crv: "P-256", x: String(key.x), y: String(key.y), d: String(key.d) };
+  }
+  if (row.dpopNonce !== undefined && row.dpopNonce !== null) {
+    if (typeof row.dpopNonce !== "string" || row.dpopNonce.length > 512 || CONTROL_CHARS.test(row.dpopNonce)) {
+      throw new Error("dpopNonce must be a string without control characters.");
+    }
+    out.dpopNonce = row.dpopNonce;
+  }
+  if (Buffer.byteLength(JSON.stringify(out), "utf8") > MAX_OAUTH_BLOB_BYTES) {
+    throw new Error(`The token blob must be at most ${MAX_OAUTH_BLOB_BYTES} bytes.`);
+  }
+  return out;
+}
+
+/**
+ * Store one provider's OAuth token blob in the credential file, under the reserved
+ * `:oauth:<id>` entry. The write goes through the same lock, permission and atomic-write path as
+ * every other credential; a file whose other entries cannot be read is refused rather than
+ * rewritten with them missing.
+ */
+export function setOAuthCredential(home: string, providerId: string, blob: OAuthTokenBlob): void {
+  if (!PROVIDER_ID.test(providerId)) throw new Error("Invalid provider id.");
+  const value = assertOAuthTokenBlob(blob);
+  return withPrivateFileLock(credentialsPath(home), () => {
+    const entries = readCredentialsForWrite(home);
+    entries[oauthCredentialId(providerId)] = {
+      key: JSON.stringify(value),
+      createdAt: value.obtainedAt,
+    };
+    writeCredentials(home, entries);
+  });
+}
+
+/**
+ * One provider's token blob, or null when there is none or it cannot be read as one. The request
+ * path treats an unreadable entry as "not signed in": sending a partially parsed token would be
+ * worse than asking the person to sign in again.
+ */
+export function readOAuthCredential(home: string, providerId: string): OAuthTokenBlob | null {
+  let entry: CredentialEntry | undefined;
+  try {
+    entry = readCredentials(home).entries[oauthCredentialId(providerId)];
+  } catch {
+    return null;
+  }
+  if (!entry || entry.key === "") return null;
+  try {
+    const parsed = JSON.parse(entry.key) as unknown;
+    return assertOAuthTokenBlob(parsed);
+  } catch {
+    return null;
+  }
+}
+
+/** Remove one provider's token blob. Returns whether one existed. */
+export function deleteOAuthCredential(home: string, providerId: string): boolean {
+  if (!PROVIDER_ID.test(providerId)) return false;
+  const entryId = oauthCredentialId(providerId);
+  return withPrivateFileLock(credentialsPath(home), () => {
+    const entries = readCredentialsForWrite(home);
+    if (!Object.hasOwn(entries, entryId)) return false;
+    delete entries[entryId];
+    writeCredentials(home, entries);
+    return true;
+  });
+}
+
+/**
+ * What the page may know about a stored sign-in: whether one exists, the account label and the
+ * expiry. The token itself never leaves the credential file.
+ */
+export function describeOAuthCredential(home: string, providerId: string): OAuthCredentialStatus {
+  const blob = readOAuthCredential(home, providerId);
+  if (!blob) return { configured: false };
+  const status: OAuthCredentialStatus = { configured: true };
+  if (blob.account !== undefined) status.account = blob.account;
+  if (blob.expiresAt !== undefined) status.expiresAt = blob.expiresAt;
+  return status;
+}
+
 
 /** Refuse a key that could not be sent in a header, or that is absurdly long. */
 function assertStorableKey(key: string): void {
@@ -1434,6 +1831,8 @@ export function readKey(home: string, id: string): string | null {
 export function describeKey(home: string, id: string): KeyDescription {
   const provider = getProvider(home, id);
   if (!provider) return { configured: false, source: "none", writable: false };
+  // A signed-in profile holds no key: its state is `describeOAuthCredential`'s to report.
+  if (provider.auth === "oauth") return { configured: false, source: "none", writable: false };
   const ref = provider.keyRef === undefined ? null : parseKeyRef(provider.keyRef);
   if (!ref) return { configured: false, source: "none", writable: true };
 
@@ -1561,6 +1960,29 @@ export function importProviders(home: string, data: unknown): ProviderProfile[] 
       const message = err instanceof Error ? err.message : String(err);
       throw new Error(`Import rejected: provider row ${index + 1}: ${message}`);
     }
+    // The auth fields are validated here as well, so a bad descriptor is named as such instead of
+    // surfacing as the generic "malformed row" the lenient parser would report.
+    const auth = storedAuthOf(record);
+    if (!auth) {
+      throw new Error(`Import rejected: provider row ${index + 1}: invalid auth or oauth descriptor.`);
+    }
+    if (auth.auth === "oauth" && typeof record.keyRef === "string" && record.keyRef.trim() !== "") {
+      throw new Error(
+        `Import rejected: provider row ${index + 1}: a signed-in provider cannot carry a keyRef.`,
+      );
+    }
+    // A sign-in contract pins where its token may be sent; an imported row may not point it
+    // anywhere else. `parseStoredProvider` refuses such a row too, but this names the reason.
+    if (auth.auth === "oauth") {
+      const protocol = protocolOf(record.protocol);
+      const apiBase = apiBaseOf(record.apiBase);
+      if (!protocol || !apiBase || !oauthBindingFits(auth.oauth, protocol, apiBase)) {
+        throw new Error(
+          `Import rejected: provider row ${index + 1}: its sign-in configuration does not fit ` +
+            "the endpoint and protocol of that profile.",
+        );
+      }
+    }
     const profile = parseStoredProvider(row);
     if (!profile) throw new Error(`Import rejected: provider row ${index + 1} is malformed.`);
     const rawKeyRef =
@@ -1570,7 +1992,7 @@ export function importProviders(home: string, data: unknown): ProviderProfile[] 
     incoming.push({ profile, rawKeyRef });
   }
 
-  return withPrivateFileLock(providersPath(home), () => {
+  return withFileLock(providersPath(home), () => {
     const local = loadProviders(home);
     const localById = new Map(local.map((row) => [row.id, row]));
     const localIdsByLower = new Map(local.map((row) => [row.id.toLowerCase(), row.id]));
@@ -1616,15 +2038,32 @@ export function importProviders(home: string, data: unknown): ProviderProfile[] 
             "stored key without a matching profile. Re-enter the key after importing.",
         );
       }
+      // A stored account token belongs to the profile that signed in with it: a new profile with
+      // the same id must not inherit an orphaned sign-in.
+      if (storedIds.has(oauthCredentialId(profile.id))) {
+        throw new Error(
+          `Import rejected: provider row ${index + 1} ("${profile.id}") would attach an existing ` +
+            "stored sign-in without a matching profile. Sign in again after importing.",
+        );
+      }
       continue;
     }
 
-    // An existing id may not move its endpoint or protocol, regardless of
+    // An existing id may not move its endpoints or protocol, regardless of
     // whether a key is configured: an env-backed profile carries the same risk.
     if (current.apiBase !== profile.apiBase || current.protocol !== profile.protocol) {
       throw new Error(
         `Import rejected: provider row ${index + 1} ("${profile.id}") changes its endpoint or ` +
           "protocol. Remove the local provider (or its key) and re-enter it after the change.",
+      );
+    }
+    // The sign-in configuration decides where a stored token or refresh is sent; an import may
+    // not rewrite it under an existing profile either.
+    const sameAuth = (current.auth ?? "apiKey") === (profile.auth ?? "apiKey");
+    if (!sameAuth || changedOAuthEndpoint(current.oauth, profile.oauth) !== null) {
+      throw new Error(
+        `Import rejected: provider row ${index + 1} ("${profile.id}") changes its sign-in ` +
+          "configuration. Remove the local provider and re-enter it after the change.",
       );
     }
 
@@ -1642,6 +2081,9 @@ export function importProviders(home: string, data: unknown): ProviderProfile[] 
       // No keyRef, or an env ref (never imported): keep the local reference.
       profile.keyRef = current.keyRef;
     }
+    // A row that was imported as a signed-in profile must not pick the local key back up: the two
+    // credentials would then disagree about which one a request sends.
+    if (profile.auth === "oauth") delete profile.keyRef;
   }
 
     const now = Date.now();

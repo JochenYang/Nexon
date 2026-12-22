@@ -818,7 +818,7 @@ export interface Attachment {
   degraded_reason?: string;
 }
 
-export type ProviderProtocol = "openai-chat" | "anthropic" | "openai-responses";
+export type ProviderProtocol = "openai-chat" | "anthropic" | "openai-responses" | "google-generative-ai" | "google-interactions";
 
 /** What the service says about a provider's key; it never contains the key. */
 export interface KeyDescription {
@@ -856,6 +856,35 @@ export interface SearchStatus {
   network?: { allowlist: string[] | null };
 }
 
+export interface ProviderOAuthDescriptor {
+  flow: "device-code" | "authorization-code";
+  authorizeUrl?: string;
+  deviceAuthorizationUrl?: string;
+  tokenUrl: string;
+  clientId: string;
+  scopes?: string;
+  modelsDiscoveryUrl?: string;
+  contract?: "generic" | "openrouter" | "minimax" | "nous" | "copilot" | "openai-codex" | "google-ai-ultra";
+  extraAuthParams?: Record<string, string>;
+  extraDeviceParams?: Record<string, string>;
+  redirectPort?: number;
+  clientSecretEnv?: string;
+}
+
+export interface ProviderOAuthCredentialStatus {
+  configured: boolean;
+  account?: string;
+  expiresAt?: number;
+}
+
+export interface ProviderOAuthLoginStatus {
+  state: "idle" | "starting" | "device" | "browser" | "success" | "error";
+  userCode?: string;
+  verificationUrl?: string;
+  expiresAt?: number;
+  error?: string;
+}
+
 export interface ProviderRow {
   id: string;
   name: string;
@@ -870,6 +899,11 @@ export interface ProviderRow {
   enabled?: boolean;
   /** Which of the provider's marks to show, when a preset matches the profile; the page fills it in. */
   logoKey?: string;
+  /** `oauth` for a profile that signs in with an account; absent/`apiKey` for a keyed profile. */
+  auth?: "apiKey" | "oauth";
+  oauth?: ProviderOAuthCredentialStatus;
+  /** The public descriptor an OAuth profile was created with, sent back on saves. */
+  oauthDescriptor?: ProviderOAuthDescriptor;
   key: KeyDescription;
 }
 
@@ -914,6 +948,9 @@ export interface ProviderDraft {
   defaultModel?: string | null;
   pinned?: boolean | null;
   enabled?: boolean;
+  /** `oauth` creates/keeps an account-based profile; absent or `apiKey` keeps the keyed profile. */
+  auth?: "apiKey" | "oauth";
+  oauth?: ProviderOAuthDescriptor | null;
   /** Said after the person was told that a key will be sent to the new host of the endpoint. */
   confirmKeyRedirect?: boolean;
 }
@@ -932,6 +969,9 @@ export interface ProviderTemplate {
   logoKey: string;
   /** The models the provider lists, to prefill a profile made from this preset. */
   models?: string[];
+  /** `oauth` when the preset signs in with an account. */
+  auth?: "oauth";
+  oauth?: ProviderOAuthDescriptor;
 }
 
 export interface ProvidersPayload {
@@ -1896,6 +1936,19 @@ export const api = {
     request<{ key: string }>(`/api/providers/${encodeURIComponent(id)}/key`),
   clearProviderKey: (id: string) =>
     request<{ key: KeyDescription }>(`/api/providers/${encodeURIComponent(id)}/key`, {}, "DELETE"),
+  /** Starts an account sign-in; returns the device code / browser URL to show the person. */
+  providerOAuthLogin: (id: string) =>
+    request<{ status: ProviderOAuthLoginStatus }>(`/api/providers/${encodeURIComponent(id)}/oauth/login`, {}),
+  providerOAuthStatus: (id: string) =>
+    request<{ status: ProviderOAuthLoginStatus; oauth: ProviderOAuthCredentialStatus }>(
+      `/api/providers/${encodeURIComponent(id)}/oauth/status`,
+    ),
+  providerOAuthCancel: (id: string) =>
+    request<{ ok: boolean }>(`/api/providers/${encodeURIComponent(id)}/oauth/cancel`, {}),
+  providerOAuthLogout: (id: string) =>
+    request<{ oauth: ProviderOAuthCredentialStatus; key: KeyDescription }>(
+      `/api/providers/${encodeURIComponent(id)}/oauth/logout`, {},
+    ),
   /** Whether the built-in search is on, which source answers first, and which engines hold a key. */
   searchStatus: () => request<SearchStatus>("/api/search-status"),
   /** Stores one more key for an engine beside the provider keys; the engine's keys are used in turn. */

@@ -103,6 +103,7 @@ import { isMediaSettingKey, resolveMediaLimits, validateMediaSetting } from "./m
 import { oneLine } from "./text.js";
 import { listModels } from "./providers/models.js";
 import { discoverProviderModels } from "./providers/discovery.js";
+import { fetchFavicon } from "./providers/favicon.js";
 import { lookupModel } from "./providers/model-catalog.js";
 import { probeModel } from "./providers/model-probe.js";
 import { probeProvider } from "./providers/probe.js";
@@ -113,6 +114,7 @@ import {
   deleteSearchEngineKey,
   describeKey,
   deleteSearchKey,
+  describeOAuthCredential,
   describeSearchEngineKeys,
   describeSearchKey,
   exportProviders,
@@ -135,7 +137,17 @@ import {
   type ProviderProfile,
   type SearchEngineId,
 } from "./providers/store.js";
-import { PROVIDER_TEMPLATES } from "./providers/templates.js";
+import {
+  cancelOAuthLogin,
+  getOAuthAccessToken,
+  logoutOAuth,
+  oauthAccountId,
+  oauthLoginStatus,
+  oauthTransportOverrides,
+  startOAuthLogin,
+} from "./providers/oauth.js";
+import type { OAuthCredentialStatus, OAuthDescriptor } from "./providers/oauth-types.js";
+import { visibleProviderTemplates } from "./providers/templates.js";
 import { providerForResolved } from "./providers/factory.js";
 import { resolveProvider } from "./providers/resolve.js";
 import { FallbackProvider, OpenAIChatProvider, OpenAIJsonProvider } from "./provider.js";
@@ -508,6 +520,14 @@ interface ProviderRow {
   protocol: string;
   apiBase: string;
   keyRef: string;
+  auth: "apiKey" | "oauth";
+  /**
+   * The login endpoints a signed-in profile uses, returned so the page can save the rest of the
+   * profile without dropping them. Public configuration only: the token is never here.
+   */
+  oauthDescriptor?: OAuthDescriptor;
+  /** The stored sign-in's state, for a signed-in profile only. */
+  oauth?: OAuthCredentialStatus;
   models: ProviderModel[];
   defaultModel: string;
   pinned: boolean;
@@ -516,12 +536,14 @@ interface ProviderRow {
 }
 
 function providerRow(home: string, profile: ProviderProfile): ProviderRow {
-  return {
+  const signedIn = profile.auth === "oauth";
+  const row: ProviderRow = {
     id: profile.id,
     name: profile.name,
     protocol: profile.protocol,
     apiBase: profile.apiBase,
     keyRef: profile.keyRef ?? "",
+    auth: signedIn ? "oauth" : "apiKey",
     models: profile.models ? profile.models.map((model) => ({ ...model })) : [],
     defaultModel: profile.defaultModel ?? "",
     pinned: profile.pinned === true,
@@ -529,6 +551,18 @@ function providerRow(home: string, profile: ProviderProfile): ProviderRow {
     enabled: profile.enabled !== false,
     key: describeKey(home, profile.id),
   };
+  if (signedIn) {
+    if (profile.oauth) {
+      const descriptor = profile.oauth;
+      row.oauthDescriptor = {
+        ...descriptor,
+        ...(descriptor.extraAuthParams ? { extraAuthParams: { ...descriptor.extraAuthParams } } : {}),
+        ...(descriptor.extraDeviceParams ? { extraDeviceParams: { ...descriptor.extraDeviceParams } } : {}),
+      };
+    }
+    row.oauth = describeOAuthCredential(home, profile.id);
+  }
+  return row;
 }
 
 /** The pinned enabled provider, else the first enabled one, else no default. */
@@ -546,6 +580,28 @@ function providerList(home: string): { providers: ProviderRow[]; default: string
   return {
     providers: rows.map((row) => providerRow(home, row)),
     default: pickDefaultProvider(rows),
+  };
+}
+
+/**
+ * The credential and endpoint a signed-in profile's probe or model list must use: the token is
+ * fetched fresh (so an expired one is refreshed), and Copilot's account host replaces the catalog
+ * one when the catalog host answers there. The caller passes `bearer: true`, because a signed-in
+ * token travels as a bearer credential whatever the wire is.
+ */
+async function oauthProbeTarget(
+  home: string,
+  profile: ProviderProfile,
+): Promise<{ apiKey: string; apiBase: string; headers?: Record<string, string>; modelsUrl?: string }> {
+  if (!profile.oauth) throw new Error("This provider has no sign-in configuration.");
+  const token = await getOAuthAccessToken(home, profile.id, profile.oauth);
+  const accountId = oauthAccountId(home, profile.id);
+  const overrides = oauthTransportOverrides(profile.oauth, token, profile.apiBase, accountId);
+  return {
+    apiKey: token,
+    apiBase: overrides.apiBase,
+    ...(overrides.headers ? { headers: overrides.headers } : {}),
+    ...(profile.oauth.modelsDiscoveryUrl ? { modelsUrl: profile.oauth.modelsDiscoveryUrl } : {}),
   };
 }
 
@@ -2844,6 +2900,22 @@ async function get(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
     const limit = Number(url.searchParams.get("limit") || "50");
     return json(res, 200, { history: hub.automations.history(id, limit) });
   }
+  if (parts.join("/") === "api/providers/favicon") {
+    const id = url.searchParams.get("id") ?? "";
+    const profile = id ? getProvider(hub.store.home, id) : null;
+    if (!profile) return json(res, 404, { error: "No such provider." });
+    const found = await fetchFavicon(profile.apiBase).catch(() => null);
+    if (!found) return json(res, 404, { error: "No favicon found." });
+    res.writeHead(200, {
+      "Content-Type": found.contentType,
+      "Content-Length": found.bytes.length,
+      "Cache-Control": "private, max-age=3600",
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "default-src 'none'",
+    });
+    res.end(found.bytes);
+    return;
+  }
   if (parts[0] === "api" && parts[1] === "providers") return providersGet(res, hub, parts);
   // The built-in search key's status, like a provider's: configured, and a mask, never the key.
   if (parts.join("/") === "api/search-key") {
@@ -4958,7 +5030,7 @@ async function del(req: http.IncomingMessage, res: http.ServerResponse, hub: Web
 /* -------------------------------------------------------------------------- */
 
 /** Fields that would smuggle a secret into a profile payload. */
-const PROVIDER_SECRET_FIELDS = ["key", "apiKey", "api_key", "secret"] as const;
+const PROVIDER_SECRET_FIELDS = ["key", "apiKey", "api_key", "secret", "accessToken", "refreshToken", "idToken"] as const;
 
 /**
  * Apply a model pick to the record of a conversation whose own provider no longer exists, so that
@@ -5826,7 +5898,7 @@ async function providersGet(res: http.ServerResponse, hub: WebHub, parts: string
     // Explicit projection: this is the picker contract, and nothing beyond it
     // can reach the response even if the template shape grows later.
     return json(res, 200, {
-      templates: PROVIDER_TEMPLATES.map((template) => ({
+      templates: visibleProviderTemplates().map((template) => ({
         id: template.id,
         name: template.name,
         nameEn: template.nameEn,
@@ -5836,15 +5908,42 @@ async function providersGet(res: http.ServerResponse, hub: WebHub, parts: string
         logoKey: template.logoKey,
         models: template.models,
         note: template.note,
+        // A preset that signs in says so, so the picker can show the account flow instead of a
+        // key field. Explicit projection: nothing else on the template can reach the page.
+        ...(template.auth === "oauth" ? { auth: "oauth" as const } : {}),
+        ...(template.auth === "oauth" && template.oauth ? { oauth: template.oauth } : {}),
       })),
     });
   }
   if (route === "api/providers/export") return json(res, 200, exportProviders(home));
 
+  // The sign-in state of one profile: the pending flow, and the token's own status. Neither
+  // carries a token, a code or a verifier.
+  if (parts.length === 5 && parts[3] === "oauth" && parts[4] === "status") {
+    const profile = getProvider(home, parts[2]);
+    if (!profile) return json(res, 404, { error: "No such provider." });
+    return json(res, 200, {
+      status: oauthLoginStatus(home, profile.id),
+      oauth: describeOAuthCredential(home, profile.id),
+    });
+  }
+
   if (parts.length === 4 && parts[3] === "models") {
     const profile = getProvider(home, parts[2]);
     if (!profile) return json(res, 404, { error: "No such provider." });
     try {
+      if (profile.auth === "oauth") {
+        const target = await oauthProbeTarget(home, profile);
+        const models = await discoverProviderModels({
+          apiBase: target.apiBase,
+          protocol: profile.protocol,
+          apiKey: target.apiKey,
+          bearer: true,
+          ...(target.headers ? { headers: target.headers } : {}),
+          ...(target.modelsUrl ? { modelsUrl: target.modelsUrl } : {}),
+        });
+        return json(res, 200, { models });
+      }
       const models = await discoverProviderModels({
         apiBase: profile.apiBase,
         protocol: profile.protocol,
@@ -5870,6 +5969,33 @@ async function providersGet(res: http.ServerResponse, hub: WebHub, parts: string
   return json(res, 404, { error: "Not found." });
 }
 
+/**
+ * The page edits a provider from the row it was given, which names the login descriptor
+ * `oauthDescriptor` and the token state `oauth` (with a `configured` flag). The save path wants
+ * `oauth` to be the descriptor, so the descriptor is moved across and a state object is dropped
+ * rather than validated as a descriptor. A template-based save sends the descriptor as `oauth`
+ * directly and keeps it. Everything else is passed through unchanged: the store owns the
+ * validation of every field.
+ */
+function normalizeProviderDraft(home: string, data: Record<string, unknown>): ProviderDraft {
+  const draft: Record<string, unknown> = { ...data };
+  if (draft.oauth !== null && typeof draft.oauth === "object" && "configured" in (draft.oauth as object)) {
+    // The row's status object, not a descriptor: the token lives in the credential file.
+    delete draft.oauth;
+  }
+  if (draft.oauthDescriptor !== undefined) {
+    if (draft.oauth === undefined || draft.oauth === null) draft.oauth = draft.oauthDescriptor;
+    delete draft.oauthDescriptor;
+  }
+  // An update that only renames a signed-in profile must not lose its login configuration: the
+  // saved descriptor stands in when the page sent none.
+  if (draft.auth === "oauth" && (draft.oauth === undefined || draft.oauth === null) && typeof draft.id === "string") {
+    const current = getProvider(home, draft.id);
+    if (current?.oauth) draft.oauth = current.oauth;
+  }
+  return draft as unknown as ProviderDraft;
+}
+
 async function providersPost(
   res: http.ServerResponse,
   hub: WebHub,
@@ -5889,7 +6015,7 @@ async function providersPost(
       }
     }
     try {
-      const profile = saveProvider(home, data as unknown as ProviderDraft);
+      const profile = saveProvider(home, normalizeProviderDraft(home, data));
       return json(res, 200, { provider: providerRow(home, profile) });
     } catch (err) {
       // Moving a keyed profile to another host needs the page's explicit confirmation. The answer
@@ -5909,6 +6035,40 @@ async function providersPost(
       return json(res, 200, { imported: incoming, ...providerList(home) });
     } catch (err) {
       return json(res, 400, { error: errorText(err) });
+    }
+  }
+
+  // Sign-in for a profile that authenticates with an account. A provider that does not exist is a
+  // 404; a provider that uses a key is a 400 rather than a silent no-op.
+  if (parts.length === 5 && parts[3] === "oauth") {
+    const profile = getProvider(home, parts[2]);
+    if (!profile) return json(res, 404, { error: "No such provider." });
+    if (parts[4] === "cancel") {
+      cancelOAuthLogin(home, profile.id);
+      return json(res, 200, { ok: true });
+    }
+    if (parts[4] === "logout") {
+      try {
+        logoutOAuth(home, profile.id);
+      } catch (err) {
+        return json(res, 400, { error: errorText(err) });
+      }
+      return json(res, 200, {
+        oauth: describeOAuthCredential(home, profile.id),
+        key: describeKey(home, profile.id),
+      });
+    }
+    if (parts[4] === "login") {
+      if (profile.auth !== "oauth" || !profile.oauth) {
+        return json(res, 400, { error: "This provider signs in with an API key." });
+      }
+      try {
+        const status = await startOAuthLogin(home, profile.id);
+        return json(res, 200, { status });
+      } catch (err) {
+        // The flow's own errors are redacted before they leave it: no token, code or verifier.
+        return json(res, 400, { error: errorText(err) });
+      }
     }
   }
 
@@ -5940,6 +6100,22 @@ async function providersPost(
       return json(res, 200, { ...answer, checked: "chat", model });
     }
     // The URL is the profile's; a `url` in the body is ignored by design.
+    if (profile.auth === "oauth") {
+      try {
+        const target = await oauthProbeTarget(home, profile);
+        const reach = await probeProvider({
+          apiBase: target.apiBase,
+          protocol: profile.protocol,
+          apiKey: target.apiKey,
+          bearer: true,
+          ...(target.headers ? { headers: target.headers } : {}),
+        });
+        return json(res, 200, { ...reach, checked: "models" });
+      } catch (err) {
+        // Sign-in and refresh errors name no token; the shape matches a failed probe.
+        return json(res, 200, { ok: false, status: 0, ms: 0, checked: "models", error: errorText(err) });
+      }
+    }
     const reach = await probeProvider({
       apiBase: profile.apiBase,
       protocol: profile.protocol,
@@ -5987,6 +6163,9 @@ function providersDelete(
   const drop = q.get("dropKey") === "1";
   // Read the description while the profile still exists: it names the keyRef.
   const droppedKey = drop && describeKey(home, profile.id).source === "store";
+  // Any pending sign-in belongs to this profile: cancel it so a late token cannot be written back
+  // after the profile is gone.
+  cancelOAuthLogin(home, profile.id);
   deleteProvider(home, profile.id, { dropKey: drop });
   return json(res, 200, { ok: true, droppedKey });
 }

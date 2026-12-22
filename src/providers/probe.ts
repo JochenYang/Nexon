@@ -31,6 +31,13 @@ export interface ProbeTarget {
   protocol: ProviderProtocol;
   /** Null means "no key configured": the request goes out unauthenticated. */
   apiKey: string | null;
+  /**
+   * Send the key as `Authorization: Bearer` whatever the protocol is. A signed-in profile's token
+   * is always a bearer token, including on the Anthropic wire, which otherwise uses `x-api-key`.
+   */
+  bearer?: boolean;
+  /** Extra request headers (a signed-in provider's client identity). */
+  headers?: Record<string, string>;
 }
 
 export interface ProbeOptions {
@@ -334,17 +341,36 @@ function pinnedLookup(resolved: ResolvedAddress): net.LookupFunction {
 /* -------------------------------------------------------------------------- */
 
 /** Request headers for one protocol. With no key, no credential header is sent. */
-export function authHeaders(protocol: ProviderProtocol, apiKey: string | null): Record<string, string> {
+export function authHeaders(
+  protocol: ProviderProtocol,
+  apiKey: string | null,
+  bearer = false,
+  extra?: Record<string, string>,
+): Record<string, string> {
   const headers: Record<string, string> = { Accept: "application/json" };
-  if (!apiKey) return headers;
-  if (protocol === "anthropic") {
-    headers["x-api-key"] = apiKey;
-    headers["anthropic-version"] = "2023-06-01";
-  } else {
-    // Both OpenAI protocols (Chat Completions and Responses) authenticate the
-    // same way. `/responses` itself is POST-only, so reachability is checked
-    // against the shared GET `/models` endpoint below.
-    headers.Authorization = `Bearer ${apiKey}`;
+  if (apiKey) {
+    if (bearer) {
+      // A signed-in token is a bearer credential even on the Anthropic wire: x-api-key is for API
+      // keys only, and sending both would give the endpoint two credentials to disagree about.
+      headers.Authorization = `Bearer ${apiKey}`;
+      if (protocol === "anthropic") headers["anthropic-version"] = "2023-06-01";
+    } else if (protocol === "anthropic") {
+      headers["x-api-key"] = apiKey;
+      headers["anthropic-version"] = "2023-06-01";
+    } else if (protocol === "google-generative-ai" || protocol === "google-interactions") {
+      headers["x-goog-api-key"] = apiKey;
+    } else {
+      // Both OpenAI protocols (Chat Completions and Responses) authenticate the
+      // same way. `/responses` itself is POST-only, so reachability is checked
+      // against the shared GET `/models` endpoint below.
+      headers.Authorization = `Bearer ${apiKey}`;
+    }
+  }
+  // Extra headers never replace a credential header: they name the client, not the key.
+  for (const [name, value] of Object.entries(extra ?? {})) {
+    const lower = name.toLowerCase();
+    if (lower === "authorization" || lower === "x-api-key" || lower === "x-goog-api-key" || lower === "accept") continue;
+    headers[name] = value;
   }
   return headers;
 }
@@ -414,7 +440,7 @@ export async function probeProvider(
         url,
         {
           method: "GET",
-          headers: authHeaders(target.protocol, target.apiKey),
+          headers: authHeaders(target.protocol, target.apiKey, target.bearer === true, target.headers),
           agent,
           signal: ctl.signal,
         },

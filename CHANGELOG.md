@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-22
+
+### 中文
+
+#### Added
+- 添加供应商目录按「全部 / 账号登录 / API Key」三类浏览与搜索；账号登录供应商支持 OAuth 登录、设备码授权、浏览器授权与退出登录；补齐大量内置供应商预设与图标，无内置图标的供应商展示从自身地址获取的 favicon。
+- 支持 ChatGPT（Codex）订阅账号登录；Gemini 使用 Google 原生 API 协议（`generateContent` / `streamGenerateContent`，支持工具调用、思考签名与模型发现）；Google AI Ultra 套餐登录按官方 OAuth + DPoP 流程实现，仅在配置了获批 OAuth client 环境变量时显示预设。
+- `code` 工具（PTC）程序内读取使用宽预算（单文件至 3 MiB / 100,000 行），内层结果不再按模型显示的窄上限裁剪；新增 `tools.<name>.safe(args)`，返回 `{ ok, text, facts }` 而不抛错。
+
+#### Changed
+- 「添加供应商」按钮移到供应商卡片头部右上角，无需滚过供应商列表；首次选择预设直接进入配置页，去掉加载等待与变暗动效；删除供应商改为居中确认弹窗；模型删除确认移到删除按钮上方；模型列表限制高度并在卡片内滚动（约 8 行）。
+
+#### Fixed
+- 修复首次添加供应商等待约 2 秒才进入编辑页：`providers.json` 写入不再触发 Windows 目录 ACL 重置与权限传播（凭据写入仍保留 ACL 收紧）。
+- 修复会话内打开模型选择器时显示首个供应商而非当前会话供应商的问题。
+- 修复模型删除确认条与启用开关重叠的问题。
+
+### English
+
+#### Added
+- The add-provider catalogue now has All / Account sign-in / API key categories with search; account providers support OAuth sign-in with device-code and browser authorization plus sign-out; added many built-in provider presets and icons, with missing marks fetched as favicons from the provider's own address.
+- Added ChatGPT (Codex) subscription sign-in; Gemini now uses Google's native API protocol (`generateContent` / `streamGenerateContent`, with tool calls, thought signatures and model discovery); Google AI Ultra plan sign-in follows the official OAuth + DPoP flow and its preset appears only when an approved OAuth client is configured through environment variables.
+- Inside the `code` tool (PTC), reads use a wide budget (up to 3 MiB / 100,000 lines per file) and sub-call results are no longer cut to the model-facing caps; `tools.<name>.safe(args)` resolves to `{ ok, text, facts }` instead of throwing.
+
+#### Changed
+- The Add provider button now sits at the top right of the provider card header; picking a preset opens its settings directly without a loading wait or dimming animation; provider deletion uses a centred confirmation modal; model delete confirmation sits above the delete button; the model list is height-limited and scrolls inside the card (about eight rows).
+
+#### Fixed
+- Fixed the ~2 second wait before the first provider's edit page opened: writing `providers.json` no longer triggers Windows directory ACL reset and propagation (credential writes still tighten ACLs).
+- Fixed the composer model picker opening on the first provider instead of the conversation's own provider.
+- Fixed the model delete confirmation bar overlapping the enabled switch.
+
 ## [1.8.0] - 2026-12-22
 
 ### 中文
@@ -455,7 +487,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - More: SSH connections, built-in browser with an optional Chrome / Edge extension bridge, and automatic updates via GitHub Releases and a ModelScope mirror.
 - Documentation: multilingual READMEs, documentation index, architecture and development guides, design system and plan index.
 
-[Unreleased]: https://github.com/JochenYang/Nexon/compare/v1.8.0...HEAD
+[Unreleased]: https://github.com/JochenYang/Nexon/compare/v1.9.0...HEAD
+[1.9.0]: https://github.com/JochenYang/Nexon/compare/v1.8.0...v1.9.0
 [1.8.0]: https://github.com/JochenYang/Nexon/compare/v1.7.1...v1.8.0
 [1.7.1]: https://github.com/JochenYang/Nexon/compare/v1.7.0...v1.7.1
 [1.7.0]: https://github.com/JochenYang/Nexon/compare/v1.6.0...v1.7.0

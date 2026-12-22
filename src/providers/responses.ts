@@ -51,9 +51,35 @@ export interface ResponsesOptions {
   maxOutput?: number;
   /** Let the API run web search on its own side for this model. */
   nativeSearch?: boolean;
+  /**
+   * Headers a signed-in provider needs (Copilot's client identity). `authorization` and
+   * `content-type` are ignored here: the bearer header is built from the key this transport was
+   * given, so an extra header cannot change how the credential is sent.
+   */
+  extraHeaders?: Record<string, string>;
+  /**
+   * The ChatGPT Codex backend: requests are always streamed, never stored server-side, and ask
+   * for encrypted reasoning so it can be replayed on the next turn.
+   */
+  codex?: boolean;
 }
 
 type Block = Record<string, unknown>;
+
+/** Headers the caller supplies, minus the two the transport owns. */
+function withExtraHeaders(
+  headers: Record<string, string>,
+  extra: Record<string, string> | undefined,
+): Record<string, string> {
+  if (!extra) return headers;
+  const out = { ...headers };
+  for (const [name, value] of Object.entries(extra)) {
+    const lower = name.toLowerCase();
+    if (lower === "authorization" || lower === "content-type") continue;
+    out[name] = value;
+  }
+  return out;
+}
 
 const REQUEST_TIMEOUT_MS = 300_000;
 
@@ -587,13 +613,16 @@ function announceSearch(state: StreamState, onEvent: (e: unknown) => void): void
 }
 
 /** The output items a reply should echo back; empty when no server-side search ran. */
-function nativeItems(state: StreamState): Block[] {
+function nativeItems(state: StreamState, includeReasoning = false): Block[] {
   const final = state.finalItems;
-  if (final?.some(isSearchItem)) return final;
+  const worth = (items: Block[] | undefined): items is Block[] =>
+    Array.isArray(items)
+    && (items.some(isSearchItem) || (includeReasoning && items.some((item) => item.type === "reasoning")));
+  if (worth(final)) return final;
   const collected = [...state.items.entries()]
     .sort((a, b) => a[0] - b[0])
     .map(([, item]) => item);
-  return collected.some(isSearchItem) ? collected : [];
+  return worth(collected) ? collected : [];
 }
 
 /** Citations across the message items, each kept once. */
@@ -633,7 +662,7 @@ function finishSearchEvents(state: StreamState, onEvent: (e: unknown) => void): 
   }
 }
 
-function stateToReply(state: StreamState): ModelReply {
+function stateToReply(state: StreamState, includeReasoning = false): ModelReply {
   const toolCalls: ToolCall[] = [...state.calls.entries()]
     .sort((a, b) => a[0] - b[0])
     .map(([, c]) => ({
@@ -641,13 +670,13 @@ function stateToReply(state: StreamState): ModelReply {
       name: c.name || "bash",
       arguments: toolArguments(c.args || "{}"),
     }));
-  const native = nativeItems(state);
+  const native = nativeItems(state, includeReasoning);
   return {
     content: state.content || null,
     toolCalls,
     usage: state.usage,
     ...(state.cut ? { cut: "output-limit" as const } : {}),
-    ...(native.some(isSearchItem) ? { native } : {}),
+    ...(native.length ? { native } : {}),
   };
 }
 
@@ -658,6 +687,8 @@ export class OpenAIResponsesProvider implements Provider {
   private readonly model: string | undefined;
   private readonly maxOutput: number | undefined;
   private readonly nativeSearch: boolean;
+  private readonly extraHeaders: Record<string, string> | undefined;
+  private readonly codex: boolean;
   /** Set when the endpoint answered that it does not know `web_search_preview`. */
   private nativeSearchRejected = false;
 
@@ -667,6 +698,8 @@ export class OpenAIResponsesProvider implements Provider {
     this.model = options.model;
     this.maxOutput = options.maxOutput;
     this.nativeSearch = options.nativeSearch === true;
+    this.extraHeaders = options.extraHeaders;
+    this.codex = options.codex === true;
   }
 
   /** Whether this model searches on the provider's side; the agent then leaves the built-in search out. */
@@ -712,6 +745,11 @@ export class OpenAIResponsesProvider implements Provider {
     // Responses names the output limit `max_output_tokens`; add it only when one was set.
     if (this.maxOutput !== undefined) body.max_output_tokens = this.maxOutput;
 
+    if (this.codex) {
+      body.store = false;
+      body.stream = true;
+      body.include = ["reasoning.encrypted_content"];
+    }
     if (stream) body.stream = true;
     return body;
   }
@@ -788,7 +826,7 @@ export class OpenAIResponsesProvider implements Provider {
   ): Promise<ModelReply> {
     const base = (this.baseUrl ?? cfg.apiBase).replace(/\/$/, "");
     const url = `${base}/responses`;
-    const stream = Boolean(onEvent);
+    const stream = Boolean(onEvent) || this.codex;
     const limits = resolveRequestMediaLimits(opts);
     const buildBody = (wireMessages: ChatMessage[]) => this.buildBody(wireMessages, tools, cfg, opts, stream);
     let prepared = prepareBoundedRequest(messages, limits, buildBody);
@@ -798,6 +836,7 @@ export class OpenAIResponsesProvider implements Provider {
 
     const headers: Record<string, string> = { "content-type": "application/json" };
     if (key) headers.Authorization = `Bearer ${key}`;
+    const requestHeaders = withExtraHeaders(headers, this.extraHeaders);
 
     const abort = linkAbort(opts?.signal);
     try {
@@ -807,7 +846,7 @@ export class OpenAIResponsesProvider implements Provider {
         try {
           res = await fetch(url, {
             method: "POST",
-            headers,
+            headers: requestHeaders,
             body: prepared.serialized,
             signal: abort.signal,
             redirect: "manual",
@@ -836,7 +875,7 @@ export class OpenAIResponsesProvider implements Provider {
       if (!res) throw new Error(`Responses request failed for ${sanitizeUrl(url)}`);
 
       if (stream) {
-        return await this.readStream(res, onEvent as (e: unknown) => void, key, abort.touch,
+        return await this.readStream(res, onEvent ?? (() => undefined), key, abort.touch,
           guards ?? createReplyLoopGuards({ enabled: cfg.loopGuard !== false }));
       }
       return await this.readJson(res, url, key, onEvent, cfg.loopGuard !== false);
@@ -1054,6 +1093,6 @@ export class OpenAIResponsesProvider implements Provider {
     if (!state.completed && !state.content && state.calls.size === 0) {
       throw new Error("Responses stream ended before response.completed");
     }
-    return stateToReply(state);
+    return stateToReply(state, this.codex);
   }
 }

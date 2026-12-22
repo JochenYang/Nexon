@@ -19,6 +19,7 @@ import { Input } from "@/components/motion/input";
 import { cn } from "@/lib/utils";
 import type { ProviderProtocol, ProviderRow } from "../api";
 import { ProviderLogo } from "../settings/provider-logo";
+import { initialPickerProviderId } from "@/lib/model-picker-choice";
 import { EffortSlider, EFFORT_LEVELS, type EffortLevel } from "./effort-slider";
 
 /** The short name of each API format, as the provider's header shows it. */
@@ -26,6 +27,8 @@ const FORMAT: Record<ProviderProtocol, string> = {
   anthropic: "Messages",
   "openai-chat": "Chat",
   "openai-responses": "Responses",
+  "google-generative-ai": "Gemini",
+  "google-interactions": "Gemini",
 };
 
 export interface ModelPickerLabels {
@@ -148,7 +151,13 @@ export function ModelPicker({ open, providers, defaultProviderId, saved, session
   const [needle, setNeedle] = useState("");
   const rootRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
-  const shownId = viewing ?? (providers.some((row) => row.id === saved.providerId) ? saved.providerId : defaultProviderId);
+  // An open conversation shows its own provider first; a new conversation follows the saved pick.
+  const shownId = viewing ?? initialPickerProviderId({
+    sessionProviderId: session?.providerId,
+    savedProviderId: saved.providerId,
+    providerIds: providers.map((row) => row.id),
+    defaultProviderId,
+  });
   const shown = providers.find((row) => row.id === shownId) ?? providers[0] ?? null;
 
   // Each opening starts from the whole list, with the search box ready.
@@ -231,7 +240,7 @@ export function ModelPicker({ open, providers, defaultProviderId, saved, session
         ) : (
           <>
             <div className="flex items-center gap-2">
-              <ProviderLogo logoKey={shown.logoKey} name={shown.name} />
+              <ProviderLogo logoKey={shown.logoKey} name={shown.name} providerId={shown.id} />
               <ProviderHead
                 row={shown}
                 switchable={providers.length > 1}
@@ -251,7 +260,7 @@ export function ModelPicker({ open, providers, defaultProviderId, saved, session
                       onClick={() => { setViewing(row.id); setSwitching(false); }}
                       className="h-8 w-full justify-start gap-2 rounded-lg px-2 text-left font-normal text-foreground"
                     >
-                      <ProviderLogo logoKey={row.logoKey} name={row.name} />
+                      <ProviderLogo logoKey={row.logoKey} name={row.name} providerId={row.id} />
                       <span className="min-w-0 flex-1 truncate text-caption">{row.name}</span>
                       {row.id === shown.id ? <Check className="size-icon-xs shrink-0" aria-hidden="true" /> : null}
                     </Button>

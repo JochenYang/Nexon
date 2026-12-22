@@ -508,6 +508,25 @@ function redactKey(text: string, key: string | undefined): string {
   return sanitizeText(key ? text.split(key).join("[redacted]") : text);
 }
 
+/**
+ * Headers a caller supplies on top of the wire's own, minus the two the transport owns: the body
+ * type and the authorization header are built from the key, so an extra header may not replace
+ * them (that would let a stored profile change how its credential is sent).
+ */
+function withExtraHeaders(
+  headers: Record<string, string>,
+  extra: Record<string, string> | undefined,
+): Record<string, string> {
+  if (!extra) return headers;
+  const out = { ...headers };
+  for (const [name, value] of Object.entries(extra)) {
+    const lower = name.toLowerCase();
+    if (lower === "authorization" || lower === "content-type") continue;
+    out[name] = value;
+  }
+  return out;
+}
+
 /** Options that let a resolved provider profile override config-derived values. */
 export interface OpenAIProviderOptions {
   /** Explicit key; `null` means "configured without a key", `undefined` reads `cfg.apiKeyEnv`. */
@@ -518,6 +537,11 @@ export interface OpenAIProviderOptions {
   model?: string;
   /** Output limit from the resolved model entry; absent keeps the request body unchanged. */
   maxOutput?: number;
+  /**
+   * Headers a signed-in provider needs (Copilot's client identity). `authorization` and
+   * `content-type` are ignored here: the transport sets both from the credential it was given.
+   */
+  extraHeaders?: Record<string, string>;
 }
 
 function requestBase(cfg: Config, override?: string): string {
@@ -1074,7 +1098,7 @@ export class OpenAIChatProvider implements Provider {
     assertBoundedRequest(prepared, limits);
     announceRequestDegradation(onEvent, prepared);
     let mediaRetryUsed = false;
-    const headers = authHeader(cfg, this.options.apiKey);
+    const headers = withExtraHeaders(authHeader(cfg, this.options.apiKey), this.options.extraHeaders);
     const key = credentialOf(cfg, this.options.apiKey);
     const maxRetries = resolveMaxRetries(opts, 3);
     const budget = opts?.retryBudgetMs ?? DEFAULT_RETRY_BUDGET_MS;
@@ -1227,7 +1251,7 @@ export class OpenAIJsonProvider implements Provider {
     for (;;) {
       res = await fetch(url, {
         method: "POST",
-        headers: authHeader(cfg, this.options.apiKey),
+        headers: withExtraHeaders(authHeader(cfg, this.options.apiKey), this.options.extraHeaders),
         body: prepared.serialized,
         signal: requestSignal,
         redirect: "manual",

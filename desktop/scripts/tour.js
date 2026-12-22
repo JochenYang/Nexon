@@ -776,7 +776,10 @@ async function runTour(win, context = {}) {
     const itemOpen = await wait(`document.querySelector('[data-testid=provider-menu-delete]')`, 3000);
     const askedFor = await clickTest("provider-menu-delete");
     const asked = await wait(`document.querySelector('[data-testid=provider-delete-ask]')`, 3000);
-    const confirmed = await clickTest("provider-delete-with-key");
+    const dropped = await js(
+      `(() => { const box = document.querySelector('[data-testid=provider-delete-drop-key] button'); if (!box) return false; box.click(); return true; })()`,
+    );
+    const confirmed = await clickTest("provider-delete-confirm");
     const gone = await wait(`!document.querySelector(${JSON.stringify(row)})`, 5000);
 
     return {
@@ -785,7 +788,7 @@ async function runTour(win, context = {}) {
         && baseShown && keyFilled && blurred && keyShown && configured && tested && probed && fetched && discovered
         && off && disabled && on && enabled && addModel && modelFilled && modelSaved && modelListed && modelStored
         && defaultPicked.ok && defaultShown && defaultStored
-        && menu && itemOpen && askedFor && asked && confirmed && gone,
+        && menu && itemOpen && askedFor && asked && dropped && confirmed && gone,
       stale, id, presets, shelves, added, catalogue, known, hits, none, restored, custom, filled, saved, made, listed, baseShown,
       keyFilled, blurred, keyShown, configured, tested, probed, note, fetched, discovered, discoveryError,
       off, disabled, on, enabled, addModel, modelFilled, modelSaved, modelListed, modelStored,

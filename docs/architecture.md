@@ -11,7 +11,7 @@ format lives in [plugins.md](plugins.md).
 | Area | Location | What it is |
 |---|---|---|
 | Kernel | `src/` | The agent loop, tools, providers, sessions, permissions, scheduler, teams, HTTP service |
-| Providers | `src/providers/` | Protocol adapters: Anthropic Messages, Chat Completions, Responses |
+| Providers | `src/providers/` | Protocol adapters: Anthropic Messages, Chat Completions, Responses, Gemini API, Gemini Interactions |
 | Built-in tools | `src/tools/` | `read`, `write`, `edit`, `grep`, `find`, `fetch`, `websearch`, `browser`, `memory`, `schedule`, session search, assistant-only spaces (`space_*`) and coordinator tasks (`task_*`) |
 | Desktop shell | `desktop/` | Electron main process, preloads, browser extension bridge, guard, updater wiring |
 | Desktop UI | `desktop/renderer/` | React + beUI page (conversation, composer, panels, settings) |
@@ -282,9 +282,12 @@ and of the beUI components is translated, and an unknown language falls back to 
 
 ### Providers
 
-Settings → Manage providers holds the provider profiles: where each one is, which of three formats
-it speaks — Anthropic Messages (`/v1/messages`), Chat Completions (`/chat/completions`) or
-Responses (`/responses`) — and its models. A profile's key is kept in `credentials.json`, apart
+Settings → Manage providers holds the provider profiles: where each one is, which format
+it speaks — Anthropic Messages (`/v1/messages`), Chat Completions (`/chat/completions`),
+Responses (`/responses`), Gemini API (`/models/{model}:generateContent`) or Gemini Interactions
+(`/interactions:createPerUserQuota`) — and its models. The add-provider picker filters the
+catalogue with three tabs (All, Account sign-in, API key) beside the search box, and keeps the
+custom-provider card in the non-account views. A profile's key is kept in `credentials.json`, apart
 from everything else, in a file only the current account can read; the page is told only whether a
 key exists. Each model can be tested on its own with one shortest request, so a provider that is
 reachable does not hide a model that refuses every call. Models can be switched on or off all at
@@ -296,6 +299,30 @@ its labels and choices in two columns, shows a token count as it will read on th
 `1.5M`), and says what "no reasoning" and the off choice mean; its title and its actions stay on
 the card while the fields between them scroll, so a small window never hides where the card
 begins or how to leave it.
+
+A profile authenticates either with an API key or with a provider account (`auth: "oauth"`). The
+account descriptors live on the profile and the add-provider presets carry theirs; tokens never
+touch `providers.json` or exports. `src/providers/oauth.ts` runs the device-code and
+authorization-code (PKCE) flows, polls and refreshes tokens (one refresh per profile at a time),
+and supplies the per-request overrides such signed-in providers need, including the GitHub Copilot
+token exchange. Tokens are stored in `credentials.json` under the reserved `:oauth:<id>` entry
+through the same permission, lock and atomic-write path as keys; a profile that signs in sends
+its bearer token (Anthropic accounts use the bearer scheme instead of `x-api-key`). The ChatGPT
+Codex contract uses a JSON device authorization, stores the account id from its id token and
+sends the Codex client headers with a streaming, unstored Responses request. The Gemini API
+adapter speaks Google's native `generateContent` / `streamGenerateContent` shape with
+`functionDeclarations`, `functionResponse`, thinking configuration and thought signatures. The
+Google AI Ultra contract uses Google OAuth with PKCE, a nonce, a DPoP-bound refresh token
+(RFC 9449) and ID-token checks; its OAuth client id and secret come from environment variables
+named by the descriptor (`NEXON_GOOGLE_AI_ULTRA_CLIENT_ID` / `NEXON_GOOGLE_AI_ULTRA_CLIENT_SECRET`),
+because Google approves each desktop client for the plan separately. Its preset is shown only
+when both variables are configured, so other profiles never see a sign-in they cannot complete.
+Its requests go to the Interactions API with `store:false`, streamed steps, and signed thought
+steps replayed verbatim.
+A custom provider with no bundled mark asks `GET /api/providers/favicon?id=<providerId>` for the
+stored profile's site favicon; the service resolves and pins the address, refuses link-local and
+metadata targets, never follows redirects, and returns only a bounded image body, falling back to
+the profile's first letter when none is available.
 
 ### Review and proactive advisor
 
@@ -764,6 +791,11 @@ edits run one at a time in call order and block later calls until they finish. T
 pre-tool hook or waiting for an approval pauses the program's wall clock rather than consuming its
 timeout. Each sub-call that finishes successfully is recorded; when the program fails, times out or
 is stopped, the result lists those completed sub-calls so the model does not run them again.
+Inside a program the tools return working data rather than model-facing text: a read may return
+the whole file up to 3 MiB / 100,000 lines and other sub-call results up to the program's bridge
+budget before the usual artifact cut applies; `tools.<name>.safe(args)` resolves to
+`{ ok, text, facts }` on both success and failure, so one failing call in a loop does not discard
+the rest and the older throwing form stays available.
 `store(key, value, desc?)` and `load(key)` keep JSON-serializable values across `code` calls in the
 same session (in memory, bounded per value and key count); a program's writes are committed when it
 reports its own result, including when it throws, and discarded when it is stopped or times out.

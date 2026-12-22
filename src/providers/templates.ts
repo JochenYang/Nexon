@@ -1,21 +1,20 @@
 /**
  * Curated provider templates for the UI's "add provider" picker.
  *
- * The catalogue is a static snapshot of a built-in provider list (34 entries,
- * order preserved). It is a snapshot only: it does not follow anyone's remote
- * configuration, so a new catalogue is picked up by refreshing this file by
- * hand. Where the data and the provider marks come from is recorded in
- * `desktop/NOTICE.md`.
+ * The catalogue is a static snapshot of a built-in provider list (order preserved). It is a
+ * snapshot only: it does not follow anyone's remote configuration, so a new catalogue is picked
+ * up by refreshing this file by hand. Where the data and the provider marks come from is recorded
+ * in `desktop/NOTICE.md`.
  *
- * Static data only: no keys and no network. Protocol values are mapped onto
- * the protocols this harness speaks (`anthropic`, `openai-chat`,
- * `openai-responses`). `keyUrl` is the console page where the user creates the
- * API key. `logoKey` names an icon owned by the provider (see
- * `desktop/NOTICE.md`); `models` prefills the model list when a profile is
- * created from the template. Account-type entries (login entitlements) are
- * intentionally absent, as are entries whose API this harness cannot speak.
+ * Static data only: no keys and no network. Protocol values are mapped onto the protocols this
+ * harness speaks (`anthropic`, `openai-chat`, `openai-responses`). `keyUrl` is the console page
+ * where the user creates the API key. `logoKey` names an icon owned by the provider (see
+ * `desktop/NOTICE.md`); `models` prefills the model list when a profile is created from the
+ * template. `auth: "oauth"` templates sign in with an account instead of a key and carry the
+ * public OAuth descriptor; entries whose API this harness cannot speak stay out.
  */
 
+import type { OAuthDescriptor } from "./oauth-types.js";
 import type { ProviderProtocol } from "./store.js";
 
 export interface ProviderTemplate {
@@ -35,6 +34,10 @@ export interface ProviderTemplate {
   models?: string[];
   /** Optional note about plan-only access or regional endpoints. */
   note?: string;
+  /** `oauth` when the profile signs in with an account; absent for API-key profiles. */
+  auth?: "oauth";
+  /** Public OAuth descriptor for an account-based template. */
+  oauth?: OAuthDescriptor;
 }
 
 export const PROVIDER_TEMPLATES: readonly ProviderTemplate[] = [
@@ -455,11 +458,32 @@ export const PROVIDER_TEMPLATES: readonly ProviderTemplate[] = [
     id: "google-gemini",
     name: "Google Gemini",
     nameEn: "Google Gemini",
-    protocol: "openai-chat",
-    apiBase: "https://generativelanguage.googleapis.com/v1beta/openai",
+    protocol: "google-generative-ai",
+    apiBase: "https://generativelanguage.googleapis.com/v1beta",
     keyUrl: "https://aistudio.google.com/apikey",
     logoKey: "gemini",
     models: ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite"],
+  },
+  {
+    id: "google-ai-ultra",
+    name: "Google AI Ultra（账号）",
+    nameEn: "Google AI Ultra (account)",
+    protocol: "google-interactions",
+    apiBase: "https://generativelanguage.googleapis.com/v1beta",
+    logoKey: "gemini",
+    models: ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-3.5-flash-lite"],
+    note: "Requires a Google-approved desktop OAuth client; set NEXON_GOOGLE_AI_ULTRA_CLIENT_ID and NEXON_GOOGLE_AI_ULTRA_CLIENT_SECRET.",
+    auth: "oauth",
+    oauth: {
+      flow: "authorization-code",
+      authorizeUrl: "https://accounts.google.com/o/oauth2/v2/auth",
+      tokenUrl: "https://oauth2.googleapis.com/token",
+      clientId: "NEXON_GOOGLE_AI_ULTRA_CLIENT_ID",
+      clientSecretEnv: "NEXON_GOOGLE_AI_ULTRA_CLIENT_SECRET",
+      scopes: "openid email profile https://www.googleapis.com/auth/generative-language.peruserquota",
+      contract: "google-ai-ultra",
+      extraAuthParams: { access_type: "offline", prompt: "consent" },
+    },
   },
   {
     id: "groq",
@@ -531,4 +555,360 @@ export const PROVIDER_TEMPLATES: readonly ProviderTemplate[] = [
     logoKey: "baidu",
     models: ["ernie-4.5-turbo-128k", "ernie-4.5-turbo-32k", "deepseek-v3"],
   },
+  {
+    id: "moonshot-kimi-global",
+    name: "Kimi（国际）",
+    nameEn: "Kimi (International)",
+    protocol: "openai-chat",
+    apiBase: "https://api.moonshot.ai/v1",
+    keyUrl: "https://platform.moonshot.ai/console/api-keys",
+    logoKey: "moonshot-kimi",
+    models: [
+      "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3", "kimi-k2.7-code", "kimi-k2.7-code-highspeed",
+      "kimi-k2.6",
+    ],
+  },
+  {
+    id: "minimax-global",
+    name: "MiniMax（国际）",
+    nameEn: "MiniMax (International)",
+    protocol: "anthropic",
+    apiBase: "https://api.minimax.io/anthropic",
+    keyUrl: "https://platform.minimax.io/user-center/basic-information/interface-key",
+    logoKey: "minimax",
+    models: [
+      "MiniMax-M4", "MiniMax-M3.1-Flash", "MiniMax-M3", "MiniMax-M2.7", "MiniMax-M2.7-highspeed",
+      "MiniMax-M2.5", "MiniMax-M2.5-highspeed", "MiniMax-M2.1", "MiniMax-M2.1-highspeed", "MiniMax-M2",
+    ],
+  },
+  {
+    id: "siliconflow-global",
+    name: "硅基流动 API（国际）",
+    nameEn: "SiliconFlow API (International)",
+    protocol: "openai-chat",
+    apiBase: "https://api.siliconflow.com/v1",
+    keyUrl: "https://cloud.siliconflow.com/account/ak",
+    logoKey: "siliconflow",
+  },
+  {
+    id: "aliyun-bailian-token-plan-cn",
+    name: "阿里云百炼 Token Plan（个人版）",
+    nameEn: "Alibaba Cloud Bailian Token Plan (Personal)",
+    protocol: "openai-chat",
+    apiBase: "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+    keyUrl: "https://bailian.console.aliyun.com/",
+    logoKey: "alibaba-model-studio",
+    models: [
+      "qwen3.8-max", "qwen3.8-flash", "qwen3.7-max", "qwen3.7-plus", "qwen3.6-flash", "deepseek-v4.1-flash",
+      "deepseek-v4-pro", "glm-5.4", "glm-5.3", "glm-5.2",
+    ],
+  },
+  {
+    id: "longcat",
+    name: "LongCat",
+    nameEn: "LongCat",
+    protocol: "openai-chat",
+    apiBase: "https://api.longcat.chat/openai/v1",
+    keyUrl: "https://longcat.chat/platform/",
+    logoKey: "longcat",
+    models: ["LongCat-2.5", "LongCat-2.0"],
+  },
+  {
+    id: "vercel-ai-gateway",
+    name: "Vercel AI Gateway",
+    nameEn: "Vercel AI Gateway",
+    protocol: "openai-chat",
+    apiBase: "https://ai-gateway.vercel.sh/v1",
+    keyUrl: "https://vercel.com/dashboard",
+    logoKey: "vercel",
+    models: ["anthropic/claude-sonnet-4.6", "openai/gpt-5.4", "xai/grok-4.5"],
+  },
+  {
+    id: "ollama-cloud",
+    name: "Ollama Cloud",
+    nameEn: "Ollama Cloud",
+    protocol: "openai-chat",
+    apiBase: "https://ollama.com/v1",
+    keyUrl: "https://ollama.com/settings/keys",
+    logoKey: "ollama",
+  },
+  {
+    id: "litellm",
+    name: "LiteLLM Proxy",
+    nameEn: "LiteLLM Proxy",
+    protocol: "openai-chat",
+    apiBase: "http://127.0.0.1:4000/v1",
+    logoKey: "litellm",
+  },
+  {
+    id: "lmstudio",
+    name: "LM Studio",
+    nameEn: "LM Studio",
+    protocol: "openai-chat",
+    apiBase: "http://127.0.0.1:1234/v1",
+    logoKey: "lmstudio",
+  },
+  {
+    id: "llamacpp",
+    name: "llama.cpp",
+    nameEn: "llama.cpp",
+    protocol: "openai-chat",
+    apiBase: "http://127.0.0.1:8080/v1",
+    logoKey: "llamacpp",
+  },
+  {
+    id: "vllm",
+    name: "vLLM",
+    nameEn: "vLLM",
+    protocol: "openai-chat",
+    apiBase: "http://127.0.0.1:8000/v1",
+    logoKey: "vllm",
+  },
+  {
+    id: "iflytek-maas",
+    name: "讯飞星火 MaaS",
+    nameEn: "iFLYTEK Astron MaaS",
+    protocol: "openai-chat",
+    apiBase: "https://maas-api.cn-huabei-1.xf-yun.com/v2",
+    keyUrl: "https://maas.xfyun.cn/",
+    logoKey: "iflytek",
+    models: ["spark-x2.6", "spark-x2.6-preview", "xop3qwencodernext"],
+  },
+  {
+    id: "openhubs",
+    name: "OpenHubs",
+    nameEn: "OpenHubs",
+    protocol: "openai-chat",
+    apiBase: "https://openhubs.zhidemai.com/v1",
+    keyUrl: "https://openhubs.zhidemai.com/",
+    logoKey: "openhubs",
+    models: ["kimi-k3.1-pro", "deepseek-v4-flash", "glm-5.3"],
+  },
+  {
+    id: "hinoki",
+    name: "Hinoki",
+    nameEn: "Hinoki",
+    protocol: "openai-chat",
+    apiBase: "https://inference.hinoki.security/v1",
+    keyUrl: "https://hinoki.security",
+    logoKey: "hinoki",
+    models: ["hinoki-offensive"],
+  },
+  {
+    id: "agnes",
+    name: "Agnes AI",
+    nameEn: "Agnes AI",
+    protocol: "openai-chat",
+    apiBase: "https://apihub.agnes-ai.com/v1",
+    keyUrl: "https://wiki.agnes-ai.com/en/docs/overview",
+    logoKey: "agnes",
+    models: ["agnes-3.0-flash", "agnes-2.5-pro", "agnes-2.5-pro-beta", "agnes-2.5-flash"],
+  },
+  {
+    id: "open-design",
+    name: "Open Design",
+    nameEn: "Open Design",
+    protocol: "openai-chat",
+    apiBase: "https://amr-link.open-design.ai/v1",
+    keyUrl: "https://open-design.ai",
+    logoKey: "open-design",
+  },
+  {
+    id: "command-code",
+    name: "Command Code",
+    nameEn: "Command Code",
+    protocol: "openai-chat",
+    apiBase: "https://api.commandcode.ai/provider/v1",
+    keyUrl: "https://commandcode.ai/docs/provider",
+    logoKey: "command-code",
+  },
+  {
+    id: "tokenrhythm",
+    name: "基元律动 · Token Rhythm",
+    nameEn: "Token Rhythm",
+    protocol: "openai-chat",
+    apiBase: "https://tokenrhythm.studio/v1",
+    keyUrl: "https://tokenrhythm.studio/docs/api-integration",
+    logoKey: "tokenrhythm",
+  },
+  {
+    id: "magpie",
+    name: "Magpie",
+    nameEn: "Magpie",
+    protocol: "openai-chat",
+    apiBase: "http://127.0.0.1:3425/v1",
+    logoKey: "magpie",
+  },
+  {
+    id: "openrouter-oauth",
+    name: "OpenRouter（账号登录）",
+    nameEn: "OpenRouter (Sign in)",
+    protocol: "anthropic",
+    apiBase: "https://openrouter.ai/api",
+    logoKey: "openrouter",
+    auth: "oauth",
+    models: [
+      "z-ai/glm-5.4", "z-ai/glm-5.2", "moonshotai/kimi-k2.6", "deepseek/deepseek-v4-pro",
+      "qwen/qwen3.8-27b", "qwen/qwen3.8-2.4t-a95b", "qwen/qwen3.8-flash",
+    ],
+    oauth: {
+      flow: "authorization-code",
+      authorizeUrl: "https://openrouter.ai/auth",
+      tokenUrl: "https://openrouter.ai/api/v1/auth/keys",
+      clientId: "nexon",
+      scopes: "",
+      modelsDiscoveryUrl: "https://openrouter.ai/api/v1/models",
+      contract: "openrouter",
+    },
+  },
+  {
+    id: "minimax-oauth-cn",
+    name: "MiniMax（中国·账号登录）",
+    nameEn: "MiniMax China (Sign in)",
+    protocol: "anthropic",
+    apiBase: "https://api.minimaxi.com/anthropic",
+    logoKey: "minimax",
+    auth: "oauth",
+    models: [
+      "MiniMax-M4", "MiniMax-M3.1-Flash", "MiniMax-M3", "MiniMax-M2.7", "MiniMax-M2.7-highspeed",
+      "MiniMax-M2.5", "MiniMax-M2.5-highspeed", "MiniMax-M2.1", "MiniMax-M2.1-highspeed", "MiniMax-M2",
+    ],
+    oauth: {
+      flow: "device-code",
+      deviceAuthorizationUrl: "https://api.minimaxi.com/oauth/code",
+      tokenUrl: "https://api.minimaxi.com/oauth/token",
+      clientId: "78257093-7e40-4613-99e0-527b14b39113",
+      scopes: "group_id profile model.completion",
+      contract: "minimax",
+    },
+  },
+  {
+    id: "minimax-oauth-global",
+    name: "MiniMax（国际·账号登录）",
+    nameEn: "MiniMax International (Sign in)",
+    protocol: "anthropic",
+    apiBase: "https://api.minimax.io/anthropic",
+    logoKey: "minimax",
+    auth: "oauth",
+    models: [
+      "MiniMax-M4", "MiniMax-M3.1-Flash", "MiniMax-M3", "MiniMax-M2.7", "MiniMax-M2.7-highspeed",
+      "MiniMax-M2.5", "MiniMax-M2.5-highspeed", "MiniMax-M2.1", "MiniMax-M2.1-highspeed", "MiniMax-M2",
+    ],
+    oauth: {
+      flow: "device-code",
+      deviceAuthorizationUrl: "https://api.minimax.io/oauth/code",
+      tokenUrl: "https://api.minimax.io/oauth/token",
+      clientId: "78257093-7e40-4613-99e0-527b14b39113",
+      scopes: "group_id profile model.completion",
+      contract: "minimax",
+    },
+  },
+  {
+    id: "kimi-code-oauth",
+    name: "Kimi Code（账号登录）",
+    nameEn: "Kimi Code (Sign in)",
+    protocol: "anthropic",
+    apiBase: "https://api.kimi.com/coding",
+    logoKey: "moonshot-kimi",
+    auth: "oauth",
+    models: ["k3.1-pro", "k3.1-pro-highspeed", "kimi-for-coding", "kimi-for-coding-highspeed", "k3", "k3-256k"],
+    oauth: {
+      flow: "device-code",
+      deviceAuthorizationUrl: "https://auth.kimi.com/api/oauth/device_authorization",
+      tokenUrl: "https://auth.kimi.com/api/oauth/token",
+      clientId: "17e5f671-d194-4dfb-9706-5516cb48c098",
+      scopes: "",
+      contract: "generic",
+    },
+  },
+  {
+    id: "nous-oauth",
+    name: "Nous Research（账号登录）",
+    nameEn: "Nous Research (Sign in)",
+    protocol: "openai-chat",
+    apiBase: "https://inference-api.nousresearch.com/v1",
+    logoKey: "nous",
+    auth: "oauth",
+    oauth: {
+      flow: "device-code",
+      deviceAuthorizationUrl: "https://portal.nousresearch.com/api/oauth/device/code",
+      tokenUrl: "https://portal.nousresearch.com/api/oauth/token",
+      clientId: "hermes-cli",
+      scopes: "inference:invoke",
+      modelsDiscoveryUrl: "https://inference-api.nousresearch.com/v1/models",
+      contract: "nous",
+    },
+  },
+  {
+    id: "github-copilot",
+    name: "GitHub Copilot",
+    nameEn: "GitHub Copilot",
+    protocol: "openai-chat",
+    apiBase: "https://api.individual.githubcopilot.com",
+    logoKey: "github-copilot",
+    auth: "oauth",
+    oauth: {
+      flow: "device-code",
+      deviceAuthorizationUrl: "https://github.com/login/device/code",
+      tokenUrl: "https://github.com/login/oauth/access_token",
+      clientId: "Iv1.b507a08c87ecfe98",
+      scopes: "read:user",
+      modelsDiscoveryUrl: "https://api.individual.githubcopilot.com/models",
+      contract: "copilot",
+    },
+  },
+  {
+    id: "xai-subscription",
+    name: "xAI（账号登录）",
+    nameEn: "xAI (Sign in)",
+    protocol: "openai-responses",
+    apiBase: "https://api.x.ai/v1",
+    logoKey: "xai",
+    auth: "oauth",
+    models: ["grok-build-0.1", "grok-4.7", "grok-4.6", "grok-4.3"],
+    oauth: {
+      flow: "device-code",
+      deviceAuthorizationUrl: "https://auth.x.ai/oauth2/device/code",
+      tokenUrl: "https://auth.x.ai/oauth2/token",
+      clientId: "b1a00492-073a-47ea-816f-4c329264a828",
+      scopes: "openid profile email offline_access grok-cli:access api:access",
+      contract: "generic",
+    },
+  },
+  {
+    id: "chatgpt-codex",
+    name: "ChatGPT（账号登录）",
+    nameEn: "ChatGPT (Sign in)",
+    protocol: "openai-responses",
+    apiBase: "https://chatgpt.com/backend-api/codex",
+    logoKey: "openai",
+    auth: "oauth",
+    models: [
+      "gpt-6-astra", "gpt-5.6-terra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-5.6-sol",
+      "gpt-5.6-luna", "gpt-5.6", "gpt-5.4", "gpt-5.4-pro", "gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.3-codex",
+    ],
+    oauth: {
+      flow: "device-code",
+      deviceAuthorizationUrl: "https://auth.openai.com/api/accounts/deviceauth/usercode",
+      tokenUrl: "https://auth.openai.com/oauth/token",
+      clientId: "app_EMoamEEZ73f0CkXaXp7hrann",
+      scopes: "openid profile email offline_access",
+      modelsDiscoveryUrl: "https://chatgpt.com/backend-api/codex/models",
+      contract: "openai-codex",
+    },
+  },
 ];
+
+/**
+ * The presets the picker offers. The Google AI Ultra preset needs a Google-approved desktop OAuth
+ * client configured on this machine, so it is shown only when both of its environment variables
+ * are set; other users never see a sign-in they cannot complete.
+ */
+export function visibleProviderTemplates(
+  env: NodeJS.ProcessEnv = process.env,
+): readonly ProviderTemplate[] {
+  const googleUltra = Boolean((env.NEXON_GOOGLE_AI_ULTRA_CLIENT_ID ?? "").trim())
+    && Boolean((env.NEXON_GOOGLE_AI_ULTRA_CLIENT_SECRET ?? "").trim());
+  return PROVIDER_TEMPLATES.filter((template) =>
+    template.oauth?.contract !== "google-ai-ultra" || googleUltra);
+}

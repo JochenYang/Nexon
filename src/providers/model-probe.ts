@@ -101,6 +101,7 @@ async function askModel(home: string, providerId: string, model: string): Promis
   }
   // The key is read here and not before: a file that cannot be read is one more way a model test
   // can fail, and it is reported as that, not as a broken request.
+  const signedIn = profile.auth === "oauth" && profile.oauth !== undefined;
   let transport: Provider;
   try {
     // The entry's own output limit travels with the request, as it does in a conversation: a model
@@ -110,9 +111,11 @@ async function askModel(home: string, providerId: string, model: string): Promis
       providerId: profile.id,
       protocol: profile.protocol,
       apiBase: profile.apiBase,
-      apiKey: readKey(home, profile.id),
+      // A signed-in profile resolves without a key: the factory fetches a token per call.
+      apiKey: signedIn ? null : readKey(home, profile.id),
       model,
-      keySource: describeKey(home, profile.id).source,
+      keySource: signedIn ? "none" : describeKey(home, profile.id).source,
+      ...(signedIn && profile.oauth ? { oauth: { home, descriptor: profile.oauth } } : {}),
       ...(limit !== undefined ? { maxOutput: limit, declaredMaxOutput: limit } : {}),
     });
   } catch (error) {

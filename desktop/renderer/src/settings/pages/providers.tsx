@@ -10,6 +10,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Plus } from "lucide-react";
 import { normalizeBase } from "@/lib/utils";
 import { Button } from "@/components/motion/button";
 import { Loader } from "@/components/motion/loader";
@@ -50,6 +51,7 @@ function draftOf(row: ProviderRow, changes: Partial<ProviderDraft> = {}): Provid
     defaultModel: row.defaultModel || null,
     pinned: row.pinned ?? null,
     enabled: row.enabled ?? true,
+    ...(row.auth === "oauth" && row.oauthDescriptor ? { auth: "oauth" as const, oauth: row.oauthDescriptor } : {}),
     ...changes,
   };
 }
@@ -65,6 +67,8 @@ export function ProvidersCard({ settings, change }: {
   const [selected, setSelected] = useState<string | null>(null);
   /** The catalogue is showing instead of a profile: the person asked for it, so no profile falls back into its place. */
   const [catalogue, setCatalogue] = useState(false);
+  /** The custom-provider form is showing in the right pane. */
+  const [creating, setCreating] = useState(false);
   const [notes, setNotes] = useState<Record<string, ProviderNote>>({});
   const [error, setError] = useState("");
   const [importing, setImporting] = useState(false);
@@ -146,7 +150,14 @@ export function ProvidersCard({ settings, change }: {
     `${normalizeBase(row.apiBase)}\u0000${row.protocol}`;
   const presetByBase = useMemo(() => {
     const map = new Map<string, ProviderTemplate>();
-    for (const row of templates) map.set(presetKey(row), row);
+    for (const row of templates) {
+      const key = presetKey(row);
+      const current = map.get(key);
+      // An account preset shares the endpoint of the keyed preset it signs in to; the keyed one
+      // keeps the "get an API key" link for profiles that still use a key.
+      if (current && current.auth !== "oauth" && row.auth === "oauth") continue;
+      map.set(key, row);
+    }
     return map;
   }, [templates]);
 
@@ -164,6 +175,8 @@ export function ProvidersCard({ settings, change }: {
       enabled: row.enabled,
       keyUrl: preset?.keyUrl,
       logoKey: preset?.logoKey,
+      auth: row.auth === "oauth" ? "oauth" : "apiKey",
+      oauth: row.oauth,
     };
   });
 
@@ -180,6 +193,8 @@ export function ProvidersCard({ settings, change }: {
     keyUrl: row.keyUrl,
     logoKey: row.logoKey,
     models: row.models,
+    auth: row.auth,
+    oauth: row.oauth,
   }));
 
   /** What the provider itself lists, asked once per profile and kept for the dialog's lookups. */
@@ -345,6 +360,7 @@ export function ProvidersCard({ settings, change }: {
       if (made) {
         setSelected(made.id);
         setCatalogue(false);
+        setCreating(false);
       }
       return failure === null && made !== null;
     });
@@ -359,6 +375,7 @@ export function ProvidersCard({ settings, change }: {
       apiBase: preset.apiBase,
       // The provider's own model list comes with the preset, so a new profile is usable at once.
       models: preset.models?.length ? preset.models : null,
+      ...(preset.auth === "oauth" && preset.oauth ? { auth: "oauth" as const, oauth: preset.oauth } : {}),
     });
     return answer.provider;
   });
@@ -400,15 +417,34 @@ export function ProvidersCard({ settings, change }: {
   };
 
   return (
-      <Card title={t("cardProviders")}>
+      <Card
+        title={t("cardProviders")}
+        actions={(
+          <Button
+            variant={catalogue && !creating ? "secondary" : "outline"}
+            size="sm"
+            data-testid="provider-add"
+            aria-current={catalogue && !creating ? "true" : undefined}
+            onClick={() => { setCreating(false); setCatalogue(true); }}
+            className="h-7 gap-1.5 px-2.5 text-caption font-normal"
+          >
+            <Plus className="size-icon-xs shrink-0" aria-hidden="true" />
+            <span className="truncate">{t("providersAdd")}</span>
+          </Button>
+        )}
+      >
         <div className="p-3">
         <ProviderView
           providers={rows}
           presets={presets}
-          selectedId={catalogue ? null : (rows.find((row) => row.id === selected)?.id ?? rows[0]?.id ?? null)}
+          selectedId={catalogue || creating ? null : (rows.find((row) => row.id === selected)?.id ?? rows[0]?.id ?? null)}
+          creating={creating}
+          onStartCustom={() => setCreating(true)}
+          onCancelCustom={() => setCreating(false)}
           onSelect={(id) => {
             // Nothing selected is the catalogue: the person asked for it and it stays until a
             // profile is picked or made, so a reload cannot drop them back onto a profile.
+            setCreating(false);
             if (id === null) {
               setCatalogue(true);
               return;
@@ -431,6 +467,16 @@ export function ProvidersCard({ settings, change }: {
             return !reason;
           }}
           onDelete={remove}
+          onOAuthLogin={async (id) => (await api.providerOAuthLogin(id)).status}
+          onOAuthStatus={(id) => api.providerOAuthStatus(id)}
+          onOAuthCancel={async (id) => { await api.providerOAuthCancel(id); }}
+          onOAuthLogout={async (id) => {
+            await api.providerOAuthLogout(id);
+            forgetModels(id);
+            await reload();
+            return true;
+          }}
+          onReload={async () => { await reload(); }}
           defaultId={String(settings.provider ?? "")}
           notes={notes}
           error={error && error !== broken ? error : undefined}

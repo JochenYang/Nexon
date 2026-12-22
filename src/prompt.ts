@@ -192,7 +192,7 @@ export function CODE_TOOL(opts: { extended?: boolean; scripts?: boolean } = {}):
       description:
         "Run one JavaScript program in a fresh child process to combine the built-in read, write, edit, grep and find tools in code: loops, filters, branching and multiple calls happen inside one tool call, so only the final result and console output reach the model context. "
         + "Prefer this for several reads/searches or filtering many results: put independent calls in Promise.all (reads and searches run up to the configured limit at a time; writes, edits and shell calls run one at a time in call order, even inside Promise.all). "
-        + `The program body may use await; ${innerTools} take the same arguments as those tools and return their text as a string (throwing on failure); a failure also carries structured facts. `
+        + `The program body may use await; ${innerTools} take the same arguments as those tools and return their text as a string (throwing on failure); a failure also carries structured facts. \`await tools.<name>.safe(args)\` resolves to { ok, text, facts } instead of throwing, so one failing call in a loop does not discard the rest. `
         + "Set `result = value` (or use `return value`) for what comes back; `console.log` output goes to the console section, all capped. "
         + "`await store(key, value, desc?)` keeps a JSON-serializable value for later code calls in this session and `await load(key)` reads it back (undefined when missing); values are kept when the program returns or throws, and discarded on timeout or stop. "
         + (scripts

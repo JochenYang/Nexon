@@ -5,6 +5,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { handleTabListKeyDown } from "../desktop/renderer/src/lib/tabs-keyboard.js";
+import { initialPickerProviderId } from "../desktop/renderer/src/lib/model-picker-choice.js";
 import { flashSettingRow, settingTitles } from "../desktop/renderer/src/settings/locate.js";
 
 const RENDERER = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "desktop", "renderer", "src");
@@ -124,4 +125,26 @@ test("settings locate: the highlight outlines the row with a CSS variable the th
     if (previousWindow === undefined) delete (globalThis as unknown as { window?: unknown }).window;
     else (globalThis as unknown as { window: unknown }).window = previousWindow;
   }
+});
+
+test("model picker opens on the conversation's own provider before the saved default", () => {
+  const ids = ["little-jochen", "chatgpt"];
+  assert.equal(initialPickerProviderId({
+    sessionProviderId: "chatgpt",
+    savedProviderId: "little-jochen",
+    providerIds: ids,
+    defaultProviderId: "little-jochen",
+  }), "chatgpt");
+  assert.equal(initialPickerProviderId({
+    savedProviderId: "little-jochen",
+    providerIds: ids,
+    defaultProviderId: "little-jochen",
+  }), "little-jochen");
+  // A conversation whose provider is no longer listed falls back to the default row.
+  assert.equal(initialPickerProviderId({
+    sessionProviderId: "gone",
+    savedProviderId: "little-jochen",
+    providerIds: ids,
+    defaultProviderId: "little-jochen",
+  }), "little-jochen");
 });

@@ -352,6 +352,11 @@ export interface BuiltinToolOptions {
   extraDirs?: string[];
   /** Let grep and the non-Windows find walk use a native search engine when one is available. */
   nativeSearch?: boolean;
+  /**
+   * A call made from inside a `code` program: the tool returns its whole result up to the
+   * program's bridge budget instead of the narrow per-tool cap meant for the model's context.
+   */
+  wide?: boolean;
   /** Which home and folder the memory tool works in; trust is resolved from them. */
   memory?: MemoryOptions;
   /** Where `session_search` reads saved sessions from. */
@@ -440,7 +445,7 @@ export async function runBuiltinTool(
     if (!options.workdir) return missingWorkdir(name);
     // A local file the model opened is working material, not an external source: the turn's
     // source list is for pages the reader can open and check, so read returns no sources.
-    return runRead(args, { workdir: options.workdir, extraDirs: options.extraDirs, signal });
+    return runRead(args, { workdir: options.workdir, extraDirs: options.extraDirs, signal, wide: options.wide === true });
   }
   if (name === "write") {
     if (!options.workdir) return missingWorkdir(name);

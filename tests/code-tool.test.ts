@@ -707,3 +707,66 @@ test("code tool: pictures read inside the program travel with the outer code res
     fs.rmSync(cwd, { recursive: true, force: true });
   }
 });
+
+test("code: tools.<name>.safe resolves failures instead of throwing and keeps the loop going", async () => {
+  const outcome = await runCodeProgram(`
+    const paths = ["good", "bad"];
+    const out = [];
+    for (const name of paths) {
+      const r = await tools.read.safe({ path: name });
+      out.push(r.ok + ":" + r.text + (r.facts && r.facts.errorCode ? ":" + r.facts.errorCode : ""));
+    }
+    result = out.join("|");
+  `, {
+    workdir: os.tmpdir(),
+    runTool: async (_name, args) => {
+      const where = (args as { path?: string }).path;
+      if (where === "bad") return { ok: false, text: "[read] missing", facts: { approval: "not-required", truncated: false, errorCode: "missing" } };
+      return { ok: true, text: "fine" };
+    },
+  });
+  assert.equal(outcome.ok, true, outcome.text);
+  assert.match(outcome.text, /\[result\]\ntrue:fine\|false:\[read\] missing:missing/);
+});
+
+test("code tool: an inner read gets the whole file up to the wide budget, not the model's page", async () => {
+  const home = tmp("nexon-code-wide-home-");
+  const cwd = tmp("nexon-code-wide-cwd-");
+  try {
+    trustFolder(cwd, home);
+    // 300 KB / 6000 lines: the direct-call read stops at 100 KB / 2000 lines, the program's read does not.
+    const lines = Array.from({ length: 6000 }, (_, index) => `line-${String(index).padStart(4, "0")} ${"x".repeat(35)}`);
+    fs.writeFileSync(path.join(cwd, "big.txt"), `${lines.join("\n")}\n`);
+    const provider = new ScriptProvider([
+      reply(null, [{
+        id: "call_1",
+        name: "code",
+        arguments: {
+          code: `const text = await tools.read({ path: "big.txt" }); result = text.length + ":" + text.includes("line-5999") + ":" + text.includes("[truncated");`,
+        },
+      }]),
+      reply("done"),
+    ]);
+    const outputs: string[] = [];
+    const agent = new Agent({
+      sessionDir: path.join(cwd, "s"),
+      task: "read a large file through code",
+      provider,
+      home,
+      configOverride: { workdir: cwd, stallThreshold: 0 },
+      onEvent: (kind, data) => {
+        if (kind === "tool_end" && (data as { name?: string }).name === "code") {
+          outputs.push(String((data as { output?: unknown }).output ?? ""));
+        }
+      },
+    });
+    agent.setGate(async () => "allow");
+    assert.equal((await agent.run()).status, "done");
+    assert.match(outputs.at(-1) ?? "", /\[result\]\n(\d+):true:false/);
+    const shown = /\[result\]\n(\d+):/.exec(outputs.at(-1) ?? "");
+    assert.ok(Number(shown?.[1] ?? 0) > 200_000, "the full 300 KB file reaches the program");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});

@@ -19,6 +19,7 @@
 import { loadConfig } from "../config.js";
 import type { ReasoningEffort } from "../types.js";
 import { lookupModelCached } from "./model-catalog.js";
+import type { OAuthDescriptor } from "./oauth-types.js";
 import {
   getProvider,
   listProviders,
@@ -61,6 +62,11 @@ export interface ResolvedProvider {
   apiBase: string;
   /** Null means "not configured"; never substitute an empty string. */
   apiKey: string | null;
+  /**
+   * A signed-in profile: the token is fetched per request instead of `apiKey`, so `apiKey` stays
+   * null and `keySource` is `"none"` here.
+   */
+  oauth?: { home: string; descriptor: OAuthDescriptor };
   model: string;
   keySource: KeySource;
   /**
@@ -224,7 +230,12 @@ function fromProfile(
   fallbackModel: string,
   configuredWindow: number,
 ): ResolvedProvider {
-  const { apiKey, keySource } = keyOf(input.home, profile, env);
+  // A signed-in profile holds no key at all: the request path fetches a fresh token, so the
+  // resolved shape says "no key" and names the login instead of pretending one is missing.
+  const signedIn = profile.auth === "oauth" && profile.oauth !== undefined;
+  const { apiKey, keySource } = signedIn
+    ? { apiKey: null, keySource: "none" as KeySource }
+    : keyOf(input.home, profile, env);
   const model = modelOf(profile, input.model, fallbackModel, input.preferDefaultModel === true);
   const resolved: ResolvedProvider = {
     providerId: profile.id,
@@ -234,6 +245,9 @@ function fromProfile(
     model,
     keySource,
   };
+  if (signedIn) {
+    resolved.oauth = { home: input.home, descriptor: profile.oauth as OAuthDescriptor };
+  }
   // The model's own window, then the window the person configured, then what the catalog lists.
   // A configured default is a deliberate choice and outranks a catalog entry; the catalog only
   // answers for a model nothing else said anything about.

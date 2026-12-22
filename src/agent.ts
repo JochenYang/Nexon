@@ -445,6 +445,11 @@ interface SubcallScope {
   pause?: () => () => void;
   facts: CodeToolFacts;
   ok?: boolean;
+  /**
+   * Inside a `code` program a tool result is working data for the program, not text for the
+   * model: it may be this many characters before the usual artifact cut applies.
+   */
+  wideLimit?: number;
 }
 
 /** A tool call's own tool_end event is held until the optional result review has decided. */
@@ -3144,6 +3149,7 @@ export class Agent {
             workdir: this.cfg.workdir,
             extraDirs: this.extraDirs,
             nativeSearch: this.nativeSearchEnabled,
+            wide: this.subcallScope.getStore() !== undefined,
             websearch: this.searchOptions(),
             memory: {
               home: this.home,
@@ -3408,6 +3414,7 @@ export class Agent {
         const facts: CodeToolFacts = { approval: "not-required", truncated: false };
         const subcall: SubcallScope = {
           suppressEvents: true,
+          wideLimit: Math.max(512_000, Math.min(3_500_000, (this.codeBridgeBytes ?? 8_000_000) - 512_000)),
           ...(control ? { pause: control.pause } : {}),
           facts,
         };
@@ -5447,6 +5454,10 @@ export class Agent {
    */
   private cutToolOutput(text: string, callId: string, toolName = "tool"): { text: string; artifact?: ArtifactReceipt } {
     const value = String(text ?? "");
+    const scope = this.subcallScope.getStore();
+    if (scope?.wideLimit !== undefined && Buffer.byteLength(value, "utf8") <= scope.wideLimit) {
+      return { text: value };
+    }
     const limit = this.inlineLimitFor(toolName);
     if (Buffer.byteLength(value, "utf8") <= limit) return { text: value };
     const fullPath = path.join(this.sessionDir, "log", "outputs", outputFileName(callId));
@@ -6553,8 +6564,12 @@ export class Agent {
         // a round — a reply with only a thought is still empty.
         const nativeBlocks = Array.isArray(reply.native) ? reply.native : [];
         const carriesWork = nativeBlocks.some((block) => {
-          const type = block && typeof block === "object" ? (block as { type?: unknown }).type : undefined;
-          return type !== "thinking" && type !== "redacted_thinking";
+          const rec = block && typeof block === "object" ? (block as { type?: unknown; thought?: unknown }) : null;
+          const type = rec?.type;
+          if (type === "thinking" || type === "redacted_thinking" || type === "thought") return false;
+          // Gemini names a thought part `{ thought: true }`, with no `type` at all.
+          if (rec?.thought === true) return false;
+          return true;
         });
         const isEmptyReply = reply.toolCalls.length === 0
           && !String(reply.content ?? "").trim()

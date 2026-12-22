@@ -41,6 +41,11 @@ export interface AnthropicOptions {
   nativeSearch?: boolean;
   /** Value for the required anthropic-version header. */
   version?: string;
+  /**
+   * How the credential travels. `x-api-key` is the API's own header; `bearer` is what a signed-in
+   * subscription token needs. A bearer credential never also sends `x-api-key`.
+   */
+  authScheme?: "x-api-key" | "bearer";
 }
 
 type Block = Record<string, unknown>;
@@ -642,6 +647,7 @@ export class AnthropicProvider implements Provider {
   /** Set when the endpoint answered that it does not know the server-side search tool. */
   private nativeSearchRejected = false;
   private readonly version: string;
+  private readonly authScheme: "x-api-key" | "bearer";
 
   constructor(opts: AnthropicOptions = {}) {
     this.apiKeyEnv = opts.apiKeyEnv ?? "ANTHROPIC_API_KEY";
@@ -652,6 +658,7 @@ export class AnthropicProvider implements Provider {
     this.maxOutput = opts.maxOutput;
     this.nativeSearch = opts.nativeSearch === true;
     this.version = opts.version ?? DEFAULT_VERSION;
+    this.authScheme = opts.authScheme ?? "x-api-key";
   }
 
   /** Whether this model searches on Anthropic's side; the agent then leaves the built-in search out. */
@@ -754,7 +761,10 @@ export class AnthropicProvider implements Provider {
       "anthropic-version": this.version,
     };
     const key = this.credential();
-    if (key) headers["x-api-key"] = key;
+    if (key) {
+      if (this.authScheme === "bearer") headers.Authorization = `Bearer ${key}`;
+      else headers["x-api-key"] = key;
+    }
 
     const abort = linkAbort(opts?.signal);
     try {

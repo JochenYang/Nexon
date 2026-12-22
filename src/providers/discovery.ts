@@ -33,6 +33,12 @@ export interface DiscoveryTarget {
   apiBase: string;
   protocol: ProviderProtocol;
   apiKey: string | null;
+  /** Send the key as `Authorization: Bearer` whatever the protocol is (a signed-in token). */
+  bearer?: boolean;
+  /** Extra request headers (a signed-in provider's client identity). */
+  headers?: Record<string, string>;
+  /** An explicit model-list URL from the profile's sign-in descriptor, when it has one. */
+  modelsUrl?: string;
 }
 
 export interface DiscoveryOptions {
@@ -108,7 +114,7 @@ async function fetchModelPayload(
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   let url: URL;
   try {
-    url = modelsUrl(target.apiBase, target.protocol);
+    url = target.modelsUrl ? new URL(target.modelsUrl) : modelsUrl(target.apiBase, target.protocol);
   } catch {
     throw new Error("Model discovery requires an absolute http(s) URL.");
   }
@@ -151,7 +157,7 @@ async function fetchModelPayload(
     let res: Response;
     try {
       res = await fetch(url, {
-        headers: authHeaders(target.protocol, target.apiKey),
+        headers: authHeaders(target.protocol, target.apiKey, target.bearer === true, target.headers),
         signal: ctl.signal,
         // A redirect could leave the configured host; discovery is GET-only, so
         // a moved model list is better reported than silently followed.
@@ -246,10 +252,11 @@ function modelList(payload: unknown, url: string): unknown[] {
   return list;
 }
 
-/** A plain string entry carries no capabilities; an object entry is read by its `id`. */
+/** A plain string entry carries no capabilities; an object entry is read by its `id` or `.name`. */
 function modelEntryOf(item: unknown): { id: string; row?: Record<string, unknown> } {
   const row = asRecord(item);
-  const id = typeof item === "string" ? item.trim() : typeof row?.id === "string" ? row.id.trim() : "";
+  const rawId = typeof row?.id === "string" ? row.id : typeof row?.name === "string" ? row.name : "";
+  const id = typeof item === "string" ? item.trim() : rawId.trim().replace(/^models\//, "");
   return row ? { id, row } : { id };
 }
 
@@ -310,9 +317,11 @@ function parseDiscoveredModels(
     if (row) {
       const efforts = declaredEfforts(row);
       if (efforts !== undefined) model.efforts = efforts;
-      const contextWindow = positiveInteger(row.context_window) ?? positiveInteger(row.context_length);
+      const contextWindow = positiveInteger(row.context_window)
+        ?? positiveInteger(row.context_length)
+        ?? positiveInteger(row.inputTokenLimit);
       if (contextWindow !== undefined) model.contextWindow = contextWindow;
-      const maxOutput = positiveInteger(row.max_output_tokens);
+      const maxOutput = positiveInteger(row.max_output_tokens) ?? positiveInteger(row.outputTokenLimit);
       if (maxOutput !== undefined && maxOutput <= MAX_OUTPUT_TOKENS) model.maxOutput = maxOutput;
       const inputs = declaredInputs(row.modalities);
       if (inputs !== undefined) model.inputs = inputs;

@@ -24,6 +24,9 @@ import { cleanControls, errorText, isCredentialTarget, resolvePath } from "./pat
 export const DEFAULT_READ_LINES = 1000;
 export const MAX_READ_LINES = 2000;
 export const MAX_READ_BYTES = 100 * 1024;
+/** Inside a `code` program a read returns the whole file up to this budget, not the model's page. */
+export const PTC_READ_MAX_BYTES = 3 * 1024 * 1024;
+export const PTC_READ_MAX_LINES = 100_000;
 // shortcut: the whole file is read to count its lines, so text over 20 MB is refused instead of
 // streamed. Revisit if a real task needs an offset in a larger log or generated file.
 export const MAX_TEXT_BYTES = 20 * 1024 * 1024;
@@ -65,6 +68,8 @@ export interface ReadOptions {
   extraDirs?: string[];
   /** The turn's abort signal: stops reading and truncating a large file. */
   signal?: AbortSignal;
+  /** A call from inside a `code` program: use the program's wide read budget instead of the page cap. */
+  wide?: boolean;
 }
 
 export interface ReadOutcome {
@@ -114,6 +119,7 @@ function readText(
   limit: number,
   bytes: number,
   signal?: AbortSignal,
+  maxBytes = MAX_READ_BYTES,
 ): ReadOutcome {
   if (signal?.aborted) {
     return { ok: false, text: `[read] the turn was interrupted.` };
@@ -162,10 +168,10 @@ function readText(
     const line = rawLines[index];
     const separator = picked.length ? 1 : 0;
     const lineBytes = Buffer.byteLength(line, "utf8") + separator;
-    if (outputBytes + lineBytes > MAX_READ_BYTES) {
+    if (outputBytes + lineBytes > maxBytes) {
       if (picked.length === 0) {
         // One line larger than the whole budget: show its head and say so.
-        picked.push(Buffer.from(line, "utf8").subarray(0, MAX_READ_BYTES).toString("utf8"));
+        picked.push(Buffer.from(line, "utf8").subarray(0, maxBytes).toString("utf8"));
         cutInLine = true;
       }
       nextLine = index + 1;
@@ -262,8 +268,21 @@ export function runRead(rawArgs: unknown, options: ReadOptions): ReadOutcome {
     }
 
     const offset = positiveInteger(args.offset, 1, Number.MAX_SAFE_INTEGER);
-    const limit = positiveInteger(args.limit, DEFAULT_READ_LINES, MAX_READ_LINES);
-    return readText(resolved.absolute, resolved.relative, offset, limit, stat.size, options.signal);
+    const wide = options.wide === true;
+    const limit = positiveInteger(
+      args.limit,
+      wide ? PTC_READ_MAX_LINES : DEFAULT_READ_LINES,
+      wide ? PTC_READ_MAX_LINES : MAX_READ_LINES,
+    );
+    return readText(
+      resolved.absolute,
+      resolved.relative,
+      offset,
+      limit,
+      stat.size,
+      options.signal,
+      wide ? PTC_READ_MAX_BYTES : MAX_READ_BYTES,
+    );
   } catch (err) {
     return { ok: false, text: `[read] ${errorText(err)}` };
   }

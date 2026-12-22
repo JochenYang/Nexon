@@ -96,16 +96,45 @@ const setup = new vm.Script(\`
     console[level] = (...args) => { hostLog(args.map(fmt).join(" ")); };
   }
   const tools = {};
-  const makeTool = (name) => (args) => new Promise((resolve, reject) => {
-    let text;
+  const parseFacts = (factsJson) => {
+    if (!factsJson) return {};
     try {
-      text = JSON.stringify(args === undefined ? {} : args);
-    } catch (err) {
-      reject(err);
-      return;
+      const facts = JSON.parse(String(factsJson));
+      return facts && typeof facts === "object" ? facts : {};
+    } catch {
+      return {};
     }
-    hostCall(name, text, resolve, (message, factsJson) => reject(makeError(message, factsJson)));
-  });
+  };
+  const makeTool = (name) => {
+    const call = (args) => new Promise((resolve, reject) => {
+      let text;
+      try {
+        text = JSON.stringify(args === undefined ? {} : args);
+      } catch (err) {
+        reject(err);
+        return;
+      }
+      hostCall(name, text, resolve, (message, factsJson) => reject(makeError(message, factsJson)));
+    });
+    // safe(args) resolves to { ok, text, facts } instead of throwing, so a loop over many
+    // calls can keep going after one fails without wrapping every call in try/catch.
+    call.safe = (args) => new Promise((resolve) => {
+      let text;
+      try {
+        text = JSON.stringify(args === undefined ? {} : args);
+      } catch (err) {
+        resolve({ ok: false, text: String(err && err.message ? err.message : err), facts: {} });
+        return;
+      }
+      hostCall(
+        name,
+        text,
+        (output) => resolve({ ok: true, text: String(output), facts: {} }),
+        (message, factsJson) => resolve({ ok: false, text: String(message), facts: parseFacts(factsJson) }),
+      );
+    });
+    return call;
+  };
   const define = (namesJson) => {
     let names;
     try { names = JSON.parse(String(namesJson)); } catch { names = []; }

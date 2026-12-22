@@ -984,6 +984,7 @@ const TEMPLATE_IDS_IN_SOURCE_ORDER = [
   "opencode-zen-messages",
   "opencode-zen-chat",
   "google-gemini",
+  "google-ai-ultra",
   "groq",
   "mistral",
   "together",
@@ -991,13 +992,40 @@ const TEMPLATE_IDS_IN_SOURCE_ORDER = [
   "perplexity",
   "cerebras",
   "baidu-qianfan",
+  "moonshot-kimi-global",
+  "minimax-global",
+  "siliconflow-global",
+  "aliyun-bailian-token-plan-cn",
+  "longcat",
+  "vercel-ai-gateway",
+  "ollama-cloud",
+  "litellm",
+  "lmstudio",
+  "llamacpp",
+  "vllm",
+  "iflytek-maas",
+  "openhubs",
+  "hinoki",
+  "agnes",
+  "open-design",
+  "command-code",
+  "tokenrhythm",
+  "magpie",
+  "openrouter-oauth",
+  "minimax-oauth-cn",
+  "minimax-oauth-global",
+  "kimi-code-oauth",
+  "nous-oauth",
+  "github-copilot",
+  "xai-subscription",
+  "chatgpt-codex",
 ];
 
 /** Strings that would look like a credential value rather than metadata. */
 const KEY_LIKE_VALUE = /(?:^|[^a-z0-9])sk-[a-z0-9_-]{16,}/i;
 
 test("provider templates mirror the built-in catalogue without credentials", () => {
-  assert.equal(PROVIDER_TEMPLATES.length, 42);
+  assert.equal(PROVIDER_TEMPLATES.length, 70);
   assert.deepEqual(PROVIDER_TEMPLATES.map((template) => template.id), TEMPLATE_IDS_IN_SOURCE_ORDER);
 
   const ids = new Set<string>();
@@ -1008,16 +1036,41 @@ test("provider templates mirror the built-in catalogue without credentials", () 
     assert.ok(template.name.length > 0, `${template.id}: name`);
     assert.ok(template.nameEn.length > 0, `${template.id}: nameEn`);
     assert.ok(
-      ["anthropic", "openai-chat", "openai-responses"].includes(template.protocol),
+      ["anthropic", "openai-chat", "openai-responses", "google-generative-ai", "google-interactions"].includes(template.protocol),
       `${template.id}: protocol`,
     );
-    assert.match(template.apiBase, /^https:\/\//, `${template.id}: apiBase`);
-    assert.match(template.apiBase, /^https:\/\/[^/]+/, `${template.id}: apiBase has a host`);
-    assert.match(template.keyUrl ?? "", /^https:\/\//, `${template.id}: keyUrl`);
+    // Local runtimes listen on loopback over plain HTTP; every remote provider uses HTTPS.
+    assert.match(template.apiBase, /^(?:https:\/\/[^/]+|http:\/\/127\.0\.0\.1:\d+)/, `${template.id}: apiBase`);
+    if (template.keyUrl !== undefined) {
+      assert.match(template.keyUrl, /^https:\/\//, `${template.id}: keyUrl`);
+    }
     assert.ok((template.logoKey ?? "").length > 0, `${template.id}: logoKey`);
-    assert.ok(Array.isArray(template.models) && template.models.length > 0, `${template.id}: models`);
-    for (const model of template.models ?? []) {
-      assert.ok(model.length > 0, `${template.id}: empty model id`);
+    if (template.models !== undefined) {
+      assert.ok(Array.isArray(template.models) && template.models.length > 0, `${template.id}: models`);
+      for (const model of template.models) {
+        assert.ok(model.length > 0, `${template.id}: empty model id`);
+      }
+    }
+
+    if (template.auth === "oauth") {
+      const oauth = template.oauth;
+      assert.ok(oauth, `${template.id}: oauth descriptor`);
+      assert.equal(oauth.tokenUrl.startsWith("https://"), true, `${template.id}: tokenUrl https`);
+      assert.ok(oauth.clientId.length > 0, `${template.id}: clientId`);
+      if (oauth.flow === "device-code") {
+        assert.match(oauth.deviceAuthorizationUrl ?? "", /^https:\/\//, `${template.id}: deviceAuthorizationUrl`);
+        assert.equal(oauth.authorizeUrl, undefined, `${template.id}: no authorizeUrl for device-code`);
+      } else {
+        assert.match(oauth.authorizeUrl ?? "", /^https:\/\//, `${template.id}: authorizeUrl`);
+        assert.equal(oauth.deviceAuthorizationUrl, undefined, `${template.id}: no deviceAuthorizationUrl for authorization-code`);
+      }
+      if (oauth.modelsDiscoveryUrl !== undefined) {
+        assert.match(oauth.modelsDiscoveryUrl, /^https:\/\//, `${template.id}: modelsDiscoveryUrl`);
+      }
+      assert.equal(template.keyUrl, undefined, `${template.id}: oauth template has no keyUrl`);
+    } else {
+      assert.equal(template.auth, undefined, `${template.id}: no auth field on a keyed template`);
+      assert.equal(template.oauth, undefined, `${template.id}: no oauth field on a keyed template`);
     }
 
     // The picker has no "official / other" sections any more: the template shape must not carry one.
@@ -1038,7 +1091,7 @@ test("provider templates mirror the built-in catalogue without credentials", () 
     }
   }
 
-  assert.equal(PROVIDER_TEMPLATES.length, 42);
+  assert.equal(PROVIDER_TEMPLATES.length, 70);
 });
 
 test("provider templates keep the catalogue's values for known entries", () => {
@@ -1056,7 +1109,7 @@ test("provider templates keep the catalogue's values for known entries", () => {
 
   // Coding-Plan templates are the only ones carrying a note.
   const withNote = PROVIDER_TEMPLATES.filter((template) => template.note !== undefined).map((t) => t.id);
-  assert.deepEqual(withNote, ["zai-api", "bigmodel-api"]);
+  assert.deepEqual(withNote, ["zai-api", "bigmodel-api", "google-ai-ultra"]);
 });
 
 test("what the model thought is passed on as it arrives, and never becomes part of the reply", async () => {

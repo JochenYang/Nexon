@@ -48,6 +48,9 @@
 | [next-features.md](next-features.md) | 下一批功能（内置工具 / 跨会话记忆 / 定时任务 / 子智能体界面） | done |
 | [plugin-marketplace.md](plugin-marketplace.md) | 插件市场：agents 字段、上游适配、更新检测与卡片页 | active |
 | [provider-management.md](provider-management.md) | 供应商管理（对齐参考实现 models-advanced） | done |
+| [chatgpt-codex-login.md](chatgpt-codex-login.md) | ChatGPT（Codex）账号登录与首次添加无加载态 | done |
+| [provider-gemini.md](provider-gemini.md) | 供应商三分类与 Gemini 账号 / 原生协议 | done |
+| [provider-oauth-and-settings.md](provider-oauth-and-settings.md) | 供应商 OAuth 登录、默认目录与设置页交互打磨 | done |
 | [provider-models-and-trace.md](provider-models-and-trace.md) | 供应商管理的报错与模型设置、输入框上的浮层、分步调用轨迹 | in-review |
 | [ptc-optimization.md](ptc-optimization.md) | Code mode（PTC）并发、状态与引导优化 | in-review |
 | [context-snapshot-cache.md](context-snapshot-cache.md) | 上下文快照与请求前缀缓存优化 | in-review |
