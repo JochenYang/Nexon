@@ -384,7 +384,7 @@ function serializedBytes(value: string): number {
  * messages too, and a note written after the person's message does not turn that message into
  * history.
  */
-function latestPersonMessageIndex(messages: readonly ChatMessage[]): number {
+export function latestPersonMessageIndex(messages: readonly ChatMessage[]): number {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
     if (!message || message.role !== "user") continue;

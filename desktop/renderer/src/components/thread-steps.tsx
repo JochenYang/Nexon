@@ -51,7 +51,7 @@ export function PreviewImage({ src, alt, path, className }: { src: string; alt: 
       data-testid="conversation-image"
       aria-label={t("imagePreviewOpen", { name: alt || t("imagePreview") })}
       className="block cursor-zoom-in rounded-lg outline-none  "
-      onClick={() => open(src, alt, path)}
+      onClick={() => open(src, alt, path, "panel")}
     >
       {/* The page's own policy does not let a reply's picture come from outside the app. Should
           that ever change, the picture is at least asked for without a referrer. */}
@@ -118,7 +118,7 @@ function ReadImageFallback({ item }: { item: ToolRow }) {
         type="button"
         className="block w-full cursor-zoom-in rounded-md"
         aria-label={t("toolImage")}
-        onClick={() => open(src, path, path)}
+        onClick={() => open(src, path, path, "panel")}
       >
         <img src={src} alt={path} className="max-h-24 w-auto max-w-48 rounded-md border border-border bg-muted object-contain" />
       </button>
@@ -211,6 +211,11 @@ export const StepRow = memo(function StepRow({ item }: { item: ToolRow }) {
   const command = stepKind(item.name ?? "bash") === "command" ? item.command : "";
   const showCommand = command !== "";
   const canOpen = hasOutput || cut || showCommand || diffLines.length > 0;
+  const pictures = (() => {
+    const list = Array.isArray(item.images) ? item.images.filter((url): url is string => typeof url === "string" && url !== "") : [];
+    if (typeof item.image === "string" && item.image && !list.includes(item.image)) return [item.image, ...list];
+    return list;
+  })();
   const [open, setOpen] = useStatusOpen({
     status: running ? "running" : "done",
     initialStatus: "done",
@@ -362,7 +367,7 @@ export const StepRow = memo(function StepRow({ item }: { item: ToolRow }) {
                 </button>
               </div>
             ) : null}
-            {showCommand || (cut && !showCommand) || hasOutput || item.image ? (
+            {showCommand || (cut && !showCommand) || hasOutput || pictures.length > 0 ? (
               <div data-testid="step-output" className="mx-1 mb-1 mt-0.5 overflow-hidden rounded-xl border border-border/60 bg-muted/50">
                 <div className="max-h-64 min-w-0 overflow-y-auto overflow-x-hidden scrollbar-visible">
                   {showCommand ? (
@@ -378,12 +383,20 @@ export const StepRow = memo(function StepRow({ item }: { item: ToolRow }) {
                       <ToolResultOutput language={outputLanguageFor(item, output)}>{output}</ToolResultOutput>
                     </div>
                   ) : null}
-                  {/* A picture the tool came back with — a computer batch's screenshot, or a file the
-                      read tool opened — where the row stands. A press opens it full size, like a
-                      picture in the conversation. */}
-                  {item.image ? (
-                    <div className="px-3 py-2" data-testid="tool-image">
-                      <PreviewImage src={item.image} alt={item.target || t("imagePreview")} path={item.target} className="max-h-24 w-auto max-w-48 rounded-md border border-border bg-background object-contain" />
+                  {/* Pictures the tool came back with — a computer batch's screenshot, a file the
+                      read tool opened, or frames inner calls returned through `code` — where the
+                      row stands. A press opens the side image panel beside the conversation. */}
+                  {pictures.length > 0 ? (
+                    <div className={cn("px-3 py-2", pictures.length > 1 && "flex flex-wrap gap-1.5")} data-testid="tool-image">
+                      {pictures.map((src, index) => (
+                        <PreviewImage
+                          key={`${index}:${src.slice(0, 64)}`}
+                          src={src}
+                          alt={index === 0 ? (item.target || t("imagePreview")) : t("imagePreview")}
+                          path={index === 0 ? item.target : undefined}
+                          className="max-h-24 w-auto max-w-48 rounded-md border border-border bg-background object-contain"
+                        />
+                      ))}
                     </div>
                   ) : (
                     // A read of a picture from before the row carried its bytes: the file is still on

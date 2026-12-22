@@ -2149,7 +2149,14 @@ export class SessionController {
           }
         }
         // Persist tool screenshots to disk and pass a short URL so multi-MB base64 strings do not stay in React/journal heap.
-        const toolImage = typeof d.image === "string" ? this.persistToolImage(d.image) : undefined;
+        const rawImages: string[] = [];
+        if (typeof d.image === "string" && d.image) rawImages.push(d.image);
+        if (Array.isArray(d.images)) {
+          for (const row of d.images) if (typeof row === "string" && row && !rawImages.includes(row)) rawImages.push(row);
+        }
+        const persistedImages = rawImages.slice(0, 24).map((url) => this.persistToolImage(url));
+        const toolImage = persistedImages[0];
+        const toolImages = persistedImages.length > 1 ? persistedImages : undefined;
         const readBeforeWrite = d.readBeforeWrite === "unread" || d.readBeforeWrite === "changed"
           ? d.readBeforeWrite
           : undefined;
@@ -2171,8 +2178,9 @@ export class SessionController {
           ...(readBeforeWrite ? { readBeforeWrite } : {}),
           ...(typeof d.completed === "number" && Number.isFinite(d.completed) && d.completed > 0 ? { completed: d.completed } : {}),
           ...(artifact ? { artifact } : {}),
-          // A computer batch's screenshot, for the tool row to show what it saw.
+          // A computer batch's screenshot or frames returned via code, for the tool row to show.
           ...(toolImage ? { image: toolImage } : {}),
+          ...(toolImages ? { images: toolImages } : {}),
           ...(review ? { review } : {}),
           ...(diff ? { diff } : {}),
           ...(widget ? { widget } : {}),
@@ -2187,6 +2195,7 @@ export class SessionController {
           ...(typeof d.completed === "number" && Number.isFinite(d.completed) && d.completed > 0 ? { completed: d.completed } : {}),
           ...(artifact ? { artifact } : {}),
           ...(toolImage && !toolImage.startsWith("data:") ? { image: toolImage } : {}),
+          ...(toolImages ? { images: toolImages.filter((url) => !url.startsWith("data:")) } : {}),
           // When the tool began, for how long it took on a reload. Approvals come before the start,
           // so the time a person took to answer is not counted as the tool's.
           startedAt: this.liveToolStarted || undefined,

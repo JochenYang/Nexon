@@ -61,8 +61,10 @@ export type Item =
       target?: string;
       /** Which call this row is, from the event adapter; a call keeps one identity from start to end. */
       callId?: string;
-      /** A screenshot a computer batch came back with, as a data URL. */
+      /** A screenshot a computer batch came back with, or images inner reads returned via code. */
       image?: string;
+      /** More than one picture from one call; the first is also kept in `image`. */
+      images?: string[];
       /** A review step's own facts: the model that answered, its tokens and verdict. */
       review?: {
         model?: string; provider?: string; durationMs?: number;
@@ -317,6 +319,16 @@ export function cutAt(items: Item[], n: number): Item[] {
   return items;
 }
 
+/** Pictures a tool event carries, from the single legacy field and the ordered list. */
+function eventToolImages(ev: Record<string, unknown>): string[] {
+  const list: string[] = [];
+  if (Array.isArray(ev.images)) {
+    for (const row of ev.images) if (typeof row === "string" && row && !list.includes(row)) list.push(row);
+  }
+  if (typeof ev.image === "string" && ev.image && !list.includes(ev.image)) list.unshift(ev.image);
+  return list;
+}
+
 /**
  * Folds one event into the thread. `live` marks the rows it creates as new arrivals, which is what
  * plays the entrance: history replayed on open passes `false`, so opening a conversation does not
@@ -543,6 +555,7 @@ export function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       const readBeforeWrite = readBeforeWriteOf(ev);
       const artifact = artifactOf(ev.artifact);
       const completed = Number(ev.completed) > 0 ? Number(ev.completed) : undefined;
+      const toolImages = eventToolImages(ev);
       const status: ToolStatus = ev.status === "denied" ? "denied"
         : ev.status === "stopped" ? "stopped"
           : ev.ok === false ? "error"
@@ -556,7 +569,7 @@ export function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
           output: String(ev.output ?? last.output),
           status,
           ...(callSources ? { sources: callSources } : {}),
-          ...(typeof ev.image === "string" ? { image: ev.image } : {}),
+          ...(toolImages.length ? { image: toolImages[0], ...(toolImages.length > 1 ? { images: toolImages } : {}) } : {}),
           ...(review ? { review } : {}),
           ...(diff ? { diff } : {}),
           ...(readBeforeWrite ? { readBeforeWrite } : {}),
@@ -570,6 +583,7 @@ export function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
           name: String(ev.name ?? "bash"), target: toolTarget(args),
           output: String(ev.output ?? ""), status, callId: ev.callId as string | undefined, endedAt: at,
           ...(callSources ? { sources: callSources } : {}),
+          ...(toolImages.length ? { image: toolImages[0], ...(toolImages.length > 1 ? { images: toolImages } : {}) } : {}),
           ...(review ? { review } : {}),
           ...(diff ? { diff } : {}),
           ...(readBeforeWrite ? { readBeforeWrite } : {}),
@@ -591,6 +605,7 @@ export function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
       const plan = String(ev.name ?? "") === "present_plan" ? planOf(ev.plan) : null;
       const callSources = sourcesOf(ev.sources);
       const readBeforeWrite = readBeforeWriteOf(ev);
+      const toolImages = eventToolImages(ev);
       const status: ToolStatus = ev.status === "denied" ? "denied"
         : ev.status === "stopped" ? "stopped"
           : ev.ok === false ? "error"
@@ -605,6 +620,7 @@ export function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
         status,
         ...(typeof ev.callId === "string" ? { callId: ev.callId } : {}),
         ...(callSources ? { sources: callSources } : {}),
+        ...(toolImages.length ? { image: toolImages[0], ...(toolImages.length > 1 ? { images: toolImages } : {}) } : {}),
         ...(review ? { review } : {}),
         ...(diff ? { diff } : {}),
         ...(readBeforeWrite ? { readBeforeWrite } : {}),

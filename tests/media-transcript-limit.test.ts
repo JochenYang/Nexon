@@ -1,0 +1,91 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+
+import { Agent } from "../src/agent.js";
+import type { Provider } from "../src/provider.js";
+import type { ChatMessage, ModelReply } from "../src/types.js";
+
+const PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+function tmp(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+class CaptureProvider implements Provider {
+  seen: ChatMessage[][] = [];
+  async chat(messages: ChatMessage[]): Promise<ModelReply> {
+    this.seen.push(structuredClone(messages));
+    return { content: "done", toolCalls: [], usage: { promptTokens: 10, completionTokens: 2, cachedPromptTokens: 0 } };
+  }
+}
+
+function imageCount(messages: ChatMessage[]): number {
+  return messages.flatMap((message) => (Array.isArray(message.content) ? message.content : []))
+    .filter((part) => part.type === "image_url").length;
+}
+
+test("media: the transcript is pruned to the low-water mark once instead of re-pruned on every call", async () => {
+  const root = tmp("nexon-media-limit-");
+  const session = path.join(root, "s");
+  fs.mkdirSync(session, { recursive: true });
+  const transcript: ChatMessage[] = [
+    { role: "system", content: "sys" },
+    ...Array.from({ length: 13 }, (_, index): ChatMessage => ({
+      role: "user",
+      content: [
+        { type: "text", text: `picture ${index + 1}` },
+        { type: "image_url", image_url: { url: `${PNG}#${index + 1}` } },
+      ],
+    })),
+    { role: "user", content: "go" },
+  ];
+  fs.writeFileSync(path.join(session, "transcript.json"), JSON.stringify(transcript), "utf8");
+
+  const events: Array<{ kind: string; data?: Record<string, unknown> }> = [];
+  const first = new CaptureProvider();
+  const agent = new Agent({
+    sessionDir: session,
+    task: "continue",
+    provider: first,
+    resume: true,
+    configOverride: { workdir: root, stallThreshold: 0 },
+    mediaLimits: () => ({ maxImageBytes: 20 * 1024 * 1024, maxImagesPerRequest: 12, maxRequestBodyBytes: 32 * 1024 * 1024 }),
+    onEvent: (kind, data) => { events.push({ kind, data: data as Record<string, unknown> }); },
+  });
+  try {
+    assert.equal((await agent.run()).status, "done");
+    const degraded = events.filter((row) => row.kind === "media_degraded" && row.data?.reason === "images_per_request_exceeded");
+    assert.equal(degraded.length, 1, "only the prune is announced, not every model call");
+    assert.equal(degraded[0]?.data?.omitted, 7, "13 images are reduced to the low-water mark of 6");
+    assert.equal(imageCount(first.seen[0] ?? []), 6, "the model request carries the six newest images");
+    const sentText = JSON.stringify(first.seen[0] ?? []);
+    assert.match(sentText, /history_image_dropped/, "dropped images become fixed placeholders");
+    const saved = JSON.parse(fs.readFileSync(path.join(session, "transcript.json"), "utf8")) as ChatMessage[];
+    assert.equal(imageCount(saved), 6, "the transcript itself stays within the cap");
+    assert.match(JSON.stringify(saved), /history_image_dropped/);
+
+    const secondEvents: Array<{ kind: string; data?: Record<string, unknown> }> = [];
+    const second = new CaptureProvider();
+    const resumed = new Agent({
+      sessionDir: session,
+      task: "again",
+      provider: second,
+      resume: true,
+      configOverride: { workdir: root, stallThreshold: 0 },
+      mediaLimits: () => ({ maxImageBytes: 20 * 1024 * 1024, maxImagesPerRequest: 12, maxRequestBodyBytes: 32 * 1024 * 1024 }),
+      onEvent: (kind, data) => { secondEvents.push({ kind, data: data as Record<string, unknown> }); },
+    });
+    assert.equal((await resumed.run()).status, "done");
+    assert.equal(
+      secondEvents.filter((row) => row.kind === "media_degraded" && row.data?.reason === "images_per_request_exceeded").length,
+      0,
+      "later calls do not repeat the same degradation",
+    );
+    assert.equal(imageCount(second.seen[0] ?? []), 6);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

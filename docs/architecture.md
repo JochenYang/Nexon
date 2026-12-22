@@ -219,8 +219,15 @@ the notes that are not messages: a changed tool window, a compaction with the co
 ends it kept, and a tool result too large for the history, which keeps a receipt and can be read
 back in bounded pieces from the conversation.
 
-The conversation and its side branch draw tool rows and stretches of work through the same
-components (`components/thread-steps.tsx`) and pure wording helpers
+Pictures are opened by where they belong. A picture that is part of a message (an upload or a
+Markdown image in a reply) opens in the centred lightbox over the conversation; a picture a tool
+returned is a working artifact and opens in the right-side image panel, which shows its name and
+path and offers opening it externally. Tool pictures travel on the tool event as one `image` or an
+ordered `images` list, are persisted under the session media folder, and the journal replay keeps
+them so a reloaded conversation shows the same thumbnails; a read of an image from before that
+field existed falls back to reading the file from the conversation folder.
+
+The conversation and its side branch draw tool rows and stretches of work through the samecomponents (`components/thread-steps.tsx`) and pure wording helpers
 (`lib/step-text.ts`): a folded row reads as what the call was for (a command uses the model's
 `description`), opening it shows the exact `$ command` and full output or diff, and a finished
 stretch summarises how many items were looked at, how many commands ran or files were edited;
@@ -694,15 +701,18 @@ or on the tool row.
 Per-request image limiting runs on a copy of the request: over the cap, oldest images are dropped
 until the request reaches half the cap (low-water hysteresis), each becomes a fixed text
 placeholder marked `history_image_dropped`, and earlier messages keep their bytes so the request
-prefix stays cache-stable. If the serialized request body exceeds the configured byte budget,
+prefix stays cache-stable. Before each model round the agent also applies that same low-water
+prune to the transcript itself, so the hysteresis persists: the first over-cap boundary emits one
+`media_degraded` note (`images_per_request_exceeded`) with the omitted count, and later calls
+append new images normally without repeating the notice until the next boundary. The page keeps
+the original tool images and only the model-visible transcript carries placeholders; the note says
+so. If the serialized request body exceeds the configured byte budget,
 history images are dropped from oldest until it fits; if a provider still answers 413 or
 `request_too_large`/payload-too-large, the harness removes the remaining history media and resends
 once. The pictures in the person's latest message are never dropped by any of these: when they
 alone do not fit the byte budget the request is refused with the reason, and a 413 on such a
-request is not answered by resending without them. The transcript itself keeps its images;
-placeholders exist only in the request copy, except for the harness's own long-session pruning,
-which also leaves a placeholder. A name or path in a degrade notice is flattened to one line with
-no control characters.
+request is not answered by resending without them. A name or path in a degrade notice is flattened
+to one line with no control characters.
 
 **Prompt caching.** Requests keep the system prompt, tool definitions and transcript as a stable
 prefix; the stored transcript's status line is excluded from that prefix. Stable context that
@@ -879,7 +889,10 @@ the person's own words, their confirmation and the assistant's inference apart.
   the agent's own tool path (permission gate, approvals, hooks) with configurable parallel limit,
   exclusive write/bash sub-calls, structured facts (approval, truncation, background task, error
   code), bridge byte budget, approval-wait timer pause, and saved scripts under the project/user/
-  skill `scripts/` roots gated by an allowlist and SHA-256. Optional capability suppression
+  skill `scripts/` roots gated by an allowlist and SHA-256. Images returned by inner file reads
+  are collected from the inner tool messages, attached to the outer code result (subject to the
+  same model-capability and transcript-budget rules as direct tool results), and published on the
+  code tool event as `images` for the row's thumbnails. Optional capability suppression
   (`src/capability.ts`) and a tool input/result review port (`src/tool-review.ts`) are injected
   explicitly; both default to no change. `src/telemetry.ts` records turn spans and
   tool/compact/retry events only when a `TelemetryContext` is injected.

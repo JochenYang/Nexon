@@ -71,6 +71,15 @@ import { useLayoutSize } from "@/lib/layout";
 import { onExtensionsChanged } from "@/lib/extensions-changed";
 import { useCopy } from "@/lib/hooks/use-copy";
 import { FileTypeIcon, isImageFilePath, splitFilePath } from "@/lib/file-badge";
+import {
+  ConversationCwdContext,
+  ConversationIdContext,
+  ImagePreviewContext,
+  OpenFileContext,
+  OpenReviewContext,
+  WidgetSendContext,
+  type ImagePreviewMode,
+} from "@/lib/thread-context";
 import { openFileWithOpener } from "@/lib/file-opener";
 import { TEXT_SHIMMER_CLASS_NAME, TEXT_SHIMMER_KEYFRAMES, textShimmerStyle } from "@/lib/text-shimmer";
 import { createMarkdownComponents } from "@/lib/markdown";
@@ -677,11 +686,16 @@ function Workbench({ settings, changeSetting, setSettings }: {
     setRightOpen(true);
   }, []);
   /**
-   * A picture opens in the right column, beside the conversation, so the thread keeps its place —
-   * the way the reference app shows one. With no conversation folder there is nowhere to read it
-   * again from, so the centred view is the fallback.
+   * A tool's picture opens in the right column, beside the conversation, so the thread keeps its
+   * place; a picture that belongs to the message itself opens over the page at full size. With no
+   * conversation folder and no picture URL there is nothing to show, so the centred view is the
+   * fallback for a panel picture too.
    */
-  const openPicture = useCallback((src: string, alt: string, path?: string) => {
+  const openPicture = useCallback((src: string, alt: string, path?: string, mode: ImagePreviewMode = "panel") => {
+    if (mode === "lightbox") {
+      setPicture({ src, alt });
+      return;
+    }
     if (src || session?.cwd) {
       setPanelImage({ ...(src ? { src } : {}), ...(path ? { path } : {}), alt });
       openPanel("image");
@@ -5098,10 +5112,12 @@ function ThreadNote({ item }: { item: Extract<Item, { kind: "note" }> }) {
                                         : "retryWaitBackoff", { seconds: Math.max(1, Math.ceil((item.waitMs ?? 0) / 1000)) }))
                               : item.note === "tool-window" ? t("toolWindowChanged", { count: item.count ?? 0, names: item.text })
                               : item.note === "media-degraded"
-                                ? t("mediaDegradedNote", {
-                                  name: item.text || t("mediaRequestLabel"),
-                                  reason: item.reason ?? "",
-                                })
+                                ? item.source === "request" && item.reason === "images_per_request_exceeded" && (item.count ?? 0) > 0
+                                  ? t("mediaDegradedHistoryImages", { count: item.count ?? 0 })
+                                  : t("mediaDegradedNote", {
+                                    name: item.text || t("mediaRequestLabel"),
+                                    reason: item.reason ?? "",
+                                  })
                               : item.note === "hook-message"
                                 ? t("hookMessageLine", { message: item.text, event: item.hookEvent ?? "" })
                               : item.text;
@@ -5204,24 +5220,10 @@ function GrowingBlock({ children }: { children: ReactNode }) {
   );
 }
 
-/** Opens the picture preview; the lightbox itself is rendered once, by the page. */
-const ImagePreviewContext = createContext<(src: string, alt: string, path?: string) => void>(() => {});
-/** The open conversation's folder, for a row that has to read a file again (an old image read). */
-const ConversationCwdContext = createContext<string>("");
-/** The open conversation's id, for a row that has to ask the service for a stored artifact. */
-const ConversationIdContext = createContext<string>("");
-
-/**
- * Opens the review panel on a source, from anywhere in the thread. A context rather than a
- * callback passed down: the change card is drawn several rows deep inside memoized turns, and the
- * one thing it needs from the page is this.
- */
-const OpenReviewContext = createContext<(source: ReviewSource, focusPath?: string) => void>(() => {});
-const OpenFileContext = createContext<(filePath: string) => void>(() => {});
+/** A picture that belongs to a message: a press opens it centred over the conversation. */
 const AskAnswerContext = createContext<(askId: string, answers: AskCardAnswer[], cancelled?: boolean) => Promise<void>>(
   async () => {},
 );
-const WidgetSendContext = createContext<(text: string) => void>(() => {});
 /** The session's approved plan snapshot, for the plan card's immutable state and actions. */
 const PlanActionContext = createContext<{
   approvedPlanId: string | null;
@@ -5331,7 +5333,7 @@ function PreviewImage({ src, alt, path, className }: { src: string; alt: string;
       data-testid="conversation-image"
       aria-label={t("imagePreviewOpen", { name: alt || t("imagePreview") })}
       className="block cursor-zoom-in rounded-lg outline-none  "
-      onClick={() => open(src, alt, path)}
+      onClick={() => open(src, alt, path, "lightbox")}
     >
       {/* The page's own policy does not let a reply's picture come from outside the app. Should
           that ever change, the picture is at least asked for without a referrer. */}

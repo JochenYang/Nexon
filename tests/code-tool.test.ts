@@ -23,11 +23,13 @@ function reply(content: string | null, toolCalls: ModelReply["toolCalls"] = []):
 class ScriptProvider implements Provider {
   i = 0;
   toolsSeen: unknown[] = [];
+  messagesSeen: ChatMessage[][] = [];
   scripts: ModelReply[];
   constructor(scripts: ModelReply[]) {
     this.scripts = scripts;
   }
-  async chat(_messages: ChatMessage[], tools: unknown[]): Promise<ModelReply> {
+  async chat(messages: ChatMessage[], tools: unknown[]): Promise<ModelReply> {
+    this.messagesSeen.push(messages);
     this.toolsSeen.push(tools);
     return this.scripts[Math.min(this.i++, this.scripts.length - 1)];
   }
@@ -652,6 +654,54 @@ test("code tool: a saved script runs by path with args and is refused when the h
     tampered.setGate(async () => "allow");
     await tampered.run();
     assert.match(outputs.at(-1) ?? "", /failed sha256 verification/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("code tool: pictures read inside the program travel with the outer code result and event", async () => {
+  const home = tmp("nexon-code-image-home-");
+  const cwd = tmp("nexon-code-image-cwd-");
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  try {
+    trustFolder(cwd, home);
+    fs.writeFileSync(path.join(cwd, "pixel.png"), png);
+    const provider = new ScriptProvider([
+      reply(null, [{
+        id: "call_1",
+        name: "code",
+        arguments: {
+          code: `const head = await tools.read({ path: "pixel.png" }); result = head.split("\\n")[0];`,
+        },
+      }]),
+      reply("done"),
+    ]);
+    let eventImages: string[] | undefined;
+    const agent = new Agent({
+      sessionDir: path.join(cwd, "s"),
+      task: "read a picture through code",
+      provider,
+      home,
+      configOverride: { workdir: cwd, stallThreshold: 0 },
+      imageInput: () => true,
+      onEvent: (kind, data) => {
+        if (kind === "tool_end" && (data as { name?: string }).name === "code") {
+          eventImages = (data as { images?: string[] }).images;
+        }
+      },
+    });
+    agent.setGate(async () => "allow");
+    assert.equal((await agent.run()).status, "done");
+    const second = provider.messagesSeen[1] ?? [];
+    const toolMessage = second.find((message) => message.role === "tool" && message.tool_call_id === "call_1");
+    assert.ok(Array.isArray(toolMessage?.content), "the outer code result keeps the inner image as a part");
+    const images = (toolMessage.content as Array<{ type: string }>).filter((part) => part.type === "image_url");
+    assert.equal(images.length, 1, "one image part reaches the model");
+    assert.ok(eventImages?.[0]?.startsWith("data:image/png;base64,"), "the event carries the image for the tool row");
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
     fs.rmSync(cwd, { recursive: true, force: true });

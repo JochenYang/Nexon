@@ -57,7 +57,8 @@ import { executionArgsOf } from "./execution-plan.js";
 import { LoopDetectedError } from "./reply-loop-guard.js";
 import { isMalformedConversation, isOverflow, providerFailureCode } from "./provider.js";
 import {
-  DEFAULT_MEDIA_LIMITS, imageUrlInfo, isInlineImageMime, mediaDegradedNotice, resolveMediaLimits,
+  DEFAULT_MEDIA_LIMITS, countRequestImages, imageUrlInfo, isInlineImageMime, latestPersonMessageIndex,
+  mediaDegradedNotice, replaceOldestImages, resolveMediaLimits,
   type MediaDegradeReason, type MediaLimits,
 } from "./media.js";
 import { validateToolArguments, toolParameters } from "./tool-args.js";
@@ -2763,6 +2764,109 @@ export class Agent {
   }
 
   /**
+   * Decide how a tool result's images travel: inline when the model accepts them and the
+   * transcript budget allows, otherwise degrade with a reason. Shared by direct tool results and
+   * images that inner calls returned through a `code` program.
+   */
+  private attachToolImages(
+    resultText: string,
+    parts: ContentPart[],
+    meta: { name: string; path?: string; tool?: string },
+    announceDegraded: (reason: MediaDegradeReason) => void,
+  ): ChatMessage["content"] {
+    // The file was read; only the model's own input capability is the reason the image is not
+    // attached. Saying "read failed" would send the model looking for a problem that is not there.
+    // A capability that cannot be read counts as "not said": the image is attached, as an
+    // attachment upload would be.
+    let takesImages = true;
+    try {
+      takesImages = this.imageInput();
+    } catch {
+      takesImages = true;
+    }
+    const imageParts = parts.filter(
+      (part): part is Extract<ContentPart, { type: "image_url" }> => part.type === "image_url",
+    );
+    const limits = this.mediaLimits();
+    let mediaReason: MediaDegradeReason | null = null;
+    if (!takesImages) {
+      mediaReason = "model_does_not_accept_image";
+    } else {
+      for (const part of imageParts) {
+        const info = imageUrlInfo(part.image_url.url);
+        if (!info) continue;
+        if (!isInlineImageMime(info.mime)) {
+          mediaReason = "media_type_unsupported";
+          break;
+        }
+        if (info.bytes > limits.maxImageBytes) {
+          mediaReason = "image_too_large";
+          break;
+        }
+      }
+    }
+    if (mediaReason) {
+      announceDegraded(mediaReason);
+      return mediaReason === "model_does_not_accept_image"
+        ? `${resultText}\n[nexon] the file was read, but this model does not accept image input; only this text is attached. ${mediaDegradedNotice(mediaReason, { name: meta.name, ...(meta.path ? { path: meta.path } : {}) })}`
+        : `${resultText}\n${mediaDegradedNotice(mediaReason, { name: meta.name, ...(meta.path ? { path: meta.path } : {}) })}`;
+    }
+    // Images stay in the transcript forever, so a long session that keeps reading them would
+    // grow the request body without bound. Prune older images down to half the per-request cap
+    // when approaching the byte budget; if a single frame or remaining frames still exceed it, withhold.
+    let existing = this.transcriptImageBytes();
+    const added = imageBytes(parts);
+    if (existing + added > this.imageBudgetBytes) {
+      this.pruneOldTranscriptImages(Math.max(1, Math.floor(limits.maxImagesPerRequest / 2)));
+      existing = this.transcriptImageBytes();
+    }
+    if (existing + added > this.imageBudgetBytes) {
+      const reason: MediaDegradeReason = "transcript_image_budget_exceeded";
+      announceDegraded(reason);
+      return `${resultText}\n[nexon] the image was not attached: the transcript already holds about `
+        + `${readableBytes(existing)} of image data and this image would add ${readableBytes(added)} `
+        + `(limit ${readableBytes(this.imageBudgetBytes)}). `
+        + "Remove old image parts from your editable transcript if you need to attach a new one; "
+        + `the image file is still on disk and only this text is attached. ${mediaDegradedNotice(reason, { name: meta.name })}`;
+    }
+    // Keep the result's text (including an artifact receipt) beside its media parts.
+    return parts.some((part) => part.type === "text" && part.text === resultText)
+      ? parts
+      : [{ type: "text" as const, text: resultText }, ...parts];
+  }
+
+  /**
+   * Keep the model-visible transcript within `maxImagesPerRequest`. Over the cap, the oldest
+   * images become fixed placeholders until the transcript is back at half the cap (low-water), so
+   * consecutive model calls stay cache-stable and the page is told once per prune, not on every
+   * call. The pictures in the person's latest message are never dropped by this pass.
+   */
+  private enforceTranscriptImageLimit(): void {
+    const limits = this.mediaLimits();
+    const max = limits.maxImagesPerRequest;
+    const items = this.transcript.get();
+    const total = countRequestImages(items);
+    if (total <= max) return;
+    const protectMessageIndex = latestPersonMessageIndex(items);
+    let droppable = 0;
+    items.forEach((message, messageIndex) => {
+      if (messageIndex === protectMessageIndex || !Array.isArray(message.content)) return;
+      droppable += message.content.filter((part) => part.type === "image_url").length;
+    });
+    const lowWater = Math.max(1, Math.floor(max / 2));
+    const omit = Math.min(droppable, total - lowWater);
+    if (omit <= 0) return;
+    const replaced = replaceOldestImages(items, omit, "history_image_dropped", { protectMessageIndex });
+    if (replaced.omitted <= 0) return;
+    this.transcript.replaceAll(replaced.messages);
+    this.invalidateContextUsageAnchor();
+    this.transcript.save();
+    this.observe("media_degraded", {
+      source: "request", reason: "images_per_request_exceeded", omitted: replaced.omitted, lowWater,
+    });
+  }
+
+  /**
    * A team tool call. Team definitions are only offered while a bridge is attached, and a Worker's
    * bridge only lists its own tool, so a Lead tool named by a Worker is refused here as well as at
    * the service. Approval follows the same gate as built-ins, without the MCP prefix.
@@ -3125,75 +3229,21 @@ export class Agent {
     if (replaced !== undefined) result = { ...result, text: replaced };
     let content: ChatMessage["content"] = result.text;
     if (result.parts?.length) {
-      // The file was read; only the model's own input capability is the reason the image is not
-      // attached. Saying "read failed" would send the model looking for a problem that is not there.
-      // A capability that cannot be read counts as "not said": the image is attached, as an
-      // attachment upload would be.
-      let takesImages = true;
-      try {
-        takesImages = this.imageInput();
-      } catch {
-        takesImages = true;
-      }
       const targetPath = path;
       const imageName = targetPath ? targetPath.split(/[\\/]/).pop() ?? targetPath : "image";
-      const announceDegraded = (reason: MediaDegradeReason): void => {
-        this.observe("media_degraded", {
-          source: "tool", tool: tc.name, callId: tc.id, reason, omitted: 1,
-          ...(targetPath ? { name: imageName, path: targetPath } : {}),
+      if (this.subcallScope.getStore()) {
+        // Inner calls of a `code` program return their images to the program's caller; the outer
+        // code result applies the model-capability and transcript-budget rules once for all of them.
+        content = result.parts.some((part) => part.type === "text" && part.text === result.text)
+          ? result.parts
+          : [{ type: "text" as const, text: result.text }, ...result.parts];
+      } else {
+        content = this.attachToolImages(result.text, result.parts, { name: imageName, ...(targetPath ? { path: targetPath } : {}), tool: tc.name }, (reason) => {
+          this.observe("media_degraded", {
+            source: "tool", tool: tc.name, callId: tc.id, reason, omitted: 1,
+            ...(targetPath ? { name: imageName, path: targetPath } : {}),
+          });
         });
-      };
-      const imageParts = result.parts.filter(
-        (part): part is Extract<ContentPart, { type: "image_url" }> => part.type === "image_url",
-      );
-      const limits = this.mediaLimits();
-      let mediaReason: MediaDegradeReason | null = null;
-      if (!takesImages) {
-        mediaReason = "model_does_not_accept_image";
-      } else {
-        for (const part of imageParts) {
-          const info = imageUrlInfo(part.image_url.url);
-          if (!info) continue;
-          if (!isInlineImageMime(info.mime)) {
-            mediaReason = "media_type_unsupported";
-            break;
-          }
-          if (info.bytes > limits.maxImageBytes) {
-            mediaReason = "image_too_large";
-            break;
-          }
-        }
-      }
-      if (mediaReason) {
-        announceDegraded(mediaReason);
-        content = mediaReason === "model_does_not_accept_image"
-          ? `${result.text}\n[nexon] the file was read, but this model does not accept image input; only this text is attached. ${mediaDegradedNotice(mediaReason, { name: imageName, ...(targetPath ? { path: targetPath } : {}) })}`
-          : `${result.text}\n${mediaDegradedNotice(mediaReason, { name: imageName, ...(targetPath ? { path: targetPath } : {}) })}`;
-      } else {
-        // Images stay in the transcript forever, so a long session that keeps reading them would
-        // grow the request body without bound. Prune older images beyond the newest 6 when approaching
-        // the byte budget; if a single frame or remaining recent frames still exceed it, withhold.
-        let existing = this.transcriptImageBytes();
-        const added = imageBytes(result.parts);
-        if (existing + added > this.imageBudgetBytes) {
-          this.pruneOldTranscriptImages(6);
-          existing = this.transcriptImageBytes();
-        }
-        if (existing + added > this.imageBudgetBytes) {
-          const reason: MediaDegradeReason = "transcript_image_budget_exceeded";
-          announceDegraded(reason);
-          content = `${result.text}\n[nexon] the image was not attached: the transcript already holds about `
-            + `${readableBytes(existing)} of image data and this image would add ${readableBytes(added)} `
-            + `(limit ${readableBytes(this.imageBudgetBytes)}). `
-            + "Remove old image parts from your editable transcript if you need to attach a new one; "
-            + `the image file is still on disk and only this text is attached. ${mediaDegradedNotice(reason, { name: imageName })}`;
-        } else {
-          // Keep the result's text (including an artifact receipt) beside its media parts.
-          const parts = result.parts;
-          content = parts.some((part) => part.type === "text" && part.text === result.text)
-            ? parts
-            : [{ type: "text" as const, text: result.text }, ...parts];
-        }
       }
     }
     return { role: "tool", tool_call_id: tc.id, content };
@@ -3336,6 +3386,9 @@ export class Agent {
     }
     this.observe("tool_start", { name: tc.name, args: card });
     await this.beforeWrite?.();
+    // Images returned by inner calls travel with the outer code result: the program only sees
+    // their text headers, while the model and the page get the pictures the inner reads returned.
+    const innerImages: Array<{ part: Extract<ContentPart, { type: "image_url" }>; path?: string }> = [];
     const outcome = await runCodeProgram(codeText, {
       workdir: this.cfg.workdir,
       signal,
@@ -3383,6 +3436,15 @@ export class Agent {
             facts.errorCode = "tool-failed";
             return { ok: false, text: `[nexon] ${name} failed: ${err instanceof Error ? err.message : String(err)}`, facts };
           }
+          if (Array.isArray(message.content)) {
+            const argPath = args && typeof args === "object" && !Array.isArray(args)
+              && typeof (args as { path?: unknown }).path === "string"
+              ? (args as { path: string }).path
+              : undefined;
+            for (const part of message.content) {
+              if (part.type === "image_url") innerImages.push({ part, ...(argPath ? { path: argPath } : {}) });
+            }
+          }
           const text = chatContentText(message.content);
           const ok = subcall.ok === true;
           if (!ok && !facts.errorCode) facts.errorCode = "tool-failed";
@@ -3396,13 +3458,32 @@ export class Agent {
     // so a shortened reply keeps its receipt and the whole value stays readable in pieces.
     const stored = outcome.full ?? outcomeText;
     const cut = this.cutToolOutput(stored, tc.id, "code");
-    const content = cut.artifact ? `${cut.text}\n[code] shortened result:\n${outcomeText}` : outcomeText;
+    const outputText = cut.artifact ? `${cut.text}\n[code] shortened result:\n${outcomeText}` : outcomeText;
+    const limits = this.mediaLimits();
+    const attachableImages = innerImages.slice(-Math.max(1, limits.maxImagesPerRequest));
+    let content: ChatMessage["content"] = outputText;
+    if (attachableImages.length > 0) {
+      const firstPath = attachableImages[0].path;
+      const imageName = firstPath ? firstPath.split(/[\\/]/).pop() ?? firstPath : "image";
+      content = this.attachToolImages(outputText, attachableImages.map((row) => row.part), {
+        name: imageName, ...(firstPath ? { path: firstPath } : {}), tool: tc.name,
+      }, (reason) => {
+        this.observe("media_degraded", {
+          source: "tool", tool: tc.name, reason, omitted: 1,
+          ...(firstPath ? { name: imageName, path: firstPath } : {}),
+        });
+      });
+    }
+    const eventImages = attachableImages
+      .map((row) => row.part.image_url.url)
+      .filter((url) => url.length <= 900_000);
     this.observe("tool_end", {
-      name: tc.name, args: card, output: content, ok: outcome.ok, status: outcome.ok ? "ok" : "error",
+      name: tc.name, args: card, output: outputText, ok: outcome.ok, status: outcome.ok ? "ok" : "error",
       ...(outcome.errorCode ? { code: outcome.errorCode } : {}),
       ...(cut.artifact ? { artifact: cut.artifact } : {}),
       ...(outcome.completed?.length ? { completed: outcome.completed.length } : {}),
       ...(outcome.facts?.length ? { subcalls: outcome.facts.length } : {}),
+      ...(eventImages.length > 0 ? { images: eventImages } : {}),
     });
     return { role: "tool", tool_call_id: tc.id, content };
   }
@@ -6066,6 +6147,9 @@ export class Agent {
         }
         const budgetStop = stopForTokenBudget();
         if (budgetStop) return budgetStop;
+        // Keep the conversation's own image history within the per-request cap at the low-water
+        // mark, so a screenshot-heavy turn prunes once on the boundary and then appends normally.
+        this.enforceTranscriptImageLimit();
         // A finite maxTurns reserves its final call for a tool-less wrap-up. maxTurns=0 is unlimited
         // (Infinity here), so a long task managed by context size never enters this branch.
         lastStep = Number.isFinite(turnLimit) && this.meta.turn + 1 >= turnLimit;
