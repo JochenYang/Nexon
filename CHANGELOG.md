@@ -7,6 +7,30 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ## [Unreleased]
 
+### 中文
+
+#### Added
+- 标题栏「帮助」菜单新增「检查更新」：点击后直接检查并在居中弹窗中显示结果（检查中 / 已是最新 / 正在下载及进度 / 已下载可安装 / 失败可重试），macOS 原生菜单同步加入。
+
+#### Changed
+- 下载完成后的更新就绪提示（以及其它带操作按钮的 toast）的操作按钮改为右对齐，与对话框按钮的位置一致。
+
+#### Fixed
+- `tool_search` 传入 `namespace` 时可以单独列出该 MCP 服务的工具，按名称排序并用 `offset` 正确翻页（之前翻页提示给了 `offset`，但已加载工具退出候选集合会导致跳过）；提示不再在工具列表已列出 MCP 工具时声称「MCP 工具未列出」。
+- 技能提示改为引导用 `skill_search` 加载正文、用 `bash` 读取工作区外的技能文件，不再建议对技能路径使用会拒绝绝对路径的 `read`。
+
+### English
+
+#### Added
+- The title-bar Help menu now has "Check for updates": it checks directly and reports the result in a centered dialog (checking / up to date / downloading with progress / downloaded and ready to install / failed with retry); the macOS native Help menu matches.
+
+#### Changed
+- The action button on the update-ready toast (and other toasts with an action) now sits on the right side of the card, matching dialog buttons.
+
+#### Fixed
+- `tool_search` with a `namespace` alone now lists that MCP server's tools in name order and pages correctly with `offset` (previously the page hint suggested `offset` but loaded tools shrank the candidate set and skipped entries); the prompt no longer claims MCP tools are unlisted while listing loaded ones.
+- The skill prompt now points to `skill_search` for full instructions and `bash` for skill files outside the working folder, instead of suggesting `read`, which refuses absolute paths there.
+
 ## [2.0.1] - 2026-12-23
 
 ### 中文

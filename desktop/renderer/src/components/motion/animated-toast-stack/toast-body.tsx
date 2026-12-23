@@ -173,16 +173,18 @@ export function ToastBody({
           </div>
         ) : null}
         {toast.action ? (
-          <button
-            type="button"
-            onClick={() => toast.action?.onClick(toast)}
-            className={cn(
-              "mt-2 inline-flex h-7 items-center rounded-full bg-foreground/[0.06] px-3 text-xs font-medium text-foreground transition-colors hover:bg-foreground/[0.1]",
-              classNames?.action,
-            )}
-          >
-            {toast.action.label}
-          </button>
+          <div className="mt-2 flex justify-end">
+            <button
+              type="button"
+              onClick={() => toast.action?.onClick(toast)}
+              className={cn(
+                "inline-flex h-7 items-center rounded-full bg-foreground/[0.06] px-3 text-xs font-medium text-foreground transition-colors hover:bg-foreground/[0.1]",
+                classNames?.action,
+              )}
+            >
+              {toast.action.label}
+            </button>
+          </div>
         ) : null}
       </div>
       {canDismiss ? (

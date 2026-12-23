@@ -259,6 +259,7 @@ export function TitleBar({ onCommand, sidebarOpen, panelOpen, terminalOpen, keyb
       id: "help", label: t("menuHelp"), items: [
         { id: "about", label: t("about"), run: () => onCommand("about") },
         { id: "usage-help", label: t("usageHelp"), run: () => onCommand("help") },
+        { id: "check-updates", label: t("checkUpdates"), run: () => onCommand("check-updates") },
       ],
     },
   ], [t, onCommand, shell, panels, accel]);

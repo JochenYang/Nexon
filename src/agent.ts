@@ -3610,9 +3610,13 @@ export class Agent {
     if (plan.unavailable.length) said.push(`not available in this session: ${plan.unavailable.join(", ")}`);
     if (plan.hasMore && typeof plan.nextOffset === "number" && typeof plan.total === "number") {
       const remaining = Math.max(0, plan.total - plan.nextOffset);
-      said.push(`more matches: ${remaining} remaining; pass offset=${plan.nextOffset} (page size ${plan.limit})`);
+      const again = query ? `pass the same query with offset=${plan.nextOffset}` : `pass the same namespace with offset=${plan.nextOffset}`;
+      said.push(`more matches: ${remaining} remaining; ${again} (page size ${plan.limit})`);
     }
     if (said.length === 0) {
+      if (plan.namespace && !query && !plan.selected?.length) {
+        return answer(`[${TOOL_SEARCH_NAME}] no loadable tool in ${plan.namespace}. Nothing was loaded.`, false);
+      }
       const askedFor = query || (plan.selected?.join(",") ?? "");
       const scope = plan.namespace ? ` in ${plan.namespace}` : "";
       return answer(`[${TOOL_SEARCH_NAME}] no tool answers "${askedFor}"${scope}. Nothing was loaded.`, false);

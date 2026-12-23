@@ -293,7 +293,8 @@ function matchesNamespace(tool: DeferredTool, namespace: string): boolean {
  * loaded tool is never reported as newly loaded. Invalid input is returned as `error` with
  * nothing loaded; one unknown name does not cancel the names that can be loaded.
  *
- * `namespace` restricts query and name selection to one MCP server prefix (`mcp__<server>`).
+ * `namespace` restricts query and name selection to one MCP server prefix (`mcp__<server>`);
+ * with no query or names, it lists that server's loadable tools in name order.
  * `query: "select:<name>,<name>"` selects exact names like `names`. `limit`/`offset` page the
  * loadable matches; one page is capped by `TOOL_SEARCH_MAX_PAGE_SIZE`.
  */
@@ -339,10 +340,12 @@ export function planToolLoadRequest(request: ToolLoadRequest, context: ToolLoadC
     }
   }
   const limit = explicitLimit ?? (query ? TOOL_SEARCH_DEFAULT_QUERY_LIMIT : TOOL_SEARCH_DEFAULT_NAMES_LIMIT);
-  if (!query && selected.length === 0 && (!Array.isArray(raw) || raw.length === 0)) {
+  // A namespace on its own lists that MCP server's loadable tools in name order, pageable with
+  // limit/offset: the prompt and the schema both offer a namespace as a way to reach one server.
+  if (!query && selected.length === 0 && (!Array.isArray(raw) || raw.length === 0) && !namespace) {
     return {
       ...EMPTY_TOOL_LOAD_PLAN(),
-      error: "pass a query describing the tool, or a non-empty list of names. Nothing was loaded.",
+      error: "pass a query describing the tool, a non-empty list of names, or a namespace to list one server. Nothing was loaded.",
     };
   }
 
@@ -396,20 +399,36 @@ export function planToolLoadRequest(request: ToolLoadRequest, context: ToolLoadC
     }
   }
 
+  // Rank over every loadable tool, including ones already offered: the match list must stay the
+  // same between pages, or offset=nextOffset would skip tools that a previous page just loaded
+  // (loaded tools leave the offered-candidates set). Offered entries in a page are reported as
+  // already available and never loaded again.
   const queryMatches: string[] = [];
   if (query && loadableAll.size > 0) {
     const candidates = [...loadableAll.values()].filter((tool) =>
-      !offered.has(tool.name)
-      && !seenRequested.has(tool.name)
+      !seenRequested.has(tool.name)
       && (!namespace || matchesNamespace(tool, namespace)));
     for (const found of rankedTools(query, candidates)) queryMatches.push(found.tool.name);
+  } else if (!query && namespace && requested.length === 0 && loadableAll.size > 0) {
+    for (const tool of [...loadableAll.values()]
+      .filter((entry) => matchesNamespace(entry, namespace))
+      .sort((a, b) => a.name.localeCompare(b.name))) {
+      queryMatches.push(tool.name);
+    }
   }
 
   const sequence = [...exactCandidates, ...queryMatches];
   const page = sequence.slice(offset, offset + limit);
-  plan.toLoad = page;
-  const querySet = new Set(queryMatches);
-  plan.fromQuery = page.filter((name) => querySet.has(name));
+  for (const name of page) {
+    if (offered.has(name)) {
+      if (!plan.already.includes(name)) plan.already.push(name);
+    } else {
+      plan.toLoad.push(name);
+    }
+  }
+  // `fromQuery` names tools added by a text search; a namespace-only listing is not a query hit.
+  const querySet = new Set(query ? queryMatches : []);
+  plan.fromQuery = plan.toLoad.filter((name) => querySet.has(name));
   const deferred = sequence.slice(offset + limit);
   const hasMore = offset + page.length < sequence.length;
   plan.deferred = deferred;

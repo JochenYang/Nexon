@@ -149,6 +149,7 @@ import { SlashKindIcon, SlashPanel, slashMatches, type SlashPanelSubagent } from
 import { MentionPanel } from "./components/mention-panel";
 import { deriveMentionFolders, findMentionMatch, insertMentionToken } from "./lib/mentions";
 import { HelpModal } from "./components/help-modal";
+import { UpdateCheckModal } from "./components/update-check-modal";
 import { normalizeBase } from "@/lib/utils";
 import { Tooltip } from "@/components/motion/tooltip";
 import { TooltipButton } from "./components/tooltip-button";
@@ -801,6 +802,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
   const [aboutOpen, setAboutOpen] = useState(false);
   const [closeConfirmOpen, setCloseConfirmOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
+  const [updateCheckOpen, setUpdateCheckOpen] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [renameText, setRenameText] = useState("");
   /** Editing the label of a fork or side branch from the header chip. */
@@ -2642,6 +2644,9 @@ function Workbench({ settings, changeSetting, setSettings }: {
         return;
       case "help":
         setHelpOpen(true);
+        return;
+      case "check-updates":
+        setUpdateCheckOpen(true);
         return;
       case "sidebar":
         setSideOpen((open) => !open);
@@ -4756,6 +4761,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
         }}
       />
       <HelpModal open={helpOpen} onOpenChange={setHelpOpen} />
+      <UpdateCheckModal open={updateCheckOpen} onOpenChange={setUpdateCheckOpen} />
       <ImageLightbox picture={picture} onClose={() => setPicture(null)} />
       <AnimatedToastStack toasts={toasts} onDismiss={dismissToast} position="top-center" fixed className="top-[calc(2.25rem+0.75rem)]" />
     </div>

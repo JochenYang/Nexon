@@ -873,6 +873,7 @@ function buildMenu() {
     { label: "Help", submenu: [
       { label: "About Nexon", click: () => tell("about") },
       { label: "Usage Help", click: () => tell("help") },
+      { label: "Check for Updates…", click: () => tell("check-updates") },
       { type: "separator" },
       { label: "Export Diagnostics…", click: () => {
         exportDiagnostics().catch((error) => {

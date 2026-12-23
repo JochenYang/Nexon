@@ -191,6 +191,78 @@ test("MCP query matches schema text and results are bounded and pageable", () =>
   const invalid = planToolLoadRequest({ query: "search", namespace: "alpha" }, { offered: [], loadable: catalog });
   assert.match(invalid.error ?? "", /namespace must be a server prefix/);
   assert.deepEqual(invalid.toLoad, []);
+
+  // A namespace alone lists that server's tools in name order and pages with offset.
+  const listed = planToolLoadRequest({ namespace: "mcp__beta", limit: 2 }, {
+    offered: ["tool_search"],
+    loadable: catalog,
+  });
+  assert.deepEqual(listed.toLoad, ["mcp__beta__close_ticket", "mcp__beta__create_ticket"]);
+  assert.equal(listed.hasMore, true);
+  assert.equal(listed.nextOffset, 2);
+  const nextPage = planToolLoadRequest({ namespace: "mcp__beta", limit: 2, offset: 2 }, {
+    offered: ["tool_search"],
+    loadable: catalog,
+  });
+  assert.deepEqual(nextPage.toLoad, ["mcp__beta__search_tickets"]);
+  assert.equal(nextPage.hasMore, false);
+});
+
+test("a namespace-only tool_search pages one MCP server and the prompt stops claiming MCP tools are unlisted", async () => {
+  const root = tmp("nexon-mcp-namespace-");
+  const work = path.join(root, "work");
+  fs.mkdirSync(work, { recursive: true });
+  const offered: string[][] = [];
+  const results: string[] = [];
+  const prompts: string[] = [];
+  let step = 0;
+  const provider: Provider = {
+    async chat(messages: ChatMessage[], tools: unknown[]): Promise<ModelReply> {
+      offered.push(toolNames(tools));
+      const system = messages.find((message) => message.role === "system");
+      if (system && typeof system.content === "string") prompts.push(system.content);
+      step += 1;
+      if (step === 1) {
+        return reply(null, [{ id: "n1", name: "tool_search", arguments: { namespace: "mcp__beta", limit: 2 } }]);
+      }
+      if (step === 2) {
+        const result = messages.find((message) => message.role === "tool" && message.tool_call_id === "n1");
+        results.push(String(result?.content ?? ""));
+        return reply(null, [{ id: "n2", name: "tool_search", arguments: { namespace: "mcp__beta", limit: 2, offset: 2 } }]);
+      }
+      if (step === 3) {
+        const result = messages.find((message) => message.role === "tool" && message.tool_call_id === "n2");
+        results.push(String(result?.content ?? ""));
+      }
+      return reply("done");
+    },
+  };
+  try {
+    const agent = new Agent({
+      sessionDir: path.join(root, "session"),
+      task: "list beta tools",
+      provider,
+      home: path.join(root, "home"),
+      configOverride: { workdir: work, apiBase: "http://127.0.0.1:1/v1", maxTurns: 10, stallThreshold: 0 } as Partial<Config>,
+      extraTools: mcpToolDefinitions(mcpTools()),
+      callTool: async (name) => ({ ok: true, text: `called ${name}` }),
+    });
+    const result = await agent.run();
+    assert.equal(result.status, "done");
+    assert.ok(!offered[0]!.some((name) => name.startsWith("mcp__")), "MCP tools start outside the request");
+    assert.deepEqual(
+      offered[1]!.filter((name) => name.startsWith("mcp__")).sort(),
+      ["mcp__beta__close_ticket", "mcp__beta__create_ticket"],
+      "namespace alone loads that server's first page",
+    );
+    assert.match(results[0]!, /loaded: mcp__beta__close_ticket, mcp__beta__create_ticket/);
+    assert.match(results[0]!, /pass the same namespace with offset=2/);
+    assert.match(results[1]!, /loaded: mcp__beta__search_tickets/);
+    assert.ok(prompts.some((text) => text.includes("MCP tools not in this list are loaded on demand")));
+    assert.ok(!prompts.some((text) => text.includes("MCP tools are not listed here")));
+  } finally {
+    cleanup(root);
+  }
 });
 
 test("an MCP tool that was not loaded is refused instead of run", async () => {

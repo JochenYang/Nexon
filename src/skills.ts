@@ -348,8 +348,7 @@ function oneLine(value: string, maxChars: number): string {
 }
 
 const SKILL_PROMPT_HEADER =
-  "Skills: when a request matches a skill's when-to-use, even partially, FIRST call skill_search with the skill's exact name (when that tool is offered) or read its file to load the full instructions, then do the work. Do not answer from the description alone. "
-  + "Descriptions are when-to-use summaries only; read the full body with skill_search or read before following it.";
+  "Skills: when a request matches a skill's when-to-use, even partially, FIRST call skill_search with the skill's exact name (when offered) to load the full instructions, then do the work. Do not answer from the description alone. Descriptions are summaries only; load the full body with skill_search before following it; skill files outside the working folder need bash.";
 
 /**
  * Fixed routing hints for Nexon's built-in skills. Like a plugin's session-start reminder, they
@@ -373,7 +372,7 @@ function builtinSkillRoutingLine(skills: readonly Skill[]): string {
   return `Routes (load with skill_search(name) first): ${routes.map((route) => `${route.when} → ${route.name}`).join("; ")}.`;
 }
 const SKILL_DEGRADED_NOTE =
-  "Some skills are listed by name only over budget; call skill_search with their name or read their file for the full text.";
+  "Some skills are listed by name only over budget; call skill_search with their name for the full text; other files: bash.";
 const SKILL_TRUNCATED = "… (skill list truncated)";
 
 export type SkillPresentation = "description" | "name-only";

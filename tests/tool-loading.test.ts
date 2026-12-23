@@ -92,7 +92,7 @@ test("an invalid loader request returns an error and loads nothing", () => {
     unavailable: [],
     unknown: [],
     fromQuery: [],
-    error: "pass a query describing the tool, or a non-empty list of names. Nothing was loaded.",
+    error: "pass a query describing the tool, a non-empty list of names, or a namespace to list one server. Nothing was loaded.",
   });
   const badNames = planToolLoadRequest({ names: ["fetch", ""] }, context);
   assert.match(badNames.error ?? "", /names must be a list of tool names/);

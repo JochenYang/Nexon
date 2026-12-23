@@ -480,8 +480,9 @@ against accidents, not a security boundary; run untrusted work in a container.
   and `<project>/.agents/skills`; the first one wins when names collide. The system prompt lists
   each skill's name, description, path and — for a skill that declares one — its when-to-use line;
   descriptions are when-to-use summaries (Chinese + English trigger wording for the built-ins), and
-  the model first calls `skill_search` with the exact name or reads the file to load the full body
-  before following it. A fixed route line beside the catalogue points common cases to the present
+  the model first calls `skill_search` with the exact name to load the full body before following
+  it; skill folders sit outside the working folder, so a skill's other files are read with bash
+  (the read tool refuses paths outside the working folder). A fixed route line beside the catalogue points common cases to the present
   built-in skills (`ui-design`, `svg-diagram`, `gui-drawing`, `verify-work`, `simplify`,
   `plugin-creator`) so a matching Chinese or English request does not depend on inferring a skill
   from its name alone.
@@ -499,8 +500,11 @@ against accidents, not a security boundary; run untrusted work in a container.
   names still load directly.
 - **On-demand tools** (`src/tool-search.ts`) keeps lower-frequency built-in and MCP tools out of
   the first request; the model calls `tool_search` with a query, exact names, a `namespace`
-  (`mcp__<server>`), `select:<name>,<name>` or paging. Ranking is BM25 over names, descriptions and
-  schema text (Chinese text as character pairs). `loaded_tools` persists on the session record
+  (`mcp__<server>`, which alone lists that server's tools by name), `select:<name>,<name>` or
+  paging. Paging slices the ranked match list, so repeating the same query or namespace with
+  `offset` continues where the last page ended even though loaded tools left the offered set.
+  Ranking is BM25 over names, descriptions and schema text (Chinese text as character pairs).
+  `loaded_tools` persists on the session record
   (and `<session>/loaded-tools.json`) and is inherited by forks; compaction keeps the loaded set
   and resets the tool window. A tool that is not loaded is refused with the loader name.
 - **Hooks** (`~/.nexon/hooks.json`, `<project>/.nexon/hooks.json`) run on `SessionStart` (once,

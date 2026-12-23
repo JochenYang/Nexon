@@ -294,7 +294,7 @@ export function TOOL_SEARCH_TOOL(): Record<string, unknown> {
     function: {
       name: TOOL_SEARCH_NAME,
       description:
-        "Find and load tools that are not in this request yet. Pass a short query describing what you need (for example \"search the web\"), the exact names you know, or select:<name>,<name>; the tools are offered from the next model call. Pass namespace to search one MCP server prefix such as mcp__<server>, and limit/offset to page results. A name that cannot be loaded does not cancel the others: the answer says which were loaded and which were not.",
+        "Find and load tools that are not in this request yet. Pass a short query describing what you need (for example \"search the web\"), the exact names you know, or select:<name>,<name>; the tools are offered from the next model call. Pass namespace to search one MCP server prefix such as mcp__<server> (alone it lists that server's tools by name), and limit/offset to page results — page with the same query or namespace. A name that cannot be loaded does not cancel the others: the answer says which were loaded and which were not.",
       parameters: {
         type: "object",
         properties: {
@@ -309,7 +309,7 @@ export function TOOL_SEARCH_TOOL(): Record<string, unknown> {
           },
           namespace: {
             type: "string",
-            description: "Restrict results to one MCP server namespace, for example \"mcp__github\".",
+            description: "Restrict results to one MCP server namespace, for example \"mcp__github\". With no query or names, lists that server's tools in name order.",
           },
           limit: {
             type: "integer",
@@ -317,7 +317,7 @@ export function TOOL_SEARCH_TOOL(): Record<string, unknown> {
           },
           offset: {
             type: "integer",
-            description: "Number of matches to skip; use with limit to page through results.",
+            description: "Number of matches to skip; repeat the same query or namespace with limit to page through results.",
           },
         },
         additionalProperties: false,
@@ -435,7 +435,7 @@ export const RUNTIME_PROMPT = (
     ? ` Of them, ${onDemand} are loaded on demand: call ${TOOL_SEARCH_NAME} with a short query, or with the names you know.`
     : "";
   const mcpOnDemand = lazyTools && mcpToolsOnDemand
-    ? ` MCP tools are not listed here: call ${TOOL_SEARCH_NAME} with a query, a namespace (mcp__<server>), or select:<tool>[,<tool>].`
+    ? ` MCP tools not in this list are loaded on demand: call ${TOOL_SEARCH_NAME} with a query, a namespace (mcp__<server>), or select:<tool>[,<tool>].`
     : "";
   const stepsLine = has("update_steps")
     ? `Steps: call update_steps with the full list for multi-step work (aim 3-8 phases, max 24; status pending | in_progress | done | skipped | failed). Plan a large request by phase. Mark the active step in_progress, update as it ends, and mark all done before your final reply.`

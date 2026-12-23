@@ -149,7 +149,7 @@ test("D3: every line says when to use, the block points to the full body, and pr
   assert.deepEqual(notes?.searchKeywords, ["notes"]);
 
   const prompt = skillPrompt([...parsed, ...builtinSkills()]);
-  assert.match(prompt, /read the full body with skill_search or read before following it/);
+  assert.match(prompt, /load the full body with skill_search before following it/);
   assert.ok(!prompt.includes("SECRET_BODY_TOKEN"), "the body is still not injected");
   for (const line of prompt.split("\n").filter((row) => row.startsWith("- "))) {
     assert.match(line, /\[when to use: .+\]/, `line lacks when-to-use: ${line}`);
