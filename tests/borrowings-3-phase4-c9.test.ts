@@ -354,6 +354,48 @@ test("C9: a plan-mode turn that changes the todo block and ends text-only trigge
   }
 });
 
+test("C9: a plan-mode turn that updates steps with update_steps and ends text-only triggers review", async () => {
+  const home = tmpDir("review-steps-home");
+  const work = tmpDir("review-steps-work");
+  const stub = await reviewerStub([{ content: "NO_CONCERNS — the step plan is consistent." }]);
+  configureReviewer(home, stub.url);
+  try {
+    const mode = "plan";
+    const events: Array<{ kind: string; data: Record<string, unknown> }> = [];
+    const provider = new ScriptAgentProvider([
+      reply(null, [{
+        id: "step-call-1",
+        name: "update_steps",
+        arguments: {
+          steps: [
+            { title: "Read the plan", status: "in_progress" },
+            { title: "Change the module", status: "pending" },
+          ],
+        },
+      }]),
+      reply("Plan drafted."),
+    ]);
+    const agent = new Agent({
+      sessionDir: path.join(home, "steps"),
+      task: "draft a plan",
+      provider,
+      home,
+      permissionMode: () => mode,
+      configOverride: { workdir: work, apiBase: "http://127.0.0.1:1/v1", model: "worker-model", maxTurns: 10, stallThreshold: 0 },
+      onEvent: (kind, data) => events.push({ kind, data: (data ?? {}) as Record<string, unknown> }),
+    });
+    const result = await agent.run();
+    assert.equal(result.status, "done");
+    assert.equal(stub.hits.length, 1, "a changed step list in plan mode triggers one review call");
+    const planReview = events.find((event) => event.kind === "tool_end" && event.data.name === "review");
+    assert.ok(planReview, "the review path is shown as a review step");
+    const reviewArgs = planReview.data.args as Record<string, unknown> | undefined;
+    assert.match(String(reviewArgs?.description ?? ""), /plan change/i);
+  } finally {
+    await stub.close();
+  }
+});
+
 test("C9: retract is refused in plan mode with plan-locked and allowed in another mode", async () => {
   const dir = tmpDir("retract");
   const store = new SessionStore(path.join(dir, "home"));

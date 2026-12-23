@@ -65,7 +65,7 @@ test("the service reads the two built-ins and an empty installed list", async ()
     assert.deepEqual(builtins.map((row) => row.name), ["general-purpose", "explore"]);
     assert.equal(builtins[0].tools, null, "the general sub-agent may use every tool");
     assert.deepEqual(builtins[1].tools, [
-      "goal", "task", "render_widget", "present_plan", "bash", "code", "read", "grep", "find",
+      "goal", "task", "render_widget", "present_plan", "update_steps", "bash", "code", "read", "grep", "find",
       "fetch", "websearch", "memory", "skill_search", "session_search", "schedule", "review", "tool_search",
     ]);
     assert.ok(typeof builtins[0].description === "string" && builtins[0].description.length > 0);

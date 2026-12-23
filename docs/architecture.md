@@ -12,7 +12,7 @@ format lives in [plugins.md](plugins.md).
 |---|---|---|
 | Kernel | `src/` | The agent loop, tools, providers, sessions, permissions, scheduler, teams, HTTP service |
 | Providers | `src/providers/` | Protocol adapters: Anthropic Messages, Chat Completions, Responses, Gemini API, Gemini Interactions |
-| Built-in tools | `src/tools/` | `read`, `write`, `edit`, `grep`, `find`, `fetch`, `websearch`, `browser`, `memory`, `schedule`, `plugin`, session search, assistant-only spaces (`space_*`) and coordinator tasks (`task_*`) |
+| Built-in tools | `src/tools/` | `read`, `write`, `edit`, `grep`, `find`, `fetch`, `websearch`, `browser`, `memory`, `schedule`, `plugin`, `update_steps`, session search, assistant-only spaces (`space_*`) and coordinator tasks (`task_*`) |
 | Desktop shell | `desktop/` | Electron main process, preloads, browser extension bridge, guard, updater wiring |
 | Desktop UI | `desktop/renderer/` | React + beUI page (conversation, composer, panels, settings) |
 | Tests | `tests/` | Node test runner suites (unit, server, feature, integration) |
@@ -22,7 +22,7 @@ format lives in [plugins.md](plugins.md).
 
 ## The kernel
 
-- `src/prompt.ts` — the model-facing description (Nexon's desktop workbench identity and the behaviour contracts) and the tool specs. Conditional guidance names only tools offered in the current surface: `present_plan` for reviewable plan cards, public pages via `browser` versus loopback/private services via `bash`, `code` for batched reads/searches/edits, and the durable context snapshots plus goal/environment/status tail as harness-managed editable context. The ending states language and verification rules, including exercising real UI behaviour before claiming completion.
+- `src/prompt.ts` — the model-facing description (Nexon's desktop workbench identity and the behaviour contracts) and the tool specs. Conditional guidance names only tools offered in the current surface: `present_plan` for reviewable plan cards, `update_steps` for the live step checklist, public pages via `browser` versus loopback/private services via `bash`, `code` for batched reads/searches/edits, and the durable context snapshots plus goal/environment/status tail as harness-managed editable context. The ending states language and verification rules, including exercising real UI behaviour before claiming completion.
 - `src/tools/` — the built-in tools next to `bash`: `read` (text and images), `write`, `edit`
   (exact replacements, each old text unique in the file), `grep` and `find` (both honour
   `.gitignore`; outside a repository they walk the tree and say so), plus `fetch` (GET, or POST
@@ -30,6 +30,14 @@ format lives in [plugins.md](plugins.md).
   Every path is resolved inside the working directory; `..`, absolute paths and links that leave
   the folder are refused. `browser` drives the desktop app's own browser through a loopback
   bridge; a standalone service has none.
+- `src/tools/steps.ts` — the `update_steps` tool keeps the model's live step checklist: every call
+  sends the full ordered list (at most 24 steps, guidance is 3–8 deliverable phases; each title plus
+  status `pending`, `in_progress`, `done`, `skipped` or `failed`), replaces the previous list and
+  maps onto the session todo statuses so the page's TodoList updates as the tool runs, not only
+  after the reply. A large request is planned by phase rather than by every edit, and a list near
+  the ceiling drops finished phases instead of refusing the update. It is read-only and allowed in
+  every permission mode. The legacy assistant `todo` fence still parses for older transcripts;
+  resume and retract recompute the plan from successful `update_steps` results (or legacy fences).
 - `src/tools/native-search.ts` — optional native engines behind the same tools: a bundled,
   checksum-pinned ripgrep binary answers `grep` for literal patterns and JavaScript-compatible
   regular expressions (other syntax falls back so semantics match), and `bfs` answers the
@@ -261,8 +269,10 @@ Under the input sit the permission mode, the model and the context meter.
   explicitly stops reasoning.
 - **`/`** opens a panel with Nexon's own commands (`/init` writes an `AGENTS.md` for the project,
   `/compact` has the model summarize and shorten its context, `/team`, `/browser`), the person's
-  commands, and the skills the agent knows, narrowed by what is typed. Enter or Tab puts the choice
-  into the prompt.
+  commands, and the skills the agent knows; typing narrows every group (there is no separate
+  search field, and a slash-prefixed line echoes what was typed), and Enter or Tab puts the choice
+  into the prompt. The panel floats above the composer within the room available there, scrolling
+  inside and staying below the title bar even when the empty-page composer is centred.
 - **Permission mode** decides what happens before a command runs (below). Turning on *Full access*
   asks first: it is the one mode that stops asking, and it is shown in the warning colour.
 - **Ctrl/Cmd+Enter** queues a message for the turn that is running.
@@ -363,8 +373,9 @@ The composer's mode menu decides what happens before a bash command runs:
 | Full access | allowed | runs on its own | runs on its own | refused |
 
 Plan mode also locks the conversation itself: retract and the message edit it restores are refused
-with `code: "plan-locked"`, and a plan-mode turn that changes the `todo` block but ends with plain
-text (no `present_plan` card) is submitted to the reviewer automatically. A plan card approval is
+with `code: "plan-locked"`, and a plan-mode turn that changes the step list (`update_steps`; a
+legacy `todo` block also counts) but ends with plain text (no `present_plan` card) is submitted to
+the reviewer automatically. A plan card approval is
 persisted per session in `<session>/plan.json` (`id`, `title`, `body`, `steps`, `status`) through
 `POST /api/sessions/:id/plan` and exposed as `state.plan`; the snapshot survives a restart, is
 replaced by the next approval/revise/dismiss, and is removed by `action: "clear"` (leaving plan

@@ -2000,6 +2000,10 @@ function Workbench({ settings, changeSetting, setSettings }: {
   }, [draft, fullDraftCaret]);
   const slashQuery = slashMatch ? slashMatch.query : null;
   const slashOpen = slashMatch !== null;
+  /** The room above the composer for the floating panels, so a centred empty-page composer
+   *  never pushes a panel past the top of the window. */
+  const composerPanelRef = useRef<HTMLDivElement>(null);
+  const [panelRoom, setPanelRoom] = useState<number | null>(null);
   // `@` mentions never open alongside the `/` panel so only one autocomplete owns the keyboard.
   const mentionMatch = useMemo(
     () => (slashMatch ? null : findMentionMatch(draft, fullDraftCaret)),
@@ -2111,6 +2115,25 @@ function Workbench({ settings, changeSetting, setSettings }: {
     else setDraft("/team ");
     setTeamPickerDismissed(true);
   };
+  useLayoutEffect(() => {
+    const box = composerPanelRef.current;
+    if (!box) return;
+    const measure = () => {
+      const rect = box.getBoundingClientRect();
+      // The floating layer's bottom sits 2.5rem below this box's top; its top padding is 2.5rem.
+      // A max of box.top + 1.5rem leaves the panel content 3.5rem below the viewport top (clear
+      // of the title bar) and scrolls inside when the content is taller.
+      setPanelRoom(Math.max(140, Math.floor(rect.top + 24)));
+    };
+    measure();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    observer?.observe(box);
+    window.addEventListener("resize", measure);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, [sessionId, slashOpen, mentionOpen, addOpen, teamPickerOpen, pickerOpen]);
   // A retry, conversation switch, or trust change reads the available skills afresh.
   useEffect(() => {
     skillsLoaded.current = false;
@@ -3769,7 +3792,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
                 it from a panel's own search box as well as from the prompt. The composer is wider
                 than the thread above it: a prompt is read and written here, and the room matters
                 more than the measure of the replies. */}
-            <div className="relative mx-auto w-full max-w-[var(--conversation-width)]" onKeyDownCapture={(event) => {
+            <div ref={composerPanelRef} className="relative mx-auto w-full max-w-[var(--conversation-width)]" onKeyDownCapture={(event) => {
               if (event.key === "Escape" && (addOpen || pickerOpen || slashOpen || mentionOpen)) {
                 event.preventDefault();
                 event.stopPropagation();
@@ -3846,7 +3869,8 @@ function Workbench({ settings, changeSetting, setSettings }: {
                 room above the composer, and scrolls when a panel is longer than that. Its padding
                 is the room a panel's shadow needs: without it the scroll box would cut the shadow
                 off at the panel's own edge. */}
-            <div className="pointer-events-none absolute -inset-x-10 bottom-[calc(100%-2.5rem)] z-20 max-h-[calc(100dvh-10rem)] overflow-y-auto px-10 pb-10 pt-10 [&>*]:pointer-events-auto">
+            <div className="pointer-events-none absolute -inset-x-10 bottom-[calc(100%-2.5rem)] z-20 max-h-[calc(100dvh-10rem)] overflow-y-auto px-10 pb-10 pt-10 [&>*]:pointer-events-auto"
+              style={panelRoom === null ? undefined : { maxHeight: panelRoom }}>
               {/* The plan the model keeps opens over the conversation from the composer's top edge,
                   like the other panels here: it belongs to the whole conversation, not to the box
                   the person types into, and the conversation keeps its height while it is shown. */}

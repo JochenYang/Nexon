@@ -12,20 +12,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### Added
 - 内置 `plugin-creator` 技能与 `plugin` 工具：模型可在工作区草稿目录创建插件，经 `validate` / `preview` 校验后用预览摘要 `install`，安装后默认关闭，由用户在「设置 → 扩展」中确认启用。
 - 内置技能补充中英双语触发描述、明确排除边界与固定路由提示，常见中文或英文请求会先加载对应技能再动手。
+- 新增 `update_steps` 工具：模型每次用完整步骤列表（建议 3-8 个阶段、上限 24 步，状态 `pending` / `in_progress` / `done` / `skipped` / `failed`）更新待办并实时刷新会话状态与页面待办条；复杂任务按交付阶段分组，接近上限时舍弃已完成阶段而不是拒绝更新。恢复会话与撤回按调用结果复原计划，旧的 ```` ```todo ```` 围栏继续兼容。
 
 #### Changed
 - 「更新已就绪」提示下移到标题栏下方并留出间距，不再遮住标题栏。
 - 项目定位文案从「精简/极简」改为成熟完整的 runtime agent：六语言 README、AGENTS.md、源码注释与相关文档同步更新。
+- `/` 命令与技能弹窗去掉顶部无作用的放大镜图标（输入本身即过滤），保留 `/` 开头的输入回显；并按输入框上方实际可用空间限制高度与滚动，初始空页弹窗不再顶出标题栏。
 
 ### English
 
 #### Added
 - Built-in `plugin-creator` skill and `plugin` tool: a model can draft a plugin in the workspace, validate and preview it, then install it with the preview digest; installed plugins start switched off for the user to confirm in Settings → Extensions.
 - Built-in skills now carry bilingual trigger wording, explicit negative boundaries and a fixed route line so common Chinese or English requests load the matching skill first.
+- Added the `update_steps` tool: the model sends the full step list (aim for 3-8 deliverable phases, at most 24 steps; status `pending` / `in_progress` / `done` / `skipped` / `failed`) and the session state and composer todo strip update live; a large request is planned by phase, finished phases may drop off near the ceiling, and resume and retract restore the plan from tool results, while the legacy ```` ```todo ```` fence still parses.
 
 #### Changed
 - The update-ready toast now sits below the title bar with a small gap instead of covering it.
 - Positioning copy now presents Nexon as a mature, complete runtime agent instead of a minimal one, across all six READMEs, AGENTS.md, source comments and related docs.
+- The `/` command and skill panel drops its inert magnifier icon (typing already filters) while keeping the slash-prefixed echo of what was typed, and limits its height and scrolling to the room above the composer, so the empty-page panel no longer extends past the title bar.
 
 ## [1.9.0] - 2026-12-22
 

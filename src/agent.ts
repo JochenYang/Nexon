@@ -77,6 +77,10 @@ import {
   type PlanCardPayload,
 } from "./tools/index.js";
 import { SSH_EXEC_TOOL, SSH_READ_TOOL, SSH_WRITE_TOOL } from "./tools/ssh.js";
+import {
+  TODO_MAX_ITEMS, TODO_STATUSES, TODO_TITLE_MAX, isUpdateStepsAppliedText, runUpdateSteps, type TodoItem,
+} from "./tools/steps.js";
+export type { TodoItem } from "./tools/steps.js";
 import { classifyToolFailure, runToolPipeline } from "./harness-contracts.js";
 import type { WebsearchOptions } from "./tools/index.js";
 import type { BrowserBridge } from "./tools/browser.js";
@@ -476,17 +480,6 @@ function looksLikeToolFailureText(text: string): boolean {
     || trimmed.startsWith("[nexon] command not run:");
 }
 
-/** One entry of the plan the model keeps in its replies; the page's todo list draws it. */
-export interface TodoItem {
-  id: string;
-  title: string;
-  status: "pending" | "in-progress" | "completed" | "cancelled";
-}
-
-const TODO_STATUSES: readonly string[] = ["pending", "in-progress", "completed", "cancelled"];
-/** The model may plan, but not without limit: a runaway list is capped, not trusted. */
-const TODO_MAX_ITEMS = 50;
-const TODO_TITLE_MAX = 200;
 /**
  * The default share of the context window at which an automatic fold starts. The person can pick
  * another percentage in settings; an absent setting means this 90% default.
@@ -857,16 +850,31 @@ export function parseTodoBlock(content: string): TodoItem[] | null {
 }
 
 /**
- * The plan a transcript still carries: the last valid block in its assistant
- * messages. A resumed session must not lose its plan until the model states it
- * again, and the blocks are already in the transcript.
+ * The plan a transcript still carries: the last valid `update_steps` call that succeeded or, for
+ * older transcripts, the last valid ```todo block in an assistant reply. A resumed session must
+ * not lose its plan until the model states it again, and both are already in the transcript.
  */
 export function lastPlanIn(items: ChatMessage[]): TodoItem[] {
   let plan: TodoItem[] = [];
+  const results = new Map<string, string>();
   for (const item of items) {
-    if (item.role !== "assistant" || typeof item.content !== "string") continue;
-    const todos = parseTodoBlock(item.content);
-    if (todos) plan = todos;
+    if (item.role !== "tool" || typeof item.tool_call_id !== "string" || typeof item.content !== "string") continue;
+    results.set(item.tool_call_id, item.content);
+  }
+  for (const item of items) {
+    if (item.role !== "assistant") continue;
+    if (typeof item.content === "string") {
+      const todos = parseTodoBlock(item.content);
+      if (todos) plan = todos;
+    }
+    if (!Array.isArray(item.tool_calls)) continue;
+    for (const call of item.tool_calls) {
+      if (call?.name !== "update_steps") continue;
+      const result = results.get(call.id);
+      if (result === undefined || !isUpdateStepsAppliedText(result)) continue;
+      const outcome = runUpdateSteps(call.arguments);
+      if (outcome.ok && outcome.steps) plan = outcome.steps;
+    }
   }
   return plan;
 }
@@ -1148,7 +1156,8 @@ export class Agent {
   private toolSettingsCache: { disabled: Set<string>; wholeDenied: Set<string>; websearchSwitch: boolean; review: boolean; browser: boolean; browserTarget: string; computer: boolean; freeze: boolean; inlineLimit: number } | null = null;
   /** The tool list built with those settings; rebuilt when the loaded set or the model changes. */
   private toolsCache: { key: string; value: unknown[] } | null = null;
-  /** The plan as of the last reply that carried a valid ```todo block. */  private currentTodos: TodoItem[] = [];
+  /** The plan as of the last applied `update_steps` call or legacy ```todo block. */
+  private currentTodos: TodoItem[] = [];
   /** The session's permission mode, asked at turn time; defaults to a mode that is not plan. */
   private readonly permissionMode: () => string;
   /** Whether the current plan-mode turn changed the plan block and called `present_plan`. */
@@ -1186,8 +1195,8 @@ export class Agent {
   private beforeCall: (() => void) | null = null;
 
   /**
-   * The model's plan. It is replaced wholesale by a valid block, so a reply
-   * without one leaves the previous plan standing.
+   * The model's plan. It is replaced wholesale by an `update_steps` call or a legacy block, so a
+   * reply without one leaves the previous plan standing.
    */
   get todos(): readonly TodoItem[] {
     return this.currentTodos;
@@ -1790,7 +1799,7 @@ export class Agent {
     for (const name of this.promptOnDemandNames()) names.add(name);
     const order = [
       "agent", "send_message", "goal", "task", "ask", "render_widget", "present_plan", "computer", "browser", "bash", "code", "read", "write", "edit",
-      "grep", "find", "fetch", "websearch", "memory", "skill_search", "session_search", "schedule", "plugin",
+      "grep", "find", "fetch", "websearch", "memory", "skill_search", "session_search", "schedule", "plugin", "update_steps",
       "space_list", "space_get", "space_create", "space_update", "space_context_read", "space_context_write",
       "task_create", "task_send", "task_stop", "task_cancel", "task_take_over", "task_summary",
       "review", "tool_search",
@@ -2638,6 +2647,11 @@ export class Agent {
     if (typeof content !== "string") return false;
     const todos = parseTodoBlock(content);
     if (!todos) return false;
+    return this.applyTodos(todos);
+  }
+
+  /** Replace the session's step list and tell the page; returns whether it changed. */
+  private applyTodos(todos: TodoItem[]): boolean {
     const changed = JSON.stringify(todos) !== JSON.stringify(this.currentTodos);
     this.currentTodos = todos;
     this.observe("todo", { todos });
@@ -3158,6 +3172,9 @@ export class Agent {
             },
             sessionSearch: { home: this.home, requireSessionId: this.sessionKind !== "assistant" },
             plugin: { home: this.home },
+            updateSteps: (todos) => {
+              if (this.applyTodos(todos)) this.planChangedThisTurn = true;
+            },
             schedule: this.sessionKind === "assistant"
               ? { scheduler: this.scheduler, home: this.home, defaultWorkdir: this.cfg.workdir }
               : undefined,

@@ -11,7 +11,7 @@
  */
 
 import { useEffect, useRef } from "react";
-import { Bot, Command, FilePlus2, GitBranch, Globe, Info, Monitor, Scissors, Search, Sparkles, Target, UsersRound } from "lucide-react";
+import { Bot, Command, FilePlus2, GitBranch, Globe, Info, Monitor, Scissors, Sparkles, Target, UsersRound } from "lucide-react";
 import { AgentDisclosure } from "@/components/agents/agent-disclosure";
 import { Button } from "@/components/motion/button";
 import { cn } from "@/lib/utils";
@@ -130,10 +130,11 @@ export function SlashPanel({
   return (
     <AgentDisclosure open bleed className="mb-2 rounded-2xl border border-border bg-card shadow-elevation-high">
       <div ref={rootRef} className="p-2" data-testid="slash-panel">
-        {/* What was typed, as the panel's own first line: the prompt keeps the focus. */}
-        <div className="flex items-center gap-2 px-2 py-1 text-caption text-muted-foreground" data-testid="slash-query">
-          <Search className="size-icon-s shrink-0" aria-hidden="true" />
-          <span className="min-w-0 truncate font-mono">{query}</span>
+        {/* What was typed, as the panel's own first line: the prompt keeps the focus. It stays
+            because the panel floats over the composer, so this is where the person sees the
+            text being typed; the mark is the prompt's own slash, not a search control. */}
+        <div className="flex items-center px-2 py-1 font-mono text-caption text-muted-foreground" data-testid="slash-query">
+          <span className="min-w-0 truncate text-foreground">/{query}</span>
         </div>
 
         {commands.length === 0 && skills.length === 0 && subagents.length === 0 ? (

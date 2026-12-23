@@ -127,7 +127,7 @@ export type SubagentRole = "execute" | "explore" | "verify";
 
 /** Every built-in tool name a sub-agent can hold, in the prompt's stable order. */
 export const SUBAGENT_ALL_TOOLS: readonly string[] = [
-  "agent", "send_message", "goal", "task", "ask", "render_widget", "present_plan",
+  "agent", "send_message", "goal", "task", "ask", "render_widget", "present_plan", "update_steps",
   "computer", "browser", "bash", "code", "read", "write", "edit", "grep", "find",
   "fetch", "websearch", "memory", "skill_search", "session_search", "schedule", "plugin",
   "review", "tool_search",

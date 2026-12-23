@@ -3909,7 +3909,7 @@ const TOOLS_WITH_A_VERDICT: ReadonlySet<string> = new Set([
   "read", "grep", "find", "session_search", "memory", "browser", "write", "edit", "schedule", "computer", "code", "skill_search",
   "space_list", "space_get", "space_create", "space_update", "space_context_read", "space_context_write",
   "task_create", "task_send", "task_stop", "task_cancel", "task_take_over", "task_summary",
-  "ask", "render_widget", "ssh_read", "ssh_write", "ssh_exec", "plugin",
+  "ask", "render_widget", "ssh_read", "ssh_write", "ssh_exec", "plugin", "update_steps",
   // Team tools: read-only list/send and Worker reports are allowed; creating, dispatching interrupts
   // and managing members follow the permission mode (plan denies, confirm asks).
   "start_team", "create_workers", "send_to_worker", "interrupt_worker", "list_workers", "claim_reports", "team_control", "send_to_lead", "read_lead",
@@ -3965,9 +3965,9 @@ export function decideBuiltinTool(
     if (mode === "confirm") return { action: "ask", reason: "confirm" };
     return { action: "allow" };
   }
-  // Interactive UI prompts and sandboxed inline widgets neither modify files nor touch the network,
-  // so they stay directly usable across every mode (including plan mode).
-  if (name === "ask" || name === "render_widget") return { action: "allow" };
+  // Interactive UI prompts, inline widgets and the step checklist neither modify files nor touch
+  // the network, so they stay directly usable across every mode (including plan mode).
+  if (name === "ask" || name === "render_widget" || name === "update_steps") return { action: "allow" };
   if (name === "list_workers" || name === "read_lead") return { action: "allow" };
   if (name === "send_to_lead" || name === "send_to_worker" || name === "claim_reports") {
     // Sending starts a Worker turn or wakes the Lead, and claiming delivers conclusions to the
@@ -4084,7 +4084,7 @@ export function isBrowserReadAction(action: unknown): boolean {
  */
 const READ_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set([
   "read", "grep", "find", "fetch", "websearch", "session_search", "schedule", "ask", "render_widget",
-  "space_list", "space_get", "space_context_read",
+  "update_steps", "space_list", "space_get", "space_context_read",
 ]);
 
 /**

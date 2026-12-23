@@ -44,7 +44,7 @@ test("runtime prompt stays concise and names the tools", () => {
   // real input, yields on takeover, never bash for a GUI) that the page depends on, and it costs
   // a few words.
   assert.ok(words >= 150 && words <= 450, `prompt words=${words}`);
-  assert.match(p, /Tools: agent, send_message, goal, task, ask, render_widget, present_plan, computer, browser, bash, code, read, write, edit, grep, find, fetch, websearch, skill_search, session_search, plugin, tool_search\./);
+  assert.match(p, /Tools: agent, send_message, goal, task, ask, render_widget, present_plan, computer, browser, bash, code, read, write, edit, grep, find, fetch, websearch, skill_search, session_search, plugin, update_steps, tool_search\./);
   assert.ok(!p.includes("Memory:"), "a folder that is not trusted is told nothing about memory");
   assert.match(p, /transcript\.json/);
   assert.match(p, /never use mkdir, touch, tee, heredocs or shell redirection/, "files are made with write, not the shell");

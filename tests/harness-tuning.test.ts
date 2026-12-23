@@ -59,7 +59,9 @@ test("runtime prompt carries the agent-loop guidance within its word bound", () 
   assert.match(p, /summarized automatically/);
   // Rules the page and earlier tests depend on stay.
   assert.match(p, /never use mkdir, touch, tee, heredocs or shell redirection/);
-  assert.match(p, /Always close the fence/);
+  assert.match(p, /Steps: call update_steps with the full list for multi-step work/);
+  assert.match(p, /before your final reply/);
+  assert.equal(p.includes("```todo"), false, "the prompt asks for update_steps instead of a fence block");
   assert.match(p, /never bash for GUI work/);
   assert.match(p, /Reply in the person's language/);
   assert.match(p, /Never claim a check or test passed unless you ran it/);

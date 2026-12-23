@@ -34,6 +34,7 @@ import { ASK_TOOL, runAsk, type AskHandler, type AskOutcome } from "./ask.js";
 import { RENDER_WIDGET_TOOL, runRenderWidget, type RenderWidgetOutcome, type RenderWidgetPayload } from "./render-widget.js";
 import { PRESENT_PLAN_TOOL, runPresentPlan, type PlanCardPayload, type PresentPlanOutcome } from "./present-plan.js";
 import { PLUGIN_TOOL, runPluginTool, type PluginToolOptions } from "./plugin.js";
+import { UPDATE_STEPS_TOOL, runUpdateSteps, type TodoItem } from "./steps.js";
 import {
   COMPUTER_TOOL, MAX_COMPUTER_CALLS_PER_TURN, computerBatchForbidden, parseComputerBatch,
   runComputerBatch, type ComputerExecutorOptions, type ComputerOverlayEvent,
@@ -78,6 +79,8 @@ export type { BrowserBridge, BrowserOutcome } from "./browser.js";
 export { COMPUTER_TOOL } from "../computer.js";
 export { PLUGIN_TOOL, runPluginTool } from "./plugin.js";
 export type { PluginToolOptions } from "./plugin.js";
+export { UPDATE_STEPS_TOOL, runUpdateSteps, isUpdateStepsAppliedText, TODO_STATUSES, TODO_MAX_ITEMS, TODO_TITLE_MAX, UPDATE_STEPS_MAX_ITEMS } from "./steps.js";
+export type { TodoItem, TodoStatus, UpdateStepsOutcome } from "./steps.js";
 export type { FetchOptions, FetchOutcome } from "./fetch.js";
 export type { WebsearchOptions, WebsearchOutcome } from "./websearch.js";
 export type { ReadOptions, ReadOutcome } from "./read.js";
@@ -114,6 +117,7 @@ export const BUILTIN_TOOL_DEFINITIONS: readonly unknown[] = [
   RENDER_WIDGET_TOOL,
   PRESENT_PLAN_TOOL,
   PLUGIN_TOOL,
+  UPDATE_STEPS_TOOL,
 ];
 
 /**
@@ -165,7 +169,7 @@ export function isBuiltinTool(name: string): boolean {
   return isFileTool(name) || name === "fetch" || name === "websearch" || name === "memory"
     || name === "session_search" || name === "schedule" || name === "browser" || name === "computer"
     || name === "ask" || name === "render_widget" || name === "present_plan"
-    || name === "plugin"
+    || name === "plugin" || name === "update_steps"
     || SSH_TOOL_NAMES.has(name) || SPACE_TOOL_NAMES.has(name) || COORDINATOR_TASK_TOOL_NAMES.has(name);
 }
 
@@ -389,6 +393,8 @@ export interface BuiltinToolOptions {
   ask?: AskHandler;
   /** Whether inline HTML widgets are enabled for this session (desktop/web sessions only). */
   renderWidget?: boolean;
+  /** Applies the complete replacement step list to the session's todo state. */
+  updateSteps?: (steps: TodoItem[]) => void;
 }
 
 /** One external page a tool read, for the conversation's per-turn citation list. */
@@ -424,6 +430,15 @@ export async function runBuiltinTool(
   options: BuiltinToolOptions = {},
 ): Promise<BuiltinToolOutcome> {
   if (SSH_TOOL_NAMES.has(name)) return runSshTool(name, args, options.sshTargets ?? [], signal);
+  if (name === "update_steps") {
+    const outcome = runUpdateSteps(args);
+    if (!outcome.ok || !outcome.steps) return { ok: false, text: outcome.text };
+    if (!options.updateSteps) {
+      return { ok: false, text: "[update_steps] this session has no step list to update." };
+    }
+    options.updateSteps(outcome.steps);
+    return { ok: true, text: outcome.text };
+  }
   if (name === "plugin") {
     const outcome = await runPluginTool(args, {
       workdir: options.workdir,
