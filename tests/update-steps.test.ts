@@ -369,3 +369,56 @@ test("a stale open checklist gets one harness step check per eight tool calls, r
     cleanup(f);
   }
 });
+
+test("syncTodos resets the step check counter to zero", async () => {
+  const f = fixture([
+    toolReply("steps-1", [
+      { title: "First", status: "done" },
+      { title: "Second", status: "in_progress" },
+    ]),
+    textReply("plan is up"),
+  ]);
+  try {
+    fs.writeFileSync(path.join(f.dir, "work", "note.txt"), "hello\n", "utf8");
+    await turn(f, "plan");
+    const agent = f.controller.agent as unknown as {
+      toolCallsSinceStepUpdate: number;
+      noteStepProgress: (tc: { id: string; name: string; arguments: Record<string, unknown> }, result: ChatMessage) => ChatMessage;
+    };
+    const tc = { id: "unit-1", name: "read", arguments: { path: "note.txt" } };
+    for (let i = 0; i < 7; i += 1) {
+      agent.noteStepProgress(tc, { role: "tool", tool_call_id: `unit-${i}`, content: "ok" });
+    }
+    assert.equal(agent.toolCallsSinceStepUpdate, 7, "seven calls counted before syncTodos");
+    f.controller.agent.syncTodos();
+    assert.equal(agent.toolCallsSinceStepUpdate, 0, "syncTodos resets the staleness counter");
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("failed or denied tool results do not carry a step check reminder behind them", async () => {
+  const f = fixture([
+    toolReply("steps-1", [
+      { title: "First", status: "done" },
+      { title: "Second", status: "in_progress" },
+    ]),
+    // 9 calls of read against a nonexistent path: all fail, none may carry a reminder.
+    ...Array.from({ length: 9 }, (_, index) => ({
+      content: null,
+      toolCalls: [{ id: `fail-${index}`, name: "read", arguments: { path: `missing-${index}.txt` } }],
+      usage,
+    })),
+    textReply("done"),
+  ]);
+  try {
+    await turn(f, "go");
+    for (const message of f.controller.agent.transcript.get()) {
+      if (message.role !== "tool") continue;
+      if (!String(message.tool_call_id).startsWith("fail-")) continue;
+      assert.doesNotMatch(String(message.content), /\[nexon\] step check/, "failed reads never carry a step reminder");
+    }
+  } finally {
+    cleanup(f);
+  }
+});

@@ -899,7 +899,10 @@ export class AnthropicProvider implements Provider {
     }
     check(guards.content.push(reply.content ?? ""));
     check(guards.reasoning.push(reasoning));
-    for (const call of reply.toolCalls) check(guards.tools.push(JSON.stringify(call.arguments ?? {})));
+    for (const call of reply.toolCalls) {
+      check(guards.tools.push(JSON.stringify(call.arguments ?? {})));
+      check(guards.tools.endCall());
+    }
     check(guards.content.finish());
     check(guards.reasoning.finish());
     check(guards.tools.finish());
@@ -1014,6 +1017,7 @@ export class AnthropicProvider implements Provider {
       if (type === "content_block_stop") {
         const entry = blocks.get(num(event.index));
         if (!entry) return;
+        if (entry.type === "tool_use" || entry.json !== "") check(guards.tools.endCall());
         // A server-side search: the API ran it, the harness must not. Report it as an ordinary
         // tool card now that its input (or result) is complete.
         if (entry.type === "server_tool_use" && entry.name === NATIVE_SEARCH_NAME) {

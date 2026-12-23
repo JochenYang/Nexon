@@ -876,6 +876,10 @@ function feedSSE(
     if (Array.isArray(tcs)) {
       for (const tc of tcs) {
         const idx = Number(tc.index ?? 0);
+        // OpenAI's stream signals no end per tool call: a new `index` closes the previous one.
+        if (idx > 0 && state.calls.size > 0 && idx === state.calls.size && state.calls.has(idx - 1)) {
+          check(guards.tools.endCall());
+        }
         const cur = state.calls.get(idx) ?? { id: "", name: "", args: "" };
         // Ignore empty `id: ""` on follow-up chunks so a real call id is never wiped out.
         if (typeof tc.id === "string" && tc.id) cur.id = tc.id;
@@ -1304,7 +1308,10 @@ export class OpenAIJsonProvider implements Provider {
     };
     check(guards.content.push(textContent ?? ""));
     check(guards.reasoning.push(typeof thought === "string" ? thought : ""));
-    for (const call of toolCalls) check(guards.tools.push(JSON.stringify(call.arguments ?? {})));
+    for (const call of toolCalls) {
+      check(guards.tools.push(JSON.stringify(call.arguments ?? {})));
+      check(guards.tools.endCall());
+    }
     check(guards.content.finish());
     check(guards.reasoning.finish());
     check(guards.tools.finish());

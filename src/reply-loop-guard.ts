@@ -1,6 +1,5 @@
 /**
- * Reply repetition guard: watches the model's streamed reply for a loop and says when it must
- * stop. Text is cut into line + sentence units, the last 256 units are kept in a ring, and a
+ * Reply repetition guard: watches the model's streamed reply for a loop and says when it must * stop. Text is cut into line + sentence units, the last 256 units are kept in a ring, and a
  * window with at most 16 distinct units is a loop. A cycle longer than that rule can see is
  * caught by repetition itself: the last units repeating one period three times in a row is a
  * loop, however many distinct units the cycle holds. Units with no letter, digit or emoji are
@@ -14,6 +13,8 @@
  * cutting a long answer or a large file body short would cost far more than the runaway they
  * bound.
  */
+
+import crypto from "node:crypto";
 
 export interface LoopVerdict {
   loop: boolean;
@@ -49,6 +50,10 @@ const DEFAULT_MAX_TOOL_BYTES = 16 * 1024 * 1024;
 const CYCLE_REPEATS = 3;
 /** A long unbroken run counts as prose only when it actually has this many words. */
 const LONG_UNIT_MIN_WORDS = 8;
+/** Tool-call sequence rules: N identical calls in a row, or a short period cycling 8 rounds. */
+const TOOL_SAME_CALL_STREAK = 8;
+const TOOL_CALL_CYCLE_MAX_PERIOD = 4;
+const TOOL_CALL_CYCLE_ROUNDS = 8;
 
 export interface ReplyLoopGuardOptions {
   windowSize?: number;
@@ -60,12 +65,14 @@ export interface ReplyLoopGuardOptions {
   /** Off means nothing is watched and nothing is cut; the setting behind it is the person's. */
   enabled?: boolean;
   /**
-   * Whether periods and question marks end a unit as well as newlines. True for prose channels;
-   * tool arguments are JSON text, where periods sit inside file names, versions and numbers
-   * (for example `kernel-0.3.0-rc.4-upgrade.md`), so splitting there breaks one large edit into
-   * a few repeating shards and mistakes a legitimate table for a loop.
+   * Tool-argument mode: arguments are JSON, where `\n` is two characters rather than a line
+   * break and periods sit inside paths and versions, and a legitimate file body can repeat the
+   * same object or row many times. Natural-language or chunk-internal repetition rules mistake
+   * such bodies for loops and miss identical calls at unlucky alignments, so this mode judges
+   * only repetition across tool calls in one reply (split via `endCall()`) plus the byte/time
+   * ceilings. Cross-turn identical tool calls are the stall guard's job.
    */
-  sentenceBoundaries?: boolean;
+  toolArguments?: boolean;
 }
 
 export interface ReplyLoopGuards {
@@ -80,12 +87,12 @@ export function createReplyLoopGuards(options: ReplyLoopGuardOptions = {}): Repl
     content: new ReplyLoopGuard(options),
     reasoning: new ReplyLoopGuard(options),
     // Writing a file streams its whole body as one tool argument, so this channel's byte ceiling
-    // is the one that must never cut legitimate work short. Tool arguments are JSON: only real
-    // newlines split units, never the periods inside paths, versions and numbers.
+    // is the one that must never cut legitimate work short. Tool arguments are JSON: they are
+    // judged by exact repetition, never by periods inside paths, versions and numbers.
     tools: new ReplyLoopGuard({
       ...options,
       maxBytes: options.maxBytes ?? DEFAULT_MAX_TOOL_BYTES,
-      sentenceBoundaries: false,
+      toolArguments: true,
     }),
   };
 }
@@ -119,11 +126,15 @@ export class ReplyLoopGuard {
   private readonly maxBytes: number;
   private readonly maxDurationMs: number;
   private readonly enabled: boolean;
-  private readonly sentenceBoundaries: boolean;
+  private readonly toolArguments: boolean;
   private readonly startedAt = Date.now();
   private totalBytes = 0;
   private lastText = "";
   private buffer = "";
+  /** Incremental scan cursor into `buffer` so boundary() never rescans what it already read. */
+  private scanFrom = 0;
+  private readonly callKeys: string[] = [];
+  private readonly callShown = new Map<string, string>();
   private readonly ring: string[] = [];
   private readonly counts = new Map<string, number>();
   private readonly shown = new Map<string, string>();
@@ -139,7 +150,7 @@ export class ReplyLoopGuard {
     this.maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
     this.maxDurationMs = options.maxDurationMs ?? DEFAULT_MAX_DURATION_MS;
     this.enabled = options.enabled !== false;
-    this.sentenceBoundaries = options.sentenceBoundaries !== false;
+    this.toolArguments = options.toolArguments === true;
   }
 
   get isLoop(): boolean {
@@ -155,17 +166,22 @@ export class ReplyLoopGuard {
       this.totalBytes += Buffer.byteLength(text, "utf8");
       this.lastText = text.length > 240 ? text.slice(-240) : text;
     }
+    if (this.toolArguments) {
+      return this.hardBound() ?? { loop: false, sample: [] };
+    }
     for (;;) {
       const cut = this.boundary(this.buffer);
       if (cut > 0) {
         const unit = this.buffer.slice(0, cut);
         this.buffer = this.buffer.slice(cut);
+        this.scanFrom = 0;
         if (this.addUnit(unit)) return { loop: true, sample: [...this.lastSample] };
         continue;
       }
       if (this.buffer.length > this.longUnitChars) {
         const unit = this.buffer.slice(0, this.longUnitChars);
         this.buffer = this.buffer.slice(this.longUnitChars);
+        this.scanFrom = Math.max(0, this.scanFrom - this.longUnitChars);
         if (this.addUnit(unit, true)) return { loop: true, sample: [...this.lastSample] };
         continue;
       }
@@ -174,12 +190,25 @@ export class ReplyLoopGuard {
     return this.hardBound() ?? { loop: false, sample: [] };
   }
 
+  /** Mark the end of one tool call's arguments in tool-argument mode. */
+  endCall(): LoopVerdict {
+    if (!this.enabled) return { loop: false, sample: [] };
+    if (!this.detected && this.toolArguments) this.finishToolCallUnit();
+    if (this.detected) return { loop: true, sample: [...this.lastSample] };
+    return { loop: false, sample: [] };
+  }
+
   /** Flush whatever text remains when the stream ends. */
   finish(): LoopVerdict {
     if (!this.enabled) return { loop: false, sample: [] };
     if (this.detected) return { loop: true, sample: [...this.lastSample] };
+    if (this.toolArguments) {
+      if (this.buffer.trim()) this.finishToolCallUnit();
+      return this.hardBound() ?? { loop: false, sample: [] };
+    }
     const rest = this.buffer;
     this.buffer = "";
+    this.scanFrom = 0;
     if (rest.trim() && this.addUnit(rest)) return { loop: true, sample: [...this.lastSample] };
     return this.hardBound() ?? { loop: false, sample: [] };
   }
@@ -199,18 +228,66 @@ export class ReplyLoopGuard {
 
   /** Index just past the next unit boundary (newline or sentence end), or -1 when none. */
   private boundary(text: string): number {
-    for (let index = 0; index < text.length; index += 1) {
+    // Keep a trailing \r unscanned until the next chunk tells us whether \n follows it.
+    const limit = text.endsWith("\r") ? text.length - 1 : text.length;
+    for (let index = Math.min(this.scanFrom, limit); index < limit; index += 1) {
       const ch = text[index];
-      if (ch === "\n") return index + 1;
-      if (ch === "\r") {
-        if (text[index + 1] === "\n") return index + 2;
+      if (ch === "\n") {
+        this.scanFrom = 0;
         return index + 1;
       }
-      if (this.sentenceBoundaries && (ch === "." || ch === "!" || ch === "?" || ch === "。" || ch === "！" || ch === "？")) {
+      if (ch === "\r") {
+        this.scanFrom = 0;
+        return index + 1;
+      }
+      if (ch === "." || ch === "!" || ch === "?" || ch === "。" || ch === "！" || ch === "？") {
+        this.scanFrom = 0;
         return index + 1;
       }
     }
+    this.scanFrom = limit;
     return -1;
+  }
+
+  /** Record one completed tool call's arguments and check cross-call repetition. */
+  private finishToolCallUnit(): void {
+    const text = this.buffer.trim();
+    this.buffer = "";
+    if (!text) return;
+    const key = crypto.createHash("sha256").update(text).digest("hex");
+    this.callKeys.push(key);
+    if (!this.callShown.has(key)) this.callShown.set(key, text.slice(0, 120));
+    if (this.callKeys.length > 64) this.callKeys.shift();
+    this.checkToolCallCycle();
+  }
+
+  private checkToolCallCycle(): boolean {
+    const n = this.callKeys.length;
+    if (n === 0) return false;
+    let streak = 1;
+    for (let i = n - 1; i > 0 && this.callKeys[i] === this.callKeys[i - 1]; i -= 1) streak += 1;
+    if (streak >= TOOL_SAME_CALL_STREAK) {
+      this.trigger([this.callShown.get(this.callKeys[n - 1]) ?? ""]);
+      return true;
+    }
+    const maxPeriod = Math.min(TOOL_CALL_CYCLE_MAX_PERIOD, Math.floor(n / TOOL_CALL_CYCLE_ROUNDS));
+    for (let period = 2; period <= maxPeriod; period += 1) {
+      const span = period * TOOL_CALL_CYCLE_ROUNDS;
+      let same = true;
+      for (let offset = 1; offset <= span - period && same; offset += 1) {
+        if (this.callKeys[n - offset] !== this.callKeys[n - offset - period]) same = false;
+      }
+      if (same) {
+        const samples: string[] = [];
+        for (let i = 0; i < period && samples.length < MAX_SAMPLE; i += 1) {
+          const sample = this.callShown.get(this.callKeys[n - 1 - i]);
+          if (sample) samples.push(sample);
+        }
+        this.trigger(samples);
+        return true;
+      }
+    }
+    return false;
   }
 
   private addUnit(raw: string, overflow = false): boolean {

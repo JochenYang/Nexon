@@ -35,11 +35,11 @@ export function BackgroundTasksStatusChip({ sessionId, onOpen }: { sessionId?: s
     };
   }, [sessionId]);
 
-  // Everything that needs the person first: live work (tasks, Workers, sub-agents, including those
-  // waiting on a queued message or a report) and unread results that kept their notice suppressed.
+  // Running work and notices still owed to the conversation. Results the person left unread
+  // after stopping a task are shown as unread in the panel, not as undelivered notices here.
   const running = (work?.counts.running ?? 0) + (work?.counts.waiting ?? 0);
   const undelivered = work?.counts.undelivered
-    ?? (work?.items ?? []).filter((item) => item.unread || item.wait_reason === "notice-owed").length;
+    ?? (work?.items ?? []).filter((item) => item.notice_owed || item.wait_reason === "notice-owed").length;
   if (running === 0 && undelivered === 0) return null;
   return (
     <li>

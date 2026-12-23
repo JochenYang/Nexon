@@ -136,7 +136,8 @@ test("background work projection unifies tasks, workers and subagents by priorit
   const stopped = items.find((item) => item.id === "bg-bbb222")!;
   assert.equal(stopped.status, "stopped");
   assert.equal(stopped.unread, true);
-  assert.equal(stopped.wait_reason, "notice-owed");
+  assert.equal(stopped.wait_reason, null, "a user-stopped task owes no completion notice");
+  assert.equal(stopped.notice_owed, false);
   assert.equal(stopped.stoppable, false);
 
   const counts = summarizeBackgroundWork(items);
@@ -147,7 +148,33 @@ test("background work projection unifies tasks, workers and subagents by priorit
   assert.equal(counts.by_kind.worker, 2);
   assert.equal(counts.by_kind.subagent, 2);
   assert.equal(counts.unread, 2);
-  assert.equal(counts.undelivered, 2, "unread and notice-owed items are both still owed to the reader");
+  assert.equal(counts.undelivered, 0, "unread results and user stops never count as undelivered notices");
+});
+
+test("background work: only a task whose completion notice is owed counts as undelivered, not unread results", () => {
+  const task = (id: string, extra: Partial<BackgroundTaskRecord>): BackgroundTaskRecord => ({
+    id, command: "true", description: id, logPath: `/tmp/${id}.log`, startedAt: 1_000, endedAt: 2_000, status: "exited", ...extra,
+  });
+  const items = projectBackgroundWork({
+    tasks: [
+      task("bg-owed001", { notified: false, stopReason: "exited" }),
+      task("bg-read001", { notified: false, delivered: true, stopReason: "exited" }),
+      task("bg-sent001", { notified: true, stopReason: "exited" }),
+      task("bg-user001", { notified: false, status: "stopped", stopReason: "stopped_by_user" }),
+      task("bg-model01", { notified: false, status: "stopped", stopReason: "stopped_by_model" }),
+    ],
+    unread: ["bg-read001", "bg-user001"],
+  });
+  const byId = new Map(items.map((item) => [item.id, item]));
+  assert.equal(byId.get("bg-owed001")?.notice_owed, true);
+  assert.equal(byId.get("bg-read001")?.notice_owed, false, "output the model already read owes nothing");
+  assert.equal(byId.get("bg-sent001")?.notice_owed, false);
+  assert.equal(byId.get("bg-user001")?.notice_owed, false, "a user stop owes nothing even when its result is unread");
+  assert.equal(byId.get("bg-model01")?.notice_owed, true, "a model stop is still announced to the model");
+  assert.equal(byId.get("bg-read001")?.unread, true, "the unread result flag itself stays for the panel");
+  const counts = summarizeBackgroundWork(items);
+  assert.equal(counts.undelivered, 2, "only the normal exit and the model stop still await their notice");
+  assert.equal(counts.unread, 2, "unread results are counted in their own field");
 });
 
 class BashBackgroundProvider implements Provider {
@@ -242,6 +269,8 @@ test("user stop cascades across background tasks and subagents, suppresses notic
   const stoppedTask = after.items.find((item) => item.id === running.id);
   assert.equal(stoppedTask?.status, "stopped");
   assert.equal(stoppedTask?.unread, true);
+  assert.equal(stoppedTask?.notice_owed, false);
+  assert.equal(after.counts.undelivered, 0, "the status chip never reports user-stopped tasks as undelivered notices");
   const stoppedSubagent = after.items.find((item) => item.id === run.id);
   assert.equal(stoppedSubagent?.status, "stopped");
   assert.equal(stoppedSubagent?.unread, true);

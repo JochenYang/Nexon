@@ -921,7 +921,10 @@ export class OpenAIResponsesProvider implements Provider {
     }
     check(guards.content.push(reply.content ?? ""));
     check(guards.reasoning.push(reasoning));
-    for (const call of reply.toolCalls) check(guards.tools.push(JSON.stringify(call.arguments ?? {})));
+    for (const call of reply.toolCalls) {
+      check(guards.tools.push(JSON.stringify(call.arguments ?? {})));
+      check(guards.tools.endCall());
+    }
     check(guards.content.finish());
     check(guards.reasoning.finish());
     check(guards.tools.finish());
@@ -1019,6 +1022,7 @@ export class OpenAIResponsesProvider implements Provider {
         if (typeof event.arguments === "string" && event.arguments) {
           callAt(state, num(event.output_index)).args = event.arguments;
         }
+        check(guards.tools.endCall());
         return;
       }
 

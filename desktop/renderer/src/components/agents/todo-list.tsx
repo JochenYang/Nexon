@@ -466,7 +466,9 @@ export function TodoList({
           role="region"
           aria-label={t("label")}
           data-testid="todo-overlay"
-          className="absolute inset-x-0 bottom-0 z-30 overflow-hidden rounded-2xl border border-border bg-background"
+          // Below the composer's transient menus (z-20): when a slash or plus menu opens while
+          // the list is expanded, the menu draws above the card instead of being covered by it.
+          className="absolute inset-x-0 bottom-0 z-10 overflow-hidden rounded-2xl border border-border bg-background"
         >
           <div
             id={contentId}

@@ -13,7 +13,7 @@ import { stopReasonFor } from "./stop-reason.js";
 import { advisorFailureText, isAdvisorFailure, isAdvisorHit } from "./review.js";
 import { overlapMessage, workdirOverlapsHome } from "./unattended.js";
 import { runBash, filterEnv } from "./bash.js";
-import { BackgroundTaskManager, formatTaskNotice, type BackgroundTaskRecord } from "./tasks.js";
+import { BackgroundTaskManager, formatTaskNotice, noticeOwed, type BackgroundTaskRecord } from "./tasks.js";
 import { gitEnvironment, resolveTrustedBinary } from "./trusted-bin.js";
 import {
   ApprovalLedger, approvalKey, approvalScope, decide, decideBuiltinTool, hasBuiltinVerdict, rememberableReason,
@@ -2496,7 +2496,7 @@ export class SessionController {
       /** Background commands: how many run, how many still owe a notice, and whether the list is still settling. */
       tasks: {
         running: this.backgroundTasks.list().filter((row) => row.status === "running").length,
-        undelivered: this.backgroundTasks.undelivered().length,
+        undelivered: this.backgroundTasks.undelivered().filter(noticeOwed).length,
         confirming: this.lastTurnEndedAt > 0 && this.taskNow() - this.lastTurnEndedAt < TASK_CONFIRM_MS,
       },
       /** What this turn injected: how many entries are new, and their titles. */
@@ -5171,7 +5171,7 @@ export class SessionController {
           this.scheduleTaskPump(this.taskCooldownUntil - now);
           return;
         }
-        const owed = this.backgroundTasks.undelivered().filter((row) => row.stopReason !== "stopped_by_user");
+        const owed = this.backgroundTasks.undelivered().filter(noticeOwed);
         if (owed.length === 0) return;
         this.taskDeliveries = this.taskDeliveries.filter((at) => now - at < this.taskWindowMs);
         if (this.taskDeliveries.length >= this.taskMaxPerWindow) {

@@ -195,6 +195,29 @@ test("recentFilesMessage: nothing is put back when no room is left", () => {
   }
 });
 
+test("resetTranscript: clearing the conversation forgets recently read files so later folds do not bring them back", async () => {
+  const home = tempDir("nexon-reset-recent-home-");
+  const workdir = tempDir("nexon-reset-recent-work-");
+  try {
+    fs.writeFileSync(path.join(workdir, "before-clear.txt"), "secret old project detail\n", "utf8");
+    const { agent } = makeAgent({
+      home,
+      workdir,
+      steps: [toolReply("read", { path: "before-clear.txt" }), finalReply(10)],
+    });
+    await agent.run();
+    const before = agent.restoreAfterFold([sys, { role: "user", content: "summary" }]);
+    assert.ok(before.items.some(isRestoredMessage), "before clearing, a fold restores the file that was read");
+    agent.resetTranscript();
+    const after = agent.restoreAfterFold([sys, { role: "user", content: "summary" }]);
+    assert.equal(after.restored, 0);
+    assert.ok(!after.items.some(isRestoredMessage), "after resetTranscript, old files never re-enter via a fold");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
 test("restoreAfterFold: a copy an earlier fold put back is replaced, not kept beside the new one", () => {
   const home = tempDir("nexon-restore-home-");
   const workdir = tempDir("nexon-restore-work-");

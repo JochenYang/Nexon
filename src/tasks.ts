@@ -14,6 +14,23 @@ import { resolveTrustedBinary } from "./trusted-bin.js";
 export type BackgroundTaskStatus = "running" | "exited" | "stopped" | "failed" | "interrupted";
 export type BackgroundTaskStopReason = "exited" | "stopped_by_model" | "stopped_by_user" | "shutdown";
 
+/**
+ * Whether a task still owes a completion notice to the conversation. A notice is owed only when
+ * the model neither read the finished output nor took a foreground wait, the pump has not
+ * delivered it, and the person did not stop the task themselves (a user stop is never announced).
+ */
+export function noticeOwed(task: {
+  status: string;
+  notified?: boolean;
+  delivered?: boolean;
+  stopReason?: string;
+}): boolean {
+  return task.status !== "running"
+    && task.notified === false
+    && task.delivered !== true
+    && task.stopReason !== "stopped_by_user";
+}
+
 export interface BackgroundTaskRecord {
   id: string;
   command: string;

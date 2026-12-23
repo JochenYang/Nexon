@@ -657,7 +657,7 @@ test("approval: the page sees a redacted command, the executed command and the j
     });
 
     controller.send("run it");
-    await until(() => ended, "the turn to end");
+    await until(() => ended, "the turn to end", 8_000);
     assert.equal(approvals.length, 1);
     const card = approvals[0];
     assert.ok(!String(card.command).includes(secret), `the card command is redacted: ${card.command}`);

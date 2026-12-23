@@ -1215,6 +1215,7 @@ export interface BackgroundWorkItem {
   updated_at: number;
   stoppable: boolean;
   unread: boolean;
+  notice_owed: boolean;
 }
 
 export interface BackgroundWorkSummary {
@@ -1228,7 +1229,7 @@ export interface BackgroundWorkSummary {
   done: number;
   idle: number;
   unread: number;
-  /** Unread results plus tasks whose completion notice has not reached the conversation yet. */
+  /** Tasks whose completion notice is still owed to the conversation (unread results excluded). */
   undelivered: number;
   by_status: Record<string, number>;
   by_kind: Record<string, number>;

@@ -435,7 +435,7 @@ test("C6: a task the person stopped never wakes the session, and its notice stay
       assert.equal(record.notified, false, "its notice is kept, not dropped");
       assert.equal(record.delivered, undefined);
       const tasks = controller.state().tasks as { running: number; undelivered: number; confirming: boolean };
-      assert.equal(tasks.undelivered, 1, "the panel still sees the undelivered notice");
+      assert.equal(tasks.undelivered, 0, "state reports no notice owed for a task the person stopped");
     } finally {
       controller.close();
     }

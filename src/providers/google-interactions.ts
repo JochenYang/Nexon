@@ -462,6 +462,7 @@ function handleSseEvent(
     if (step?.type === "function_call") {
       const call = state.calls.get(num(event.index));
       step.arguments = toolArguments(call?.args ?? "{}");
+      check(guards.tools.endCall());
     }
     return;
   }

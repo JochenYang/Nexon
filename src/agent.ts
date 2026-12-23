@@ -1082,6 +1082,8 @@ export class Agent {
   private nextSubcallSeq = 0;
   private readonly subcallScope = new AsyncLocalStorage<SubcallScope>();
   private readonly toolCallScope = new AsyncLocalStorage<ToolCallScope>();
+  /** Success verdicts for the current turn's tool result messages, without touching saved JSON. */
+  private readonly toolResultOk = new WeakMap<ChatMessage, boolean>();
   private readonly scheduler: Scheduler | undefined;
   private readonly coordinatorTasks: import("./coordinator-tasks.js").CoordinatorTaskService | undefined;
   /** Coordinator tool calls spent in the current turn; reset with the computer budget. */
@@ -2677,11 +2679,15 @@ export class Agent {
       this.toolCallsSinceStepUpdate = 0;
       return result;
     }
+    // A refused or failed call is not work done on a step; never attach the checklist behind
+    // a withheld or failed tool result.
+    const ok = this.toolResultOk.get(result) ?? (!looksLikeToolFailureText(text) && !text.startsWith("[nexon] tool not run:"));
+    if (!ok) return result;
     this.toolCallsSinceStepUpdate += 1;
     if (this.toolCallsSinceStepUpdate < UPDATE_STEPS_CHECK_EVERY) return result;
     const reminder = stepCheckReminder(this.currentTodos, this.toolCallsSinceStepUpdate);
-    this.toolCallsSinceStepUpdate = 0;
     if (!reminder) return result;
+    this.toolCallsSinceStepUpdate = 0;
     const suffix = `\n\n${reminder}`;
     if (typeof result.content === "string") return { ...result, content: result.content + suffix };
     if (Array.isArray(result.content)) return { ...result, content: [...result.content, { type: "text", text: suffix }] };
@@ -2699,9 +2705,10 @@ export class Agent {
 
   /**
    * Put the plan back to what the conversation still carries. Used when messages are taken back:
-   * the plan a removed turn left must not outlive it.
+   * the plan a removed turn left must not outlive it. The staleness counter restarts with it.
    */
   syncTodos(): void {
+    this.toolCallsSinceStepUpdate = 0;
     const plan = lastPlanIn(this.transcript.get());
     if (JSON.stringify(plan) === JSON.stringify(this.currentTodos)) return;
     this.currentTodos = plan;
@@ -4932,6 +4939,7 @@ export class Agent {
         }
         this.observeNow(pending?.kind ?? "tool_end", updated);
       }
+      this.toolResultOk.set(finalMessage, finalOk);
       return finalMessage;
     });
   }
@@ -6013,6 +6021,7 @@ export class Agent {
     this.clearInjectionBaseline();
     this.currentTodos = [];
     this.toolCallsSinceStepUpdate = 0;
+    this.recentFiles = [];
     this.changedFiles = [];
     this.loadedTools.clear();
     this.persistLoadedTools();

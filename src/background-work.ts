@@ -5,6 +5,7 @@
  * source has one. Timestamps are normalized to milliseconds.
  */
 import type { BackgroundTaskRecord } from "./tasks.js";
+import { noticeOwed } from "./tasks.js";
 import type { SubagentSummary, SubagentStatus } from "./subagent-runs.js";
 import type { TeamReport, TeamStatus, TeamView, TeamWorkerView, TeamWorkerStatus } from "./team.js";
 
@@ -51,6 +52,8 @@ export interface BackgroundWorkItem {
   stoppable: boolean;
   /** The result was retained when the person stopped or unread work was marked. */
   unread: boolean;
+  /** Whether a completion notice is still owed to the conversation (never for a user stop). */
+  notice_owed: boolean;
 }
 
 export interface BackgroundWorkSources {
@@ -76,7 +79,7 @@ export interface BackgroundWorkSummary {
   done: number;
   idle: number;
   unread: number;
-  /** Unread results plus finished tasks whose completion notice has not reached the conversation. */
+  /** Tasks whose completion notice is still owed to the conversation (unread results excluded). */
   undelivered: number;
   by_status: Record<BackgroundWorkStatus, number>;
   by_kind: Record<BackgroundWorkKind, number>;
@@ -149,10 +152,7 @@ export function projectBackgroundWork(sources: BackgroundWorkSources): Backgroun
 
   for (const task of sources.tasks ?? []) {
     const status = taskStatus(task.status);
-    const ended = task.status !== "running";
-    const waitReason = ended && task.notified === false && task.delivered !== true
-      ? "notice-owed"
-      : null;
+    const waitReason = noticeOwed(task) ? "notice-owed" : null;
     const started = validTime(task.startedAt);
     items.push({
       id: task.id,
@@ -170,6 +170,7 @@ export function projectBackgroundWork(sources: BackgroundWorkSources): Backgroun
       updated_at: validTime(task.endedAt ?? started),
       stoppable: task.status === "running",
       unread: unread.has(task.id),
+      notice_owed: noticeOwed(task),
     });
   }
 
@@ -195,6 +196,7 @@ export function projectBackgroundWork(sources: BackgroundWorkSources): Backgroun
       updated_at: ended ?? started,
       stoppable: run.status === "running",
       unread: unread.has(run.id),
+      notice_owed: false,
     });
   }
 
@@ -228,6 +230,7 @@ export function projectBackgroundWork(sources: BackgroundWorkSources): Backgroun
         updated_at: validTime(worker.updated_at || started),
         stoppable: worker.status === "running" || queued,
         unread: unread.has(worker.id) || unread.has(worker.session_id),
+        notice_owed: false,
       });
     }
   }
@@ -253,7 +256,7 @@ export function summarizeBackgroundWork(items: readonly BackgroundWorkItem[]): B
     by_status[item.status] += 1;
     by_kind[item.kind] += 1;
     if (item.unread) unread += 1;
-    if (item.unread || item.wait_reason === "notice-owed") undelivered += 1;
+    if (item.notice_owed) undelivered += 1;
   }
   return {
     total: items.length,

@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { performance } from "node:perf_hooks";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -277,6 +278,65 @@ test("A1: periods inside a large edit argument's file names do not look like a l
   assert.equal(guards.tools.finish().loop, false);
 });
 
+test("A1: structured tool arguments are never loops for internal repetition, and identical calls are caught by call boundary", () => {
+  // A real file body with forty identical config objects used to trip the 200-char few-words rule.
+  const guards = createReplyLoopGuards();
+  const objects = Array.from({ length: 40 }, () => ({ status: "ok", enabled: true, retries: 3 }));
+  const configArgs = JSON.stringify({ path: "config.json", content: JSON.stringify({ items: objects }) });
+  for (let at = 0; at < configArgs.length; at += 17) {
+    assert.equal(guards.tools.push(configArgs.slice(at, at + 17)).loop, false);
+  }
+  assert.equal(guards.tools.endCall().loop, false);
+  assert.equal(guards.tools.finish().loop, false);
+
+  // Single-line JSON calls of awkward lengths: aligning to 200-char blocks missed these forever.
+  for (const len of [40, 100, 120, 150, 400]) {
+    const g = createReplyLoopGuards().tools;
+    const args = JSON.stringify({ path: "out.txt", content: "x".repeat(len) });
+    let caughtAt = -1;
+    for (let call = 1; call <= 50; call += 1) {
+      g.push(args);
+      if (g.endCall().loop) { caughtAt = call; break; }
+    }
+    assert.equal(caughtAt, 8, `8 identical calls of payload ${len} chars are a loop`);
+  }
+
+  // A short cycle of 2-4 arguments repeated 8 rounds is a loop; a 5-batch cycle is normal work.
+  const cycle = createReplyLoopGuards().tools;
+  const three = [1, 2, 3].map((n) => JSON.stringify({ command: `run ${n}` }));
+  let cycleAt = -1;
+  for (let i = 0; i < 40; i += 1) {
+    cycle.push(three[i % 3]);
+    if (cycle.endCall().loop) { cycleAt = i + 1; break; }
+  }
+  assert.equal(cycleAt, 24, "a 3-argument cycle is caught on its 8th round");
+  const batches = createReplyLoopGuards().tools;
+  const five = [1, 2, 3, 4, 5].map((n) => JSON.stringify({ command: `run ${n}` }));
+  for (let i = 0; i < 60; i += 1) {
+    batches.push(five[i % 5]);
+    assert.equal(batches.endCall().loop, false, "a 5-item batch cycling is ordinary work");
+  }
+
+  // One huge argument pushed in a single chunk without newlines finishes in linear time, not a quadratic rescan.
+  const g = new ReplyLoopGuard({ toolArguments: true, maxBytes: 16 * 1024 * 1024 });
+  const big = JSON.stringify({ path: "big.txt", content: Array.from({ length: 90_000 }, (_, i) => `w${i}`).join(" ") });
+  const started = performance.now();
+  assert.equal(g.push(big).loop, false);
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < 300, `700 KB single push took ${Math.round(elapsed)}ms (< 300ms)`);
+});
+
+test("A1: prose lines streamed without sentence marks do not rescan the buffer quadratically", () => {
+  // Long unbroken text with a few words repeated per line is prose, not loops: stream 20K short fragments
+  // of a line with no sentence punctuation and assert the scan stays linear.
+  const guard = new ReplyLoopGuard({ maxBytes: 16 * 1024 * 1024 });
+  const started = performance.now();
+  let out = "";
+  for (let i = 0; i < 6_000; i += 1) out += `word${i}\n`;
+  assert.equal(guard.push(out.slice(0, out.length - 1)).loop, false);
+  assert.ok(performance.now() - started < 300, "pushing 60K characters with early lines takes linear time");
+});
+
 test("A1: output that never repeats is bounded by a ceiling above any real reply", () => {
   const incrementing = new ReplyLoopGuard();
   let hit = false;
@@ -359,11 +419,12 @@ test("A1: reasoning and tool-argument streams are guarded too", async () => {
     assert.equal(reasoningEvents.filter((ev) => ev.type === "loop_detected").length, 1);
 
     const toolEvents: Array<{ type?: string }> = [];
-    globalThis.fetch = (async () => new Response(sseStream(
-      Array.from({ length: 120 }, () => sseData({
-        type: "response.function_call_arguments.delta", output_index: 0, delta: "same argument\n",
-      })),
-    ), { status: 200 })) as typeof fetch;
+    const frames = Array.from({ length: 20 }, (_, i) => [
+      sseData({ type: "response.output_item.added", output_index: i, item: { type: "function_call", id: `c${i}`, name: "bash", arguments: "" } }),
+      sseData({ type: "response.function_call_arguments.delta", output_index: i, item_id: `c${i}`, delta: JSON.stringify({ command: "npm test" }) }),
+      sseData({ type: "response.function_call_arguments.done", output_index: i, item_id: `c${i}`, arguments: JSON.stringify({ command: "npm test" }) }),
+    ]).flat();
+    globalThis.fetch = (async () => new Response(sseStream(frames), { status: 200 })) as typeof fetch;
     await assert.rejects(
       () => new OpenAIResponsesProvider({ apiKey: "k", baseUrl: "http://x/v1" }).chat([], [], baseConfig(dir), (e) => {
         toolEvents.push(e as { type?: string });
@@ -1087,10 +1148,10 @@ test("E2: OpenAIJsonProvider guards reasoning and tool arguments as well as cont
       choices: [{
         message: {
           content: "ok",
-          tool_calls: [{
-            id: "c1", type: "function",
-            function: { name: "write", arguments: JSON.stringify({ path: "a.txt", content: "same ".repeat(400) }) },
-          }],
+          tool_calls: Array.from({ length: 12 }, (_, index) => ({
+            id: `c${index}`, type: "function",
+            function: { name: "bash", arguments: JSON.stringify({ command: "npm test" }) },
+          })),
         },
         finish_reason: "tool_calls",
       }],
@@ -1152,12 +1213,12 @@ test("E: non-streaming Anthropic and Responses paths guard content, reasoning an
     globalThis.fetch = (async () => new Response(JSON.stringify({
       type: "message",
       role: "assistant",
-      content: [{
+      content: Array.from({ length: 12 }, (_, index) => ({
         type: "tool_use",
-        id: "tu_1",
-        name: "write",
-        input: { path: "a.txt", content: "same ".repeat(400) },
-      }],
+        id: `tu_${index}`,
+        name: "bash",
+        input: { command: "npm test" },
+      })),
       stop_reason: "tool_use",
       usage: { input_tokens: 1, output_tokens: 2 },
     }), { status: 200 })) as typeof fetch;

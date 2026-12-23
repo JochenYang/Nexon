@@ -418,6 +418,7 @@ function absorbStreamChunk(state: StreamPartState, payload: unknown, onEvent: (e
       state.calls.set(index, { id: call.id, name: call.name, args: JSON.stringify(call.arguments ?? {}) });
       state.parts.push({ ...part });
       check(guards.tools.push(JSON.stringify(call.arguments ?? {})));
+      check(guards.tools.endCall());
       onEvent({ type: "tool_delta", index });
       continue;
     }
@@ -635,7 +636,10 @@ export class GoogleGenerativeAIProvider implements Provider {
     }
     check(guards.content.push(reply.content ?? ""));
     check(guards.reasoning.push(reasoning));
-    for (const call of reply.toolCalls) check(guards.tools.push(JSON.stringify(call.arguments ?? {})));
+    for (const call of reply.toolCalls) {
+      check(guards.tools.push(JSON.stringify(call.arguments ?? {})));
+      check(guards.tools.endCall());
+    }
     check(guards.content.finish());
     check(guards.reasoning.finish());
     check(guards.tools.finish());

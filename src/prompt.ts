@@ -438,7 +438,7 @@ export const RUNTIME_PROMPT = (
     ? ` MCP tools not in this list are loaded on demand: call ${TOOL_SEARCH_NAME} with a query, a namespace (mcp__<server>), or select:<tool>[,<tool>].`
     : "";
   const stepsLine = has("update_steps")
-    ? `Steps: call update_steps with the full list for multi-step work (aim 3-8 phases, max 24; status pending | in_progress | done | skipped | failed). Mark the active step in_progress, update as steps end, and mark all done before your final reply. Step check notes mean update_steps is due.`
+    ? `Steps: call update_steps with the full list for multi-step work (aim 3-8 phases, max 24; status pending | in_progress | done | skipped | failed). Mark active steps in_progress and update as they end; mark all done before your final reply. Step check notes mean update_steps is due.`
     : "";
   const base = `You are Nexon, an engineering agent in the desktop workbench. Work across local and remote projects with the tools offered here; manage your approach and context. Reply in the person's language unless asked.
 
