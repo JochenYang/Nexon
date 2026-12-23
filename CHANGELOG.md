@@ -7,6 +7,8 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-23
+
 ### 中文
 
 #### Fixed
@@ -527,7 +529,8 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 - More: SSH connections, built-in browser with an optional Chrome / Edge extension bridge, and automatic updates via GitHub Releases and a ModelScope mirror.
 - Documentation: multilingual READMEs, documentation index, architecture and development guides, design system and plan index.
 
-[Unreleased]: https://github.com/JochenYang/Nexon/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/JochenYang/Nexon/compare/v2.0.1...HEAD
+[2.0.1]: https://github.com/JochenYang/Nexon/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/JochenYang/Nexon/compare/v1.9.0...v2.0.0
 [1.9.0]: https://github.com/JochenYang/Nexon/compare/v1.8.0...v1.9.0
 [1.8.0]: https://github.com/JochenYang/Nexon/compare/v1.7.1...v1.8.0
