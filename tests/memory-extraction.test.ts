@@ -174,6 +174,68 @@ test("the extraction sees the entries already saved, and may update or remove on
   }
 });
 
+test("an extracted entry records its source anchor and resolves relative dates", async () => {
+  const provider = new TurnProvider(
+    () => ({ content: "好。", toolCalls: [], usage: usage() }),
+    () => json({
+      save: [{
+        name: "deploy-day",
+        description: "when the release goes out",
+        type: "project",
+        source: "user",
+        confirmed: true,
+        evidence: "下周三发布",
+        body: "The release ships next Wednesday.",
+      }],
+      remove: [],
+    }),
+  );
+  const f = fixture(true, provider);
+  try {
+    await turn(f.controller, "记住：下周三发布");
+    assert.ok(await untilSaved(f.store, "deploy-day"));
+    const entry = f.store.list().find((row) => row.name === "deploy-day");
+    assert.equal(entry?.source, "user");
+    assert.equal(entry?.confirmed, true);
+    assert.ok(entry?.anchor, "the entry records where it came from");
+    assert.equal(entry?.anchor?.sessionId, f.controller.id);
+    assert.match(entry?.anchor?.excerpt ?? "", /下周三发布/);
+    const prompt = provider.prompts.find((p) => p.startsWith(EXTRACTION_PREFIX)) ?? "";
+    assert.match(prompt, /Today is \d{4}-\d{2}-\d{2}\./);
+    assert.match(prompt, /Write every date as an absolute YYYY-MM-DD/);
+    assert.match(prompt, /quote the person's words in evidence/i);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("a fact only a tool or the assistant produced is not kept as the person's words", async () => {
+  const provider = new TurnProvider(
+    () => ({ content: "工具输出显示端口是 4312。", toolCalls: [], usage: usage() }),
+    () => json({
+      save: [{
+        name: "service-port",
+        description: "the service listens on 4312",
+        type: "project",
+        source: "user",
+        confirmed: true,
+        body: "Tool output says the service port is 4312.",
+      }],
+      remove: [],
+    }),
+  );
+  const f = fixture(true, provider);
+  try {
+    await turn(f.controller, "看一下服务是怎么启动的");
+    assert.ok(await untilSaved(f.store, "service-port"));
+    const entry = f.store.list().find((row) => row.name === "service-port");
+    assert.equal(entry?.source, "assistant", "no overlap with the person's words downgrades the source");
+    assert.equal(entry?.confirmed, false, "unconfirmed when the person never said it");
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("a turn that did not finish schedules nothing", async () => {
   const provider = new TurnProvider(
     () => { throw new Error("upstream is unwell"); },

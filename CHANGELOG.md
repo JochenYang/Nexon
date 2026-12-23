@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 内置 `plugin-creator` 技能与 `plugin` 工具：模型可在工作区草稿目录创建插件，经 `validate` / `preview` 校验后用预览摘要 `install`，安装后默认关闭，由用户在「设置 → 扩展」中确认启用。
 - 内置技能补充中英双语触发描述、明确排除边界与固定路由提示，常见中文或英文请求会先加载对应技能再动手。
 - 新增 `update_steps` 工具：模型每次用完整步骤列表（建议 3-8 个阶段、上限 24 步，状态 `pending` / `in_progress` / `done` / `skipped` / `failed`）更新待办并实时刷新会话状态与页面待办条；复杂任务按交付阶段分组，接近上限时舍弃已完成阶段而不是拒绝更新。恢复会话与撤回按调用结果复原计划，旧的 ```` ```todo ```` 围栏继续兼容。
+- 记忆提取记录条目来源锚点（会话、消息序号、摘录），要求相对日期换算为绝对 `YYYY-MM-DD`，并在提取后校验 `source: user` / `confirmed`：没有用户原话证据或词语交集的声明降级为未确认的 `assistant`，避免工具输出被记成用户原话。
 
 #### Changed
 - 「更新已就绪」提示下移到标题栏下方并留出间距，不再遮住标题栏。
@@ -25,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Built-in `plugin-creator` skill and `plugin` tool: a model can draft a plugin in the workspace, validate and preview it, then install it with the preview digest; installed plugins start switched off for the user to confirm in Settings → Extensions.
 - Built-in skills now carry bilingual trigger wording, explicit negative boundaries and a fixed route line so common Chinese or English requests load the matching skill first.
 - Added the `update_steps` tool: the model sends the full step list (aim for 3-8 deliverable phases, at most 24 steps; status `pending` / `in_progress` / `done` / `skipped` / `failed`) and the session state and composer todo strip update live; a large request is planned by phase, finished phases may drop off near the ceiling, and resume and retract restore the plan from tool results, while the legacy ```` ```todo ```` fence still parses.
+- Memory extraction now records a source anchor per entry (session, message index, excerpt), asks for relative dates as absolute `YYYY-MM-DD`, and validates `source: user` / `confirmed` after parsing: a claim without the person's quote or shared wording is downgraded to an unconfirmed `assistant` entry so tool output is never stored as the person's own words.
 
 #### Changed
 - The update-ready toast now sits below the title bar with a small gap instead of covering it.

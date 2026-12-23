@@ -43,6 +43,13 @@ const FRONTMATTER = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;
 
 export type MemorySource = "user" | "assistant";
 
+/** Where an extracted entry came from: the session, message index and a short excerpt. */
+export interface MemoryAnchor {
+  sessionId: string;
+  messageIndex: number;
+  excerpt: string;
+}
+
 export interface MemoryEntry {
   name: string;
   description: string;
@@ -55,6 +62,8 @@ export interface MemoryEntry {
   source?: MemorySource;
   /** Whether the person confirmed the entry; absent when it was not recorded. */
   confirmed?: boolean;
+  /** The conversation message the entry rests on, when it was extracted from one. */
+  anchor?: MemoryAnchor;
 }
 
 export interface MemoryEntryInput {
@@ -64,6 +73,7 @@ export interface MemoryEntryInput {
   body: string;
   source?: string;
   confirmed?: boolean;
+  anchor?: MemoryAnchor;
 }
 
 export interface MemoryIndex {
@@ -447,6 +457,20 @@ function writeAtomic(file: string, text: string): void {
   fs.renameSync(tmp, file);
 }
 
+/** A stored anchor, when every field has the expected shape; otherwise absent. */
+function parseAnchor(value: unknown): MemoryAnchor | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  if (typeof record.sessionId !== "string" || !record.sessionId.trim()) return undefined;
+  if (typeof record.messageIndex !== "number" || !Number.isInteger(record.messageIndex) || record.messageIndex < 0) return undefined;
+  if (typeof record.excerpt !== "string") return undefined;
+  return {
+    sessionId: record.sessionId.trim(),
+    messageIndex: record.messageIndex,
+    excerpt: oneLine(record.excerpt, 500),
+  };
+}
+
 /** Frontmatter is optional on read but always written; a broken file is skipped by the caller. */
 function parseEntryFile(text: string): {
   description: string;
@@ -454,6 +478,7 @@ function parseEntryFile(text: string): {
   body: string;
   source?: MemorySource;
   confirmed?: boolean;
+  anchor?: MemoryAnchor;
 } {
   const match = FRONTMATTER.exec(text);
   let data: Record<string, unknown> = {};
@@ -476,12 +501,14 @@ function parseEntryFile(text: string): {
   const rawType = metadata.type ?? data.type;
   const rawSource = metadata.source ?? data.source;
   const rawConfirmed = metadata.confirmed ?? data.confirmed;
+  const anchor = parseAnchor(metadata.anchor ?? data.anchor);
   return {
     description,
     type: isMemoryType(rawType) ? rawType : "user",
     body: body.replace(/^\r?\n/, ""),
     ...(rawSource === "user" || rawSource === "assistant" ? { source: rawSource } : {}),
     ...(typeof rawConfirmed === "boolean" ? { confirmed: rawConfirmed } : {}),
+    ...(anchor ? { anchor } : {}),
   };
 }
 
@@ -544,6 +571,7 @@ export class MemoryStore {
         name, description: parsed.description, type: parsed.type, file, bytes: stat.size,
         ...(parsed.source ? { source: parsed.source } : {}),
         ...(parsed.confirmed !== undefined ? { confirmed: parsed.confirmed } : {}),
+        ...(parsed.anchor ? { anchor: parsed.anchor } : {}),
       });
     }
     return entries.sort((a, b) => a.name.localeCompare(b.name));
@@ -627,6 +655,28 @@ export class MemoryStore {
       }
       confirmed = input.confirmed;
     }
+    let anchor: MemoryAnchor | undefined;
+    if (input.anchor !== undefined) {
+      const raw = input.anchor as unknown;
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        throw new MemoryError("A memory anchor must name a session, message index and excerpt.");
+      }
+      const record = raw as Record<string, unknown>;
+      if (typeof record.sessionId !== "string" || !record.sessionId.trim()) {
+        throw new MemoryError("A memory anchor needs a session id.");
+      }
+      if (typeof record.messageIndex !== "number" || !Number.isInteger(record.messageIndex) || record.messageIndex < 0) {
+        throw new MemoryError("A memory anchor message index must be a non-negative integer.");
+      }
+      if (typeof record.excerpt !== "string") {
+        throw new MemoryError("A memory anchor needs an excerpt.");
+      }
+      anchor = {
+        sessionId: record.sessionId.trim(),
+        messageIndex: record.messageIndex,
+        excerpt: oneLine(record.excerpt, 500),
+      };
+    }
 
     const existing = this.list();
     const already = existing.some((row) => row.name === name);
@@ -637,6 +687,7 @@ export class MemoryStore {
     const metadata: Record<string, unknown> = { type };
     if (source) metadata.source = source;
     if (confirmed !== undefined) metadata.confirmed = confirmed;
+    if (anchor) metadata.anchor = anchor;
     const frontmatter = stringifyYaml({ name, description, metadata });
     const content = `---\n${frontmatter}---\n\n${body.trim()}\n`;
     const bytes = Buffer.byteLength(content, "utf8");
@@ -644,7 +695,7 @@ export class MemoryStore {
       throw new MemoryError(`A memory entry may be at most ${MAX_ENTRY_BYTES} bytes (this one is ${bytes}).`);
     }
 
-    const secret = looksLikeCredential(`${description}\n${body}`);
+    const secret = looksLikeCredential(`${description}\n${body}${anchor ? `\nexcerpt: ${anchor.excerpt}` : ""}`);
     if (secret) {
       throw new MemoryError(
         `This entry looks like it contains a ${secret}. Memory must not store credentials; remove it and try again.`,

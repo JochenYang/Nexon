@@ -856,9 +856,14 @@ the row out of the ledger, while a timeout or unavailable reviewer passes and wr
 `ledger-review.log`. A row's name is one line, and the credential check covers the name,
 description, body and source excerpt. Active rows are replayed into the memory context block and the session's
 injection surface (`state.ledger`, `state.injection`, and the Context panel) when the setting is on.
-Memory entries also record `metadata.source` (`user` or `assistant`) and an optional
-`metadata.confirmed` boolean, so the memory tool's list/read output and the extraction pass keep
-the person's own words, their confirmation and the assistant's inference apart.
+Memory entries also record `metadata.source` (`user` or `assistant`), an optional
+`metadata.confirmed` boolean and an `metadata.anchor` (`sessionId`, `messageIndex`, `excerpt`) so
+the memory tool's read output keeps the person's own words, their confirmation and the assistant's
+inference apart. Extraction prompts give the day's date and ask for relative dates as absolute
+`YYYY-MM-DD`, and extraction asks for a short `evidence` quote; after parsing, an entry that claims
+`source: user` or `confirmed: true` without the quote or any shared word/CJK bigram in the person's
+messages is downgraded to an unconfirmed `assistant` entry. A fact only a tool or the assistant
+printed therefore never becomes the person's own statement.
 
 ### Branches, rewinds, worklines and background work
 
