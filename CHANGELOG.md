@@ -7,6 +7,18 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ## [Unreleased]
 
+### 中文
+
+#### Fixed
+- 待办条、目标条、已批准计划条和排队消息条改为在输入框上方占据自身高度，不再浮在会话之上遮住运行状态行和最后的消息；待办展开时向上占用自己的空间。
+- 待办条默认折叠为一行（显示进度与当前进行的步骤）并保持该高度；点击展开时卡片向上浮在会话区上方（不挤压消息区、不移动输入框），高度上限 `min(224px, 32dvh)`，带可见滚动条并自动滚到进行中的步骤；全部完成或切换会话后自动收起。
+
+### English
+
+#### Fixed
+- The step list, goal bar, approved-plan bar and queued messages now take their own height above the composer instead of floating over the conversation and covering the running status line and the last messages; the step list still expands upward in its own space.
+- The step list starts folded to one line (progress and the step in progress) and keeps that height; expanding floats the card upward over the conversation without squeezing the thread or moving the composer, capped at `min(224px, 32dvh)` with a visible scrollbar that scrolls to the active step, and it folds again when all steps complete or after switching conversations.
+
 ## [2.0.2] - 2026-12-23
 
 ### 中文

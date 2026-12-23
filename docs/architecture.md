@@ -281,8 +281,15 @@ Under the input sit the permission mode, the model and the context meter.
   asks first: it is the one mode that stops asking, and it is shown in the warning colour.
 - **Ctrl/Cmd+Enter** queues a message for the turn that is running.
 
-Menus opened from the composer float above it over the conversation and never push the composer
-up or shrink the thread.
+Menus opened from the composer (context picker, slash, mention, team) float above it over the
+conversation and never push the composer up or shrink the thread. Persistent status rows that
+belong to the conversation — the goal bar, the approved-plan bar, the step list and queued
+messages — sit above the composer in normal flow and take their own height, so they never cover
+the running status line or the last messages. The step list starts folded to its header (progress
+and the step in progress) and keeps that header's height in flow; expanding on click floats the
+card upward over the conversation (not squeezing the thread or moving the composer) within a height
+cap of `min(224px, 32dvh)`, with a visible scrollbar and the active step scrolled into view; it
+folds again when every step is done or after switching conversations.
 
 Every turn that changed files ends with a change card: each file opens to a line-by-line diff. In
 a Git repository the card lists what differs from the last commit; in a folder without Git it

@@ -3201,6 +3201,16 @@ function Workbench({ settings, changeSetting, setSettings }: {
   }, [breakdown, usedTokens, t]);
 
   const todoItems = todos ?? [];
+  const activeTodo = todoItems.find((row) => row.status === "in-progress");
+  // The step list is folded by default and remembers its toggle per conversation; a finished list
+  // folds itself. Kept here rather than left to the list's own status hook so a session switch or
+  // a completion transition is deterministic.
+  const [todoOpen, setTodoOpen] = useState<{ for: string | null; open: boolean }>({ for: null, open: false });
+  const todoExpanded = todoOpen.for === sessionId && todoOpen.open;
+  const todoAllComplete = todoItems.length > 0 && todoItems.every((row) => row.status === "completed");
+  useEffect(() => {
+    if (todoAllComplete) setTodoOpen({ for: sessionId, open: false });
+  }, [todoAllComplete, sessionId]);
   /** Plan mode is read-only for the conversation too: retract and the edit it enables are locked. */
   const planLocked = mode === "plan";
   /** What the goal bar's last action could not do; cleared by the next one. */
@@ -3813,72 +3823,11 @@ function Workbench({ settings, changeSetting, setSettings }: {
                 }
               }
             }}>
-              {suggestions.length > 0 && !session?.busy && settings.prompt_prediction !== true && (
-                <div className="mb-2 flex flex-wrap items-center gap-2">
-                  <span className="flex items-center gap-1 text-caption text-tertiary">
-                    <Sparkles className="size-icon-xs" /> {t("suggestionsTitle")}
-                  </span>
-                  {suggestions.map((text) => (
-                    <Button key={text} variant="outline" size="sm" onClick={() => setDraft(text)}>{text}</Button>
-                  ))}
-                </div>
-              )}
-              {pendingItems.length > 0 && (
-                <ul data-testid="pending-attachments" className="mb-2 flex flex-wrap items-center gap-1.5">
-                  {pendingItems.map((row) => (
-                    <li key={row.id} className="flex items-center gap-1 rounded-full border border-border bg-card px-2 py-1 text-caption">
-                      {row.kind === "image" && sessionId ? (
-                        <img
-                          src={`/api/sessions/${sessionId}/attachments/${encodeURIComponent(row.id)}`}
-                          alt=""
-                          className="size-5 rounded-full object-cover"
-                        />
-                      ) : (
-                        <Paperclip className="size-icon-xs text-muted-foreground" aria-hidden="true" />
-                      )}
-                      <span className="max-w-40 truncate">{row.name}</span>
-                      {row.degraded_reason ? (
-                        <span
-                          data-testid="attachment-degraded-reason"
-                          className="max-w-48 truncate rounded-full bg-pen-orange/10 px-1.5 text-caption text-pen-orange"
-                        >
-                          {row.degraded_reason}
-                        </span>
-                      ) : null}
-                      <TooltipButton label={t("attachmentsRemove")} variant="ghost" size="icon"
-                        onClick={() => void removeAttachment(row.id)} className="size-5 rounded-full">
-                        <X className="size-icon-xs" />
-                      </TooltipButton>
-                    </li>
-                  ))}
-                </ul>
-              )}
-              {/* No dropzone: the plus panel's file row opens the system picker at once. */}
-              <input
-                ref={fileInput}
-                type="file"
-                multiple
-                tabIndex={-1}
-                aria-hidden="true"
-                data-testid="attachment-input"
-                className="sr-only"
-                onChange={(event) => {
-                  const files = Array.from(event.currentTarget.files ?? []);
-                  event.currentTarget.value = "";
-                  void uploadAttachments(files);
-                }}
-              />
-            {/* The panels that open from the composer float above it, over the conversation, the way
-                a menu opens from its control: the conversation keeps its height while one is open.
-                The wrapper takes no clicks itself where a panel is closed. It is no taller than the
-                room above the composer, and scrolls when a panel is longer than that. Its padding
-                is the room a panel's shadow needs: without it the scroll box would cut the shadow
-                off at the panel's own edge. */}
-            <div className="pointer-events-none absolute -inset-x-10 bottom-[calc(100%-2.5rem)] z-20 max-h-[calc(100dvh-10rem)] overflow-y-auto px-10 pb-10 pt-10 [&>*]:pointer-events-auto"
-              style={panelRoom === null ? undefined : { maxHeight: panelRoom }}>
-              {/* The plan the model keeps opens over the conversation from the composer's top edge,
-                  like the other panels here: it belongs to the whole conversation, not to the box
-                  the person types into, and the conversation keeps its height while it is shown. */}
+              {/* Status rows that belong to the whole conversation (goal, approved plan, step list,
+                  queued messages) take their own space above the composer, in normal flow: floating
+                  them over the thread covered the running status line and the last messages. Only
+                  the transient panels (context picker, slash, mention, team) still float above the
+                  composer. */}
               {sessionGoal ? (
                 <div className="mb-2 w-full">
                   <GoalBar
@@ -3944,8 +3893,20 @@ function Workbench({ settings, changeSetting, setSettings }: {
                 </div>
               ) : null}
               {todoItems.length > 0 ? (
-                <div className="mb-2 w-full" data-testid="todo-strip">
-                  <TodoList items={todoItems} direction="up" />
+                <div className="mb-2 w-full" data-testid="todo-strip" key={sessionId ?? "draft"}>
+                  {/* Collapsed by default so the thread keeps its room; expanding stays bounded and
+                      scrolls to the step in progress, and the switch back to a session starts folded. */}
+                  <TodoList
+                    items={todoItems}
+                    direction="up"
+                    expandOverlay
+                    open={todoExpanded}
+                    onOpenChange={(open) => setTodoOpen({ for: sessionId, open })}
+                    collapseOnComplete={false}
+                    autoOpenOnNewWork={false}
+                    maxHeight="min(224px, 32dvh)"
+                    summary={activeTodo ? t("todoCurrent", { title: String(activeTodo.title) }) : undefined}
+                  />
                 </div>
               ) : null}
               {queued.length > 0 ? (
@@ -4001,6 +3962,70 @@ function Workbench({ settings, changeSetting, setSettings }: {
                   />
                 </div>
               ) : null}
+              {suggestions.length > 0 && !session?.busy && settings.prompt_prediction !== true && (
+                <div className="mb-2 flex flex-wrap items-center gap-2">
+                  <span className="flex items-center gap-1 text-caption text-tertiary">
+                    <Sparkles className="size-icon-xs" /> {t("suggestionsTitle")}
+                  </span>
+                  {suggestions.map((text) => (
+                    <Button key={text} variant="outline" size="sm" onClick={() => setDraft(text)}>{text}</Button>
+                  ))}
+                </div>
+              )}
+              {pendingItems.length > 0 && (
+                <ul data-testid="pending-attachments" className="mb-2 flex flex-wrap items-center gap-1.5">
+                  {pendingItems.map((row) => (
+                    <li key={row.id} className="flex items-center gap-1 rounded-full border border-border bg-card px-2 py-1 text-caption">
+                      {row.kind === "image" && sessionId ? (
+                        <img
+                          src={`/api/sessions/${sessionId}/attachments/${encodeURIComponent(row.id)}`}
+                          alt=""
+                          className="size-5 rounded-full object-cover"
+                        />
+                      ) : (
+                        <Paperclip className="size-icon-xs text-muted-foreground" aria-hidden="true" />
+                      )}
+                      <span className="max-w-40 truncate">{row.name}</span>
+                      {row.degraded_reason ? (
+                        <span
+                          data-testid="attachment-degraded-reason"
+                          className="max-w-48 truncate rounded-full bg-pen-orange/10 px-1.5 text-caption text-pen-orange"
+                        >
+                          {row.degraded_reason}
+                        </span>
+                      ) : null}
+                      <TooltipButton label={t("attachmentsRemove")} variant="ghost" size="icon"
+                        onClick={() => void removeAttachment(row.id)} className="size-5 rounded-full">
+                        <X className="size-icon-xs" />
+                      </TooltipButton>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {/* No dropzone: the plus panel's file row opens the system picker at once. */}
+              <input
+                ref={fileInput}
+                type="file"
+                multiple
+                tabIndex={-1}
+                aria-hidden="true"
+                data-testid="attachment-input"
+                className="sr-only"
+                onChange={(event) => {
+                  const files = Array.from(event.currentTarget.files ?? []);
+                  event.currentTarget.value = "";
+                  void uploadAttachments(files);
+                }}
+              />
+            {/* The transient panels that open from the composer (context picker, slash, mention,
+                team, command preview) float above it, over the conversation, the way a menu opens
+                from its control: the conversation keeps its height while one is open. The wrapper
+                takes no clicks itself where a panel is closed. It is no taller than the room above
+                the composer, and scrolls when a panel is longer than that. Its padding is the room
+                a panel's shadow needs: without it the scroll box would cut the shadow off at the
+                panel's own edge. */}
+            <div className="pointer-events-none absolute -inset-x-10 bottom-[calc(100%-2.5rem)] z-20 max-h-[calc(100dvh-10rem)] overflow-y-auto px-10 pb-10 pt-10 [&>*]:pointer-events-auto"
+              style={panelRoom === null ? undefined : { maxHeight: panelRoom }}>
               <AddContextPanel
                 open={addOpen}
                 skills={skills}

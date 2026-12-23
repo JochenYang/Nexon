@@ -60,6 +60,8 @@ export interface TodoListProps {
   items: TodoItem[];
   /** Header text. Default: "To-dos" */
   title?: ReactNode;
+  /** Secondary header text, such as the step in progress; clipped with the title. */
+  summary?: ReactNode;
   /** Whether the list is expanded, for controlled use. */
   open?: boolean;
   /** Whether the list starts expanded when uncontrolled. Default: true */
@@ -68,14 +70,21 @@ export interface TodoListProps {
   onOpenChange?: (open: boolean) => void;
   /** Collapses the list once every task is completed. Default: true */
   collapseOnComplete?: boolean;
+  /** Reopens the list when finished work gets a new item. Default: true */
+  autoOpenOnNewWork?: boolean;
   /**
    * Which way the list opens: "down" under the header (default), or "up" above it, for a card
    * anchored at its bottom such as one sitting on the composer. Opening upward keeps the header
    * where it is and lets the list grow into the space above it.
    */
   direction?: "down" | "up";
-  /** Height in px before the task list scrolls. Default: 248 */
-  maxHeight?: number;
+  /** Height cap before the task list scrolls: pixels or any CSS length. Default: 248 */
+  maxHeight?: number | string;
+  /**
+   * With direction "up", expanding floats the list above the header over the surrounding content
+   * instead of growing the header's own layout box; the collapsed header keeps its place and size.
+   */
+  expandOverlay?: boolean;
   /** Override any built-in string. `{completed}` and `{total}` fill `progress`. */
   labels?: Partial<TodoListMessages>;
   /** Classes merged onto the root element. */
@@ -225,11 +234,14 @@ function TodoStatusIcon({
 export function TodoList({
   items,
   title,
+  summary,
   open,
   defaultOpen = true,
   onOpenChange,
   collapseOnComplete = true,
+  autoOpenOnNewWork = true,
   maxHeight = 248,
+  expandOverlay = false,
   labels,
   className,
   direction = "down",
@@ -245,8 +257,10 @@ export function TodoList({
   const completed = items.filter((item) => item.status === "completed").length;
   const allComplete = items.length > 0 && completed === items.length;
   const itemCount = items.length;
-  // Reopens when finished work gets a new item; folds once everything is
-  // done, if asked to, including a list that mounts already complete.
+  const activeIndex = items.findIndex((item) => item.status === "in-progress");
+  const activeKey = activeIndex >= 0 ? items[activeIndex].id : "";
+  // Reopens when finished work gets a new item (when asked to); folds once everything is done,
+  // if asked to, including a list that mounts already complete.
   const [currentOpen, setOpen] = useStatusOpen({
     status: allComplete,
     initialStatus: false,
@@ -254,29 +268,197 @@ export function TodoList({
     defaultOpen,
     onOpenChange,
     decide: (wasComplete, isComplete) => {
-      if (wasComplete && !isComplete) return true;
+      if (autoOpenOnNewWork && wasComplete && !isComplete) return true;
       if (!wasComplete && isComplete && collapseOnComplete) return false;
       return undefined;
     },
   });
 
+  // Keep the step being worked on in view: an opened or updated list scrolls to the active row
+  // when it is outside the visible slice, and otherwise leaves the reader's own scroll alone.
   useLayoutEffect(() => {
     const viewport = viewportRef.current;
-    if (!viewport || itemCount === 0) return;
+    if (!viewport || !currentOpen || itemCount === 0) return;
 
     const frame = requestAnimationFrame(() => {
-      if (viewport.scrollHeight <= viewport.clientHeight) return;
+      const active = viewport.querySelector<HTMLElement>('[data-active="true"]');
+      if (!active) return;
+      const view = viewport.getBoundingClientRect();
+      const row = active.getBoundingClientRect();
+      if (row.top >= view.top && row.bottom <= view.bottom) return;
+      const target = viewport.scrollTop + (row.top - view.top) - (view.height - row.height) / 2;
       if (typeof viewport.scrollTo === "function") {
-        viewport.scrollTo({
-          top: viewport.scrollHeight,
-          behavior: reduce ? "auto" : "smooth",
-        });
+        viewport.scrollTo({ top: Math.max(0, target), behavior: reduce ? "auto" : "smooth" });
       } else {
-        viewport.scrollTop = viewport.scrollHeight;
+        viewport.scrollTop = Math.max(0, target);
       }
     });
     return () => cancelAnimationFrame(frame);
-  }, [itemCount, reduce]);
+  }, [itemCount, activeKey, currentOpen, reduce]);
+
+  const header = (
+    <button
+      id={triggerId}
+      type="button"
+      aria-expanded={currentOpen}
+      aria-controls={contentId}
+      onClick={() => setOpen(!currentOpen)}
+      className="group flex h-11 w-full items-center gap-2.5 rounded-2xl px-3.5 text-start outline-none  "
+    >
+      <TodoHeaderIcon complete={allComplete} />
+      <h3 className="min-w-0 flex-1 truncate text-sm font-medium text-foreground/90">
+        {title ?? t("title")}
+        {summary ? <span className="ml-1.5 text-xs font-normal text-muted-foreground">· {summary}</span> : null}
+      </h3>
+      <span
+        className={cn(
+          "shrink-0 text-xs font-medium tabular-nums text-muted-foreground",
+          allComplete && "text-emerald-600 dark:text-emerald-400",
+        )}
+      >
+        <span className="sr-only">
+          {t("progress", { completed, total: items.length })}
+        </span>
+        <span aria-hidden="true" className="inline-flex">
+          <ActionSwapRollText value={String(completed)}>
+            {formatNumber(completed, locale)}
+          </ActionSwapRollText>
+          <span>/</span>
+          <span>{formatNumber(items.length, locale)}</span>
+        </span>
+      </span>
+      {/* Local patch: every disclosure in Nexon points along its row when closed and down when
+          open. The library turns a closed one down and an open one up. */}
+      <motion.span
+        aria-hidden="true"
+        animate={{ rotate: currentOpen ? 90 : 0 }}
+        transition={reduce ? { duration: 0 } : SPRING_SWAP}
+        className="text-muted-foreground/50 transition-colors group-hover:text-muted-foreground"
+      >
+        <ChevronRight className="size-3.5" />
+      </motion.span>
+    </button>
+  );
+
+  const list = (
+    /* The list leaves the layout at once when folding (popLayout) and
+       fades under the rising edge; opening, it fades in as the edge drops. */
+    <AnimatePresence initial={false} mode="popLayout">
+    {currentOpen ? (
+    <motion.div
+      key="list"
+      id={contentId}
+      role="region"
+      aria-labelledby={triggerId}
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1, transition: { duration: 0.2, ease: EASE_OUT } }}
+      exit={{ opacity: 0, transition: { duration: 0.14, ease: EASE_OUT } }}
+      className="w-full"
+    >
+      <div
+        ref={viewportRef}
+        className={cn("scrollbar-visible overflow-y-auto px-2", upward ? "pt-2" : "pb-2")}
+        style={{ maxHeight }}
+      >
+        {items.length ? (
+          <ol aria-live="polite" className="space-y-0">
+          <AnimatePresence initial={false} mode="popLayout">
+            {items.map((item) => {
+              const status = item.status ?? "pending";
+              return (
+                <motion.li
+                  layout="position"
+                  key={item.id}
+                  initial={reduce ? { opacity: 1 } : { opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={reduce ? { opacity: 0 } : { opacity: 0, y: -3 }}
+                  transition={
+                    reduce
+                      ? { duration: 0 }
+                      : {
+                          opacity: { duration: 0.18, ease: EASE_OUT },
+                          y: SPRING_LAYOUT,
+                          layout: SPRING_LAYOUT,
+                        }
+                  }
+                  data-active={status === "in-progress" ? "true" : undefined}
+                  className="flex min-h-9 items-center gap-2.5 rounded-xl px-1.5 py-1"
+                >
+                  <TodoStatusIcon status={status} progress={item.progress} />
+                  <span className="sr-only">{t(STATUS_MESSAGE[status])}: </span>
+                  <span
+                    className={cn(
+                      "min-w-0 flex-1 truncate text-sm leading-5",
+                      status === "pending" && "text-muted-foreground/65",
+                      status === "in-progress" && "text-foreground",
+                      status === "completed" && "text-muted-foreground/60",
+                      status === "cancelled" && "text-muted-foreground/55",
+                    )}
+                  >
+                    <span className="relative inline-block max-w-full">
+                      {item.title}
+                      <motion.span
+                        aria-hidden="true"
+                        initial={false}
+                        animate={{
+                          scaleX: status === "completed" ? 1 : 0,
+                          opacity: status === "completed" ? 1 : 0,
+                        }}
+                        transition={
+                          reduce
+                            ? { duration: 0 }
+                            : { duration: 0.28, ease: EASE_OUT, delay: 0.06 }
+                        }
+                        className="absolute inset-x-0 top-1/2 h-px origin-left bg-current rtl:origin-right"
+                      />
+                    </span>
+                  </span>
+                  {item.detail ? (
+                    <span className="shrink-0 text-sm text-muted-foreground/55">
+                      {item.detail}
+                    </span>
+                  ) : null}
+                </motion.li>
+              );
+            })}
+          </AnimatePresence>
+          </ol>
+        ) : (
+          <p className="px-1.5 py-2 text-sm text-muted-foreground">
+            {t("empty")}
+          </p>
+        )}
+      </div>
+    </motion.div>
+    ) : null}
+    </AnimatePresence>
+  );
+
+  if (expandOverlay && upward) {
+    // The collapsed card stays in flow at its header height; opening floats the card upward over
+    // the conversation (covering it, as an overlay) without moving the composer or squeezing the
+    // thread. A 46px placeholder keeps the strip's layout box the same while the card is open.
+    return (
+      <div role="region" aria-label={t("label")} className={cn("relative w-full", className)}>
+        {currentOpen ? (
+          <>
+            <div aria-hidden="true" className="h-[46px] w-full" />
+            <motion.div
+              initial={reduce ? { opacity: 0 } : { opacity: 0, y: 6, scale: 0.98 }}
+              animate={reduce ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }}
+              transition={reduce ? { duration: 0 } : { duration: 0.2, ease: EASE_OUT }}
+              className="absolute inset-x-0 bottom-0 z-30 overflow-hidden rounded-2xl border border-border bg-background shadow-elevation-high"
+            >
+              {list}
+              {header}
+            </motion.div>
+          </>
+        ) : (
+          <div className="rounded-2xl border border-border bg-background">{header}</div>
+        )}
+      </div>
+    );
+  }
 
   return (
     // The card's moving edge glides as the list folds or opens, instead of the old fold that
@@ -289,137 +471,8 @@ export function TodoList({
       contentClassName={cn(upward && "flex flex-col-reverse")}
       className={cn("w-full", className)}
     >
-      <button
-        id={triggerId}
-        type="button"
-        aria-expanded={currentOpen}
-        aria-controls={contentId}
-        onClick={() => setOpen(!currentOpen)}
-        className="group flex h-11 w-full items-center gap-2.5 rounded-2xl px-3.5 text-start outline-none  "
-      >
-        <TodoHeaderIcon complete={allComplete} />
-        <h3 className="min-w-0 flex-1 truncate text-sm font-medium text-foreground/90">
-          {title ?? t("title")}
-        </h3>
-        <span
-          className={cn(
-            "shrink-0 text-xs font-medium tabular-nums text-muted-foreground",
-            allComplete && "text-emerald-600 dark:text-emerald-400",
-          )}
-        >
-          <span className="sr-only">
-            {t("progress", { completed, total: items.length })}
-          </span>
-          <span aria-hidden="true" className="inline-flex">
-            <ActionSwapRollText value={String(completed)}>
-              {formatNumber(completed, locale)}
-            </ActionSwapRollText>
-            <span>/</span>
-            <span>{formatNumber(items.length, locale)}</span>
-          </span>
-        </span>
-        {/* Local patch: every disclosure in Nexon points along its row when closed and down when
-            open. The library turns a closed one down and an open one up. */}
-        <motion.span
-          aria-hidden="true"
-          animate={{ rotate: currentOpen ? 90 : 0 }}
-          transition={reduce ? { duration: 0 } : SPRING_SWAP}
-          className="text-muted-foreground/50 transition-colors group-hover:text-muted-foreground"
-        >
-          <ChevronRight className="size-3.5" />
-        </motion.span>
-      </button>
-
-      {/* The list leaves the layout at once when folding (popLayout) and
-          fades under the rising edge; opening, it fades in as the edge drops. */}
-      <AnimatePresence initial={false} mode="popLayout">
-      {currentOpen ? (
-      <motion.div
-        key="list"
-        id={contentId}
-        role="region"
-        aria-labelledby={triggerId}
-        initial={{ opacity: 0 }}
-        animate={{ opacity: 1, transition: { duration: 0.2, ease: EASE_OUT } }}
-        exit={{ opacity: 0, transition: { duration: 0.14, ease: EASE_OUT } }}
-        className="w-full"
-      >
-        <div
-          ref={viewportRef}
-          className={cn("scrollbar-hide overflow-y-auto px-2", upward ? "pt-2" : "pb-2")}
-          style={{ maxHeight }}
-        >
-          {items.length ? (
-            <ol aria-live="polite" className="space-y-0">
-            <AnimatePresence initial={false} mode="popLayout">
-              {items.map((item) => {
-                const status = item.status ?? "pending";
-                return (
-                  <motion.li
-                    layout="position"
-                    key={item.id}
-                    initial={reduce ? { opacity: 1 } : { opacity: 0, y: 6 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={reduce ? { opacity: 0 } : { opacity: 0, y: -3 }}
-                    transition={
-                      reduce
-                        ? { duration: 0 }
-                        : {
-                            opacity: { duration: 0.18, ease: EASE_OUT },
-                            y: SPRING_LAYOUT,
-                            layout: SPRING_LAYOUT,
-                          }
-                    }
-                    className="flex min-h-9 items-center gap-2.5 rounded-xl px-1.5 py-1"
-                  >
-                    <TodoStatusIcon status={status} progress={item.progress} />
-                    <span className="sr-only">{t(STATUS_MESSAGE[status])}: </span>
-                    <span
-                      className={cn(
-                        "min-w-0 flex-1 truncate text-sm leading-5",
-                        status === "pending" && "text-muted-foreground/65",
-                        status === "in-progress" && "text-foreground",
-                        status === "completed" && "text-muted-foreground/60",
-                        status === "cancelled" && "text-muted-foreground/55",
-                      )}
-                    >
-                      <span className="relative inline-block max-w-full">
-                        {item.title}
-                        <motion.span
-                          aria-hidden="true"
-                          initial={false}
-                          animate={{
-                            scaleX: status === "completed" ? 1 : 0,
-                            opacity: status === "completed" ? 1 : 0,
-                          }}
-                          transition={
-                            reduce
-                              ? { duration: 0 }
-                              : { duration: 0.28, ease: EASE_OUT, delay: 0.06 }
-                          }
-                          className="absolute inset-x-0 top-1/2 h-px origin-left bg-current rtl:origin-right"
-                        />
-                      </span>
-                    </span>
-                    {item.detail ? (
-                      <span className="shrink-0 text-sm text-muted-foreground/55">
-                        {item.detail}
-                      </span>
-                    ) : null}
-                  </motion.li>
-                );
-              })}
-            </AnimatePresence>
-            </ol>
-          ) : (
-            <p className="px-1.5 py-2 text-sm text-muted-foreground">
-              {t("empty")}
-            </p>
-          )}
-        </div>
-      </motion.div>
-      ) : null}
-      </AnimatePresence>
+      {header}
+      {list}
     </ClipResizeFrame>
   );
 }
