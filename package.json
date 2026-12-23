@@ -1,6 +1,6 @@
 {
   "name": "nexon",
-  "version": "1.9.0",
+  "version": "1.10.0",
   "description": "A personal agent workbench: autonomous execution, steered by you.",
   "type": "module",
   "license": "MIT",
