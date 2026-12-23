@@ -678,8 +678,10 @@ export function SelectContent({ className, children }: SelectContentProps) {
       // inside the panel instead of growing past the window; the bar is
       // hidden, as on the other scrolling lists in the library.
       className={cn(
-        // The same soft shadow as the menus, so floating lists read as one family.
-        "absolute left-0 right-0 z-20 overflow-y-auto overscroll-contain border border-border bg-background shadow-[0_8px_24px_-8px_rgb(0_0_0/0.16)]",
+        // The same soft shadow as the menus, so floating lists read as one family. The panel sits
+        // above stacked fields: a following combobox trigger uses z-20, and painting below it
+        // would slice the open options across the next row's control.
+        "absolute left-0 right-0 z-30 overflow-y-auto overscroll-contain border border-border bg-background shadow-[0_8px_24px_-8px_rgb(0_0_0/0.16)]",
         "[-ms-overflow-style:none] scrollbar-none [&::-webkit-scrollbar]:hidden",
         isTop ? "bottom-full" : "top-full",
         className,

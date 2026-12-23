@@ -59,6 +59,13 @@ export interface ReplyLoopGuardOptions {
   maxDurationMs?: number;
   /** Off means nothing is watched and nothing is cut; the setting behind it is the person's. */
   enabled?: boolean;
+  /**
+   * Whether periods and question marks end a unit as well as newlines. True for prose channels;
+   * tool arguments are JSON text, where periods sit inside file names, versions and numbers
+   * (for example `kernel-0.3.0-rc.4-upgrade.md`), so splitting there breaks one large edit into
+   * a few repeating shards and mistakes a legitimate table for a loop.
+   */
+  sentenceBoundaries?: boolean;
 }
 
 export interface ReplyLoopGuards {
@@ -73,8 +80,13 @@ export function createReplyLoopGuards(options: ReplyLoopGuardOptions = {}): Repl
     content: new ReplyLoopGuard(options),
     reasoning: new ReplyLoopGuard(options),
     // Writing a file streams its whole body as one tool argument, so this channel's byte ceiling
-    // is the one that must never cut legitimate work short.
-    tools: new ReplyLoopGuard({ ...options, maxBytes: options.maxBytes ?? DEFAULT_MAX_TOOL_BYTES }),
+    // is the one that must never cut legitimate work short. Tool arguments are JSON: only real
+    // newlines split units, never the periods inside paths, versions and numbers.
+    tools: new ReplyLoopGuard({
+      ...options,
+      maxBytes: options.maxBytes ?? DEFAULT_MAX_TOOL_BYTES,
+      sentenceBoundaries: false,
+    }),
   };
 }
 
@@ -107,6 +119,7 @@ export class ReplyLoopGuard {
   private readonly maxBytes: number;
   private readonly maxDurationMs: number;
   private readonly enabled: boolean;
+  private readonly sentenceBoundaries: boolean;
   private readonly startedAt = Date.now();
   private totalBytes = 0;
   private lastText = "";
@@ -126,6 +139,7 @@ export class ReplyLoopGuard {
     this.maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
     this.maxDurationMs = options.maxDurationMs ?? DEFAULT_MAX_DURATION_MS;
     this.enabled = options.enabled !== false;
+    this.sentenceBoundaries = options.sentenceBoundaries !== false;
   }
 
   get isLoop(): boolean {
@@ -192,7 +206,7 @@ export class ReplyLoopGuard {
         if (text[index + 1] === "\n") return index + 2;
         return index + 1;
       }
-      if (ch === "." || ch === "!" || ch === "?" || ch === "。" || ch === "！" || ch === "？") {
+      if (this.sentenceBoundaries && (ch === "." || ch === "!" || ch === "?" || ch === "。" || ch === "！" || ch === "？")) {
         return index + 1;
       }
     }

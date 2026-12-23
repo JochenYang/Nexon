@@ -260,6 +260,23 @@ test("A1: a long answer and a large tool argument are not mistaken for a loop", 
   assert.equal(guards.tools.finish().loop, false);
 });
 
+test("A1: periods inside a large edit argument's file names do not look like a loop", () => {
+  const guards = createReplyLoopGuards();
+  const rows = Array.from({ length: 80 }, (_, index) =>
+    `| [kernel-0.${index % 3}.0-rc.4-upgrade.md](kernel-0.${index % 3}.0-rc.4-upgrade.md) | note ${index % 4} |`);
+  const args = JSON.stringify({
+    path: "docs/plans/README.md",
+    edits: [{ oldText: "", newText: rows.join("\n") }],
+  });
+  assert.ok(args.length > 4_000, "the edit is a real file body");
+  let verdict = { loop: false, sample: [] as string[] };
+  for (let at = 0; at < args.length; at += 23) {
+    verdict = guards.tools.push(args.slice(at, at + 23));
+    assert.equal(verdict.loop, false, `edit argument at ${at} is not a loop`);
+  }
+  assert.equal(guards.tools.finish().loop, false);
+});
+
 test("A1: output that never repeats is bounded by a ceiling above any real reply", () => {
   const incrementing = new ReplyLoopGuard();
   let hit = false;

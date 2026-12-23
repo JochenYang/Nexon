@@ -10,7 +10,7 @@ import { decideBuiltinTool, hasBuiltinVerdict, isReadOnlyToolCall } from "../src
 import type { Provider } from "../src/provider.js";
 import { SessionStore, trustFolder } from "../src/session.js";
 import { builtinToolDefinitions, isBuiltinTool } from "../src/tools/index.js";
-import { runUpdateSteps } from "../src/tools/steps.js";
+import { runUpdateSteps, stepCheckReminder, UPDATE_STEPS_CHECK_EVERY } from "../src/tools/steps.js";
 import type { ChatMessage, Config, ModelReply } from "../src/types.js";
 import { isControllerCall } from "./fixtures/naming.js";
 
@@ -30,6 +30,14 @@ function toolReply(id: string, steps: unknown): ModelReply {
   return {
     content: null,
     toolCalls: [{ id, name: "update_steps", arguments: { steps } }],
+    usage,
+  };
+}
+
+function readReply(id: string): ModelReply {
+  return {
+    content: null,
+    toolCalls: [{ id, name: "read", arguments: { path: "note.txt" } }],
     usage,
   };
 }
@@ -294,6 +302,69 @@ test("a resumed session restores a plan that came from update_steps", async () =
     } finally {
       resumed.close();
     }
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("stepCheckReminder names only unfinished work and stays bounded", () => {
+  const open = [
+    { id: "0", title: "Read the code", status: "in-progress" },
+    { id: "1", title: "Fix the bug", status: "pending" },
+    { id: "2", title: "Run the tests", status: "completed" },
+    { id: "3", title: "Drop the old path", status: "cancelled" },
+  ] as const;
+  const note = stepCheckReminder(open, UPDATE_STEPS_CHECK_EVERY);
+  assert.match(note, /\[nexon\] step check:/);
+  assert.match(note, /8 tool calls since the last update_steps/);
+  assert.match(note, /2 of 4 steps are unfinished/);
+  assert.match(note, /\[~\] Read the code/);
+  assert.match(note, /\[x\] Run the tests/);
+  assert.match(note, /call update_steps with the full list/);
+  assert.equal(stepCheckReminder([
+    { id: "0", title: "Done", status: "completed" },
+    { id: "1", title: "Skipped", status: "cancelled" },
+  ], 8), "", "a finished list never needs a reminder");
+  assert.ok(stepCheckReminder(
+    Array.from({ length: 24 }, (_, index) => ({ id: String(index), title: `Step ${index} ${"x".repeat(30)}`, status: "pending" })),
+    8,
+  ).length < 700, "a long list is trimmed to one bounded note");
+});
+
+test("a stale open checklist gets one harness step check per eight tool calls, reset by update_steps", async () => {
+  const f = fixture([
+    toolReply("steps-1", [
+      { title: "Read the code", status: "in_progress" },
+      { title: "Fix the bug", status: "pending" },
+    ]),
+    ...Array.from({ length: 5 }, (_, index) => readReply(`early-${index + 1}`)),
+    toolReply("steps-2", [
+      { title: "Read the code", status: "done" },
+      { title: "Fix the bug", status: "in_progress" },
+    ]),
+    ...Array.from({ length: 7 }, (_, index) => readReply(`after-${index + 1}`)),
+    readReply("after-8"),
+    textReply("done"),
+  ]);
+  try {
+    fs.writeFileSync(path.join(f.dir, "work", "note.txt"), "hello\n", "utf8");
+    await turn(f, "fix the bug");
+    const items = f.controller.agent.transcript.get();
+    const resultOf = (id: string): string => {
+      const message = items.find((item) => item.role === "tool" && item.tool_call_id === id);
+      assert.ok(message, `tool result ${id} is in the transcript`);
+      return typeof message.content === "string" ? message.content : JSON.stringify(message.content);
+    };
+    for (let index = 1; index <= 5; index += 1) {
+      assert.doesNotMatch(resultOf(`early-${index}`), /\[nexon\] step check/, `early-${index} is before the threshold`);
+    }
+    for (let index = 1; index <= 7; index += 1) {
+      assert.doesNotMatch(resultOf(`after-${index}`), /\[nexon\] step check/, `after-${index} follows a fresh update_steps`);
+    }
+    assert.match(resultOf("after-8"), /\[nexon\] step check:/);
+    assert.match(resultOf("after-8"), /8 tool calls since the last update_steps/);
+    assert.match(resultOf("after-8"), /\[~\] Fix the bug/);
+    assert.match(resultOf("early-1"), /hello/);
   } finally {
     cleanup(f);
   }

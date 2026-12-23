@@ -21,6 +21,8 @@ export const TODO_MAX_ITEMS = 50;
 export const TODO_TITLE_MAX = 200;
 /** The hard ceiling one call may carry; the guidance asks for far fewer (see the tool description). */
 export const UPDATE_STEPS_MAX_ITEMS = 24;
+/** Tool calls without an update before the harness reminds the model that its checklist is stale. */
+export const UPDATE_STEPS_CHECK_EVERY = 8;
 
 const UPDATE_STEP_STATUSES = ["pending", "in_progress", "done", "skipped", "failed"] as const;
 
@@ -40,7 +42,8 @@ export const UPDATE_STEPS_TOOL = {
       + "- Mark the step you are working on \"in_progress\"; the rest are \"pending\", \"done\", \"skipped\" or \"failed\". When you work on several steps at once (for example, parallel subagents), mark each of them \"in_progress\".\n"
       + "- Call it in parallel with the first tool call of a step, so it adds no extra turn: once at the start (first step in_progress), then each time you move on (mark the finished step done and the next one in_progress in the same call).\n"
       + "- When the last step is finished, call it once more with every step done before writing your final reply.\n"
-      + "- Each time you mark a step done, tell the user in one or two sentences what you did and what comes next, in your message alongside that call.\n\n"
+      + "- Each time you mark a step done, tell the user in one or two sentences what you did and what comes next, in your message alongside that call.\n"
+      + "- A tool result that includes a `[nexon] step check` note means this list is overdue: call update_steps with the full list alongside your next tool call.\n\n"
       + "Titles:\n"
       + "- Short and imperative (2-6 words), in plain words the user would use, e.g. \"Merge branch into main\".\n"
       + "- No numbers, IDs or labels from your plan (\"0.1\", \"Step 2:\", \"P0\"), and no code identifiers unless the user named them.",
@@ -168,4 +171,24 @@ export function runUpdateSteps(raw: unknown): UpdateStepsOutcome {
     text: `[update_steps] updated ${steps.length} step${steps.length === 1 ? "" : "s"}: ${parts.join(", ")}.`,
     steps,
   };
+}
+
+/** Whether a checklist still has work the model has not finished or dropped. */
+export function hasOpenSteps(todos: readonly TodoItem[]): boolean {
+  return todos.some((step) => step.status === "pending" || step.status === "in-progress");
+}
+
+/**
+ * The harness note appended to a tool result when the model has gone a while without updating a
+ * still-open checklist. It carries the current list so acting on it needs no extra lookup, and
+ * stays one bounded line so stale checks never bloat a tool result.
+ */
+export function stepCheckReminder(todos: readonly TodoItem[], toolCalls: number): string {
+  const open = todos.filter((step) => step.status === "pending" || step.status === "in-progress");
+  if (open.length === 0) return "";
+  const mark = (step: TodoItem): string =>
+    step.status === "completed" ? "[x]" : step.status === "in-progress" ? "[~]" : step.status === "cancelled" ? "[-]" : "[ ]";
+  const list = todos.map((step) => `${mark(step)} ${step.title}`).join(" · ");
+  const shown = list.length > 480 ? `${list.slice(0, 480)}…` : list;
+  return `[nexon] step check: ${toolCalls} tool calls since the last update_steps; ${open.length} of ${todos.length} ${todos.length === 1 ? "step is" : "steps are"} unfinished: ${shown}. If a step ended, call update_steps with the full list (mark it done, next step in_progress) alongside your next tool call.`;
 }

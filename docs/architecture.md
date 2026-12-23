@@ -35,7 +35,10 @@ format lives in [plugins.md](plugins.md).
   status `pending`, `in_progress`, `done`, `skipped` or `failed`), replaces the previous list and
   maps onto the session todo statuses so the page's TodoList updates as the tool runs, not only
   after the reply. A large request is planned by phase rather than by every edit, and a list near
-  the ceiling drops finished phases instead of refusing the update. It is read-only and allowed in
+  the ceiling drops finished phases instead of refusing the update. When an open list goes 8
+  top-level tool calls without an `update_steps` call, the next tool result carries a bounded
+  `[nexon] step check` note with the current checklist; a successful update, a finished list or a
+  new turn resets the count. It is read-only and allowed in
   every permission mode. The legacy assistant `todo` fence still parses for older transcripts;
   resume and retract recompute the plan from successful `update_steps` results (or legacy fences).
 - `src/tools/native-search.ts` — optional native engines behind the same tools: a bundled,
@@ -152,7 +155,10 @@ application path as the `file_opener_custom_app` setting, and the service valida
 and launches it directly (argument array; `open -a` for macOS `.app` bundles, no shell
 concatenation). Clearing the setting returns to the system default.
 `default_mode` in Settings is persisted as `settings.json` and injected into new session records;
-the blank-page composer mirrors it until the person manually changes the mode.
+the blank-page composer mirrors it until the person manually changes the mode. The mode chosen on
+the blank page is written once when a new conversation is created; later messages and interrupted
+turns do not write the page's mode state back, so a conversation keeps the mode it was started or
+switched with.
 Every persisted setting is described once in `src/settings-schema.ts` (key, kind, enum/range,
 default, project-override rule, JSON Schema export); the session key set and the generic settings
 route derive from it. A trusted folder's `.nexon/settings.json` may override the overridable keys
@@ -286,10 +292,11 @@ conversation and never push the composer up or shrink the thread. Persistent sta
 belong to the conversation — the goal bar, the approved-plan bar, the step list and queued
 messages — sit above the composer in normal flow and take their own height, so they never cover
 the running status line or the last messages. The step list starts folded to its header (progress
-and the step in progress) and keeps that header's height in flow; expanding on click floats the
-card upward over the conversation (not squeezing the thread or moving the composer) within a height
-cap of `min(224px, 32dvh)`, with a visible scrollbar and the active step scrolled into view; it
-folds again when every step is done or after switching conversations.
+and the step in progress) and keeps that header's height in flow; expanding on click grows the same
+card upward from the status bar into the conversation, without changing layout height or adding a
+separate shadowed layer, within a height cap of `min(224px, 32dvh)`, with a visible scrollbar and
+the active step scrolled into view; it folds again when every step is done or after switching
+conversations.
 
 Every turn that changed files ends with a change card: each file opens to a line-by-line diff. In
 a Git repository the card lists what differs from the last commit; in a folder without Git it
@@ -593,8 +600,10 @@ the model's own edit of its context was malformed, the harness returns to the la
 provider accepted — once per message — and the reply that follows says what went wrong.
 
 A reply that goes round in circles is cut rather than streamed to the end. Reply text, reasoning
-text and tool-call arguments each have their own guard, fed the same way: text is cut into line
-and sentence units, and a window of the last 256 units holding at most 16 distinct ones is a
+text and tool-call arguments each have their own guard, fed the same way: prose is cut into line
+and sentence units, while tool arguments are JSON and split only on newlines so periods inside
+file names, versions and numbers (`kernel-0.3.0-rc.4-upgrade.md`) do not fragment a large edit;
+a window of the last 256 units holding at most 16 distinct ones is a
 loop, as are three long unbroken runs with few distinct words, and the last units repeating one
 period three times in a row — however many distinct units that cycle holds. Output that never
 repeats at all (a counter that keeps counting) is bounded by a ceiling far above any real reply:
@@ -682,10 +691,14 @@ preferences (mode, task notices, sound) live on the separate **Notifications** s
 window and awaits service shutdown (with a force-exit deadline), so Electron and the local
 service exit cleanly even after a notice was shown.
 
-A completion notice does not mark its task consumed: only reading the output explicitly, or a
-foreground hand-over, writes that latch, and the latch is persisted, so a notice is delivered at
-most once even across a restart. A task the person stopped never wakes the conversation again; its
-notice stays undelivered and the panel says so. Notices are rate-limited per conversation and a
+A completion notice does not mark its task consumed: only reading a finished task's output
+explicitly, or a foreground hand-over, writes that latch (peeking at a still-running task's log
+does not), and the latch is persisted, so a notice is delivered at most once even across a
+restart. A task the person stopped never wakes the conversation again; its notice stays owed
+without a panel badge. The panel marks a notice neutral "pending" only when it is still owed
+(`notified === false` with neither `delivered` nor a user stop) and no longer duplicates the
+tasks already drawn as cards in the unified background-work list. Notices are rate-limited per
+conversation and a
 failed delivery retries and then cools down; undelivered notices are kept on disk, so a restart
 does not lose them. Session state carries `tasks { running, undelivered, confirming }`: right
 after a turn ends `confirming` is set, and the panel says it is still confirming instead of

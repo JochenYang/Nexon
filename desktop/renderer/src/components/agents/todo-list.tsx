@@ -81,8 +81,9 @@ export interface TodoListProps {
   /** Height cap before the task list scrolls: pixels or any CSS length. Default: 248 */
   maxHeight?: number | string;
   /**
-   * With direction "up", expanding floats the list above the header over the surrounding content
-   * instead of growing the header's own layout box; the collapsed header keeps its place and size.
+   * With direction "up", expanding opens the list upward from the header over the surrounding
+   * content instead of changing the header's layout box; the header remains the status bar in
+   * place, and the list joins it above it as one card while the conversation keeps its height.
    */
   expandOverlay?: boolean;
   /** Override any built-in string. `{completed}` and `{total}` fill `progress`. */
@@ -340,6 +341,83 @@ export function TodoList({
     </button>
   );
 
+  const listBody = (
+    <div
+      ref={viewportRef}
+      className={cn("scrollbar-visible overflow-y-auto px-2", upward ? "pt-2" : "pb-2")}
+      style={{ maxHeight }}
+    >
+      {items.length ? (
+        <ol aria-live="polite" className="space-y-0">
+        <AnimatePresence initial={false} mode="popLayout">
+          {items.map((item) => {
+            const status = item.status ?? "pending";
+            return (
+              <motion.li
+                layout="position"
+                key={item.id}
+                initial={reduce ? { opacity: 1 } : { opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={reduce ? { opacity: 0 } : { opacity: 0, y: -3 }}
+                transition={
+                  reduce
+                    ? { duration: 0 }
+                    : {
+                        opacity: { duration: 0.18, ease: EASE_OUT },
+                        y: SPRING_LAYOUT,
+                        layout: SPRING_LAYOUT,
+                      }
+                }
+                data-active={status === "in-progress" ? "true" : undefined}
+                className="flex min-h-9 items-center gap-2.5 rounded-xl px-1.5 py-1"
+              >
+                <TodoStatusIcon status={status} progress={item.progress} />
+                <span className="sr-only">{t(STATUS_MESSAGE[status])}: </span>
+                <span
+                  className={cn(
+                    "min-w-0 flex-1 truncate text-sm leading-5",
+                    status === "pending" && "text-muted-foreground/65",
+                    status === "in-progress" && "text-foreground",
+                    status === "completed" && "text-muted-foreground/60",
+                    status === "cancelled" && "text-muted-foreground/55",
+                  )}
+                >
+                  <span className="relative inline-block max-w-full">
+                    {item.title}
+                    <motion.span
+                      aria-hidden="true"
+                      initial={false}
+                      animate={{
+                        scaleX: status === "completed" ? 1 : 0,
+                        opacity: status === "completed" ? 1 : 0,
+                      }}
+                      transition={
+                        reduce
+                          ? { duration: 0 }
+                          : { duration: 0.28, ease: EASE_OUT, delay: 0.06 }
+                      }
+                      className="absolute inset-x-0 top-1/2 h-px origin-left bg-current rtl:origin-right"
+                    />
+                  </span>
+                </span>
+                {item.detail ? (
+                  <span className="shrink-0 text-sm text-muted-foreground/55">
+                    {item.detail}
+                  </span>
+                ) : null}
+              </motion.li>
+            );
+          })}
+        </AnimatePresence>
+        </ol>
+      ) : (
+        <p className="px-1.5 py-2 text-sm text-muted-foreground">
+          {t("empty")}
+        </p>
+      )}
+    </div>
+  );
+
   const list = (
     /* The list leaves the layout at once when folding (popLayout) and
        fades under the rising edge; opening, it fades in as the edge drops. */
@@ -355,112 +433,13 @@ export function TodoList({
       exit={{ opacity: 0, transition: { duration: 0.14, ease: EASE_OUT } }}
       className="w-full"
     >
-      <div
-        ref={viewportRef}
-        className={cn("scrollbar-visible overflow-y-auto px-2", upward ? "pt-2" : "pb-2")}
-        style={{ maxHeight }}
-      >
-        {items.length ? (
-          <ol aria-live="polite" className="space-y-0">
-          <AnimatePresence initial={false} mode="popLayout">
-            {items.map((item) => {
-              const status = item.status ?? "pending";
-              return (
-                <motion.li
-                  layout="position"
-                  key={item.id}
-                  initial={reduce ? { opacity: 1 } : { opacity: 0, y: 6 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={reduce ? { opacity: 0 } : { opacity: 0, y: -3 }}
-                  transition={
-                    reduce
-                      ? { duration: 0 }
-                      : {
-                          opacity: { duration: 0.18, ease: EASE_OUT },
-                          y: SPRING_LAYOUT,
-                          layout: SPRING_LAYOUT,
-                        }
-                  }
-                  data-active={status === "in-progress" ? "true" : undefined}
-                  className="flex min-h-9 items-center gap-2.5 rounded-xl px-1.5 py-1"
-                >
-                  <TodoStatusIcon status={status} progress={item.progress} />
-                  <span className="sr-only">{t(STATUS_MESSAGE[status])}: </span>
-                  <span
-                    className={cn(
-                      "min-w-0 flex-1 truncate text-sm leading-5",
-                      status === "pending" && "text-muted-foreground/65",
-                      status === "in-progress" && "text-foreground",
-                      status === "completed" && "text-muted-foreground/60",
-                      status === "cancelled" && "text-muted-foreground/55",
-                    )}
-                  >
-                    <span className="relative inline-block max-w-full">
-                      {item.title}
-                      <motion.span
-                        aria-hidden="true"
-                        initial={false}
-                        animate={{
-                          scaleX: status === "completed" ? 1 : 0,
-                          opacity: status === "completed" ? 1 : 0,
-                        }}
-                        transition={
-                          reduce
-                            ? { duration: 0 }
-                            : { duration: 0.28, ease: EASE_OUT, delay: 0.06 }
-                        }
-                        className="absolute inset-x-0 top-1/2 h-px origin-left bg-current rtl:origin-right"
-                      />
-                    </span>
-                  </span>
-                  {item.detail ? (
-                    <span className="shrink-0 text-sm text-muted-foreground/55">
-                      {item.detail}
-                    </span>
-                  ) : null}
-                </motion.li>
-              );
-            })}
-          </AnimatePresence>
-          </ol>
-        ) : (
-          <p className="px-1.5 py-2 text-sm text-muted-foreground">
-            {t("empty")}
-          </p>
-        )}
-      </div>
+      {listBody}
     </motion.div>
     ) : null}
     </AnimatePresence>
   );
 
-  if (expandOverlay && upward) {
-    // The collapsed card stays in flow at its header height; opening floats the card upward over
-    // the conversation (covering it, as an overlay) without moving the composer or squeezing the
-    // thread. A 46px placeholder keeps the strip's layout box the same while the card is open.
-    return (
-      <div role="region" aria-label={t("label")} className={cn("relative w-full", className)}>
-        {currentOpen ? (
-          <>
-            <div aria-hidden="true" className="h-[46px] w-full" />
-            <motion.div
-              initial={reduce ? { opacity: 0 } : { opacity: 0, y: 6, scale: 0.98 }}
-              animate={reduce ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }}
-              transition={reduce ? { duration: 0 } : { duration: 0.2, ease: EASE_OUT }}
-              className="absolute inset-x-0 bottom-0 z-30 overflow-hidden rounded-2xl border border-border bg-background shadow-elevation-high"
-            >
-              {list}
-              {header}
-            </motion.div>
-          </>
-        ) : (
-          <div className="rounded-2xl border border-border bg-background">{header}</div>
-        )}
-      </div>
-    );
-  }
-
-  return (
+  const card = (
     // The card's moving edge glides as the list folds or opens, instead of the old fold that
     // snapped the edge once it finished: the bottom edge by default, the top edge for a card
     // anchored at its bottom, where the list opens above the header and the header stays put.
@@ -475,4 +454,37 @@ export function TodoList({
       {list}
     </ClipResizeFrame>
   );
+
+  if (expandOverlay && upward) {
+    // The whole card stays anchored to the status bar's bottom edge; the 46px placeholder keeps
+    // the strip's own layout box unchanged. The list is always mounted and its grid row glides
+    // between 0fr and 1fr, so the card's top edge grows straight up out of the status bar with
+    // no fade or clip jump that could flash the text, and no separate surface or shadow.
+    return (
+      <div className={cn("relative w-full", className)}>
+        <div
+          role="region"
+          aria-label={t("label")}
+          data-testid="todo-overlay"
+          className="absolute inset-x-0 bottom-0 z-30 overflow-hidden rounded-2xl border border-border bg-background"
+        >
+          <div
+            id={contentId}
+            aria-hidden={!currentOpen}
+            className="grid overflow-hidden"
+            style={{
+              gridTemplateRows: currentOpen ? "1fr" : "0fr",
+              transition: reduce ? "none" : "grid-template-rows 0.3s cubic-bezier(0.22, 1, 0.36, 1)",
+            }}
+          >
+            <div className="min-h-0 overflow-hidden">{listBody}</div>
+          </div>
+          {header}
+        </div>
+        <div aria-hidden="true" className="h-[46px] w-full" />
+      </div>
+    );
+  }
+
+  return card;
 }

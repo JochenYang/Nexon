@@ -78,7 +78,8 @@ import {
 } from "./tools/index.js";
 import { SSH_EXEC_TOOL, SSH_READ_TOOL, SSH_WRITE_TOOL } from "./tools/ssh.js";
 import {
-  TODO_MAX_ITEMS, TODO_STATUSES, TODO_TITLE_MAX, isUpdateStepsAppliedText, runUpdateSteps, type TodoItem,
+  TODO_MAX_ITEMS, TODO_STATUSES, TODO_TITLE_MAX, UPDATE_STEPS_CHECK_EVERY, hasOpenSteps,
+  isUpdateStepsAppliedText, runUpdateSteps, stepCheckReminder, type TodoItem,
 } from "./tools/steps.js";
 export type { TodoItem } from "./tools/steps.js";
 import { classifyToolFailure, runToolPipeline } from "./harness-contracts.js";
@@ -1158,6 +1159,8 @@ export class Agent {
   private toolsCache: { key: string; value: unknown[] } | null = null;
   /** The plan as of the last applied `update_steps` call or legacy ```todo block. */
   private currentTodos: TodoItem[] = [];
+  /** Top-level tool calls since the model last updated a still-open checklist. */
+  private toolCallsSinceStepUpdate = 0;
   /** The session's permission mode, asked at turn time; defaults to a mode that is not plan. */
   private readonly permissionMode: () => string;
   /** Whether the current plan-mode turn changed the plan block and called `present_plan`. */
@@ -2656,6 +2659,33 @@ export class Agent {
     this.currentTodos = todos;
     this.observe("todo", { todos });
     return changed;
+  }
+
+  /**
+   * Count top-level tool calls against a still-open checklist. Once the model has gone a while
+   * without updating it, the next tool result carries the current list and a reminder so the
+   * checklist does not stay frozen at its first step through a long chain of calls. Updating
+   * the list, finishing it, or emptying it resets the count.
+   */
+  private noteStepProgress(tc: ToolCall, result: ChatMessage): ChatMessage {
+    const text = chatContentText(result.content);
+    if (tc.name === "update_steps") {
+      if (isUpdateStepsAppliedText(text)) this.toolCallsSinceStepUpdate = 0;
+      return result;
+    }
+    if (!hasOpenSteps(this.currentTodos)) {
+      this.toolCallsSinceStepUpdate = 0;
+      return result;
+    }
+    this.toolCallsSinceStepUpdate += 1;
+    if (this.toolCallsSinceStepUpdate < UPDATE_STEPS_CHECK_EVERY) return result;
+    const reminder = stepCheckReminder(this.currentTodos, this.toolCallsSinceStepUpdate);
+    this.toolCallsSinceStepUpdate = 0;
+    if (!reminder) return result;
+    const suffix = `\n\n${reminder}`;
+    if (typeof result.content === "string") return { ...result, content: result.content + suffix };
+    if (Array.isArray(result.content)) return { ...result, content: [...result.content, { type: "text", text: suffix }] };
+    return { ...result, content: suffix.trimStart() };
   }
 
   /** Whether the session is in plan mode right now. */
@@ -4169,8 +4199,10 @@ export class Agent {
       if (block) await this.backgroundTasks.wait(id, timeoutS * 1000, signal);
       const out = this.backgroundTasks.output(id);
       if (!out.ok || !out.task) return answer(out.text, false);
-      // The model read the output itself: that consumes the completion, so no notice is owed later.
-      this.backgroundTasks.consume(id);
+      // Reading a finished task's output consumes its completion, so no notice is owed. Reading
+      // a still-running task only peeks at its log: the task may finish later with more to say,
+      // and its completion notice must still arrive. `wait` consumes when the task really ends.
+      if (out.task.status !== "running") this.backgroundTasks.consume(id);
       const t = out.task;
       return answer(`[task] ${t.id} · ${t.status}${t.exitCode !== undefined ? ` (exit ${t.exitCode})` : ""} · ${t.description}\nlog: ${t.logPath}\n${out.text}`, true);
     }
@@ -5980,7 +6012,7 @@ export class Agent {
     this.transcript.save();
     this.clearInjectionBaseline();
     this.currentTodos = [];
-    this.recentFiles = [];
+    this.toolCallsSinceStepUpdate = 0;
     this.changedFiles = [];
     this.loadedTools.clear();
     this.persistLoadedTools();
@@ -6069,6 +6101,7 @@ export class Agent {
     // stop or silence this one. What was seen stays seen (command shapes are per session).
     this.progress.reset();
     this.activeSkillReminder = null;
+    this.toolCallsSinceStepUpdate = 0;
     this.meta.emptyReplies = 0;
     this.planChangedThisTurn = false;
     this.presentPlanCalledThisTurn = false;
@@ -6740,15 +6773,17 @@ export class Agent {
           ? String(tc.arguments?.command ?? "")
           : describeToolCall(tc.name, tc.arguments ?? {});
         const runOne = async (tc: ToolCall): Promise<ChatMessage> => {
+          let result: ChatMessage;
           try {
-            return await this.executeTool(tc, controller.signal);
+            result = await this.executeTool(tc, controller.signal);
           } catch (err) {
             // One tool's unexpected exception is that tool's failure, not the end of the turn.
-            return {
+            result = {
               role: "tool", tool_call_id: tc.id,
               content: `[nexon] tool failed: ${err instanceof Error ? err.message : String(err)}`,
             };
           }
+          return this.noteStepProgress(tc, result);
         };
         const parallel = reply.toolCalls.length > 1 && reply.toolCalls.every((tc) => this.runsConcurrently(tc));
         if (parallel) {

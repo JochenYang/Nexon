@@ -347,7 +347,7 @@ const PHASE_LABEL = {
  * It keeps the clock to itself on purpose: only this line changes four times a second, and the
  * whole workbench around it has no reason to repaint with it.
  */
-function TurnProgress({ items, activeStep }: { items: Item[]; activeStep?: string }) {
+function TurnProgress({ items }: { items: Item[] }) {
   const { t } = useI18n();
   const phase = turnPhase(items);
   const from = phaseStart(items, phase);
@@ -356,10 +356,9 @@ function TurnProgress({ items, activeStep }: { items: Item[]; activeStep?: strin
   // A question that waits for the person is its own status: the card says what is asked, and a
   // line under it repeating that the turn is waiting adds nothing.
   if (phase === "approval") return null;
-  const label = activeStep && phase !== "compacting" ? `${t(PHASE_LABEL[phase])} · ${activeStep}` : t(PHASE_LABEL[phase]);
   return (
     <div className="flex h-7 items-center text-muted-foreground">
-      <AgentProgress label={label} elapsedText={durationText(seconds, t)} running={false} />
+      <AgentProgress label={t(PHASE_LABEL[phase])} elapsedText={durationText(seconds, t)} running={false} />
     </div>
   );
 }
@@ -1567,6 +1566,18 @@ function Workbench({ settings, changeSetting, setSettings }: {
         }
         setDraftModel(null);
       }
+      // The permission mode chosen on the blank page belongs to the new conversation: it is
+      // written once here, never again with every later message (a stale page state must not be
+      // able to overwrite the mode a conversation already runs with).
+      try {
+        await api.config(made.id, "mode", mode);
+      } catch (failure) {
+        showToast({
+          title: t("mode"),
+          description: failure instanceof Error ? failure.message : String(failure),
+          status: "error",
+        });
+      }
       location.hash = made.id;
       setSessionId(made.id);
       setNextCwd(undefined);
@@ -1584,7 +1595,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
       });
       return null;
     }
-  }, [draftCwd, draftModel, session, sessionId, worktreeMode, draftSshId, loadOverview, showToast, t]);
+  }, [draftCwd, draftModel, session, sessionId, mode, worktreeMode, draftSshId, loadOverview, showToast, t]);
 
   /**
    * A new task starts on the blank page with the logo, as the app does when it opens, in the folder
@@ -1652,7 +1663,6 @@ function Workbench({ settings, changeSetting, setSettings }: {
       setSuggestions([]);
     }
     try {
-      await api.config(id, "mode", mode);
       const answer = await api.message(id, outbound, chosen);
       // The page thought nothing was running and drew the message at once; the service had a turn
       // running and queued it. It waits above the composer, so its row comes off the conversation
@@ -1680,7 +1690,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
     // while the request was on its way — a message queued, a title — must not be overwritten by
     // the state this call started with.
     setSession((current) => (current ? { ...current, busy: true } : current));
-  }, [sessionId, session, create, mode, pendingItems, runningMode, showToast, t, clearPrediction]);
+  }, [sessionId, session, create, pendingItems, runningMode, showToast, t, clearPrediction]);
 
   /** The plus panel's file row, and a picture pasted into the prompt: what comes back goes to the service. */
   const uploadAttachments = useCallback(async (files: File[]) => {
@@ -3763,13 +3773,7 @@ function Workbench({ settings, changeSetting, setSettings }: {
                 and says which of its states it is in — thinking, running a command, waiting for an
                 answer, writing the reply. */}
             {(busy || compacting) && (
-              <TurnProgress
-                items={items}
-                activeStep={(() => {
-                  const title = todoItems.find((row) => row.status === "in-progress")?.title;
-                  return typeof title === "string" ? title : undefined;
-                })()}
-              />
+              <TurnProgress items={items} />
             )}
           </MessageScroller>
 
@@ -3894,8 +3898,9 @@ function Workbench({ settings, changeSetting, setSettings }: {
               ) : null}
               {todoItems.length > 0 ? (
                 <div className="mb-2 w-full" data-testid="todo-strip" key={sessionId ?? "draft"}>
-                  {/* Collapsed by default so the thread keeps its room; expanding stays bounded and
-                      scrolls to the step in progress, and the switch back to a session starts folded. */}
+                  {/* Collapsed by default so the thread keeps its room; expanding grows the same
+                      card upward from the status bar over the thread and stays bounded, scrolling
+                      to the step in progress without changing layout height. */}
                   <TodoList
                     items={todoItems}
                     direction="up"

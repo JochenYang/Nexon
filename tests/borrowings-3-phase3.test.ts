@@ -381,6 +381,38 @@ test("C6: an automatic completion never writes the latch; only an explicit read 
   }
 });
 
+test("C6: reading a running task's output does not consume its completion notice", async () => {
+  const root = tmp("nexon-c6-peek-");
+  try {
+    const work = path.join(root, "work");
+    fs.mkdirSync(work, { recursive: true });
+    const manager = new BackgroundTaskManager({
+      sessionId: "s1", sessionDir: path.join(root, "session"), workdir: work,
+    });
+    const started = manager.start("node -e \"setInterval(() => {}, 1000)\"", "still running", {});
+    assert.equal(started.ok, true, started.text);
+    const id = started.task!.id;
+    assert.equal(manager.get(id)?.status, "running");
+    const provider = new RecordingProvider([
+      reply(null, [{ id: "t1", name: "task", arguments: { action: "output", task_id: id } }]),
+      reply("peeked"),
+    ]);
+    const agent = agentFor(root, provider, { tasks: manager });
+    assert.equal((await agent.run()).status, "done");
+    try {
+      assert.equal(manager.get(id)?.status, "running", "the peek did not wait for the task");
+      assert.equal(manager.get(id)!.delivered, undefined, "peeking a running task must not consume its notice");
+    } finally {
+      await manager.stop(id, "model").catch(() => undefined);
+    }
+    assert.equal(manager.get(id)!.notified, false, "the completion still owes a notice");
+    assert.ok(manager.undelivered().some((row) => row.id === id));
+    manager.shutdown();
+  } finally {
+    cleanup(root);
+  }
+});
+
 test("C6: a task the person stopped never wakes the session, and its notice stays undelivered", async () => {
   const root = tmp("nexon-c6-stopped-");
   try {

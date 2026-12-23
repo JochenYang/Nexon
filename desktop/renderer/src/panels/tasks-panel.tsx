@@ -8,6 +8,7 @@
 
 import { useEffect, useState } from "react";
 import { api, type BackgroundTaskRow, type BackgroundWorkResponse, type CoordinatorTaskRow } from "../api";
+import { taskNoticePending } from "@/lib/task-notices";
 import { Button } from "@/components/motion/button";
 import { PanelEmpty } from "./shared";
 import { usePanelStrings } from "./use-panel-strings";
@@ -133,6 +134,12 @@ export function TasksPanel({ sessionId, confirming = false }: { sessionId: strin
 
   if (!loaded) return null;
   const workItems = work?.items ?? [];
+  // The unified work list covers workers and sub-agents; the conversation's own background
+  // commands are drawn as their own cards below, so leave them out here instead of listing every
+  // task twice.
+  const taskIds = new Set(rows.map((row) => row.id));
+  const otherWork = workItems.filter((item) => !(item.kind === "task" && taskIds.has(item.id)));
+  const showStopAll = rows.some((row) => row.status === "running") || otherWork.some((item) => item.stoppable);
   // A turn that just ended may still be registering what it started, so an empty list is not yet
   // an answer: the barrier says so instead of showing "no task".
   if (rows.length === 0 && workItems.length === 0 && delegated.length === 0) {
@@ -248,13 +255,13 @@ export function TasksPanel({ sessionId, confirming = false }: { sessionId: strin
           </ul>
         </div>
       ) : null}
-      {workItems.length > 0 ? (
+      {otherWork.length > 0 ? (
         <div data-testid="background-work" className="mb-1 rounded-md border border-border bg-muted/20 p-1.5">
           <div className="flex items-center justify-between gap-2 px-1 pb-1">
             <span className="text-caption font-medium text-foreground">
-              {t("taskUnifiedTitle")} · {work?.counts.total ?? workItems.length}
+              {t("taskUnifiedTitle")} · {otherWork.length}
             </span>
-            {workItems.some((item) => item.stoppable) ? (
+            {rows.length === 0 && showStopAll ? (
               <Button
                 variant="secondary"
                 size="sm"
@@ -267,7 +274,7 @@ export function TasksPanel({ sessionId, confirming = false }: { sessionId: strin
             ) : null}
           </div>
           <ul className="flex flex-col gap-1">
-            {workItems.map((item) => (
+            {otherWork.map((item) => (
               <li
                 key={`${item.kind}:${item.id}`}
                 data-testid="background-work-row"
@@ -300,10 +307,32 @@ export function TasksPanel({ sessionId, confirming = false }: { sessionId: strin
           </ul>
         </div>
       ) : null}
+      {rows.length > 0 ? (
+        <div className="flex items-center justify-between gap-2 px-1 pb-1 pt-0.5">
+          <span className="text-caption font-medium text-foreground">
+            {t("tasks")} · {rows.length}
+          </span>
+          {showStopAll ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              data-testid="background-stop-all"
+              disabled={stopping}
+              onClick={() => void stopAll()}
+            >
+              {t("taskStopAll")}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
       {rows.map((row) => {
         const open = openId === row.id;
         const duration = Math.max(0, Math.round(((row.endedAt ?? Date.now()) - row.startedAt) / 1000));
         const status = t(statusKey(row.status) as never);
+        // A notice is only owed when the model neither read the output itself nor took it in a
+        // foreground wait; a task the person stopped is never announced. Owed notices are pending
+        // until the current turn frees the conversation, not lost.
+        const noticePending = taskNoticePending(row);
         return (
           <div key={row.id} data-testid="task-row" data-status={row.status} className="rounded-md border border-border">
             <div className="flex items-center gap-2 px-2 py-1.5">
@@ -315,13 +344,11 @@ export function TasksPanel({ sessionId, confirming = false }: { sessionId: strin
               >
                 <span className="block truncate text-body text-foreground">{row.description || row.command}</span>
                 <span className="block truncate text-caption text-tertiary">
-                  {row.id} · {status}{row.exitCode !== undefined ? ` · ${t("taskExit", { code: row.exitCode })}` : ""} · {duration}s
+                  {row.id} · {status}{row.exitCode !== undefined && row.exitCode !== 0 ? ` · ${t("taskExit", { code: row.exitCode })}` : ""} · {duration}s
                 </span>
               </button>
-              {/* A task that ended without its notice reaching the conversation says so here, so a
-                  notice nobody was told about is never mistaken for one that was delivered. */}
-              {row.status !== "running" && row.notified === false ? (
-                <span data-testid="task-undelivered" className="shrink-0 text-caption text-pen-pink">{t("taskUndelivered")}</span>
+              {noticePending ? (
+                <span data-testid="task-undelivered" className="shrink-0 text-caption text-tertiary">{t("taskUndelivered")}</span>
               ) : null}
               {row.status === "running" ? (
                 <Button

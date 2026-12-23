@@ -11,13 +11,25 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 #### Fixed
 - 待办条、目标条、已批准计划条和排队消息条改为在输入框上方占据自身高度，不再浮在会话之上遮住运行状态行和最后的消息；待办展开时向上占用自己的空间。
-- 待办条默认折叠为一行（显示进度与当前进行的步骤）并保持该高度；点击展开时卡片向上浮在会话区上方（不挤压消息区、不移动输入框），高度上限 `min(224px, 32dvh)`，带可见滚动条并自动滚到进行中的步骤；全部完成或切换会话后自动收起。
+- 待办条默认折叠为一行（显示进度与当前进行的步骤）并保持该高度；点击展开时同一张卡片从状态条位置向上生长到会话区（不改变布局高度、不挤压消息区，也不另起带阴影的浮层窗口），高度上限 `min(224px, 32dvh)`，带可见滚动条并自动滚到进行中的步骤；全部完成或切换会话后自动收起。展开用 `grid-template-rows` 高度过渡且列表常驻，不再叠加淡入或重新挂载文字，消除展开瞬间的文字闪烁。
+- 运行状态行只显示阶段与耗时，不再重复待办条已显示的当前步骤，避免同一标题在状态行和待办条上叠成两行。
+- 外观设置里的下拉菜单（如「代码字号」）打开时不再被下一行的字体选择控件盖住：下拉面板层级提高到后续控件之上。
+- 后台任务面板不再把已读取输出的任务误标为「通知未送达」：只有真正欠通知的任务显示中性「待通知」；读取运行中任务的日志不再提前消费完成通知；统一工作列表不再重复列出任务卡片，任务区新增标题和「全部停止」，成功退出不再显示 `退出码 0`。
+- 循环守卫在工具参数通道只在换行处切分，不再把文件路径、版本号中的句点当作句子边界，修复大型 `edit` 参数被误判为重复回复而中止且无法继续发送消息的问题。
+- 权限模式不再在每次发送消息时由页面状态写回会话，只在新会话创建时写入一次，修复插话或后续消息把「完全访问」覆盖回默认「自主模式」的问题。
+- `update_steps` 保留的未完成清单连续 8 次工具调用未更新时，下一次工具结果附带当前清单与 `step check` 提醒，更新待办后计数重置，避免长工具链中待办一直停在初始步骤。
 
 ### English
 
 #### Fixed
 - The step list, goal bar, approved-plan bar and queued messages now take their own height above the composer instead of floating over the conversation and covering the running status line and the last messages; the step list still expands upward in its own space.
-- The step list starts folded to one line (progress and the step in progress) and keeps that height; expanding floats the card upward over the conversation without squeezing the thread or moving the composer, capped at `min(224px, 32dvh)` with a visible scrollbar that scrolls to the active step, and it folds again when all steps complete or after switching conversations.
+- The step list starts folded to one line (progress and the step in progress) and keeps that height; expanding grows the same card upward from the status bar into the conversation without changing layout height or squeezing the thread and without a separate shadowed floating layer, capped at `min(224px, 32dvh)` with a visible scrollbar that scrolls to the active step, and it folds again when all steps complete or after switching conversations. Expansion uses a `grid-template-rows` height transition with the list kept mounted, with no extra fade or remount, so the text no longer flashes on open.
+- The running status line now shows only the phase and elapsed time, not the current step already shown by the todo strip, so the same title no longer appears twice in a row.
+- A select dropdown in Appearance settings (such as Code font size) is no longer painted under the next row's font picker: the dropdown panel now sits above following controls.
+- The background-tasks panel no longer labels tasks whose output was already read as "notice not delivered": only tasks that still owe a notice show a neutral "notice pending"; reading a running task's log no longer consumes its completion notice; the unified work list no longer repeats task cards, the task section has a title and "Stop all", and a clean exit no longer shows `exit 0`.
+- The reply loop guard now splits tool arguments only on newlines, not on periods inside file names and versions, so a large `edit` argument is no longer mistaken for a repeated reply that stops the turn and blocks further messages.
+- The permission mode is written once when a new conversation is created instead of being rewritten from page state on every message, so an interrupted turn or later message no longer overwrites Full access with the default Autonomous mode.
+- When an open `update_steps` checklist goes 8 tool calls without an update, the next tool result carries the current checklist and a `step check` reminder; updates reset the count, so a long tool chain no longer leaves the checklist stuck at its first step.
 
 ## [2.0.2] - 2026-12-23
 
