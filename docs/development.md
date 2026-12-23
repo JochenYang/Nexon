@@ -192,9 +192,10 @@ incrementing a segment past 9 rolls it to 0 and carries 1 to the left (`1.0.9 â†
 | Beta pre-release (`X.Y.Z-beta.N`) | `-beta.1` â†’ `-beta.2` | `npm run version:bump -- preminor --pre beta` / `prerelease` |
 | Auto-infer from `CHANGELOG.md` `## [Unreleased]` | Mapped from groups above | `npm run version:bump -- auto` |
 
-`9.9.9` has no next version; every core segment must stay a single digit. `1.10.0` (2026-12-23)
-was published before this rule was restored and is treated as a legacy mistake; the corrected
-release is `2.0.0`.
+`9.9.9` has no next version; every core segment must stay a single digit. `minor` may jump by
+passing an explicit higher target when a release is a larger feature step (for example `1.2.0`).
+`1.10.0` (2026-12-23) was published before this rule was restored and is treated as a legacy
+mistake; the corrected release is `2.0.0`.
 
 `npm run version:bump -- <target>` updates `package.json`, `desktop/package.json` and
 `desktop/renderer/package.json` together, rejects downgrades, and promotes non-empty

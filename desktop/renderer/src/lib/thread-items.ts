@@ -10,7 +10,7 @@ import type { FileDiffLine } from "@/components/agents/file-diff";
 import type { TodoItem as TodoRow } from "@/components/agents/todo-list";
 import type { AskCardAnswer, AskCardQuestion } from "@/components/agents/ask-card";
 import type { UiEvent } from "../api";
-import { endsThought, liveAssistantIndex, openReasoningIndex, settleLiveAssistant } from "./conversation/adapter";
+import { endsThought, liveAssistantIndex, openReasoningIndex, settleLiveAssistant, streamReasoningIndex } from "./conversation/adapter";
 import { toolRowIndex } from "./conversation/tool-rows";
 import { foldSubagentStart, subagentEnded, type SubagentRow } from "./subagents";
 import { sourcesOf, type TurnSource } from "./turn-sources";
@@ -449,8 +449,10 @@ export function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
     case "reasoning_delta": {
       // The thought arrives in pieces; they make one block where the thought happened. A steered
       // message drawn after the block does not take its pieces: the call in flight finishes first.
+      // A provider may also send a thought piece after some answer text; it joins the same call's
+      // thought block instead of opening a block that would split the answer around it.
       const delta = String(ev.delta ?? "");
-      const open = openReasoningIndex(items);
+      const open = streamReasoningIndex(items);
       if (open >= 0) {
         const row = items[open];
         if (row.kind === "reasoning") {
@@ -459,7 +461,10 @@ export function reduceEvent(items: Item[], ev: UiEvent, live = true): Item[] {
           return copy;
         }
       }
-      return [...items, { id: nextId("th"), kind: "reasoning", text: delta, at, streamStart: at, streamEnd: at }];
+      const row = { id: nextId("th"), kind: "reasoning" as const, text: delta, at, streamStart: at, streamEnd: at };
+      const answer = liveAssistantIndex(items);
+      if (answer >= 0) return [...items.slice(0, answer), row, ...items.slice(answer)];
+      return [...items, row];
     }
     case "reasoning":
       // A reload brings the thought whole, before the reply it preceded; the journal says when it

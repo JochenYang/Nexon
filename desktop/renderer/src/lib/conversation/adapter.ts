@@ -134,25 +134,56 @@ export interface StreamRow {
 }
 
 /**
- * Index of the live assistant block a streamed piece belongs to, or -1. A steered message the
- * person sent while the block was still being written is drawn after it; the block keeps
- * receiving its own text until the model call ends, so the interjection never splits the reply.
+ * A streamed model call can put thought and answer pieces in any order (a provider may emit a
+ * reasoning chunk after some answer text), and a steered message can sit inside the same stretch.
+ * The assistant and reasoning rows after the last other row form the current call's live block.
  */
-export function liveAssistantIndex<T extends StreamRow>(items: readonly T[]): number {
+export function streamSegmentStart<T extends StreamRow>(items: readonly T[]): number {
   for (let index = items.length - 1; index >= 0; index -= 1) {
     const item = items[index];
+    if (item.kind === "assistant" || item.kind === "reasoning") continue;
+    // A retry or media note can arrive while one call is still streaming; it does not end the
+    // call's answer or thought block.
+    if (item.kind === "note") continue;
     if (item.kind === "user" && item.steer === true) continue;
-    return item.kind === "assistant" && item.live === true ? index : -1;
+    return index + 1;
+  }
+  return 0;
+}
+
+/**
+ * Index of the live assistant block a streamed piece belongs to, or -1. A steered message the
+ * person sent while the block was still being written is drawn after it, and a thought that
+ * arrives between two answer pieces does not end the answer: both stay in the same block until
+ * the model call ends.
+ */
+export function liveAssistantIndex<T extends StreamRow>(items: readonly T[]): number {
+  const start = streamSegmentStart(items);
+  for (let index = items.length - 1; index >= start; index -= 1) {
+    const item = items[index];
+    if (item.kind === "assistant" && item.live === true) return index;
   }
   return -1;
 }
 
-/** Index of the thought still being streamed, skipping steered message rows drawn after it. */
+/** Index of the thought still being streamed in the current call, or -1. */
 export function openReasoningIndex<T extends StreamRow>(items: readonly T[]): number {
-  for (let index = items.length - 1; index >= 0; index -= 1) {
+  const start = streamSegmentStart(items);
+  for (let index = items.length - 1; index >= start; index -= 1) {
     const item = items[index];
-    if (item.kind === "user" && item.steer === true) continue;
-    return item.kind === "reasoning" && item.endedAt === undefined ? index : -1;
+    if (item.kind === "reasoning" && item.endedAt === undefined) return index;
+  }
+  return -1;
+}
+
+/**
+ * Index of the current call's reasoning row, open or already ended, so a late piece of thought
+ * joins the thought already shown instead of opening a second block between answer pieces.
+ */
+export function streamReasoningIndex<T extends StreamRow>(items: readonly T[]): number {
+  const start = streamSegmentStart(items);
+  for (let index = items.length - 1; index >= start; index -= 1) {
+    if (items[index].kind === "reasoning") return index;
   }
   return -1;
 }

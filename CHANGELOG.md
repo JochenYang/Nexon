@@ -7,6 +7,16 @@ and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9
 
 ## [Unreleased]
 
+### 中文
+
+#### Fixed
+- 流式回复中思考片段与正文片段交错到达时，回复不再被拆成多段换行显示：同一模型调用内的思考与正文各自合并为一块，重试提示也不会截断正在输出的回答。
+
+### English
+
+#### Fixed
+- When streamed thought and answer pieces arrive interleaved, a reply is no longer split into separate line-broken blocks: thought and answer each stay one block per model call, and a retry note no longer cuts the streaming answer.
+
 ## [2.0.0] - 2026-12-23
 
 ### 中文

@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
-  endsThought, liveAssistantIndex, newTrack, openReasoningIndex, place, settleLiveAssistant,
+  endsThought, liveAssistantIndex, newTrack, openReasoningIndex, place, settleLiveAssistant, streamReasoningIndex,
   type StreamRow, type Track, type WireEvent,
 } from "../desktop/renderer/src/lib/conversation/adapter.js";
+import { reduceEvent } from "../desktop/renderer/src/lib/thread-items.js";
 
 /** Applies events in the order given and returns what each one was placed as. */
 function run(events: WireEvent[], start: Track = newTrack()) {
@@ -151,4 +152,56 @@ test("a steered message drawn after a streaming block does not split it; the mod
   assert.equal(openReasoningIndex([{ kind: "reasoning", endedAt: 5 }, { kind: "user", steer: true }]), -1);
   // An ordinary user row does not hide the live block behind it: scanning stops at the first non-steer row.
   assert.equal(liveAssistantIndex([{ kind: "assistant", live: true }, { kind: "user", steer: false }]), -1);
+});
+
+test("a thought piece arriving between answer pieces stays in the same call's blocks", () => {
+  const rows: StreamRow[] = [
+    { kind: "user", steer: false },
+    { kind: "reasoning", endedAt: 5 },
+    { kind: "assistant", live: true },
+  ];
+  assert.equal(liveAssistantIndex(rows), 2, "the live answer stays the target behind its ended thought");
+  assert.equal(openReasoningIndex(rows), -1, "the ended thought is not open");
+  assert.equal(streamReasoningIndex(rows), 1, "a late thought piece still joins the same call's thought block");
+  const nextCall: StreamRow[] = [...rows, { kind: "stats" }, { kind: "reasoning", endedAt: undefined }];
+  assert.equal(liveAssistantIndex(nextCall), -1, "a new call's rows do not join the old answer");
+  assert.equal(streamReasoningIndex(nextCall), 4, "the new call's thought is its own block");
+});
+
+test("interleaved thought and text pieces render as one thought block and one reply block", () => {
+  let rows = reduceEvent([], { type: "user", text: "go", at: 1 }, true);
+  rows = reduceEvent(rows, { type: "thinking", at: 2 }, true);
+  rows = reduceEvent(rows, { type: "reasoning_delta", delta: "first ", at: 2 }, true);
+  rows = reduceEvent(rows, { type: "text", delta: "我先确认知识库现状，", at: 3 }, true);
+  rows = reduceEvent(rows, { type: "reasoning_delta", delta: "second", at: 2 }, true);
+  rows = reduceEvent(rows, { type: "text", delta: "再读两篇笔记的原文。", at: 4 }, true);
+  rows = reduceEvent(rows, { type: "model_call", at: 5, usage: {} }, true);
+  const thoughts = rows.filter((row) => row.kind === "reasoning");
+  const answers = rows.filter((row) => row.kind === "assistant");
+  assert.equal(thoughts.length, 1, "one thought block for the call");
+  assert.equal((thoughts[0] as { text: string }).text, "first second");
+  assert.equal(answers.length, 1, "one reply block for the call");
+  assert.equal((answers[0] as { text: string }).text, "我先确认知识库现状，再读两篇笔记的原文。");
+  assert.equal((answers[0] as { live?: boolean }).live, false, "the model call settled the reply");
+  assert.ok(rows.indexOf(thoughts[0]) < rows.indexOf(answers[0]), "the thought stays above the answer");
+});
+
+test("a thought piece after answer text opens its thought block before the answer, not between pieces", () => {
+  let rows = reduceEvent([], { type: "user", text: "go", at: 1 }, true);
+  rows = reduceEvent(rows, { type: "text", delta: "Hello ", at: 2 }, true);
+  rows = reduceEvent(rows, { type: "reasoning_delta", delta: "late thought", at: 2 }, true);
+  rows = reduceEvent(rows, { type: "text", delta: "world", at: 3 }, true);
+  assert.deepEqual(rows.map((row) => row.kind), ["user", "reasoning", "assistant"]);
+  assert.equal((rows[2] as { text: string }).text, "Hello world");
+});
+
+test("a retry note between answer pieces does not split the same streamed reply", () => {
+  let rows = reduceEvent([], { type: "user", text: "go", at: 1 }, true);
+  rows = reduceEvent(rows, { type: "text", delta: "first half, ", at: 2 }, true);
+  rows = reduceEvent(rows, { type: "retry", reason: "stream_dropped", attempt: 1, maxRetries: 3, waitMs: 3000 }, true);
+  rows = reduceEvent(rows, { type: "text", delta: "second half.", at: 3 }, true);
+  const answers = rows.filter((row) => row.kind === "assistant");
+  assert.equal(answers.length, 1);
+  assert.equal((answers[0] as { text: string }).text, "first half, second half.");
+  assert.equal(rows.filter((row) => row.kind === "note").length, 1, "the retry note stays visible");
 });

@@ -7,7 +7,7 @@
 ## 1. 版本与产物
 
 - 版本单一来源：`package.json` 的 `version`（`desktop/package.json` 与 `desktop/renderer/package.json` 的版本与之保持一致，发版时一起改）。
-- 版本号规则：逐位十进制进位（`X.Y.Z` 每段单数字 0-9，遇 9 归 0 向前进 1：`1.0.9 → 1.1.0`、`1.9.0 → 2.0.0`、`1.9.9 → 2.0.0`，上限 `9.9.9`）；修订版递增 patch，功能版递增 minor，破坏性变更递增 major。
+- 版本号规则：逐位十进制进位（`X.Y.Z` 每段单数字 0-9，遇 9 归 0 向前进 1：`1.0.9 → 1.1.0`、`1.9.0 → 2.0.0`、`1.9.9 → 2.0.0`，上限 `9.9.9`）；修订版递增 patch，功能版递增 minor（可跳档），破坏性变更递增 major。
 - 通道：`stable` / `beta`。通道只影响更新源目录，不影响安装包内容。
 - 产物（Electron 39，`artifactName` 为 `${productName}-${version}-${os}-${arch}.${ext}`）：
   - Windows：`Nexon-<version>-win-x64.exe`（NSIS，自动更新只支持 NSIS）、`.exe.blockmap`（差分）、`Nexon-<version>-win-x64.zip`、`latest.yml` / `beta.yml`。

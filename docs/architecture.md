@@ -222,7 +222,11 @@ event into it, and the page only draws what the reducer returns. What a row mean
 testable without a window — `tests/borrowings-3-ui.test.ts` drives the reducer and checks the
 behaviour the page depends on (a refused terminal command stays as a denied card, a detected loop
 names what repeated, a write refused for an unread file says so, a person's messages fold into one
-row) — so a later change to the page cannot quietly change what a row says. The same module folds
+row) — so a later change to the page cannot quietly change what a row says. Streamed thought and
+reply pieces belong to the current model call's block even when they arrive interleaved (a
+reasoning chunk after answer text, or a retry note between pieces), so one reply stays one row and
+one thought stays one row; the stream-segment helpers live in
+`desktop/renderer/src/lib/conversation/adapter.ts`. The same module folds
 the notes that are not messages: a changed tool window, a compaction with the commands and dead
 ends it kept, and a tool result too large for the history, which keeps a receipt and can be read
 back in bounded pieces from the conversation.
