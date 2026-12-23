@@ -1478,6 +1478,11 @@ export interface Settings {
   font_scale?: "small" | "default" | "large" | null;
   /** Window-menu accelerators by action, saved by the shortcuts page. The kernel never reads it. */
   keybindings?: Record<string, string> | null;
+  /** Sidebar project/category folds, saved in NEXON_HOME because localStorage follows the changing service port. */
+  sidebar_fold?: {
+    collapsed?: string[];
+    categories?: { projects?: boolean; tasks?: boolean; dispatched?: boolean };
+  } | null;
   /** Which update feed to follow: the stable directory or the beta one. The kernel never reads it. */
   update_channel?: "stable" | "beta" | null;
   /** The update feed's base address, override for a mirror. Empty means the packaged feed. */

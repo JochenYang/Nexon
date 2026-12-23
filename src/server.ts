@@ -1750,6 +1750,7 @@ export class WebHub {
         keybindings: s.keybindings && typeof s.keybindings === "object" && !Array.isArray(s.keybindings)
           ? s.keybindings
           : {},
+        sidebar_fold: sanitizeSidebarFold(s.sidebar_fold),
         update_channel: s.update_channel === "beta" ? "beta" : "stable",
         update_url: typeof s.update_url === "string" ? s.update_url : "",
       },
@@ -2312,6 +2313,47 @@ function fontChoice(value: unknown, allowed: readonly string[], fallback: string
     return value;
   }
   return fallback;
+}
+
+const SIDEBAR_CATEGORY_KEYS = ["projects", "tasks", "dispatched"] as const;
+
+/** Keep a stored sidebar fold preference in its bounded shape; `null` means nothing is stored. */
+function sanitizeSidebarFold(value: unknown): {
+  collapsed: string[];
+  categories: { projects: boolean; tasks: boolean; dispatched: boolean };
+} | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  const collapsed = Array.isArray(raw.collapsed)
+    ? [...new Set(raw.collapsed.filter((k): k is string => typeof k === "string" && k.length > 0 && k.length <= 512))].slice(0, 512)
+    : [];
+  const cats = raw.categories && typeof raw.categories === "object" && !Array.isArray(raw.categories)
+    ? raw.categories as Record<string, unknown>
+    : {};
+  return {
+    collapsed,
+    categories: {
+      projects: cats.projects !== false,
+      tasks: cats.tasks === true,
+      dispatched: cats.dispatched !== false,
+    },
+  };
+}
+
+function isValidSidebarFoldInput(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const raw = value as Record<string, unknown>;
+  if (raw.collapsed !== undefined && (!Array.isArray(raw.collapsed)
+    || raw.collapsed.length > 512
+    || raw.collapsed.some((k) => typeof k !== "string" || k.length === 0 || k.length > 512))) return false;
+  if (raw.categories !== undefined) {
+    if (!raw.categories || typeof raw.categories !== "object" || Array.isArray(raw.categories)) return false;
+    for (const k of SIDEBAR_CATEGORY_KEYS) {
+      const v = (raw.categories as Record<string, unknown>)[k];
+      if (v !== undefined && typeof v !== "boolean") return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -3593,7 +3635,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       "tool_window_freeze", "compact_model", "tool_inline_limit",
       "media_max_image_bytes", "media_max_images_per_request", "media_max_request_body_bytes",
       "font_scale", "theme_preset", "message_width", "message_line_height", "code_font",
-      "code_font_size", "terminal_font", "reduce_motion", "density",
+      "code_font_size", "terminal_font", "reduce_motion", "density", "sidebar_fold",
       "keybindings", "update_channel", "update_url", "computer_enabled", "browser_enabled", "browser_backend", "developer_mode",
       "review_model", "review_provider", "review_mode", "review_every_steps", "proactive_advisor", "auto_review_approvals",
       "working_ledger",
@@ -3976,6 +4018,13 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       return json(res, 200, hub.settings());
     }
     if (!allowed.has(key)) return json(res, 400, { error: `${key} cannot be set here.` });
+    if (key === "sidebar_fold") {
+      if (value !== null && !isValidSidebarFoldInput(value)) {
+        return json(res, 400, { error: "sidebar_fold must be an object with string-array collapsed and boolean categories." });
+      }
+      saveSettings({ sidebar_fold: value === null ? null : sanitizeSidebarFold(value) }, hub.store.home);
+      return json(res, 200, hub.settings());
+    }
     // The saved defaults a new conversation starts from: bounded like a session's own pick, so an
     // unbounded or non-string value cannot be written into `settings.json` and sent upstream.
     if (key === "model" && value !== null && (typeof value !== "string" || !value.trim() || value.length > 200)) {

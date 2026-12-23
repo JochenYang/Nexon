@@ -36,8 +36,9 @@ format lives in [plugins.md](plugins.md).
   maps onto the session todo statuses so the page's TodoList updates as the tool runs, not only
   after the reply. A large request is planned by phase rather than by every edit, and a list near
   the ceiling drops finished phases instead of refusing the update. When an open list goes 8
-  top-level tool calls without an `update_steps` call, the next tool result carries a bounded
-  `[nexon] step check` note with the current checklist; a successful update, a finished list or a
+  top-level successful tool calls without an `update_steps` call, the next tool result carries a bounded
+  `[nexon] step check` note with the current checklist; failed or denied results never carry it,
+  and a successful update, a finished list, `syncTodos()` or a
   new turn resets the count. It is read-only and allowed in
   every permission mode. The legacy assistant `todo` fence still parses for older transcripts;
   resume and retract recompute the plan from successful `update_steps` results (or legacy fences).
@@ -191,7 +192,12 @@ without touching its folder. Pointing at a conversation shows a pin in front of 
 conversation moves to the front of its project, and a project with a pinned conversation moves to
 the front of the sidebar. Each conversation's menu has open, pin, rename, export as Markdown,
 archive and delete; delete asks for a second click within three seconds and moves the conversation
-to the trash rather than erasing it.
+to the trash rather than erasing it. Which projects (and which sidebar sections) are folded is
+saved in `sidebar_fold` in `NEXON_HOME/settings.json`, never in `localStorage` — the desktop window
+loads `http://127.0.0.1:<port>` on a fresh port each launch, so `localStorage` is a new origin every
+time. A folded project stays folded across restarts even when the conversation open at startup
+belongs to it; opening a conversation row explicitly from the sidebar (click, Enter or search)
+unfolds its project, and a restored or programmatically selected session does not.
 
 Text can be selected in the conversation and the terminal, where there is something to copy, and
 nowhere else.
@@ -600,12 +606,16 @@ the model's own edit of its context was malformed, the harness returns to the la
 provider accepted — once per message — and the reply that follows says what went wrong.
 
 A reply that goes round in circles is cut rather than streamed to the end. Reply text, reasoning
-text and tool-call arguments each have their own guard, fed the same way: prose is cut into line
-and sentence units, while tool arguments are JSON and split only on newlines so periods inside
-file names, versions and numbers (`kernel-0.3.0-rc.4-upgrade.md`) do not fragment a large edit;
-a window of the last 256 units holding at most 16 distinct ones is a
-loop, as are three long unbroken runs with few distinct words, and the last units repeating one
-period three times in a row — however many distinct units that cycle holds. Output that never
+text and tool-call arguments each have their own guard. Prose channels are cut into line and
+sentence units (with an incremental scan cursor so an unbroken run is never rescanned from its
+start): a window of the last 256 units holding at most 16 distinct ones is
+a loop, as are three long unbroken runs with few distinct words, and the last units repeating one
+period three times in a row — however many distinct units that cycle holds. Tool arguments are
+JSON, where file bodies legitimately repeat rows or objects and `\n` is two characters rather
+than a line break, so they are never judged by prose or chunk-internal repetition: providers
+close each tool call with `endCall()`, and a reply loops when 8 calls in a row carry identical
+arguments or 2–4 distinct calls repeat for 8 consecutive rounds. Cross-turn identical tool
+calls are the stall guard's job. Output that never
 repeats at all (a counter that keeps counting) is bounded by a ceiling far above any real reply:
 1 MB and ten minutes for text, 16 MB for a tool argument, so writing a large file is never
 mistaken for a loop. The cut emits one `loop_detected` event carrying the repeated units, which
@@ -694,9 +704,12 @@ service exit cleanly even after a notice was shown.
 A completion notice does not mark its task consumed: only reading a finished task's output
 explicitly, or a foreground hand-over, writes that latch (peeking at a still-running task's log
 does not), and the latch is persisted, so a notice is delivered at most once even across a
-restart. A task the person stopped never wakes the conversation again; its notice stays owed
-without a panel badge. The panel marks a notice neutral "pending" only when it is still owed
-(`notified === false` with neither `delivered` nor a user stop) and no longer duplicates the
+restart. A task the person stopped never wakes the conversation again, and owes no notice. One
+predicate `noticeOwed(record)` (in `src/tasks.ts`) defines what is owed: `status !== "running"`,
+`notified === false`, `delivered !== true` and `stopReason !== "stopped_by_user"`. The panel's
+badge, the bottom background-tasks status chip (`counts.undelivered`) and the notice pump all use
+it; `unread` results are counted separately in `unread` and never read as an undelivered notice.
+The panel also no longer duplicates the
 tasks already drawn as cards in the unified background-work list. Notices are rate-limited per
 conversation and a
 failed delivery retries and then cools down; undelivered notices are kept on disk, so a restart

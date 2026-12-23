@@ -75,6 +75,10 @@ import { TooltipButton } from "@/components/tooltip-button";
 import { useTouchCapable } from "@/lib/hooks/use-touch-capable";
 import { useLayoutSize } from "@/lib/layout";
 import { cn } from "@/lib/utils";
+import {
+  fromSavedFold, parseFoldStateText, toSavedFold,
+  type SavedSidebarFold, type SidebarFoldState,
+} from "@/lib/sidebar-fold";
 import { type Overview, type ProjectGroup, type SessionRow } from "./api";
 import { useI18n } from "./i18n";
 import { bridge } from "./TitleBar";
@@ -115,6 +119,10 @@ export interface SidebarProps {
   /** Renames a conversation. A rejected promise puts its old name back in the tree. */
   onRename: (id: string, title: string) => Promise<void>;
   onSettings: () => void;
+  /** Persisted fold choices from NEXON_HOME settings (independent of the changing service port). */
+  savedFold?: SavedSidebarFold | null;
+  /** Saves fold choices to NEXON_HOME settings. */
+  onFoldChange?: (value: Required<SavedSidebarFold>) => void;
 }
 
 /** The sidebar never shrinks below this: the tree's rows need their icon, label and menu to fit. */
@@ -127,54 +135,17 @@ const LEGACY_SIDEBAR_FOLD_KEY = "nexon.sidebar.v1";
 
 type SessionVisualStatus = "approval" | "running" | "error" | "idle";
 
-interface SidebarFoldState {
-  /** Projects explicitly folded by the user (`true` means collapsed; absent means expanded). */
-  collapsedProjects: Record<string, boolean>;
-  categories: { projects: boolean; tasks: boolean; dispatched: boolean };
-}
-
-function loadFoldState(): SidebarFoldState {
-  const extract = (rawText: string | null, tasksDefault: boolean): SidebarFoldState | null => {
-    if (!rawText) return null;
-    const raw = JSON.parse(rawText);
-    if (!raw || typeof raw !== "object") return null;
-    const record = raw as Record<string, unknown>;
-    const collapsedProjects: Record<string, boolean> = {};
-    if (record.collapsedProjects && typeof record.collapsedProjects === "object") {
-      for (const [k, v] of Object.entries(record.collapsedProjects as Record<string, unknown>)) {
-        if (v === true) collapsedProjects[k] = true;
-      }
-    }
-    const cats = (record.categories && typeof record.categories === "object")
-      ? (record.categories as Record<string, unknown>)
-      : {};
-    return {
-      collapsedProjects,
-      categories: {
-        projects: cats.projects !== false,
-        tasks: tasksDefault ? false : cats.tasks === true,
-        dispatched: cats.dispatched !== false,
-      },
-    };
-  };
+function loadLegacyFoldState(): SidebarFoldState {
   try {
     return (
-      extract(localStorage.getItem(SIDEBAR_FOLD_KEY), false)
-      ?? extract(localStorage.getItem(LEGACY_SIDEBAR_FOLD_KEY), true)
+      parseFoldStateText(localStorage.getItem(SIDEBAR_FOLD_KEY), false)
+      ?? parseFoldStateText(localStorage.getItem(LEGACY_SIDEBAR_FOLD_KEY), true)
       ?? { collapsedProjects: {}, categories: { projects: true, tasks: false, dispatched: true } }
     );
   } catch {
     // Ignore damaged local state and start with projects expanded and tasks collapsed.
   }
   return { collapsedProjects: {}, categories: { projects: true, tasks: false, dispatched: true } };
-}
-
-function saveFoldState(next: SidebarFoldState): void {
-  try {
-    localStorage.setItem(SIDEBAR_FOLD_KEY, JSON.stringify(next));
-  } catch {
-    // Ignore storage quota / privacy restrictions.
-  }
 }
 
 /** A project's row id, from the path the project is. */
@@ -378,6 +349,8 @@ export function Sidebar({
   onRemoveProject,
   onRename,
   onSettings,
+  savedFold,
+  onFoldChange,
 }: SidebarProps) {
   const { t } = useI18n();
   const canTouch = useTouchCapable();
@@ -446,28 +419,34 @@ export function Sidebar({
     return { projects, tasks, dispatched, tasksSummary: summarizeWorkspace(allTasks), parentOf, taskIds };
   }, [overview, needle, t]);
 
-  // Persistent fold state across reloads; newly seen workspaces default to expanded.
-  const [fold, setFold] = useState<SidebarFoldState>(loadFoldState);
+  // Persistent fold state lives in NEXON_HOME settings.json because the desktop window's
+  // origin changes with the service port on every start. The first localStorage value is only
+  // a one-time migration seed until the service's settings answer arrives.
+  const [fold, setFold] = useState<SidebarFoldState>(() => fromSavedFold(savedFold) ?? loadLegacyFoldState());
+  const userTouchedFold = useRef(false);
+  const onFoldChangeRef = useRef(onFoldChange);
+  onFoldChangeRef.current = onFoldChange;
+
+  useEffect(() => {
+    const fromServer = fromSavedFold(savedFold);
+    if (!fromServer || userTouchedFold.current) return;
+    setFold(fromServer);
+  }, [savedFold]);
+
   const updateFold = useCallback((mutate: (current: SidebarFoldState) => SidebarFoldState) => {
+    userTouchedFold.current = true;
     setFold((current) => {
       const next = mutate(current);
-      saveFoldState(next);
+      onFoldChangeRef.current?.(toSavedFold(next));
       return next;
     });
   }, []);
 
-  // Auto-expand the workspace (or tasks section) holding a newly opened session once, without
-  // overriding subsequent manual collapses by the user.
-  const lastAutoSession = useRef<string | null>(null);
-  useEffect(() => {
-    if (!sessionId) {
-      lastAutoSession.current = null;
-      return;
-    }
-    if (lastAutoSession.current === sessionId) return;
-    const parent = parentOf.get(sessionId);
+  // Reveal a conversation's section only when the person explicitly opens that row (never on
+  // startup session restore or passive `sessionId` changes), matching project-sidebar reveal rules.
+  const revealSessionRow = useCallback((id: string) => {
+    const parent = parentOf.get(id);
     if (parent) {
-      lastAutoSession.current = sessionId;
       updateFold((current) => {
         if (!current.collapsedProjects[parent] && current.categories.projects) return current;
         const nextCollapsed = { ...current.collapsedProjects };
@@ -480,20 +459,23 @@ export function Sidebar({
       });
       return;
     }
-    if (taskIds.has(sessionId)) {
-      lastAutoSession.current = sessionId;
+    if (taskIds.has(id)) {
       updateFold((current) => (current.categories.tasks
         ? current
         : { ...current, categories: { ...current.categories, tasks: true } }));
       return;
     }
-    if (dispatched.some((row) => row.id === sessionId)) {
-      lastAutoSession.current = sessionId;
+    if (dispatched.some((row) => row.id === id)) {
       updateFold((current) => (current.categories.dispatched
         ? current
         : { ...current, categories: { ...current.categories, dispatched: true } }));
     }
-  }, [sessionId, parentOf, taskIds, dispatched, updateFold]);
+  }, [parentOf, taskIds, dispatched, updateFold]);
+
+  const openSessionFromTree = useCallback((id: string) => {
+    revealSessionRow(id);
+    onOpen(id);
+  }, [revealSessionRow, onOpen]);
 
   const projectsOpen = fold.categories.projects || searching;
   const tasksOpen = fold.categories.tasks || searching;
@@ -688,7 +670,7 @@ export function Sidebar({
       if (node.kind === "project") {
         if (node.hasChildren) toggleProject(node.id);
       } else {
-        onOpen(node.id);
+        openSessionFromTree(node.id);
       }
       return;
     }
@@ -701,7 +683,7 @@ export function Sidebar({
       event.preventDefault();
       setMenuOpenId(node.id);
     }
-  }, [focusRow, isProjectOpen, onOpen, startRenaming, toggleProject, visibleNodes]);
+  }, [focusRow, isProjectOpen, openSessionFromTree, startRenaming, toggleProject, visibleNodes]);
 
   const widthAtDragStart = useRef(width);
   const limit = (next: number) => Math.round(Math.min(Math.max(MIN_SIDEBAR_WIDTH, next), Math.max(MIN_SIDEBAR_WIDTH, window.innerWidth - 420)));
@@ -735,7 +717,7 @@ export function Sidebar({
         else rowRefs.current.delete(row.id);
       }}
       onFocus={() => setFocusedId(row.id)}
-      onSelect={() => onOpen(row.id)}
+      onSelect={() => openSessionFromTree(row.id)}
       onKeyDown={(event) => handleTreeKeyDown(event, {
         id: row.id, kind: "session", parentId, hasChildren: false,
       })}
@@ -1064,7 +1046,7 @@ export function Sidebar({
                   <Button
                     variant="ghost"
                     size="sm"
-                    onClick={() => onOpen(hit.sessionId)}
+                    onClick={() => openSessionFromTree(hit.sessionId)}
                     className="h-auto w-full justify-start px-0 text-left text-caption"
                   >
                     <span className="truncate">{hit.title || t("newConversation")}</span>

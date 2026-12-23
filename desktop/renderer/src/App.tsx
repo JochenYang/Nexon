@@ -3375,6 +3375,12 @@ function Workbench({ settings, changeSetting, setSettings }: {
           }}
           onRename={renameFromTree}
           onSettings={() => setSettingsOpen(true)}
+          savedFold={settings.sidebar_fold as Parameters<typeof Sidebar>[0]["savedFold"]}
+          onFoldChange={(value) => {
+            // Optimistic update so a rapid fold-unfold sequence never races on server answers.
+            setSettings({ ...settings, sidebar_fold: value });
+            void api.saveSetting("sidebar_fold", value).catch(() => undefined);
+          }}
         />
 
         <main className="relative isolate flex min-w-0 flex-1 flex-col">

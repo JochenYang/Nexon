@@ -12,6 +12,77 @@ import {
   validateSettingValue,
 } from "../src/settings-schema.js";
 import { loadEffectiveSettings, projectSettingsPath, saveSettings, trustFolder } from "../src/session.js";
+import { SessionStore } from "../src/session.js";
+import { startServer } from "../src/server.js";
+import { parseFoldStateText } from "../desktop/renderer/src/lib/sidebar-fold.js";
+
+test("sidebar_fold persists in NEXON_HOME settings across service restarts on different ports, with validated input", async () => {
+  const home = tmp("nexon-sidebar-home-");
+  const work = tmp("nexon-sidebar-work-");
+  try {
+    const first = await startServer({ store: new SessionStore(home), mcp: false });
+    const token1 = new URL(first.url).searchParams.get("token")!;
+    const h1 = { Authorization: `Bearer ${token1}`, "Content-Type": "application/json" };
+    try {
+      // Bad shapes are refused and nothing is written.
+      for (const bad of [{ collapsed: "not-an-array" }, { categories: { projects: "yes" } }, [1]]) {
+        const res = await fetch(`${first.url.split("?")[0]}api/settings`, {
+          method: "POST", headers: h1, body: JSON.stringify({ key: "sidebar_fold", value: bad }),
+        });
+        assert.equal(res.status, 400);
+      }
+      const good = {
+        collapsed: ["project:D:/alpha", "project:D:/beta"],
+        categories: { projects: true, tasks: true, dispatched: false },
+      };
+      const saved = await (await fetch(`${first.url.split("?")[0]}api/settings`, {
+        method: "POST", headers: h1, body: JSON.stringify({ key: "sidebar_fold", value: good }),
+      })).json() as { values: Record<string, unknown> };
+      assert.deepEqual(saved.values.sidebar_fold, good);
+      assert.equal(PROJECT_SETTING_KEYS.includes("sidebar_fold"), false, "a project file cannot override sidebar_fold");
+    } finally {
+      first.hub.close();
+      first.http.close();
+      first.http.closeAllConnections?.();
+    }
+
+    // A brand-new service on a fresh (different) port reads the same fold back from NEXON_HOME.
+    const second = await startServer({ store: new SessionStore(home), mcp: false, port: 0 });
+    assert.notEqual(new URL(second.url).port, new URL(first.url).port, "the restart picked a new port");
+    const token2 = new URL(second.url).searchParams.get("token")!;
+    try {
+      const read = await (await fetch(`${second.url.split("?")[0]}api/settings`, {
+        headers: { Authorization: `Bearer ${token2}` },
+      })).json() as { values: { sidebar_fold: unknown } };
+      assert.deepEqual(read.values.sidebar_fold, {
+        collapsed: ["project:D:/alpha", "project:D:/beta"],
+        categories: { projects: true, tasks: true, dispatched: false },
+      });
+    } finally {
+      second.hub.close();
+      second.http.close();
+      second.http.closeAllConnections?.();
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test("parseFoldStateText reads legacy sidebar localStorage shapes safely", () => {
+  assert.equal(parseFoldStateText(null, false), null);
+  assert.equal(parseFoldStateText("{broken", false), null);
+  assert.deepEqual(
+    parseFoldStateText(JSON.stringify({
+      collapsedProjects: { "project:D:/a": true, "project:D:/b": false },
+      categories: { projects: false, tasks: true, dispatched: false },
+    }), false),
+    {
+      collapsedProjects: { "project:D:/a": true },
+      categories: { projects: false, tasks: true, dispatched: false },
+    },
+  );
+});
 
 function tmp(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));

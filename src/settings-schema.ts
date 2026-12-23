@@ -100,6 +100,8 @@ export const SETTINGS_SCHEMA: Readonly<Record<string, SettingField>> = {
   terminal_shell: { kind: "string" },
   terminal_prompt: { kind: "boolean", default: true, project: true },
   keybindings: { kind: "object" },
+  // Sidebar fold choices are global UI state, never a project override.
+  sidebar_fold: { kind: "object" },
 
   // Notifications and updates
   notify: { kind: "string", values: ["system", "off"], default: "system", project: true },
