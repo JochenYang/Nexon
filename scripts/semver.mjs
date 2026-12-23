@@ -1,13 +1,16 @@
 /**
- * SemVer 2.0.0 + Keep a Changelog 1.1.0 helpers for Nexon's release pipeline.
- * Follows docs/development.md and the workspace versioning specification strictly:
- * - No leading zeros in X.Y.Z or purely numeric pre-release identifiers.
- * - Git tags carry the `v` prefix (`vX.Y.Z`), while the SemVer version itself does not.
+ * Decimal-carry versions + Keep a Changelog 1.1.0 helpers for Nexon's release pipeline.
+ * Follows docs/development.md strictly:
+ * - X.Y.Z, each segment one digit 0-9; incrementing past 9 carries left (1.0.9 -> 1.1.0,
+ *   1.9.0 -> 2.0.0); 9.9.9 has no next version.
+ * - Prerelease suffix follows SemVer 2.0.0 numbering (`-beta.1`, `-beta.2`, …), so its numeric
+ *   identifiers may have multiple digits.
+ * - Git tags carry the `v` prefix (`vX.Y.Z`), while the version itself does not.
  * - Changelog headings follow `## [X.Y.Z] - YYYY-MM-DD` (while still reading legacy `## [v1.0.0]`).
  */
 
 export const SEMVER_REGEX =
-  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/;
+  /^([0-9])\.([0-9])\.([0-9])(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/;
 
 const PRE_ID_REGEX = /^[0-9A-Za-z-]+$/;
 const NUMERIC_ID_REGEX = /^(0|[1-9]\d*)$/;
@@ -23,7 +26,7 @@ export const BUMP_KINDS = new Set([
   "prerelease",
 ]);
 
-/** Parse a strict SemVer 2.0.0 string (must NOT carry a leading `v`). */
+/** Parse a decimal-carry version string (must NOT carry a leading `v`). */
 export function parseSemver(input) {
   if (typeof input !== "string") return null;
   const trimmed = input.trim();
@@ -41,7 +44,7 @@ export function parseSemver(input) {
   };
 }
 
-/** Validate a Git tag (`vX.Y.Z[-pre][+build]`) and return its SemVer version without `v`. */
+/** Validate a Git tag (`vX.Y.Z[-pre][+build]`) and return its version without `v`. */
 export function versionFromTag(tag) {
   if (typeof tag !== "string") return null;
   const trimmed = tag.trim();
@@ -50,14 +53,14 @@ export function versionFromTag(tag) {
 }
 
 /**
- * SemVer 2.0.0 precedence comparison (build metadata ignored).
- * Returns -1 if a < b, 0 if equal precedence, 1 if a > b.
+ * Precedence comparison: numeric X.Y.Z first, then SemVer prerelease ordering
+ * (build metadata ignored). Returns -1 if a < b, 0 if equal precedence, 1 if a > b.
  */
 export function compareSemver(aInput, bInput) {
   const a = typeof aInput === "string" ? parseSemver(aInput) : aInput;
   const b = typeof bInput === "string" ? parseSemver(bInput) : bInput;
   if (!a || !b) {
-    throw new Error(`Invalid SemVer comparison: "${aInput}" vs "${bInput}"`);
+    throw new Error(`Invalid version comparison: "${aInput}" vs "${bInput}"`);
   }
   for (const field of ["major", "minor", "patch"]) {
     if (a[field] !== b[field]) return a[field] > b[field] ? 1 : -1;
@@ -106,15 +109,42 @@ function formatSemver(major, minor, patch, pre = []) {
   return pre.length > 0 ? `${core}-${pre.join(".")}` : core;
 }
 
+/** Carry a segment over 9 into the one on its left; 9.9.9 cannot advance. */
+function carryCore(major, minor, patch) {
+  if (patch > 9) { patch = 0; minor += 1; }
+  if (minor > 9) { minor = 0; major += 1; }
+  if (major > 9) {
+    throw new Error("Version space exhausted: each segment of X.Y.Z must be one digit 0-9 (max 9.9.9)");
+  }
+  return { major, minor, patch };
+}
+
+function nextPatchCore(cur) {
+  return carryCore(cur.major, cur.minor, cur.patch + 1);
+}
+
+function nextMinorCore(cur) {
+  return carryCore(cur.major, cur.minor + 1, 0);
+}
+
+function nextMajorCore(cur) {
+  if (cur.major >= 9) {
+    throw new Error("Version space exhausted: each segment of X.Y.Z must be one digit 0-9 (max 9.9.9)");
+  }
+  return { major: cur.major + 1, minor: 0, patch: 0 };
+}
+
 /**
- * Compute the next SemVer 2.0.0 version from `current` using either:
- * - an explicit strict SemVer string (e.g. `1.2.0` or `1.2.0-beta.1`), or
+ * Compute the next decimal-carry version from `current` using either:
+ * - an explicit X.Y.Z[-prerelease][+build] string (single-digit core segments), or
  * - a bump kind (`major`, `minor`, `patch`, `premajor`, `preminor`, `prepatch`, `prerelease`).
+ * A patch bump advances X.Y.Z as decimal digits (1.0.9 -> 1.1.0, 1.9.9 -> 2.0.0); a minor bump
+ * advances Y and carries into X (1.9.0 -> 2.0.0); a major bump advances X.
  */
 export function bumpSemver(current, target, opts = {}) {
   const cur = parseSemver(current);
   if (!cur) {
-    throw new Error(`Current version "${current}" is not valid strict SemVer 2.0.0`);
+    throw new Error(`Current version "${current}" is not valid X.Y.Z with single digit 0-9 segments`);
   }
   const allowSame = Boolean(opts.allowSame);
   const defaultPre = opts.pre !== undefined ? validatePreId(opts.pre) : "beta";
@@ -125,7 +155,7 @@ export function bumpSemver(current, target, opts = {}) {
     }
     const explicit = parseSemver(target);
     if (!explicit) {
-      throw new Error(`Invalid target version "${target}": expected X.Y.Z[-prerelease][+build] or one of ${[...BUMP_KINDS].join("|")}`);
+      throw new Error(`Invalid target version "${target}": expected X.Y.Z[-prerelease][+build] with single digit 0-9 segments, or one of ${[...BUMP_KINDS].join("|")}`);
     }
     const cmp = compareSemver(explicit, cur);
     if (cmp < 0 || (cmp === 0 && !allowSame)) {
@@ -137,28 +167,38 @@ export function bumpSemver(current, target, opts = {}) {
   let next;
   if (target === "major") {
     const graduate = cur.minor === 0 && cur.patch === 0 && cur.pre.length > 0;
-    next = formatSemver(graduate ? cur.major : cur.major + 1, 0, 0);
+    const core = graduate ? cur : nextMajorCore(cur);
+    next = formatSemver(core.major, 0, 0);
   } else if (target === "minor") {
     const graduate = cur.patch === 0 && cur.pre.length > 0;
-    next = formatSemver(cur.major, graduate ? cur.minor : cur.minor + 1, 0);
+    const core = graduate ? cur : nextMinorCore(cur);
+    next = formatSemver(core.major, core.minor, 0);
   } else if (target === "patch") {
     const graduate = cur.pre.length > 0;
-    next = formatSemver(cur.major, cur.minor, graduate ? cur.patch : cur.patch + 1);
+    const core = graduate ? cur : nextPatchCore(cur);
+    next = formatSemver(core.major, core.minor, core.patch);
   } else if (target === "premajor") {
-    next = formatSemver(cur.major + 1, 0, 0, [defaultPre, "1"]);
+    const core = nextMajorCore(cur);
+    next = formatSemver(core.major, core.minor, core.patch, [defaultPre, "1"]);
   } else if (target === "preminor") {
-    next = formatSemver(cur.major, cur.minor + 1, 0, [defaultPre, "1"]);
+    const core = nextMinorCore(cur);
+    next = formatSemver(core.major, core.minor, core.patch, [defaultPre, "1"]);
   } else if (target === "prepatch") {
-    next = formatSemver(cur.major, cur.minor, cur.patch + 1, [defaultPre, "1"]);
+    const core = nextPatchCore(cur);
+    next = formatSemver(core.major, core.minor, core.patch, [defaultPre, "1"]);
   } else {
     // target === "prerelease"
     if (cur.pre.length === 0) {
-      next = formatSemver(cur.major, cur.minor, cur.patch + 1, [defaultPre, "1"]);
+      const core = nextPatchCore(cur);
+      next = formatSemver(core.major, core.minor, core.patch, [defaultPre, "1"]);
     } else if (opts.pre !== undefined && cur.pre[0] !== defaultPre) {
       const switched = formatSemver(cur.major, cur.minor, cur.patch, [defaultPre, "1"]);
-      next = compareSemver(switched, cur) > 0
-        ? switched
-        : formatSemver(cur.major, cur.minor, cur.patch + 1, [defaultPre, "1"]);
+      if (compareSemver(switched, cur) > 0) {
+        next = switched;
+      } else {
+        const core = nextPatchCore(cur);
+        next = formatSemver(core.major, core.minor, core.patch, [defaultPre, "1"]);
+      }
     } else {
       const parts = [...cur.pre];
       let bumped = false;
@@ -225,7 +265,7 @@ export function extractUnreleasedSection(markdown) {
 
 /**
  * Infer X.Y.Z bump level (`major` / `minor` / `patch`) from `## [Unreleased]` content
- * following Part 3 of the SemVer 2.0.0 + Keep a Changelog 1.1.0 mapping specification.
+ * following the Keep a Changelog groups and the decimal-carry version mapping.
  */
 export function inferBumpFromChangelog(markdown) {
   const unreleased = extractUnreleasedSection(markdown);
@@ -317,7 +357,7 @@ export function findChangelogEntry(markdown, versionOrTag) {
  */
 export function promoteUnreleasedChangelog(markdown, version, date, repoUrl = "https://github.com/JochenYang/Nexon") {
   if (!parseSemver(version)) {
-    throw new Error(`Invalid SemVer version "${version}" for CHANGELOG promotion`);
+    throw new Error(`Invalid version "${version}" for CHANGELOG promotion (expected X.Y.Z with single digit 0-9 segments)`);
   }
   if (!ISO_DATE_REGEX.test(date)) {
     throw new Error(`Invalid ISO date "${date}" (expected YYYY-MM-DD)`);

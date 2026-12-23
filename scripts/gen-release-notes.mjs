@@ -19,7 +19,7 @@ if (!versionArg) {
 
 const semver = versionFromTag(versionArg);
 if (!semver) {
-  console.error(`invalid version "${versionArg}": expected SemVer X.Y.Z[-prerelease] (optional v prefix)`);
+  console.error(`invalid version "${versionArg}": expected X.Y.Z[-prerelease] with single digit 0-9 segments (optional v prefix)`);
   process.exit(1);
 }
 const tag = `v${semver}`;

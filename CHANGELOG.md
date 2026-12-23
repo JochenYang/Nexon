@@ -3,11 +3,11 @@
 All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+and this project versions with decimal-carry `X.Y.Z` (each segment one digit 0-9; 9 carries left).
 
 ## [Unreleased]
 
-## [1.10.0] - 2026-12-23
+## [2.0.0] - 2026-12-23
 
 ### 中文
 
@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 「更新已就绪」提示下移到标题栏下方并留出间距，不再遮住标题栏。
 - 项目定位文案从「精简/极简」改为成熟完整的 runtime agent：六语言 README、AGENTS.md、源码注释与相关文档同步更新。
 - `/` 命令与技能弹窗去掉顶部无作用的放大镜图标（输入本身即过滤），保留 `/` 开头的输入回显；并按输入框上方实际可用空间限制高度与滚动，初始空页弹窗不再顶出标题栏。
+- 版本号恢复为逐位十进制进位（遇 9 进 1、每段单数字 0-9）：`1.9.0` 之后的本次功能版为 `2.0.0`，取代误发的 `1.10.0`。
 
 ### English
 
@@ -34,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The update-ready toast now sits below the title bar with a small gap instead of covering it.
 - Positioning copy now presents Nexon as a mature, complete runtime agent instead of a minimal one, across all six READMEs, AGENTS.md, source comments and related docs.
 - The `/` command and skill panel drops its inert magnifier icon (typing already filters) while keeping the slash-prefixed echo of what was typed, and limits its height and scrolling to the room above the composer, so the empty-page panel no longer extends past the title bar.
+- Versioning returns to decimal-carry (carry left at 9, each segment one digit 0-9): the feature release after `1.9.0` is `2.0.0`, replacing the mistaken `1.10.0`.
 
 ## [1.9.0] - 2026-12-22
 
@@ -515,8 +517,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - More: SSH connections, built-in browser with an optional Chrome / Edge extension bridge, and automatic updates via GitHub Releases and a ModelScope mirror.
 - Documentation: multilingual READMEs, documentation index, architecture and development guides, design system and plan index.
 
-[Unreleased]: https://github.com/JochenYang/Nexon/compare/v1.10.0...HEAD
-[1.10.0]: https://github.com/JochenYang/Nexon/compare/v1.9.0...v1.10.0
+[Unreleased]: https://github.com/JochenYang/Nexon/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/JochenYang/Nexon/compare/v1.9.0...v2.0.0
 [1.9.0]: https://github.com/JochenYang/Nexon/compare/v1.8.0...v1.9.0
 [1.8.0]: https://github.com/JochenYang/Nexon/compare/v1.7.1...v1.8.0
 [1.7.1]: https://github.com/JochenYang/Nexon/compare/v1.7.0...v1.7.1

@@ -1,6 +1,6 @@
 /**
  * Manage Nexon release versions across all package manifests and CHANGELOG.md
- * using Semantic Versioning 2.0.0 (X.Y.Z) and Keep a Changelog 1.1.0.
+ * using decimal-carry versions (X.Y.Z, one digit 0-9 per segment) and Keep a Changelog 1.1.0.
  *
  * Usage:
  *   node scripts/bump-version.mjs <patch|minor|major|prepatch|preminor|premajor|prerelease|auto|X.Y.Z[-pre]> [options]
@@ -11,7 +11,7 @@
  *   --date <YYYY-MM-DD> Release date for promoted CHANGELOG entry (default: local today)
  *   --dry-run        Print the planned changes without modifying files
  *   --no-changelog   Skip promoting CHANGELOG.md [Unreleased] entries
- *   --check [tag]    Verify all manifests match, version is strict SemVer, and optional tag/CHANGELOG match
+ *   --check [tag]    Verify all manifests match, version segments are single digits, and optional tag/CHANGELOG match
  */
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -99,7 +99,7 @@ function runCheck(checkTag) {
   const rows = readManifests();
   const baseVersion = rows[0]?.parsed?.version;
   if (typeof baseVersion !== "string" || !parseSemver(baseVersion)) {
-    throw new Error(`${rows[0].rel}: version "${baseVersion}" is not valid strict SemVer 2.0.0`);
+    throw new Error(`${rows[0].rel}: version "${baseVersion}" is not valid X.Y.Z with single digit 0-9 segments`);
   }
   for (const row of rows) {
     if (row.parsed.version !== baseVersion) {
@@ -110,7 +110,7 @@ function runCheck(checkTag) {
   if (checkTag) {
     const tagVersion = versionFromTag(checkTag);
     if (!tagVersion) {
-      throw new Error(`Tag "${checkTag}" does not carry a valid SemVer 2.0.0 version`);
+      throw new Error(`Tag "${checkTag}" does not carry a valid X.Y.Z version with single digit 0-9 segments`);
     }
     if (!checkTag.startsWith("v")) {
       throw new Error(`Release tag "${checkTag}" must start with "v" (e.g. v${baseVersion})`);
@@ -139,7 +139,7 @@ function runCheck(checkTag) {
     return;
   }
 
-  console.log(`check OK: all ${rows.length} manifests are at strict SemVer ${baseVersion}`);
+  console.log(`check OK: all ${rows.length} manifests are at ${baseVersion}`);
 }
 
 try {
@@ -156,7 +156,7 @@ try {
   const rows = readManifests();
   const current = rows[0]?.parsed?.version;
   if (typeof current !== "string" || !parseSemver(current)) {
-    throw new Error(`package.json version "${current}" is not valid strict SemVer 2.0.0`);
+    throw new Error(`package.json version "${current}" is not valid X.Y.Z with single digit 0-9 segments`);
   }
 
   let effectiveTarget = args.target;

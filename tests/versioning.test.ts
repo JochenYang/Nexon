@@ -18,11 +18,14 @@ import {
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
-test("semver: strict parsing enforces X.Y.Z without leading zeros or v prefix", () => {
+test("versioning: single-digit X.Y.Z parsing rejects multi-digit segments and v prefix", () => {
   assert.ok(parseSemver("1.0.0"));
-  assert.ok(parseSemver("1.10.2-beta.1+build.42"));
+  assert.ok(parseSemver("9.9.9-beta.1+build.42"));
   assert.ok(parseSemver("1.0.0-x.7.z.92"));
-  assert.equal(parseSemver("v1.0.0"), null, "v prefix is for tags, not SemVer");
+  assert.equal(parseSemver("v1.0.0"), null, "v prefix is for tags, not the version");
+  assert.equal(parseSemver("1.10.0"), null, "each segment must be one digit 0-9");
+  assert.equal(parseSemver("1.0.10"), null, "patch must be one digit 0-9");
+  assert.equal(parseSemver("10.0.0"), null, "major must be one digit 0-9");
   assert.equal(parseSemver("01.0.0"), null, "leading zero in major forbidden");
   assert.equal(parseSemver("1.02.0"), null, "leading zero in minor forbidden");
   assert.equal(parseSemver("1.0.03"), null, "leading zero in patch forbidden");
@@ -30,10 +33,11 @@ test("semver: strict parsing enforces X.Y.Z without leading zeros or v prefix", 
   assert.equal(parseSemver("1.0"), null, "missing patch forbidden");
 
   assert.equal(versionFromTag("v1.1.0-beta.1"), "1.1.0-beta.1");
+  assert.equal(versionFromTag("v1.10.0"), null, "multi-digit segments are not valid");
   assert.equal(versionFromTag("v01.1.0"), null);
 });
 
-test("semver: precedence matches SemVer 2.0.0 ordering rules", () => {
+test("versioning: precedence orders single-digit versions and prereleases", () => {
   const ordered = [
     "1.0.0-alpha",
     "1.0.0-alpha.1",
@@ -43,12 +47,14 @@ test("semver: precedence matches SemVer 2.0.0 ordering rules", () => {
     "1.0.0-beta.11",
     "1.0.0-rc.1",
     "1.0.0",
+    "1.8.9",
     "1.9.0",
-    "1.10.0",
-    "1.11.0",
+    "1.9.1",
+    "1.9.9",
     "2.0.0",
     "2.1.0",
     "2.1.1",
+    "9.9.9",
   ];
   for (let i = 0; i < ordered.length - 1; i++) {
     assert.equal(
@@ -61,12 +67,22 @@ test("semver: precedence matches SemVer 2.0.0 ordering rules", () => {
   assert.equal(compareSemver("1.0.0-beta+exp.1", "1.0.0-beta+exp.2"), 0, "build metadata ignored");
 });
 
-test("semver: X.Y.Z and pre-release bumps reset lower segments and forbid downgrades", () => {
+test("versioning: decimal-carry bumps roll 9 to 0 and carry left", () => {
   assert.equal(bumpSemver("1.0.0", "patch"), "1.0.1");
+  assert.equal(bumpSemver("1.0.9", "patch"), "1.1.0");
+  assert.equal(bumpSemver("1.8.9", "patch"), "1.9.0");
+  assert.equal(bumpSemver("1.9.9", "patch"), "2.0.0");
   assert.equal(bumpSemver("1.2.9", "minor"), "1.3.0");
+  assert.equal(bumpSemver("1.9.0", "minor"), "2.0.0");
+  assert.equal(bumpSemver("1.9.9", "minor"), "2.0.0");
   assert.equal(bumpSemver("1.2.9", "major"), "2.0.0");
+  assert.equal(bumpSemver("2.0.0", "major"), "3.0.0");
+  assert.throws(() => bumpSemver("9.9.9", "patch"), /Version space exhausted/);
+  assert.throws(() => bumpSemver("9.0.0", "major"), /Version space exhausted/);
 
+  assert.equal(bumpSemver("1.9.0", "preminor", { pre: "beta" }), "2.0.0-beta.1");
   assert.equal(bumpSemver("1.0.0", "preminor", { pre: "beta" }), "1.1.0-beta.1");
+  assert.equal(bumpSemver("1.0.9", "prepatch", { pre: "beta" }), "1.1.0-beta.1");
   assert.equal(bumpSemver("1.1.0-beta.1", "prerelease", { pre: "beta" }), "1.1.0-beta.2");
   assert.equal(bumpSemver("1.1.0-beta.2", "minor"), "1.1.0");
   assert.equal(bumpSemver("1.1.0-alpha.2", "prerelease", { pre: "beta" }), "1.1.0-beta.1");
@@ -74,6 +90,7 @@ test("semver: X.Y.Z and pre-release bumps reset lower segments and forbid downgr
 
   assert.equal(bumpSemver("1.0.0", "1.2.3-rc.1"), "1.2.3-rc.1");
   assert.throws(() => bumpSemver("1.2.0", "1.1.9"), /strictly greater/);
+  assert.throws(() => bumpSemver("1.2.0", "1.10.0"), /Invalid target version/);
   assert.throws(() => bumpSemver("1.2.0", "v1.3.0"), /must not include a "v" prefix/);
 });
 
@@ -128,6 +145,7 @@ test("changelog: infers bump level and promotes [Unreleased] to Keep a Changelog
 
   const yanked = parseChangelogVersionHeader("## [1.0.1] - 2026-12-19 [YANKED]");
   assert.ok(yanked?.yanked);
+  assert.throws(() => promoteUnreleasedChangelog(addedDoc, "1.10.0", "2026-12-20"), /Invalid version/);
 });
 
 test("release scripts: version:check passes against current repo manifests and tag", () => {

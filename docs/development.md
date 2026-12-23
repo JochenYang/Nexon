@@ -179,23 +179,29 @@ The release is driven by a version tag (`vX.Y.Z`). `package.json` is the single 
 the service reads it (`src/server.ts`), electron-builder names artifacts and the update feed from it,
 and the workflow refuses a tag that does not match it.
 
-Versioning and release notes follow **Semantic Versioning 2.0.0** (`X.Y.Z`, no leading zeros) and
-**Keep a Changelog 1.1.0**:
+Versioning follows **decimal-carry** (`X.Y.Z`, each segment one digit 0-9, no leading zeros):
+incrementing a segment past 9 rolls it to 0 and carries 1 to the left (`1.0.9 → 1.1.0`,
+`1.8.9 → 1.9.0`, `1.9.0 → 2.0.0`, `1.9.9 → 2.0.0`). Release notes follow **Keep a Changelog
+1.1.0**; prerelease suffixes keep SemVer ordering (`-beta.N`):
 
-| Change group in `## [Unreleased]` | SemVer increment (`X > 0`) | Command |
+| Change group in `## [Unreleased]` | Decimal-carry increment | Command |
 |---|---|---|
-| `Fixed` (backward-compatible bug fixes) | `Z + 1` (`patch`) | `npm run version:bump -- patch` |
-| `Added` / `Changed` / `Deprecated` (backward-compatible) | `Y + 1`, `Z = 0` (`minor`) | `npm run version:bump -- minor` |
+| `Fixed` / `Security` (backward-compatible bug fixes) | `Z + 1`, 9 carries left (`patch`) | `npm run version:bump -- patch` |
+| `Added` / `Changed` / `Deprecated` (backward-compatible) | `Y + 1`, carries into `X` (`minor`) | `npm run version:bump -- minor` |
 | `Removed` or breaking `Changed` (`BREAKING`) | `X + 1`, `Y = 0`, `Z = 0` (`major`) | `npm run version:bump -- major` |
 | Beta pre-release (`X.Y.Z-beta.N`) | `-beta.1` → `-beta.2` | `npm run version:bump -- preminor --pre beta` / `prerelease` |
 | Auto-infer from `CHANGELOG.md` `## [Unreleased]` | Mapped from groups above | `npm run version:bump -- auto` |
 
+`9.9.9` has no next version; every core segment must stay a single digit. `1.10.0` (2026-12-23)
+was published before this rule was restored and is treated as a legacy mistake; the corrected
+release is `2.0.0`.
+
 `npm run version:bump -- <target>` updates `package.json`, `desktop/package.json` and
 `desktop/renderer/package.json` together, rejects downgrades, and promotes non-empty
 `## [Unreleased]` entries in `CHANGELOG.md` into `## [<version>] - YYYY-MM-DD` (plus bottom
-compare links). An explicit SemVer string (e.g. `1.1.0` or `1.1.0-beta.1`) also works; pass
+compare links). An explicit string (e.g. `1.1.0` or `1.1.0-beta.1`) also works; pass
 `--dry-run` to preview first, and run `npm run version:check -- v<version>` to verify all
-manifests, strict SemVer syntax, tag match, and bilingual `CHANGELOG.md` entries.
+manifests, single-digit segments, tag match, and bilingual `CHANGELOG.md` entries.
 
 #### 1. Prepare the change
 
