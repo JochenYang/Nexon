@@ -57,7 +57,7 @@
 | W20 | P1 | 调用错误纠错提示：`tools.X is not a function` / `undefined` 时在错误尾部列出可用工具名与最近似的 1–2 个名字，附一行用法示例 | [x] |
 | W21 | P1 | 运行中搜索工具：脚本内 `search(query)` 当场扩容本次运行的工具集，下一句即可调用；结果进入 `[search]` 段落，受同一 allowlist 与审批约束（`load` 保持 store 读取语义，不复用） | [x] |
 | W22 | P1 | 代码内 `agent(prompt, opts)` / `llm(prompt, opts)`：可 await 的子代理与单次模型调用，复用现有 `agent` 工具路径与成本计量；子代理不提供这两个 helper（其 code 里调用报不可用），一次运行最多 2 次 `agent` 与 8 次 `llm`，超限报错；遇到用量/限流错误后本次运行后续调用直接失败；`llm` 支持 `system`（JSON `schema` 结构化输出留待后续） | [x] |
-| W23 | P1 | 脚本可调度：保存的脚本（sha256 白名单）可作为定时任务目标，复用现有 scheduler 与会话，不新增持久化格式 | [ ] |
+| W23 | P1 | 脚本可调度：保存的脚本（sha256 白名单）可作为定时任务目标，与提示词二选一；复用现有 scheduler 与会话，运行时沿用 code 工具的权限门、allowlist、输出截断与超时，停止/watchdog 可中止；不新增持久化格式 | [x] |
 | W24 | P2 | 顶层变量隐式保留：不实现。顶层 `let/const` 每次运行重新声明，跨运行状态只走 `state`；理由：重复声明与命名冲突会让行为难以预测，且与 `resetState()` 语义冲突 | [–] |
 | W25 | P2 | 效果度量：真实网关下 standard 与 code_only 的步数/token 对比脚本，结果写入计划记录（不作为门禁） | [ ] |
 
@@ -147,7 +147,7 @@
 | 24 (W20) | 纠错提示 | 脚本调用 `tools.readd(...)` | 错误包含可用工具名与最近似名字建议 | 同上 | PASS |
 | 25 (W21) | 运行中搜索 | 脚本 `await search("fetch")` 后调用 `tools.fetch` | 搜索返回匹配，下一句调用成功；结果进入 `[search]` | 同上 | PASS |
 | 26 (W22) | code 内 agent/llm | 脚本 `await agent("...")` 与 `await llm("...")` | 返回文本；无回调的子代理报不可用；每次运行限额 2/8，限流后熔断 | 同上 | PASS |
-| 27 (W23) | 脚本可调度 | 定时任务以保存脚本为目标 | 到点执行该脚本，结果进入任务记录 | `npx tsx --test tests/schedule-script.test.ts` | pending |
+| 27 (W23) | 脚本可调度 | 定时任务以保存脚本为目标 | 到点执行该脚本，结果进入任务记录；目标二选一、路径校验、停止可中止 | `npx tsx --test tests/schedule-script.test.ts tests/schedule-script-hardening.test.ts` | PASS |
 | 28 (W24) | 顶层变量保留 | 决定不实现 | 顶层声明不跨运行；跨运行状态只走 `state` | 计划记录 | N/A（不实现） |
 | 29 (W25) | 效果度量 | 真实网关跑 standard 与 code_only 同一任务 | 记录步数与 token 差值，写入阶段记录 | `.devflow/cua-ptc-roadmap/measure.mjs` | pending |
 
@@ -155,7 +155,7 @@
 
 - `npx tsx --test tests/ptc-tool-surface.test.ts`
 - `npx tsx --test tests/code-repl.test.ts`
-- `npx tsx --test tests/code-mode-ergonomics.test.ts tests/schedule-script.test.ts`
+- `npx tsx --test tests/code-mode-ergonomics.test.ts tests/schedule-script.test.ts tests/schedule-script-hardening.test.ts`
 - `npx tsx --test tests/code-tool.test.ts tests/code-enhancements.test.ts tests/computer.test.ts tests/settings-schema.test.ts tests/settings-strings.test.ts tests/settings-entries.test.ts`
 - `npx tsc --noEmit -p tsconfig.json`
 - `npm run build:core`
@@ -170,6 +170,7 @@
 | `tests/code-repl.test.ts` | 本计划阶段 2 验收测试；同上 |
 | `tests/code-mode-ergonomics.test.ts` | 本计划阶段 2.5 验收测试；同上 |
 | `tests/schedule-script.test.ts` | 本计划阶段 2.5 脚本调度验收测试；同上 |
+| `tests/schedule-script-hardening.test.ts` | 阶段 2.5 脚本调度审查修复的回归测试；同上 |
 
 ## Deferred
 

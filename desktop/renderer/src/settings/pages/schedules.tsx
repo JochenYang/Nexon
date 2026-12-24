@@ -28,6 +28,7 @@ const EMPTY_FORM = {
   id: "" as string,
   name: "",
   prompt: "",
+  script: "",
   mode: "every" as Mode,
   cron: "0 9 * * 1-5",
   minutes: "60",
@@ -121,6 +122,7 @@ export function SchedulesPage({ projects = [] }: { projects?: ProjectGroup[] }) 
       id: row.id,
       name: row.name ?? "",
       prompt: row.prompt,
+      script: row.script ?? "",
       mode: row.cron ? "cron" : "every",
       cron: row.cron ?? "0 9 * * 1-5",
       minutes: String(row.everyMinutes ?? 60),
@@ -139,6 +141,7 @@ export function SchedulesPage({ projects = [] }: { projects?: ProjectGroup[] }) 
         ...(form.id ? { id: form.id } : {}),
         name: form.name.trim() || null,
         prompt: form.prompt.trim(),
+        ...(form.script.trim() ? { script: form.script.trim() } : {}),
         cron: form.mode === "cron" ? form.cron.trim() : null,
         everyMinutes: form.mode === "every" ? (Number.isFinite(minutes) ? minutes : null) : null,
         cwd: form.cwd === "__default__" ? null : form.cwd,
@@ -164,7 +167,7 @@ export function SchedulesPage({ projects = [] }: { projects?: ProjectGroup[] }) 
 
       {rows.map((row) => {
         const isRunning = row.running === true;
-        const label = row.name?.trim() || row.prompt;
+        const label = row.name?.trim() || row.prompt || row.script || "";
         const showHistory = historyOpen === row.id;
         const entries = historyRows[row.id] ?? [];
         return (
@@ -186,7 +189,7 @@ export function SchedulesPage({ projects = [] }: { projects?: ProjectGroup[] }) 
                   ) : null}
                 </div>
                 {row.name?.trim() ? (
-                  <p className="mt-0.5 line-clamp-2 text-caption text-muted-foreground">{row.prompt}</p>
+                  <p className="mt-0.5 line-clamp-2 text-caption text-muted-foreground">{row.prompt || row.script || ""}</p>
                 ) : null}
                 <p className="mt-1 font-mono text-caption text-tertiary">
                   {cadence(row)}{row.cwd ? ` · ${row.cwd}` : ""}
@@ -199,7 +202,8 @@ export function SchedulesPage({ projects = [] }: { projects?: ProjectGroup[] }) 
                   data-testid="schedule-enabled"
                   onCheckedChange={(enabled) => void run(row.id, async () => {
                     await api.saveSchedule({
-                      id: row.id, name: row.name ?? null, prompt: row.prompt, cron: row.cron,
+                      id: row.id, name: row.name ?? null, prompt: row.prompt,
+                      ...(row.script ? { script: row.script } : {}), cron: row.cron,
                       everyMinutes: row.everyMinutes, cwd: row.cwd, deliver: row.deliver ?? null, enabled,
                     });
                     return "";
@@ -333,6 +337,20 @@ export function SchedulesPage({ projects = [] }: { projects?: ProjectGroup[] }) 
               value={form.prompt}
               rows={3}
               onChange={(value) => setForm((c) => ({ ...c, prompt: value }))}
+            />
+          </Field>
+          <Field
+            label={zh ? "保存的脚本（可选）" : "Saved script (optional)"}
+            hint={zh
+              ? "相对路径，脚本须在已信任项目的 .nexon/scripts 或 ~/.nexon/scripts 下并已加入 scripts.allowlist.json；填写后到点运行该脚本而不是提示词"
+              : "Relative path under a trusted project's .nexon/scripts or ~/.nexon/scripts, listed in scripts.allowlist.json; when set, the job runs the script instead of the prompt"}
+          >
+            <Input
+              data-testid="schedule-script"
+              value={form.script}
+              placeholder="tools/report.js"
+              spellCheck={false}
+              onChange={(value) => setForm((c) => ({ ...c, script: value }))}
             />
           </Field>
           <div className="grid gap-3 md:grid-cols-2">

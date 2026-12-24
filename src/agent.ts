@@ -3651,6 +3651,23 @@ export class Agent {
     return rankTools(query, deferred, 8).map((row) => row.name);
   }
 
+  /**
+   * Runs one allowlisted saved script through the code tool's normal path — the same gate,
+   * workspace rules, sub-call limits and output cut a model-called program gets. Used by a
+   * scheduled job whose target is a script rather than a prompt.
+   */
+  async runSavedScript(scriptPath: string, args?: unknown, signal?: AbortSignal): Promise<{ ok: boolean; text: string }> {
+    // The signal reaches the code tool's run, so a stop or watchdog timeout kills the program.
+    const message = await this.executeTool({
+      id: `script-${crypto.randomBytes(4).toString("hex")}`,
+      name: CODE_TOOL_NAME,
+      arguments: { path: scriptPath, ...(args !== undefined ? { args } : {}) },
+    }, signal);
+    const text = chatContentText(message.content);
+    const ok = this.toolResultOk.get(message) ?? !looksLikeToolFailureText(text);
+    return { ok, text };
+  }
+
   /** The resident worker for this conversation, created on first use. */
   private codeWorkerFor(): CodeWorker {
     if (this.codeWorker === null) {

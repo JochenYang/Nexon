@@ -34,6 +34,8 @@ import { isReasoningChoice, type Config } from "./types.js";
  */
 
 export const MAX_SCHEDULE_PROMPT_CHARS = 8_000;
+/** Longest saved-script path a schedule may target (the code tool's own limit). */
+export const MAX_SCHEDULE_SCRIPT_CHARS = 400;
 /** How many schedules may be kept at once; every one of them is a run that costs a model call. */
 export const MAX_SCHEDULES = 50;
 const ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
@@ -101,6 +103,8 @@ export interface Schedule {
   /** Optional short display name; falls back to prompt preview in the UI. */
   name?: string | null;
   prompt: string;
+  /** A saved script (allowlisted, sha256-verified by the code tool) to run instead of a prompt. */
+  script?: string | null;
   cron: string | null;
   everyMinutes: number | null;
   cwd: string | null;
@@ -118,6 +122,7 @@ export interface ScheduleInput {
   id?: string;
   name?: string | null;
   prompt: string;
+  script?: string | null;
   cron?: string | null;
   everyMinutes?: number | null;
   cwd?: string | null;
@@ -370,8 +375,16 @@ function normalize(raw: unknown): Schedule | null {
   if (!isRecord(raw)) return null;
   const id = typeof raw.id === "string" ? raw.id : "";
   if (!ID_RE.test(id)) return null;
-  const prompt = typeof raw.prompt === "string" ? raw.prompt : "";
-  if (!prompt.trim()) return null;
+  const prompt = typeof raw.prompt === "string" ? raw.prompt.trim() : "";
+  const rawScript = typeof raw.script === "string" && raw.script.trim() ? raw.script.trim() : null;
+  // The same rules save() applies: a hand-edited file may not smuggle an absolute or parent path
+  // in, and a truncated path would name a different file.
+  if (rawScript !== null && (rawScript.length > MAX_SCHEDULE_SCRIPT_CHARS
+    || rawScript.includes("\0")
+    || /(^|[\\/])\.\.([\\/]|$)/.test(rawScript)
+    || path.isAbsolute(rawScript))) return null;
+  const script = rawScript;
+  if (!prompt && script === null) return null;
   const cron = typeof raw.cron === "string" && raw.cron.trim() ? raw.cron.trim() : null;
   const everyMinutes = typeof raw.everyMinutes === "number" && Number.isInteger(raw.everyMinutes) && raw.everyMinutes > 0
     ? raw.everyMinutes
@@ -381,7 +394,8 @@ function normalize(raw: unknown): Schedule | null {
   return {
     id,
     ...(name ? { name } : {}),
-    prompt,
+    prompt: script !== null ? "" : prompt,
+    ...(script !== null ? { script } : {}),
     cron,
     everyMinutes,
     cwd: typeof raw.cwd === "string" && raw.cwd.trim() ? raw.cwd : null,
@@ -554,6 +568,15 @@ export function unattendedGate(
   return word ? { deny: `the unattended policy does not allow reaching Nexon's own home through "${word}"` } : "allow";
 }
 
+/** Runs a schedule whose target is a saved script, shaping the result like a prompt run's. */
+async function scriptResult(agent: Agent, job: Schedule, signal?: AbortSignal): Promise<{ error: string; reply: string }> {
+  const outcome = await agent.runSavedScript(job.script as string, undefined, signal);
+  const text = outcome.text.trim();
+  if (outcome.ok) return { error: "", reply: text };
+  // The detail is already the whole answer; repeating it as a reply would duplicate it.
+  return { error: text || "the saved script did not report a result", reply: "" };
+}
+
 /** Runs a scheduled prompt through the same Agent entry point the CLI uses. */
 export async function runWithAgent(
   job: Schedule,
@@ -650,9 +673,25 @@ export async function runWithAgent(
   // The watchdog stops the run through the same interrupt a person would use.
   control?.signal.addEventListener("abort", () => agent?.interrupt(), { once: true });
   if (control?.signal.aborted) agent.interrupt();
-  let result;
+  let result: { error: string; reply: string };
   try {
-    result = await agent.run();
+    // A script target runs the saved program through the code tool's path instead of prompting the
+    // model; the gate, trust rules, sub-call limits and output cut are the same ones a model gets.
+    // The run's own signal reaches the program, so a stop or watchdog timeout aborts it. A script
+    // emits no model events, so the watchdog is told it is alive while the code tool's own
+    // timeout keeps a hung program bounded.
+    if (job.script) {
+      const heartbeat = setInterval(() => control?.alive(), 5_000);
+      heartbeat.unref?.();
+      try {
+        result = await scriptResult(agent, job, control?.signal);
+      } finally {
+        clearInterval(heartbeat);
+      }
+    } else {
+      const run = await agent.run();
+      result = { error: run.status === "done" ? "" : String(run.status), reply: String(run.reply ?? "") };
+    }
   } finally {
     agent.dispose();
   }
@@ -668,8 +707,8 @@ export async function runWithAgent(
     throw new ScheduleTamperError(stopped);
   }
   const reply = String(result.reply ?? "").trim();
-  if (result.status === "done") return { error: "", reply };
-  return { error: reply ? `${result.status}: ${reply}` : result.status, reply };
+  if (!result.error) return { error: "", reply };
+  return { error: reply ? `${result.error}: ${reply}` : result.error, reply };
 }
 
 export class Scheduler {
@@ -751,10 +790,20 @@ export class Scheduler {
    */
   save(input: ScheduleInput): Schedule {
     const prompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
-    if (!prompt) throw new ScheduleError("A schedule needs a prompt.");
+    const rawScript = typeof input.script === "string" && input.script.trim() ? input.script.trim() : null;
+    if (rawScript !== null && rawScript.length > MAX_SCHEDULE_SCRIPT_CHARS) {
+      throw new ScheduleError(`A scheduled script path may be at most ${MAX_SCHEDULE_SCRIPT_CHARS} characters.`);
+    }
+    if (rawScript !== null && (rawScript.includes("\0") || /(^|[\\/])\.\.([\\/]|$)/.test(rawScript) || path.isAbsolute(rawScript))) {
+      throw new ScheduleError("A scheduled script path must be relative to an allowlisted scripts folder, without ..");
+    }
+    if (!prompt && rawScript === null) throw new ScheduleError("A schedule needs a prompt or a saved script.");
     if (prompt.length > MAX_SCHEDULE_PROMPT_CHARS) {
       throw new ScheduleError(`A scheduled prompt may be at most ${MAX_SCHEDULE_PROMPT_CHARS} characters.`);
     }
+    // A script target and a prompt describe the same run; the script wins only because it is the
+    // more specific choice. Keeping both would hide the prompt from the person who wrote it.
+    const script = rawScript;
 
     const cronText = typeof input.cron === "string" && input.cron.trim() ? input.cron.trim() : null;
     const everyMinutes = typeof input.everyMinutes === "number" && input.everyMinutes !== null ? input.everyMinutes : null;
@@ -796,7 +845,10 @@ export class Scheduler {
     const draft: Schedule = {
       id,
       ...(name ? { name } : {}),
-      prompt,
+      // A script target stores no prompt: one target per schedule, so editing cannot leave a stale
+      // prompt behind that the run never uses.
+      prompt: script !== null ? "" : prompt,
+      ...(script !== null ? { script } : {}),
       cron: cronText,
       everyMinutes,
       cwd,
@@ -949,7 +1001,7 @@ export class Scheduler {
             scheduleId: job.id,
             // What the run was asked and what it answered are command-shaped text that never went
             // through a card: they are redacted before they become part of the conversation.
-            prompt: redactSecretsWithCount(job.prompt).text,
+            prompt: redactSecretsWithCount(job.prompt || (job.script ? `script ${job.script}` : "")).text,
             reply: redactSecretsWithCount(telemetry.reply ?? "").text,
             ok: outcome === "done",
             ...(detail ? { error: summary(detail) } : {}),
@@ -983,7 +1035,7 @@ export class Scheduler {
       this.appendLedger({ id: job.id, at: doneAt, outcome, ms, ...(detail ? { error: summary(detail) } : {}) });
       if (this.onComplete) {
         try {
-          const title = job.name?.trim() || job.prompt.trim().slice(0, 60);
+          const title = job.name?.trim() || job.prompt.trim().slice(0, 60) || job.script || job.id;
           const text = detail
             ? summary(detail)
             : (outcome === "done" ? "" : outcome);

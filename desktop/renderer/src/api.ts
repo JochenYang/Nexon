@@ -1053,6 +1053,8 @@ export interface ScheduleRow {
   id: string;
   name?: string | null;
   prompt: string;
+  /** A saved script (allowlisted) this job runs instead of a prompt. */
+  script?: string | null;
   cron: string | null;
   everyMinutes: number | null;
   cwd: string | null;
@@ -1068,6 +1070,7 @@ export interface ScheduleDraft {
   id?: string;
   name?: string | null;
   prompt: string;
+  script?: string | null;
   cron?: string | null;
   everyMinutes?: number | null;
   cwd?: string | null;

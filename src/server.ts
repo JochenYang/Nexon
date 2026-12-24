@@ -4202,6 +4202,7 @@ async function post(req: http.IncomingMessage, res: http.ServerResponse, hub: We
       const schedule = hub.scheduler.save({
         ...(data.name !== undefined ? { name: typeof data.name === "string" ? data.name : null } : {}),
         prompt: typeof data.prompt === "string" ? data.prompt : "",
+        ...(data.script !== undefined ? { script: typeof data.script === "string" ? data.script : null } : {}),
         ...(typeof data.id === "string" && data.id.trim() ? { id: data.id } : {}),
         ...(data.cron !== undefined ? { cron: typeof data.cron === "string" ? data.cron : null } : {}),
         ...(data.everyMinutes !== undefined

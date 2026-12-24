@@ -478,7 +478,12 @@ the only copy of such a program — the root of a drive, for instance — theref
 
 A scheduled run has nobody at the screen to answer a card: it runs under the same hooks and an
 unattended mode (`scheduled_mode` in `~/.nexon/settings.json`, `autonomous` by default) that
-refuses whatever would need an approval. The one-off CLI (`nexon "task"`) uses the same mode and
+refuses whatever would need an approval. A schedule's target is either a prompt or a saved script
+(`script`, a relative path under a trusted project's `.nexon/scripts` or `~/.nexon/scripts`, listed
+in `scripts.allowlist.json` with its sha256); saving a script stores no prompt, so one schedule has
+exactly one target. A script target runs through the `code` tool's own path — the same gate,
+allowlist, sha256 check, output cut and timeout — and the run's signal reaches it, so stopping a
+run or the watchdog aborts the program. The one-off CLI (`nexon "task"`) uses the same mode and
 the same folder-trust gate: in a folder nobody has trusted it refuses to run (exit code 3) until
 `--trust` is passed or a `y` is typed on a terminal.
 
