@@ -9,9 +9,9 @@ import { environmentContextText } from "./environment.js";
 import { instructionContextText } from "./instructions.js";
 import {
   CODE_INNER_TOOL_LIMIT,
+  CodeWorker,
   loadSavedScript,
   parseCodeArguments,
-  runCodeProgram,
   shortenStructured,
   type CodeApprovalStatus,
   type CodeRunControl,
@@ -1084,6 +1084,8 @@ export class Agent {
   private readonly branchSummaryText: string;
   /** Values one session keeps between `code` programs (`store` / `load`); held in memory only. */
   private readonly codeStore = new Map<string, string>();
+  /** The resident code worker for this conversation; its in-memory `state` survives runs. */
+  private codeWorker: CodeWorker | null = null;
   private readonly codeExtendedTools: boolean;
   private readonly codeMaxConcurrent: number | undefined;
   private readonly codeBridgeBytes: number | undefined;
@@ -2842,7 +2844,10 @@ export class Agent {
    * is deleted has no one left to read a report or to press stop: its runs end with it.
    */
   interruptBackground(): void {
-    for (const entry of this.liveAgents.values()) entry.child.interrupt();
+    for (const entry of this.liveAgents.values()) {
+      entry.child.interrupt();
+      (entry.child as { dispose?: () => void }).dispose?.();
+    }
   }
 
   /**
@@ -3521,6 +3526,26 @@ export class Agent {
     return [...names];
   }
 
+  /** The resident worker for this conversation, created on first use. */
+  private codeWorkerFor(): CodeWorker {
+    if (this.codeWorker === null) {
+      // The child needs no credentials or PATH: only what the Node runtime reads on Windows.
+      const env = Object.fromEntries(
+        ["SystemRoot", "WINDIR", "SystemDrive", "TEMP", "TMP"]
+          .filter((key) => typeof process.env[key] === "string")
+          .map((key) => [key, process.env[key] as string]),
+      );
+      this.codeWorker = new CodeWorker({ workdir: this.cfg.workdir, env, stateNotice: true });
+    }
+    return this.codeWorker;
+  }
+
+  /** Stops the resident code worker (conversation closed or transcript reset). */
+  dispose(): void {
+    this.codeWorker?.close();
+    this.codeWorker = null;
+  }
+
   /**
    * Code mode: run one JavaScript program whose `tools.*` calls go through the same execution
    * path (gate, approval, hooks, path/credential rules) as ordinary tool calls. The call follows
@@ -3583,7 +3608,7 @@ export class Agent {
     // Images returned by inner calls travel with the outer code result: the program only sees
     // their text headers, while the model and the page get the pictures the inner reads returned.
     const innerImages: Array<{ id: string; part: Extract<ContentPart, { type: "image_url" }>; path?: string }> = [];
-    const outcome = await runCodeProgram(codeText, {
+    const outcome = await this.codeWorkerFor().run(codeText, {
       workdir: this.cfg.workdir,
       signal,
       timeoutMs: Math.min(120_000, Math.max(5_000, this.cfg.bashTimeoutS * 1000)),
@@ -3592,12 +3617,6 @@ export class Agent {
       ...(parsed.parallel !== undefined ? { maxConcurrent: parsed.parallel } : this.codeMaxConcurrent !== undefined ? { maxConcurrent: this.codeMaxConcurrent } : {}),
       ...(this.codeBridgeBytes !== undefined ? { bridgeByteBudget: this.codeBridgeBytes } : {}),
       ...(this.codeExtendedTools ? { allowedTools: this.codeInnerToolNames() } : {}),
-      // The child needs no credentials or PATH: only what the Node runtime reads on Windows.
-      env: Object.fromEntries(
-        ["SystemRoot", "WINDIR", "SystemDrive", "TEMP", "TMP"]
-          .filter((key) => typeof process.env[key] === "string")
-          .map((key) => [key, process.env[key] as string]),
-      ),
       runTool: async (name, args, runSignal, control) => {
         const facts: CodeToolFacts = { approval: "not-required", truncated: false };
         const subcall: SubcallScope = {
@@ -4547,6 +4566,9 @@ export class Agent {
       } finally {
         clearInterval(watching);
         if (!background) signal?.removeEventListener("abort", forward);
+        // A finished sub-agent keeps no resident code worker; continuing it later starts a fresh
+        // one (its in-memory state is not carried across the pause).
+        child.dispose();
         keepThought();
         if (askedToStop) status = "stopped";
         endedMs = Date.now();
@@ -4614,7 +4636,10 @@ export class Agent {
           break;
         }
       }
-      if (evictKey !== undefined) this.liveAgents.delete(evictKey);
+      if (evictKey !== undefined) {
+        (this.liveAgents.get(evictKey)?.child as { dispose?: () => void } | undefined)?.dispose?.();
+        this.liveAgents.delete(evictKey);
+      }
     }
     this.liveAgents.set(id, { child, run, trace, folder, description, startedMs, background, status: "running" });
     if (background) {
@@ -6213,6 +6238,7 @@ export class Agent {
 
   /** Reset this conversation's transcript and runtime counters to a fresh turn while keeping memory/files intact. */
   resetTranscript(): void {
+    this.dispose();
     const transcriptPath = path.join(this.sessionDir, "transcript.json");
     const system = this.buildSystemMessage(transcriptPath);
     this.transcript.replaceAll([system]);

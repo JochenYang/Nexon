@@ -43,9 +43,9 @@
 
 | # | 类目 | 内容 | 状态 |
 |---|------|------|------|
-| W5 | P0 | 会话级常驻 worker 与持久沙箱内存状态，保留现有隔离与超时暂停语义 | [ ] |
-| W6 | P0 | 运行间切换工具集、空闲回收、超时/崩溃重启与显式 reset | [ ] |
-| W7 | P1 | 兼容既有 `store/load`、`inspect`、结构化结果与图片选择协议 | [ ] |
+| W5 | P0 | 会话级常驻 worker 与持久沙箱内存状态，保留现有隔离与超时暂停语义 | [x] |
+| W6 | P0 | 运行间切换工具集、空闲回收、超时/崩溃重启与显式 reset | [x] |
+| W7 | P1 | 兼容既有 `store/load`、`inspect`、结构化结果与图片选择协议 | [x] |
 
 ### 阶段 3：按应用会话授权
 
@@ -109,10 +109,20 @@
 | 7 (W3) | tool_search 后 SDK 刷新 | code_only 下调用 `tool_search` 加载 `fetch`，随后系统消息 | 系统提示词 SDK 出现 `tools.fetch`，下一次 code 可调用 | 同上 | PASS |
 | 8 (W4) | SDK 紧凑格式 | 生成 SDK 文本 | 保留 `### tools.<name>`、说明与签名；描述被截断；单工具 3 行内；code_only 有路由说明 | 同上 | PASS |
 | 9 | 回归 | 定向与全量测试、类型检查、构建 | 既有 code/agent/settings 测试通过，全量通过 | 命令见下 | PASS |
+| 10 (W5) | 跨运行持久 state | 同一 worker 两次运行：写 `state.count` 与闭包 `state.inc`，第二次读写 | 第二次读到 2 且调用闭包得到 3 | `npx tsx --test tests/code-repl.test.ts` | PASS |
+| 11 (W6) | resetState | 写入 state 后运行 `resetState()` | `Object.keys(state).length === 0` | 同上 | PASS |
+| 12 (W6) | 每运行隔离与工具集刷新 | 运行 1 带 read/write + console + inspect；运行 2 只带 read | 运行 2 无旧日志/inspect；`tools.write` 为 undefined | 同上 | PASS |
+| 13 (W6) | 超时重启与空闲回收 | 超时 1s 死循环；idleMs=120 后再次运行 | 失败文本含 state cleared；下次运行 `state` 为空；空闲回收后下次运行提示并 state 为空 | 同上 | PASS |
+| 14 (W7) | store/load 兼容 | 同一 worker 运行 1 `store`，运行 2 `load` | 读回 JSON 值 | 同上 | PASS |
+| 15 (W5) | Agent 跨 code 调用 | 同一回合两次 code 调用，第一次写 `state.seen`，第二次读 | 第二次结果包含写入值 | 同上 | PASS |
+| 16 (W5) | 未 await 内层调用 | 程序发起失败调用后继续 await 慢调用并写 state；随后再次运行 | 不杀 worker，state 保留 | 同上 | PASS |
+| 17 (W6) | abort 重启 | 运行中 abort 常驻 worker | 失败文本提示 interrupted 且 state cleared，下次运行 state 为空 | 同上 | PASS |
+| 18 (W6) | 旧工具引用 | state 保存 `tools.read`，下次运行 allowlist 不含 read 时调用 | 被拒绝 `not available inside code`，state 仍保留 | 同上 | PASS |
 
 ## Verification commands
 
 - `npx tsx --test tests/ptc-tool-surface.test.ts`
+- `npx tsx --test tests/code-repl.test.ts`
 - `npx tsx --test tests/code-tool.test.ts tests/code-enhancements.test.ts tests/computer.test.ts tests/settings-schema.test.ts tests/settings-strings.test.ts tests/settings-entries.test.ts`
 - `npx tsc --noEmit -p tsconfig.json`
 - `npm run build:core`
@@ -124,6 +134,7 @@
 | 路径 | 为什么冻结 |
 |---|---|
 | `tests/ptc-tool-surface.test.ts` | 本计划阶段 1 验收测试；实现阶段只允许新增测试不改断言 |
+| `tests/code-repl.test.ts` | 本计划阶段 2 验收测试；同上 |
 
 ## Deferred
 
@@ -141,3 +152,4 @@
 | 阶段 | 日期 | 证据 | 结论 |
 |------|------|------|------|
 | 1 | 2026-12-24 | `npx tsx --test tests/ptc-tool-surface.test.ts`：10/10 通过；相关回归 93/93；`npx tsc --noEmit -p tsconfig.json` 退出 0；`npm run build:core`、`npm run build:renderer` 退出 0；`npm test -- --test-force-exit`：2359 项，2349 通过、0 失败、10 跳过；两轮独立审查（第 1 轮 1 条 P1 已闭合，第 2 轮可合入） | 阶段 1 完成 |
+| 2 | 2026-12-24 | `npx tsx --test tests/code-repl.test.ts`：9/9 通过；code 相关回归 53/53 通过；`npx tsc --noEmit -p tsconfig.json` 退出 0；`npm run build:core` 退出 0；`npm test -- --test-force-exit --test-concurrency=4`：2368 项，2358 通过、0 失败、10 跳过（默认并发两次停在 skills.test.ts，降并发后通过）；两轮独立审查（第 1 轮 2 条 P1 已闭合，第 2 轮可合入） | 阶段 2 完成 |

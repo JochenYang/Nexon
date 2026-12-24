@@ -106,9 +106,12 @@ export function toolsSdkText(definitions: readonly unknown[], options: { codeOnl
     "declare const images: Array<{ id: string; name?: string; path?: string }>;",
     "declare const store: (key: string, value: unknown, desc?: string) => Promise<void>;",
     "declare const load: (key: string) => Promise<unknown>;",
+    "declare const state: Record<string, unknown>;",
+    "declare function resetState(): void;",
     "```",
     "",
     "Call `inspect(...values)` to show selected text or images; once a program calls `inspect`, only the inspected images are attached to the result.",
+    "`state` is an in-memory object that persists across `code` calls in this session (values and closures); `resetState()` clears it, and a timeout, abort, crash or idle recycle restarts the worker with empty state. Use `store`/`load` for JSON that must survive a restart.",
   ];
   const sections = tools.map((tool) => {
     const signature = `tools.${tool.name}: (args: ${schemaToTs(tool.parameters)}) => Promise<string>`;

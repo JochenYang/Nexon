@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 /**
@@ -110,6 +111,14 @@ const setup = new vm.Script(\`
   const inspections = [];
   const inspectedImages = [];
   let inspected = false;
+  // The program's own in-memory memory across runs in this session: plain values and closures,
+  // never serialized. A stopped or restarted worker starts with a fresh object.
+  const state = {};
+  const resetState = () => {
+    // Clears own enumerable string properties; symbols, non-enumerable definitions and anything
+    // attached to globalThis are outside this object.
+    for (const key of Object.keys(state)) delete state[key];
+  };
   const resetInspect = () => {
     images.length = 0;
     inspections.length = 0;
@@ -217,6 +226,9 @@ const setup = new vm.Script(\`
     let names;
     try { names = JSON.parse(String(namesJson)); } catch { names = []; }
     if (!Array.isArray(names)) return;
+    // Each run sees exactly the tool set its host allows now; old references in state still
+    // call through the bridge and are checked against that run's allowlist on the host side.
+    for (const key of Object.keys(tools)) delete tools[key];
     for (const name of names) {
       if (typeof name === "string" && /^[A-Za-z_][A-Za-z0-9_.-]*$/.test(name)
         && !Object.prototype.hasOwnProperty.call(tools, name)) {
@@ -251,13 +263,24 @@ const setup = new vm.Script(\`
     return text.length > ${MAX_VALUE_CHARS} ? text.slice(0, ${MAX_VALUE_CHARS}) + " … (output truncated)" : text;
   };
   globalThis.__nexonFormatError = (err) => (err && err.stack ? String(err.stack).slice(0, 4000) : String(err));
-  return { tools, define, parseArgs, console, store, load, inspect, images, resetInspect, inspectReport };
+  return { tools, define, parseArgs, console, store, load, inspect, images, state, resetState, resetInspect, inspectReport };
 })\`);
 const bridge = setup.runInContext(context)(hostCall, hostLog);
 
 let running = false;
+// The worker stays alive between runs: the context, state and the tool closures survive, while
+// per-run output, inspections and pending calls start clean each time.
+// A fire-and-forget inner call the program never awaited must not kill the resident worker:
+// its rejection has no handler, and its late reply is simply ignored once pending is cleared.
+process.on("unhandledRejection", () => { /* unawaited inner call from the program */ });
+function finishRun(payload) {
+  pending.clear();
+  write({ type: "result", ...payload, logs });
+  running = false;
+}
 function run(code, argsJson, toolNames) {
   running = true;
+  logs.length = 0;
   try {
     bridge.resetInspect();
   } catch { /* a fresh context has nothing to reset */ }
@@ -268,14 +291,13 @@ function run(code, argsJson, toolNames) {
   try {
     parsedArgs = argsJson === undefined ? undefined : bridge.parseArgs(String(argsJson));
   } catch (err) {
-    write({ type: "result", ok: false, error: "invalid program arguments: " + (err && err.message ? String(err.message) : String(err)), logs });
-    setTimeout(() => process.exit(0), 10);
+    finishRun({ ok: false, error: "invalid program arguments: " + (err && err.message ? String(err.message) : String(err)) });
     return;
   }
   let program;
   try {
     program = new vm.Script(
-      "(async function (tools, console, store, load, args, inspect, images) {\\n"
+      "(async function (tools, console, store, load, args, inspect, images, state, resetState) {\\n"
       + "try {\\n"
       + "const __value = await (async function () {\\nlet result;\\n"
       + code
@@ -287,18 +309,17 @@ function run(code, argsJson, toolNames) {
       + "})",
     );
   } catch (err) {
-    write({ type: "result", ok: false, error: err && err.stack ? String(err.stack).slice(0, 4000) : String(err), logs });
-    setTimeout(() => process.exit(0), 10);
+    finishRun({ ok: false, error: err && err.stack ? String(err.stack).slice(0, 4000) : String(err) });
     return;
   }
   let pendingProgram;
   try {
     pendingProgram = program.runInContext(context)(
       bridge.tools, bridge.console, bridge.store, bridge.load, parsedArgs, bridge.inspect, bridge.images,
+      bridge.state, bridge.resetState,
     );
   } catch (err) {
-    write({ type: "result", ok: false, error: err && err.stack ? String(err.stack).slice(0, 4000) : String(err), logs });
-    setTimeout(() => process.exit(0), 10);
+    finishRun({ ok: false, error: err && err.stack ? String(err.stack).slice(0, 4000) : String(err) });
     return;
   }
   Promise.resolve(pendingProgram).then((raw) => {
@@ -309,16 +330,17 @@ function run(code, argsJson, toolNames) {
       parsed = { ok: false, error: "the program returned an unreadable result" };
     }
     const report = bridge.inspectReport();
-    if (parsed && parsed.ok === true) write({ type: "result", ok: true, value: String(parsed.value === undefined ? "" : parsed.value), logs, ...report });
-    else write({ type: "result", ok: false, error: String((parsed && parsed.error) || "the program failed"), logs, ...report });
-    setTimeout(() => process.exit(0), 10);
+    if (parsed && parsed.ok === true) finishRun({ ok: true, value: String(parsed.value === undefined ? "" : parsed.value), ...report });
+    else finishRun({ ok: false, error: String((parsed && parsed.error) || "the program failed"), ...report });
   }, (err) => {
-    write({ type: "result", ok: false, error: err && err.stack ? String(err.stack).slice(0, 4000) : String(err), logs, ...bridge.inspectReport() });
-    setTimeout(() => process.exit(0), 10);
+    finishRun({ ok: false, error: err && err.stack ? String(err.stack).slice(0, 4000) : String(err), ...bridge.inspectReport() });
   });
 }
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+// The host keeps this worker alive between runs; when the host goes away its pipe closes and
+// the worker exits instead of lingering as an orphan.
+rl.on("close", () => process.exit(0));
 rl.on("line", (line) => {
   if (!line.trim()) return;
   let msg;
@@ -818,15 +840,172 @@ function boundedInt(value: unknown, fallback: number, min: number, max: number):
   return typeof value === "number" && Number.isInteger(value) ? Math.min(max, Math.max(min, value)) : fallback;
 }
 
-/** Run one JavaScript program; inner tool calls go through `runTool`. */
-export async function runCodeProgram(code: string, options: CodeRunOptions): Promise<CodeRunResult> {
+export interface CodeWorkerOptions {
+  workdir: string;
+  env?: NodeJS.ProcessEnv;
+  /** Kill an idle worker after this many milliseconds; defaults to 10 minutes. */
+  idleMs?: number;
+  /** Tell the model when a stopped or recycled worker cleared its in-memory state. */
+  stateNotice?: boolean;
+}
+
+interface WorkerChild {
+  proc: ReturnType<typeof spawn>;
+}
+
+interface ActiveRun {
+  onStdout: (chunk: Buffer) => void;
+  onStderr: (chunk: Buffer) => void;
+  onClose: (code: number | null) => void;
+  onError: (err: Error) => void;
+  finish: (value: CodeRunResult, kill: boolean) => void;
+}
+
+const DEFAULT_IDLE_MS = 10 * 60_000;
+
+/**
+ * One resident JavaScript worker for a conversation: the same sandbox context stays alive across
+ * `code` calls so the program's `state` object and closures survive between runs, while every run
+ * gets fresh output, inspections, tool set and timeout. A timeout, abort, crash or idle recycle
+ * kills the process; the next run starts a fresh one and its in-memory state is gone.
+ */
+export class CodeWorker {
+  private child: WorkerChild | null = null;
+  private flags: string[] | null = null;
+  private active: ActiveRun | null = null;
+  private busy: Promise<unknown> = Promise.resolve();
+  private idleTimer: ReturnType<typeof setTimeout> | undefined;
+  private closed = false;
+  private notice: string | null = null;
+  private readonly env: NodeJS.ProcessEnv | undefined;
+  private readonly idleMs: number;
+  private readonly stateNotice: boolean;
+
+  constructor(options: CodeWorkerOptions) {
+    this.env = options.env;
+    this.idleMs = options.idleMs ?? DEFAULT_IDLE_MS;
+    this.stateNotice = options.stateNotice === true;
+  }
+
+  /** Runs one program, waiting for any previous run to finish first. */
+  run(code: string, options: CodeRunOptions): Promise<CodeRunResult> {
+    if (this.closed) return Promise.resolve({ ok: false, text: "[code] the code worker is closed." });
+    const task = this.busy.then(() => this.runOne(code, options), () => this.runOne(code, options));
+    this.busy = task.then(() => undefined, () => undefined);
+    return task.then((result) => {
+      this.armIdle();
+      return result;
+    }, (err: unknown) => {
+      this.armIdle();
+      return { ok: false, text: `[code] the code worker failed: ${err instanceof Error ? err.message : String(err)}` };
+    });
+  }
+
+  /** Stops the resident process; the next run starts a fresh one if the worker is still open. */
+  close(): void {
+    this.closed = true;
+    this.clearIdle();
+    if (this.active) this.active.finish({ ok: false, text: "[code] the code worker was closed; the program was stopped." }, true);
+    this.killChild();
+  }
+
+  private clearIdle(): void {
+    if (this.idleTimer !== undefined) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = undefined;
+    }
+  }
+
+  private armIdle(): void {
+    this.clearIdle();
+    if (this.closed || !this.child || this.active) return;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = undefined;
+      if (this.active || !this.child) return;
+      this.killChild();
+      if (this.stateNotice) this.notice = "[code] the idle code worker was recycled; its in-memory state was cleared.";
+    }, this.idleMs);
+    this.idleTimer.unref?.();
+  }
+
+  private killChild(): void {
+    const entry = this.child;
+    this.child = null;
+    if (!entry) return;
+    try { entry.proc.kill(); } catch { /* gone */ }
+  }
+
+  private async ensureChild(options: CodeRunOptions): Promise<{ entry: WorkerChild } | { error: string }> {
+    if (this.child) return { entry: this.child };
+    const env: NodeJS.ProcessEnv = {
+      ...(this.env ?? options.env ?? {}),
+      ELECTRON_RUN_AS_NODE: "1",
+      NODE_OPTIONS: "",
+    };
+    if (this.flags === null) {
+      const flags = await childFlags(process.execPath, env);
+      if (flags === null) {
+        return { error: "[code] this runtime does not offer Node's permission model; refusing to run the program." };
+      }
+      this.flags = flags;
+    }
+    let proc: ReturnType<typeof spawn>;
+    try {
+      // The child has no filesystem access of its own (tools run in the host); starting it in the
+      // temp folder keeps the project folder free to move or delete while the worker is resident.
+      proc = spawn(process.execPath, [...this.flags, "--max-old-space-size=256", "-e", BOOTSTRAP], {
+        cwd: os.tmpdir(),
+        env,
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      });
+    } catch (err) {
+      return { error: `[code] could not start the program: ${err instanceof Error ? err.message : String(err)}` };
+    }
+    const entry: WorkerChild = { proc };
+    this.child = entry;
+    // The worker is a conversation-scoped service, not a reason for the host process to stay
+    // alive: unref it and its pipes, and the child exits on its own when stdin closes. The pipe
+    // streams are Sockets at runtime (they carry unref) even though their static type is Stream.
+    const unref = (stream: unknown): void => {
+      try { (stream as { unref?: () => void } | null)?.unref?.(); } catch { /* already gone */ }
+    };
+    proc.unref();
+    unref(proc.stdin);
+    unref(proc.stdout);
+    unref(proc.stderr);
+    proc.stdout?.on("data", (chunk: Buffer) => {
+      if (this.child !== entry) return;
+      this.active?.onStdout(chunk);
+    });
+    proc.stderr?.on("data", (chunk: Buffer) => {
+      if (this.child !== entry) return;
+      this.active?.onStderr(chunk);
+    });
+    proc.stdin?.on("error", () => { /* a program that exits early closes its pipe */ });
+    proc.on("error", (err) => {
+      if (this.child !== entry) return;
+      if (this.active) this.active.onError(err);
+      else {
+        this.child = null;
+        if (this.stateNotice) this.notice = "[code] the code worker failed to start; its in-memory state was cleared.";
+      }
+    });
+    proc.on("close", (code) => {
+      if (this.child !== entry) return;
+      this.child = null;
+      if (this.active) this.active.onClose(code);
+      else if (!this.closed && this.stateNotice) {
+        this.notice = "[code] the code worker exited; its in-memory state was cleared.";
+      }
+    });
+    return { entry };
+  }
+
+  private async runOne(code: string, options: CodeRunOptions): Promise<CodeRunResult> {
+  if (this.closed) return { ok: false, text: "[code] the code worker is closed." };
   if (options.signal?.aborted) return { ok: false, text: "[code] the turn was interrupted before the program started." };
   const timeoutMs = Math.min(MAX_TIMEOUT_MS, Math.max(1000, options.timeoutMs ?? DEFAULT_TIMEOUT_MS));
-  const env: NodeJS.ProcessEnv = {
-    ...(options.env ?? {}),
-    ELECTRON_RUN_AS_NODE: "1",
-    NODE_OPTIONS: "",
-  };
   let argsJson: string | undefined;
   if (options.args !== undefined) {
     try {
@@ -835,28 +1014,19 @@ export async function runCodeProgram(code: string, options: CodeRunOptions): Pro
       return { ok: false, text: `[code] arguments are not JSON-serializable: ${err instanceof Error ? err.message : String(err)}` };
     }
   }
-  const flags = await childFlags(process.execPath, env);
-  if (flags === null) {
-    return { ok: false, text: "[code] this runtime does not offer Node's permission model; refusing to run the program." };
-  }
   const allowedTools = resolvedAllowedTools(options.allowedTools);
   const maxConcurrent = boundedInt(options.maxConcurrent, DEFAULT_MAX_CONCURRENT_SUBCALLS, 1, MAX_CONCURRENT_SUBCALLS);
   const bridgeBudget = boundedInt(options.bridgeByteBudget, DEFAULT_BRIDGE_BYTES, 1024, MAX_BRIDGE_BYTES);
+  const spawned = await this.ensureChild(options);
+  if ("error" in spawned) return { ok: false, text: spawned.error };
+  this.clearIdle();
+  const entry = spawned.entry;
+  const child = entry.proc;
+  const notice = this.notice;
+  this.notice = null;
   return new Promise<CodeRunResult>((resolve) => {
     // Each program has its own abort scope: a timeout or interruption stops inner tool calls too.
     const runAbort = new AbortController();
-    let child: ReturnType<typeof spawn>;
-    try {
-      child = spawn(process.execPath, [...flags, "--max-old-space-size=256", "-e", BOOTSTRAP], {
-        cwd: options.workdir,
-        env,
-        stdio: ["pipe", "pipe", "pipe"],
-        windowsHide: true,
-      });
-    } catch (err) {
-      resolve({ ok: false, text: `[code] could not start the program: ${err instanceof Error ? err.message : String(err)}` });
-      return;
-    }
     let settled = false;
     let buffer = "";
     let stderr = "";
@@ -914,19 +1084,26 @@ export async function runCodeProgram(code: string, options: CodeRunOptions): Pro
       },
     };
     const scheduler = new SubcallScheduler(control, maxConcurrent);
-    const finish = (value: CodeRunResult): void => {
+    const finish = (value: CodeRunResult, kill = true): void => {
       if (settled) return;
       settled = true;
       clearTimer();
       scheduler.stop();
       options.signal?.removeEventListener("abort", onAbort);
       if (!runAbort.signal.aborted) runAbort.abort();
-      try { child.kill(); } catch { /* gone */ }
+      if (kill) this.killChild();
+      this.active = null;
       const facts = orderedFacts();
-      const withFacts = !value.facts && facts.length > 0 ? { ...value, facts } : value;
-      resolve(completed.length > 0 && !withFacts.ok
-        ? { ...withFacts, text: withCompleted(withFacts.text), completed: orderedCompleted() }
-        : withFacts);
+      const base = !value.facts && facts.length > 0 ? { ...value, facts } : value;
+      const withFacts = completed.length > 0 && !base.ok
+        ? { ...base, text: withCompleted(base.text), completed: orderedCompleted() }
+        : base;
+      let text = withFacts.text;
+      if (kill && this.stateNotice && !/state was cleared|state was lost/.test(text) && !/worker was closed/.test(text)) {
+        text += "\n[code] The code worker was restarted; in-memory state was cleared.";
+      }
+      if (notice && !text.includes(notice)) text += `\n${notice}`;
+      resolve(text === withFacts.text ? withFacts : { ...withFacts, text });
     };
     const bridgeBudgetText = `[code] the bridge byte budget (${bridgeBudget} bytes) was exceeded; the program was stopped.`;
     const exceedBridgeBudget = (): void => finish({
@@ -942,6 +1119,7 @@ export async function runCodeProgram(code: string, options: CodeRunOptions): Pro
     };
     const onAbort = (): void => finish({ ok: false, text: "[code] the turn was interrupted; the program was stopped." });
     options.signal?.addEventListener("abort", onAbort, { once: true });
+    if (options.signal?.aborted) { onAbort(); return; }
     armTimer();
 
     const writeToChild = (line: string): boolean => {
@@ -1124,40 +1302,47 @@ export async function runCodeProgram(code: string, options: CodeRunOptions): Pro
           for (const [key, value] of staged) options.store.set(key, value);
           staged.clear();
         }
+        // The worker stays alive for the next run; this run's result is complete now.
+        finish(format(), false);
       }
     };
-    child.stdout?.on("data", (chunk: Buffer) => {
-      if (settled) return;
-      if (bridgeBytes + chunk.length > bridgeBudget) {
-        exceedBridgeBudget();
-        return;
-      }
-      bridgeBytes += chunk.length;
-      buffer += chunk.toString("utf8");
-      if (buffer.length > MAX_OUTPUT_CHARS * 24) {
-        finish({ ok: false, text: "[code] the program produced far more output than allowed and was stopped." });
-        return;
-      }
-      for (;;) {
-        const at = buffer.indexOf("\n");
-        if (at < 0) break;
-        const line = buffer.slice(0, at);
-        buffer = buffer.slice(at + 1);
-        handleLine(line);
-      }
-    });
-    child.stderr?.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString("utf8")).slice(-4000); });
-    child.stdin?.on("error", () => { /* a program that exits early closes its pipe */ });
-    child.on("error", (err) => finish({ ok: false, text: `[code] could not start the program: ${err.message}` }));
-    child.on("close", (code) => {
-      if (settled) return;
-      if (result !== null || buffer.trim()) {
-        if (buffer.trim()) handleLine(buffer);
-        if (result !== null) { finish(format()); return; }
-      }
-      const detail = stderr.trim() || `exit ${code ?? "none"}`;
-      finish({ ok: false, text: `[code] the program ended before reporting a result: ${detail.slice(0, 600)}` });
-    });
+    const restartNote = (text: string): string => this.stateNotice && !/state was cleared|state was lost/.test(text)
+      ? `${text}\n[code] The code worker exited; in-memory state was cleared.`
+      : text;
+    this.active = {
+      onStdout: (chunk: Buffer) => {
+        if (settled) return;
+        if (bridgeBytes + chunk.length > bridgeBudget) {
+          exceedBridgeBudget();
+          return;
+        }
+        bridgeBytes += chunk.length;
+        buffer += chunk.toString("utf8");
+        if (buffer.length > MAX_OUTPUT_CHARS * 24) {
+          finish({ ok: false, text: "[code] the program produced far more output than allowed and was stopped." }, true);
+          return;
+        }
+        for (;;) {
+          const at = buffer.indexOf("\n");
+          if (at < 0) break;
+          const line = buffer.slice(0, at);
+          buffer = buffer.slice(at + 1);
+          handleLine(line);
+        }
+      },
+      onStderr: (chunk: Buffer) => { stderr = (stderr + chunk.toString("utf8")).slice(-4000); },
+      onClose: (code) => {
+        if (settled) return;
+        if (result !== null || buffer.trim()) {
+          if (buffer.trim()) handleLine(buffer);
+          if (result !== null) { finish(format(), false); return; }
+        }
+        const detail = stderr.trim() || `exit ${code ?? "none"}`;
+        finish({ ok: false, text: restartNote(`[code] the program ended before reporting a result: ${detail.slice(0, 600)}`) }, false);
+      },
+      onError: (err) => finish({ ok: false, text: restartNote(`[code] could not start the program: ${err.message}`) }, true),
+      finish: (value, kill) => finish(value, kill),
+    };
     try {
       const line = `${JSON.stringify({
         type: "run",
@@ -1167,7 +1352,18 @@ export async function runCodeProgram(code: string, options: CodeRunOptions): Pro
       })}\n`;
       if (!writeToChild(line)) return;
     } catch (err) {
-      finish({ ok: false, text: `[code] could not send the program: ${err instanceof Error ? err.message : String(err)}` });
+      finish({ ok: false, text: `[code] could not send the program: ${err instanceof Error ? err.message : String(err)}` }, true);
     }
   });
+  }
+}
+
+/** Run one JavaScript program; inner tool calls go through `runTool`. */
+export async function runCodeProgram(code: string, options: CodeRunOptions): Promise<CodeRunResult> {
+  const worker = new CodeWorker({ workdir: options.workdir, env: options.env });
+  try {
+    return await worker.run(code, options);
+  } finally {
+    worker.close();
+  }
 }

@@ -333,6 +333,11 @@ class Tui {
     } catch {
       // Nothing to stop is not an error.
     }
+    try {
+      this.agent.dispose();
+    } catch {
+      // A worker that is already gone is not an error.
+    }
     if (this.rawSet && typeof this.input.setRawMode === "function") {
       try {
         this.input.setRawMode(false);

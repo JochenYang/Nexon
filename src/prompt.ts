@@ -198,6 +198,7 @@ export function CODE_TOOL(opts: { extended?: boolean; scripts?: boolean; codeOnl
         + `The program body may use await; ${innerTools} take the same arguments as those tools and return their text as a string (throwing on failure); a failure also carries structured facts. \`await tools.<name>.safe(args)\` resolves to { ok, text, facts } instead of throwing, so one failing call in a loop does not discard the rest. `
         + "Set `result = value` (or use `return value`) for what comes back; `console.log` output goes to the console section, all capped. "
         + "`await store(key, value, desc?)` keeps a JSON-serializable value for later code calls in this session and `await load(key)` reads it back (undefined when missing); values are kept when the program returns or throws, and discarded on timeout or stop. "
+        + "`state` is an in-memory object kept across code calls in this session (values and closures); `resetState()` clears it, and a timeout, abort, crash or idle recycle restarts the worker with empty state. "
         + (scripts
           ? "Pass `path` instead of `code` to run a saved script from an allowlisted scripts directory (verified by sha256); `args` is then available to the program as JSON. "
           : "")

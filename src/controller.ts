@@ -6010,6 +6010,7 @@ export class SessionController {
     }
     this.agent.interrupt();
     this.agent.interruptBackground();
+    this.agent.dispose();
     this.listeners.clear();
   }
 }

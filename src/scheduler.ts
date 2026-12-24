@@ -650,7 +650,12 @@ export async function runWithAgent(
   // The watchdog stops the run through the same interrupt a person would use.
   control?.signal.addEventListener("abort", () => agent?.interrupt(), { once: true });
   if (control?.signal.aborted) agent.interrupt();
-  const result = await agent.run();
+  let result;
+  try {
+    result = await agent.run();
+  } finally {
+    agent.dispose();
+  }
   if (tampered !== null) {
     const stopped = `Stopped: the project's .nexon/ changed during the run (${stripControls(tampered)}).`;
     if (tamperRecordFailure !== null) {
